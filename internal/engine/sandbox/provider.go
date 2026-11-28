@@ -131,10 +131,7 @@ func NewAgentSandboxProvider(cfg AgentSandboxConfig) (*AgentSandboxProvider, err
 	if strings.TrimSpace(cfg.TemplateName) == "" {
 		return nil, errors.New("sandbox: TemplateName is required")
 	}
-	if strings.TrimSpace(cfg.WorkspaceDir) == "" {
-		cfg.WorkspaceDir = DefaultWorkspaceDir
-	}
-	cfg.WorkspaceDir = strings.Trim(cfg.WorkspaceDir, "/")
+	cfg.WorkspaceDir = strings.Trim(strings.TrimSpace(cfg.WorkspaceDir), "/")
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultSandboxTimeout
 	}
@@ -456,7 +453,7 @@ func (s *Session) RunValidation(ctx context.Context, commands []string) (*Valida
 		}
 		execRes, err := s.execAndRecord(ctx, ExecRequest{
 			Command: []string{"sh", "-c", cmdStr},
-			Cwd:     s.absWorkspaceDir(),
+			Cwd:     s.processCwd(""),
 			Timeout: s.provider.cfg.Timeout,
 		})
 		if err != nil {
@@ -510,7 +507,7 @@ func (s *Session) ExtractDiff(ctx context.Context) (*DiffResult, error) {
 	symlinkSet := make(map[string]struct{})
 	findRes, findErr := s.client.Exec(ctx, ExecRequest{
 		Command: []string{"sh", "-c", `find . -path './.git' -prune -o -type l -print`},
-		Cwd:     s.absWorkspaceDir(),
+		Cwd:     s.processCwd(""),
 		Timeout: 15 * time.Second,
 	})
 	if findErr == nil && findRes.ExitCode == 0 {
@@ -528,7 +525,7 @@ func (s *Session) ExtractDiff(ctx context.Context) (*DiffResult, error) {
 	// 2. Ask git status for exact modified, added, deleted and untracked paths.
 	statusRes, statusErr := s.client.Exec(ctx, ExecRequest{
 		Command: []string{"git", "status", "--porcelain=v1", "--untracked-files=all", "-z"},
-		Cwd:     s.absWorkspaceDir(),
+		Cwd:     s.processCwd(""),
 		Timeout: 15 * time.Second,
 	})
 	if statusErr == nil && statusRes.ExitCode == 0 {
@@ -582,7 +579,7 @@ func (s *Session) populateDiffFromGit(ctx context.Context, porcelainZ string, sy
 	// Capture tracked unified diff from git.
 	diffExec, err := s.client.Exec(ctx, ExecRequest{
 		Command: []string{"git", "diff", "HEAD", "--no-color"},
-		Cwd:     s.absWorkspaceDir(),
+		Cwd:     s.processCwd(""),
 		Timeout: 15 * time.Second,
 	})
 	var unified strings.Builder
@@ -763,7 +760,7 @@ func (s *Session) initOfflineGit(ctx context.Context, hasGitDir bool, bundle *Re
 
 	res, err := s.client.Exec(ctx, ExecRequest{
 		Command: []string{"sh", "-c", script.String()},
-		Cwd:     s.absWorkspaceDir(),
+		Cwd:     s.processCwd(""),
 		Timeout: 30 * time.Second,
 	})
 	if err != nil {
@@ -790,11 +787,28 @@ func (s *Session) execAndRecord(ctx context.Context, req ExecRequest) (*ExecResu
 }
 
 func (s *Session) workspacePath(rel string) string {
-	return s.workspaceDir + "/" + strings.TrimPrefix(rel, "/")
+	trimmed := strings.TrimPrefix(rel, "/")
+	if s.workspaceDir == "" {
+		return trimmed
+	}
+	if trimmed == "" {
+		return s.workspaceDir
+	}
+	return s.workspaceDir + "/" + trimmed
 }
 
-func (s *Session) absWorkspaceDir() string {
-	return "/" + s.workspaceDir
+func (s *Session) processCwd(rel string) string {
+	trimmed := strings.Trim(strings.TrimSpace(rel), "/")
+	switch {
+	case s.workspaceDir == "" && trimmed == "":
+		return ""
+	case s.workspaceDir == "":
+		return trimmed
+	case trimmed == "":
+		return s.workspaceDir
+	default:
+		return s.workspaceDir + "/" + trimmed
+	}
 }
 
 func hasReadyCondition(obj map[string]any) bool {

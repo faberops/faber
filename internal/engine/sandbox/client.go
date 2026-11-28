@@ -23,8 +23,9 @@ const (
 	DefaultHTTPPort = 8080
 	// DefaultGRPCPort is sandboxd's gRPC ProcessService port.
 	DefaultGRPCPort = 9090
-	// DefaultWorkspaceDir is the sandbox-relative root where repo files live.
-	DefaultWorkspaceDir = "workspace"
+	// DefaultWorkspaceDir is empty because sandboxd v1.0.12 confines all /v1/files
+	// and ProcessService paths directly under --root-dir (/workspace by default).
+	DefaultWorkspaceDir = ""
 )
 
 // FileEntry mirrors sandboxd's /v1/files DirectoryListing FileEntry schema.

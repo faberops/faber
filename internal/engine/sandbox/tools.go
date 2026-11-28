@@ -221,13 +221,13 @@ func (s *Session) toolRunCmd(ctx context.Context, raw json.RawMessage) (runner.T
 		return runner.ToolOutput{Content: err.Error(), IsError: true}, err
 	}
 
-	cwd := s.absWorkspaceDir()
+	cwd := s.processCwd("")
 	if strings.TrimSpace(args.Cwd) != "" && strings.TrimSpace(args.Cwd) != "." {
 		rel, err := sanitizeRepoRelPath(args.Cwd)
 		if err != nil {
 			return runner.ToolOutput{Content: err.Error(), IsError: true}, err
 		}
-		cwd = cwd + "/" + rel
+		cwd = s.processCwd(rel)
 	}
 
 	execCmd := []string{"sh", "-c", cmdStr}

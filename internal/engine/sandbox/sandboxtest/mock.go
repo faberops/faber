@@ -48,10 +48,11 @@ type MockSandboxd struct {
 	execCalls [][]string
 }
 
-// NewMockSandboxd starts a mock sandboxd HTTP + gRPC pair rooted at rootDir.
+// NewMockSandboxd starts a mock sandboxd HTTP + gRPC pair rooted at rootDir
+// (mirroring real sandboxd v1.0.12 where --root-dir is /workspace directly).
 func NewMockSandboxd(rootDir string) (*MockSandboxd, error) {
-	if err := os.MkdirAll(filepath.Join(rootDir, "workspace"), 0o750); err != nil {
-		return nil, fmt.Errorf("create mock workspace: %w", err)
+	if err := os.MkdirAll(rootDir, 0o750); err != nil {
+		return nil, fmt.Errorf("create mock sandbox root: %w", err)
 	}
 
 	m := &MockSandboxd{RootDir: rootDir}
@@ -309,7 +310,7 @@ func (m *MockSandboxd) SendSignal(_ context.Context, _ *processv1.SendSignalRequ
 }
 
 func (m *MockSandboxd) runLocalCommand(ctx context.Context, cfg *processv1.ProcessConfig) (int, []byte, []byte) {
-	cwd := filepath.Join(m.RootDir, "workspace")
+	cwd := m.RootDir
 	if cfg.Cwd != "" {
 		resolved, err := m.resolveInsideRoot(cfg.Cwd)
 		if err != nil {

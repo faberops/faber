@@ -59,10 +59,19 @@ func MCPToolName(serverName, toolName string) string {
 }
 
 // ToolsFromMCP discovers allowlisted tools from an MCP client and wraps them
-// as runner Tools.
+// as runner Tools. It performs the Streamable HTTP MCP initialize handshake
+// when no session ID is present yet (required by stateful FastMCP servers),
+// falling back to direct tools/list for minimal stateless servers.
 func ToolsFromMCP(ctx context.Context, client *mcp.Client) ([]Tool, error) {
+	var initErr error
+	if client.SessionID() == "" {
+		initErr = client.Initialize(ctx)
+	}
 	listed, err := client.ListTools(ctx)
 	if err != nil {
+		if initErr != nil {
+			return nil, fmt.Errorf("%w (after initialize error: %w)", err, initErr)
+		}
 		return nil, err
 	}
 	serverName := client.ServerName()

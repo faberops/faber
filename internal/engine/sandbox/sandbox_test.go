@@ -287,7 +287,7 @@ func TestAgentSandboxProviderV1Beta1LifecycleToolsValidationAndDiff(t *testing.T
 	}
 
 	// Symlink detection check.
-	if err := os.Symlink("/etc/passwd", filepath.Join(mock.RootDir, "workspace", "kubernetes/apps/observability/escape-link")); err != nil {
+	if err := os.Symlink("/etc/passwd", filepath.Join(mock.RootDir, "kubernetes/apps/observability/escape-link")); err != nil {
 		t.Fatalf("create symlink: %v", err)
 	}
 	diffWithLink, err := sess.ExtractDiff(ctx)
