@@ -42,17 +42,22 @@ RUN git clone --depth 1 --branch "${AGENT_SANDBOX_VERSION}" \
     && cd /src/agent-sandbox/packages/sandboxd \
     && go build -trimpath -ldflags="-s -w" -o /out/sandboxd ./cmd/sandboxd
 
-# 2. Build flate (offline Flux Kustomization and HelmRelease validator).
-RUN GOBIN=/out go install -trimpath -ldflags="-s -w" \
-      "github.com/home-operations/flate/cmd/flate@${FLATE_VERSION}"
-
-# 3. Build kustomize, kubeconform and yq as static Go binaries.
-RUN GOBIN=/out go install -trimpath -ldflags="-s -w" \
+# 2. Build flate, kustomize, kubeconform and yq as static Go binaries.
+# Go forbids GOBIN during cross-compilation, so install into GOPATH and copy out.
+RUN GOPATH=/tmp/go-tools GOBIN= go install -trimpath -ldflags="-s -w" \
+      "github.com/home-operations/flate/cmd/flate@${FLATE_VERSION}" \
+    && GOPATH=/tmp/go-tools GOBIN= go install -trimpath -ldflags="-s -w" \
       "sigs.k8s.io/kustomize/kustomize/v5@${KUSTOMIZE_VERSION}" \
-    && GOBIN=/out go install -trimpath -ldflags="-s -w" \
+    && GOPATH=/tmp/go-tools GOBIN= go install -trimpath -ldflags="-s -w" \
       "github.com/yannh/kubeconform/cmd/kubeconform@${KUBECONFORM_VERSION}" \
-    && GOBIN=/out go install -trimpath -ldflags="-s -w" \
-      "github.com/mikefarah/yq/v4@${YQ_VERSION}"
+    && GOPATH=/tmp/go-tools GOBIN= go install -trimpath -ldflags="-s -w" \
+      "github.com/mikefarah/yq/v4@${YQ_VERSION}" \
+    && if [ -d "/tmp/go-tools/bin/${TARGETOS}_${TARGETARCH}" ]; then \
+         cp /tmp/go-tools/bin/"${TARGETOS}_${TARGETARCH}"/* /out/; \
+       else \
+         cp /tmp/go-tools/bin/* /out/; \
+       fi \
+    && rm -rf /tmp/go-tools
 
 # 4. Fetch official multi-arch helm binary for TARGETOS/TARGETARCH.
 RUN curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-${TARGETOS}-${TARGETARCH}.tar.gz" \
