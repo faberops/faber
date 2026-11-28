@@ -11,6 +11,52 @@ import (
 // ErrNotFound is returned when a requested record does not exist.
 var ErrNotFound = errors.New("store: record not found")
 
+// ErrConflict is returned when an atomic state transition conflicts with existing state.
+var ErrConflict = errors.New("store: conflict")
+
+// SSE event types emitted across run approval lifecycle transitions.
+const (
+	// EventRunWaitingApproval is emitted when a run pauses for human approval.
+	EventRunWaitingApproval = "run.waiting_approval"
+	// EventRunApproved is emitted when a human approves a waiting run.
+	EventRunApproved = "run.approved"
+	// EventRunRejected is emitted when a human rejects a waiting run.
+	EventRunRejected = "run.rejected"
+	// EventRunApprovalExpired is emitted when a waiting approval expires without a decision.
+	EventRunApprovalExpired = "run.approval_expired"
+)
+
+// ApprovalDecision represents the persisted decision state of a run checkpoint.
+type ApprovalDecision string
+
+const (
+	// ApprovalDecisionPending indicates the checkpoint is awaiting human approval.
+	ApprovalDecisionPending ApprovalDecision = "pending"
+	// ApprovalDecisionApproved indicates a human approved resuming the checkpoint.
+	ApprovalDecisionApproved ApprovalDecision = "approved"
+	// ApprovalDecisionRejected indicates a human rejected the checkpoint.
+	ApprovalDecisionRejected ApprovalDecision = "rejected"
+	// ApprovalDecisionExpired indicates the checkpoint expired before any human decision.
+	ApprovalDecisionExpired ApprovalDecision = "expired"
+)
+
+// Checkpoint holds a serialized post-sandbox execution checkpoint awaiting or
+// recording a human-in-the-loop approval decision.
+type Checkpoint struct {
+	RunID           string           `json:"runId"`
+	PolicyNamespace string           `json:"policyNamespace"`
+	PolicyName      string           `json:"policyName"`
+	RepoName        string           `json:"repoName"`
+	CheckpointBlob  []byte           `json:"checkpointBlob,omitempty"`
+	Decision        ApprovalDecision `json:"decision"`
+	DecidedBy       string           `json:"decidedBy,omitempty"`
+	DecidedAt       *time.Time       `json:"decidedAt,omitempty"`
+	Comment         string           `json:"comment,omitempty"`
+	ExpiresAt       time.Time        `json:"expiresAt"`
+	CreatedAt       time.Time        `json:"createdAt"`
+	UpdatedAt       time.Time        `json:"updatedAt"`
+}
+
 // StepKind identifies the kind of step recorded in run_steps.
 type StepKind string
 
@@ -276,12 +322,27 @@ type StatsStore interface {
 	GetOverviewStats(ctx context.Context, now time.Time) (*OverviewStats, error)
 }
 
+// CheckpointStore persists and atomically decides HITL approval checkpoints.
+type CheckpointStore interface {
+	SaveCheckpoint(ctx context.Context, cp *Checkpoint) error
+	GetCheckpoint(ctx context.Context, runID string) (*Checkpoint, error)
+	// DecideCheckpoint atomically transitions a pending checkpoint to approved,
+	// rejected or expired, returning ErrNotFound when missing or ErrConflict when
+	// already decided.
+	DecideCheckpoint(ctx context.Context, runID string, decision ApprovalDecision, actor, comment string, decidedAt time.Time) (*Checkpoint, error)
+	ListPendingApprovals(ctx context.Context, policyName string) ([]Checkpoint, error)
+	// ExpirePendingCheckpoints atomically marks overdue pending checkpoints as
+	// expired and returns the newly expired checkpoints.
+	ExpirePendingCheckpoints(ctx context.Context, now time.Time) ([]Checkpoint, error)
+}
+
 // Store is the unified persistence interface implemented by SQLite (v0.1)
 // and designed for a drop-in PostgreSQL pgx driver (v0.3).
 type Store interface {
 	RunStore
 	StepStore
 	ArtifactStore
+	CheckpointStore
 	EventHub
 	StatsStore
 	Ping(ctx context.Context) error

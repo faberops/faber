@@ -46,15 +46,16 @@ func init() {
 }
 
 type config struct {
-	healthProbeAddr  string
-	metricsAddr      string
-	apiAddr          string
-	storePath        string
-	logLevel         string
-	otelEndpoint     string
-	prSyncInterval   time.Duration
-	leaderElect      bool
-	leaderElectionID string
+	healthProbeAddr       string
+	metricsAddr           string
+	apiAddr               string
+	storePath             string
+	logLevel              string
+	otelEndpoint          string
+	prSyncInterval        time.Duration
+	approvalSweepInterval time.Duration
+	leaderElect           bool
+	leaderElectionID      string
 }
 
 func main() {
@@ -207,7 +208,7 @@ func run(args []string) error {
 		Metrics:   metrics,
 	}
 
-	if err := (&controller.RemediationRunReconciler{
+	reconciler := &controller.RemediationRunReconciler{
 		Client:         mgr.GetClient(),
 		Scheme:         mgr.GetScheme(),
 		DynamicClient:  dynClient,
@@ -230,7 +231,8 @@ func run(args []string) error {
 			Logger:    logger,
 		},
 		Logger: logger,
-	}).SetupWithManager(mgr); err != nil {
+	}
+	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup RemediationRun controller: %w", err)
 	}
 
@@ -264,6 +266,22 @@ func run(args []string) error {
 			return fmt.Errorf("register PR feedback syncer: %w", err)
 		}
 	}
+	if cfg.approvalSweepInterval > 0 {
+		approvalSweeper, err := controller.NewApprovalExpirySweeper(controller.ApprovalExpirySweeperConfig{
+			Store:      st,
+			K8sClient:  mgr.GetClient(),
+			Reconciler: reconciler,
+			Metrics:    metrics,
+			Interval:   cfg.approvalSweepInterval,
+			Logger:     logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init approval expiry sweeper: %w", err)
+		}
+		if err := mgr.Add(approvalSweeper); err != nil {
+			return fmt.Errorf("register approval expiry sweeper: %w", err)
+		}
+	}
 	if err := mgr.Add(apiSrv); err != nil {
 		return fmt.Errorf("register API server: %w", err)
 	}
@@ -292,6 +310,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.logLevel, "log-level", envOrDefault("FABER_LOG_LEVEL", "info"), "Log level (debug, info, warn, error).")
 	fs.StringVar(&cfg.otelEndpoint, "otel-endpoint", "", "Optional OTLP HTTP endpoint (defaults to OTEL_EXPORTER_OTLP_ENDPOINT).")
 	fs.DurationVar(&cfg.prSyncInterval, "pr-sync-interval", github.DefaultPRSyncInterval, "Interval for syncing open PR states from GitHub (0 disables syncing).")
+	fs.DurationVar(&cfg.approvalSweepInterval, "approval-sweep-interval", controller.DefaultApprovalSweepInterval, "Interval for expiring overdue WaitingApproval checkpoints (0 disables sweeping).")
 	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager.")
 	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", "faber.janpuc.com", "Leader election lock name.")
 	if err := fs.Parse(args); err != nil {

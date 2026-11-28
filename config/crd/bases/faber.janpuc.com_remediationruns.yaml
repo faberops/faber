@@ -105,6 +105,46 @@ spec:
               for etcd hygiene. Full turn transcripts, raw tool stdout/stderr and full diffs
               live in internal/store and are referenced via TranscriptRef.
             properties:
+              approval:
+                description: Approval holds human-in-the-loop approval state when
+                  a matching route required approval.
+                properties:
+                  comment:
+                    description: Comment holds an optional human review note attached
+                      to the decision.
+                    maxLength: 2048
+                    type: string
+                  decidedAt:
+                    description: DecidedAt records when the approval decision was
+                      made.
+                    format: date-time
+                    type: string
+                  decidedBy:
+                    description: DecidedBy identifies the human actor or system that
+                      decided the approval.
+                    maxLength: 256
+                    type: string
+                  expiresAt:
+                    description: ExpiresAt records when a pending approval automatically
+                      expires.
+                    format: date-time
+                    type: string
+                  required:
+                    description: Required reports whether human approval was required
+                      for this run.
+                    type: boolean
+                  state:
+                    description: State is the current approval state (Pending, Approved,
+                      Rejected or Expired).
+                    enum:
+                    - Pending
+                    - Approved
+                    - Rejected
+                    - Expired
+                    type: string
+                required:
+                - required
+                type: object
               conditions:
                 description: Conditions represent the latest available observations
                   of the run state.

@@ -186,6 +186,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.handleCancelRun)
+	s.mux.HandleFunc("POST /api/v1/runs/{id}/approve", s.handleApproveRun)
+	s.mux.HandleFunc("POST /api/v1/runs/{id}/reject", s.handleRejectRun)
 	s.mux.HandleFunc("GET /api/v1/artifacts/{id}", s.handleGetArtifact)
 	s.mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
 	s.mux.HandleFunc("POST /api/v1/policies/{name}/runs", s.handleTriggerPolicyRun)
@@ -442,11 +444,17 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	if artifacts == nil {
 		artifacts = []store.ArtifactMeta{}
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"run":       run,
 		"steps":     steps,
 		"artifacts": artifacts,
-	})
+	}
+	if cp, cpErr := s.store.GetCheckpoint(r.Context(), id); cpErr == nil {
+		payload["approval"] = buildRunApprovalView(cp)
+	} else if !errors.Is(cpErr, store.ErrNotFound) {
+		s.logger.Warn("load approval checkpoint for run detail failed", slog.String("run_id", id), slog.Any("error", cpErr))
+	}
+	s.writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {

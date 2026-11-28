@@ -129,10 +129,36 @@ export interface ArtifactMeta {
   createdAt: string;
 }
 
+export interface RunApproval {
+  required: boolean;
+  state: 'Pending' | 'Approved' | 'Rejected' | 'Expired' | string;
+  decision: 'pending' | 'approved' | 'rejected' | 'expired' | string;
+  decidedBy?: string;
+  decidedAt?: string;
+  comment?: string;
+  expiresAt: string;
+}
+
 export interface RunDetailResponse {
   run: Run;
   steps: RunStep[];
   artifacts: ArtifactMeta[];
+  approval?: RunApproval;
+}
+
+export interface ApprovalDecisionRequest {
+  actor?: string;
+  comment?: string;
+}
+
+export interface ApprovalDecisionResponse {
+  runId: string;
+  decision: string;
+  state: string;
+  decidedBy: string;
+  decidedAt?: string;
+  comment?: string;
+  expiresAt: string;
 }
 
 export interface RunListResponse {
@@ -213,6 +239,7 @@ export interface PolicyView {
       cooldown?: string;
       maxConcurrent?: number;
       maxRunsPerKey?: number;
+      approvalTimeout?: string;
     };
     limits?: {
       maxSteps?: number;
@@ -259,6 +286,7 @@ export interface PolicyView {
       maxDepth?: number;
       draft?: boolean;
       labels?: string[];
+      requireApproval?: boolean;
     }>;
   };
   status: {

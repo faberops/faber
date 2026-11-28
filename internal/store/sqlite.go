@@ -712,6 +712,299 @@ ORDER BY created_at ASC, id ASC`
 	return out, nil
 }
 
+const checkpointSelectColumns = `
+	run_id, policy_namespace, policy_name, repo_name, checkpoint_blob,
+	decision, decided_by, decided_at, comment, expires_at, created_at, updated_at`
+
+// SaveCheckpoint compresses cp.CheckpointBlob using zstd and stores a checkpoint row.
+func (s *SQLiteStore) SaveCheckpoint(ctx context.Context, cp *Checkpoint) error {
+	if cp == nil || cp.RunID == "" {
+		return errors.New("store: checkpoint run_id is required")
+	}
+	if cp.PolicyName == "" {
+		return errors.New("store: checkpoint policy_name is required")
+	}
+	now := time.Now().UTC()
+	if cp.Decision == "" {
+		cp.Decision = ApprovalDecisionPending
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = now
+	} else {
+		cp.CreatedAt = cp.CreatedAt.UTC()
+	}
+	if cp.UpdatedAt.IsZero() {
+		cp.UpdatedAt = now
+	} else {
+		cp.UpdatedAt = cp.UpdatedAt.UTC()
+	}
+	if cp.ExpiresAt.IsZero() {
+		cp.ExpiresAt = now.Add(24 * time.Hour)
+	} else {
+		cp.ExpiresAt = cp.ExpiresAt.UTC()
+	}
+	compressed := s.encoder.EncodeAll(cp.CheckpointBlob, nil)
+
+	const q = `
+INSERT INTO run_checkpoints (
+	run_id, policy_namespace, policy_name, repo_name, checkpoint_blob,
+	decision, decided_by, decided_at, comment, expires_at, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	_, err := s.db.ExecContext(ctx, q,
+		cp.RunID, cp.PolicyNamespace, cp.PolicyName, cp.RepoName, compressed,
+		string(cp.Decision), cp.DecidedBy, formatNullSortableTime(cp.DecidedAt),
+		cp.Comment, formatSortableTime(cp.ExpiresAt), formatSortableTime(cp.CreatedAt), formatSortableTime(cp.UpdatedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("store: save checkpoint %q: %w", cp.RunID, err)
+	}
+	return nil
+}
+
+// GetCheckpoint loads and zstd-decompresses a checkpoint by run ID.
+func (s *SQLiteStore) GetCheckpoint(ctx context.Context, runID string) (*Checkpoint, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+checkpointSelectColumns+` FROM run_checkpoints WHERE run_id = ?`, runID)
+	cp, err := s.scanCheckpoint(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get checkpoint %q: %w", runID, err)
+	}
+	return cp, nil
+}
+
+// DecideCheckpoint atomically transitions a checkpoint from pending to approved,
+// rejected or expired. Returns ErrNotFound if missing and ErrConflict if already decided.
+func (s *SQLiteStore) DecideCheckpoint(
+	ctx context.Context,
+	runID string,
+	decision ApprovalDecision,
+	actor, comment string,
+	decidedAt time.Time,
+) (out *Checkpoint, err error) {
+	if runID == "" {
+		return nil, errors.New("store: checkpoint run_id is required")
+	}
+	switch decision {
+	case ApprovalDecisionApproved, ApprovalDecisionRejected, ApprovalDecisionExpired:
+	default:
+		return nil, fmt.Errorf("store: invalid checkpoint decision %q", decision)
+	}
+	if decidedAt.IsZero() {
+		decidedAt = time.Now().UTC()
+	} else {
+		decidedAt = decidedAt.UTC()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("store: begin decide checkpoint %q: %w", runID, err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	const updateQ = `
+UPDATE run_checkpoints
+SET decision = ?, decided_by = ?, decided_at = ?, comment = ?, updated_at = ?
+WHERE run_id = ? AND decision = ?`
+	res, err := tx.ExecContext(ctx, updateQ,
+		string(decision), actor, formatSortableTime(decidedAt), comment, formatSortableTime(decidedAt),
+		runID, string(ApprovalDecisionPending),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: decide checkpoint %q: %w", runID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("store: decide checkpoint rows affected %q: %w", runID, err)
+	}
+	if affected == 0 {
+		var exists int
+		checkErr := tx.QueryRowContext(ctx, `SELECT 1 FROM run_checkpoints WHERE run_id = ?`, runID).Scan(&exists)
+		if errors.Is(checkErr, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if checkErr != nil {
+			return nil, fmt.Errorf("store: check checkpoint existence %q: %w", runID, checkErr)
+		}
+		return nil, ErrConflict
+	}
+
+	cp, err := s.scanCheckpoint(tx.QueryRowContext(ctx, `SELECT `+checkpointSelectColumns+` FROM run_checkpoints WHERE run_id = ?`, runID))
+	if err != nil {
+		return nil, fmt.Errorf("store: reload decided checkpoint %q: %w", runID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: commit decide checkpoint %q: %w", runID, err)
+	}
+	return cp, nil
+}
+
+// ListPendingApprovals returns all pending checkpoints, optionally filtered by policyName,
+// ordered by soonest expires_at first.
+func (s *SQLiteStore) ListPendingApprovals(ctx context.Context, policyName string) (out []Checkpoint, err error) {
+	var (
+		q    string
+		args []any
+	)
+	if strings.TrimSpace(policyName) != "" {
+		q = `SELECT ` + checkpointSelectColumns + ` FROM run_checkpoints WHERE decision = ? AND policy_name = ? ORDER BY expires_at ASC, created_at ASC, run_id ASC`
+		args = []any{string(ApprovalDecisionPending), policyName}
+	} else {
+		q = `SELECT ` + checkpointSelectColumns + ` FROM run_checkpoints WHERE decision = ? ORDER BY expires_at ASC, created_at ASC, run_id ASC`
+		args = []any{string(ApprovalDecisionPending)}
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list pending approvals: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	for rows.Next() {
+		cp, scanErr := s.scanCheckpoint(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("store: scan pending checkpoint: %w", scanErr)
+		}
+		out = append(out, *cp)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate pending checkpoints: %w", iterErr)
+	}
+	return out, nil
+}
+
+// ExpirePendingCheckpoints atomically transitions all pending checkpoints whose
+// expires_at <= now to expired and returns the newly expired checkpoints.
+func (s *SQLiteStore) ExpirePendingCheckpoints(ctx context.Context, now time.Time) (out []Checkpoint, err error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	nowStr := formatSortableTime(now)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("store: begin expire checkpoints: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	const selectQ = `SELECT ` + checkpointSelectColumns + ` FROM run_checkpoints WHERE decision = ? AND expires_at <= ? ORDER BY expires_at ASC, run_id ASC`
+	rows, err := tx.QueryContext(ctx, selectQ, string(ApprovalDecisionPending), nowStr)
+	if err != nil {
+		return nil, fmt.Errorf("store: query overdue checkpoints: %w", err)
+	}
+	var candidates []Checkpoint
+	for rows.Next() {
+		cp, scanErr := s.scanCheckpoint(rows)
+		if scanErr != nil {
+			return nil, errors.Join(fmt.Errorf("store: scan overdue checkpoint: %w", scanErr), rows.Close())
+		}
+		if cp.ExpiresAt.After(now) {
+			continue
+		}
+		candidates = append(candidates, *cp)
+	}
+	iterErr := rows.Err()
+	closeErr := rows.Close()
+	if iterErr != nil {
+		return nil, fmt.Errorf("store: iterate overdue checkpoints: %w", iterErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("store: close overdue checkpoint rows: %w", closeErr)
+	}
+
+	const expireComment = "approval timed out without human decision"
+	const updateQ = `
+UPDATE run_checkpoints
+SET decision = ?, decided_by = ?, decided_at = ?, comment = ?, updated_at = ?
+WHERE run_id = ? AND decision = ?`
+
+	expired := make([]Checkpoint, 0, len(candidates))
+	for i := range candidates {
+		cp := candidates[i]
+		res, execErr := tx.ExecContext(ctx, updateQ,
+			string(ApprovalDecisionExpired), "system", nowStr, expireComment, nowStr,
+			cp.RunID, string(ApprovalDecisionPending),
+		)
+		if execErr != nil {
+			return nil, fmt.Errorf("store: mark checkpoint %q expired: %w", cp.RunID, execErr)
+		}
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return nil, fmt.Errorf("store: expire checkpoint rows affected %q: %w", cp.RunID, affErr)
+		}
+		if affected > 0 {
+			decidedAt := now
+			cp.Decision = ApprovalDecisionExpired
+			cp.DecidedBy = "system"
+			cp.DecidedAt = &decidedAt
+			cp.Comment = expireComment
+			cp.UpdatedAt = now
+			expired = append(expired, cp)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: commit expire checkpoints: %w", err)
+	}
+	return expired, nil
+}
+
+func (s *SQLiteStore) scanCheckpoint(row rowScanner) (*Checkpoint, error) {
+	var (
+		cp         Checkpoint
+		compressed []byte
+		decision   string
+		decidedAt  sql.NullString
+		expiresAt  string
+		createdAt  string
+		updatedAt  string
+	)
+	err := row.Scan(
+		&cp.RunID, &cp.PolicyNamespace, &cp.PolicyName, &cp.RepoName, &compressed,
+		&decision, &cp.DecidedBy, &decidedAt, &cp.Comment, &expiresAt, &createdAt, &updatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := s.decoder.DecodeAll(compressed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("decompress checkpoint %q: %w", cp.RunID, err)
+	}
+	cp.CheckpointBlob = decoded
+	cp.Decision = ApprovalDecision(decision)
+
+	if decidedAt.Valid && decidedAt.String != "" {
+		t, parseErr := parseTime(decidedAt.String)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parse checkpoint decided_at: %w", parseErr)
+		}
+		cp.DecidedAt = &t
+	}
+	var parseErr error
+	if cp.ExpiresAt, parseErr = parseTime(expiresAt); parseErr != nil {
+		return nil, fmt.Errorf("parse checkpoint expires_at: %w", parseErr)
+	}
+	if cp.CreatedAt, parseErr = parseTime(createdAt); parseErr != nil {
+		return nil, fmt.Errorf("parse checkpoint created_at: %w", parseErr)
+	}
+	if cp.UpdatedAt, parseErr = parseTime(updatedAt); parseErr != nil {
+		return nil, fmt.Errorf("parse checkpoint updated_at: %w", parseErr)
+	}
+	return &cp, nil
+}
+
 // Publish appends event to run_events and fans it out to matching live subscribers.
 func (s *SQLiteStore) Publish(ctx context.Context, event RunEvent) (RunEvent, error) {
 	if event.RunID == "" {
@@ -1143,8 +1436,14 @@ func boolToInt(b bool) int {
 	return 0
 }
 
+const sortableTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
 func formatTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func formatSortableTime(t time.Time) string {
+	return t.UTC().Format(sortableTimeLayout)
 }
 
 func formatNullTime(t *time.Time) sql.NullString {
@@ -1152,6 +1451,13 @@ func formatNullTime(t *time.Time) sql.NullString {
 		return sql.NullString{}
 	}
 	return sql.NullString{String: formatTime(*t), Valid: true}
+}
+
+func formatNullSortableTime(t *time.Time) sql.NullString {
+	if t == nil || t.IsZero() {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: formatSortableTime(*t), Valid: true}
 }
 
 func parseTime(s string) (time.Time, error) {

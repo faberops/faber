@@ -61,6 +61,48 @@ type CancelRunResponse struct {
 	CancelRequested bool   `json:"cancelRequested"`
 }
 
+// ApprovalDecisionRequest is the optional JSON payload accepted by
+// POST /api/v1/runs/{id}/approve and POST /api/v1/runs/{id}/reject.
+type ApprovalDecisionRequest struct {
+	Actor   string `json:"actor,omitempty"`
+	Comment string `json:"comment,omitempty"`
+}
+
+// ApprovalDecisionResponse is returned by POST /api/v1/runs/{id}/approve and /reject.
+type ApprovalDecisionResponse struct {
+	RunID     string     `json:"runId"`
+	Decision  string     `json:"decision"`
+	State     string     `json:"state"`
+	DecidedBy string     `json:"decidedBy"`
+	DecidedAt *time.Time `json:"decidedAt,omitempty"`
+	Comment   string     `json:"comment,omitempty"`
+	ExpiresAt time.Time  `json:"expiresAt"`
+}
+
+// RunApprovalView represents the optional approval object returned by GET /api/v1/runs/{id}.
+type RunApprovalView struct {
+	Required  bool       `json:"required"`
+	State     string     `json:"state"`
+	Decision  string     `json:"decision"`
+	DecidedBy string     `json:"decidedBy,omitempty"`
+	DecidedAt *time.Time `json:"decidedAt,omitempty"`
+	Comment   string     `json:"comment,omitempty"`
+	ExpiresAt time.Time  `json:"expiresAt"`
+}
+
+// InvokeApprovalResponse carries pending or completed approval details on POST /v1/invoke/{policy}.
+type InvokeApprovalResponse struct {
+	Required   bool       `json:"required"`
+	State      string     `json:"state"`
+	Decision   string     `json:"decision"`
+	DecidedBy  string     `json:"decidedBy,omitempty"`
+	DecidedAt  *time.Time `json:"decidedAt,omitempty"`
+	Comment    string     `json:"comment,omitempty"`
+	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
+	ApproveURL string     `json:"approveUrl,omitempty"`
+	RejectURL  string     `json:"rejectUrl,omitempty"`
+}
+
 // InvokeRequest is the JSON payload accepted by POST /v1/invoke/{policy}.
 type InvokeRequest struct {
 	Namespace      string          `json:"namespace,omitempty"`
@@ -91,20 +133,21 @@ type InvokeUsageResponse struct {
 
 // InvokeResponse is the structured synchronous execution response for POST /v1/invoke/{policy}.
 type InvokeResponse struct {
-	RunID         string              `json:"runId"`
-	RunName       string              `json:"runName"`
-	Namespace     string              `json:"namespace"`
-	Policy        string              `json:"policy"`
-	Phase         string              `json:"phase"`
-	Tier          int                 `json:"tier"`
-	DryRun        bool                `json:"dryRun"`
-	Steps         int                 `json:"steps"`
-	Output        json.RawMessage     `json:"output,omitempty"`
-	PR            *InvokePRResponse   `json:"pr,omitempty"`
-	Usage         InvokeUsageResponse `json:"usage"`
-	SuggestedRule string              `json:"suggestedRule,omitempty"`
-	Error         string              `json:"error,omitempty"`
-	DurationMs    int64               `json:"durationMs"`
+	RunID         string                  `json:"runId"`
+	RunName       string                  `json:"runName"`
+	Namespace     string                  `json:"namespace"`
+	Policy        string                  `json:"policy"`
+	Phase         string                  `json:"phase"`
+	Tier          int                     `json:"tier"`
+	DryRun        bool                    `json:"dryRun"`
+	Steps         int                     `json:"steps"`
+	Output        json.RawMessage         `json:"output,omitempty"`
+	PR            *InvokePRResponse       `json:"pr,omitempty"`
+	Approval      *InvokeApprovalResponse `json:"approval,omitempty"`
+	Usage         InvokeUsageResponse     `json:"usage"`
+	SuggestedRule string                  `json:"suggestedRule,omitempty"`
+	Error         string                  `json:"error,omitempty"`
+	DurationMs    int64                   `json:"durationMs"`
 }
 
 // InvokeTimeoutError carries run identifiers when POST /v1/invoke/{policy} exceeds its wait budget.
@@ -245,6 +288,117 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
+	s.handleApprovalDecision(w, r, store.ApprovalDecisionApproved)
+}
+
+func (s *Server) handleRejectRun(w http.ResponseWriter, r *http.Request) {
+	s.handleApprovalDecision(w, r, store.ApprovalDecisionRejected)
+}
+
+func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, decision store.ApprovalDecision) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "run id is required"})
+		return
+	}
+
+	var req ApprovalDecisionRequest
+	if err := decodeOptionalJSONBody(r.Body, &req); err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	run, err := s.store.GetRun(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+		return
+	}
+	if err != nil {
+		s.logger.Error("get run for approval decision failed", slog.String("run_id", id), slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch run"})
+		return
+	}
+
+	actor := strings.TrimSpace(req.Actor)
+	if actor == "" {
+		actor = "operator"
+	}
+	comment := strings.TrimSpace(req.Comment)
+
+	cp, err := s.store.DecideCheckpoint(r.Context(), id, decision, actor, comment, s.now().UTC())
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "run is not awaiting approval",
+			"runId": run.ID,
+			"phase": run.Phase,
+		})
+		return
+	}
+	if errors.Is(err, store.ErrConflict) {
+		existing, getErr := s.store.GetCheckpoint(r.Context(), id)
+		resp := map[string]any{
+			"error": "approval decision has already been recorded",
+			"runId": run.ID,
+			"phase": run.Phase,
+		}
+		if getErr == nil {
+			resp["decision"] = string(existing.Decision)
+			resp["state"] = approvalStateString(existing.Decision)
+			resp["decidedBy"] = existing.DecidedBy
+		}
+		s.writeJSON(w, http.StatusConflict, resp)
+		return
+	}
+	if err != nil {
+		s.logger.Error("decide approval checkpoint failed", slog.String("run_id", id), slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to record approval decision"})
+		return
+	}
+
+	if s.k8sClient != nil && run.Namespace != "" && run.Name != "" {
+		var cr faberv1alpha1.RemediationRun
+		if getErr := s.k8sClient.Get(r.Context(), types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr); getErr != nil {
+			if !apierrors.IsNotFound(getErr) {
+				s.logger.Warn("fetch RemediationRun CR for approval annotation patch failed",
+					slog.String("run_id", id),
+					slog.String("namespace", run.Namespace),
+					slog.String("name", run.Name),
+					slog.Any("error", getErr),
+				)
+			}
+		} else {
+			orig := cr.DeepCopy()
+			if cr.Annotations == nil {
+				cr.Annotations = map[string]string{}
+			}
+			cr.Annotations[faberv1alpha1.AnnotationApprovalDecision] = string(decision)
+			cr.Annotations[faberv1alpha1.AnnotationApprovalActor] = actor
+			if comment != "" {
+				cr.Annotations[faberv1alpha1.AnnotationApprovalComment] = comment
+			}
+			if patchErr := s.k8sClient.Patch(r.Context(), &cr, client.MergeFrom(orig)); patchErr != nil {
+				s.logger.Warn("patch approval annotations failed",
+					slog.String("run_id", id),
+					slog.String("namespace", run.Namespace),
+					slog.String("name", run.Name),
+					slog.Any("error", patchErr),
+				)
+			}
+		}
+	}
+
+	s.writeJSON(w, http.StatusOK, ApprovalDecisionResponse{
+		RunID:     cp.RunID,
+		Decision:  string(cp.Decision),
+		State:     approvalStateString(cp.Decision),
+		DecidedBy: cp.DecidedBy,
+		DecidedAt: cp.DecidedAt,
+		Comment:   cp.Comment,
+		ExpiresAt: cp.ExpiresAt,
+	})
+}
+
 func (s *Server) handleInvokePolicy(w http.ResponseWriter, r *http.Request) {
 	if s.k8sClient == nil {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes client is not configured for write operations"})
@@ -304,19 +458,39 @@ func (s *Server) invokePolicySync(
 		return nil, createStatus, map[string]any{"error": errMsg}
 	}
 
-	checkDone := func() (*InvokeResponse, string, bool) {
+	checkDone := func() (*InvokeResponse, int, string, bool) {
 		cur, err := s.store.GetRun(ctx, runID)
 		if err != nil {
-			return nil, created.Phase, false
+			return nil, 0, created.Phase, false
 		}
-		if faberv1alpha1.RunPhase(cur.Phase).IsTerminal() {
-			return buildInvokeResponse(cur), cur.Phase, true
+		phase := faberv1alpha1.RunPhase(cur.Phase)
+		if phase.IsTerminal() {
+			resp := buildInvokeResponse(cur)
+			if cp, cpErr := s.store.GetCheckpoint(ctx, runID); cpErr == nil {
+				resp.Approval = buildInvokeApprovalResponse(cur.ID, cp)
+			}
+			return resp, http.StatusOK, cur.Phase, true
 		}
-		return nil, cur.Phase, false
+		if phase == faberv1alpha1.RunPhaseWaitingApproval {
+			resp := buildInvokeResponse(cur)
+			if cp, cpErr := s.store.GetCheckpoint(ctx, runID); cpErr == nil {
+				resp.Approval = buildInvokeApprovalResponse(cur.ID, cp)
+			} else {
+				resp.Approval = &InvokeApprovalResponse{
+					Required:   true,
+					State:      string(faberv1alpha1.ApprovalStatePending),
+					Decision:   string(store.ApprovalDecisionPending),
+					ApproveURL: "/api/v1/runs/" + cur.ID + "/approve",
+					RejectURL:  "/api/v1/runs/" + cur.ID + "/reject",
+				}
+			}
+			return resp, http.StatusAccepted, cur.Phase, true
+		}
+		return nil, 0, cur.Phase, false
 	}
 
-	if res, _, done := checkDone(); done {
-		return res, http.StatusOK, nil
+	if res, code, _, done := checkDone(); done {
+		return res, code, nil
 	}
 
 	poll := time.NewTicker(invokePollInterval)
@@ -326,8 +500,8 @@ func (s *Server) invokePolicySync(
 	for {
 		select {
 		case <-waitCtx.Done():
-			if res, phase, done := checkDone(); done {
-				return res, http.StatusOK, nil
+			if res, code, phase, done := checkDone(); done {
+				return res, code, nil
 			} else if phase != "" {
 				lastPhase = phase
 			}
@@ -350,8 +524,8 @@ func (s *Server) invokePolicySync(
 				"phase":     lastPhase,
 			}
 		case _, open := <-evCh:
-			if res, phase, done := checkDone(); done {
-				return res, http.StatusOK, nil
+			if res, code, phase, done := checkDone(); done {
+				return res, code, nil
 			} else if phase != "" {
 				lastPhase = phase
 			}
@@ -359,8 +533,8 @@ func (s *Server) invokePolicySync(
 				evCh = nil
 			}
 		case <-poll.C:
-			if res, phase, done := checkDone(); done {
-				return res, http.StatusOK, nil
+			if res, code, phase, done := checkDone(); done {
+				return res, code, nil
 			} else if phase != "" {
 				lastPhase = phase
 			}
@@ -674,6 +848,55 @@ func generateInteractiveRunName(policyName, runID string) string {
 		prefix = strings.TrimRight(prefix[:maxPrefix], "-")
 	}
 	return prefix + "-" + suffix
+}
+
+func buildRunApprovalView(cp *store.Checkpoint) *RunApprovalView {
+	if cp == nil {
+		return nil
+	}
+	return &RunApprovalView{
+		Required:  true,
+		State:     approvalStateString(cp.Decision),
+		Decision:  string(cp.Decision),
+		DecidedBy: cp.DecidedBy,
+		DecidedAt: cp.DecidedAt,
+		Comment:   cp.Comment,
+		ExpiresAt: cp.ExpiresAt,
+	}
+}
+
+func buildInvokeApprovalResponse(runID string, cp *store.Checkpoint) *InvokeApprovalResponse {
+	if cp == nil {
+		return nil
+	}
+	expiresAt := cp.ExpiresAt
+	resp := &InvokeApprovalResponse{
+		Required:  true,
+		State:     approvalStateString(cp.Decision),
+		Decision:  string(cp.Decision),
+		DecidedBy: cp.DecidedBy,
+		DecidedAt: cp.DecidedAt,
+		Comment:   cp.Comment,
+		ExpiresAt: &expiresAt,
+	}
+	if cp.Decision == store.ApprovalDecisionPending && runID != "" {
+		resp.ApproveURL = "/api/v1/runs/" + runID + "/approve"
+		resp.RejectURL = "/api/v1/runs/" + runID + "/reject"
+	}
+	return resp
+}
+
+func approvalStateString(dec store.ApprovalDecision) string {
+	switch dec {
+	case store.ApprovalDecisionApproved:
+		return string(faberv1alpha1.ApprovalStateApproved)
+	case store.ApprovalDecisionRejected:
+		return string(faberv1alpha1.ApprovalStateRejected)
+	case store.ApprovalDecisionExpired:
+		return string(faberv1alpha1.ApprovalStateExpired)
+	default:
+		return string(faberv1alpha1.ApprovalStatePending)
+	}
 }
 
 func marshalJSONOrEmpty(v any) string {

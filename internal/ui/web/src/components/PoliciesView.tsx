@@ -199,6 +199,9 @@ export function PoliciesView({
                       {p.spec.policy?.settleWindow && (
                         <span>settle {p.spec.policy.settleWindow}</span>
                       )}
+                      {p.spec.policy?.approvalTimeout && (
+                        <span>approvalTimeout {p.spec.policy.approvalTimeout}</span>
+                      )}
                     </dd>
                   </div>
 
@@ -258,6 +261,7 @@ export function PoliciesView({
                               {r.labels && r.labels.length > 0
                                 ? ` [${r.labels.join(', ')}]`
                                 : ''}
+                              {r.requireApproval ? ' · approval required' : ''}
                             </div>
                           ))}
                         </div>

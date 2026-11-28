@@ -11,7 +11,7 @@ import {
   prettyJSON,
 } from '../api';
 import type { ArtifactMeta, RunDetailResponse, RunStep } from '../types';
-import { CopyButton, PhaseStatus, PRMeta, stepKindLabel } from './Badges';
+import { approvalTone, CopyButton, PhaseStatus, PRMeta, stepKindLabel } from './Badges';
 import { CancelRunControl } from './CancelRunControl';
 import { DiffViewer } from './DiffViewer';
 import { IconChevronDown, IconChevronLeft, IconDownload, IconRefresh } from './Icons';
@@ -63,6 +63,8 @@ export function RunDetailView({
   onBack,
   onRefresh,
   onCancelRun,
+  onApproveRun,
+  onRejectRun,
   onCopied,
 }: {
   detail: RunDetailResponse | null;
@@ -72,6 +74,8 @@ export function RunDetailView({
   onBack: () => void;
   onRefresh: () => void;
   onCancelRun: (runId: string) => Promise<void>;
+  onApproveRun: (runId: string, comment: string) => Promise<void>;
+  onRejectRun: (runId: string, comment: string) => Promise<void>;
   onCopied: (label: string) => void;
 }) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('diff');
@@ -80,6 +84,8 @@ export function RunDetailView({
   const [activeDiffId, setActiveDiffId] = useState<string>('');
   const [activeValidationId, setActiveValidationId] = useState<string>('');
   const [inspectedArtifactId, setInspectedArtifactId] = useState<string>('');
+  const [approvalComment, setApprovalComment] = useState<string>('');
+  const [approvalSubmitting, setApprovalSubmitting] = useState<'approve' | 'reject' | null>(null);
   const initializedRunRef = useRef<string>('');
   const fetchedArtifactsRef = useRef<Set<string>>(new Set());
 
@@ -122,6 +128,8 @@ export function RunDetailView({
     if (!runId || initializedRunRef.current === runId) return;
     initializedRunRef.current = runId;
     setInspectedArtifactId('');
+    setApprovalComment('');
+    setApprovalSubmitting(null);
     const firstDiff = diffArtifacts[0]?.id ?? '';
     const firstVal = validationArtifacts[0]?.id ?? '';
     setActiveDiffId(firstDiff);
@@ -198,9 +206,27 @@ export function RunDetailView({
     return null;
   }
 
-  const { run, steps, artifacts } = detail;
+  const { run, steps, artifacts, approval } = detail;
   const activeDiff = activeDiffId ? artifactsCache[activeDiffId] : undefined;
   const activeValidation = activeValidationId ? artifactsCache[activeValidationId] : undefined;
+  const isPendingApproval = run.phase === 'WaitingApproval' || approval?.state === 'Pending';
+  const hasApprovalReceipt = Boolean(approval && approval.state !== 'Pending');
+
+  const handleApprovalAction = async (kind: 'approve' | 'reject') => {
+    if (approvalSubmitting) return;
+    setApprovalSubmitting(kind);
+    try {
+      const trimmed = approvalComment.trim();
+      if (kind === 'approve') {
+        await onApproveRun(run.id, trimmed);
+      } else {
+        await onRejectRun(run.id, trimmed);
+      }
+      setApprovalComment('');
+    } finally {
+      setApprovalSubmitting(null);
+    }
+  };
 
   return (
     <div className="page-stack detail-page">
@@ -322,6 +348,63 @@ export function RunDetailView({
             <span className="meta">{formatTimestamp(run.startedAt)}</span>
           </div>
         </div>
+
+        {isPendingApproval && (
+          <div className="decision" role="region" aria-label="Approval required">
+            <div className="spread">
+              <div className="stack-xs">
+                <span className="status status-wait">Approval required</span>
+                <p className="meta">
+                  Sandbox torn down. Review the diff and validation output before opening a PR.
+                </p>
+              </div>
+              {approval?.expiresAt && (
+                <span className="meta mono">Expires {formatTimestamp(approval.expiresAt)}</span>
+              )}
+            </div>
+            <label className="form-field">
+              <span className="filter-label">Review comment (optional)</span>
+              <input
+                type="text"
+                placeholder="Optional approval note or rejection reason"
+                value={approvalComment}
+                disabled={approvalSubmitting !== null}
+                onChange={(e) => setApprovalComment(e.target.value)}
+              />
+            </label>
+            <div className="row">
+              <button
+                type="button"
+                className="btn primary sm"
+                disabled={approvalSubmitting !== null}
+                onClick={() => void handleApprovalAction('approve')}
+              >
+                {approvalSubmitting === 'approve' ? 'Approving' : 'Approve & open PR'}
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={approvalSubmitting !== null}
+                onClick={() => void handleApprovalAction('reject')}
+              >
+                {approvalSubmitting === 'reject' ? 'Rejecting' : 'Reject'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {hasApprovalReceipt && approval && (
+          <div className="meta meta-pairs">
+            <span className={`status status-${approvalTone(approval.state)}`}>
+              Approval {approval.state.toLowerCase()}
+            </span>
+            {approval.decidedBy && <span>by {approval.decidedBy}</span>}
+            {approval.decidedAt && (
+              <span className="mono">{formatTimestamp(approval.decidedAt)}</span>
+            )}
+            {approval.comment && <span>&quot;{approval.comment}&quot;</span>}
+          </div>
+        )}
 
         {run.error && (
           <div className="callout callout-error">

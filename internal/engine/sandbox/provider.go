@@ -51,23 +51,23 @@ type ExecObserver func(ctx context.Context, command []string, res *ExecResult, d
 
 // FileChange captures one added, modified or deleted repository file extracted from a sandbox.
 type FileChange struct {
-	Path       string
-	Content    []byte
-	OldContent []byte
-	IsNew      bool
-	IsDeleted  bool
-	IsSymlink  bool
-	Mode       string
+	Path       string `json:"path"`
+	Content    []byte `json:"content,omitempty"`
+	OldContent []byte `json:"oldContent,omitempty"`
+	IsNew      bool   `json:"isNew,omitempty"`
+	IsDeleted  bool   `json:"isDeleted,omitempty"`
+	IsSymlink  bool   `json:"isSymlink,omitempty"`
+	Mode       string `json:"mode,omitempty"`
 }
 
 // DiffResult summarizes all filesystem modifications produced inside a sandbox.
 type DiffResult struct {
-	Additions    []FileChange
-	Deletions    []FileChange
-	UnifiedDiff  string
-	ChangedFiles int
-	ChangedLines int
-	Symlinks     []string
+	Additions    []FileChange `json:"additions,omitempty"`
+	Deletions    []FileChange `json:"deletions,omitempty"`
+	UnifiedDiff  string       `json:"unifiedDiff,omitempty"`
+	ChangedFiles int          `json:"changedFiles,omitempty"`
+	ChangedLines int          `json:"changedLines,omitempty"`
+	Symlinks     []string     `json:"symlinks,omitempty"`
 }
 
 // ValidationCommandResult holds the output of one offline validation command.

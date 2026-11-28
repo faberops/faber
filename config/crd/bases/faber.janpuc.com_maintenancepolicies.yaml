@@ -221,6 +221,11 @@ spec:
                 description: Policy configures deduplication, settle window, cooldown
                   and concurrency limits.
                 properties:
+                  approvalTimeout:
+                    description: |-
+                      ApprovalTimeout bounds how long a WaitingApproval run waits for a human decision
+                      before expiring automatically. Defaults to 24h when omitted.
+                    type: string
                   cooldown:
                     description: Cooldown enforces a minimum interval between completed
                       runs for the same dedupe key.
@@ -295,6 +300,11 @@ spec:
                       description: Name identifies the route rule.
                       minLength: 1
                       type: string
+                    requireApproval:
+                      description: |-
+                        RequireApproval pauses the run in WaitingApproval before executing this route
+                        so a human can inspect the diff and approve or reject it.
+                      type: boolean
                     target:
                       description: Target identifies the destination (for example
                         follow-up policy name or notification sink).

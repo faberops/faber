@@ -1,4 +1,6 @@
 import type {
+  ApprovalDecisionRequest,
+  ApprovalDecisionResponse,
   CancelRunResponse,
   HealthResponse,
   ListResponse,
@@ -147,6 +149,30 @@ export function cancelRun(runId: string, signal?: AbortSignal): Promise<CancelRu
   return postJSON<CancelRunResponse>(
     `/api/v1/runs/${encodeURIComponent(runId)}/cancel`,
     undefined,
+    signal,
+  );
+}
+
+export function approveRun(
+  runId: string,
+  req?: ApprovalDecisionRequest,
+  signal?: AbortSignal,
+): Promise<ApprovalDecisionResponse> {
+  return postJSON<ApprovalDecisionResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/approve`,
+    req ?? {},
+    signal,
+  );
+}
+
+export function rejectRun(
+  runId: string,
+  req?: ApprovalDecisionRequest,
+  signal?: AbortSignal,
+): Promise<ApprovalDecisionResponse> {
+  return postJSON<ApprovalDecisionResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/reject`,
+    req ?? {},
     signal,
   );
 }

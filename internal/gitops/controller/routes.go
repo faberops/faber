@@ -107,6 +107,52 @@ func (e *RouteExecutor) Execute(
 	return e.ExecuteWithTier1(ctx, repo, policy, run, outputJSON, nil)
 }
 
+// EvaluateMatchingRoutes evaluates every rule in policy.Spec.Routes against
+// outputJSON and returns the ordered subset of rules whose CEL condition matched.
+func EvaluateMatchingRoutes(
+	celEval *trigger.CELEvaluator,
+	policy *faberv1alpha1.MaintenancePolicy,
+	outputJSON []byte,
+) ([]faberv1alpha1.RouteRule, error) {
+	if policy == nil || len(policy.Spec.Routes) == 0 {
+		return nil, nil
+	}
+	if celEval == nil {
+		var err error
+		celEval, err = trigger.NewCELEvaluator()
+		if err != nil {
+			return nil, err
+		}
+	}
+	var outputMap map[string]any
+	if len(outputJSON) > 0 {
+		if err := json.Unmarshal(outputJSON, &outputMap); err != nil {
+			outputMap = map[string]any{}
+		}
+	}
+	var matched []faberv1alpha1.RouteRule
+	for _, rule := range policy.Spec.Routes {
+		ok, err := celEval.EvalRouteWhen(rule.When, outputMap)
+		if err != nil {
+			return nil, fmt.Errorf("route %q cel evaluation: %w", rule.Name, err)
+		}
+		if ok {
+			matched = append(matched, rule)
+		}
+	}
+	return matched, nil
+}
+
+// AnyRouteRequiresApproval reports whether any matched route requires human approval.
+func AnyRouteRequiresApproval(rules []faberv1alpha1.RouteRule) bool {
+	for _, rule := range rules {
+		if rule.RequireApproval {
+			return true
+		}
+	}
+	return false
+}
+
 // ExecuteWithTier1 evaluates every rule in policy.Spec.Routes against outputJSON
 // with optional validated Tier 1 sandbox diff and validation results.
 func (e *RouteExecutor) ExecuteWithTier1(
@@ -117,39 +163,34 @@ func (e *RouteExecutor) ExecuteWithTier1(
 	outputJSON []byte,
 	tier1 *Tier1ExecutionResult,
 ) error {
-	if policy == nil || len(policy.Spec.Routes) == 0 {
+	matched, err := EvaluateMatchingRoutes(e.CEL, policy, outputJSON)
+	if err != nil {
+		return err
+	}
+	return e.ExecuteRulesWithTier1(ctx, repo, policy, run, outputJSON, tier1, matched)
+}
+
+// ExecuteRulesWithTier1 executes a pre-evaluated slice of matched route rules
+// with optional validated Tier 1 sandbox diff and validation results.
+func (e *RouteExecutor) ExecuteRulesWithTier1(
+	ctx context.Context,
+	repo *faberv1alpha1.GitOpsRepository,
+	policy *faberv1alpha1.MaintenancePolicy,
+	run *faberv1alpha1.RemediationRun,
+	outputJSON []byte,
+	tier1 *Tier1ExecutionResult,
+	rules []faberv1alpha1.RouteRule,
+) error {
+	if policy == nil || len(rules) == 0 {
 		return nil
 	}
 
-	celEval := e.CEL
-	if celEval == nil {
-		var err error
-		celEval, err = trigger.NewCELEvaluator()
-		if err != nil {
-			return err
-		}
-	}
 	logger := e.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	var outputMap map[string]any
-	if len(outputJSON) > 0 {
-		if err := json.Unmarshal(outputJSON, &outputMap); err != nil {
-			outputMap = map[string]any{}
-		}
-	}
-
-	for _, rule := range policy.Spec.Routes {
-		matched, err := celEval.EvalRouteWhen(rule.When, outputMap)
-		if err != nil {
-			return fmt.Errorf("route %q cel evaluation: %w", rule.Name, err)
-		}
-		if !matched {
-			continue
-		}
-
+	for _, rule := range rules {
 		switch rule.Action {
 		case faberv1alpha1.RouteActionNotify:
 			req := NotifyRequest{

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  approveRun,
   cancelRun,
   fetchHealth,
   fetchOverview,
@@ -7,6 +8,7 @@ import {
   fetchRepositories,
   fetchRunDetail,
   fetchRuns,
+  rejectRun,
   type RunQuery,
 } from './api';
 import { ApiMcpModal } from './components/ApiMcpModal';
@@ -402,6 +404,34 @@ export function App() {
     [route, runFilter, loadDetail, loadRuns, loadOverview, pushToast],
   );
 
+  const handleApproveRun = useCallback(
+    async (runId: string, comment: string) => {
+      try {
+        await approveRun(runId, { actor: 'gui', comment: comment || undefined });
+        pushToast('success', 'Approval recorded', 'Resuming from checkpoint to open PR');
+        void loadDetail(runId, true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to approve run';
+        pushToast('error', 'Approve failed', msg);
+      }
+    },
+    [loadDetail, pushToast],
+  );
+
+  const handleRejectRun = useCallback(
+    async (runId: string, comment: string) => {
+      try {
+        await rejectRun(runId, { actor: 'gui', comment: comment || undefined });
+        pushToast('warning', 'Run rejected', 'Feedback recorded for future runs');
+        void loadDetail(runId, true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to reject run';
+        pushToast('error', 'Reject failed', msg);
+      }
+    },
+    [loadDetail, pushToast],
+  );
+
   const versionText = health?.version ? `v${health.version.replace(/^v/, '')}` : '';
   const sseTone: StatusTone =
     sse.status === 'live' ? 'pass' : sse.status === 'reconnecting' ? 'wait' : 'neutral';
@@ -595,6 +625,8 @@ export function App() {
                 onBack={() => navigate('/runs')}
                 onRefresh={() => void loadDetail(route.runId, runDetail !== null)}
                 onCancelRun={handleCancelRun}
+                onApproveRun={handleApproveRun}
+                onRejectRun={handleRejectRun}
                 onCopied={handleCopied}
               />
             )}

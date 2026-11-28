@@ -87,11 +87,20 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 		"/api/v1/runs/{id}": map[string]any{
 			"get": map[string]any{
 				"operationId": "getRun",
-				"summary":     "Get a run with its step timeline and artifact metadata",
+				"summary":     "Get a run with its step timeline, artifact metadata and optional approval state",
 				"tags":        []string{"Runs"},
 				"parameters":  []map[string]any{pathParam("id", "Store run UUID")},
 				"responses": map[string]any{
-					"200": jsonResponse("Run detail", map[string]any{"type": "object"}),
+					"200": jsonResponse("Run detail", map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"run":       map[string]any{"type": "object"},
+							"steps":     map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+							"artifacts": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+							"approval":  map[string]any{"$ref": "#/components/schemas/RunApprovalView"},
+						},
+						"required": []string{"run", "steps", "artifacts"},
+					}),
 					"404": jsonResponse("Run not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 				},
 			},
@@ -106,6 +115,50 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 					"200": jsonResponse("Cancellation accepted", map[string]any{"$ref": "#/components/schemas/CancelRunResponse"}),
 					"404": jsonResponse("Run not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 					"409": jsonResponse("Run already in terminal phase", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/runs/{id}/approve": map[string]any{
+			"post": map[string]any{
+				"operationId": "approveRun",
+				"summary":     "Approve a WaitingApproval RemediationRun and resume route execution from its checkpoint",
+				"tags":        []string{"Runs", "Approvals"},
+				"parameters":  []map[string]any{pathParam("id", "Store run UUID")},
+				"requestBody": map[string]any{
+					"required": false,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/ApprovalDecisionRequest"},
+						},
+					},
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Approval recorded", map[string]any{"$ref": "#/components/schemas/ApprovalDecisionResponse"}),
+					"400": jsonResponse("Invalid JSON body", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Run not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"409": jsonResponse("Run is not awaiting approval or already decided", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/runs/{id}/reject": map[string]any{
+			"post": map[string]any{
+				"operationId": "rejectRun",
+				"summary":     "Reject a WaitingApproval RemediationRun and record Layer 3 lesson feedback",
+				"tags":        []string{"Runs", "Approvals"},
+				"parameters":  []map[string]any{pathParam("id", "Store run UUID")},
+				"requestBody": map[string]any{
+					"required": false,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/ApprovalDecisionRequest"},
+						},
+					},
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Rejection recorded", map[string]any{"$ref": "#/components/schemas/ApprovalDecisionResponse"}),
+					"400": jsonResponse("Invalid JSON body", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Run not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"409": jsonResponse("Run is not awaiting approval or already decided", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 				},
 			},
 		},
@@ -211,6 +264,7 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 				},
 				"responses": map[string]any{
 					"200": jsonResponse("Run reached terminal phase", map[string]any{"$ref": "#/components/schemas/InvokeResponse"}),
+					"202": jsonResponse("Run paused in WaitingApproval awaiting human decision", map[string]any{"$ref": "#/components/schemas/InvokeResponse"}),
 					"400": jsonResponse("Invalid input or schema validation failed", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 					"404": jsonResponse("Policy not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 					"409": jsonResponse("Policy name ambiguous across namespaces", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
@@ -318,6 +372,7 @@ func buildPolicyInvokeOperation(pol *faberv1alpha1.MaintenancePolicy) map[string
 			"steps":         map[string]any{"type": "integer"},
 			"output":        outputSchema,
 			"pr":            map[string]any{"$ref": "#/components/schemas/InvokePRResponse"},
+			"approval":      map[string]any{"$ref": "#/components/schemas/InvokeApprovalResponse"},
 			"usage":         map[string]any{"$ref": "#/components/schemas/InvokeUsageResponse"},
 			"suggestedRule": map[string]any{"type": "string"},
 			"error":         map[string]any{"type": "string"},
@@ -346,6 +401,7 @@ func buildPolicyInvokeOperation(pol *faberv1alpha1.MaintenancePolicy) map[string
 		},
 		"responses": map[string]any{
 			"200": jsonResponse("Run completed", respSchema),
+			"202": jsonResponse("Run paused in WaitingApproval awaiting human decision", respSchema),
 			"400": jsonResponse("Invalid input or schema validation failed", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 			"504": jsonResponse("Timed out waiting for completion", map[string]any{"$ref": "#/components/schemas/InvokeTimeoutResponse"}),
 		},
@@ -401,6 +457,54 @@ func openAPIComponentSchemas() map[string]any {
 			},
 			"required": []string{"runId", "phase", "cancelRequested"},
 		},
+		"ApprovalDecisionRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"actor":   map[string]any{"type": "string", "description": "Optional human actor identifier"},
+				"comment": map[string]any{"type": "string", "description": "Optional review note or rejection rationale"},
+			},
+		},
+		"ApprovalDecisionResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"runId":     map[string]any{"type": "string"},
+				"decision":  map[string]any{"type": "string", "enum": []string{"approved", "rejected", "expired"}},
+				"state":     map[string]any{"type": "string", "enum": []string{"Approved", "Rejected", "Expired"}},
+				"decidedBy": map[string]any{"type": "string"},
+				"decidedAt": map[string]any{"type": "string", "format": "date-time"},
+				"comment":   map[string]any{"type": "string"},
+				"expiresAt": map[string]any{"type": "string", "format": "date-time"},
+			},
+			"required": []string{"runId", "decision", "state", "decidedBy", "expiresAt"},
+		},
+		"RunApprovalView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"required":  map[string]any{"type": "boolean"},
+				"state":     map[string]any{"type": "string", "enum": []string{"Pending", "Approved", "Rejected", "Expired"}},
+				"decision":  map[string]any{"type": "string", "enum": []string{"pending", "approved", "rejected", "expired"}},
+				"decidedBy": map[string]any{"type": "string"},
+				"decidedAt": map[string]any{"type": "string", "format": "date-time"},
+				"comment":   map[string]any{"type": "string"},
+				"expiresAt": map[string]any{"type": "string", "format": "date-time"},
+			},
+			"required": []string{"required", "state", "decision", "expiresAt"},
+		},
+		"InvokeApprovalResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"required":   map[string]any{"type": "boolean"},
+				"state":      map[string]any{"type": "string", "enum": []string{"Pending", "Approved", "Rejected", "Expired"}},
+				"decision":   map[string]any{"type": "string", "enum": []string{"pending", "approved", "rejected", "expired"}},
+				"decidedBy":  map[string]any{"type": "string"},
+				"decidedAt":  map[string]any{"type": "string", "format": "date-time"},
+				"comment":    map[string]any{"type": "string"},
+				"expiresAt":  map[string]any{"type": "string", "format": "date-time"},
+				"approveUrl": map[string]any{"type": "string"},
+				"rejectUrl":  map[string]any{"type": "string"},
+			},
+			"required": []string{"required", "state", "decision"},
+		},
 		"InvokeRequest": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -446,6 +550,7 @@ func openAPIComponentSchemas() map[string]any {
 				"steps":         map[string]any{"type": "integer"},
 				"output":        map[string]any{"type": "object"},
 				"pr":            map[string]any{"$ref": "#/components/schemas/InvokePRResponse"},
+				"approval":      map[string]any{"$ref": "#/components/schemas/InvokeApprovalResponse"},
 				"usage":         map[string]any{"$ref": "#/components/schemas/InvokeUsageResponse"},
 				"suggestedRule": map[string]any{"type": "string"},
 				"error":         map[string]any{"type": "string"},

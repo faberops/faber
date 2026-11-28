@@ -20,6 +20,16 @@ const (
 	// AnnotationCancelRequested requests cooperative cancellation of an active or
 	// queued RemediationRun when set to "true".
 	AnnotationCancelRequested = "faber.janpuc.com/cancel-requested"
+
+	// AnnotationApprovalDecision records a human approval decision ("approved" or
+	// "rejected") on a WaitingApproval RemediationRun to resume reconciliation.
+	AnnotationApprovalDecision = "faber.janpuc.com/approval-decision"
+
+	// AnnotationApprovalActor identifies who approved or rejected a WaitingApproval run.
+	AnnotationApprovalActor = "faber.janpuc.com/approval-actor"
+
+	// AnnotationApprovalComment carries an optional human review comment for an approval decision.
+	AnnotationApprovalComment = "faber.janpuc.com/approval-comment"
 )
 
 // RunPhase represents the lifecycle phase of a RemediationRun.
@@ -79,6 +89,49 @@ type TokenUsage struct {
 	// +kubebuilder:validation:Pattern=`^[0-9]+(\.[0-9]+)?$`
 	// +optional
 	CostUSD string `json:"costUsd,omitempty"`
+}
+
+// ApprovalState represents the human-in-the-loop approval state of a RemediationRun.
+// +kubebuilder:validation:Enum=Pending;Approved;Rejected;Expired
+type ApprovalState string
+
+const (
+	// ApprovalStatePending indicates the run is awaiting a human decision.
+	ApprovalStatePending ApprovalState = "Pending"
+	// ApprovalStateApproved indicates a human approved the proposed changes.
+	ApprovalStateApproved ApprovalState = "Approved"
+	// ApprovalStateRejected indicates a human rejected the proposed changes.
+	ApprovalStateRejected ApprovalState = "Rejected"
+	// ApprovalStateExpired indicates the approval window expired without a human decision.
+	ApprovalStateExpired ApprovalState = "Expired"
+)
+
+// ApprovalStatus summarizes human-in-the-loop approval metadata on RemediationRunStatus.
+type ApprovalStatus struct {
+	// Required reports whether human approval was required for this run.
+	Required bool `json:"required"`
+
+	// State is the current approval state (Pending, Approved, Rejected or Expired).
+	// +optional
+	State ApprovalState `json:"state,omitempty"`
+
+	// DecidedBy identifies the human actor or system that decided the approval.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	DecidedBy string `json:"decidedBy,omitempty"`
+
+	// DecidedAt records when the approval decision was made.
+	// +optional
+	DecidedAt *metav1.Time `json:"decidedAt,omitempty"`
+
+	// Comment holds an optional human review note attached to the decision.
+	// +optional
+	// +kubebuilder:validation:MaxLength=2048
+	Comment string `json:"comment,omitempty"`
+
+	// ExpiresAt records when a pending approval automatically expires.
+	// +optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }
 
 // PullRequestState represents the lifecycle state of a pull request created by a run.
@@ -195,6 +248,10 @@ type RemediationRunStatus struct {
 	// PR holds pull request metadata created or updated by this run.
 	// +optional
 	PR *PullRequestStatus `json:"pr,omitempty"`
+
+	// Approval holds human-in-the-loop approval state when a matching route required approval.
+	// +optional
+	Approval *ApprovalStatus `json:"approval,omitempty"`
 
 	// SuggestedRule holds an optional human-reviewed repository rule proposed by the run.
 	// +optional

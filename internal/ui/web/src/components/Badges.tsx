@@ -31,6 +31,14 @@ export function PhaseStatus({ phase }: { phase?: string }) {
   return <span className={`status status-${tone}`}>{phaseLabel(phase)}</span>;
 }
 
+export function approvalTone(state?: string): StatusTone {
+  const normalized = (state ?? '').toLowerCase();
+  if (normalized === 'approved') return 'pass';
+  if (normalized === 'rejected') return 'block';
+  if (normalized === 'pending') return 'wait';
+  return 'neutral';
+}
+
 export function StatusDot({ tone, title }: { tone: StatusTone; title?: string }) {
   return <span className={`dot dot-${tone}`} title={title} aria-hidden="true" />;
 }

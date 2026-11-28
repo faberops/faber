@@ -75,6 +75,8 @@ type Metrics struct {
 	SandboxDurationSeconds *prometheus.HistogramVec
 	PRsTotal               *prometheus.CounterVec
 	ActiveRuns             *prometheus.GaugeVec
+	ApprovalsTotal         *prometheus.CounterVec
+	WaitingApprovals       *prometheus.GaugeVec
 }
 
 // NewMetrics constructs an isolated Prometheus registry with all faber metrics
@@ -148,6 +150,14 @@ func newMetricVectors(reg *prometheus.Registry) *Metrics {
 			Name: "faber_active_runs",
 			Help: "Current number of active remediation runs by policy and tier.",
 		}, []string{"policy", "tier"}),
+		ApprovalsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_approvals_total",
+			Help: "Total human-in-the-loop approval outcomes by policy and decision.",
+		}, []string{"policy", "decision"}),
+		WaitingApprovals: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "faber_waiting_approvals",
+			Help: "Current number of remediation runs waiting for human approval by policy.",
+		}, []string{"policy"}),
 	}
 }
 
@@ -163,6 +173,8 @@ func (m *Metrics) collectors() []prometheus.Collector {
 		m.SandboxDurationSeconds,
 		m.PRsTotal,
 		m.ActiveRuns,
+		m.ApprovalsTotal,
+		m.WaitingApprovals,
 	}
 }
 
@@ -232,4 +244,24 @@ func (m *Metrics) IncActiveRuns(policy string, tier int) {
 // DecActiveRuns decrements faber_active_runs for the policy and tier.
 func (m *Metrics) DecActiveRuns(policy string, tier int) {
 	m.ActiveRuns.WithLabelValues(policy, strconv.Itoa(tier)).Dec()
+}
+
+// IncApproval increments faber_approvals_total for the policy and decision.
+func (m *Metrics) IncApproval(policy, decision string) {
+	m.ApprovalsTotal.WithLabelValues(policy, decision).Inc()
+}
+
+// IncWaitingApprovals increments faber_waiting_approvals for the policy.
+func (m *Metrics) IncWaitingApprovals(policy string) {
+	m.WaitingApprovals.WithLabelValues(policy).Inc()
+}
+
+// DecWaitingApprovals decrements faber_waiting_approvals for the policy.
+func (m *Metrics) DecWaitingApprovals(policy string) {
+	m.WaitingApprovals.WithLabelValues(policy).Dec()
+}
+
+// SetWaitingApprovals sets faber_waiting_approvals for the policy.
+func (m *Metrics) SetWaitingApprovals(policy string, count float64) {
+	m.WaitingApprovals.WithLabelValues(policy).Set(count)
 }

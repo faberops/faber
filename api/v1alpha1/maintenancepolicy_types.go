@@ -1,9 +1,15 @@
 package v1alpha1
 
 import (
+	"time"
+
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// DefaultApprovalTimeout is the default window a WaitingApproval run waits
+// for a human decision before expiring automatically.
+const DefaultApprovalTimeout = 24 * time.Hour
 
 // ModelProtocol selects the LLM HTTP API wire protocol.
 // +kubebuilder:validation:Enum=openai;anthropic
@@ -182,6 +188,11 @@ type ExecutionPolicy struct {
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	MaxRunsPerKey int32 `json:"maxRunsPerKey,omitempty"`
+
+	// ApprovalTimeout bounds how long a WaitingApproval run waits for a human decision
+	// before expiring automatically. Defaults to 24h when omitted.
+	// +optional
+	ApprovalTimeout *metav1.Duration `json:"approvalTimeout,omitempty"`
 }
 
 // RunLimits defines external hard caps enforced by internal/engine/governor.
@@ -374,6 +385,11 @@ type RouteRule struct {
 	// Labels applies GitHub labels to pull requests when action is OpenPR.
 	// +optional
 	Labels []string `json:"labels,omitempty"`
+
+	// RequireApproval pauses the run in WaitingApproval before executing this route
+	// so a human can inspect the diff and approve or reject it.
+	// +optional
+	RequireApproval bool `json:"requireApproval,omitempty"`
 }
 
 // MaintenancePolicySpec defines the desired state of a MaintenancePolicy.

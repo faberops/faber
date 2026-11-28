@@ -108,6 +108,12 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		r.markCompletedKey(execKey)
 		return ctrl.Result{}, nil
 	}
+	if run.Status.Phase == faberv1alpha1.RunPhaseWaitingApproval {
+		return r.reconcileWaitingApproval(ctx, &run, preRunID, execKey, now)
+	}
+	if cpRunID, hasCP := r.resolveCheckpointRunID(ctx, &run, preRunID); hasCP {
+		return r.reconcileWaitingApproval(ctx, &run, cpRunID, execKey, now)
+	}
 	if r.isCancellationRequested(&run, preRunID) {
 		return ctrl.Result{}, r.cancelRun(ctx, &run, run.Spec.PolicyRef.Name, preRunID, now, now, 0, int(run.Status.Tier), nil)
 	}
@@ -657,39 +663,44 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), int(run.Status.Tier), storeRun)
 	}
 
-	routeExec := r.RouteExecutor
-	if routeExec == nil {
-		routeExec = &RouteExecutor{
-			K8sClient:  r.Client,
-			CEL:        r.CEL,
-			Store:      r.Store,
-			Metrics:    r.Metrics,
-			HTTPClient: r.HTTPClient,
-			Logger:     logger,
+	routeExec := r.resolveRouteExecutor(tier1Cfg.enabled, logger)
+
+	matchedRoutes, matchErr := EvaluateMatchingRoutes(routeExec.CEL, &policy, res.Output)
+	if matchErr != nil {
+		run.Status.Phase = faberv1alpha1.RunPhaseFailed
+		run.Status.Error = truncateStatusText(matchErr.Error())
+		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: run.Generation,
+			Reason:             "RouteFailed",
+			Message:            run.Status.Error,
+		})
+		storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
+		storeRun.Error = matchErr.Error()
+		finishedAt = nowFn().UTC()
+		finishedMeta = metav1.NewTime(finishedAt)
+		run.Status.FinishedAt = &finishedMeta
+		storeRun.FinishedAt = &finishedAt
+		if err := r.updateRunStatus(ctx, &run); err != nil {
+			return ctrl.Result{}, err
 		}
-		if tier1Cfg.enabled {
-			routeExec.PRSink = &GitHubPRSink{
-				K8sReader:     r.Client,
-				ClientFactory: r.GitHubClientFactory,
-				Metrics:       r.Metrics,
-				HTTPClient:    r.HTTPClient,
-				Now:           r.Now,
-			}
+		r.persistStoreRun(ctx, storeRun)
+		r.publishLifecycleEvent(ctx, runID, policy.Name, "run.updated", map[string]any{"phase": storeRun.Phase, "error": storeRun.Error})
+		if r.Metrics != nil {
+			r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 		}
-	} else if routeExec.PRSink == nil && tier1Cfg.enabled {
-		// Copy shallowly to avoid mutating a caller-shared RouteExecutor.
-		cp := *routeExec
-		cp.PRSink = &GitHubPRSink{
-			K8sReader:     r.Client,
-			ClientFactory: r.GitHubClientFactory,
-			Metrics:       r.Metrics,
-			HTTPClient:    r.HTTPClient,
-			Now:           r.Now,
-		}
-		routeExec = &cp
+		return ctrl.Result{}, nil
 	}
 
-	if routeErr := routeExec.ExecuteWithTier1(execCtx, &repo, &policy, &run, res.Output, tier1Res); routeErr != nil {
+	// Stage 5a: if not dry-run and any matching route requires human approval,
+	// checkpoint the validated post-sandbox state (sandbox is already closed and
+	// deleted when eng.Run returned) and pause in WaitingApproval.
+	if !run.Spec.DryRun && AnyRouteRequiresApproval(matchedRoutes) {
+		return r.pauseForApproval(ctx, &repo, &policy, &run, storeRun, runID, res.Output, tier1Res, matchedRoutes, now, nextSeq)
+	}
+
+	if routeErr := routeExec.ExecuteRulesWithTier1(execCtx, &repo, &policy, &run, res.Output, tier1Res, matchedRoutes); routeErr != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), int(run.Status.Tier), storeRun)
 		}
@@ -1200,6 +1211,9 @@ func remediationRunEventPredicate() predicate.Predicate {
 			oldAnn := e.ObjectOld.GetAnnotations()
 			newAnn := e.ObjectNew.GetAnnotations()
 			if oldAnn[faberv1alpha1.AnnotationCancelRequested] != newAnn[faberv1alpha1.AnnotationCancelRequested] {
+				return true
+			}
+			if oldAnn[faberv1alpha1.AnnotationApprovalDecision] != newAnn[faberv1alpha1.AnnotationApprovalDecision] {
 				return true
 			}
 			if oldAnn[faberv1alpha1.AnnotationRunID] != newAnn[faberv1alpha1.AnnotationRunID] {

@@ -29,6 +29,9 @@ func TestMetricsAllTenFamiliesRegistered(t *testing.T) {
 	m.IncPolicyDenial("ops-hygiene", DenialReasonGPUPodProtected)
 	m.ObserveSandboxDuration("ops-hygiene", "passed", 5*time.Second)
 	m.IncPR("ops-hygiene", PRActionOpened, true)
+	m.IncApproval("ops-hygiene", "approved")
+	m.IncWaitingApprovals("ops-hygiene")
+	m.DecWaitingApprovals("ops-hygiene")
 	m.DecActiveRuns("ops-hygiene", 1)
 
 	families, err := m.Registry().Gather()
@@ -52,6 +55,8 @@ func TestMetricsAllTenFamiliesRegistered(t *testing.T) {
 		"faber_sandbox_duration_seconds",
 		"faber_prs_total",
 		"faber_active_runs",
+		"faber_approvals_total",
+		"faber_waiting_approvals",
 	}
 	for _, name := range want {
 		if !got[name] {
