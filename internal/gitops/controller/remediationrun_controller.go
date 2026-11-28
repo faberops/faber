@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +25,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/engine/k8stool"
@@ -39,8 +42,9 @@ import (
 )
 
 const (
-	maxStatusTextBytes = 2000
-	concurrencyRequeue = 5 * time.Second
+	maxStatusTextBytes    = 2000
+	concurrencyRequeue    = 5 * time.Second
+	maxCompletedKeyMemory = 4096
 )
 
 // LLMClientFactory constructs an llm.Client for a MaintenancePolicy endpoint.
@@ -70,6 +74,11 @@ type RemediationRunReconciler struct {
 	HTTPClient              *http.Client
 	Logger                  *slog.Logger
 	Now                     func() time.Time
+
+	execMu        sync.Mutex
+	activeKeys    map[string]struct{}
+	completedKeys map[string]struct{}
+	completedRing []string
 }
 
 // Reconcile drives one RemediationRun toward its terminal phase.
@@ -94,6 +103,11 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	logger := r.logger()
 
 	preRunID := resolveRunID(&run)
+	execKey := runExecutionKey(&run, preRunID)
+	if r.isCompletedKey(execKey) || r.isAlreadyTerminalInStore(ctx, &run, preRunID) {
+		r.markCompletedKey(execKey)
+		return ctrl.Result{}, nil
+	}
 	if r.isCancellationRequested(&run, preRunID) {
 		return ctrl.Result{}, r.cancelRun(ctx, &run, run.Spec.PolicyRef.Name, preRunID, now, now, 0, int(run.Status.Tier), nil)
 	}
@@ -192,6 +206,16 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	runID := preRunID
 	if runID == "" {
 		runID = uuid.NewString()
+	}
+
+	if !r.tryClaimExecution(execKey) {
+		return ctrl.Result{}, nil
+	}
+	defer r.releaseExecution(execKey)
+
+	if r.isAlreadyTerminalInStore(ctx, &run, runID) {
+		r.markCompletedKey(execKey)
+		return ctrl.Result{}, nil
 	}
 
 	if r.isCancellationRequested(&run, runID) {
@@ -751,6 +775,9 @@ func (r *RemediationRunReconciler) updateRunStatus(ctx context.Context, run *fab
 	if err != nil {
 		return fmt.Errorf("controller: update RemediationRun status: %w", err)
 	}
+	if run.Status.Phase.IsTerminal() {
+		r.markCompletedKey(runExecutionKey(run, resolveRunID(run)))
+	}
 	return nil
 }
 
@@ -1154,7 +1181,133 @@ func (r *RemediationRunReconciler) logger() *slog.Logger {
 func (r *RemediationRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&faberv1alpha1.RemediationRun{}).
+		WithEventFilter(remediationRunEventPredicate()).
 		Complete(r)
+}
+
+func remediationRunEventPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(_ event.CreateEvent) bool {
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return true
+			}
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+				return true
+			}
+			oldAnn := e.ObjectOld.GetAnnotations()
+			newAnn := e.ObjectNew.GetAnnotations()
+			if oldAnn[faberv1alpha1.AnnotationCancelRequested] != newAnn[faberv1alpha1.AnnotationCancelRequested] {
+				return true
+			}
+			if oldAnn[faberv1alpha1.AnnotationRunID] != newAnn[faberv1alpha1.AnnotationRunID] {
+				return true
+			}
+			return false
+		},
+		DeleteFunc: func(_ event.DeleteEvent) bool {
+			return false
+		},
+		GenericFunc: func(_ event.GenericEvent) bool {
+			return true
+		},
+	}
+}
+
+func runExecutionKey(run *faberv1alpha1.RemediationRun, runID string) string {
+	if run == nil {
+		return runID
+	}
+	if uid := strings.TrimSpace(string(run.UID)); uid != "" {
+		return "uid:" + uid
+	}
+	if runID != "" {
+		return "run:" + runID
+	}
+	return "cr:" + run.Namespace + "/" + run.Name
+}
+
+func (r *RemediationRunReconciler) isCompletedKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	r.execMu.Lock()
+	defer r.execMu.Unlock()
+	_, ok := r.completedKeys[key]
+	return ok
+}
+
+func (r *RemediationRunReconciler) markCompletedKey(key string) {
+	if key == "" {
+		return
+	}
+	r.execMu.Lock()
+	defer r.execMu.Unlock()
+	if r.completedKeys == nil {
+		r.completedKeys = make(map[string]struct{})
+	}
+	if _, exists := r.completedKeys[key]; exists {
+		return
+	}
+	if len(r.completedRing) >= maxCompletedKeyMemory {
+		oldest := r.completedRing[0]
+		delete(r.completedKeys, oldest)
+		r.completedRing = r.completedRing[1:]
+	}
+	r.completedKeys[key] = struct{}{}
+	r.completedRing = append(r.completedRing, key)
+}
+
+func (r *RemediationRunReconciler) tryClaimExecution(key string) bool {
+	if key == "" {
+		return true
+	}
+	r.execMu.Lock()
+	defer r.execMu.Unlock()
+	if _, done := r.completedKeys[key]; done {
+		return false
+	}
+	if r.activeKeys == nil {
+		r.activeKeys = make(map[string]struct{})
+	}
+	if _, active := r.activeKeys[key]; active {
+		return false
+	}
+	r.activeKeys[key] = struct{}{}
+	return true
+}
+
+func (r *RemediationRunReconciler) releaseExecution(key string) {
+	if key == "" {
+		return
+	}
+	r.execMu.Lock()
+	defer r.execMu.Unlock()
+	delete(r.activeKeys, key)
+}
+
+func (r *RemediationRunReconciler) isAlreadyTerminalInStore(ctx context.Context, run *faberv1alpha1.RemediationRun, runID string) bool {
+	if r.Store == nil || run == nil {
+		return false
+	}
+	if runID != "" {
+		if existing, err := r.Store.GetRun(ctx, runID); err == nil && faberv1alpha1.RunPhase(existing.Phase).IsTerminal() {
+			return true
+		}
+	}
+	existing, err := r.Store.GetRunByNamespacedName(ctx, run.Namespace, run.Name)
+	if err != nil {
+		return false
+	}
+	if !faberv1alpha1.RunPhase(existing.Phase).IsTerminal() {
+		return false
+	}
+	if !run.CreationTimestamp.IsZero() && existing.StartedAt.Before(run.CreationTimestamp.Add(-5*time.Second)) {
+		return false
+	}
+	return true
 }
 
 func formatVerifierRejection(res *runner.VerifyResult) string {
