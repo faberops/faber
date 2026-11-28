@@ -19,6 +19,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/gitops/trigger"
@@ -142,6 +143,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	s.registerRoutes()
 	return s, nil
+}
+
+var _ manager.LeaderElectionRunnable = (*Server)(nil)
+
+// NeedLeaderElection returns false so the HTTP API, embedded web GUI, webhooks
+// and live SSE endpoints continue serving on every replica when leader election
+// is enabled for HA deployments.
+func (s *Server) NeedLeaderElection() bool {
+	return false
 }
 
 // Handler returns the HTTP handler for testing or embedding.

@@ -5,11 +5,21 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/gitops/controller"
+	"github.com/janpuc/faber/internal/gitops/github"
+	"github.com/janpuc/faber/internal/gitops/trigger"
+	"github.com/janpuc/faber/internal/store"
+	"github.com/janpuc/faber/internal/ui"
 )
 
 func TestParseFlagsDefaults(t *testing.T) {
+	t.Setenv("FABER_STORE_DRIVER", "")
+	t.Setenv("FABER_POSTGRES_DSN", "")
+	t.Setenv("FABER_LEADER_ELECTION_NAMESPACE", "")
+
 	cfg, err := parseFlags(nil)
 	if err != nil {
 		t.Fatalf("parseFlags(nil) failed: %v", err)
@@ -23,8 +33,17 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if cfg.apiAddr != ":8080" {
 		t.Errorf("apiAddr = %q, want :8080", cfg.apiAddr)
 	}
-	if cfg.leaderElectionID != "faber.janpuc.com" {
-		t.Errorf("leaderElectionID = %q", cfg.leaderElectionID)
+	if cfg.storeDriver != store.DriverSQLite {
+		t.Errorf("storeDriver = %q, want %q", cfg.storeDriver, store.DriverSQLite)
+	}
+	if cfg.leaderElect {
+		t.Errorf("leaderElect = true for sqlite default, want false")
+	}
+	if cfg.leaderElectionID != "faber-controller.faber.janpuc.com" {
+		t.Errorf("leaderElectionID = %q, want faber-controller.faber.janpuc.com", cfg.leaderElectionID)
+	}
+	if cfg.leaderElectionNamespace != "" {
+		t.Errorf("leaderElectionNamespace = %q, want empty", cfg.leaderElectionNamespace)
 	}
 	if cfg.prSyncInterval != 10*time.Minute {
 		t.Errorf("prSyncInterval = %v, want 10m", cfg.prSyncInterval)
@@ -36,6 +55,93 @@ func TestParseFlagsDefaults(t *testing.T) {
 	}
 	if disabledCfg.prSyncInterval != 0 {
 		t.Errorf("disabled prSyncInterval = %v, want 0", disabledCfg.prSyncInterval)
+	}
+}
+
+func TestParseFlagsPostgresAndLeaderElection(t *testing.T) {
+	t.Setenv("FABER_POSTGRES_DSN", "postgres://faber:secret@db:5432/faber")
+
+	// Postgres defaults leader-elect to true when not explicitly overridden.
+	pgCfg, err := parseFlags([]string{
+		"--store-driver=postgres",
+		"--leader-election-namespace=faber",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags(postgres) failed: %v", err)
+	}
+	if pgCfg.storeDriver != store.DriverPostgres {
+		t.Errorf("storeDriver = %q, want postgres", pgCfg.storeDriver)
+	}
+	if pgCfg.postgresDSN != "postgres://faber:secret@db:5432/faber" {
+		t.Errorf("postgresDSN did not fall back to FABER_POSTGRES_DSN")
+	}
+	if !pgCfg.leaderElect {
+		t.Errorf("leaderElect = false for postgres default, want true")
+	}
+	if pgCfg.leaderElectionNamespace != "faber" {
+		t.Errorf("leaderElectionNamespace = %q, want faber", pgCfg.leaderElectionNamespace)
+	}
+
+	opts := newManagerOptions(pgCfg)
+	if !opts.LeaderElection || opts.LeaderElectionID != "faber-controller.faber.janpuc.com" || opts.LeaderElectionNamespace != "faber" {
+		t.Fatalf("unexpected manager leader election options: enabled=%v id=%q ns=%q",
+			opts.LeaderElection, opts.LeaderElectionID, opts.LeaderElectionNamespace)
+	}
+
+	// Explicit --leader-elect=false overrides postgres default.
+	pgNoLE, err := parseFlags([]string{
+		"--store-driver=postgres",
+		"--leader-elect=false",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags(postgres --leader-elect=false) failed: %v", err)
+	}
+	if pgNoLE.leaderElect {
+		t.Errorf("explicit --leader-elect=false was not respected")
+	}
+
+	// Explicit --leader-elect=true works on sqlite.
+	sqliteLE, err := parseFlags([]string{"--leader-elect=true"})
+	if err != nil {
+		t.Fatalf("parseFlags(sqlite --leader-elect=true) failed: %v", err)
+	}
+	if !sqliteLE.leaderElect {
+		t.Errorf("explicit --leader-elect=true was not respected")
+	}
+
+	// Missing DSN on postgres fails.
+	t.Setenv("FABER_POSTGRES_DSN", "")
+	if _, err := parseFlags([]string{"--store-driver=postgres"}); err == nil {
+		t.Fatalf("expected error when --store-driver=postgres without DSN")
+	}
+
+	// Unsupported driver fails.
+	if _, err := parseFlags([]string{"--store-driver=cockroach"}); err == nil {
+		t.Fatalf("expected error for unsupported store driver")
+	}
+}
+
+func TestLeaderElectionRunnablePlacement(t *testing.T) {
+	// UI/API/SSE server MUST run on all replicas (NeedLeaderElection() == false).
+	var apiRunnable manager.LeaderElectionRunnable = (*ui.Server)(nil)
+	if apiRunnable.NeedLeaderElection() {
+		t.Fatalf("ui.Server.NeedLeaderElection() = true, want false")
+	}
+
+	// Leader-only background runnables MUST require leader election.
+	leaderOnly := []struct {
+		name string
+		r    any
+	}{
+		{name: "CronScheduler", r: (*trigger.CronScheduler)(nil)},
+		{name: "K8sWatchManager", r: (*trigger.K8sWatchManager)(nil)},
+		{name: "PRFeedbackSyncer", r: (*github.PRFeedbackSyncer)(nil)},
+		{name: "ApprovalExpirySweeper", r: (*controller.ApprovalExpirySweeper)(nil)},
+	}
+	for _, tc := range leaderOnly {
+		if ler, ok := tc.r.(manager.LeaderElectionRunnable); ok && !ler.NeedLeaderElection() {
+			t.Errorf("%s reports NeedLeaderElection() == false, want leader-only", tc.name)
+		}
 	}
 }
 

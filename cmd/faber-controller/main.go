@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -45,17 +46,22 @@ func init() {
 	utilruntime.Must(faberv1alpha1.AddToScheme(scheme))
 }
 
+const defaultLeaderElectionID = "faber-controller.faber.janpuc.com"
+
 type config struct {
-	healthProbeAddr       string
-	metricsAddr           string
-	apiAddr               string
-	storePath             string
-	logLevel              string
-	otelEndpoint          string
-	prSyncInterval        time.Duration
-	approvalSweepInterval time.Duration
-	leaderElect           bool
-	leaderElectionID      string
+	healthProbeAddr         string
+	metricsAddr             string
+	apiAddr                 string
+	storeDriver             string
+	storePath               string
+	postgresDSN             string
+	logLevel                string
+	otelEndpoint            string
+	prSyncInterval          time.Duration
+	approvalSweepInterval   time.Duration
+	leaderElect             bool
+	leaderElectionID        string
+	leaderElectionNamespace string
 }
 
 func main() {
@@ -97,13 +103,18 @@ func run(args []string) error {
 		}
 	}()
 
-	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: cfg.storePath})
+	st, err := store.Open(ctx, store.Config{
+		Driver:      cfg.storeDriver,
+		SQLitePath:  cfg.storePath,
+		PostgresDSN: cfg.postgresDSN,
+		Logger:      logger,
+	})
 	if err != nil {
-		return fmt.Errorf("open sqlite store: %w", err)
+		return fmt.Errorf("open %s store: %w", cfg.storeDriver, err)
 	}
 	defer func() {
 		if err := st.Close(); err != nil {
-			logger.Error("close sqlite store failed", slog.Any("error", err))
+			logger.Error("close store failed", slog.String("driver", cfg.storeDriver), slog.Any("error", err))
 		}
 	}()
 
@@ -286,14 +297,25 @@ func run(args []string) error {
 		return fmt.Errorf("register API server: %w", err)
 	}
 
-	logger.Info("starting faber-controller",
+	startAttrs := []any{
 		slog.String("version", version),
 		slog.String("health_addr", cfg.healthProbeAddr),
 		slog.String("metrics_addr", cfg.metricsAddr),
 		slog.String("api_addr", cfg.apiAddr),
-		slog.String("store_path", cfg.storePath),
+		slog.String("store_driver", cfg.storeDriver),
+		slog.Bool("leader_elect", cfg.leaderElect),
+		slog.String("leader_election_id", cfg.leaderElectionID),
 		slog.Duration("pr_sync_interval", cfg.prSyncInterval),
-	)
+	}
+	if cfg.leaderElectionNamespace != "" {
+		startAttrs = append(startAttrs, slog.String("leader_election_namespace", cfg.leaderElectionNamespace))
+	}
+	if cfg.storeDriver == store.DriverPostgres {
+		startAttrs = append(startAttrs, slog.String("postgres_dsn", store.RedactDSN(cfg.postgresDSN)))
+	} else {
+		startAttrs = append(startAttrs, slog.String("store_path", cfg.storePath))
+	}
+	logger.Info("starting faber-controller", startAttrs...)
 	if err := mgr.Start(ctx); err != nil {
 		return fmt.Errorf("run controller manager: %w", err)
 	}
@@ -306,26 +328,52 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.healthProbeAddr, "health-probe-bind-address", ":8081", "Address for /healthz and /readyz probes.")
 	fs.StringVar(&cfg.metricsAddr, "metrics-bind-address", ":9090", "Address for Prometheus /metrics endpoint.")
 	fs.StringVar(&cfg.apiAddr, "api-bind-address", ":8080", "Address for HTTP JSON, webhook and SSE API server.")
-	fs.StringVar(&cfg.storePath, "store-path", envOrDefault("FABER_STORE_PATH", "faber.db"), "SQLite database path.")
+	fs.StringVar(&cfg.storeDriver, "store-driver", envOrDefault("FABER_STORE_DRIVER", store.DriverSQLite), "Persistence store driver (sqlite or postgres).")
+	fs.StringVar(&cfg.storePath, "store-path", envOrDefault("FABER_STORE_PATH", "faber.db"), "SQLite database path when --store-driver=sqlite.")
+	fs.StringVar(&cfg.postgresDSN, "postgres-dsn", os.Getenv("FABER_POSTGRES_DSN"), "PostgreSQL DSN when --store-driver=postgres (defaults to FABER_POSTGRES_DSN).")
 	fs.StringVar(&cfg.logLevel, "log-level", envOrDefault("FABER_LOG_LEVEL", "info"), "Log level (debug, info, warn, error).")
 	fs.StringVar(&cfg.otelEndpoint, "otel-endpoint", "", "Optional OTLP HTTP endpoint (defaults to OTEL_EXPORTER_OTLP_ENDPOINT).")
 	fs.DurationVar(&cfg.prSyncInterval, "pr-sync-interval", github.DefaultPRSyncInterval, "Interval for syncing open PR states from GitHub (0 disables syncing).")
 	fs.DurationVar(&cfg.approvalSweepInterval, "approval-sweep-interval", controller.DefaultApprovalSweepInterval, "Interval for expiring overdue WaitingApproval checkpoints (0 disables sweeping).")
-	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager.")
-	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", "faber.janpuc.com", "Leader election lock name.")
+	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager (defaults to false for sqlite, true for postgres).")
+	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Leader election Lease lock name.")
+	fs.StringVar(&cfg.leaderElectionNamespace, "leader-election-namespace", envOrDefault("FABER_LEADER_ELECTION_NAMESPACE", ""), "Optional namespace for the leader election Lease (defaults to pod namespace in-cluster).")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
+
+	cfg.storeDriver = strings.ToLower(strings.TrimSpace(cfg.storeDriver))
+	switch cfg.storeDriver {
+	case store.DriverSQLite:
+	case store.DriverPostgres:
+		if strings.TrimSpace(cfg.postgresDSN) == "" {
+			return config{}, fmt.Errorf("postgres DSN is required when --store-driver=%s (set --postgres-dsn or FABER_POSTGRES_DSN)", store.DriverPostgres)
+		}
+	default:
+		return config{}, fmt.Errorf("unsupported --store-driver %q (expected %q or %q)", cfg.storeDriver, store.DriverSQLite, store.DriverPostgres)
+	}
+
+	leaderElectExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "leader-elect" {
+			leaderElectExplicit = true
+		}
+	})
+	if !leaderElectExplicit && cfg.storeDriver == store.DriverPostgres {
+		cfg.leaderElect = true
+	}
+
 	return cfg, nil
 }
 
 func newManagerOptions(cfg config) ctrl.Options {
 	return ctrl.Options{
-		Scheme:                 scheme,
-		HealthProbeBindAddress: cfg.healthProbeAddr,
-		Metrics:                metricsserver.Options{BindAddress: cfg.metricsAddr},
-		LeaderElection:         cfg.leaderElect,
-		LeaderElectionID:       cfg.leaderElectionID,
+		Scheme:                  scheme,
+		HealthProbeBindAddress:  cfg.healthProbeAddr,
+		Metrics:                 metricsserver.Options{BindAddress: cfg.metricsAddr},
+		LeaderElection:          cfg.leaderElect,
+		LeaderElectionID:        cfg.leaderElectionID,
+		LeaderElectionNamespace: cfg.leaderElectionNamespace,
 		Client: client.Options{
 			Cache: &client.CacheOptions{
 				// Never start cluster-wide informers for Secrets or ConfigMaps:

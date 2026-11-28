@@ -1,0 +1,1192 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const testPostgresDSNEnv = "FABER_TEST_POSTGRES_DSN"
+
+func TestStoreContract_SQLite(t *testing.T) {
+	runStoreContractSuite(t, func(t *testing.T) Store {
+		t.Helper()
+		ctx := context.Background()
+		dbPath := filepath.Join(t.TempDir(), "contract.db")
+		st, err := Open(ctx, Config{
+			Driver:     DriverSQLite,
+			SQLitePath: dbPath,
+		})
+		if err != nil {
+			t.Fatalf("Open(sqlite) failed: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := st.Close(); err != nil {
+				t.Errorf("close sqlite store: %v", err)
+			}
+		})
+		return st
+	})
+}
+
+func TestStoreContract_Postgres(t *testing.T) {
+	baseDSN := strings.TrimSpace(os.Getenv(testPostgresDSNEnv))
+	if baseDSN == "" {
+		t.Skipf("skipping PostgreSQL contract tests: %s is unset", testPostgresDSNEnv)
+	}
+
+	runStoreContractSuite(t, func(t *testing.T) Store {
+		t.Helper()
+		dsn, _ := newIsolatedPostgresSchema(t, baseDSN)
+		st, err := Open(context.Background(), Config{
+			Driver:      DriverPostgres,
+			PostgresDSN: dsn,
+		})
+		if err != nil {
+			t.Fatalf("Open(postgres) failed: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := st.Close(); err != nil {
+				t.Errorf("close postgres store: %v", err)
+			}
+		})
+		return st
+	})
+}
+
+func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
+	t.Run("Ping", func(t *testing.T) {
+		st := newStore(t)
+		if err := st.Ping(context.Background()); err != nil {
+			t.Fatalf("Ping failed: %v", err)
+		}
+	})
+
+	t.Run("RunsCRUDAndFiltering", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		t1 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+		t2 := t1.Add(10 * time.Minute)
+		t3 := t1.Add(20 * time.Minute)
+		done1 := t1.Add(2 * time.Minute)
+
+		r1 := &Run{
+			ID:            "run-1",
+			Namespace:     "faber",
+			Name:          "ops-hygiene-001",
+			PolicyName:    "ops-hygiene",
+			RepoName:      "home-ops",
+			DedupeKey:     "silences.yaml",
+			TargetPath:    "kubernetes/apps/observability/silence-operator/silences/silences.yaml",
+			TriggerSource: "cron",
+			Phase:         "Running",
+			Tier:          1,
+			DryRun:        false,
+			InputJSON:     `{"scope":"silences"}`,
+			ModelPrimary:  "opencode-go/deepseek-v4.1-flash",
+			StartedAt:     t1,
+		}
+		if err := st.CreateRun(ctx, r1); err != nil {
+			t.Fatalf("CreateRun r1: %v", err)
+		}
+
+		r2 := &Run{
+			ID:            "run-2",
+			Namespace:     "faber",
+			Name:          "ops-hygiene-002",
+			PolicyName:    "ops-hygiene",
+			RepoName:      "home-ops",
+			DedupeKey:     "memory-check",
+			TriggerSource: "manual",
+			Phase:         "Pending",
+			Tier:          0,
+			DryRun:        true,
+			StartedAt:     t2,
+		}
+		if err := st.CreateRun(ctx, r2); err != nil {
+			t.Fatalf("CreateRun r2: %v", err)
+		}
+
+		r3 := &Run{
+			ID:            "run-3",
+			Namespace:     "faber",
+			Name:          "flux-fix-001",
+			PolicyName:    "flux-fix",
+			RepoName:      "home-ops",
+			DedupeKey:     "helm/plex",
+			TriggerSource: "k8swatch",
+			Phase:         "Failed",
+			Tier:          1,
+			Error:         "validation failed",
+			StartedAt:     t3,
+		}
+		if err := st.CreateRun(ctx, r3); err != nil {
+			t.Fatalf("CreateRun r3: %v", err)
+		}
+
+		r1.Phase = "Succeeded"
+		r1.Steps = 5
+		r1.InputTokens = 4200
+		r1.CachedTokens = 3100
+		r1.OutputTokens = 650
+		r1.ReasoningTokens = 210
+		r1.CostUSD = 0.0145
+		r1.RootCause = "Expired silence"
+		r1.OutputJSON = `{"summary":"removed expired silence"}`
+		r1.ModelVerifier = "minimax/MiniMax-M3.1-Flash"
+		r1.PRURL = "https://github.com/janpuc/home-ops/pull/42"
+		r1.PRNumber = 42
+		r1.PRBranch = "agent/ops-hygiene/silences"
+		r1.PRCommitSHA = "deadbeef"
+		r1.PRVerified = true
+		r1.PRState = "open"
+		r1.Lesson = "Check expiry date before removing silence"
+		r1.SuggestedRule = "Keep silences sorted alphabetically"
+		r1.FinishedAt = &done1
+		if err := st.UpdateRun(ctx, r1); err != nil {
+			t.Fatalf("UpdateRun r1: %v", err)
+		}
+
+		if err := st.UpdateRun(ctx, &Run{ID: "missing-run", Phase: "Failed"}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("UpdateRun(missing) err = %v, want ErrNotFound", err)
+		}
+
+		got, err := st.GetRun(ctx, "run-1")
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if got.Phase != "Succeeded" || !got.PRVerified || got.PRNumber != 42 || got.CostUSD != 0.0145 || got.ModelVerifier != "minimax/MiniMax-M3.1-Flash" {
+			t.Fatalf("unexpected GetRun result: %+v", got)
+		}
+		if got.FinishedAt == nil || !got.FinishedAt.Equal(done1) {
+			t.Fatalf("FinishedAt = %v, want %v", got.FinishedAt, done1)
+		}
+
+		byNS, err := st.GetRunByNamespacedName(ctx, "faber", "ops-hygiene-001")
+		if err != nil || byNS.ID != "run-1" {
+			t.Fatalf("GetRunByNamespacedName got (%+v, %v)", byNS, err)
+		}
+		if _, err := st.GetRunByNamespacedName(ctx, "faber", "does-not-exist"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetRunByNamespacedName(missing) err = %v, want ErrNotFound", err)
+		}
+		if _, err := st.GetRun(ctx, "does-not-exist"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetRun(missing) err = %v, want ErrNotFound", err)
+		}
+
+		tier1 := 1
+		filtered, err := st.ListRuns(ctx, RunFilter{
+			PolicyName: "ops-hygiene",
+			Phase:      "Succeeded",
+			DedupeKey:  "silences.yaml",
+			Tier:       &tier1,
+			PRState:    "open",
+		})
+		if err != nil {
+			t.Fatalf("ListRuns filtered: %v", err)
+		}
+		if len(filtered) != 1 || filtered[0].ID != "run-1" {
+			t.Fatalf("filtered runs = %+v, want [run-1]", filtered)
+		}
+
+		since := t2
+		recent, err := st.ListRuns(ctx, RunFilter{Since: &since, Limit: 10})
+		if err != nil {
+			t.Fatalf("ListRuns since: %v", err)
+		}
+		if len(recent) != 2 || recent[0].ID != "run-3" || recent[1].ID != "run-2" {
+			t.Fatalf("recent runs = %+v, want [run-3, run-2]", recent)
+		}
+
+		paged, err := st.ListRuns(ctx, RunFilter{Limit: 1, Offset: 1})
+		if err != nil {
+			t.Fatalf("ListRuns paged: %v", err)
+		}
+		if len(paged) != 1 || paged[0].ID != "run-2" {
+			t.Fatalf("paged runs = %+v, want [run-2]", paged)
+		}
+	})
+
+	t.Run("ListRecentByDedupeKey", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		empty, err := st.ListRecentByDedupeKey(ctx, "", "app/plex", 3)
+		if err != nil || len(empty) != 0 {
+			t.Fatalf("empty policy query = (%+v, %v), want nil", empty, err)
+		}
+
+		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+		for i := 1; i <= 5; i++ {
+			fin := base.Add(time.Duration(i) * time.Hour)
+			if err := st.CreateRun(ctx, &Run{
+				ID:            fmt.Sprintf("hist-%d", i),
+				Namespace:     "faber",
+				Name:          fmt.Sprintf("hist-%d", i),
+				PolicyName:    "ops-hygiene",
+				RepoName:      "home-ops",
+				DedupeKey:     "app/plex",
+				TargetPath:    "kubernetes/apps/media/plex/app/helmrelease.yaml",
+				Phase:         "Succeeded",
+				RootCause:     fmt.Sprintf("cause-%d", i),
+				PRNumber:      100 + i,
+				PRState:       "closed",
+				Lesson:        fmt.Sprintf("do not shrink plex #%d", i),
+				SuggestedRule: "Protect plex GPU pod memory",
+				StartedAt:     fin.Add(-2 * time.Minute),
+				FinishedAt:    &fin,
+			}); err != nil {
+				t.Fatalf("CreateRun %d: %v", i, err)
+			}
+		}
+
+		// Active (unfinished) run with same dedupe key must NOT appear.
+		if err := st.CreateRun(ctx, &Run{
+			ID:         "hist-active",
+			Namespace:  "faber",
+			Name:       "hist-active",
+			PolicyName: "ops-hygiene",
+			RepoName:   "home-ops",
+			DedupeKey:  "app/plex",
+			Phase:      "Running",
+			StartedAt:  base.Add(10 * time.Hour),
+		}); err != nil {
+			t.Fatalf("CreateRun active: %v", err)
+		}
+
+		// Completed run with different dedupe key must NOT appear.
+		otherFin := base.Add(12 * time.Hour)
+		if err := st.CreateRun(ctx, &Run{
+			ID:         "hist-other",
+			Namespace:  "faber",
+			Name:       "hist-other",
+			PolicyName: "ops-hygiene",
+			RepoName:   "home-ops",
+			DedupeKey:  "app/other",
+			Phase:      "Succeeded",
+			StartedAt:  otherFin.Add(-time.Minute),
+			FinishedAt: &otherFin,
+		}); err != nil {
+			t.Fatalf("CreateRun other: %v", err)
+		}
+
+		history, err := st.ListRecentByDedupeKey(ctx, "ops-hygiene", "app/plex", 3)
+		if err != nil {
+			t.Fatalf("ListRecentByDedupeKey: %v", err)
+		}
+		if len(history) != 3 {
+			t.Fatalf("len(history) = %d, want 3", len(history))
+		}
+		wantIDs := []string{"hist-5", "hist-4", "hist-3"}
+		for i, want := range wantIDs {
+			if history[i].RunID != want {
+				t.Errorf("history[%d].RunID = %q, want %q", i, history[i].RunID, want)
+			}
+			if history[i].PRState != "closed" {
+				t.Errorf("history[%d].PRState = %q, want closed", i, history[i].PRState)
+			}
+		}
+	})
+
+	t.Run("StepsAndZstdArtifacts", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		if err := st.CreateRun(ctx, &Run{
+			ID:         "run-art",
+			Namespace:  "faber",
+			Name:       "run-art",
+			PolicyName: "ops-hygiene",
+			RepoName:   "home-ops",
+			Phase:      "Running",
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		// Foreign key enforcement must reject orphan steps.
+		if err := st.AppendStep(ctx, &RunStep{
+			RunID: "missing-run",
+			Seq:   1,
+			Kind:  StepKindLLMTurn,
+		}); err == nil {
+			t.Fatalf("expected foreign key error for orphan step")
+		}
+
+		rawBody := bytes.Repeat([]byte("diff --git a/kubernetes/apps/foo.yaml b/kubernetes/apps/foo.yaml\n+memory: 256Mi\n"), 500)
+		art := &Artifact{
+			ID:          "art-diff-1",
+			RunID:       "run-art",
+			Kind:        ArtifactKindGitDiff,
+			ContentType: "text/x-diff",
+			Body:        rawBody,
+		}
+		if err := st.PutArtifact(ctx, art); err != nil {
+			t.Fatalf("PutArtifact: %v", err)
+		}
+		if art.SizeBytes != int64(len(rawBody)) {
+			t.Fatalf("SizeBytes = %d, want %d", art.SizeBytes, len(rawBody))
+		}
+
+		loaded, err := st.GetArtifact(ctx, art.ID)
+		if err != nil {
+			t.Fatalf("GetArtifact: %v", err)
+		}
+		if !bytes.Equal(loaded.Body, rawBody) || loaded.Kind != ArtifactKindGitDiff || loaded.ContentType != "text/x-diff" {
+			t.Fatalf("decompressed artifact mismatch")
+		}
+		if _, err := st.GetArtifact(ctx, "missing-art"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetArtifact(missing) err = %v, want ErrNotFound", err)
+		}
+
+		metas, err := st.ListArtifacts(ctx, "run-art")
+		if err != nil {
+			t.Fatalf("ListArtifacts: %v", err)
+		}
+		if len(metas) != 1 || metas[0].ID != art.ID || metas[0].SizeBytes != int64(len(rawBody)) {
+			t.Fatalf("unexpected artifact metas: %+v", metas)
+		}
+
+		steps := []*RunStep{
+			{RunID: "run-art", Seq: 2, Kind: StepKindToolResult, Name: "prom_query", Truncated: true, RawBlobID: art.ID, DurationMs: 120},
+			{RunID: "run-art", Seq: 1, Kind: StepKindLLMTurn, Model: "deepseek", InputTokens: 500, OutputTokens: 80, CostUSD: 0.001},
+			{RunID: "run-art", Kind: StepKindApproval, Name: "approval_gate", PayloadJSON: `{"state":"waiting"}`},
+		}
+		for _, s := range steps {
+			if err := st.AppendStep(ctx, s); err != nil {
+				t.Fatalf("AppendStep seq=%d: %v", s.Seq, err)
+			}
+		}
+
+		listed, err := st.ListSteps(ctx, "run-art")
+		if err != nil {
+			t.Fatalf("ListSteps: %v", err)
+		}
+		if len(listed) != 3 || listed[0].Seq != 1 || listed[1].Seq != 2 || listed[2].Seq != 3 {
+			t.Fatalf("unexpected step sequences: %+v", listed)
+		}
+		if !listed[1].Truncated || listed[1].RawBlobID != art.ID {
+			t.Fatalf("unexpected step[1]: %+v", listed[1])
+		}
+	})
+
+	t.Run("CheckpointsSaveCASListAndExpire", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		baseTime := time.Date(2026, 11, 28, 20, 0, 0, 0, time.UTC)
+		createRun := func(id, policy string) {
+			t.Helper()
+			if err := st.CreateRun(ctx, &Run{
+				ID:         id,
+				Namespace:  "faber",
+				Name:       "run-" + id,
+				PolicyName: policy,
+				RepoName:   "home-ops",
+				Phase:      "WaitingApproval",
+				Tier:       1,
+				StartedAt:  baseTime,
+			}); err != nil {
+				t.Fatalf("CreateRun %s: %v", id, err)
+			}
+		}
+
+		createRun("cp-run-1", "flux-fixer")
+		createRun("cp-run-2", "flux-fixer")
+		createRun("cp-run-3", "ops-hygiene")
+
+		blob := bytes.Repeat([]byte(`{"diff":"+memory: 512Mi\n","route":"open-pr"}`), 50)
+		if err := st.SaveCheckpoint(ctx, &Checkpoint{
+			RunID:           "cp-run-1",
+			PolicyNamespace: "faber",
+			PolicyName:      "flux-fixer",
+			RepoName:        "home-ops",
+			CheckpointBlob:  blob,
+			Decision:        ApprovalDecisionPending,
+			ExpiresAt:       baseTime.Add(24 * time.Hour),
+			CreatedAt:       baseTime,
+			UpdatedAt:       baseTime,
+		}); err != nil {
+			t.Fatalf("SaveCheckpoint cp-run-1: %v", err)
+		}
+
+		got, err := st.GetCheckpoint(ctx, "cp-run-1")
+		if err != nil {
+			t.Fatalf("GetCheckpoint cp-run-1: %v", err)
+		}
+		if !bytes.Equal(got.CheckpointBlob, blob) {
+			t.Fatalf("decompressed checkpoint blob mismatch")
+		}
+		if got.Decision != ApprovalDecisionPending || !got.ExpiresAt.Equal(baseTime.Add(24*time.Hour)) {
+			t.Fatalf("unexpected checkpoint metadata: %+v", got)
+		}
+
+		if _, err := st.GetCheckpoint(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetCheckpoint(missing) err = %v, want ErrNotFound", err)
+		}
+		if _, err := st.DecideCheckpoint(ctx, "missing", ApprovalDecisionApproved, "jan", "", baseTime); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("DecideCheckpoint(missing) err = %v, want ErrNotFound", err)
+		}
+
+		if err := st.SaveCheckpoint(ctx, &Checkpoint{
+			RunID:           "cp-run-2",
+			PolicyNamespace: "faber",
+			PolicyName:      "flux-fixer",
+			RepoName:        "home-ops",
+			CheckpointBlob:  []byte(`{"step":2}`),
+			ExpiresAt:       baseTime.Add(1 * time.Hour),
+			CreatedAt:       baseTime,
+		}); err != nil {
+			t.Fatalf("SaveCheckpoint cp-run-2: %v", err)
+		}
+		if err := st.SaveCheckpoint(ctx, &Checkpoint{
+			RunID:           "cp-run-3",
+			PolicyNamespace: "faber",
+			PolicyName:      "ops-hygiene",
+			RepoName:        "home-ops",
+			CheckpointBlob:  []byte(`{"step":3}`),
+			ExpiresAt:       baseTime.Add(2 * time.Hour),
+			CreatedAt:       baseTime,
+		}); err != nil {
+			t.Fatalf("SaveCheckpoint cp-run-3: %v", err)
+		}
+
+		allPending, err := st.ListPendingApprovals(ctx, "")
+		if err != nil {
+			t.Fatalf("ListPendingApprovals(all): %v", err)
+		}
+		if len(allPending) != 3 || allPending[0].RunID != "cp-run-2" || allPending[1].RunID != "cp-run-3" || allPending[2].RunID != "cp-run-1" {
+			t.Fatalf("unexpected pending order: %+v", allPending)
+		}
+		filtered, err := st.ListPendingApprovals(ctx, "flux-fixer")
+		if err != nil {
+			t.Fatalf("ListPendingApprovals(flux-fixer): %v", err)
+		}
+		if len(filtered) != 2 {
+			t.Fatalf("filtered pending count = %d, want 2", len(filtered))
+		}
+
+		const contenders = 8
+		var (
+			wg        sync.WaitGroup
+			wins      int
+			conflicts int
+			mu        sync.Mutex
+		)
+		decidedAt := baseTime.Add(5 * time.Minute)
+		for i := 0; i < contenders; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				dec := ApprovalDecisionApproved
+				if idx%2 == 1 {
+					dec = ApprovalDecisionRejected
+				}
+				_, decErr := st.DecideCheckpoint(ctx, "cp-run-1", dec, "jan", "lgtm", decidedAt)
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case decErr == nil:
+					wins++
+				case errors.Is(decErr, ErrConflict):
+					conflicts++
+				default:
+					t.Errorf("unexpected DecideCheckpoint error: %v", decErr)
+				}
+			}(i)
+		}
+		wg.Wait()
+		if wins != 1 || conflicts != contenders-1 {
+			t.Fatalf("atomic CAS results: wins=%d conflicts=%d, want 1 and %d", wins, conflicts, contenders-1)
+		}
+
+		decidedCP, err := st.GetCheckpoint(ctx, "cp-run-1")
+		if err != nil {
+			t.Fatalf("GetCheckpoint after CAS: %v", err)
+		}
+		if decidedCP.DecidedAt == nil || !decidedCP.DecidedAt.Equal(decidedAt) || decidedCP.DecidedBy != "jan" || decidedCP.Comment != "lgtm" {
+			t.Fatalf("unexpected decided checkpoint: %+v", decidedCP)
+		}
+
+		expired, err := st.ExpirePendingCheckpoints(ctx, baseTime.Add(90*time.Minute))
+		if err != nil {
+			t.Fatalf("ExpirePendingCheckpoints: %v", err)
+		}
+		if len(expired) != 1 || expired[0].RunID != "cp-run-2" || expired[0].Decision != ApprovalDecisionExpired {
+			t.Fatalf("unexpected expired checkpoints: %+v", expired)
+		}
+
+		if _, err := st.DecideCheckpoint(ctx, "cp-run-2", ApprovalDecisionApproved, "jan", "", baseTime.Add(91*time.Minute)); !errors.Is(err, ErrConflict) {
+			t.Fatalf("DecideCheckpoint on expired checkpoint err = %v, want ErrConflict", err)
+		}
+
+		remaining, err := st.ListPendingApprovals(ctx, "")
+		if err != nil {
+			t.Fatalf("ListPendingApprovals remaining: %v", err)
+		}
+		if len(remaining) != 1 || remaining[0].RunID != "cp-run-3" {
+			t.Fatalf("remaining pending = %+v, want [cp-run-3]", remaining)
+		}
+	})
+
+	t.Run("OverviewStats", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+		t2d := now.Add(-48 * time.Hour)
+		t10d := now.Add(-10 * 24 * time.Hour)
+		t40d := now.Add(-40 * 24 * time.Hour)
+		fin2d := t2d.Add(30 * time.Second)
+		fin10d := t10d.Add(45 * time.Second)
+		fin40d := t40d.Add(20 * time.Second)
+
+		runs := []*Run{
+			{
+				ID:           "ov-active",
+				Namespace:    "faber",
+				Name:         "ops-hygiene-active",
+				PolicyName:   "ops-hygiene",
+				RepoName:     "home-ops",
+				Phase:        "Running",
+				Tier:         1,
+				InputTokens:  1000,
+				CachedTokens: 600,
+				CostUSD:      0.01,
+				StartedAt:    now.Add(-5 * time.Minute),
+			},
+			{
+				ID:           "ov-7d-merged",
+				Namespace:    "faber",
+				Name:         "ops-hygiene-1",
+				PolicyName:   "ops-hygiene",
+				RepoName:     "home-ops",
+				Phase:        "Succeeded",
+				Tier:         1,
+				InputTokens:  2000,
+				CachedTokens: 1500,
+				OutputTokens: 300,
+				CostUSD:      0.03,
+				PRURL:        "https://github.com/janpuc/home-ops/pull/101",
+				PRNumber:     101,
+				PRVerified:   true,
+				PRState:      "merged",
+				StartedAt:    t2d,
+				FinishedAt:   &fin2d,
+			},
+			{
+				ID:           "ov-10d-failed",
+				Namespace:    "faber",
+				Name:         "ops-hygiene-2",
+				PolicyName:   "ops-hygiene",
+				RepoName:     "home-ops",
+				Phase:        "Failed",
+				Tier:         1,
+				InputTokens:  1000,
+				CachedTokens: 500,
+				OutputTokens: 100,
+				CostUSD:      0.02,
+				PRState:      "skipped",
+				StartedAt:    t10d,
+				FinishedAt:   &fin10d,
+			},
+			{
+				ID:           "ov-40d-closed",
+				Namespace:    "faber",
+				Name:         "flux-fix-1",
+				PolicyName:   "flux-fix",
+				RepoName:     "home-ops",
+				Phase:        "Succeeded",
+				Tier:         0,
+				InputTokens:  1000,
+				CachedTokens: 400,
+				OutputTokens: 200,
+				CostUSD:      0.04,
+				PRURL:        "https://github.com/janpuc/home-ops/pull/88",
+				PRNumber:     88,
+				PRVerified:   false,
+				PRState:      "closed",
+				StartedAt:    t40d,
+				FinishedAt:   &fin40d,
+			},
+		}
+		for _, r := range runs {
+			if err := st.CreateRun(ctx, r); err != nil {
+				t.Fatalf("CreateRun %s: %v", r.ID, err)
+			}
+		}
+
+		if err := st.AppendStep(ctx, &RunStep{
+			RunID:       "ov-10d-failed",
+			Kind:        StepKindDiffGate,
+			Name:        "diff_policy_gate",
+			PayloadJSON: `{"allowed":false,"violations":[{"reason":"denied_path","path":"talos/machine.yaml"},{"reason":"gpu_pod_protected","path":"kubernetes/apps/ai/llmkube/hr.yaml"}]}`,
+		}); err != nil {
+			t.Fatalf("AppendStep denied: %v", err)
+		}
+		if err := st.AppendStep(ctx, &RunStep{
+			RunID:       "ov-7d-merged",
+			Kind:        StepKindDiffGate,
+			Name:        "diff_policy_gate",
+			PayloadJSON: `{"allowed":true,"violations":[]}`,
+		}); err != nil {
+			t.Fatalf("AppendStep allowed: %v", err)
+		}
+
+		stats, err := st.GetOverviewStats(ctx, now)
+		if err != nil {
+			t.Fatalf("GetOverviewStats: %v", err)
+		}
+		if stats.ActiveRuns != 1 || stats.ActiveByTier["1"] != 1 {
+			t.Fatalf("active runs = %d (byTier=%v), want 1 in tier 1", stats.ActiveRuns, stats.ActiveByTier)
+		}
+		if stats.Runs7d.Total != 2 || stats.Runs7d.ByPhase["Running"] != 1 || stats.Runs7d.ByPhase["Succeeded"] != 1 {
+			t.Fatalf("unexpected 7d window: %+v", stats.Runs7d)
+		}
+		if stats.Runs30d.Total != 3 || stats.Runs30d.ByPhase["Failed"] != 1 {
+			t.Fatalf("unexpected 30d window: %+v", stats.Runs30d)
+		}
+		if stats.TotalRuns != 4 || math.Abs(stats.TotalCostUSD-0.10) > 1e-9 || math.Abs(stats.CacheHitRatio-0.6) > 1e-9 {
+			t.Fatalf("unexpected totals: runs=%d cost=%f cache=%f", stats.TotalRuns, stats.TotalCostUSD, stats.CacheHitRatio)
+		}
+		if stats.PRs.Opened != 2 || stats.PRs.Merged != 1 || stats.PRs.Closed != 1 || stats.PRs.Verified != 1 || stats.PRs.Skipped != 1 {
+			t.Fatalf("unexpected PR stats: %+v", stats.PRs)
+		}
+		if stats.PolicyDenialsTotal != 2 || stats.PolicyDenials["denied_path"] != 1 || stats.PolicyDenials["gpu_pod_protected"] != 1 {
+			t.Fatalf("unexpected policy denials: total=%d map=%v", stats.PolicyDenialsTotal, stats.PolicyDenials)
+		}
+		if len(stats.Policies) != 2 || stats.Policies[0].PolicyName != "flux-fix" || stats.Policies[1].PolicyName != "ops-hygiene" {
+			t.Fatalf("unexpected policy summaries: %+v", stats.Policies)
+		}
+	})
+
+	t.Run("EventsReplayAndSingleInstanceDedupe", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		for _, id := range []string{"ev-run-a", "ev-run-b"} {
+			if err := st.CreateRun(ctx, &Run{
+				ID:         id,
+				Namespace:  "faber",
+				Name:       id,
+				PolicyName: "ops-hygiene",
+				RepoName:   "home-ops",
+				Phase:      "Running",
+			}); err != nil {
+				t.Fatalf("CreateRun %s: %v", id, err)
+			}
+		}
+
+		subCtx, cancelSub := context.WithCancel(ctx)
+		defer cancelSub()
+
+		chA, unsubA := st.Subscribe(subCtx, EventFilter{RunID: "ev-run-a"})
+		defer unsubA()
+		chAll, unsubAll := st.Subscribe(subCtx, EventFilter{PolicyName: "ops-hygiene"})
+		defer unsubAll()
+
+		ev1, err := st.Publish(ctx, RunEvent{
+			RunID:       "ev-run-a",
+			PolicyName:  "ops-hygiene",
+			Type:        "run.started",
+			PayloadJSON: `{"phase":"Running"}`,
+		})
+		if err != nil {
+			t.Fatalf("Publish ev1: %v", err)
+		}
+		ev2, err := st.Publish(ctx, RunEvent{
+			RunID:       "ev-run-b",
+			PolicyName:  "ops-hygiene",
+			Type:        EventRunWaitingApproval,
+			PayloadJSON: `{"phase":"WaitingApproval"}`,
+		})
+		if err != nil {
+			t.Fatalf("Publish ev2: %v", err)
+		}
+
+		select {
+		case got := <-chA:
+			if got.ID != ev1.ID || got.RunID != "ev-run-a" {
+				t.Fatalf("chA got %+v, want %+v", got, ev1)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for event on chA")
+		}
+
+		for _, want := range []int64{ev1.ID, ev2.ID} {
+			select {
+			case got := <-chAll:
+				if got.ID != want {
+					t.Fatalf("chAll got ID %d, want %d", got.ID, want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for event %d on chAll", want)
+			}
+		}
+
+		// Ensure a single store instance does NOT deliver duplicate events via LISTEN/NOTIFY echo.
+		select {
+		case dup := <-chA:
+			t.Fatalf("unexpected duplicate event delivered on single instance: %+v", dup)
+		case dup := <-chAll:
+			t.Fatalf("unexpected duplicate event delivered on single instance: %+v", dup)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		replayed, err := st.ListEvents(ctx, EventFilter{PolicyName: "ops-hygiene", AfterID: ev1.ID})
+		if err != nil {
+			t.Fatalf("ListEvents: %v", err)
+		}
+		if len(replayed) != 1 || replayed[0].ID != ev2.ID || replayed[0].Type != EventRunWaitingApproval {
+			t.Fatalf("replayed = %+v, want [%d]", replayed, ev2.ID)
+		}
+	})
+
+	t.Run("ConcurrentWorkload", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		const workers = 6
+		const stepsPerRun = 4
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers*4)
+
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				runID := fmt.Sprintf("conc-run-%d", idx)
+				if err := st.CreateRun(ctx, &Run{
+					ID:         runID,
+					Namespace:  "faber",
+					Name:       runID,
+					PolicyName: "ops-hygiene",
+					RepoName:   "home-ops",
+					Phase:      "Running",
+				}); err != nil {
+					errCh <- err
+					return
+				}
+				for s := 0; s < stepsPerRun; s++ {
+					if err := st.AppendStep(ctx, &RunStep{
+						RunID: runID,
+						Kind:  StepKindToolCall,
+						Name:  "k8s_get",
+					}); err != nil {
+						errCh <- err
+						return
+					}
+					if _, err := st.Publish(ctx, RunEvent{
+						RunID:       runID,
+						PolicyName:  "ops-hygiene",
+						Type:        "step.appended",
+						PayloadJSON: fmt.Sprintf(`{"idx":%d}`, s),
+					}); err != nil {
+						errCh <- err
+						return
+					}
+				}
+				if err := st.PutArtifact(ctx, &Artifact{
+					RunID:       runID,
+					Kind:        ArtifactKindToolStdout,
+					ContentType: "text/plain",
+					Body:        []byte(fmt.Sprintf("stdout for worker %d", idx)),
+				}); err != nil {
+					errCh <- err
+					return
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent store error: %v", err)
+		}
+
+		events, err := st.ListEvents(ctx, EventFilter{Limit: 100})
+		if err != nil {
+			t.Fatalf("ListEvents: %v", err)
+		}
+		if len(events) != workers*stepsPerRun {
+			t.Fatalf("persisted events = %d, want %d", len(events), workers*stepsPerRun)
+		}
+	})
+}
+
+func TestPostgresIdempotentMigrationsAndZstdStorage(t *testing.T) {
+	baseDSN := strings.TrimSpace(os.Getenv(testPostgresDSNEnv))
+	if baseDSN == "" {
+		t.Skipf("skipping PostgreSQL test: %s is unset", testPostgresDSNEnv)
+	}
+
+	ctx := context.Background()
+	dsn, _ := newIsolatedPostgresSchema(t, baseDSN)
+
+	st1, err := OpenPostgres(ctx, PostgresOptions{DSN: dsn})
+	if err != nil {
+		t.Fatalf("first OpenPostgres: %v", err)
+	}
+
+	if err := st1.CreateRun(ctx, &Run{
+		ID:         "pg-zstd-run",
+		Namespace:  "faber",
+		Name:       "pg-zstd-run",
+		PolicyName: "ops-hygiene",
+		RepoName:   "home-ops",
+		Phase:      "WaitingApproval",
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	rawDiff := bytes.Repeat([]byte("+memory: 512Mi\n-memory: 256Mi\n"), 400)
+	art := &Artifact{
+		ID:          "pg-zstd-art",
+		RunID:       "pg-zstd-run",
+		Kind:        ArtifactKindGitDiff,
+		ContentType: "text/x-diff",
+		Body:        rawDiff,
+	}
+	if err := st1.PutArtifact(ctx, art); err != nil {
+		t.Fatalf("PutArtifact: %v", err)
+	}
+	if err := st1.SaveCheckpoint(ctx, &Checkpoint{
+		RunID:           "pg-zstd-run",
+		PolicyNamespace: "faber",
+		PolicyName:      "ops-hygiene",
+		RepoName:        "home-ops",
+		CheckpointBlob:  rawDiff,
+	}); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+
+	var artLen, cpLen int
+	if err := st1.pool.QueryRow(ctx, `SELECT octet_length(body) FROM artifacts WHERE id = $1`, art.ID).Scan(&artLen); err != nil {
+		t.Fatalf("query artifact bytea length: %v", err)
+	}
+	if artLen >= len(rawDiff)/4 {
+		t.Fatalf("expected zstd-compressed artifact bytea < %d, got %d", len(rawDiff)/4, artLen)
+	}
+	if err := st1.pool.QueryRow(ctx, `SELECT octet_length(checkpoint_blob) FROM run_checkpoints WHERE run_id = $1`, "pg-zstd-run").Scan(&cpLen); err != nil {
+		t.Fatalf("query checkpoint bytea length: %v", err)
+	}
+	if cpLen >= len(rawDiff)/4 {
+		t.Fatalf("expected zstd-compressed checkpoint bytea < %d, got %d", len(rawDiff)/4, cpLen)
+	}
+
+	if err := st1.Close(); err != nil {
+		t.Fatalf("close st1: %v", err)
+	}
+
+	// Reopening the same schema must skip already-applied migrations cleanly.
+	st2, err := OpenPostgres(ctx, PostgresOptions{DSN: dsn})
+	if err != nil {
+		t.Fatalf("reopen OpenPostgres: %v", err)
+	}
+	defer func() {
+		if err := st2.Close(); err != nil {
+			t.Errorf("close st2: %v", err)
+		}
+	}()
+
+	gotArt, err := st2.GetArtifact(ctx, art.ID)
+	if err != nil {
+		t.Fatalf("GetArtifact after reopen: %v", err)
+	}
+	if !bytes.Equal(gotArt.Body, rawDiff) {
+		t.Fatalf("artifact body mismatch after reopen")
+	}
+	gotCP, err := st2.GetCheckpoint(ctx, "pg-zstd-run")
+	if err != nil {
+		t.Fatalf("GetCheckpoint after reopen: %v", err)
+	}
+	if !bytes.Equal(gotCP.CheckpointBlob, rawDiff) {
+		t.Fatalf("checkpoint blob mismatch after reopen")
+	}
+}
+
+func TestPostgresCrossReplicaListenNotify(t *testing.T) {
+	baseDSN := strings.TrimSpace(os.Getenv(testPostgresDSNEnv))
+	if baseDSN == "" {
+		t.Skipf("skipping PostgreSQL LISTEN/NOTIFY test: %s is unset", testPostgresDSNEnv)
+	}
+
+	ctx := context.Background()
+	dsn, _ := newIsolatedPostgresSchema(t, baseDSN)
+
+	replicaA, err := OpenPostgres(ctx, PostgresOptions{DSN: dsn})
+	if err != nil {
+		t.Fatalf("OpenPostgres replicaA: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := replicaA.Close(); err != nil {
+			t.Errorf("close replicaA: %v", err)
+		}
+	})
+
+	replicaB, err := OpenPostgres(ctx, PostgresOptions{DSN: dsn})
+	if err != nil {
+		t.Fatalf("OpenPostgres replicaB: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := replicaB.Close(); err != nil {
+			t.Errorf("close replicaB: %v", err)
+		}
+	})
+
+	runID := "ha-run-" + uuid.NewString()[:8]
+	if err := replicaA.CreateRun(ctx, &Run{
+		ID:         runID,
+		Namespace:  "faber",
+		Name:       runID,
+		PolicyName: "ha-policy",
+		RepoName:   "home-ops",
+		Phase:      "Running",
+	}); err != nil {
+		t.Fatalf("CreateRun on replicaA: %v", err)
+	}
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	chA, unsubA := replicaA.Subscribe(subCtx, EventFilter{RunID: runID})
+	defer unsubA()
+	chB, unsubB := replicaB.Subscribe(subCtx, EventFilter{RunID: runID})
+	defer unsubB()
+
+	// 1. Standard compact JSON NOTIFY payload fans out from replica A to replica B.
+	published, err := replicaA.Publish(ctx, RunEvent{
+		RunID:       runID,
+		PolicyName:  "ha-policy",
+		Type:        "run.started",
+		PayloadJSON: `{"replica":"A","phase":"Running"}`,
+	})
+	if err != nil {
+		t.Fatalf("replicaA.Publish: %v", err)
+	}
+
+	select {
+	case gotB := <-chB:
+		if gotB.ID != published.ID || gotB.RunID != runID || gotB.Type != "run.started" || gotB.PayloadJSON != published.PayloadJSON {
+			t.Fatalf("replicaB received %+v, want %+v", gotB, published)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for cross-replica LISTEN/NOTIFY event on replicaB")
+	}
+
+	// replicaA receives the event locally once, with no duplicate echo from NOTIFY.
+	select {
+	case gotA := <-chA:
+		if gotA.ID != published.ID {
+			t.Fatalf("replicaA received ID %d, want %d", gotA.ID, published.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for local event on replicaA")
+	}
+	select {
+	case dup := <-chA:
+		t.Fatalf("replicaA received duplicate event: %+v", dup)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 2. Large payload (> 8000 bytes) uses the ID-only pg_notify fallback and
+	// still delivers the full event payload to replica B.
+	largePayload := fmt.Sprintf(`{"blob":"%s"}`, strings.Repeat("x", 9000))
+	largeEvent, err := replicaA.Publish(ctx, RunEvent{
+		RunID:       runID,
+		PolicyName:  "ha-policy",
+		Type:        "step.large",
+		PayloadJSON: largePayload,
+	})
+	if err != nil {
+		t.Fatalf("replicaA.Publish large: %v", err)
+	}
+
+	select {
+	case gotB := <-chB:
+		if gotB.ID != largeEvent.ID || gotB.PayloadJSON != largePayload {
+			t.Fatalf("replicaB large event mismatch: id=%d len=%d want id=%d len=%d", gotB.ID, len(gotB.PayloadJSON), largeEvent.ID, len(largePayload))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for large cross-replica event on replicaB")
+	}
+	<-chA
+
+	// 3. Listener auto-reconnect: terminate all active LISTEN backends, then verify
+	// replica B automatically reconnects and receives subsequent events.
+	if _, err := replicaA.pool.Exec(ctx, `
+SELECT pg_terminate_backend(pid)
+FROM pg_stat_activity
+WHERE pid <> pg_backend_pid()
+  AND datname = current_database()
+  AND query LIKE 'LISTEN %'`); err != nil {
+		t.Fatalf("terminate listener backends: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var recovered bool
+	for time.Now().Before(deadline) {
+		ev, pubErr := replicaA.Publish(ctx, RunEvent{
+			RunID:       runID,
+			PolicyName:  "ha-policy",
+			Type:        "run.reconnected",
+			PayloadJSON: `{"after":"reconnect"}`,
+		})
+		if pubErr != nil {
+			t.Fatalf("Publish after listener drop: %v", pubErr)
+		}
+		<-chA
+
+		select {
+		case gotB := <-chB:
+			if gotB.ID == ev.ID && gotB.Type == "run.reconnected" {
+				recovered = true
+			}
+		case <-time.After(300 * time.Millisecond):
+		}
+		if recovered {
+			break
+		}
+	}
+	if !recovered {
+		t.Fatalf("replicaB listener did not recover after backend connection drop")
+	}
+}
+
+func TestOpenFactoryAndRedactDSN(t *testing.T) {
+	ctx := context.Background()
+
+	// Default driver is sqlite.
+	st, err := Open(ctx, Config{SQLitePath: filepath.Join(t.TempDir(), "factory.db")})
+	if err != nil {
+		t.Fatalf("Open default sqlite: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close default sqlite: %v", err)
+	}
+
+	// Unsupported driver fails clearly.
+	if _, err := Open(ctx, Config{Driver: "mysql"}); err == nil {
+		t.Fatalf("expected error for unsupported driver")
+	}
+
+	// Postgres without DSN fails clearly.
+	if _, err := Open(ctx, Config{Driver: DriverPostgres}); err == nil {
+		t.Fatalf("expected error for postgres without DSN")
+	}
+
+	cases := []struct {
+		name      string
+		in        string
+		wantSub   string
+		forbidSub string
+	}{
+		{
+			name:      "url with password",
+			in:        "postgres://faber:s3cr3t-pass@db.internal:5432/faber?sslmode=require",
+			wantSub:   "postgres://faber:REDACTED@db.internal:5432/faber?sslmode=require",
+			forbidSub: "s3cr3t-pass",
+		},
+		{
+			name:      "url with password query param",
+			in:        "postgresql://faber@db.internal:5432/faber?password=topsecret&sslmode=disable",
+			wantSub:   "password=REDACTED",
+			forbidSub: "topsecret",
+		},
+		{
+			name:    "url without password",
+			in:      "postgres://faber@db.internal:5432/faber?sslmode=disable",
+			wantSub: "postgres://faber@db.internal:5432/faber?sslmode=disable",
+		},
+		{
+			name:      "keyword value unquoted password",
+			in:        "host=127.0.0.1 port=5432 user=faber password=supersecret dbname=faber sslmode=disable",
+			wantSub:   "password=REDACTED",
+			forbidSub: "supersecret",
+		},
+		{
+			name:      "keyword value quoted password with spaces",
+			in:        "host=127.0.0.1 user=faber password='my secret pass' dbname=faber",
+			wantSub:   "password=REDACTED",
+			forbidSub: "my secret pass",
+		},
+		{
+			name:    "empty",
+			in:      "",
+			wantSub: "",
+		},
+		{
+			name:      "malformed fails closed",
+			in:        "not a valid dsn with secret123",
+			wantSub:   "<redacted>",
+			forbidSub: "secret123",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactDSN(tc.in)
+			if tc.wantSub != "" && !strings.Contains(got, tc.wantSub) {
+				t.Errorf("RedactDSN(%q) = %q, want substring %q", tc.in, got, tc.wantSub)
+			}
+			if tc.wantSub == "" && got != "" {
+				t.Errorf("RedactDSN(%q) = %q, want empty", tc.in, got)
+			}
+			if tc.forbidSub != "" && strings.Contains(got, tc.forbidSub) {
+				t.Errorf("RedactDSN leaked secret %q in %q", tc.forbidSub, got)
+			}
+		})
+	}
+}
+
+func newIsolatedPostgresSchema(t *testing.T, baseDSN string) (string, string) {
+	t.Helper()
+	ctx := context.Background()
+
+	pool, err := pgxpool.New(ctx, baseDSN)
+	if err != nil {
+		t.Fatalf("connect admin postgres pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	schema := "faber_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	if _, err := pool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("create isolated schema %s: %v", schema, err)
+	}
+	t.Cleanup(func() {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pool.Exec(dropCtx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
+			t.Errorf("drop isolated schema %s: %v", schema, err)
+		}
+	})
+
+	return withPostgresSearchPath(t, baseDSN, schema), schema
+}
+
+func withPostgresSearchPath(t *testing.T, baseDSN, schema string) string {
+	t.Helper()
+	trimmed := strings.TrimSpace(baseDSN)
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			t.Fatalf("parse postgres test DSN: %v", err)
+		}
+		q := u.Query()
+		q.Set("search_path", schema)
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	return trimmed + " search_path=" + schema
+}

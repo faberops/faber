@@ -1,0 +1,1533 @@
+package store
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/klauspost/compress/zstd"
+)
+
+//go:embed migrations_pg/*.sql
+var pgMigrationsFS embed.FS
+
+const (
+	// pgEventsChannel is the PostgreSQL LISTEN/NOTIFY channel used for
+	// cross-replica live SSE event fan-out.
+	pgEventsChannel = "faber_run_events"
+	// pgMigrationLockID is a fixed advisory lock key preventing concurrent HA
+	// replicas from racing while applying embedded schema migrations at startup.
+	pgMigrationLockID int64 = 732189401
+	// maxPGNotifyPayloadBytes keeps NOTIFY payloads safely under PostgreSQL's
+	// 8000-byte limit; oversized events fall back to an ID-only fetch notification.
+	maxPGNotifyPayloadBytes = 7500
+
+	pgListenInitialBackoff = 200 * time.Millisecond
+	pgListenMaxBackoff     = 10 * time.Second
+)
+
+// PostgresOptions configures the PostgreSQL pgx/v5 HA store driver.
+type PostgresOptions struct {
+	// DSN is a PostgreSQL connection URL or libpq keyword/value string.
+	DSN string
+	// MaxConns optionally limits the pgxpool maximum connections.
+	MaxConns int32
+	// MinConns optionally sets the pgxpool minimum connections.
+	MinConns int32
+	// Logger receives operational logs such as LISTEN/NOTIFY reconnect warnings.
+	Logger *slog.Logger
+}
+
+type pgNotifyPayload struct {
+	Origin string    `json:"o"`
+	Event  *RunEvent `json:"e,omitempty"`
+	ID     int64     `json:"id,omitempty"`
+}
+
+// PostgresStore implements Store on PostgreSQL via pgxpool with embedded SQL
+// migrations, zstd-compressed BYTEA blobs and cross-replica SSE fan-out over
+// PostgreSQL LISTEN/NOTIFY.
+type PostgresStore struct {
+	pool       *pgxpool.Pool
+	encoder    *zstd.Encoder
+	decoder    *zstd.Decoder
+	hub        *MemoryEventBus
+	instanceID string
+	logger     *slog.Logger
+
+	listenCancel context.CancelFunc
+	listenWG     sync.WaitGroup
+	closeOnce    sync.Once
+	closeErr     error
+}
+
+var _ Store = (*PostgresStore)(nil)
+
+// OpenPostgres connects to PostgreSQL, applies embedded SQL migrations under an
+// advisory lock, establishes the LISTEN/NOTIFY event subscriber and returns a
+// ready-to-use PostgresStore.
+func OpenPostgres(ctx context.Context, opts PostgresOptions) (*PostgresStore, error) {
+	if strings.TrimSpace(opts.DSN) == "" {
+		return nil, errors.New("store: postgres DSN is required")
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	poolCfg, err := pgxpool.ParseConfig(opts.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("store: parse postgres config (%s): %w", RedactDSN(opts.DSN), err)
+	}
+	if opts.MaxConns > 0 {
+		poolCfg.MaxConns = opts.MaxConns
+	}
+	if opts.MinConns > 0 {
+		poolCfg.MinConns = opts.MinConns
+	}
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return nil, fmt.Errorf("store: create postgres pool: %w", err)
+	}
+
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("store: ping postgres: %w", err)
+	}
+
+	if err := runPostgresMigrations(ctx, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
+
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("store: create zstd encoder: %w", err)
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		pool.Close()
+		return nil, errors.Join(fmt.Errorf("store: create zstd decoder: %w", err), enc.Close())
+	}
+
+	listenConn, err := dialPGListener(ctx, pool.Config().ConnConfig)
+	if err != nil {
+		dec.Close()
+		pool.Close()
+		return nil, errors.Join(fmt.Errorf("store: start postgres event listener: %w", err), enc.Close())
+	}
+
+	listenCtx, listenCancel := context.WithCancel(context.WithoutCancel(ctx))
+	st := &PostgresStore{
+		pool:         pool,
+		encoder:      enc,
+		decoder:      dec,
+		hub:          NewMemoryEventBus(),
+		instanceID:   uuid.NewString(),
+		logger:       logger,
+		listenCancel: listenCancel,
+	}
+
+	st.listenWG.Add(1)
+	go st.listenLoop(listenCtx, listenConn)
+
+	return st, nil
+}
+
+func dialPGListener(ctx context.Context, baseCfg *pgx.ConnConfig) (*pgx.Conn, error) {
+	conn, err := pgx.ConnectConfig(ctx, baseCfg.Copy())
+	if err != nil {
+		return nil, fmt.Errorf("connect listener: %w", err)
+	}
+	if _, err := conn.Exec(ctx, "LISTEN "+pgEventsChannel); err != nil {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		return nil, errors.Join(fmt.Errorf("listen %s: %w", pgEventsChannel, err), conn.Close(closeCtx))
+	}
+	return conn, nil
+}
+
+func runPostgresMigrations(ctx context.Context, pool *pgxpool.Pool) (err error) {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("store: acquire migration connection: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, pgMigrationLockID); err != nil {
+		return fmt.Errorf("store: acquire postgres migration lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, unlockErr := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, pgMigrationLockID); unlockErr != nil {
+			err = errors.Join(err, fmt.Errorf("store: release postgres migration lock: %w", unlockErr))
+		}
+	}()
+
+	const createTable = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+	version    INTEGER PRIMARY KEY,
+	name       TEXT NOT NULL,
+	applied_at TIMESTAMPTZ NOT NULL
+)`
+	if _, err := conn.Exec(ctx, createTable); err != nil {
+		return fmt.Errorf("store: ensure postgres schema_migrations: %w", err)
+	}
+
+	entries, err := fs.ReadDir(pgMigrationsFS, "migrations_pg")
+	if err != nil {
+		return fmt.Errorf("store: read embedded postgres migrations: %w", err)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		version, err := parseMigrationVersion(entry.Name())
+		if err != nil {
+			return err
+		}
+
+		var exists int
+		err = conn.QueryRow(ctx, `SELECT 1 FROM schema_migrations WHERE version = $1`, version).Scan(&exists)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("store: check postgres migration %d: %w", version, err)
+		}
+
+		sqlBytes, err := pgMigrationsFS.ReadFile("migrations_pg/" + entry.Name())
+		if err != nil {
+			return fmt.Errorf("store: read postgres migration %s: %w", entry.Name(), err)
+		}
+
+		tx, err := conn.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("store: begin postgres migration %d: %w", version, err)
+		}
+		if _, err := tx.Exec(ctx, string(sqlBytes)); err != nil {
+			return errors.Join(fmt.Errorf("store: apply postgres migration %s: %w", entry.Name(), err), rollbackPG(ctx, tx))
+		}
+		if _, err := tx.Exec(
+			ctx,
+			`INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)`,
+			version,
+			entry.Name(),
+			time.Now().UTC(),
+		); err != nil {
+			return errors.Join(fmt.Errorf("store: record postgres migration %s: %w", entry.Name(), err), rollbackPG(ctx, tx))
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("store: commit postgres migration %s: %w", entry.Name(), err)
+		}
+	}
+	return nil
+}
+
+func rollbackPG(ctx context.Context, tx pgx.Tx) error {
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := tx.Rollback(rbCtx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		return err
+	}
+	return nil
+}
+
+// Ping verifies PostgreSQL connectivity.
+func (s *PostgresStore) Ping(ctx context.Context) error {
+	return s.pool.Ping(ctx)
+}
+
+// Close stops the background LISTEN/NOTIFY listener, closes live SSE
+// subscriptions, releases zstd codecs and closes the PostgreSQL pool.
+func (s *PostgresStore) Close() error {
+	s.closeOnce.Do(func() {
+		s.listenCancel()
+		s.listenWG.Wait()
+		s.hub.Close()
+		if s.decoder != nil {
+			s.decoder.Close()
+		}
+		var encErr error
+		if s.encoder != nil {
+			encErr = s.encoder.Close()
+		}
+		if s.pool != nil {
+			s.pool.Close()
+		}
+		s.closeErr = encErr
+	})
+	return s.closeErr
+}
+
+// CreateRun inserts a new run record. Missing ID, StartedAt and UpdatedAt fields
+// are populated automatically.
+func (s *PostgresStore) CreateRun(ctx context.Context, run *Run) error {
+	if run == nil {
+		return errors.New("store: run is nil")
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if run.ID == "" {
+		run.ID = uuid.NewString()
+	}
+	if run.StartedAt.IsZero() {
+		run.StartedAt = now
+	} else {
+		run.StartedAt = run.StartedAt.UTC()
+	}
+	if run.UpdatedAt.IsZero() {
+		run.UpdatedAt = now
+	} else {
+		run.UpdatedAt = run.UpdatedAt.UTC()
+	}
+
+	const q = `
+INSERT INTO runs (
+	id, namespace, name, policy_name, repo_name, dedupe_key, target_path, root_cause,
+	trigger_source, phase, tier, dry_run, input_json, output_json,
+	model_primary, model_verifier, steps,
+	input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd,
+	pr_url, pr_number, pr_branch, pr_commit_sha, pr_verified, pr_state,
+	lesson, suggested_rule, error, started_at, finished_at, updated_at
+) VALUES (
+	$1, $2, $3, $4, $5, $6, $7, $8,
+	$9, $10, $11, $12, $13, $14,
+	$15, $16, $17,
+	$18, $19, $20, $21, $22,
+	$23, $24, $25, $26, $27, $28,
+	$29, $30, $31, $32, $33, $34
+)`
+	_, err := s.pool.Exec(ctx, q,
+		run.ID, run.Namespace, run.Name, run.PolicyName, run.RepoName, run.DedupeKey, run.TargetPath, run.RootCause,
+		run.TriggerSource, run.Phase, run.Tier, run.DryRun, run.InputJSON, run.OutputJSON,
+		run.ModelPrimary, run.ModelVerifier, run.Steps,
+		run.InputTokens, run.CachedTokens, run.OutputTokens, run.ReasoningTokens, run.CostUSD,
+		run.PRURL, run.PRNumber, run.PRBranch, run.PRCommitSHA, run.PRVerified, run.PRState,
+		run.Lesson, run.SuggestedRule, run.Error, run.StartedAt, nullTimeUTC(run.FinishedAt), run.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("store: create run %q: %w", run.ID, err)
+	}
+	return nil
+}
+
+// UpdateRun updates mutable fields on an existing run record.
+func (s *PostgresStore) UpdateRun(ctx context.Context, run *Run) error {
+	if run == nil || run.ID == "" {
+		return errors.New("store: run id is required")
+	}
+	run.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+
+	const q = `
+UPDATE runs SET
+	dedupe_key = $1,
+	target_path = $2,
+	root_cause = $3,
+	phase = $4,
+	tier = $5,
+	dry_run = $6,
+	input_json = $7,
+	output_json = $8,
+	model_primary = $9,
+	model_verifier = $10,
+	steps = $11,
+	input_tokens = $12,
+	cached_tokens = $13,
+	output_tokens = $14,
+	reasoning_tokens = $15,
+	cost_usd = $16,
+	pr_url = $17,
+	pr_number = $18,
+	pr_branch = $19,
+	pr_commit_sha = $20,
+	pr_verified = $21,
+	pr_state = $22,
+	lesson = $23,
+	suggested_rule = $24,
+	error = $25,
+	finished_at = $26,
+	updated_at = $27
+WHERE id = $28`
+	tag, err := s.pool.Exec(ctx, q,
+		run.DedupeKey,
+		run.TargetPath,
+		run.RootCause,
+		run.Phase,
+		run.Tier,
+		run.DryRun,
+		run.InputJSON,
+		run.OutputJSON,
+		run.ModelPrimary,
+		run.ModelVerifier,
+		run.Steps,
+		run.InputTokens,
+		run.CachedTokens,
+		run.OutputTokens,
+		run.ReasoningTokens,
+		run.CostUSD,
+		run.PRURL,
+		run.PRNumber,
+		run.PRBranch,
+		run.PRCommitSHA,
+		run.PRVerified,
+		run.PRState,
+		run.Lesson,
+		run.SuggestedRule,
+		run.Error,
+		nullTimeUTC(run.FinishedAt),
+		run.UpdatedAt,
+		run.ID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: update run %q: %w", run.ID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// GetRun retrieves a single run by ID.
+func (s *PostgresStore) GetRun(ctx context.Context, id string) (*Run, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+runSelectColumns+` FROM runs WHERE id = $1`, id)
+	run, err := scanPGRun(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get run %q: %w", id, err)
+	}
+	return run, nil
+}
+
+// GetRunByNamespacedName retrieves a single run by Kubernetes namespace and name.
+func (s *PostgresStore) GetRunByNamespacedName(ctx context.Context, namespace, name string) (*Run, error) {
+	row := s.pool.QueryRow(
+		ctx,
+		`SELECT `+runSelectColumns+` FROM runs WHERE namespace = $1 AND name = $2`,
+		namespace,
+		name,
+	)
+	run, err := scanPGRun(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get run %s/%s: %w", namespace, name, err)
+	}
+	return run, nil
+}
+
+// ListRuns returns runs ordered by newest started_at first, matching filter.
+func (s *PostgresStore) ListRuns(ctx context.Context, filter RunFilter) ([]Run, error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	addClause := func(col string, val any) {
+		args = append(args, val)
+		clauses = append(clauses, fmt.Sprintf("%s $%d", col, len(args)))
+	}
+
+	if filter.PolicyName != "" {
+		addClause("policy_name =", filter.PolicyName)
+	}
+	if filter.Phase != "" {
+		addClause("phase =", filter.Phase)
+	}
+	if filter.DedupeKey != "" {
+		addClause("dedupe_key =", filter.DedupeKey)
+	}
+	if filter.PRState != "" {
+		addClause("pr_state =", filter.PRState)
+	}
+	if filter.Tier != nil {
+		addClause("tier =", *filter.Tier)
+	}
+	if filter.Since != nil {
+		addClause("started_at >=", filter.Since.UTC())
+	}
+
+	var b strings.Builder
+	b.WriteString("SELECT ")
+	b.WriteString(runSelectColumns)
+	b.WriteString(" FROM runs")
+	if len(clauses) > 0 {
+		b.WriteString(" WHERE ")
+		b.WriteString(strings.Join(clauses, " AND "))
+	}
+	b.WriteString(" ORDER BY started_at DESC, id DESC")
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	args = append(args, limit)
+	fmt.Fprintf(&b, " LIMIT $%d", len(args))
+	if filter.Offset > 0 {
+		args = append(args, filter.Offset)
+		fmt.Fprintf(&b, " OFFSET $%d", len(args))
+	}
+
+	rows, err := s.pool.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list runs: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Run
+	for rows.Next() {
+		run, scanErr := scanPGRun(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("store: scan run: %w", scanErr)
+		}
+		out = append(out, *run)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate runs: %w", iterErr)
+	}
+	return out, nil
+}
+
+// ListRecentByDedupeKey returns the last N completed runs for a given policy and
+// dedupe key, ordered newest first, for deterministic layer 3 context injection.
+func (s *PostgresStore) ListRecentByDedupeKey(ctx context.Context, policyName, dedupeKey string, limit int) ([]RunHistoryRecord, error) {
+	if policyName == "" || dedupeKey == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+
+	const q = `
+SELECT
+	id, policy_name, dedupe_key, target_path, phase, root_cause,
+	pr_number, pr_state, lesson, suggested_rule, finished_at
+FROM runs
+WHERE policy_name = $1
+  AND dedupe_key = $2
+  AND finished_at IS NOT NULL
+ORDER BY finished_at DESC, id DESC
+LIMIT $3`
+
+	rows, err := s.pool.Query(ctx, q, policyName, dedupeKey, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list recent runs for %s/%s: %w", policyName, dedupeKey, err)
+	}
+	defer rows.Close()
+
+	var out []RunHistoryRecord
+	for rows.Next() {
+		var (
+			rec        RunHistoryRecord
+			finishedAt time.Time
+		)
+		if scanErr := rows.Scan(
+			&rec.RunID,
+			&rec.PolicyName,
+			&rec.DedupeKey,
+			&rec.TargetPath,
+			&rec.Phase,
+			&rec.RootCause,
+			&rec.PRNumber,
+			&rec.PRState,
+			&rec.Lesson,
+			&rec.SuggestedRule,
+			&finishedAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan run history: %w", scanErr)
+		}
+		rec.FinishedAt = finishedAt.UTC()
+		out = append(out, rec)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate run history: %w", iterErr)
+	}
+	return out, nil
+}
+
+// AppendStep appends one chronological step to run_steps.
+func (s *PostgresStore) AppendStep(ctx context.Context, step *RunStep) (err error) {
+	if step == nil || step.RunID == "" {
+		return errors.New("store: step run_id is required")
+	}
+	if step.ID == "" {
+		step.ID = uuid.NewString()
+	}
+	if step.CreatedAt.IsZero() {
+		step.CreatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	} else {
+		step.CreatedAt = step.CreatedAt.UTC()
+	}
+
+	const insertQ = `
+INSERT INTO run_steps (
+	id, run_id, seq, kind, model, name, payload_json, truncated, raw_blob_id,
+	duration_ms, input_tokens, cached_tokens, output_tokens, cost_usd, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`
+
+	if step.Seq > 0 {
+		_, err = s.pool.Exec(ctx, insertQ,
+			step.ID, step.RunID, step.Seq, string(step.Kind), step.Model, step.Name,
+			step.PayloadJSON, step.Truncated, step.RawBlobID,
+			step.DurationMs, step.InputTokens, step.CachedTokens, step.OutputTokens,
+			step.CostUSD, step.CreatedAt,
+		)
+		if err != nil {
+			return fmt.Errorf("store: append step for run %q: %w", step.RunID, err)
+		}
+		return nil
+	}
+
+	// Auto-allocate monotonic sequence per run inside a transaction using a
+	// row-level lock on the parent run so concurrent appends never collide.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin append step for run %q: %w", step.RunID, err)
+	}
+	defer func() {
+		if rbErr := rollbackPG(ctx, tx); rbErr != nil {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	var lockedID string
+	if lockErr := tx.QueryRow(ctx, `SELECT id FROM runs WHERE id = $1 FOR UPDATE`, step.RunID).Scan(&lockedID); lockErr != nil && !errors.Is(lockErr, pgx.ErrNoRows) {
+		return fmt.Errorf("store: lock run %q for step seq: %w", step.RunID, lockErr)
+	}
+
+	var nextSeq int
+	if seqErr := tx.QueryRow(ctx, `SELECT COALESCE(MAX(seq), 0) + 1 FROM run_steps WHERE run_id = $1`, step.RunID).Scan(&nextSeq); seqErr != nil {
+		return fmt.Errorf("store: allocate next step seq for run %q: %w", step.RunID, seqErr)
+	}
+	step.Seq = nextSeq
+
+	if _, execErr := tx.Exec(ctx, insertQ,
+		step.ID, step.RunID, step.Seq, string(step.Kind), step.Model, step.Name,
+		step.PayloadJSON, step.Truncated, step.RawBlobID,
+		step.DurationMs, step.InputTokens, step.CachedTokens, step.OutputTokens,
+		step.CostUSD, step.CreatedAt,
+	); execErr != nil {
+		return fmt.Errorf("store: append step for run %q: %w", step.RunID, execErr)
+	}
+	if commitErr := tx.Commit(ctx); commitErr != nil {
+		return fmt.Errorf("store: commit step for run %q: %w", step.RunID, commitErr)
+	}
+	return nil
+}
+
+// ListSteps returns all steps for a run in sequence order.
+func (s *PostgresStore) ListSteps(ctx context.Context, runID string) ([]RunStep, error) {
+	const q = `
+SELECT
+	id, run_id, seq, kind, model, name, payload_json, truncated, raw_blob_id,
+	duration_ms, input_tokens, cached_tokens, output_tokens, cost_usd, created_at
+FROM run_steps
+WHERE run_id = $1
+ORDER BY seq ASC, id ASC`
+	rows, err := s.pool.Query(ctx, q, runID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list steps for run %q: %w", runID, err)
+	}
+	defer rows.Close()
+
+	var out []RunStep
+	for rows.Next() {
+		var (
+			st        RunStep
+			kind      string
+			createdAt time.Time
+		)
+		if scanErr := rows.Scan(
+			&st.ID, &st.RunID, &st.Seq, &kind, &st.Model, &st.Name, &st.PayloadJSON,
+			&st.Truncated, &st.RawBlobID, &st.DurationMs, &st.InputTokens, &st.CachedTokens,
+			&st.OutputTokens, &st.CostUSD, &createdAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan step: %w", scanErr)
+		}
+		st.Kind = StepKind(kind)
+		st.CreatedAt = createdAt.UTC()
+		out = append(out, st)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate steps: %w", iterErr)
+	}
+	return out, nil
+}
+
+// PutArtifact compresses artifact.Body using zstd and stores it in artifacts.
+func (s *PostgresStore) PutArtifact(ctx context.Context, artifact *Artifact) error {
+	if artifact == nil || artifact.RunID == "" {
+		return errors.New("store: artifact run_id is required")
+	}
+	if artifact.ID == "" {
+		artifact.ID = uuid.NewString()
+	}
+	if artifact.ContentType == "" {
+		artifact.ContentType = "application/octet-stream"
+	}
+	if artifact.CreatedAt.IsZero() {
+		artifact.CreatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	} else {
+		artifact.CreatedAt = artifact.CreatedAt.UTC()
+	}
+	artifact.SizeBytes = int64(len(artifact.Body))
+	compressed := s.encoder.EncodeAll(artifact.Body, nil)
+
+	const q = `
+INSERT INTO artifacts (id, run_id, kind, content_type, size_bytes, body, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7)`
+	_, err := s.pool.Exec(ctx, q,
+		artifact.ID, artifact.RunID, string(artifact.Kind), artifact.ContentType,
+		artifact.SizeBytes, compressed, artifact.CreatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("store: put artifact %q: %w", artifact.ID, err)
+	}
+	return nil
+}
+
+// GetArtifact loads and zstd-decompresses an artifact by ID.
+func (s *PostgresStore) GetArtifact(ctx context.Context, id string) (*Artifact, error) {
+	const q = `
+SELECT id, run_id, kind, content_type, size_bytes, body, created_at
+FROM artifacts
+WHERE id = $1`
+	var (
+		art        Artifact
+		kind       string
+		compressed []byte
+		createdAt  time.Time
+	)
+	err := s.pool.QueryRow(ctx, q, id).Scan(
+		&art.ID, &art.RunID, &kind, &art.ContentType, &art.SizeBytes, &compressed, &createdAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get artifact %q: %w", id, err)
+	}
+	decoded, err := s.decoder.DecodeAll(compressed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("store: decompress artifact %q: %w", id, err)
+	}
+	art.Kind = ArtifactKind(kind)
+	art.Body = decoded
+	art.CreatedAt = createdAt.UTC()
+	return &art, nil
+}
+
+// ListArtifacts returns metadata for all artifacts attached to a run without
+// decompressing their payloads.
+func (s *PostgresStore) ListArtifacts(ctx context.Context, runID string) ([]ArtifactMeta, error) {
+	const q = `
+SELECT id, run_id, kind, content_type, size_bytes, created_at
+FROM artifacts
+WHERE run_id = $1
+ORDER BY created_at ASC, id ASC`
+	rows, err := s.pool.Query(ctx, q, runID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list artifacts for run %q: %w", runID, err)
+	}
+	defer rows.Close()
+
+	var out []ArtifactMeta
+	for rows.Next() {
+		var (
+			meta      ArtifactMeta
+			kind      string
+			createdAt time.Time
+		)
+		if scanErr := rows.Scan(
+			&meta.ID, &meta.RunID, &kind, &meta.ContentType, &meta.SizeBytes, &createdAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan artifact meta: %w", scanErr)
+		}
+		meta.Kind = ArtifactKind(kind)
+		meta.CreatedAt = createdAt.UTC()
+		out = append(out, meta)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate artifacts: %w", iterErr)
+	}
+	return out, nil
+}
+
+// SaveCheckpoint compresses cp.CheckpointBlob using zstd and stores a checkpoint row.
+func (s *PostgresStore) SaveCheckpoint(ctx context.Context, cp *Checkpoint) error {
+	if cp == nil || cp.RunID == "" {
+		return errors.New("store: checkpoint run_id is required")
+	}
+	if cp.PolicyName == "" {
+		return errors.New("store: checkpoint policy_name is required")
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if cp.Decision == "" {
+		cp.Decision = ApprovalDecisionPending
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = now
+	} else {
+		cp.CreatedAt = cp.CreatedAt.UTC()
+	}
+	if cp.UpdatedAt.IsZero() {
+		cp.UpdatedAt = now
+	} else {
+		cp.UpdatedAt = cp.UpdatedAt.UTC()
+	}
+	if cp.ExpiresAt.IsZero() {
+		cp.ExpiresAt = now.Add(24 * time.Hour)
+	} else {
+		cp.ExpiresAt = cp.ExpiresAt.UTC()
+	}
+	compressed := s.encoder.EncodeAll(cp.CheckpointBlob, nil)
+
+	const q = `
+INSERT INTO run_checkpoints (
+	run_id, policy_namespace, policy_name, repo_name, checkpoint_blob,
+	decision, decided_by, decided_at, comment, expires_at, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
+	_, err := s.pool.Exec(ctx, q,
+		cp.RunID, cp.PolicyNamespace, cp.PolicyName, cp.RepoName, compressed,
+		string(cp.Decision), cp.DecidedBy, nullTimeUTC(cp.DecidedAt),
+		cp.Comment, cp.ExpiresAt, cp.CreatedAt, cp.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("store: save checkpoint %q: %w", cp.RunID, err)
+	}
+	return nil
+}
+
+// GetCheckpoint loads and zstd-decompresses a checkpoint by run ID.
+func (s *PostgresStore) GetCheckpoint(ctx context.Context, runID string) (*Checkpoint, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+checkpointSelectColumns+` FROM run_checkpoints WHERE run_id = $1`, runID)
+	cp, err := s.scanPGCheckpoint(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get checkpoint %q: %w", runID, err)
+	}
+	return cp, nil
+}
+
+// DecideCheckpoint atomically transitions a checkpoint from pending to approved,
+// rejected or expired. Returns ErrNotFound if missing and ErrConflict if already decided.
+func (s *PostgresStore) DecideCheckpoint(
+	ctx context.Context,
+	runID string,
+	decision ApprovalDecision,
+	actor, comment string,
+	decidedAt time.Time,
+) (*Checkpoint, error) {
+	if runID == "" {
+		return nil, errors.New("store: checkpoint run_id is required")
+	}
+	switch decision {
+	case ApprovalDecisionApproved, ApprovalDecisionRejected, ApprovalDecisionExpired:
+	default:
+		return nil, fmt.Errorf("store: invalid checkpoint decision %q", decision)
+	}
+	if decidedAt.IsZero() {
+		decidedAt = time.Now().UTC().Truncate(time.Microsecond)
+	} else {
+		decidedAt = decidedAt.UTC()
+	}
+
+	const updateQ = `
+UPDATE run_checkpoints
+SET decision = $1, decided_by = $2, decided_at = $3, comment = $4, updated_at = $5
+WHERE run_id = $6 AND decision = $7
+RETURNING ` + checkpointSelectColumns
+
+	cp, err := s.scanPGCheckpoint(s.pool.QueryRow(ctx, updateQ,
+		string(decision), actor, decidedAt, comment, decidedAt,
+		runID, string(ApprovalDecisionPending),
+	))
+	if err == nil {
+		return cp, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("store: decide checkpoint %q: %w", runID, err)
+	}
+
+	var exists int
+	checkErr := s.pool.QueryRow(ctx, `SELECT 1 FROM run_checkpoints WHERE run_id = $1`, runID).Scan(&exists)
+	if errors.Is(checkErr, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if checkErr != nil {
+		return nil, fmt.Errorf("store: check checkpoint existence %q: %w", runID, checkErr)
+	}
+	return nil, ErrConflict
+}
+
+// ListPendingApprovals returns all pending checkpoints, optionally filtered by policyName,
+// ordered by soonest expires_at first.
+func (s *PostgresStore) ListPendingApprovals(ctx context.Context, policyName string) ([]Checkpoint, error) {
+	var (
+		q    string
+		args []any
+	)
+	if strings.TrimSpace(policyName) != "" {
+		q = `SELECT ` + checkpointSelectColumns + ` FROM run_checkpoints WHERE decision = $1 AND policy_name = $2 ORDER BY expires_at ASC, created_at ASC, run_id ASC`
+		args = []any{string(ApprovalDecisionPending), policyName}
+	} else {
+		q = `SELECT ` + checkpointSelectColumns + ` FROM run_checkpoints WHERE decision = $1 ORDER BY expires_at ASC, created_at ASC, run_id ASC`
+		args = []any{string(ApprovalDecisionPending)}
+	}
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list pending approvals: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Checkpoint
+	for rows.Next() {
+		cp, scanErr := s.scanPGCheckpoint(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("store: scan pending checkpoint: %w", scanErr)
+		}
+		out = append(out, *cp)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate pending checkpoints: %w", iterErr)
+	}
+	return out, nil
+}
+
+// ExpirePendingCheckpoints atomically transitions all pending checkpoints whose
+// expires_at <= now to expired and returns the newly expired checkpoints.
+func (s *PostgresStore) ExpirePendingCheckpoints(ctx context.Context, now time.Time) ([]Checkpoint, error) {
+	if now.IsZero() {
+		now = time.Now().UTC().Truncate(time.Microsecond)
+	} else {
+		now = now.UTC()
+	}
+
+	const expireComment = "approval timed out without human decision"
+	const q = `
+UPDATE run_checkpoints
+SET decision = $1, decided_by = $2, decided_at = $3, comment = $4, updated_at = $5
+WHERE run_id IN (
+	SELECT run_id
+	FROM run_checkpoints
+	WHERE decision = $6 AND expires_at <= $7
+	ORDER BY expires_at ASC, run_id ASC
+	FOR UPDATE SKIP LOCKED
+)
+RETURNING ` + checkpointSelectColumns
+
+	rows, err := s.pool.Query(ctx, q,
+		string(ApprovalDecisionExpired), "system", now, expireComment, now,
+		string(ApprovalDecisionPending), now,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: expire pending checkpoints: %w", err)
+	}
+	defer rows.Close()
+
+	expired := make([]Checkpoint, 0)
+	for rows.Next() {
+		cp, scanErr := s.scanPGCheckpoint(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("store: scan expired checkpoint: %w", scanErr)
+		}
+		expired = append(expired, *cp)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate expired checkpoints: %w", iterErr)
+	}
+
+	sort.Slice(expired, func(i, j int) bool {
+		if !expired[i].ExpiresAt.Equal(expired[j].ExpiresAt) {
+			return expired[i].ExpiresAt.Before(expired[j].ExpiresAt)
+		}
+		return expired[i].RunID < expired[j].RunID
+	})
+	return expired, nil
+}
+
+func (s *PostgresStore) scanPGCheckpoint(row rowScanner) (*Checkpoint, error) {
+	var (
+		cp         Checkpoint
+		compressed []byte
+		decision   string
+		decidedAt  *time.Time
+		expiresAt  time.Time
+		createdAt  time.Time
+		updatedAt  time.Time
+	)
+	err := row.Scan(
+		&cp.RunID, &cp.PolicyNamespace, &cp.PolicyName, &cp.RepoName, &compressed,
+		&decision, &cp.DecidedBy, &decidedAt, &cp.Comment, &expiresAt, &createdAt, &updatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := s.decoder.DecodeAll(compressed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("decompress checkpoint %q: %w", cp.RunID, err)
+	}
+	cp.CheckpointBlob = decoded
+	cp.Decision = ApprovalDecision(decision)
+	if decidedAt != nil {
+		t := decidedAt.UTC()
+		cp.DecidedAt = &t
+	}
+	cp.ExpiresAt = expiresAt.UTC()
+	cp.CreatedAt = createdAt.UTC()
+	cp.UpdatedAt = updatedAt.UTC()
+	return &cp, nil
+}
+
+// Publish appends event to run_events, notifies peer replicas over PostgreSQL
+// LISTEN/NOTIFY, and fans out the event immediately to local live subscribers.
+func (s *PostgresStore) Publish(ctx context.Context, event RunEvent) (out RunEvent, err error) {
+	if event.RunID == "" {
+		return RunEvent{}, errors.New("store: event run_id is required")
+	}
+	if event.Type == "" {
+		return RunEvent{}, errors.New("store: event type is required")
+	}
+	if event.PayloadJSON == "" {
+		event.PayloadJSON = "{}"
+	}
+	if event.CreatedAt.IsZero() {
+		event.CreatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	} else {
+		event.CreatedAt = event.CreatedAt.UTC()
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return RunEvent{}, fmt.Errorf("store: begin publish event for run %q: %w", event.RunID, err)
+	}
+	defer func() {
+		if rbErr := rollbackPG(ctx, tx); rbErr != nil {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	const insertQ = `
+INSERT INTO run_events (run_id, policy_name, type, payload_json, created_at)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING id`
+	if err := tx.QueryRow(ctx, insertQ,
+		event.RunID, event.PolicyName, event.Type, event.PayloadJSON, event.CreatedAt,
+	).Scan(&event.ID); err != nil {
+		return RunEvent{}, fmt.Errorf("store: publish event for run %q: %w", event.RunID, err)
+	}
+
+	notifyBytes, err := json.Marshal(pgNotifyPayload{
+		Origin: s.instanceID,
+		Event:  &event,
+	})
+	if err != nil {
+		return RunEvent{}, fmt.Errorf("store: marshal notify payload: %w", err)
+	}
+	if len(notifyBytes) > maxPGNotifyPayloadBytes {
+		notifyBytes, err = json.Marshal(pgNotifyPayload{
+			Origin: s.instanceID,
+			ID:     event.ID,
+		})
+		if err != nil {
+			return RunEvent{}, fmt.Errorf("store: marshal compact notify payload: %w", err)
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, pgEventsChannel, string(notifyBytes)); err != nil {
+		return RunEvent{}, fmt.Errorf("store: pg_notify event %d: %w", event.ID, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return RunEvent{}, fmt.Errorf("store: commit publish event %d: %w", event.ID, err)
+	}
+
+	s.hub.Broadcast(event)
+	return event, nil
+}
+
+// ListEvents returns persisted events matching filter in ascending ID order.
+func (s *PostgresStore) ListEvents(ctx context.Context, filter EventFilter) ([]RunEvent, error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	if filter.RunID != "" {
+		args = append(args, filter.RunID)
+		clauses = append(clauses, fmt.Sprintf("run_id = $%d", len(args)))
+	}
+	if filter.PolicyName != "" {
+		args = append(args, filter.PolicyName)
+		clauses = append(clauses, fmt.Sprintf("policy_name = $%d", len(args)))
+	}
+	if filter.AfterID > 0 {
+		args = append(args, filter.AfterID)
+		clauses = append(clauses, fmt.Sprintf("id > $%d", len(args)))
+	}
+
+	var b strings.Builder
+	b.WriteString("SELECT id, run_id, policy_name, type, payload_json, created_at FROM run_events")
+	if len(clauses) > 0 {
+		b.WriteString(" WHERE ")
+		b.WriteString(strings.Join(clauses, " AND "))
+	}
+	b.WriteString(" ORDER BY id ASC")
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	args = append(args, limit)
+	fmt.Fprintf(&b, " LIMIT $%d", len(args))
+
+	rows, err := s.pool.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list events: %w", err)
+	}
+	defer rows.Close()
+
+	var out []RunEvent
+	for rows.Next() {
+		var (
+			ev        RunEvent
+			createdAt time.Time
+		)
+		if scanErr := rows.Scan(&ev.ID, &ev.RunID, &ev.PolicyName, &ev.Type, &ev.PayloadJSON, &createdAt); scanErr != nil {
+			return nil, fmt.Errorf("store: scan event: %w", scanErr)
+		}
+		ev.CreatedAt = createdAt.UTC()
+		out = append(out, ev)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate events: %w", iterErr)
+	}
+	return out, nil
+}
+
+// Subscribe subscribes to live RunEvents matching filter, receiving both local
+// publishes and remote replica events fanned out over PostgreSQL LISTEN/NOTIFY.
+func (s *PostgresStore) Subscribe(ctx context.Context, filter EventFilter) (<-chan RunEvent, func()) {
+	return s.hub.Subscribe(ctx, filter)
+}
+
+func (s *PostgresStore) listenLoop(ctx context.Context, initialConn *pgx.Conn) {
+	defer s.listenWG.Done()
+
+	conn := initialConn
+	backoff := pgListenInitialBackoff
+
+	closeConn := func(parentCtx context.Context, c *pgx.Conn) {
+		if c == nil {
+			return
+		}
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 2*time.Second)
+		defer cancel()
+		if err := c.Close(closeCtx); err != nil && parentCtx.Err() == nil {
+			s.logger.Debug("close postgres listener connection failed", slog.Any("error", err))
+		}
+	}
+	defer func() {
+		closeConn(ctx, conn)
+	}()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if conn == nil {
+			dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			nextConn, err := dialPGListener(dialCtx, s.pool.Config().ConnConfig)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				s.logger.Warn("postgres LISTEN reconnect failed",
+					slog.String("channel", pgEventsChannel),
+					slog.Duration("retry_in", backoff),
+					slog.Any("error", err),
+				)
+				if !sleepContext(ctx, backoff) {
+					return
+				}
+				backoff = min(backoff*2, pgListenMaxBackoff)
+				continue
+			}
+			conn = nextConn
+			backoff = pgListenInitialBackoff
+		}
+
+		notification, err := conn.WaitForNotification(ctx)
+		if err != nil {
+			closeConn(ctx, conn)
+			conn = nil
+			if ctx.Err() != nil {
+				return
+			}
+			s.logger.Warn("postgres LISTEN connection dropped; reconnecting",
+				slog.String("channel", pgEventsChannel),
+				slog.Duration("retry_in", backoff),
+				slog.Any("error", err),
+			)
+			if !sleepContext(ctx, backoff) {
+				return
+			}
+			backoff = min(backoff*2, pgListenMaxBackoff)
+			continue
+		}
+
+		if notification != nil {
+			s.handleNotification(ctx, notification.Payload)
+		}
+	}
+}
+
+func (s *PostgresStore) handleNotification(ctx context.Context, payload string) {
+	var msg pgNotifyPayload
+	if err := json.Unmarshal([]byte(payload), &msg); err != nil {
+		s.logger.Warn("ignore malformed postgres event notification", slog.Any("error", err))
+		return
+	}
+	if msg.Origin != "" && msg.Origin == s.instanceID {
+		return
+	}
+	if msg.Event != nil {
+		ev := *msg.Event
+		ev.CreatedAt = ev.CreatedAt.UTC()
+		s.hub.Broadcast(ev)
+		return
+	}
+	if msg.ID <= 0 {
+		return
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var (
+		ev        RunEvent
+		createdAt time.Time
+	)
+	const q = `SELECT id, run_id, policy_name, type, payload_json, created_at FROM run_events WHERE id = $1`
+	if err := s.pool.QueryRow(fetchCtx, q, msg.ID).Scan(
+		&ev.ID, &ev.RunID, &ev.PolicyName, &ev.Type, &ev.PayloadJSON, &createdAt,
+	); err != nil {
+		if ctx.Err() == nil {
+			s.logger.Warn("load notified run event failed", slog.Int64("event_id", msg.ID), slog.Any("error", err))
+		}
+		return
+	}
+	ev.CreatedAt = createdAt.UTC()
+	s.hub.Broadcast(ev)
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// GetOverviewStats aggregates active runs, 7d and 30d run volumes by phase,
+// PR outcomes, total USD spend, prompt cache-hit ratio, diff policy denial
+// counts and per-policy health summaries.
+func (s *PostgresStore) GetOverviewStats(ctx context.Context, now time.Time) (*OverviewStats, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	cutoff7d := now.Add(-7 * 24 * time.Hour)
+	cutoff30d := now.Add(-30 * 24 * time.Hour)
+
+	out := &OverviewStats{
+		GeneratedAt:   now,
+		ActiveByTier:  map[string]int{},
+		Runs7d:        WindowStats{ByPhase: map[string]int{}},
+		Runs30d:       WindowStats{ByPhase: map[string]int{}},
+		PolicyDenials: map[string]int{},
+		Policies:      []PolicySummary{},
+	}
+
+	const runsQuery = `
+SELECT
+	policy_name, repo_name, phase, tier,
+	input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd,
+	pr_url, pr_number, pr_verified, pr_state, started_at
+FROM runs
+ORDER BY started_at DESC, id DESC`
+
+	rows, err := s.pool.Query(ctx, runsQuery)
+	if err != nil {
+		return nil, fmt.Errorf("store: query runs for overview: %w", err)
+	}
+	defer rows.Close()
+
+	policyMap := map[string]*PolicySummary{}
+	ensurePolicy := func(policyName, repoName string) *PolicySummary {
+		ps, ok := policyMap[policyName]
+		if !ok {
+			ps = &PolicySummary{
+				PolicyName: policyName,
+				RepoName:   repoName,
+			}
+			policyMap[policyName] = ps
+		} else if ps.RepoName == "" && repoName != "" {
+			ps.RepoName = repoName
+		}
+		return ps
+	}
+
+	for rows.Next() {
+		var (
+			policyName      string
+			repoName        string
+			phase           string
+			tier            int
+			inputTokens     int64
+			cachedTokens    int64
+			outputTokens    int64
+			reasoningTokens int64
+			costUSD         float64
+			prURL           string
+			prNumber        int
+			prVerified      bool
+			prState         string
+			startedAt       time.Time
+		)
+		if scanErr := rows.Scan(
+			&policyName, &repoName, &phase, &tier,
+			&inputTokens, &cachedTokens, &outputTokens, &reasoningTokens, &costUSD,
+			&prURL, &prNumber, &prVerified, &prState, &startedAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan overview run: %w", scanErr)
+		}
+		startedAt = startedAt.UTC()
+
+		ps := ensurePolicy(policyName, repoName)
+		if ps.LastRunAt == nil || startedAt.After(*ps.LastRunAt) {
+			t := startedAt
+			ps.LastRunAt = &t
+			ps.LastPhase = phase
+		}
+
+		out.TotalRuns++
+		out.TotalCostUSD += costUSD
+		out.TotalInputTokens += inputTokens
+		out.TotalCachedTokens += cachedTokens
+		ps.InputTokens += inputTokens
+		ps.CachedTokens += cachedTokens
+
+		if !isTerminalPhase(phase) {
+			out.ActiveRuns++
+			tierKey := strconv.Itoa(tier)
+			out.ActiveByTier[tierKey]++
+			ps.ActiveRuns++
+		}
+
+		if !startedAt.Before(cutoff7d) {
+			out.Runs7d.Total++
+			out.Runs7d.ByPhase[phase]++
+			out.Runs7d.CostUSD += costUSD
+			out.Runs7d.InputTokens += inputTokens
+			out.Runs7d.CachedTokens += cachedTokens
+			out.Runs7d.OutputTokens += outputTokens
+			out.Runs7d.ReasoningTokens += reasoningTokens
+			ps.Runs7d++
+			ps.CostUSD7d += costUSD
+		}
+		if !startedAt.Before(cutoff30d) {
+			out.Runs30d.Total++
+			out.Runs30d.ByPhase[phase]++
+			out.Runs30d.CostUSD += costUSD
+			out.Runs30d.InputTokens += inputTokens
+			out.Runs30d.CachedTokens += cachedTokens
+			out.Runs30d.OutputTokens += outputTokens
+			out.Runs30d.ReasoningTokens += reasoningTokens
+			ps.Runs30d++
+			ps.CostUSD30d += costUSD
+			switch phase {
+			case "Succeeded":
+				ps.Succeeded30d++
+			case "Failed":
+				ps.Failed30d++
+			case "Skipped":
+				ps.Skipped30d++
+			}
+		}
+
+		stateLower := strings.ToLower(strings.TrimSpace(prState))
+		hasPR := prNumber > 0 || prURL != "" || stateLower == "open" || stateLower == "merged" || stateLower == "closed"
+		switch stateLower {
+		case "open":
+			out.PRs.Open++
+			out.PRs.Opened++
+			ps.PRsOpened++
+		case "merged":
+			out.PRs.Merged++
+			out.PRs.Opened++
+			ps.PRsMerged++
+			ps.PRsOpened++
+		case "closed":
+			out.PRs.Closed++
+			out.PRs.Opened++
+			ps.PRsClosed++
+			ps.PRsOpened++
+		case "skipped":
+			out.PRs.Skipped++
+		case "failed":
+			out.PRs.Failed++
+		default:
+			if hasPR {
+				out.PRs.Opened++
+				ps.PRsOpened++
+			}
+		}
+		if prVerified && hasPR {
+			out.PRs.Verified++
+			ps.PRsVerified++
+		}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate overview runs: %w", iterErr)
+	}
+
+	if err := s.accumulatePolicyDenials(ctx, out, policyMap); err != nil {
+		return nil, err
+	}
+
+	out.CacheHitRatio = computeCacheHitRatio(out.TotalInputTokens, out.TotalCachedTokens)
+	out.Runs7d.CacheHitRatio = computeCacheHitRatio(out.Runs7d.InputTokens, out.Runs7d.CachedTokens)
+	out.Runs30d.CacheHitRatio = computeCacheHitRatio(out.Runs30d.InputTokens, out.Runs30d.CachedTokens)
+
+	policyNames := make([]string, 0, len(policyMap))
+	for name := range policyMap {
+		policyNames = append(policyNames, name)
+	}
+	sort.Strings(policyNames)
+	for _, name := range policyNames {
+		ps := policyMap[name]
+		ps.CacheHitRatio = computeCacheHitRatio(ps.InputTokens, ps.CachedTokens)
+		out.Policies = append(out.Policies, *ps)
+	}
+
+	return out, nil
+}
+
+func (s *PostgresStore) accumulatePolicyDenials(ctx context.Context, out *OverviewStats, policyMap map[string]*PolicySummary) error {
+	const q = `
+SELECT r.policy_name, rs.payload_json
+FROM run_steps rs
+INNER JOIN runs r ON r.id = rs.run_id
+WHERE rs.kind = $1`
+
+	rows, err := s.pool.Query(ctx, q, string(StepKindDiffGate))
+	if err != nil {
+		return fmt.Errorf("store: query diff_gate steps: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			policyName  string
+			payloadJSON string
+		)
+		if scanErr := rows.Scan(&policyName, &payloadJSON); scanErr != nil {
+			return fmt.Errorf("store: scan diff_gate step: %w", scanErr)
+		}
+		if strings.TrimSpace(payloadJSON) == "" {
+			continue
+		}
+		var parsed diffGateStepPayload
+		if unmarshalErr := json.Unmarshal([]byte(payloadJSON), &parsed); unmarshalErr != nil {
+			continue
+		}
+		if parsed.Allowed {
+			continue
+		}
+		if len(parsed.Violations) == 0 {
+			out.PolicyDenials["unknown"]++
+			out.PolicyDenialsTotal++
+			if ps, ok := policyMap[policyName]; ok {
+				ps.PolicyDenials++
+			}
+			continue
+		}
+		for _, v := range parsed.Violations {
+			reason := strings.TrimSpace(v.Reason)
+			if reason == "" {
+				reason = "unknown"
+			}
+			out.PolicyDenials[reason]++
+			out.PolicyDenialsTotal++
+			if ps, ok := policyMap[policyName]; ok {
+				ps.PolicyDenials++
+			}
+		}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return fmt.Errorf("store: iterate diff_gate steps: %w", iterErr)
+	}
+	return nil
+}
+
+func scanPGRun(row rowScanner) (*Run, error) {
+	var (
+		r          Run
+		startedAt  time.Time
+		finishedAt *time.Time
+		updatedAt  time.Time
+	)
+	err := row.Scan(
+		&r.ID, &r.Namespace, &r.Name, &r.PolicyName, &r.RepoName, &r.DedupeKey, &r.TargetPath, &r.RootCause,
+		&r.TriggerSource, &r.Phase, &r.Tier, &r.DryRun, &r.InputJSON, &r.OutputJSON,
+		&r.ModelPrimary, &r.ModelVerifier, &r.Steps,
+		&r.InputTokens, &r.CachedTokens, &r.OutputTokens, &r.ReasoningTokens, &r.CostUSD,
+		&r.PRURL, &r.PRNumber, &r.PRBranch, &r.PRCommitSHA, &r.PRVerified, &r.PRState,
+		&r.Lesson, &r.SuggestedRule, &r.Error, &startedAt, &finishedAt, &updatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	r.StartedAt = startedAt.UTC()
+	if finishedAt != nil {
+		t := finishedAt.UTC()
+		r.FinishedAt = &t
+	}
+	r.UpdatedAt = updatedAt.UTC()
+	return &r, nil
+}
+
+func nullTimeUTC(t *time.Time) *time.Time {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
