@@ -26,7 +26,7 @@ Do not apply these directly with `kubectl`. Hand this package to `kubernetes` in
 
 2. **Build and publish multi-arch container images**
    - Controller image from root `Dockerfile` (`linux/amd64` and `linux/arm64`) pushed to `ghcr.io/janpuc/faber-controller:<tag>` and pinned in `deploy/home-ops/faber/deployment.yaml`.
-   - Offline Tier 1 validator sandbox image from `sandbox-image/Dockerfile` (`linux/amd64` and `linux/arm64`) pushed to `ghcr.io/janpuc/faber-validator:<tag>` and pinned in `config/networkpolicy/sandbox-template.yaml`.
+   - Offline Tier 1 validator sandbox image from `sandbox-image/Dockerfile` (`linux/amd64` and `linux/arm64`) pushed to `ghcr.io/janpuc/faber-sandbox:<tag>` and pinned in `config/networkpolicy/sandbox-template.yaml`.
 
 3. **Verify `agent-sandbox` chart source and values**
    - Confirm whether `home-ops` pulls chart `0.1.5` via `GitRepository` (`./helm` at tag `v1.0.12`) or an OCI mirror.
