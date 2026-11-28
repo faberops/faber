@@ -1,0 +1,255 @@
+package v1alpha1
+
+import (
+	"encoding/json"
+	"fmt"
+
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// MaxRemediationRunStatusBytes caps serialized RemediationRun.status to keep
+// etcd objects compact (full transcripts and raw tool outputs live in internal/store).
+const MaxRemediationRunStatusBytes = 64 * 1024
+
+// RunPhase represents the lifecycle phase of a RemediationRun.
+// +kubebuilder:validation:Enum=Pending;Settling;Running;Verifying;WaitingApproval;Succeeded;Failed;Skipped;Cancelled
+type RunPhase string
+
+const (
+	// RunPhasePending indicates the run has been queued and has not started yet.
+	RunPhasePending RunPhase = "Pending"
+	// RunPhaseSettling indicates the run is waiting for its settle window to expire.
+	RunPhaseSettling RunPhase = "Settling"
+	// RunPhaseRunning indicates the engine loop is actively executing.
+	RunPhaseRunning RunPhase = "Running"
+	// RunPhaseVerifying indicates an independent verifier stage is checking the diff.
+	RunPhaseVerifying RunPhase = "Verifying"
+	// RunPhaseWaitingApproval indicates the run is paused awaiting human approval (v0.3).
+	RunPhaseWaitingApproval RunPhase = "WaitingApproval"
+	// RunPhaseSucceeded indicates the run completed successfully.
+	RunPhaseSucceeded RunPhase = "Succeeded"
+	// RunPhaseFailed indicates the run terminated with an error or hard cap breach.
+	RunPhaseFailed RunPhase = "Failed"
+	// RunPhaseSkipped indicates the run was deduplicated, cooled down or produced no changes.
+	RunPhaseSkipped RunPhase = "Skipped"
+	// RunPhaseCancelled indicates the run was cancelled before completion.
+	RunPhaseCancelled RunPhase = "Cancelled"
+)
+
+// IsTerminal reports whether the phase is a final state.
+func (p RunPhase) IsTerminal() bool {
+	switch p {
+	case RunPhaseSucceeded, RunPhaseFailed, RunPhaseSkipped, RunPhaseCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
+// TokenUsage summarizes LLM token consumption and estimated USD cost for a run.
+type TokenUsage struct {
+	// InputTokens is the total input token count across all LLM turns.
+	// +optional
+	InputTokens int64 `json:"inputTokens,omitempty"`
+
+	// CachedTokens is the subset of input tokens served from prompt cache.
+	// +optional
+	CachedTokens int64 `json:"cachedTokens,omitempty"`
+
+	// OutputTokens is the total output token count across all LLM turns.
+	// +optional
+	OutputTokens int64 `json:"outputTokens,omitempty"`
+
+	// ReasoningTokens is the reasoning token count reported by reasoning models.
+	// +optional
+	ReasoningTokens int64 `json:"reasoningTokens,omitempty"`
+
+	// CostUSD is the cumulative estimated cost in USD as a decimal string.
+	// +kubebuilder:validation:Pattern=`^[0-9]+(\.[0-9]+)?$`
+	// +optional
+	CostUSD string `json:"costUsd,omitempty"`
+}
+
+// PullRequestState represents the lifecycle state of a pull request created by a run.
+// +kubebuilder:validation:Enum=open;merged;closed;skipped;failed
+type PullRequestState string
+
+const (
+	// PullRequestStateOpen indicates an open pull request.
+	PullRequestStateOpen PullRequestState = "open"
+	// PullRequestStateMerged indicates the pull request was merged.
+	PullRequestStateMerged PullRequestState = "merged"
+	// PullRequestStateClosed indicates the pull request was closed without merging.
+	PullRequestStateClosed PullRequestState = "closed"
+	// PullRequestStateSkipped indicates PR creation was skipped (for example dryRun or empty diff).
+	PullRequestStateSkipped PullRequestState = "skipped"
+	// PullRequestStateFailed indicates PR creation or update failed.
+	PullRequestStateFailed PullRequestState = "failed"
+)
+
+// PullRequestStatus summarizes the GitHub pull request produced by a run.
+type PullRequestStatus struct {
+	// URL is the HTML URL of the pull request.
+	// +optional
+	URL string `json:"url,omitempty"`
+
+	// Number is the GitHub pull request number.
+	// +optional
+	Number int32 `json:"number,omitempty"`
+
+	// Branch is the head branch name used for the pull request (agent/<policy>/<key>).
+	// +optional
+	Branch string `json:"branch,omitempty"`
+
+	// CommitSHA is the latest commit SHA created via GitHub GraphQL createCommitOnBranch.
+	// +optional
+	CommitSHA string `json:"commitSha,omitempty"`
+
+	// Verified reports whether the commit carries a GitHub Verified signature.
+	// +optional
+	Verified bool `json:"verified,omitempty"`
+
+	// State is the last observed state of the pull request.
+	// +optional
+	State PullRequestState `json:"state,omitempty"`
+}
+
+// RemediationRunSpec defines the immutable execution inputs of one RemediationRun.
+type RemediationRunSpec struct {
+	// PolicyRef references the MaintenancePolicy in the same namespace.
+	PolicyRef LocalObjectRef `json:"policyRef"`
+
+	// TriggerSource identifies what created this run (cron, webhook, cloudevent, manual, gui, policy).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	TriggerSource string `json:"triggerSource"`
+
+	// DedupeKey identifies the logical target used for deduplication, cooldown and history lookup.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	DedupeKey string `json:"dedupeKey,omitempty"`
+
+	// Input carries structured JSON input validated against MaintenancePolicy.spec.inputSchema.
+	// +optional
+	Input *apiextensionsv1.JSON `json:"input,omitempty"`
+
+	// DryRun runs investigation, sandbox validation and diff gates without creating or updating a PR.
+	// +optional
+	DryRun bool `json:"dryRun,omitempty"`
+}
+
+// RemediationRunStatus holds compact execution metadata kept strictly under 64 KiB
+// for etcd hygiene. Full turn transcripts, raw tool stdout/stderr and full diffs
+// live in internal/store and are referenced via TranscriptRef.
+type RemediationRunStatus struct {
+	// ObservedGeneration is the most recent generation observed by the controller.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Phase is the current lifecycle phase of the run.
+	// +optional
+	Phase RunPhase `json:"phase,omitempty"`
+
+	// Tier records the highest execution tier used (0 for read-only, 1 for sandboxed edits).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1
+	// +optional
+	Tier int32 `json:"tier,omitempty"`
+
+	// StartedAt records when execution started.
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+
+	// FinishedAt records when execution reached a terminal phase.
+	// +optional
+	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
+
+	// Steps is the number of ReAct steps executed.
+	// +optional
+	Steps int32 `json:"steps,omitempty"`
+
+	// Usage summarizes token counts and estimated USD spend.
+	// +optional
+	Usage *TokenUsage `json:"usage,omitempty"`
+
+	// SandboxClaimName records the ephemeral agent-sandbox SandboxClaim name when Tier 1 ran.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	SandboxClaimName string `json:"sandboxClaimName,omitempty"`
+
+	// Output holds compact structured JSON matching MaintenancePolicy.spec.outputSchema.
+	// +optional
+	Output *apiextensionsv1.JSON `json:"output,omitempty"`
+
+	// PR holds pull request metadata created or updated by this run.
+	// +optional
+	PR *PullRequestStatus `json:"pr,omitempty"`
+
+	// SuggestedRule holds an optional human-reviewed repository rule proposed by the run.
+	// +optional
+	// +kubebuilder:validation:MaxLength=2048
+	SuggestedRule string `json:"suggestedRule,omitempty"`
+
+	// TranscriptRef is an opaque reference pointing to the full run record and
+	// artifacts stored off-etcd in internal/store.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	TranscriptRef string `json:"transcriptRef,omitempty"`
+
+	// Error holds a short summary when the run failed.
+	// +optional
+	// +kubebuilder:validation:MaxLength=2048
+	Error string `json:"error,omitempty"`
+
+	// Conditions represent the latest available observations of the run state.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// ValidateStatusSize verifies that the JSON-encoded RemediationRunStatus stays
+// strictly within MaxRemediationRunStatusBytes to preserve etcd hygiene.
+func ValidateStatusSize(status *RemediationRunStatus) error {
+	if status == nil {
+		return nil
+	}
+	raw, err := json.Marshal(status)
+	if err != nil {
+		return fmt.Errorf("marshal remediation run status: %w", err)
+	}
+	if len(raw) > MaxRemediationRunStatusBytes {
+		return fmt.Errorf("remediation run status size %d exceeds %d byte etcd budget", len(raw), MaxRemediationRunStatusBytes)
+	}
+	return nil
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=remrun;rr
+// +kubebuilder:printcolumn:name="Policy",type="string",JSONPath=".spec.policyRef.name"
+// +kubebuilder:printcolumn:name="Phase",type="string",JSONPath=".status.phase"
+// +kubebuilder:printcolumn:name="Tier",type="integer",JSONPath=".status.tier"
+// +kubebuilder:printcolumn:name="Steps",type="integer",JSONPath=".status.steps"
+// +kubebuilder:printcolumn:name="PR",type="integer",JSONPath=".status.pr.number"
+// +kubebuilder:printcolumn:name="DryRun",type="boolean",JSONPath=".spec.dryRun"
+// +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+
+// RemediationRun records one immutable execution of a MaintenancePolicy.
+type RemediationRun struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   RemediationRunSpec   `json:"spec,omitempty"`
+	Status RemediationRunStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// RemediationRunList contains a list of RemediationRun.
+type RemediationRunList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []RemediationRun `json:"items"`
+}

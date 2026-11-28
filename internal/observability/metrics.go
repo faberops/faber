@@ -1,0 +1,231 @@
+// Package observability provides Prometheus metrics, structured slog JSON
+// logging helpers and OpenTelemetry tracing initialization for faber.
+package observability
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+// TokenKind labels faber_tokens_total.
+type TokenKind string
+
+const (
+	// TokenKindInput labels non-cached prompt input tokens.
+	TokenKindInput TokenKind = "input"
+	// TokenKindCached labels prompt-cached input tokens.
+	TokenKindCached TokenKind = "cached"
+	// TokenKindOutput labels generated output tokens.
+	TokenKindOutput TokenKind = "output"
+	// TokenKindReasoning labels reasoning tokens reported by reasoning models.
+	TokenKindReasoning TokenKind = "reasoning"
+)
+
+// DenialReason labels faber_policy_denials_total.
+type DenialReason string
+
+const (
+	// DenialReasonDeniedPath indicates a diff touched a forbidden path.
+	DenialReasonDeniedPath DenialReason = "denied_path"
+	// DenialReasonDiffTooLarge indicates a diff exceeded file or line limits.
+	DenialReasonDiffTooLarge DenialReason = "diff_too_large"
+	// DenialReasonSecretDetected indicates the secret scanner flagged a diff.
+	DenialReasonSecretDetected DenialReason = "secret_detected"
+	// DenialReasonGPUPodProtected indicates a diff attempted to shrink a protected GPU pod.
+	DenialReasonGPUPodProtected DenialReason = "gpu_pod_protected"
+	// DenialReasonValidationFailed indicates offline sandbox validation failed.
+	DenialReasonValidationFailed DenialReason = "validation_failed"
+)
+
+// PRAction labels faber_prs_total.
+type PRAction string
+
+const (
+	// PRActionOpened indicates a new pull request was created.
+	PRActionOpened PRAction = "opened"
+	// PRActionUpdated indicates an existing pull request branch was updated.
+	PRActionUpdated PRAction = "updated"
+	// PRActionSkipped indicates PR creation was skipped (for example dry-run).
+	PRActionSkipped PRAction = "skipped"
+	// PRActionFailed indicates PR creation or update failed.
+	PRActionFailed PRAction = "failed"
+)
+
+// Metrics holds the dedicated Prometheus registry and all 10 faber metrics
+// defined in section 5 of plans/architecture-and-roadmap.md.
+type Metrics struct {
+	registry *prometheus.Registry
+
+	RunsTotal              *prometheus.CounterVec
+	RunDurationSeconds     *prometheus.HistogramVec
+	RunSteps               *prometheus.HistogramVec
+	TokensTotal            *prometheus.CounterVec
+	CostUSDTotal           *prometheus.CounterVec
+	ToolCallsTotal         *prometheus.CounterVec
+	PolicyDenialsTotal     *prometheus.CounterVec
+	SandboxDurationSeconds *prometheus.HistogramVec
+	PRsTotal               *prometheus.CounterVec
+	ActiveRuns             *prometheus.GaugeVec
+}
+
+// NewMetrics constructs an isolated Prometheus registry with all faber metrics
+// and standard Go runtime and process collectors registered.
+func NewMetrics() *Metrics {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
+	m := newMetricVectors(reg)
+	m.mustRegister(reg)
+	return m
+}
+
+// NewMetricsFor registers all 10 faber metrics onto an existing Prometheus
+// registerer (such as controller-runtime's metrics.Registry).
+func NewMetricsFor(reg prometheus.Registerer) (*Metrics, error) {
+	m := newMetricVectors(nil)
+	for _, c := range m.collectors() {
+		if err := reg.Register(c); err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
+}
+
+func newMetricVectors(reg *prometheus.Registry) *Metrics {
+	return &Metrics{
+		registry: reg,
+		RunsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_runs_total",
+			Help: "Total number of remediation runs completed by policy, phase, tier and trigger.",
+		}, []string{"policy", "phase", "tier", "trigger"}),
+		RunDurationSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "faber_run_duration_seconds",
+			Help:    "End-to-end remediation run duration in seconds.",
+			Buckets: []float64{0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600},
+		}, []string{"policy", "tier"}),
+		RunSteps: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "faber_run_steps",
+			Help:    "Number of ReAct loop steps taken per remediation run.",
+			Buckets: []float64{1, 2, 3, 5, 8, 12, 16, 20, 30, 50},
+		}, []string{"policy"}),
+		TokensTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_tokens_total",
+			Help: "Total LLM tokens consumed by policy, model and token kind.",
+		}, []string{"policy", "model", "kind"}),
+		CostUSDTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_cost_usd_total",
+			Help: "Cumulative estimated LLM cost in USD by policy and model.",
+		}, []string{"policy", "model"}),
+		ToolCallsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_tool_calls_total",
+			Help: "Total tool calls invoked by policy, tool name and status.",
+		}, []string{"policy", "tool", "status"}),
+		PolicyDenialsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_policy_denials_total",
+			Help: "Total diff policy gate denials by policy and reason.",
+		}, []string{"policy", "reason"}),
+		SandboxDurationSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "faber_sandbox_duration_seconds",
+			Help:    "Ephemeral gvisor sandbox execution duration in seconds.",
+			Buckets: []float64{1, 2, 5, 10, 20, 30, 60, 120, 300},
+		}, []string{"policy", "outcome"}),
+		PRsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_prs_total",
+			Help: "Total pull request actions by policy, action and verified signature flag.",
+		}, []string{"policy", "action", "verified"}),
+		ActiveRuns: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "faber_active_runs",
+			Help: "Current number of active remediation runs by policy and tier.",
+		}, []string{"policy", "tier"}),
+	}
+}
+
+func (m *Metrics) collectors() []prometheus.Collector {
+	return []prometheus.Collector{
+		m.RunsTotal,
+		m.RunDurationSeconds,
+		m.RunSteps,
+		m.TokensTotal,
+		m.CostUSDTotal,
+		m.ToolCallsTotal,
+		m.PolicyDenialsTotal,
+		m.SandboxDurationSeconds,
+		m.PRsTotal,
+		m.ActiveRuns,
+	}
+}
+
+func (m *Metrics) mustRegister(reg prometheus.Registerer) {
+	reg.MustRegister(m.collectors()...)
+}
+
+// Registry returns the underlying isolated Prometheus registry.
+func (m *Metrics) Registry() *prometheus.Registry {
+	return m.registry
+}
+
+// Handler returns an HTTP handler serving Prometheus metrics from this registry.
+func (m *Metrics) Handler() http.Handler {
+	return promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})
+}
+
+// RecordRunCompleted increments faber_runs_total and observes duration and step count.
+func (m *Metrics) RecordRunCompleted(policy, phase string, tier int, trigger string, duration time.Duration, steps int) {
+	tierStr := strconv.Itoa(tier)
+	m.RunsTotal.WithLabelValues(policy, phase, tierStr, trigger).Inc()
+	m.RunDurationSeconds.WithLabelValues(policy, tierStr).Observe(duration.Seconds())
+	m.RunSteps.WithLabelValues(policy).Observe(float64(steps))
+}
+
+// AddTokens adds token counts for the given kind when count is positive.
+func (m *Metrics) AddTokens(policy, model string, kind TokenKind, count int64) {
+	if count <= 0 {
+		return
+	}
+	m.TokensTotal.WithLabelValues(policy, model, string(kind)).Add(float64(count))
+}
+
+// AddCostUSD adds estimated spend in USD when positive.
+func (m *Metrics) AddCostUSD(policy, model string, costUSD float64) {
+	if costUSD <= 0 {
+		return
+	}
+	m.CostUSDTotal.WithLabelValues(policy, model).Add(costUSD)
+}
+
+// IncToolCall increments faber_tool_calls_total.
+func (m *Metrics) IncToolCall(policy, tool, status string) {
+	m.ToolCallsTotal.WithLabelValues(policy, tool, status).Inc()
+}
+
+// IncPolicyDenial increments faber_policy_denials_total.
+func (m *Metrics) IncPolicyDenial(policy string, reason DenialReason) {
+	m.PolicyDenialsTotal.WithLabelValues(policy, string(reason)).Inc()
+}
+
+// ObserveSandboxDuration records sandbox execution time and outcome.
+func (m *Metrics) ObserveSandboxDuration(policy, outcome string, duration time.Duration) {
+	m.SandboxDurationSeconds.WithLabelValues(policy, outcome).Observe(duration.Seconds())
+}
+
+// IncPR increments faber_prs_total.
+func (m *Metrics) IncPR(policy string, action PRAction, verified bool) {
+	m.PRsTotal.WithLabelValues(policy, string(action), strconv.FormatBool(verified)).Inc()
+}
+
+// IncActiveRuns increments faber_active_runs for the policy and tier.
+func (m *Metrics) IncActiveRuns(policy string, tier int) {
+	m.ActiveRuns.WithLabelValues(policy, strconv.Itoa(tier)).Inc()
+}
+
+// DecActiveRuns decrements faber_active_runs for the policy and tier.
+func (m *Metrics) DecActiveRuns(policy string, tier int) {
+	m.ActiveRuns.WithLabelValues(policy, strconv.Itoa(tier)).Dec()
+}

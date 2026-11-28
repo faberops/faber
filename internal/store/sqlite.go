@@ -1,0 +1,872 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/klauspost/compress/zstd"
+	_ "modernc.org/sqlite"
+)
+
+//go:embed migrations/*.sql
+var migrationsFS embed.FS
+
+// SQLiteOptions configures the pure-Go SQLite store driver.
+type SQLiteOptions struct {
+	// Path is the database file path or ":memory:" for an ephemeral in-memory store.
+	Path string
+	// BusyTimeout controls PRAGMA busy_timeout. Defaults to 5s when zero.
+	BusyTimeout time.Duration
+}
+
+// SQLiteStore implements Store on pure-Go modernc.org/sqlite with WAL mode,
+// foreign key enforcement, embedded migrations, zstd artifact compression and
+// an in-process SSE event hub.
+type SQLiteStore struct {
+	db      *sql.DB
+	encoder *zstd.Encoder
+	decoder *zstd.Decoder
+	hub     *MemoryEventBus
+}
+
+var _ Store = (*SQLiteStore)(nil)
+
+// OpenSQLite opens or creates a SQLite database, enforces WAL, foreign keys and
+// busy_timeout pragmas, and runs all embedded SQL migrations.
+func OpenSQLite(ctx context.Context, opts SQLiteOptions) (*SQLiteStore, error) {
+	if opts.Path == "" {
+		return nil, errors.New("store: sqlite path is required")
+	}
+	busyTimeout := opts.BusyTimeout
+	if busyTimeout <= 0 {
+		busyTimeout = 5 * time.Second
+	}
+
+	dsn := buildSQLiteDSN(opts.Path, busyTimeout)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open sqlite: %w", err)
+	}
+
+	// Serialize writers cleanly inside one connection pool slot so concurrent
+	// goroutines never contend on SQLite's single-writer lock while WAL still
+	// permits external readers and kopiur backups without blocking.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if err := db.PingContext(ctx); err != nil {
+		return nil, errors.Join(fmt.Errorf("store: ping sqlite: %w", err), db.Close())
+	}
+
+	if err := applyPragmas(ctx, db, opts.Path, busyTimeout); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+
+	if err := runMigrations(ctx, db); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("store: create zstd encoder: %w", err), db.Close())
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("store: create zstd decoder: %w", err), enc.Close(), db.Close())
+	}
+
+	return &SQLiteStore{
+		db:      db,
+		encoder: enc,
+		decoder: dec,
+		hub:     NewMemoryEventBus(),
+	}, nil
+}
+
+func buildSQLiteDSN(path string, busyTimeout time.Duration) string {
+	timeoutMs := busyTimeout.Milliseconds()
+	params := url.Values{}
+	params.Add("_pragma", "foreign_keys(ON)")
+	params.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", timeoutMs))
+	params.Add("_pragma", "synchronous(NORMAL)")
+	if path != ":memory:" && !strings.Contains(path, "mode=memory") {
+		params.Add("_pragma", "journal_mode(WAL)")
+	}
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + params.Encode()
+}
+
+func applyPragmas(ctx context.Context, db *sql.DB, path string, busyTimeout time.Duration) error {
+	pragmas := []string{
+		"PRAGMA foreign_keys = ON",
+		fmt.Sprintf("PRAGMA busy_timeout = %d", busyTimeout.Milliseconds()),
+		"PRAGMA synchronous = NORMAL",
+	}
+	if path != ":memory:" && !strings.Contains(path, "mode=memory") {
+		pragmas = append([]string{"PRAGMA journal_mode = WAL"}, pragmas...)
+	}
+	for _, stmt := range pragmas {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("store: exec %q: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+func runMigrations(ctx context.Context, db *sql.DB) error {
+	const createTable = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+	version    INTEGER PRIMARY KEY,
+	name       TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+)`
+	if _, err := db.ExecContext(ctx, createTable); err != nil {
+		return fmt.Errorf("store: ensure schema_migrations: %w", err)
+	}
+
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		return fmt.Errorf("store: read embedded migrations: %w", err)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		version, err := parseMigrationVersion(entry.Name())
+		if err != nil {
+			return err
+		}
+
+		var exists int
+		err = db.QueryRowContext(ctx, `SELECT 1 FROM schema_migrations WHERE version = ?`, version).Scan(&exists)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("store: check migration %d: %w", version, err)
+		}
+
+		sqlBytes, err := migrationsFS.ReadFile("migrations/" + entry.Name())
+		if err != nil {
+			return fmt.Errorf("store: read migration %s: %w", entry.Name(), err)
+		}
+
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("store: begin migration %d: %w", version, err)
+		}
+		if _, err := tx.ExecContext(ctx, string(sqlBytes)); err != nil {
+			return errors.Join(fmt.Errorf("store: apply migration %s: %w", entry.Name(), err), tx.Rollback())
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+			version,
+			entry.Name(),
+			formatTime(time.Now().UTC()),
+		); err != nil {
+			return errors.Join(fmt.Errorf("store: record migration %s: %w", entry.Name(), err), tx.Rollback())
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("store: commit migration %s: %w", entry.Name(), err)
+		}
+	}
+	return nil
+}
+
+func parseMigrationVersion(filename string) (int, error) {
+	prefix, _, ok := strings.Cut(filename, "_")
+	if !ok {
+		return 0, fmt.Errorf("store: invalid migration filename %q", filename)
+	}
+	v, err := strconv.Atoi(prefix)
+	if err != nil {
+		return 0, fmt.Errorf("store: parse migration version %q: %w", filename, err)
+	}
+	return v, nil
+}
+
+// Ping verifies database connectivity.
+func (s *SQLiteStore) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
+
+// Close releases the event hub, zstd codecs and underlying SQLite database.
+func (s *SQLiteStore) Close() error {
+	s.hub.Close()
+	if s.decoder != nil {
+		s.decoder.Close()
+	}
+	var encErr error
+	if s.encoder != nil {
+		encErr = s.encoder.Close()
+	}
+	dbErr := s.db.Close()
+	return errors.Join(encErr, dbErr)
+}
+
+// CreateRun inserts a new run record. Missing ID, StartedAt and UpdatedAt fields
+// are populated automatically.
+func (s *SQLiteStore) CreateRun(ctx context.Context, run *Run) error {
+	if run == nil {
+		return errors.New("store: run is nil")
+	}
+	now := time.Now().UTC()
+	if run.ID == "" {
+		run.ID = uuid.NewString()
+	}
+	if run.StartedAt.IsZero() {
+		run.StartedAt = now
+	}
+	if run.UpdatedAt.IsZero() {
+		run.UpdatedAt = now
+	}
+
+	const q = `
+INSERT INTO runs (
+	id, namespace, name, policy_name, repo_name, dedupe_key, target_path, root_cause,
+	trigger_source, phase, tier, dry_run, input_json, output_json,
+	model_primary, model_verifier, steps,
+	input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd,
+	pr_url, pr_number, pr_branch, pr_commit_sha, pr_verified, pr_state,
+	lesson, suggested_rule, error, started_at, finished_at, updated_at
+) VALUES (
+	?, ?, ?, ?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?,
+	?, ?, ?,
+	?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?
+)`
+	_, err := s.db.ExecContext(ctx, q,
+		run.ID, run.Namespace, run.Name, run.PolicyName, run.RepoName, run.DedupeKey, run.TargetPath, run.RootCause,
+		run.TriggerSource, run.Phase, run.Tier, boolToInt(run.DryRun), run.InputJSON, run.OutputJSON,
+		run.ModelPrimary, run.ModelVerifier, run.Steps,
+		run.InputTokens, run.CachedTokens, run.OutputTokens, run.ReasoningTokens, run.CostUSD,
+		run.PRURL, run.PRNumber, run.PRBranch, run.PRCommitSHA, boolToInt(run.PRVerified), run.PRState,
+		run.Lesson, run.SuggestedRule, run.Error, formatTime(run.StartedAt), formatNullTime(run.FinishedAt), formatTime(run.UpdatedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("store: create run %q: %w", run.ID, err)
+	}
+	return nil
+}
+
+// UpdateRun updates mutable fields on an existing run record.
+func (s *SQLiteStore) UpdateRun(ctx context.Context, run *Run) error {
+	if run == nil || run.ID == "" {
+		return errors.New("store: run id is required")
+	}
+	run.UpdatedAt = time.Now().UTC()
+
+	const q = `
+UPDATE runs SET
+	dedupe_key = ?,
+	target_path = ?,
+	root_cause = ?,
+	phase = ?,
+	tier = ?,
+	dry_run = ?,
+	input_json = ?,
+	output_json = ?,
+	model_primary = ?,
+	model_verifier = ?,
+	steps = ?,
+	input_tokens = ?,
+	cached_tokens = ?,
+	output_tokens = ?,
+	reasoning_tokens = ?,
+	cost_usd = ?,
+	pr_url = ?,
+	pr_number = ?,
+	pr_branch = ?,
+	pr_commit_sha = ?,
+	pr_verified = ?,
+	pr_state = ?,
+	lesson = ?,
+	suggested_rule = ?,
+	error = ?,
+	finished_at = ?,
+	updated_at = ?
+WHERE id = ?`
+	res, err := s.db.ExecContext(ctx, q,
+		run.DedupeKey,
+		run.TargetPath,
+		run.RootCause,
+		run.Phase,
+		run.Tier,
+		boolToInt(run.DryRun),
+		run.InputJSON,
+		run.OutputJSON,
+		run.ModelPrimary,
+		run.ModelVerifier,
+		run.Steps,
+		run.InputTokens,
+		run.CachedTokens,
+		run.OutputTokens,
+		run.ReasoningTokens,
+		run.CostUSD,
+		run.PRURL,
+		run.PRNumber,
+		run.PRBranch,
+		run.PRCommitSHA,
+		boolToInt(run.PRVerified),
+		run.PRState,
+		run.Lesson,
+		run.SuggestedRule,
+		run.Error,
+		formatNullTime(run.FinishedAt),
+		formatTime(run.UpdatedAt),
+		run.ID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: update run %q: %w", run.ID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: rows affected for run %q: %w", run.ID, err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+const runSelectColumns = `
+	id, namespace, name, policy_name, repo_name, dedupe_key, target_path, root_cause,
+	trigger_source, phase, tier, dry_run, input_json, output_json,
+	model_primary, model_verifier, steps,
+	input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd,
+	pr_url, pr_number, pr_branch, pr_commit_sha, pr_verified, pr_state,
+	lesson, suggested_rule, error, started_at, finished_at, updated_at`
+
+// GetRun retrieves a single run by ID.
+func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*Run, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+runSelectColumns+` FROM runs WHERE id = ?`, id)
+	run, err := scanRun(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get run %q: %w", id, err)
+	}
+	return run, nil
+}
+
+// GetRunByNamespacedName retrieves a single run by Kubernetes namespace and name.
+func (s *SQLiteStore) GetRunByNamespacedName(ctx context.Context, namespace, name string) (*Run, error) {
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT `+runSelectColumns+` FROM runs WHERE namespace = ? AND name = ?`,
+		namespace,
+		name,
+	)
+	run, err := scanRun(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get run %s/%s: %w", namespace, name, err)
+	}
+	return run, nil
+}
+
+// ListRuns returns runs ordered by newest started_at first, matching filter.
+func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (out []Run, err error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	if filter.PolicyName != "" {
+		clauses = append(clauses, "policy_name = ?")
+		args = append(args, filter.PolicyName)
+	}
+	if filter.Phase != "" {
+		clauses = append(clauses, "phase = ?")
+		args = append(args, filter.Phase)
+	}
+	if filter.DedupeKey != "" {
+		clauses = append(clauses, "dedupe_key = ?")
+		args = append(args, filter.DedupeKey)
+	}
+	if filter.PRState != "" {
+		clauses = append(clauses, "pr_state = ?")
+		args = append(args, filter.PRState)
+	}
+	if filter.Tier != nil {
+		clauses = append(clauses, "tier = ?")
+		args = append(args, *filter.Tier)
+	}
+	if filter.Since != nil {
+		clauses = append(clauses, "started_at >= ?")
+		args = append(args, formatTime(filter.Since.UTC()))
+	}
+
+	var b strings.Builder
+	b.WriteString("SELECT ")
+	b.WriteString(runSelectColumns)
+	b.WriteString(" FROM runs")
+	if len(clauses) > 0 {
+		b.WriteString(" WHERE ")
+		b.WriteString(strings.Join(clauses, " AND "))
+	}
+	b.WriteString(" ORDER BY started_at DESC, id DESC")
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	b.WriteString(" LIMIT ?")
+	args = append(args, limit)
+	if filter.Offset > 0 {
+		b.WriteString(" OFFSET ?")
+		args = append(args, filter.Offset)
+	}
+
+	rows, err := s.db.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list runs: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	for rows.Next() {
+		run, scanErr := scanRun(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("store: scan run: %w", scanErr)
+		}
+		out = append(out, *run)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate runs: %w", iterErr)
+	}
+	return out, nil
+}
+
+// ListRecentByDedupeKey returns the last N completed runs for a given policy and
+// dedupe key, ordered newest first, for deterministic layer 3 context injection.
+func (s *SQLiteStore) ListRecentByDedupeKey(ctx context.Context, policyName, dedupeKey string, limit int) (out []RunHistoryRecord, err error) {
+	if policyName == "" || dedupeKey == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+
+	const q = `
+SELECT
+	id, policy_name, dedupe_key, target_path, phase, root_cause,
+	pr_number, pr_state, lesson, suggested_rule, finished_at
+FROM runs
+WHERE policy_name = ?
+  AND dedupe_key = ?
+  AND finished_at IS NOT NULL
+ORDER BY finished_at DESC, id DESC
+LIMIT ?`
+
+	rows, err := s.db.QueryContext(ctx, q, policyName, dedupeKey, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list recent runs for %s/%s: %w", policyName, dedupeKey, err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	for rows.Next() {
+		var (
+			rec        RunHistoryRecord
+			finishedAt string
+		)
+		if scanErr := rows.Scan(
+			&rec.RunID,
+			&rec.PolicyName,
+			&rec.DedupeKey,
+			&rec.TargetPath,
+			&rec.Phase,
+			&rec.RootCause,
+			&rec.PRNumber,
+			&rec.PRState,
+			&rec.Lesson,
+			&rec.SuggestedRule,
+			&finishedAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan run history: %w", scanErr)
+		}
+		t, parseErr := parseTime(finishedAt)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse finished_at: %w", parseErr)
+		}
+		rec.FinishedAt = t
+		out = append(out, rec)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate run history: %w", iterErr)
+	}
+	return out, nil
+}
+
+// AppendStep appends one chronological step to run_steps.
+func (s *SQLiteStore) AppendStep(ctx context.Context, step *RunStep) error {
+	if step == nil || step.RunID == "" {
+		return errors.New("store: step run_id is required")
+	}
+	if step.ID == "" {
+		step.ID = uuid.NewString()
+	}
+	if step.CreatedAt.IsZero() {
+		step.CreatedAt = time.Now().UTC()
+	}
+
+	const q = `
+INSERT INTO run_steps (
+	id, run_id, seq, kind, model, name, payload_json, truncated, raw_blob_id,
+	duration_ms, input_tokens, cached_tokens, output_tokens, cost_usd, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	_, err := s.db.ExecContext(ctx, q,
+		step.ID, step.RunID, step.Seq, string(step.Kind), step.Model, step.Name,
+		step.PayloadJSON, boolToInt(step.Truncated), step.RawBlobID,
+		step.DurationMs, step.InputTokens, step.CachedTokens, step.OutputTokens,
+		step.CostUSD, formatTime(step.CreatedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("store: append step for run %q: %w", step.RunID, err)
+	}
+	return nil
+}
+
+// ListSteps returns all steps for a run in sequence order.
+func (s *SQLiteStore) ListSteps(ctx context.Context, runID string) (out []RunStep, err error) {
+	const q = `
+SELECT
+	id, run_id, seq, kind, model, name, payload_json, truncated, raw_blob_id,
+	duration_ms, input_tokens, cached_tokens, output_tokens, cost_usd, created_at
+FROM run_steps
+WHERE run_id = ?
+ORDER BY seq ASC, id ASC`
+	rows, err := s.db.QueryContext(ctx, q, runID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list steps for run %q: %w", runID, err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	for rows.Next() {
+		var (
+			st        RunStep
+			kind      string
+			truncated int
+			createdAt string
+		)
+		if scanErr := rows.Scan(
+			&st.ID, &st.RunID, &st.Seq, &kind, &st.Model, &st.Name, &st.PayloadJSON,
+			&truncated, &st.RawBlobID, &st.DurationMs, &st.InputTokens, &st.CachedTokens,
+			&st.OutputTokens, &st.CostUSD, &createdAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan step: %w", scanErr)
+		}
+		t, parseErr := parseTime(createdAt)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse step created_at: %w", parseErr)
+		}
+		st.Kind = StepKind(kind)
+		st.Truncated = truncated != 0
+		st.CreatedAt = t
+		out = append(out, st)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate steps: %w", iterErr)
+	}
+	return out, nil
+}
+
+// PutArtifact compresses artifact.Body using zstd and stores it in artifacts.
+func (s *SQLiteStore) PutArtifact(ctx context.Context, artifact *Artifact) error {
+	if artifact == nil || artifact.RunID == "" {
+		return errors.New("store: artifact run_id is required")
+	}
+	if artifact.ID == "" {
+		artifact.ID = uuid.NewString()
+	}
+	if artifact.ContentType == "" {
+		artifact.ContentType = "application/octet-stream"
+	}
+	if artifact.CreatedAt.IsZero() {
+		artifact.CreatedAt = time.Now().UTC()
+	}
+	artifact.SizeBytes = int64(len(artifact.Body))
+	compressed := s.encoder.EncodeAll(artifact.Body, nil)
+
+	const q = `
+INSERT INTO artifacts (id, run_id, kind, content_type, size_bytes, body, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`
+	_, err := s.db.ExecContext(ctx, q,
+		artifact.ID, artifact.RunID, string(artifact.Kind), artifact.ContentType,
+		artifact.SizeBytes, compressed, formatTime(artifact.CreatedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("store: put artifact %q: %w", artifact.ID, err)
+	}
+	return nil
+}
+
+// GetArtifact loads and zstd-decompresses an artifact by ID.
+func (s *SQLiteStore) GetArtifact(ctx context.Context, id string) (*Artifact, error) {
+	const q = `
+SELECT id, run_id, kind, content_type, size_bytes, body, created_at
+FROM artifacts
+WHERE id = ?`
+	var (
+		art        Artifact
+		kind       string
+		compressed []byte
+		createdAt  string
+	)
+	err := s.db.QueryRowContext(ctx, q, id).Scan(
+		&art.ID, &art.RunID, &kind, &art.ContentType, &art.SizeBytes, &compressed, &createdAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get artifact %q: %w", id, err)
+	}
+	decoded, err := s.decoder.DecodeAll(compressed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("store: decompress artifact %q: %w", id, err)
+	}
+	t, err := parseTime(createdAt)
+	if err != nil {
+		return nil, fmt.Errorf("store: parse artifact created_at: %w", err)
+	}
+	art.Kind = ArtifactKind(kind)
+	art.Body = decoded
+	art.CreatedAt = t
+	return &art, nil
+}
+
+// ListArtifacts returns metadata for all artifacts attached to a run without
+// decompressing their payloads.
+func (s *SQLiteStore) ListArtifacts(ctx context.Context, runID string) (out []ArtifactMeta, err error) {
+	const q = `
+SELECT id, run_id, kind, content_type, size_bytes, created_at
+FROM artifacts
+WHERE run_id = ?
+ORDER BY created_at ASC, id ASC`
+	rows, err := s.db.QueryContext(ctx, q, runID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list artifacts for run %q: %w", runID, err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	for rows.Next() {
+		var (
+			meta      ArtifactMeta
+			kind      string
+			createdAt string
+		)
+		if scanErr := rows.Scan(
+			&meta.ID, &meta.RunID, &kind, &meta.ContentType, &meta.SizeBytes, &createdAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan artifact meta: %w", scanErr)
+		}
+		t, parseErr := parseTime(createdAt)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse artifact created_at: %w", parseErr)
+		}
+		meta.Kind = ArtifactKind(kind)
+		meta.CreatedAt = t
+		out = append(out, meta)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate artifacts: %w", iterErr)
+	}
+	return out, nil
+}
+
+// Publish appends event to run_events and fans it out to matching live subscribers.
+func (s *SQLiteStore) Publish(ctx context.Context, event RunEvent) (RunEvent, error) {
+	if event.RunID == "" {
+		return RunEvent{}, errors.New("store: event run_id is required")
+	}
+	if event.Type == "" {
+		return RunEvent{}, errors.New("store: event type is required")
+	}
+	if event.PayloadJSON == "" {
+		event.PayloadJSON = "{}"
+	}
+	if event.CreatedAt.IsZero() {
+		event.CreatedAt = time.Now().UTC()
+	}
+
+	const q = `
+INSERT INTO run_events (run_id, policy_name, type, payload_json, created_at)
+VALUES (?, ?, ?, ?, ?)`
+	res, err := s.db.ExecContext(ctx, q,
+		event.RunID, event.PolicyName, event.Type, event.PayloadJSON, formatTime(event.CreatedAt),
+	)
+	if err != nil {
+		return RunEvent{}, fmt.Errorf("store: publish event for run %q: %w", event.RunID, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return RunEvent{}, fmt.Errorf("store: event last insert id: %w", err)
+	}
+	event.ID = id
+	s.hub.Broadcast(event)
+	return event, nil
+}
+
+// ListEvents returns persisted events matching filter in ascending ID order.
+func (s *SQLiteStore) ListEvents(ctx context.Context, filter EventFilter) (out []RunEvent, err error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	if filter.RunID != "" {
+		clauses = append(clauses, "run_id = ?")
+		args = append(args, filter.RunID)
+	}
+	if filter.PolicyName != "" {
+		clauses = append(clauses, "policy_name = ?")
+		args = append(args, filter.PolicyName)
+	}
+	if filter.AfterID > 0 {
+		clauses = append(clauses, "id > ?")
+		args = append(args, filter.AfterID)
+	}
+
+	var b strings.Builder
+	b.WriteString("SELECT id, run_id, policy_name, type, payload_json, created_at FROM run_events")
+	if len(clauses) > 0 {
+		b.WriteString(" WHERE ")
+		b.WriteString(strings.Join(clauses, " AND "))
+	}
+	b.WriteString(" ORDER BY id ASC")
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	b.WriteString(" LIMIT ?")
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list events: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	for rows.Next() {
+		var (
+			ev        RunEvent
+			createdAt string
+		)
+		if scanErr := rows.Scan(&ev.ID, &ev.RunID, &ev.PolicyName, &ev.Type, &ev.PayloadJSON, &createdAt); scanErr != nil {
+			return nil, fmt.Errorf("store: scan event: %w", scanErr)
+		}
+		t, parseErr := parseTime(createdAt)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse event created_at: %w", parseErr)
+		}
+		ev.CreatedAt = t
+		out = append(out, ev)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate events: %w", iterErr)
+	}
+	return out, nil
+}
+
+// Subscribe subscribes to live published RunEvents matching filter.
+func (s *SQLiteStore) Subscribe(ctx context.Context, filter EventFilter) (<-chan RunEvent, func()) {
+	return s.hub.Subscribe(ctx, filter)
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanRun(row rowScanner) (*Run, error) {
+	var (
+		r          Run
+		dryRun     int
+		prVerified int
+		startedAt  string
+		finishedAt sql.NullString
+		updatedAt  string
+	)
+	err := row.Scan(
+		&r.ID, &r.Namespace, &r.Name, &r.PolicyName, &r.RepoName, &r.DedupeKey, &r.TargetPath, &r.RootCause,
+		&r.TriggerSource, &r.Phase, &r.Tier, &dryRun, &r.InputJSON, &r.OutputJSON,
+		&r.ModelPrimary, &r.ModelVerifier, &r.Steps,
+		&r.InputTokens, &r.CachedTokens, &r.OutputTokens, &r.ReasoningTokens, &r.CostUSD,
+		&r.PRURL, &r.PRNumber, &r.PRBranch, &r.PRCommitSHA, &prVerified, &r.PRState,
+		&r.Lesson, &r.SuggestedRule, &r.Error, &startedAt, &finishedAt, &updatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	r.DryRun = dryRun != 0
+	r.PRVerified = prVerified != 0
+
+	var parseErr error
+	if r.StartedAt, parseErr = parseTime(startedAt); parseErr != nil {
+		return nil, fmt.Errorf("parse started_at: %w", parseErr)
+	}
+	if finishedAt.Valid && finishedAt.String != "" {
+		t, err := parseTime(finishedAt.String)
+		if err != nil {
+			return nil, fmt.Errorf("parse finished_at: %w", err)
+		}
+		r.FinishedAt = &t
+	}
+	if r.UpdatedAt, parseErr = parseTime(updatedAt); parseErr != nil {
+		return nil, fmt.Errorf("parse updated_at: %w", parseErr)
+	}
+	return &r, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func formatNullTime(t *time.Time) sql.NullString {
+	if t == nil || t.IsZero() {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: formatTime(*t), Valid: true}
+}
+
+func parseTime(s string) (time.Time, error) {
+	return time.Parse(time.RFC3339Nano, s)
+}

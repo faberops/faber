@@ -1,0 +1,215 @@
+// Package store defines persistence interfaces and drivers for faber runs,
+// execution steps, compressed artifacts and live SSE events.
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// ErrNotFound is returned when a requested record does not exist.
+var ErrNotFound = errors.New("store: record not found")
+
+// StepKind identifies the kind of step recorded in run_steps.
+type StepKind string
+
+const (
+	// StepKindLLMTurn represents a model request and response turn.
+	StepKindLLMTurn StepKind = "llm_turn"
+	// StepKindToolCall represents a model tool invocation.
+	StepKindToolCall StepKind = "tool_call"
+	// StepKindToolResult represents the result returned from a tool invocation.
+	StepKindToolResult StepKind = "tool_result"
+	// StepKindSandboxExec represents a command executed inside an ephemeral sandbox.
+	StepKindSandboxExec StepKind = "sandbox_exec"
+	// StepKindDiffGate represents evaluation of hard diff policy gates.
+	StepKindDiffGate StepKind = "diff_gate"
+	// StepKindPRSync represents creating or updating a GitHub pull request.
+	StepKindPRSync StepKind = "pr_sync"
+	// StepKindVerifier represents a second-model verification step (v0.2).
+	StepKindVerifier StepKind = "verifier"
+	// StepKindApproval represents a human-in-the-loop approval transition (v0.3).
+	StepKindApproval StepKind = "approval"
+)
+
+// ArtifactKind identifies the kind of compressed blob recorded in artifacts.
+type ArtifactKind string
+
+const (
+	// ArtifactKindToolStdout holds raw tool stdout and stderr spilled off inline turns.
+	ArtifactKindToolStdout ArtifactKind = "tool_stdout"
+	// ArtifactKindGitDiff holds a full unified git diff produced by a run.
+	ArtifactKindGitDiff ArtifactKind = "git_diff"
+	// ArtifactKindValidationLog holds sandbox validation command output.
+	ArtifactKindValidationLog ArtifactKind = "validation_log"
+	// ArtifactKindPromptSnapshot holds a prompt snapshot for debugging.
+	ArtifactKindPromptSnapshot ArtifactKind = "prompt_snapshot"
+)
+
+// Run represents a persisted RemediationRun record.
+type Run struct {
+	ID              string     `json:"id"`
+	Namespace       string     `json:"namespace"`
+	Name            string     `json:"name"`
+	PolicyName      string     `json:"policyName"`
+	RepoName        string     `json:"repoName"`
+	DedupeKey       string     `json:"dedupeKey,omitempty"`
+	TargetPath      string     `json:"targetPath,omitempty"`
+	RootCause       string     `json:"rootCause,omitempty"`
+	TriggerSource   string     `json:"triggerSource,omitempty"`
+	Phase           string     `json:"phase"`
+	Tier            int        `json:"tier"`
+	DryRun          bool       `json:"dryRun"`
+	InputJSON       string     `json:"inputJson,omitempty"`
+	OutputJSON      string     `json:"outputJson,omitempty"`
+	ModelPrimary    string     `json:"modelPrimary,omitempty"`
+	ModelVerifier   string     `json:"modelVerifier,omitempty"`
+	Steps           int        `json:"steps"`
+	InputTokens     int64      `json:"inputTokens"`
+	CachedTokens    int64      `json:"cachedTokens"`
+	OutputTokens    int64      `json:"outputTokens"`
+	ReasoningTokens int64      `json:"reasoningTokens"`
+	CostUSD         float64    `json:"costUsd"`
+	PRURL           string     `json:"prUrl,omitempty"`
+	PRNumber        int        `json:"prNumber,omitempty"`
+	PRBranch        string     `json:"prBranch,omitempty"`
+	PRCommitSHA     string     `json:"prCommitSha,omitempty"`
+	PRVerified      bool       `json:"prVerified,omitempty"`
+	PRState         string     `json:"prState,omitempty"`
+	Lesson          string     `json:"lesson,omitempty"`
+	SuggestedRule   string     `json:"suggestedRule,omitempty"`
+	Error           string     `json:"error,omitempty"`
+	StartedAt       time.Time  `json:"startedAt"`
+	FinishedAt      *time.Time `json:"finishedAt,omitempty"`
+	UpdatedAt       time.Time  `json:"updatedAt"`
+}
+
+// RunFilter restricts ListRuns queries.
+type RunFilter struct {
+	PolicyName string
+	Phase      string
+	DedupeKey  string
+	PRState    string
+	Tier       *int
+	Since      *time.Time
+	Limit      int
+	Offset     int
+}
+
+// RunHistoryRecord is a compact summary of a past completed run injected into
+// layer 3 of the three-layer context model for a matching dedupe key.
+type RunHistoryRecord struct {
+	RunID         string    `json:"runId"`
+	PolicyName    string    `json:"policyName"`
+	DedupeKey     string    `json:"dedupeKey"`
+	TargetPath    string    `json:"targetPath,omitempty"`
+	Phase         string    `json:"phase"`
+	RootCause     string    `json:"rootCause,omitempty"`
+	PRNumber      int       `json:"prNumber,omitempty"`
+	PRState       string    `json:"prState,omitempty"`
+	Lesson        string    `json:"lesson,omitempty"`
+	SuggestedRule string    `json:"suggestedRule,omitempty"`
+	FinishedAt    time.Time `json:"finishedAt"`
+}
+
+// RunStep represents a single chronological step inside a RemediationRun.
+type RunStep struct {
+	ID           string    `json:"id"`
+	RunID        string    `json:"runId"`
+	Seq          int       `json:"seq"`
+	Kind         StepKind  `json:"kind"`
+	Model        string    `json:"model,omitempty"`
+	Name         string    `json:"name,omitempty"`
+	PayloadJSON  string    `json:"payloadJson,omitempty"`
+	Truncated    bool      `json:"truncated,omitempty"`
+	RawBlobID    string    `json:"rawBlobId,omitempty"`
+	DurationMs   int64     `json:"durationMs,omitempty"`
+	InputTokens  int64     `json:"inputTokens,omitempty"`
+	CachedTokens int64     `json:"cachedTokens,omitempty"`
+	OutputTokens int64     `json:"outputTokens,omitempty"`
+	CostUSD      float64   `json:"costUsd,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
+}
+
+// Artifact holds an off-etcd binary or text blob compressed with zstd at rest.
+type Artifact struct {
+	ID          string       `json:"id"`
+	RunID       string       `json:"runId"`
+	Kind        ArtifactKind `json:"kind"`
+	ContentType string       `json:"contentType"`
+	SizeBytes   int64        `json:"sizeBytes"`
+	Body        []byte       `json:"body"`
+	CreatedAt   time.Time    `json:"createdAt"`
+}
+
+// ArtifactMeta describes a stored artifact without loading its body.
+type ArtifactMeta struct {
+	ID          string       `json:"id"`
+	RunID       string       `json:"runId"`
+	Kind        ArtifactKind `json:"kind"`
+	ContentType string       `json:"contentType"`
+	SizeBytes   int64        `json:"sizeBytes"`
+	CreatedAt   time.Time    `json:"createdAt"`
+}
+
+// RunEvent is an append-only event streamed to live SSE subscribers.
+type RunEvent struct {
+	ID          int64     `json:"id"`
+	RunID       string    `json:"runId"`
+	PolicyName  string    `json:"policyName,omitempty"`
+	Type        string    `json:"type"`
+	PayloadJSON string    `json:"payloadJson,omitempty"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
+// EventFilter restricts event queries and live subscriptions.
+type EventFilter struct {
+	RunID      string
+	PolicyName string
+	AfterID    int64
+	Limit      int
+}
+
+// RunStore persists and queries RemediationRun records.
+type RunStore interface {
+	CreateRun(ctx context.Context, run *Run) error
+	UpdateRun(ctx context.Context, run *Run) error
+	GetRun(ctx context.Context, id string) (*Run, error)
+	GetRunByNamespacedName(ctx context.Context, namespace, name string) (*Run, error)
+	ListRuns(ctx context.Context, filter RunFilter) ([]Run, error)
+	// ListRecentByDedupeKey returns the most recent completed runs matching
+	// policyName and dedupeKey for deterministic layer 3 context injection.
+	ListRecentByDedupeKey(ctx context.Context, policyName, dedupeKey string, limit int) ([]RunHistoryRecord, error)
+}
+
+// StepStore persists and lists execution steps for a run.
+type StepStore interface {
+	AppendStep(ctx context.Context, step *RunStep) error
+	ListSteps(ctx context.Context, runID string) ([]RunStep, error)
+}
+
+// ArtifactStore persists and retrieves zstd-compressed run artifacts.
+type ArtifactStore interface {
+	PutArtifact(ctx context.Context, artifact *Artifact) error
+	GetArtifact(ctx context.Context, id string) (*Artifact, error)
+	ListArtifacts(ctx context.Context, runID string) ([]ArtifactMeta, error)
+}
+
+// EventHub persists run events and fans them out to in-process SSE subscribers.
+type EventHub interface {
+	Publish(ctx context.Context, event RunEvent) (RunEvent, error)
+	ListEvents(ctx context.Context, filter EventFilter) ([]RunEvent, error)
+	Subscribe(ctx context.Context, filter EventFilter) (<-chan RunEvent, func())
+}
+
+// Store is the unified persistence interface implemented by SQLite (v0.1)
+// and designed for a drop-in PostgreSQL pgx driver (v0.3).
+type Store interface {
+	RunStore
+	StepStore
+	ArtifactStore
+	EventHub
+	Ping(ctx context.Context) error
+	Close() error
+}

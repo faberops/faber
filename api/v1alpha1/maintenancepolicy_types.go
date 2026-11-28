@@ -1,0 +1,471 @@
+package v1alpha1
+
+import (
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// ModelProtocol selects the LLM HTTP API wire protocol.
+// +kubebuilder:validation:Enum=openai;anthropic
+type ModelProtocol string
+
+const (
+	// ModelProtocolOpenAI uses an OpenAI-compatible Chat Completions or Responses API endpoint.
+	ModelProtocolOpenAI ModelProtocol = "openai"
+	// ModelProtocolAnthropic uses an Anthropic Messages API endpoint.
+	ModelProtocolAnthropic ModelProtocol = "anthropic"
+)
+
+// ModelEndpointConfig configures an API-key LLM endpoint (such as LiteLLM).
+type ModelEndpointConfig struct {
+	// BaseURL is the base HTTP URL for the model API endpoint.
+	// +kubebuilder:validation:MinLength=1
+	BaseURL string `json:"baseUrl"`
+
+	// Protocol selects the wire protocol (openai or anthropic).
+	// +kubebuilder:default="openai"
+	// +optional
+	Protocol ModelProtocol `json:"protocol,omitempty"`
+
+	// APIKeySecretRef points to the Secret key holding the API key.
+	APIKeySecretRef SecretKeyRef `json:"apiKeySecretRef"`
+}
+
+// ModelConfig selects models, fallback, verifier and generation parameters.
+type ModelConfig struct {
+	// EndpointRef configures the LLM API endpoint and credentials.
+	EndpointRef ModelEndpointConfig `json:"endpointRef"`
+
+	// Primary is the main model identifier used for the remediation loop.
+	// +kubebuilder:validation:MinLength=1
+	Primary string `json:"primary"`
+
+	// Fallback is an optional backup model identifier when the primary is unavailable.
+	// +optional
+	Fallback string `json:"fallback,omitempty"`
+
+	// Verifier is an optional second model used for independent diff verification (v0.2).
+	// +optional
+	Verifier string `json:"verifier,omitempty"`
+
+	// ReasoningEffort hints reasoning token effort for reasoning-capable models.
+	// +kubebuilder:validation:Enum=none;low;medium;high;xhigh
+	// +optional
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+
+	// MaxOutputTokens sets the per-turn output token ceiling (must leave headroom for reasoning tokens).
+	// +kubebuilder:default=4096
+	// +kubebuilder:validation:Minimum=256
+	// +optional
+	MaxOutputTokens int32 `json:"maxOutputTokens,omitempty"`
+}
+
+// CronConcurrencyPolicy controls overlapping cron executions.
+// +kubebuilder:validation:Enum=Allow;Forbid;Replace
+type CronConcurrencyPolicy string
+
+const (
+	// CronConcurrencyAllow allows concurrent cron runs.
+	CronConcurrencyAllow CronConcurrencyPolicy = "Allow"
+	// CronConcurrencyForbid skips a new run if the previous one is still active.
+	CronConcurrencyForbid CronConcurrencyPolicy = "Forbid"
+	// CronConcurrencyReplace cancels the active run and starts a new one.
+	CronConcurrencyReplace CronConcurrencyPolicy = "Replace"
+)
+
+// CronTrigger schedules periodic runs.
+type CronTrigger struct {
+	// Schedule is a standard 5-field cron expression.
+	// +kubebuilder:validation:MinLength=1
+	Schedule string `json:"schedule"`
+
+	// TimeZone is an optional IANA time zone name (for example Europe/Warsaw).
+	// +optional
+	TimeZone string `json:"timeZone,omitempty"`
+
+	// ConcurrencyPolicy specifies how to treat concurrent executions of the cron trigger.
+	// +kubebuilder:default="Forbid"
+	// +optional
+	ConcurrencyPolicy CronConcurrencyPolicy `json:"concurrencyPolicy,omitempty"`
+}
+
+// WebhookTrigger accepts HTTP webhooks or CloudEvents.
+type WebhookTrigger struct {
+	// Path is the HTTP path suffix handled by the operator webhook server.
+	// +kubebuilder:validation:MinLength=1
+	Path string `json:"path"`
+
+	// AuthSecretRef optionally validates incoming webhook signatures or bearer tokens.
+	// +optional
+	AuthSecretRef *SecretKeyRef `json:"authSecretRef,omitempty"`
+
+	// CloudEvent expects CloudEvents v1.0 structured or binary encoding when true.
+	// +optional
+	CloudEvent bool `json:"cloudEvent,omitempty"`
+
+	// Match is an optional CEL boolean expression filtering incoming events.
+	// +optional
+	Match string `json:"match,omitempty"`
+
+	// Input is an optional CEL expression transforming the incoming event into run input JSON.
+	// +optional
+	Input string `json:"input,omitempty"`
+}
+
+// KubernetesTrigger watches Kubernetes resources for changes (v0.2).
+type KubernetesTrigger struct {
+	// APIVersion is the watched resource apiVersion (for example kustomize.toolkit.fluxcd.io/v1).
+	// +kubebuilder:validation:MinLength=1
+	APIVersion string `json:"apiVersion"`
+
+	// Kind is the watched resource Kind (for example Kustomization).
+	// +kubebuilder:validation:MinLength=1
+	Kind string `json:"kind"`
+
+	// Namespaces restricts the watch to specific namespaces. Empty watches all namespaces.
+	// +optional
+	Namespaces []string `json:"namespaces,omitempty"`
+
+	// LabelSelector filters watched objects by labels.
+	// +optional
+	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
+
+	// Match is an optional CEL boolean expression filtering watched object events.
+	// +optional
+	Match string `json:"match,omitempty"`
+
+	// Input is an optional CEL expression building run input JSON from the watched object.
+	// +optional
+	Input string `json:"input,omitempty"`
+}
+
+// TriggerSpec defines one event source for a MaintenancePolicy.
+type TriggerSpec struct {
+	// Name uniquely identifies this trigger within the policy.
+	// +optional
+	Name string `json:"name,omitempty"`
+
+	// Cron schedules runs on a cron cadence.
+	// +optional
+	Cron *CronTrigger `json:"cron,omitempty"`
+
+	// Webhook accepts HTTP webhook or CloudEvent payloads.
+	// +optional
+	Webhook *WebhookTrigger `json:"webhook,omitempty"`
+
+	// Kubernetes watches cluster objects for condition transitions (v0.2).
+	// +optional
+	Kubernetes *KubernetesTrigger `json:"kubernetes,omitempty"`
+}
+
+// ExecutionPolicy controls deduplication, settle windows, cooldowns and concurrency.
+type ExecutionPolicy struct {
+	// DedupeKey is a CEL expression deriving the deduplication key from the run input.
+	// +optional
+	DedupeKey string `json:"dedupeKey,omitempty"`
+
+	// SettleWindow waits before starting a run so transient flapping events coalesce.
+	// +optional
+	SettleWindow *metav1.Duration `json:"settleWindow,omitempty"`
+
+	// Cooldown enforces a minimum interval between completed runs for the same dedupe key.
+	// +optional
+	Cooldown *metav1.Duration `json:"cooldown,omitempty"`
+
+	// MaxConcurrent limits simultaneous active runs for this policy.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxConcurrent int32 `json:"maxConcurrent,omitempty"`
+
+	// MaxRunsPerKey limits total runs executed for a single dedupe key within the cooldown window.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxRunsPerKey int32 `json:"maxRunsPerKey,omitempty"`
+}
+
+// RunLimits defines external hard caps enforced by internal/engine/governor.
+type RunLimits struct {
+	// MaxSteps caps the number of ReAct loop steps per run.
+	// +kubebuilder:default=20
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxSteps int32 `json:"maxSteps,omitempty"`
+
+	// MaxInputTokens caps cumulative input tokens per run.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxInputTokens int64 `json:"maxInputTokens,omitempty"`
+
+	// MaxOutputTokens caps cumulative output tokens per run.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxOutputTokens int64 `json:"maxOutputTokens,omitempty"`
+
+	// MaxCostUSD caps cumulative estimated spend in USD as a decimal string (for example "0.10").
+	// +kubebuilder:validation:Pattern=`^[0-9]+(\.[0-9]+)?$`
+	// +optional
+	MaxCostUSD string `json:"maxCostUsd,omitempty"`
+
+	// Timeout bounds total wall-clock execution duration for one run.
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+
+	// ToolOutputBytes caps inline tool stdout/stderr before spilling full output to the store.
+	// +kubebuilder:default=16384
+	// +kubebuilder:validation:Minimum=1024
+	// +optional
+	ToolOutputBytes int32 `json:"toolOutputBytes,omitempty"`
+}
+
+// MCPServerConfig declares a Streamable HTTP MCP server and its tool allowlist.
+type MCPServerConfig struct {
+	// Name identifies this MCP server in tool names and metrics.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// URL is the Streamable HTTP endpoint of the MCP server.
+	// +kubebuilder:validation:MinLength=1
+	URL string `json:"url"`
+
+	// AuthSecretRef optionally supplies a bearer token Secret for the MCP server.
+	// +optional
+	AuthSecretRef *SecretKeyRef `json:"authSecretRef,omitempty"`
+
+	// AllowTools restricts callable MCP tools to this allowlist.
+	// +optional
+	AllowTools []string `json:"allowTools,omitempty"`
+}
+
+// K8sReadVerb enumerates read-only Kubernetes API verbs permitted for agent tools.
+// +kubebuilder:validation:Enum=get;list;watch
+type K8sReadVerb string
+
+const (
+	// K8sReadVerbGet allows reading individual Kubernetes objects.
+	K8sReadVerbGet K8sReadVerb = "get"
+	// K8sReadVerbList allows listing Kubernetes objects.
+	K8sReadVerbList K8sReadVerb = "list"
+	// K8sReadVerbWatch allows watching Kubernetes objects.
+	K8sReadVerbWatch K8sReadVerb = "watch"
+)
+
+// K8sToolScope grants scoped read-only Kubernetes inspection access to a policy.
+type K8sToolScope struct {
+	// APIGroups lists allowed API groups ("" for core).
+	APIGroups []string `json:"apiGroups"`
+
+	// Resources lists allowed resource plural names (for example pods, deployments).
+	// +kubebuilder:validation:MinItems=1
+	Resources []string `json:"resources"`
+
+	// Namespaces scopes reads to specific namespaces. Empty allows all namespaces the operator may read.
+	// +optional
+	Namespaces []string `json:"namespaces,omitempty"`
+
+	// Verbs restricts Kubernetes access strictly to read-only verbs (get, list, watch).
+	// +kubebuilder:default={"get","list"}
+	// +optional
+	Verbs []K8sReadVerb `json:"verbs,omitempty"`
+}
+
+// SandboxToolConfig configures optional Tier 1 ephemeral gvisor sandbox execution.
+type SandboxToolConfig struct {
+	// Enabled turns on Tier 1 sandbox execution for file editing and offline validation.
+	Enabled bool `json:"enabled"`
+
+	// TemplateRef overrides the GitOpsRepository default SandboxTemplate.
+	// +optional
+	TemplateRef *ObjectRef `json:"templateRef,omitempty"`
+
+	// Timeout bounds sandbox lifetime for one run.
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+
+	// ValidationCommands overrides or appends validation commands executed inside the sandbox.
+	// +optional
+	ValidationCommands []string `json:"validationCommands,omitempty"`
+}
+
+// ToolsConfig declares the tools available to a MaintenancePolicy.
+type ToolsConfig struct {
+	// MCP configures external Streamable HTTP MCP tool servers.
+	// +optional
+	MCP []MCPServerConfig `json:"mcp,omitempty"`
+
+	// Kubernetes configures scoped read-only cluster inspection tools.
+	// +optional
+	Kubernetes []K8sToolScope `json:"kubernetes,omitempty"`
+
+	// Sandbox configures optional Tier 1 gvisor sandbox execution.
+	// +optional
+	Sandbox *SandboxToolConfig `json:"sandbox,omitempty"`
+}
+
+// DiffPolicyConfig narrows allowed repository edits for one MaintenancePolicy.
+type DiffPolicyConfig struct {
+	// AllowPaths restricts modified files to matching globs (for example kubernetes/apps/**).
+	// +optional
+	AllowPaths []string `json:"allowPaths,omitempty"`
+
+	// DenyPaths adds policy-specific forbidden path globs on top of GitOpsRepository guardrails.
+	// +optional
+	DenyPaths []string `json:"denyPaths,omitempty"`
+
+	// MaxChangedFiles optionally lowers the file count cap for this policy.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxChangedFiles *int32 `json:"maxChangedFiles,omitempty"`
+
+	// MaxChangedLines optionally lowers the changed line cap for this policy.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxChangedLines *int32 `json:"maxChangedLines,omitempty"`
+
+	// RequireValidation requires sandbox validation commands to pass before opening a PR.
+	// +kubebuilder:default=true
+	// +optional
+	RequireValidation *bool `json:"requireValidation,omitempty"`
+}
+
+// RouteActionType enumerates deterministic post-run actions.
+// +kubebuilder:validation:Enum=OpenPR;Notify;EmitCloudEvent;TriggerPolicy
+type RouteActionType string
+
+const (
+	// RouteActionOpenPR creates or updates a GitHub pull request from the validated diff.
+	RouteActionOpenPR RouteActionType = "OpenPR"
+	// RouteActionNotify dispatches a structured notification.
+	RouteActionNotify RouteActionType = "Notify"
+	// RouteActionEmitCloudEvent emits a CloudEvent describing the completed run.
+	RouteActionEmitCloudEvent RouteActionType = "EmitCloudEvent"
+	// RouteActionTriggerPolicy creates a follow-up RemediationRun for another policy.
+	RouteActionTriggerPolicy RouteActionType = "TriggerPolicy"
+)
+
+// RouteRule defines one deterministic CEL post-run routing rule.
+type RouteRule struct {
+	// Name identifies the route rule.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// When is a CEL boolean expression evaluated against status.output.
+	// +kubebuilder:validation:MinLength=1
+	When string `json:"when"`
+
+	// Action selects the post-run action to perform when the expression evaluates true.
+	Action RouteActionType `json:"action"`
+
+	// Target identifies the destination (for example follow-up policy name or notification sink).
+	// +optional
+	Target string `json:"target,omitempty"`
+
+	// MaxDepth bounds follow-up policy fan-out depth (capped at 1 to prevent cycles).
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1
+	// +optional
+	MaxDepth int32 `json:"maxDepth,omitempty"`
+}
+
+// MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
+type MaintenancePolicySpec struct {
+	// Suspended pauses automatic triggers for this policy while keeping manual runs possible.
+	// +optional
+	Suspended bool `json:"suspended,omitempty"`
+
+	// RepositoryRef references the target GitOpsRepository in the same namespace.
+	RepositoryRef LocalObjectRef `json:"repositoryRef"`
+
+	// Model configures the LLM endpoint, primary/fallback/verifier models and generation limits.
+	Model ModelConfig `json:"model"`
+
+	// Triggers declares cron, webhook/CloudEvents or Kubernetes watch triggers.
+	// +optional
+	Triggers []TriggerSpec `json:"triggers,omitempty"`
+
+	// Policy configures deduplication, settle window, cooldown and concurrency limits.
+	// +optional
+	Policy ExecutionPolicy `json:"policy,omitempty"`
+
+	// Limits configures hard execution caps enforced by the engine governor.
+	// +optional
+	Limits RunLimits `json:"limits,omitempty"`
+
+	// SystemPrompt provides concise task instructions appended after the cached repository standards.
+	// +kubebuilder:validation:MinLength=1
+	SystemPrompt string `json:"systemPrompt"`
+
+	// Tools configures MCP servers, scoped read-only Kubernetes tools and optional sandbox execution.
+	// +optional
+	Tools ToolsConfig `json:"tools,omitempty"`
+
+	// DiffPolicy configures allowed and denied paths and validation requirements for proposed changes.
+	// +optional
+	DiffPolicy *DiffPolicyConfig `json:"diffPolicy,omitempty"`
+
+	// InputSchema is an optional OpenAPI v3 JSON Schema validated before starting a run.
+	// +optional
+	InputSchema *apiextensionsv1.JSON `json:"inputSchema,omitempty"`
+
+	// OutputSchema is an optional OpenAPI v3 JSON Schema enforced on completion.
+	// +optional
+	OutputSchema *apiextensionsv1.JSON `json:"outputSchema,omitempty"`
+
+	// Routes declares deterministic CEL post-run routing rules.
+	// +optional
+	Routes []RouteRule `json:"routes,omitempty"`
+}
+
+// MaintenancePolicyStatus defines the observed state of a MaintenancePolicy.
+type MaintenancePolicyStatus struct {
+	// ObservedGeneration is the most recent generation observed by the controller.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Ready indicates whether the policy and its referenced repository are valid.
+	// +optional
+	Ready bool `json:"ready,omitempty"`
+
+	// LastRunTime records when the most recent RemediationRun started.
+	// +optional
+	LastRunTime *metav1.Time `json:"lastRunTime,omitempty"`
+
+	// ActiveRuns counts currently running RemediationRun objects for this policy.
+	// +optional
+	ActiveRuns int32 `json:"activeRuns,omitempty"`
+
+	// Conditions represent the latest available observations of the policy state.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=mpolicy;mp
+// +kubebuilder:printcolumn:name="Repository",type="string",JSONPath=".spec.repositoryRef.name"
+// +kubebuilder:printcolumn:name="Model",type="string",JSONPath=".spec.model.primary"
+// +kubebuilder:printcolumn:name="Suspended",type="boolean",JSONPath=".spec.suspended"
+// +kubebuilder:printcolumn:name="Active",type="integer",JSONPath=".status.activeRuns"
+// +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready"
+// +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+
+// MaintenancePolicy declares one bounded GitOps maintenance job bound to a GitOpsRepository.
+type MaintenancePolicy struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   MaintenancePolicySpec   `json:"spec,omitempty"`
+	Status MaintenancePolicyStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// MaintenancePolicyList contains a list of MaintenancePolicy.
+type MaintenancePolicyList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []MaintenancePolicy `json:"items"`
+}
