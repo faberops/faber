@@ -16,9 +16,29 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/engine/llm"
 )
+
+// ReadVerb identifies an allowed read-only Kubernetes API verb.
+type ReadVerb string
+
+const (
+	// ReadVerbGet permits single-resource GET and pods/log reads.
+	ReadVerbGet ReadVerb = "get"
+	// ReadVerbList permits collection LIST operations.
+	ReadVerbList ReadVerb = "list"
+	// ReadVerbWatch permits WATCH operations.
+	ReadVerbWatch ReadVerb = "watch"
+)
+
+// Scope restricts read-only Kubernetes tool inspection to explicit groups,
+// resources, namespaces and verbs.
+type Scope struct {
+	APIGroups  []string
+	Resources  []string
+	Namespaces []string
+	Verbs      []ReadVerb
+}
 
 const (
 	// ToolNameGet is the tool name for single-object read-only Kubernetes lookups.
@@ -77,16 +97,16 @@ func (f *clientsetLogFetcher) GetPodLogs(ctx context.Context, namespace, podName
 
 // Config configures the scoped read-only Kubernetes toolkit.
 type Config struct {
-	Scopes        []faberv1alpha1.K8sToolScope
+	Scopes        []Scope
 	DynamicClient dynamic.Interface
 	Clientset     kubernetes.Interface
 	LogFetcher    LogFetcher
 }
 
-// Toolkit enforces MaintenancePolicy.spec.tools.kubernetes scopes and executes
+// Toolkit enforces configured Kubernetes scopes and executes
 // read-only Kubernetes inspection tools while unconditionally blocking Secrets.
 type Toolkit struct {
-	scopes        []faberv1alpha1.K8sToolScope
+	scopes        []Scope
 	dynamicClient dynamic.Interface
 	clientset     kubernetes.Interface
 	logFetcher    LogFetcher
@@ -98,7 +118,7 @@ func NewToolkit(cfg Config) (*Toolkit, error) {
 	if fetcher == nil && cfg.Clientset != nil {
 		fetcher = NewClientsetLogFetcher(cfg.Clientset)
 	}
-	scopes := make([]faberv1alpha1.K8sToolScope, len(cfg.Scopes))
+	scopes := make([]Scope, len(cfg.Scopes))
 	copy(scopes, cfg.Scopes)
 	return &Toolkit{
 		scopes:        scopes,
@@ -218,8 +238,8 @@ func (t *Toolkit) Bindings() []ToolBinding {
 }
 
 // CheckScope verifies that (apiGroup, resource, namespace, verb) is allowed by
-// MaintenancePolicy.spec.tools.kubernetes and unconditionally blocks Secrets.
-func (t *Toolkit) CheckScope(apiGroup, resource, namespace string, verb faberv1alpha1.K8sReadVerb) error {
+// configured scopes and unconditionally blocks Secrets.
+func (t *Toolkit) CheckScope(apiGroup, resource, namespace string, verb ReadVerb) error {
 	normResource := strings.ToLower(strings.TrimSpace(resource))
 	if normResource == "" {
 		return fmt.Errorf("%w: resource is required", ErrScopeDenied)
@@ -266,7 +286,7 @@ func (t *Toolkit) Get(ctx context.Context, args GetArgs) (string, error) {
 	if strings.TrimSpace(args.Name) == "" {
 		return "", errors.New("k8s_get: name is required")
 	}
-	if err := t.CheckScope(args.APIGroup, args.Resource, args.Namespace, faberv1alpha1.K8sReadVerbGet); err != nil {
+	if err := t.CheckScope(args.APIGroup, args.Resource, args.Namespace, ReadVerbGet); err != nil {
 		return "", err
 	}
 	if t.dynamicClient == nil {
@@ -311,7 +331,7 @@ type ListArgs struct {
 
 // List enumerates Kubernetes objects subject to policy scope and secret blocking.
 func (t *Toolkit) List(ctx context.Context, args ListArgs) (string, error) {
-	if err := t.CheckScope(args.APIGroup, args.Resource, args.Namespace, faberv1alpha1.K8sReadVerbList); err != nil {
+	if err := t.CheckScope(args.APIGroup, args.Resource, args.Namespace, ReadVerbList); err != nil {
 		return "", err
 	}
 	if t.dynamicClient == nil {
@@ -381,7 +401,7 @@ func (t *Toolkit) PodLogs(ctx context.Context, args PodLogsArgs) (string, error)
 	if strings.TrimSpace(args.Namespace) == "" || strings.TrimSpace(args.Name) == "" {
 		return "", errors.New("k8s_pod_logs: namespace and name are required")
 	}
-	if err := t.CheckScope("", "pods/log", args.Namespace, faberv1alpha1.K8sReadVerbGet); err != nil {
+	if err := t.CheckScope("", "pods/log", args.Namespace, ReadVerbGet); err != nil {
 		return "", err
 	}
 	if t.logFetcher == nil {
@@ -430,7 +450,7 @@ type eventSummary struct {
 
 // Events lists Kubernetes Events subject to policy scope.
 func (t *Toolkit) Events(ctx context.Context, args EventsArgs) (string, error) {
-	if err := t.CheckScope("", "events", args.Namespace, faberv1alpha1.K8sReadVerbList); err != nil {
+	if err := t.CheckScope("", "events", args.Namespace, ReadVerbList); err != nil {
 		return "", err
 	}
 	if t.clientset == nil {
@@ -495,9 +515,9 @@ func isSecretResource(normResource string) bool {
 	return normResource == "secrets" || normResource == "secret" || strings.HasPrefix(normResource, "secrets/") || strings.HasPrefix(normResource, "secret/")
 }
 
-func isReadOnlyVerb(v faberv1alpha1.K8sReadVerb) bool {
+func isReadOnlyVerb(v ReadVerb) bool {
 	switch v {
-	case faberv1alpha1.K8sReadVerbGet, faberv1alpha1.K8sReadVerbList, faberv1alpha1.K8sReadVerbWatch:
+	case ReadVerbGet, ReadVerbList, ReadVerbWatch:
 		return true
 	default:
 		return false
@@ -541,9 +561,9 @@ func matchesNamespace(allowed []string, target string) bool {
 	return slices.Contains(allowed, target)
 }
 
-func matchesVerb(verbs []faberv1alpha1.K8sReadVerb, target faberv1alpha1.K8sReadVerb) bool {
+func matchesVerb(verbs []ReadVerb, target ReadVerb) bool {
 	if len(verbs) == 0 {
-		return target == faberv1alpha1.K8sReadVerbGet || target == faberv1alpha1.K8sReadVerbList
+		return target == ReadVerbGet || target == ReadVerbList
 	}
 	for _, v := range verbs {
 		if isReadOnlyVerb(v) && v == target {

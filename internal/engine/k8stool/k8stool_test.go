@@ -14,8 +14,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
-
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 )
 
 type stubLogFetcher struct {
@@ -70,12 +68,12 @@ func TestToolkitScopedGetListLogsEventsAndSecretBlock(t *testing.T) {
 	})
 
 	tk, err := NewToolkit(Config{
-		Scopes: []faberv1alpha1.K8sToolScope{
+		Scopes: []Scope{
 			{
 				APIGroups:  []string{""},
 				Resources:  []string{"pods", "events", "secrets"}, // secrets must still be blocked!
 				Namespaces: []string{"observability"},
-				Verbs:      []faberv1alpha1.K8sReadVerb{faberv1alpha1.K8sReadVerbGet, faberv1alpha1.K8sReadVerbList},
+				Verbs:      []ReadVerb{ReadVerbGet, ReadVerbList},
 			},
 		},
 		DynamicClient: dynClient,
@@ -148,18 +146,18 @@ func TestToolkitScopedGetListLogsEventsAndSecretBlock(t *testing.T) {
 	if _, err := tk.List(ctx, ListArgs{Resource: "secrets", Namespace: "observability"}); !errors.Is(err, ErrSecretAccessDenied) {
 		t.Fatalf("expected ErrSecretAccessDenied on list secrets, got %v", err)
 	}
-	if err := tk.CheckScope("*", "secret", "observability", faberv1alpha1.K8sReadVerbGet); !errors.Is(err, ErrSecretAccessDenied) {
+	if err := tk.CheckScope("*", "secret", "observability", ReadVerbGet); !errors.Is(err, ErrSecretAccessDenied) {
 		t.Fatalf("expected ErrSecretAccessDenied on singular secret, got %v", err)
 	}
 }
 
 func TestToolkitEnforcesReadOnlyVerbsAndWildcardSecretBlock(t *testing.T) {
 	tk, err := NewToolkit(Config{
-		Scopes: []faberv1alpha1.K8sToolScope{
+		Scopes: []Scope{
 			{
 				APIGroups: []string{"*"},
 				Resources: []string{"*"},
-				Verbs:     []faberv1alpha1.K8sReadVerb{faberv1alpha1.K8sReadVerbGet},
+				Verbs:     []ReadVerb{ReadVerbGet},
 			},
 		},
 	})
@@ -167,13 +165,13 @@ func TestToolkitEnforcesReadOnlyVerbsAndWildcardSecretBlock(t *testing.T) {
 		t.Fatalf("NewToolkit: %v", err)
 	}
 
-	if err := tk.CheckScope("", "secrets", "default", faberv1alpha1.K8sReadVerbGet); !errors.Is(err, ErrSecretAccessDenied) {
+	if err := tk.CheckScope("", "secrets", "default", ReadVerbGet); !errors.Is(err, ErrSecretAccessDenied) {
 		t.Fatalf("wildcard scope must still block secrets, got %v", err)
 	}
-	if err := tk.CheckScope("", "pods", "default", faberv1alpha1.K8sReadVerbList); !errors.Is(err, ErrScopeDenied) {
+	if err := tk.CheckScope("", "pods", "default", ReadVerbList); !errors.Is(err, ErrScopeDenied) {
 		t.Fatalf("list must be denied when only get verb is granted, got %v", err)
 	}
-	if err := tk.CheckScope("", "pods", "default", faberv1alpha1.K8sReadVerb("delete")); !errors.Is(err, ErrScopeDenied) {
+	if err := tk.CheckScope("", "pods", "default", ReadVerb("delete")); !errors.Is(err, ErrScopeDenied) {
 		t.Fatalf("non-read-only verb must be denied, got %v", err)
 	}
 }

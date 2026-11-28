@@ -9,11 +9,15 @@ CONTROLLER_GEN ?= controller-gen
 GOLANGCI_LINT ?= golangci-lint
 GO ?= go
 PNPM ?= pnpm
+HELM ?= helm
 UI_WEB_DIR := internal/ui/web
 
-.PHONY: all ui-build build build-linux-arm64 build-linux-amd64 generate manifests vet fmt test test-race lint tidy clean
+.PHONY: all ui-typecheck ui-build build build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds helm-check vet fmt test test-race lint tidy clean
 
-all: generate manifests ui-build vet test-race build
+all: generate manifests sync-crds ui-build vet test-race lint helm-check build
+
+ui-typecheck:
+	cd $(UI_WEB_DIR) && $(PNPM) run typecheck
 
 ui-build:
 	cd $(UI_WEB_DIR) && $(PNPM) install --frozen-lockfile && $(PNPM) run build
@@ -36,6 +40,25 @@ generate:
 manifests:
 	$(CONTROLLER_GEN) crd rbac:roleName=faber-manager-role paths="./api/..." output:crd:artifacts:config=config/crd/bases
 
+sync-crds:
+	cp config/crd/bases/*.yaml deploy/home-ops/faber/crds/
+	cp config/crd/bases/*.yaml charts/faber/crds/
+
+check-crds:
+	diff -ru config/crd/bases deploy/home-ops/faber/crds
+	diff -ru config/crd/bases charts/faber/crds
+
+helm-check:
+	$(HELM) lint charts/faber --strict
+	$(HELM) template faber charts/faber --namespace faber > /dev/null
+	$(HELM) template faber charts/faber --namespace faber \
+		--set replicaCount=2 \
+		--set store.driver=postgres \
+		--set store.postgres.existingSecret=faber-postgres \
+		--set serviceMonitor.enabled=true \
+		--set httpRoute.enabled=true \
+		--set sandbox.enabled=true > /dev/null
+
 fmt:
 	$(GO) fmt ./...
 
@@ -46,7 +69,7 @@ test:
 	$(GO) test ./...
 
 test-race:
-	$(GO) test -race ./...
+	$(GO) test -race -count=1 ./...
 
 lint:
 	$(GOLANGCI_LINT) run ./...

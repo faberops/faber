@@ -1,0 +1,166 @@
+{{- if .Values.rbac.create }}
+# Strict least-privilege RBAC for faber-controller.
+# Secrets and ConfigMaps are readable ONLY inside the release namespace, never cluster-wide.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "faber.fullname" . }}-namespace-role
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - extensions.agents.x-k8s.io
+    resources:
+      - sandboxclaims
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - extensions.agents.x-k8s.io
+    resources:
+      - sandboxtemplates
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - agents.x-k8s.io
+    resources:
+      - sandboxes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+      - configmaps
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - create
+      - patch
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "faber.fullname" . }}-namespace-rolebinding
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "faber.fullname" . }}-namespace-role
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "faber.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "faber.fullname" . }}-cluster-role
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - faber.janpuc.com
+    resources:
+      - gitopsrepositories
+      - maintenancepolicies
+      - remediationruns
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - faber.janpuc.com
+    resources:
+      - gitopsrepositories/status
+      - maintenancepolicies/status
+      - remediationruns/status
+    verbs:
+      - get
+      - update
+      - patch
+  - apiGroups:
+      - faber.janpuc.com
+    resources:
+      - gitopsrepositories/finalizers
+      - maintenancepolicies/finalizers
+      - remediationruns/finalizers
+    verbs:
+      - update
+  # Narrow cluster-wide read-only inspection and K8s watch triggers (never secrets or configmaps)
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+      - pods/log
+      - events
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - helm.toolkit.fluxcd.io
+    resources:
+      - helmreleases
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - kustomize.toolkit.fluxcd.io
+    resources:
+      - kustomizations
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "faber.fullname" . }}-cluster-rolebinding
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "faber.fullname" . }}-cluster-role
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "faber.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

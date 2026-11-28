@@ -1,4 +1,4 @@
-name: Container Images
+name: Release Images and OCI Chart
 
 on:
   push:
@@ -8,9 +8,7 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 concurrency:
   group: images-${{ github.ref }}
@@ -18,7 +16,13 @@ concurrency:
 
 jobs:
   build-and-push:
+    name: Build and sign ${{ matrix.name }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # Push multi-arch container images to GHCR
+      id-token: write # Request GitHub OIDC token for keyless Cosign signing
+      attestations: write # Publish Buildx SBOM and SLSA provenance attestations
     strategy:
       fail-fast: false
       matrix:
@@ -31,16 +35,18 @@ jobs:
             context: ./sandbox-image
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -48,7 +54,7 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
           tags: |
@@ -58,16 +64,83 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
-      - name: Build and push multi-arch image
-        uses: docker/build-push-action@v6
+      - name: Build and push multi-arch image with SBOM and provenance
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
+          provenance: mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ github.ref_name }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign pushed image digest with keyless Cosign
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          IMAGE_NAME: ${{ matrix.name }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          cosign sign --yes "ghcr.io/${OWNER_LOWER}/${IMAGE_NAME}@${IMAGE_DIGEST}"
+
+  publish-chart:
+    name: Package, push and sign OCI Helm chart
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: write # Push OCI Helm chart to GHCR
+      id-token: write # Request GitHub OIDC token for keyless Cosign signing
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Verify CRD parity and lint chart
+        run: |
+          set -euo pipefail
+          diff -ru config/crd/bases charts/faber/crds
+          helm lint charts/faber --strict
+
+      - name: Package, push to GHCR OCI and sign with Cosign
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          CHART_VERSION="${TAG_NAME#v}"
+          mkdir -p dist
+          helm package charts/faber \
+            --version "${CHART_VERSION}" \
+            --app-version "${TAG_NAME}" \
+            --destination dist
+          printf '%s' "${GHCR_TOKEN}" | helm registry login ghcr.io --username "${GHCR_USERNAME}" --password-stdin
+          PUSH_OUT="$(helm push "dist/faber-${CHART_VERSION}.tgz" "oci://ghcr.io/${OWNER_LOWER}/charts" 2>&1)"
+          printf '%s\n' "${PUSH_OUT}"
+          CHART_DIGEST="$(printf '%s\n' "${PUSH_OUT}" | awk '/^Digest:/ {print $2}')"
+          if [ -z "${CHART_DIGEST}" ]; then
+            echo "Failed to extract OCI chart digest from helm push output" >&2
+            exit 1
+          fi
+          cosign sign --yes "ghcr.io/${OWNER_LOWER}/charts/faber@${CHART_DIGEST}"

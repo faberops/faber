@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/engine/governor"
 	"github.com/janpuc/faber/internal/engine/llm"
 	"github.com/janpuc/faber/internal/engine/schema"
@@ -101,7 +100,7 @@ func TestRunnerMultiStepToolTruncationAndSubmitResult(t *testing.T) {
 				"summary":{"type":"string"}
 			}
 		}`),
-		Limits: faberv1alpha1.RunLimits{
+		Limits: governor.LimitsSpec{
 			MaxSteps:        5,
 			ToolOutputBytes: 1024,
 		},
@@ -184,7 +183,7 @@ func TestRunnerToollessStrictSchemaAndOneRepairTurn(t *testing.T) {
 		SystemPrompt: "Classify alert",
 		UserMessage:  "Alert payload",
 		OutputSchema: []byte(`{"type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["ok","warn"]}}}`),
-		Limits:       faberv1alpha1.RunLimits{MaxSteps: 5},
+		Limits:       governor.LimitsSpec{MaxSteps: 5},
 	})
 	if err != nil {
 		t.Fatalf("Runner.Run failed: %v", err)

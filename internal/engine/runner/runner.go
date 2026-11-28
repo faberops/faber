@@ -13,7 +13,6 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/engine/governor"
 	"github.com/janpuc/faber/internal/engine/llm"
 	"github.com/janpuc/faber/internal/engine/schema"
@@ -46,7 +45,7 @@ type RunRequest struct {
 	InputJSON          []byte
 	InputSchema        []byte
 	OutputSchema       []byte
-	Limits             faberv1alpha1.RunLimits
+	Limits             governor.LimitsSpec
 	GovernorConfig     *governor.Config
 	Tools              []Tool
 	Sandbox            SandboxProvider
@@ -544,7 +543,7 @@ func resolveGovernorConfig(req RunRequest) (governor.Config, error) {
 	if req.GovernorConfig != nil {
 		return *req.GovernorConfig, nil
 	}
-	return governor.ConfigFromRunLimits(req.Limits)
+	return governor.ConfigFromLimits(req.Limits)
 }
 
 func mustJSON(v any) string {

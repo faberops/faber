@@ -1,0 +1,150 @@
+{{- if and (eq .Values.store.driver "sqlite") (gt (int .Values.replicaCount) 1) }}
+{{- fail "replicaCount must be 1 when store.driver is sqlite (use store.driver=postgres for multi-replica HA)" }}
+{{- end }}
+{{- if and (eq .Values.store.driver "postgres") (empty .Values.store.postgres.existingSecret) }}
+{{- fail "store.postgres.existingSecret is required when store.driver is postgres" }}
+{{- end }}
+{{- $leaderElect := include "faber.leaderElectionEnabled" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "faber.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ if eq .Values.store.driver "sqlite" }}1{{ else }}{{ .Values.replicaCount }}{{ end }}
+  strategy:
+    {{- if eq .Values.store.driver "sqlite" }}
+    type: Recreate
+    {{- else }}
+    type: RollingUpdate
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "faber.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "faber.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "faber.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: controller
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --api-bind-address=:{{ .Values.controller.apiPort }}
+            - --health-probe-bind-address=:{{ .Values.controller.healthProbePort }}
+            - --metrics-bind-address=:{{ .Values.controller.metricsPort }}
+            - --store-driver={{ .Values.store.driver }}
+            {{- if eq .Values.store.driver "sqlite" }}
+            - --store-path={{ .Values.store.sqlite.path }}
+            {{- end }}
+            - --log-level={{ .Values.controller.logLevel }}
+            {{- if .Values.controller.prSyncInterval }}
+            - --pr-sync-interval={{ .Values.controller.prSyncInterval }}
+            {{- end }}
+            {{- if .Values.controller.approvalSweepInterval }}
+            - --approval-sweep-interval={{ .Values.controller.approvalSweepInterval }}
+            {{- end }}
+            {{- if .Values.controller.otelEndpoint }}
+            - --otel-endpoint={{ .Values.controller.otelEndpoint }}
+            {{- end }}
+            {{- if eq $leaderElect "true" }}
+            - --leader-elect=true
+            - --leader-election-id={{ .Values.leaderElection.id }}
+            - --leader-election-namespace={{ .Values.leaderElection.namespace | default .Release.Namespace }}
+            {{- else }}
+            - --leader-elect=false
+            {{- end }}
+            {{- range .Values.controller.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- if or (eq .Values.store.driver "postgres") .Values.controller.extraEnv }}
+          env:
+            {{- if eq .Values.store.driver "postgres" }}
+            - name: FABER_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.store.postgres.existingSecret }}
+                  key: {{ .Values.store.postgres.secretKey }}
+            {{- end }}
+            {{- with .Values.controller.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.controller.apiPort }}
+              protocol: TCP
+            - name: probes
+              containerPort: {{ .Values.controller.healthProbePort }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.controller.metricsPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probes
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probes
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- if eq .Values.store.driver "sqlite" }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ include "faber.sqliteDir" . }}
+          {{- end }}
+      {{- if eq .Values.store.driver "sqlite" }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "faber.pvcName" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

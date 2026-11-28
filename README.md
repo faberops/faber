@@ -1,31 +1,112 @@
-# faber
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg" />
+    <img alt="faber" src="assets/logo-light.svg" width="240" />
+  </picture>
+</p>
 
-Specialized self-maintaining GitOps operator for Kubernetes (`faber.janpuc.com/v1alpha1`).
+<p align="center">
+  <strong>Self-maintaining GitOps operator for Kubernetes</strong><br />
+  Bounded LLM remediation, checkpointed human-in-the-loop approvals, and isolated gVisor validation sandboxes.
+</p>
+
+---
+
+`faber` (`faber.janpuc.com/v1alpha1`) is a single statically compiled Go operator (~64Mi request) that watches GitOps clusters, investigates failures or hygiene drift using bounded LLM loops, validates proposed manifest edits offline inside zero-secret, zero-egress gVisor sandboxes, and opens verified GitHub Pull Requests through a dedicated GitHub App.
 
 ## Architecture
 
-`faber` separates the trusted control plane from untrusted command execution:
+`faber` strictly separates the trusted control plane from untrusted command execution, and isolates its reusable agent engine (`internal/engine`) from GitOps domain controllers (`internal/gitops`).
 
-- **Trusted Go controller (`faber-controller`)**: single static binary (~64Mi request) owning `GitOpsRepository`, `MaintenancePolicy` and `RemediationRun` CRDs, Cron and Webhook/CloudEvents triggers with CEL filtering, OpenAI-compatible and Anthropic-compatible LLM loops with prefix caching and external budget governors, strict OpenAPI v3 JSON Schema enforcement, Streamable HTTP MCP and scoped read-only Kubernetes tools (unconditionally blocking Secrets), hard operator-side diff policy gates, GitHub App GraphQL `createCommitOnBranch` signed PR creation, SQLite WAL persistence, Prometheus `/metrics`, OpenTelemetry tracing and an embedded Web GUI.
-- **Untrusted execution plane (`kubernetes-sigs/agent-sandbox` `v1beta1`)**: optional ephemeral `gvisor` sandboxes with zero secrets, zero Kubernetes ServiceAccount tokens and zero network egress (`egress: []`), reached directly over `sandboxd` (`:8080` REST + `:9090` gRPC) with `WarmPool` at 0 replicas.
-
-## Development
-
-```bash
-# Build embedded Web GUI
-make ui-build
-
-# Build static binary
-CGO_ENABLED=0 go build ./...
-
-# Run race tests
-go test -race ./...
-
-# Regenerate deepcopy and CRD manifests
-make generate manifests
+```mermaid
+flowchart LR
+    Triggers["Triggers: Cron, Webhooks/CloudEvents, K8s Watches, GUI/API"] --> Controller
+    subgraph Control["Trusted Control Plane (faber-controller)"]
+        Controller["CR Reconcilers (GitOpsRepository, MaintenancePolicy, RemediationRun)"]
+        Engine["Engine (LLM prefix cache, Governors, Strict JSON Schema, HTTP MCP, Read-only K8s tools)"]
+        Gates["Hard Diff Policy Gates + Independent Verifier"]
+        Store["Persistence (SQLite WAL PVC or PostgreSQL HA + LISTEN/NOTIFY)"]
+        UI["Embedded Web GUI + JSON/SSE API + Prometheus /metrics"]
+        Controller --> Engine
+        Engine --> Gates
+        Controller --> Store
+        UI --> Store
+    end
+    subgraph Sandbox["Untrusted Execution Plane (gVisor agent-sandbox)"]
+        SB["Ephemeral SandboxClaim (zero secrets, zero SA token, egress: [], offline kubeconform)"]
+    end
+    Engine -->|"sandboxd gRPC :9090 + HTTP :8080"| SB
+    Gates -->|"Optional WaitingApproval checkpoint"| UI
+    Gates -->|"GraphQL createCommitOnBranch (Verified)"| GitHub["GitHub Pull Request"]
 ```
 
-## Container Images
+## Quickstart with OCI Helm Chart
 
-- `ghcr.io/janpuc/faber-controller`: multi-arch controller + embedded Web GUI (`Dockerfile`)
-- `ghcr.io/janpuc/faber-sandbox`: multi-arch offline validator sandbox bundling `sandboxd`, `git`, `flate`, `helm`, `kustomize`, `kubeconform` and `yq` (`sandbox-image/Dockerfile`)
+Install `faber` directly from the signed GHCR OCI chart:
+
+```bash
+helm install faber oci://ghcr.io/janpuc/charts/faber \
+  --version 0.3.0 \
+  --namespace faber \
+  --create-namespace
+```
+
+To verify the OCI chart signature with Cosign before installing, see [SECURITY.md](SECURITY.md).
+
+Access the embedded Web GUI and OpenAPI/SSE server locally:
+
+```bash
+kubectl -n faber port-forward svc/faber 8080:8080
+# Open http://127.0.0.1:8080 (or configure httpRoute for https://faber.janpuc.com)
+```
+
+## Custom Resources
+
+`faber` ships three declarative CRDs under `faber.janpuc.com/v1alpha1`:
+
+| CRD | Responsibility |
+| --- | --- |
+| `GitOpsRepository` | Declares target repository, default branch, GitHub App credentials secret reference, and pinned Layer 1 repository standards injected into the cached prompt prefix. |
+| `MaintenancePolicy` | Declares triggers (Cron, Webhook/CloudEvents, Kubernetes watch with CEL filters), LLM endpoints, hard execution budgets (`maxSteps`, tokens, USD cost, timeout), read-only K8s/MCP tools, Tier 1 sandbox validation commands, diff allowlists/denylists, optional independent verifier, and PR routing rules with optional `requireApproval`. |
+| `RemediationRun` | Immutable audit record of one execution with phase transitions (`Pending`, `Running`, `Verifying`, `WaitingApproval`, `Succeeded`, `Failed`, `Skipped`, `Cancelled`), token and USD usage, approval metadata, and PR link. |
+
+Sample manifests live under `config/samples/`.
+
+## Human-in-the-Loop (`WaitingApproval`)
+
+Any `MaintenancePolicy` route can set `requireApproval: true` with an optional `approvalTimeout` (default `24h`):
+
+1. `faber` runs investigation, Tier 1 sandbox edits, offline `kubeconform` validation, hard diff policy gates, and the independent verifier.
+2. The ephemeral gVisor `SandboxClaim` is torn down immediately so paused runs hold zero sandbox RAM.
+3. The verified unified diff and validation logs are stored as a zstd-compressed checkpoint and the run enters `WaitingApproval`.
+4. Operators review the diff in the embedded Web GUI or call `POST /api/v1/runs/{id}/approve` or `/reject` (or annotate the `RemediationRun` CR).
+5. On approval, `faber` resumes directly from the checkpoint with zero additional LLM or sandbox calls, re-runs hard diff gates as defense-in-depth, and opens a signed GitHub PR. On rejection or timeout expiry, `faber` records a Layer 3 lesson so future runs do not repeat the rejected change.
+
+## Persistence: SQLite vs PostgreSQL HA
+
+`faber` supports two persistence drivers behind a single `internal/store.Store` contract:
+
+- **SQLite (default)**: Single replica (`strategy: Recreate`) backed by a `ReadWriteOnce` PVC using pure-Go `modernc.org/sqlite` in WAL mode. Ideal for single-cluster homelabs and low-RAM deployments.
+- **PostgreSQL HA**: Multi-replica active/standby deployment (`strategy: RollingUpdate`) using `pgx/v5`, Kubernetes Lease leader election (`--leader-elect=true`), and PostgreSQL `LISTEN`/`NOTIFY` for cross-replica SSE fan-out.
+
+```bash
+helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
+  --version 0.3.0 \
+  --namespace faber \
+  --set replicaCount=2 \
+  --set store.driver=postgres \
+  --set store.postgres.existingSecret=faber-postgres \
+  --set store.postgres.secretKey=dsn
+```
+
+Plaintext PostgreSQL DSNs are intentionally disallowed in `values.yaml` and enforced by `values.schema.json`.
+
+## Security Invariants
+
+- **Zero-secret, zero-egress gVisor sandboxes**: Tier 1 pods run under `runtimeClassName: gvisor`, `automountServiceAccountToken: false`, non-root uid 1000, explicit `egress: []` NetworkPolicy, and offline `kubeconform` schemas.
+- **Least-privilege operator RBAC**: `Secret` and `ConfigMap` reads are scoped strictly to the `faber` namespace (controller-runtime cache bypassed via `DisableFor`), and LLM Kubernetes read tools unconditionally reject any `Secret` request.
+- **Hard operator-side diff gates**: Path allowlists, denylists, file/line caps, secret pattern scanning, protected workload guards, and passing sandbox validation run inside the trusted controller before any commit or PR.
+- **Signed commits, images and charts**: Commits use GitHub GraphQL `createCommitOnBranch` (`Verified`). Multi-arch images (`ghcr.io/janpuc/faber-controller`, `ghcr.io/janpuc/faber-sandbox`) and the OCI Helm chart (`oci://ghcr.io/janpuc/charts/faber`) ship with SBOM/SLSA provenance attestations and keyless Cosign signatures.
+
+See [SECURITY.md](SECURITY.md) for Cosign verification commands and vulnerability disclosure, and [CONTRIBUTING.md](CONTRIBUTING.md) for local development instructions.

@@ -1,0 +1,23 @@
+faber {{ .Chart.AppVersion }} has been installed into namespace {{ .Release.Namespace }}.
+
+1. Check controller readiness:
+   kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "faber.fullname" . }}
+
+2. Access the embedded Web GUI and HTTP/SSE API:
+{{- if and .Values.httpRoute.enabled .Values.httpRoute.hostnames }}
+   https://{{ index .Values.httpRoute.hostnames 0 }}
+{{- else }}
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "faber.fullname" . }} 8080:{{ .Values.service.httpPort }}
+   Open http://127.0.0.1:8080
+{{- end }}
+
+3. Store mode:
+{{- if eq .Values.store.driver "postgres" }}
+   Driver: postgres (HA leader election enabled: {{ include "faber.leaderElectionEnabled" . }})
+   DSN secret: {{ .Values.store.postgres.existingSecret }} (key: {{ .Values.store.postgres.secretKey }})
+{{- else }}
+   Driver: sqlite (single replica, path: {{ .Values.store.sqlite.path }})
+{{- end }}
+
+4. Next steps:
+   Create a GitOpsRepository and one or more MaintenancePolicy resources in namespace {{ .Release.Namespace }}.

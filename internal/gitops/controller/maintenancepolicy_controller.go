@@ -145,7 +145,7 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy
 		return fmt.Errorf("model apiKeySecretRef: %w", err)
 	}
 
-	if _, err := governor.ConfigFromRunLimits(policy.Spec.Limits); err != nil {
+	if _, err := governor.ConfigFromLimits(limitsSpecFromRunLimits(policy.Spec.Limits)); err != nil {
 		return err
 	}
 

@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/engine/governor"
 	"github.com/janpuc/faber/internal/engine/k8stool"
 	"github.com/janpuc/faber/internal/engine/llm"
 	"github.com/janpuc/faber/internal/engine/mcp"
@@ -418,7 +419,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		InputJSON:          inputRaw,
 		InputSchema:        inputSchema,
 		OutputSchema:       outputSchema,
-		Limits:             policy.Spec.Limits,
+		Limits:             limitsSpecFromRunLimits(policy.Spec.Limits),
 		Tools:              tools,
 		Sandbox:            sandboxProvider,
 		BeforeSandboxClose: beforeSandboxClose,
@@ -965,7 +966,7 @@ func (r *RemediationRunReconciler) buildLLMClient(ctx context.Context, policy *f
 		factory = llm.NewClient
 	}
 	return factory(llm.ClientConfig{
-		Protocol:   ep.Protocol,
+		Protocol:   llm.Protocol(ep.Protocol),
 		BaseURL:    ep.BaseURL,
 		APIKey:     apiKey,
 		HTTPClient: r.HTTPClient,
@@ -1003,7 +1004,7 @@ func (r *RemediationRunReconciler) buildTools(ctx context.Context, policy *faber
 
 	if len(policy.Spec.Tools.Kubernetes) > 0 {
 		tk, err := k8stool.NewToolkit(k8stool.Config{
-			Scopes:        policy.Spec.Tools.Kubernetes,
+			Scopes:        k8sScopesFromCRD(policy.Spec.Tools.Kubernetes),
 			DynamicClient: r.DynamicClient,
 			Clientset:     r.Clientset,
 			LogFetcher:    r.LogFetcher,
@@ -1014,6 +1015,37 @@ func (r *RemediationRunReconciler) buildTools(ctx context.Context, policy *faber
 		tools = append(tools, runner.ToolsFromK8s(tk)...)
 	}
 	return tools, nil
+}
+
+func limitsSpecFromRunLimits(limits faberv1alpha1.RunLimits) governor.LimitsSpec {
+	spec := governor.LimitsSpec{
+		MaxSteps:        limits.MaxSteps,
+		MaxInputTokens:  limits.MaxInputTokens,
+		MaxOutputTokens: limits.MaxOutputTokens,
+		MaxCostUSD:      limits.MaxCostUSD,
+		ToolOutputBytes: limits.ToolOutputBytes,
+	}
+	if limits.Timeout != nil {
+		spec.Timeout = limits.Timeout.Duration
+	}
+	return spec
+}
+
+func k8sScopesFromCRD(in []faberv1alpha1.K8sToolScope) []k8stool.Scope {
+	out := make([]k8stool.Scope, len(in))
+	for i, s := range in {
+		verbs := make([]k8stool.ReadVerb, len(s.Verbs))
+		for j, v := range s.Verbs {
+			verbs[j] = k8stool.ReadVerb(v)
+		}
+		out[i] = k8stool.Scope{
+			APIGroups:  s.APIGroups,
+			Resources:  s.Resources,
+			Namespaces: s.Namespaces,
+			Verbs:      verbs,
+		}
+	}
+	return out
 }
 
 func (r *RemediationRunReconciler) readSecretString(ctx context.Context, namespace string, ref faberv1alpha1.SecretKeyRef) (string, error) {

@@ -1,0 +1,24 @@
+apiVersion: v2
+name: faber
+description: Self-maintaining GitOps operator for Kubernetes with checkpointed HITL approvals and isolated gVisor sandboxes
+type: application
+version: 0.3.0
+appVersion: "v0.3.0"
+kubeVersion: ">=1.28.0-0"
+home: https://github.com/janpuc/faber
+sources:
+  - https://github.com/janpuc/faber
+icon: https://raw.githubusercontent.com/janpuc/faber/main/assets/logo-mark.svg
+keywords:
+  - kubernetes
+  - operator
+  - gitops
+  - flux
+  - remediation
+  - agent-sandbox
+maintainers:
+  - name: janpuc
+    url: https://github.com/janpuc
+annotations:
+  artifacthub.io/category: integration-delivery
+  artifacthub.io/prerelease: "false"

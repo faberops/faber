@@ -7,8 +7,16 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+)
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+// Protocol selects the wire format used to talk to an LLM gateway.
+type Protocol string
+
+const (
+	// ProtocolOpenAI targets OpenAI-compatible chat/completions endpoints.
+	ProtocolOpenAI Protocol = "openai"
+	// ProtocolAnthropic targets Anthropic Messages API endpoints.
+	ProtocolAnthropic Protocol = "anthropic"
 )
 
 // Role identifies the speaker role of a chat message.
@@ -130,7 +138,7 @@ type Client interface {
 
 // ClientConfig configures an API-key LLM client.
 type ClientConfig struct {
-	Protocol         faberv1alpha1.ModelProtocol
+	Protocol         Protocol
 	BaseURL          string
 	APIKey           string
 	HTTPClient       *http.Client
@@ -158,14 +166,14 @@ func NewClient(cfg ClientConfig) (Client, error) {
 
 	proto := cfg.Protocol
 	if proto == "" {
-		proto = faberv1alpha1.ModelProtocolOpenAI
+		proto = ProtocolOpenAI
 	}
 
 	var base Client
 	switch proto {
-	case faberv1alpha1.ModelProtocolOpenAI:
+	case ProtocolOpenAI:
 		base = NewOpenAIClient(cfg)
-	case faberv1alpha1.ModelProtocolAnthropic:
+	case ProtocolAnthropic:
 		base = NewAnthropicClient(cfg)
 	default:
 		return nil, fmt.Errorf("llm: unsupported protocol %q", proto)

@@ -1,0 +1,161 @@
+# Default values for faber.
+
+# Controller replica count.
+# Must be 1 when store.driver is "sqlite" (ReadWriteOnce PVC).
+# Set to 2 or more when store.driver is "postgres" for active/standby HA.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/janpuc/faber-controller
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+controller:
+  logLevel: info
+  apiPort: 8080
+  healthProbePort: 8081
+  metricsPort: 9090
+  prSyncInterval: 10m
+  approvalSweepInterval: 1m
+  otelEndpoint: ""
+  extraArgs: []
+  extraEnv: []
+
+store:
+  # Persistence backend: "sqlite" (single-replica RWO PVC) or "postgres" (multi-replica HA).
+  driver: sqlite
+  sqlite:
+    path: /data/faber.db
+  postgres:
+    # Name of an existing Secret in the release namespace containing the PostgreSQL DSN.
+    # Plaintext DSNs are intentionally disallowed in values.yaml.
+    existingSecret: ""
+    secretKey: dsn
+
+leaderElection:
+  # Leave null to auto-enable for postgres and disable for sqlite, or set true/false explicitly.
+  enabled: null
+  id: faber-controller.faber.janpuc.com
+  namespace: ""
+
+persistence:
+  # Used only when store.driver is "sqlite".
+  enabled: true
+  existingClaim: ""
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 2Gi
+  annotations: {}
+  labels: {}
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: true
+
+rbac:
+  create: true
+
+deploymentAnnotations: {}
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  httpPort: 8080
+  metricsPort: 9090
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+networkPolicy:
+  enabled: true
+  # Optional namespace-wide default-deny NetworkPolicy (blocks all ingress and egress by default).
+  defaultDenyNamespace: false
+  # Namespaces hosting LiteLLM and HTTP MCP endpoints reachable by faber-controller.
+  llmNamespaces:
+    - ai
+  llmPorts:
+    - 4000
+    - 8080
+    - 8081
+  # Optional additional egress rules (for example, PostgreSQL namespace/port when store.driver is postgres).
+  extraEgress: []
+  # Allow public HTTPS egress (for api.github.com) while blocking RFC1918, CGNAT/tailnet and link-local ranges.
+  allowPublicHTTPS: true
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+  annotations: {}
+  relabelings: []
+  metricRelabelings: []
+
+httpRoute:
+  enabled: false
+  annotations: {}
+  labels: {}
+  parentRefs: []
+  hostnames:
+    - faber.janpuc.com
+  rules: []
+
+sandbox:
+  # Enable to deploy agent-sandbox v1beta1 SandboxTemplate and zero-replica SandboxWarmPool.
+  enabled: false
+  name: faber-validator
+  warmPoolReplicas: 0
+  runtimeClassName: gvisor
+  image:
+    repository: ghcr.io/janpuc/faber-sandbox
+    tag: ""
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  workspaceSizeLimit: 1Gi
+  tmpSizeLimit: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}

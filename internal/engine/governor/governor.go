@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/engine/llm"
 )
 
@@ -44,8 +43,18 @@ type Config struct {
 	Now                  func() time.Time
 }
 
-// ConfigFromRunLimits converts MaintenancePolicy.spec.limits into a Governor Config.
-func ConfigFromRunLimits(limits faberv1alpha1.RunLimits) (Config, error) {
+// LimitsSpec carries CRD-agnostic execution caps translated into a Governor Config.
+type LimitsSpec struct {
+	MaxSteps        int32
+	MaxInputTokens  int64
+	MaxOutputTokens int64
+	MaxCostUSD      string
+	Timeout         time.Duration
+	ToolOutputBytes int32
+}
+
+// ConfigFromLimits converts a LimitsSpec into a Governor Config.
+func ConfigFromLimits(limits LimitsSpec) (Config, error) {
 	cfg := Config{
 		MaxSteps:             int(limits.MaxSteps),
 		MaxInputTokens:       limits.MaxInputTokens,
@@ -55,8 +64,8 @@ func ConfigFromRunLimits(limits faberv1alpha1.RunLimits) (Config, error) {
 	if cfg.MaxSteps <= 0 {
 		cfg.MaxSteps = defaultMaxSteps
 	}
-	if limits.Timeout != nil && limits.Timeout.Duration > 0 {
-		cfg.WallTimeout = limits.Timeout.Duration
+	if limits.Timeout > 0 {
+		cfg.WallTimeout = limits.Timeout
 	}
 	if limits.MaxCostUSD != "" {
 		cost, err := strconv.ParseFloat(limits.MaxCostUSD, 64)

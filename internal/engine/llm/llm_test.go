@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 )
 
 func mustWrite(t *testing.T, w http.ResponseWriter, body string) {
@@ -80,7 +78,7 @@ func TestOpenAIClientPrefixCachingPricingAndTools(t *testing.T) {
 	defer srv.Close()
 
 	client, err := NewClient(ClientConfig{
-		Protocol: faberv1alpha1.ModelProtocolOpenAI,
+		Protocol: ProtocolOpenAI,
 		BaseURL:  srv.URL,
 		APIKey:   "sk-test-key",
 	})
@@ -176,7 +174,7 @@ func TestOpenAIClientFallbackPricingAndModelFallback(t *testing.T) {
 	defer srv.Close()
 
 	client, err := NewClient(ClientConfig{
-		Protocol: faberv1alpha1.ModelProtocolOpenAI,
+		Protocol: ProtocolOpenAI,
 		BaseURL:  srv.URL + "/v1",
 		APIKey:   "sk-test",
 	})
@@ -216,7 +214,7 @@ func TestOpenAIClientNoFallbackOn400(t *testing.T) {
 	defer srv.Close()
 
 	client, err := NewClient(ClientConfig{
-		Protocol: faberv1alpha1.ModelProtocolOpenAI,
+		Protocol: ProtocolOpenAI,
 		BaseURL:  srv.URL,
 		APIKey:   "sk-test",
 	})
@@ -282,7 +280,7 @@ func TestAnthropicClientCacheBreakpointsToolsAndFallback(t *testing.T) {
 	defer srv.Close()
 
 	client, err := NewClient(ClientConfig{
-		Protocol: faberv1alpha1.ModelProtocolAnthropic,
+		Protocol: ProtocolAnthropic,
 		BaseURL:  srv.URL,
 		APIKey:   "ant-key",
 	})
@@ -371,7 +369,7 @@ func TestAnthropicStructuredResponseFormatSyntheticTool(t *testing.T) {
 	defer srv.Close()
 
 	client, err := NewClient(ClientConfig{
-		Protocol: faberv1alpha1.ModelProtocolAnthropic,
+		Protocol: ProtocolAnthropic,
 		BaseURL:  srv.URL,
 		APIKey:   "ant-key",
 	})

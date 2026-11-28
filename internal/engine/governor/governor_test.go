@@ -7,9 +7,6 @@ import (
 	"testing"
 	"time"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/engine/llm"
 )
 
@@ -106,16 +103,16 @@ func TestGovernorLoopBreaker(t *testing.T) {
 	}
 }
 
-func TestConfigFromRunLimits(t *testing.T) {
-	cfg, err := ConfigFromRunLimits(faberv1alpha1.RunLimits{
+func TestConfigFromLimits(t *testing.T) {
+	cfg, err := ConfigFromLimits(LimitsSpec{
 		MaxSteps:        12,
 		MaxInputTokens:  50000,
 		MaxOutputTokens: 8000,
 		MaxCostUSD:      "0.10",
-		Timeout:         &metav1.Duration{Duration: 2 * time.Minute},
+		Timeout:         2 * time.Minute,
 	})
 	if err != nil {
-		t.Fatalf("ConfigFromRunLimits: %v", err)
+		t.Fatalf("ConfigFromLimits: %v", err)
 	}
 	if cfg.MaxSteps != 12 || cfg.MaxInputTokens != 50000 || cfg.MaxOutputTokens != 8000 || cfg.MaxCostUSD != 0.10 || cfg.WallTimeout != 2*time.Minute {
 		t.Fatalf("unexpected config: %+v", cfg)

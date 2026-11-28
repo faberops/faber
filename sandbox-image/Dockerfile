@@ -93,6 +93,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     git \
     && rm -rf /var/lib/apt/lists/* \
+    && git config --system safe.directory /workspace \
     && groupadd --gid 1000 faber \
     && useradd --uid 1000 --gid 1000 --home-dir /home/faber --create-home --shell /bin/sh faber \
     && mkdir -p /workspace /usr/local/libexec /usr/local/share/kubeconform-schemas \
@@ -112,9 +113,6 @@ WORKDIR /workspace
 
 ENV HOME=/home/faber \
     GIT_TERMINAL_PROMPT=0 \
-    GIT_CONFIG_COUNT=1 \
-    GIT_CONFIG_KEY_0=safe.directory \
-    GIT_CONFIG_VALUE_0=/workspace \
     HELM_CACHE_HOME=/tmp/helm-cache \
     HELM_CONFIG_HOME=/tmp/helm-config \
     HELM_DATA_HOME=/tmp/helm-data
