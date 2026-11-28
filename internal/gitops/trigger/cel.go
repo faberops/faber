@@ -1,0 +1,305 @@
+package trigger
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/common/types/traits"
+)
+
+type celKind string
+
+const (
+	celKindMatch     celKind = "match"
+	celKindInput     celKind = "input"
+	celKindDedupeKey celKind = "dedupe_key"
+	celKindRouteWhen celKind = "route_when"
+)
+
+// CELEvaluator compiles, caches and evaluates CEL expressions for webhook
+// matching, input transforms, dedupe keys and post-run routes.
+type CELEvaluator struct {
+	eventEnv  *cel.Env
+	dedupeEnv *cel.Env
+	routeEnv  *cel.Env
+
+	mu    sync.RWMutex
+	cache map[string]cel.Program
+}
+
+// NewCELEvaluator initializes CEL environments for faber trigger and route rules.
+func NewCELEvaluator() (*CELEvaluator, error) {
+	eventEnv, err := cel.NewEnv(
+		cel.Variable("event", cel.DynType),
+		cel.Variable("headers", cel.MapType(cel.StringType, cel.StringType)),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("trigger: init cel event env: %w", err)
+	}
+
+	dedupeEnv, err := cel.NewEnv(
+		cel.Variable("input", cel.DynType),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("trigger: init cel dedupe env: %w", err)
+	}
+
+	routeEnv, err := cel.NewEnv(
+		cel.Variable("output", cel.DynType),
+		cel.Variable("status", cel.DynType),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("trigger: init cel route env: %w", err)
+	}
+
+	return &CELEvaluator{
+		eventEnv:  eventEnv,
+		dedupeEnv: dedupeEnv,
+		routeEnv:  routeEnv,
+		cache:     make(map[string]cel.Program),
+	}, nil
+}
+
+// ValidateMatch compiles a trigger match expression to verify syntax and types.
+func (e *CELEvaluator) ValidateMatch(expr string) error {
+	if strings.TrimSpace(expr) == "" {
+		return nil
+	}
+	_, err := e.program(celKindMatch, expr)
+	return err
+}
+
+// ValidateInput compiles a trigger input transform expression.
+func (e *CELEvaluator) ValidateInput(expr string) error {
+	if strings.TrimSpace(expr) == "" {
+		return nil
+	}
+	_, err := e.program(celKindInput, expr)
+	return err
+}
+
+// ValidateDedupeKey compiles a policy dedupeKey expression.
+func (e *CELEvaluator) ValidateDedupeKey(expr string) error {
+	if strings.TrimSpace(expr) == "" {
+		return nil
+	}
+	_, err := e.program(celKindDedupeKey, expr)
+	return err
+}
+
+// ValidateRouteWhen compiles a post-run route condition expression.
+func (e *CELEvaluator) ValidateRouteWhen(expr string) error {
+	if strings.TrimSpace(expr) == "" {
+		return errors.New("trigger: route when expression is required")
+	}
+	_, err := e.program(celKindRouteWhen, expr)
+	return err
+}
+
+// EvalMatch evaluates a boolean trigger match expression against an incoming event.
+func (e *CELEvaluator) EvalMatch(expr string, event map[string]any, headers map[string]string) (bool, error) {
+	if strings.TrimSpace(expr) == "" {
+		return true, nil
+	}
+	prg, err := e.program(celKindMatch, expr)
+	if err != nil {
+		return false, err
+	}
+	if event == nil {
+		event = map[string]any{}
+	}
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	val, _, err := prg.Eval(map[string]any{
+		"event":   event,
+		"headers": headers,
+	})
+	if err != nil {
+		return false, fmt.Errorf("trigger: eval match cel: %w", err)
+	}
+	b, ok := val.Value().(bool)
+	if !ok {
+		return false, fmt.Errorf("trigger: match cel returned %T, want bool", val.Value())
+	}
+	return b, nil
+}
+
+// EvalInput evaluates a trigger input transform expression and returns canonical JSON.
+func (e *CELEvaluator) EvalInput(expr string, event map[string]any, headers map[string]string) (json.RawMessage, error) {
+	if event == nil {
+		event = map[string]any{}
+	}
+	if strings.TrimSpace(expr) == "" {
+		raw, err := json.Marshal(event)
+		if err != nil {
+			return nil, fmt.Errorf("trigger: marshal event input: %w", err)
+		}
+		return json.RawMessage(raw), nil
+	}
+	prg, err := e.program(celKindInput, expr)
+	if err != nil {
+		return nil, err
+	}
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	val, _, err := prg.Eval(map[string]any{
+		"event":   event,
+		"headers": headers,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("trigger: eval input cel: %w", err)
+	}
+	native := celValToGo(val)
+	raw, err := json.Marshal(native)
+	if err != nil {
+		return nil, fmt.Errorf("trigger: marshal transformed input: %w", err)
+	}
+	return json.RawMessage(raw), nil
+}
+
+// EvalDedupeKey evaluates a policy dedupeKey expression against the run input map.
+func (e *CELEvaluator) EvalDedupeKey(expr string, input map[string]any) (string, error) {
+	if strings.TrimSpace(expr) == "" {
+		return "", nil
+	}
+	prg, err := e.program(celKindDedupeKey, expr)
+	if err != nil {
+		return "", err
+	}
+	if input == nil {
+		input = map[string]any{}
+	}
+	val, _, err := prg.Eval(map[string]any{
+		"input": input,
+	})
+	if err != nil {
+		return "", fmt.Errorf("trigger: eval dedupeKey cel: %w", err)
+	}
+	s, ok := val.Value().(string)
+	if !ok {
+		return "", fmt.Errorf("trigger: dedupeKey cel returned %T, want string", val.Value())
+	}
+	return strings.TrimSpace(s), nil
+}
+
+// EvalRouteWhen evaluates a post-run route condition against status.output.
+func (e *CELEvaluator) EvalRouteWhen(expr string, output map[string]any) (bool, error) {
+	if strings.TrimSpace(expr) == "" {
+		return false, errors.New("trigger: route when expression is empty")
+	}
+	prg, err := e.program(celKindRouteWhen, expr)
+	if err != nil {
+		return false, err
+	}
+	if output == nil {
+		output = map[string]any{}
+	}
+	val, _, err := prg.Eval(map[string]any{
+		"output": output,
+		"status": map[string]any{"output": output},
+	})
+	if err != nil {
+		return false, fmt.Errorf("trigger: eval route when cel: %w", err)
+	}
+	b, ok := val.Value().(bool)
+	if !ok {
+		return false, fmt.Errorf("trigger: route when cel returned %T, want bool", val.Value())
+	}
+	return b, nil
+}
+
+func (e *CELEvaluator) program(kind celKind, expr string) (cel.Program, error) {
+	key := string(kind) + ":" + expr
+	e.mu.RLock()
+	if prg, ok := e.cache[key]; ok {
+		e.mu.RUnlock()
+		return prg, nil
+	}
+	e.mu.RUnlock()
+
+	var env *cel.Env
+	switch kind {
+	case celKindMatch, celKindInput:
+		env = e.eventEnv
+	case celKindDedupeKey:
+		env = e.dedupeEnv
+	case celKindRouteWhen:
+		env = e.routeEnv
+	default:
+		return nil, fmt.Errorf("trigger: unknown cel kind %q", kind)
+	}
+
+	ast, iss := env.Compile(expr)
+	if iss.Err() != nil {
+		return nil, fmt.Errorf("trigger: compile %s cel %q: %w", kind, expr, iss.Err())
+	}
+	prg, err := env.Program(ast)
+	if err != nil {
+		return nil, fmt.Errorf("trigger: build %s cel program: %w", kind, err)
+	}
+
+	e.mu.Lock()
+	e.cache[key] = prg
+	e.mu.Unlock()
+	return prg, nil
+}
+
+func celValToGo(v any) any {
+	if rv, ok := v.(ref.Val); ok {
+		if mapper, ok := rv.(traits.Mapper); ok {
+			out := make(map[string]any)
+			it := mapper.Iterator()
+			for it.HasNext().Value() == true {
+				k := it.Next()
+				val := mapper.Get(k)
+				out[fmt.Sprint(celValToGo(k))] = celValToGo(val)
+			}
+			return out
+		}
+		if lister, ok := rv.(traits.Lister); ok {
+			out := make([]any, 0)
+			it := lister.Iterator()
+			for it.HasNext().Value() == true {
+				out = append(out, celValToGo(it.Next()))
+			}
+			return out
+		}
+		v = rv.Value()
+	}
+
+	switch typed := v.(type) {
+	case map[ref.Val]ref.Val:
+		out := make(map[string]any, len(typed))
+		for k, val := range typed {
+			out[fmt.Sprint(celValToGo(k))] = celValToGo(val)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, val := range typed {
+			out[k] = celValToGo(val)
+		}
+		return out
+	case []ref.Val:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = celValToGo(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = celValToGo(item)
+		}
+		return out
+	default:
+		return v
+	}
+}

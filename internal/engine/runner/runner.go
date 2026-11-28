@@ -1,0 +1,531 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/engine/governor"
+	"github.com/janpuc/faber/internal/engine/llm"
+	"github.com/janpuc/faber/internal/engine/schema"
+	"github.com/janpuc/faber/internal/observability"
+	"github.com/janpuc/faber/internal/store"
+)
+
+// Runner executes bounded ReAct loops integrating LLM calls, strict schemas,
+// external governors, staged tool-output truncation, SQLite steps, SSE events,
+// Prometheus metrics and OpenTelemetry spans.
+type Runner struct {
+	LLM     llm.Client
+	Store   store.Store
+	Metrics *observability.Metrics
+	Logger  *slog.Logger
+}
+
+// RunRequest carries all inputs for executing a single RemediationRun.
+type RunRequest struct {
+	RunID           string
+	PolicyName      string
+	DedupeKey       string
+	Model           string
+	FallbackModel   string
+	MaxOutputTokens int
+	ReasoningEffort string
+	RepoStandards   string
+	SystemPrompt    string
+	UserMessage     string
+	InputJSON       []byte
+	InputSchema     []byte
+	OutputSchema    []byte
+	Limits          faberv1alpha1.RunLimits
+	GovernorConfig  *governor.Config
+	Tools           []Tool
+	Sandbox         SandboxProvider
+}
+
+// RunResult summarizes the outcome, structured output and resource usage of a run.
+type RunResult struct {
+	Output           json.RawMessage
+	Steps            int
+	Tier             int
+	SandboxClaimName string
+	Usage            llm.Usage
+	UsedFallback     bool
+	Repaired         bool
+	Model            string
+}
+
+// Run executes the bounded ReAct loop and returns partial usage stats even on failure.
+func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, err error) {
+	if r.LLM == nil {
+		return nil, errors.New("runner: LLM client is required")
+	}
+	if req.Model == "" {
+		return nil, errors.New("runner: model is required")
+	}
+
+	logger := observability.WithRunContext(r.Logger, ctx, observability.RunLogAttrs{
+		RunID:     req.RunID,
+		Policy:    req.PolicyName,
+		DedupeKey: req.DedupeKey,
+	})
+
+	ctx, rootSpan := observability.Tracer().Start(ctx, "faber.run",
+		trace.WithAttributes(
+			attribute.String("faber.run_id", req.RunID),
+			attribute.String("faber.policy", req.PolicyName),
+			attribute.String("faber.dedupe_key", req.DedupeKey),
+			attribute.String("faber.model", req.Model),
+		),
+	)
+	defer func() {
+		if err != nil {
+			rootSpan.RecordError(err)
+			rootSpan.SetStatus(codes.Error, err.Error())
+		} else {
+			rootSpan.SetStatus(codes.Ok, "completed")
+		}
+		rootSpan.End()
+	}()
+
+	res := &RunResult{Model: req.Model}
+
+	// Validate structured input BEFORE spending any LLM tokens.
+	if err := schema.ValidateInput(req.InputSchema, req.InputJSON); err != nil {
+		r.publishEvent(ctx, req, "run.failed", map[string]any{"error": err.Error()})
+		return res, fmt.Errorf("runner: %w", err)
+	}
+
+	govCfg, err := resolveGovernorConfig(req)
+	if err != nil {
+		return res, err
+	}
+	gov := governor.New(govCfg)
+
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if govCfg.WallTimeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, govCfg.WallTimeout)
+		defer cancel()
+	}
+
+	// Optional Stage 2 Tier 1 sandbox hook.
+	tools := make([]Tool, 0, len(req.Tools)+4)
+	tools = append(tools, req.Tools...)
+	if req.Sandbox != nil {
+		session, acqErr := req.Sandbox.Acquire(runCtx, req.RunID)
+		if acqErr != nil {
+			r.publishEvent(ctx, req, "run.failed", map[string]any{"error": acqErr.Error()})
+			return res, fmt.Errorf("runner: acquire sandbox: %w", acqErr)
+		}
+		res.Tier = 1
+		res.SandboxClaimName = session.ClaimName()
+		tools = append(tools, session.Tools()...)
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer closeCancel()
+			if closeErr := session.Close(closeCtx); closeErr != nil {
+				logger.Warn("close sandbox session failed", slog.Any("error", closeErr))
+			}
+		}()
+	}
+
+	toolMap := make(map[string]Tool, len(tools))
+	toolDefs := make([]llm.ToolDefinition, 0, len(tools)+1)
+	for _, t := range tools {
+		def := t.Definition()
+		toolMap[def.Name] = t
+		toolDefs = append(toolDefs, def)
+	}
+
+	toolless := len(tools) == 0
+	var responseFormat *llm.ResponseFormat
+	if toolless {
+		if len(req.OutputSchema) > 0 {
+			rf, rfErr := schema.BuildResponseFormat(sanitizeToolSegment(req.PolicyName)+"_output", req.OutputSchema)
+			if rfErr != nil {
+				return res, fmt.Errorf("runner: %w", rfErr)
+			}
+			responseFormat = rf
+		}
+	} else {
+		submitDef, subErr := schema.BuildSubmitResultTool(req.OutputSchema)
+		if subErr != nil {
+			return res, fmt.Errorf("runner: %w", subErr)
+		}
+		toolDefs = append(toolDefs, submitDef)
+	}
+
+	toolOutputBytes := int(req.Limits.ToolOutputBytes)
+	if toolOutputBytes <= 0 {
+		toolOutputBytes = DefaultToolOutputBytes
+	}
+
+	r.publishEvent(runCtx, req, "run.started", map[string]any{
+		"model": req.Model,
+		"tier":  res.Tier,
+		"tools": len(tools),
+	})
+
+	messages := []llm.Message{
+		{Role: llm.RoleUser, Content: req.UserMessage},
+	}
+	seq := 0
+	forcedSubmit := false
+
+	syncStats := func() {
+		st := gov.Stats()
+		res.Steps = st.Steps
+		res.Usage = llm.Usage{
+			InputTokens:     st.InputTokens,
+			CachedTokens:    st.CachedTokens,
+			OutputTokens:    st.OutputTokens,
+			ReasoningTokens: st.ReasoningTokens,
+			CostUSD:         st.CostUSD,
+		}
+	}
+
+	callLLM := func(turnCtx context.Context, msgs []llm.Message, choice *llm.ToolChoice, rf *llm.ResponseFormat) (*llm.Response, error) {
+		if err := gov.CheckBeforeTurn(turnCtx); err != nil {
+			return nil, err
+		}
+
+		tCtx, span := observability.Tracer().Start(turnCtx, "faber.llm_turn",
+			trace.WithAttributes(attribute.String("faber.model", req.Model)),
+		)
+		start := time.Now()
+		resp, callErr := r.LLM.Generate(tCtx, llm.Request{
+			Model:           req.Model,
+			FallbackModel:   req.FallbackModel,
+			RepoStandards:   req.RepoStandards,
+			SystemPrompt:    req.SystemPrompt,
+			Messages:        msgs,
+			Tools:           toolDefs,
+			ToolChoice:      choice,
+			ResponseFormat:  rf,
+			MaxOutputTokens: req.MaxOutputTokens,
+			ReasoningEffort: req.ReasoningEffort,
+		})
+		dur := time.Since(start)
+		if callErr != nil {
+			span.RecordError(callErr)
+			span.SetStatus(codes.Error, callErr.Error())
+			span.End()
+			return nil, callErr
+		}
+
+		gov.RecordTurn(resp.Usage)
+		syncStats()
+		res.Model = resp.Model
+		if resp.UsedFallback {
+			res.UsedFallback = true
+		}
+
+		if r.Metrics != nil {
+			r.Metrics.AddTokens(req.PolicyName, resp.Model, observability.TokenKindInput, resp.Usage.InputTokens)
+			r.Metrics.AddTokens(req.PolicyName, resp.Model, observability.TokenKindCached, resp.Usage.CachedTokens)
+			r.Metrics.AddTokens(req.PolicyName, resp.Model, observability.TokenKindOutput, resp.Usage.OutputTokens)
+			r.Metrics.AddTokens(req.PolicyName, resp.Model, observability.TokenKindReasoning, resp.Usage.ReasoningTokens)
+			r.Metrics.AddCostUSD(req.PolicyName, resp.Model, resp.Usage.CostUSD)
+		}
+
+		span.SetAttributes(
+			attribute.String("faber.effective_model", resp.Model),
+			attribute.Int64("faber.input_tokens", resp.Usage.InputTokens),
+			attribute.Int64("faber.cached_tokens", resp.Usage.CachedTokens),
+			attribute.Int64("faber.output_tokens", resp.Usage.OutputTokens),
+			attribute.Float64("faber.cost_usd", resp.Usage.CostUSD),
+		)
+		span.End()
+
+		seq++
+		r.recordStep(turnCtx, req, &store.RunStep{
+			RunID:        req.RunID,
+			Seq:          seq,
+			Kind:         store.StepKindLLMTurn,
+			Model:        resp.Model,
+			Name:         fmt.Sprintf("turn-%d", res.Steps),
+			PayloadJSON:  mustJSON(map[string]any{"finishReason": resp.FinishReason, "toolCalls": len(resp.ToolCalls), "content": resp.Content, "reasoning": resp.ReasoningContent}),
+			DurationMs:   dur.Milliseconds(),
+			InputTokens:  resp.Usage.InputTokens,
+			CachedTokens: resp.Usage.CachedTokens,
+			OutputTokens: resp.Usage.OutputTokens,
+			CostUSD:      resp.Usage.CostUSD,
+		})
+		return resp, nil
+	}
+
+	validateOutput := func(candidate []byte, useSubmitTool bool) ([]byte, error) {
+		validated, repaired, valErr := schema.ValidateOrRepair(runCtx, req.OutputSchema, candidate, func(repairCtx context.Context, repairPrompt string) ([]byte, error) {
+			repairMsgs := append(append([]llm.Message(nil), messages...), llm.Message{
+				Role:    llm.RoleUser,
+				Content: repairPrompt,
+			})
+			var choice *llm.ToolChoice
+			var rf *llm.ResponseFormat
+			if useSubmitTool {
+				choice = &llm.ToolChoice{Mode: "tool", Name: schema.SubmitResultToolName}
+			} else {
+				rf = responseFormat
+			}
+			repairResp, repErr := callLLM(repairCtx, repairMsgs, choice, rf)
+			if repErr != nil {
+				return nil, repErr
+			}
+			if useSubmitTool {
+				for _, tc := range repairResp.ToolCalls {
+					if tc.Name == schema.SubmitResultToolName {
+						return tc.Arguments, nil
+					}
+				}
+			}
+			return []byte(strings.TrimSpace(repairResp.Content)), nil
+		})
+		if repaired {
+			res.Repaired = true
+		}
+		return validated, valErr
+	}
+
+	// Toolless execution path: native strict json_schema response_format + 1 optional repair turn.
+	if toolless {
+		resp, callErr := callLLM(runCtx, messages, nil, responseFormat)
+		if callErr != nil {
+			r.publishEvent(ctx, req, "run.failed", map[string]any{"error": callErr.Error()})
+			return res, callErr
+		}
+		messages = append(messages, llm.Message{
+			Role:             llm.RoleAssistant,
+			Content:          resp.Content,
+			ReasoningContent: resp.ReasoningContent,
+		})
+		validated, valErr := validateOutput([]byte(strings.TrimSpace(resp.Content)), false)
+		if valErr != nil {
+			r.publishEvent(ctx, req, "run.failed", map[string]any{"error": valErr.Error()})
+			return res, valErr
+		}
+		res.Output = json.RawMessage(validated)
+		r.publishEvent(ctx, req, "run.completed", map[string]any{"steps": res.Steps, "costUsd": res.Usage.CostUSD})
+		return res, nil
+	}
+
+	// Multi-step ReAct loop with tools + forced submit_result tool.
+	for {
+		var choice *llm.ToolChoice
+		if forcedSubmit {
+			choice = &llm.ToolChoice{Mode: "tool", Name: schema.SubmitResultToolName}
+		} else {
+			choice = &llm.ToolChoice{Mode: "auto"}
+		}
+
+		resp, callErr := callLLM(runCtx, messages, choice, nil)
+		if callErr != nil {
+			r.publishEvent(ctx, req, "run.failed", map[string]any{"error": callErr.Error()})
+			return res, callErr
+		}
+
+		messages = append(messages, llm.Message{
+			Role:             llm.RoleAssistant,
+			Content:          resp.Content,
+			ReasoningContent: resp.ReasoningContent,
+			ToolCalls:        resp.ToolCalls,
+		})
+
+		if len(resp.ToolCalls) == 0 {
+			trimmed := []byte(strings.TrimSpace(resp.Content))
+			if len(trimmed) > 0 && schema.ValidateOutput(req.OutputSchema, trimmed) == nil {
+				res.Output = json.RawMessage(trimmed)
+				r.publishEvent(ctx, req, "run.completed", map[string]any{"steps": res.Steps, "costUsd": res.Usage.CostUSD})
+				return res, nil
+			}
+			forcedSubmit = true
+			messages = append(messages, llm.Message{
+				Role:    llm.RoleUser,
+				Content: "Call the submit_result tool now with your final structured JSON output.",
+			})
+			continue
+		}
+
+		for _, tc := range resp.ToolCalls {
+			if tc.Name == schema.SubmitResultToolName {
+				seq++
+				r.recordStep(runCtx, req, &store.RunStep{
+					RunID:       req.RunID,
+					Seq:         seq,
+					Kind:        store.StepKindToolCall,
+					Name:        tc.Name,
+					PayloadJSON: string(tc.Arguments),
+				})
+				validated, valErr := validateOutput(tc.Arguments, true)
+				if valErr != nil {
+					if r.Metrics != nil {
+						r.Metrics.IncToolCall(req.PolicyName, tc.Name, "error")
+					}
+					r.publishEvent(ctx, req, "run.failed", map[string]any{"error": valErr.Error()})
+					return res, valErr
+				}
+				if r.Metrics != nil {
+					r.Metrics.IncToolCall(req.PolicyName, tc.Name, "ok")
+				}
+				seq++
+				r.recordStep(runCtx, req, &store.RunStep{
+					RunID:       req.RunID,
+					Seq:         seq,
+					Kind:        store.StepKindToolResult,
+					Name:        tc.Name,
+					PayloadJSON: `{"accepted":true}`,
+				})
+				res.Output = json.RawMessage(validated)
+				r.publishEvent(ctx, req, "run.completed", map[string]any{"steps": res.Steps, "costUsd": res.Usage.CostUSD})
+				return res, nil
+			}
+
+			if err := gov.CheckBeforeToolCall(runCtx, tc.Name, tc.Arguments); err != nil {
+				r.publishEvent(ctx, req, "run.failed", map[string]any{"error": err.Error()})
+				return res, err
+			}
+
+			seq++
+			r.recordStep(runCtx, req, &store.RunStep{
+				RunID:       req.RunID,
+				Seq:         seq,
+				Kind:        store.StepKindToolCall,
+				Name:        tc.Name,
+				PayloadJSON: string(tc.Arguments),
+			})
+
+			toolCtx, toolSpan := observability.Tracer().Start(runCtx, "faber.tool_call",
+				trace.WithAttributes(attribute.String("faber.tool", tc.Name)),
+			)
+			toolStart := time.Now()
+			toolOut, toolErr := r.executeTool(toolCtx, toolMap, tc)
+			toolDur := time.Since(toolStart)
+			statusLabel := "ok"
+			if toolErr != nil || toolOut.IsError {
+				statusLabel = "error"
+				if toolErr != nil {
+					toolSpan.RecordError(toolErr)
+					toolSpan.SetStatus(codes.Error, toolErr.Error())
+				}
+			} else {
+				toolSpan.SetStatus(codes.Ok, "ok")
+			}
+			toolSpan.End()
+
+			if r.Metrics != nil {
+				r.Metrics.IncToolCall(req.PolicyName, tc.Name, statusLabel)
+			}
+
+			inlineContent := toolOut.Content
+			truncated := false
+			artifactID := ""
+			if len(inlineContent) > toolOutputBytes {
+				if r.Store != nil && req.RunID != "" {
+					ct := toolOut.ContentType
+					if ct == "" {
+						ct = "text/plain"
+					}
+					art := &store.Artifact{
+						RunID:       req.RunID,
+						Kind:        store.ArtifactKindToolStdout,
+						ContentType: ct,
+						Body:        []byte(inlineContent),
+					}
+					if putErr := r.Store.PutArtifact(runCtx, art); putErr != nil {
+						logger.Warn("failed to store tool stdout artifact", slog.String("tool", tc.Name), slog.Any("error", putErr))
+					} else {
+						artifactID = art.ID
+					}
+				}
+				inlineContent, truncated = TruncateToolOutput(inlineContent, toolOutputBytes, artifactID)
+			}
+
+			seq++
+			r.recordStep(runCtx, req, &store.RunStep{
+				RunID:       req.RunID,
+				Seq:         seq,
+				Kind:        store.StepKindToolResult,
+				Name:        tc.Name,
+				PayloadJSON: mustJSON(map[string]any{"output": inlineContent, "isError": toolErr != nil || toolOut.IsError}),
+				Truncated:   truncated,
+				RawBlobID:   artifactID,
+				DurationMs:  toolDur.Milliseconds(),
+			})
+
+			messages = append(messages, llm.Message{
+				Role:       llm.RoleTool,
+				ToolCallID: tc.ID,
+				ToolName:   tc.Name,
+				Content:    inlineContent,
+			})
+		}
+	}
+}
+
+func (r *Runner) executeTool(ctx context.Context, toolMap map[string]Tool, tc llm.ToolCall) (ToolOutput, error) {
+	t, ok := toolMap[tc.Name]
+	if !ok {
+		err := fmt.Errorf("unknown tool %q", tc.Name)
+		return ToolOutput{Content: err.Error(), IsError: true}, err
+	}
+	out, err := t.Execute(ctx, tc.Arguments)
+	if err != nil && out.Content == "" {
+		out.Content = err.Error()
+		out.IsError = true
+	}
+	return out, err
+}
+
+func (r *Runner) recordStep(ctx context.Context, req RunRequest, step *store.RunStep) {
+	if r.Store == nil || req.RunID == "" {
+		return
+	}
+	if err := r.Store.AppendStep(ctx, step); err != nil && r.Logger != nil {
+		r.Logger.Warn("append step failed", slog.String("run_id", req.RunID), slog.Int("seq", step.Seq), slog.Any("error", err))
+	}
+	r.publishEvent(ctx, req, "run.step", map[string]any{
+		"seq":       step.Seq,
+		"kind":      step.Kind,
+		"name":      step.Name,
+		"truncated": step.Truncated,
+		"rawBlobId": step.RawBlobID,
+	})
+}
+
+func (r *Runner) publishEvent(ctx context.Context, req RunRequest, eventType string, payload map[string]any) {
+	if r.Store == nil || req.RunID == "" {
+		return
+	}
+	if _, err := r.Store.Publish(ctx, store.RunEvent{
+		RunID:       req.RunID,
+		PolicyName:  req.PolicyName,
+		Type:        eventType,
+		PayloadJSON: mustJSON(payload),
+	}); err != nil && r.Logger != nil {
+		r.Logger.Warn("publish run event failed", slog.String("run_id", req.RunID), slog.String("type", eventType), slog.Any("error", err))
+	}
+}
+
+func resolveGovernorConfig(req RunRequest) (governor.Config, error) {
+	if req.GovernorConfig != nil {
+		return *req.GovernorConfig, nil
+	}
+	return governor.ConfigFromRunLimits(req.Limits)
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}

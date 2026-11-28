@@ -1,0 +1,669 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/engine/k8stool"
+	"github.com/janpuc/faber/internal/engine/llm"
+	"github.com/janpuc/faber/internal/engine/mcp"
+	"github.com/janpuc/faber/internal/engine/runner"
+	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
+	"github.com/janpuc/faber/internal/gitops/trigger"
+	"github.com/janpuc/faber/internal/observability"
+	"github.com/janpuc/faber/internal/store"
+)
+
+const (
+	maxStatusTextBytes = 2000
+	concurrencyRequeue = 5 * time.Second
+)
+
+// LLMClientFactory constructs an llm.Client for a MaintenancePolicy endpoint.
+type LLMClientFactory func(cfg llm.ClientConfig) (llm.Client, error)
+
+// RemediationRunReconciler orchestrates RemediationRun lifecycle transitions
+// (Settling -> Running -> Succeeded/Failed/Skipped), enforces maxConcurrent and
+// etcd 64 KiB status hygiene, runs the Tier 0 engine loop and executes CEL routes.
+type RemediationRunReconciler struct {
+	client.Client
+	Scheme           *runtime.Scheme
+	DynamicClient    dynamic.Interface
+	Clientset        kubernetes.Interface
+	LogFetcher       k8stool.LogFetcher
+	Store            store.Store
+	Metrics          *observability.Metrics
+	CEL              *trigger.CELEvaluator
+	Assembler        *gitopscontext.Assembler
+	SandboxProvider  runner.SandboxProvider
+	RouteExecutor    *RouteExecutor
+	LLMClientFactory LLMClientFactory
+	HTTPClient       *http.Client
+	Logger           *slog.Logger
+	Now              func() time.Time
+}
+
+// Reconcile drives one RemediationRun toward its terminal phase.
+func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var run faberv1alpha1.RemediationRun
+	if err := r.Get(ctx, req.NamespacedName, &run); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	if run.Status.Phase.IsTerminal() {
+		return ctrl.Result{}, nil
+	}
+
+	nowFn := r.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+	logger := r.logger()
+
+	var policy faberv1alpha1.MaintenancePolicy
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, nil, "", now, fmt.Errorf("load MaintenancePolicy %q: %w", run.Spec.PolicyRef.Name, err))
+	}
+
+	var repo faberv1alpha1.GitOpsRepository
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: policy.Spec.RepositoryRef.Name}, &repo); err != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, "", now, fmt.Errorf("load GitOpsRepository %q: %w", policy.Spec.RepositoryRef.Name, err))
+	}
+
+	// 1. Enforce settleWindow (Pending -> Settling -> Running).
+	if policy.Spec.Policy.SettleWindow != nil && policy.Spec.Policy.SettleWindow.Duration > 0 {
+		baseTime := run.CreationTimestamp.Time
+		if baseTime.IsZero() {
+			baseTime = now
+		}
+		settleUntil := baseTime.Add(policy.Spec.Policy.SettleWindow.Duration)
+		if now.Before(settleUntil) {
+			if run.Status.Phase != faberv1alpha1.RunPhaseSettling {
+				run.Status.ObservedGeneration = run.Generation
+				run.Status.Phase = faberv1alpha1.RunPhaseSettling
+				meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+					Type:               conditionTypeReady,
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: run.Generation,
+					Reason:             "Settling",
+					Message:            fmt.Sprintf("waiting for settleWindow until %s", settleUntil.UTC().Format(time.RFC3339)),
+				})
+				if err := r.updateRunStatus(ctx, &run); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			return ctrl.Result{RequeueAfter: settleUntil.Sub(now)}, nil
+		}
+	}
+
+	// 2. Enforce cooldown and maxRunsPerKey before starting execution.
+	if cooledDown, err := r.isCooledDown(ctx, &policy, &run, now); err != nil {
+		return ctrl.Result{}, err
+	} else if cooledDown {
+		return ctrl.Result{}, r.skipRun(ctx, &run, &policy, now, "Cooldown", "skipped due to policy cooldown window")
+	}
+
+	// 3. Enforce maxConcurrent.
+	maxConcurrent := int(policy.Spec.Policy.MaxConcurrent)
+	if maxConcurrent <= 0 {
+		maxConcurrent = 1
+	}
+	activeCount, err := r.countRunningRuns(ctx, run.Namespace, policy.Name, run.Name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if activeCount >= maxConcurrent {
+		if run.Status.Phase == "" {
+			run.Status.ObservedGeneration = run.Generation
+			run.Status.Phase = faberv1alpha1.RunPhasePending
+			meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+				Type:               conditionTypeReady,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: run.Generation,
+				Reason:             "WaitingConcurrency",
+				Message:            fmt.Sprintf("waiting for concurrency slot (%d/%d active)", activeCount, maxConcurrent),
+			})
+			if err := r.updateRunStatus(ctx, &run); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{RequeueAfter: concurrencyRequeue}, nil
+	}
+
+	// 4. Transition to Running and create store record.
+	runID := run.Status.TranscriptRef
+	if runID == "" {
+		runID = uuid.NewString()
+	}
+	startedAt := metav1.NewTime(now)
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.Phase = faberv1alpha1.RunPhaseRunning
+	run.Status.Tier = 0
+	run.Status.StartedAt = &startedAt
+	run.Status.TranscriptRef = runID
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeReady,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: run.Generation,
+		Reason:             "Running",
+		Message:            "executing remediation run",
+	})
+	if err := r.updateRunStatus(ctx, &run); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	var inputRaw []byte
+	if run.Spec.Input != nil {
+		inputRaw = run.Spec.Input.Raw
+	}
+
+	storeRun := &store.Run{
+		ID:            runID,
+		Namespace:     run.Namespace,
+		Name:          run.Name,
+		PolicyName:    policy.Name,
+		RepoName:      repo.Name,
+		DedupeKey:     run.Spec.DedupeKey,
+		TriggerSource: run.Spec.TriggerSource,
+		Phase:         string(faberv1alpha1.RunPhaseRunning),
+		Tier:          0,
+		DryRun:        run.Spec.DryRun,
+		InputJSON:     string(inputRaw),
+		ModelPrimary:  policy.Spec.Model.Primary,
+		StartedAt:     now,
+	}
+	if r.Store != nil {
+		if err := r.Store.CreateRun(ctx, storeRun); err != nil {
+			if updateErr := r.Store.UpdateRun(ctx, storeRun); updateErr != nil {
+				return ctrl.Result{}, fmt.Errorf("controller: persist starting run: %w", err)
+			}
+		}
+	}
+
+	if r.Metrics != nil {
+		r.Metrics.IncActiveRuns(policy.Name, 0)
+		defer r.Metrics.DecActiveRuns(policy.Name, 0)
+	}
+
+	// 5. Build LLM client, three-layer context and scoped tools.
+	llmClient, err := r.buildLLMClient(ctx, &policy)
+	if err != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
+	}
+
+	asm := r.Assembler
+	if asm == nil {
+		asm = &gitopscontext.Assembler{
+			K8sReader: r.Client,
+			Store:     r.Store,
+		}
+	}
+	assembled, err := asm.Assemble(ctx, gitopscontext.AssembleRequest{
+		Repository: &repo,
+		Policy:     &policy,
+		Run:        &run,
+	})
+	if err != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
+	}
+
+	tools, err := r.buildTools(ctx, &policy)
+	if err != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
+	}
+
+	var inputSchema, outputSchema []byte
+	if policy.Spec.InputSchema != nil {
+		inputSchema = policy.Spec.InputSchema.Raw
+	}
+	if policy.Spec.OutputSchema != nil {
+		outputSchema = policy.Spec.OutputSchema.Raw
+	}
+
+	eng := &runner.Runner{
+		LLM:     llmClient,
+		Store:   r.Store,
+		Metrics: r.Metrics,
+		Logger:  logger,
+	}
+	res, runErr := eng.Run(ctx, runner.RunRequest{
+		RunID:           runID,
+		PolicyName:      policy.Name,
+		DedupeKey:       run.Spec.DedupeKey,
+		Model:           policy.Spec.Model.Primary,
+		FallbackModel:   policy.Spec.Model.Fallback,
+		MaxOutputTokens: int(policy.Spec.Model.MaxOutputTokens),
+		ReasoningEffort: policy.Spec.Model.ReasoningEffort,
+		RepoStandards:   assembled.RepoStandards,
+		SystemPrompt:    assembled.SystemPrompt,
+		UserMessage:     assembled.UserMessage,
+		InputJSON:       inputRaw,
+		InputSchema:     inputSchema,
+		OutputSchema:    outputSchema,
+		Limits:          policy.Spec.Limits,
+		Tools:           tools,
+		Sandbox:         r.SandboxProvider,
+	})
+
+	finishedAt := nowFn().UTC()
+	finishedMeta := metav1.NewTime(finishedAt)
+	run.Status.FinishedAt = &finishedMeta
+	if res != nil {
+		run.Status.Steps = int32(res.Steps) // #nosec G115 -- step counts are bounded by governor maxSteps
+		run.Status.Tier = int32(res.Tier)   // #nosec G115 -- tier is 0 or 1
+		run.Status.SandboxClaimName = res.SandboxClaimName
+		run.Status.Usage = &faberv1alpha1.TokenUsage{
+			InputTokens:     res.Usage.InputTokens,
+			CachedTokens:    res.Usage.CachedTokens,
+			OutputTokens:    res.Usage.OutputTokens,
+			ReasoningTokens: res.Usage.ReasoningTokens,
+			CostUSD:         formatUSD(res.Usage.CostUSD),
+		}
+		storeRun.Steps = res.Steps
+		storeRun.Tier = res.Tier
+		storeRun.InputTokens = res.Usage.InputTokens
+		storeRun.CachedTokens = res.Usage.CachedTokens
+		storeRun.OutputTokens = res.Usage.OutputTokens
+		storeRun.ReasoningTokens = res.Usage.ReasoningTokens
+		storeRun.CostUSD = res.Usage.CostUSD
+	}
+
+	if runErr != nil {
+		run.Status.Phase = faberv1alpha1.RunPhaseFailed
+		run.Status.Error = truncateStatusText(runErr.Error())
+		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: run.Generation,
+			Reason:             "Failed",
+			Message:            run.Status.Error,
+		})
+		storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
+		storeRun.Error = runErr.Error()
+		storeRun.FinishedAt = &finishedAt
+
+		if err := r.updateRunStatus(ctx, &run); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.persistStoreRun(ctx, storeRun)
+		if r.Metrics != nil {
+			r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
+		}
+		return ctrl.Result{}, nil
+	}
+
+	// Success path: record structured output, extract learning metadata and execute CEL routes.
+	run.Status.Phase = faberv1alpha1.RunPhaseSucceeded
+	if len(res.Output) > 0 {
+		run.Status.Output = &apiextensionsv1.JSON{Raw: append([]byte(nil), res.Output...)}
+		storeRun.OutputJSON = string(res.Output)
+		extractOutputMetadata(res.Output, &run, storeRun)
+	}
+
+	routeExec := r.RouteExecutor
+	if routeExec == nil {
+		routeExec = &RouteExecutor{
+			K8sClient:  r.Client,
+			CEL:        r.CEL,
+			Store:      r.Store,
+			Metrics:    r.Metrics,
+			HTTPClient: r.HTTPClient,
+			Logger:     logger,
+		}
+	}
+	if routeErr := routeExec.Execute(ctx, &repo, &policy, &run, res.Output); routeErr != nil {
+		run.Status.Phase = faberv1alpha1.RunPhaseFailed
+		run.Status.Error = truncateStatusText(routeErr.Error())
+		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: run.Generation,
+			Reason:             "RouteFailed",
+			Message:            run.Status.Error,
+		})
+		storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
+		storeRun.Error = routeErr.Error()
+	} else {
+		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: run.Generation,
+			Reason:             "Succeeded",
+			Message:            "remediation run completed",
+		})
+		storeRun.Phase = string(faberv1alpha1.RunPhaseSucceeded)
+	}
+
+	if run.Status.PR != nil {
+		storeRun.PRURL = run.Status.PR.URL
+		storeRun.PRNumber = int(run.Status.PR.Number)
+		storeRun.PRBranch = run.Status.PR.Branch
+		storeRun.PRCommitSHA = run.Status.PR.CommitSHA
+		storeRun.PRVerified = run.Status.PR.Verified
+		storeRun.PRState = string(run.Status.PR.State)
+	}
+	storeRun.FinishedAt = &finishedAt
+
+	if err := r.updateRunStatus(ctx, &run); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.persistStoreRun(ctx, storeRun)
+	if r.Metrics != nil {
+		r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *RemediationRunReconciler) updateRunStatus(ctx context.Context, run *faberv1alpha1.RemediationRun) error {
+	if err := faberv1alpha1.ValidateStatusSize(&run.Status); err != nil {
+		// Compact oversized Output off-etcd while preserving full output in internal/store.
+		compact, marshalErr := json.Marshal(map[string]any{
+			"compacted":     true,
+			"transcriptRef": run.Status.TranscriptRef,
+			"reason":        "output exceeded 64 KiB etcd status budget; full output stored in internal/store",
+		})
+		if marshalErr != nil {
+			return fmt.Errorf("controller: compact oversized status: %w", err)
+		}
+		run.Status.Output = &apiextensionsv1.JSON{Raw: compact}
+		run.Status.Error = truncateStatusText(run.Status.Error)
+		run.Status.SuggestedRule = truncateStatusText(run.Status.SuggestedRule)
+		if err2 := faberv1alpha1.ValidateStatusSize(&run.Status); err2 != nil {
+			return fmt.Errorf("controller: status still exceeds etcd cap after compaction: %w", err2)
+		}
+	}
+	if err := r.Status().Update(ctx, run); err != nil {
+		return fmt.Errorf("controller: update RemediationRun status: %w", err)
+	}
+	return nil
+}
+
+func (r *RemediationRunReconciler) failRun(
+	ctx context.Context,
+	run *faberv1alpha1.RemediationRun,
+	policy *faberv1alpha1.MaintenancePolicy,
+	runID string,
+	startedAt time.Time,
+	cause error,
+) error {
+	nowFn := r.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	finished := nowFn().UTC()
+	finishedMeta := metav1.NewTime(finished)
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.Phase = faberv1alpha1.RunPhaseFailed
+	run.Status.FinishedAt = &finishedMeta
+	run.Status.Error = truncateStatusText(cause.Error())
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeReady,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: run.Generation,
+		Reason:             "Failed",
+		Message:            run.Status.Error,
+	})
+	if err := r.updateRunStatus(ctx, run); err != nil {
+		return err
+	}
+	if r.Store != nil && runID != "" {
+		if existing, err := r.Store.GetRun(ctx, runID); err == nil {
+			existing.Phase = string(faberv1alpha1.RunPhaseFailed)
+			existing.Error = cause.Error()
+			existing.FinishedAt = &finished
+			r.persistStoreRun(ctx, existing)
+		}
+	}
+	if r.Metrics != nil && policy != nil {
+		r.Metrics.RecordRunCompleted(policy.Name, string(faberv1alpha1.RunPhaseFailed), int(run.Status.Tier), run.Spec.TriggerSource, finished.Sub(startedAt), int(run.Status.Steps))
+	}
+	return nil
+}
+
+func (r *RemediationRunReconciler) skipRun(
+	ctx context.Context,
+	run *faberv1alpha1.RemediationRun,
+	policy *faberv1alpha1.MaintenancePolicy,
+	now time.Time,
+	reason, message string,
+) error {
+	finishedMeta := metav1.NewTime(now)
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.Phase = faberv1alpha1.RunPhaseSkipped
+	run.Status.FinishedAt = &finishedMeta
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeReady,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: run.Generation,
+		Reason:             reason,
+		Message:            message,
+	})
+	if err := r.updateRunStatus(ctx, run); err != nil {
+		return err
+	}
+	if r.Metrics != nil && policy != nil {
+		r.Metrics.RecordRunCompleted(policy.Name, string(faberv1alpha1.RunPhaseSkipped), 0, run.Spec.TriggerSource, 0, 0)
+	}
+	return nil
+}
+
+func (r *RemediationRunReconciler) buildLLMClient(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) (llm.Client, error) {
+	ep := policy.Spec.Model.EndpointRef
+	apiKey, err := r.readSecretString(ctx, policy.Namespace, ep.APIKeySecretRef)
+	if err != nil {
+		return nil, fmt.Errorf("read model API key: %w", err)
+	}
+	factory := r.LLMClientFactory
+	if factory == nil {
+		factory = llm.NewClient
+	}
+	return factory(llm.ClientConfig{
+		Protocol:   ep.Protocol,
+		BaseURL:    ep.BaseURL,
+		APIKey:     apiKey,
+		HTTPClient: r.HTTPClient,
+	})
+}
+
+func (r *RemediationRunReconciler) buildTools(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) ([]runner.Tool, error) {
+	var tools []runner.Tool
+
+	for _, mcpCfg := range policy.Spec.Tools.MCP {
+		var bearer string
+		if mcpCfg.AuthSecretRef != nil {
+			tok, err := r.readSecretString(ctx, policy.Namespace, *mcpCfg.AuthSecretRef)
+			if err != nil {
+				return nil, fmt.Errorf("read MCP %q auth secret: %w", mcpCfg.Name, err)
+			}
+			bearer = tok
+		}
+		mc, err := mcp.NewClient(mcp.Config{
+			Name:        mcpCfg.Name,
+			URL:         mcpCfg.URL,
+			BearerToken: bearer,
+			AllowTools:  mcpCfg.AllowTools,
+			HTTPClient:  r.HTTPClient,
+		})
+		if err != nil {
+			return nil, err
+		}
+		mcpTools, err := runner.ToolsFromMCP(ctx, mc)
+		if err != nil {
+			return nil, err
+		}
+		tools = append(tools, mcpTools...)
+	}
+
+	if len(policy.Spec.Tools.Kubernetes) > 0 {
+		tk, err := k8stool.NewToolkit(k8stool.Config{
+			Scopes:        policy.Spec.Tools.Kubernetes,
+			DynamicClient: r.DynamicClient,
+			Clientset:     r.Clientset,
+			LogFetcher:    r.LogFetcher,
+		})
+		if err != nil {
+			return nil, err
+		}
+		tools = append(tools, runner.ToolsFromK8s(tk)...)
+	}
+	return tools, nil
+}
+
+func (r *RemediationRunReconciler) readSecretString(ctx context.Context, namespace string, ref faberv1alpha1.SecretKeyRef) (string, error) {
+	var sec corev1.Secret
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &sec); err != nil {
+		return "", err
+	}
+	val, ok := sec.Data[ref.Key]
+	if !ok || len(val) == 0 {
+		return "", fmt.Errorf("secret %s/%s missing key %q", namespace, ref.Name, ref.Key)
+	}
+	return strings.TrimSpace(string(val)), nil
+}
+
+func (r *RemediationRunReconciler) countRunningRuns(ctx context.Context, namespace, policyName, excludeName string) (int, error) {
+	var list faberv1alpha1.RemediationRunList
+	if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return 0, fmt.Errorf("controller: list active runs: %w", err)
+	}
+	count := 0
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.Name == excludeName || item.Spec.PolicyRef.Name != policyName {
+			continue
+		}
+		if item.Status.Phase == faberv1alpha1.RunPhaseRunning || item.Status.Phase == faberv1alpha1.RunPhaseVerifying {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (r *RemediationRunReconciler) isCooledDown(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, run *faberv1alpha1.RemediationRun, now time.Time) (bool, error) {
+	if run.Spec.DedupeKey == "" || policy.Spec.Policy.Cooldown == nil || policy.Spec.Policy.Cooldown.Duration <= 0 {
+		return false, nil
+	}
+	cutoff := now.Add(-policy.Spec.Policy.Cooldown.Duration)
+	maxPerKey := int(policy.Spec.Policy.MaxRunsPerKey)
+	if maxPerKey <= 0 {
+		maxPerKey = 1
+	}
+
+	if r.Store != nil {
+		records, err := r.Store.ListRecentByDedupeKey(ctx, policy.Name, run.Spec.DedupeKey, maxPerKey+5)
+		if err != nil {
+			return false, err
+		}
+		recent := 0
+		for _, rec := range records {
+			if rec.RunID == run.Status.TranscriptRef {
+				continue
+			}
+			if !rec.FinishedAt.Before(cutoff) {
+				recent++
+			}
+		}
+		if recent >= maxPerKey {
+			return true, nil
+		}
+	}
+
+	var list faberv1alpha1.RemediationRunList
+	if err := r.List(ctx, &list, client.InNamespace(run.Namespace)); err != nil {
+		return false, err
+	}
+	k8sRecent := 0
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.Name == run.Name || item.Spec.PolicyRef.Name != policy.Name || item.Spec.DedupeKey != run.Spec.DedupeKey {
+			continue
+		}
+		if item.Status.FinishedAt != nil && !item.Status.FinishedAt.Time.Before(cutoff) && item.Status.Phase != faberv1alpha1.RunPhaseSkipped {
+			k8sRecent++
+		}
+	}
+	return k8sRecent >= maxPerKey, nil
+}
+
+func (r *RemediationRunReconciler) persistStoreRun(ctx context.Context, run *store.Run) {
+	if r.Store == nil || run == nil || run.ID == "" {
+		return
+	}
+	if err := r.Store.UpdateRun(ctx, run); err != nil && !errors.Is(err, store.ErrNotFound) {
+		r.logger().Warn("update store run failed", slog.String("run_id", run.ID), slog.Any("error", err))
+	}
+}
+
+func (r *RemediationRunReconciler) logger() *slog.Logger {
+	if r.Logger != nil {
+		return r.Logger
+	}
+	return slog.Default()
+}
+
+// SetupWithManager registers RemediationRunReconciler with the controller manager.
+func (r *RemediationRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&faberv1alpha1.RemediationRun{}).
+		Complete(r)
+}
+
+func extractOutputMetadata(raw []byte, run *faberv1alpha1.RemediationRun, stRun *store.Run) {
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return
+	}
+	if s, ok := parsed["suggestedRule"].(string); ok && strings.TrimSpace(s) != "" {
+		trimmed := truncateStatusText(strings.TrimSpace(s))
+		run.Status.SuggestedRule = trimmed
+		stRun.SuggestedRule = trimmed
+	}
+	if s, ok := parsed["lesson"].(string); ok {
+		stRun.Lesson = strings.TrimSpace(s)
+	}
+	if s, ok := parsed["rootCause"].(string); ok {
+		stRun.RootCause = strings.TrimSpace(s)
+	}
+	if s, ok := parsed["targetPath"].(string); ok {
+		stRun.TargetPath = strings.TrimSpace(s)
+	}
+}
+
+func formatUSD(v float64) string {
+	if v <= 0 {
+		return "0"
+	}
+	return strconv.FormatFloat(v, 'f', 6, 64)
+}
+
+func truncateStatusText(s string) string {
+	if len(s) <= maxStatusTextBytes {
+		return s
+	}
+	return s[:maxStatusTextBytes]
+}

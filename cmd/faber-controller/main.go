@@ -1,5 +1,5 @@
 // Command faber-controller runs the faber GitOps Kubernetes operator,
-// Prometheus metrics endpoint, health probes and embedded HTTP/SSE API server.
+// Prometheus metrics endpoint, health probes, webhook server and embedded HTTP/SSE API server.
 package main
 
 import (
@@ -14,6 +14,8 @@ import (
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -21,6 +23,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
+	"github.com/janpuc/faber/internal/gitops/controller"
+	"github.com/janpuc/faber/internal/gitops/trigger"
 	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
 	"github.com/janpuc/faber/internal/ui"
@@ -96,23 +101,23 @@ func run(args []string) error {
 		}
 	}()
 
-	if _, err := observability.NewMetricsFor(ctrlmetrics.Registry); err != nil {
-		return fmt.Errorf("register faber metrics: %w", err)
-	}
-
-	apiSrv, err := ui.NewServer(ui.ServerConfig{
-		BindAddress: cfg.apiAddr,
-		Version:     version,
-		Store:       st,
-		Logger:      logger,
-	})
+	metrics, err := observability.NewMetricsFor(ctrlmetrics.Registry)
 	if err != nil {
-		return fmt.Errorf("create API server: %w", err)
+		return fmt.Errorf("register faber metrics: %w", err)
 	}
 
 	restCfg, err := ctrl.GetConfig()
 	if err != nil {
 		return fmt.Errorf("load kubernetes config: %w", err)
+	}
+
+	dynClient, err := dynamic.NewForConfig(restCfg)
+	if err != nil {
+		return fmt.Errorf("create dynamic kubernetes client: %w", err)
+	}
+	clientset, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		return fmt.Errorf("create kubernetes clientset: %w", err)
 	}
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
@@ -126,6 +131,82 @@ func run(args []string) error {
 		return fmt.Errorf("create controller manager: %w", err)
 	}
 
+	celEval, err := trigger.NewCELEvaluator()
+	if err != nil {
+		return fmt.Errorf("init cel evaluator: %w", err)
+	}
+	cronSched, err := trigger.NewCronScheduler(trigger.CronSchedulerConfig{
+		K8sClient: mgr.GetClient(),
+		CEL:       celEval,
+		Logger:    logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init cron scheduler: %w", err)
+	}
+	webhookHandler, err := trigger.NewWebhookHandler(trigger.WebhookHandlerConfig{
+		K8sClient: mgr.GetClient(),
+		Store:     st,
+		CEL:       celEval,
+		Logger:    logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init webhook handler: %w", err)
+	}
+
+	apiSrv, err := ui.NewServer(ui.ServerConfig{
+		BindAddress:    cfg.apiAddr,
+		Version:        version,
+		Store:          st,
+		WebhookHandler: webhookHandler,
+		Logger:         logger,
+	})
+	if err != nil {
+		return fmt.Errorf("create API server: %w", err)
+	}
+
+	if err := (&controller.GitOpsRepositoryReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Logger: logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup GitOpsRepository controller: %w", err)
+	}
+
+	if err := (&controller.MaintenancePolicyReconciler{
+		Client:  mgr.GetClient(),
+		Scheme:  mgr.GetScheme(),
+		CEL:     celEval,
+		Cron:    cronSched,
+		Webhook: webhookHandler,
+		Logger:  logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup MaintenancePolicy controller: %w", err)
+	}
+
+	if err := (&controller.RemediationRunReconciler{
+		Client:        mgr.GetClient(),
+		Scheme:        mgr.GetScheme(),
+		DynamicClient: dynClient,
+		Clientset:     clientset,
+		Store:         st,
+		Metrics:       metrics,
+		CEL:           celEval,
+		Assembler: &gitopscontext.Assembler{
+			K8sReader: mgr.GetClient(),
+			Store:     st,
+		},
+		RouteExecutor: &controller.RouteExecutor{
+			K8sClient: mgr.GetClient(),
+			CEL:       celEval,
+			Store:     st,
+			Metrics:   metrics,
+			Logger:    logger,
+		},
+		Logger: logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup RemediationRun controller: %w", err)
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return fmt.Errorf("add healthz check: %w", err)
 	}
@@ -135,6 +216,9 @@ func run(args []string) error {
 		return fmt.Errorf("add readyz check: %w", err)
 	}
 
+	if err := mgr.Add(cronSched); err != nil {
+		return fmt.Errorf("register cron scheduler: %w", err)
+	}
 	if err := mgr.Add(apiSrv); err != nil {
 		return fmt.Errorf("register API server: %w", err)
 	}
@@ -157,7 +241,7 @@ func parseFlags(args []string) (config, error) {
 	fs := flag.NewFlagSet("faber-controller", flag.ContinueOnError)
 	fs.StringVar(&cfg.healthProbeAddr, "health-probe-bind-address", ":8081", "Address for /healthz and /readyz probes.")
 	fs.StringVar(&cfg.metricsAddr, "metrics-bind-address", ":9090", "Address for Prometheus /metrics endpoint.")
-	fs.StringVar(&cfg.apiAddr, "api-bind-address", ":8080", "Address for HTTP JSON and SSE API server.")
+	fs.StringVar(&cfg.apiAddr, "api-bind-address", ":8080", "Address for HTTP JSON, webhook and SSE API server.")
 	fs.StringVar(&cfg.storePath, "store-path", envOrDefault("FABER_STORE_PATH", "faber.db"), "SQLite database path.")
 	fs.StringVar(&cfg.logLevel, "log-level", envOrDefault("FABER_LOG_LEVEL", "info"), "Log level (debug, info, warn, error).")
 	fs.StringVar(&cfg.otelEndpoint, "otel-endpoint", "", "Optional OTLP HTTP endpoint (defaults to OTEL_EXPORTER_OTLP_ENDPOINT).")

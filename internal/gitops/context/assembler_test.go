@@ -1,0 +1,142 @@
+package context
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/store"
+)
+
+func TestAssemblerThreeLayerContext(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "ctx.db")})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	finished := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+	if err := st.CreateRun(ctx, &store.Run{
+		ID:            "prev-run-1",
+		Namespace:     "faber",
+		Name:          "prev-run-1",
+		PolicyName:    "ops-hygiene",
+		RepoName:      "home-ops",
+		DedupeKey:     "silences:observability",
+		TargetPath:    "kubernetes/apps/observability/silence-operator/silences.yaml",
+		Phase:         "Succeeded",
+		PRNumber:      42,
+		PRState:       "closed",
+		RootCause:     "expired silence entry",
+		Lesson:        "Keep active maintenance silences untouched.",
+		SuggestedRule: "Never remove silences tagged permanent.",
+		FinishedAt:    &finished,
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add corev1: %v", err)
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "repo-standards", Namespace: "faber"},
+		Data:       map[string]string{"standards.md": "Always run flate before proposing YAML changes."},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
+
+	repo := &faberv1alpha1.GitOpsRepository{
+		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+		Spec: faberv1alpha1.GitOpsRepositorySpec{
+			GitHub: faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
+			Context: &faberv1alpha1.RepoContextConfig{
+				Inline:       "Cluster uses Flux v2 and Cilium.",
+				ConfigMapRef: &faberv1alpha1.ConfigMapKeyRef{Name: "repo-standards", Key: "standards.md"},
+			},
+		},
+	}
+	policy := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			SystemPrompt: "Audit expired Alertmanager silences.",
+		},
+	}
+	run := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-now", Namespace: "faber"},
+		Spec: faberv1alpha1.RemediationRunSpec{
+			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+			TriggerSource: "cron",
+			DedupeKey:     "silences:observability",
+			Input:         &apiextensionsv1.JSON{Raw: []byte(`{"scope":"silences"}`)},
+		},
+	}
+
+	asm := &Assembler{K8sReader: k8sClient, Store: st}
+	assembled, err := asm.Assemble(ctx, AssembleRequest{
+		Repository: repo,
+		Policy:     policy,
+		Run:        run,
+	})
+	if err != nil {
+		t.Fatalf("Assemble failed: %v", err)
+	}
+
+	// Layer 1 cached prefix combines inline + ConfigMap deterministically and excludes dynamic run history.
+	if !strings.Contains(assembled.RepoStandards, "Cluster uses Flux v2") || !strings.Contains(assembled.RepoStandards, "Always run flate") {
+		t.Errorf("unexpected RepoStandards: %q", assembled.RepoStandards)
+	}
+	if strings.Contains(assembled.RepoStandards, "prev-run-1") {
+		t.Error("dynamic run history must not pollute cached RepoStandards prefix")
+	}
+
+	// Layer 3 recent run history must appear in UserMessage with closed PR warning.
+	if len(assembled.History) != 1 || assembled.History[0].RunID != "prev-run-1" {
+		t.Fatalf("unexpected history: %+v", assembled.History)
+	}
+	if !strings.Contains(assembled.UserMessage, "pr=#42(closed)") || !strings.Contains(assembled.UserMessage, "Keep active maintenance silences untouched.") {
+		t.Errorf("UserMessage missing compact history details:\n%s", assembled.UserMessage)
+	}
+}
+
+func TestAssemblerMissingConfigMapKeyErrors(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add corev1: %v", err)
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "repo-standards", Namespace: "faber"},
+		Data:       map[string]string{"other": "value"},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
+
+	asm := &Assembler{K8sReader: k8sClient}
+	_, err := asm.Assemble(context.Background(), AssembleRequest{
+		Repository: &faberv1alpha1.GitOpsRepository{
+			ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+			Spec: faberv1alpha1.GitOpsRepositorySpec{
+				Context: &faberv1alpha1.RepoContextConfig{
+					ConfigMapRef: &faberv1alpha1.ConfigMapKeyRef{Name: "repo-standards", Key: "missing.md"},
+				},
+			},
+		},
+		Policy: &faberv1alpha1.MaintenancePolicy{ObjectMeta: metav1.ObjectMeta{Name: "p"}},
+		Run:    &faberv1alpha1.RemediationRun{ObjectMeta: metav1.ObjectMeta{Name: "r"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing.md") {
+		t.Fatalf("expected missing key error, got %v", err)
+	}
+}

@@ -1,0 +1,174 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+)
+
+// Role identifies the speaker role of a chat message.
+type Role string
+
+const (
+	// RoleSystem marks system instruction messages.
+	RoleSystem Role = "system"
+	// RoleUser marks user input messages.
+	RoleUser Role = "user"
+	// RoleAssistant marks model output messages.
+	RoleAssistant Role = "assistant"
+	// RoleTool marks tool execution result messages.
+	RoleTool Role = "tool"
+)
+
+// Message represents a single turn in a conversation.
+type Message struct {
+	Role             Role       `json:"role"`
+	Content          string     `json:"content,omitempty"`
+	ReasoningContent string     `json:"reasoningContent,omitempty"`
+	ToolCallID       string     `json:"toolCallId,omitempty"`
+	ToolName         string     `json:"toolName,omitempty"`
+	ToolCalls        []ToolCall `json:"toolCalls,omitempty"`
+}
+
+// ToolCall represents a model-initiated function or tool invocation.
+type ToolCall struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+// ToolDefinition declares a callable tool and its JSON Schema parameter object.
+type ToolDefinition struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+// ToolChoice controls how the model selects tools on a turn.
+type ToolChoice struct {
+	// Mode is one of "auto", "required", "none" or "tool".
+	Mode string `json:"mode"`
+	// Name selects the specific tool when Mode is "tool".
+	Name string `json:"name,omitempty"`
+}
+
+// ResponseFormat requests structured JSON Schema output from the model.
+type ResponseFormat struct {
+	// Type is "json_schema".
+	Type string `json:"type"`
+	// Name identifies the schema for providers that require a schema name.
+	Name string `json:"name"`
+	// Strict enforces strict schema adherence when supported by the provider.
+	Strict bool `json:"strict"`
+	// Schema is the JSON Schema document.
+	Schema json.RawMessage `json:"schema"`
+}
+
+// Request carries all parameters for a single LLM turn.
+type Request struct {
+	Model           string
+	FallbackModel   string
+	RepoStandards   string
+	SystemPrompt    string
+	Messages        []Message
+	Tools           []ToolDefinition
+	ToolChoice      *ToolChoice
+	ResponseFormat  *ResponseFormat
+	MaxOutputTokens int
+	ReasoningEffort string
+	Temperature     *float64
+	PromptCacheKey  string
+}
+
+// Usage captures token consumption and USD cost for one LLM turn.
+type Usage struct {
+	InputTokens     int64   `json:"inputTokens"`
+	CachedTokens    int64   `json:"cachedTokens"`
+	OutputTokens    int64   `json:"outputTokens"`
+	ReasoningTokens int64   `json:"reasoningTokens"`
+	CostUSD         float64 `json:"costUsd"`
+	CostFromHeader  bool    `json:"costFromHeader,omitempty"`
+}
+
+// Response contains the normalized output of one LLM turn.
+type Response struct {
+	Model            string     `json:"model"`
+	Content          string     `json:"content,omitempty"`
+	ReasoningContent string     `json:"reasoningContent,omitempty"`
+	ToolCalls        []ToolCall `json:"toolCalls,omitempty"`
+	FinishReason     string     `json:"finishReason,omitempty"`
+	Usage            Usage      `json:"usage"`
+	UsedFallback     bool       `json:"usedFallback,omitempty"`
+}
+
+// APIError represents a non-2xx HTTP response returned by an LLM endpoint.
+type APIError struct {
+	Provider   string
+	StatusCode int
+	Message    string
+}
+
+// Error formats the APIError as a concise error string.
+func (e *APIError) Error() string {
+	return fmt.Sprintf("llm(%s): http %d: %s", e.Provider, e.StatusCode, e.Message)
+}
+
+// Retryable reports whether the error warrants falling back to a backup model.
+func (e *APIError) Retryable() bool {
+	return e.StatusCode == http.StatusTooManyRequests || (e.StatusCode >= 500 && e.StatusCode <= 599)
+}
+
+// Client executes single-turn LLM generation calls.
+type Client interface {
+	Generate(ctx context.Context, req Request) (*Response, error)
+}
+
+// ClientConfig configures an API-key LLM client.
+type ClientConfig struct {
+	Protocol         faberv1alpha1.ModelProtocol
+	BaseURL          string
+	APIKey           string
+	HTTPClient       *http.Client
+	Pricing          *PriceTable
+	AnthropicVersion string
+}
+
+const defaultHTTPTimeout = 2 * time.Minute
+
+// NewClient constructs an OpenAI-compatible or Anthropic-compatible LLM client
+// wrapped with automatic fallback to req.FallbackModel on 429 and 5xx errors.
+func NewClient(cfg ClientConfig) (Client, error) {
+	if cfg.BaseURL == "" {
+		return nil, errors.New("llm: base URL is required")
+	}
+	if cfg.APIKey == "" {
+		return nil, errors.New("llm: API key is required")
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	if cfg.Pricing == nil {
+		cfg.Pricing = DefaultPriceTable()
+	}
+
+	proto := cfg.Protocol
+	if proto == "" {
+		proto = faberv1alpha1.ModelProtocolOpenAI
+	}
+
+	var base Client
+	switch proto {
+	case faberv1alpha1.ModelProtocolOpenAI:
+		base = NewOpenAIClient(cfg)
+	case faberv1alpha1.ModelProtocolAnthropic:
+		base = NewAnthropicClient(cfg)
+	default:
+		return nil, fmt.Errorf("llm: unsupported protocol %q", proto)
+	}
+	return NewFallbackClient(base), nil
+}

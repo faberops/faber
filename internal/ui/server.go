@@ -17,22 +17,24 @@ import (
 
 const sseKeepaliveInterval = 15 * time.Second
 
-// ServerConfig configures the faber HTTP API and GUI server.
+// ServerConfig configures the faber HTTP API, webhook and GUI server.
 type ServerConfig struct {
-	BindAddress string
-	Version     string
-	Store       store.Store
-	Logger      *slog.Logger
+	BindAddress    string
+	Version        string
+	Store          store.Store
+	WebhookHandler http.Handler
+	Logger         *slog.Logger
 }
 
-// Server serves /api/v1/* REST and SSE endpoints and implements
-// controller-runtime's manager.Runnable interface.
+// Server serves /api/v1/* REST and SSE endpoints, optional /webhooks/* trigger
+// endpoints and implements controller-runtime's manager.Runnable interface.
 type Server struct {
-	bindAddress string
-	version     string
-	store       store.Store
-	logger      *slog.Logger
-	mux         *http.ServeMux
+	bindAddress    string
+	version        string
+	store          store.Store
+	webhookHandler http.Handler
+	logger         *slog.Logger
+	mux            *http.ServeMux
 }
 
 // NewServer creates a new HTTP API server backed by Store.
@@ -50,11 +52,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	s := &Server{
-		bindAddress: addr,
-		version:     cfg.Version,
-		store:       cfg.Store,
-		logger:      logger,
-		mux:         http.NewServeMux(),
+		bindAddress:    addr,
+		version:        cfg.Version,
+		store:          cfg.Store,
+		webhookHandler: cfg.WebhookHandler,
+		logger:         logger,
+		mux:            http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -101,6 +104,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEventsSSE)
+	if s.webhookHandler != nil {
+		s.mux.Handle("/webhooks/", s.webhookHandler)
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

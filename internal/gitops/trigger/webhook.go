@@ -1,0 +1,511 @@
+package trigger
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/store"
+)
+
+const (
+	maxWebhookBodyBytes = 1 << 20 // 1 MiB
+	webhookPrefix       = "/webhooks"
+)
+
+type webhookRoute struct {
+	namespace   string
+	policyName  string
+	triggerName string
+	spec        faberv1alpha1.WebhookTrigger
+}
+
+// WebhookHandlerConfig configures the HTTP webhook and CloudEvents v1.0 handler.
+type WebhookHandlerConfig struct {
+	K8sClient client.Client
+	Store     store.RunStore
+	CEL       *CELEvaluator
+	Logger    *slog.Logger
+	Now       func() time.Time
+}
+
+// WebhookHandler accepts HTTP webhooks and CloudEvents v1.0 (structured JSON
+// and binary ce-* headers), enforces HMAC or Bearer auth, evaluates CEL match,
+// input and dedupeKey rules, handles settleWindow coalescing and cooldown, and
+// creates RemediationRun CRs.
+type WebhookHandler struct {
+	k8sClient client.Client
+	store     store.RunStore
+	cel       *CELEvaluator
+	logger    *slog.Logger
+	now       func() time.Time
+
+	mu           sync.RWMutex
+	routesByPath map[string]webhookRoute
+	policyPaths  map[string][]string
+}
+
+// NewWebhookHandler constructs a WebhookHandler.
+func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
+	if cfg.K8sClient == nil {
+		return nil, errors.New("trigger: k8s client is required for webhook handler")
+	}
+	celEval := cfg.CEL
+	if celEval == nil {
+		var err error
+		celEval, err = NewCELEvaluator()
+		if err != nil {
+			return nil, err
+		}
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	return &WebhookHandler{
+		k8sClient:    cfg.K8sClient,
+		store:        cfg.Store,
+		cel:          celEval,
+		logger:       logger,
+		now:          nowFn,
+		routesByPath: make(map[string]webhookRoute),
+		policyPaths:  make(map[string][]string),
+	}, nil
+}
+
+// SyncPolicy updates the registered webhook routes for a MaintenancePolicy.
+func (h *WebhookHandler) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) {
+	if policy == nil {
+		return
+	}
+	key := policy.Namespace + "/" + policy.Name
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.removePolicyLocked(key)
+	var paths []string
+	for idx, trig := range policy.Spec.Triggers {
+		if trig.Webhook == nil {
+			continue
+		}
+		norm := normalizeWebhookPath(trig.Webhook.Path)
+		if norm == "" {
+			continue
+		}
+		trigName := trig.Name
+		if trigName == "" {
+			trigName = fmt.Sprintf("webhook-%d", idx)
+		}
+		h.routesByPath[norm] = webhookRoute{
+			namespace:   policy.Namespace,
+			policyName:  policy.Name,
+			triggerName: trigName,
+			spec:        *trig.Webhook,
+		}
+		paths = append(paths, norm)
+	}
+	if len(paths) > 0 {
+		h.policyPaths[key] = paths
+	}
+}
+
+// RemovePolicy unregisters all webhook routes owned by the named policy.
+func (h *WebhookHandler) RemovePolicy(namespace, name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.removePolicyLocked(namespace + "/" + name)
+}
+
+func (h *WebhookHandler) removePolicyLocked(key string) {
+	for _, p := range h.policyPaths[key] {
+		delete(h.routesByPath, p)
+	}
+	delete(h.policyPaths, key)
+}
+
+// ServeHTTP handles incoming HTTP webhook and CloudEvents v1.0 POST requests.
+func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		h.writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	route, ok := h.lookupRoute(r.URL.Path)
+	if !ok {
+		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "webhook route not found"})
+		return
+	}
+
+	var policy faberv1alpha1.MaintenancePolicy
+	if err := h.k8sClient.Get(r.Context(), types.NamespacedName{Namespace: route.namespace, Name: route.policyName}, &policy); err != nil {
+		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "policy not found"})
+		return
+	}
+	if policy.Spec.Suspended {
+		h.writeJSON(w, http.StatusConflict, map[string]string{"status": "suspended"})
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBodyBytes+1))
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
+		return
+	}
+	if len(body) > maxWebhookBodyBytes {
+		h.writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "payload exceeds 1 MiB limit"})
+		return
+	}
+
+	if route.spec.AuthSecretRef != nil {
+		if authErr := h.verifyAuth(r.Context(), route.namespace, *route.spec.AuthSecretRef, r.Header, body); authErr != nil {
+			h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": authErr.Error()})
+			return
+		}
+	}
+
+	eventMap, triggerSource, err := parseIncomingEvent(r.Header, body, route.spec.CloudEvent)
+	if err != nil {
+		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	flatHeaders := flattenHeaders(r.Header)
+	matched, err := h.cel.EvalMatch(route.spec.Match, eventMap, flatHeaders)
+	if err != nil {
+		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		return
+	}
+	if !matched {
+		h.writeJSON(w, http.StatusAccepted, map[string]string{"status": "ignored", "reason": "match_false"})
+		return
+	}
+
+	inputJSON, err := h.cel.EvalInput(route.spec.Input, eventMap, flatHeaders)
+	if err != nil {
+		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		return
+	}
+
+	var inputMap map[string]any
+	if err := json.Unmarshal(inputJSON, &inputMap); err != nil {
+		inputMap = map[string]any{}
+	}
+
+	dedupeKey, err := h.cel.EvalDedupeKey(policy.Spec.Policy.DedupeKey, inputMap)
+	if err != nil {
+		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		return
+	}
+
+	// Enforce settleWindow coalescing and cooldown/maxRunsPerKey suppression.
+	if dedupeKey != "" {
+		coalescedName, err := h.findSettlingRun(r.Context(), &policy, dedupeKey)
+		if err != nil {
+			h.logger.Error("check settling runs failed", slog.Any("error", err))
+			h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check active runs"})
+			return
+		}
+		if coalescedName != "" {
+			h.writeJSON(w, http.StatusAccepted, map[string]string{
+				"status":    "coalesced",
+				"runName":   coalescedName,
+				"dedupeKey": dedupeKey,
+			})
+			return
+		}
+
+		cooledDown, err := h.isCooledDown(r.Context(), &policy, dedupeKey)
+		if err != nil {
+			h.logger.Error("check cooldown failed", slog.Any("error", err))
+			h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check cooldown"})
+			return
+		}
+		if cooledDown {
+			h.writeJSON(w, http.StatusAccepted, map[string]string{
+				"status":    "cooldown",
+				"dedupeKey": dedupeKey,
+			})
+			return
+		}
+	}
+
+	run := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      generateRunName(policy.Name),
+			Namespace: policy.Namespace,
+			Labels: map[string]string{
+				LabelPolicy:        policy.Name,
+				LabelTriggerSource: triggerSource,
+			},
+		},
+		Spec: faberv1alpha1.RemediationRunSpec{
+			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
+			TriggerSource: triggerSource,
+			DedupeKey:     dedupeKey,
+			Input:         &apiextensionsv1.JSON{Raw: inputJSON},
+		},
+	}
+	if err := h.k8sClient.Create(r.Context(), run); err != nil {
+		h.logger.Error("create remediation run from webhook failed", slog.Any("error", err))
+		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create remediation run"})
+		return
+	}
+
+	h.writeJSON(w, http.StatusCreated, map[string]string{
+		"status":        "accepted",
+		"runName":       run.Name,
+		"namespace":     run.Namespace,
+		"dedupeKey":     dedupeKey,
+		"triggerSource": triggerSource,
+	})
+}
+
+func (h *WebhookHandler) lookupRoute(rawPath string) (webhookRoute, bool) {
+	norm := normalizeWebhookPath(rawPath)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	if r, ok := h.routesByPath[norm]; ok {
+		return r, true
+	}
+	if strings.HasPrefix(norm, webhookPrefix+"/") {
+		stripped := strings.TrimPrefix(norm, webhookPrefix)
+		if r, ok := h.routesByPath[stripped]; ok {
+			return r, true
+		}
+	}
+	return webhookRoute{}, false
+}
+
+func (h *WebhookHandler) verifyAuth(ctx context.Context, namespace string, ref faberv1alpha1.SecretKeyRef, headers http.Header, body []byte) error {
+	var sec corev1.Secret
+	if err := h.k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &sec); err != nil {
+		return errors.New("webhook auth secret unavailable")
+	}
+	secretVal, ok := sec.Data[ref.Key]
+	if !ok || len(secretVal) == 0 {
+		return errors.New("webhook auth secret key empty")
+	}
+
+	// Check Bearer token authentication.
+	if authHeader := strings.TrimSpace(headers.Get("Authorization")); strings.HasPrefix(authHeader, "Bearer ") {
+		token := []byte(strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer ")))
+		if subtle.ConstantTimeCompare(token, secretVal) == 1 {
+			return nil
+		}
+		return errors.New("invalid bearer token")
+	}
+
+	// Check HMAC-SHA256 signature headers.
+	sigHeader := strings.TrimSpace(headers.Get("X-Hub-Signature-256"))
+	if sigHeader == "" {
+		sigHeader = strings.TrimSpace(headers.Get("X-Faber-Signature-256"))
+	}
+	if sigHeader != "" {
+		hexSig := strings.TrimPrefix(sigHeader, "sha256=")
+		provided, err := hex.DecodeString(hexSig)
+		if err != nil {
+			return errors.New("malformed hmac signature")
+		}
+		mac := hmac.New(sha256.New, secretVal)
+		mac.Write(body)
+		expected := mac.Sum(nil)
+		if hmac.Equal(provided, expected) {
+			return nil
+		}
+		return errors.New("invalid hmac signature")
+	}
+
+	return errors.New("missing webhook authentication header")
+}
+
+func (h *WebhookHandler) findSettlingRun(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, dedupeKey string) (string, error) {
+	if policy.Spec.Policy.SettleWindow == nil || policy.Spec.Policy.SettleWindow.Duration <= 0 {
+		return "", nil
+	}
+	var list faberv1alpha1.RemediationRunList
+	if err := h.k8sClient.List(ctx, &list, client.InNamespace(policy.Namespace)); err != nil {
+		return "", err
+	}
+	for i := range list.Items {
+		r := &list.Items[i]
+		if r.Spec.PolicyRef.Name != policy.Name || r.Spec.DedupeKey != dedupeKey {
+			continue
+		}
+		if r.Status.Phase == "" || r.Status.Phase == faberv1alpha1.RunPhasePending || r.Status.Phase == faberv1alpha1.RunPhaseSettling {
+			return r.Name, nil
+		}
+	}
+	return "", nil
+}
+
+func (h *WebhookHandler) isCooledDown(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, dedupeKey string) (bool, error) {
+	if policy.Spec.Policy.Cooldown == nil || policy.Spec.Policy.Cooldown.Duration <= 0 {
+		return false, nil
+	}
+	cutoff := h.now().UTC().Add(-policy.Spec.Policy.Cooldown.Duration)
+	maxPerKey := int(policy.Spec.Policy.MaxRunsPerKey)
+	if maxPerKey <= 0 {
+		maxPerKey = 1
+	}
+
+	recentCount := 0
+	if h.store != nil {
+		records, err := h.store.ListRecentByDedupeKey(ctx, policy.Name, dedupeKey, maxPerKey+5)
+		if err != nil {
+			return false, err
+		}
+		for _, rec := range records {
+			if !rec.FinishedAt.Before(cutoff) {
+				recentCount++
+			}
+		}
+		if recentCount >= maxPerKey {
+			return true, nil
+		}
+	}
+
+	// Also inspect Kubernetes CRs in case a run finished without store visibility.
+	var list faberv1alpha1.RemediationRunList
+	if err := h.k8sClient.List(ctx, &list, client.InNamespace(policy.Namespace)); err != nil {
+		return false, err
+	}
+	k8sCount := 0
+	for i := range list.Items {
+		r := &list.Items[i]
+		if r.Spec.PolicyRef.Name != policy.Name || r.Spec.DedupeKey != dedupeKey {
+			continue
+		}
+		if r.Status.FinishedAt != nil && !r.Status.FinishedAt.Time.Before(cutoff) && r.Status.Phase != faberv1alpha1.RunPhaseSkipped {
+			k8sCount++
+		}
+	}
+	return k8sCount >= maxPerKey, nil
+}
+
+func parseIncomingEvent(headers http.Header, body []byte, requireCloudEvent bool) (map[string]any, string, error) {
+	ct := strings.ToLower(strings.TrimSpace(headers.Get("Content-Type")))
+	isBinaryCE := strings.TrimSpace(headers.Get("ce-specversion")) != ""
+	isStructuredCE := strings.Contains(ct, "application/cloudevents+json")
+
+	if isBinaryCE {
+		specVer := strings.TrimSpace(headers.Get("ce-specversion"))
+		if specVer != "1.0" {
+			return nil, "", fmt.Errorf("unsupported CloudEvents specversion %q", specVer)
+		}
+		ceID := strings.TrimSpace(headers.Get("ce-id"))
+		ceSource := strings.TrimSpace(headers.Get("ce-source"))
+		ceType := strings.TrimSpace(headers.Get("ce-type"))
+		if ceID == "" || ceSource == "" || ceType == "" {
+			return nil, "", errors.New("binary CloudEvent missing required ce-id, ce-source or ce-type header")
+		}
+
+		event := map[string]any{
+			"specversion": specVer,
+			"id":          ceID,
+			"source":      ceSource,
+			"type":        ceType,
+		}
+		for k, vals := range headers {
+			lower := strings.ToLower(k)
+			if strings.HasPrefix(lower, "ce-") && len(vals) > 0 {
+				attr := strings.TrimPrefix(lower, "ce-")
+				event[attr] = vals[0]
+			}
+		}
+		if len(strings.TrimSpace(string(body))) > 0 {
+			var data any
+			if err := json.Unmarshal(body, &data); err == nil {
+				event["data"] = data
+			} else {
+				event["data"] = string(body)
+			}
+		}
+		return event, "cloudevent", nil
+	}
+
+	if isStructuredCE || requireCloudEvent {
+		var event map[string]any
+		if err := json.Unmarshal(body, &event); err != nil {
+			return nil, "", fmt.Errorf("invalid CloudEvent JSON: %w", err)
+		}
+		specVer := mapStringField(event, "specversion")
+		ceID := mapStringField(event, "id")
+		ceSource := mapStringField(event, "source")
+		ceType := mapStringField(event, "type")
+		if specVer != "1.0" || ceID == "" || ceSource == "" || ceType == "" {
+			return nil, "", errors.New("structured CloudEvent requires specversion 1.0, id, source and type")
+		}
+		return event, "cloudevent", nil
+	}
+
+	if len(strings.TrimSpace(string(body))) == 0 {
+		return map[string]any{}, "webhook", nil
+	}
+	var event map[string]any
+	if err := json.Unmarshal(body, &event); err != nil {
+		return nil, "", fmt.Errorf("invalid webhook JSON payload: %w", err)
+	}
+	return event, "webhook", nil
+}
+
+func mapStringField(m map[string]any, key string) string {
+	v, ok := m[key].(string)
+	if !ok {
+		return ""
+	}
+	return v
+}
+
+func flattenHeaders(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, vals := range h {
+		if len(vals) > 0 {
+			out[strings.ToLower(k)] = vals[0]
+		}
+	}
+	return out
+}
+
+func normalizeWebhookPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		trimmed = "/" + trimmed
+	}
+	return strings.TrimRight(trimmed, "/")
+}
+
+func (h *WebhookHandler) writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		h.logger.Warn("encode webhook json response failed", slog.Any("error", err))
+	}
+}

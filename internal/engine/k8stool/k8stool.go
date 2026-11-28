@@ -1,0 +1,569 @@
+package k8stool
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/engine/llm"
+)
+
+const (
+	// ToolNameGet is the tool name for single-object read-only Kubernetes lookups.
+	ToolNameGet = "k8s_get"
+	// ToolNameList is the tool name for read-only Kubernetes resource listings.
+	ToolNameList = "k8s_list"
+	// ToolNamePodLogs is the tool name for reading container logs.
+	ToolNamePodLogs = "k8s_pod_logs"
+	// ToolNameEvents is the tool name for listing Kubernetes Events.
+	ToolNameEvents = "k8s_events"
+
+	defaultListLimit = 50
+	maxListLimit     = 200
+	defaultTailLines = int64(200)
+	maxTailLines     = int64(2000)
+	maxLogReadBytes  = 2 * 1024 * 1024
+)
+
+var (
+	// ErrSecretAccessDenied is returned unconditionally on any attempt to read Secrets.
+	ErrSecretAccessDenied = errors.New("k8stool: reading Kubernetes Secrets is unconditionally forbidden")
+	// ErrScopeDenied is returned when an operation falls outside MaintenancePolicy.spec.tools.kubernetes.
+	ErrScopeDenied = errors.New("k8stool: operation denied by kubernetes tool scope")
+)
+
+// LogFetcher abstracts fetching pod logs for real clusters and unit tests.
+type LogFetcher interface {
+	GetPodLogs(ctx context.Context, namespace, podName string, opts *corev1.PodLogOptions) (string, error)
+}
+
+type clientsetLogFetcher struct {
+	cs kubernetes.Interface
+}
+
+// NewClientsetLogFetcher creates a LogFetcher backed by a standard Kubernetes clientset.
+func NewClientsetLogFetcher(cs kubernetes.Interface) LogFetcher {
+	return &clientsetLogFetcher{cs: cs}
+}
+
+func (f *clientsetLogFetcher) GetPodLogs(ctx context.Context, namespace, podName string, opts *corev1.PodLogOptions) (out string, err error) {
+	stream, err := f.cs.CoreV1().Pods(namespace).GetLogs(podName, opts).Stream(ctx)
+	if err != nil {
+		return "", fmt.Errorf("k8stool: stream pod logs %s/%s: %w", namespace, podName, err)
+	}
+	defer func() {
+		if closeErr := stream.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("k8stool: close log stream: %w", closeErr))
+		}
+	}()
+	raw, err := io.ReadAll(io.LimitReader(stream, maxLogReadBytes))
+	if err != nil {
+		return "", fmt.Errorf("k8stool: read pod logs %s/%s: %w", namespace, podName, err)
+	}
+	return string(raw), nil
+}
+
+// Config configures the scoped read-only Kubernetes toolkit.
+type Config struct {
+	Scopes        []faberv1alpha1.K8sToolScope
+	DynamicClient dynamic.Interface
+	Clientset     kubernetes.Interface
+	LogFetcher    LogFetcher
+}
+
+// Toolkit enforces MaintenancePolicy.spec.tools.kubernetes scopes and executes
+// read-only Kubernetes inspection tools while unconditionally blocking Secrets.
+type Toolkit struct {
+	scopes        []faberv1alpha1.K8sToolScope
+	dynamicClient dynamic.Interface
+	clientset     kubernetes.Interface
+	logFetcher    LogFetcher
+}
+
+// NewToolkit constructs a scoped read-only Kubernetes toolkit.
+func NewToolkit(cfg Config) (*Toolkit, error) {
+	fetcher := cfg.LogFetcher
+	if fetcher == nil && cfg.Clientset != nil {
+		fetcher = NewClientsetLogFetcher(cfg.Clientset)
+	}
+	scopes := make([]faberv1alpha1.K8sToolScope, len(cfg.Scopes))
+	copy(scopes, cfg.Scopes)
+	return &Toolkit{
+		scopes:        scopes,
+		dynamicClient: cfg.DynamicClient,
+		clientset:     cfg.Clientset,
+		logFetcher:    fetcher,
+	}, nil
+}
+
+// ToolBinding exposes a Kubernetes tool definition and executor for registration
+// inside internal/engine/runner.
+type ToolBinding struct {
+	Definition llm.ToolDefinition
+	Execute    func(ctx context.Context, args json.RawMessage) (string, error)
+}
+
+// Bindings returns all 4 read-only Kubernetes tools ready for registration.
+func (t *Toolkit) Bindings() []ToolBinding {
+	return []ToolBinding{
+		{
+			Definition: llm.ToolDefinition{
+				Name:        ToolNameGet,
+				Description: "Read a single Kubernetes resource (read-only; Secrets are unconditionally blocked).",
+				Parameters: json.RawMessage(`{
+					"type": "object",
+					"required": ["resource", "name"],
+					"properties": {
+						"apiGroup": {"type": "string", "description": "API group, empty string for core v1."},
+						"version": {"type": "string", "description": "API version, defaults to v1."},
+						"resource": {"type": "string", "description": "Plural resource name such as pods, deployments, kustomizations."},
+						"namespace": {"type": "string", "description": "Namespace for namespaced resources."},
+						"name": {"type": "string", "description": "Resource name."}
+					}
+				}`),
+			},
+			Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a GetArgs
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", fmt.Errorf("k8s_get: invalid arguments: %w", err)
+				}
+				return t.Get(ctx, a)
+			},
+		},
+		{
+			Definition: llm.ToolDefinition{
+				Name:        ToolNameList,
+				Description: "List Kubernetes resources matching an optional label selector (read-only; Secrets are unconditionally blocked).",
+				Parameters: json.RawMessage(`{
+					"type": "object",
+					"required": ["resource"],
+					"properties": {
+						"apiGroup": {"type": "string", "description": "API group, empty string for core v1."},
+						"version": {"type": "string", "description": "API version, defaults to v1."},
+						"resource": {"type": "string", "description": "Plural resource name."},
+						"namespace": {"type": "string", "description": "Namespace to list in."},
+						"labelSelector": {"type": "string", "description": "Optional Kubernetes label selector."},
+						"limit": {"type": "integer", "description": "Maximum number of items (default 50, max 200)."}
+					}
+				}`),
+			},
+			Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a ListArgs
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", fmt.Errorf("k8s_list: invalid arguments: %w", err)
+				}
+				return t.List(ctx, a)
+			},
+		},
+		{
+			Definition: llm.ToolDefinition{
+				Name:        ToolNamePodLogs,
+				Description: "Fetch recent read-only logs from a Kubernetes pod container.",
+				Parameters: json.RawMessage(`{
+					"type": "object",
+					"required": ["namespace", "name"],
+					"properties": {
+						"namespace": {"type": "string"},
+						"name": {"type": "string"},
+						"container": {"type": "string"},
+						"tailLines": {"type": "integer"},
+						"previous": {"type": "boolean"},
+						"sinceSeconds": {"type": "integer"}
+					}
+				}`),
+			},
+			Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a PodLogsArgs
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", fmt.Errorf("k8s_pod_logs: invalid arguments: %w", err)
+				}
+				return t.PodLogs(ctx, a)
+			},
+		},
+		{
+			Definition: llm.ToolDefinition{
+				Name:        ToolNameEvents,
+				Description: "List recent Kubernetes Events in a namespace, optionally filtered by involved object.",
+				Parameters: json.RawMessage(`{
+					"type": "object",
+					"properties": {
+						"namespace": {"type": "string"},
+						"involvedObjectName": {"type": "string"},
+						"involvedObjectKind": {"type": "string"},
+						"limit": {"type": "integer"}
+					}
+				}`),
+			},
+			Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a EventsArgs
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", fmt.Errorf("k8s_events: invalid arguments: %w", err)
+				}
+				return t.Events(ctx, a)
+			},
+		},
+	}
+}
+
+// CheckScope verifies that (apiGroup, resource, namespace, verb) is allowed by
+// MaintenancePolicy.spec.tools.kubernetes and unconditionally blocks Secrets.
+func (t *Toolkit) CheckScope(apiGroup, resource, namespace string, verb faberv1alpha1.K8sReadVerb) error {
+	normResource := strings.ToLower(strings.TrimSpace(resource))
+	if normResource == "" {
+		return fmt.Errorf("%w: resource is required", ErrScopeDenied)
+	}
+	if isSecretResource(normResource) {
+		return ErrSecretAccessDenied
+	}
+	if !isReadOnlyVerb(verb) {
+		return fmt.Errorf("%w: verb %q is not read-only", ErrScopeDenied, verb)
+	}
+
+	normGroup := strings.ToLower(strings.TrimSpace(apiGroup))
+	normNS := strings.TrimSpace(namespace)
+
+	for _, scope := range t.scopes {
+		if !matchesAPIGroup(scope.APIGroups, normGroup) {
+			continue
+		}
+		if !matchesResource(scope.Resources, normResource) {
+			continue
+		}
+		if !matchesNamespace(scope.Namespaces, normNS) {
+			continue
+		}
+		if !matchesVerb(scope.Verbs, verb) {
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: group=%q resource=%q namespace=%q verb=%q", ErrScopeDenied, normGroup, normResource, normNS, verb)
+}
+
+// GetArgs configures a k8s_get invocation.
+type GetArgs struct {
+	APIGroup  string `json:"apiGroup"`
+	Version   string `json:"version"`
+	Resource  string `json:"resource"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+}
+
+// Get fetches one Kubernetes object subject to policy scope and secret blocking.
+func (t *Toolkit) Get(ctx context.Context, args GetArgs) (string, error) {
+	if strings.TrimSpace(args.Name) == "" {
+		return "", errors.New("k8s_get: name is required")
+	}
+	if err := t.CheckScope(args.APIGroup, args.Resource, args.Namespace, faberv1alpha1.K8sReadVerbGet); err != nil {
+		return "", err
+	}
+	if t.dynamicClient == nil {
+		return "", errors.New("k8s_get: dynamic kubernetes client is not configured")
+	}
+
+	gvr := schema.GroupVersionResource{
+		Group:    strings.TrimSpace(args.APIGroup),
+		Version:  defaultVersion(args.Version),
+		Resource: strings.ToLower(strings.TrimSpace(args.Resource)),
+	}
+	var (
+		obj *unstructured.Unstructured
+		err error
+	)
+	if args.Namespace != "" {
+		obj, err = t.dynamicClient.Resource(gvr).Namespace(args.Namespace).Get(ctx, args.Name, metav1.GetOptions{})
+	} else {
+		obj, err = t.dynamicClient.Resource(gvr).Get(ctx, args.Name, metav1.GetOptions{})
+	}
+	if err != nil {
+		return "", fmt.Errorf("k8s_get %s/%s: %w", args.Resource, args.Name, err)
+	}
+
+	cleaned := stripManagedFields(obj)
+	raw, err := json.Marshal(cleaned.Object)
+	if err != nil {
+		return "", fmt.Errorf("k8s_get: marshal object: %w", err)
+	}
+	return string(raw), nil
+}
+
+// ListArgs configures a k8s_list invocation.
+type ListArgs struct {
+	APIGroup      string `json:"apiGroup"`
+	Version       string `json:"version"`
+	Resource      string `json:"resource"`
+	Namespace     string `json:"namespace"`
+	LabelSelector string `json:"labelSelector"`
+	Limit         int64  `json:"limit"`
+}
+
+// List enumerates Kubernetes objects subject to policy scope and secret blocking.
+func (t *Toolkit) List(ctx context.Context, args ListArgs) (string, error) {
+	if err := t.CheckScope(args.APIGroup, args.Resource, args.Namespace, faberv1alpha1.K8sReadVerbList); err != nil {
+		return "", err
+	}
+	if t.dynamicClient == nil {
+		return "", errors.New("k8s_list: dynamic kubernetes client is not configured")
+	}
+
+	limit := args.Limit
+	if limit <= 0 {
+		limit = defaultListLimit
+	}
+	if limit > maxListLimit {
+		limit = maxListLimit
+	}
+
+	gvr := schema.GroupVersionResource{
+		Group:    strings.TrimSpace(args.APIGroup),
+		Version:  defaultVersion(args.Version),
+		Resource: strings.ToLower(strings.TrimSpace(args.Resource)),
+	}
+	opts := metav1.ListOptions{
+		LabelSelector: args.LabelSelector,
+		Limit:         limit,
+	}
+	var (
+		list *unstructured.UnstructuredList
+		err  error
+	)
+	if args.Namespace != "" {
+		list, err = t.dynamicClient.Resource(gvr).Namespace(args.Namespace).List(ctx, opts)
+	} else {
+		list, err = t.dynamicClient.Resource(gvr).List(ctx, opts)
+	}
+	if err != nil {
+		return "", fmt.Errorf("k8s_list %s: %w", args.Resource, err)
+	}
+
+	items := make([]map[string]any, 0, len(list.Items))
+	for i := range list.Items {
+		if i >= int(limit) {
+			break
+		}
+		cleaned := stripManagedFields(&list.Items[i])
+		items = append(items, cleaned.Object)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"count": len(items),
+		"items": items,
+	})
+	if err != nil {
+		return "", fmt.Errorf("k8s_list: marshal list: %w", err)
+	}
+	return string(raw), nil
+}
+
+// PodLogsArgs configures a k8s_pod_logs invocation.
+type PodLogsArgs struct {
+	Namespace    string `json:"namespace"`
+	Name         string `json:"name"`
+	Container    string `json:"container"`
+	TailLines    int64  `json:"tailLines"`
+	Previous     bool   `json:"previous"`
+	SinceSeconds int64  `json:"sinceSeconds"`
+}
+
+// PodLogs fetches read-only pod container logs subject to policy scope.
+func (t *Toolkit) PodLogs(ctx context.Context, args PodLogsArgs) (string, error) {
+	if strings.TrimSpace(args.Namespace) == "" || strings.TrimSpace(args.Name) == "" {
+		return "", errors.New("k8s_pod_logs: namespace and name are required")
+	}
+	if err := t.CheckScope("", "pods/log", args.Namespace, faberv1alpha1.K8sReadVerbGet); err != nil {
+		return "", err
+	}
+	if t.logFetcher == nil {
+		return "", errors.New("k8s_pod_logs: log fetcher is not configured")
+	}
+
+	tail := args.TailLines
+	if tail <= 0 {
+		tail = defaultTailLines
+	}
+	if tail > maxTailLines {
+		tail = maxTailLines
+	}
+	opts := &corev1.PodLogOptions{
+		Container: args.Container,
+		Previous:  args.Previous,
+		TailLines: &tail,
+	}
+	if args.SinceSeconds > 0 {
+		s := args.SinceSeconds
+		opts.SinceSeconds = &s
+	}
+	return t.logFetcher.GetPodLogs(ctx, args.Namespace, args.Name, opts)
+}
+
+// EventsArgs configures a k8s_events invocation.
+type EventsArgs struct {
+	Namespace          string `json:"namespace"`
+	InvolvedObjectName string `json:"involvedObjectName"`
+	InvolvedObjectKind string `json:"involvedObjectKind"`
+	Limit              int    `json:"limit"`
+}
+
+type eventSummary struct {
+	Namespace      string `json:"namespace"`
+	Name           string `json:"name"`
+	Type           string `json:"type"`
+	Reason         string `json:"reason"`
+	Message        string `json:"message"`
+	Count          int32  `json:"count"`
+	InvolvedKind   string `json:"involvedKind"`
+	InvolvedName   string `json:"involvedName"`
+	LastTimestamp  string `json:"lastTimestamp,omitempty"`
+	FirstTimestamp string `json:"firstTimestamp,omitempty"`
+}
+
+// Events lists Kubernetes Events subject to policy scope.
+func (t *Toolkit) Events(ctx context.Context, args EventsArgs) (string, error) {
+	if err := t.CheckScope("", "events", args.Namespace, faberv1alpha1.K8sReadVerbList); err != nil {
+		return "", err
+	}
+	if t.clientset == nil {
+		return "", errors.New("k8s_events: kubernetes clientset is not configured")
+	}
+
+	limit := args.Limit
+	if limit <= 0 {
+		limit = defaultListLimit
+	}
+	if limit > maxListLimit {
+		limit = maxListLimit
+	}
+
+	evList, err := t.clientset.CoreV1().Events(args.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", fmt.Errorf("k8s_events: list events: %w", err)
+	}
+
+	out := make([]eventSummary, 0, len(evList.Items))
+	for i := range evList.Items {
+		ev := &evList.Items[i]
+		if args.InvolvedObjectName != "" && ev.InvolvedObject.Name != args.InvolvedObjectName {
+			continue
+		}
+		if args.InvolvedObjectKind != "" && !strings.EqualFold(ev.InvolvedObject.Kind, args.InvolvedObjectKind) {
+			continue
+		}
+		summary := eventSummary{
+			Namespace:    ev.Namespace,
+			Name:         ev.Name,
+			Type:         ev.Type,
+			Reason:       ev.Reason,
+			Message:      ev.Message,
+			Count:        ev.Count,
+			InvolvedKind: ev.InvolvedObject.Kind,
+			InvolvedName: ev.InvolvedObject.Name,
+		}
+		if !ev.LastTimestamp.IsZero() {
+			summary.LastTimestamp = ev.LastTimestamp.UTC().Format(metav1.RFC3339Micro)
+		}
+		if !ev.FirstTimestamp.IsZero() {
+			summary.FirstTimestamp = ev.FirstTimestamp.UTC().Format(metav1.RFC3339Micro)
+		}
+		out = append(out, summary)
+		if len(out) >= limit {
+			break
+		}
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"count":  len(out),
+		"events": out,
+	})
+	if err != nil {
+		return "", fmt.Errorf("k8s_events: marshal events: %w", err)
+	}
+	return string(raw), nil
+}
+
+func isSecretResource(normResource string) bool {
+	return normResource == "secrets" || normResource == "secret" || strings.HasPrefix(normResource, "secrets/") || strings.HasPrefix(normResource, "secret/")
+}
+
+func isReadOnlyVerb(v faberv1alpha1.K8sReadVerb) bool {
+	switch v {
+	case faberv1alpha1.K8sReadVerbGet, faberv1alpha1.K8sReadVerbList, faberv1alpha1.K8sReadVerbWatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func matchesAPIGroup(groups []string, target string) bool {
+	for _, g := range groups {
+		norm := strings.ToLower(strings.TrimSpace(g))
+		if norm == "*" || norm == target {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesResource(resources []string, target string) bool {
+	for _, r := range resources {
+		norm := strings.ToLower(strings.TrimSpace(r))
+		if isSecretResource(norm) {
+			continue
+		}
+		if norm == "*" || norm == target {
+			return true
+		}
+		// Granting "pods" also permits read-only "pods/log".
+		if target == "pods/log" && norm == "pods" {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesNamespace(allowed []string, target string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	if target == "" {
+		return false
+	}
+	return slices.Contains(allowed, target)
+}
+
+func matchesVerb(verbs []faberv1alpha1.K8sReadVerb, target faberv1alpha1.K8sReadVerb) bool {
+	if len(verbs) == 0 {
+		return target == faberv1alpha1.K8sReadVerbGet || target == faberv1alpha1.K8sReadVerbList
+	}
+	for _, v := range verbs {
+		if isReadOnlyVerb(v) && v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultVersion(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "v1"
+	}
+	return strings.TrimSpace(v)
+}
+
+func stripManagedFields(obj *unstructured.Unstructured) *unstructured.Unstructured {
+	cp := obj.DeepCopy()
+	if meta, ok := cp.Object["metadata"].(map[string]any); ok {
+		delete(meta, "managedFields")
+	}
+	return cp
+}
