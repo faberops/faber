@@ -769,6 +769,16 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 		if !pol.Spec.Suspended {
 			t.Fatalf("%s must default to suspended: true", pair[0])
 		}
+		if pol.Spec.Model.Verifier != "minimax/MiniMax-M3.1-Flash" {
+			t.Fatalf("%s verifier = %q, want minimax/MiniMax-M3.1-Flash", pair[0], pol.Spec.Model.Verifier)
+		}
+		if pol.Spec.Tools.Sandbox != nil {
+			for _, cmd := range pol.Spec.Tools.Sandbox.ValidationCommands {
+				if strings.Contains(cmd, "flate") {
+					t.Fatalf("%s validationCommands must stay offline (no flate): %q", pair[0], cmd)
+				}
+			}
+		}
 		if err := celEval.ValidateDedupeKey(pol.Spec.Policy.DedupeKey); err != nil {
 			t.Fatalf("%s invalid dedupeKey CEL: %v", pair[0], err)
 		}
@@ -790,6 +800,9 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 		for i, route := range pol.Spec.Routes {
 			if err := celEval.ValidateRouteWhen(route.When); err != nil {
 				t.Fatalf("%s route[%d] when invalid: %v", pair[0], i, err)
+			}
+			if len(route.Labels) > 0 {
+				t.Fatalf("%s route[%d] must not set unregistered labels: %v", pair[0], i, route.Labels)
 			}
 		}
 	}

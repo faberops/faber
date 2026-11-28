@@ -15,7 +15,7 @@ spec:
         name: faber-litellm
         key: apiKey
     primary: opencode-go/deepseek-v4.1-flash
-    verifier: opencode-go/deepseek-v4-pro
+    verifier: minimax/MiniMax-M3.1-Flash
     reasoningEffort: medium
     maxOutputTokens: 4096
   triggers:
@@ -124,6 +124,4 @@ spec:
     - name: open-flux-fix-pr
       when: 'output.action == "open_pr"'
       action: OpenPR
-      labels:
-        - faber
-        - flux-fix
+      # Use labels: [skip-kritika] only for opt-out or throwaway smoke policies.

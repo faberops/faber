@@ -15,7 +15,7 @@ spec:
         name: faber-litellm
         key: apiKey
     primary: opencode-go/deepseek-v4.1-flash
-    verifier: opencode-go/deepseek-v4-pro
+    verifier: minimax/MiniMax-M3.1-Flash
     reasoningEffort: medium
     maxOutputTokens: 4096
   triggers:
@@ -42,7 +42,7 @@ spec:
     2. Identify required manifest co-changes such as renamed Helm chart values, updated CRD schema fields or template updates caused by the bumped version.
     3. Check git log -n 10 -- <path> inside the sandbox before modifying files and preserve inline # Note: comments.
     4. Never touch talos/, .github/workflows/ or flux/, never disable Renovate rules and never reduce memory requests or limits on AMD iGPU workloads (bge-embedding, bge-reranker, llmkube, plex).
-    5. Validate all proposed co-changes offline with flate and kubeconform inside the sandbox. If no safe co-change is clear, call submit_result with action noop.
+    5. Validate all proposed co-changes offline with kubeconform inside the sandbox. If no safe co-change is clear, call submit_result with action noop.
   tools:
     sandbox:
       enabled: true
@@ -51,7 +51,6 @@ spec:
         namespace: faber
       timeout: 4m
       validationCommands:
-        - "flate build --path kubernetes/apps"
         - "kubeconform -strict -ignore-missing-schemas kubernetes/apps"
   diffPolicy:
     allowPaths:
@@ -88,6 +87,4 @@ spec:
       when: 'output.action == "open_pr"'
       action: OpenPR
       draft: true
-      labels:
-        - faber
-        - renovate-cochange
+      # Use labels: [skip-kritika] only for opt-out or throwaway smoke policies.
