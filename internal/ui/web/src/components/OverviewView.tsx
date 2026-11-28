@@ -5,7 +5,7 @@ import {
   formatUSD,
 } from '../api';
 import type { OverviewStats, Run } from '../types';
-import { PhaseStatus, PRMeta, phaseTone, StatusDot } from './Badges';
+import { PhaseStatus, phaseTone, StatusDot } from './Badges';
 import { OverviewSkeleton } from './Skeletons';
 
 export function OverviewView({
@@ -211,10 +211,7 @@ export function OverviewView({
                     <span>{formatUSD(p.costUsd30d)}</span>
                     {p.prsOpened > 0 && (
                       <span>
-                        <PRMeta
-                          prNumber={undefined}
-                          prState={`${p.prsMerged}/${p.prsOpened} PRs`}
-                        />
+                        {p.prsMerged}/{p.prsOpened} PRs
                       </span>
                     )}
                     {p.policyDenials > 0 && (
