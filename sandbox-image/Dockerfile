@@ -87,6 +87,9 @@ WORKDIR /workspace
 
 ENV HOME=/home/faber \
     GIT_TERMINAL_PROMPT=0 \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=safe.directory \
+    GIT_CONFIG_VALUE_0=/workspace \
     HELM_CACHE_HOME=/tmp/helm-cache \
     HELM_CONFIG_HOME=/tmp/helm-config \
     HELM_DATA_HOME=/tmp/helm-data

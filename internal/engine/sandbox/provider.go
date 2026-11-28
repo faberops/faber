@@ -524,7 +524,7 @@ func (s *Session) ExtractDiff(ctx context.Context) (*DiffResult, error) {
 
 	// 2. Ask git status for exact modified, added, deleted and untracked paths.
 	statusRes, statusErr := s.client.Exec(ctx, ExecRequest{
-		Command: []string{"git", "status", "--porcelain=v1", "--untracked-files=all", "-z"},
+		Command: []string{"git", "-c", "safe.directory=*", "status", "--porcelain=v1", "--untracked-files=all", "-z"},
 		Cwd:     s.processCwd(""),
 		Timeout: 15 * time.Second,
 	})
@@ -578,7 +578,7 @@ func (s *Session) populateDiffFromGit(ctx context.Context, porcelainZ string, sy
 
 	// Capture tracked unified diff from git.
 	diffExec, err := s.client.Exec(ctx, ExecRequest{
-		Command: []string{"git", "diff", "HEAD", "--no-color"},
+		Command: []string{"git", "-c", "safe.directory=*", "diff", "HEAD", "--no-color"},
 		Cwd:     s.processCwd(""),
 		Timeout: 15 * time.Second,
 	})
@@ -714,7 +714,10 @@ func (s *Session) initOfflineGit(ctx context.Context, hasGitDir bool, bundle *Re
 		branch = shellQuote(strings.TrimSpace(bundle.DefaultBranch))
 	}
 	script.WriteString("set -e\n")
-	fmt.Fprintf(&script, "git init -q -b %s 2>/dev/null || (git init -q && git symbolic-ref HEAD refs/heads/%s)\n", branch, branch)
+	// Kubernetes emptyDir volumes mount owned by root while sandboxd runs as
+	// non-root uid 1000, so mark the workspace safe before running git commands.
+	script.WriteString("git config --global --add safe.directory \"$(pwd)\" 2>/dev/null || true\n")
+	fmt.Fprintf(&script, "git -c safe.directory=\"$(pwd)\" init -q -b %s 2>/dev/null || (git -c safe.directory=\"$(pwd)\" init -q && git -c safe.directory=\"$(pwd)\" symbolic-ref HEAD refs/heads/%s)\n", branch, branch)
 	script.WriteString("git config user.name 'faber-sandbox'\n")
 	script.WriteString("git config user.email 'faber-sandbox@local'\n")
 

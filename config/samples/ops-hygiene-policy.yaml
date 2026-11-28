@@ -35,13 +35,13 @@ spec:
     maxConcurrent: 1
     maxRunsPerKey: 2
   limits:
-    maxSteps: 16
+    maxSteps: 30
     maxCostUsd: "0.10"
     timeout: 5m
     toolOutputBytes: 16384
   systemPrompt: |
     Audit janpuc/home-ops for operational hygiene:
-    1. Inspect kubernetes/apps/observability/silence-operator/silences/silences.yaml and remove Alertmanager Silence entries whose expiry timestamp has passed (never remove permanent silences).
+    1. Inspect kubernetes/apps/observability/silence-operator/silences/silences.yaml and remove Alertmanager Silence entries whose expiry timestamp has passed (never remove permanent silences). If no silence has a past expiry, call submit_result with action noop immediately.
     2. Optionally review 7-day non-GPU container memory working-set usage via prometheus-mcp (never propose shrinking GPU workloads: bge-embedding, bge-reranker, llmkube, plex).
     3. Check git log -n 10 -- <path> inside the sandbox before editing a manifest.
     4. Keep diffs focused and call submit_result with structured output.
