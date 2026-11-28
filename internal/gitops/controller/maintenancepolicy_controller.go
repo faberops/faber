@@ -22,14 +22,16 @@ import (
 )
 
 // MaintenancePolicyReconciler validates MaintenancePolicy CRs, synchronizes
-// their cron and webhook triggers and maintains status.activeRuns and status.ready.
+// their cron, webhook and Kubernetes watch triggers and maintains status.activeRuns and status.ready.
 type MaintenancePolicyReconciler struct {
 	client.Client
-	Scheme  *runtime.Scheme
-	CEL     *trigger.CELEvaluator
-	Cron    *trigger.CronScheduler
-	Webhook *trigger.WebhookHandler
-	Logger  *slog.Logger
+	Scheme     *runtime.Scheme
+	RESTMapper meta.RESTMapper
+	CEL        *trigger.CELEvaluator
+	Cron       *trigger.CronScheduler
+	Webhook    *trigger.WebhookHandler
+	K8sWatch   *trigger.K8sWatchManager
+	Logger     *slog.Logger
 }
 
 // Reconcile validates one MaintenancePolicy, syncs triggers and updates status.
@@ -42,6 +44,9 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			}
 			if r.Webhook != nil {
 				r.Webhook.RemovePolicy(req.Namespace, req.Name)
+			}
+			if r.K8sWatch != nil {
+				r.K8sWatch.RemovePolicy(req.Namespace, req.Name)
 			}
 			return ctrl.Result{}, nil
 		}
@@ -67,12 +72,20 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		if r.Webhook != nil && valErr == nil {
 			r.Webhook.SyncPolicy(&policy)
 		}
+		if r.K8sWatch != nil && valErr == nil {
+			if err := r.K8sWatch.SyncPolicy(&policy); err != nil {
+				valErr = err
+			}
+		}
 	} else {
 		if r.Cron != nil {
 			r.Cron.RemovePolicy(policy.Namespace, policy.Name)
 		}
 		if r.Webhook != nil {
 			r.Webhook.RemovePolicy(policy.Namespace, policy.Name)
+		}
+		if r.K8sWatch != nil {
+			r.K8sWatch.RemovePolicy(policy.Namespace, policy.Name)
 		}
 	}
 
@@ -171,6 +184,15 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy
 				if err := checkSecretKey(ctx, r.Client, policy.Namespace, *trig.Webhook.AuthSecretRef); err != nil {
 					return fmt.Errorf("triggers[%d].webhook.authSecretRef: %w", i, err)
 				}
+			}
+		}
+		if trig.Kubernetes != nil {
+			mapper := r.RESTMapper
+			if mapper == nil && r.K8sWatch != nil {
+				mapper = r.K8sWatch.RESTMapper()
+			}
+			if err := trigger.ValidateKubernetesTrigger(trig.Kubernetes, mapper, celEval); err != nil {
+				return fmt.Errorf("triggers[%d].kubernetes: %w", i, err)
 			}
 		}
 	}

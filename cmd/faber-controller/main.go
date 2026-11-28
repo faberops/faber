@@ -27,6 +27,7 @@ import (
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
 	"github.com/janpuc/faber/internal/gitops/controller"
+	"github.com/janpuc/faber/internal/gitops/github"
 	"github.com/janpuc/faber/internal/gitops/policy"
 	"github.com/janpuc/faber/internal/gitops/trigger"
 	"github.com/janpuc/faber/internal/observability"
@@ -51,6 +52,7 @@ type config struct {
 	storePath        string
 	logLevel         string
 	otelEndpoint     string
+	prSyncInterval   time.Duration
 	leaderElect      bool
 	leaderElectionID string
 }
@@ -149,6 +151,17 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("init webhook handler: %w", err)
 	}
+	k8sWatchMgr, err := trigger.NewK8sWatchManager(trigger.K8sWatchManagerConfig{
+		K8sClient:     mgr.GetClient(),
+		DynamicClient: dynClient,
+		RESTMapper:    mgr.GetRESTMapper(),
+		Store:         st,
+		CEL:           celEval,
+		Logger:        logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init k8s watch manager: %w", err)
+	}
 
 	apiSrv, err := ui.NewServer(ui.ServerConfig{
 		BindAddress:    cfg.apiAddr,
@@ -172,12 +185,14 @@ func run(args []string) error {
 	}
 
 	if err := (&controller.MaintenancePolicyReconciler{
-		Client:  mgr.GetClient(),
-		Scheme:  mgr.GetScheme(),
-		CEL:     celEval,
-		Cron:    cronSched,
-		Webhook: webhookHandler,
-		Logger:  logger,
+		Client:     mgr.GetClient(),
+		Scheme:     mgr.GetScheme(),
+		RESTMapper: mgr.GetRESTMapper(),
+		CEL:        celEval,
+		Cron:       cronSched,
+		Webhook:    webhookHandler,
+		K8sWatch:   k8sWatchMgr,
+		Logger:     logger,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup MaintenancePolicy controller: %w", err)
 	}
@@ -225,6 +240,24 @@ func run(args []string) error {
 	if err := mgr.Add(cronSched); err != nil {
 		return fmt.Errorf("register cron scheduler: %w", err)
 	}
+	if err := mgr.Add(k8sWatchMgr); err != nil {
+		return fmt.Errorf("register k8s watch manager: %w", err)
+	}
+	if cfg.prSyncInterval > 0 {
+		prFeedbackSyncer, err := github.NewPRFeedbackSyncer(github.PRFeedbackSyncerConfig{
+			Store:     st,
+			K8sClient: mgr.GetClient(),
+			Metrics:   metrics,
+			Interval:  cfg.prSyncInterval,
+			Logger:    logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init PR feedback syncer: %w", err)
+		}
+		if err := mgr.Add(prFeedbackSyncer); err != nil {
+			return fmt.Errorf("register PR feedback syncer: %w", err)
+		}
+	}
 	if err := mgr.Add(apiSrv); err != nil {
 		return fmt.Errorf("register API server: %w", err)
 	}
@@ -235,6 +268,7 @@ func run(args []string) error {
 		slog.String("metrics_addr", cfg.metricsAddr),
 		slog.String("api_addr", cfg.apiAddr),
 		slog.String("store_path", cfg.storePath),
+		slog.Duration("pr_sync_interval", cfg.prSyncInterval),
 	)
 	if err := mgr.Start(ctx); err != nil {
 		return fmt.Errorf("run controller manager: %w", err)
@@ -251,6 +285,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.storePath, "store-path", envOrDefault("FABER_STORE_PATH", "faber.db"), "SQLite database path.")
 	fs.StringVar(&cfg.logLevel, "log-level", envOrDefault("FABER_LOG_LEVEL", "info"), "Log level (debug, info, warn, error).")
 	fs.StringVar(&cfg.otelEndpoint, "otel-endpoint", "", "Optional OTLP HTTP endpoint (defaults to OTEL_EXPORTER_OTLP_ENDPOINT).")
+	fs.DurationVar(&cfg.prSyncInterval, "pr-sync-interval", github.DefaultPRSyncInterval, "Interval for syncing open PR states from GitHub (0 disables syncing).")
 	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager.")
 	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", "faber.janpuc.com", "Leader election lock name.")
 	if err := fs.Parse(args); err != nil {

@@ -41,13 +41,15 @@ type SandboxBuildRequest struct {
 // SandboxProviderFactory creates a per-run runner.SandboxProvider for Tier 1 runs.
 type SandboxProviderFactory func(ctx context.Context, req SandboxBuildRequest) (runner.SandboxProvider, error)
 
-// Tier1ExecutionResult holds the extracted diff, offline validation output and
-// stored SQLite artifact IDs captured before sandbox teardown.
+// Tier1ExecutionResult holds the extracted diff, offline validation output,
+// independent verifier summary and stored SQLite artifact IDs captured before sandbox teardown.
 type Tier1ExecutionResult struct {
 	Diff                 *sandbox.DiffResult
 	Validation           *sandbox.ValidationResult
 	DiffArtifactID       string
 	ValidationArtifactID string
+	VerifierSummary      string
+	VerifierModel        string
 }
 
 // HasChanges reports whether the sandbox produced any file additions, deletions or symlinks.
@@ -132,21 +134,25 @@ func (s *GitHubPRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*
 	}
 
 	syncRes, err := ghClient.SyncPullRequest(ctx, github.SyncPRRequest{
-		Owner:         req.Repository.Spec.GitHub.Owner,
-		Repo:          req.Repository.Spec.GitHub.Repo,
-		DefaultBranch: req.Repository.Spec.GitHub.DefaultBranch,
-		BranchPrefix:  req.Repository.Spec.GitHub.BranchPrefix,
-		PolicyName:    req.Policy.Name,
-		DedupeKey:     req.Run.Spec.DedupeKey,
-		RunID:         req.Run.Status.TranscriptRef,
-		DryRun:        req.Run.Spec.DryRun,
-		Title:         title,
-		Summary:       summary,
-		RootCause:     rootCause,
-		Lesson:        lesson,
-		SuggestedRule: suggestedRule,
-		Diff:          req.Diff,
-		Validation:    req.Validation,
+		Owner:           req.Repository.Spec.GitHub.Owner,
+		Repo:            req.Repository.Spec.GitHub.Repo,
+		DefaultBranch:   req.Repository.Spec.GitHub.DefaultBranch,
+		BranchPrefix:    req.Repository.Spec.GitHub.BranchPrefix,
+		PolicyName:      req.Policy.Name,
+		DedupeKey:       req.Run.Spec.DedupeKey,
+		RunID:           req.Run.Status.TranscriptRef,
+		DryRun:          req.Run.Spec.DryRun,
+		Draft:           req.Draft,
+		Labels:          append([]string(nil), req.Labels...),
+		Title:           title,
+		Summary:         summary,
+		RootCause:       rootCause,
+		Lesson:          lesson,
+		SuggestedRule:   suggestedRule,
+		VerifierSummary: req.VerifierSummary,
+		VerifierModel:   req.VerifierModel,
+		Diff:            req.Diff,
+		Validation:      req.Validation,
 	})
 	if err != nil {
 		return nil, err

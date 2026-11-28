@@ -439,6 +439,9 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		})
 		if !evalRes.Allowed {
 			gateErr := evalRes.Err()
+			finishedAt = nowFn().UTC()
+			finishedMeta = metav1.NewTime(finishedAt)
+			run.Status.FinishedAt = &finishedMeta
 			run.Status.Phase = faberv1alpha1.RunPhaseFailed
 			run.Status.Error = truncateStatusText(gateErr.Error())
 			meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
@@ -460,6 +463,111 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 			}
 			return ctrl.Result{}, nil
+		}
+
+		// Two-model independent verifier stage (Stage 4a): runs after hard diff gate
+		// passes whenever policy.Spec.Model.Verifier is configured.
+		if verifierModel := strings.TrimSpace(policy.Spec.Model.Verifier); verifierModel != "" {
+			run.Status.Phase = faberv1alpha1.RunPhaseVerifying
+			run.Status.FinishedAt = nil
+			meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+				Type:               conditionTypeReady,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: run.Generation,
+				Reason:             "Verifying",
+				Message:            fmt.Sprintf("verifying proposed diff with %s", verifierModel),
+			})
+			if err := r.updateRunStatus(ctx, &run); err != nil {
+				return ctrl.Result{}, err
+			}
+			storeRun.Phase = string(faberv1alpha1.RunPhaseVerifying)
+			storeRun.ModelVerifier = verifierModel
+			r.persistStoreRun(ctx, storeRun)
+
+			var valPassed bool
+			var valLog string
+			if tier1Res.Validation != nil {
+				valPassed = tier1Res.Validation.Passed
+				valLog = tier1Res.Validation.Log
+			}
+
+			verRes, verErr := eng.Verify(ctx, runner.VerifyRequest{
+				RunID:            runID,
+				PolicyName:       policy.Name,
+				DedupeKey:        run.Spec.DedupeKey,
+				Model:            verifierModel,
+				MaxOutputTokens:  int(policy.Spec.Model.MaxOutputTokens),
+				ReasoningEffort:  policy.Spec.Model.ReasoningEffort,
+				RepoStandards:    assembled.RepoStandards,
+				PolicyPrompt:     assembled.SystemPrompt,
+				InputJSON:        inputRaw,
+				PrimaryOutput:    res.Output,
+				UnifiedDiff:      tier1Res.Diff.UnifiedDiff,
+				ValidationPassed: valPassed,
+				ValidationLog:    valLog,
+				NextSeq:          nextSeq,
+			})
+			if verRes != nil {
+				if verRes.Model != "" {
+					storeRun.ModelVerifier = verRes.Model
+				}
+				storeRun.InputTokens += verRes.Usage.InputTokens
+				storeRun.CachedTokens += verRes.Usage.CachedTokens
+				storeRun.OutputTokens += verRes.Usage.OutputTokens
+				storeRun.ReasoningTokens += verRes.Usage.ReasoningTokens
+				storeRun.CostUSD += verRes.Usage.CostUSD
+				if run.Status.Usage == nil {
+					run.Status.Usage = &faberv1alpha1.TokenUsage{}
+				}
+				run.Status.Usage.InputTokens = storeRun.InputTokens
+				run.Status.Usage.CachedTokens = storeRun.CachedTokens
+				run.Status.Usage.OutputTokens = storeRun.OutputTokens
+				run.Status.Usage.ReasoningTokens = storeRun.ReasoningTokens
+				run.Status.Usage.CostUSD = formatUSD(storeRun.CostUSD)
+			}
+
+			if verErr != nil || verRes == nil || !verRes.Approved {
+				finishedAt = nowFn().UTC()
+				finishedMeta = metav1.NewTime(finishedAt)
+				run.Status.FinishedAt = &finishedMeta
+				run.Status.Phase = faberv1alpha1.RunPhaseFailed
+
+				reason := "VerifierFailed"
+				var errMsg string
+				if verErr != nil {
+					errMsg = fmt.Sprintf("independent verifier failed: %v", verErr)
+				} else {
+					reason = "VerifierRejected"
+					if r.Metrics != nil {
+						r.Metrics.IncPolicyDenial(policy.Name, observability.DenialVerifierRejected)
+					}
+					errMsg = formatVerifierRejection(verRes)
+				}
+				run.Status.Error = truncateStatusText(errMsg)
+				meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+					Type:               conditionTypeReady,
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: run.Generation,
+					Reason:             reason,
+					Message:            run.Status.Error,
+				})
+				storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
+				storeRun.Error = errMsg
+				storeRun.FinishedAt = &finishedAt
+
+				if err := r.updateRunStatus(ctx, &run); err != nil {
+					return ctrl.Result{}, err
+				}
+				r.persistStoreRun(ctx, storeRun)
+				if r.Metrics != nil {
+					r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
+				}
+				return ctrl.Result{}, nil
+			}
+
+			tier1Res.VerifierSummary = verRes.Summary
+			tier1Res.VerifierModel = verRes.Model
+			run.Status.Phase = faberv1alpha1.RunPhaseSucceeded
 		}
 	}
 
@@ -518,6 +626,9 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		storeRun.Phase = string(faberv1alpha1.RunPhaseSucceeded)
 	}
 
+	finishedAt = nowFn().UTC()
+	finishedMeta = metav1.NewTime(finishedAt)
+	run.Status.FinishedAt = &finishedMeta
 	if run.Status.PR != nil {
 		storeRun.PRURL = run.Status.PR.URL
 		storeRun.PRNumber = int(run.Status.PR.Number)
@@ -790,6 +901,20 @@ func (r *RemediationRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&faberv1alpha1.RemediationRun{}).
 		Complete(r)
+}
+
+func formatVerifierRejection(res *runner.VerifyResult) string {
+	if res == nil {
+		return "verifier rejected diff"
+	}
+	summary := strings.TrimSpace(res.Summary)
+	if summary == "" {
+		summary = "no summary provided"
+	}
+	if len(res.Issues) > 0 {
+		return fmt.Sprintf("verifier rejected diff: %s (issues: %s)", summary, strings.Join(res.Issues, "; "))
+	}
+	return fmt.Sprintf("verifier rejected diff: %s", summary)
 }
 
 func extractOutputMetadata(raw []byte, run *faberv1alpha1.RemediationRun, stRun *store.Run) {

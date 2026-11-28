@@ -67,6 +67,10 @@ type PRSinkRequest struct {
 	Policy               *faberv1alpha1.MaintenancePolicy
 	Run                  *faberv1alpha1.RemediationRun
 	Output               json.RawMessage
+	Draft                bool
+	Labels               []string
+	VerifierSummary      string
+	VerifierModel        string
 	Diff                 *sandbox.DiffResult
 	Validation           *sandbox.ValidationResult
 	DiffArtifactID       string
@@ -179,7 +183,7 @@ func (e *RouteExecutor) ExecuteWithTier1(
 			}
 
 		case faberv1alpha1.RouteActionOpenPR:
-			if err := e.dispatchOpenPR(ctx, repo, policy, run, outputJSON, tier1, logger); err != nil {
+			if err := e.dispatchOpenPR(ctx, rule, repo, policy, run, outputJSON, tier1, logger); err != nil {
 				return fmt.Errorf("route %q open pr: %w", rule.Name, err)
 			}
 		}
@@ -319,6 +323,7 @@ func (e *RouteExecutor) dispatchTriggerPolicy(
 
 func (e *RouteExecutor) dispatchOpenPR(
 	ctx context.Context,
+	rule faberv1alpha1.RouteRule,
 	repo *faberv1alpha1.GitOpsRepository,
 	policy *faberv1alpha1.MaintenancePolicy,
 	run *faberv1alpha1.RemediationRun,
@@ -347,12 +352,16 @@ func (e *RouteExecutor) dispatchOpenPR(
 		Policy:     policy,
 		Run:        run,
 		Output:     json.RawMessage(outputJSON),
+		Draft:      rule.Draft,
+		Labels:     append([]string(nil), rule.Labels...),
 	}
 	if tier1 != nil {
 		sinkReq.Diff = tier1.Diff
 		sinkReq.Validation = tier1.Validation
 		sinkReq.DiffArtifactID = tier1.DiffArtifactID
 		sinkReq.ValidationArtifactID = tier1.ValidationArtifactID
+		sinkReq.VerifierSummary = tier1.VerifierSummary
+		sinkReq.VerifierModel = tier1.VerifierModel
 	}
 
 	prStatus, err := e.PRSink.OpenOrUpdatePR(ctx, sinkReq)

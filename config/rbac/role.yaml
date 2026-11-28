@@ -1,0 +1,138 @@
+---
+# Strict least-privilege Roles for faber-controller.
+# - Secrets and ConfigMaps are readable ONLY inside the faber namespace, NEVER cluster-wide.
+# - Cluster-wide read-only watch and inspection is narrowed to pods, pods/log, events and Flux CRs
+#   (kustomize.toolkit.fluxcd.io kustomizations and helm.toolkit.fluxcd.io helmreleases).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: faber-controller-namespace-role
+  namespace: faber
+  labels:
+    app.kubernetes.io/part-of: faber
+    app.kubernetes.io/name: faber-controller
+rules:
+  - apiGroups:
+      - extensions.agents.x-k8s.io
+    resources:
+      - sandboxclaims
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - extensions.agents.x-k8s.io
+    resources:
+      - sandboxtemplates
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - agents.x-k8s.io
+    resources:
+      - sandboxes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+      - configmaps
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - create
+      - patch
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: faber-controller-cluster-role
+  labels:
+    app.kubernetes.io/part-of: faber
+    app.kubernetes.io/name: faber-controller
+rules:
+  - apiGroups:
+      - faber.janpuc.com
+    resources:
+      - gitopsrepositories
+      - maintenancepolicies
+      - remediationruns
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - faber.janpuc.com
+    resources:
+      - gitopsrepositories/status
+      - maintenancepolicies/status
+      - remediationruns/status
+    verbs:
+      - get
+      - update
+      - patch
+  - apiGroups:
+      - faber.janpuc.com
+    resources:
+      - gitopsrepositories/finalizers
+      - maintenancepolicies/finalizers
+      - remediationruns/finalizers
+    verbs:
+      - update
+  # Narrow cluster-wide read-only inspection and watch triggers (NEVER secrets or configmaps)
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+      - pods/log
+      - events
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - helm.toolkit.fluxcd.io
+    resources:
+      - helmreleases
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - kustomize.toolkit.fluxcd.io
+    resources:
+      - kustomizations
+    verbs:
+      - get
+      - list
+      - watch

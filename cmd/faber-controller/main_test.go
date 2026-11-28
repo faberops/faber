@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -24,6 +25,17 @@ func TestParseFlagsDefaults(t *testing.T) {
 	}
 	if cfg.leaderElectionID != "faber.janpuc.com" {
 		t.Errorf("leaderElectionID = %q", cfg.leaderElectionID)
+	}
+	if cfg.prSyncInterval != 10*time.Minute {
+		t.Errorf("prSyncInterval = %v, want 10m", cfg.prSyncInterval)
+	}
+
+	disabledCfg, err := parseFlags([]string{"--pr-sync-interval=0"})
+	if err != nil {
+		t.Fatalf("parseFlags(--pr-sync-interval=0) failed: %v", err)
+	}
+	if disabledCfg.prSyncInterval != 0 {
+		t.Errorf("disabled prSyncInterval = %v, want 0", disabledCfg.prSyncInterval)
 	}
 }
 

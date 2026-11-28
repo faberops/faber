@@ -24,21 +24,25 @@ const (
 // SyncPRRequest carries validated diff, validation summary and run metadata to
 // create or update a single GitHub-signed pull request for a target branch key.
 type SyncPRRequest struct {
-	Owner         string
-	Repo          string
-	DefaultBranch string
-	BranchPrefix  string
-	PolicyName    string
-	DedupeKey     string
-	RunID         string
-	DryRun        bool
-	Title         string
-	Summary       string
-	RootCause     string
-	Lesson        string
-	SuggestedRule string
-	Diff          *sandbox.DiffResult
-	Validation    *sandbox.ValidationResult
+	Owner           string
+	Repo            string
+	DefaultBranch   string
+	BranchPrefix    string
+	PolicyName      string
+	DedupeKey       string
+	RunID           string
+	DryRun          bool
+	Draft           bool
+	Labels          []string
+	Title           string
+	Summary         string
+	RootCause       string
+	Lesson          string
+	SuggestedRule   string
+	VerifierSummary string
+	VerifierModel   string
+	Diff            *sandbox.DiffResult
+	Validation      *sandbox.ValidationResult
 }
 
 // SyncPRResult returns the updated PullRequestStatus and Prometheus action label.
@@ -199,12 +203,19 @@ func (c *Client) SyncPullRequest(ctx context.Context, req SyncPRRequest) (*SyncP
 		}
 		action = observability.PRActionUpdated
 	} else {
-		prNum, prURL, err = c.createPullRequest(ctx, token, req.Owner, req.Repo, title, prBody, branch, defaultBranch)
+		prNum, prURL, err = c.createPullRequest(ctx, token, req.Owner, req.Repo, title, prBody, branch, defaultBranch, req.Draft)
 		if err != nil {
 			c.recordPRMetric(req.PolicyName, observability.PRActionFailed, commitRes.Verified)
 			return nil, err
 		}
 		action = observability.PRActionOpened
+	}
+
+	if labels := normalizeLabels(req.Labels); len(labels) > 0 {
+		if err := c.addPullRequestLabels(ctx, token, req.Owner, req.Repo, prNum, labels); err != nil {
+			c.recordPRMetric(req.PolicyName, observability.PRActionFailed, commitRes.Verified)
+			return nil, err
+		}
 	}
 
 	c.recordPRMetric(req.PolicyName, action, commitRes.Verified)
@@ -266,13 +277,17 @@ func (c *Client) findOpenPR(ctx context.Context, token, owner, repo, branch, bas
 	return &prs[0], nil
 }
 
-func (c *Client) createPullRequest(ctx context.Context, token, owner, repo, title, prBody, head, base string) (number int32, htmlURL string, err error) {
-	payload, err := json.Marshal(map[string]string{
+func (c *Client) createPullRequest(ctx context.Context, token, owner, repo, title, prBody, head, base string, draft bool) (number int32, htmlURL string, err error) {
+	bodyMap := map[string]any{
 		"title": title,
 		"body":  prBody,
 		"head":  head,
 		"base":  base,
-	})
+	}
+	if draft {
+		bodyMap["draft"] = true
+	}
+	payload, err := json.Marshal(bodyMap)
 	if err != nil {
 		return 0, "", fmt.Errorf("github: marshal create pull request: %w", err)
 	}
@@ -306,6 +321,59 @@ func (c *Client) createPullRequest(ctx context.Context, token, owner, repo, titl
 		return 0, "", fmt.Errorf("github: decode create pull response: %w", err)
 	}
 	return pr.Number, pr.HTMLURL, nil
+}
+
+func (c *Client) addPullRequestLabels(ctx context.Context, token, owner, repo string, number int32, labels []string) (err error) {
+	payload, err := json.Marshal(map[string][]string{
+		"labels": labels,
+	})
+	if err != nil {
+		return fmt.Errorf("github: marshal add labels request: %w", err)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels",
+		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("github: build add labels request: %w", err)
+	}
+	c.setTokenHeaders(req, token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("github: add labels to PR #%d: %w", number, err)
+	}
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
+
+	if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024)); copyErr != nil {
+		return fmt.Errorf("github: read add labels response for PR #%d: %w", number, copyErr)
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("github: add labels to PR #%d returned HTTP %d", number, resp.StatusCode)
+	}
+	return nil
+}
+
+func normalizeLabels(labels []string) []string {
+	if len(labels) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(labels))
+	out := make([]string, 0, len(labels))
+	for _, raw := range labels {
+		label := strings.TrimSpace(raw)
+		if label == "" {
+			continue
+		}
+		if _, ok := seen[label]; ok {
+			continue
+		}
+		seen[label] = struct{}{}
+		out = append(out, label)
+	}
+	return out
 }
 
 func (c *Client) updatePullRequest(ctx context.Context, token, owner, repo string, number int32, title, prBody string) (prNumber int32, htmlURL string, err error) {
@@ -390,6 +458,15 @@ func BuildPRBody(req SyncPRRequest) string {
 		for _, cmd := range req.Validation.Commands {
 			fmt.Fprintf(&b, "- `%s`: exit %d (%s)\n", cmd.Command, cmd.ExitCode, fallbackText(cmd.Duration, "0s"))
 		}
+	}
+
+	if strings.TrimSpace(req.VerifierSummary) != "" {
+		b.WriteString("\n## Independent Verifier\n\n")
+		if strings.TrimSpace(req.VerifierModel) != "" {
+			fmt.Fprintf(&b, "- Model: `%s`\n", strings.TrimSpace(req.VerifierModel))
+		}
+		b.WriteString(strings.TrimSpace(req.VerifierSummary))
+		b.WriteString("\n")
 	}
 
 	if strings.TrimSpace(req.SuggestedRule) != "" {

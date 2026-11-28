@@ -427,6 +427,201 @@ func TestSyncPullRequestSignedGraphQLIdempotentAndDryRun(t *testing.T) {
 	}
 }
 
+func TestSyncPullRequestDraftLabelsAndVerifierBody(t *testing.T) {
+	ctx := context.Background()
+	_, pemBytes := generateTestRSAKey(t, false)
+
+	var (
+		mu              sync.Mutex
+		branches        = map[string]string{"main": "base000000000000000000000000000000000001"}
+		openPR          bool
+		createdDraft    *bool
+		createdBody     string
+		labelCalls      [][]string
+		nextCommitIndex int
+	)
+
+	writeJSON := func(w http.ResponseWriter, v any) {
+		if err := json.NewEncoder(w).Encode(v); err != nil {
+			t.Errorf("encode json: %v", err)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/999/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]any{
+				"token":      "ghs_draft_labels_token",
+				"expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+			})
+
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/janpuc/home-ops/git/ref/heads/"):
+			br := strings.TrimPrefix(r.URL.Path, "/repos/janpuc/home-ops/git/ref/heads/")
+			sha, ok := branches[br]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			writeJSON(w, map[string]any{"ref": "refs/heads/" + br, "object": map[string]string{"sha": sha}})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/janpuc/home-ops/git/refs":
+			var body struct {
+				Ref string `json:"ref"`
+				SHA string `json:"sha"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			branches[strings.TrimPrefix(body.Ref, "refs/heads/")] = body.SHA
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]any{"ref": body.Ref, "object": map[string]string{"sha": body.SHA}})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			nextCommitIndex++
+			var gqlReq struct {
+				Variables struct {
+					Input struct {
+						Branch struct {
+							BranchName string `json:"branchName"`
+						} `json:"branch"`
+					} `json:"input"`
+				} `json:"variables"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&gqlReq); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			oid := "verified0000000000000000000000000000000" + string(rune('0'+nextCommitIndex))
+			branches[gqlReq.Variables.Input.Branch.BranchName] = oid
+			writeJSON(w, map[string]any{
+				"data": map[string]any{
+					"createCommitOnBranch": map[string]any{
+						"commit": map[string]any{
+							"oid": oid,
+							"url": "https://github.com/janpuc/home-ops/commit/" + oid,
+							"signature": map[string]any{
+								"isValid": true,
+								"state":   "VALID",
+							},
+						},
+					},
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/janpuc/home-ops/pulls":
+			if openPR {
+				writeJSON(w, []map[string]any{{"number": 77, "html_url": "https://github.com/janpuc/home-ops/pull/77", "state": "open"}})
+				return
+			}
+			writeJSON(w, []any{})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/janpuc/home-ops/pulls":
+			var body struct {
+				Title string `json:"title"`
+				Body  string `json:"body"`
+				Draft *bool  `json:"draft"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			openPR = true
+			createdDraft = body.Draft
+			createdBody = body.Body
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]any{"number": 77, "html_url": "https://github.com/janpuc/home-ops/pull/77", "state": "open"})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/janpuc/home-ops/pulls/77":
+			writeJSON(w, map[string]any{"number": 77, "html_url": "https://github.com/janpuc/home-ops/pull/77", "state": "open"})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/janpuc/home-ops/issues/77/labels":
+			var body struct {
+				Labels []string `json:"labels"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			labelCalls = append(labelCalls, body.Labels)
+			writeJSON(w, []map[string]any{{"name": "skip-kritika"}})
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := github.NewClient(github.ClientConfig{
+		AppID:          12345,
+		InstallationID: 999,
+		PrivateKeyPEM:  pemBytes,
+		APIBaseURL:     srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	req := github.SyncPRRequest{
+		Owner:           "janpuc",
+		Repo:            "home-ops",
+		DefaultBranch:   "main",
+		BranchPrefix:    "agent/",
+		PolicyName:      "ops-hygiene",
+		DedupeKey:       "smoke/test",
+		RunID:           "run-draft-1",
+		Draft:           true,
+		Labels:          []string{"skip-kritika", " faber ", "", "skip-kritika"},
+		Title:           "chore(smoke): draft smoke test PR",
+		Summary:         "Draft smoke test diff.",
+		VerifierModel:   "deepseek-v4-pro",
+		VerifierSummary: "Verified diff removes only expired silence without touching permanent rules.",
+		Diff: &sandbox.DiffResult{
+			Additions: []sandbox.FileChange{{Path: "kubernetes/apps/observability/silences.yaml", Content: []byte("ok: true\n")}},
+		},
+	}
+
+	res1, err := client.SyncPullRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("SyncPullRequest open: %v", err)
+	}
+	if res1.Action != observability.PRActionOpened || res1.Status.Number != 77 {
+		t.Fatalf("unexpected open result: %+v", res1)
+	}
+	if createdDraft == nil || !*createdDraft {
+		t.Fatalf("expected draft=true in POST /pulls payload, got %v", createdDraft)
+	}
+	if !strings.Contains(createdBody, "## Independent Verifier") || !strings.Contains(createdBody, "Verified diff removes only expired silence") {
+		t.Fatalf("expected Independent Verifier section in PR body:\n%s", createdBody)
+	}
+
+	// Update existing PR must re-apply labels idempotently.
+	req.RunID = "run-draft-2"
+	res2, err := client.SyncPullRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("SyncPullRequest update: %v", err)
+	}
+	if res2.Action != observability.PRActionUpdated {
+		t.Fatalf("expected updated action, got %q", res2.Action)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(labelCalls) != 2 {
+		t.Fatalf("expected 2 label sync calls (open + update), got %d", len(labelCalls))
+	}
+	for i, got := range labelCalls {
+		if len(got) != 2 || got[0] != "skip-kritika" || got[1] != "faber" {
+			t.Fatalf("label call %d = %v, want [skip-kritika faber]", i, got)
+		}
+	}
+}
+
 func checkPRMetric(t *testing.T, mfs []*dto.MetricFamily, policyName, action, verified string, want float64) {
 	t.Helper()
 	for _, mf := range mfs {

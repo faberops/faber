@@ -366,6 +366,14 @@ type RouteRule struct {
 	// +kubebuilder:validation:Maximum=1
 	// +optional
 	MaxDepth int32 `json:"maxDepth,omitempty"`
+
+	// Draft opens new pull requests in draft mode when action is OpenPR.
+	// +optional
+	Draft bool `json:"draft,omitempty"`
+
+	// Labels applies GitHub labels to pull requests when action is OpenPR.
+	// +optional
+	Labels []string `json:"labels,omitempty"`
 }
 
 // MaintenancePolicySpec defines the desired state of a MaintenancePolicy.

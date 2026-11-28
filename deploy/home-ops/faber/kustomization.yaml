@@ -4,10 +4,10 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ./namespace.yaml
-  - ../../../config/crd/bases/faber.janpuc.com_gitopsrepositories.yaml
-  - ../../../config/crd/bases/faber.janpuc.com_maintenancepolicies.yaml
-  - ../../../config/crd/bases/faber.janpuc.com_remediationruns.yaml
-  - ../../../config/rbac/rbac.yaml
+  - ./crds/faber.janpuc.com_gitopsrepositories.yaml
+  - ./crds/faber.janpuc.com_maintenancepolicies.yaml
+  - ./crds/faber.janpuc.com_remediationruns.yaml
+  - ./rbac.yaml
   - ../../../config/networkpolicy/sandbox-namespace-default-deny.yaml
   - ../../../config/networkpolicy/operator-networkpolicy.yaml
   - ../../../config/networkpolicy/sandbox-template.yaml
@@ -20,3 +20,5 @@ resources:
   - ./httproute.yaml
   - ../../../config/samples/home-ops-repository.yaml
   - ../../../config/samples/ops-hygiene-policy.yaml
+  - ./policies/flux-failure-fixer.yaml
+  - ./policies/renovate-cochange-fixer.yaml
