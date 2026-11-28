@@ -8,9 +8,19 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// MaxRemediationRunStatusBytes caps serialized RemediationRun.status to keep
-// etcd objects compact (full transcripts and raw tool outputs live in internal/store).
-const MaxRemediationRunStatusBytes = 64 * 1024
+const (
+	// MaxRemediationRunStatusBytes caps serialized RemediationRun.status to keep
+	// etcd objects compact (full transcripts and raw tool outputs live in internal/store).
+	MaxRemediationRunStatusBytes = 64 * 1024
+
+	// AnnotationRunID pre-assigns the internal/store run UUID on API/GUI-created
+	// RemediationRun objects so clients can open /runs/<runId> with zero 404 race.
+	AnnotationRunID = "faber.janpuc.com/run-id"
+
+	// AnnotationCancelRequested requests cooperative cancellation of an active or
+	// queued RemediationRun when set to "true".
+	AnnotationCancelRequested = "faber.janpuc.com/cancel-requested"
+)
 
 // RunPhase represents the lifecycle phase of a RemediationRun.
 // +kubebuilder:validation:Enum=Pending;Settling;Running;Verifying;WaitingApproval;Succeeded;Failed;Skipped;Cancelled

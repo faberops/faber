@@ -163,11 +163,16 @@ func run(args []string) error {
 		return fmt.Errorf("init k8s watch manager: %w", err)
 	}
 
+	cancelRegistry := controller.NewCancelRegistry()
+
 	apiSrv, err := ui.NewServer(ui.ServerConfig{
 		BindAddress:    cfg.apiAddr,
 		Version:        version,
 		Store:          st,
 		K8sReader:      mgr.GetClient(),
+		K8sClient:      mgr.GetClient(),
+		Canceller:      cancelRegistry,
+		CEL:            celEval,
 		Metrics:        metrics,
 		WebhookHandler: webhookHandler,
 		Logger:         logger,
@@ -203,14 +208,15 @@ func run(args []string) error {
 	}
 
 	if err := (&controller.RemediationRunReconciler{
-		Client:        mgr.GetClient(),
-		Scheme:        mgr.GetScheme(),
-		DynamicClient: dynClient,
-		Clientset:     clientset,
-		Store:         st,
-		Metrics:       metrics,
-		CEL:           celEval,
-		DiffEvaluator: policy.NewEvaluator(metrics),
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		DynamicClient:  dynClient,
+		Clientset:      clientset,
+		Store:          st,
+		Metrics:        metrics,
+		CEL:            celEval,
+		CancelRegistry: cancelRegistry,
+		DiffEvaluator:  policy.NewEvaluator(metrics),
 		Assembler: &gitopscontext.Assembler{
 			K8sReader: mgr.GetClient(),
 			Store:     st,

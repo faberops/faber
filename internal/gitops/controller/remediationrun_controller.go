@@ -59,6 +59,7 @@ type RemediationRunReconciler struct {
 	Metrics                 *observability.Metrics
 	CEL                     *trigger.CELEvaluator
 	Assembler               *gitopscontext.Assembler
+	CancelRegistry          *CancelRegistry
 	SandboxProvider         runner.SandboxProvider
 	SandboxFactory          SandboxProviderFactory
 	SandboxEndpointResolver sandbox.EndpointResolver
@@ -92,18 +93,24 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	now := nowFn().UTC()
 	logger := r.logger()
 
+	preRunID := resolveRunID(&run)
+	if r.isCancellationRequested(&run, preRunID) {
+		return ctrl.Result{}, r.cancelRun(ctx, &run, run.Spec.PolicyRef.Name, preRunID, now, now, 0, int(run.Status.Tier), nil)
+	}
+
 	var policy faberv1alpha1.MaintenancePolicy
 	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
-		return ctrl.Result{}, r.failRun(ctx, &run, nil, "", now, fmt.Errorf("load MaintenancePolicy %q: %w", run.Spec.PolicyRef.Name, err))
+		return ctrl.Result{}, r.failRun(ctx, &run, nil, preRunID, now, fmt.Errorf("load MaintenancePolicy %q: %w", run.Spec.PolicyRef.Name, err))
 	}
 
 	var repo faberv1alpha1.GitOpsRepository
 	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: policy.Spec.RepositoryRef.Name}, &repo); err != nil {
-		return ctrl.Result{}, r.failRun(ctx, &run, &policy, "", now, fmt.Errorf("load GitOpsRepository %q: %w", policy.Spec.RepositoryRef.Name, err))
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, fmt.Errorf("load GitOpsRepository %q: %w", policy.Spec.RepositoryRef.Name, err))
 	}
 
-	// 1. Enforce settleWindow (Pending -> Settling -> Running).
-	if policy.Spec.Policy.SettleWindow != nil && policy.Spec.Policy.SettleWindow.Duration > 0 {
+	// 1. Enforce settleWindow (Pending -> Settling -> Running), skipped for
+	//    explicit interactive triggers (gui, manual, sync_api, mcp).
+	if !isInteractiveTrigger(run.Spec.TriggerSource) && policy.Spec.Policy.SettleWindow != nil && policy.Spec.Policy.SettleWindow.Duration > 0 {
 		baseTime := run.CreationTimestamp.Time
 		if baseTime.IsZero() {
 			baseTime = now
@@ -113,6 +120,9 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			if run.Status.Phase != faberv1alpha1.RunPhaseSettling {
 				run.Status.ObservedGeneration = run.Generation
 				run.Status.Phase = faberv1alpha1.RunPhaseSettling
+				if preRunID != "" && run.Status.TranscriptRef == "" {
+					run.Status.TranscriptRef = preRunID
+				}
 				meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 					Type:               conditionTypeReady,
 					Status:             metav1.ConditionFalse,
@@ -123,16 +133,22 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				if err := r.updateRunStatus(ctx, &run); err != nil {
 					return ctrl.Result{}, err
 				}
+				if r.Store != nil && preRunID != "" {
+					if existing, err := r.Store.GetRun(ctx, preRunID); err == nil {
+						existing.Phase = string(faberv1alpha1.RunPhaseSettling)
+						r.persistStoreRun(ctx, existing)
+					}
+				}
 			}
 			return ctrl.Result{RequeueAfter: settleUntil.Sub(now)}, nil
 		}
 	}
 
 	// 2. Enforce cooldown and maxRunsPerKey before starting execution.
-	if cooledDown, err := r.isCooledDown(ctx, &policy, &run, now); err != nil {
+	if cooledDown, err := r.isCooledDown(ctx, &policy, &run, preRunID, now); err != nil {
 		return ctrl.Result{}, err
 	} else if cooledDown {
-		return ctrl.Result{}, r.skipRun(ctx, &run, &policy, now, "Cooldown", "skipped due to policy cooldown window")
+		return ctrl.Result{}, r.skipRun(ctx, &run, &policy, preRunID, now, "Cooldown", "skipped due to policy cooldown window")
 	}
 
 	// 3. Enforce maxConcurrent.
@@ -148,6 +164,9 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if run.Status.Phase == "" {
 			run.Status.ObservedGeneration = run.Generation
 			run.Status.Phase = faberv1alpha1.RunPhasePending
+			if preRunID != "" && run.Status.TranscriptRef == "" {
+				run.Status.TranscriptRef = preRunID
+			}
 			meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 				Type:               conditionTypeReady,
 				Status:             metav1.ConditionFalse,
@@ -170,10 +189,15 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		plannedTier = 1
 	}
 
-	runID := run.Status.TranscriptRef
+	runID := preRunID
 	if runID == "" {
 		runID = uuid.NewString()
 	}
+
+	if r.isCancellationRequested(&run, runID) {
+		return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, now, 0, plannedTier, nil)
+	}
+
 	startedAt := metav1.NewTime(now)
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = faberv1alpha1.RunPhaseRunning
@@ -224,9 +248,19 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		defer r.Metrics.DecActiveRuns(policy.Name, plannedTier)
 	}
 
+	execCtx, execCancel := context.WithCancel(ctx)
+	defer execCancel()
+	if r.CancelRegistry != nil {
+		r.CancelRegistry.Register(runID, execCancel)
+		defer r.CancelRegistry.Unregister(runID)
+	}
+
 	// 5. Build LLM client, three-layer context and scoped tools.
-	llmClient, err := r.buildLLMClient(ctx, &policy)
+	llmClient, err := r.buildLLMClient(execCtx, &policy)
 	if err != nil {
+		if r.wasCancelled(ctx, execCtx, &run, runID) {
+			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+		}
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
 	}
 
@@ -237,17 +271,23 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			Store:     r.Store,
 		}
 	}
-	assembled, err := asm.Assemble(ctx, gitopscontext.AssembleRequest{
+	assembled, err := asm.Assemble(execCtx, gitopscontext.AssembleRequest{
 		Repository: &repo,
 		Policy:     &policy,
 		Run:        &run,
 	})
 	if err != nil {
+		if r.wasCancelled(ctx, execCtx, &run, runID) {
+			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+		}
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
 	}
 
-	tools, err := r.buildTools(ctx, &policy)
+	tools, err := r.buildTools(execCtx, &policy)
 	if err != nil {
+		if r.wasCancelled(ctx, execCtx, &run, runID) {
+			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+		}
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
 	}
 
@@ -264,8 +304,11 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return int(stepCounter.Add(1))
 	}
 
-	sandboxProvider, err := r.resolveSandboxProvider(ctx, &repo, &policy, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
+	sandboxProvider, err := r.resolveSandboxProvider(execCtx, &repo, &policy, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
 	if err != nil {
+		if r.wasCancelled(ctx, execCtx, &run, runID) {
+			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+		}
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
 	}
 
@@ -331,7 +374,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Metrics: r.Metrics,
 		Logger:  logger,
 	}
-	res, runErr := eng.Run(ctx, runner.RunRequest{
+	res, runErr := eng.Run(execCtx, runner.RunRequest{
 		RunID:              runID,
 		PolicyName:         policy.Name,
 		DedupeKey:          run.Spec.DedupeKey,
@@ -375,6 +418,10 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		storeRun.CostUSD = res.Usage.CostUSD
 	}
 
+	if r.wasCancelled(ctx, execCtx, &run, runID) {
+		return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, finishedAt, int(run.Status.Steps), int(run.Status.Tier), storeRun)
+	}
+
 	if runErr != nil {
 		run.Status.Phase = faberv1alpha1.RunPhaseFailed
 		run.Status.Error = truncateStatusText(runErr.Error())
@@ -393,6 +440,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			return ctrl.Result{}, err
 		}
 		r.persistStoreRun(ctx, storeRun)
+		r.publishLifecycleEvent(ctx, runID, policy.Name, "run.updated", map[string]any{"phase": storeRun.Phase, "error": storeRun.Error})
 		if r.Metrics != nil {
 			r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 		}
@@ -459,6 +507,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				return ctrl.Result{}, err
 			}
 			r.persistStoreRun(ctx, storeRun)
+			r.publishLifecycleEvent(ctx, runID, policy.Name, "run.updated", map[string]any{"phase": storeRun.Phase, "error": storeRun.Error})
 			if r.Metrics != nil {
 				r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 			}
@@ -468,6 +517,10 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		// Two-model independent verifier stage (Stage 4a): runs after hard diff gate
 		// passes whenever policy.Spec.Model.Verifier is configured.
 		if verifierModel := strings.TrimSpace(policy.Spec.Model.Verifier); verifierModel != "" {
+			if r.wasCancelled(ctx, execCtx, &run, runID) {
+				return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), int(run.Status.Tier), storeRun)
+			}
+
 			run.Status.Phase = faberv1alpha1.RunPhaseVerifying
 			run.Status.FinishedAt = nil
 			meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
@@ -491,7 +544,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				valLog = tier1Res.Validation.Log
 			}
 
-			verRes, verErr := eng.Verify(ctx, runner.VerifyRequest{
+			verRes, verErr := eng.Verify(execCtx, runner.VerifyRequest{
 				RunID:            runID,
 				PolicyName:       policy.Name,
 				DedupeKey:        run.Spec.DedupeKey,
@@ -524,6 +577,10 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				run.Status.Usage.OutputTokens = storeRun.OutputTokens
 				run.Status.Usage.ReasoningTokens = storeRun.ReasoningTokens
 				run.Status.Usage.CostUSD = formatUSD(storeRun.CostUSD)
+			}
+
+			if r.wasCancelled(ctx, execCtx, &run, runID) {
+				return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), int(run.Status.Tier), storeRun)
 			}
 
 			if verErr != nil || verRes == nil || !verRes.Approved {
@@ -559,6 +616,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 					return ctrl.Result{}, err
 				}
 				r.persistStoreRun(ctx, storeRun)
+				r.publishLifecycleEvent(ctx, runID, policy.Name, "run.updated", map[string]any{"phase": storeRun.Phase, "error": storeRun.Error})
 				if r.Metrics != nil {
 					r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 				}
@@ -569,6 +627,10 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			tier1Res.VerifierModel = verRes.Model
 			run.Status.Phase = faberv1alpha1.RunPhaseSucceeded
 		}
+	}
+
+	if r.wasCancelled(ctx, execCtx, &run, runID) {
+		return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), int(run.Status.Tier), storeRun)
 	}
 
 	routeExec := r.RouteExecutor
@@ -603,7 +665,10 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		routeExec = &cp
 	}
 
-	if routeErr := routeExec.ExecuteWithTier1(ctx, &repo, &policy, &run, res.Output, tier1Res); routeErr != nil {
+	if routeErr := routeExec.ExecuteWithTier1(execCtx, &repo, &policy, &run, res.Output, tier1Res); routeErr != nil {
+		if r.wasCancelled(ctx, execCtx, &run, runID) {
+			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), int(run.Status.Tier), storeRun)
+		}
 		run.Status.Phase = faberv1alpha1.RunPhaseFailed
 		run.Status.Error = truncateStatusText(routeErr.Error())
 		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
@@ -643,6 +708,11 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	r.persistStoreRun(ctx, storeRun)
+	r.publishLifecycleEvent(ctx, runID, policy.Name, "run.updated", map[string]any{
+		"phase":   storeRun.Phase,
+		"steps":   storeRun.Steps,
+		"costUsd": storeRun.CostUSD,
+	})
 	if r.Metrics != nil {
 		r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 	}
@@ -667,8 +737,80 @@ func (r *RemediationRunReconciler) updateRunStatus(ctx context.Context, run *fab
 			return fmt.Errorf("controller: status still exceeds etcd cap after compaction: %w", err2)
 		}
 	}
-	if err := r.Status().Update(ctx, run); err != nil {
+	err := r.Status().Update(ctx, run)
+	if apierrors.IsConflict(err) {
+		var latest faberv1alpha1.RemediationRun
+		if getErr := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &latest); getErr == nil {
+			latest.Status = run.Status
+			err = r.Status().Update(ctx, &latest)
+			if err == nil {
+				*run = latest
+			}
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("controller: update RemediationRun status: %w", err)
+	}
+	return nil
+}
+
+func (r *RemediationRunReconciler) cancelRun(
+	ctx context.Context,
+	run *faberv1alpha1.RemediationRun,
+	policyName string,
+	runID string,
+	startedAt time.Time,
+	finishedAt time.Time,
+	steps int,
+	tier int,
+	storeRun *store.Run,
+) error {
+	statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	finishedMeta := metav1.NewTime(finishedAt)
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.Phase = faberv1alpha1.RunPhaseCancelled
+	run.Status.FinishedAt = &finishedMeta
+	if runID != "" && run.Status.TranscriptRef == "" {
+		run.Status.TranscriptRef = runID
+	}
+	const cancelMsg = "remediation run cancelled"
+	run.Status.Error = cancelMsg
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeReady,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: run.Generation,
+		Reason:             "Cancelled",
+		Message:            cancelMsg,
+	})
+	if err := r.updateRunStatus(statusCtx, run); err != nil {
+		return err
+	}
+
+	if r.Store != nil && runID != "" {
+		if storeRun != nil {
+			storeRun.Phase = string(faberv1alpha1.RunPhaseCancelled)
+			storeRun.Error = cancelMsg
+			storeRun.FinishedAt = &finishedAt
+			r.persistStoreRun(statusCtx, storeRun)
+		} else if existing, err := r.Store.GetRun(statusCtx, runID); err == nil {
+			existing.Phase = string(faberv1alpha1.RunPhaseCancelled)
+			existing.Error = cancelMsg
+			existing.FinishedAt = &finishedAt
+			r.persistStoreRun(statusCtx, existing)
+		}
+		r.publishLifecycleEvent(statusCtx, runID, policyName, "run.cancelled", map[string]any{
+			"phase":  string(faberv1alpha1.RunPhaseCancelled),
+			"reason": cancelMsg,
+		})
+	}
+	if r.Metrics != nil && policyName != "" {
+		dur := finishedAt.Sub(startedAt)
+		if dur < 0 {
+			dur = 0
+		}
+		r.Metrics.RecordRunCompleted(policyName, string(faberv1alpha1.RunPhaseCancelled), tier, run.Spec.TriggerSource, dur, steps)
 	}
 	return nil
 }
@@ -690,6 +832,9 @@ func (r *RemediationRunReconciler) failRun(
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = faberv1alpha1.RunPhaseFailed
 	run.Status.FinishedAt = &finishedMeta
+	if runID != "" && run.Status.TranscriptRef == "" {
+		run.Status.TranscriptRef = runID
+	}
 	run.Status.Error = truncateStatusText(cause.Error())
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               conditionTypeReady,
@@ -701,6 +846,10 @@ func (r *RemediationRunReconciler) failRun(
 	if err := r.updateRunStatus(ctx, run); err != nil {
 		return err
 	}
+	policyName := run.Spec.PolicyRef.Name
+	if policy != nil {
+		policyName = policy.Name
+	}
 	if r.Store != nil && runID != "" {
 		if existing, err := r.Store.GetRun(ctx, runID); err == nil {
 			existing.Phase = string(faberv1alpha1.RunPhaseFailed)
@@ -708,6 +857,10 @@ func (r *RemediationRunReconciler) failRun(
 			existing.FinishedAt = &finished
 			r.persistStoreRun(ctx, existing)
 		}
+		r.publishLifecycleEvent(ctx, runID, policyName, "run.failed", map[string]any{
+			"phase": string(faberv1alpha1.RunPhaseFailed),
+			"error": cause.Error(),
+		})
 	}
 	if r.Metrics != nil && policy != nil {
 		r.Metrics.RecordRunCompleted(policy.Name, string(faberv1alpha1.RunPhaseFailed), int(run.Status.Tier), run.Spec.TriggerSource, finished.Sub(startedAt), int(run.Status.Steps))
@@ -719,6 +872,7 @@ func (r *RemediationRunReconciler) skipRun(
 	ctx context.Context,
 	run *faberv1alpha1.RemediationRun,
 	policy *faberv1alpha1.MaintenancePolicy,
+	runID string,
 	now time.Time,
 	reason, message string,
 ) error {
@@ -726,6 +880,9 @@ func (r *RemediationRunReconciler) skipRun(
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = faberv1alpha1.RunPhaseSkipped
 	run.Status.FinishedAt = &finishedMeta
+	if runID != "" && run.Status.TranscriptRef == "" {
+		run.Status.TranscriptRef = runID
+	}
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               conditionTypeReady,
 		Status:             metav1.ConditionTrue,
@@ -735,6 +892,23 @@ func (r *RemediationRunReconciler) skipRun(
 	})
 	if err := r.updateRunStatus(ctx, run); err != nil {
 		return err
+	}
+	policyName := run.Spec.PolicyRef.Name
+	if policy != nil {
+		policyName = policy.Name
+	}
+	if r.Store != nil && runID != "" {
+		if existing, err := r.Store.GetRun(ctx, runID); err == nil {
+			existing.Phase = string(faberv1alpha1.RunPhaseSkipped)
+			existing.Error = message
+			existing.FinishedAt = &now
+			r.persistStoreRun(ctx, existing)
+		}
+		r.publishLifecycleEvent(ctx, runID, policyName, "run.skipped", map[string]any{
+			"phase":   string(faberv1alpha1.RunPhaseSkipped),
+			"reason":  reason,
+			"message": message,
+		})
 	}
 	if r.Metrics != nil && policy != nil {
 		r.Metrics.RecordRunCompleted(policy.Name, string(faberv1alpha1.RunPhaseSkipped), 0, run.Spec.TriggerSource, 0, 0)
@@ -834,7 +1008,7 @@ func (r *RemediationRunReconciler) countRunningRuns(ctx context.Context, namespa
 	return count, nil
 }
 
-func (r *RemediationRunReconciler) isCooledDown(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, run *faberv1alpha1.RemediationRun, now time.Time) (bool, error) {
+func (r *RemediationRunReconciler) isCooledDown(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, run *faberv1alpha1.RemediationRun, runID string, now time.Time) (bool, error) {
 	if run.Spec.DedupeKey == "" || policy.Spec.Policy.Cooldown == nil || policy.Spec.Policy.Cooldown.Duration <= 0 {
 		return false, nil
 	}
@@ -851,7 +1025,10 @@ func (r *RemediationRunReconciler) isCooledDown(ctx context.Context, policy *fab
 		}
 		recent := 0
 		for _, rec := range records {
-			if rec.RunID == run.Status.TranscriptRef {
+			if rec.RunID == run.Status.TranscriptRef || (runID != "" && rec.RunID == runID) {
+				continue
+			}
+			if rec.Phase == string(faberv1alpha1.RunPhaseSkipped) || rec.Phase == string(faberv1alpha1.RunPhaseCancelled) {
 				continue
 			}
 			if !rec.FinishedAt.Before(cutoff) {
@@ -873,11 +1050,88 @@ func (r *RemediationRunReconciler) isCooledDown(ctx context.Context, policy *fab
 		if item.Name == run.Name || item.Spec.PolicyRef.Name != policy.Name || item.Spec.DedupeKey != run.Spec.DedupeKey {
 			continue
 		}
-		if item.Status.FinishedAt != nil && !item.Status.FinishedAt.Time.Before(cutoff) && item.Status.Phase != faberv1alpha1.RunPhaseSkipped {
+		if item.Status.FinishedAt != nil && !item.Status.FinishedAt.Time.Before(cutoff) &&
+			item.Status.Phase != faberv1alpha1.RunPhaseSkipped &&
+			item.Status.Phase != faberv1alpha1.RunPhaseCancelled {
 			k8sRecent++
 		}
 	}
 	return k8sRecent >= maxPerKey, nil
+}
+
+func resolveRunID(run *faberv1alpha1.RemediationRun) string {
+	if run == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(run.Status.TranscriptRef); id != "" {
+		return id
+	}
+	if run.Annotations != nil {
+		if id := strings.TrimSpace(run.Annotations[faberv1alpha1.AnnotationRunID]); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func isInteractiveTrigger(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "gui", "manual", "sync_api", "mcp":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasCancelAnnotation(run *faberv1alpha1.RemediationRun) bool {
+	if run == nil || run.Annotations == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(run.Annotations[faberv1alpha1.AnnotationCancelRequested]), "true")
+}
+
+func (r *RemediationRunReconciler) isCancellationRequested(run *faberv1alpha1.RemediationRun, runID string) bool {
+	if hasCancelAnnotation(run) {
+		return true
+	}
+	if r.CancelRegistry != nil && runID != "" && r.CancelRegistry.IsCancelled(runID) {
+		return true
+	}
+	return false
+}
+
+func (r *RemediationRunReconciler) wasCancelled(parentCtx, execCtx context.Context, run *faberv1alpha1.RemediationRun, runID string) bool {
+	if r.isCancellationRequested(run, runID) {
+		return true
+	}
+	if execCtx.Err() != nil && parentCtx.Err() == nil {
+		return true
+	}
+	if run != nil && r.Client != nil {
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 2*time.Second)
+		defer cancel()
+		var latest faberv1alpha1.RemediationRun
+		if err := r.Get(checkCtx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &latest); err == nil {
+			if hasCancelAnnotation(&latest) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *RemediationRunReconciler) publishLifecycleEvent(ctx context.Context, runID, policyName, eventType string, payload map[string]any) {
+	if r.Store == nil || runID == "" {
+		return
+	}
+	if _, err := r.Store.Publish(ctx, store.RunEvent{
+		RunID:       runID,
+		PolicyName:  policyName,
+		Type:        eventType,
+		PayloadJSON: marshalJSONOrEmpty(payload),
+	}); err != nil {
+		r.logger().Warn("publish run lifecycle event failed", slog.String("run_id", runID), slog.String("type", eventType), slog.Any("error", err))
+	}
 }
 
 func (r *RemediationRunReconciler) persistStoreRun(ctx context.Context, run *store.Run) {

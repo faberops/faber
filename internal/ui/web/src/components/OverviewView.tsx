@@ -8,26 +8,31 @@ import {
 } from '../api';
 import type { OverviewStats, Run } from '../types';
 import { PhasePill, PRBadge, TierBadge } from './Badges';
+import { OverviewSkeleton } from './Skeletons';
 
 export function OverviewView({
   overview,
   recentRuns,
   loading,
+  refreshing,
   error,
   onSelectRun,
   onFilterPolicy,
+  onTriggerPolicy,
   onNavigateRuns,
 }: {
   overview: OverviewStats | null;
   recentRuns: Run[];
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
   onSelectRun: (runId: string) => void;
   onFilterPolicy: (policyName: string) => void;
+  onTriggerPolicy: (policyName: string) => void;
   onNavigateRuns: () => void;
 }) {
   if (loading && !overview) {
-    return <div className="panel empty-state">Loading fleet overview</div>;
+    return <OverviewSkeleton />;
   }
 
   if (error && !overview) {
@@ -140,7 +145,10 @@ export function OverviewView({
 
       <section className="stack-sm">
         <div className="section-head">
-          <h2>Policy health</h2>
+          <div className="row-actions">
+            <h2>Policy health</h2>
+            {refreshing && <span className="sync-pill mono xs">Syncing</span>}
+          </div>
           <span className="muted">{stats?.policies.length ?? 0} policies</span>
         </div>
 
@@ -154,22 +162,41 @@ export function OverviewView({
             {stats.policies.map((p) => {
               const rate = p.runs30d > 0 ? p.succeeded30d / p.runs30d : 0;
               return (
-                <button
-                  type="button"
+                <article
                   key={p.policyName}
                   className="policy-card"
+                  role="button"
+                  tabIndex={0}
                   onClick={() => onFilterPolicy(p.policyName)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onFilterPolicy(p.policyName);
+                    }
+                  }}
                 >
                   <div className="policy-card-head">
-                    <div>
+                    <div className="min-w-0">
                       <div className="policy-title mono">{p.policyName}</div>
                       <div className="muted small">{p.repoName || 'unassigned repository'}</div>
                     </div>
-                    {p.lastPhase ? (
-                      <PhasePill phase={p.lastPhase} />
-                    ) : (
-                      <span className="pill pill-slate">Idle</span>
-                    )}
+                    <div className="row-actions">
+                      {p.lastPhase ? (
+                        <PhasePill phase={p.lastPhase} />
+                      ) : (
+                        <span className="pill pill-slate">Idle</span>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onTriggerPolicy(p.policyName);
+                        }}
+                      >
+                        Run
+                      </button>
+                    </div>
                   </div>
 
                   <div className="policy-metrics-grid">
@@ -195,7 +222,7 @@ export function OverviewView({
 
                   <div className="policy-card-foot">
                     <span className="mono small">
-                      PRs: {p.prsOpened} open/hist, {p.prsMerged} merged, {p.prsVerified} verified
+                      PRs: {p.prsOpened} opened, {p.prsMerged} merged, {p.prsVerified} verified
                     </span>
                     <span className="muted small">
                       {p.policyDenials > 0 && (
@@ -204,7 +231,7 @@ export function OverviewView({
                       {formatRelativeTime(p.lastRunAt)}
                     </span>
                   </div>
-                </button>
+                </article>
               );
             })}
           </div>
@@ -246,7 +273,10 @@ export function OverviewView({
                     onClick={() => onSelectRun(run.id)}
                   >
                     <td className="mono strong-cell">
-                      <div>{run.name}</div>
+                      <div>
+                        {run.name}
+                        {run.dryRun && <span className="badge badge-amber ml-xs">dryRun</span>}
+                      </div>
                       {run.dedupeKey && <div className="muted xs">{run.dedupeKey}</div>}
                     </td>
                     <td className="mono">{run.policyName}</td>

@@ -1,0 +1,685 @@
+package ui
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/engine/schema"
+	"github.com/janpuc/faber/internal/gitops/trigger"
+	"github.com/janpuc/faber/internal/store"
+)
+
+const (
+	maxAPIBodyBytes       = 1 << 20 // 1 MiB
+	defaultInvokeMaxWait  = 5 * time.Minute
+	maxInvokeTimeout      = 10 * time.Minute
+	invokeTimeoutBuffer   = 30 * time.Second
+	invokePollInterval    = 250 * time.Millisecond
+	maxK8sResourceNameLen = 63
+)
+
+// TriggerRunRequest is the JSON payload accepted by POST /api/v1/policies/{name}/runs.
+type TriggerRunRequest struct {
+	Namespace string          `json:"namespace,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	DryRun    bool            `json:"dryRun,omitempty"`
+	DedupeKey string          `json:"dedupeKey,omitempty"`
+}
+
+// TriggerRunResponse is returned by POST /api/v1/policies/{name}/runs with HTTP 201 Created.
+type TriggerRunResponse struct {
+	RunID      string `json:"runId"`
+	Name       string `json:"name"`
+	Namespace  string `json:"namespace"`
+	PolicyName string `json:"policyName"`
+	DedupeKey  string `json:"dedupeKey,omitempty"`
+	DryRun     bool   `json:"dryRun"`
+	Phase      string `json:"phase"`
+}
+
+// CancelRunResponse is returned by POST /api/v1/runs/{id}/cancel.
+type CancelRunResponse struct {
+	RunID           string `json:"runId"`
+	Phase           string `json:"phase"`
+	CancelRequested bool   `json:"cancelRequested"`
+}
+
+// InvokeRequest is the JSON payload accepted by POST /v1/invoke/{policy}.
+type InvokeRequest struct {
+	Namespace      string          `json:"namespace,omitempty"`
+	Input          json.RawMessage `json:"input,omitempty"`
+	DryRun         bool            `json:"dryRun,omitempty"`
+	DedupeKey      string          `json:"dedupeKey,omitempty"`
+	TimeoutSeconds int             `json:"timeoutSeconds,omitempty"`
+}
+
+// InvokePRResponse summarizes pull request metadata returned by synchronous invoke.
+type InvokePRResponse struct {
+	URL       string `json:"url,omitempty"`
+	Number    int    `json:"number,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	CommitSHA string `json:"commitSha,omitempty"`
+	Verified  bool   `json:"verified,omitempty"`
+	State     string `json:"state,omitempty"`
+}
+
+// InvokeUsageResponse summarizes token and cost accounting returned by synchronous invoke.
+type InvokeUsageResponse struct {
+	InputTokens     int64   `json:"inputTokens"`
+	CachedTokens    int64   `json:"cachedTokens"`
+	OutputTokens    int64   `json:"outputTokens"`
+	ReasoningTokens int64   `json:"reasoningTokens"`
+	CostUSD         float64 `json:"costUsd"`
+}
+
+// InvokeResponse is the structured synchronous execution response for POST /v1/invoke/{policy}.
+type InvokeResponse struct {
+	RunID         string              `json:"runId"`
+	RunName       string              `json:"runName"`
+	Namespace     string              `json:"namespace"`
+	Policy        string              `json:"policy"`
+	Phase         string              `json:"phase"`
+	Tier          int                 `json:"tier"`
+	DryRun        bool                `json:"dryRun"`
+	Steps         int                 `json:"steps"`
+	Output        json.RawMessage     `json:"output,omitempty"`
+	PR            *InvokePRResponse   `json:"pr,omitempty"`
+	Usage         InvokeUsageResponse `json:"usage"`
+	SuggestedRule string              `json:"suggestedRule,omitempty"`
+	Error         string              `json:"error,omitempty"`
+	DurationMs    int64               `json:"durationMs"`
+}
+
+// InvokeTimeoutError carries run identifiers when POST /v1/invoke/{policy} exceeds its wait budget.
+type InvokeTimeoutError struct {
+	RunID     string `json:"runId"`
+	RunName   string `json:"runName"`
+	Namespace string `json:"namespace"`
+	Policy    string `json:"policy"`
+	Phase     string `json:"phase"`
+	Timeout   time.Duration
+}
+
+// Error implements the error interface.
+func (e *InvokeTimeoutError) Error() string {
+	return fmt.Sprintf("timed out after %s waiting for run %s (%s) to reach terminal phase", e.Timeout, e.RunID, e.RunName)
+}
+
+func (s *Server) handleTriggerPolicyRun(w http.ResponseWriter, r *http.Request) {
+	if s.k8sClient == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes client is not configured for write operations"})
+		return
+	}
+
+	policyName := strings.TrimSpace(r.PathValue("name"))
+	if policyName == "" {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "policy name is required"})
+		return
+	}
+
+	var req TriggerRunRequest
+	if err := decodeOptionalJSONBody(r.Body, &req); err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	policy, status, errPayload := s.resolvePolicy(r.Context(), policyName, req.Namespace)
+	if errPayload != nil {
+		s.writeJSON(w, status, errPayload)
+		return
+	}
+
+	resp, status, errMsg := s.startPolicyRun(r.Context(), policy, "", req.Input, req.DryRun, req.DedupeKey, "gui")
+	if errMsg != "" {
+		s.writeJSON(w, status, map[string]string{"error": errMsg})
+		return
+	}
+	s.writeJSON(w, http.StatusCreated, resp)
+}
+
+func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "run id is required"})
+		return
+	}
+
+	run, err := s.store.GetRun(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+		return
+	}
+	if err != nil {
+		s.logger.Error("get run for cancel failed", slog.String("run_id", id), slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch run"})
+		return
+	}
+
+	if faberv1alpha1.RunPhase(run.Phase).IsTerminal() {
+		s.writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "run is already in a terminal phase",
+			"runId": run.ID,
+			"phase": run.Phase,
+		})
+		return
+	}
+
+	if s.k8sClient != nil && run.Namespace != "" && run.Name != "" {
+		var cr faberv1alpha1.RemediationRun
+		if getErr := s.k8sClient.Get(r.Context(), types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr); getErr != nil {
+			if !apierrors.IsNotFound(getErr) {
+				s.logger.Warn("fetch RemediationRun CR for cancel patch failed",
+					slog.String("run_id", id),
+					slog.String("namespace", run.Namespace),
+					slog.String("name", run.Name),
+					slog.Any("error", getErr),
+				)
+			}
+		} else {
+			orig := cr.DeepCopy()
+			if cr.Annotations == nil {
+				cr.Annotations = map[string]string{}
+			}
+			cr.Annotations[faberv1alpha1.AnnotationCancelRequested] = "true"
+			if patchErr := s.k8sClient.Patch(r.Context(), &cr, client.MergeFrom(orig)); patchErr != nil {
+				s.logger.Warn("patch cancel-requested annotation failed",
+					slog.String("run_id", id),
+					slog.String("namespace", run.Namespace),
+					slog.String("name", run.Name),
+					slog.Any("error", patchErr),
+				)
+			}
+		}
+	}
+
+	cancelledActive := false
+	if s.canceller != nil {
+		cancelledActive = s.canceller.Cancel(id)
+	}
+
+	phase := run.Phase
+	if !cancelledActive && (run.Phase == string(faberv1alpha1.RunPhasePending) || run.Phase == string(faberv1alpha1.RunPhaseSettling)) {
+		now := s.now().UTC()
+		run.Phase = string(faberv1alpha1.RunPhaseCancelled)
+		run.Error = "remediation run cancelled"
+		run.FinishedAt = &now
+		if updateErr := s.store.UpdateRun(r.Context(), run); updateErr != nil {
+			s.logger.Warn("update queued store run on cancel failed", slog.String("run_id", id), slog.Any("error", updateErr))
+		} else {
+			phase = run.Phase
+			if _, pubErr := s.store.Publish(r.Context(), store.RunEvent{
+				RunID:      run.ID,
+				PolicyName: run.PolicyName,
+				Type:       "run.cancelled",
+				PayloadJSON: marshalJSONOrEmpty(map[string]any{
+					"phase":  run.Phase,
+					"reason": run.Error,
+				}),
+			}); pubErr != nil {
+				s.logger.Warn("publish run.cancelled event failed", slog.String("run_id", id), slog.Any("error", pubErr))
+			}
+		}
+	}
+
+	s.writeJSON(w, http.StatusOK, CancelRunResponse{
+		RunID:           run.ID,
+		Phase:           phase,
+		CancelRequested: true,
+	})
+}
+
+func (s *Server) handleInvokePolicy(w http.ResponseWriter, r *http.Request) {
+	if s.k8sClient == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes client is not configured for write operations"})
+		return
+	}
+
+	policyName := strings.TrimSpace(r.PathValue("policy"))
+	if policyName == "" {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "policy name is required"})
+		return
+	}
+
+	var req InvokeRequest
+	if err := decodeOptionalJSONBody(r.Body, &req); err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	resp, status, errPayload := s.invokePolicySync(r.Context(), policyName, req, "sync_api")
+	if errPayload != nil {
+		s.writeJSON(w, status, errPayload)
+		return
+	}
+	s.writeJSON(w, status, resp)
+}
+
+func (s *Server) invokePolicySync(
+	ctx context.Context,
+	policyName string,
+	req InvokeRequest,
+	triggerSource string,
+) (*InvokeResponse, int, map[string]any) {
+	if s.k8sClient == nil {
+		return nil, http.StatusServiceUnavailable, map[string]any{"error": "kubernetes client is not configured for write operations"}
+	}
+	if req.TimeoutSeconds < 0 {
+		return nil, http.StatusBadRequest, map[string]any{"error": "timeoutSeconds must be non-negative"}
+	}
+
+	policy, status, errPayload := s.resolvePolicy(ctx, policyName, req.Namespace)
+	if errPayload != nil {
+		return nil, status, errPayload
+	}
+
+	timeout := resolveInvokeTimeout(policy, req.TimeoutSeconds)
+	runID := uuid.NewString()
+
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Subscribe before creating the CR so no fast completion event is missed.
+	evCh, unsub := s.store.Subscribe(waitCtx, store.EventFilter{RunID: runID})
+	defer unsub()
+
+	created, createStatus, errMsg := s.startPolicyRun(ctx, policy, runID, req.Input, req.DryRun, req.DedupeKey, triggerSource)
+	if errMsg != "" {
+		return nil, createStatus, map[string]any{"error": errMsg}
+	}
+
+	checkDone := func() (*InvokeResponse, string, bool) {
+		cur, err := s.store.GetRun(ctx, runID)
+		if err != nil {
+			return nil, created.Phase, false
+		}
+		if faberv1alpha1.RunPhase(cur.Phase).IsTerminal() {
+			return buildInvokeResponse(cur), cur.Phase, true
+		}
+		return nil, cur.Phase, false
+	}
+
+	if res, _, done := checkDone(); done {
+		return res, http.StatusOK, nil
+	}
+
+	poll := time.NewTicker(invokePollInterval)
+	defer poll.Stop()
+
+	lastPhase := created.Phase
+	for {
+		select {
+		case <-waitCtx.Done():
+			if res, phase, done := checkDone(); done {
+				return res, http.StatusOK, nil
+			} else if phase != "" {
+				lastPhase = phase
+			}
+			if ctx.Err() != nil {
+				return nil, http.StatusRequestTimeout, map[string]any{
+					"error":     "client cancelled request",
+					"runId":     created.RunID,
+					"runName":   created.Name,
+					"namespace": created.Namespace,
+					"policy":    created.PolicyName,
+					"phase":     lastPhase,
+				}
+			}
+			return nil, http.StatusGatewayTimeout, map[string]any{
+				"error":     fmt.Sprintf("timed out after %s waiting for remediation run to complete", timeout),
+				"runId":     created.RunID,
+				"runName":   created.Name,
+				"namespace": created.Namespace,
+				"policy":    created.PolicyName,
+				"phase":     lastPhase,
+			}
+		case _, open := <-evCh:
+			if res, phase, done := checkDone(); done {
+				return res, http.StatusOK, nil
+			} else if phase != "" {
+				lastPhase = phase
+			}
+			if !open {
+				evCh = nil
+			}
+		case <-poll.C:
+			if res, phase, done := checkDone(); done {
+				return res, http.StatusOK, nil
+			} else if phase != "" {
+				lastPhase = phase
+			}
+		}
+	}
+}
+
+func (s *Server) startPolicyRun(
+	ctx context.Context,
+	policy *faberv1alpha1.MaintenancePolicy,
+	preassignedRunID string,
+	rawInput json.RawMessage,
+	dryRun bool,
+	dedupeOverride string,
+	triggerSource string,
+) (*TriggerRunResponse, int, string) {
+	inputBytes, err := normalizeInputJSON(rawInput)
+	if err != nil {
+		return nil, http.StatusBadRequest, err.Error()
+	}
+
+	var inputSchema []byte
+	if policy.Spec.InputSchema != nil {
+		inputSchema = policy.Spec.InputSchema.Raw
+	}
+	if err := schema.ValidateInput(inputSchema, inputBytes); err != nil {
+		return nil, http.StatusBadRequest, err.Error()
+	}
+	if len(inputBytes) == 0 && len(bytes.TrimSpace(inputSchema)) > 0 {
+		inputBytes = []byte(`{}`)
+	}
+
+	dedupeKey := strings.TrimSpace(dedupeOverride)
+	if dedupeKey == "" && strings.TrimSpace(policy.Spec.Policy.DedupeKey) != "" {
+		inputMap := map[string]any{}
+		if len(inputBytes) > 0 {
+			if unmarshalErr := json.Unmarshal(inputBytes, &inputMap); unmarshalErr != nil {
+				inputMap = map[string]any{}
+			}
+		}
+		evaluated, celErr := s.cel.EvalDedupeKey(policy.Spec.Policy.DedupeKey, inputMap)
+		if celErr != nil {
+			return nil, http.StatusBadRequest, fmt.Sprintf("evaluate dedupeKey CEL: %v", celErr)
+		}
+		dedupeKey = evaluated
+	}
+
+	runID := strings.TrimSpace(preassignedRunID)
+	if runID == "" {
+		runID = uuid.NewString()
+	}
+	runName := generateInteractiveRunName(policy.Name, runID)
+	plannedTier := 0
+	if policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.Enabled {
+		plannedTier = 1
+	}
+
+	now := s.now().UTC()
+	storeRun := &store.Run{
+		ID:            runID,
+		Namespace:     policy.Namespace,
+		Name:          runName,
+		PolicyName:    policy.Name,
+		RepoName:      policy.Spec.RepositoryRef.Name,
+		DedupeKey:     dedupeKey,
+		TriggerSource: triggerSource,
+		Phase:         string(faberv1alpha1.RunPhasePending),
+		Tier:          plannedTier,
+		DryRun:        dryRun,
+		InputJSON:     string(inputBytes),
+		ModelPrimary:  policy.Spec.Model.Primary,
+		StartedAt:     now,
+	}
+	if err := s.store.CreateRun(ctx, storeRun); err != nil {
+		s.logger.Error("persist initial Pending run failed", slog.String("run_id", runID), slog.Any("error", err))
+		return nil, http.StatusInternalServerError, "failed to create run record"
+	}
+
+	var specInput *apiextensionsv1.JSON
+	if len(inputBytes) > 0 {
+		specInput = &apiextensionsv1.JSON{Raw: append([]byte(nil), inputBytes...)}
+	}
+	cr := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      runName,
+			Namespace: policy.Namespace,
+			Labels: map[string]string{
+				trigger.LabelPolicy:        policy.Name,
+				trigger.LabelTriggerSource: triggerSource,
+			},
+			Annotations: map[string]string{
+				faberv1alpha1.AnnotationRunID: runID,
+			},
+		},
+		Spec: faberv1alpha1.RemediationRunSpec{
+			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
+			TriggerSource: triggerSource,
+			DedupeKey:     dedupeKey,
+			Input:         specInput,
+			DryRun:        dryRun,
+		},
+	}
+	if err := s.k8sClient.Create(ctx, cr); err != nil {
+		s.logger.Error("create RemediationRun CR failed",
+			slog.String("run_id", runID),
+			slog.String("policy", policy.Name),
+			slog.Any("error", err),
+		)
+		failedAt := s.now().UTC()
+		storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
+		storeRun.Error = fmt.Sprintf("create RemediationRun CR: %v", err)
+		storeRun.FinishedAt = &failedAt
+		if updateErr := s.store.UpdateRun(ctx, storeRun); updateErr != nil {
+			s.logger.Warn("mark failed store run after CR create error failed", slog.String("run_id", runID), slog.Any("error", updateErr))
+		}
+		return nil, http.StatusInternalServerError, "failed to create RemediationRun CR"
+	}
+
+	if _, err := s.store.Publish(ctx, store.RunEvent{
+		RunID:      runID,
+		PolicyName: policy.Name,
+		Type:       "run.created",
+		PayloadJSON: marshalJSONOrEmpty(map[string]any{
+			"name":          runName,
+			"namespace":     policy.Namespace,
+			"phase":         string(faberv1alpha1.RunPhasePending),
+			"dryRun":        dryRun,
+			"triggerSource": triggerSource,
+		}),
+	}); err != nil {
+		s.logger.Warn("publish run.created event failed", slog.String("run_id", runID), slog.Any("error", err))
+	}
+
+	return &TriggerRunResponse{
+		RunID:      runID,
+		Name:       runName,
+		Namespace:  policy.Namespace,
+		PolicyName: policy.Name,
+		DedupeKey:  dedupeKey,
+		DryRun:     dryRun,
+		Phase:      string(faberv1alpha1.RunPhasePending),
+	}, http.StatusCreated, ""
+}
+
+func (s *Server) resolvePolicy(ctx context.Context, name, namespace string) (*faberv1alpha1.MaintenancePolicy, int, map[string]any) {
+	if s.k8sReader == nil {
+		return nil, http.StatusServiceUnavailable, map[string]any{"error": "kubernetes reader is not configured"}
+	}
+	ns := strings.TrimSpace(namespace)
+	if ns != "" {
+		var pol faberv1alpha1.MaintenancePolicy
+		if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &pol); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("maintenance policy %s/%s not found", ns, name)}
+			}
+			s.logger.Error("get MaintenancePolicy failed", slog.String("policy", name), slog.String("namespace", ns), slog.Any("error", err))
+			return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up maintenance policy"}
+		}
+		return &pol, http.StatusOK, nil
+	}
+
+	var list faberv1alpha1.MaintenancePolicyList
+	if err := s.k8sReader.List(ctx, &list); err != nil {
+		s.logger.Error("list MaintenancePolicies failed", slog.String("policy", name), slog.Any("error", err))
+		return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up maintenance policy"}
+	}
+
+	var matches []faberv1alpha1.MaintenancePolicy
+	for i := range list.Items {
+		if list.Items[i].Name == name {
+			matches = append(matches, list.Items[i])
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return nil, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("maintenance policy %q not found", name)}
+	case 1:
+		return &matches[0], http.StatusOK, nil
+	default:
+		namespaces := make([]string, 0, len(matches))
+		for i := range matches {
+			namespaces = append(namespaces, matches[i].Namespace)
+		}
+		sort.Strings(namespaces)
+		return nil, http.StatusConflict, map[string]any{
+			"error":      fmt.Sprintf("maintenance policy %q exists in multiple namespaces, specify namespace", name),
+			"namespaces": namespaces,
+		}
+	}
+}
+
+func resolveInvokeTimeout(policy *faberv1alpha1.MaintenancePolicy, requestedSeconds int) time.Duration {
+	if requestedSeconds > 0 {
+		d := time.Duration(requestedSeconds) * time.Second
+		if d > maxInvokeTimeout {
+			return maxInvokeTimeout
+		}
+		return d
+	}
+	if policy != nil && policy.Spec.Limits.Timeout != nil && policy.Spec.Limits.Timeout.Duration > 0 {
+		d := policy.Spec.Limits.Timeout.Duration + invokeTimeoutBuffer
+		if d > defaultInvokeMaxWait {
+			return defaultInvokeMaxWait
+		}
+		return d
+	}
+	return defaultInvokeMaxWait
+}
+
+func buildInvokeResponse(run *store.Run) *InvokeResponse {
+	resp := &InvokeResponse{
+		RunID:         run.ID,
+		RunName:       run.Name,
+		Namespace:     run.Namespace,
+		Policy:        run.PolicyName,
+		Phase:         run.Phase,
+		Tier:          run.Tier,
+		DryRun:        run.DryRun,
+		Steps:         run.Steps,
+		SuggestedRule: run.SuggestedRule,
+		Error:         run.Error,
+		Usage: InvokeUsageResponse{
+			InputTokens:     run.InputTokens,
+			CachedTokens:    run.CachedTokens,
+			OutputTokens:    run.OutputTokens,
+			ReasoningTokens: run.ReasoningTokens,
+			CostUSD:         run.CostUSD,
+		},
+	}
+
+	if trimmed := bytes.TrimSpace([]byte(run.OutputJSON)); len(trimmed) > 0 && json.Valid(trimmed) {
+		resp.Output = json.RawMessage(trimmed)
+	}
+	if run.PRURL != "" || run.PRNumber > 0 || run.PRBranch != "" || run.PRState != "" {
+		resp.PR = &InvokePRResponse{
+			URL:       run.PRURL,
+			Number:    run.PRNumber,
+			Branch:    run.PRBranch,
+			CommitSHA: run.PRCommitSHA,
+			Verified:  run.PRVerified,
+			State:     run.PRState,
+		}
+	}
+	if run.FinishedAt != nil && !run.StartedAt.IsZero() {
+		if dur := run.FinishedAt.Sub(run.StartedAt).Milliseconds(); dur > 0 {
+			resp.DurationMs = dur
+		}
+	}
+	return resp
+}
+
+func decodeOptionalJSONBody(body io.Reader, dst any) error {
+	if body == nil {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxAPIBodyBytes+1))
+	if err != nil {
+		return errors.New("failed to read request body")
+	}
+	if len(raw) > maxAPIBodyBytes {
+		return errors.New("request body exceeds 1 MiB limit")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(trimmed, dst); err != nil {
+		return fmt.Errorf("invalid JSON request body: %w", err)
+	}
+	return nil
+}
+
+func normalizeInputJSON(raw json.RawMessage) ([]byte, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if !json.Valid(trimmed) {
+		return nil, errors.New("input must be valid JSON")
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, trimmed); err != nil {
+		return nil, fmt.Errorf("compact input JSON: %w", err)
+	}
+	return compact.Bytes(), nil
+}
+
+func generateInteractiveRunName(policyName, runID string) string {
+	var b strings.Builder
+	for _, c := range strings.ToLower(policyName) {
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-':
+			b.WriteRune(c)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	prefix := strings.Trim(b.String(), "-")
+	if prefix == "" {
+		prefix = "run"
+	}
+	suffix := strings.ReplaceAll(strings.ToLower(runID), "-", "")
+	if len(suffix) > 8 {
+		suffix = suffix[:8]
+	}
+	if suffix == "" {
+		suffix = "00000000"
+	}
+	maxPrefix := maxK8sResourceNameLen - len(suffix) - 1
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimRight(prefix[:maxPrefix], "-")
+	}
+	return prefix + "-" + suffix
+}
+
+func marshalJSONOrEmpty(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}

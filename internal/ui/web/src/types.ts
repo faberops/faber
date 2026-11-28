@@ -257,6 +257,8 @@ export interface PolicyView {
       action: string;
       target?: string;
       maxDepth?: number;
+      draft?: boolean;
+      labels?: string[];
     }>;
   };
   status: {
@@ -308,4 +310,56 @@ export interface RepositoryView {
 export interface ListResponse<T> {
   items: T[];
   count: number;
+}
+
+export interface TriggerRunRequest {
+  namespace?: string;
+  input?: unknown;
+  dryRun?: boolean;
+  dedupeKey?: string;
+}
+
+export interface TriggerRunResponse {
+  runId: string;
+  name: string;
+  namespace: string;
+  policyName: string;
+  dedupeKey?: string;
+  dryRun: boolean;
+  phase: string;
+}
+
+export interface CancelRunResponse {
+  runId: string;
+  phase: string;
+  cancelRequested: boolean;
+}
+
+export interface JSONSchemaProperty {
+  type?: string | string[];
+  description?: string;
+  enum?: unknown[];
+  default?: unknown;
+  minimum?: number;
+  maximum?: number;
+  items?: JSONSchemaProperty;
+  properties?: Record<string, JSONSchemaProperty>;
+  required?: string[];
+}
+
+export interface JSONSchemaObject {
+  type?: string;
+  description?: string;
+  properties?: Record<string, JSONSchemaProperty>;
+  required?: string[];
+  additionalProperties?: boolean | JSONSchemaProperty;
+}
+
+export type ToastTone = 'success' | 'info' | 'warning' | 'error';
+
+export interface ToastItem {
+  id: string;
+  tone: ToastTone;
+  title: string;
+  detail?: string;
 }

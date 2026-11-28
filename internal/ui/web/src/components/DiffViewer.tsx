@@ -93,9 +93,11 @@ function parseUnifiedDiff(diffText: string): ParsedDiff {
 export function DiffViewer({
   diffText,
   artifactId,
+  onCopied,
 }: {
   diffText: string;
   artifactId?: string;
+  onCopied?: (label: string) => void;
 }) {
   const parsed = useMemo(() => parseUnifiedDiff(diffText), [diffText]);
 
@@ -108,7 +110,7 @@ export function DiffViewer({
           <span className="diff-stat-del mono">-{parsed.deletions}</span>
         </div>
         <div className="row-actions">
-          <CopyButton text={diffText} label="Copy diff" />
+          <CopyButton text={diffText} label="Copy diff" onCopied={onCopied} />
           {artifactId && (
             <a
               className="btn btn-ghost btn-xs"

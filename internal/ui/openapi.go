@@ -1,0 +1,600 @@
+package ui
+
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strings"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+)
+
+const openAPIDefaultServerURL = "https://faber.janpuc.com"
+
+func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
+	var policies []faberv1alpha1.MaintenancePolicy
+	if s.k8sReader != nil {
+		var list faberv1alpha1.MaintenancePolicyList
+		if err := s.k8sReader.List(r.Context(), &list); err != nil {
+			s.logger.Warn("list MaintenancePolicies for openapi.json failed", slog.Any("error", err))
+		} else {
+			policies = list.Items
+		}
+	}
+
+	doc := s.buildOpenAPIDocument(policies)
+	w.Header().Set("Cache-Control", "no-cache")
+	s.writeJSON(w, http.StatusOK, doc)
+}
+
+func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy) map[string]any {
+	ver := strings.TrimSpace(s.version)
+	if ver == "" {
+		ver = "0.2.0"
+	}
+
+	paths := map[string]any{
+		"/api/v1/health": map[string]any{
+			"get": map[string]any{
+				"operationId": "getHealth",
+				"summary":     "Check control plane and SQLite store health",
+				"tags":        []string{"System"},
+				"responses": map[string]any{
+					"200": jsonResponse("Healthy", map[string]any{"$ref": "#/components/schemas/HealthResponse"}),
+					"503": jsonResponse("Degraded", map[string]any{"$ref": "#/components/schemas/HealthResponse"}),
+				},
+			},
+		},
+		"/api/v1/overview": map[string]any{
+			"get": map[string]any{
+				"operationId": "getOverview",
+				"summary":     "Get fleet KPIs, spend, cache hit ratio and per-policy health",
+				"tags":        []string{"Dashboard"},
+				"responses": map[string]any{
+					"200": jsonResponse("Fleet overview statistics", map[string]any{"type": "object"}),
+				},
+			},
+		},
+		"/api/v1/runs": map[string]any{
+			"get": map[string]any{
+				"operationId": "listRuns",
+				"summary":     "List stored RemediationRun records",
+				"tags":        []string{"Runs"},
+				"parameters": []map[string]any{
+					queryParam("policy", "Filter by MaintenancePolicy name", "string"),
+					queryParam("phase", "Filter by run phase", "string"),
+					queryParam("tier", "Filter by execution tier (0 or 1)", "integer"),
+					queryParam("prState", "Filter by pull request state", "string"),
+					queryParam("dedupeKey", "Filter by exact deduplication key", "string"),
+					queryParam("since", "Relative window (24h, 7d, 30d) or RFC3339 timestamp", "string"),
+					queryParam("limit", "Maximum rows to return (1 to 500)", "integer"),
+					queryParam("offset", "Row offset for pagination", "integer"),
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Run list", map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"items": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+							"count": map[string]any{"type": "integer"},
+						},
+					}),
+					"400": jsonResponse("Invalid query parameter", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/runs/{id}": map[string]any{
+			"get": map[string]any{
+				"operationId": "getRun",
+				"summary":     "Get a run with its step timeline and artifact metadata",
+				"tags":        []string{"Runs"},
+				"parameters":  []map[string]any{pathParam("id", "Store run UUID")},
+				"responses": map[string]any{
+					"200": jsonResponse("Run detail", map[string]any{"type": "object"}),
+					"404": jsonResponse("Run not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/runs/{id}/cancel": map[string]any{
+			"post": map[string]any{
+				"operationId": "cancelRun",
+				"summary":     "Request cooperative cancellation of an active or queued RemediationRun",
+				"tags":        []string{"Runs"},
+				"parameters":  []map[string]any{pathParam("id", "Store run UUID")},
+				"responses": map[string]any{
+					"200": jsonResponse("Cancellation accepted", map[string]any{"$ref": "#/components/schemas/CancelRunResponse"}),
+					"404": jsonResponse("Run not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"409": jsonResponse("Run already in terminal phase", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/artifacts/{id}": map[string]any{
+			"get": map[string]any{
+				"operationId": "getArtifact",
+				"summary":     "Fetch a decompressed run artifact blob",
+				"tags":        []string{"Artifacts"},
+				"parameters": []map[string]any{
+					pathParam("id", "Artifact UUID"),
+					queryParam("download", "Set to 1 to force Content-Disposition attachment", "string"),
+				},
+				"responses": map[string]any{
+					"200": map[string]any{
+						"description": "Raw artifact content",
+						"content": map[string]any{
+							"text/plain": map[string]any{"schema": map[string]any{"type": "string"}},
+						},
+					},
+					"404": jsonResponse("Artifact not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/policies": map[string]any{
+			"get": map[string]any{
+				"operationId": "listPolicies",
+				"summary":     "List MaintenancePolicy resources",
+				"tags":        []string{"Policies"},
+				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
+				"responses": map[string]any{
+					"200": jsonResponse("Policy list", map[string]any{"type": "object"}),
+					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/policies/{name}/runs": map[string]any{
+			"post": map[string]any{
+				"operationId": "triggerPolicyRun",
+				"summary":     "Trigger a RemediationRun asynchronously from the Web GUI or API",
+				"tags":        []string{"Policies"},
+				"parameters":  []map[string]any{pathParam("name", "MaintenancePolicy name")},
+				"requestBody": map[string]any{
+					"required": false,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/TriggerRunRequest"},
+						},
+					},
+				},
+				"responses": map[string]any{
+					"201": jsonResponse("RemediationRun created", map[string]any{"$ref": "#/components/schemas/TriggerRunResponse"}),
+					"400": jsonResponse("Invalid JSON or input schema mismatch", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Policy not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"409": jsonResponse("Policy name ambiguous across namespaces", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/repositories": map[string]any{
+			"get": map[string]any{
+				"operationId": "listRepositories",
+				"summary":     "List GitOpsRepository resources with effective guardrails",
+				"tags":        []string{"Repositories"},
+				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
+				"responses": map[string]any{
+					"200": jsonResponse("Repository list", map[string]any{"type": "object"}),
+					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/events": map[string]any{
+			"get": map[string]any{
+				"operationId": "streamEvents",
+				"summary":     "Stream live remediation run events over Server-Sent Events",
+				"tags":        []string{"Events"},
+				"parameters": []map[string]any{
+					queryParam("runId", "Filter events to one run UUID", "string"),
+					queryParam("policy", "Filter events to one MaintenancePolicy", "string"),
+					queryParam("afterId", "Replay events with ID greater than afterId", "integer"),
+				},
+				"responses": map[string]any{
+					"200": map[string]any{
+						"description": "Server-Sent Events stream",
+						"content": map[string]any{
+							"text/event-stream": map[string]any{"schema": map[string]any{"type": "string"}},
+						},
+					},
+				},
+			},
+		},
+		"/v1/invoke/{policy}": map[string]any{
+			"post": map[string]any{
+				"operationId": "invokePolicy",
+				"summary":     "Invoke a MaintenancePolicy synchronously and wait for terminal completion",
+				"tags":        []string{"Invoke"},
+				"parameters":  []map[string]any{pathParam("policy", "MaintenancePolicy name")},
+				"requestBody": map[string]any{
+					"required": false,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/InvokeRequest"},
+						},
+					},
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Run reached terminal phase", map[string]any{"$ref": "#/components/schemas/InvokeResponse"}),
+					"400": jsonResponse("Invalid input or schema validation failed", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Policy not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"409": jsonResponse("Policy name ambiguous across namespaces", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"504": jsonResponse("Timed out waiting for terminal run phase", map[string]any{"$ref": "#/components/schemas/InvokeTimeoutResponse"}),
+				},
+			},
+		},
+		"/mcp": map[string]any{
+			"post": map[string]any{
+				"operationId": "mcpEndpoint",
+				"summary":     "Streamable HTTP JSON-RPC 2.0 MCP endpoint advertising live MaintenancePolicy tools",
+				"tags":        []string{"MCP"},
+				"requestBody": map[string]any{
+					"required": true,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/MCPRequest"},
+						},
+					},
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("JSON-RPC 2.0 response", map[string]any{"$ref": "#/components/schemas/MCPResponse"}),
+					"202": map[string]any{"description": "JSON-RPC 2.0 notification accepted"},
+				},
+			},
+		},
+	}
+
+	// Emit concrete typed per-policy invoke paths embedding each live
+	// MaintenancePolicy's spec.inputSchema and spec.outputSchema.
+	sorted := append([]faberv1alpha1.MaintenancePolicy(nil), policies...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Name != sorted[j].Name {
+			return sorted[i].Name < sorted[j].Name
+		}
+		return sorted[i].Namespace < sorted[j].Namespace
+	})
+
+	seenPolicyPath := map[string]bool{}
+	for i := range sorted {
+		pol := &sorted[i]
+		if seenPolicyPath[pol.Name] {
+			continue
+		}
+		seenPolicyPath[pol.Name] = true
+		pathKey := "/v1/invoke/" + pol.Name
+		paths[pathKey] = map[string]any{
+			"post": buildPolicyInvokeOperation(pol),
+		}
+	}
+
+	return map[string]any{
+		"openapi": "3.1.0",
+		"info": map[string]any{
+			"title":       "faber Control Plane API",
+			"version":     ver,
+			"description": "GitOps maintenance operator REST, SSE, synchronous invoke and Streamable HTTP MCP API.",
+		},
+		"servers": []map[string]any{
+			{"url": openAPIDefaultServerURL, "description": "Default faber control plane"},
+			{"url": "/", "description": "Current server"},
+		},
+		"paths": paths,
+		"components": map[string]any{
+			"schemas": openAPIComponentSchemas(),
+		},
+	}
+}
+
+func buildPolicyInvokeOperation(pol *faberv1alpha1.MaintenancePolicy) map[string]any {
+	inputSchema := map[string]any{"type": "object"}
+	if pol.Spec.InputSchema != nil && len(bytes.TrimSpace(pol.Spec.InputSchema.Raw)) > 0 {
+		if parsed := parseOpenAPI31Schema(pol.Spec.InputSchema.Raw); parsed != nil {
+			inputSchema = parsed
+		}
+	}
+	outputSchema := map[string]any{"type": "object"}
+	if pol.Spec.OutputSchema != nil && len(bytes.TrimSpace(pol.Spec.OutputSchema.Raw)) > 0 {
+		if parsed := parseOpenAPI31Schema(pol.Spec.OutputSchema.Raw); parsed != nil {
+			outputSchema = parsed
+		}
+	}
+
+	reqSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"namespace":      map[string]any{"type": "string", "default": pol.Namespace},
+			"input":          inputSchema,
+			"dryRun":         map[string]any{"type": "boolean", "default": false},
+			"dedupeKey":      map[string]any{"type": "string"},
+			"timeoutSeconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 600},
+		},
+	}
+
+	respSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"runId":         map[string]any{"type": "string"},
+			"runName":       map[string]any{"type": "string"},
+			"namespace":     map[string]any{"type": "string"},
+			"policy":        map[string]any{"type": "string", "const": pol.Name},
+			"phase":         map[string]any{"type": "string"},
+			"tier":          map[string]any{"type": "integer"},
+			"dryRun":        map[string]any{"type": "boolean"},
+			"steps":         map[string]any{"type": "integer"},
+			"output":        outputSchema,
+			"pr":            map[string]any{"$ref": "#/components/schemas/InvokePRResponse"},
+			"usage":         map[string]any{"$ref": "#/components/schemas/InvokeUsageResponse"},
+			"suggestedRule": map[string]any{"type": "string"},
+			"error":         map[string]any{"type": "string"},
+			"durationMs":    map[string]any{"type": "integer"},
+		},
+		"required": []string{"runId", "runName", "namespace", "policy", "phase", "tier", "dryRun", "steps", "usage", "durationMs"},
+	}
+
+	tierLabel := "Tier 0 read-only"
+	if pol.Spec.Tools.Sandbox != nil && pol.Spec.Tools.Sandbox.Enabled {
+		tierLabel = "Tier 1 sandbox"
+	}
+
+	return map[string]any{
+		"operationId": "invokePolicy_" + sanitizeIdentifier(pol.Name),
+		"summary":     "Invoke MaintenancePolicy " + pol.Name + " synchronously",
+		"description": "Repository " + pol.Spec.RepositoryRef.Name + " in namespace " + pol.Namespace + " (" + tierLabel + ").",
+		"tags":        []string{"Policies", "Invoke"},
+		"requestBody": map[string]any{
+			"required": false,
+			"content": map[string]any{
+				"application/json": map[string]any{
+					"schema": reqSchema,
+				},
+			},
+		},
+		"responses": map[string]any{
+			"200": jsonResponse("Run completed", respSchema),
+			"400": jsonResponse("Invalid input or schema validation failed", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+			"504": jsonResponse("Timed out waiting for completion", map[string]any{"$ref": "#/components/schemas/InvokeTimeoutResponse"}),
+		},
+	}
+}
+
+func openAPIComponentSchemas() map[string]any {
+	return map[string]any{
+		"HealthResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"status":  map[string]any{"type": "string"},
+				"version": map[string]any{"type": "string"},
+				"error":   map[string]any{"type": "string"},
+			},
+			"required": []string{"status"},
+		},
+		"ErrorResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"error": map[string]any{"type": "string"},
+			},
+			"required": []string{"error"},
+		},
+		"TriggerRunRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"namespace": map[string]any{"type": "string"},
+				"input":     map[string]any{"type": "object"},
+				"dryRun":    map[string]any{"type": "boolean"},
+				"dedupeKey": map[string]any{"type": "string"},
+			},
+		},
+		"TriggerRunResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"runId":      map[string]any{"type": "string"},
+				"name":       map[string]any{"type": "string"},
+				"namespace":  map[string]any{"type": "string"},
+				"policyName": map[string]any{"type": "string"},
+				"dedupeKey":  map[string]any{"type": "string"},
+				"dryRun":     map[string]any{"type": "boolean"},
+				"phase":      map[string]any{"type": "string"},
+			},
+			"required": []string{"runId", "name", "namespace", "policyName", "dryRun", "phase"},
+		},
+		"CancelRunResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"runId":           map[string]any{"type": "string"},
+				"phase":           map[string]any{"type": "string"},
+				"cancelRequested": map[string]any{"type": "boolean"},
+			},
+			"required": []string{"runId", "phase", "cancelRequested"},
+		},
+		"InvokeRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"namespace":      map[string]any{"type": "string"},
+				"input":          map[string]any{"type": "object"},
+				"dryRun":         map[string]any{"type": "boolean"},
+				"dedupeKey":      map[string]any{"type": "string"},
+				"timeoutSeconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 600},
+			},
+		},
+		"InvokePRResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url":       map[string]any{"type": "string"},
+				"number":    map[string]any{"type": "integer"},
+				"branch":    map[string]any{"type": "string"},
+				"commitSha": map[string]any{"type": "string"},
+				"verified":  map[string]any{"type": "boolean"},
+				"state":     map[string]any{"type": "string"},
+			},
+		},
+		"InvokeUsageResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"inputTokens":     map[string]any{"type": "integer"},
+				"cachedTokens":    map[string]any{"type": "integer"},
+				"outputTokens":    map[string]any{"type": "integer"},
+				"reasoningTokens": map[string]any{"type": "integer"},
+				"costUsd":         map[string]any{"type": "number"},
+			},
+			"required": []string{"inputTokens", "cachedTokens", "outputTokens", "reasoningTokens", "costUsd"},
+		},
+		"InvokeResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"runId":         map[string]any{"type": "string"},
+				"runName":       map[string]any{"type": "string"},
+				"namespace":     map[string]any{"type": "string"},
+				"policy":        map[string]any{"type": "string"},
+				"phase":         map[string]any{"type": "string"},
+				"tier":          map[string]any{"type": "integer"},
+				"dryRun":        map[string]any{"type": "boolean"},
+				"steps":         map[string]any{"type": "integer"},
+				"output":        map[string]any{"type": "object"},
+				"pr":            map[string]any{"$ref": "#/components/schemas/InvokePRResponse"},
+				"usage":         map[string]any{"$ref": "#/components/schemas/InvokeUsageResponse"},
+				"suggestedRule": map[string]any{"type": "string"},
+				"error":         map[string]any{"type": "string"},
+				"durationMs":    map[string]any{"type": "integer"},
+			},
+			"required": []string{"runId", "runName", "namespace", "policy", "phase", "tier", "dryRun", "steps", "usage", "durationMs"},
+		},
+		"InvokeTimeoutResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"error":     map[string]any{"type": "string"},
+				"runId":     map[string]any{"type": "string"},
+				"runName":   map[string]any{"type": "string"},
+				"namespace": map[string]any{"type": "string"},
+				"policy":    map[string]any{"type": "string"},
+				"phase":     map[string]any{"type": "string"},
+			},
+			"required": []string{"error", "runId", "runName"},
+		},
+		"MCPRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"jsonrpc": map[string]any{"type": "string", "const": "2.0"},
+				"id":      map[string]any{"type": []string{"string", "integer", "null"}},
+				"method":  map[string]any{"type": "string"},
+				"params":  map[string]any{"type": "object"},
+			},
+			"required": []string{"jsonrpc", "method"},
+		},
+		"MCPResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"jsonrpc": map[string]any{"type": "string", "const": "2.0"},
+				"id":      map[string]any{"type": []string{"string", "integer", "null"}},
+				"result":  map[string]any{"type": "object"},
+				"error": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"code":    map[string]any{"type": "integer"},
+						"message": map[string]any{"type": "string"},
+					},
+				},
+			},
+			"required": []string{"jsonrpc"},
+		},
+	}
+}
+
+func jsonResponse(description string, schema map[string]any) map[string]any {
+	return map[string]any{
+		"description": description,
+		"content": map[string]any{
+			"application/json": map[string]any{
+				"schema": schema,
+			},
+		},
+	}
+}
+
+func pathParam(name, description string) map[string]any {
+	return map[string]any{
+		"name":        name,
+		"in":          "path",
+		"required":    true,
+		"description": description,
+		"schema":      map[string]any{"type": "string"},
+	}
+}
+
+func queryParam(name, description, typ string) map[string]any {
+	return map[string]any{
+		"name":        name,
+		"in":          "query",
+		"required":    false,
+		"description": description,
+		"schema":      map[string]any{"type": typ},
+	}
+}
+
+// parseOpenAPI31Schema decodes raw JSON Schema and converts OpenAPI 3.0
+// "nullable: true" keywords into OpenAPI 3.1 / JSON Schema 2020-12 type unions.
+func parseOpenAPI31Schema(raw []byte) map[string]any {
+	var doc any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil
+	}
+	normalized, ok := normalizeNullableTo31(doc).(map[string]any)
+	if !ok {
+		return nil
+	}
+	return normalized
+}
+
+func normalizeNullableTo31(node any) any {
+	switch typed := node.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, v := range typed {
+			if k == "nullable" {
+				continue
+			}
+			out[k] = normalizeNullableTo31(v)
+		}
+		if nullable, ok := typed["nullable"].(bool); ok && nullable {
+			switch tv := out["type"].(type) {
+			case string:
+				if tv != "null" {
+					out["type"] = []any{tv, "null"}
+				}
+			case []any:
+				hasNull := false
+				for _, item := range tv {
+					if s, ok := item.(string); ok && s == "null" {
+						hasNull = true
+						break
+					}
+				}
+				if !hasNull {
+					out["type"] = append(tv, "null")
+				}
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, v := range typed {
+			out[i] = normalizeNullableTo31(v)
+		}
+		return out
+	default:
+		return node
+	}
+}
+
+func sanitizeIdentifier(name string) string {
+	var b strings.Builder
+	prevUnderscore := false
+	for _, c := range strings.ToLower(strings.TrimSpace(name)) {
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteRune(c)
+			prevUnderscore = false
+		} else if !prevUnderscore {
+			b.WriteByte('_')
+			prevUnderscore = true
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "policy"
+	}
+	return out
+}

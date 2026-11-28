@@ -21,11 +21,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/gitops/trigger"
 	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
 )
 
 const sseKeepaliveInterval = 15 * time.Second
+
+// RunCanceller cancels an active remediation run by its store run ID.
+type RunCanceller interface {
+	Cancel(runID string) bool
+}
 
 // ServerConfig configures the faber HTTP API, webhook and embedded GUI server.
 type ServerConfig struct {
@@ -33,6 +39,9 @@ type ServerConfig struct {
 	Version        string
 	Store          store.Store
 	K8sReader      client.Reader
+	K8sClient      client.Client
+	Canceller      RunCanceller
+	CEL            *trigger.CELEvaluator
 	Metrics        *observability.Metrics
 	WebhookHandler http.Handler
 	WebFS          fs.FS
@@ -67,6 +76,9 @@ type Server struct {
 	version        string
 	store          store.Store
 	k8sReader      client.Reader
+	k8sClient      client.Client
+	canceller      RunCanceller
+	cel            *trigger.CELEvaluator
 	metrics        *observability.Metrics
 	webhookHandler http.Handler
 	webFS          fs.FS
@@ -100,12 +112,27 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			return nil, fmt.Errorf("ui: load embedded web assets: %w", err)
 		}
 	}
+	reader := cfg.K8sReader
+	if reader == nil && cfg.K8sClient != nil {
+		reader = cfg.K8sClient
+	}
+	celEval := cfg.CEL
+	if celEval == nil {
+		var err error
+		celEval, err = trigger.NewCELEvaluator()
+		if err != nil {
+			return nil, fmt.Errorf("ui: init cel evaluator: %w", err)
+		}
+	}
 
 	s := &Server{
 		bindAddress:    addr,
 		version:        cfg.Version,
 		store:          cfg.Store,
-		k8sReader:      cfg.K8sReader,
+		k8sReader:      reader,
+		k8sClient:      cfg.K8sClient,
+		canceller:      cfg.Canceller,
+		cel:            celEval,
 		metrics:        cfg.Metrics,
 		webhookHandler: cfg.WebhookHandler,
 		webFS:          webFS,
@@ -158,11 +185,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	s.mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRun)
+	s.mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.handleCancelRun)
 	s.mux.HandleFunc("GET /api/v1/artifacts/{id}", s.handleGetArtifact)
 	s.mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
+	s.mux.HandleFunc("POST /api/v1/policies/{name}/runs", s.handleTriggerPolicyRun)
 	s.mux.HandleFunc("GET /api/v1/repositories", s.handleListRepositories)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEventsSSE)
 	s.mux.HandleFunc("/api/", s.handleAPINotFound)
+
+	s.mux.HandleFunc("POST /v1/invoke/{policy}", s.handleInvokePolicy)
+	s.mux.HandleFunc("/v1/", s.handleAPINotFound)
+
+	s.mux.HandleFunc("GET /openapi.json", s.handleOpenAPI)
+
+	s.mux.HandleFunc("POST /mcp", s.handleMCP)
+	s.mux.HandleFunc("/mcp", s.handleMCPMethodNotAllowed)
 
 	if s.webhookHandler != nil {
 		s.mux.Handle("/webhooks/", s.webhookHandler)

@@ -1,24 +1,34 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { formatRelativeTime, prettyJSON } from '../api';
 import type { PolicyView, RepositoryView } from '../types';
+import { CopyButton } from './Badges';
+import { PoliciesSkeleton } from './Skeletons';
 
 export function PoliciesBrowserView({
   policies,
   repositories,
   loading,
+  refreshing,
   error,
   onFilterRunsByPolicy,
+  onTriggerPolicy,
   onRefresh,
+  onCopied,
 }: {
   policies: PolicyView[];
   repositories: RepositoryView[];
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
   onFilterRunsByPolicy: (policyName: string) => void;
+  onTriggerPolicy: (policyName: string, namespace: string, dryRun: boolean) => void;
   onRefresh: () => void;
+  onCopied: (label: string) => void;
 }) {
   const [section, setSection] = useState<'policies' | 'repositories'>('policies');
   const [nsFilter, setNsFilter] = useState('');
+  const [showAPIExamples, setShowAPIExamples] = useState(false);
+  const [examplePolicyName, setExamplePolicyName] = useState('');
 
   const namespaces = Array.from(
     new Set([...policies.map((p) => p.namespace), ...repositories.map((r) => r.namespace)]),
@@ -31,12 +41,122 @@ export function PoliciesBrowserView({
     ? repositories.filter((r) => r.namespace === nsFilter)
     : repositories;
 
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://faber.janpuc.com';
+  const openAPIURL = `${origin}/openapi.json`;
+  const mcpURL = `${origin}/mcp`;
+
+  const activeExamplePolicy = useMemo(() => {
+    if (examplePolicyName) {
+      const found = visiblePolicies.find((p) => p.name === examplePolicyName);
+      if (found) return found;
+    }
+    return visiblePolicies[0] ?? policies[0] ?? null;
+  }, [examplePolicyName, visiblePolicies, policies]);
+
+  const curlExample = useMemo(() => {
+    const targetName = activeExamplePolicy?.name ?? 'ops-hygiene';
+    const ns = activeExamplePolicy?.namespace;
+    const bodyObj: Record<string, unknown> = {
+      dryRun: true,
+      input: {},
+    };
+    if (ns) bodyObj.namespace = ns;
+    return `curl -sS -X POST "${origin}/v1/invoke/${targetName}" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(bodyObj)}'`;
+  }, [activeExamplePolicy, origin]);
+
+  const mcpSnippet = useMemo(
+    () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            faber: {
+              type: 'streamable-http',
+              url: mcpURL,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    [mcpURL],
+  );
+
   return (
     <div className="stack-md">
+      <section className="panel api-access-bar">
+        <div className="api-access-row">
+          <div className="api-access-info">
+            <span className="badge badge-cyan mono">API &amp; MCP</span>
+            <a
+              href="/openapi.json"
+              target="_blank"
+              rel="noreferrer"
+              className="mono small api-link"
+            >
+              /openapi.json
+            </a>
+            <span className="muted xs mono api-url-chip">{mcpURL}</span>
+          </div>
+          <div className="row-actions">
+            <CopyButton text={mcpURL} label="Copy /mcp URL" onCopied={onCopied} />
+            <CopyButton text={openAPIURL} label="Copy OpenAPI URL" onCopied={onCopied} />
+            <button
+              type="button"
+              className={`btn btn-xs ${showAPIExamples ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setShowAPIExamples((v) => !v)}
+              aria-expanded={showAPIExamples}
+            >
+              {showAPIExamples ? 'Hide examples' : 'API & MCP examples'}
+            </button>
+          </div>
+        </div>
+
+        {showAPIExamples && (
+          <div className="api-examples-grid mt-sm">
+            <div className="spec-box stack-xs">
+              <div className="row-between wrap">
+                <h4>Sync invoke curl</h4>
+                <div className="row-actions">
+                  {visiblePolicies.length > 1 && (
+                    <select
+                      className="compact-select xs"
+                      aria-label="Example policy"
+                      value={activeExamplePolicy?.name ?? ''}
+                      onChange={(e) => setExamplePolicyName(e.target.value)}
+                    >
+                      {visiblePolicies.map((p) => (
+                        <option key={`${p.namespace}/${p.name}`} value={p.name}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <CopyButton text={curlExample} label="Copy curl" onCopied={onCopied} />
+                </div>
+              </div>
+              <pre className="code-block mono">{curlExample}</pre>
+            </div>
+
+            <div className="spec-box stack-xs">
+              <div className="row-between wrap">
+                <h4>Streamable HTTP MCP client config</h4>
+                <CopyButton text={mcpSnippet} label="Copy MCP config" onCopied={onCopied} />
+              </div>
+              <pre className="code-block mono">{mcpSnippet}</pre>
+            </div>
+          </div>
+        )}
+      </section>
+
       <div className="row-between wrap">
-        <div className="tabs-bar">
+        <div className="tabs-bar" role="tablist" aria-label="Cluster resources">
           <button
             type="button"
+            role="tab"
+            aria-selected={section === 'policies'}
             className={`tab-btn ${section === 'policies' ? 'active' : ''}`}
             onClick={() => setSection('policies')}
           >
@@ -44,6 +164,8 @@ export function PoliciesBrowserView({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={section === 'repositories'}
             className={`tab-btn ${section === 'repositories' ? 'active' : ''}`}
             onClick={() => setSection('repositories')}
           >
@@ -52,9 +174,11 @@ export function PoliciesBrowserView({
         </div>
 
         <div className="row-actions">
+          {refreshing && <span className="sync-pill mono xs">Syncing</span>}
           {namespaces.length > 0 && (
             <select
               className="compact-select"
+              aria-label="Filter by namespace"
               value={nsFilter}
               onChange={(e) => setNsFilter(e.target.value)}
             >
@@ -79,7 +203,7 @@ export function PoliciesBrowserView({
       )}
 
       {loading && policies.length === 0 && repositories.length === 0 ? (
-        <div className="panel empty-state">Loading cluster policies and repositories</div>
+        <PoliciesSkeleton />
       ) : section === 'policies' ? (
         visiblePolicies.length === 0 ? (
           <div className="panel empty-state">No MaintenancePolicy resources found.</div>
@@ -88,7 +212,7 @@ export function PoliciesBrowserView({
             {visiblePolicies.map((p) => (
               <article key={`${p.namespace}/${p.name}`} className="panel stack-md">
                 <div className="detail-head">
-                  <div>
+                  <div className="min-w-0">
                     <div className="detail-title-row">
                       <h3 className="mono">
                         {p.namespace}/{p.name}
@@ -102,22 +226,44 @@ export function PoliciesBrowserView({
                       ) : (
                         <span className="badge badge-slate">Tier 0 read-only</span>
                       )}
+                      {p.spec.model.verifier && (
+                        <span className="badge badge-violet mono">
+                          verifier: {p.spec.model.verifier}
+                        </span>
+                      )}
                     </div>
-                    <div className="muted small mono">
+                    <div className="muted small mono wrap-text">
                       repository: {p.spec.repositoryRef.name} | primary model: {p.spec.model.primary}
                       {p.spec.model.fallback ? ` | fallback: ${p.spec.model.fallback}` : ''}
+                      {p.spec.model.verifier ? ` | verifier: ${p.spec.model.verifier}` : ''}
                       {p.status.lastRunTime
                         ? ` | last run ${formatRelativeTime(p.status.lastRunTime)}`
                         : ''}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-xs"
-                    onClick={() => onFilterRunsByPolicy(p.name)}
-                  >
-                    View runs
-                  </button>
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      onClick={() => onTriggerPolicy(p.name, p.namespace, false)}
+                    >
+                      Run Policy
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs"
+                      onClick={() => onTriggerPolicy(p.name, p.namespace, true)}
+                    >
+                      Dry Run
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs"
+                      onClick={() => onFilterRunsByPolicy(p.name)}
+                    >
+                      View runs
+                    </button>
+                  </div>
                 </div>
 
                 <div className="spec-grid">
@@ -144,7 +290,7 @@ export function PoliciesBrowserView({
                   <div className="spec-box">
                     <h4>Triggers</h4>
                     {!p.spec.triggers || p.spec.triggers.length === 0 ? (
-                      <div className="muted small">Manual RemediationRun CR only.</div>
+                      <div className="muted small">Manual, GUI, sync API or MCP runs only.</div>
                     ) : (
                       <ul className="clean-list mono small">
                         {p.spec.triggers.map((t, i) => (
@@ -236,8 +382,20 @@ export function PoliciesBrowserView({
                         </div>
                       )}
                       {(p.spec.routes ?? []).map((r) => (
-                        <div key={r.name} className="mono muted xs">
-                          route {r.name}: {r.when} -&gt; {r.action}
+                        <div key={r.name} className="route-row">
+                          <div className="mono muted xs">
+                            route {r.name}: {r.when} -&gt; {r.action}
+                          </div>
+                          {(r.draft || (r.labels && r.labels.length > 0)) && (
+                            <div className="chip-row mt-xs">
+                              {r.draft && <span className="badge badge-amber mono">draft</span>}
+                              {(r.labels ?? []).map((lbl) => (
+                                <span key={lbl} className="badge badge-indigo mono">
+                                  {lbl}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -247,19 +405,40 @@ export function PoliciesBrowserView({
                 <details className="expander">
                   <summary>System prompt and schemas</summary>
                   <div className="stack-sm mt-sm">
-                    <div>
-                      <span className="metric-key">System prompt</span>
+                    <div className="stack-xs">
+                      <div className="row-between">
+                        <span className="metric-key">System prompt</span>
+                        <CopyButton
+                          text={p.spec.systemPrompt}
+                          label="Copy prompt"
+                          onCopied={onCopied}
+                        />
+                      </div>
                       <pre className="code-block mono">{p.spec.systemPrompt}</pre>
                     </div>
                     {p.spec.outputSchema !== undefined && (
-                      <div>
-                        <span className="metric-key">Output JSON Schema</span>
+                      <div className="stack-xs">
+                        <div className="row-between">
+                          <span className="metric-key">Output JSON Schema</span>
+                          <CopyButton
+                            text={prettyJSON(p.spec.outputSchema)}
+                            label="Copy schema"
+                            onCopied={onCopied}
+                          />
+                        </div>
                         <pre className="code-block mono">{prettyJSON(p.spec.outputSchema)}</pre>
                       </div>
                     )}
                     {p.spec.inputSchema !== undefined && (
-                      <div>
-                        <span className="metric-key">Input JSON Schema</span>
+                      <div className="stack-xs">
+                        <div className="row-between">
+                          <span className="metric-key">Input JSON Schema</span>
+                          <CopyButton
+                            text={prettyJSON(p.spec.inputSchema)}
+                            label="Copy schema"
+                            onCopied={onCopied}
+                          />
+                        </div>
                         <pre className="code-block mono">{prettyJSON(p.spec.inputSchema)}</pre>
                       </div>
                     )}
@@ -288,7 +467,7 @@ export function PoliciesBrowserView({
                       {r.spec.github.owner}/{r.spec.github.repo}
                     </span>
                   </div>
-                  <div className="muted small mono">
+                  <div className="muted small mono wrap-text">
                     base: {r.spec.github.defaultBranch || 'main'} | branchPrefix:{' '}
                     {r.spec.github.branchPrefix || 'agent/'} | appId: {r.spec.github.appId} |
                     installationId: {r.spec.github.installationId} | secretRef:{' '}
@@ -368,7 +547,16 @@ export function PoliciesBrowserView({
               )}
 
               <div className="stack-xs">
-                <h4>Curated repository standards (Layer 1 cached prefix)</h4>
+                <div className="row-between">
+                  <h4>Curated repository standards (Layer 1 cached prefix)</h4>
+                  {r.spec.context?.inline && (
+                    <CopyButton
+                      text={r.spec.context.inline}
+                      label="Copy standards"
+                      onCopied={onCopied}
+                    />
+                  )}
+                </div>
                 {r.spec.context?.inline ? (
                   <pre className="code-block mono">{r.spec.context.inline}</pre>
                 ) : r.spec.context?.configMapRef ? (

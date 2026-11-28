@@ -1,4 +1,5 @@
 import type {
+  CancelRunResponse,
   HealthResponse,
   ListResponse,
   OverviewStats,
@@ -6,6 +7,8 @@ import type {
   RepositoryView,
   RunDetailResponse,
   RunListResponse,
+  TriggerRunRequest,
+  TriggerRunResponse,
 } from './types';
 
 export class APIError extends Error {
@@ -101,6 +104,87 @@ export function fetchRepositories(
 ): Promise<ListResponse<RepositoryView>> {
   const qs = namespace ? `?namespace=${encodeURIComponent(namespace)}` : '';
   return fetchJSON<ListResponse<RepositoryView>>(`/api/v1/repositories${qs}`, signal);
+}
+
+async function postJSON<T>(url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) {
+        msg = data.error;
+      }
+    } catch {
+      // keep default HTTP status message
+    }
+    throw new APIError(res.status, msg);
+  }
+  return (await res.json()) as T;
+}
+
+export function triggerPolicyRun(
+  policyName: string,
+  req: TriggerRunRequest,
+  signal?: AbortSignal,
+): Promise<TriggerRunResponse> {
+  return postJSON<TriggerRunResponse>(
+    `/api/v1/policies/${encodeURIComponent(policyName)}/runs`,
+    req,
+    signal,
+  );
+}
+
+export function cancelRun(runId: string, signal?: AbortSignal): Promise<CancelRunResponse> {
+  return postJSON<CancelRunResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/cancel`,
+    undefined,
+    signal,
+  );
+}
+
+export function isActivePhase(phase?: string): boolean {
+  const normalized = (phase ?? '').toLowerCase();
+  return (
+    normalized === 'pending' ||
+    normalized === 'settling' ||
+    normalized === 'running' ||
+    normalized === 'verifying' ||
+    normalized === 'waitingapproval'
+  );
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to textarea copy fallback
+  }
+  try {
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.setAttribute('readonly', 'true');
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export function formatUSD(amount: number): string {

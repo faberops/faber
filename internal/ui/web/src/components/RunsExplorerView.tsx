@@ -3,10 +3,13 @@ import {
   formatDuration,
   formatRelativeTime,
   formatUSD,
+  isActivePhase,
   type RunQuery,
 } from '../api';
 import type { Run } from '../types';
 import { PhasePill, PRBadge, TierBadge } from './Badges';
+import { CancelRunControl } from './CancelRunControl';
+import { RunsTableSkeleton } from './Skeletons';
 
 const PHASES = [
   '',
@@ -34,6 +37,7 @@ export function RunsExplorerView({
   knownPolicies,
   filter,
   loading,
+  refreshing,
   error,
   autoRefresh,
   onToggleAutoRefresh,
@@ -41,11 +45,13 @@ export function RunsExplorerView({
   onResetFilter,
   onRefresh,
   onSelectRun,
+  onCancelRun,
 }: {
   runs: Run[];
   knownPolicies: string[];
   filter: RunQuery;
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
   autoRefresh: boolean;
   onToggleAutoRefresh: () => void;
@@ -53,13 +59,19 @@ export function RunsExplorerView({
   onResetFilter: () => void;
   onRefresh: () => void;
   onSelectRun: (runId: string) => void;
+  onCancelRun: (runId: string) => Promise<void>;
 }) {
+  const hasActiveRun = runs.some((r) => isActivePhase(r.phase));
+
   return (
     <div className="stack-md">
       <section className="panel">
         <div className="panel-head">
           <div>
-            <h2>Runs explorer</h2>
+            <div className="row-actions">
+              <h2>Runs explorer</h2>
+              {refreshing && <span className="sync-pill mono xs">Syncing</span>}
+            </div>
             <p className="muted small">Filter stored RemediationRun executions with live SSE refresh.</p>
           </div>
           <div className="row-actions">
@@ -161,7 +173,7 @@ export function RunsExplorerView({
 
         <div className="filter-footer">
           <span className="muted small mono">
-            {loading ? 'Loading runs' : `${runs.length} run(s) matched`}
+            {loading && runs.length === 0 ? 'Loading runs' : `${runs.length} run(s) matched`}
           </span>
           <button type="button" className="btn btn-ghost btn-xs" onClick={onResetFilter}>
             Reset filters
@@ -175,74 +187,85 @@ export function RunsExplorerView({
         </div>
       )}
 
-      <section className="panel">
-        {runs.length === 0 ? (
-          <div className="empty-state">
-            {loading ? 'Fetching runs' : 'No runs match the active filters.'}
-          </div>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Run</th>
-                  <th>Policy / Repo</th>
-                  <th>Phase</th>
-                  <th>Tier</th>
-                  <th>Steps</th>
-                  <th>Cache</th>
-                  <th>Cost</th>
-                  <th>PR</th>
-                  <th>Duration</th>
-                  <th>Started</th>
-                </tr>
-              </thead>
-              <tbody>
-                {runs.map((run) => (
-                  <tr
-                    key={run.id}
-                    className="clickable-row"
-                    onClick={() => onSelectRun(run.id)}
-                  >
-                    <td className="mono strong-cell">
-                      <div>
-                        {run.name}
-                        {run.dryRun && <span className="badge badge-amber ml-xs">dryRun</span>}
-                      </div>
-                      <div className="muted xs">
-                        {run.dedupeKey || run.id}
-                      </div>
-                    </td>
-                    <td className="mono">
-                      <div>{run.policyName}</div>
-                      <div className="muted xs">{run.repoName}</div>
-                    </td>
-                    <td>
-                      <PhasePill phase={run.phase} />
-                    </td>
-                    <td>
-                      <TierBadge tier={run.tier} />
-                    </td>
-                    <td className="mono">{run.steps}</td>
-                    <td className="mono">{computeCachePct(run.inputTokens, run.cachedTokens)}</td>
-                    <td className="mono">{formatUSD(run.costUsd)}</td>
-                    <td>
-                      <PRBadge
-                        prNumber={run.prNumber}
-                        prUrl={run.prUrl}
-                        prState={run.prState}
-                        prVerified={run.prVerified}
-                      />
-                    </td>
-                    <td className="mono">{formatDuration(run.startedAt, run.finishedAt)}</td>
-                    <td className="muted">{formatRelativeTime(run.startedAt)}</td>
+      {loading && runs.length === 0 ? (
+        <RunsTableSkeleton />
+      ) : (
+        <section className="panel">
+          {runs.length === 0 ? (
+            <div className="empty-state">No runs match the active filters.</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Run</th>
+                    <th>Policy / Repo</th>
+                    <th>Phase</th>
+                    <th>Tier</th>
+                    <th>Steps</th>
+                    <th>Cache</th>
+                    <th>Cost</th>
+                    <th>PR</th>
+                    <th>Duration</th>
+                    <th>Started</th>
+                    {hasActiveRun && <th>Actions</th>}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+                </thead>
+                <tbody>
+                  {runs.map((run) => (
+                    <tr
+                      key={run.id}
+                      className="clickable-row"
+                      onClick={() => onSelectRun(run.id)}
+                    >
+                      <td className="mono strong-cell">
+                        <div>
+                          {run.name}
+                          {run.dryRun && <span className="badge badge-amber ml-xs">dryRun</span>}
+                        </div>
+                        <div className="muted xs">{run.dedupeKey || run.id}</div>
+                      </td>
+                      <td className="mono">
+                        <div>{run.policyName}</div>
+                        <div className="muted xs">{run.repoName}</div>
+                      </td>
+                      <td>
+                        <PhasePill phase={run.phase} />
+                      </td>
+                      <td>
+                        <TierBadge tier={run.tier} />
+                      </td>
+                      <td className="mono">{run.steps}</td>
+                      <td className="mono">{computeCachePct(run.inputTokens, run.cachedTokens)}</td>
+                      <td className="mono">{formatUSD(run.costUsd)}</td>
+                      <td>
+                        <PRBadge
+                          prNumber={run.prNumber}
+                          prUrl={run.prUrl}
+                          prState={run.prState}
+                          prVerified={run.prVerified}
+                        />
+                      </td>
+                      <td className="mono">{formatDuration(run.startedAt, run.finishedAt)}</td>
+                      <td className="muted">{formatRelativeTime(run.startedAt)}</td>
+                      {hasActiveRun && (
+                        <td>
+                          <CancelRunControl
+                            runId={run.id}
+                            phase={run.phase}
+                            compact
+                            onCancel={onCancelRun}
+                          />
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

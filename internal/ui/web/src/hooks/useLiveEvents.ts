@@ -10,12 +10,18 @@ export interface LiveEventState {
 }
 
 const KNOWN_EVENTS = [
+  'run.created',
   'run.started',
   'run.step',
+  'run.verifying',
+  'verifier.completed',
   'run.completed',
   'run.failed',
+  'run.cancelled',
+  'run.skipped',
   'run.updated',
   'pr.synced',
+  'pr.state_changed',
   'route.executed',
 ];
 

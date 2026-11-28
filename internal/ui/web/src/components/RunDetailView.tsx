@@ -12,7 +12,9 @@ import {
 } from '../api';
 import type { ArtifactMeta, RunDetailResponse, RunStep } from '../types';
 import { CopyButton, PhasePill, PRBadge, StepKindBadge, TierBadge } from './Badges';
+import { CancelRunControl } from './CancelRunControl';
 import { DiffViewer } from './DiffViewer';
+import { RunDetailSkeleton } from './Skeletons';
 
 type DetailTab = 'timeline' | 'diff' | 'validation' | 'io';
 
@@ -23,18 +25,52 @@ interface LoadedArtifact {
   error?: string;
 }
 
+interface ParsedVerifierPayload {
+  approved: boolean;
+  summary: string;
+  issues: string[];
+}
+
+function parseVerifierPayload(raw?: string): ParsedVerifierPayload | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      approved?: unknown;
+      summary?: unknown;
+      issues?: unknown;
+    };
+    if (typeof parsed.approved !== 'boolean') return null;
+    const issues = Array.isArray(parsed.issues)
+      ? parsed.issues.filter((i): i is string => typeof i === 'string' && i.trim().length > 0)
+      : [];
+    return {
+      approved: parsed.approved,
+      summary: typeof parsed.summary === 'string' ? parsed.summary : '',
+      issues,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function RunDetailView({
   detail,
   loading,
+  refreshing,
   error,
   onBack,
   onRefresh,
+  onCancelRun,
+  onCopied,
 }: {
   detail: RunDetailResponse | null;
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
   onBack: () => void;
   onRefresh: () => void;
+  onCancelRun: (runId: string) => Promise<void>;
+  onCopied: (label: string) => void;
 }) {
   const [tab, setTab] = useState<DetailTab>('timeline');
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
@@ -104,6 +140,22 @@ export function RunDetailView({
     }
   }, [tab, activeValidationId, loadArtifact]);
 
+  // Auto-expand verifier steps so verdicts are immediately scannable.
+  useEffect(() => {
+    if (!detail?.steps) return;
+    setExpandedSteps((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const s of detail.steps) {
+        if (s.kind === 'verifier' && next[s.id] === undefined) {
+          next[s.id] = true;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [detail?.steps]);
+
   const toggleStep = (step: RunStep) => {
     setExpandedSteps((prev) => ({
       ...prev,
@@ -112,7 +164,7 @@ export function RunDetailView({
   };
 
   if (loading && !detail) {
-    return <div className="panel empty-state">Loading remediation run</div>;
+    return <RunDetailSkeleton />;
   }
 
   if (error && !detail) {
@@ -143,28 +195,46 @@ export function RunDetailView({
         <button type="button" className="btn btn-ghost btn-xs" onClick={onBack}>
           Back to runs
         </button>
-        <button type="button" className="btn btn-ghost btn-xs" onClick={onRefresh}>
-          Refresh
-        </button>
+        <div className="row-actions">
+          {refreshing && <span className="sync-pill mono xs">Syncing</span>}
+          <CancelRunControl runId={run.id} phase={run.phase} onCancel={onCancelRun} />
+          <button type="button" className="btn btn-ghost btn-xs" onClick={onRefresh}>
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {error && (
+        <div className="error-banner compact">
+          <span>Refresh warning: {error}</span>
+        </div>
+      )}
 
       <section className="panel stack-md">
         <div className="detail-head">
-          <div>
+          <div className="stack-xs min-w-0">
             <div className="detail-title-row">
               <h2 className="mono">{run.name}</h2>
               <PhasePill phase={run.phase} />
               <TierBadge tier={run.tier} />
               {run.dryRun && <span className="badge badge-amber">dryRun</span>}
             </div>
-            <div className="muted small mono">
+            <div className="muted small mono wrap-text">
               {run.namespace}/{run.name} | policy: {run.policyName} | repo: {run.repoName}
               {run.dedupeKey ? ` | dedupeKey: ${run.dedupeKey}` : ''}
               {run.triggerSource ? ` | trigger: ${run.triggerSource}` : ''}
             </div>
+            <div className="copy-meta-row">
+              <span className="muted xs mono">runId: {run.id}</span>
+              <CopyButton text={run.id} label="Copy ID" onCopied={onCopied} />
+            </div>
           </div>
-          <div className="pr-detail-box">
-            <div className="metric-key">Pull request</div>
+
+          <div className="pr-detail-box stack-xs">
+            <div className="row-between">
+              <span className="metric-key">Pull request</span>
+              {run.prUrl && <CopyButton text={run.prUrl} label="Copy URL" onCopied={onCopied} />}
+            </div>
             <PRBadge
               prNumber={run.prNumber}
               prUrl={run.prUrl}
@@ -172,9 +242,15 @@ export function RunDetailView({
               prVerified={run.prVerified}
             />
             {run.prBranch && (
-              <div className="muted xs mono">
-                {run.prBranch}
-                {run.prCommitSha ? ` @ ${run.prCommitSha.slice(0, 8)}` : ''}
+              <div className="copy-meta-row">
+                <span className="muted xs mono">{run.prBranch}</span>
+                <CopyButton text={run.prBranch} label="Copy branch" onCopied={onCopied} />
+              </div>
+            )}
+            {run.prCommitSha && (
+              <div className="copy-meta-row">
+                <span className="muted xs mono">commit {run.prCommitSha.slice(0, 10)}</span>
+                <CopyButton text={run.prCommitSha} label="Copy SHA" onCopied={onCopied} />
               </div>
             )}
           </div>
@@ -182,9 +258,15 @@ export function RunDetailView({
 
         <div className="summary-strip">
           <div>
-            <span className="metric-key">Model</span>
+            <span className="metric-key">Primary model</span>
             <span className="metric-val mono">{run.modelPrimary || 'n/a'}</span>
           </div>
+          {run.modelVerifier && (
+            <div>
+              <span className="metric-key">Verifier model</span>
+              <span className="metric-val mono">{run.modelVerifier}</span>
+            </div>
+          )}
           <div>
             <span className="metric-key">Steps</span>
             <span className="metric-val mono">{run.steps}</span>
@@ -222,7 +304,10 @@ export function RunDetailView({
 
         {run.error && (
           <div className="error-banner compact">
-            <strong>Run error</strong>
+            <div className="row-between">
+              <strong>{run.phase === 'Cancelled' ? 'Cancellation note' : 'Run error'}</strong>
+              <CopyButton text={run.error} label="Copy error" onCopied={onCopied} />
+            </div>
             <pre className="code-block compact mono">{run.error}</pre>
           </div>
         )}
@@ -237,7 +322,9 @@ export function RunDetailView({
                   silently.
                 </p>
               </div>
-              {run.suggestedRule && <CopyButton text={run.suggestedRule} label="Copy rule" />}
+              {run.suggestedRule && (
+                <CopyButton text={run.suggestedRule} label="Copy rule" onCopied={onCopied} />
+              )}
             </div>
             {run.suggestedRule && (
               <pre className="code-block mono">{run.suggestedRule}</pre>
@@ -252,9 +339,11 @@ export function RunDetailView({
         )}
       </section>
 
-      <div className="tabs-bar">
+      <div className="tabs-bar" role="tablist" aria-label="Run inspection tabs">
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'timeline'}
           className={`tab-btn ${tab === 'timeline' ? 'active' : ''}`}
           onClick={() => setTab('timeline')}
         >
@@ -262,6 +351,8 @@ export function RunDetailView({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'diff'}
           className={`tab-btn ${tab === 'diff' ? 'active' : ''}`}
           onClick={() => setTab('diff')}
         >
@@ -269,6 +360,8 @@ export function RunDetailView({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'validation'}
           className={`tab-btn ${tab === 'validation' ? 'active' : ''}`}
           onClick={() => setTab('validation')}
         >
@@ -276,32 +369,56 @@ export function RunDetailView({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'io'}
           className={`tab-btn ${tab === 'io' ? 'active' : ''}`}
           onClick={() => setTab('io')}
         >
-          Input / Output & artifacts ({artifacts.length})
+          Input / Output &amp; artifacts ({artifacts.length})
         </button>
       </div>
 
       {tab === 'timeline' && (
         <section className="panel stack-sm">
           {steps.length === 0 ? (
-            <div className="empty-state">No execution steps recorded for this run.</div>
+            <div className="empty-state">No execution steps recorded for this run yet.</div>
           ) : (
             <div className="timeline">
               {steps.map((step) => {
                 const isOpen = !!expandedSteps[step.id];
                 const blobState = step.rawBlobId ? artifactsCache[step.rawBlobId] : undefined;
+                const verifier =
+                  step.kind === 'verifier' ? parseVerifierPayload(step.payloadJson) : null;
+
                 return (
-                  <div key={step.id} className="step-item">
+                  <div
+                    key={step.id}
+                    className={`step-item ${
+                      verifier
+                        ? verifier.approved
+                          ? 'step-item-verifier-ok'
+                          : 'step-item-verifier-reject'
+                        : ''
+                    }`}
+                  >
                     <button
                       type="button"
                       className="step-summary"
+                      aria-expanded={isOpen}
                       onClick={() => toggleStep(step)}
                     >
                       <span className="step-seq mono">#{step.seq}</span>
                       <StepKindBadge kind={step.kind} />
                       <span className="step-name mono">{step.name || step.model || step.kind}</span>
+                      {verifier && (
+                        <span
+                          className={`pill pill-sm ${
+                            verifier.approved ? 'pill-emerald' : 'pill-rose'
+                          }`}
+                        >
+                          {verifier.approved ? 'Approved' : 'Rejected'}
+                        </span>
+                      )}
                       {step.truncated && <span className="badge badge-amber">truncated</span>}
                       {step.rawBlobId && <span className="badge badge-cyan">artifact</span>}
                       <span className="step-meta mono">
@@ -315,14 +432,67 @@ export function RunDetailView({
 
                     {isOpen && (
                       <div className="step-body stack-sm">
-                        <div className="muted xs mono">
-                          Recorded at {formatTimestamp(step.createdAt)}
-                          {step.model ? ` | model: ${step.model}` : ''}
-                          {step.rawBlobId ? ` | artifact: ${step.rawBlobId}` : ''}
+                        <div className="row-between wrap">
+                          <div className="muted xs mono">
+                            Recorded at {formatTimestamp(step.createdAt)}
+                            {step.model ? ` | model: ${step.model}` : ''}
+                            {step.rawBlobId ? ` | artifact: ${step.rawBlobId}` : ''}
+                          </div>
+                          {step.payloadJson && (
+                            <CopyButton
+                              text={prettyJSON(step.payloadJson)}
+                              label="Copy JSON"
+                              onCopied={onCopied}
+                            />
+                          )}
                         </div>
 
-                        {step.payloadJson && (
-                          <pre className="code-block mono">{prettyJSON(step.payloadJson)}</pre>
+                        {verifier ? (
+                          <div className="verifier-card stack-sm">
+                            <div className="row-between wrap">
+                              <div className="row-actions">
+                                <span
+                                  className={`pill ${
+                                    verifier.approved ? 'pill-emerald' : 'pill-rose'
+                                  }`}
+                                >
+                                  {verifier.approved
+                                    ? 'Verifier Approved'
+                                    : 'Verifier Rejected'}
+                                </span>
+                                {(step.model || run.modelVerifier) && (
+                                  <span className="badge badge-violet mono">
+                                    {step.model || run.modelVerifier}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            {verifier.summary && (
+                              <p className="verifier-summary">{verifier.summary}</p>
+                            )}
+                            {verifier.issues.length > 0 && (
+                              <div className="stack-xs">
+                                <span className="metric-key text-rose">Blocking issues</span>
+                                <ul className="verifier-issues">
+                                  {verifier.issues.map((issue, idx) => (
+                                    <li key={idx}>{issue}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                            {step.payloadJson && (
+                              <details className="expander">
+                                <summary>Raw verifier payload</summary>
+                                <pre className="code-block mono mt-xs">
+                                  {prettyJSON(step.payloadJson)}
+                                </pre>
+                              </details>
+                            )}
+                          </div>
+                        ) : (
+                          step.payloadJson && (
+                            <pre className="code-block mono">{prettyJSON(step.payloadJson)}</pre>
+                          )
                         )}
 
                         {step.rawBlobId && (
@@ -356,7 +526,11 @@ export function RunDetailView({
                                   <span className="muted xs mono">
                                     Full artifact ({blobState.contentType})
                                   </span>
-                                  <CopyButton text={blobState.text} label="Copy raw" />
+                                  <CopyButton
+                                    text={blobState.text}
+                                    label="Copy raw"
+                                    onCopied={onCopied}
+                                  />
                                 </div>
                                 <pre className="code-block log-block mono">{blobState.text}</pre>
                               </div>
@@ -396,7 +570,11 @@ export function RunDetailView({
               {activeDiff?.loading && <div className="empty-state">Loading unified diff</div>}
               {activeDiff?.error && <div className="error-banner compact">{activeDiff.error}</div>}
               {activeDiff?.text !== undefined && (
-                <DiffViewer diffText={activeDiff.text} artifactId={activeDiffId} />
+                <DiffViewer
+                  diffText={activeDiff.text}
+                  artifactId={activeDiffId}
+                  onCopied={onCopied}
+                />
               )}
             </>
           )}
@@ -409,7 +587,7 @@ export function RunDetailView({
             <div className="empty-state">No validation_log artifact was recorded for this run.</div>
           ) : (
             <>
-              <div className="row-between">
+              <div className="row-between wrap">
                 <div className="chip-row">
                   {validationArtifacts.map((art, i) => (
                     <button
@@ -426,7 +604,11 @@ export function RunDetailView({
                 </div>
                 <div className="row-actions">
                   {activeValidation?.text && (
-                    <CopyButton text={activeValidation.text} label="Copy log" />
+                    <CopyButton
+                      text={activeValidation.text}
+                      label="Copy log"
+                      onCopied={onCopied}
+                    />
                   )}
                   {activeValidationId && (
                     <a
@@ -458,7 +640,13 @@ export function RunDetailView({
             <section className="panel stack-xs">
               <div className="panel-head">
                 <h3>Structured input</h3>
-                {run.inputJson && <CopyButton text={prettyJSON(run.inputJson)} />}
+                {run.inputJson && (
+                  <CopyButton
+                    text={prettyJSON(run.inputJson)}
+                    label="Copy input"
+                    onCopied={onCopied}
+                  />
+                )}
               </div>
               {run.inputJson ? (
                 <pre className="code-block mono">{prettyJSON(run.inputJson)}</pre>
@@ -470,7 +658,13 @@ export function RunDetailView({
             <section className="panel stack-xs">
               <div className="panel-head">
                 <h3>Structured output</h3>
-                {run.outputJson && <CopyButton text={prettyJSON(run.outputJson)} />}
+                {run.outputJson && (
+                  <CopyButton
+                    text={prettyJSON(run.outputJson)}
+                    label="Copy output"
+                    onCopied={onCopied}
+                  />
+                )}
               </div>
               {run.outputJson ? (
                 <pre className="code-block mono">{prettyJSON(run.outputJson)}</pre>
@@ -542,7 +736,11 @@ export function RunDetailView({
                 <div className="row-between">
                   <span className="mono small">Artifact {inspectedArtifactId}</span>
                   {artifactsCache[inspectedArtifactId].text && (
-                    <CopyButton text={artifactsCache[inspectedArtifactId].text!} />
+                    <CopyButton
+                      text={artifactsCache[inspectedArtifactId].text!}
+                      label="Copy artifact"
+                      onCopied={onCopied}
+                    />
                   )}
                 </div>
                 {artifactsCache[inspectedArtifactId].loading && (
