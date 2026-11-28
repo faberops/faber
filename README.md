@@ -47,7 +47,7 @@ Install `faber` directly from the signed GHCR OCI chart:
 
 ```bash
 helm install faber oci://ghcr.io/janpuc/charts/faber \
-  --version 0.4.0 \
+  --version 0.5.0 \
   --namespace faber \
   --create-namespace
 ```
@@ -92,7 +92,7 @@ Any `MaintenancePolicy` route can set `requireApproval: true` with an optional `
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
-  --version 0.4.0 \
+  --version 0.5.0 \
   --namespace faber \
   --set replicaCount=2 \
   --set store.driver=postgres \
@@ -108,6 +108,34 @@ Plaintext PostgreSQL DSNs are intentionally disallowed in `values.yaml` and enfo
 - **Notification sinks**: Dispatch structured alerts with deep links (`--public-url`, default `https://faber.janpuc.com`) to Matrix, generic HMAC/Bearer webhooks, Slack, Discord and Apprise sinks for `Notify` routes, `WaitingApproval` pauses, circuit-breaker trips and failures.
 - **PR review feedback & stale PR cleanup**: Opt-in `spec.policy.respondToPRFeedback` ingests `CHANGES_REQUESTED` reviews and inline comments on open `agent/*` PRs into bounded follow-up runs, and `spec.policy.closeStalePRs` closes open `agent/*` PRs automatically when a later non-dry run confirms `noop` with zero diff.
 - **Offline eval & model benchmarks (`cmd/faber-eval`)**: Replay recorded YAML/JSON incident fixtures offline through the real engine runner, governors, context assembler, CEL router and hard diff gates via `make eval` (or `go run ./cmd/faber-eval --fixtures test/eval/fixtures --json`), with optional `--live-endpoint` and `--model` flags for live A/B benchmarking against LiteLLM.
+
+## Operator CLI (`faberctl`)
+
+`faberctl` is a zero-dependency static Go CLI for inspecting fleet status, streaming live SSE runs, reviewing diffs, triggering policies and acting on `WaitingApproval` checkpoints from the terminal.
+
+Install a prebuilt static binary from GitHub Releases (Linux and macOS, `amd64` and `arm64`, with `SHA256SUMS`), or build from source:
+
+```bash
+go install github.com/janpuc/faber/cmd/faberctl@v0.5.0
+```
+
+Configure the target server with `--server` (or `FABER_SERVER`, defaulting to `https://faber.janpuc.com`), optional Bearer auth with `--token` (or `FABER_TOKEN`), `--timeout` (default `30s`) and `--json` for machine-readable output:
+
+```bash
+faberctl version
+faberctl overview
+faberctl runs list --policy ops-hygiene --phase WaitingApproval --limit 20
+faberctl runs get <run-id>
+faberctl runs diff <run-id>
+faberctl runs watch <run-id>
+faberctl runs trigger ops-hygiene --dry-run --input '{"target":"silences"}'
+faberctl runs trigger alert-triage --sync --input-file alert.json
+faberctl runs approve <run-id> --actor jan --comment "verified diff"
+faberctl runs reject <run-id> --actor jan --comment "scope too wide"
+faberctl runs cancel <run-id>
+faberctl policies list --namespace faber
+faberctl repos list --namespace faber
+```
 
 ## Security Invariants
 

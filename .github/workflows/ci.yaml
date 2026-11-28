@@ -41,6 +41,9 @@ jobs:
       - name: Run tests with race detector
         run: go test -race -count=1 ./...
 
+      - name: Run offline eval golden fixtures
+        run: make eval
+
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
@@ -98,6 +101,9 @@ jobs:
 
       - name: Lint Helm chart
         run: helm lint charts/faber --strict
+
+      - name: Verify sandbox schemas and shell scripts
+        run: make check-sandbox-schemas
 
       - name: Template Helm chart (default SQLite and PostgreSQL HA)
         run: |

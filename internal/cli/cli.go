@@ -1,0 +1,797 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+const defaultSyncInvokeTimeout = 6 * time.Minute
+
+// Options configures a single CLI invocation.
+type Options struct {
+	Version    string
+	Stdout     io.Writer
+	Stderr     io.Writer
+	EnvLookup  func(string) (string, bool)
+	HTTPClient *http.Client
+}
+
+type globalConfig struct {
+	server     string
+	token      string
+	jsonOutput bool
+	timeout    time.Duration
+	timeoutSet bool
+}
+
+// Run parses arguments and executes one faberctl command.
+func Run(ctx context.Context, args []string, opts Options) error {
+	if opts.Stdout == nil {
+		opts.Stdout = os.Stdout
+	}
+	if opts.Stderr == nil {
+		opts.Stderr = os.Stderr
+	}
+	if opts.EnvLookup == nil {
+		opts.EnvLookup = os.LookupEnv
+	}
+	if strings.TrimSpace(opts.Version) == "" {
+		opts.Version = "dev"
+	}
+
+	gcfg := globalConfig{
+		server:  envOrDefault(opts.EnvLookup, "FABER_SERVER", DefaultServerURL),
+		token:   envOrDefault(opts.EnvLookup, "FABER_TOKEN", ""),
+		timeout: DefaultTimeout,
+	}
+
+	topFS := flag.NewFlagSet("faberctl", flag.ContinueOnError)
+	topFS.SetOutput(opts.Stderr)
+	registerGlobalFlags(topFS, &gcfg)
+	topFS.Usage = func() {
+		printRootUsage(opts.Stderr)
+	}
+
+	if err := topFS.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(topFS, &gcfg)
+
+	rest := topFS.Args()
+	if len(rest) == 0 {
+		printRootUsage(opts.Stderr)
+		return errors.New("subcommand is required")
+	}
+
+	subcmd := rest[0]
+	subArgs := rest[1:]
+
+	switch subcmd {
+	case "help":
+		printRootUsage(opts.Stdout)
+		return nil
+	case "version":
+		return runVersion(ctx, subArgs, &gcfg, opts)
+	case "overview":
+		return runOverview(ctx, subArgs, &gcfg, opts)
+	case "runs":
+		return runRuns(ctx, subArgs, &gcfg, opts)
+	case "policies":
+		return runPolicies(ctx, subArgs, &gcfg, opts)
+	case "repos":
+		return runRepos(ctx, subArgs, &gcfg, opts)
+	default:
+		printRootUsage(opts.Stderr)
+		return fmt.Errorf("unknown subcommand %q", subcmd)
+	}
+}
+
+func registerGlobalFlags(fs *flag.FlagSet, cfg *globalConfig) {
+	fs.StringVar(&cfg.server, "server", cfg.server, "Faber HTTP API base URL (env FABER_SERVER)")
+	fs.StringVar(&cfg.token, "token", cfg.token, "Optional Bearer token (env FABER_TOKEN)")
+	fs.BoolVar(&cfg.jsonOutput, "json", cfg.jsonOutput, "Emit machine-readable JSON output")
+	fs.DurationVar(&cfg.timeout, "timeout", cfg.timeout, "HTTP request timeout")
+}
+
+func markTimeoutIfSet(fs *flag.FlagSet, cfg *globalConfig) {
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "timeout" {
+			cfg.timeoutSet = true
+		}
+	})
+}
+
+func newAPIClient(cfg *globalConfig, opts Options, overrideTimeout time.Duration) (*Client, error) {
+	timeout := cfg.timeout
+	if overrideTimeout > 0 {
+		timeout = overrideTimeout
+	}
+	return NewClient(ClientConfig{
+		ServerURL:  cfg.server,
+		Token:      cfg.token,
+		Timeout:    timeout,
+		Version:    opts.Version,
+		HTTPClient: opts.HTTPClient,
+	})
+}
+
+func runVersion(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	fs := flag.NewFlagSet("faberctl version", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("version accepts no positional arguments, got %q", fs.Arg(0))
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+
+	health, healthErr := client.Health(ctx)
+	report := VersionReport{
+		CLIVersion: opts.Version,
+		Server:     client.BaseURL(),
+		Health:     health,
+	}
+
+	if gcfg.jsonOutput {
+		if err := writeJSON(opts.Stdout, report); err != nil {
+			return err
+		}
+	} else {
+		if err := formatVersion(opts.Stdout, report); err != nil {
+			return err
+		}
+	}
+	return healthErr
+}
+
+func runOverview(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	fs := flag.NewFlagSet("faberctl overview", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("overview accepts no positional arguments, got %q", fs.Arg(0))
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+
+	stats, raw, err := client.Overview(ctx)
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeRawJSON(opts.Stdout, raw)
+	}
+	return formatOverview(opts.Stdout, stats)
+}
+
+func runRuns(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	if len(args) == 0 {
+		printRunsUsage(opts.Stderr)
+		return errors.New("runs subcommand is required (list, get, watch, diff, trigger, cancel, approve, reject)")
+	}
+	action := args[0]
+	rest := args[1:]
+
+	switch action {
+	case "-h", "--help", "help":
+		printRunsUsage(opts.Stdout)
+		return nil
+	case "list":
+		return runRunsList(ctx, rest, gcfg, opts)
+	case "get":
+		return runRunsGet(ctx, rest, gcfg, opts)
+	case "watch":
+		return runRunsWatch(ctx, rest, gcfg, opts)
+	case "diff":
+		return runRunsDiff(ctx, rest, gcfg, opts)
+	case "trigger":
+		return runRunsTrigger(ctx, rest, gcfg, opts)
+	case "cancel":
+		return runRunsCancel(ctx, rest, gcfg, opts)
+	case "approve":
+		return runRunsApproval(ctx, rest, gcfg, opts, true)
+	case "reject":
+		return runRunsApproval(ctx, rest, gcfg, opts, false)
+	default:
+		printRunsUsage(opts.Stderr)
+		return fmt.Errorf("unknown runs subcommand %q", action)
+	}
+}
+
+func runRunsList(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	fs := flag.NewFlagSet("faberctl runs list", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	var (
+		policy  string
+		phase   string
+		tier    int
+		prState string
+		since   string
+		limit   int
+	)
+	fs.StringVar(&policy, "policy", "", "Filter by MaintenancePolicy name")
+	fs.StringVar(&phase, "phase", "", "Filter by run phase")
+	fs.IntVar(&tier, "tier", -1, "Filter by execution tier (0 or 1)")
+	fs.StringVar(&prState, "pr-state", "", "Filter by pull request state")
+	fs.StringVar(&since, "since", "", "Filter by start window (for example 24h, 7d or RFC3339)")
+	fs.IntVar(&limit, "limit", 0, "Maximum number of runs to return (1-500)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("runs list accepts no positional arguments, got %q", fs.Arg(0))
+	}
+
+	filter := RunListFilter{
+		Policy:  policy,
+		Phase:   phase,
+		PRState: prState,
+		Since:   since,
+		Limit:   limit,
+	}
+	if tier >= 0 {
+		t := tier
+		filter.Tier = &t
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+
+	res, raw, err := client.ListRuns(ctx, filter)
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeRawJSON(opts.Stdout, raw)
+	}
+	return formatRunsList(opts.Stdout, res.Items)
+}
+
+func runRunsGet(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	id, flagArgs := extractLeadingPositional(args)
+	fs := flag.NewFlagSet("faberctl runs get", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+
+	id, err := requireSingleArg("run id", id, fs.Args())
+	if err != nil {
+		return err
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+
+	detail, raw, err := client.GetRun(ctx, id)
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeRawJSON(opts.Stdout, raw)
+	}
+	return formatRunDetail(opts.Stdout, detail)
+}
+
+func runRunsWatch(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	id, flagArgs := extractLeadingPositional(args)
+	fs := flag.NewFlagSet("faberctl runs watch", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	var afterID int64
+	fs.Int64Var(&afterID, "after-id", 0, "Replay persisted events strictly after this event ID")
+
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+
+	id, err := requireSingleArg("run id", id, fs.Args())
+	if err != nil {
+		return err
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+
+	watchCtx := ctx
+	var cancel context.CancelFunc
+	if gcfg.timeoutSet && gcfg.timeout > 0 {
+		watchCtx, cancel = context.WithTimeout(ctx, gcfg.timeout)
+		defer cancel()
+	}
+
+	return client.WatchRun(watchCtx, id, afterID, func(ev RunEvent) error {
+		if gcfg.jsonOutput {
+			raw, marshalErr := json.Marshal(ev)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			return fprintf(opts.Stdout, "%s\n", raw)
+		}
+		return formatWatchEvent(opts.Stdout, ev)
+	})
+}
+
+func runRunsDiff(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	id, flagArgs := extractLeadingPositional(args)
+	fs := flag.NewFlagSet("faberctl runs diff", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+
+	id, err := requireSingleArg("run id", id, fs.Args())
+	if err != nil {
+		return err
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+
+	diffRes, err := client.GetRunDiff(ctx, id)
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeJSON(opts.Stdout, diffRes)
+	}
+	if _, err := io.WriteString(opts.Stdout, diffRes.Diff); err != nil {
+		return err
+	}
+	if diffRes.Diff != "" && !strings.HasSuffix(diffRes.Diff, "\n") {
+		return fprintf(opts.Stdout, "\n")
+	}
+	return nil
+}
+
+func runRunsTrigger(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	policy, flagArgs := extractLeadingPositional(args)
+	fs := flag.NewFlagSet("faberctl runs trigger", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	var (
+		namespace string
+		dryRun    bool
+		dedupeKey string
+		inputStr  string
+		inputFile string
+		syncMode  bool
+	)
+	fs.StringVar(&namespace, "namespace", "", "Target MaintenancePolicy namespace")
+	fs.BoolVar(&dryRun, "dry-run", false, "Run without mutating external systems")
+	fs.StringVar(&dedupeKey, "dedupe-key", "", "Explicit deduplication key")
+	fs.StringVar(&inputStr, "input", "", "Inline JSON input object")
+	fs.StringVar(&inputFile, "input-file", "", "Path to a JSON input file")
+	fs.BoolVar(&syncMode, "sync", false, "Execute synchronously via POST /v1/invoke/{policy}")
+
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+
+	policy, err := requireSingleArg("policy name", policy, fs.Args())
+	if err != nil {
+		return err
+	}
+
+	rawInput, err := loadInputJSON(inputStr, inputFile)
+	if err != nil {
+		return err
+	}
+
+	if syncMode {
+		overrideTimeout := time.Duration(0)
+		timeoutSeconds := 0
+		if gcfg.timeoutSet {
+			timeoutSeconds = int(gcfg.timeout.Seconds())
+			if timeoutSeconds < 1 {
+				timeoutSeconds = 1
+			}
+		} else {
+			overrideTimeout = defaultSyncInvokeTimeout
+		}
+		client, err := newAPIClient(gcfg, opts, overrideTimeout)
+		if err != nil {
+			return err
+		}
+		resp, raw, err := client.InvokePolicy(ctx, policy, InvokeRequest{
+			Namespace:      namespace,
+			Input:          rawInput,
+			DryRun:         dryRun,
+			DedupeKey:      dedupeKey,
+			TimeoutSeconds: timeoutSeconds,
+		})
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatInvokeResponse(opts.Stdout, resp)
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+	resp, raw, err := client.TriggerRun(ctx, policy, TriggerRunRequest{
+		Namespace: namespace,
+		Input:     rawInput,
+		DryRun:    dryRun,
+		DedupeKey: dedupeKey,
+	})
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeRawJSON(opts.Stdout, raw)
+	}
+	return formatTriggerResponse(opts.Stdout, resp)
+}
+
+func runRunsCancel(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	id, flagArgs := extractLeadingPositional(args)
+	fs := flag.NewFlagSet("faberctl runs cancel", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+
+	id, err := requireSingleArg("run id", id, fs.Args())
+	if err != nil {
+		return err
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+
+	resp, raw, err := client.CancelRun(ctx, id)
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeRawJSON(opts.Stdout, raw)
+	}
+	return formatCancelResponse(opts.Stdout, resp)
+}
+
+func runRunsApproval(ctx context.Context, args []string, gcfg *globalConfig, opts Options, approve bool) error {
+	verb := "reject"
+	if approve {
+		verb = "approve"
+	}
+	id, flagArgs := extractLeadingPositional(args)
+	fs := flag.NewFlagSet("faberctl runs "+verb, flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	var (
+		actor   string
+		comment string
+	)
+	fs.StringVar(&actor, "actor", "", "Operator identity recorded on the approval decision")
+	fs.StringVar(&comment, "comment", "", "Optional rationale recorded on the approval decision")
+
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+
+	id, err := requireSingleArg("run id", id, fs.Args())
+	if err != nil {
+		return err
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+
+	req := ApprovalDecisionRequest{Actor: actor, Comment: comment}
+	var (
+		resp *ApprovalDecisionResponse
+		raw  json.RawMessage
+	)
+	if approve {
+		resp, raw, err = client.ApproveRun(ctx, id, req)
+	} else {
+		resp, raw, err = client.RejectRun(ctx, id, req)
+	}
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeRawJSON(opts.Stdout, raw)
+	}
+	return formatApprovalDecision(opts.Stdout, resp)
+}
+
+func runPolicies(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	if len(args) == 0 {
+		printPoliciesUsage(opts.Stderr)
+		return errors.New("policies subcommand is required (list)")
+	}
+	action := args[0]
+	rest := args[1:]
+
+	switch action {
+	case "-h", "--help", "help":
+		printPoliciesUsage(opts.Stdout)
+		return nil
+	case "list":
+		fs := flag.NewFlagSet("faberctl policies list", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		var namespace string
+		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+		if fs.NArg() > 0 {
+			return fmt.Errorf("policies list accepts no positional arguments, got %q", fs.Arg(0))
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		res, raw, err := client.ListPolicies(ctx, namespace)
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatPoliciesList(opts.Stdout, res.Items)
+	default:
+		printPoliciesUsage(opts.Stderr)
+		return fmt.Errorf("unknown policies subcommand %q", action)
+	}
+}
+
+func runRepos(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	if len(args) == 0 {
+		printReposUsage(opts.Stderr)
+		return errors.New("repos subcommand is required (list)")
+	}
+	action := args[0]
+	rest := args[1:]
+
+	switch action {
+	case "-h", "--help", "help":
+		printReposUsage(opts.Stdout)
+		return nil
+	case "list":
+		fs := flag.NewFlagSet("faberctl repos list", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		var namespace string
+		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+		if fs.NArg() > 0 {
+			return fmt.Errorf("repos list accepts no positional arguments, got %q", fs.Arg(0))
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		res, raw, err := client.ListRepositories(ctx, namespace)
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatRepositoriesList(opts.Stdout, res.Items)
+	default:
+		printReposUsage(opts.Stderr)
+		return fmt.Errorf("unknown repos subcommand %q", action)
+	}
+}
+
+func loadInputJSON(inline, filePath string) (json.RawMessage, error) {
+	inline = strings.TrimSpace(inline)
+	filePath = strings.TrimSpace(filePath)
+	if inline != "" && filePath != "" {
+		return nil, errors.New("--input and --input-file cannot be used together")
+	}
+	if inline == "" && filePath == "" {
+		return nil, nil
+	}
+
+	var raw []byte
+	if filePath != "" {
+		data, err := os.ReadFile(filePath) // #nosec G304 -- operator-supplied JSON input file path
+		if err != nil {
+			return nil, fmt.Errorf("read input file: %w", err)
+		}
+		raw = data
+	} else {
+		raw = []byte(inline)
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if !json.Valid(trimmed) {
+		return nil, errors.New("input must be valid JSON")
+	}
+	return json.RawMessage(trimmed), nil
+}
+
+// extractLeadingPositional allows both "runs get <id> --json" and "runs get --json <id>".
+func extractLeadingPositional(args []string) (string, []string) {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		return args[0], args[1:]
+	}
+	return "", args
+}
+
+func requireSingleArg(label, leading string, remaining []string) (string, error) {
+	all := make([]string, 0, len(remaining)+1)
+	if leading != "" {
+		all = append(all, leading)
+	}
+	all = append(all, remaining...)
+	if len(all) == 0 {
+		return "", fmt.Errorf("%s is required", label)
+	}
+	if len(all) > 1 {
+		return "", fmt.Errorf("expected a single %s, got %d arguments", label, len(all))
+	}
+	val := strings.TrimSpace(all[0])
+	if val == "" {
+		return "", fmt.Errorf("%s is required", label)
+	}
+	return val, nil
+}
+
+func envOrDefault(lookup func(string) (string, bool), key, fallback string) string {
+	if v, ok := lookup(key); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
+func writeUsage(w io.Writer, msg string) {
+	if _, err := io.WriteString(w, msg); err != nil {
+		return
+	}
+}
+
+func printRootUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl [global flags] <command> [subcommand] [flags]
+
+Global flags:
+  --server <url>        Faber API base URL (default env FABER_SERVER or https://faber.janpuc.com)
+  --token <token>       Optional Bearer token (default env FABER_TOKEN)
+  --json                Emit machine-readable JSON output
+  --timeout <duration>  HTTP request timeout (default 30s)
+
+Commands:
+  version               Print CLI version and query /api/v1/health
+  overview              Show compact fleet summary
+  runs                  Inspect, stream, trigger, cancel, approve or reject runs
+  policies              List MaintenancePolicy resources
+  repos                 List GitOpsRepository resources
+  help                  Show this usage summary
+`)
+}
+
+func printRunsUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl runs <subcommand> [args] [flags]
+
+Subcommands:
+  list [--policy] [--phase] [--tier] [--pr-state] [--since] [--limit]
+  get <id>
+  watch <id> [--after-id]
+  diff <id>
+  trigger <policy> [--namespace] [--dry-run] [--dedupe-key] [--input '{}'] [--input-file path] [--sync]
+  cancel <id>
+  approve <id> [--actor] [--comment]
+  reject <id> [--actor] [--comment]
+`)
+}
+
+func printPoliciesUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl policies list [--namespace <ns>]
+`)
+}
+
+func printReposUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl repos list [--namespace <ns>]
+`)
+}

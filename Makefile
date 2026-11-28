@@ -4,6 +4,8 @@ SHELL := /usr/bin/env bash
 BIN_DIR := bin
 BINARY := $(BIN_DIR)/faber-controller
 CMD_PKG := ./cmd/faber-controller
+FABERCTL_BINARY := $(BIN_DIR)/faberctl
+FABERCTL_PKG := ./cmd/faberctl
 
 CONTROLLER_GEN ?= controller-gen
 GOLANGCI_LINT ?= golangci-lint
@@ -12,9 +14,9 @@ PNPM ?= pnpm
 HELM ?= helm
 UI_WEB_DIR := internal/ui/web
 
-.PHONY: all ui-typecheck ui-build build build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds helm-check eval vet fmt test test-race lint tidy clean
+.PHONY: all ui-typecheck ui-build build build-faberctl build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-sandbox-schemas helm-check eval vet fmt test test-race lint tidy clean
 
-all: generate manifests sync-crds ui-build vet test-race lint helm-check build
+all: generate manifests sync-crds ui-build check-sandbox-schemas vet test-race eval lint helm-check build build-faberctl
 
 ui-typecheck:
 	cd $(UI_WEB_DIR) && $(PNPM) run typecheck
@@ -25,6 +27,10 @@ ui-build:
 build:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 $(GO) build -trimpath -o $(BINARY) $(CMD_PKG)
+
+build-faberctl:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 $(GO) build -trimpath -o $(FABERCTL_BINARY) $(FABERCTL_PKG)
 
 build-linux-arm64:
 	@mkdir -p $(BIN_DIR)
@@ -47,6 +53,9 @@ sync-crds:
 check-crds:
 	diff -ru config/crd/bases deploy/home-ops/faber/crds
 	diff -ru config/crd/bases charts/faber/crds
+
+check-sandbox-schemas:
+	./scripts/check-sandbox-schemas.sh
 
 helm-check:
 	$(HELM) lint charts/faber --strict

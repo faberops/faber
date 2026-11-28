@@ -521,7 +521,7 @@ func TestStoreRetentionRunnerPrunesCompactsAndLogs(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if testutil.ToFloat64(metrics.StorePrunedRunsTotal) >= 1 {
+		if testutil.ToFloat64(metrics.StorePrunedRunsTotal) >= 1 && strings.Contains(logBuf.String(), "store retention pass completed") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
