@@ -47,7 +47,7 @@ Install `faber` directly from the signed GHCR OCI chart:
 
 ```bash
 helm install faber oci://ghcr.io/janpuc/charts/faber \
-  --version 0.3.0 \
+  --version 0.4.0 \
   --namespace faber \
   --create-namespace
 ```
@@ -92,7 +92,7 @@ Any `MaintenancePolicy` route can set `requireApproval: true` with an optional `
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
-  --version 0.3.0 \
+  --version 0.4.0 \
   --namespace faber \
   --set replicaCount=2 \
   --set store.driver=postgres \
@@ -101,6 +101,13 @@ helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
 ```
 
 Plaintext PostgreSQL DSNs are intentionally disallowed in `values.yaml` and enforced by `values.schema.json`.
+
+## Production Hardening, Notifications & Feedback
+
+- **Circuit breakers & retention**: Enforce a rolling 24h USD spend ceiling (`--global-max-cost-usd-24h`) and per-policy consecutive-failure brakes (`spec.policy.maxConsecutiveFailures`, `circuitOpenCooldown`), ship `PrometheusRule` alerts (`deploy/home-ops/faber/alerts.yaml` and `prometheusRule.enabled` in Helm), prune expired terminal runs and artifacts (`--retention-days`, default `90`), and run periodic SQLite WAL compaction (`PRAGMA wal_checkpoint(TRUNCATE)`).
+- **Notification sinks**: Dispatch structured alerts with deep links (`--public-url`, default `https://faber.janpuc.com`) to Matrix, generic HMAC/Bearer webhooks, Slack, Discord and Apprise sinks for `Notify` routes, `WaitingApproval` pauses, circuit-breaker trips and failures.
+- **PR review feedback & stale PR cleanup**: Opt-in `spec.policy.respondToPRFeedback` ingests `CHANGES_REQUESTED` reviews and inline comments on open `agent/*` PRs into bounded follow-up runs, and `spec.policy.closeStalePRs` closes open `agent/*` PRs automatically when a later non-dry run confirms `noop` with zero diff.
+- **Offline eval & model benchmarks (`cmd/faber-eval`)**: Replay recorded YAML/JSON incident fixtures offline through the real engine runner, governors, context assembler, CEL router and hard diff gates via `make eval` (or `go run ./cmd/faber-eval --fixtures test/eval/fixtures --json`), with optional `--live-endpoint` and `--model` flags for live A/B benchmarking against LiteLLM.
 
 ## Security Invariants
 

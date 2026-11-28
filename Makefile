@@ -12,7 +12,7 @@ PNPM ?= pnpm
 HELM ?= helm
 UI_WEB_DIR := internal/ui/web
 
-.PHONY: all ui-typecheck ui-build build build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds helm-check vet fmt test test-race lint tidy clean
+.PHONY: all ui-typecheck ui-build build build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds helm-check eval vet fmt test test-race lint tidy clean
 
 all: generate manifests sync-crds ui-build vet test-race lint helm-check build
 
@@ -60,6 +60,9 @@ helm-check:
 		--set prometheusRule.additionalLabels.release=kube-prometheus-stack \
 		--set httpRoute.enabled=true \
 		--set sandbox.enabled=true > /dev/null
+
+eval:
+	$(GO) run ./cmd/faber-eval --fixtures test/eval/fixtures
 
 fmt:
 	$(GO) fmt ./...

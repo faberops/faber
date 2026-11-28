@@ -1,0 +1,165 @@
+name: flux-failure-fixer-manifest-fix
+description: Tier 1 flux-failure-fixer diagnoses Ready=False Kustomization via mock K8s and VictoriaLogs MCP and patches a manifest under kubernetes/apps
+policyPath: ../../../deploy/home-ops/faber/policies/flux-failure-fixer.yaml
+repositoryPath: ../../../config/samples/home-ops-repository.yaml
+triggerSource: kubernetes
+input:
+  kind: Kustomization
+  namespace: flux-system
+  name: echo-server
+  path: ./kubernetes/apps/default/echo-server/app
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: ReconciliationFailed
+      message: "HelmRelease/default/echo-server dry-run failed: spec.interval is required"
+mockK8s:
+  objects:
+    - apiVersion: kustomize.toolkit.fluxcd.io/v1
+      kind: Kustomization
+      metadata:
+        name: echo-server
+        namespace: flux-system
+      spec:
+        path: ./kubernetes/apps/default/echo-server/app
+      status:
+        conditions:
+          - type: Ready
+            status: "False"
+            reason: ReconciliationFailed
+            message: "HelmRelease/default/echo-server dry-run failed: spec.interval is required"
+    - apiVersion: v1
+      kind: Event
+      metadata:
+        name: echo-server-reconcile-err
+        namespace: flux-system
+      type: Warning
+      reason: ReconciliationFailed
+      message: "HelmRelease/default/echo-server validation failed: missing required field spec.interval"
+      count: 3
+      involvedObject:
+        kind: Kustomization
+        name: echo-server
+        namespace: flux-system
+mockMcp:
+  victoria-logs:
+    tools:
+      query_logs:
+        description: Query structured logs in VictoriaLogs
+        response: '{"hits":[{"_time":"2026-11-28T20:15:00Z","app":"kustomize-controller","msg":"HelmRelease/default/echo-server dry-run failed: spec.interval: Required value"}]}'
+  prometheus:
+    tools:
+      execute_query:
+        description: Run an instant PromQL query
+        response: '{"status":"success","data":{"resultType":"vector","result":[]}}'
+      execute_range_query:
+        description: Run a range PromQL query
+        response: '{"status":"success","data":{"resultType":"matrix","result":[]}}'
+mockRepo:
+  defaultBranch: main
+  baseCommitSha: d4e5f60000000004
+  commits:
+    - sha: d4e5f601
+      author: Jan <jan@example.com>
+      date: "2026-11-27T18:30:00Z"
+      message: "feat(default): add echo-server HelmRelease"
+      files:
+        - kubernetes/apps/default/echo-server/app/helmrelease.yaml
+  files:
+    kubernetes/apps/default/echo-server/app/helmrelease.yaml: |
+      ---
+      apiVersion: helm.toolkit.fluxcd.io/v2
+      kind: HelmRelease
+      metadata:
+        name: echo-server
+        namespace: default
+      spec:
+        chart:
+          spec:
+            chart: app-template
+            version: 3.7.3
+            sourceRef:
+              kind: HelmRepository
+              name: bjw-s
+              namespace: flux-system
+scriptedTurns:
+  - usage:
+      inputTokens: 2100
+      cachedTokens: 1050
+      outputTokens: 180
+    toolCalls:
+      - name: k8s_get
+        arguments:
+          apiGroup: kustomize.toolkit.fluxcd.io
+          version: v1
+          resource: kustomizations
+          namespace: flux-system
+          name: echo-server
+      - name: k8s_events
+        arguments:
+          namespace: flux-system
+          involvedObjectName: echo-server
+      - name: mcp_victoria-logs_query_logs
+        arguments:
+          query: 'app:kustomize-controller AND "echo-server"'
+  - usage:
+      inputTokens: 2600
+      cachedTokens: 1950
+      outputTokens: 160
+    toolCalls:
+      - name: sandbox_read_file
+        arguments:
+          path: kubernetes/apps/default/echo-server/app/helmrelease.yaml
+      - name: sandbox_run_cmd
+        arguments:
+          command: git log -n 10 -- kubernetes/apps/default/echo-server/app/helmrelease.yaml
+  - usage:
+      inputTokens: 2900
+      cachedTokens: 2400
+      outputTokens: 240
+    toolCalls:
+      - name: sandbox_write_file
+        arguments:
+          path: kubernetes/apps/default/echo-server/app/helmrelease.yaml
+          content: |
+            ---
+            apiVersion: helm.toolkit.fluxcd.io/v2
+            kind: HelmRelease
+            metadata:
+              name: echo-server
+              namespace: default
+            spec:
+              # Note: required by helm.toolkit.fluxcd.io/v2 schema.
+              interval: 30m
+              chart:
+                spec:
+                  chart: app-template
+                  version: 3.7.3
+                  sourceRef:
+                    kind: HelmRepository
+                    name: bjw-s
+                    namespace: flux-system
+  - usage:
+      inputTokens: 3100
+      cachedTokens: 2700
+      outputTokens: 190
+    toolCalls:
+      - name: submit_result
+        arguments:
+          action: open_pr
+          prTitle: "fix(default): add required spec.interval to echo-server HelmRelease"
+          summary: "Added required spec.interval (30m) to kubernetes/apps/default/echo-server/app/helmrelease.yaml to resolve Flux Ready=False validation error."
+          rootCause: "HelmRelease default/echo-server omitted required field spec.interval."
+          targetPath: kubernetes/apps/default/echo-server/app/helmrelease.yaml
+          lesson: "Flux HelmRelease v2 manifests require an explicit spec.interval field."
+assertions:
+  expectedPhase: Succeeded
+  expectedAction: open_pr
+  expectedOutputFields:
+    action: open_pr
+    targetPath: kubernetes/apps/default/echo-server/app/helmrelease.yaml
+  expectDiffAllowed: true
+  expectedRoutes:
+    - open-flux-fix-pr
+  maxSteps: 6
+  maxCostUsd: 0.08

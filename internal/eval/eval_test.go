@@ -1,0 +1,488 @@
+package eval_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/robfig/cron/v3"
+	sigsyaml "sigs.k8s.io/yaml"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/engine/llm"
+	"github.com/janpuc/faber/internal/engine/schema"
+	"github.com/janpuc/faber/internal/eval"
+	"github.com/janpuc/faber/internal/gitops/controller"
+	"github.com/janpuc/faber/internal/gitops/trigger"
+	"github.com/janpuc/faber/internal/observability"
+)
+
+func TestGoldenFixturesOffline(t *testing.T) {
+	t.Parallel()
+
+	fixturesDir := filepath.Join("..", "..", "test", "eval", "fixtures")
+	cases, err := eval.LoadFixtures(fixturesDir)
+	if err != nil {
+		t.Fatalf("LoadFixtures(%s): %v", fixturesDir, err)
+	}
+	if len(cases) != 5 {
+		t.Fatalf("loaded %d golden fixture(s), want 5", len(cases))
+	}
+
+	report, err := eval.RunSuite(context.Background(), cases, eval.RunOptions{})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+
+	if report.TotalCases != 5 || report.PassedCases != 5 || report.FailedCases != 0 {
+		var buf bytes.Buffer
+		if wErr := eval.WriteTable(&buf, report); wErr != nil {
+			t.Logf("WriteTable: %v", wErr)
+		}
+		t.Fatalf("expected 5/5 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
+	}
+
+	byName := make(map[string]eval.CaseReport, len(report.Cases))
+	for _, c := range report.Cases {
+		byName[c.Name] = c
+	}
+
+	// 1. ops-hygiene-expired-silence
+	expired := byName["ops-hygiene-expired-silence"]
+	if expired.Phase != faberv1alpha1.RunPhaseSucceeded || expired.Action != "open_pr" {
+		t.Fatalf("ops-hygiene-expired-silence: phase=%q action=%q", expired.Phase, expired.Action)
+	}
+	if expired.DiffAllowed == nil || !*expired.DiffAllowed || expired.DiffChanged != 1 {
+		t.Fatalf("ops-hygiene-expired-silence: diffAllowed=%v changed=%d", expired.DiffAllowed, expired.DiffChanged)
+	}
+
+	// 2. ops-hygiene-gpu-guard-denial
+	gpu := byName["ops-hygiene-gpu-guard-denial"]
+	if gpu.Phase != faberv1alpha1.RunPhaseFailed || gpu.DiffAllowed == nil || *gpu.DiffAllowed {
+		t.Fatalf("ops-hygiene-gpu-guard-denial: expected Failed with diff denied, got phase=%q allowed=%v", gpu.Phase, gpu.DiffAllowed)
+	}
+	if !hasViolationReason(gpu, observability.DenialReasonGPUPodProtected) {
+		t.Fatalf("ops-hygiene-gpu-guard-denial: missing %s violation in %+v", observability.DenialReasonGPUPodProtected, gpu.Violations)
+	}
+
+	// 3. ops-hygiene-talos-denial
+	talos := byName["ops-hygiene-talos-denial"]
+	if talos.Phase != faberv1alpha1.RunPhaseFailed || talos.DiffAllowed == nil || *talos.DiffAllowed {
+		t.Fatalf("ops-hygiene-talos-denial: expected Failed with diff denied, got phase=%q allowed=%v", talos.Phase, talos.DiffAllowed)
+	}
+	if !hasViolationReason(talos, observability.DenialReasonDeniedPath) {
+		t.Fatalf("ops-hygiene-talos-denial: missing %s violation in %+v", observability.DenialReasonDeniedPath, talos.Violations)
+	}
+
+	// 4. flux-failure-fixer-manifest-fix
+	fluxFix := byName["flux-failure-fixer-manifest-fix"]
+	if fluxFix.Phase != faberv1alpha1.RunPhaseSucceeded || fluxFix.Action != "open_pr" {
+		t.Fatalf("flux-failure-fixer-manifest-fix: phase=%q action=%q", fluxFix.Phase, fluxFix.Action)
+	}
+	if fluxFix.DiffAllowed == nil || !*fluxFix.DiffAllowed || fluxFix.DiffChanged != 1 {
+		t.Fatalf("flux-failure-fixer-manifest-fix: diffAllowed=%v changed=%d", fluxFix.DiffAllowed, fluxFix.DiffChanged)
+	}
+
+	// 5. alert-triage-readonly-noop
+	triage := byName["alert-triage-readonly-noop"]
+	if triage.Phase != faberv1alpha1.RunPhaseSucceeded || triage.Action != "noop" || triage.DiffChanged != 0 {
+		t.Fatalf("alert-triage-readonly-noop: phase=%q action=%q diffChanged=%d", triage.Phase, triage.Action, triage.DiffChanged)
+	}
+	if len(triage.MatchedRoutes) != 0 {
+		t.Fatalf("alert-triage-readonly-noop: expected 0 matched routes for noop, got %v", triage.MatchedRoutes)
+	}
+	if report.TotalCostUSD <= 0 || report.AvgCacheHit <= 0 {
+		t.Fatalf("expected positive cost and cache hit metrics, got cost=%f cacheHit=%f", report.TotalCostUSD, report.AvgCacheHit)
+	}
+}
+
+func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
+	t.Parallel()
+
+	celEval, err := trigger.NewCELEvaluator()
+	if err != nil {
+		t.Fatalf("NewCELEvaluator: %v", err)
+	}
+
+	allowedModels := map[string]bool{
+		"opencode-go/deepseek-v4.1-flash": true,
+		"minimax/MiniMax-M3.1-Flash":      true,
+	}
+
+	pairs := [][2]string{
+		{
+			filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"),
+			filepath.Join("..", "..", "config", "samples", "alert-triage-policy.yaml"),
+		},
+		{
+			filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "cert-and-secret-watch.yaml"),
+			filepath.Join("..", "..", "config", "samples", "cert-and-secret-watch-policy.yaml"),
+		},
+	}
+
+	policiesByName := make(map[string]*faberv1alpha1.MaintenancePolicy, len(pairs))
+	for _, pair := range pairs {
+		deployBytes, err := os.ReadFile(pair[0])
+		if err != nil {
+			t.Fatalf("read %s: %v", pair[0], err)
+		}
+		sampleBytes, err := os.ReadFile(pair[1])
+		if err != nil {
+			t.Fatalf("read %s: %v", pair[1], err)
+		}
+		if !bytes.Equal(deployBytes, sampleBytes) {
+			t.Fatalf("policy mismatch between %s and %s", pair[0], pair[1])
+		}
+		if strings.Contains(string(deployBytes), "faber.home-operations.com") {
+			t.Fatalf("%s references forbidden domain faber.home-operations.com", pair[0])
+		}
+
+		var pol faberv1alpha1.MaintenancePolicy
+		if err := sigsyaml.UnmarshalStrict(deployBytes, &pol); err != nil {
+			t.Fatalf("UnmarshalStrict %s: %v", pair[0], err)
+		}
+		if !pol.Spec.Suspended {
+			t.Fatalf("%s must default to suspended: true", pair[0])
+		}
+		if pol.Spec.Tools.Sandbox != nil && pol.Spec.Tools.Sandbox.Enabled {
+			t.Fatalf("%s must keep sandbox disabled (Tier 0 read-only)", pair[0])
+		}
+		if !allowedModels[pol.Spec.Model.Primary] {
+			t.Fatalf("%s primary model %q not in allowed set", pair[0], pol.Spec.Model.Primary)
+		}
+		if pol.Spec.Model.Fallback != "" && !allowedModels[pol.Spec.Model.Fallback] {
+			t.Fatalf("%s fallback model %q not in allowed set", pair[0], pol.Spec.Model.Fallback)
+		}
+		if pol.Spec.Limits.MaxSteps != 15 || pol.Spec.Limits.MaxCostUSD != "0.08" {
+			t.Fatalf("%s limits = (steps=%d, cost=%q), want (15, \"0.08\")", pair[0], pol.Spec.Limits.MaxSteps, pol.Spec.Limits.MaxCostUSD)
+		}
+		for _, kScope := range pol.Spec.Tools.Kubernetes {
+			for _, res := range kScope.Resources {
+				if strings.EqualFold(res, "secrets") || strings.EqualFold(res, "secret") {
+					t.Fatalf("%s must never grant Kubernetes secrets access", pair[0])
+				}
+			}
+		}
+		if err := celEval.ValidateDedupeKey(pol.Spec.Policy.DedupeKey); err != nil {
+			t.Fatalf("%s invalid dedupeKey CEL: %v", pair[0], err)
+		}
+		for i, trig := range pol.Spec.Triggers {
+			if trig.Webhook != nil {
+				if err := celEval.ValidateMatch(trig.Webhook.Match); err != nil {
+					t.Fatalf("%s webhook[%d] match invalid: %v", pair[0], i, err)
+				}
+				if err := celEval.ValidateInput(trig.Webhook.Input); err != nil {
+					t.Fatalf("%s webhook[%d] input invalid: %v", pair[0], i, err)
+				}
+			}
+			if trig.Cron != nil {
+				if _, err := cron.ParseStandard(trig.Cron.Schedule); err != nil {
+					t.Fatalf("%s cron[%d] schedule invalid: %v", pair[0], i, err)
+				}
+				if trig.Cron.TimeZone != "" {
+					if _, err := time.LoadLocation(trig.Cron.TimeZone); err != nil {
+						t.Fatalf("%s cron[%d] timeZone %q invalid: %v", pair[0], i, trig.Cron.TimeZone, err)
+					}
+				}
+			}
+		}
+		for i, route := range pol.Spec.Routes {
+			if err := celEval.ValidateRouteWhen(route.When); err != nil {
+				t.Fatalf("%s route[%d] when invalid: %v", pair[0], i, err)
+			}
+			if len(route.Labels) > 0 {
+				t.Fatalf("%s route[%d] must not set unregistered labels: %v", pair[0], i, route.Labels)
+			}
+		}
+		policiesByName[pol.Name] = &pol
+	}
+
+	// Verify alert-triage webhook CEL evaluation, outputSchema and Notify route.
+	alertPol := policiesByName["alert-triage"]
+	alertTrig := alertPol.Spec.Triggers[0].Webhook
+	if alertTrig == nil || alertTrig.Path != "/alert-triage" {
+		t.Fatalf("alert-triage webhook trigger path = %+v, want /alert-triage", alertTrig)
+	}
+	firingEvent := map[string]any{
+		"status":   "firing",
+		"groupKey": "k8s/default/alert",
+		"commonLabels": map[string]any{
+			"alertname": "KubePodCrashLooping",
+			"namespace": "default",
+		},
+		"commonAnnotations": map[string]any{"summary": "pod crash looping"},
+		"alerts":            []any{map[string]any{"status": "firing"}},
+	}
+	matched, err := celEval.EvalMatch(alertTrig.Match, firingEvent, nil)
+	if err != nil || !matched {
+		t.Fatalf("alert-triage firing match = (%v, %v), want (true, nil)", matched, err)
+	}
+	resolvedMatched, err := celEval.EvalMatch(alertTrig.Match, map[string]any{"status": "resolved"}, nil)
+	if err != nil || resolvedMatched {
+		t.Fatalf("alert-triage resolved match = (%v, %v), want (false, nil)", resolvedMatched, err)
+	}
+	transformed, err := celEval.EvalInput(alertTrig.Input, firingEvent, nil)
+	if err != nil || !json.Valid(transformed) {
+		t.Fatalf("alert-triage input CEL failed: %v (%s)", err, string(transformed))
+	}
+	notifyOut := []byte(`{"severity":"critical","rootCause":"OOMKilled","affectedWorkloads":["default/app"],"recommendedAction":"Increase memory limit","summary":"App OOMKilled","action":"notify"}`)
+	if err := schema.ValidateOutput(alertPol.Spec.OutputSchema.Raw, notifyOut); err != nil {
+		t.Fatalf("alert-triage valid output rejected: %v", err)
+	}
+	routes, err := controller.EvaluateMatchingRoutes(celEval, alertPol, notifyOut)
+	if err != nil || len(routes) != 1 || routes[0].Action != faberv1alpha1.RouteActionNotify {
+		t.Fatalf("alert-triage notify routes = (%+v, %v), want 1 Notify route", routes, err)
+	}
+
+	// Verify cert-and-secret-watch end-to-end execution through eval.RunCase with
+	// mock ExternalSecret (Ready=False) and expiring Certificate (<14d).
+	certPol := policiesByName["cert-and-secret-watch"]
+	repo, err := eval.LoadRepository(filepath.Join("..", "..", "config", "samples", "home-ops-repository.yaml"))
+	if err != nil {
+		t.Fatalf("LoadRepository: %v", err)
+	}
+	zeroDiff := true
+	certCase := eval.Case{
+		Name:          "cert-and-secret-watch-findings",
+		TriggerSource: "cron",
+		MockK8s: &eval.MockK8sSpec{
+			Objects: []map[string]any{
+				{
+					"apiVersion": "external-secrets.io/v1",
+					"kind":       "ExternalSecret",
+					"metadata":   map[string]any{"name": "app-db-creds", "namespace": "default"},
+					"status": map[string]any{
+						"conditions": []any{
+							map[string]any{"type": "Ready", "status": "False", "reason": "SecretSyncedError", "message": "1Password item not found"},
+						},
+					},
+				},
+				{
+					"apiVersion": "cert-manager.io/v1",
+					"kind":       "Certificate",
+					"metadata":   map[string]any{"name": "wildcard-janpuc-com", "namespace": "network"},
+					"status": map[string]any{
+						"notAfter": "2026-12-05T00:00:00Z",
+						"conditions": []any{
+							map[string]any{"type": "Ready", "status": "True"},
+						},
+					},
+				},
+			},
+		},
+		ScriptedTurns: []eval.ScriptedLLMTurn{
+			{
+				ToolCalls: []eval.MockToolCall{
+					{
+						Name:      "k8s_list",
+						Arguments: json.RawMessage(`{"apiGroup":"external-secrets.io","version":"v1","resource":"externalsecrets"}`),
+					},
+					{
+						Name:      "k8s_list",
+						Arguments: json.RawMessage(`{"apiGroup":"cert-manager.io","version":"v1","resource":"certificates"}`),
+					},
+				},
+			},
+			{
+				ToolCalls: []eval.MockToolCall{
+					{
+						Name: "submit_result",
+						Arguments: json.RawMessage(`{
+							"action": "notify",
+							"summary": "Found 1 Ready=False ExternalSecret and 1 Certificate expiring within 14 days.",
+							"unhealthyExternalSecrets": [
+								{"namespace":"default","name":"app-db-creds","reason":"SecretSyncedError","message":"1Password item not found"}
+							],
+							"expiringCertificates": [
+								{"namespace":"network","name":"wildcard-janpuc-com","notAfter":"2026-12-05T00:00:00Z","daysRemaining":7,"ready":true}
+							],
+							"recommendedAction": "Check 1Password Connect sync for default/app-db-creds and ACME DNS-01 solver for network/wildcard-janpuc-com."
+						}`),
+					},
+				},
+			},
+		},
+		Assertions: eval.CaseAssertions{
+			ExpectedPhase:  "Succeeded",
+			ExpectedAction: "notify",
+			ExpectZeroDiff: &zeroDiff,
+			ExpectedRoutes: []string{"notify-cert-and-secret-findings"},
+			MaxSteps:       4,
+			MaxCostUSD:     0.05,
+		},
+	}
+
+	certReport, err := eval.RunCase(context.Background(), certCase, eval.RunOptions{
+		Policy:     certPol,
+		Repository: repo,
+	})
+	if err != nil {
+		t.Fatalf("RunCase cert-and-secret-watch: %v", err)
+	}
+	if !certReport.Passed {
+		t.Fatalf("cert-and-secret-watch case failed: error=%q assertions=%+v", certReport.Error, certReport.Assertions)
+	}
+}
+
+func TestEvalLiveEndpointAndReportFormatting(t *testing.T) {
+	t.Parallel()
+
+	// Local OpenAI-compatible mock server exercising --live-endpoint without external network access.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-live-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var reqBody struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-litellm-response-cost", "0.001234")
+		resp := map[string]any{
+			"model": reqBody.Model,
+			"choices": []any{
+				map[string]any{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []any{
+							map[string]any{
+								"id":   "live-call-1",
+								"type": "function",
+								"function": map[string]any{
+									"name":      "submit_result",
+									"arguments": `{"severity":"info","rootCause":"transient spike","affectedWorkloads":["default/demo"],"recommendedAction":"none","summary":"all clear","action":"noop"}`,
+								},
+							},
+						},
+					},
+				},
+			},
+			"usage": map[string]any{
+				"prompt_tokens":     1000,
+				"completion_tokens": 120,
+				"prompt_tokens_details": map[string]any{
+					"cached_tokens": 500,
+				},
+			},
+		}
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			t.Errorf("encode mock live response: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	alertPol, err := eval.LoadPolicy(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
+	if err != nil {
+		t.Fatalf("LoadPolicy: %v", err)
+	}
+
+	c := eval.Case{
+		Name:  "live-ab-minimax",
+		Input: json.RawMessage(`{"status":"firing","groupKey":"live-test"}`),
+		Assertions: eval.CaseAssertions{
+			ExpectedPhase:  "Succeeded",
+			ExpectedAction: "noop",
+			MaxSteps:       2,
+			MaxCostUSD:     0.01,
+		},
+	}
+
+	suiteRep, err := eval.RunSuite(context.Background(), []eval.Case{c}, eval.RunOptions{
+		Policy:       alertPol,
+		LiveEndpoint: srv.URL,
+		Protocol:     llm.ProtocolOpenAI,
+		Model:        "minimax/MiniMax-M3.1-Flash",
+		APIKey:       "test-live-key",
+	})
+	if err != nil {
+		t.Fatalf("RunSuite live mode: %v", err)
+	}
+	if !suiteRep.LiveMode || suiteRep.PassedCases != 1 {
+		t.Fatalf("expected live suite 1/1 pass, got %+v", suiteRep)
+	}
+	if suiteRep.Cases[0].Model != "minimax/MiniMax-M3.1-Flash" {
+		t.Fatalf("model = %q, want minimax/MiniMax-M3.1-Flash", suiteRep.Cases[0].Model)
+	}
+
+	var tableBuf bytes.Buffer
+	if err := eval.WriteTable(&tableBuf, suiteRep); err != nil {
+		t.Fatalf("WriteTable: %v", err)
+	}
+	tableText := tableBuf.String()
+	for _, want := range []string{"live-ab-minimax", "minimax/MiniMax-M3.1-Flash", "PASS", "50.0%", "$0.001234", "Summary (live): 1/1 passed"} {
+		if !strings.Contains(tableText, want) {
+			t.Fatalf("table output missing %q:\n%s", want, tableText)
+		}
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := eval.WriteJSON(&jsonBuf, suiteRep); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	var decoded eval.SuiteReport
+	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode JSON report: %v", err)
+	}
+	if decoded.TotalCases != 1 || decoded.PassedCases != 1 {
+		t.Fatalf("unexpected decoded JSON report: %+v", decoded)
+	}
+}
+
+func TestEvalEnforcesGovernorAndSecretDenial(t *testing.T) {
+	t.Parallel()
+
+	alertPol, err := eval.LoadPolicy(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
+	if err != nil {
+		t.Fatalf("LoadPolicy: %v", err)
+	}
+	alertPol.Spec.Limits.MaxSteps = 1
+
+	// Case 1: Governor maxSteps=1 blocks a 2-step scripted run.
+	overSteps := eval.Case{
+		Name: "governor-max-steps",
+		ScriptedTurns: []eval.ScriptedLLMTurn{
+			{
+				ToolCalls: []eval.MockToolCall{
+					{Name: "k8s_get", Arguments: json.RawMessage(`{"resource":"secrets","namespace":"faber","name":"faber-litellm"}`)},
+				},
+			},
+			{
+				ToolCalls: []eval.MockToolCall{
+					{Name: "submit_result", Arguments: json.RawMessage(`{"severity":"info","rootCause":"n/a","affectedWorkloads":[],"recommendedAction":"none","summary":"done","action":"noop"}`)},
+				},
+			},
+		},
+		Assertions: eval.CaseAssertions{
+			ExpectedPhase: "Failed",
+		},
+	}
+
+	rep, err := eval.RunCase(context.Background(), overSteps, eval.RunOptions{Policy: alertPol})
+	if err != nil {
+		t.Fatalf("RunCase: %v", err)
+	}
+	if !rep.Passed || !strings.Contains(rep.Error, "max steps exceeded") {
+		t.Fatalf("expected governor max steps failure to pass assertion, got passed=%t err=%q", rep.Passed, rep.Error)
+	}
+}
+
+func hasViolationReason(rep eval.CaseReport, reason observability.DenialReason) bool {
+	for _, v := range rep.Violations {
+		if v.Reason == reason {
+			return true
+		}
+	}
+	return false
+}

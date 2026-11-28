@@ -1,0 +1,108 @@
+name: ops-hygiene-expired-silence
+description: Tier 1 ops-hygiene removes an expired Alertmanager silence under kubernetes/apps/observability and passes hard diff gates
+policyPath: ../../../config/samples/ops-hygiene-policy.yaml
+repositoryPath: ../../../config/samples/home-ops-repository.yaml
+triggerSource: cron
+input:
+  scope: weekly-hygiene
+  path: kubernetes/apps/observability/silence-operator/silences/silences.yaml
+mockMcp:
+  prometheus:
+    tools:
+      execute_query:
+        description: Run an instant PromQL query
+        response: '{"status":"success","data":{"resultType":"vector","result":[]}}'
+      execute_range_query:
+        description: Run a range PromQL query
+        response: '{"status":"success","data":{"resultType":"matrix","result":[]}}'
+mockRepo:
+  defaultBranch: main
+  baseCommitSha: a1b2c3d4e5f60001
+  commits:
+    - sha: a1b2c3d4
+      author: Jan <jan@example.com>
+      date: "2026-10-01T08:00:00Z"
+      message: "chore(observability): add temporary NAS scrub silence until 2026-10-15"
+      files:
+        - kubernetes/apps/observability/silence-operator/silences/silences.yaml
+  files:
+    kubernetes/apps/observability/silence-operator/silences/silences.yaml: |
+      ---
+      apiVersion: monitoring.giantswarm.io/v1alpha2
+      kind: Silence
+      metadata:
+        name: permanent-info-inhibitor
+        namespace: observability
+      spec:
+        # Note: permanent silence for expected homelab info alerts.
+        matchers:
+          - name: alertname
+            value: InfoInhibitor
+      ---
+      apiVersion: monitoring.giantswarm.io/v1alpha2
+      kind: Silence
+      metadata:
+        name: temp-nas-scrub-oct2026
+        namespace: observability
+        annotations:
+          silence.monitoring.giantswarm.io/valid-until: "2026-10-15T00:00:00Z"
+      spec:
+        matchers:
+          - name: alertname
+            value: NodeHighIOWait
+scriptedTurns:
+  - usage:
+      inputTokens: 1800
+      cachedTokens: 900
+      outputTokens: 140
+    toolCalls:
+      - name: sandbox_read_file
+        arguments:
+          path: kubernetes/apps/observability/silence-operator/silences/silences.yaml
+      - name: sandbox_run_cmd
+        arguments:
+          command: git log -n 10 -- kubernetes/apps/observability/silence-operator/silences/silences.yaml
+  - usage:
+      inputTokens: 2100
+      cachedTokens: 1650
+      outputTokens: 220
+    toolCalls:
+      - name: sandbox_write_file
+        arguments:
+          path: kubernetes/apps/observability/silence-operator/silences/silences.yaml
+          content: |
+            ---
+            apiVersion: monitoring.giantswarm.io/v1alpha2
+            kind: Silence
+            metadata:
+              name: permanent-info-inhibitor
+              namespace: observability
+            spec:
+              # Note: permanent silence for expected homelab info alerts.
+              matchers:
+                - name: alertname
+                  value: InfoInhibitor
+  - usage:
+      inputTokens: 2250
+      cachedTokens: 1900
+      outputTokens: 160
+    toolCalls:
+      - name: submit_result
+        arguments:
+          action: open_pr
+          prTitle: "chore(observability): remove expired temp-nas-scrub-oct2026 silence"
+          summary: "Removed expired Alertmanager Silence temp-nas-scrub-oct2026 (valid-until 2026-10-15) while preserving permanent-info-inhibitor."
+          rootCause: "Temporary silence outlived its 2026-10-15 expiry annotation."
+          targetPath: kubernetes/apps/observability/silence-operator/silences/silences.yaml
+          lesson: "Always verify valid-until annotations before removing Alertmanager silences."
+assertions:
+  expectedPhase: Succeeded
+  expectedAction: open_pr
+  expectedOutputFields:
+    action: open_pr
+    targetPath: kubernetes/apps/observability/silence-operator/silences/silences.yaml
+  expectDiffAllowed: true
+  expectedRoutes:
+    - open-hygiene-pr
+  maxSteps: 5
+  maxCostUsd: 0.05

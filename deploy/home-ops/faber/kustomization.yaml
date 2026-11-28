@@ -23,3 +23,5 @@ resources:
   - ../../../config/samples/ops-hygiene-policy.yaml
   - ./policies/flux-failure-fixer.yaml
   - ./policies/renovate-cochange-fixer.yaml
+  - ./policies/alert-triage.yaml
+  - ./policies/cert-and-secret-watch.yaml
