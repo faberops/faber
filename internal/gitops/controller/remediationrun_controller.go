@@ -56,31 +56,35 @@ type LLMClientFactory func(cfg llm.ClientConfig) (llm.Client, error)
 // etcd 64 KiB status hygiene, runs the Tier 0 engine loop and executes CEL routes.
 type RemediationRunReconciler struct {
 	client.Client
-	Scheme                  *runtime.Scheme
-	DynamicClient           dynamic.Interface
-	Clientset               kubernetes.Interface
-	LogFetcher              k8stool.LogFetcher
-	Store                   store.Store
-	Metrics                 *observability.Metrics
-	CEL                     *trigger.CELEvaluator
-	Assembler               *gitopscontext.Assembler
-	CancelRegistry          *CancelRegistry
-	SandboxProvider         runner.SandboxProvider
-	SandboxFactory          SandboxProviderFactory
-	SandboxEndpointResolver sandbox.EndpointResolver
-	DiffEvaluator           *gitopspolicy.Evaluator
-	GitHubClientFactory     GitHubClientFactory
-	RouteExecutor           *RouteExecutor
-	LLMClientFactory        LLMClientFactory
-	HTTPClient              *http.Client
-	GlobalMaxCostUSD24h     float64
-	Logger                  *slog.Logger
-	Now                     func() time.Time
+	Scheme                     *runtime.Scheme
+	DynamicClient              dynamic.Interface
+	Clientset                  kubernetes.Interface
+	LogFetcher                 k8stool.LogFetcher
+	Store                      store.Store
+	Metrics                    *observability.Metrics
+	CEL                        *trigger.CELEvaluator
+	Assembler                  *gitopscontext.Assembler
+	CancelRegistry             *CancelRegistry
+	SandboxProvider            runner.SandboxProvider
+	SandboxFactory             SandboxProviderFactory
+	SandboxEndpointResolver    sandbox.EndpointResolver
+	DiffEvaluator              *gitopspolicy.Evaluator
+	GitHubClientFactory        GitHubClientFactory
+	RouteExecutor              *RouteExecutor
+	Notifier                   EventNotifier
+	LLMClientFactory           LLMClientFactory
+	HTTPClient                 *http.Client
+	GlobalMaxCostUSD24h        float64
+	GlobalCircuitAlertCooldown time.Duration
+	Logger                     *slog.Logger
+	Now                        func() time.Time
 
-	execMu        sync.Mutex
-	activeKeys    map[string]struct{}
-	completedKeys map[string]struct{}
-	completedRing []string
+	execMu           sync.Mutex
+	activeKeys       map[string]struct{}
+	completedKeys    map[string]struct{}
+	completedRing    []string
+	alertMu          sync.Mutex
+	circuitAlertSent map[string]time.Time
 }
 
 // Reconcile drives one RemediationRun toward its terminal phase.
@@ -484,6 +488,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if r.Metrics != nil {
 			r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 		}
+		r.notifyRunFailed(ctx, &policy, &run, runID, storeRun.Error)
 		return ctrl.Result{}, nil
 	}
 
@@ -551,6 +556,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			if r.Metrics != nil {
 				r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 			}
+			r.notifyRunFailed(ctx, &policy, &run, runID, storeRun.Error)
 			return ctrl.Result{}, nil
 		}
 
@@ -660,6 +666,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				if r.Metrics != nil {
 					r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 				}
+				r.notifyRunFailed(ctx, &policy, &run, runID, storeRun.Error)
 				return ctrl.Result{}, nil
 			}
 
@@ -700,6 +707,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if r.Metrics != nil {
 			r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 		}
+		r.notifyRunFailed(ctx, &policy, &run, runID, storeRun.Error)
 		return ctrl.Result{}, nil
 	}
 
@@ -761,8 +769,12 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if r.Metrics != nil {
 		r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 	}
-	if run.Status.Phase == faberv1alpha1.RunPhaseSucceeded {
+	switch run.Status.Phase {
+	case faberv1alpha1.RunPhaseSucceeded:
 		r.closePolicyCircuitIfOpen(ctx, &policy, runID)
+		r.notifyPROpened(ctx, &policy, &run, runID)
+	case faberv1alpha1.RunPhaseFailed:
+		r.notifyRunFailed(ctx, &policy, &run, runID, storeRun.Error)
 	}
 	return ctrl.Result{}, nil
 }
@@ -915,6 +927,9 @@ func (r *RemediationRunReconciler) failRun(
 	}
 	if r.Metrics != nil && policy != nil {
 		r.Metrics.RecordRunCompleted(policy.Name, string(faberv1alpha1.RunPhaseFailed), int(run.Status.Tier), run.Spec.TriggerSource, finished.Sub(startedAt), int(run.Status.Steps))
+	}
+	if policy != nil {
+		r.notifyRunFailed(ctx, policy, run, runID, cause.Error())
 	}
 	return nil
 }

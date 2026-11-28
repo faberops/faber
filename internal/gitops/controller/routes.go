@@ -32,12 +32,14 @@ const (
 
 // NotifyRequest carries structured notification payload for a Notify route.
 type NotifyRequest struct {
-	RuleName string          `json:"ruleName"`
-	Target   string          `json:"target"`
-	Policy   string          `json:"policy"`
-	RunName  string          `json:"runName"`
-	RunID    string          `json:"runId"`
-	Output   json.RawMessage `json:"output"`
+	RuleName  string                             `json:"ruleName"`
+	Target    string                             `json:"target"`
+	Policy    string                             `json:"policy"`
+	Namespace string                             `json:"namespace,omitempty"`
+	RunName   string                             `json:"runName"`
+	RunID     string                             `json:"runId"`
+	Output    json.RawMessage                    `json:"output"`
+	Targets   []faberv1alpha1.NotificationTarget `json:"-"`
 }
 
 // Notifier dispatches structured notifications for Notify routes.
@@ -194,12 +196,14 @@ func (e *RouteExecutor) ExecuteRulesWithTier1(
 		switch rule.Action {
 		case faberv1alpha1.RouteActionNotify:
 			req := NotifyRequest{
-				RuleName: rule.Name,
-				Target:   rule.Target,
-				Policy:   policy.Name,
-				RunName:  run.Name,
-				RunID:    run.Status.TranscriptRef,
-				Output:   json.RawMessage(outputJSON),
+				RuleName:  rule.Name,
+				Target:    rule.Target,
+				Policy:    policy.Name,
+				Namespace: policy.Namespace,
+				RunName:   run.Name,
+				RunID:     run.Status.TranscriptRef,
+				Output:    json.RawMessage(outputJSON),
+				Targets:   policy.Spec.Notifications,
 			}
 			if err := e.dispatchNotify(ctx, req, logger); err != nil {
 				return fmt.Errorf("route %q notify: %w", rule.Name, err)

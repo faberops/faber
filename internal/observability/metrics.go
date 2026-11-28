@@ -68,6 +68,12 @@ const (
 	CircuitBreakerReasonConsecutiveFailures = "consecutive_failures"
 )
 
+// Notification delivery status label values for faber_notifications_total.
+const (
+	NotificationStatusSent   = "sent"
+	NotificationStatusFailed = "failed"
+)
+
 // Metrics holds the dedicated Prometheus registry and all faber metrics.
 type Metrics struct {
 	registry *prometheus.Registry
@@ -86,6 +92,7 @@ type Metrics struct {
 	WaitingApprovals         *prometheus.GaugeVec
 	CircuitBreakerTripsTotal *prometheus.CounterVec
 	StorePrunedRunsTotal     prometheus.Counter
+	NotificationsTotal       *prometheus.CounterVec
 }
 
 // NewMetrics constructs an isolated Prometheus registry with all faber metrics
@@ -175,6 +182,10 @@ func newMetricVectors(reg *prometheus.Registry) *Metrics {
 			Name: "faber_store_pruned_runs_total",
 			Help: "Total number of expired terminal runs pruned from the store.",
 		}),
+		NotificationsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_notifications_total",
+			Help: "Total outbound notifications attempted by policy, sink, event and status.",
+		}, []string{"policy", "sink", "event", "status"}),
 	}
 }
 
@@ -194,6 +205,7 @@ func (m *Metrics) collectors() []prometheus.Collector {
 		m.WaitingApprovals,
 		m.CircuitBreakerTripsTotal,
 		m.StorePrunedRunsTotal,
+		m.NotificationsTotal,
 	}
 }
 
@@ -296,4 +308,9 @@ func (m *Metrics) AddStorePrunedRuns(count int64) {
 		return
 	}
 	m.StorePrunedRunsTotal.Add(float64(count))
+}
+
+// IncNotification increments faber_notifications_total.
+func (m *Metrics) IncNotification(policy, sink, event, status string) {
+	m.NotificationsTotal.WithLabelValues(policy, sink, event, status).Inc()
 }

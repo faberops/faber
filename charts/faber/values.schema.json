@@ -36,6 +36,7 @@
       "additionalProperties": false,
       "properties": {
         "logLevel": { "type": "string", "enum": ["debug", "info", "warn", "error"] },
+        "publicUrl": { "type": "string", "minLength": 1 },
         "apiPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "healthProbePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },

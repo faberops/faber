@@ -223,6 +223,7 @@ func (r *RemediationRunReconciler) pauseForApproval(
 		slog.Time("expires_at", expiresAt),
 		slog.Any("matched_routes", matchedNames),
 	)
+	r.notifyWaitingApproval(ctx, policy, run, runID, tier1Res, matchedNames, storeRun, expiresAt)
 
 	return ctrl.Result{RequeueAfter: requeueDelayUntil(expiresAt, now)}, nil
 }
@@ -604,8 +605,12 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 		}
 		r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, dur, int(run.Status.Steps))
 	}
-	if run.Status.Phase == faberv1alpha1.RunPhaseSucceeded {
+	switch run.Status.Phase {
+	case faberv1alpha1.RunPhaseSucceeded:
 		r.closePolicyCircuitIfOpen(ctx, &policy, cp.RunID)
+		r.notifyPROpened(ctx, &policy, run, cp.RunID)
+	case faberv1alpha1.RunPhaseFailed:
+		r.notifyRunFailed(ctx, &policy, run, cp.RunID, storeRun.Error)
 	}
 	logger.Info("approved remediation run finalized",
 		slog.String("run_id", cp.RunID),
@@ -803,6 +808,7 @@ func (r *RemediationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, l
 			CEL:        r.CEL,
 			Store:      r.Store,
 			Metrics:    r.Metrics,
+			Notifier:   NewNotifyAdapter(r.Notifier),
 			HTTPClient: r.HTTPClient,
 			Logger:     logger,
 		}
@@ -817,14 +823,20 @@ func (r *RemediationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, l
 		}
 		return routeExec
 	}
-	if routeExec.PRSink == nil && enableGitHubSink {
+	needsCopy := (routeExec.PRSink == nil && enableGitHubSink) || (routeExec.Notifier == nil && r.Notifier != nil)
+	if needsCopy {
 		cp := *routeExec
-		cp.PRSink = &GitHubPRSink{
-			K8sReader:     r.Client,
-			ClientFactory: r.GitHubClientFactory,
-			Metrics:       r.Metrics,
-			HTTPClient:    r.HTTPClient,
-			Now:           r.Now,
+		if cp.Notifier == nil && r.Notifier != nil {
+			cp.Notifier = NewNotifyAdapter(r.Notifier)
+		}
+		if cp.PRSink == nil && enableGitHubSink {
+			cp.PRSink = &GitHubPRSink{
+				K8sReader:     r.Client,
+				ClientFactory: r.GitHubClientFactory,
+				Metrics:       r.Metrics,
+				HTTPClient:    r.HTTPClient,
+				Now:           r.Now,
+			}
 		}
 		return &cp
 	}

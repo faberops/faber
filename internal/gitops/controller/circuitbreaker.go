@@ -65,6 +65,21 @@ func (r *RemediationRunReconciler) checkCircuitBreakers(
 			if err := r.skipRun(ctx, run, policy, runID, now, reasonCircuitOpen, msg); err != nil {
 				return false, err
 			}
+			r.notifyCircuitOpen(
+				ctx,
+				policy,
+				run,
+				runID,
+				observability.CircuitBreakerScopeGlobal,
+				observability.CircuitBreakerReasonSpendCap24h,
+				msg,
+				map[string]any{
+					"spentUsd24h": fmt.Sprintf("%.4f", spent),
+					"limitUsd24h": fmt.Sprintf("%.4f", r.GlobalMaxCostUSD24h),
+				},
+				now,
+				r.globalCircuitAlertWindow(),
+			)
 			return true, nil
 		}
 	}
@@ -129,6 +144,22 @@ func (r *RemediationRunReconciler) checkCircuitBreakers(
 				if err := r.skipRun(ctx, run, policy, runID, now, reasonCircuitOpen, skipMsg); err != nil {
 					return false, err
 				}
+				r.notifyCircuitOpen(
+					ctx,
+					policy,
+					run,
+					runID,
+					observability.CircuitBreakerScopePolicy,
+					observability.CircuitBreakerReasonConsecutiveFailures,
+					skipMsg,
+					map[string]any{
+						"consecutiveFailures":    failures,
+						"maxConsecutiveFailures": int(policy.Spec.Policy.MaxConsecutiveFailures),
+						"resetsAt":               resetsAt.UTC().Format(time.RFC3339),
+					},
+					now,
+					cooldown,
+				)
 				return true, nil
 			}
 			if isPolicyCircuitConditionOpen(policy) {
@@ -138,6 +169,7 @@ func (r *RemediationRunReconciler) checkCircuitBreakers(
 					slog.Duration("cooldown", cooldown),
 				)
 				r.setPolicyCircuitCondition(ctx, policy, false, "CooldownElapsed", "circuit breaker auto-reset after cooldown elapsed")
+				r.clearCircuitAlert(circuitAlertKey(observability.CircuitBreakerScopePolicy, policy))
 			}
 		}
 	}
@@ -154,6 +186,7 @@ func (r *RemediationRunReconciler) closePolicyCircuitIfOpen(ctx context.Context,
 		slog.String("policy", policy.Name),
 	)
 	r.setPolicyCircuitCondition(ctx, policy, false, "RunSucceeded", "circuit breaker closed after successful run")
+	r.clearCircuitAlert(circuitAlertKey(observability.CircuitBreakerScopePolicy, policy))
 }
 
 func isPolicyCircuitConditionOpen(policy *faberv1alpha1.MaintenancePolicy) bool {

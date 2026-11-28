@@ -257,6 +257,7 @@ export function PoliciesView({
                           {p.spec.routes!.map((r) => (
                             <div key={r.name} className="meta mono">
                               {r.name}: {r.when} -&gt; {r.action}
+                              {r.target ? ` (${r.target})` : ''}
                               {r.draft ? ' (draft)' : ''}
                               {r.labels && r.labels.length > 0
                                 ? ` [${r.labels.join(', ')}]`
@@ -268,6 +269,25 @@ export function PoliciesView({
                       )}
                     </dd>
                   </div>
+
+                  {(p.spec.notifications ?? []).length > 0 && (
+                    <div className="meta-row">
+                      <dt>Notifications</dt>
+                      <dd className="stack-xs mono body-xs">
+                        {p.spec.notifications!.map((n) => (
+                          <div key={n.name} className="meta-pairs">
+                            <span>{n.name}</span>
+                            <span className="subtle-tag">{n.type}</span>
+                            <span className="meta">
+                              {n.events && n.events.length > 0
+                                ? n.events.join(', ')
+                                : 'route target'}
+                            </span>
+                          </div>
+                        ))}
+                      </dd>
+                    </div>
+                  )}
                 </dl>
 
                 <details className="quiet-disclosure">

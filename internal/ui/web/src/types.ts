@@ -288,6 +288,15 @@ export interface PolicyView {
       labels?: string[];
       requireApproval?: boolean;
     }>;
+    notifications?: Array<{
+      name: string;
+      type: 'webhook' | 'matrix' | 'slack' | 'discord' | 'apprise' | string;
+      url?: string;
+      roomId?: string;
+      secretRef?: SecretKeyRef;
+      authMode?: string;
+      events?: string[];
+    }>;
   };
   status: {
     observedGeneration?: number;

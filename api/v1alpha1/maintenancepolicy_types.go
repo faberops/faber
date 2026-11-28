@@ -408,6 +408,82 @@ type RouteRule struct {
 	RequireApproval bool `json:"requireApproval,omitempty"`
 }
 
+// NotificationTargetType enumerates supported outbound notification sinks.
+// +kubebuilder:validation:Enum=webhook;matrix;slack;discord;apprise
+type NotificationTargetType string
+
+const (
+	// NotificationTargetWebhook posts structured JSON notifications to an HTTP webhook.
+	NotificationTargetWebhook NotificationTargetType = "webhook"
+	// NotificationTargetMatrix sends formatted room messages via the Matrix Client-Server v3 API.
+	NotificationTargetMatrix NotificationTargetType = "matrix"
+	// NotificationTargetSlack posts concise Slack mrkdwn notifications to a Slack webhook URL.
+	NotificationTargetSlack NotificationTargetType = "slack"
+	// NotificationTargetDiscord posts concise markdown notifications to a Discord webhook URL.
+	NotificationTargetDiscord NotificationTargetType = "discord"
+	// NotificationTargetApprise posts notifications to an Apprise API webhook endpoint.
+	NotificationTargetApprise NotificationTargetType = "apprise"
+)
+
+// NotificationEvent enumerates lifecycle and route events that trigger outbound notifications.
+// +kubebuilder:validation:Enum=waiting_approval;circuit_open;pr_opened;failed;notify
+type NotificationEvent string
+
+const (
+	// NotificationEventWaitingApproval fires when a run pauses for human approval.
+	NotificationEventWaitingApproval NotificationEvent = "waiting_approval"
+	// NotificationEventCircuitOpen fires when a global or per-policy circuit breaker trips.
+	NotificationEventCircuitOpen NotificationEvent = "circuit_open"
+	// NotificationEventPROpened fires when a run opens or updates a pull request.
+	NotificationEventPROpened NotificationEvent = "pr_opened"
+	// NotificationEventFailed fires when a remediation run finishes in Failed phase.
+	NotificationEventFailed NotificationEvent = "failed"
+	// NotificationEventNotify fires for deterministic RouteRule actions with action Notify.
+	NotificationEventNotify NotificationEvent = "notify"
+)
+
+// WebhookAuthMode selects credential delivery for generic webhook notification targets.
+// +kubebuilder:validation:Enum=hmac;bearer
+type WebhookAuthMode string
+
+const (
+	// WebhookAuthModeHMAC signs request bodies with HMAC-SHA256 in X-Faber-Signature-256.
+	WebhookAuthModeHMAC WebhookAuthMode = "hmac"
+	// WebhookAuthModeBearer sends the secret value in the Authorization Bearer header.
+	WebhookAuthModeBearer WebhookAuthMode = "bearer"
+)
+
+// NotificationTarget configures one outbound notification destination on a MaintenancePolicy.
+type NotificationTarget struct {
+	// Name uniquely identifies this notification target within the policy.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Type selects the sink implementation (webhook, matrix, slack, discord or apprise).
+	Type NotificationTargetType `json:"type"`
+
+	// URL is the target webhook URL or Matrix homeserver base URL.
+	// +optional
+	URL string `json:"url,omitempty"`
+
+	// RoomID is the Matrix room identifier when type is matrix.
+	// +optional
+	RoomID string `json:"roomId,omitempty"`
+
+	// SecretRef references a Secret key in the policy namespace supplying auth credentials
+	// (HMAC signing secret or Bearer token for webhook, access token for matrix, or webhook URL/token for chat sinks).
+	// +optional
+	SecretRef *SecretKeyRef `json:"secretRef,omitempty"`
+
+	// AuthMode selects webhook credential delivery (hmac or bearer, defaults to hmac when secretRef is set).
+	// +optional
+	AuthMode WebhookAuthMode `json:"authMode,omitempty"`
+
+	// Events lists lifecycle and route events subscribed to this notification target.
+	// +optional
+	Events []NotificationEvent `json:"events,omitempty"`
+}
+
 // MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 type MaintenancePolicySpec struct {
 	// Suspended pauses automatic triggers for this policy while keeping manual runs possible.
@@ -455,6 +531,10 @@ type MaintenancePolicySpec struct {
 	// Routes declares deterministic CEL post-run routing rules.
 	// +optional
 	Routes []RouteRule `json:"routes,omitempty"`
+
+	// Notifications configures outbound notification sinks for lifecycle alerts and Notify routes.
+	// +optional
+	Notifications []NotificationTarget `json:"notifications,omitempty"`
 }
 
 // MaintenancePolicyStatus defines the observed state of a MaintenancePolicy.

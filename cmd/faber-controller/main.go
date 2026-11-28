@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -29,6 +30,7 @@ import (
 	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
 	"github.com/janpuc/faber/internal/gitops/controller"
 	"github.com/janpuc/faber/internal/gitops/github"
+	"github.com/janpuc/faber/internal/gitops/notify"
 	"github.com/janpuc/faber/internal/gitops/policy"
 	"github.com/janpuc/faber/internal/gitops/trigger"
 	"github.com/janpuc/faber/internal/observability"
@@ -65,6 +67,12 @@ type config struct {
 	leaderElect             bool
 	leaderElectionID        string
 	leaderElectionNamespace string
+	publicURL               string
+	notifyWebhookURL        string
+	notifyWebhookSecret     string
+	notifyMatrixHomeserver  string
+	notifyMatrixRoom        string
+	notifyMatrixAccessToken string
 }
 
 func main() {
@@ -222,6 +230,23 @@ func run(args []string) error {
 		Metrics:   metrics,
 	}
 
+	notifierRouter, err := notify.NewRouter(notify.RouterConfig{
+		K8sReader: mgr.GetClient(),
+		PublicURL: cfg.publicURL,
+		Defaults: notify.DefaultSinksConfig{
+			WebhookURL:        cfg.notifyWebhookURL,
+			WebhookHMACSecret: cfg.notifyWebhookSecret,
+			MatrixHomeserver:  cfg.notifyMatrixHomeserver,
+			MatrixRoomID:      cfg.notifyMatrixRoom,
+			MatrixAccessToken: cfg.notifyMatrixAccessToken,
+		},
+		Metrics: metrics,
+		Logger:  logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init notification router: %w", err)
+	}
+
 	reconciler := &controller.RemediationRunReconciler{
 		Client:              mgr.GetClient(),
 		Scheme:              mgr.GetScheme(),
@@ -233,6 +258,7 @@ func run(args []string) error {
 		CancelRegistry:      cancelRegistry,
 		GlobalMaxCostUSD24h: cfg.globalMaxCostUSD24h,
 		DiffEvaluator:       policy.NewEvaluator(metrics),
+		Notifier:            notifierRouter,
 		Assembler: &gitopscontext.Assembler{
 			K8sReader: mgr.GetClient(),
 			Store:     st,
@@ -242,6 +268,7 @@ func run(args []string) error {
 			CEL:       celEval,
 			Store:     st,
 			Metrics:   metrics,
+			Notifier:  controller.NewNotifyAdapter(notifierRouter),
 			PRSink:    prSink,
 			Logger:    logger,
 		},
@@ -328,6 +355,9 @@ func run(args []string) error {
 		slog.Float64("global_max_cost_usd_24h", cfg.globalMaxCostUSD24h),
 		slog.Int("retention_days", cfg.retentionDays),
 		slog.Duration("retention_interval", cfg.retentionInterval),
+		slog.String("public_url", cfg.publicURL),
+		slog.Bool("notify_webhook_configured", cfg.notifyWebhookURL != ""),
+		slog.Bool("notify_matrix_configured", cfg.notifyMatrixHomeserver != ""),
 	}
 	if cfg.leaderElectionNamespace != "" {
 		startAttrs = append(startAttrs, slog.String("leader_election_namespace", cfg.leaderElectionNamespace))
@@ -363,6 +393,12 @@ func parseFlags(args []string) (config, error) {
 	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager (defaults to false for sqlite, true for postgres).")
 	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Leader election Lease lock name.")
 	fs.StringVar(&cfg.leaderElectionNamespace, "leader-election-namespace", envOrDefault("FABER_LEADER_ELECTION_NAMESPACE", ""), "Optional namespace for the leader election Lease (defaults to pod namespace in-cluster).")
+	fs.StringVar(&cfg.publicURL, "public-url", envOrDefault("FABER_PUBLIC_URL", notify.DefaultPublicURL), "External base URL used for run deep links in notifications.")
+	fs.StringVar(&cfg.notifyWebhookURL, "notify-webhook-url", os.Getenv("FABER_NOTIFY_WEBHOOK_URL"), "Optional controller-level default JSON webhook URL for approval and circuit-breaker alerts.")
+	fs.StringVar(&cfg.notifyMatrixHomeserver, "notify-matrix-homeserver", os.Getenv("FABER_NOTIFY_MATRIX_HOMESERVER"), "Optional controller-level default Matrix homeserver base URL.")
+	fs.StringVar(&cfg.notifyMatrixRoom, "notify-matrix-room", os.Getenv("FABER_NOTIFY_MATRIX_ROOM"), "Optional controller-level default Matrix room ID.")
+	cfg.notifyMatrixAccessToken = strings.TrimSpace(os.Getenv("FABER_MATRIX_ACCESS_TOKEN"))
+	cfg.notifyWebhookSecret = strings.TrimSpace(os.Getenv("FABER_NOTIFY_WEBHOOK_SECRET"))
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -374,6 +410,29 @@ func parseFlags(args []string) (config, error) {
 	}
 	if cfg.retentionInterval < 0 {
 		return config{}, fmt.Errorf("--retention-interval must be non-negative")
+	}
+	cfg.publicURL = strings.TrimRight(strings.TrimSpace(cfg.publicURL), "/")
+	if cfg.publicURL == "" {
+		cfg.publicURL = notify.DefaultPublicURL
+	}
+	if parsed, err := url.Parse(cfg.publicURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return config{}, fmt.Errorf("--public-url must be a valid http or https URL")
+	}
+	cfg.notifyWebhookURL = strings.TrimSpace(cfg.notifyWebhookURL)
+	cfg.notifyMatrixHomeserver = strings.TrimRight(strings.TrimSpace(cfg.notifyMatrixHomeserver), "/")
+	cfg.notifyMatrixRoom = strings.TrimSpace(cfg.notifyMatrixRoom)
+	matrixFields := 0
+	if cfg.notifyMatrixHomeserver != "" {
+		matrixFields++
+	}
+	if cfg.notifyMatrixRoom != "" {
+		matrixFields++
+	}
+	if cfg.notifyMatrixAccessToken != "" {
+		matrixFields++
+	}
+	if matrixFields > 0 && matrixFields < 3 {
+		return config{}, fmt.Errorf("default Matrix notifications require --notify-matrix-homeserver, --notify-matrix-room and FABER_MATRIX_ACCESS_TOKEN together")
 	}
 
 	cfg.storeDriver = strings.ToLower(strings.TrimSpace(cfg.storeDriver))

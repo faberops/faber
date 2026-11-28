@@ -59,6 +59,9 @@ spec:
             - --store-path={{ .Values.store.sqlite.path }}
             {{- end }}
             - --log-level={{ .Values.controller.logLevel }}
+            {{- if .Values.controller.publicUrl }}
+            - --public-url={{ .Values.controller.publicUrl }}
+            {{- end }}
             {{- if .Values.controller.prSyncInterval }}
             - --pr-sync-interval={{ .Values.controller.prSyncInterval }}
             {{- end }}

@@ -212,6 +212,49 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy
 		}
 	}
 
+	seenNotifiers := make(map[string]struct{}, len(policy.Spec.Notifications))
+	for i, target := range policy.Spec.Notifications {
+		name := strings.TrimSpace(target.Name)
+		if name == "" {
+			return fmt.Errorf("notifications[%d].name is required", i)
+		}
+		if _, dup := seenNotifiers[name]; dup {
+			return fmt.Errorf("notifications[%d].name %q is duplicated", i, name)
+		}
+		seenNotifiers[name] = struct{}{}
+
+		switch target.Type {
+		case faberv1alpha1.NotificationTargetWebhook:
+			if strings.TrimSpace(target.URL) == "" {
+				return fmt.Errorf("notifications[%d].url is required for webhook target", i)
+			}
+		case faberv1alpha1.NotificationTargetMatrix:
+			if strings.TrimSpace(target.URL) == "" {
+				return fmt.Errorf("notifications[%d].url (homeserver) is required for matrix target", i)
+			}
+			if strings.TrimSpace(target.RoomID) == "" {
+				return fmt.Errorf("notifications[%d].roomId is required for matrix target", i)
+			}
+			if target.SecretRef == nil {
+				return fmt.Errorf("notifications[%d].secretRef is required for matrix target", i)
+			}
+		case faberv1alpha1.NotificationTargetSlack,
+			faberv1alpha1.NotificationTargetDiscord,
+			faberv1alpha1.NotificationTargetApprise:
+			if strings.TrimSpace(target.URL) == "" && target.SecretRef == nil {
+				return fmt.Errorf("notifications[%d] requires url or secretRef for %s target", i, target.Type)
+			}
+		default:
+			return fmt.Errorf("notifications[%d].type %q is unsupported", i, target.Type)
+		}
+
+		if target.SecretRef != nil {
+			if err := checkSecretKey(ctx, r.Client, policy.Namespace, *target.SecretRef); err != nil {
+				return fmt.Errorf("notifications[%d].secretRef: %w", i, err)
+			}
+		}
+	}
+
 	return nil
 }
 

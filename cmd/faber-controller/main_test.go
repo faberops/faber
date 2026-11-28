@@ -19,6 +19,12 @@ func TestParseFlagsDefaults(t *testing.T) {
 	t.Setenv("FABER_STORE_DRIVER", "")
 	t.Setenv("FABER_POSTGRES_DSN", "")
 	t.Setenv("FABER_LEADER_ELECTION_NAMESPACE", "")
+	t.Setenv("FABER_PUBLIC_URL", "")
+	t.Setenv("FABER_NOTIFY_WEBHOOK_URL", "")
+	t.Setenv("FABER_NOTIFY_WEBHOOK_SECRET", "")
+	t.Setenv("FABER_NOTIFY_MATRIX_HOMESERVER", "")
+	t.Setenv("FABER_NOTIFY_MATRIX_ROOM", "")
+	t.Setenv("FABER_MATRIX_ACCESS_TOKEN", "")
 
 	cfg, err := parseFlags(nil)
 	if err != nil {
@@ -57,6 +63,9 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if cfg.retentionInterval != 6*time.Hour {
 		t.Errorf("retentionInterval = %v, want 6h", cfg.retentionInterval)
 	}
+	if cfg.publicURL != "https://faber.janpuc.com" {
+		t.Errorf("publicURL = %q, want https://faber.janpuc.com", cfg.publicURL)
+	}
 
 	disabledCfg, err := parseFlags([]string{
 		"--pr-sync-interval=0",
@@ -88,6 +97,33 @@ func TestParseFlagsDefaults(t *testing.T) {
 	}
 	if _, err := parseFlags([]string{"--retention-interval=-1h"}); err == nil {
 		t.Errorf("expected error for negative --retention-interval")
+	}
+	if _, err := parseFlags([]string{"--public-url=ftp://bad"}); err == nil {
+		t.Errorf("expected error for invalid --public-url scheme")
+	}
+	if _, err := parseFlags([]string{"--notify-matrix-homeserver=https://matrix.example.com"}); err == nil {
+		t.Errorf("expected error for incomplete matrix notification config")
+	}
+
+	t.Setenv("FABER_MATRIX_ACCESS_TOKEN", "syt_test_token")
+	notifyCfg, err := parseFlags([]string{
+		"--public-url=https://faber.janpuc.com/",
+		"--notify-webhook-url=https://hooks.example.com/faber",
+		"--notify-matrix-homeserver=https://matrix.example.com/",
+		"--notify-matrix-room=!ops:example.com",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags(notifications) failed: %v", err)
+	}
+	if notifyCfg.publicURL != "https://faber.janpuc.com" {
+		t.Errorf("trimmed publicURL = %q, want https://faber.janpuc.com", notifyCfg.publicURL)
+	}
+	if notifyCfg.notifyWebhookURL != "https://hooks.example.com/faber" {
+		t.Errorf("notifyWebhookURL = %q", notifyCfg.notifyWebhookURL)
+	}
+	if notifyCfg.notifyMatrixHomeserver != "https://matrix.example.com" || notifyCfg.notifyMatrixRoom != "!ops:example.com" || notifyCfg.notifyMatrixAccessToken != "syt_test_token" {
+		t.Errorf("unexpected matrix notification config: hs=%q room=%q hasToken=%v",
+			notifyCfg.notifyMatrixHomeserver, notifyCfg.notifyMatrixRoom, notifyCfg.notifyMatrixAccessToken != "")
 	}
 }
 
