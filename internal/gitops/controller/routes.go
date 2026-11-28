@@ -25,7 +25,7 @@ import (
 
 const (
 	// AnnotationTriggerDepth tracks follow-up TriggerPolicy fan-out depth to prevent cycles.
-	AnnotationTriggerDepth = "faber.home-operations.com/trigger-depth"
+	AnnotationTriggerDepth = "faber.janpuc.com/trigger-depth"
 	// MaxTriggerPolicyDepth caps follow-up policy fan-out at 1 hop.
 	MaxTriggerPolicyDepth = 1
 )

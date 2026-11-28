@@ -251,8 +251,8 @@ func (p *AgentSandboxProvider) createClaim(ctx context.Context, claimName string
 				"name":      claimName,
 				"namespace": p.cfg.Namespace,
 				"labels": map[string]any{
-					"app.kubernetes.io/managed-by":     "faber",
-					"faber.home-operations.com/policy": sanitizeLabelValue(p.cfg.PolicyName),
+					"app.kubernetes.io/managed-by": "faber",
+					"faber.janpuc.com/policy":      sanitizeLabelValue(p.cfg.PolicyName),
 				},
 			},
 			"spec": map[string]any{

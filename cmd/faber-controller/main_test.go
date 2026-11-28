@@ -22,7 +22,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if cfg.apiAddr != ":8080" {
 		t.Errorf("apiAddr = %q, want :8080", cfg.apiAddr)
 	}
-	if cfg.leaderElectionID != "faber.home-operations.com" {
+	if cfg.leaderElectionID != "faber.janpuc.com" {
 		t.Errorf("leaderElectionID = %q", cfg.leaderElectionID)
 	}
 }

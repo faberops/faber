@@ -4,9 +4,9 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ./namespace.yaml
-  - ../../../config/crd/bases/faber.home-operations.com_gitopsrepositories.yaml
-  - ../../../config/crd/bases/faber.home-operations.com_maintenancepolicies.yaml
-  - ../../../config/crd/bases/faber.home-operations.com_remediationruns.yaml
+  - ../../../config/crd/bases/faber.janpuc.com_gitopsrepositories.yaml
+  - ../../../config/crd/bases/faber.janpuc.com_maintenancepolicies.yaml
+  - ../../../config/crd/bases/faber.janpuc.com_remediationruns.yaml
   - ../../../config/rbac/rbac.yaml
   - ../../../config/networkpolicy/sandbox-namespace-default-deny.yaml
   - ../../../config/networkpolicy/operator-networkpolicy.yaml

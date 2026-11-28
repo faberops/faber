@@ -21,9 +21,9 @@ import (
 
 const (
 	// LabelPolicy links a RemediationRun to its MaintenancePolicy name.
-	LabelPolicy = "faber.home-operations.com/policy"
+	LabelPolicy = "faber.janpuc.com/policy"
 	// LabelTriggerSource records the trigger mechanism on a RemediationRun.
-	LabelTriggerSource = "faber.home-operations.com/trigger-source"
+	LabelTriggerSource = "faber.janpuc.com/trigger-source"
 )
 
 var standardCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)

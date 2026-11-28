@@ -1,6 +1,6 @@
 # faber
 
-Specialized self-maintaining GitOps operator for Kubernetes (`faber.home-operations.com/v1alpha1`).
+Specialized self-maintaining GitOps operator for Kubernetes (`faber.janpuc.com/v1alpha1`).
 
 ## Architecture
 

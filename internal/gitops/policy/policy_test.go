@@ -29,7 +29,7 @@ func baseRepoAndPolicy() (*faberv1alpha1.GitOpsRepository, *faberv1alpha1.Mainte
 						Name:                  "amd-igpu-workloads",
 						WorkloadNames:         []string{"bge-embedding", "bge-reranker", "llmkube", "plex"},
 						PathPatterns:          []string{"**/bge-embedding/**", "**/bge-reranker/**", "**/llmkube/**", "**/plex/**"},
-						LabelSelector:         &metav1.LabelSelector{MatchLabels: map[string]string{"faber.home-operations.com/gpu": "true"}},
+						LabelSelector:         &metav1.LabelSelector{MatchLabels: map[string]string{"faber.janpuc.com/gpu": "true"}},
 						ForbidMemoryReduction: boolPtr(true),
 						Reason:                "AMD iGPU GTT memory is invisible to cgroup metrics",
 					},

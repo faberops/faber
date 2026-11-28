@@ -252,7 +252,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.logLevel, "log-level", envOrDefault("FABER_LOG_LEVEL", "info"), "Log level (debug, info, warn, error).")
 	fs.StringVar(&cfg.otelEndpoint, "otel-endpoint", "", "Optional OTLP HTTP endpoint (defaults to OTEL_EXPORTER_OTLP_ENDPOINT).")
 	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager.")
-	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", "faber.home-operations.com", "Leader election lock name.")
+	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", "faber.janpuc.com", "Leader election lock name.")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
