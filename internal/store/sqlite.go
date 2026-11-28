@@ -1365,6 +1365,291 @@ WHERE rs.kind = ?`
 	return nil
 }
 
+// SumCostSince returns the total estimated USD spend across all runs started
+// at or after since (or across all runs when since is zero).
+func (s *SQLiteStore) SumCostSince(ctx context.Context, since time.Time) (total float64, err error) {
+	if since.IsZero() {
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(cost_usd), 0) FROM runs`).Scan(&total); err != nil {
+			return 0, fmt.Errorf("store: sum cost: %w", err)
+		}
+		return total, nil
+	}
+
+	cutoff := since.UTC()
+	rows, err := s.db.QueryContext(ctx, `SELECT started_at, cost_usd FROM runs WHERE cost_usd > 0`)
+	if err != nil {
+		return 0, fmt.Errorf("store: sum cost since %s: %w", cutoff.Format(time.RFC3339), err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	for rows.Next() {
+		var (
+			startedAtRaw string
+			costUSD      float64
+		)
+		if scanErr := rows.Scan(&startedAtRaw, &costUSD); scanErr != nil {
+			return 0, fmt.Errorf("store: scan cost row: %w", scanErr)
+		}
+		startedAt, parseErr := parseTime(startedAtRaw)
+		if parseErr != nil {
+			return 0, fmt.Errorf("store: parse cost row started_at: %w", parseErr)
+		}
+		if !startedAt.Before(cutoff) {
+			total += costUSD
+		}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return 0, fmt.Errorf("store: iterate cost rows: %w", iterErr)
+	}
+	return total, nil
+}
+
+type consecutiveFailureCandidate struct {
+	id          string
+	phase       string
+	errMsg      string
+	lesson      string
+	effectiveAt time.Time
+	cpDecision  string
+	cpDecidedBy string
+}
+
+// CountConsecutiveFailures counts trailing consecutive Failed runs or
+// human-rejected Cancelled runs for policyName since the last Succeeded run.
+// When since is non-zero, only runs with an effective timestamp at or after
+// since are considered. It returns the streak length and the most recent
+// failure timestamp (nil when count is zero).
+func (s *SQLiteStore) CountConsecutiveFailures(ctx context.Context, policyName string, since time.Time) (count int, lastFail *time.Time, err error) {
+	if strings.TrimSpace(policyName) == "" {
+		return 0, nil, nil
+	}
+
+	const q = `
+SELECT
+	r.id, r.phase, r.error, r.lesson, r.started_at, r.finished_at,
+	COALESCE(rc.decision, ''), COALESCE(rc.decided_by, '')
+FROM runs r
+LEFT JOIN run_checkpoints rc ON rc.run_id = r.id
+WHERE r.policy_name = ?`
+
+	rows, err := s.db.QueryContext(ctx, q, policyName)
+	if err != nil {
+		return 0, nil, fmt.Errorf("store: query consecutive failures for %q: %w", policyName, err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	var (
+		cutoff     time.Time
+		hasCutoff  = !since.IsZero()
+		candidates []consecutiveFailureCandidate
+	)
+	if hasCutoff {
+		cutoff = since.UTC()
+	}
+
+	for rows.Next() {
+		var (
+			c             consecutiveFailureCandidate
+			startedAtRaw  string
+			finishedAtRaw sql.NullString
+		)
+		if scanErr := rows.Scan(
+			&c.id, &c.phase, &c.errMsg, &c.lesson, &startedAtRaw, &finishedAtRaw,
+			&c.cpDecision, &c.cpDecidedBy,
+		); scanErr != nil {
+			return 0, nil, fmt.Errorf("store: scan consecutive failure row: %w", scanErr)
+		}
+		ts, parseErr := parseTime(startedAtRaw)
+		if parseErr != nil {
+			return 0, nil, fmt.Errorf("store: parse consecutive failure started_at: %w", parseErr)
+		}
+		if finishedAtRaw.Valid && finishedAtRaw.String != "" {
+			fin, finErr := parseTime(finishedAtRaw.String)
+			if finErr != nil {
+				return 0, nil, fmt.Errorf("store: parse consecutive failure finished_at: %w", finErr)
+			}
+			ts = fin
+		}
+		c.effectiveAt = ts.UTC()
+		if hasCutoff && c.effectiveAt.Before(cutoff) {
+			continue
+		}
+		candidates = append(candidates, c)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return 0, nil, fmt.Errorf("store: iterate consecutive failure rows: %w", iterErr)
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].effectiveAt.Equal(candidates[j].effectiveAt) {
+			return candidates[i].effectiveAt.After(candidates[j].effectiveAt)
+		}
+		return candidates[i].id > candidates[j].id
+	})
+
+	for _, c := range candidates {
+		switch c.phase {
+		case "Succeeded":
+			return count, lastFail, nil
+		case "Failed":
+			count++
+			if lastFail == nil {
+				t := c.effectiveAt
+				lastFail = &t
+			}
+		case "Cancelled":
+			if isHumanRejectedCancellation(c.cpDecision, c.cpDecidedBy, c.lesson, c.errMsg) {
+				count++
+				if lastFail == nil {
+					t := c.effectiveAt
+					lastFail = &t
+				}
+			}
+		}
+	}
+	return count, lastFail, nil
+}
+
+// PruneExpiredData deletes terminal runs older than olderThan and cascades
+// their run_steps, artifacts, run_events and run_checkpoints rows.
+func (s *SQLiteStore) PruneExpiredData(ctx context.Context, olderThan time.Time) (stats PruneStats, err error) {
+	cutoff := olderThan.UTC()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PruneStats{}, fmt.Errorf("store: begin prune expired data: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	const selectQ = `
+SELECT id, started_at, finished_at
+FROM runs
+WHERE phase IN ('Succeeded', 'Failed', 'Skipped', 'Cancelled')`
+
+	rows, err := tx.QueryContext(ctx, selectQ)
+	if err != nil {
+		return PruneStats{}, fmt.Errorf("store: query terminal runs for prune: %w", err)
+	}
+	var expiredIDs []string
+	for rows.Next() {
+		var (
+			id            string
+			startedAtRaw  string
+			finishedAtRaw sql.NullString
+		)
+		if scanErr := rows.Scan(&id, &startedAtRaw, &finishedAtRaw); scanErr != nil {
+			return PruneStats{}, errors.Join(fmt.Errorf("store: scan prune candidate: %w", scanErr), rows.Close())
+		}
+		ts, parseErr := parseTime(startedAtRaw)
+		if parseErr != nil {
+			return PruneStats{}, errors.Join(fmt.Errorf("store: parse prune started_at: %w", parseErr), rows.Close())
+		}
+		if finishedAtRaw.Valid && finishedAtRaw.String != "" {
+			fin, finErr := parseTime(finishedAtRaw.String)
+			if finErr != nil {
+				return PruneStats{}, errors.Join(fmt.Errorf("store: parse prune finished_at: %w", finErr), rows.Close())
+			}
+			ts = fin
+		}
+		if ts.UTC().Before(cutoff) {
+			expiredIDs = append(expiredIDs, id)
+		}
+	}
+	iterErr := rows.Err()
+	closeErr := rows.Close()
+	if iterErr != nil {
+		return PruneStats{}, fmt.Errorf("store: iterate prune candidates: %w", iterErr)
+	}
+	if closeErr != nil {
+		return PruneStats{}, fmt.Errorf("store: close prune candidates: %w", closeErr)
+	}
+
+	if len(expiredIDs) == 0 {
+		if commitErr := tx.Commit(); commitErr != nil {
+			return PruneStats{}, fmt.Errorf("store: commit empty prune: %w", commitErr)
+		}
+		return PruneStats{}, nil
+	}
+
+	const chunkSize = 400
+	for start := 0; start < len(expiredIDs); start += chunkSize {
+		end := min(start+chunkSize, len(expiredIDs))
+		chunk := expiredIDs[start:end]
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+
+		var stepsCnt, artifactsCnt, eventsCnt, checkpointsCnt int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM run_steps WHERE run_id IN (`+placeholders+`)`, args...).Scan(&stepsCnt); err != nil {
+			return PruneStats{}, fmt.Errorf("store: count expired run_steps: %w", err)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM artifacts WHERE run_id IN (`+placeholders+`)`, args...).Scan(&artifactsCnt); err != nil {
+			return PruneStats{}, fmt.Errorf("store: count expired artifacts: %w", err)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM run_events WHERE run_id IN (`+placeholders+`)`, args...).Scan(&eventsCnt); err != nil {
+			return PruneStats{}, fmt.Errorf("store: count expired run_events: %w", err)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM run_checkpoints WHERE run_id IN (`+placeholders+`)`, args...).Scan(&checkpointsCnt); err != nil {
+			return PruneStats{}, fmt.Errorf("store: count expired run_checkpoints: %w", err)
+		}
+
+		// #nosec G202 -- placeholders contains only repeated ? SQL bind markers
+		res, err := tx.ExecContext(ctx, `DELETE FROM runs WHERE id IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return PruneStats{}, fmt.Errorf("store: delete expired runs: %w", err)
+		}
+		deleted, err := res.RowsAffected()
+		if err != nil {
+			return PruneStats{}, fmt.Errorf("store: expired runs rows affected: %w", err)
+		}
+		stats.RunsDeleted += deleted
+		stats.StepsDeleted += stepsCnt
+		stats.ArtifactsDeleted += artifactsCnt
+		stats.EventsDeleted += eventsCnt
+		stats.CheckpointsDeleted += checkpointsCnt
+	}
+
+	if err := tx.Commit(); err != nil {
+		return PruneStats{}, fmt.Errorf("store: commit prune expired data: %w", err)
+	}
+	return stats, nil
+}
+
+// Compact runs PRAGMA wal_checkpoint(TRUNCATE) to checkpoint and truncate the
+// SQLite write-ahead log file safely without blocking readers.
+func (s *SQLiteStore) Compact(ctx context.Context) error {
+	var busy, logPages, checkpointed int
+	err := s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store: sqlite wal checkpoint truncate: %w", err)
+	}
+	return nil
+}
+
+func isHumanRejectedCancellation(cpDecision, cpDecidedBy, lesson, errMsg string) bool {
+	if strings.EqualFold(strings.TrimSpace(cpDecision), string(ApprovalDecisionRejected)) &&
+		!strings.EqualFold(strings.TrimSpace(cpDecidedBy), "cancel") {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(lesson)), "human rejected") {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(errMsg)), "human rejected") {
+		return true
+	}
+	return false
+}
+
 func isTerminalPhase(phase string) bool {
 	switch phase {
 	case "Succeeded", "Failed", "Skipped", "Cancelled":

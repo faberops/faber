@@ -41,6 +41,14 @@
         "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "prSyncInterval": { "type": "string" },
         "approvalSweepInterval": { "type": "string" },
+        "globalMaxCostUsd24h": {
+          "oneOf": [
+            { "type": "number", "minimum": 0 },
+            { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$" }
+          ]
+        },
+        "retentionDays": { "type": "integer", "minimum": 0 },
+        "retentionInterval": { "type": "string" },
         "otelEndpoint": { "type": "string" },
         "extraArgs": {
           "type": "array",
@@ -161,6 +169,15 @@
         "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
         "relabelings": { "type": "array" },
         "metricRelabelings": { "type": "array" }
+      }
+    },
+    "prometheusRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "additionalLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+        "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
       }
     },
     "httpRoute": {

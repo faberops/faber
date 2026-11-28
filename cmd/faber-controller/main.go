@@ -59,6 +59,9 @@ type config struct {
 	otelEndpoint            string
 	prSyncInterval          time.Duration
 	approvalSweepInterval   time.Duration
+	globalMaxCostUSD24h     float64
+	retentionDays           int
+	retentionInterval       time.Duration
 	leaderElect             bool
 	leaderElectionID        string
 	leaderElectionNamespace string
@@ -220,15 +223,16 @@ func run(args []string) error {
 	}
 
 	reconciler := &controller.RemediationRunReconciler{
-		Client:         mgr.GetClient(),
-		Scheme:         mgr.GetScheme(),
-		DynamicClient:  dynClient,
-		Clientset:      clientset,
-		Store:          st,
-		Metrics:        metrics,
-		CEL:            celEval,
-		CancelRegistry: cancelRegistry,
-		DiffEvaluator:  policy.NewEvaluator(metrics),
+		Client:              mgr.GetClient(),
+		Scheme:              mgr.GetScheme(),
+		DynamicClient:       dynClient,
+		Clientset:           clientset,
+		Store:               st,
+		Metrics:             metrics,
+		CEL:                 celEval,
+		CancelRegistry:      cancelRegistry,
+		GlobalMaxCostUSD24h: cfg.globalMaxCostUSD24h,
+		DiffEvaluator:       policy.NewEvaluator(metrics),
 		Assembler: &gitopscontext.Assembler{
 			K8sReader: mgr.GetClient(),
 			Store:     st,
@@ -293,6 +297,21 @@ func run(args []string) error {
 			return fmt.Errorf("register approval expiry sweeper: %w", err)
 		}
 	}
+	if cfg.retentionDays > 0 && cfg.retentionInterval > 0 {
+		retentionRunner, err := controller.NewStoreRetentionRunner(controller.StoreRetentionRunnerConfig{
+			Store:         st,
+			Metrics:       metrics,
+			RetentionDays: cfg.retentionDays,
+			Interval:      cfg.retentionInterval,
+			Logger:        logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init store retention runner: %w", err)
+		}
+		if err := mgr.Add(retentionRunner); err != nil {
+			return fmt.Errorf("register store retention runner: %w", err)
+		}
+	}
 	if err := mgr.Add(apiSrv); err != nil {
 		return fmt.Errorf("register API server: %w", err)
 	}
@@ -306,6 +325,9 @@ func run(args []string) error {
 		slog.Bool("leader_elect", cfg.leaderElect),
 		slog.String("leader_election_id", cfg.leaderElectionID),
 		slog.Duration("pr_sync_interval", cfg.prSyncInterval),
+		slog.Float64("global_max_cost_usd_24h", cfg.globalMaxCostUSD24h),
+		slog.Int("retention_days", cfg.retentionDays),
+		slog.Duration("retention_interval", cfg.retentionInterval),
 	}
 	if cfg.leaderElectionNamespace != "" {
 		startAttrs = append(startAttrs, slog.String("leader_election_namespace", cfg.leaderElectionNamespace))
@@ -335,11 +357,23 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.otelEndpoint, "otel-endpoint", "", "Optional OTLP HTTP endpoint (defaults to OTEL_EXPORTER_OTLP_ENDPOINT).")
 	fs.DurationVar(&cfg.prSyncInterval, "pr-sync-interval", github.DefaultPRSyncInterval, "Interval for syncing open PR states from GitHub (0 disables syncing).")
 	fs.DurationVar(&cfg.approvalSweepInterval, "approval-sweep-interval", controller.DefaultApprovalSweepInterval, "Interval for expiring overdue WaitingApproval checkpoints (0 disables sweeping).")
+	fs.Float64Var(&cfg.globalMaxCostUSD24h, "global-max-cost-usd-24h", 0, "Rolling 24h global USD spend ceiling across all policies (0 disables cap).")
+	fs.IntVar(&cfg.retentionDays, "retention-days", controller.DefaultRetentionDays, "Retention period in days for terminal run data (0 disables pruning).")
+	fs.DurationVar(&cfg.retentionInterval, "retention-interval", controller.DefaultRetentionInterval, "Interval for running background store retention pruning and compaction.")
 	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager (defaults to false for sqlite, true for postgres).")
 	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Leader election Lease lock name.")
 	fs.StringVar(&cfg.leaderElectionNamespace, "leader-election-namespace", envOrDefault("FABER_LEADER_ELECTION_NAMESPACE", ""), "Optional namespace for the leader election Lease (defaults to pod namespace in-cluster).")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
+	}
+	if cfg.globalMaxCostUSD24h < 0 {
+		return config{}, fmt.Errorf("--global-max-cost-usd-24h must be non-negative")
+	}
+	if cfg.retentionDays < 0 {
+		return config{}, fmt.Errorf("--retention-days must be non-negative")
+	}
+	if cfg.retentionInterval < 0 {
+		return config{}, fmt.Errorf("--retention-interval must be non-negative")
 	}
 
 	cfg.storeDriver = strings.ToLower(strings.TrimSpace(cfg.storeDriver))

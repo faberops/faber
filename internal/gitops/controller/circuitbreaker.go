@@ -1,0 +1,202 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/observability"
+)
+
+const (
+	conditionTypeCircuitOpen = "CircuitOpen"
+	reasonCircuitOpen        = "CircuitOpen"
+)
+
+// checkCircuitBreakers enforces the global 24h USD spend ceiling and per-policy
+// consecutive-failure circuit breaker before any LLM or sandbox work begins.
+// It returns skipped=true when the run was marked Skipped with Reason=CircuitOpen.
+func (r *RemediationRunReconciler) checkCircuitBreakers(
+	ctx context.Context,
+	policy *faberv1alpha1.MaintenancePolicy,
+	run *faberv1alpha1.RemediationRun,
+	runID string,
+	now time.Time,
+) (bool, error) {
+	if r.Store == nil || policy == nil || run == nil {
+		return false, nil
+	}
+	logger := r.logger()
+
+	// 1. Global rolling 24h USD spend cap applies to all runs unconditionally.
+	if r.GlobalMaxCostUSD24h > 0 {
+		spent, err := r.Store.SumCostSince(ctx, now.Add(-24*time.Hour))
+		if err != nil {
+			return false, fmt.Errorf("controller: sum global 24h spend: %w", err)
+		}
+		if spent >= r.GlobalMaxCostUSD24h {
+			if r.Metrics != nil {
+				r.Metrics.IncCircuitBreakerTrip(
+					policy.Name,
+					observability.CircuitBreakerScopeGlobal,
+					observability.CircuitBreakerReasonSpendCap24h,
+				)
+			}
+			logger.Warn("circuit breaker tripped",
+				slog.String("run_id", runID),
+				slog.String("run", run.Name),
+				slog.String("policy", policy.Name),
+				slog.String("scope", observability.CircuitBreakerScopeGlobal),
+				slog.String("reason", observability.CircuitBreakerReasonSpendCap24h),
+				slog.Float64("spent_usd_24h", spent),
+				slog.Float64("limit_usd_24h", r.GlobalMaxCostUSD24h),
+			)
+			msg := fmt.Sprintf(
+				"circuit breaker open (global_spend_cap): 24h spend %.4f USD reached cap %.4f USD",
+				spent,
+				r.GlobalMaxCostUSD24h,
+			)
+			if err := r.skipRun(ctx, run, policy, runID, now, reasonCircuitOpen, msg); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+
+	// 2. Per-policy consecutive-failure circuit breaker blocks automatic triggers
+	//    until CircuitOpenCooldown elapses or an explicit interactive run succeeds.
+	if policy.Spec.Policy.MaxConsecutiveFailures > 0 {
+		if isInteractiveTrigger(run.Spec.TriggerSource) {
+			if isPolicyCircuitConditionOpen(policy) {
+				logger.Info("allowing interactive run while policy circuit is open",
+					slog.String("run_id", runID),
+					slog.String("run", run.Name),
+					slog.String("policy", policy.Name),
+					slog.String("trigger_source", run.Spec.TriggerSource),
+					slog.Bool("dry_run", run.Spec.DryRun),
+				)
+			}
+			return false, nil
+		}
+
+		failures, lastFail, err := r.Store.CountConsecutiveFailures(ctx, policy.Name, time.Time{})
+		if err != nil {
+			return false, fmt.Errorf("controller: count consecutive failures for %q: %w", policy.Name, err)
+		}
+		cooldown := faberv1alpha1.DefaultCircuitOpenCooldown
+		if policy.Spec.Policy.CircuitOpenCooldown != nil && policy.Spec.Policy.CircuitOpenCooldown.Duration > 0 {
+			cooldown = policy.Spec.Policy.CircuitOpenCooldown.Duration
+		}
+		if failures >= int(policy.Spec.Policy.MaxConsecutiveFailures) && lastFail != nil {
+			resetsAt := lastFail.Add(cooldown)
+			if now.Before(resetsAt) {
+				if r.Metrics != nil {
+					r.Metrics.IncCircuitBreakerTrip(
+						policy.Name,
+						observability.CircuitBreakerScopePolicy,
+						observability.CircuitBreakerReasonConsecutiveFailures,
+					)
+				}
+				logger.Warn("circuit breaker tripped",
+					slog.String("run_id", runID),
+					slog.String("run", run.Name),
+					slog.String("policy", policy.Name),
+					slog.String("scope", observability.CircuitBreakerScopePolicy),
+					slog.String("reason", observability.CircuitBreakerReasonConsecutiveFailures),
+					slog.Int("consecutive_failures", failures),
+					slog.Int("max_consecutive_failures", int(policy.Spec.Policy.MaxConsecutiveFailures)),
+					slog.Time("last_failure_at", *lastFail),
+					slog.Time("resets_at", resetsAt),
+				)
+				condMsg := fmt.Sprintf(
+					"circuit open after %d consecutive failures, resets at %s",
+					failures,
+					resetsAt.UTC().Format(time.RFC3339),
+				)
+				r.setPolicyCircuitCondition(ctx, policy, true, "ConsecutiveFailures", condMsg)
+				skipMsg := fmt.Sprintf(
+					"circuit breaker open (consecutive_failures): %d consecutive failures reached limit %d, resets at %s",
+					failures,
+					policy.Spec.Policy.MaxConsecutiveFailures,
+					resetsAt.UTC().Format(time.RFC3339),
+				)
+				if err := r.skipRun(ctx, run, policy, runID, now, reasonCircuitOpen, skipMsg); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+			if isPolicyCircuitConditionOpen(policy) {
+				logger.Info("circuit breaker auto-reset after cooldown",
+					slog.String("policy", policy.Name),
+					slog.Time("last_failure_at", *lastFail),
+					slog.Duration("cooldown", cooldown),
+				)
+				r.setPolicyCircuitCondition(ctx, policy, false, "CooldownElapsed", "circuit breaker auto-reset after cooldown elapsed")
+			}
+		}
+	}
+
+	return false, nil
+}
+
+func (r *RemediationRunReconciler) closePolicyCircuitIfOpen(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, runID string) {
+	if policy == nil || !isPolicyCircuitConditionOpen(policy) {
+		return
+	}
+	r.logger().Info("circuit breaker closed after successful run",
+		slog.String("run_id", runID),
+		slog.String("policy", policy.Name),
+	)
+	r.setPolicyCircuitCondition(ctx, policy, false, "RunSucceeded", "circuit breaker closed after successful run")
+}
+
+func isPolicyCircuitConditionOpen(policy *faberv1alpha1.MaintenancePolicy) bool {
+	if policy == nil {
+		return false
+	}
+	cond := meta.FindStatusCondition(policy.Status.Conditions, conditionTypeCircuitOpen)
+	return cond != nil && cond.Status == metav1.ConditionTrue
+}
+
+func (r *RemediationRunReconciler) setPolicyCircuitCondition(
+	ctx context.Context,
+	policy *faberv1alpha1.MaintenancePolicy,
+	open bool,
+	reason, message string,
+) {
+	if r.Client == nil || policy == nil {
+		return
+	}
+	var latest faberv1alpha1.MaintenancePolicy
+	if err := r.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}, &latest); err != nil {
+		r.logger().Warn("reload MaintenancePolicy for circuit condition failed",
+			slog.String("policy", policy.Name),
+			slog.Any("error", err),
+		)
+		return
+	}
+	status := metav1.ConditionFalse
+	if open {
+		status = metav1.ConditionTrue
+	}
+	meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeCircuitOpen,
+		Status:             status,
+		ObservedGeneration: latest.Generation,
+		Reason:             reason,
+		Message:            message,
+	})
+	if err := r.Status().Update(ctx, &latest); err != nil {
+		r.logger().Warn("update MaintenancePolicy CircuitOpen condition failed",
+			slog.String("policy", policy.Name),
+			slog.Bool("open", open),
+			slog.Any("error", err),
+		)
+	}
+}

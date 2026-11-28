@@ -65,6 +65,15 @@ spec:
             {{- if .Values.controller.approvalSweepInterval }}
             - --approval-sweep-interval={{ .Values.controller.approvalSweepInterval }}
             {{- end }}
+            {{- if gt (float64 (.Values.controller.globalMaxCostUsd24h | default 0)) 0.0 }}
+            - --global-max-cost-usd-24h={{ .Values.controller.globalMaxCostUsd24h }}
+            {{- end }}
+            {{- if hasKey .Values.controller "retentionDays" }}
+            - --retention-days={{ .Values.controller.retentionDays }}
+            {{- end }}
+            {{- if .Values.controller.retentionInterval }}
+            - --retention-interval={{ .Values.controller.retentionInterval }}
+            {{- end }}
             {{- if .Values.controller.otelEndpoint }}
             - --otel-endpoint={{ .Values.controller.otelEndpoint }}
             {{- end }}

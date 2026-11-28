@@ -1,9 +1,13 @@
 package trigger
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
 )
 
@@ -433,5 +438,110 @@ func TestK8sWatchManagerRestartStormCooldownAndDeleteTrigger(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("Start returned error: %v", err)
+	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestK8sWatchManagerEmitsInfoStartAndStopLogs(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scheme := newTriggerTestScheme(t)
+	pol := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "flux-watch-log", Namespace: "faber"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{
+					Name: "flux-ks",
+					Kubernetes: &faberv1alpha1.KubernetesTrigger{
+						APIVersion: "kustomize.toolkit.fluxcd.io/v1",
+						Kind:       "Kustomization",
+						Namespaces: []string{"flux-system"},
+					},
+				},
+			},
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pol).Build()
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			fluxKustomizationGVR: "KustomizationList",
+		},
+	)
+
+	var logBuf syncLogBuffer
+	logger := observability.NewLogger(&logBuf, slog.LevelInfo)
+	mgr, err := NewK8sWatchManager(K8sWatchManagerConfig{
+		K8sClient:     k8sClient,
+		DynamicClient: dynClient,
+		RESTMapper:    newTestRESTMapper(),
+		Logger:        logger,
+	})
+	if err != nil {
+		t.Fatalf("NewK8sWatchManager: %v", err)
+	}
+	if err := mgr.SyncPolicy(pol); err != nil {
+		t.Fatalf("SyncPolicy: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- mgr.Start(ctx)
+	}()
+
+	syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer syncCancel()
+	if !mgr.WaitForSync(syncCtx) {
+		t.Fatalf("WaitForSync timed out")
+	}
+
+	mgr.RemovePolicy("faber", "flux-watch-log")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
+
+	var sawStart, sawStop bool
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid JSON log %q: %v", line, err)
+		}
+		if rec["level"] != "INFO" || rec["policy"] != "flux-watch-log" || rec["gvr"] != fluxKustomizationGVR.String() {
+			continue
+		}
+		if _, hasNS := rec["namespaces"]; !hasNS {
+			t.Errorf("log %q missing namespaces field", rec["msg"])
+		}
+		switch rec["msg"] {
+		case "k8s informer watch started":
+			sawStart = true
+		case "k8s informer watch stopped":
+			sawStop = true
+		}
+	}
+	if !sawStart || !sawStop {
+		t.Fatalf("expected both k8s informer watch started and stopped INFO logs (start=%v stop=%v), got:\n%s", sawStart, sawStop, logBuf.String())
 	}
 }

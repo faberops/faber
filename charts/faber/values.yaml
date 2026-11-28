@@ -22,6 +22,9 @@ controller:
   metricsPort: 9090
   prSyncInterval: 10m
   approvalSweepInterval: 1m
+  globalMaxCostUsd24h: 0
+  retentionDays: 90
+  retentionInterval: 6h
   otelEndpoint: ""
   extraArgs: []
   extraEnv: []
@@ -127,6 +130,11 @@ serviceMonitor:
   annotations: {}
   relabelings: []
   metricRelabelings: []
+
+prometheusRule:
+  enabled: false
+  additionalLabels: {}
+  annotations: {}
 
 httpRoute:
   enabled: false

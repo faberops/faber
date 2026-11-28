@@ -823,6 +823,290 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("persisted events = %d, want %d", len(events), workers*stepsPerRun)
 		}
 	})
+
+	t.Run("SumCostSince", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		now := time.Date(2026, 11, 28, 18, 0, 0, 0, time.UTC)
+		runs := []*Run{
+			{
+				ID:         "cost-old",
+				Namespace:  "faber",
+				Name:       "cost-old",
+				PolicyName: "ops-hygiene",
+				RepoName:   "home-ops",
+				Phase:      "Succeeded",
+				CostUSD:    1.25,
+				StartedAt:  now.Add(-25 * time.Hour),
+			},
+			{
+				ID:         "cost-boundary",
+				Namespace:  "faber",
+				Name:       "cost-boundary",
+				PolicyName: "ops-hygiene",
+				RepoName:   "home-ops",
+				Phase:      "Succeeded",
+				CostUSD:    0.40,
+				StartedAt:  now.Add(-24 * time.Hour),
+			},
+			{
+				ID:         "cost-recent-a",
+				Namespace:  "faber",
+				Name:       "cost-recent-a",
+				PolicyName: "flux-fixer",
+				RepoName:   "home-ops",
+				Phase:      "Failed",
+				CostUSD:    0.35,
+				StartedAt:  now.Add(-2 * time.Hour),
+			},
+			{
+				ID:         "cost-recent-b",
+				Namespace:  "faber",
+				Name:       "cost-recent-b",
+				PolicyName: "flux-fixer",
+				RepoName:   "home-ops",
+				Phase:      "Running",
+				CostUSD:    0.10,
+				StartedAt:  now.Add(-5 * time.Minute),
+			},
+		}
+		for _, r := range runs {
+			if err := st.CreateRun(ctx, r); err != nil {
+				t.Fatalf("CreateRun %s: %v", r.ID, err)
+			}
+		}
+
+		got24h, err := st.SumCostSince(ctx, now.Add(-24*time.Hour))
+		if err != nil {
+			t.Fatalf("SumCostSince(24h): %v", err)
+		}
+		if math.Abs(got24h-0.85) > 1e-9 {
+			t.Fatalf("SumCostSince(24h) = %.6f, want 0.85", got24h)
+		}
+
+		gotAll, err := st.SumCostSince(ctx, time.Time{})
+		if err != nil {
+			t.Fatalf("SumCostSince(zero): %v", err)
+		}
+		if math.Abs(gotAll-2.10) > 1e-9 {
+			t.Fatalf("SumCostSince(zero) = %.6f, want 2.10", gotAll)
+		}
+	})
+
+	t.Run("CountConsecutiveFailures", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		base := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+
+		cnt, lastFail, err := st.CountConsecutiveFailures(ctx, "ops-hygiene", time.Time{})
+		if err != nil || cnt != 0 || lastFail != nil {
+			t.Fatalf("empty CountConsecutiveFailures = (%d, %v, %v), want (0, nil, nil)", cnt, lastFail, err)
+		}
+
+		addRun := func(id, policy, phase, lesson, errMsg string, ts time.Time) {
+			t.Helper()
+			fin := ts
+			var finPtr *time.Time
+			if isTerminalPhase(phase) {
+				finPtr = &fin
+			}
+			if err := st.CreateRun(ctx, &Run{
+				ID:         id,
+				Namespace:  "faber",
+				Name:       id,
+				PolicyName: policy,
+				RepoName:   "home-ops",
+				Phase:      phase,
+				Lesson:     lesson,
+				Error:      errMsg,
+				StartedAt:  ts.Add(-time.Minute),
+				FinishedAt: finPtr,
+			}); err != nil {
+				t.Fatalf("CreateRun %s: %v", id, err)
+			}
+		}
+
+		// Older failure before a Succeeded run must not count.
+		addRun("f0", "ops-hygiene", "Failed", "", "old boom", base)
+		addRun("s1", "ops-hygiene", "Succeeded", "", "", base.Add(10*time.Minute))
+		// Failure 1
+		f1Time := base.Add(20 * time.Minute)
+		addRun("f1", "ops-hygiene", "Failed", "", "boom 1", f1Time)
+		// Skipped run must not break or increment streak.
+		addRun("skip1", "ops-hygiene", "Skipped", "", "cooldown", base.Add(25*time.Minute))
+		// Failure 2: human-rejected Cancelled run with checkpoint.
+		f2Time := base.Add(30 * time.Minute)
+		addRun("rej1", "ops-hygiene", "Cancelled", "Human rejected proposed change: risky", "Human rejected proposed change: risky", f2Time)
+		if err := st.SaveCheckpoint(ctx, &Checkpoint{
+			RunID:           "rej1",
+			PolicyNamespace: "faber",
+			PolicyName:      "ops-hygiene",
+			RepoName:        "home-ops",
+			CheckpointBlob:  []byte(`{}`),
+			Decision:        ApprovalDecisionRejected,
+			DecidedBy:       "jan",
+			Comment:         "risky",
+			ExpiresAt:       f2Time.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("SaveCheckpoint rej1: %v", err)
+		}
+		// User-cancelled run must NOT count as a failure.
+		addRun("cancel1", "ops-hygiene", "Cancelled", "", "remediation run cancelled", base.Add(35*time.Minute))
+		// Failure 3 (most recent failure).
+		f3Time := base.Add(40 * time.Minute)
+		addRun("f3", "ops-hygiene", "Failed", "", "boom 3", f3Time)
+		// Active run and other policy runs must be ignored.
+		addRun("active1", "ops-hygiene", "Running", "", "", base.Add(45*time.Minute))
+		addRun("other-ok", "other-policy", "Succeeded", "", "", base.Add(50*time.Minute))
+
+		cnt, lastFail, err = st.CountConsecutiveFailures(ctx, "ops-hygiene", time.Time{})
+		if err != nil {
+			t.Fatalf("CountConsecutiveFailures: %v", err)
+		}
+		if cnt != 3 {
+			t.Fatalf("CountConsecutiveFailures = %d, want 3", cnt)
+		}
+		if lastFail == nil || !lastFail.Equal(f3Time) {
+			t.Fatalf("lastFail = %v, want %v", lastFail, f3Time)
+		}
+
+		// Bounded since excludes f1.
+		cntSince, lastSince, err := st.CountConsecutiveFailures(ctx, "ops-hygiene", base.Add(25*time.Minute))
+		if err != nil {
+			t.Fatalf("CountConsecutiveFailures(since): %v", err)
+		}
+		if cntSince != 2 || lastSince == nil || !lastSince.Equal(f3Time) {
+			t.Fatalf("CountConsecutiveFailures(since) = (%d, %v), want (2, %v)", cntSince, lastSince, f3Time)
+		}
+
+		// Subsequent Succeeded resets streak to 0.
+		addRun("s2", "ops-hygiene", "Succeeded", "", "", base.Add(60*time.Minute))
+		cntAfter, lastAfter, err := st.CountConsecutiveFailures(ctx, "ops-hygiene", time.Time{})
+		if err != nil {
+			t.Fatalf("CountConsecutiveFailures(after success): %v", err)
+		}
+		if cntAfter != 0 || lastAfter != nil {
+			t.Fatalf("CountConsecutiveFailures(after success) = (%d, %v), want (0, nil)", cntAfter, lastAfter)
+		}
+	})
+
+	t.Run("PruneExpiredDataAndCompact", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+		cutoff := now.Add(-90 * 24 * time.Hour)
+		oldFin := cutoff.Add(-48 * time.Hour)
+		recentFin := cutoff.Add(48 * time.Hour)
+
+		seedWithChildren := func(id, phase string, startedAt time.Time, finishedAt *time.Time, withCheckpoint bool) {
+			t.Helper()
+			if err := st.CreateRun(ctx, &Run{
+				ID:         id,
+				Namespace:  "faber",
+				Name:       id,
+				PolicyName: "ops-hygiene",
+				RepoName:   "home-ops",
+				Phase:      phase,
+				StartedAt:  startedAt,
+				FinishedAt: finishedAt,
+			}); err != nil {
+				t.Fatalf("CreateRun %s: %v", id, err)
+			}
+			if err := st.AppendStep(ctx, &RunStep{
+				RunID: id,
+				Seq:   1,
+				Kind:  StepKindLLMTurn,
+				Name:  "turn-1",
+			}); err != nil {
+				t.Fatalf("AppendStep %s: %v", id, err)
+			}
+			if err := st.PutArtifact(ctx, &Artifact{
+				ID:          "art-" + id,
+				RunID:       id,
+				Kind:        ArtifactKindGitDiff,
+				ContentType: "text/x-diff",
+				Body:        []byte("+line\n"),
+			}); err != nil {
+				t.Fatalf("PutArtifact %s: %v", id, err)
+			}
+			if _, err := st.Publish(ctx, RunEvent{
+				RunID:       id,
+				PolicyName:  "ops-hygiene",
+				Type:        "run.updated",
+				PayloadJSON: `{"phase":"` + phase + `"}`,
+			}); err != nil {
+				t.Fatalf("Publish %s: %v", id, err)
+			}
+			if withCheckpoint {
+				if err := st.SaveCheckpoint(ctx, &Checkpoint{
+					RunID:           id,
+					PolicyNamespace: "faber",
+					PolicyName:      "ops-hygiene",
+					RepoName:        "home-ops",
+					CheckpointBlob:  []byte(`{"ok":true}`),
+					Decision:        ApprovalDecisionApproved,
+					ExpiresAt:       now.Add(time.Hour),
+				}); err != nil {
+					t.Fatalf("SaveCheckpoint %s: %v", id, err)
+				}
+			}
+		}
+
+		seedWithChildren("old-succeeded", "Succeeded", oldFin.Add(-time.Minute), &oldFin, true)
+		seedWithChildren("old-failed", "Failed", oldFin.Add(-2*time.Minute), &oldFin, false)
+		seedWithChildren("old-running", "Running", oldFin.Add(-3*time.Minute), nil, false)
+		seedWithChildren("old-waiting", "WaitingApproval", oldFin.Add(-4*time.Minute), nil, true)
+		seedWithChildren("recent-succeeded", "Succeeded", recentFin.Add(-time.Minute), &recentFin, true)
+
+		stats, err := st.PruneExpiredData(ctx, cutoff)
+		if err != nil {
+			t.Fatalf("PruneExpiredData: %v", err)
+		}
+		if stats.RunsDeleted != 2 {
+			t.Fatalf("RunsDeleted = %d, want 2", stats.RunsDeleted)
+		}
+		if stats.StepsDeleted != 2 || stats.ArtifactsDeleted != 2 || stats.EventsDeleted != 2 || stats.CheckpointsDeleted != 1 {
+			t.Fatalf("unexpected cascaded prune stats: %+v", stats)
+		}
+
+		// Expired runs and all cascaded children must be gone.
+		for _, goneID := range []string{"old-succeeded", "old-failed"} {
+			if _, err := st.GetRun(ctx, goneID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("expected run %s to be pruned, err=%v", goneID, err)
+			}
+			if _, err := st.GetArtifact(ctx, "art-"+goneID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("expected artifact for %s to cascade delete, err=%v", goneID, err)
+			}
+			steps, err := st.ListSteps(ctx, goneID)
+			if err != nil || len(steps) != 0 {
+				t.Fatalf("expected 0 steps for %s, got %d (err=%v)", goneID, len(steps), err)
+			}
+			evs, err := st.ListEvents(ctx, EventFilter{RunID: goneID})
+			if err != nil || len(evs) != 0 {
+				t.Fatalf("expected 0 events for %s, got %d (err=%v)", goneID, len(evs), err)
+			}
+			if _, err := st.GetCheckpoint(ctx, goneID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("expected checkpoint for %s to be gone, err=%v", goneID, err)
+			}
+		}
+
+		// Active, WaitingApproval and recent terminal runs must be preserved intact.
+		for _, keepID := range []string{"old-running", "old-waiting", "recent-succeeded"} {
+			if _, err := st.GetRun(ctx, keepID); err != nil {
+				t.Fatalf("expected run %s to be preserved: %v", keepID, err)
+			}
+			if _, err := st.GetArtifact(ctx, "art-"+keepID); err != nil {
+				t.Fatalf("expected artifact for %s to be preserved: %v", keepID, err)
+			}
+		}
+
+		if err := st.Compact(ctx); err != nil {
+			t.Fatalf("Compact: %v", err)
+		}
+	})
 }
 
 func TestPostgresIdempotentMigrationsAndZstdStorage(t *testing.T) {

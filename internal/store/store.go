@@ -285,6 +285,15 @@ type OverviewStats struct {
 	Policies           []PolicySummary `json:"policies"`
 }
 
+// PruneStats reports the number of expired rows deleted by PruneExpiredData.
+type PruneStats struct {
+	RunsDeleted        int64 `json:"runsDeleted"`
+	StepsDeleted       int64 `json:"stepsDeleted"`
+	ArtifactsDeleted   int64 `json:"artifactsDeleted"`
+	EventsDeleted      int64 `json:"eventsDeleted"`
+	CheckpointsDeleted int64 `json:"checkpointsDeleted"`
+}
+
 // RunStore persists and queries RemediationRun records.
 type RunStore interface {
 	CreateRun(ctx context.Context, run *Run) error
@@ -320,6 +329,24 @@ type EventHub interface {
 // StatsStore computes aggregated fleet and per-policy overview metrics.
 type StatsStore interface {
 	GetOverviewStats(ctx context.Context, now time.Time) (*OverviewStats, error)
+	// SumCostSince returns the total USD spend across all runs started at or
+	// after since (or all runs when since is zero).
+	SumCostSince(ctx context.Context, since time.Time) (float64, error)
+	// CountConsecutiveFailures counts trailing consecutive Failed runs or
+	// human-rejected Cancelled runs for policyName since the last Succeeded run
+	// (bounded to runs at or after since when non-zero), returning the count and
+	// the timestamp of the most recent failure.
+	CountConsecutiveFailures(ctx context.Context, policyName string, since time.Time) (int, *time.Time, error)
+}
+
+// MaintenanceStore provides background retention pruning and storage compaction.
+type MaintenanceStore interface {
+	// PruneExpiredData deletes terminal runs older than olderThan and cascades
+	// their run_steps, artifacts, run_events and run_checkpoints rows.
+	PruneExpiredData(ctx context.Context, olderThan time.Time) (PruneStats, error)
+	// Compact reclaims write-ahead log space on drivers that need explicit
+	// checkpointing (SQLite WAL truncate) and is a no-op on PostgreSQL.
+	Compact(ctx context.Context) error
 }
 
 // CheckpointStore persists and atomically decides HITL approval checkpoints.
@@ -345,6 +372,7 @@ type Store interface {
 	CheckpointStore
 	EventHub
 	StatsStore
+	MaintenanceStore
 	Ping(ctx context.Context) error
 	Close() error
 }

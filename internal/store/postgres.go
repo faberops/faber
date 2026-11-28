@@ -1497,6 +1497,176 @@ WHERE rs.kind = $1`
 	return nil
 }
 
+// SumCostSince returns the total estimated USD spend across all runs started
+// at or after since (or across all runs when since is zero).
+func (s *PostgresStore) SumCostSince(ctx context.Context, since time.Time) (float64, error) {
+	var total float64
+	if since.IsZero() {
+		if err := s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(cost_usd), 0) FROM runs`).Scan(&total); err != nil {
+			return 0, fmt.Errorf("store: sum cost: %w", err)
+		}
+		return total, nil
+	}
+	cutoff := since.UTC()
+	if err := s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(cost_usd), 0) FROM runs WHERE started_at >= $1`, cutoff).Scan(&total); err != nil {
+		return 0, fmt.Errorf("store: sum cost since %s: %w", cutoff.Format(time.RFC3339), err)
+	}
+	return total, nil
+}
+
+// CountConsecutiveFailures counts trailing consecutive Failed runs or
+// human-rejected Cancelled runs for policyName since the last Succeeded run.
+// When since is non-zero, only runs with an effective timestamp at or after
+// since are considered. It returns the streak length and the most recent
+// failure timestamp (nil when count is zero).
+func (s *PostgresStore) CountConsecutiveFailures(ctx context.Context, policyName string, since time.Time) (int, *time.Time, error) {
+	if strings.TrimSpace(policyName) == "" {
+		return 0, nil, nil
+	}
+
+	var sinceArg *time.Time
+	if !since.IsZero() {
+		u := since.UTC()
+		sinceArg = &u
+	}
+
+	const q = `
+SELECT
+	r.phase, r.error, r.lesson,
+	COALESCE(r.finished_at, r.started_at) AS effective_at,
+	COALESCE(rc.decision, ''), COALESCE(rc.decided_by, '')
+FROM runs r
+LEFT JOIN run_checkpoints rc ON rc.run_id = r.id
+WHERE r.policy_name = $1
+  AND ($2::timestamptz IS NULL OR COALESCE(r.finished_at, r.started_at) >= $2)
+ORDER BY COALESCE(r.finished_at, r.started_at) DESC, r.id DESC`
+
+	rows, err := s.pool.Query(ctx, q, policyName, sinceArg)
+	if err != nil {
+		return 0, nil, fmt.Errorf("store: query consecutive failures for %q: %w", policyName, err)
+	}
+	defer rows.Close()
+
+	var (
+		count    int
+		lastFail *time.Time
+	)
+	for rows.Next() {
+		var (
+			phase       string
+			errMsg      string
+			lesson      string
+			effectiveAt time.Time
+			cpDecision  string
+			cpDecidedBy string
+		)
+		if scanErr := rows.Scan(&phase, &errMsg, &lesson, &effectiveAt, &cpDecision, &cpDecidedBy); scanErr != nil {
+			return 0, nil, fmt.Errorf("store: scan consecutive failure row: %w", scanErr)
+		}
+		ts := effectiveAt.UTC()
+		switch phase {
+		case "Succeeded":
+			return count, lastFail, nil
+		case "Failed":
+			count++
+			if lastFail == nil {
+				t := ts
+				lastFail = &t
+			}
+		case "Cancelled":
+			if isHumanRejectedCancellation(cpDecision, cpDecidedBy, lesson, errMsg) {
+				count++
+				if lastFail == nil {
+					t := ts
+					lastFail = &t
+				}
+			}
+		}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return 0, nil, fmt.Errorf("store: iterate consecutive failure rows: %w", iterErr)
+	}
+	return count, lastFail, nil
+}
+
+// PruneExpiredData deletes terminal runs older than olderThan and cascades
+// their run_steps, artifacts, run_events and run_checkpoints rows.
+func (s *PostgresStore) PruneExpiredData(ctx context.Context, olderThan time.Time) (stats PruneStats, err error) {
+	cutoff := olderThan.UTC()
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return PruneStats{}, fmt.Errorf("store: begin prune expired data: %w", err)
+	}
+	defer func() {
+		if rbErr := rollbackPG(ctx, tx); rbErr != nil {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	const selectQ = `
+SELECT id
+FROM runs
+WHERE phase IN ('Succeeded', 'Failed', 'Skipped', 'Cancelled')
+  AND COALESCE(finished_at, started_at) < $1
+FOR UPDATE SKIP LOCKED`
+
+	rows, err := tx.Query(ctx, selectQ, cutoff)
+	if err != nil {
+		return PruneStats{}, fmt.Errorf("store: query terminal runs for prune: %w", err)
+	}
+	var expiredIDs []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			rows.Close()
+			return PruneStats{}, fmt.Errorf("store: scan prune candidate: %w", scanErr)
+		}
+		expiredIDs = append(expiredIDs, id)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		rows.Close()
+		return PruneStats{}, fmt.Errorf("store: iterate prune candidates: %w", iterErr)
+	}
+	rows.Close()
+
+	if len(expiredIDs) == 0 {
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return PruneStats{}, fmt.Errorf("store: commit empty prune: %w", commitErr)
+		}
+		return PruneStats{}, nil
+	}
+
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM run_steps WHERE run_id = ANY($1)`, expiredIDs).Scan(&stats.StepsDeleted); err != nil {
+		return PruneStats{}, fmt.Errorf("store: count expired run_steps: %w", err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM artifacts WHERE run_id = ANY($1)`, expiredIDs).Scan(&stats.ArtifactsDeleted); err != nil {
+		return PruneStats{}, fmt.Errorf("store: count expired artifacts: %w", err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM run_events WHERE run_id = ANY($1)`, expiredIDs).Scan(&stats.EventsDeleted); err != nil {
+		return PruneStats{}, fmt.Errorf("store: count expired run_events: %w", err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM run_checkpoints WHERE run_id = ANY($1)`, expiredIDs).Scan(&stats.CheckpointsDeleted); err != nil {
+		return PruneStats{}, fmt.Errorf("store: count expired run_checkpoints: %w", err)
+	}
+
+	tag, err := tx.Exec(ctx, `DELETE FROM runs WHERE id = ANY($1)`, expiredIDs)
+	if err != nil {
+		return PruneStats{}, fmt.Errorf("store: delete expired runs: %w", err)
+	}
+	stats.RunsDeleted = tag.RowsAffected()
+
+	if err := tx.Commit(ctx); err != nil {
+		return PruneStats{}, fmt.Errorf("store: commit prune expired data: %w", err)
+	}
+	return stats, nil
+}
+
+// Compact is a no-op on PostgreSQL where autovacuum manages storage reclamation.
+func (s *PostgresStore) Compact(_ context.Context) error {
+	return nil
+}
+
 func scanPGRun(row rowScanner) (*Run, error) {
 	var (
 		r          Run

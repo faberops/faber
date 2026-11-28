@@ -226,6 +226,12 @@ spec:
                       ApprovalTimeout bounds how long a WaitingApproval run waits for a human decision
                       before expiring automatically. Defaults to 24h when omitted.
                     type: string
+                  circuitOpenCooldown:
+                    default: 6h
+                    description: |-
+                      CircuitOpenCooldown bounds how long a per-policy circuit breaker stays open
+                      before automatically resetting. Defaults to 6h when omitted.
+                    type: string
                   cooldown:
                     description: Cooldown enforces a minimum interval between completed
                       runs for the same dedupe key.
@@ -240,6 +246,13 @@ spec:
                       this policy.
                     format: int32
                     minimum: 1
+                    type: integer
+                  maxConsecutiveFailures:
+                    description: |-
+                      MaxConsecutiveFailures opens the per-policy circuit breaker after this many
+                      consecutive failed or human-rejected runs. Zero disables the breaker.
+                    format: int32
+                    minimum: 0
                     type: integer
                   maxRunsPerKey:
                     description: MaxRunsPerKey limits total runs executed for a single

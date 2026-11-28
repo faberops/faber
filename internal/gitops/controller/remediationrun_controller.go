@@ -73,6 +73,7 @@ type RemediationRunReconciler struct {
 	RouteExecutor           *RouteExecutor
 	LLMClientFactory        LLMClientFactory
 	HTTPClient              *http.Client
+	GlobalMaxCostUSD24h     float64
 	Logger                  *slog.Logger
 	Now                     func() time.Time
 
@@ -170,6 +171,14 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	} else if cooledDown {
 		return ctrl.Result{}, r.skipRun(ctx, &run, &policy, preRunID, now, "Cooldown", "skipped due to policy cooldown window")
+	}
+
+	// 2b. Enforce global 24h USD spend cap and per-policy consecutive-failure
+	//     circuit breaker before calling any LLM or creating any sandbox.
+	if tripped, err := r.checkCircuitBreakers(ctx, &policy, &run, preRunID, now); err != nil {
+		return ctrl.Result{}, err
+	} else if tripped {
+		return ctrl.Result{}, nil
 	}
 
 	// 3. Enforce maxConcurrent.
@@ -752,6 +761,9 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if r.Metrics != nil {
 		r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 	}
+	if run.Status.Phase == faberv1alpha1.RunPhaseSucceeded {
+		r.closePolicyCircuitIfOpen(ctx, &policy, runID)
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -922,9 +934,13 @@ func (r *RemediationRunReconciler) skipRun(
 	if runID != "" && run.Status.TranscriptRef == "" {
 		run.Status.TranscriptRef = runID
 	}
+	condStatus := metav1.ConditionTrue
+	if reason == reasonCircuitOpen {
+		condStatus = metav1.ConditionFalse
+	}
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               conditionTypeReady,
-		Status:             metav1.ConditionTrue,
+		Status:             condStatus,
 		ObservedGeneration: run.Generation,
 		Reason:             reason,
 		Message:            message,

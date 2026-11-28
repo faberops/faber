@@ -220,12 +220,7 @@ func (m *K8sWatchManager) Start(ctx context.Context) error {
 
 	m.mu.Lock()
 	for _, pw := range m.policies {
-		if pw.cancel != nil {
-			pw.cancel()
-			pw.cancel = nil
-		}
-		pw.running = false
-		pw.syncFns = nil
+		m.stopPolicyWatchesLocked(pw)
 	}
 	m.mu.Unlock()
 	return nil
@@ -288,15 +283,37 @@ func (m *K8sWatchManager) RemovePolicy(namespace, name string) {
 
 func (m *K8sWatchManager) removePolicyLocked(key string) {
 	if pw, ok := m.policies[key]; ok {
-		if pw.cancel != nil {
-			pw.cancel()
-		}
+		m.stopPolicyWatchesLocked(pw)
 		delete(m.policies, key)
 	}
 	for tk := range m.matchedState {
 		if tk.policyKey == key {
 			delete(m.matchedState, tk)
 		}
+	}
+}
+
+func (m *K8sWatchManager) stopPolicyWatchesLocked(pw *activePolicyWatches) {
+	if pw == nil {
+		return
+	}
+	wasRunning := pw.running || pw.cancel != nil
+	if pw.cancel != nil {
+		pw.cancel()
+		pw.cancel = nil
+	}
+	pw.running = false
+	pw.syncFns = nil
+	if !wasRunning {
+		return
+	}
+	for _, w := range pw.watches {
+		m.logger.Info("k8s informer watch stopped",
+			slog.String("gvr", w.gvr.String()),
+			slog.String("policy", pw.policyName),
+			slog.String("trigger", w.triggerName),
+			slog.Any("namespaces", formatWatchNamespaces(w.namespaces)),
+		)
 	}
 }
 
@@ -412,6 +429,7 @@ func (m *K8sWatchManager) startPolicyWatchesLocked(parentCtx context.Context, po
 			}
 		}
 
+		startedForSpec := false
 		for _, ns := range watchSpec.namespaces {
 			factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(
 				m.dynClient,
@@ -455,8 +473,29 @@ func (m *K8sWatchManager) startPolicyWatchesLocked(parentCtx context.Context, po
 
 			factory.Start(watchCtx.Done())
 			pw.syncFns = append(pw.syncFns, inf.HasSynced)
+			startedForSpec = true
+		}
+		if startedForSpec {
+			m.logger.Info("k8s informer watch started",
+				slog.String("gvr", watchSpec.gvr.String()),
+				slog.String("policy", pw.policyName),
+				slog.String("trigger", watchSpec.triggerName),
+				slog.Any("namespaces", formatWatchNamespaces(watchSpec.namespaces)),
+			)
 		}
 	}
+}
+
+func formatWatchNamespaces(namespaces []string) []string {
+	out := make([]string, 0, len(namespaces))
+	for _, ns := range namespaces {
+		if ns == metav1.NamespaceAll {
+			out = append(out, "*")
+			continue
+		}
+		out = append(out, ns)
+	}
+	return out
 }
 
 func (m *K8sWatchManager) handleEvent(

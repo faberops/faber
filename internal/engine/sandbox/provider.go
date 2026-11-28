@@ -179,6 +179,14 @@ func (p *AgentSandboxProvider) Acquire(ctx context.Context, runID string) (runne
 		p.observeDuration("acquire_failed", p.cfg.Now().Sub(startedAt))
 		return nil, err
 	}
+	p.cfg.Logger.Info("tier1 sandbox claim created",
+		slog.String("run_id", runID),
+		slog.String("policy", p.cfg.PolicyName),
+		slog.String("namespace", p.cfg.Namespace),
+		slog.String("template", p.cfg.TemplateName),
+		slog.String("claim_name", claimName),
+		slog.Int64("duration_ms", p.cfg.Now().Sub(startedAt).Milliseconds()),
+	)
 
 	cleanupOnErr := func(outcome string, cause error) (runner.SandboxSession, error) {
 		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
@@ -186,7 +194,15 @@ func (p *AgentSandboxProvider) Acquire(ctx context.Context, runID string) (runne
 		if delErr := p.deleteClaim(delCtx, claimName); delErr != nil {
 			p.cfg.Logger.Warn("cleanup SandboxClaim failed", slog.String("claim", claimName), slog.Any("error", delErr))
 		}
-		p.observeDuration(outcome, p.cfg.Now().Sub(startedAt))
+		dur := p.cfg.Now().Sub(startedAt)
+		p.observeDuration(outcome, dur)
+		p.cfg.Logger.Info("tier1 sandbox claim closed",
+			slog.String("run_id", runID),
+			slog.String("policy", p.cfg.PolicyName),
+			slog.String("claim_name", claimName),
+			slog.String("outcome", outcome),
+			slog.Int64("duration_ms", dur.Milliseconds()),
+		)
 		return nil, cause
 	}
 
@@ -213,6 +229,7 @@ func (p *AgentSandboxProvider) Acquire(ctx context.Context, runID string) (runne
 
 	sess := &Session{
 		provider:     p,
+		runID:        runID,
 		claimName:    claimName,
 		sandboxName:  sandboxName,
 		serviceFQDN:  serviceFQDN,
@@ -237,6 +254,14 @@ func (p *AgentSandboxProvider) Acquire(ctx context.Context, runID string) (runne
 			return nil, fmt.Errorf("sandbox: initialize offline git workspace: %w", err)
 		}
 	}
+
+	p.cfg.Logger.Info("tier1 sandbox claim ready",
+		slog.String("run_id", runID),
+		slog.String("policy", p.cfg.PolicyName),
+		slog.String("claim_name", claimName),
+		slog.String("sandbox_name", sandboxName),
+		slog.Int64("duration_ms", p.cfg.Now().Sub(startedAt).Milliseconds()),
+	)
 
 	return sess, nil
 }
@@ -377,6 +402,7 @@ func (p *AgentSandboxProvider) observeDuration(outcome string, dur time.Duration
 // Session represents one active ephemeral gvisor sandbox bound to a RemediationRun.
 type Session struct {
 	provider     *AgentSandboxProvider
+	runID        string
 	claimName    string
 	sandboxName  string
 	serviceFQDN  string
@@ -431,7 +457,15 @@ func (s *Session) Close(ctx context.Context) error {
 		outcome := s.outcome
 		s.mu.Unlock()
 		if s.provider != nil {
-			s.provider.observeDuration(outcome, s.provider.cfg.Now().Sub(s.startedAt))
+			dur := s.provider.cfg.Now().Sub(s.startedAt)
+			s.provider.observeDuration(outcome, dur)
+			s.provider.cfg.Logger.Info("tier1 sandbox claim closed",
+				slog.String("run_id", s.runID),
+				slog.String("policy", s.provider.cfg.PolicyName),
+				slog.String("claim_name", s.claimName),
+				slog.String("outcome", outcome),
+				slog.Int64("duration_ms", dur.Milliseconds()),
+			)
 		}
 		s.closeErr = errors.Join(errs...)
 	})

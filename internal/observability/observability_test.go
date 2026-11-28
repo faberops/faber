@@ -32,6 +32,8 @@ func TestMetricsAllTenFamiliesRegistered(t *testing.T) {
 	m.IncApproval("ops-hygiene", "approved")
 	m.IncWaitingApprovals("ops-hygiene")
 	m.DecWaitingApprovals("ops-hygiene")
+	m.IncCircuitBreakerTrip("ops-hygiene", CircuitBreakerScopeGlobal, CircuitBreakerReasonSpendCap24h)
+	m.AddStorePrunedRuns(5)
 	m.DecActiveRuns("ops-hygiene", 1)
 
 	families, err := m.Registry().Gather()
@@ -57,6 +59,8 @@ func TestMetricsAllTenFamiliesRegistered(t *testing.T) {
 		"faber_active_runs",
 		"faber_approvals_total",
 		"faber_waiting_approvals",
+		"faber_circuit_breaker_trips_total",
+		"faber_store_pruned_runs_total",
 	}
 	for _, name := range want {
 		if !got[name] {

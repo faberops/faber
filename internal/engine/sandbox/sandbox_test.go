@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -367,5 +368,75 @@ func TestAgentSandboxProviderDeletesClaimOnHealthFailure(t *testing.T) {
 	}
 	if len(claims.Items) != 0 {
 		t.Fatalf("expected SandboxClaim to be cleaned up on Acquire error, found %d remaining", len(claims.Items))
+	}
+}
+
+func TestAgentSandboxProviderEmitsInfoLifecycleLogs(t *testing.T) {
+	ctx := context.Background()
+	mock, err := sandboxtest.NewMockSandboxd(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewMockSandboxd: %v", err)
+	}
+	defer mock.Close()
+
+	dyn := newMockDynamicClient()
+	attachSandboxReadyReactor(dyn, "faber", false)
+
+	var logBuf bytes.Buffer
+	logger := observability.NewLogger(&logBuf, slog.LevelInfo)
+	provider, err := sandbox.NewAgentSandboxProvider(sandbox.AgentSandboxConfig{
+		DynamicClient:    dyn,
+		Namespace:        "faber",
+		TemplateName:     "faber-validator",
+		PolicyName:       "ops-hygiene",
+		PollInterval:     10 * time.Millisecond,
+		ReadyTimeout:     2 * time.Second,
+		EndpointResolver: mock.EndpointResolver(),
+		Logger:           logger,
+	})
+	if err != nil {
+		t.Fatalf("NewAgentSandboxProvider: %v", err)
+	}
+
+	sess, err := provider.Acquire(ctx, "run-log-42")
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid JSON log %q: %v", line, err)
+		}
+		msg, ok := rec["msg"].(string)
+		if !ok {
+			continue
+		}
+		if rec["level"] == "INFO" && rec["run_id"] == "run-log-42" && rec["policy"] == "ops-hygiene" {
+			if _, ok := rec["claim_name"]; !ok {
+				t.Errorf("log %q missing claim_name", msg)
+			}
+			if _, ok := rec["duration_ms"]; !ok {
+				t.Errorf("log %q missing duration_ms", msg)
+			}
+			seen[msg] = true
+		}
+	}
+
+	for _, want := range []string{
+		"tier1 sandbox claim created",
+		"tier1 sandbox claim ready",
+		"tier1 sandbox claim closed",
+	} {
+		if !seen[want] {
+			t.Errorf("missing INFO log %q in:\n%s", want, logBuf.String())
+		}
 	}
 }

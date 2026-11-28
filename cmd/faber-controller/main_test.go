@@ -48,13 +48,46 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if cfg.prSyncInterval != 10*time.Minute {
 		t.Errorf("prSyncInterval = %v, want 10m", cfg.prSyncInterval)
 	}
+	if cfg.globalMaxCostUSD24h != 0 {
+		t.Errorf("globalMaxCostUSD24h = %v, want 0", cfg.globalMaxCostUSD24h)
+	}
+	if cfg.retentionDays != 90 {
+		t.Errorf("retentionDays = %d, want 90", cfg.retentionDays)
+	}
+	if cfg.retentionInterval != 6*time.Hour {
+		t.Errorf("retentionInterval = %v, want 6h", cfg.retentionInterval)
+	}
 
-	disabledCfg, err := parseFlags([]string{"--pr-sync-interval=0"})
+	disabledCfg, err := parseFlags([]string{
+		"--pr-sync-interval=0",
+		"--global-max-cost-usd-24h=2.5",
+		"--retention-days=0",
+		"--retention-interval=12h",
+	})
 	if err != nil {
-		t.Fatalf("parseFlags(--pr-sync-interval=0) failed: %v", err)
+		t.Fatalf("parseFlags(custom safety/retention) failed: %v", err)
 	}
 	if disabledCfg.prSyncInterval != 0 {
 		t.Errorf("disabled prSyncInterval = %v, want 0", disabledCfg.prSyncInterval)
+	}
+	if disabledCfg.globalMaxCostUSD24h != 2.5 {
+		t.Errorf("globalMaxCostUSD24h = %v, want 2.5", disabledCfg.globalMaxCostUSD24h)
+	}
+	if disabledCfg.retentionDays != 0 {
+		t.Errorf("retentionDays = %d, want 0", disabledCfg.retentionDays)
+	}
+	if disabledCfg.retentionInterval != 12*time.Hour {
+		t.Errorf("retentionInterval = %v, want 12h", disabledCfg.retentionInterval)
+	}
+
+	if _, err := parseFlags([]string{"--global-max-cost-usd-24h=-1"}); err == nil {
+		t.Errorf("expected error for negative --global-max-cost-usd-24h")
+	}
+	if _, err := parseFlags([]string{"--retention-days=-5"}); err == nil {
+		t.Errorf("expected error for negative --retention-days")
+	}
+	if _, err := parseFlags([]string{"--retention-interval=-1h"}); err == nil {
+		t.Errorf("expected error for negative --retention-interval")
 	}
 }
 
@@ -137,6 +170,7 @@ func TestLeaderElectionRunnablePlacement(t *testing.T) {
 		{name: "K8sWatchManager", r: (*trigger.K8sWatchManager)(nil)},
 		{name: "PRFeedbackSyncer", r: (*github.PRFeedbackSyncer)(nil)},
 		{name: "ApprovalExpirySweeper", r: (*controller.ApprovalExpirySweeper)(nil)},
+		{name: "StoreRetentionRunner", r: (*controller.StoreRetentionRunner)(nil)},
 	}
 	for _, tc := range leaderOnly {
 		if ler, ok := tc.r.(manager.LeaderElectionRunnable); ok && !ler.NeedLeaderElection() {

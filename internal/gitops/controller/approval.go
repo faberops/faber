@@ -216,6 +216,13 @@ func (r *RemediationRunReconciler) pauseForApproval(
 	if r.Metrics != nil {
 		r.Metrics.IncWaitingApprovals(policy.Name)
 	}
+	r.logger().Info("remediation run paused for approval",
+		slog.String("run_id", runID),
+		slog.String("policy", policy.Name),
+		slog.String("run", run.Name),
+		slog.Time("expires_at", expiresAt),
+		slog.Any("matched_routes", matchedNames),
+	)
 
 	return ctrl.Result{RequeueAfter: requeueDelayUntil(expiresAt, now)}, nil
 }
@@ -438,6 +445,13 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 		return fmt.Errorf("controller: RemediationRun CR is required to resume approved checkpoint %q", cp.RunID)
 	}
 
+	logger.Info("resuming approved remediation run",
+		slog.String("run_id", cp.RunID),
+		slog.String("policy", cp.PolicyName),
+		slog.String("run", run.Name),
+		slog.String("decided_by", cp.DecidedBy),
+	)
+
 	var policy faberv1alpha1.MaintenancePolicy
 	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
 		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("load MaintenancePolicy %q on resume: %w", run.Spec.PolicyRef.Name, err))
@@ -590,6 +604,16 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 		}
 		r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, dur, int(run.Status.Steps))
 	}
+	if run.Status.Phase == faberv1alpha1.RunPhaseSucceeded {
+		r.closePolicyCircuitIfOpen(ctx, &policy, cp.RunID)
+	}
+	logger.Info("approved remediation run finalized",
+		slog.String("run_id", cp.RunID),
+		slog.String("policy", policy.Name),
+		slog.String("run", run.Name),
+		slog.String("phase", string(run.Status.Phase)),
+		slog.String("decided_by", cp.DecidedBy),
+	)
 	return nil
 }
 
@@ -641,6 +665,12 @@ func (r *RemediationRunReconciler) failApprovedResume(
 		}
 		r.Metrics.RecordRunCompleted(cp.PolicyName, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, dur, int(run.Status.Steps))
 	}
+	r.logger().Info("approved remediation run failed",
+		slog.String("run_id", cp.RunID),
+		slog.String("policy", cp.PolicyName),
+		slog.String("decided_by", cp.DecidedBy),
+		slog.Any("error", cause),
+	)
 	return nil
 }
 
@@ -747,6 +777,20 @@ func (r *RemediationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 			}
 		}
 		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1alpha1.RunPhaseCancelled), tier, triggerSource, dur, steps)
+	}
+	if cp.Decision == store.ApprovalDecisionRejected {
+		logger.Info("remediation run approval rejected",
+			slog.String("run_id", cp.RunID),
+			slog.String("policy", cp.PolicyName),
+			slog.String("decided_by", cp.DecidedBy),
+			slog.String("comment", cp.Comment),
+		)
+	} else {
+		logger.Info("remediation run approval expired",
+			slog.String("run_id", cp.RunID),
+			slog.String("policy", cp.PolicyName),
+			slog.Time("expires_at", cp.ExpiresAt),
+		)
 	}
 	return nil
 }

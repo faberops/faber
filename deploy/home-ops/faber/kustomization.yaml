@@ -17,6 +17,7 @@ resources:
   - ./litellmvirtualkey.yaml
   - ./deployment.yaml
   - ./servicemonitor.yaml
+  - ./alerts.yaml
   - ./httproute.yaml
   - ../../../config/samples/home-ops-repository.yaml
   - ../../../config/samples/ops-hygiene-policy.yaml

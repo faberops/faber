@@ -60,23 +60,32 @@ const (
 	PRActionFailed PRAction = "failed"
 )
 
-// Metrics holds the dedicated Prometheus registry and all 10 faber metrics
-// defined in section 5 of plans/architecture-and-roadmap.md.
+// Circuit breaker metric label values for faber_circuit_breaker_trips_total.
+const (
+	CircuitBreakerScopeGlobal               = "global"
+	CircuitBreakerScopePolicy               = "policy"
+	CircuitBreakerReasonSpendCap24h         = "spend_cap_24h"
+	CircuitBreakerReasonConsecutiveFailures = "consecutive_failures"
+)
+
+// Metrics holds the dedicated Prometheus registry and all faber metrics.
 type Metrics struct {
 	registry *prometheus.Registry
 
-	RunsTotal              *prometheus.CounterVec
-	RunDurationSeconds     *prometheus.HistogramVec
-	RunSteps               *prometheus.HistogramVec
-	TokensTotal            *prometheus.CounterVec
-	CostUSDTotal           *prometheus.CounterVec
-	ToolCallsTotal         *prometheus.CounterVec
-	PolicyDenialsTotal     *prometheus.CounterVec
-	SandboxDurationSeconds *prometheus.HistogramVec
-	PRsTotal               *prometheus.CounterVec
-	ActiveRuns             *prometheus.GaugeVec
-	ApprovalsTotal         *prometheus.CounterVec
-	WaitingApprovals       *prometheus.GaugeVec
+	RunsTotal                *prometheus.CounterVec
+	RunDurationSeconds       *prometheus.HistogramVec
+	RunSteps                 *prometheus.HistogramVec
+	TokensTotal              *prometheus.CounterVec
+	CostUSDTotal             *prometheus.CounterVec
+	ToolCallsTotal           *prometheus.CounterVec
+	PolicyDenialsTotal       *prometheus.CounterVec
+	SandboxDurationSeconds   *prometheus.HistogramVec
+	PRsTotal                 *prometheus.CounterVec
+	ActiveRuns               *prometheus.GaugeVec
+	ApprovalsTotal           *prometheus.CounterVec
+	WaitingApprovals         *prometheus.GaugeVec
+	CircuitBreakerTripsTotal *prometheus.CounterVec
+	StorePrunedRunsTotal     prometheus.Counter
 }
 
 // NewMetrics constructs an isolated Prometheus registry with all faber metrics
@@ -158,6 +167,14 @@ func newMetricVectors(reg *prometheus.Registry) *Metrics {
 			Name: "faber_waiting_approvals",
 			Help: "Current number of remediation runs waiting for human approval by policy.",
 		}, []string{"policy"}),
+		CircuitBreakerTripsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_circuit_breaker_trips_total",
+			Help: "Total circuit breaker trips by policy, scope and reason.",
+		}, []string{"policy", "scope", "reason"}),
+		StorePrunedRunsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "faber_store_pruned_runs_total",
+			Help: "Total number of expired terminal runs pruned from the store.",
+		}),
 	}
 }
 
@@ -175,6 +192,8 @@ func (m *Metrics) collectors() []prometheus.Collector {
 		m.ActiveRuns,
 		m.ApprovalsTotal,
 		m.WaitingApprovals,
+		m.CircuitBreakerTripsTotal,
+		m.StorePrunedRunsTotal,
 	}
 }
 
@@ -264,4 +283,17 @@ func (m *Metrics) DecWaitingApprovals(policy string) {
 // SetWaitingApprovals sets faber_waiting_approvals for the policy.
 func (m *Metrics) SetWaitingApprovals(policy string, count float64) {
 	m.WaitingApprovals.WithLabelValues(policy).Set(count)
+}
+
+// IncCircuitBreakerTrip increments faber_circuit_breaker_trips_total.
+func (m *Metrics) IncCircuitBreakerTrip(policy, scope, reason string) {
+	m.CircuitBreakerTripsTotal.WithLabelValues(policy, scope, reason).Inc()
+}
+
+// AddStorePrunedRuns adds the pruned run count to faber_store_pruned_runs_total when positive.
+func (m *Metrics) AddStorePrunedRuns(count int64) {
+	if count <= 0 {
+		return
+	}
+	m.StorePrunedRunsTotal.Add(float64(count))
 }

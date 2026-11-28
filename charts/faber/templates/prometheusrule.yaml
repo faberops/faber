@@ -1,0 +1,74 @@
+{{- if .Values.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "faber.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.prometheusRule.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  groups:
+    - name: faber.rules
+      rules:
+        - alert: FaberControllerDown
+          expr: absent(up{job=~".*faber.*"} == 1)
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: faber controller metrics endpoint is down
+            description: No faber-controller target has reported up == 1 for 10m. Check the deployment in namespace {{ .Release.Namespace }} and https://faber.janpuc.com.
+        - alert: FaberApprovalBacklog
+          expr: sum(faber_waiting_approvals) > 0
+          for: 12h
+          labels:
+            severity: warning
+          annotations:
+            summary: faber has pending human approvals waiting over 12h
+            description: "{{ `{{ $value }}` }} remediation run(s) have been waiting for human approval for more than 12h. Review pending diffs at https://faber.janpuc.com."
+        - alert: FaberCircuitBreakerTripped
+          expr: increase(faber_circuit_breaker_trips_total[15m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: faber circuit breaker tripped for {{ `{{ $labels.policy }}` }}
+            description: Circuit breaker tripped for policy {{ `{{ $labels.policy }}` }} (scope {{ `{{ $labels.scope }}` }}, reason {{ `{{ $labels.reason }}` }}). Inspect recent runs at https://faber.janpuc.com.
+        - alert: FaberHighPolicyFailureRate
+          expr: |-
+            (
+              sum by (policy) (increase(faber_runs_total{phase="Failed"}[1h]))
+              /
+              clamp_min(sum by (policy) (increase(faber_runs_total{phase=~"Succeeded|Failed"}[1h])), 1)
+            ) > 0.5
+            and
+            sum by (policy) (increase(faber_runs_total{phase=~"Succeeded|Failed"}[1h])) >= 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: faber policy {{ `{{ $labels.policy }}` }} failure rate exceeds 50%
+            description: Policy {{ `{{ $labels.policy }}` }} failed more than 50% of runs over the last hour with at least 3 runs. Inspect run traces at https://faber.janpuc.com.
+        - alert: FaberDiffGateDenials
+          expr: sum by (policy, reason) (increase(faber_policy_denials_total[1h])) > 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Repeated faber diff gate denials on {{ `{{ $labels.policy }}` }}
+            description: Policy {{ `{{ $labels.policy }}` }} hit {{ `{{ $value | printf "%.0f" }}` }} diff gate denials for reason {{ `{{ $labels.reason }}` }} in the last hour. Review diffs at https://faber.janpuc.com.
+        - alert: FaberDailySpendHigh
+          expr: sum(increase(faber_cost_usd_total[24h])) > 2.5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: faber 24h LLM spend exceeds 2.50 USD
+            description: Estimated faber LLM spend over the past 24h is {{ `{{ $value | printf "%.2f" }}` }} USD. Check usage at https://faber.janpuc.com.
+{{- end }}

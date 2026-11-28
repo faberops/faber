@@ -288,6 +288,16 @@ func (r *RemediationRunReconciler) resolveSandboxProvider(
 		bundle = fetched
 	}
 
+	if logger != nil {
+		logger.Info("tier1 sandbox provider prepared",
+			slog.String("run_id", runID),
+			slog.String("policy", policy.Name),
+			slog.String("namespace", tier1Cfg.templateNamespace),
+			slog.String("template", tier1Cfg.templateName),
+			slog.Int64("timeout_ms", tier1Cfg.timeout.Milliseconds()),
+		)
+	}
+
 	if r.SandboxFactory != nil {
 		return r.SandboxFactory(ctx, SandboxBuildRequest{
 			Repository:   repo,

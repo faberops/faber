@@ -11,6 +11,10 @@ import (
 // for a human decision before expiring automatically.
 const DefaultApprovalTimeout = 24 * time.Hour
 
+// DefaultCircuitOpenCooldown is the default window a per-policy circuit breaker
+// stays open before automatically resetting.
+const DefaultCircuitOpenCooldown = 6 * time.Hour
+
 // ModelProtocol selects the LLM HTTP API wire protocol.
 // +kubebuilder:validation:Enum=openai;anthropic
 type ModelProtocol string
@@ -193,6 +197,18 @@ type ExecutionPolicy struct {
 	// before expiring automatically. Defaults to 24h when omitted.
 	// +optional
 	ApprovalTimeout *metav1.Duration `json:"approvalTimeout,omitempty"`
+
+	// MaxConsecutiveFailures opens the per-policy circuit breaker after this many
+	// consecutive failed or human-rejected runs. Zero disables the breaker.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxConsecutiveFailures int32 `json:"maxConsecutiveFailures,omitempty"`
+
+	// CircuitOpenCooldown bounds how long a per-policy circuit breaker stays open
+	// before automatically resetting. Defaults to 6h when omitted.
+	// +kubebuilder:default="6h"
+	// +optional
+	CircuitOpenCooldown *metav1.Duration `json:"circuitOpenCooldown,omitempty"`
 }
 
 // RunLimits defines external hard caps enforced by internal/engine/governor.
