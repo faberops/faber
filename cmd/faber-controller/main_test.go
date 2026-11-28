@@ -3,6 +3,8 @@ package main
 import (
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 )
 
@@ -31,5 +33,28 @@ func TestSchemeRegistersFaberCRDs(t *testing.T) {
 		if !scheme.Recognizes(gvk) {
 			t.Errorf("controller scheme missing %s", gvk)
 		}
+	}
+}
+
+func TestManagerOptionsDisablesSecretAndConfigMapCache(t *testing.T) {
+	cfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	opts := newManagerOptions(cfg)
+	if opts.Client.Cache == nil {
+		t.Fatal("expected Client.Cache options to be configured")
+	}
+	var hasSecret, hasConfigMap bool
+	for _, obj := range opts.Client.Cache.DisableFor {
+		switch obj.(type) {
+		case *corev1.Secret:
+			hasSecret = true
+		case *corev1.ConfigMap:
+			hasConfigMap = true
+		}
+	}
+	if !hasSecret || !hasConfigMap {
+		t.Fatalf("DisableFor missing required uncached types: secret=%v configMap=%v", hasSecret, hasConfigMap)
 	}
 }

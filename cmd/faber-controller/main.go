@@ -12,12 +12,14 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -121,13 +123,7 @@ func run(args []string) error {
 		return fmt.Errorf("create kubernetes clientset: %w", err)
 	}
 
-	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
-		Scheme:                 scheme,
-		HealthProbeBindAddress: cfg.healthProbeAddr,
-		Metrics:                metricsserver.Options{BindAddress: cfg.metricsAddr},
-		LeaderElection:         cfg.leaderElect,
-		LeaderElectionID:       cfg.leaderElectionID,
-	})
+	mgr, err := ctrl.NewManager(restCfg, newManagerOptions(cfg))
 	if err != nil {
 		return fmt.Errorf("create controller manager: %w", err)
 	}
@@ -261,6 +257,27 @@ func parseFlags(args []string) (config, error) {
 		return config{}, err
 	}
 	return cfg, nil
+}
+
+func newManagerOptions(cfg config) ctrl.Options {
+	return ctrl.Options{
+		Scheme:                 scheme,
+		HealthProbeBindAddress: cfg.healthProbeAddr,
+		Metrics:                metricsserver.Options{BindAddress: cfg.metricsAddr},
+		LeaderElection:         cfg.leaderElect,
+		LeaderElectionID:       cfg.leaderElectionID,
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				// Never start cluster-wide informers for Secrets or ConfigMaps:
+				// least-privilege RBAC scopes reads strictly to the faber namespace,
+				// so bypass the manager cache and issue direct namespaced GETs.
+				DisableFor: []client.Object{
+					&corev1.Secret{},
+					&corev1.ConfigMap{},
+				},
+			},
+		},
+	}
 }
 
 func envOrDefault(key, fallback string) string {
