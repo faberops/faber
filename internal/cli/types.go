@@ -362,8 +362,20 @@ type RepositoryView struct {
 	Namespace          string               `json:"namespace"`
 	CreationTimestamp  time.Time            `json:"creationTimestamp"`
 	EffectiveDenyPaths []string             `json:"effectiveDenyPaths"`
+	Forge              RepositoryForgeView  `json:"forge,omitempty"`
 	Spec               RepositorySpecView   `json:"spec"`
 	Status             RepositoryStatusView `json:"status"`
+}
+
+// RepositoryForgeView holds resolved forge coordinates returned by GET /api/v1/repositories.
+type RepositoryForgeView struct {
+	Provider      string `json:"provider,omitempty"`
+	BaseURL       string `json:"baseUrl,omitempty"`
+	WebURL        string `json:"webUrl,omitempty"`
+	Owner         string `json:"owner,omitempty"`
+	Repo          string `json:"repo,omitempty"`
+	DefaultBranch string `json:"defaultBranch,omitempty"`
+	BranchPrefix  string `json:"branchPrefix,omitempty"`
 }
 
 // RepositorySpecView holds the subset of GitOpsRepositorySpec needed for table formatting.
@@ -374,6 +386,7 @@ type RepositorySpecView struct {
 		DefaultBranch string `json:"defaultBranch,omitempty"`
 		BranchPrefix  string `json:"branchPrefix,omitempty"`
 	} `json:"github"`
+	Forge *RepositoryForgeView `json:"forge,omitempty"`
 }
 
 // RepositoryStatusView holds the subset of GitOpsRepositoryStatus needed for table formatting.

@@ -194,10 +194,11 @@ func buildUserMessage(req AssembleRequest, history []store.RunHistoryRecord, prF
 	b.WriteString("## Run Metadata\n")
 	fmt.Fprintf(&b, "- Policy: %s\n", req.Policy.Name)
 	if req.Repository != nil {
+		ef := req.Repository.Spec.EffectiveForge()
 		fmt.Fprintf(&b, "- Repository: %s/%s (branch %s)\n",
-			req.Repository.Spec.GitHub.Owner,
-			req.Repository.Spec.GitHub.Repo,
-			defaultBranch(req.Repository.Spec.GitHub.DefaultBranch),
+			ef.Owner,
+			ef.Repo,
+			defaultBranch(ef.DefaultBranch),
 		)
 	}
 	fmt.Fprintf(&b, "- TriggerSource: %s\n", req.Run.Spec.TriggerSource)

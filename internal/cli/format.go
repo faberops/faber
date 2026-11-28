@@ -432,22 +432,46 @@ func formatRepositoriesList(w io.Writer, repos []RepositoryView) error {
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	var err error
-	err = errors.Join(err, fprintf(tw, "NAMESPACE\tNAME\tGITHUB\tBRANCH\tPREFIX\tREADY\n"))
+	err = errors.Join(err, fprintf(tw, "NAMESPACE\tNAME\tFORGE\tREPOSITORY\tBRANCH\tPREFIX\tREADY\n"))
 	for i := range repos {
 		r := &repos[i]
-		gh := strings.Trim(r.Spec.GitHub.Owner+"/"+r.Spec.GitHub.Repo, "/")
-		branch := r.Spec.GitHub.DefaultBranch
+		provider := r.Forge.Provider
+		owner := r.Forge.Owner
+		repoName := r.Forge.Repo
+		branch := r.Forge.DefaultBranch
+		prefix := r.Forge.BranchPrefix
+		if owner == "" && repoName == "" && r.Spec.Forge != nil {
+			provider = r.Spec.Forge.Provider
+			owner = r.Spec.Forge.Owner
+			repoName = r.Spec.Forge.Repo
+			branch = r.Spec.Forge.DefaultBranch
+			prefix = r.Spec.Forge.BranchPrefix
+		}
+		if owner == "" && repoName == "" {
+			if provider == "" && (r.Spec.GitHub.Owner != "" || r.Spec.GitHub.Repo != "") {
+				provider = "github"
+			}
+			owner = r.Spec.GitHub.Owner
+			repoName = r.Spec.GitHub.Repo
+			if branch == "" {
+				branch = r.Spec.GitHub.DefaultBranch
+			}
+			if prefix == "" {
+				prefix = r.Spec.GitHub.BranchPrefix
+			}
+		}
+		slug := strings.Trim(owner+"/"+repoName, "/")
 		if branch == "" {
 			branch = "main"
 		}
-		prefix := r.Spec.GitHub.BranchPrefix
 		if prefix == "" {
 			prefix = "agent/"
 		}
-		err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%t\n",
+		err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%t\n",
 			r.Namespace,
 			r.Name,
-			emptyDash(gh),
+			emptyDash(provider),
+			emptyDash(slug),
 			branch,
 			prefix,
 			r.Status.Ready,

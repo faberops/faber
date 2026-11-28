@@ -9,7 +9,7 @@ import (
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/gitops/controller"
-	"github.com/janpuc/faber/internal/gitops/github"
+	"github.com/janpuc/faber/internal/gitops/forge"
 	"github.com/janpuc/faber/internal/gitops/trigger"
 	"github.com/janpuc/faber/internal/store"
 	"github.com/janpuc/faber/internal/ui"
@@ -204,7 +204,7 @@ func TestLeaderElectionRunnablePlacement(t *testing.T) {
 	}{
 		{name: "CronScheduler", r: (*trigger.CronScheduler)(nil)},
 		{name: "K8sWatchManager", r: (*trigger.K8sWatchManager)(nil)},
-		{name: "PRFeedbackSyncer", r: (*github.PRFeedbackSyncer)(nil)},
+		{name: "PRFeedbackSyncer", r: (*forge.PRFeedbackSyncer)(nil)},
 		{name: "ApprovalExpirySweeper", r: (*controller.ApprovalExpirySweeper)(nil)},
 		{name: "StoreRetentionRunner", r: (*controller.StoreRetentionRunner)(nil)},
 	}

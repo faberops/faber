@@ -466,6 +466,10 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 		return fmt.Errorf("github: load GitOpsRepository %s/%s: %w", key.namespace, key.repoName, err)
 	}
 
+	if repo.Spec.GitHub == nil {
+		return fmt.Errorf("github: repository %s/%s does not configure spec.github", key.namespace, key.repoName)
+	}
+
 	ghClient, err := s.buildClient(ctx, &repo)
 	if err != nil {
 		return fmt.Errorf("github: build client for %s/%s: %w", key.namespace, key.repoName, err)
@@ -994,6 +998,9 @@ func (s *PRFeedbackSyncer) recordFeedbackMetric(policyName, outcome string) {
 func (s *PRFeedbackSyncer) buildClient(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) (*Client, error) {
 	if s.clientFactory != nil {
 		return s.clientFactory(ctx, repo)
+	}
+	if repo.Spec.GitHub == nil {
+		return nil, fmt.Errorf("github: repository %s/%s missing spec.github", repo.Namespace, repo.Name)
 	}
 	ref := repo.Spec.GitHub.PrivateKeySecretRef
 	var sec corev1.Secret

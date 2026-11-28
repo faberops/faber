@@ -2,9 +2,102 @@ package v1alpha1
 
 import (
 	"slices"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// ForgeProvider selects the Git hosting forge API driver for a GitOpsRepository.
+// +kubebuilder:validation:Enum=github;gitlab;gitea;forgejo
+type ForgeProvider string
+
+const (
+	// ForgeProviderGitHub targets GitHub (or GitHub Enterprise) using GitHub App credentials.
+	ForgeProviderGitHub ForgeProvider = "github"
+	// ForgeProviderGitLab targets GitLab (SaaS or self-hosted) using GitLab REST API v4.
+	ForgeProviderGitLab ForgeProvider = "gitlab"
+	// ForgeProviderGitea targets self-hosted Gitea using REST API v1.
+	ForgeProviderGitea ForgeProvider = "gitea"
+	// ForgeProviderForgejo targets self-hosted Forgejo using Gitea-compatible REST API v1.
+	ForgeProviderForgejo ForgeProvider = "forgejo"
+)
+
+// IsValid reports whether p is a supported ForgeProvider value.
+func (p ForgeProvider) IsValid() bool {
+	switch p {
+	case ForgeProviderGitHub, ForgeProviderGitLab, ForgeProviderGitea, ForgeProviderForgejo:
+		return true
+	default:
+		return false
+	}
+}
+
+// DisplayName returns the human-readable forge name for UI and CLI display.
+func (p ForgeProvider) DisplayName() string {
+	switch p {
+	case ForgeProviderGitHub:
+		return "GitHub"
+	case ForgeProviderGitLab:
+		return "GitLab"
+	case ForgeProviderGitea:
+		return "Gitea"
+	case ForgeProviderForgejo:
+		return "Forgejo"
+	default:
+		return string(p)
+	}
+}
+
+// ForgeConfig configures a Git hosting forge provider (GitHub, GitLab, Gitea, or Forgejo).
+type ForgeConfig struct {
+	// Provider selects the forge API driver (github, gitlab, gitea, or forgejo).
+	Provider ForgeProvider `json:"provider"`
+
+	// BaseURL is the forge instance base URL (for example https://gitlab.com,
+	// https://git.example.com, or a GitHub Enterprise API URL).
+	// Optional for github (defaults to https://api.github.com) and gitlab
+	// (defaults to https://gitlab.com). Required for gitea and forgejo.
+	// +optional
+	BaseURL string `json:"baseUrl,omitempty"`
+
+	// Owner is the organization, user, or GitLab group path owning the repository.
+	// +kubebuilder:validation:MinLength=1
+	Owner string `json:"owner"`
+
+	// Repo is the repository or project name within Owner.
+	// +kubebuilder:validation:MinLength=1
+	Repo string `json:"repo"`
+
+	// DefaultBranch is the target base branch for pull or merge requests.
+	// +kubebuilder:default="main"
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	DefaultBranch string `json:"defaultBranch,omitempty"`
+
+	// BranchPrefix prefixes branches created by faber for pull or merge requests.
+	// +kubebuilder:default="agent/"
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	BranchPrefix string `json:"branchPrefix,omitempty"`
+
+	// TokenSecretRef points to the Secret key holding the API token for gitlab,
+	// gitea, or forgejo.
+	// +optional
+	TokenSecretRef *SecretKeyRef `json:"tokenSecretRef,omitempty"`
+}
+
+// ResolvedForge holds normalized forge coordinates resolved from spec.forge
+// or backwards-compatible spec.github.
+type ResolvedForge struct {
+	Provider       ForgeProvider `json:"provider"`
+	BaseURL        string        `json:"baseUrl,omitempty"`
+	WebURL         string        `json:"webUrl,omitempty"`
+	Owner          string        `json:"owner"`
+	Repo           string        `json:"repo"`
+	DefaultBranch  string        `json:"defaultBranch"`
+	BranchPrefix   string        `json:"branchPrefix"`
+	TokenSecretRef *SecretKeyRef `json:"tokenSecretRef,omitempty"`
+}
 
 // DefaultHardDenyPaths returns the baseline repository path globs that the
 // operator unconditionally blocks regardless of CR configuration.
@@ -133,7 +226,14 @@ func (g RepoGuardrails) EffectiveDenyPaths() []string {
 // GitOpsRepositorySpec defines the desired state of a GitOpsRepository.
 type GitOpsRepositorySpec struct {
 	// GitHub configures the target GitHub repository and GitHub App credentials.
-	GitHub GitHubConfig `json:"github"`
+	// Retained for full backwards compatibility with existing manifests.
+	// +optional
+	GitHub *GitHubConfig `json:"github,omitempty"`
+
+	// Forge configures a forge-agnostic Git provider (github, gitlab, gitea, or forgejo).
+	// When omitted, GitHub is resolved transparently as provider github.
+	// +optional
+	Forge *ForgeConfig `json:"forge,omitempty"`
 
 	// Context supplies curated repository standards pinned into the cached prompt prefix.
 	// +optional
@@ -146,6 +246,98 @@ type GitOpsRepositorySpec struct {
 	// Guardrails configures repository-wide hard safety gates enforced by the operator.
 	// +optional
 	Guardrails RepoGuardrails `json:"guardrails,omitempty"`
+}
+
+// EffectiveForge resolves normalized forge settings from spec.forge or legacy
+// spec.github without mutating the spec.
+func (s GitOpsRepositorySpec) EffectiveForge() ResolvedForge {
+	res := ResolvedForge{
+		DefaultBranch: "main",
+		BranchPrefix:  "agent/",
+	}
+
+	switch {
+	case s.Forge != nil:
+		res.Provider = ForgeProvider(strings.ToLower(strings.TrimSpace(string(s.Forge.Provider))))
+		res.BaseURL = strings.TrimRight(strings.TrimSpace(s.Forge.BaseURL), "/")
+		res.Owner = strings.Trim(strings.TrimSpace(s.Forge.Owner), "/")
+		res.Repo = strings.Trim(strings.TrimSpace(s.Forge.Repo), "/")
+		if b := strings.TrimSpace(s.Forge.DefaultBranch); b != "" {
+			res.DefaultBranch = b
+		}
+		if p := strings.TrimSpace(s.Forge.BranchPrefix); p != "" {
+			res.BranchPrefix = p
+		}
+		if s.Forge.TokenSecretRef != nil {
+			cp := *s.Forge.TokenSecretRef
+			res.TokenSecretRef = &cp
+		}
+		if s.GitHub != nil {
+			if res.Provider == "" {
+				res.Provider = ForgeProviderGitHub
+			}
+			if res.Owner == "" {
+				res.Owner = strings.Trim(strings.TrimSpace(s.GitHub.Owner), "/")
+			}
+			if res.Repo == "" {
+				res.Repo = strings.Trim(strings.TrimSpace(s.GitHub.Repo), "/")
+			}
+			if strings.TrimSpace(s.Forge.DefaultBranch) == "" && strings.TrimSpace(s.GitHub.DefaultBranch) != "" {
+				res.DefaultBranch = strings.TrimSpace(s.GitHub.DefaultBranch)
+			}
+			if strings.TrimSpace(s.Forge.BranchPrefix) == "" && strings.TrimSpace(s.GitHub.BranchPrefix) != "" {
+				res.BranchPrefix = strings.TrimSpace(s.GitHub.BranchPrefix)
+			}
+			if res.BaseURL == "" && res.Provider == ForgeProviderGitHub {
+				res.BaseURL = strings.TrimRight(strings.TrimSpace(s.GitHub.APIBaseURL), "/")
+			}
+		}
+	case s.GitHub != nil:
+		res.Provider = ForgeProviderGitHub
+		res.BaseURL = strings.TrimRight(strings.TrimSpace(s.GitHub.APIBaseURL), "/")
+		res.Owner = strings.Trim(strings.TrimSpace(s.GitHub.Owner), "/")
+		res.Repo = strings.Trim(strings.TrimSpace(s.GitHub.Repo), "/")
+		if b := strings.TrimSpace(s.GitHub.DefaultBranch); b != "" {
+			res.DefaultBranch = b
+		}
+		if p := strings.TrimSpace(s.GitHub.BranchPrefix); p != "" {
+			res.BranchPrefix = p
+		}
+	}
+
+	res.WebURL = computeForgeWebURL(res.Provider, res.BaseURL, res.Owner, res.Repo)
+	return res
+}
+
+func computeForgeWebURL(provider ForgeProvider, baseURL, owner, repo string) string {
+	if owner == "" || repo == "" {
+		return ""
+	}
+	path := owner + "/" + repo
+	cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+
+	switch provider {
+	case ForgeProviderGitHub:
+		if cleanBase == "" || strings.EqualFold(cleanBase, "https://api.github.com") {
+			return "https://github.com/" + path
+		}
+		host := strings.TrimSuffix(cleanBase, "/api/v3")
+		return strings.TrimRight(host, "/") + "/" + path
+	case ForgeProviderGitLab:
+		if cleanBase == "" {
+			return "https://gitlab.com/" + path
+		}
+		host := strings.TrimSuffix(cleanBase, "/api/v4")
+		return strings.TrimRight(host, "/") + "/" + path
+	case ForgeProviderGitea, ForgeProviderForgejo:
+		if cleanBase == "" {
+			return ""
+		}
+		host := strings.TrimSuffix(cleanBase, "/api/v1")
+		return strings.TrimRight(host, "/") + "/" + path
+	default:
+		return ""
+	}
 }
 
 // GitOpsRepositoryStatus defines the observed state of a GitOpsRepository.

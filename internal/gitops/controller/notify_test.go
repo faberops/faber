@@ -93,7 +93,7 @@ func TestWaitingApprovalPauseTriggersNotifierWithDeepLink(t *testing.T) {
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
 		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
+			GitHub: &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
 		},
 	}
 	policy := &faberv1alpha1.MaintenancePolicy{
@@ -448,7 +448,7 @@ func TestRouteActionNotifyDispatchesToNamedNotificationTarget(t *testing.T) {
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
 		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"},
+			GitHub: &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"},
 		},
 	}
 	policy := &faberv1alpha1.MaintenancePolicy{
@@ -571,7 +571,7 @@ func TestMaintenancePolicyValidationNotifications(t *testing.T) {
 
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec:       faberv1alpha1.GitOpsRepositorySpec{GitHub: faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"}},
+		Spec:       faberv1alpha1.GitOpsRepositorySpec{GitHub: &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"}},
 	}
 	apiSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "litellm", Namespace: "faber"},

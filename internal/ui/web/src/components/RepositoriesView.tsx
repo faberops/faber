@@ -1,8 +1,87 @@
 import { useState } from 'react';
-import type { RepositoryView } from '../types';
+import type { RepositoryView, ResolvedForge } from '../types';
 import { CopyButton } from './Badges';
 import { IconExternal, IconRefresh } from './Icons';
 import { PoliciesSkeleton } from './Skeletons';
+
+function forgeDisplayName(provider?: string): string {
+  switch ((provider ?? '').toLowerCase()) {
+    case 'github':
+      return 'GitHub';
+    case 'gitlab':
+      return 'GitLab';
+    case 'forgejo':
+      return 'Forgejo';
+    case 'gitea':
+      return 'Gitea';
+    default:
+      return provider || 'GitHub';
+  }
+}
+
+function resolveRepositoryForge(r: RepositoryView): ResolvedForge {
+  if (r.forge && (r.forge.provider || r.forge.owner || r.forge.repo)) {
+    return r.forge;
+  }
+  if (r.spec.forge) {
+    const f = r.spec.forge;
+    const slug = `${f.owner}/${f.repo}`;
+    let webUrl = '';
+    const base = (f.baseUrl ?? '').replace(/\/+$/, '');
+    if (f.provider === 'gitlab') {
+      webUrl = `${(base || 'https://gitlab.com').replace(/\/api\/v4$/, '')}/${slug}`;
+    } else if (f.provider === 'gitea' || f.provider === 'forgejo') {
+      if (base) {
+        webUrl = `${base.replace(/\/api\/v1$/, '')}/${slug}`;
+      }
+    } else if (f.provider === 'github') {
+      webUrl =
+        !base || base.toLowerCase() === 'https://api.github.com'
+          ? `https://github.com/${slug}`
+          : `${base.replace(/\/api\/v3$/, '')}/${slug}`;
+    }
+    return {
+      provider: f.provider,
+      baseUrl: f.baseUrl,
+      webUrl,
+      owner: f.owner,
+      repo: f.repo,
+      defaultBranch: f.defaultBranch || 'main',
+      branchPrefix: f.branchPrefix || 'agent/',
+      tokenSecretRef: f.tokenSecretRef,
+    };
+  }
+  if (r.spec.github) {
+    const gh = r.spec.github;
+    const slug = `${gh.owner}/${gh.repo}`;
+    const base = (gh.apiBaseUrl ?? '').replace(/\/+$/, '');
+    const webUrl =
+      !base || base.toLowerCase() === 'https://api.github.com'
+        ? `https://github.com/${slug}`
+        : `${base.replace(/\/api\/v3$/, '')}/${slug}`;
+    return {
+      provider: 'github',
+      baseUrl: gh.apiBaseUrl,
+      webUrl,
+      owner: gh.owner,
+      repo: gh.repo,
+      defaultBranch: gh.defaultBranch || 'main',
+      branchPrefix: gh.branchPrefix || 'agent/',
+    };
+  }
+  return {
+    provider: 'github',
+    owner: '',
+    repo: '',
+    defaultBranch: 'main',
+    branchPrefix: 'agent/',
+  };
+}
+
+function isSafeExternalURL(raw?: string): boolean {
+  if (!raw) return false;
+  return raw.startsWith('https://') || raw.startsWith('http://');
+}
 
 export function RepositoriesView({
   repositories,
@@ -74,44 +153,67 @@ export function RepositoriesView({
       ) : (
         <div className="stack-md">
           {visible.map((r) => {
-            const ghRepo = `${r.spec.github.owner}/${r.spec.github.repo}`;
+            const ef = resolveRepositoryForge(r);
+            const repoSlug = [ef.owner, ef.repo].filter(Boolean).join('/');
+            const providerLabel = forgeDisplayName(ef.provider);
+            const isGitHubApp = ef.provider === 'github' && Boolean(r.spec.github);
             return (
               <article key={`${r.namespace}/${r.name}`} className="surface-panel stack-md">
                 <div className="spread">
                   <div className="stack-xs min-w-0">
                     <div className="row">
                       <h2>{r.name}</h2>
+                      <span className="subtle-tag">{providerLabel}</span>
                       <span className={`status ${r.status.ready ? 'status-pass' : 'status-wait'}`}>
                         {r.status.ready ? 'Ready' : 'Not ready'}
                       </span>
                     </div>
                     <div className="meta meta-pairs mono">
                       <span>{r.namespace}</span>
-                      <a
-                        href={`https://github.com/${ghRepo}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="pr-link"
-                      >
-                        {ghRepo}
-                        <IconExternal size={12} className="icon-xs" />
-                      </a>
+                      {repoSlug &&
+                        (isSafeExternalURL(ef.webUrl) ? (
+                          <a
+                            href={ef.webUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="pr-link"
+                          >
+                            {repoSlug}
+                            <IconExternal size={12} className="icon-xs" />
+                          </a>
+                        ) : (
+                          <span>{repoSlug}</span>
+                        ))}
                     </div>
                   </div>
                 </div>
 
                 <dl className="meta-rows">
                   <div className="meta-row">
-                    <dt>GitHub App</dt>
+                    <dt>{isGitHubApp ? 'GitHub App' : `${providerLabel} forge`}</dt>
                     <dd className="meta-pairs mono">
-                      <span>branch {r.spec.github.defaultBranch || 'main'}</span>
-                      <span>prefix {r.spec.github.branchPrefix || 'agent/'}</span>
-                      <span>app {r.spec.github.appId}</span>
-                      <span>install {r.spec.github.installationId}</span>
-                      <span className="meta">
-                        secret {r.spec.github.privateKeySecretRef.name}/
-                        {r.spec.github.privateKeySecretRef.key}
-                      </span>
+                      <span>branch {ef.defaultBranch || 'main'}</span>
+                      <span>prefix {ef.branchPrefix || 'agent/'}</span>
+                      {isGitHubApp && r.spec.github ? (
+                        <>
+                          <span>app {r.spec.github.appId}</span>
+                          <span>install {r.spec.github.installationId}</span>
+                          {ef.baseUrl && <span className="meta">api {ef.baseUrl}</span>}
+                          <span className="meta">
+                            secret {r.spec.github.privateKeySecretRef.name}/
+                            {r.spec.github.privateKeySecretRef.key}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          {ef.baseUrl && <span className="meta">url {ef.baseUrl}</span>}
+                          {ef.tokenSecretRef && (
+                            <span className="meta">
+                              secret {ef.tokenSecretRef.name}/{ef.tokenSecretRef.key}
+                            </span>
+                          )}
+                        </>
+                      )}
                     </dd>
                   </div>
 

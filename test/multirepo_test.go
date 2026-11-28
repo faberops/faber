@@ -638,7 +638,7 @@ spec:
 	repoAlpha := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "repo-alpha", Namespace: "faber", Generation: 1},
 		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: faberv1alpha1.GitHubConfig{
+			GitHub: &faberv1alpha1.GitHubConfig{
 				Owner:               "org-alpha",
 				Repo:                "cluster-alpha",
 				DefaultBranch:       "main",
@@ -671,7 +671,7 @@ spec:
 	repoBeta := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "repo-beta", Namespace: "faber", Generation: 1},
 		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: faberv1alpha1.GitHubConfig{
+			GitHub: &faberv1alpha1.GitHubConfig{
 				Owner:               "org-beta",
 				Repo:                "cluster-beta",
 				DefaultBranch:       "trunk",

@@ -148,7 +148,7 @@ func TestGitOpsRepositoryAndPolicyReconcilers(t *testing.T) {
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber", Generation: 1},
 		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: faberv1alpha1.GitHubConfig{
+			GitHub: &faberv1alpha1.GitHubConfig{
 				Owner:               "janpuc",
 				Repo:                "home-ops",
 				AppID:               1,
@@ -314,7 +314,7 @@ func TestRemediationRunSettleConcurrencyRoutesAndEtcdCap(t *testing.T) {
 	}
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec:       faberv1alpha1.GitOpsRepositorySpec{GitHub: faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"}},
+		Spec:       faberv1alpha1.GitOpsRepositorySpec{GitHub: &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"}},
 	}
 	policy := &faberv1alpha1.MaintenancePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
@@ -585,7 +585,7 @@ func TestRemediationRunVerifierApprovedAndRejected(t *testing.T) {
 			}
 			repo := &faberv1alpha1.GitOpsRepository{
 				ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-				Spec:       faberv1alpha1.GitOpsRepositorySpec{GitHub: faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"}},
+				Spec:       faberv1alpha1.GitOpsRepositorySpec{GitHub: &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"}},
 			}
 			pol := &faberv1alpha1.MaintenancePolicy{
 				ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},

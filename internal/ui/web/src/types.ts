@@ -306,13 +306,37 @@ export interface PolicyView {
   };
 }
 
+export type ForgeProvider = 'github' | 'gitlab' | 'gitea' | 'forgejo' | string;
+
+export interface ForgeConfig {
+  provider: ForgeProvider;
+  baseUrl?: string;
+  owner: string;
+  repo: string;
+  defaultBranch?: string;
+  branchPrefix?: string;
+  tokenSecretRef?: SecretKeyRef;
+}
+
+export interface ResolvedForge {
+  provider: ForgeProvider;
+  baseUrl?: string;
+  webUrl?: string;
+  owner: string;
+  repo: string;
+  defaultBranch: string;
+  branchPrefix: string;
+  tokenSecretRef?: SecretKeyRef;
+}
+
 export interface RepositoryView {
   name: string;
   namespace: string;
   creationTimestamp: string;
   effectiveDenyPaths: string[];
+  forge?: ResolvedForge;
   spec: {
-    github: {
+    github?: {
       owner: string;
       repo: string;
       defaultBranch?: string;
@@ -320,7 +344,9 @@ export interface RepositoryView {
       installationId: number;
       privateKeySecretRef: SecretKeyRef;
       branchPrefix?: string;
+      apiBaseUrl?: string;
     };
+    forge?: ForgeConfig;
     context?: {
       inline?: string;
       configMapRef?: ConfigMapKeyRef;

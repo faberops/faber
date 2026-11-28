@@ -114,7 +114,7 @@ func newCircuitBreakerFixture(t *testing.T, policy *faberv1alpha1.MaintenancePol
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
 		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"},
+			GitHub: &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"},
 		},
 	}
 	secret := &corev1.Secret{

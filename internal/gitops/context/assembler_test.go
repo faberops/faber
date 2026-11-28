@@ -62,7 +62,7 @@ func TestAssemblerThreeLayerContext(t *testing.T) {
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
 		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
+			GitHub: &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
 			Context: &faberv1alpha1.RepoContextConfig{
 				Inline:       "Cluster uses Flux v2 and Cilium.",
 				ConfigMapRef: &faberv1alpha1.ConfigMapKeyRef{Name: "repo-standards", Key: "standards.md"},
@@ -156,7 +156,7 @@ func TestAssemblerFormatsPRReviewFeedback(t *testing.T) {
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
 		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub:  faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
+			GitHub:  &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
 			Context: &faberv1alpha1.RepoContextConfig{Inline: "Always preserve permanent silences."},
 		},
 	}

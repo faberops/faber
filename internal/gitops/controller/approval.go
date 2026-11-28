@@ -813,8 +813,9 @@ func (r *RemediationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, l
 			Logger:     logger,
 		}
 		if enableGitHubSink {
-			routeExec.PRSink = &GitHubPRSink{
+			routeExec.PRSink = &ForgePRSink{
 				K8sReader:     r.Client,
+				ForgeFactory:  r.ForgeFactory,
 				ClientFactory: r.GitHubClientFactory,
 				Metrics:       r.Metrics,
 				HTTPClient:    r.HTTPClient,
@@ -830,8 +831,9 @@ func (r *RemediationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, l
 			cp.Notifier = NewNotifyAdapter(r.Notifier)
 		}
 		if cp.PRSink == nil && enableGitHubSink {
-			cp.PRSink = &GitHubPRSink{
+			cp.PRSink = &ForgePRSink{
 				K8sReader:     r.Client,
+				ForgeFactory:  r.ForgeFactory,
 				ClientFactory: r.GitHubClientFactory,
 				Metrics:       r.Metrics,
 				HTTPClient:    r.HTTPClient,

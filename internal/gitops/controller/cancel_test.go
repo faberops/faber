@@ -132,7 +132,7 @@ func TestInteractiveTriggerSkipsSettleAndReusesRunID(t *testing.T) {
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
 		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: faberv1alpha1.GitHubConfig{
+			GitHub: &faberv1alpha1.GitHubConfig{
 				Owner:               "janpuc",
 				Repo:                "home-ops",
 				AppID:               1,
@@ -239,7 +239,7 @@ func TestRemediationRunCancellationPendingSettlingAndMidRunning(t *testing.T) {
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
 		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: faberv1alpha1.GitHubConfig{
+			GitHub: &faberv1alpha1.GitHubConfig{
 				Owner:               "janpuc",
 				Repo:                "home-ops",
 				AppID:               1,

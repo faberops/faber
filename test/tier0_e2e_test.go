@@ -270,7 +270,7 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 			&faberv1alpha1.GitOpsRepository{
 				ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber", Generation: 1},
 				Spec: faberv1alpha1.GitOpsRepositorySpec{
-					GitHub: faberv1alpha1.GitHubConfig{
+					GitHub: &faberv1alpha1.GitHubConfig{
 						Owner:               "janpuc",
 						Repo:                "home-ops",
 						DefaultBranch:       "main",

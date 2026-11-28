@@ -385,7 +385,7 @@ func TestAPIPoliciesAndRepositories(t *testing.T) {
 		&faberv1alpha1.GitOpsRepository{
 			ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
 			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				GitHub: faberv1alpha1.GitHubConfig{
+				GitHub: &faberv1alpha1.GitHubConfig{
 					Owner:          "janpuc",
 					Repo:           "home-ops",
 					DefaultBranch:  "main",
@@ -405,15 +405,14 @@ func TestAPIPoliciesAndRepositories(t *testing.T) {
 		&faberv1alpha1.GitOpsRepository{
 			ObjectMeta: metav1.ObjectMeta{Name: "staging", Namespace: "other"},
 			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				GitHub: faberv1alpha1.GitHubConfig{
-					Owner:          "janpuc",
+				Forge: &faberv1alpha1.ForgeConfig{
+					Provider:       faberv1alpha1.ForgeProviderGitLab,
+					BaseURL:        "https://gitlab.example.com",
+					Owner:          "platform/ops",
 					Repo:           "staging",
-					AppID:          101,
-					InstallationID: 201,
-					PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{
-						Name: "staging-app",
-						Key:  "privateKey",
-					},
+					DefaultBranch:  "main",
+					BranchPrefix:   "agent/",
+					TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "staging-gitlab", Key: "token"},
 				},
 			},
 		},
@@ -497,11 +496,29 @@ func TestAPIPoliciesAndRepositories(t *testing.T) {
 	if repoResp.Count != 1 || repoResp.Items[0].Name != "home-ops" {
 		t.Fatalf("unexpected repositories: %+v", repoResp)
 	}
+	if repoResp.Items[0].Forge.Provider != faberv1alpha1.ForgeProviderGitHub || repoResp.Items[0].Forge.WebURL != "https://github.com/janpuc/home-ops" {
+		t.Fatalf("unexpected legacy github resolved forge: %+v", repoResp.Items[0].Forge)
+	}
 	denyJoined := strings.Join(repoResp.Items[0].EffectiveDenyPaths, ",")
 	for _, want := range []string{"talos/**", ".github/workflows/**", "flux/**", "secrets/**"} {
 		if !strings.Contains(denyJoined, want) {
 			t.Fatalf("effectiveDenyPaths %v missing %q", repoResp.Items[0].EffectiveDenyPaths, want)
 		}
+	}
+
+	// Verify GitLab repository exposes resolved forge provider and webUrl.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/repositories?namespace=other", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/repositories?namespace=other status = %d", rec.Code)
+	}
+	repoResp.Items = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &repoResp); err != nil {
+		t.Fatalf("decode other repositories: %v", err)
+	}
+	if repoResp.Count != 1 || repoResp.Items[0].Forge.Provider != faberv1alpha1.ForgeProviderGitLab || repoResp.Items[0].Forge.WebURL != "https://gitlab.example.com/platform/ops/staging" {
+		t.Fatalf("unexpected gitlab resolved forge: %+v", repoResp.Items)
 	}
 }
 

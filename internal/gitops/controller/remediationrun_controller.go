@@ -36,6 +36,7 @@ import (
 	"github.com/janpuc/faber/internal/engine/runner"
 	"github.com/janpuc/faber/internal/engine/sandbox"
 	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
+	"github.com/janpuc/faber/internal/gitops/forge"
 	gitopspolicy "github.com/janpuc/faber/internal/gitops/policy"
 	"github.com/janpuc/faber/internal/gitops/trigger"
 	"github.com/janpuc/faber/internal/observability"
@@ -69,6 +70,7 @@ type RemediationRunReconciler struct {
 	SandboxFactory             SandboxProviderFactory
 	SandboxEndpointResolver    sandbox.EndpointResolver
 	DiffEvaluator              *gitopspolicy.Evaluator
+	ForgeFactory               forge.Factory
 	GitHubClientFactory        GitHubClientFactory
 	RouteExecutor              *RouteExecutor
 	Notifier                   EventNotifier

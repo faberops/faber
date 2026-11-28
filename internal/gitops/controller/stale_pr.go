@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/gitops/forge"
 	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
 )
@@ -63,13 +64,8 @@ func (r *RemediationRunReconciler) cleanupStalePRIfNeeded(
 		return
 	}
 
-	branchPrefix := strings.TrimSpace(repo.Spec.GitHub.BranchPrefix)
-	if branchPrefix == "" {
-		branchPrefix = "agent/"
-	}
-	if !strings.HasSuffix(branchPrefix, "/") {
-		branchPrefix += "/"
-	}
+	ef := repo.Spec.EffectiveForge()
+	branchPrefix := forge.NormalizeBranchPrefix(ef.BranchPrefix)
 
 	byPR := make(map[int][]store.Run)
 	var prNumbers []int
@@ -94,19 +90,9 @@ func (r *RemediationRunReconciler) cleanupStalePRIfNeeded(
 	}
 	sort.Ints(prNumbers)
 
-	ghClient, err := r.buildGitHubClient(ctx, repo)
+	drv, err := r.buildForge(ctx, repo)
 	if err != nil {
-		logger.Warn("init github client for stale PR cleanup failed",
-			slog.String("run_id", runID),
-			slog.String("policy", policy.Name),
-			slog.Any("error", err),
-		)
-		return
-	}
-
-	token, _, err := ghClient.MintInstallationToken(ctx, repo.Spec.GitHub.Repo)
-	if err != nil {
-		logger.Warn("mint github installation token for stale PR cleanup failed",
+		logger.Warn("init forge driver for stale PR cleanup failed",
 			slog.String("run_id", runID),
 			slog.String("policy", policy.Name),
 			slog.Any("error", err),
@@ -116,16 +102,10 @@ func (r *RemediationRunReconciler) cleanupStalePRIfNeeded(
 
 	for _, prNum := range prNumbers {
 		start := time.Now()
-		if closeErr := ghClient.ClosePullRequestWithComment(
-			ctx,
-			token,
-			repo.Spec.GitHub.Owner,
-			repo.Spec.GitHub.Repo,
-			prNum,
-			stalePRCloseComment,
-		); closeErr != nil {
+		if closeErr := drv.ClosePullRequestWithComment(ctx, prNum, stalePRCloseComment); closeErr != nil {
 			logger.Warn("close stale pull request failed",
 				slog.String("run_id", runID),
+				slog.String("provider", string(drv.Provider())),
 				slog.String("policy", policy.Name),
 				slog.String("dedupe_key", dedupeKey),
 				slog.Int("pr_number", prNum),

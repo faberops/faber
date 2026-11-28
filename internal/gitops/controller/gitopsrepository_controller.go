@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,7 +22,7 @@ import (
 
 const conditionTypeReady = "Ready"
 
-// GitOpsRepositoryReconciler validates GitOpsRepository CRs, their GitHub App
+// GitOpsRepositoryReconciler validates GitOpsRepository CRs, their forge
 // credential references and optional repository standards ConfigMaps.
 type GitOpsRepositoryReconciler struct {
 	client.Client
@@ -68,13 +69,60 @@ func (r *GitOpsRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 }
 
 func (r *GitOpsRepositoryReconciler) validateRepository(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) error {
-	if strings.TrimSpace(repo.Spec.GitHub.Owner) == "" || strings.TrimSpace(repo.Spec.GitHub.Repo) == "" {
-		return errors.New("github owner and repo are required")
+	if repo.Spec.GitHub == nil && repo.Spec.Forge == nil {
+		return errors.New("either spec.github or spec.forge must be configured")
 	}
 
-	if ref := repo.Spec.GitHub.PrivateKeySecretRef; ref.Name != "" {
-		if err := checkSecretKey(ctx, r.Client, repo.Namespace, ref); err != nil {
+	ef := repo.Spec.EffectiveForge()
+	if !ef.Provider.IsValid() {
+		return fmt.Errorf("unsupported forge provider %q", ef.Provider)
+	}
+	if ef.Owner == "" || ef.Repo == "" {
+		return fmt.Errorf("%s owner and repo are required", ef.Provider)
+	}
+
+	switch ef.Provider {
+	case faberv1alpha1.ForgeProviderGitHub:
+		if repo.Spec.GitHub == nil {
+			return errors.New("github configuration (spec.github) is required for provider github")
+		}
+		if repo.Spec.GitHub.AppID <= 0 || repo.Spec.GitHub.InstallationID <= 0 {
+			return errors.New("github appId and installationId must be positive")
+		}
+		if ef.BaseURL != "" {
+			if err := validateHTTPURL(ef.BaseURL); err != nil {
+				return fmt.Errorf("github apiBaseUrl: %w", err)
+			}
+		}
+		if err := checkSecretKey(ctx, r.Client, repo.Namespace, repo.Spec.GitHub.PrivateKeySecretRef); err != nil {
 			return fmt.Errorf("github privateKeySecretRef: %w", err)
+		}
+
+	case faberv1alpha1.ForgeProviderGitLab:
+		if ef.BaseURL != "" {
+			if err := validateHTTPURL(ef.BaseURL); err != nil {
+				return fmt.Errorf("gitlab baseUrl: %w", err)
+			}
+		}
+		if ef.TokenSecretRef == nil {
+			return errors.New("gitlab tokenSecretRef is required")
+		}
+		if err := checkSecretKey(ctx, r.Client, repo.Namespace, *ef.TokenSecretRef); err != nil {
+			return fmt.Errorf("gitlab tokenSecretRef: %w", err)
+		}
+
+	case faberv1alpha1.ForgeProviderGitea, faberv1alpha1.ForgeProviderForgejo:
+		if ef.BaseURL == "" {
+			return fmt.Errorf("%s baseUrl is required", ef.Provider)
+		}
+		if err := validateHTTPURL(ef.BaseURL); err != nil {
+			return fmt.Errorf("%s baseUrl: %w", ef.Provider, err)
+		}
+		if ef.TokenSecretRef == nil {
+			return fmt.Errorf("%s tokenSecretRef is required", ef.Provider)
+		}
+		if err := checkSecretKey(ctx, r.Client, repo.Namespace, *ef.TokenSecretRef); err != nil {
+			return fmt.Errorf("%s tokenSecretRef: %w", ef.Provider, err)
 		}
 	}
 
@@ -87,6 +135,14 @@ func (r *GitOpsRepositoryReconciler) validateRepository(ctx context.Context, rep
 		if _, ok := cm.Data[cmRef.Key]; !ok {
 			return fmt.Errorf("context configMap %s/%s missing key %q", repo.Namespace, cmRef.Name, cmRef.Key)
 		}
+	}
+	return nil
+}
+
+func validateHTTPURL(raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return errors.New("must be a valid http or https URL")
 	}
 	return nil
 }

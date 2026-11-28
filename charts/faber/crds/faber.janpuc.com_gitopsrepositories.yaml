@@ -86,9 +86,74 @@ spec:
                     maxLength: 8192
                     type: string
                 type: object
+              forge:
+                description: |-
+                  Forge configures a forge-agnostic Git provider (github, gitlab, gitea, or forgejo).
+                  When omitted, GitHub is resolved transparently as provider github.
+                properties:
+                  baseUrl:
+                    description: |-
+                      BaseURL is the forge instance base URL (for example https://gitlab.com,
+                      https://git.example.com, or a GitHub Enterprise API URL).
+                      Optional for github (defaults to https://api.github.com) and gitlab
+                      (defaults to https://gitlab.com). Required for gitea and forgejo.
+                    type: string
+                  branchPrefix:
+                    default: agent/
+                    description: BranchPrefix prefixes branches created by faber for
+                      pull or merge requests.
+                    minLength: 1
+                    type: string
+                  defaultBranch:
+                    default: main
+                    description: DefaultBranch is the target base branch for pull
+                      or merge requests.
+                    minLength: 1
+                    type: string
+                  owner:
+                    description: Owner is the organization, user, or GitLab group
+                      path owning the repository.
+                    minLength: 1
+                    type: string
+                  provider:
+                    description: Provider selects the forge API driver (github, gitlab,
+                      gitea, or forgejo).
+                    enum:
+                    - github
+                    - gitlab
+                    - gitea
+                    - forgejo
+                    type: string
+                  repo:
+                    description: Repo is the repository or project name within Owner.
+                    minLength: 1
+                    type: string
+                  tokenSecretRef:
+                    description: |-
+                      TokenSecretRef points to the Secret key holding the API token for gitlab,
+                      gitea, or forgejo.
+                    properties:
+                      key:
+                        description: Key within the Secret data map.
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name of the Secret in the same namespace.
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                required:
+                - owner
+                - provider
+                - repo
+                type: object
               github:
-                description: GitHub configures the target GitHub repository and GitHub
-                  App credentials.
+                description: |-
+                  GitHub configures the target GitHub repository and GitHub App credentials.
+                  Retained for full backwards compatibility with existing manifests.
                 properties:
                   apiBaseUrl:
                     description: APIBaseURL overrides the GitHub API endpoint (optional,
@@ -309,8 +374,6 @@ spec:
                       inside the sandbox.
                     type: string
                 type: object
-            required:
-            - github
             type: object
           status:
             description: GitOpsRepositoryStatus defines the observed state of a GitOpsRepository.

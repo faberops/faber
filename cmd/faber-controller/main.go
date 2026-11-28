@@ -29,7 +29,7 @@ import (
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
 	"github.com/janpuc/faber/internal/gitops/controller"
-	"github.com/janpuc/faber/internal/gitops/github"
+	"github.com/janpuc/faber/internal/gitops/forge"
 	"github.com/janpuc/faber/internal/gitops/notify"
 	"github.com/janpuc/faber/internal/gitops/policy"
 	"github.com/janpuc/faber/internal/gitops/trigger"
@@ -225,7 +225,7 @@ func run(args []string) error {
 		return fmt.Errorf("setup MaintenancePolicy controller: %w", err)
 	}
 
-	prSink := &controller.GitHubPRSink{
+	prSink := &controller.ForgePRSink{
 		K8sReader: mgr.GetClient(),
 		Metrics:   metrics,
 	}
@@ -294,7 +294,7 @@ func run(args []string) error {
 		return fmt.Errorf("register k8s watch manager: %w", err)
 	}
 	if cfg.prSyncInterval > 0 {
-		prFeedbackSyncer, err := github.NewPRFeedbackSyncer(github.PRFeedbackSyncerConfig{
+		prFeedbackSyncer, err := forge.NewPRFeedbackSyncer(forge.PRFeedbackSyncerConfig{
 			Store:     st,
 			K8sClient: mgr.GetClient(),
 			Metrics:   metrics,
@@ -385,7 +385,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.postgresDSN, "postgres-dsn", os.Getenv("FABER_POSTGRES_DSN"), "PostgreSQL DSN when --store-driver=postgres (defaults to FABER_POSTGRES_DSN).")
 	fs.StringVar(&cfg.logLevel, "log-level", envOrDefault("FABER_LOG_LEVEL", "info"), "Log level (debug, info, warn, error).")
 	fs.StringVar(&cfg.otelEndpoint, "otel-endpoint", "", "Optional OTLP HTTP endpoint (defaults to OTEL_EXPORTER_OTLP_ENDPOINT).")
-	fs.DurationVar(&cfg.prSyncInterval, "pr-sync-interval", github.DefaultPRSyncInterval, "Interval for syncing open PR states from GitHub (0 disables syncing).")
+	fs.DurationVar(&cfg.prSyncInterval, "pr-sync-interval", forge.DefaultPRSyncInterval, "Interval for syncing open PR/MR states from the configured forge (0 disables syncing).")
 	fs.DurationVar(&cfg.approvalSweepInterval, "approval-sweep-interval", controller.DefaultApprovalSweepInterval, "Interval for expiring overdue WaitingApproval checkpoints (0 disables sweeping).")
 	fs.Float64Var(&cfg.globalMaxCostUSD24h, "global-max-cost-usd-24h", 0, "Rolling 24h global USD spend ceiling across all policies (0 disables cap).")
 	fs.IntVar(&cfg.retentionDays, "retention-days", controller.DefaultRetentionDays, "Retention period in days for terminal run data (0 disables pruning).")

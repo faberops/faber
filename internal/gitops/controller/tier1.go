@@ -10,13 +10,13 @@ import (
 	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/engine/runner"
 	"github.com/janpuc/faber/internal/engine/sandbox"
+	"github.com/janpuc/faber/internal/gitops/forge"
+	forgegithub "github.com/janpuc/faber/internal/gitops/forge/github"
 	"github.com/janpuc/faber/internal/gitops/github"
 	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
@@ -103,24 +103,28 @@ func resolveTier1Config(repo *faberv1alpha1.GitOpsRepository, policy *faberv1alp
 	return cfg
 }
 
-// GitHubPRSink implements PRSink using internal/gitops/github's signed GraphQL
-// createCommitOnBranch PR workflow.
-type GitHubPRSink struct {
+// ForgePRSink implements PRSink using any configured internal/gitops/forge
+// provider (GitHub, GitLab, Forgejo, or Gitea).
+type ForgePRSink struct {
 	K8sReader     client.Reader
+	ForgeFactory  forge.Factory
 	ClientFactory GitHubClientFactory
 	Metrics       *observability.Metrics
 	HTTPClient    *http.Client
 	Now           func() time.Time
 }
 
-// OpenOrUpdatePR creates or updates the single open pull request for the run's
-// deterministic branch using a fresh 1-hour GitHub App installation token.
-func (s *GitHubPRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*faberv1alpha1.PullRequestStatus, error) {
+// GitHubPRSink is a backwards-compatible alias for ForgePRSink.
+type GitHubPRSink = ForgePRSink
+
+// OpenOrUpdatePR creates or updates the single open pull or merge request for
+// the run's deterministic branch via the repository's configured forge driver.
+func (s *ForgePRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*faberv1alpha1.PullRequestStatus, error) {
 	if req.Repository == nil || req.Policy == nil || req.Run == nil {
-		return nil, errors.New("github pr sink: repository, policy and run are required")
+		return nil, errors.New("forge pr sink: repository, policy and run are required")
 	}
 
-	ghClient, err := s.resolveClient(ctx, req.Repository)
+	drv, err := s.resolveForge(ctx, req.Repository)
 	if err != nil {
 		if s.Metrics != nil {
 			s.Metrics.IncPR(req.Policy.Name, observability.PRActionFailed, false)
@@ -128,16 +132,17 @@ func (s *GitHubPRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*
 		return nil, err
 	}
 
+	ef := req.Repository.Spec.EffectiveForge()
 	title, summary, rootCause, lesson, suggestedRule := parsePROutputFields(req.Output)
 	if suggestedRule == "" {
 		suggestedRule = req.Run.Status.SuggestedRule
 	}
 
-	syncRes, err := ghClient.SyncPullRequest(ctx, github.SyncPRRequest{
-		Owner:           req.Repository.Spec.GitHub.Owner,
-		Repo:            req.Repository.Spec.GitHub.Repo,
-		DefaultBranch:   req.Repository.Spec.GitHub.DefaultBranch,
-		BranchPrefix:    req.Repository.Spec.GitHub.BranchPrefix,
+	syncRes, err := drv.SyncPullRequest(ctx, forge.SyncPRRequest{
+		Owner:           ef.Owner,
+		Repo:            ef.Repo,
+		DefaultBranch:   ef.DefaultBranch,
+		BranchPrefix:    ef.BranchPrefix,
 		PolicyName:      req.Policy.Name,
 		DedupeKey:       req.Run.Spec.DedupeKey,
 		RunID:           req.Run.Status.TranscriptRef,
@@ -160,42 +165,19 @@ func (s *GitHubPRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*
 	return syncRes.Status, nil
 }
 
-func (s *GitHubPRSink) resolveClient(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) (*github.Client, error) {
+func (s *ForgePRSink) resolveForge(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) (forge.Forge, error) {
+	if s.ForgeFactory != nil {
+		return s.ForgeFactory(ctx, repo)
+	}
 	if s.ClientFactory != nil {
-		return s.ClientFactory(ctx, repo)
+		ghClient, err := s.ClientFactory(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		ef := repo.Spec.EffectiveForge()
+		return forgegithub.NewWithClient(ghClient, ef.Owner, ef.Repo, ef.DefaultBranch, ef.BranchPrefix, s.Now)
 	}
-	return newGitHubClientFromRepo(ctx, s.K8sReader, repo, s.HTTPClient, s.Metrics, s.Now)
-}
-
-func newGitHubClientFromRepo(
-	ctx context.Context,
-	reader client.Reader,
-	repo *faberv1alpha1.GitOpsRepository,
-	httpClient *http.Client,
-	metrics *observability.Metrics,
-	nowFn func() time.Time,
-) (*github.Client, error) {
-	if reader == nil {
-		return nil, errors.New("controller: kubernetes reader is required to load GitHub App private key")
-	}
-	ref := repo.Spec.GitHub.PrivateKeySecretRef
-	var sec corev1.Secret
-	if err := reader.Get(ctx, types.NamespacedName{Namespace: repo.Namespace, Name: ref.Name}, &sec); err != nil {
-		return nil, fmt.Errorf("read GitHub App private key secret %s/%s: %w", repo.Namespace, ref.Name, err)
-	}
-	pemBytes, ok := sec.Data[ref.Key]
-	if !ok || len(pemBytes) == 0 {
-		return nil, fmt.Errorf("GitHub App secret %s/%s missing key %q", repo.Namespace, ref.Name, ref.Key)
-	}
-	return github.NewClient(github.ClientConfig{
-		AppID:          repo.Spec.GitHub.AppID,
-		InstallationID: repo.Spec.GitHub.InstallationID,
-		PrivateKeyPEM:  pemBytes,
-		APIBaseURL:     repo.Spec.GitHub.APIBaseURL,
-		HTTPClient:     httpClient,
-		Metrics:        metrics,
-		Now:            nowFn,
-	})
+	return forge.NewFromRepository(ctx, s.K8sReader, repo, s.HTTPClient, s.Metrics, s.Now)
 }
 
 func parsePROutputFields(raw []byte) (title, summary, rootCause, lesson, suggestedRule string) {
@@ -270,26 +252,22 @@ func (r *RemediationRunReconciler) resolveSandboxProvider(
 	}
 
 	var bundle *sandbox.RepoBundle
-	if repo != nil && (r.GitHubClientFactory != nil || repo.Spec.GitHub.PrivateKeySecretRef.Name != "") {
-		ghClient, err := r.buildGitHubClient(ctx, repo)
+	if repo != nil && (r.ForgeFactory != nil || r.GitHubClientFactory != nil || forge.HasCredentials(repo)) {
+		drv, err := r.buildForge(ctx, repo)
 		if err != nil {
-			return nil, fmt.Errorf("init github client for sandbox bundle: %w", err)
+			return nil, fmt.Errorf("init forge driver for sandbox bundle: %w", err)
 		}
+		ef := repo.Spec.EffectiveForge()
 		historyPaths := extractHistoryPaths(inputRaw)
-		fetchBranch := repo.Spec.GitHub.DefaultBranch
+		fetchBranch := ef.DefaultBranch
 		if prBranch := extractPRFeedbackBranch(repo, run, inputRaw); prBranch != "" {
-			fetched, branchErr := ghClient.FetchRepoBundle(
-				ctx,
-				repo.Spec.GitHub.Owner,
-				repo.Spec.GitHub.Repo,
-				prBranch,
-				historyPaths,
-			)
+			fetched, branchErr := drv.FetchRepoBundle(ctx, prBranch, historyPaths)
 			if branchErr == nil {
 				bundle = fetched
 			} else if logger != nil {
 				logger.Warn("fetch PR feedback branch bundle failed, falling back to default branch",
 					slog.String("run_id", runID),
+					slog.String("provider", string(drv.Provider())),
 					slog.String("branch", prBranch),
 					slog.String("default_branch", fetchBranch),
 					slog.Any("error", branchErr),
@@ -297,13 +275,7 @@ func (r *RemediationRunReconciler) resolveSandboxProvider(
 			}
 		}
 		if bundle == nil {
-			fetched, err := ghClient.FetchRepoBundle(
-				ctx,
-				repo.Spec.GitHub.Owner,
-				repo.Spec.GitHub.Repo,
-				fetchBranch,
-				historyPaths,
-			)
+			fetched, err := drv.FetchRepoBundle(ctx, fetchBranch, historyPaths)
 			if err != nil {
 				return nil, fmt.Errorf("fetch repository archive for sandbox: %w", err)
 			}
@@ -350,11 +322,19 @@ func (r *RemediationRunReconciler) resolveSandboxProvider(
 	})
 }
 
-func (r *RemediationRunReconciler) buildGitHubClient(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) (*github.Client, error) {
-	if r.GitHubClientFactory != nil {
-		return r.GitHubClientFactory(ctx, repo)
+func (r *RemediationRunReconciler) buildForge(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) (forge.Forge, error) {
+	if r.ForgeFactory != nil {
+		return r.ForgeFactory(ctx, repo)
 	}
-	return newGitHubClientFromRepo(ctx, r.Client, repo, r.HTTPClient, r.Metrics, r.Now)
+	if r.GitHubClientFactory != nil {
+		ghClient, err := r.GitHubClientFactory(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		ef := repo.Spec.EffectiveForge()
+		return forgegithub.NewWithClient(ghClient, ef.Owner, ef.Repo, ef.DefaultBranch, ef.BranchPrefix, r.Now)
+	}
+	return forge.NewFromRepository(ctx, r.Client, repo, r.HTTPClient, r.Metrics, r.Now)
 }
 
 func extractPRFeedbackBranch(repo *faberv1alpha1.GitOpsRepository, run *faberv1alpha1.RemediationRun, inputRaw []byte) string {
@@ -374,17 +354,12 @@ func extractPRFeedbackBranch(repo *faberv1alpha1.GitOpsRepository, run *faberv1a
 	if branch == "" {
 		return ""
 	}
-	prefix := strings.TrimSpace(repo.Spec.GitHub.BranchPrefix)
-	if prefix == "" {
-		prefix = "agent/"
-	}
-	if !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
-	}
+	ef := repo.Spec.EffectiveForge()
+	prefix := forge.NormalizeBranchPrefix(ef.BranchPrefix)
 	if !strings.HasPrefix(branch, prefix) {
 		return ""
 	}
-	if err := github.ValidateTargetBranch(branch, repo.Spec.GitHub.DefaultBranch); err != nil {
+	if err := forge.ValidateTargetBranch(branch, ef.DefaultBranch); err != nil {
 		return ""
 	}
 	return branch

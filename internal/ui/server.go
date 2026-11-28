@@ -65,6 +65,7 @@ type RepositoryView struct {
 	Namespace          string                               `json:"namespace"`
 	CreationTimestamp  metav1.Time                          `json:"creationTimestamp"`
 	EffectiveDenyPaths []string                             `json:"effectiveDenyPaths"`
+	Forge              faberv1alpha1.ResolvedForge          `json:"forge"`
 	Spec               faberv1alpha1.GitOpsRepositorySpec   `json:"spec"`
 	Status             faberv1alpha1.GitOpsRepositoryStatus `json:"status"`
 }
@@ -588,6 +589,7 @@ func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) 
 			Namespace:          repo.Namespace,
 			CreationTimestamp:  repo.CreationTimestamp,
 			EffectiveDenyPaths: repo.Spec.Guardrails.EffectiveDenyPaths(),
+			Forge:              repo.Spec.EffectiveForge(),
 			Spec:               repo.Spec,
 			Status:             repo.Status,
 		})
