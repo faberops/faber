@@ -535,12 +535,26 @@ func TestEmbeddedSPAServingAndFallback(t *testing.T) {
 		}
 	}
 
-	// Embedded static assets (favicon + hashed Vite JS/CSS bundles) serve cleanly.
+	// Embedded static assets (favicon, theme bootstrap, licenses, and hashed Vite JS/CSS/WOFF2 bundles) serve cleanly.
 	req = httptest.NewRequest(http.MethodGet, "/favicon.svg", nil)
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<svg") {
 		t.Fatalf("GET /favicon.svg status = %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/theme.js", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "javascript") {
+		t.Fatalf("GET /theme.js status = %d ct = %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/licenses/Geist-OFL.txt", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "SIL OPEN FONT LICENSE") {
+		t.Fatalf("GET /licenses/Geist-OFL.txt status = %d", rec.Code)
 	}
 
 	distSub, err := defaultWebFS()
@@ -551,6 +565,7 @@ func TestEmbeddedSPAServingAndFallback(t *testing.T) {
 	if err != nil || len(assetEntries) == 0 {
 		t.Fatalf("expected built static files under dist/assets, err=%v count=%d", err, len(assetEntries))
 	}
+	woff2Found := false
 	for _, entry := range assetEntries {
 		assetPath := "/assets/" + entry.Name()
 		req = httptest.NewRequest(http.MethodGet, assetPath, nil)
@@ -562,6 +577,15 @@ func TestEmbeddedSPAServingAndFallback(t *testing.T) {
 		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
 			t.Fatalf("GET %s Cache-Control = %q, want immutable", assetPath, cc)
 		}
+		if strings.HasSuffix(entry.Name(), ".woff2") {
+			woff2Found = true
+			if ct := rec.Header().Get("Content-Type"); ct != "font/woff2" {
+				t.Fatalf("GET %s Content-Type = %q, want font/woff2", assetPath, ct)
+			}
+		}
+	}
+	if !woff2Found {
+		t.Fatalf("expected bundled .woff2 fonts under dist/assets")
 	}
 
 	// Missing static asset returns 404 rather than HTML.

@@ -1,4 +1,5 @@
 import type { ToastItem } from '../types';
+import { IconClose } from './Icons';
 
 export function ToastStack({
   toasts,
@@ -23,7 +24,7 @@ export function ToastStack({
             onClick={() => onDismiss(toast.id)}
             aria-label="Dismiss notification"
           >
-            x
+            <IconClose size={14} className="icon-sm" />
           </button>
         </div>
       ))}

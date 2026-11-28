@@ -7,8 +7,9 @@ import {
   type RunQuery,
 } from '../api';
 import type { Run } from '../types';
-import { PhasePill, PRBadge, TierBadge } from './Badges';
+import { PhaseStatus, PRMeta } from './Badges';
 import { CancelRunControl } from './CancelRunControl';
+import { IconRefresh } from './Icons';
 import { RunsTableSkeleton } from './Skeletons';
 
 const PHASES = [
@@ -27,9 +28,9 @@ const PHASES = [
 const PR_STATES = ['', 'open', 'merged', 'closed', 'skipped', 'failed'];
 const SINCE_WINDOWS = [
   { label: 'All time', value: '' },
-  { label: 'Last 24h', value: '24h' },
-  { label: 'Last 7d', value: '7d' },
-  { label: 'Last 30d', value: '30d' },
+  { label: '24h', value: '24h' },
+  { label: '7d', value: '7d' },
+  { label: '30d', value: '30d' },
 ];
 
 export function RunsExplorerView({
@@ -62,207 +63,289 @@ export function RunsExplorerView({
   onCancelRun: (runId: string) => Promise<void>;
 }) {
   const hasActiveRun = runs.some((r) => isActivePhase(r.phase));
+  const hasFilter = Boolean(
+    filter.policy ||
+      filter.phase ||
+      filter.tier ||
+      filter.prState ||
+      filter.since ||
+      filter.dedupeKey,
+  );
 
   return (
-    <div className="stack-md">
-      <section className="panel">
-        <div className="panel-head">
-          <div>
-            <div className="row-actions">
-              <h2>Runs explorer</h2>
-              {refreshing && <span className="sync-pill mono xs">Syncing</span>}
-            </div>
-            <p className="muted small">Filter stored RemediationRun executions with live SSE refresh.</p>
+    <div className="page-stack">
+      <header className="page-head">
+        <div className="stack-xs">
+          <div className="row">
+            <h1>Runs</h1>
+            <span className="meta mono">
+              {loading && runs.length === 0 ? 'Loading' : `${runs.length}`}
+            </span>
+            {refreshing && <span className="meta">Syncing</span>}
           </div>
-          <div className="row-actions">
-            <label className="toggle-label">
-              <input
-                type="checkbox"
-                checked={autoRefresh}
-                onChange={onToggleAutoRefresh}
-              />
-              <span>Live SSE auto-refresh</span>
-            </label>
-            <button type="button" className="btn btn-ghost btn-xs" onClick={onRefresh}>
-              Refresh
-            </button>
-          </div>
+          <p className="page-sub">Remediation executions with live SSE updates.</p>
         </div>
-
-        <div className="filter-grid">
-          <label className="field">
-            <span>Policy</span>
-            <input
-              list="known-policies"
-              type="text"
-              placeholder="All policies"
-              value={filter.policy ?? ''}
-              onChange={(e) => onChangeFilter({ ...filter, policy: e.target.value })}
-            />
-            <datalist id="known-policies">
-              {knownPolicies.map((p) => (
-                <option key={p} value={p} />
-              ))}
-            </datalist>
-          </label>
-
-          <label className="field">
-            <span>Phase</span>
-            <select
-              value={filter.phase ?? ''}
-              onChange={(e) => onChangeFilter({ ...filter, phase: e.target.value })}
-            >
-              {PHASES.map((ph) => (
-                <option key={ph || 'all'} value={ph}>
-                  {ph || 'All phases'}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="field">
-            <span>Tier</span>
-            <select
-              value={filter.tier ?? ''}
-              onChange={(e) => onChangeFilter({ ...filter, tier: e.target.value })}
-            >
-              <option value="">All tiers</option>
-              <option value="0">Tier 0 (read-only)</option>
-              <option value="1">Tier 1 (sandbox)</option>
-            </select>
-          </label>
-
-          <label className="field">
-            <span>PR state</span>
-            <select
-              value={filter.prState ?? ''}
-              onChange={(e) => onChangeFilter({ ...filter, prState: e.target.value })}
-            >
-              {PR_STATES.map((st) => (
-                <option key={st || 'all'} value={st}>
-                  {st || 'All PR states'}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="field">
-            <span>Dedupe key</span>
-            <input
-              type="text"
-              placeholder="Exact dedupeKey"
-              value={filter.dedupeKey ?? ''}
-              onChange={(e) => onChangeFilter({ ...filter, dedupeKey: e.target.value })}
-            />
-          </label>
-
-          <label className="field">
-            <span>Window</span>
-            <select
-              value={filter.since ?? ''}
-              onChange={(e) => onChangeFilter({ ...filter, since: e.target.value })}
-            >
-              {SINCE_WINDOWS.map((w) => (
-                <option key={w.value || 'all'} value={w.value}>
-                  {w.label}
-                </option>
-              ))}
-            </select>
-          </label>
+        <div className="row">
+          <button
+            type="button"
+            className="btn sm"
+            aria-pressed={autoRefresh}
+            onClick={onToggleAutoRefresh}
+          >
+            <span className={`dot ${autoRefresh ? 'dot-pass' : 'dot-neutral'}`} aria-hidden="true" />
+            <span>Auto-refresh</span>
+          </button>
+          <button type="button" className="btn quiet sm" onClick={onRefresh}>
+            <IconRefresh size={13} className="icon-sm" />
+            <span>Refresh</span>
+          </button>
         </div>
+      </header>
 
-        <div className="filter-footer">
-          <span className="muted small mono">
-            {loading && runs.length === 0 ? 'Loading runs' : `${runs.length} run(s) matched`}
-          </span>
-          <button type="button" className="btn btn-ghost btn-xs" onClick={onResetFilter}>
-            Reset filters
+      <section className="filter-bar" aria-label="Filter runs">
+        <label className="filter-field">
+          <span className="filter-label">Policy</span>
+          <input
+            list="known-policies"
+            type="text"
+            placeholder="All policies"
+            value={filter.policy ?? ''}
+            onChange={(e) => onChangeFilter({ ...filter, policy: e.target.value })}
+          />
+          <datalist id="known-policies">
+            {knownPolicies.map((p) => (
+              <option key={p} value={p} />
+            ))}
+          </datalist>
+        </label>
+
+        <label className="filter-field">
+          <span className="filter-label">Phase</span>
+          <select
+            value={filter.phase ?? ''}
+            onChange={(e) => onChangeFilter({ ...filter, phase: e.target.value })}
+          >
+            {PHASES.map((ph) => (
+              <option key={ph || 'all'} value={ph}>
+                {ph || 'All phases'}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="filter-field">
+          <span className="filter-label">Tier</span>
+          <select
+            value={filter.tier ?? ''}
+            onChange={(e) => onChangeFilter({ ...filter, tier: e.target.value })}
+          >
+            <option value="">All tiers</option>
+            <option value="0">Tier 0</option>
+            <option value="1">Tier 1</option>
+          </select>
+        </label>
+
+        <label className="filter-field">
+          <span className="filter-label">PR state</span>
+          <select
+            value={filter.prState ?? ''}
+            onChange={(e) => onChangeFilter({ ...filter, prState: e.target.value })}
+          >
+            {PR_STATES.map((st) => (
+              <option key={st || 'all'} value={st}>
+                {st || 'All PR states'}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="filter-field">
+          <span className="filter-label">Window</span>
+          <select
+            value={filter.since ?? ''}
+            onChange={(e) => onChangeFilter({ ...filter, since: e.target.value })}
+          >
+            {SINCE_WINDOWS.map((w) => (
+              <option key={w.value || 'all'} value={w.value}>
+                {w.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="filter-field filter-field-grow">
+          <span className="filter-label">Dedupe key</span>
+          <input
+            type="text"
+            placeholder="Exact dedupe key"
+            value={filter.dedupeKey ?? ''}
+            onChange={(e) => onChangeFilter({ ...filter, dedupeKey: e.target.value })}
+          />
+        </label>
+
+        <div className="filter-actions">
+          <button
+            type="button"
+            className="btn quiet sm"
+            onClick={onResetFilter}
+            disabled={!hasFilter}
+          >
+            Reset
           </button>
         </div>
       </section>
 
       {error && (
-        <div className="error-banner compact">
-          <strong>Failed to load runs:</strong> {error}
+        <div className="callout callout-error">
+          <span className="body-sm">Failed to load runs: {error}</span>
         </div>
       )}
 
       {loading && runs.length === 0 ? (
         <RunsTableSkeleton />
       ) : (
-        <section className="panel">
+        <section className="surface-panel surface-panel-flush">
           {runs.length === 0 ? (
-            <div className="empty-state">No runs match the active filters.</div>
+            <p className="empty-copy">No runs match the active filters.</p>
           ) : (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Run</th>
-                    <th>Policy / Repo</th>
-                    <th>Phase</th>
-                    <th>Tier</th>
-                    <th>Steps</th>
-                    <th>Cache</th>
-                    <th>Cost</th>
-                    <th>PR</th>
-                    <th>Duration</th>
-                    <th>Started</th>
-                    {hasActiveRun && <th>Actions</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {runs.map((run) => (
-                    <tr
-                      key={run.id}
-                      className="clickable-row"
-                      onClick={() => onSelectRun(run.id)}
-                    >
-                      <td className="mono strong-cell">
-                        <div>
-                          {run.name}
-                          {run.dryRun && <span className="badge badge-amber ml-xs">dryRun</span>}
-                        </div>
-                        <div className="muted xs">{run.dedupeKey || run.id}</div>
-                      </td>
-                      <td className="mono">
-                        <div>{run.policyName}</div>
-                        <div className="muted xs">{run.repoName}</div>
-                      </td>
-                      <td>
-                        <PhasePill phase={run.phase} />
-                      </td>
-                      <td>
-                        <TierBadge tier={run.tier} />
-                      </td>
-                      <td className="mono">{run.steps}</td>
-                      <td className="mono">{computeCachePct(run.inputTokens, run.cachedTokens)}</td>
-                      <td className="mono">{formatUSD(run.costUsd)}</td>
-                      <td>
-                        <PRBadge
-                          prNumber={run.prNumber}
-                          prUrl={run.prUrl}
-                          prState={run.prState}
-                          prVerified={run.prVerified}
-                        />
-                      </td>
-                      <td className="mono">{formatDuration(run.startedAt, run.finishedAt)}</td>
-                      <td className="muted">{formatRelativeTime(run.startedAt)}</td>
-                      {hasActiveRun && (
+            <>
+              {/* Desktop ruled table */}
+              <div className="runs-table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Run</th>
+                      <th>Policy</th>
+                      <th>Phase</th>
+                      <th>Tier</th>
+                      <th className="num">Steps</th>
+                      <th className="num">Cache</th>
+                      <th className="num">Cost</th>
+                      <th>PR</th>
+                      <th className="num">Duration</th>
+                      <th className="num">Started</th>
+                      {hasActiveRun && <th className="num">Action</th>}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {runs.map((run) => (
+                      <tr
+                        key={run.id}
+                        className="clickable-row"
+                        tabIndex={0}
+                        onClick={() => onSelectRun(run.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            onSelectRun(run.id);
+                          }
+                        }}
+                      >
                         <td>
-                          <CancelRunControl
-                            runId={run.id}
-                            phase={run.phase}
+                          <div className="run-name-cell">
+                            <span className="mono label-strong">{run.name}</span>
+                            {run.dryRun && <span className="subtle-tag">Dry run</span>}
+                          </div>
+                          <div className="meta mono truncate">{run.dedupeKey || run.id}</div>
+                        </td>
+                        <td>
+                          <div className="label-strong">{run.policyName}</div>
+                          <div className="meta">{run.repoName}</div>
+                        </td>
+                        <td>
+                          <PhaseStatus phase={run.phase} />
+                        </td>
+                        <td className="mono meta">T{run.tier}</td>
+                        <td className="mono num">{run.steps}</td>
+                        <td className="mono num">
+                          {computeCachePct(run.inputTokens, run.cachedTokens)}
+                        </td>
+                        <td className="mono num">{formatUSD(run.costUsd)}</td>
+                        <td>
+                          <PRMeta
+                            prNumber={run.prNumber}
+                            prUrl={run.prUrl}
+                            prState={run.prState}
+                            prVerified={run.prVerified}
                             compact
-                            onCancel={onCancelRun}
                           />
                         </td>
-                      )}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                        <td className="mono num">
+                          {formatDuration(run.startedAt, run.finishedAt)}
+                        </td>
+                        <td className="meta mono num">{formatRelativeTime(run.startedAt)}</td>
+                        {hasActiveRun && (
+                          <td className="num">
+                            <CancelRunControl
+                              runId={run.id}
+                              phase={run.phase}
+                              onCancel={onCancelRun}
+                            />
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Phone stacked list */}
+              <ul className="runs-mobile-list">
+                {runs.map((run) => (
+                  <li key={run.id} className="run-mobile-item">
+                    <div
+                      className="run-mobile-body"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => onSelectRun(run.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onSelectRun(run.id);
+                        }
+                      }}
+                    >
+                      <div className="spread">
+                        <span className="run-name-cell">
+                          <span className="mono label-strong">{run.name}</span>
+                          {run.dryRun && <span className="subtle-tag">Dry run</span>}
+                        </span>
+                        <PhaseStatus phase={run.phase} />
+                      </div>
+                      <div className="meta meta-pairs">
+                        <span>{run.policyName}</span>
+                        <span className="mono">T{run.tier}</span>
+                        <span>{run.repoName}</span>
+                        {(run.prNumber || run.prState) && (
+                          <PRMeta
+                            prNumber={run.prNumber}
+                            prUrl={run.prUrl}
+                            prState={run.prState}
+                            prVerified={run.prVerified}
+                          />
+                        )}
+                      </div>
+                      <div className="meta mono meta-pairs">
+                        <span>{run.steps} steps</span>
+                        <span>{computeCachePct(run.inputTokens, run.cachedTokens)} cache</span>
+                        <span>{formatUSD(run.costUsd)}</span>
+                        <span>{formatDuration(run.startedAt, run.finishedAt)}</span>
+                        <span>{formatRelativeTime(run.startedAt)}</span>
+                      </div>
+                    </div>
+                    {isActivePhase(run.phase) && (
+                      <div className="run-mobile-actions">
+                        <CancelRunControl
+                          runId={run.id}
+                          phase={run.phase}
+                          onCancel={onCancelRun}
+                        />
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </>
           )}
         </section>
       )}

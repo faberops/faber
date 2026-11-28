@@ -4,12 +4,10 @@ import { isActivePhase } from '../api';
 export function CancelRunControl({
   runId,
   phase,
-  compact = false,
   onCancel,
 }: {
   runId: string;
   phase?: string;
-  compact?: boolean;
   onCancel: (runId: string) => Promise<void>;
 }) {
   const [confirming, setConfirming] = useState(false);
@@ -40,22 +38,22 @@ export function CancelRunControl({
       <span className="cancel-confirm-group" onClick={stop}>
         <button
           type="button"
-          className="btn btn-danger btn-xs"
+          className="btn danger sm"
           disabled={submitting}
           onClick={(e) => void handleConfirm(e)}
         >
-          {submitting ? 'Cancelling' : 'Confirm Cancel'}
+          {submitting ? 'Cancelling' : 'Confirm cancel'}
         </button>
         <button
           type="button"
-          className="btn btn-ghost btn-xs"
+          className="btn quiet sm"
           disabled={submitting}
           onClick={(e) => {
             e.stopPropagation();
             setConfirming(false);
           }}
         >
-          Keep Running
+          Keep
         </button>
       </span>
     );
@@ -64,13 +62,13 @@ export function CancelRunControl({
   return (
     <button
       type="button"
-      className={`btn btn-danger-outline ${compact ? 'btn-xs' : 'btn-xs'}`}
+      className="btn danger-quiet sm"
       onClick={(e) => {
         e.stopPropagation();
         setConfirming(true);
       }}
     >
-      Cancel Run
+      Cancel
     </button>
   );
 }

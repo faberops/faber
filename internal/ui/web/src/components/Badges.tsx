@@ -1,65 +1,62 @@
 import React from 'react';
 import { copyToClipboard } from '../api';
+import { IconCheck, IconCopy, IconExternal } from './Icons';
 
-export function PhasePill({ phase }: { phase?: string }) {
-  const normalized = (phase ?? 'Unknown').toLowerCase();
-  let tone = 'pill-neutral';
-  if (normalized === 'succeeded') tone = 'pill-emerald';
-  else if (normalized === 'failed') tone = 'pill-rose';
-  else if (normalized === 'running') tone = 'pill-cyan';
-  else if (normalized === 'verifying') tone = 'pill-indigo';
-  else if (normalized === 'pending' || normalized === 'settling' || normalized === 'waitingapproval') {
-    tone = 'pill-amber';
-  } else if (normalized === 'cancelled') {
-    tone = 'pill-cancelled';
-  } else if (normalized === 'skipped') {
-    tone = 'pill-slate';
+export type StatusTone = 'pass' | 'wait' | 'block' | 'accent' | 'neutral';
+
+export function phaseTone(phase?: string): StatusTone {
+  const normalized = (phase ?? '').toLowerCase();
+  if (normalized === 'succeeded') return 'pass';
+  if (normalized === 'failed') return 'block';
+  if (normalized === 'running') return 'accent';
+  if (
+    normalized === 'verifying' ||
+    normalized === 'pending' ||
+    normalized === 'settling' ||
+    normalized === 'waitingapproval'
+  ) {
+    return 'wait';
   }
-
-  return (
-    <span className={`pill ${tone}`}>
-      {(normalized === 'running' || normalized === 'verifying') && <span className="pill-dot pulse" />}
-      {phase || 'Unknown'}
-    </span>
-  );
+  return 'neutral';
 }
 
-export function TierBadge({ tier }: { tier: number }) {
-  return (
-    <span className={`badge ${tier >= 1 ? 'badge-cyan' : 'badge-slate'}`}>
-      {tier >= 1 ? 'Tier 1' : 'Tier 0'}
-    </span>
-  );
+export function phaseLabel(phase?: string): string {
+  if (!phase) return 'Idle';
+  if (phase === 'WaitingApproval') return 'Waiting approval';
+  return phase;
 }
 
-export function VerifiedBadge() {
-  return (
-    <span className="badge badge-emerald" title="GitHub signed Verified commit">
-      Verified
-    </span>
-  );
+export function PhaseStatus({ phase }: { phase?: string }) {
+  const tone = phaseTone(phase);
+  return <span className={`status status-${tone}`}>{phaseLabel(phase)}</span>;
 }
 
-export function PRBadge({
+export function StatusDot({ tone, title }: { tone: StatusTone; title?: string }) {
+  return <span className={`dot dot-${tone}`} title={title} aria-hidden="true" />;
+}
+
+export function PRMeta({
   prNumber,
   prUrl,
   prState,
   prVerified,
+  compact = false,
 }: {
   prNumber?: number;
   prUrl?: string;
   prState?: string;
   prVerified?: boolean;
+  compact?: boolean;
 }) {
   if (!prNumber && !prUrl && !prState) {
-    return <span className="muted">none</span>;
+    return <span className="meta">None</span>;
   }
 
   const state = (prState ?? '').toLowerCase();
-  let tone = 'pill-slate';
-  if (state === 'merged') tone = 'pill-emerald';
-  else if (state === 'open') tone = 'pill-cyan';
-  else if (state === 'closed' || state === 'failed') tone = 'pill-rose';
+  let stateClass = 'meta';
+  if (state === 'merged') stateClass = 'pr-state pr-state-merged';
+  else if (state === 'open') stateClass = 'pr-state pr-state-open';
+  else if (state === 'closed' || state === 'failed') stateClass = 'pr-state pr-state-closed';
 
   const label = prNumber ? `#${prNumber}` : prState || 'PR';
 
@@ -74,35 +71,54 @@ export function PRBadge({
           onClick={(e) => e.stopPropagation()}
         >
           {label}
+          <IconExternal size={12} className="icon-xs" />
         </a>
       ) : (
         <span className="mono">{label}</span>
       )}
-      {prState && <span className={`pill pill-sm ${tone}`}>{prState}</span>}
-      {prVerified && <VerifiedBadge />}
+      {prState && <span className={stateClass}>{prState}</span>}
+      {prVerified && (
+        <span className="pr-verified" title="GitHub signed Verified commit">
+          <IconCheck size={12} className="icon-xs" />
+          {!compact && <span>Verified</span>}
+        </span>
+      )}
     </span>
   );
 }
 
-export function StepKindBadge({ kind }: { kind: string }) {
-  let tone = 'badge-slate';
-  if (kind === 'llm_turn') tone = 'badge-indigo';
-  else if (kind === 'tool_call' || kind === 'tool_result') tone = 'badge-cyan';
-  else if (kind === 'sandbox_exec') tone = 'badge-amber';
-  else if (kind === 'diff_gate') tone = 'badge-rose';
-  else if (kind === 'pr_sync') tone = 'badge-emerald';
-  else if (kind === 'verifier') tone = 'badge-violet';
-  else if (kind === 'approval') tone = 'badge-amber';
-  return <span className={`badge mono ${tone}`}>{kind}</span>;
+export function stepKindLabel(kind: string): string {
+  switch (kind) {
+    case 'llm_turn':
+      return 'LLM turn';
+    case 'tool_call':
+      return 'Tool call';
+    case 'tool_result':
+      return 'Tool result';
+    case 'sandbox_exec':
+      return 'Sandbox';
+    case 'diff_gate':
+      return 'Diff gate';
+    case 'pr_sync':
+      return 'PR sync';
+    case 'verifier':
+      return 'Verifier';
+    case 'approval':
+      return 'Approval';
+    default:
+      return kind.replace(/_/g, ' ');
+  }
 }
 
 export function CopyButton({
   text,
   label = 'Copy',
+  iconOnly = false,
   onCopied,
 }: {
   text: string;
   label?: string;
+  iconOnly?: boolean;
   onCopied?: (label: string) => void;
 }) {
   const [copied, setCopied] = React.useState(false);
@@ -117,13 +133,28 @@ export function CopyButton({
     }
   };
 
+  if (iconOnly) {
+    return (
+      <button
+        type="button"
+        className={`icon-copy-btn ${copied ? 'copied' : ''}`}
+        onClick={(e) => void handleCopy(e)}
+        aria-label={copied ? 'Copied' : label}
+        title={copied ? 'Copied' : label}
+      >
+        {copied ? <IconCheck size={13} className="icon-sm" /> : <IconCopy size={13} className="icon-sm" />}
+      </button>
+    );
+  }
+
   return (
     <button
       type="button"
-      className={`btn btn-ghost btn-xs ${copied ? 'btn-copied' : ''}`}
+      className={`btn quiet sm ${copied ? 'is-copied' : ''}`}
       onClick={(e) => void handleCopy(e)}
     >
-      {copied ? 'Copied' : label}
+      {copied ? <IconCheck size={13} className="icon-sm" /> : <IconCopy size={13} className="icon-sm" />}
+      <span>{copied ? 'Copied' : label}</span>
     </button>
   );
 }

@@ -49,10 +49,8 @@ func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, webFS fs.FS, name
 		return
 	}
 
-	if ct := mime.TypeByExtension(filepath.Ext(name)); ct != "" {
+	if ct := staticContentType(name); ct != "" {
 		w.Header().Set("Content-Type", ct)
-	} else if name == "index.html" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if immutable {
@@ -62,4 +60,31 @@ func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, webFS fs.FS, name
 	}
 
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+}
+
+func staticContentType(name string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	switch ext {
+	case ".woff2":
+		return "font/woff2"
+	case ".woff":
+		return "font/woff"
+	case ".js", ".mjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".txt":
+		return "text/plain; charset=utf-8"
+	}
+	if ct := mime.TypeByExtension(ext); ct != "" {
+		return ct
+	}
+	if name == "index.html" {
+		return "text/html; charset=utf-8"
+	}
+	return ""
 }

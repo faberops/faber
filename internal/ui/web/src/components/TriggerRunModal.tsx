@@ -6,6 +6,7 @@ import type {
   PolicyView,
   TriggerRunResponse,
 } from '../types';
+import { IconClose } from './Icons';
 
 interface TriggerRunModalProps {
   open: boolean;
@@ -106,7 +107,6 @@ export function TriggerRunModal({
     [policies],
   );
 
-  // Initialize modal state whenever it opens.
   useEffect(() => {
     if (!open) return;
     setDryRun(initialDryRun);
@@ -140,7 +140,6 @@ export function TriggerRunModal({
     }
   }, [open, initialPolicyName, initialNamespace, initialDryRun, policies]);
 
-  // Move focus into dialog on open and lock background scroll.
   useEffect(() => {
     if (!open) return undefined;
     const prevOverflow = document.body.style.overflow;
@@ -285,36 +284,39 @@ export function TriggerRunModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <div>
-            <h2 id="trigger-run-modal-title">Trigger MaintenancePolicy Run</h2>
-            <p className="muted small">
-              Interactive runs skip settleWindow and open directly in live SSE inspection.
+          <div className="stack-xs">
+            <h2 id="trigger-run-modal-title">Run policy</h2>
+            <p className="meta">
+              Interactive runs skip settleWindow and open directly in live inspection.
             </p>
           </div>
           <button
             ref={closeBtnRef}
             type="button"
-            className="btn btn-ghost btn-xs"
+            className="modal-close"
             onClick={onClose}
             disabled={submitting}
             aria-label="Close modal"
           >
-            Close
+            <IconClose size={16} className="icon" />
           </button>
         </div>
 
-        <form className="modal-body stack-md" onSubmit={(e) => void handleSubmit(e)}>
+        <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
+          <div className="modal-body stack-md">
           {policiesLoading && policies.length === 0 ? (
-            <div className="empty-state">Loading cluster policies</div>
+            <p className="empty-copy">Loading cluster policies.</p>
           ) : policies.length === 0 ? (
-            <div className="error-banner compact">
-              No MaintenancePolicy resources are currently available to trigger.
+            <div className="callout callout-error">
+              <span className="body-sm">
+                No MaintenancePolicy resources are currently available to trigger.
+              </span>
             </div>
           ) : (
             <>
-              <div className="modal-field-row">
-                <label className="field">
-                  <span>MaintenancePolicy</span>
+              <div className="modal-grid">
+                <label className="form-field">
+                  <span className="form-label">Policy</span>
                   <select
                     ref={policySelectRef}
                     value={selectedKey}
@@ -331,15 +333,15 @@ export function TriggerRunModal({
                   </select>
                 </label>
 
-                <label className="field">
-                  <span>Custom dedupeKey (optional)</span>
+                <label className="form-field">
+                  <span className="form-label">Dedupe key (optional)</span>
                   <input
                     type="text"
                     value={dedupeKey}
                     onChange={(e) => setDedupeKey(e.target.value)}
                     placeholder={
                       selectedPolicy?.spec.policy?.dedupeKey
-                        ? `CEL default: ${selectedPolicy.spec.policy.dedupeKey}`
+                        ? selectedPolicy.spec.policy.dedupeKey
                         : 'Optional deduplication key'
                     }
                     disabled={submitting}
@@ -348,60 +350,63 @@ export function TriggerRunModal({
               </div>
 
               {selectedPolicy && (
-                <div className="policy-mini-meta mono xs">
-                  <span>repo: {selectedPolicy.spec.repositoryRef.name}</span>
-                  <span>model: {selectedPolicy.spec.model.primary}</span>
+                <div className="meta meta-pairs mono">
+                  <span>repo {selectedPolicy.spec.repositoryRef.name}</span>
+                  <span>model {selectedPolicy.spec.model.primary}</span>
                   {selectedPolicy.spec.model.verifier && (
-                    <span>verifier: {selectedPolicy.spec.model.verifier}</span>
+                    <span>verifier {selectedPolicy.spec.model.verifier}</span>
                   )}
                   {selectedPolicy.spec.suspended && (
-                    <span className="text-amber">auto-triggers paused, manual run allowed</span>
+                    <span className="text-waiting">auto-triggers paused, manual run allowed</span>
                   )}
                 </div>
               )}
 
               <div className="stack-xs">
-                <span className="field-label">Execution mode</span>
-                <div className="segmented-control" role="group" aria-label="Execution mode">
+                <span className="form-label">Execution mode</span>
+                <div className="segmented" role="group" aria-label="Execution mode">
                   <button
                     type="button"
-                    className={`segment-btn ${dryRun ? 'active-safe' : ''}`}
+                    className="seg-btn"
                     aria-pressed={dryRun}
                     onClick={() => setDryRun(true)}
                     disabled={submitting}
                   >
-                    Dry Run (Safe)
+                    Dry run
                   </button>
                   <button
                     type="button"
-                    className={`segment-btn ${!dryRun ? 'active-live' : ''}`}
+                    className="seg-btn"
                     aria-pressed={!dryRun}
                     onClick={() => setDryRun(false)}
                     disabled={submitting}
                   >
-                    Live Run
+                    Live run
                   </button>
                 </div>
-                <div className={`mode-hint ${dryRun ? 'mode-hint-safe' : 'mode-hint-live'}`}>
-                  {dryRun
-                    ? 'Runs investigation, sandbox validation and diff gates without creating or updating a GitHub pull request.'
-                    : 'Executes configured post-run routes and may open or update a signed GitHub pull request when gates and verifier pass.'}
+                <div className={dryRun ? 'mode-note' : 'decision mode-note-live'}>
+                  <p className="meta">
+                    {dryRun
+                      ? 'Runs investigation, sandbox validation, and diff gates without opening or updating a GitHub pull request.'
+                      : 'Executes configured post-run routes and may open or update a signed GitHub pull request when gates and verifier pass.'}
+                  </p>
                 </div>
               </div>
 
               <div className="stack-xs">
-                <div className="row-between wrap">
-                  <span className="field-label">
-                    Run input {schemaEntries.length > 0 ? '(driven by policy inputSchema)' : '(JSON)'}
+                <div className="spread">
+                  <span className="form-label">
+                    Run input {schemaEntries.length > 0 ? '(policy schema)' : '(JSON)'}
                   </span>
-                  <div className="row-actions">
+                  <div className="row row-tight">
                     {schemaEntries.length > 0 && (
-                      <div className="mini-tabs" role="tablist" aria-label="Input editor mode">
+                      <div className="segmented" role="tablist" aria-label="Input editor mode">
                         <button
                           type="button"
                           role="tab"
                           aria-selected={inputMode === 'form'}
-                          className={`mini-tab ${inputMode === 'form' ? 'active' : ''}`}
+                          aria-pressed={inputMode === 'form'}
+                          className="seg-btn"
                           onClick={() => setInputMode('form')}
                         >
                           Form ({schemaEntries.length})
@@ -410,7 +415,8 @@ export function TriggerRunModal({
                           type="button"
                           role="tab"
                           aria-selected={inputMode === 'json'}
-                          className={`mini-tab ${inputMode === 'json' ? 'active' : ''}`}
+                          aria-pressed={inputMode === 'json'}
+                          className="seg-btn"
                           onClick={() => setInputMode('json')}
                         >
                           Raw JSON
@@ -420,7 +426,7 @@ export function TriggerRunModal({
                     {inputMode === 'json' && (
                       <button
                         type="button"
-                        className="btn btn-ghost btn-xs"
+                        className="btn quiet sm"
                         onClick={handleFormatJSON}
                         disabled={submitting}
                       >
@@ -431,7 +437,7 @@ export function TriggerRunModal({
                 </div>
 
                 {inputMode === 'form' && schemaEntries.length > 0 ? (
-                  <div className="schema-form-grid">
+                  <div className="schema-grid">
                     {schemaEntries.map(([fieldName, prop]) => {
                       const propType = primaryPropertyType(prop);
                       const isReq = requiredSet.has(fieldName);
@@ -439,7 +445,7 @@ export function TriggerRunModal({
 
                       if (propType === 'boolean') {
                         return (
-                          <label key={fieldName} className="schema-checkbox-row">
+                          <label key={fieldName} className="checkbox-row">
                             <input
                               type="checkbox"
                               checked={Boolean(currentVal)}
@@ -447,14 +453,11 @@ export function TriggerRunModal({
                               disabled={submitting}
                             />
                             <span className="stack-xs">
-                              <span className="mono small">
+                              <span className="mono body-xs">
                                 {fieldName}
-                                {isReq && <span className="req-star"> *</span>}
-                                <span className="muted xs"> (boolean)</span>
+                                {isReq && <span className="text-blocked"> *</span>}
                               </span>
-                              {prop.description && (
-                                <span className="muted xs">{prop.description}</span>
-                              )}
+                              {prop.description && <span className="meta">{prop.description}</span>}
                             </span>
                           </label>
                         );
@@ -462,10 +465,10 @@ export function TriggerRunModal({
 
                       if (Array.isArray(prop.enum) && prop.enum.length > 0) {
                         return (
-                          <label key={fieldName} className="field">
-                            <span className="mono">
+                          <label key={fieldName} className="form-field">
+                            <span className="form-label mono">
                               {fieldName}
-                              {isReq && <span className="req-star"> *</span>}
+                              {isReq && <span className="text-blocked"> *</span>}
                             </span>
                             <select
                               value={currentVal === undefined ? '' : String(currentVal)}
@@ -488,20 +491,17 @@ export function TriggerRunModal({
                                 </option>
                               ))}
                             </select>
-                            {prop.description && (
-                              <span className="muted xs">{prop.description}</span>
-                            )}
+                            {prop.description && <span className="meta">{prop.description}</span>}
                           </label>
                         );
                       }
 
                       if (propType === 'integer' || propType === 'number') {
                         return (
-                          <label key={fieldName} className="field">
-                            <span className="mono">
+                          <label key={fieldName} className="form-field">
+                            <span className="form-label mono">
                               {fieldName}
-                              {isReq && <span className="req-star"> *</span>}
-                              <span className="muted xs"> ({propType})</span>
+                              {isReq && <span className="text-blocked"> *</span>}
                             </span>
                             <input
                               type="number"
@@ -526,9 +526,7 @@ export function TriggerRunModal({
                               required={isReq}
                               disabled={submitting}
                             />
-                            {prop.description && (
-                              <span className="muted xs">{prop.description}</span>
-                            )}
+                            {prop.description && <span className="meta">{prop.description}</span>}
                           </label>
                         );
                       }
@@ -541,11 +539,10 @@ export function TriggerRunModal({
                               ? currentVal
                               : JSON.stringify(currentVal);
                         return (
-                          <label key={fieldName} className="field">
-                            <span className="mono">
+                          <label key={fieldName} className="form-field">
+                            <span className="form-label mono">
                               {fieldName}
-                              {isReq && <span className="req-star"> *</span>}
-                              <span className="muted xs"> ({propType} JSON)</span>
+                              {isReq && <span className="text-blocked"> *</span>}
                             </span>
                             <input
                               type="text"
@@ -567,18 +564,16 @@ export function TriggerRunModal({
                               required={isReq}
                               disabled={submitting}
                             />
-                            {prop.description && (
-                              <span className="muted xs">{prop.description}</span>
-                            )}
+                            {prop.description && <span className="meta">{prop.description}</span>}
                           </label>
                         );
                       }
 
                       return (
-                        <label key={fieldName} className="field">
-                          <span className="mono">
+                        <label key={fieldName} className="form-field">
+                          <span className="form-label mono">
                             {fieldName}
-                            {isReq && <span className="req-star"> *</span>}
+                            {isReq && <span className="text-blocked"> *</span>}
                           </span>
                           <input
                             type="text"
@@ -588,9 +583,7 @@ export function TriggerRunModal({
                             required={isReq}
                             disabled={submitting}
                           />
-                          {prop.description && (
-                            <span className="muted xs">{prop.description}</span>
-                          )}
+                          {prop.description && <span className="meta">{prop.description}</span>}
                         </label>
                       );
                     })}
@@ -599,52 +592,45 @@ export function TriggerRunModal({
                   <div className="stack-xs">
                     <textarea
                       className={`json-editor mono ${jsonSyntaxError ? 'input-invalid' : ''}`}
-                      rows={7}
+                      rows={6}
                       value={rawJSON}
                       onChange={(e) => handleRawJSONChange(e.target.value)}
                       spellCheck={false}
                       disabled={submitting}
                       aria-label="Run input JSON"
                     />
-                    <div className="row-between xs mono">
+                    <div className="spread meta mono">
                       {jsonSyntaxError ? (
-                        <span className="text-rose">JSON syntax error: {jsonSyntaxError}</span>
+                        <span className="text-blocked">Syntax error: {jsonSyntaxError}</span>
                       ) : (
-                        <span className="text-emerald">Valid JSON payload</span>
+                        <span className="text-working">Valid JSON</span>
                       )}
-                      <span className="muted">Synced with form fields</span>
+                      <span>Synced with form</span>
                     </div>
                   </div>
                 )}
               </div>
 
               {submitError && (
-                <div className="error-banner compact" role="alert">
-                  <strong>Validation or launch error:</strong> {submitError}
+                <div className="callout callout-error" role="alert">
+                  <span className="body-sm">{submitError}</span>
                 </div>
               )}
             </>
           )}
 
+          </div>
+
           <div className="modal-footer">
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={onClose}
-              disabled={submitting}
-            >
+            <button type="button" className="btn quiet" onClick={onClose} disabled={submitting}>
               Cancel
             </button>
             <button
               type="submit"
-              className={`btn ${dryRun ? 'btn-primary' : 'btn-live'}`}
+              className="btn primary"
               disabled={submitting || !selectedPolicy || Boolean(jsonSyntaxError)}
             >
-              {submitting
-                ? 'Starting run'
-                : dryRun
-                  ? 'Start Dry Run'
-                  : 'Start Live Run'}
+              {submitting ? 'Starting' : dryRun ? 'Start dry run' : 'Start live run'}
             </button>
           </div>
         </form>

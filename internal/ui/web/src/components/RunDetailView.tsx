@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   computeCachePct,
   fetchArtifactText,
@@ -11,12 +11,14 @@ import {
   prettyJSON,
 } from '../api';
 import type { ArtifactMeta, RunDetailResponse, RunStep } from '../types';
-import { CopyButton, PhasePill, PRBadge, StepKindBadge, TierBadge } from './Badges';
+import { CopyButton, PhaseStatus, PRMeta, stepKindLabel } from './Badges';
 import { CancelRunControl } from './CancelRunControl';
 import { DiffViewer } from './DiffViewer';
+import { IconChevronDown, IconChevronLeft, IconDownload, IconRefresh } from './Icons';
 import { RunDetailSkeleton } from './Skeletons';
 
-type DetailTab = 'timeline' | 'diff' | 'validation' | 'io';
+type InspectorTab = 'diff' | 'validation' | 'io';
+type MobileTab = 'timeline' | InspectorTab;
 
 interface LoadedArtifact {
   loading: boolean;
@@ -72,12 +74,14 @@ export function RunDetailView({
   onCancelRun: (runId: string) => Promise<void>;
   onCopied: (label: string) => void;
 }) {
-  const [tab, setTab] = useState<DetailTab>('timeline');
-  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('diff');
+  const [mobileTab, setMobileTab] = useState<MobileTab>('timeline');
   const [artifactsCache, setArtifactsCache] = useState<Record<string, LoadedArtifact>>({});
   const [activeDiffId, setActiveDiffId] = useState<string>('');
   const [activeValidationId, setActiveValidationId] = useState<string>('');
   const [inspectedArtifactId, setInspectedArtifactId] = useState<string>('');
+  const initializedRunRef = useRef<string>('');
+  const fetchedArtifactsRef = useRef<Set<string>>(new Set());
 
   const diffArtifacts = useMemo(
     () => (detail?.artifacts ?? []).filter((a) => a.kind === 'git_diff'),
@@ -88,33 +92,49 @@ export function RunDetailView({
     [detail?.artifacts],
   );
 
-  const loadArtifact = useCallback(
-    async (artifactId: string) => {
-      if (!artifactId) return;
-      const existing = artifactsCache[artifactId];
-      if (existing && (existing.loading || existing.text !== undefined)) {
-        return;
-      }
+  const loadArtifact = useCallback(async (artifactId: string) => {
+    if (!artifactId) return;
+    if (fetchedArtifactsRef.current.has(artifactId)) return;
+    fetchedArtifactsRef.current.add(artifactId);
+    setArtifactsCache((prev) => ({
+      ...prev,
+      [artifactId]: { loading: true },
+    }));
+    try {
+      const res = await fetchArtifactText(artifactId);
       setArtifactsCache((prev) => ({
         ...prev,
-        [artifactId]: { loading: true },
+        [artifactId]: { loading: false, text: res.text, contentType: res.contentType },
       }));
-      try {
-        const res = await fetchArtifactText(artifactId);
-        setArtifactsCache((prev) => ({
-          ...prev,
-          [artifactId]: { loading: false, text: res.text, contentType: res.contentType },
-        }));
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to fetch artifact';
-        setArtifactsCache((prev) => ({
-          ...prev,
-          [artifactId]: { loading: false, error: msg },
-        }));
-      }
-    },
-    [artifactsCache],
-  );
+    } catch (err) {
+      fetchedArtifactsRef.current.delete(artifactId);
+      const msg = err instanceof Error ? err.message : 'Failed to fetch artifact';
+      setArtifactsCache((prev) => ({
+        ...prev,
+        [artifactId]: { loading: false, error: msg },
+      }));
+    }
+  }, []);
+
+  // Reset inspector selection when navigating to a new run.
+  useEffect(() => {
+    const runId = detail?.run.id ?? '';
+    if (!runId || initializedRunRef.current === runId) return;
+    initializedRunRef.current = runId;
+    setInspectedArtifactId('');
+    const firstDiff = diffArtifacts[0]?.id ?? '';
+    const firstVal = validationArtifacts[0]?.id ?? '';
+    setActiveDiffId(firstDiff);
+    setActiveValidationId(firstVal);
+    if (firstDiff) {
+      setInspectorTab('diff');
+    } else if (firstVal) {
+      setInspectorTab('validation');
+    } else {
+      setInspectorTab('io');
+    }
+    setMobileTab('timeline');
+  }, [detail?.run.id, diffArtifacts, validationArtifacts]);
 
   useEffect(() => {
     if (diffArtifacts.length > 0 && !activeDiffId) {
@@ -128,39 +148,29 @@ export function RunDetailView({
     }
   }, [validationArtifacts, activeValidationId]);
 
+  // Eagerly fetch active diff or validation artifact for the desktop split pane.
   useEffect(() => {
-    if (tab === 'diff' && activeDiffId) {
+    if (inspectorTab === 'diff' && activeDiffId) {
       void loadArtifact(activeDiffId);
     }
-  }, [tab, activeDiffId, loadArtifact]);
+  }, [inspectorTab, activeDiffId, loadArtifact]);
 
   useEffect(() => {
-    if (tab === 'validation' && activeValidationId) {
+    if (inspectorTab === 'validation' && activeValidationId) {
       void loadArtifact(activeValidationId);
     }
-  }, [tab, activeValidationId, loadArtifact]);
+  }, [inspectorTab, activeValidationId, loadArtifact]);
 
-  // Auto-expand verifier steps so verdicts are immediately scannable.
-  useEffect(() => {
-    if (!detail?.steps) return;
-    setExpandedSteps((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const s of detail.steps) {
-        if (s.kind === 'verifier' && next[s.id] === undefined) {
-          next[s.id] = true;
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [detail?.steps]);
+  const selectInspectorTab = (next: InspectorTab) => {
+    setInspectorTab(next);
+    setMobileTab(next);
+  };
 
-  const toggleStep = (step: RunStep) => {
-    setExpandedSteps((prev) => ({
-      ...prev,
-      [step.id]: !prev[step.id],
-    }));
+  const selectMobileTab = (next: MobileTab) => {
+    setMobileTab(next);
+    if (next !== 'timeline') {
+      setInspectorTab(next);
+    }
   };
 
   if (loading && !detail) {
@@ -169,13 +179,16 @@ export function RunDetailView({
 
   if (error && !detail) {
     return (
-      <div className="stack-md">
-        <button type="button" className="btn btn-ghost btn-xs" onClick={onBack}>
-          Back to runs
-        </button>
-        <div className="panel error-banner">
+      <div className="page-stack">
+        <div>
+          <button type="button" className="btn quiet sm" onClick={onBack}>
+            <IconChevronLeft size={14} className="icon-sm" />
+            <span>Back to runs</span>
+          </button>
+        </div>
+        <div className="callout callout-error">
           <strong>Failed to load run</strong>
-          <p>{error}</p>
+          <p className="body-sm">{error}</p>
         </div>
       </div>
     );
@@ -190,600 +203,640 @@ export function RunDetailView({
   const activeValidation = activeValidationId ? artifactsCache[activeValidationId] : undefined;
 
   return (
-    <div className="stack-md">
-      <div className="detail-top-bar">
-        <button type="button" className="btn btn-ghost btn-xs" onClick={onBack}>
-          Back to runs
+    <div className="page-stack detail-page">
+      <div className="spread">
+        <button type="button" className="btn quiet sm bleed-l" onClick={onBack}>
+          <IconChevronLeft size={14} className="icon-sm" />
+          <span>Back to runs</span>
         </button>
-        <div className="row-actions">
-          {refreshing && <span className="sync-pill mono xs">Syncing</span>}
+        <div className="row">
+          {refreshing && <span className="meta">Syncing</span>}
           <CancelRunControl runId={run.id} phase={run.phase} onCancel={onCancelRun} />
-          <button type="button" className="btn btn-ghost btn-xs" onClick={onRefresh}>
-            Refresh
+          <button type="button" className="btn quiet sm" onClick={onRefresh}>
+            <IconRefresh size={13} className="icon-sm" />
+            <span>Refresh</span>
           </button>
         </div>
       </div>
 
       {error && (
-        <div className="error-banner compact">
-          <span>Refresh warning: {error}</span>
+        <div className="callout callout-error">
+          <span className="body-sm">Refresh warning: {error}</span>
         </div>
       )}
 
-      <section className="panel stack-md">
-        <div className="detail-head">
+      <section className="surface-panel stack-md">
+        <div className="detail-header-grid">
           <div className="stack-xs min-w-0">
-            <div className="detail-title-row">
-              <h2 className="mono">{run.name}</h2>
-              <PhasePill phase={run.phase} />
-              <TierBadge tier={run.tier} />
-              {run.dryRun && <span className="badge badge-amber">dryRun</span>}
+            <div className="row">
+              <h1 className="detail-title mono">{run.name}</h1>
+              <PhaseStatus phase={run.phase} />
+              <span className="meta mono">Tier {run.tier}</span>
+              {run.dryRun && <span className="subtle-tag">Dry run</span>}
             </div>
-            <div className="muted small mono wrap-text">
-              {run.namespace}/{run.name} | policy: {run.policyName} | repo: {run.repoName}
-              {run.dedupeKey ? ` | dedupeKey: ${run.dedupeKey}` : ''}
-              {run.triggerSource ? ` | trigger: ${run.triggerSource}` : ''}
-            </div>
-            <div className="copy-meta-row">
-              <span className="muted xs mono">runId: {run.id}</span>
-              <CopyButton text={run.id} label="Copy ID" onCopied={onCopied} />
+            <div className="meta meta-pairs">
+              <span>{run.policyName}</span>
+              <span>{run.repoName}</span>
+              {run.triggerSource && <span>trigger {run.triggerSource}</span>}
+              {run.dedupeKey && <span className="mono">{run.dedupeKey}</span>}
+              <span className="inline-copy-pair mono">
+                <span>{run.id}</span>
+                <CopyButton text={run.id} label="Copy run ID" iconOnly onCopied={onCopied} />
+              </span>
             </div>
           </div>
 
-          <div className="pr-detail-box stack-xs">
-            <div className="row-between">
-              <span className="metric-key">Pull request</span>
-              {run.prUrl && <CopyButton text={run.prUrl} label="Copy URL" onCopied={onCopied} />}
-            </div>
-            <PRBadge
-              prNumber={run.prNumber}
-              prUrl={run.prUrl}
-              prState={run.prState}
-              prVerified={run.prVerified}
-            />
-            {run.prBranch && (
-              <div className="copy-meta-row">
-                <span className="muted xs mono">{run.prBranch}</span>
-                <CopyButton text={run.prBranch} label="Copy branch" onCopied={onCopied} />
+          {(run.prNumber || run.prUrl || run.prBranch || run.prCommitSha) && (
+            <div className="detail-pr-meta">
+              <div className="row row-snug">
+                <PRMeta
+                  prNumber={run.prNumber}
+                  prUrl={run.prUrl}
+                  prState={run.prState}
+                  prVerified={run.prVerified}
+                />
+                {run.prUrl && (
+                  <CopyButton text={run.prUrl} label="Copy PR URL" iconOnly onCopied={onCopied} />
+                )}
               </div>
-            )}
-            {run.prCommitSha && (
-              <div className="copy-meta-row">
-                <span className="muted xs mono">commit {run.prCommitSha.slice(0, 10)}</span>
-                <CopyButton text={run.prCommitSha} label="Copy SHA" onCopied={onCopied} />
+              <div className="meta meta-pairs mono">
+                {run.prBranch && (
+                  <span className="inline-copy-pair">
+                    <span className="truncate">{run.prBranch}</span>
+                    <CopyButton
+                      text={run.prBranch}
+                      label="Copy branch"
+                      iconOnly
+                      onCopied={onCopied}
+                    />
+                  </span>
+                )}
+                {run.prCommitSha && (
+                  <span className="inline-copy-pair">
+                    <span>{run.prCommitSha.slice(0, 8)}</span>
+                    <CopyButton
+                      text={run.prCommitSha}
+                      label="Copy commit SHA"
+                      iconOnly
+                      onCopied={onCopied}
+                    />
+                  </span>
+                )}
               </div>
-            )}
-          </div>
-        </div>
-
-        <div className="summary-strip">
-          <div>
-            <span className="metric-key">Primary model</span>
-            <span className="metric-val mono">{run.modelPrimary || 'n/a'}</span>
-          </div>
-          {run.modelVerifier && (
-            <div>
-              <span className="metric-key">Verifier model</span>
-              <span className="metric-val mono">{run.modelVerifier}</span>
             </div>
           )}
-          <div>
-            <span className="metric-key">Steps</span>
-            <span className="metric-val mono">{run.steps}</span>
+        </div>
+
+        <div className="summary-strip" aria-label="Run metrics">
+          <div className="summary-cell">
+            <span className="summary-label">Model</span>
+            <span className="summary-val mono truncate" title={run.modelPrimary || 'n/a'}>
+              {run.modelPrimary || 'n/a'}
+            </span>
+            {run.modelVerifier && (
+              <span className="meta mono truncate" title={`Verifier: ${run.modelVerifier}`}>
+                verifier {run.modelVerifier}
+              </span>
+            )}
           </div>
-          <div>
-            <span className="metric-key">Duration</span>
-            <span className="metric-val mono">{formatDuration(run.startedAt, run.finishedAt)}</span>
+          <div className="summary-cell">
+            <span className="summary-label">Steps</span>
+            <span className="summary-val mono">{run.steps}</span>
           </div>
-          <div>
-            <span className="metric-key">USD spend</span>
-            <span className="metric-val mono">{formatUSD(run.costUsd)}</span>
-          </div>
-          <div>
-            <span className="metric-key">Prompt cache</span>
-            <span className="metric-val mono">
-              {computeCachePct(run.inputTokens, run.cachedTokens)} ({formatInt(run.cachedTokens)}/
-              {formatInt(run.inputTokens)})
+          <div className="summary-cell">
+            <span className="summary-label">Tokens &amp; cache</span>
+            <span className="summary-val mono">
+              {computeCachePct(run.inputTokens, run.cachedTokens)} cached
+            </span>
+            <span className="meta mono">
+              {formatInt(run.inputTokens)} in · {formatInt(run.outputTokens)} out
             </span>
           </div>
-          <div>
-            <span className="metric-key">Output / Reasoning</span>
-            <span className="metric-val mono">
-              {formatInt(run.outputTokens)} / {formatInt(run.reasoningTokens)}
-            </span>
+          <div className="summary-cell">
+            <span className="summary-label">Cost</span>
+            <span className="summary-val mono">{formatUSD(run.costUsd)}</span>
           </div>
-          <div>
-            <span className="metric-key">Started</span>
-            <span className="metric-val">{formatTimestamp(run.startedAt)}</span>
-          </div>
-          <div>
-            <span className="metric-key">Finished</span>
-            <span className="metric-val">{formatTimestamp(run.finishedAt)}</span>
+          <div className="summary-cell">
+            <span className="summary-label">Duration</span>
+            <span className="summary-val mono">{formatDuration(run.startedAt, run.finishedAt)}</span>
+            <span className="meta">{formatTimestamp(run.startedAt)}</span>
           </div>
         </div>
 
         {run.error && (
-          <div className="error-banner compact">
-            <div className="row-between">
-              <strong>{run.phase === 'Cancelled' ? 'Cancellation note' : 'Run error'}</strong>
+          <div className="callout callout-error">
+            <div className="spread">
+              <strong className="label-strong">
+                {run.phase === 'Cancelled' ? 'Cancellation note' : 'Run error'}
+              </strong>
               <CopyButton text={run.error} label="Copy error" onCopied={onCopied} />
             </div>
-            <pre className="code-block compact mono">{run.error}</pre>
+            <pre className="code-block">{run.error}</pre>
           </div>
         )}
 
         {(run.suggestedRule || run.lesson) && (
-          <div className="callout-amber">
-            <div className="callout-head">
-              <div>
-                <strong>Suggested repository rule (human review required)</strong>
-                <p className="muted small">
-                  Add approved rules to GitOpsRepository spec.context. Faber never mutates prompts
-                  silently.
+          <div className="decision">
+            <div className="spread">
+              <div className="stack-xs">
+                <span className="status status-wait">Suggested repository rule</span>
+                <p className="meta">
+                  Human review required. Add approved rules to GitOpsRepository spec.context.
                 </p>
               </div>
               {run.suggestedRule && (
                 <CopyButton text={run.suggestedRule} label="Copy rule" onCopied={onCopied} />
               )}
             </div>
-            {run.suggestedRule && (
-              <pre className="code-block mono">{run.suggestedRule}</pre>
-            )}
+            {run.suggestedRule && <p className="rule-quote mono">{run.suggestedRule}</p>}
             {run.lesson && (
-              <div className="lesson-note">
-                <span className="metric-key">Recorded lesson</span>
-                <p>{run.lesson}</p>
+              <div className="stack-xs">
+                <span className="eyebrow">Recorded lesson</span>
+                <p className="body-sm">{run.lesson}</p>
               </div>
             )}
           </div>
         )}
       </section>
 
-      <div className="tabs-bar" role="tablist" aria-label="Run inspection tabs">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'timeline'}
-          className={`tab-btn ${tab === 'timeline' ? 'active' : ''}`}
-          onClick={() => setTab('timeline')}
-        >
-          Step timeline ({steps.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'diff'}
-          className={`tab-btn ${tab === 'diff' ? 'active' : ''}`}
-          onClick={() => setTab('diff')}
-        >
-          Diff viewer ({diffArtifacts.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'validation'}
-          className={`tab-btn ${tab === 'validation' ? 'active' : ''}`}
-          onClick={() => setTab('validation')}
-        >
-          Validation logs ({validationArtifacts.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'io'}
-          className={`tab-btn ${tab === 'io' ? 'active' : ''}`}
-          onClick={() => setTab('io')}
-        >
-          Input / Output &amp; artifacts ({artifacts.length})
-        </button>
+      {/* Mobile / narrow viewport 4-way switcher */}
+      <div className="mobile-detail-tabs">
+        <div className="segmented full-w" role="tablist" aria-label="Run inspection views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobileTab === 'timeline'}
+            className="seg-btn"
+            aria-pressed={mobileTab === 'timeline'}
+            onClick={() => selectMobileTab('timeline')}
+          >
+            Timeline ({steps.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobileTab === 'diff'}
+            className="seg-btn"
+            aria-pressed={mobileTab === 'diff'}
+            onClick={() => selectMobileTab('diff')}
+          >
+            Diff ({diffArtifacts.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobileTab === 'validation'}
+            className="seg-btn"
+            aria-pressed={mobileTab === 'validation'}
+            onClick={() => selectMobileTab('validation')}
+          >
+            Validation ({validationArtifacts.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobileTab === 'io'}
+            className="seg-btn"
+            aria-pressed={mobileTab === 'io'}
+            onClick={() => selectMobileTab('io')}
+          >
+            I/O ({artifacts.length})
+          </button>
+        </div>
       </div>
 
-      {tab === 'timeline' && (
-        <section className="panel stack-sm">
-          {steps.length === 0 ? (
-            <div className="empty-state">No execution steps recorded for this run yet.</div>
-          ) : (
-            <div className="timeline">
-              {steps.map((step) => {
-                const isOpen = !!expandedSteps[step.id];
-                const blobState = step.rawBlobId ? artifactsCache[step.rawBlobId] : undefined;
-                const verifier =
-                  step.kind === 'verifier' ? parseVerifierPayload(step.payloadJson) : null;
-
-                return (
-                  <div
-                    key={step.id}
-                    className={`step-item ${
-                      verifier
-                        ? verifier.approved
-                          ? 'step-item-verifier-ok'
-                          : 'step-item-verifier-reject'
-                        : ''
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      className="step-summary"
-                      aria-expanded={isOpen}
-                      onClick={() => toggleStep(step)}
-                    >
-                      <span className="step-seq mono">#{step.seq}</span>
-                      <StepKindBadge kind={step.kind} />
-                      <span className="step-name mono">{step.name || step.model || step.kind}</span>
-                      {verifier && (
-                        <span
-                          className={`pill pill-sm ${
-                            verifier.approved ? 'pill-emerald' : 'pill-rose'
-                          }`}
-                        >
-                          {verifier.approved ? 'Approved' : 'Rejected'}
-                        </span>
-                      )}
-                      {step.truncated && <span className="badge badge-amber">truncated</span>}
-                      {step.rawBlobId && <span className="badge badge-cyan">artifact</span>}
-                      <span className="step-meta mono">
-                        {step.durationMs ? formatDurationMs(step.durationMs) : ''}
-                        {step.inputTokens ? ` | ${formatInt(step.inputTokens)} in` : ''}
-                        {step.outputTokens ? ` / ${formatInt(step.outputTokens)} out` : ''}
-                        {step.costUsd ? ` | ${formatUSD(step.costUsd)}` : ''}
-                      </span>
-                      <span className="muted xs">{isOpen ? 'Hide' : 'Inspect'}</span>
-                    </button>
-
-                    {isOpen && (
-                      <div className="step-body stack-sm">
-                        <div className="row-between wrap">
-                          <div className="muted xs mono">
-                            Recorded at {formatTimestamp(step.createdAt)}
-                            {step.model ? ` | model: ${step.model}` : ''}
-                            {step.rawBlobId ? ` | artifact: ${step.rawBlobId}` : ''}
-                          </div>
-                          {step.payloadJson && (
-                            <CopyButton
-                              text={prettyJSON(step.payloadJson)}
-                              label="Copy JSON"
-                              onCopied={onCopied}
-                            />
-                          )}
-                        </div>
-
-                        {verifier ? (
-                          <div className="verifier-card stack-sm">
-                            <div className="row-between wrap">
-                              <div className="row-actions">
-                                <span
-                                  className={`pill ${
-                                    verifier.approved ? 'pill-emerald' : 'pill-rose'
-                                  }`}
-                                >
-                                  {verifier.approved
-                                    ? 'Verifier Approved'
-                                    : 'Verifier Rejected'}
-                                </span>
-                                {(step.model || run.modelVerifier) && (
-                                  <span className="badge badge-violet mono">
-                                    {step.model || run.modelVerifier}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                            {verifier.summary && (
-                              <p className="verifier-summary">{verifier.summary}</p>
-                            )}
-                            {verifier.issues.length > 0 && (
-                              <div className="stack-xs">
-                                <span className="metric-key text-rose">Blocking issues</span>
-                                <ul className="verifier-issues">
-                                  {verifier.issues.map((issue, idx) => (
-                                    <li key={idx}>{issue}</li>
-                                  ))}
-                                </ul>
-                              </div>
-                            )}
-                            {step.payloadJson && (
-                              <details className="expander">
-                                <summary>Raw verifier payload</summary>
-                                <pre className="code-block mono mt-xs">
-                                  {prettyJSON(step.payloadJson)}
-                                </pre>
-                              </details>
-                            )}
-                          </div>
-                        ) : (
-                          step.payloadJson && (
-                            <pre className="code-block mono">{prettyJSON(step.payloadJson)}</pre>
-                          )
-                        )}
-
-                        {step.rawBlobId && (
-                          <div className="artifact-loader">
-                            <div className="row-actions">
-                              <button
-                                type="button"
-                                className="btn btn-primary btn-xs"
-                                onClick={() => void loadArtifact(step.rawBlobId!)}
-                                disabled={blobState?.loading}
-                              >
-                                {blobState?.loading
-                                  ? 'Loading raw artifact'
-                                  : blobState?.text !== undefined
-                                    ? 'Raw artifact loaded'
-                                    : 'Load full raw artifact'}
-                              </button>
-                              <a
-                                className="btn btn-ghost btn-xs"
-                                href={`/api/v1/artifacts/${encodeURIComponent(step.rawBlobId)}?download=1`}
-                              >
-                                Download raw
-                              </a>
-                            </div>
-                            {blobState?.error && (
-                              <div className="error-banner compact">{blobState.error}</div>
-                            )}
-                            {blobState?.text !== undefined && (
-                              <div className="stack-xs">
-                                <div className="row-between">
-                                  <span className="muted xs mono">
-                                    Full artifact ({blobState.contentType})
-                                  </span>
-                                  <CopyButton
-                                    text={blobState.text}
-                                    label="Copy raw"
-                                    onCopied={onCopied}
-                                  />
-                                </div>
-                                <pre className="code-block log-block mono">{blobState.text}</pre>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
-
-      {tab === 'diff' && (
-        <section className="panel stack-sm">
-          {diffArtifacts.length === 0 ? (
-            <div className="empty-state">No git_diff artifact was recorded for this run.</div>
-          ) : (
-            <>
-              {diffArtifacts.length > 1 && (
-                <div className="chip-row">
-                  {diffArtifacts.map((art, i) => (
-                    <button
-                      type="button"
-                      key={art.id}
-                      className={`btn btn-xs ${activeDiffId === art.id ? 'btn-primary' : 'btn-ghost'}`}
-                      onClick={() => setActiveDiffId(art.id)}
-                    >
-                      Diff #{i + 1} ({formatBytes(art.sizeBytes)})
-                    </button>
-                  ))}
-                </div>
-              )}
-              {activeDiff?.loading && <div className="empty-state">Loading unified diff</div>}
-              {activeDiff?.error && <div className="error-banner compact">{activeDiff.error}</div>}
-              {activeDiff?.text !== undefined && (
-                <DiffViewer
-                  diffText={activeDiff.text}
-                  artifactId={activeDiffId}
-                  onCopied={onCopied}
-                />
-              )}
-            </>
-          )}
-        </section>
-      )}
-
-      {tab === 'validation' && (
-        <section className="panel stack-sm">
-          {validationArtifacts.length === 0 ? (
-            <div className="empty-state">No validation_log artifact was recorded for this run.</div>
-          ) : (
-            <>
-              <div className="row-between wrap">
-                <div className="chip-row">
-                  {validationArtifacts.map((art, i) => (
-                    <button
-                      type="button"
-                      key={art.id}
-                      className={`btn btn-xs ${
-                        activeValidationId === art.id ? 'btn-primary' : 'btn-ghost'
-                      }`}
-                      onClick={() => setActiveValidationId(art.id)}
-                    >
-                      Validation #{i + 1} ({formatBytes(art.sizeBytes)})
-                    </button>
-                  ))}
-                </div>
-                <div className="row-actions">
-                  {activeValidation?.text && (
-                    <CopyButton
-                      text={activeValidation.text}
-                      label="Copy log"
-                      onCopied={onCopied}
-                    />
-                  )}
-                  {activeValidationId && (
-                    <a
-                      className="btn btn-ghost btn-xs"
-                      href={`/api/v1/artifacts/${encodeURIComponent(activeValidationId)}?download=1`}
-                    >
-                      Download log
-                    </a>
-                  )}
-                </div>
-              </div>
-              {activeValidation?.loading && (
-                <div className="empty-state">Loading validation log</div>
-              )}
-              {activeValidation?.error && (
-                <div className="error-banner compact">{activeValidation.error}</div>
-              )}
-              {activeValidation?.text !== undefined && (
-                <ValidationLogViewer logText={activeValidation.text} />
-              )}
-            </>
-          )}
-        </section>
-      )}
-
-      {tab === 'io' && (
-        <div className="stack-md">
-          <div className="two-col">
-            <section className="panel stack-xs">
-              <div className="panel-head">
-                <h3>Structured input</h3>
-                {run.inputJson && (
-                  <CopyButton
-                    text={prettyJSON(run.inputJson)}
-                    label="Copy input"
-                    onCopied={onCopied}
-                  />
-                )}
-              </div>
-              {run.inputJson ? (
-                <pre className="code-block mono">{prettyJSON(run.inputJson)}</pre>
-              ) : (
-                <div className="muted small">No structured input JSON recorded.</div>
-              )}
-            </section>
-
-            <section className="panel stack-xs">
-              <div className="panel-head">
-                <h3>Structured output</h3>
-                {run.outputJson && (
-                  <CopyButton
-                    text={prettyJSON(run.outputJson)}
-                    label="Copy output"
-                    onCopied={onCopied}
-                  />
-                )}
-              </div>
-              {run.outputJson ? (
-                <pre className="code-block mono">{prettyJSON(run.outputJson)}</pre>
-              ) : (
-                <div className="muted small">No structured output JSON recorded yet.</div>
-              )}
-            </section>
+      {/* Desktop 2-column split (Timeline left, Inspector right) */}
+      <div className="detail-split" data-mobile-tab={mobileTab}>
+        <section className="surface-panel detail-pane detail-timeline-pane">
+          <div className="panel-head">
+            <h2>Execution timeline</h2>
+            <span className="meta mono">{steps.length} steps</span>
           </div>
 
-          <section className="panel stack-sm">
-            <div className="panel-head">
-              <h3>Stored artifacts</h3>
-              <span className="muted small">{artifacts.length} zstd-compressed blob(s)</span>
+          {steps.length === 0 ? (
+            <p className="empty-copy">No execution steps recorded for this run yet.</p>
+          ) : (
+            <div className="stack-sm">
+              {steps.map((step) => (
+                <StepDisclosure
+                  key={step.id}
+                  step={step}
+                  modelVerifier={run.modelVerifier}
+                  blobState={step.rawBlobId ? artifactsCache[step.rawBlobId] : undefined}
+                  onLoadArtifact={loadArtifact}
+                  onCopied={onCopied}
+                />
+              ))}
             </div>
-            {artifacts.length === 0 ? (
-              <div className="empty-state">No artifacts attached to this run.</div>
-            ) : (
-              <div className="table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>ID</th>
-                      <th>Kind</th>
-                      <th>Content-Type</th>
-                      <th>Size</th>
-                      <th>Created</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {artifacts.map((art: ArtifactMeta) => (
-                      <tr key={art.id}>
-                        <td className="mono">{art.id}</td>
-                        <td>
-                          <span className="badge badge-cyan mono">{art.kind}</span>
-                        </td>
-                        <td className="mono">{art.contentType}</td>
-                        <td className="mono">{formatBytes(art.sizeBytes)}</td>
-                        <td className="muted">{formatTimestamp(art.createdAt)}</td>
-                        <td>
-                          <div className="row-actions">
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-xs"
-                              onClick={() => {
-                                setInspectedArtifactId(art.id);
-                                void loadArtifact(art.id);
-                              }}
-                            >
-                              Preview
-                            </button>
-                            <a
-                              className="btn btn-ghost btn-xs"
-                              href={`/api/v1/artifacts/${encodeURIComponent(art.id)}?download=1`}
-                            >
-                              Download
-                            </a>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+          )}
+        </section>
 
-            {inspectedArtifactId && artifactsCache[inspectedArtifactId] && (
+        <section className="surface-panel detail-pane detail-inspector-pane">
+          <div className="panel-head inspector-head">
+            <div className="segmented inspector-tabs" role="tablist" aria-label="Inspector pane">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'diff'}
+                aria-pressed={inspectorTab === 'diff'}
+                className="seg-btn"
+                onClick={() => selectInspectorTab('diff')}
+              >
+                Diff ({diffArtifacts.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'validation'}
+                aria-pressed={inspectorTab === 'validation'}
+                className="seg-btn"
+                onClick={() => selectInspectorTab('validation')}
+              >
+                Validation ({validationArtifacts.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'io'}
+                aria-pressed={inspectorTab === 'io'}
+                className="seg-btn"
+                onClick={() => selectInspectorTab('io')}
+              >
+                I/O ({artifacts.length})
+              </button>
+            </div>
+          </div>
+
+          {inspectorTab === 'diff' && (
+            <div className="stack-sm">
+              {diffArtifacts.length === 0 ? (
+                <p className="empty-copy">No git diff artifact was recorded for this run.</p>
+              ) : (
+                <>
+                  {diffArtifacts.length > 1 && (
+                    <div className="row">
+                      {diffArtifacts.map((art, i) => (
+                        <button
+                          type="button"
+                          key={art.id}
+                          className="btn sm"
+                          aria-pressed={activeDiffId === art.id}
+                          onClick={() => setActiveDiffId(art.id)}
+                        >
+                          Diff #{i + 1} ({formatBytes(art.sizeBytes)})
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {activeDiff?.loading && <p className="empty-copy">Loading unified diff.</p>}
+                  {activeDiff?.error && (
+                    <div className="callout callout-error">
+                      <span className="body-sm">{activeDiff.error}</span>
+                    </div>
+                  )}
+                  {activeDiff?.text !== undefined && (
+                    <DiffViewer
+                      diffText={activeDiff.text}
+                      artifactId={activeDiffId}
+                      onCopied={onCopied}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {inspectorTab === 'validation' && (
+            <div className="stack-sm">
+              {validationArtifacts.length === 0 ? (
+                <p className="empty-copy">No validation log artifact was recorded for this run.</p>
+              ) : (
+                <>
+                  <div className="spread">
+                    <div className="row">
+                      {validationArtifacts.length > 1 ? (
+                        validationArtifacts.map((art, i) => (
+                          <button
+                            type="button"
+                            key={art.id}
+                            className="btn sm"
+                            aria-pressed={activeValidationId === art.id}
+                            onClick={() => setActiveValidationId(art.id)}
+                          >
+                            Log #{i + 1} ({formatBytes(art.sizeBytes)})
+                          </button>
+                        ))
+                      ) : (
+                        <span className="meta mono">
+                          {formatBytes(validationArtifacts[0].sizeBytes)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="row row-tight">
+                      {activeValidation?.text && (
+                        <CopyButton
+                          text={activeValidation.text}
+                          label="Copy log"
+                          onCopied={onCopied}
+                        />
+                      )}
+                      {activeValidationId && (
+                        <a
+                          className="btn quiet sm"
+                          href={`/api/v1/artifacts/${encodeURIComponent(activeValidationId)}?download=1`}
+                        >
+                          <IconDownload size={13} className="icon-sm" />
+                          <span>Download</span>
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  {activeValidation?.loading && (
+                    <p className="empty-copy">Loading validation log.</p>
+                  )}
+                  {activeValidation?.error && (
+                    <div className="callout callout-error">
+                      <span className="body-sm">{activeValidation.error}</span>
+                    </div>
+                  )}
+                  {activeValidation?.text !== undefined && (
+                    <ValidationLogViewer logText={activeValidation.text} />
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {inspectorTab === 'io' && (
+            <div className="stack-md">
               <div className="stack-xs">
-                <div className="row-between">
-                  <span className="mono small">Artifact {inspectedArtifactId}</span>
-                  {artifactsCache[inspectedArtifactId].text && (
+                <div className="spread">
+                  <h3>Trigger input</h3>
+                  {run.inputJson && (
                     <CopyButton
-                      text={artifactsCache[inspectedArtifactId].text!}
-                      label="Copy artifact"
+                      text={prettyJSON(run.inputJson)}
+                      label="Copy input"
                       onCopied={onCopied}
                     />
                   )}
                 </div>
-                {artifactsCache[inspectedArtifactId].loading && (
-                  <div className="muted small">Decompressing artifact</div>
-                )}
-                {artifactsCache[inspectedArtifactId].error && (
-                  <div className="error-banner compact">
-                    {artifactsCache[inspectedArtifactId].error}
-                  </div>
-                )}
-                {artifactsCache[inspectedArtifactId].text !== undefined && (
-                  <pre className="code-block log-block mono">
-                    {artifactsCache[inspectedArtifactId].text}
-                  </pre>
+                {run.inputJson ? (
+                  <pre className="code-block">{prettyJSON(run.inputJson)}</pre>
+                ) : (
+                  <p className="meta">No structured input JSON recorded.</p>
                 )}
               </div>
-            )}
-          </section>
-        </div>
-      )}
+
+              <div className="stack-xs rule">
+                <div className="spread">
+                  <h3>Agent output</h3>
+                  {run.outputJson && (
+                    <CopyButton
+                      text={prettyJSON(run.outputJson)}
+                      label="Copy output"
+                      onCopied={onCopied}
+                    />
+                  )}
+                </div>
+                {run.outputJson ? (
+                  <pre className="code-block">{prettyJSON(run.outputJson)}</pre>
+                ) : (
+                  <p className="meta">No structured output JSON recorded yet.</p>
+                )}
+              </div>
+
+              <div className="stack-xs rule">
+                <div className="spread">
+                  <h3>Artifacts</h3>
+                  <span className="meta mono">{artifacts.length} stored</span>
+                </div>
+                {artifacts.length === 0 ? (
+                  <p className="meta">No artifacts attached to this run.</p>
+                ) : (
+                  <ul className="ruled-list">
+                    {artifacts.map((art: ArtifactMeta) => (
+                      <li key={art.id} className="ruled-row artifact-row">
+                        <div className="min-w-0">
+                          <div className="mono label-xs-strong truncate">{art.kind}</div>
+                          <div className="meta mono truncate">
+                            {art.id} · {art.contentType} · {formatBytes(art.sizeBytes)}
+                          </div>
+                        </div>
+                        <div className="row row-tight">
+                          <button
+                            type="button"
+                            className="btn quiet sm"
+                            onClick={() => {
+                              setInspectedArtifactId(art.id);
+                              void loadArtifact(art.id);
+                            }}
+                          >
+                            Preview
+                          </button>
+                          <a
+                            className="btn quiet sm"
+                            href={`/api/v1/artifacts/${encodeURIComponent(art.id)}?download=1`}
+                          >
+                            Download
+                          </a>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {inspectedArtifactId && artifactsCache[inspectedArtifactId] && (
+                  <div className="stack-xs mt-2">
+                    <div className="spread">
+                      <span className="meta mono">Preview: {inspectedArtifactId}</span>
+                      {artifactsCache[inspectedArtifactId].text && (
+                        <CopyButton
+                          text={artifactsCache[inspectedArtifactId].text!}
+                          label="Copy"
+                          onCopied={onCopied}
+                        />
+                      )}
+                    </div>
+                    {artifactsCache[inspectedArtifactId].loading && (
+                      <p className="meta">Loading artifact.</p>
+                    )}
+                    {artifactsCache[inspectedArtifactId].error && (
+                      <div className="callout callout-error">
+                        <span className="body-sm">
+                          {artifactsCache[inspectedArtifactId].error}
+                        </span>
+                      </div>
+                    )}
+                    {artifactsCache[inspectedArtifactId].text !== undefined && (
+                      <pre className="code-block log-scroll">
+                        {artifactsCache[inspectedArtifactId].text}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
     </div>
+  );
+}
+
+function StepDisclosure({
+  step,
+  modelVerifier,
+  blobState,
+  onLoadArtifact,
+  onCopied,
+}: {
+  step: RunStep;
+  modelVerifier?: string;
+  blobState?: LoadedArtifact;
+  onLoadArtifact: (id: string) => Promise<void>;
+  onCopied: (label: string) => void;
+}) {
+  const verifier = step.kind === 'verifier' ? parseVerifierPayload(step.payloadJson) : null;
+  const metaParts: string[] = [];
+  if (step.durationMs) metaParts.push(formatDurationMs(step.durationMs));
+  if (step.costUsd) metaParts.push(formatUSD(step.costUsd));
+
+  const detailMetaParts: string[] = [formatTimestamp(step.createdAt)];
+  if (step.model) detailMetaParts.push(step.model);
+  if (step.inputTokens) detailMetaParts.push(`${formatInt(step.inputTokens)} in`);
+  if (step.outputTokens) detailMetaParts.push(`${formatInt(step.outputTokens)} out`);
+  if (step.truncated) detailMetaParts.push('truncated');
+
+  return (
+    <details className="tool-card" open={step.kind === 'verifier'}>
+      <summary>
+        <span className="meta mono step-seq">#{step.seq}</span>
+        <span className="tool-title">{stepKindLabel(step.kind)}</span>
+        <span className="tool-summary truncate">{step.name || step.model || ''}</span>
+        {verifier && (
+          <span className={`status ${verifier.approved ? 'status-pass' : 'status-block'}`}>
+            {verifier.approved ? 'Approved' : 'Rejected'}
+          </span>
+        )}
+        <span className="tool-end">
+          {metaParts.length > 0 && <span className="meta mono step-meta-inline">{metaParts.join(' · ')}</span>}
+          <span className="tool-chevron">
+            <IconChevronDown size={14} className="icon-sm" />
+          </span>
+        </span>
+      </summary>
+
+      <div className="tool-body">
+        <div className="spread">
+          <span className="meta mono meta-pairs">
+            {detailMetaParts.map((part, idx) => (
+              <span key={idx}>{part}</span>
+            ))}
+          </span>
+          {step.payloadJson && (
+            <CopyButton text={prettyJSON(step.payloadJson)} label="Copy JSON" onCopied={onCopied} />
+          )}
+        </div>
+
+        {verifier ? (
+          <div className="verifier-block stack-xs">
+            <div className="spread">
+              <span className={`status ${verifier.approved ? 'status-pass' : 'status-block'}`}>
+                {verifier.approved ? 'Verifier approved' : 'Verifier rejected'}
+              </span>
+              {(step.model || modelVerifier) && (
+                <span className="meta mono">{step.model || modelVerifier}</span>
+              )}
+            </div>
+            {verifier.summary && <p className="body-sm">{verifier.summary}</p>}
+            {verifier.issues.length > 0 && (
+              <ul className="verifier-issues">
+                {verifier.issues.map((issue, idx) => (
+                  <li key={idx} className="body-sm">
+                    {issue}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {step.payloadJson && (
+              <details className="quiet-disclosure">
+                <summary>Raw verifier JSON</summary>
+                <pre className="code-block mt-1">{prettyJSON(step.payloadJson)}</pre>
+              </details>
+            )}
+          </div>
+        ) : (
+          step.payloadJson && <pre className="code-block">{prettyJSON(step.payloadJson)}</pre>
+        )}
+
+        {step.rawBlobId && (
+          <div className="stack-xs">
+            <div className="row">
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => void onLoadArtifact(step.rawBlobId!)}
+                disabled={blobState?.loading}
+              >
+                {blobState?.loading
+                  ? 'Loading raw artifact'
+                  : blobState?.text !== undefined
+                    ? 'Raw artifact loaded'
+                    : 'Load full raw artifact'}
+              </button>
+              <a
+                className="btn quiet sm"
+                href={`/api/v1/artifacts/${encodeURIComponent(step.rawBlobId)}?download=1`}
+              >
+                Download raw
+              </a>
+            </div>
+            {blobState?.error && (
+              <div className="callout callout-error">
+                <span className="body-sm">{blobState.error}</span>
+              </div>
+            )}
+            {blobState?.text !== undefined && (
+              <pre className="code-block log-scroll">{blobState.text}</pre>
+            )}
+          </div>
+        )}
+      </div>
+    </details>
   );
 }
 
 function ValidationLogViewer({ logText }: { logText: string }) {
   const lines = logText.replace(/\r\n/g, '\n').split('\n');
   return (
-    <div className="log-shell mono">
-      {lines.map((line, idx) => {
+    <div className="term-window">
+      <div className="term-bar">
+        <span className="term-dots" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+        </span>
+        <span>sandbox validation</span>
+        <span>{lines.length} lines</span>
+      </div>
+      <pre className="term-body" tabIndex={0} aria-label="Validation output">{lines.map((line, idx) => {
         const lower = line.toLowerCase();
-        let cls = 'log-line';
-        if (lower.includes('error') || lower.includes('failed') || lower.includes('exit code')) {
-          cls += ' log-line-err';
-        } else if (lower.includes('passed') || lower.includes('valid') || lower.startsWith('$ ')) {
-          cls += ' log-line-ok';
+        const hasZeroErrors = /errors:\s*0\b/.test(lower) && /invalid:\s*0\b/.test(lower);
+        const isErr =
+          !hasZeroErrors &&
+          (/\b(error|errors|failed|fatal)\b/.test(lower) || /exit code\s+[1-9]/.test(lower));
+        let cls = 'term-line';
+        if (isErr) {
+          cls += ' term-err';
+        } else if (lower.startsWith('$ ')) {
+          cls += ' term-prompt';
+        } else if (hasZeroErrors || lower.includes('passed') || lower.includes('valid')) {
+          cls += ' term-ok';
         }
         return (
-          <div key={idx} className={cls}>
-            <span className="log-ln">{idx + 1}</span>
-            <span className="log-text">{line || ' '}</span>
-          </div>
+          <span key={idx} className={cls}><span className="term-ln" aria-hidden="true" data-gutter={String(idx + 1)} /><span>{line || ' '}</span></span>
         );
-      })}
+      })}</pre>
     </div>
   );
 }

@@ -9,13 +9,25 @@ import {
   fetchRuns,
   type RunQuery,
 } from './api';
+import { ApiMcpModal } from './components/ApiMcpModal';
+import { phaseTone, StatusDot, type StatusTone } from './components/Badges';
+import {
+  IconMoon,
+  IconOverview,
+  IconPolicies,
+  IconRepos,
+  IconRuns,
+  IconSun,
+} from './components/Icons';
 import { OverviewView } from './components/OverviewView';
-import { PoliciesBrowserView } from './components/PoliciesBrowserView';
+import { PoliciesView } from './components/PoliciesView';
+import { RepositoriesView } from './components/RepositoriesView';
 import { RunDetailView } from './components/RunDetailView';
 import { RunsExplorerView } from './components/RunsExplorerView';
 import { ToastStack } from './components/ToastStack';
 import { TriggerRunModal } from './components/TriggerRunModal';
 import { useLiveEvents } from './hooks/useLiveEvents';
+import { useTheme } from './hooks/useTheme';
 import type {
   HealthResponse,
   OverviewStats,
@@ -33,7 +45,8 @@ type Route =
   | { view: 'overview' }
   | { view: 'runs' }
   | { view: 'run-detail'; runId: string }
-  | { view: 'policies' };
+  | { view: 'policies' }
+  | { view: 'repositories' };
 
 interface TriggerModalState {
   open: boolean;
@@ -50,7 +63,8 @@ function parseLocation(pathname: string): Route {
     const runId = decodeURIComponent(clean.slice('/runs/'.length));
     if (runId) return { view: 'run-detail', runId };
   }
-  if (clean === '/policies' || clean === '/repositories') return { view: 'policies' };
+  if (clean === '/policies') return { view: 'policies' };
+  if (clean === '/repositories') return { view: 'repositories' };
   return { view: 'overview' };
 }
 
@@ -67,6 +81,7 @@ function readInitialRunFilter(): RunQuery {
 }
 
 export function App() {
+  const { resolved: theme, toggleTheme } = useTheme();
   const [route, setRoute] = useState<Route>(() => parseLocation(window.location.pathname));
   const [health, setHealth] = useState<HealthResponse | null>(null);
 
@@ -98,6 +113,7 @@ export function App() {
     open: false,
     dryRun: true,
   });
+  const [apiModalOpen, setApiModalOpen] = useState(false);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeqRef = useRef(0);
@@ -135,6 +151,7 @@ export function App() {
   useEffect(() => {
     const onPopState = () => {
       setRoute(parseLocation(window.location.pathname));
+      setRunFilter(readInitialRunFilter());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -158,10 +175,7 @@ export function App() {
     }
     setOverviewError(null);
     try {
-      const [stats, recent] = await Promise.all([
-        fetchOverview(),
-        fetchRuns({ limit: 12 }),
-      ]);
+      const [stats, recent] = await Promise.all([fetchOverview(), fetchRuns({ limit: 12 })]);
       setOverview(stats);
       setRecentRuns(recent.items);
     } catch (err) {
@@ -227,6 +241,17 @@ export function App() {
     }
   }, []);
 
+  // Keep left rail policy summaries hydrated even when landing on another route.
+  useEffect(() => {
+    if (!overview && route.view !== 'overview') {
+      fetchOverview()
+        .then(setOverview)
+        .catch(() => {
+          // non-fatal rail hydration
+        });
+    }
+  }, [overview, route.view]);
+
   useEffect(() => {
     if (route.view === 'overview') {
       void loadOverview(overview !== null);
@@ -239,7 +264,7 @@ export function App() {
       } else {
         void loadDetail(route.runId, true);
       }
-    } else if (route.view === 'policies') {
+    } else if (route.view === 'policies' || route.view === 'repositories') {
       void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -275,6 +300,34 @@ export function App() {
     return Array.from(names).sort();
   }, [overview?.policies, policies, runs]);
 
+  const railPolicies = useMemo(() => {
+    const suspendedMap = new Map<string, boolean>();
+    for (const p of policies) suspendedMap.set(p.name, Boolean(p.spec.suspended));
+
+    const summaryMap = new Map<string, { lastPhase?: string; activeRuns: number }>();
+    for (const p of overview?.policies ?? []) {
+      summaryMap.set(p.policyName, { lastPhase: p.lastPhase, activeRuns: p.activeRuns });
+    }
+
+    return knownPolicies.map((name) => {
+      const sum = summaryMap.get(name);
+      const suspended = suspendedMap.get(name) ?? false;
+      let tone: StatusTone = 'neutral';
+      if (suspended) {
+        tone = 'neutral';
+      } else if (sum?.activeRuns && sum.activeRuns > 0) {
+        tone = 'accent';
+      } else if (sum?.lastPhase) {
+        tone = phaseTone(sum.lastPhase);
+      }
+      return {
+        name,
+        tone,
+        title: suspended ? 'Suspended' : sum?.lastPhase || 'Idle',
+      };
+    });
+  }, [knownPolicies, overview?.policies, policies]);
+
   const openRunDetail = useCallback(
     (runId: string) => {
       navigate(`/runs/${encodeURIComponent(runId)}`);
@@ -304,6 +357,13 @@ export function App() {
     },
     [policies.length, crLoading, loadPoliciesAndRepos],
   );
+
+  const openApiModal = useCallback(() => {
+    setApiModalOpen(true);
+    if (policies.length === 0 && !crLoading) {
+      void loadPoliciesAndRepos(false);
+    }
+  }, [policies.length, crLoading, loadPoliciesAndRepos]);
 
   const handleRunStarted = useCallback(
     (res: TriggerRunResponse) => {
@@ -342,135 +402,278 @@ export function App() {
     [route, runFilter, loadDetail, loadRuns, loadOverview, pushToast],
   );
 
+  const versionText = health?.version ? `v${health.version.replace(/^v/, '')}` : '';
+  const sseTone: StatusTone =
+    sse.status === 'live' ? 'pass' : sse.status === 'reconnecting' ? 'wait' : 'neutral';
+  const sseLabel =
+    sse.status === 'live'
+      ? 'SSE live'
+      : sse.status === 'reconnecting'
+        ? 'SSE reconnecting'
+        : 'SSE connecting';
+
+  const activeRunsCount = overview?.activeRuns ?? 0;
+
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-inner">
-          <div className="brand-group">
-            <button type="button" className="brand-btn" onClick={() => navigate('/')}>
-              <span className="brand-mark">f</span>
-              <span className="brand-name">faber</span>
-            </button>
-            <span className="badge badge-slate mono">
-              {health?.version ? `v${health.version.replace(/^v/, '')}` : 'control plane'}
+      <header className="band">
+        <div className="band-left">
+          <button type="button" className="brand" onClick={() => navigate('/')}>
+            <span className="mark" aria-hidden="true">
+              f
             </span>
-          </div>
+            <span>faber</span>
+          </button>
+          {versionText && <span className="band-version mono meta">{versionText}</span>}
+        </div>
 
-          <nav className="topnav" aria-label="Main navigation">
-            <button
-              type="button"
-              className={`nav-btn ${route.view === 'overview' ? 'active' : ''}`}
-              onClick={() => navigate('/')}
-            >
-              Overview
-            </button>
-            <button
-              type="button"
-              className={`nav-btn ${
-                route.view === 'runs' || route.view === 'run-detail' ? 'active' : ''
-              }`}
-              onClick={() => navigate('/runs')}
-            >
-              Runs
-            </button>
-            <button
-              type="button"
-              className={`nav-btn ${route.view === 'policies' ? 'active' : ''}`}
-              onClick={() => navigate('/policies')}
-            >
-              Policies &amp; Repos
-            </button>
-          </nav>
-
-          <div className="topbar-actions">
-            <button
-              type="button"
-              className="btn btn-primary btn-xs"
-              onClick={() => openTriggerModal({ dryRun: true })}
-            >
-              Run Policy
-            </button>
-            <div className="sse-indicator" title="Live Server-Sent Events stream">
-              <span
-                className={`sse-dot ${
-                  sse.status === 'live'
-                    ? 'sse-live'
-                    : sse.status === 'reconnecting'
-                      ? 'sse-warn'
-                      : 'sse-init'
-                }`}
-              />
-              <span className="mono xs">
-                SSE {sse.status}
-                {sse.eventCount > 0 ? ` (${sse.eventCount})` : ''}
-              </span>
-            </div>
-          </div>
+        <div className="band-actions">
+          <button type="button" className="btn quiet sm" onClick={openApiModal}>
+            <span className="label-desktop">API &amp; MCP</span>
+            <span className="label-phone">API</span>
+          </button>
+          <button
+            type="button"
+            className="btn primary sm"
+            onClick={() => openTriggerModal({ dryRun: true })}
+          >
+            <span className="label-desktop">Run policy</span>
+            <span className="label-phone">Run</span>
+          </button>
+          <button
+            type="button"
+            className="btn iconbtn theme-toggle"
+            onClick={toggleTheme}
+            aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          >
+            {theme === 'dark' ? <IconSun size={15} /> : <IconMoon size={15} />}
+          </button>
         </div>
       </header>
 
-      <main className="main-container">
-        {route.view === 'overview' && (
-          <OverviewView
-            overview={overview}
-            recentRuns={recentRuns}
-            loading={overviewLoading}
-            refreshing={overviewRefreshing}
-            error={overviewError}
-            onSelectRun={openRunDetail}
-            onFilterPolicy={filterByPolicy}
-            onTriggerPolicy={(policyName) => openTriggerModal({ policyName, dryRun: true })}
-            onNavigateRuns={() => navigate('/runs')}
-          />
-        )}
+      <div className="shell-body">
+        <aside className="rail" aria-label="Primary navigation">
+          <nav>
+            <button
+              type="button"
+              className="navitem"
+              aria-current={route.view === 'overview' ? 'page' : undefined}
+              onClick={() => navigate('/')}
+            >
+              <span className="navitem-label">
+                <IconOverview size={15} />
+                <span>Overview</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="navitem"
+              aria-current={
+                route.view === 'runs' || route.view === 'run-detail' ? 'page' : undefined
+              }
+              onClick={() => {
+                setRunFilter({});
+                navigate('/runs');
+              }}
+            >
+              <span className="navitem-label">
+                <IconRuns size={15} />
+                <span>Runs</span>
+              </span>
+              {activeRunsCount > 0 && <span className="count">{activeRunsCount}</span>}
+            </button>
+            <button
+              type="button"
+              className="navitem"
+              aria-current={route.view === 'policies' ? 'page' : undefined}
+              onClick={() => navigate('/policies')}
+            >
+              <span className="navitem-label">
+                <IconPolicies size={15} />
+                <span>Policies</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="navitem"
+              aria-current={route.view === 'repositories' ? 'page' : undefined}
+              onClick={() => navigate('/repositories')}
+            >
+              <span className="navitem-label">
+                <IconRepos size={15} />
+                <span>Repositories</span>
+              </span>
+            </button>
+          </nav>
 
-        {route.view === 'runs' && (
-          <RunsExplorerView
-            runs={runs}
-            knownPolicies={knownPolicies}
-            filter={runFilter}
-            loading={runsLoading}
-            refreshing={runsRefreshing}
-            error={runsError}
-            autoRefresh={autoRefresh}
-            onToggleAutoRefresh={() => setAutoRefresh((v) => !v)}
-            onChangeFilter={setRunFilter}
-            onResetFilter={() => setRunFilter({})}
-            onRefresh={() => void loadRuns(runFilter, runs.length > 0)}
-            onSelectRun={openRunDetail}
-            onCancelRun={handleCancelRun}
-          />
-        )}
+          {railPolicies.length > 0 && (
+            <section className="rail-section" aria-label="Pinned policies">
+              <div className="rail-heading">Policies</div>
+              {railPolicies.map((pol) => {
+                const isSelected = route.view === 'runs' && runFilter.policy === pol.name;
+                return (
+                  <button
+                    key={pol.name}
+                    type="button"
+                    className="navitem"
+                    aria-pressed={isSelected || undefined}
+                    onClick={() => filterByPolicy(pol.name)}
+                    title={`${pol.name} (${pol.title})`}
+                  >
+                    <span className="truncate">{pol.name}</span>
+                    <StatusDot tone={pol.tone} />
+                  </button>
+                );
+              })}
+            </section>
+          )}
 
-        {route.view === 'run-detail' && (
-          <RunDetailView
-            detail={runDetail}
-            loading={detailLoading}
-            refreshing={detailRefreshing}
-            error={detailError}
-            onBack={() => navigate('/runs')}
-            onRefresh={() => void loadDetail(route.runId, runDetail !== null)}
-            onCancelRun={handleCancelRun}
-            onCopied={handleCopied}
-          />
-        )}
+          <div className="rail-foot">
+            <div className="rail-status">
+              <StatusDot tone={sseTone} />
+              <span className="meta">
+                {sseLabel}
+                {sse.eventCount > 0 ? ` (${sse.eventCount})` : ''}
+              </span>
+            </div>
+            {versionText && <div className="meta mono">{versionText}</div>}
+          </div>
+        </aside>
 
-        {route.view === 'policies' && (
-          <PoliciesBrowserView
-            policies={policies}
-            repositories={repositories}
-            loading={crLoading}
-            refreshing={crRefreshing}
-            error={crError}
-            onFilterRunsByPolicy={filterByPolicy}
-            onTriggerPolicy={(policyName, namespace, dryRun) =>
-              openTriggerModal({ policyName, namespace, dryRun })
-            }
-            onRefresh={() => void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0)}
-            onCopied={handleCopied}
-          />
-        )}
-      </main>
+        <main
+          className={`main-pane ${
+            route.view === 'run-detail' || route.view === 'runs' ? 'main-pane-wide' : ''
+          }`}
+        >
+          <div className="main-inner">
+            {route.view === 'overview' && (
+              <OverviewView
+                overview={overview}
+                recentRuns={recentRuns}
+                loading={overviewLoading}
+                refreshing={overviewRefreshing}
+                error={overviewError}
+                onSelectRun={openRunDetail}
+                onFilterPolicy={filterByPolicy}
+                onTriggerPolicy={(policyName) => openTriggerModal({ policyName, dryRun: true })}
+                onNavigateRuns={() => {
+                  setRunFilter({});
+                  navigate('/runs');
+                }}
+                onNavigatePolicies={() => navigate('/policies')}
+              />
+            )}
+
+            {route.view === 'runs' && (
+              <RunsExplorerView
+                runs={runs}
+                knownPolicies={knownPolicies}
+                filter={runFilter}
+                loading={runsLoading}
+                refreshing={runsRefreshing}
+                error={runsError}
+                autoRefresh={autoRefresh}
+                onToggleAutoRefresh={() => setAutoRefresh((v) => !v)}
+                onChangeFilter={setRunFilter}
+                onResetFilter={() => {
+                  setRunFilter({});
+                  navigate('/runs');
+                }}
+                onRefresh={() => void loadRuns(runFilter, runs.length > 0)}
+                onSelectRun={openRunDetail}
+                onCancelRun={handleCancelRun}
+              />
+            )}
+
+            {route.view === 'run-detail' && (
+              <RunDetailView
+                detail={runDetail}
+                loading={detailLoading}
+                refreshing={detailRefreshing}
+                error={detailError}
+                onBack={() => navigate('/runs')}
+                onRefresh={() => void loadDetail(route.runId, runDetail !== null)}
+                onCancelRun={handleCancelRun}
+                onCopied={handleCopied}
+              />
+            )}
+
+            {route.view === 'policies' && (
+              <PoliciesView
+                policies={policies}
+                loading={crLoading}
+                refreshing={crRefreshing}
+                error={crError}
+                onFilterRunsByPolicy={filterByPolicy}
+                onTriggerPolicy={(policyName, namespace, dryRun) =>
+                  openTriggerModal({ policyName, namespace, dryRun })
+                }
+                onRefresh={() =>
+                  void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0)
+                }
+                onCopied={handleCopied}
+              />
+            )}
+
+            {route.view === 'repositories' && (
+              <RepositoriesView
+                repositories={repositories}
+                loading={crLoading}
+                refreshing={crRefreshing}
+                error={crError}
+                onRefresh={() =>
+                  void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0)
+                }
+                onCopied={handleCopied}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Mobile bottom tab bar */}
+      <nav className="phone-nav" aria-label="Mobile navigation">
+        <button
+          type="button"
+          className="phone-nav-item"
+          aria-current={route.view === 'overview' ? 'page' : undefined}
+          onClick={() => navigate('/')}
+        >
+          <IconOverview size={18} />
+          <span>Overview</span>
+        </button>
+        <button
+          type="button"
+          className="phone-nav-item"
+          aria-current={route.view === 'runs' || route.view === 'run-detail' ? 'page' : undefined}
+          onClick={() => {
+            setRunFilter({});
+            navigate('/runs');
+          }}
+        >
+          <IconRuns size={18} />
+          <span>Runs</span>
+        </button>
+        <button
+          type="button"
+          className="phone-nav-item"
+          aria-current={route.view === 'policies' ? 'page' : undefined}
+          onClick={() => navigate('/policies')}
+        >
+          <IconPolicies size={18} />
+          <span>Policies</span>
+        </button>
+        <button
+          type="button"
+          className="phone-nav-item"
+          aria-current={route.view === 'repositories' ? 'page' : undefined}
+          onClick={() => navigate('/repositories')}
+        >
+          <IconRepos size={18} />
+          <span>Repos</span>
+        </button>
+      </nav>
 
       <TriggerRunModal
         open={triggerModal.open}
@@ -481,6 +684,13 @@ export function App() {
         initialDryRun={triggerModal.dryRun}
         onClose={() => setTriggerModal((prev) => ({ ...prev, open: false }))}
         onStarted={handleRunStarted}
+      />
+
+      <ApiMcpModal
+        open={apiModalOpen}
+        policies={policies}
+        onClose={() => setApiModalOpen(false)}
+        onCopied={handleCopied}
       />
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />

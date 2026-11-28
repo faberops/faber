@@ -1,0 +1,320 @@
+import { useState } from 'react';
+import { formatRelativeTime, prettyJSON } from '../api';
+import type { PolicyView } from '../types';
+import { CopyButton } from './Badges';
+import { IconRefresh } from './Icons';
+import { PoliciesSkeleton } from './Skeletons';
+
+export function PoliciesView({
+  policies,
+  loading,
+  refreshing,
+  error,
+  onFilterRunsByPolicy,
+  onTriggerPolicy,
+  onRefresh,
+  onCopied,
+}: {
+  policies: PolicyView[];
+  loading: boolean;
+  refreshing: boolean;
+  error: string | null;
+  onFilterRunsByPolicy: (policyName: string) => void;
+  onTriggerPolicy: (policyName: string, namespace: string, dryRun: boolean) => void;
+  onRefresh: () => void;
+  onCopied: (label: string) => void;
+}) {
+  const [nsFilter, setNsFilter] = useState('');
+  const namespaces = Array.from(new Set(policies.map((p) => p.namespace))).sort();
+  const visible = nsFilter ? policies.filter((p) => p.namespace === nsFilter) : policies;
+
+  return (
+    <div className="page-stack">
+      <header className="page-head">
+        <div className="stack-xs">
+          <div className="row">
+            <h1>Policies</h1>
+            <span className="meta mono">{visible.length}</span>
+            {refreshing && <span className="meta">Syncing</span>}
+          </div>
+          <p className="page-sub">MaintenancePolicy definitions, triggers, budgets, and routes.</p>
+        </div>
+        <div className="row">
+          {namespaces.length > 1 && (
+            <select
+              className="compact-select"
+              aria-label="Filter by namespace"
+              value={nsFilter}
+              onChange={(e) => setNsFilter(e.target.value)}
+            >
+              <option value="">All namespaces</option>
+              {namespaces.map((ns) => (
+                <option key={ns} value={ns}>
+                  {ns}
+                </option>
+              ))}
+            </select>
+          )}
+          <button type="button" className="btn quiet sm" onClick={onRefresh}>
+            <IconRefresh size={13} className="icon-sm" />
+            <span>Refresh</span>
+          </button>
+        </div>
+      </header>
+
+      {error && (
+        <div className="callout callout-error">
+          <span className="body-sm">{error}</span>
+        </div>
+      )}
+
+      {loading && policies.length === 0 ? (
+        <PoliciesSkeleton />
+      ) : visible.length === 0 ? (
+        <div className="surface-panel">
+          <p className="empty-copy">No MaintenancePolicy resources found.</p>
+        </div>
+      ) : (
+        <div className="stack-md">
+          {visible.map((p) => {
+            const isTier1 = Boolean(p.spec.tools?.sandbox?.enabled);
+            return (
+              <article key={`${p.namespace}/${p.name}`} className="surface-panel stack-md">
+                <div className="spread">
+                  <div className="stack-xs min-w-0">
+                    <div className="row">
+                      <h2>{p.name}</h2>
+                      <span className={`status ${p.status.ready ? 'status-pass' : 'status-wait'}`}>
+                        {p.status.ready ? 'Ready' : 'Not ready'}
+                      </span>
+                      {p.spec.suspended && <span className="subtle-tag">Suspended</span>}
+                    </div>
+                    <div className="meta meta-pairs">
+                      <span className="mono">{p.namespace}</span>
+                      <span>{isTier1 ? 'Tier 1 sandbox' : 'Tier 0 read-only'}</span>
+                      {p.status.lastRunTime && (
+                        <span>Last run {formatRelativeTime(p.status.lastRunTime)}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="row row-snug">
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      onClick={() => onTriggerPolicy(p.name, p.namespace, false)}
+                    >
+                      Run
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => onTriggerPolicy(p.name, p.namespace, true)}
+                    >
+                      Dry run
+                    </button>
+                    <button
+                      type="button"
+                      className="btn quiet sm"
+                      onClick={() => onFilterRunsByPolicy(p.name)}
+                    >
+                      View runs
+                    </button>
+                  </div>
+                </div>
+
+                <dl className="meta-rows">
+                  <div className="meta-row">
+                    <dt>Repository</dt>
+                    <dd className="mono">{p.spec.repositoryRef.name}</dd>
+                  </div>
+
+                  <div className="meta-row">
+                    <dt>Models</dt>
+                    <dd className="meta-pairs mono">
+                      <span>{p.spec.model.primary}</span>
+                      {p.spec.model.fallback && (
+                        <span className="meta">fallback {p.spec.model.fallback}</span>
+                      )}
+                      {p.spec.model.verifier && (
+                        <span className="meta">verifier {p.spec.model.verifier}</span>
+                      )}
+                    </dd>
+                  </div>
+
+                  <div className="meta-row">
+                    <dt>Triggers</dt>
+                    <dd>
+                      {!p.spec.triggers || p.spec.triggers.length === 0 ? (
+                        <span className="meta">Manual, sync API, or MCP only</span>
+                      ) : (
+                        <div className="stack-xs mono body-xs">
+                          {p.spec.triggers.map((t, i) => (
+                            <div key={t.name || i}>
+                              {t.cron && (
+                                <span>
+                                  cron {t.cron.schedule}
+                                  {t.cron.timeZone ? ` (${t.cron.timeZone})` : ''} ·{' '}
+                                  {t.cron.concurrencyPolicy ?? 'Forbid'}
+                                </span>
+                              )}
+                              {t.webhook && (
+                                <span>
+                                  {t.webhook.cloudEvent ? 'cloudevent' : 'webhook'} /webhooks
+                                  {t.webhook.path}
+                                  {t.webhook.match ? ` when ${t.webhook.match}` : ''}
+                                </span>
+                              )}
+                              {t.kubernetes && (
+                                <span>
+                                  k8s {t.kubernetes.apiVersion} {t.kubernetes.kind}
+                                  {t.kubernetes.match ? ` when ${t.kubernetes.match}` : ''}
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {p.spec.policy?.dedupeKey && (
+                        <div className="meta mono mt-1">dedupeKey: {p.spec.policy.dedupeKey}</div>
+                      )}
+                    </dd>
+                  </div>
+
+                  <div className="meta-row">
+                    <dt>Sandbox &amp; budgets</dt>
+                    <dd className="meta-pairs mono">
+                      {isTier1 && (
+                        <span>
+                          template {p.spec.tools?.sandbox?.templateRef?.name ?? 'repo default'}
+                        </span>
+                      )}
+                      <span>
+                        maxCost {p.spec.limits?.maxCostUsd ? `$${p.spec.limits.maxCostUsd}` : 'default'}
+                      </span>
+                      <span>maxSteps {p.spec.limits?.maxSteps ?? 20}</span>
+                      <span>timeout {p.spec.limits?.timeout ?? 'default'}</span>
+                      <span>maxConcurrent {p.spec.policy?.maxConcurrent ?? 1}</span>
+                      {p.spec.policy?.cooldown && <span>cooldown {p.spec.policy.cooldown}</span>}
+                      {p.spec.policy?.settleWindow && (
+                        <span>settle {p.spec.policy.settleWindow}</span>
+                      )}
+                    </dd>
+                  </div>
+
+                  {p.spec.diffPolicy && (
+                    <div className="meta-row">
+                      <dt>Diff guardrails</dt>
+                      <dd className="stack-xs">
+                        {(p.spec.diffPolicy.allowPaths ?? []).length > 0 && (
+                          <div className="mono body-xs">
+                            <span className="meta">allow </span>
+                            {p.spec.diffPolicy.allowPaths!.join(', ')}
+                          </div>
+                        )}
+                        {(p.spec.diffPolicy.denyPaths ?? []).length > 0 && (
+                          <div className="mono body-xs">
+                            <span className="meta">deny </span>
+                            {p.spec.diffPolicy.denyPaths!.join(', ')}
+                          </div>
+                        )}
+                        <div className="meta mono meta-pairs">
+                          <span>
+                            maxFiles {p.spec.diffPolicy.maxChangedFiles ?? 'repo default'}
+                          </span>
+                          <span>
+                            maxLines {p.spec.diffPolicy.maxChangedLines ?? 'repo default'}
+                          </span>
+                          <span>
+                            validation {p.spec.diffPolicy.requireValidation === false ? 'optional' : 'required'}
+                          </span>
+                        </div>
+                      </dd>
+                    </div>
+                  )}
+
+                  <div className="meta-row">
+                    <dt>Tools &amp; routes</dt>
+                    <dd className="stack-xs">
+                      <div className="meta-pairs mono body-xs">
+                        {(p.spec.tools?.mcp ?? []).map((m) => (
+                          <span key={m.name}>
+                            mcp:{m.name} ({m.allowTools?.join(', ') || 'all'})
+                          </span>
+                        ))}
+                        {(p.spec.tools?.kubernetes ?? []).map((k, i) => (
+                          <span key={i}>k8s:{k.resources.join(', ')}</span>
+                        ))}
+                        {(p.spec.tools?.mcp ?? []).length === 0 &&
+                          (p.spec.tools?.kubernetes ?? []).length === 0 &&
+                          !isTier1 && <span className="meta">None</span>}
+                      </div>
+                      {(p.spec.routes ?? []).length > 0 && (
+                        <div className="stack-xs">
+                          {p.spec.routes!.map((r) => (
+                            <div key={r.name} className="meta mono">
+                              {r.name}: {r.when} -&gt; {r.action}
+                              {r.draft ? ' (draft)' : ''}
+                              {r.labels && r.labels.length > 0
+                                ? ` [${r.labels.join(', ')}]`
+                                : ''}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </dd>
+                  </div>
+                </dl>
+
+                <details className="quiet-disclosure">
+                  <summary>System prompt and schemas</summary>
+                  <div className="disclosure-body stack-md">
+                    <div className="stack-xs">
+                      <div className="spread">
+                        <span className="eyebrow">System prompt</span>
+                        <CopyButton
+                          text={p.spec.systemPrompt}
+                          label="Copy prompt"
+                          onCopied={onCopied}
+                        />
+                      </div>
+                      <pre className="code-block">{p.spec.systemPrompt}</pre>
+                    </div>
+
+                    {p.spec.inputSchema !== undefined && (
+                      <div className="stack-xs">
+                        <div className="spread">
+                          <span className="eyebrow">Input JSON Schema</span>
+                          <CopyButton
+                            text={prettyJSON(p.spec.inputSchema)}
+                            label="Copy schema"
+                            onCopied={onCopied}
+                          />
+                        </div>
+                        <pre className="code-block">{prettyJSON(p.spec.inputSchema)}</pre>
+                      </div>
+                    )}
+
+                    {p.spec.outputSchema !== undefined && (
+                      <div className="stack-xs">
+                        <div className="spread">
+                          <span className="eyebrow">Output JSON Schema</span>
+                          <CopyButton
+                            text={prettyJSON(p.spec.outputSchema)}
+                            label="Copy schema"
+                            onCopied={onCopied}
+                          />
+                        </div>
+                        <pre className="code-block">{prettyJSON(p.spec.outputSchema)}</pre>
+                      </div>
+                    )}
+                  </div>
+                </details>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
