@@ -209,6 +209,16 @@ type ExecutionPolicy struct {
 	// +kubebuilder:default="6h"
 	// +optional
 	CircuitOpenCooldown *metav1.Duration `json:"circuitOpenCooldown,omitempty"`
+
+	// RespondToPRFeedback enables automatic bounded follow-up runs when open agent PRs
+	// receive CHANGES_REQUESTED reviews or actionable inline review comments.
+	// +optional
+	RespondToPRFeedback bool `json:"respondToPRFeedback,omitempty"`
+
+	// CloseStalePRs closes an existing open agent PR with an explanatory comment
+	// when a subsequent non-dry run for the same dedupe key finishes as noop with zero diff.
+	// +optional
+	CloseStalePRs bool `json:"closeStalePRs,omitempty"`
 }
 
 // RunLimits defines external hard caps enforced by internal/engine/governor.

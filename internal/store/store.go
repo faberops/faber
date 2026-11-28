@@ -77,6 +77,8 @@ const (
 	StepKindVerifier StepKind = "verifier"
 	// StepKindApproval represents a human-in-the-loop approval transition (v0.3).
 	StepKindApproval StepKind = "approval"
+	// StepKindPRFeedback represents GitHub PR review feedback ingested for a run (v0.4).
+	StepKindPRFeedback StepKind = "pr_feedback"
 )
 
 // ArtifactKind identifies the kind of compressed blob recorded in artifacts.

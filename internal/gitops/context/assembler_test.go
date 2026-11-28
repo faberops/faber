@@ -140,3 +140,124 @@ func TestAssemblerMissingConfigMapKeyErrors(t *testing.T) {
 		t.Fatalf("expected missing key error, got %v", err)
 	}
 }
+
+func TestAssemblerFormatsPRReviewFeedback(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "ctx-feedback.db")})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	repo := &faberv1alpha1.GitOpsRepository{
+		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+		Spec: faberv1alpha1.GitOpsRepositorySpec{
+			GitHub:  faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
+			Context: &faberv1alpha1.RepoContextConfig{Inline: "Always preserve permanent silences."},
+		},
+	}
+	policy := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
+		Spec:       faberv1alpha1.MaintenancePolicySpec{SystemPrompt: "Fix review findings."},
+	}
+
+	// 1. Direct pr_feedback trigger input.
+	run := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene-pr42-abc", Namespace: "faber"},
+		Spec: faberv1alpha1.RemediationRunSpec{
+			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+			TriggerSource: faberv1alpha1.TriggerSourcePRFeedback,
+			DedupeKey:     "observability/silences",
+			Input: &apiextensionsv1.JSON{Raw: []byte(`{
+				"prNumber": 42,
+				"branch": "agent/ops-hygiene/observability-silences",
+				"headCommitSha": "abc1234",
+				"reviewFeedback": [
+					{
+						"reviewId": 501,
+						"author": "kritika[bot]",
+						"state": "CHANGES_REQUESTED",
+						"path": "kubernetes/apps/observability/silences.yaml",
+						"line": 42,
+						"body": "Keep permanent silence entry intact.",
+						"submittedAt": "2026-11-28T18:10:00Z"
+					}
+				]
+			}`)},
+		},
+	}
+
+	asm := &Assembler{Store: st}
+	assembled, err := asm.Assemble(ctx, AssembleRequest{Repository: repo, Policy: policy, Run: run})
+	if err != nil {
+		t.Fatalf("Assemble direct pr_feedback: %v", err)
+	}
+	if strings.Contains(assembled.RepoStandards, "kritika") {
+		t.Fatal("dynamic PR review feedback must not pollute Layer 1 RepoStandards")
+	}
+	for _, want := range []string{
+		"## Pull Request Review Feedback",
+		"PR #42",
+		"branch agent/ops-hygiene/observability-silences",
+		"commit abc1234",
+		"[CHANGES_REQUESTED] review=501 by kritika[bot] at kubernetes/apps/observability/silences.yaml:42",
+		"Keep permanent silence entry intact.",
+	} {
+		if !strings.Contains(assembled.UserMessage, want) {
+			t.Errorf("UserMessage missing %q:\n%s", want, assembled.UserMessage)
+		}
+	}
+
+	// 2. Fallback from Layer 3 history open PR step when input does not include reviewFeedback.
+	finished := time.Date(2026, 11, 28, 18, 0, 0, 0, time.UTC)
+	if err := st.CreateRun(ctx, &store.Run{
+		ID:         "open-pr-run-1",
+		Namespace:  "faber",
+		Name:       "open-pr-run-1",
+		PolicyName: "ops-hygiene",
+		RepoName:   "home-ops",
+		DedupeKey:  "observability/silences",
+		Phase:      "Succeeded",
+		PRNumber:   42,
+		PRState:    "open",
+		FinishedAt: &finished,
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := st.AppendStep(ctx, &store.RunStep{
+		RunID: "open-pr-run-1",
+		Kind:  store.StepKindPRFeedback,
+		Name:  "pr_feedback_#42",
+		PayloadJSON: `{
+			"prNumber": 42,
+			"branch": "agent/ops-hygiene/observability-silences",
+			"headCommitSha": "def5678",
+			"reviewFeedback": [
+				{"reviewId": 777, "author": "janpuc", "state": "CHANGES_REQUESTED", "body": "Add expiry comment."}
+			]
+		}`,
+	}); err != nil {
+		t.Fatalf("AppendStep: %v", err)
+	}
+
+	cronRun := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene-cron-next", Namespace: "faber"},
+		Spec: faberv1alpha1.RemediationRunSpec{
+			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+			TriggerSource: "cron",
+			DedupeKey:     "observability/silences",
+			Input:         &apiextensionsv1.JSON{Raw: []byte(`{"scope":"silences"}`)},
+		},
+	}
+	assembledHist, err := asm.Assemble(ctx, AssembleRequest{Repository: repo, Policy: policy, Run: cronRun})
+	if err != nil {
+		t.Fatalf("Assemble history feedback: %v", err)
+	}
+	if !strings.Contains(assembledHist.UserMessage, "review=777 by janpuc") || !strings.Contains(assembledHist.UserMessage, "Add expiry comment.") {
+		t.Errorf("UserMessage missing historical PR review feedback:\n%s", assembledHist.UserMessage)
+	}
+}

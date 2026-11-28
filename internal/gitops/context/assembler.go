@@ -74,7 +74,12 @@ func (a *Assembler) Assemble(ctx context.Context, req AssembleRequest) (*Assembl
 		}
 	}
 
-	userMsg := buildUserMessage(req, history)
+	prFeedback := extractPRFeedbackFromInput(req.Run)
+	if prFeedback == nil && a.Store != nil && len(history) > 0 {
+		prFeedback = a.loadPRFeedbackFromHistory(ctx, history)
+	}
+
+	userMsg := buildUserMessage(req, history, prFeedback)
 	return &AssembledContext{
 		RepoStandards: standards,
 		SystemPrompt:  strings.TrimSpace(req.Policy.Spec.SystemPrompt),
@@ -114,7 +119,77 @@ func (a *Assembler) loadRepoStandards(ctx context.Context, repo *faberv1alpha1.G
 	return strings.Join(parts, "\n\n"), nil
 }
 
-func buildUserMessage(req AssembleRequest, history []store.RunHistoryRecord) string {
+type prFeedbackItem struct {
+	ReviewID      int64     `json:"reviewId"`
+	CommentID     int64     `json:"commentId,omitempty"`
+	Author        string    `json:"author,omitempty"`
+	State         string    `json:"state,omitempty"`
+	Path          string    `json:"path,omitempty"`
+	Line          int       `json:"line,omitempty"`
+	Body          string    `json:"body"`
+	SubmittedAt   time.Time `json:"submittedAt,omitempty"`
+	HeadCommitSHA string    `json:"headCommitSha,omitempty"`
+}
+
+type prFeedbackContext struct {
+	PRNumber       int              `json:"prNumber"`
+	PRURL          string           `json:"prUrl,omitempty"`
+	Branch         string           `json:"branch,omitempty"`
+	HeadCommitSHA  string           `json:"headCommitSha,omitempty"`
+	ReviewFeedback []prFeedbackItem `json:"reviewFeedback"`
+}
+
+func extractPRFeedbackFromInput(run *faberv1alpha1.RemediationRun) *prFeedbackContext {
+	if run == nil || run.Spec.Input == nil || len(run.Spec.Input.Raw) == 0 {
+		return nil
+	}
+	var parsed prFeedbackContext
+	if err := json.Unmarshal(run.Spec.Input.Raw, &parsed); err != nil {
+		return nil
+	}
+	if len(parsed.ReviewFeedback) == 0 && !strings.EqualFold(strings.TrimSpace(run.Spec.TriggerSource), faberv1alpha1.TriggerSourcePRFeedback) {
+		return nil
+	}
+	if len(parsed.ReviewFeedback) == 0 && parsed.PRNumber <= 0 && strings.TrimSpace(parsed.Branch) == "" {
+		return nil
+	}
+	return &parsed
+}
+
+func (a *Assembler) loadPRFeedbackFromHistory(ctx context.Context, history []store.RunHistoryRecord) *prFeedbackContext {
+	stepStore, ok := a.Store.(store.StepStore)
+	if !ok {
+		return nil
+	}
+	for _, rec := range history {
+		if rec.PRState != string(faberv1alpha1.PullRequestStateOpen) || rec.RunID == "" {
+			continue
+		}
+		steps, err := stepStore.ListSteps(ctx, rec.RunID)
+		if err != nil {
+			continue
+		}
+		for i := len(steps) - 1; i >= 0; i-- {
+			stp := steps[i]
+			if stp.Kind != store.StepKindPRFeedback || strings.TrimSpace(stp.PayloadJSON) == "" {
+				continue
+			}
+			var parsed prFeedbackContext
+			if err := json.Unmarshal([]byte(stp.PayloadJSON), &parsed); err != nil {
+				continue
+			}
+			if len(parsed.ReviewFeedback) > 0 {
+				if parsed.PRNumber <= 0 {
+					parsed.PRNumber = rec.PRNumber
+				}
+				return &parsed
+			}
+		}
+	}
+	return nil
+}
+
+func buildUserMessage(req AssembleRequest, history []store.RunHistoryRecord, prFeedback *prFeedbackContext) string {
 	var b strings.Builder
 	b.WriteString("## Run Metadata\n")
 	fmt.Fprintf(&b, "- Policy: %s\n", req.Policy.Name)
@@ -144,6 +219,10 @@ func buildUserMessage(req AssembleRequest, history []store.RunHistoryRecord) str
 		b.WriteString("{}")
 	}
 	b.WriteString("\n")
+
+	if prFeedback != nil {
+		writePRFeedbackSection(&b, prFeedback)
+	}
 
 	if len(req.RepoSnippets) > 0 {
 		b.WriteString("\n## Repository Context Snippets\n")
@@ -183,6 +262,69 @@ func buildUserMessage(req AssembleRequest, history []store.RunHistoryRecord) str
 	}
 
 	return b.String()
+}
+
+func writePRFeedbackSection(b *strings.Builder, fb *prFeedbackContext) {
+	b.WriteString("\n## Pull Request Review Feedback\n")
+	var metaParts []string
+	if fb.PRNumber > 0 {
+		metaParts = append(metaParts, fmt.Sprintf("PR #%d", fb.PRNumber))
+	}
+	if branch := strings.TrimSpace(fb.Branch); branch != "" {
+		metaParts = append(metaParts, fmt.Sprintf("branch %s", branch))
+	}
+	if sha := strings.TrimSpace(fb.HeadCommitSHA); sha != "" {
+		metaParts = append(metaParts, fmt.Sprintf("commit %s", sha))
+	}
+	if len(metaParts) > 0 {
+		fmt.Fprintf(b, "Address each review finding on the existing pull request (%s) without regressing prior validated changes.\n", strings.Join(metaParts, ", "))
+	} else {
+		b.WriteString("Address each review finding on the existing pull request branch without regressing prior validated changes.\n")
+	}
+
+	for _, item := range fb.ReviewFeedback {
+		state := strings.ToUpper(strings.TrimSpace(item.State))
+		if state == "" {
+			state = "COMMENTED"
+		}
+		fmt.Fprintf(b, "- [%s]", state)
+		if item.ReviewID > 0 {
+			fmt.Fprintf(b, " review=%d", item.ReviewID)
+		}
+		if author := strings.TrimSpace(item.Author); author != "" {
+			fmt.Fprintf(b, " by %s", author)
+		}
+		if path := strings.TrimSpace(item.Path); path != "" {
+			if item.Line > 0 {
+				fmt.Fprintf(b, " at %s:%d", path, item.Line)
+			} else {
+				fmt.Fprintf(b, " at %s", path)
+			}
+		}
+		if !item.SubmittedAt.IsZero() {
+			fmt.Fprintf(b, " (%s)", item.SubmittedAt.UTC().Format(time.RFC3339))
+		}
+		body := collapseFeedbackWhitespace(item.Body)
+		if body != "" {
+			fmt.Fprintf(b, ": %s", body)
+		}
+		b.WriteString("\n")
+	}
+}
+
+func collapseFeedbackWhitespace(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
+	cleaned := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if s := strings.TrimSpace(line); s != "" {
+			cleaned = append(cleaned, s)
+		}
+	}
+	return strings.Join(cleaned, " | ")
 }
 
 func defaultBranch(branch string) string {

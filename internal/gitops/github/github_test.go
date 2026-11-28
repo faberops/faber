@@ -643,3 +643,239 @@ func checkPRMetric(t *testing.T, mfs []*dto.MetricFamily, policyName, action, ve
 	}
 	t.Fatalf("missing faber_prs_total{%s,%s,%s}", policyName, action, verified)
 }
+
+func TestListPullRequestReviewsAndReviewComments(t *testing.T) {
+	ctx := context.Background()
+	_, pemBytes := generateTestRSAKey(t, false)
+
+	writeJSON := func(w http.ResponseWriter, v any) {
+		if err := json.NewEncoder(w).Encode(v); err != nil {
+			t.Errorf("encode json: %v", err)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/janpuc/home-ops/pulls/42/reviews":
+			writeJSON(w, []map[string]any{
+				{
+					"id":           100,
+					"user":         map[string]any{"login": "kritika[bot]"},
+					"state":        "CHANGES_REQUESTED",
+					"body":         "Old commit finding.",
+					"submitted_at": "2026-11-28T17:00:00Z",
+					"commit_id":    "sha-old",
+				},
+				{
+					"id":           101,
+					"user":         map[string]any{"login": "kritika[bot]"},
+					"state":        "CHANGES_REQUESTED",
+					"body":         "Please preserve permanent alert silences.",
+					"submitted_at": "2026-11-28T18:00:00Z",
+					"commit_id":    "sha-head",
+				},
+				{
+					"id":           102,
+					"user":         map[string]any{"login": "janpuc"},
+					"state":        "APPROVED",
+					"body":         "Looks good to me.",
+					"submitted_at": "2026-11-28T18:05:00Z",
+					"commit_id":    "sha-head",
+				},
+				{
+					"id":           103,
+					"user":         map[string]any{"login": "reviewer-a"},
+					"state":        "CHANGES_REQUESTED",
+					"body":         "Temporary concern.",
+					"submitted_at": "2026-11-28T18:01:00Z",
+					"commit_id":    "sha-head",
+				},
+				{
+					"id":           104,
+					"user":         map[string]any{"login": "reviewer-a"},
+					"state":        "APPROVED",
+					"body":         "Resolved after checking.",
+					"submitted_at": "2026-11-28T18:06:00Z",
+					"commit_id":    "sha-head",
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/janpuc/home-ops/pulls/42/comments":
+			writeJSON(w, []map[string]any{
+				{
+					"id":                     201,
+					"pull_request_review_id": 101,
+					"user":                   map[string]any{"login": "kritika[bot]"},
+					"path":                   "kubernetes/apps/observability/silences.yaml",
+					"line":                   42,
+					"body":                   "Do not drop silence tagged permanent.",
+					"commit_id":              "sha-head",
+					"created_at":             "2026-11-28T18:00:02Z",
+				},
+				{
+					"id":                     202,
+					"pull_request_review_id": 102,
+					"user":                   map[string]any{"login": "janpuc"},
+					"path":                   "kubernetes/apps/observability/silences.yaml",
+					"original_line":          10,
+					"body":                   "Nice cleanup!",
+					"original_commit_id":     "sha-head",
+					"created_at":             "2026-11-28T18:05:01Z",
+				},
+				{
+					"id":                     203,
+					"pull_request_review_id": 0,
+					"user":                   map[string]any{"login": "human-dev"},
+					"path":                   "kubernetes/apps/observability/kustomization.yaml",
+					"original_line":          7,
+					"body":                   "Keep resources sorted alphabetically.",
+					"commit_id":              "sha-head",
+					"created_at":             "2026-11-28T18:07:00Z",
+				},
+			})
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := github.NewClient(github.ClientConfig{
+		AppID:          12345,
+		InstallationID: 999,
+		PrivateKeyPEM:  pemBytes,
+		APIBaseURL:     srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	reviews, err := client.ListPullRequestReviews(ctx, "tok", "janpuc", "home-ops", 42)
+	if err != nil {
+		t.Fatalf("ListPullRequestReviews: %v", err)
+	}
+	if len(reviews) != 5 {
+		t.Fatalf("len(reviews) = %d, want 5", len(reviews))
+	}
+	if reviews[1].ReviewID != 101 || reviews[1].Author != "kritika[bot]" || reviews[1].State != "CHANGES_REQUESTED" || reviews[1].HeadCommitSHA != "sha-head" {
+		t.Fatalf("unexpected review[1]: %+v", reviews[1])
+	}
+
+	comments, err := client.ListPullRequestReviewComments(ctx, "tok", "janpuc", "home-ops", 42)
+	if err != nil {
+		t.Fatalf("ListPullRequestReviewComments: %v", err)
+	}
+	if len(comments) != 3 {
+		t.Fatalf("len(comments) = %d, want 3", len(comments))
+	}
+	if comments[0].ReviewID != 101 || comments[0].CommentID != 201 || comments[0].Path != "kubernetes/apps/observability/silences.yaml" || comments[0].Line != 42 {
+		t.Fatalf("unexpected comment[0]: %+v", comments[0])
+	}
+	if comments[2].ReviewID != 203 || comments[2].Line != 7 || comments[2].State != "COMMENTED" {
+		t.Fatalf("unexpected comment[2]: %+v", comments[2])
+	}
+
+	actionable := github.SelectActionableFeedback(reviews, comments, "sha-head")
+	// Expected: review 101 (CHANGES_REQUESTED), inline comment 201 (inherits CHANGES_REQUESTED),
+	// and standalone inline comment 203 (COMMENTED).
+	// Excluded: review 100 (old sha), review 102 & comment 202 (APPROVED), review 103 (superseded by 104 APPROVED).
+	if len(actionable) != 3 {
+		t.Fatalf("len(actionable) = %d, want 3: %+v", len(actionable), actionable)
+	}
+	if actionable[0].ReviewID != 101 || actionable[0].CommentID != 0 || actionable[0].State != "CHANGES_REQUESTED" {
+		t.Fatalf("unexpected actionable[0]: %+v", actionable[0])
+	}
+	if actionable[1].ReviewID != 101 || actionable[1].CommentID != 201 || actionable[1].State != "CHANGES_REQUESTED" || actionable[1].Line != 42 {
+		t.Fatalf("unexpected actionable[1]: %+v", actionable[1])
+	}
+	if actionable[2].CommentID != 203 || actionable[2].State != "COMMENTED" || actionable[2].Path != "kubernetes/apps/observability/kustomization.yaml" {
+		t.Fatalf("unexpected actionable[2]: %+v", actionable[2])
+	}
+}
+
+func TestClosePullRequestWithComment(t *testing.T) {
+	ctx := context.Background()
+	_, pemBytes := generateTestRSAKey(t, false)
+
+	var (
+		mu             sync.Mutex
+		tokenExchanges int
+		postedComments []string
+		patchedStates  []string
+	)
+	writeJSON := func(w http.ResponseWriter, v any) {
+		if err := json.NewEncoder(w).Encode(v); err != nil {
+			t.Errorf("encode json: %v", err)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/999/access_tokens":
+			tokenExchanges++
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]any{
+				"token":      "ghs_close_token",
+				"expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/janpuc/home-ops/issues/55/comments":
+			var body struct {
+				Body string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			postedComments = append(postedComments, body.Body)
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]any{"id": 1, "body": body.Body})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/janpuc/home-ops/pulls/55":
+			var body struct {
+				State string `json:"state"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			patchedStates = append(patchedStates, body.State)
+			writeJSON(w, map[string]any{"number": 55, "state": body.State})
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := github.NewClient(github.ClientConfig{
+		AppID:          12345,
+		InstallationID: 999,
+		PrivateKeyPEM:  pemBytes,
+		APIBaseURL:     srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	const note = "Closing stale PR: follow-up run confirmed no changes are needed."
+	if err := client.ClosePullRequestWithComment(ctx, "", "janpuc", "home-ops", 55, note); err != nil {
+		t.Fatalf("ClosePullRequestWithComment: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if tokenExchanges != 1 {
+		t.Fatalf("tokenExchanges = %d, want 1", tokenExchanges)
+	}
+	if len(postedComments) != 1 || postedComments[0] != note {
+		t.Fatalf("postedComments = %v, want [%q]", postedComments, note)
+	}
+	if len(patchedStates) != 1 || patchedStates[0] != "closed" {
+		t.Fatalf("patchedStates = %v, want [closed]", patchedStates)
+	}
+}

@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/engine/sandbox"
@@ -19,7 +21,22 @@ import (
 const (
 	defaultBranchPrefix = "agent/"
 	defaultBaseBranch   = "main"
+	reviewPageSize      = 100
+	maxReviewPages      = 5
 )
+
+// PRReviewFeedback represents a normalized GitHub pull request review or inline review comment.
+type PRReviewFeedback struct {
+	ReviewID      int64     `json:"reviewId"`
+	CommentID     int64     `json:"commentId,omitempty"`
+	Author        string    `json:"author,omitempty"`
+	State         string    `json:"state,omitempty"`
+	Path          string    `json:"path,omitempty"`
+	Line          int       `json:"line,omitempty"`
+	Body          string    `json:"body"`
+	SubmittedAt   time.Time `json:"submittedAt,omitempty"`
+	HeadCommitSHA string    `json:"headCommitSha,omitempty"`
+}
 
 // SyncPRRequest carries validated diff, validation summary and run metadata to
 // create or update a single GitHub-signed pull request for a target branch key.
@@ -414,6 +431,317 @@ func (c *Client) updatePullRequest(ctx context.Context, token, owner, repo strin
 		return 0, "", fmt.Errorf("github: decode update pull response: %w", err)
 	}
 	return pr.Number, pr.HTMLURL, nil
+}
+
+// ListPullRequestReviews fetches pull request reviews from GitHub and maps them
+// into structured PRReviewFeedback items.
+func (c *Client) ListPullRequestReviews(ctx context.Context, token, owner, repo string, number int) ([]PRReviewFeedback, error) {
+	if number <= 0 {
+		return nil, errors.New("github: pull request number must be positive")
+	}
+	if strings.TrimSpace(token) == "" {
+		minted, _, err := c.MintInstallationToken(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		token = minted
+	}
+
+	var all []PRReviewFeedback
+	for page := 1; page <= maxReviewPages; page++ {
+		batch, count, err := c.fetchPullRequestReviewsPage(ctx, token, owner, repo, number, page)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if count < reviewPageSize {
+			break
+		}
+	}
+	return all, nil
+}
+
+func (c *Client) fetchPullRequestReviewsPage(ctx context.Context, token, owner, repo string, number, page int) (items []PRReviewFeedback, rawCount int, err error) {
+	q := url.Values{}
+	q.Set("per_page", strconv.Itoa(reviewPageSize))
+	q.Set("page", strconv.Itoa(page))
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews?%s",
+		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), number, q.Encode())
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("github: build list reviews request for PR #%d: %w", number, err)
+	}
+	c.setTokenHeaders(req, token)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("github: list reviews for PR #%d: %w", number, err)
+	}
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	if err != nil {
+		return nil, 0, fmt.Errorf("github: read reviews response for PR #%d: %w", number, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("github: list reviews for PR #%d returned HTTP %d", number, resp.StatusCode)
+	}
+
+	var raw []struct {
+		ID   int64 `json:"id"`
+		User *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		State       string `json:"state"`
+		Body        string `json:"body"`
+		SubmittedAt string `json:"submitted_at"`
+		CommitID    string `json:"commit_id"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, 0, fmt.Errorf("github: decode reviews response for PR #%d: %w", number, err)
+	}
+
+	out := make([]PRReviewFeedback, 0, len(raw))
+	for _, r := range raw {
+		author := ""
+		if r.User != nil {
+			author = strings.TrimSpace(r.User.Login)
+		}
+		out = append(out, PRReviewFeedback{
+			ReviewID:      r.ID,
+			Author:        author,
+			State:         strings.ToUpper(strings.TrimSpace(r.State)),
+			Body:          strings.TrimSpace(r.Body),
+			SubmittedAt:   parseGitHubTimestamp(r.SubmittedAt),
+			HeadCommitSHA: strings.TrimSpace(r.CommitID),
+		})
+	}
+	return out, len(raw), nil
+}
+
+// ListPullRequestReviewComments fetches inline pull request review comments from
+// GitHub and maps them into structured PRReviewFeedback items.
+func (c *Client) ListPullRequestReviewComments(ctx context.Context, token, owner, repo string, number int) ([]PRReviewFeedback, error) {
+	if number <= 0 {
+		return nil, errors.New("github: pull request number must be positive")
+	}
+	if strings.TrimSpace(token) == "" {
+		minted, _, err := c.MintInstallationToken(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		token = minted
+	}
+
+	var all []PRReviewFeedback
+	for page := 1; page <= maxReviewPages; page++ {
+		batch, count, err := c.fetchPullRequestReviewCommentsPage(ctx, token, owner, repo, number, page)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if count < reviewPageSize {
+			break
+		}
+	}
+	return all, nil
+}
+
+func (c *Client) fetchPullRequestReviewCommentsPage(ctx context.Context, token, owner, repo string, number, page int) (items []PRReviewFeedback, rawCount int, err error) {
+	q := url.Values{}
+	q.Set("per_page", strconv.Itoa(reviewPageSize))
+	q.Set("page", strconv.Itoa(page))
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments?%s",
+		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), number, q.Encode())
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("github: build list review comments request for PR #%d: %w", number, err)
+	}
+	c.setTokenHeaders(req, token)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("github: list review comments for PR #%d: %w", number, err)
+	}
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	if err != nil {
+		return nil, 0, fmt.Errorf("github: read review comments response for PR #%d: %w", number, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("github: list review comments for PR #%d returned HTTP %d", number, resp.StatusCode)
+	}
+
+	var raw []struct {
+		ID                  int64 `json:"id"`
+		PullRequestReviewID int64 `json:"pull_request_review_id"`
+		User                *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		State            string `json:"state"`
+		Path             string `json:"path"`
+		Line             *int   `json:"line"`
+		OriginalLine     *int   `json:"original_line"`
+		Body             string `json:"body"`
+		CommitID         string `json:"commit_id"`
+		OriginalCommitID string `json:"original_commit_id"`
+		SubmittedAt      string `json:"submitted_at"`
+		CreatedAt        string `json:"created_at"`
+		UpdatedAt        string `json:"updated_at"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, 0, fmt.Errorf("github: decode review comments response for PR #%d: %w", number, err)
+	}
+
+	out := make([]PRReviewFeedback, 0, len(raw))
+	for _, r := range raw {
+		author := ""
+		if r.User != nil {
+			author = strings.TrimSpace(r.User.Login)
+		}
+		reviewID := r.PullRequestReviewID
+		if reviewID == 0 {
+			reviewID = r.ID
+		}
+		state := strings.ToUpper(strings.TrimSpace(r.State))
+		if state == "" {
+			state = "COMMENTED"
+		}
+		line := 0
+		if r.Line != nil && *r.Line > 0 {
+			line = *r.Line
+		} else if r.OriginalLine != nil && *r.OriginalLine > 0 {
+			line = *r.OriginalLine
+		}
+		sha := strings.TrimSpace(r.CommitID)
+		if sha == "" {
+			sha = strings.TrimSpace(r.OriginalCommitID)
+		}
+		submitted := parseGitHubTimestamp(r.SubmittedAt)
+		if submitted.IsZero() {
+			submitted = parseGitHubTimestamp(r.CreatedAt)
+		}
+		if submitted.IsZero() {
+			submitted = parseGitHubTimestamp(r.UpdatedAt)
+		}
+		out = append(out, PRReviewFeedback{
+			ReviewID:      reviewID,
+			CommentID:     r.ID,
+			Author:        author,
+			State:         state,
+			Path:          strings.TrimSpace(r.Path),
+			Line:          line,
+			Body:          strings.TrimSpace(r.Body),
+			SubmittedAt:   submitted,
+			HeadCommitSHA: sha,
+		})
+	}
+	return out, len(raw), nil
+}
+
+// ClosePullRequestWithComment posts an optional explanatory comment on the PR
+// and closes the pull request via GitHub's REST API.
+func (c *Client) ClosePullRequestWithComment(ctx context.Context, token, owner, repo string, number int, comment string) error {
+	if number <= 0 {
+		return errors.New("github: pull request number must be positive")
+	}
+	if strings.TrimSpace(token) == "" {
+		minted, _, err := c.MintInstallationToken(ctx, repo)
+		if err != nil {
+			return err
+		}
+		token = minted
+	}
+
+	if trimmed := strings.TrimSpace(comment); trimmed != "" {
+		if err := c.createIssueComment(ctx, token, owner, repo, number, trimmed); err != nil {
+			return err
+		}
+	}
+	return c.closePullRequest(ctx, token, owner, repo, number)
+}
+
+func (c *Client) createIssueComment(ctx context.Context, token, owner, repo string, number int, bodyText string) (err error) {
+	payload, err := json.Marshal(map[string]string{"body": bodyText})
+	if err != nil {
+		return fmt.Errorf("github: marshal PR #%d comment: %w", number, err)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments",
+		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("github: build comment request for PR #%d: %w", number, err)
+	}
+	c.setTokenHeaders(req, token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("github: post comment on PR #%d: %w", number, err)
+	}
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
+
+	if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024)); copyErr != nil {
+		return fmt.Errorf("github: read comment response for PR #%d: %w", number, copyErr)
+	}
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("github: post comment on PR #%d returned HTTP %d", number, resp.StatusCode)
+	}
+	return nil
+}
+
+func (c *Client) closePullRequest(ctx context.Context, token, owner, repo string, number int) (err error) {
+	payload, err := json.Marshal(map[string]string{"state": "closed"})
+	if err != nil {
+		return fmt.Errorf("github: marshal close PR #%d request: %w", number, err)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
+		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("github: build close PR #%d request: %w", number, err)
+	}
+	c.setTokenHeaders(req, token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("github: close PR #%d: %w", number, err)
+	}
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
+
+	if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024)); copyErr != nil {
+		return fmt.Errorf("github: read close PR #%d response: %w", number, copyErr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("github: close PR #%d returned HTTP %d", number, resp.StatusCode)
+	}
+	return nil
+}
+
+func parseGitHubTimestamp(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC()
+	}
+	return time.Time{}
 }
 
 // BuildPRBody renders structured evidence, changed files, offline validation

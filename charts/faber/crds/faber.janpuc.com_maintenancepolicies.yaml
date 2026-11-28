@@ -305,6 +305,11 @@ spec:
                       CircuitOpenCooldown bounds how long a per-policy circuit breaker stays open
                       before automatically resetting. Defaults to 6h when omitted.
                     type: string
+                  closeStalePRs:
+                    description: |-
+                      CloseStalePRs closes an existing open agent PR with an explanatory comment
+                      when a subsequent non-dry run for the same dedupe key finishes as noop with zero diff.
+                    type: boolean
                   cooldown:
                     description: Cooldown enforces a minimum interval between completed
                       runs for the same dedupe key.
@@ -333,6 +338,11 @@ spec:
                     format: int32
                     minimum: 1
                     type: integer
+                  respondToPRFeedback:
+                    description: |-
+                      RespondToPRFeedback enables automatic bounded follow-up runs when open agent PRs
+                      receive CHANGES_REQUESTED reviews or actionable inline review comments.
+                    type: boolean
                   settleWindow:
                     description: SettleWindow waits before starting a run so transient
                       flapping events coalesce.

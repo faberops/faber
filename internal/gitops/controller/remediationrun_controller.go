@@ -734,6 +734,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
 		storeRun.Error = routeErr.Error()
 	} else {
+		r.cleanupStalePRIfNeeded(execCtx, &repo, &policy, &run, runID, res.Output, tier1Res, nextSeq, logger)
 		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionTrue,

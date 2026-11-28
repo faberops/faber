@@ -30,6 +30,22 @@ const (
 
 	// AnnotationApprovalComment carries an optional human review comment for an approval decision.
 	AnnotationApprovalComment = "faber.janpuc.com/approval-comment"
+
+	// AnnotationPRFeedbackWatermark records the deterministic PR review feedback watermark
+	// processed by a pr_feedback follow-up RemediationRun so the same review never triggers twice.
+	AnnotationPRFeedbackWatermark = "faber.janpuc.com/pr-feedback-watermark"
+
+	// AnnotationPRNumber records the target GitHub pull request number on a pr_feedback run.
+	AnnotationPRNumber = "faber.janpuc.com/pr-number"
+
+	// AnnotationPRReviewIDs records the comma-separated GitHub review IDs handled by a pr_feedback run.
+	AnnotationPRReviewIDs = "faber.janpuc.com/pr-review-ids"
+
+	// AnnotationPRCommentIDs records the comma-separated GitHub review comment IDs handled by a pr_feedback run.
+	AnnotationPRCommentIDs = "faber.janpuc.com/pr-comment-ids"
+
+	// TriggerSourcePRFeedback identifies a bounded follow-up run triggered by PR review feedback.
+	TriggerSourcePRFeedback = "pr_feedback"
 )
 
 // RunPhase represents the lifecycle phase of a RemediationRun.
@@ -183,7 +199,7 @@ type RemediationRunSpec struct {
 	// PolicyRef references the MaintenancePolicy in the same namespace.
 	PolicyRef LocalObjectRef `json:"policyRef"`
 
-	// TriggerSource identifies what created this run (cron, webhook, cloudevent, manual, gui, policy).
+	// TriggerSource identifies what created this run (cron, webhook, cloudevent, manual, gui, policy, pr_feedback).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=64
 	TriggerSource string `json:"triggerSource"`

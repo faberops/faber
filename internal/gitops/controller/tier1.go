@@ -275,17 +275,40 @@ func (r *RemediationRunReconciler) resolveSandboxProvider(
 		if err != nil {
 			return nil, fmt.Errorf("init github client for sandbox bundle: %w", err)
 		}
-		fetched, err := ghClient.FetchRepoBundle(
-			ctx,
-			repo.Spec.GitHub.Owner,
-			repo.Spec.GitHub.Repo,
-			repo.Spec.GitHub.DefaultBranch,
-			extractHistoryPaths(inputRaw),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("fetch repository archive for sandbox: %w", err)
+		historyPaths := extractHistoryPaths(inputRaw)
+		fetchBranch := repo.Spec.GitHub.DefaultBranch
+		if prBranch := extractPRFeedbackBranch(repo, run, inputRaw); prBranch != "" {
+			fetched, branchErr := ghClient.FetchRepoBundle(
+				ctx,
+				repo.Spec.GitHub.Owner,
+				repo.Spec.GitHub.Repo,
+				prBranch,
+				historyPaths,
+			)
+			if branchErr == nil {
+				bundle = fetched
+			} else if logger != nil {
+				logger.Warn("fetch PR feedback branch bundle failed, falling back to default branch",
+					slog.String("run_id", runID),
+					slog.String("branch", prBranch),
+					slog.String("default_branch", fetchBranch),
+					slog.Any("error", branchErr),
+				)
+			}
 		}
-		bundle = fetched
+		if bundle == nil {
+			fetched, err := ghClient.FetchRepoBundle(
+				ctx,
+				repo.Spec.GitHub.Owner,
+				repo.Spec.GitHub.Repo,
+				fetchBranch,
+				historyPaths,
+			)
+			if err != nil {
+				return nil, fmt.Errorf("fetch repository archive for sandbox: %w", err)
+			}
+			bundle = fetched
+		}
 	}
 
 	if logger != nil {
@@ -334,6 +357,39 @@ func (r *RemediationRunReconciler) buildGitHubClient(ctx context.Context, repo *
 	return newGitHubClientFromRepo(ctx, r.Client, repo, r.HTTPClient, r.Metrics, r.Now)
 }
 
+func extractPRFeedbackBranch(repo *faberv1alpha1.GitOpsRepository, run *faberv1alpha1.RemediationRun, inputRaw []byte) string {
+	if repo == nil || run == nil || len(inputRaw) == 0 {
+		return ""
+	}
+	if !strings.EqualFold(strings.TrimSpace(run.Spec.TriggerSource), faberv1alpha1.TriggerSourcePRFeedback) {
+		return ""
+	}
+	var parsed struct {
+		Branch string `json:"branch"`
+	}
+	if err := json.Unmarshal(inputRaw, &parsed); err != nil {
+		return ""
+	}
+	branch := strings.TrimSpace(parsed.Branch)
+	if branch == "" {
+		return ""
+	}
+	prefix := strings.TrimSpace(repo.Spec.GitHub.BranchPrefix)
+	if prefix == "" {
+		prefix = "agent/"
+	}
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	if !strings.HasPrefix(branch, prefix) {
+		return ""
+	}
+	if err := github.ValidateTargetBranch(branch, repo.Spec.GitHub.DefaultBranch); err != nil {
+		return ""
+	}
+	return branch
+}
+
 func extractHistoryPaths(inputRaw []byte) []string {
 	if len(inputRaw) == 0 {
 		return nil
@@ -343,15 +399,36 @@ func extractHistoryPaths(inputRaw []byte) []string {
 		return nil
 	}
 	var out []string
+	seen := make(map[string]struct{})
+	addPath := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
 	for _, key := range []string{"path", "targetPath", "file"} {
-		if s, ok := m[key].(string); ok && strings.TrimSpace(s) != "" {
-			out = append(out, strings.TrimSpace(s))
+		if s, ok := m[key].(string); ok {
+			addPath(s)
 		}
 	}
 	if arr, ok := m["paths"].([]any); ok {
 		for _, item := range arr {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
+			if s, ok := item.(string); ok {
+				addPath(s)
+			}
+		}
+	}
+	if fbArr, ok := m["reviewFeedback"].([]any); ok {
+		for _, item := range fbArr {
+			if obj, ok := item.(map[string]any); ok {
+				if s, ok := obj["path"].(string); ok {
+					addPath(s)
+				}
 			}
 		}
 	}

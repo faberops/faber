@@ -91,7 +91,7 @@ spec:
                 type: object
               triggerSource:
                 description: TriggerSource identifies what created this run (cron,
-                  webhook, cloudevent, manual, gui, policy).
+                  webhook, cloudevent, manual, gui, policy, pr_feedback).
                 maxLength: 64
                 minLength: 1
                 type: string

@@ -29,6 +29,8 @@ func TestMetricsAllTenFamiliesRegistered(t *testing.T) {
 	m.IncPolicyDenial("ops-hygiene", DenialReasonGPUPodProtected)
 	m.ObserveSandboxDuration("ops-hygiene", "passed", 5*time.Second)
 	m.IncPR("ops-hygiene", PRActionOpened, true)
+	m.IncPR("ops-hygiene", PRActionClosed, false)
+	m.IncPRFeedbackRun("ops-hygiene", PRFeedbackOutcomeTriggered)
 	m.IncApproval("ops-hygiene", "approved")
 	m.IncWaitingApprovals("ops-hygiene")
 	m.DecWaitingApprovals("ops-hygiene")
@@ -63,6 +65,7 @@ func TestMetricsAllTenFamiliesRegistered(t *testing.T) {
 		"faber_circuit_breaker_trips_total",
 		"faber_store_pruned_runs_total",
 		"faber_notifications_total",
+		"faber_pr_feedback_runs_total",
 	}
 	for _, name := range want {
 		if !got[name] {

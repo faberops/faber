@@ -58,6 +58,15 @@ const (
 	PRActionSkipped PRAction = "skipped"
 	// PRActionFailed indicates PR creation or update failed.
 	PRActionFailed PRAction = "failed"
+	// PRActionClosed indicates an existing stale pull request was closed.
+	PRActionClosed PRAction = "closed"
+)
+
+// PR feedback run outcome label values for faber_pr_feedback_runs_total.
+const (
+	PRFeedbackOutcomeTriggered        = "triggered"
+	PRFeedbackOutcomeSkippedBudget    = "skipped_budget"
+	PRFeedbackOutcomeSkippedDuplicate = "skipped_duplicate"
 )
 
 // Circuit breaker metric label values for faber_circuit_breaker_trips_total.
@@ -93,6 +102,7 @@ type Metrics struct {
 	CircuitBreakerTripsTotal *prometheus.CounterVec
 	StorePrunedRunsTotal     prometheus.Counter
 	NotificationsTotal       *prometheus.CounterVec
+	PRFeedbackRunsTotal      *prometheus.CounterVec
 }
 
 // NewMetrics constructs an isolated Prometheus registry with all faber metrics
@@ -186,6 +196,10 @@ func newMetricVectors(reg *prometheus.Registry) *Metrics {
 			Name: "faber_notifications_total",
 			Help: "Total outbound notifications attempted by policy, sink, event and status.",
 		}, []string{"policy", "sink", "event", "status"}),
+		PRFeedbackRunsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_pr_feedback_runs_total",
+			Help: "Total PR review feedback evaluations by policy and outcome.",
+		}, []string{"policy", "outcome"}),
 	}
 }
 
@@ -206,6 +220,7 @@ func (m *Metrics) collectors() []prometheus.Collector {
 		m.CircuitBreakerTripsTotal,
 		m.StorePrunedRunsTotal,
 		m.NotificationsTotal,
+		m.PRFeedbackRunsTotal,
 	}
 }
 
@@ -313,4 +328,9 @@ func (m *Metrics) AddStorePrunedRuns(count int64) {
 // IncNotification increments faber_notifications_total.
 func (m *Metrics) IncNotification(policy, sink, event, status string) {
 	m.NotificationsTotal.WithLabelValues(policy, sink, event, status).Inc()
+}
+
+// IncPRFeedbackRun increments faber_pr_feedback_runs_total.
+func (m *Metrics) IncPRFeedbackRun(policy, outcome string) {
+	m.PRFeedbackRunsTotal.WithLabelValues(policy, outcome).Inc()
 }
