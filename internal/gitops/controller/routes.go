@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/engine/sandbox"
 	"github.com/janpuc/faber/internal/gitops/trigger"
 	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
@@ -59,12 +60,17 @@ type CloudEventEmitter interface {
 	Emit(ctx context.Context, req EmitCloudEventRequest) error
 }
 
-// PRSinkRequest carries validated run output to the Stage 2 GitHub PR sink.
+// PRSinkRequest carries validated run output and Tier 1 diff artifacts to the
+// GitHub GraphQL PR sink.
 type PRSinkRequest struct {
-	Repository *faberv1alpha1.GitOpsRepository
-	Policy     *faberv1alpha1.MaintenancePolicy
-	Run        *faberv1alpha1.RemediationRun
-	Output     json.RawMessage
+	Repository           *faberv1alpha1.GitOpsRepository
+	Policy               *faberv1alpha1.MaintenancePolicy
+	Run                  *faberv1alpha1.RemediationRun
+	Output               json.RawMessage
+	Diff                 *sandbox.DiffResult
+	Validation           *sandbox.ValidationResult
+	DiffArtifactID       string
+	ValidationArtifactID string
 }
 
 // PRSink is the Stage 2 hook for creating or updating signed GitHub pull requests.
@@ -93,6 +99,19 @@ func (e *RouteExecutor) Execute(
 	policy *faberv1alpha1.MaintenancePolicy,
 	run *faberv1alpha1.RemediationRun,
 	outputJSON []byte,
+) error {
+	return e.ExecuteWithTier1(ctx, repo, policy, run, outputJSON, nil)
+}
+
+// ExecuteWithTier1 evaluates every rule in policy.Spec.Routes against outputJSON
+// with optional validated Tier 1 sandbox diff and validation results.
+func (e *RouteExecutor) ExecuteWithTier1(
+	ctx context.Context,
+	repo *faberv1alpha1.GitOpsRepository,
+	policy *faberv1alpha1.MaintenancePolicy,
+	run *faberv1alpha1.RemediationRun,
+	outputJSON []byte,
+	tier1 *Tier1ExecutionResult,
 ) error {
 	if policy == nil || len(policy.Spec.Routes) == 0 {
 		return nil
@@ -160,7 +179,7 @@ func (e *RouteExecutor) Execute(
 			}
 
 		case faberv1alpha1.RouteActionOpenPR:
-			if err := e.dispatchOpenPR(ctx, repo, policy, run, outputJSON); err != nil {
+			if err := e.dispatchOpenPR(ctx, repo, policy, run, outputJSON, tier1, logger); err != nil {
 				return fmt.Errorf("route %q open pr: %w", rule.Name, err)
 			}
 		}
@@ -304,36 +323,81 @@ func (e *RouteExecutor) dispatchOpenPR(
 	policy *faberv1alpha1.MaintenancePolicy,
 	run *faberv1alpha1.RemediationRun,
 	outputJSON []byte,
+	tier1 *Tier1ExecutionResult,
+	logger *slog.Logger,
 ) error {
-	if run.Spec.DryRun || e.PRSink == nil {
+	start := time.Now()
+	if e.PRSink == nil {
 		run.Status.PR = &faberv1alpha1.PullRequestStatus{
 			State: faberv1alpha1.PullRequestStateSkipped,
 		}
 		if e.Metrics != nil {
 			e.Metrics.IncPR(policy.Name, observability.PRActionSkipped, false)
 		}
+		e.recordPRSyncStep(ctx, run.Status.TranscriptRef, policy.Name, run.Status.PR, nil, time.Since(start), logger)
 		e.publishRouteEvent(ctx, run.Status.TranscriptRef, policy.Name, "route.open_pr.skipped", map[string]any{
 			"dryRun":     run.Spec.DryRun,
-			"sinkLoaded": e.PRSink != nil,
+			"sinkLoaded": false,
 		})
 		return nil
 	}
 
-	prStatus, err := e.PRSink.OpenOrUpdatePR(ctx, PRSinkRequest{
+	sinkReq := PRSinkRequest{
 		Repository: repo,
 		Policy:     policy,
 		Run:        run,
 		Output:     json.RawMessage(outputJSON),
-	})
+	}
+	if tier1 != nil {
+		sinkReq.Diff = tier1.Diff
+		sinkReq.Validation = tier1.Validation
+		sinkReq.DiffArtifactID = tier1.DiffArtifactID
+		sinkReq.ValidationArtifactID = tier1.ValidationArtifactID
+	}
+
+	prStatus, err := e.PRSink.OpenOrUpdatePR(ctx, sinkReq)
 	if err != nil {
 		run.Status.PR = &faberv1alpha1.PullRequestStatus{State: faberv1alpha1.PullRequestStateFailed}
-		if e.Metrics != nil {
-			e.Metrics.IncPR(policy.Name, observability.PRActionFailed, false)
-		}
+		e.recordPRSyncStep(ctx, run.Status.TranscriptRef, policy.Name, run.Status.PR, err, time.Since(start), logger)
 		return err
 	}
 	run.Status.PR = prStatus
+	e.recordPRSyncStep(ctx, run.Status.TranscriptRef, policy.Name, prStatus, nil, time.Since(start), logger)
+	e.publishRouteEvent(ctx, run.Status.TranscriptRef, policy.Name, "route.open_pr", prStatus)
 	return nil
+}
+
+func (e *RouteExecutor) recordPRSyncStep(
+	ctx context.Context,
+	runID, policyName string,
+	prStatus *faberv1alpha1.PullRequestStatus,
+	syncErr error,
+	dur time.Duration,
+	logger *slog.Logger,
+) {
+	fullStore, ok := e.Store.(store.Store)
+	if !ok || runID == "" {
+		return
+	}
+	payloadMap := map[string]any{}
+	if prStatus != nil {
+		payloadMap["url"] = prStatus.URL
+		payloadMap["number"] = prStatus.Number
+		payloadMap["branch"] = prStatus.Branch
+		payloadMap["commitSha"] = prStatus.CommitSHA
+		payloadMap["verified"] = prStatus.Verified
+		payloadMap["state"] = prStatus.State
+	}
+	if syncErr != nil {
+		payloadMap["error"] = syncErr.Error()
+	}
+	appendStepAndPublish(ctx, fullStore, logger, policyName, &store.RunStep{
+		RunID:       runID,
+		Kind:        store.StepKindPRSync,
+		Name:        "github_pr_sync",
+		PayloadJSON: marshalJSONOrEmpty(payloadMap),
+		DurationMs:  dur.Milliseconds(),
+	})
 }
 
 func (e *RouteExecutor) postJSON(ctx context.Context, url, contentType string, payload any) (err error) {

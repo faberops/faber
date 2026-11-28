@@ -1,0 +1,938 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+
+	"github.com/janpuc/faber/internal/engine/runner"
+	"github.com/janpuc/faber/internal/observability"
+)
+
+const (
+	defaultSandboxTimeout = 5 * time.Minute
+	defaultReadyTimeout   = 2 * time.Minute
+	defaultPollInterval   = 500 * time.Millisecond
+)
+
+var (
+	// SandboxClaimGVR identifies extensions.agents.x-k8s.io/v1beta1 SandboxClaim.
+	SandboxClaimGVR = schema.GroupVersionResource{
+		Group:    "extensions.agents.x-k8s.io",
+		Version:  "v1beta1",
+		Resource: "sandboxclaims",
+	}
+	// SandboxGVR identifies agents.x-k8s.io/v1beta1 Sandbox.
+	SandboxGVR = schema.GroupVersionResource{
+		Group:    "agents.x-k8s.io",
+		Version:  "v1beta1",
+		Resource: "sandboxes",
+	}
+)
+
+// EndpointResolver maps a Kubernetes Sandbox ServiceFQDN and ports to HTTP and
+// gRPC dial addresses. Production uses ConnectivityInClusterService directly.
+type EndpointResolver func(serviceFQDN string, httpPort, grpcPort int) (httpBaseURL, grpcTarget string)
+
+// ExecObserver receives each command executed inside the sandbox (for store step recording).
+type ExecObserver func(ctx context.Context, command []string, res *ExecResult, dur time.Duration)
+
+// FileChange captures one added, modified or deleted repository file extracted from a sandbox.
+type FileChange struct {
+	Path       string
+	Content    []byte
+	OldContent []byte
+	IsNew      bool
+	IsDeleted  bool
+	IsSymlink  bool
+	Mode       string
+}
+
+// DiffResult summarizes all filesystem modifications produced inside a sandbox.
+type DiffResult struct {
+	Additions    []FileChange
+	Deletions    []FileChange
+	UnifiedDiff  string
+	ChangedFiles int
+	ChangedLines int
+	Symlinks     []string
+}
+
+// ValidationCommandResult holds the output of one offline validation command.
+type ValidationCommandResult struct {
+	Command  string `json:"command"`
+	ExitCode int    `json:"exitCode"`
+	Stdout   string `json:"stdout,omitempty"`
+	Stderr   string `json:"stderr,omitempty"`
+	Duration string `json:"duration"`
+}
+
+// ValidationResult aggregates offline validation commands run inside a sandbox.
+type ValidationResult struct {
+	Passed   bool                      `json:"passed"`
+	Commands []ValidationCommandResult `json:"commands"`
+	Log      string                    `json:"log"`
+}
+
+// Tier1Session extends runner.SandboxSession with offline validation and diff extraction.
+type Tier1Session interface {
+	runner.SandboxSession
+	RunValidation(ctx context.Context, commands []string) (*ValidationResult, error)
+	ExtractDiff(ctx context.Context) (*DiffResult, error)
+	SetOutcome(outcome string)
+}
+
+// AgentSandboxConfig configures AgentSandboxProvider for kubernetes-sigs/agent-sandbox v1.0.12 (v1beta1).
+type AgentSandboxConfig struct {
+	DynamicClient    dynamic.Interface
+	Namespace        string
+	TemplateName     string
+	PolicyName       string
+	WorkspaceDir     string
+	Timeout          time.Duration
+	ReadyTimeout     time.Duration
+	PollInterval     time.Duration
+	HTTPPort         int
+	GRPCPort         int
+	RepoBundle       *RepoBundle
+	EndpointResolver EndpointResolver
+	Metrics          *observability.Metrics
+	Logger           *slog.Logger
+	OnExec           ExecObserver
+	Now              func() time.Time
+}
+
+// AgentSandboxProvider provisions ephemeral v1beta1 agent-sandbox pods and connects
+// directly to sandboxd over ConnectivityInClusterService (no sandbox-router pod).
+type AgentSandboxProvider struct {
+	cfg AgentSandboxConfig
+}
+
+// NewAgentSandboxProvider constructs an AgentSandboxProvider.
+func NewAgentSandboxProvider(cfg AgentSandboxConfig) (*AgentSandboxProvider, error) {
+	if cfg.DynamicClient == nil {
+		return nil, errors.New("sandbox: DynamicClient is required")
+	}
+	if strings.TrimSpace(cfg.Namespace) == "" {
+		return nil, errors.New("sandbox: Namespace is required")
+	}
+	if strings.TrimSpace(cfg.TemplateName) == "" {
+		return nil, errors.New("sandbox: TemplateName is required")
+	}
+	if strings.TrimSpace(cfg.WorkspaceDir) == "" {
+		cfg.WorkspaceDir = DefaultWorkspaceDir
+	}
+	cfg.WorkspaceDir = strings.Trim(cfg.WorkspaceDir, "/")
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = defaultSandboxTimeout
+	}
+	if cfg.ReadyTimeout <= 0 {
+		cfg.ReadyTimeout = defaultReadyTimeout
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = defaultPollInterval
+	}
+	if cfg.HTTPPort <= 0 {
+		cfg.HTTPPort = DefaultHTTPPort
+	}
+	if cfg.GRPCPort <= 0 {
+		cfg.GRPCPort = DefaultGRPCPort
+	}
+	if cfg.EndpointResolver == nil {
+		cfg.EndpointResolver = func(serviceFQDN string, httpPort, grpcPort int) (string, string) {
+			return fmt.Sprintf("http://%s:%d", serviceFQDN, httpPort), fmt.Sprintf("%s:%d", serviceFQDN, grpcPort)
+		}
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &AgentSandboxProvider{cfg: cfg}, nil
+}
+
+// Acquire creates a v1beta1 SandboxClaim, waits for the backing Sandbox ServiceFQDN
+// and sandboxd /v1/health readiness, injects the repository archive and offline git
+// history into /workspace, and returns a live Session. On any setup error the
+// SandboxClaim is deleted immediately.
+func (p *AgentSandboxProvider) Acquire(ctx context.Context, runID string) (runner.SandboxSession, error) {
+	startedAt := p.cfg.Now()
+	claimName := makeClaimName(runID)
+
+	prepared, err := PrepareRepoBundle(p.cfg.RepoBundle)
+	if err != nil {
+		p.observeDuration("acquire_failed", p.cfg.Now().Sub(startedAt))
+		return nil, err
+	}
+
+	if err := p.createClaim(ctx, claimName, startedAt); err != nil {
+		p.observeDuration("acquire_failed", p.cfg.Now().Sub(startedAt))
+		return nil, err
+	}
+
+	cleanupOnErr := func(outcome string, cause error) (runner.SandboxSession, error) {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if delErr := p.deleteClaim(delCtx, claimName); delErr != nil {
+			p.cfg.Logger.Warn("cleanup SandboxClaim failed", slog.String("claim", claimName), slog.Any("error", delErr))
+		}
+		p.observeDuration(outcome, p.cfg.Now().Sub(startedAt))
+		return nil, cause
+	}
+
+	sandboxName, serviceFQDN, err := p.waitForClaimReady(ctx, claimName)
+	if err != nil {
+		return cleanupOnErr("ready_timeout", err)
+	}
+
+	httpBase, grpcTarget := p.cfg.EndpointResolver(serviceFQDN, p.cfg.HTTPPort, p.cfg.GRPCPort)
+	client, err := NewSandboxdClient(SandboxdClientConfig{
+		HTTPBaseURL: httpBase,
+		GRPCTarget:  grpcTarget,
+	})
+	if err != nil {
+		return cleanupOnErr("connect_failed", err)
+	}
+
+	if err := p.waitForHealth(ctx, client); err != nil {
+		if closeErr := client.Close(); closeErr != nil {
+			p.cfg.Logger.Warn("close unhealthy sandboxd client failed", slog.Any("error", closeErr))
+		}
+		return cleanupOnErr("health_failed", err)
+	}
+
+	sess := &Session{
+		provider:     p,
+		claimName:    claimName,
+		sandboxName:  sandboxName,
+		serviceFQDN:  serviceFQDN,
+		workspaceDir: p.cfg.WorkspaceDir,
+		client:       client,
+		baseFiles:    prepared.BaseFiles,
+		startedAt:    startedAt,
+		outcome:      "completed",
+	}
+
+	if len(prepared.TarGz) > 0 {
+		if err := client.ExtractTar(ctx, sess.workspaceDir, prepared.TarGz); err != nil {
+			if closeErr := sess.Close(context.WithoutCancel(ctx)); closeErr != nil {
+				p.cfg.Logger.Warn("close sandbox after archive inject failure", slog.Any("error", closeErr))
+			}
+			return nil, fmt.Errorf("sandbox: inject repository archive: %w", err)
+		}
+		if err := sess.initOfflineGit(ctx, prepared.HasGitDir, p.cfg.RepoBundle); err != nil {
+			if closeErr := sess.Close(context.WithoutCancel(ctx)); closeErr != nil {
+				p.cfg.Logger.Warn("close sandbox after git init failure", slog.Any("error", closeErr))
+			}
+			return nil, fmt.Errorf("sandbox: initialize offline git workspace: %w", err)
+		}
+	}
+
+	return sess, nil
+}
+
+func (p *AgentSandboxProvider) createClaim(ctx context.Context, claimName string, now time.Time) error {
+	shutdownTime := now.UTC().Add(p.cfg.Timeout).Format(time.RFC3339)
+	claim := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": SandboxClaimGVR.Group + "/" + SandboxClaimGVR.Version,
+			"kind":       "SandboxClaim",
+			"metadata": map[string]any{
+				"name":      claimName,
+				"namespace": p.cfg.Namespace,
+				"labels": map[string]any{
+					"app.kubernetes.io/managed-by":     "faber",
+					"faber.home-operations.com/policy": sanitizeLabelValue(p.cfg.PolicyName),
+				},
+			},
+			"spec": map[string]any{
+				"warmPoolRef": map[string]any{
+					"name": p.cfg.TemplateName,
+				},
+				"lifecycle": map[string]any{
+					"shutdownTime":   shutdownTime,
+					"shutdownPolicy": "Delete",
+				},
+			},
+		},
+	}
+
+	_, err := p.cfg.DynamicClient.Resource(SandboxClaimGVR).Namespace(p.cfg.Namespace).Create(ctx, claim, metav1.CreateOptions{})
+	if err != nil {
+		return fmt.Errorf("sandbox: create v1beta1 SandboxClaim %s/%s: %w", p.cfg.Namespace, claimName, err)
+	}
+	return nil
+}
+
+func (p *AgentSandboxProvider) deleteClaim(ctx context.Context, claimName string) error {
+	err := p.cfg.DynamicClient.Resource(SandboxClaimGVR).Namespace(p.cfg.Namespace).Delete(ctx, claimName, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("sandbox: delete v1beta1 SandboxClaim %s/%s: %w", p.cfg.Namespace, claimName, err)
+	}
+	return nil
+}
+
+func (p *AgentSandboxProvider) waitForClaimReady(ctx context.Context, claimName string) (sandboxName, serviceFQDN string, err error) {
+	waitCtx, cancel := context.WithTimeout(ctx, p.cfg.ReadyTimeout)
+	defer cancel()
+
+	ticker := time.NewTicker(p.cfg.PollInterval)
+	defer ticker.Stop()
+
+	for {
+		sbName, fqdn, ready, pollErr := p.inspectClaimAndSandbox(waitCtx, claimName)
+		if pollErr != nil {
+			return "", "", pollErr
+		}
+		if ready && fqdn != "" {
+			return sbName, fqdn, nil
+		}
+
+		select {
+		case <-waitCtx.Done():
+			return "", "", fmt.Errorf("sandbox: timed out waiting for SandboxClaim %s/%s readiness: %w", p.cfg.Namespace, claimName, waitCtx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func (p *AgentSandboxProvider) inspectClaimAndSandbox(ctx context.Context, claimName string) (sandboxName, serviceFQDN string, ready bool, err error) {
+	claimObj, err := p.cfg.DynamicClient.Resource(SandboxClaimGVR).Namespace(p.cfg.Namespace).Get(ctx, claimName, metav1.GetOptions{})
+	if err != nil {
+		return "", "", false, fmt.Errorf("sandbox: get SandboxClaim %s/%s: %w", p.cfg.Namespace, claimName, err)
+	}
+
+	claimReady := hasReadyCondition(claimObj.Object)
+	if name, found, nErr := unstructured.NestedString(claimObj.Object, "status", "sandbox", "name"); nErr == nil && found {
+		sandboxName = name
+	}
+	if fqdn, found, nErr := unstructured.NestedString(claimObj.Object, "status", "sandbox", "serviceFQDN"); nErr == nil && found {
+		serviceFQDN = fqdn
+	}
+
+	if claimReady && serviceFQDN != "" {
+		return sandboxName, serviceFQDN, true, nil
+	}
+
+	// Fall back to inspecting the bound agents.x-k8s.io/v1beta1 Sandbox when
+	// SandboxClaim.status.sandbox.serviceFQDN lags by a reconcile.
+	if sandboxName != "" {
+		sbObj, sbErr := p.cfg.DynamicClient.Resource(SandboxGVR).Namespace(p.cfg.Namespace).Get(ctx, sandboxName, metav1.GetOptions{})
+		if sbErr != nil {
+			if apierrors.IsNotFound(sbErr) {
+				return sandboxName, "", false, nil
+			}
+			return "", "", false, fmt.Errorf("sandbox: get v1beta1 Sandbox %s/%s: %w", p.cfg.Namespace, sandboxName, sbErr)
+		}
+		sbReady := hasReadyCondition(sbObj.Object)
+		if sbFQDN, found, nErr := unstructured.NestedString(sbObj.Object, "status", "serviceFQDN"); nErr == nil && found && sbFQDN != "" {
+			serviceFQDN = sbFQDN
+		}
+		if (claimReady || sbReady) && serviceFQDN != "" {
+			return sandboxName, serviceFQDN, true, nil
+		}
+	}
+
+	return sandboxName, serviceFQDN, false, nil
+}
+
+func (p *AgentSandboxProvider) waitForHealth(ctx context.Context, client SandboxClient) error {
+	waitCtx, cancel := context.WithTimeout(ctx, p.cfg.ReadyTimeout)
+	defer cancel()
+
+	ticker := time.NewTicker(p.cfg.PollInterval)
+	defer ticker.Stop()
+
+	var lastErr error
+	for {
+		if err := client.Health(waitCtx); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("sandbox: sandboxd health check failed: %w (last error: %w)", waitCtx.Err(), lastErr)
+		case <-ticker.C:
+		}
+	}
+}
+
+func (p *AgentSandboxProvider) observeDuration(outcome string, dur time.Duration) {
+	if p.cfg.Metrics != nil && p.cfg.PolicyName != "" {
+		p.cfg.Metrics.ObserveSandboxDuration(p.cfg.PolicyName, outcome, dur)
+	}
+}
+
+// Session represents one active ephemeral gvisor sandbox bound to a RemediationRun.
+type Session struct {
+	provider     *AgentSandboxProvider
+	claimName    string
+	sandboxName  string
+	serviceFQDN  string
+	workspaceDir string
+	client       SandboxClient
+	baseFiles    map[string][]byte
+	startedAt    time.Time
+
+	mu        sync.Mutex
+	outcome   string
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// ClaimName returns the Kubernetes v1beta1 SandboxClaim name.
+func (s *Session) ClaimName() string { return s.claimName }
+
+// SandboxName returns the backing Kubernetes v1beta1 Sandbox name.
+func (s *Session) SandboxName() string { return s.sandboxName }
+
+// ServiceFQDN returns the in-cluster headless Service FQDN of the sandbox.
+func (s *Session) ServiceFQDN() string { return s.serviceFQDN }
+
+// Tools returns the narrow sandbox tools exposed to internal/engine/runner.
+func (s *Session) Tools() []runner.Tool { return s.buildTools() }
+
+// SetOutcome sets the outcome label recorded on faber_sandbox_duration_seconds at Close.
+func (s *Session) SetOutcome(outcome string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(outcome) != "" {
+		s.outcome = outcome
+	}
+}
+
+// Close closes the sandboxd transport, deletes the v1beta1 SandboxClaim and records
+// faber_sandbox_duration_seconds. Close is idempotent and always attempts claim deletion.
+func (s *Session) Close(ctx context.Context) error {
+	s.closeOnce.Do(func() {
+		var errs []error
+		if s.client != nil {
+			if err := s.client.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if s.provider != nil && s.claimName != "" {
+			if err := s.provider.deleteClaim(ctx, s.claimName); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		s.mu.Lock()
+		outcome := s.outcome
+		s.mu.Unlock()
+		if s.provider != nil {
+			s.provider.observeDuration(outcome, s.provider.cfg.Now().Sub(s.startedAt))
+		}
+		s.closeErr = errors.Join(errs...)
+	})
+	return s.closeErr
+}
+
+// RunValidation executes all configured offline validation commands inside /workspace.
+// Validation passes only when every command exits with status 0.
+func (s *Session) RunValidation(ctx context.Context, commands []string) (*ValidationResult, error) {
+	res := &ValidationResult{
+		Passed:   true,
+		Commands: make([]ValidationCommandResult, 0, len(commands)),
+	}
+	var logBuf strings.Builder
+	for _, rawCmd := range commands {
+		cmdStr := strings.TrimSpace(rawCmd)
+		if cmdStr == "" {
+			continue
+		}
+		execRes, err := s.execAndRecord(ctx, ExecRequest{
+			Command: []string{"sh", "-c", cmdStr},
+			Cwd:     s.absWorkspaceDir(),
+			Timeout: s.provider.cfg.Timeout,
+		})
+		if err != nil {
+			res.Passed = false
+			res.Commands = append(res.Commands, ValidationCommandResult{
+				Command:  cmdStr,
+				ExitCode: -1,
+				Stderr:   err.Error(),
+			})
+			fmt.Fprintf(&logBuf, "$ %s\nERROR: %v\n\n", cmdStr, err)
+			res.Log = logBuf.String()
+			return res, err
+		}
+		res.Commands = append(res.Commands, ValidationCommandResult{
+			Command:  cmdStr,
+			ExitCode: execRes.ExitCode,
+			Stdout:   execRes.Stdout,
+			Stderr:   execRes.Stderr,
+			Duration: execRes.Duration.Round(time.Millisecond).String(),
+		})
+		fmt.Fprintf(&logBuf, "$ %s\nexit_code: %d\n", cmdStr, execRes.ExitCode)
+		if execRes.Stdout != "" {
+			logBuf.WriteString(execRes.Stdout)
+			if !strings.HasSuffix(execRes.Stdout, "\n") {
+				logBuf.WriteByte('\n')
+			}
+		}
+		if execRes.Stderr != "" {
+			logBuf.WriteString(execRes.Stderr)
+			if !strings.HasSuffix(execRes.Stderr, "\n") {
+				logBuf.WriteByte('\n')
+			}
+		}
+		logBuf.WriteByte('\n')
+		if execRes.ExitCode != 0 {
+			res.Passed = false
+		}
+	}
+	res.Log = logBuf.String()
+	return res, nil
+}
+
+// ExtractDiff inspects the sandbox workspace against the injected baseline and
+// returns file additions, deletions, unified git diff, changed line count and
+// any symlinks present in the modified set.
+func (s *Session) ExtractDiff(ctx context.Context) (*DiffResult, error) {
+	diffRes := &DiffResult{}
+
+	// 1. Detect symlinks anywhere in /workspace (excluding .git) so policy gates can
+	//    unconditionally reject symlink escapes.
+	symlinkSet := make(map[string]struct{})
+	findRes, findErr := s.client.Exec(ctx, ExecRequest{
+		Command: []string{"sh", "-c", `find . -path './.git' -prune -o -type l -print`},
+		Cwd:     s.absWorkspaceDir(),
+		Timeout: 15 * time.Second,
+	})
+	if findErr == nil && findRes.ExitCode == 0 {
+		for _, line := range strings.Split(strings.TrimSpace(findRes.Stdout), "\n") {
+			p := strings.TrimPrefix(strings.TrimSpace(line), "./")
+			if p == "" || p == "." {
+				continue
+			}
+			symlinkSet[p] = struct{}{}
+			diffRes.Symlinks = append(diffRes.Symlinks, p)
+		}
+		sort.Strings(diffRes.Symlinks)
+	}
+
+	// 2. Ask git status for exact modified, added, deleted and untracked paths.
+	statusRes, statusErr := s.client.Exec(ctx, ExecRequest{
+		Command: []string{"git", "status", "--porcelain=v1", "--untracked-files=all", "-z"},
+		Cwd:     s.absWorkspaceDir(),
+		Timeout: 15 * time.Second,
+	})
+	if statusErr == nil && statusRes.ExitCode == 0 {
+		if err := s.populateDiffFromGit(ctx, statusRes.Stdout, symlinkSet, diffRes); err != nil {
+			return nil, err
+		}
+		return diffRes, nil
+	}
+
+	// Fallback when git is unavailable inside a minimal mock sandbox: compare
+	// recursive sandboxd listing directly against operator-side baseFiles.
+	if err := s.populateDiffFromListing(ctx, symlinkSet, diffRes); err != nil {
+		return nil, err
+	}
+	return diffRes, nil
+}
+
+func (s *Session) populateDiffFromGit(ctx context.Context, porcelainZ string, symlinkSet map[string]struct{}, out *DiffResult) error {
+	addedOrModified := make(map[string]bool) // path -> isNew
+	deleted := make(map[string]struct{})
+
+	tokens := strings.Split(porcelainZ, "\x00")
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 4 {
+			continue
+		}
+		xy := tok[:2]
+		relPath := tok[3:]
+		// Renamed or copied entries carry a second NUL-terminated path (original path).
+		if strings.ContainsAny(xy, "RC") && i+1 < len(tokens) {
+			origPath := tokens[i+1]
+			i++
+			if origPath != "" {
+				deleted[origPath] = struct{}{}
+			}
+			addedOrModified[relPath] = true
+			continue
+		}
+		if xy == "??" {
+			addedOrModified[relPath] = true
+			continue
+		}
+		if strings.Contains(xy, "D") {
+			deleted[relPath] = struct{}{}
+			continue
+		}
+		addedOrModified[relPath] = strings.Contains(xy, "A")
+	}
+
+	// Capture tracked unified diff from git.
+	diffExec, err := s.client.Exec(ctx, ExecRequest{
+		Command: []string{"git", "diff", "HEAD", "--no-color"},
+		Cwd:     s.absWorkspaceDir(),
+		Timeout: 15 * time.Second,
+	})
+	var unified strings.Builder
+	if err == nil && diffExec.ExitCode == 0 && diffExec.Stdout != "" {
+		unified.WriteString(diffExec.Stdout)
+		if !strings.HasSuffix(diffExec.Stdout, "\n") {
+			unified.WriteByte('\n')
+		}
+	}
+
+	addPaths := make([]string, 0, len(addedOrModified))
+	for p := range addedOrModified {
+		addPaths = append(addPaths, p)
+	}
+	sort.Strings(addPaths)
+
+	for _, p := range addPaths {
+		isNew := addedOrModified[p]
+		_, isSymlink := symlinkSet[p]
+		var content []byte
+		if !isSymlink {
+			data, readErr := s.client.ReadFile(ctx, s.workspacePath(p))
+			if readErr != nil {
+				return fmt.Errorf("sandbox: read changed file %q: %w", p, readErr)
+			}
+			content = data
+		}
+		oldContent := s.baseFiles[p]
+		if !isNew && oldContent == nil {
+			isNew = true
+		}
+		out.Additions = append(out.Additions, FileChange{
+			Path:       p,
+			Content:    content,
+			OldContent: oldContent,
+			IsNew:      isNew,
+			IsSymlink:  isSymlink,
+		})
+		if isNew {
+			unified.WriteString(formatNewFileUnifiedDiff(p, content))
+		}
+	}
+
+	delPaths := make([]string, 0, len(deleted))
+	for p := range deleted {
+		if _, alsoAdded := addedOrModified[p]; alsoAdded {
+			continue
+		}
+		delPaths = append(delPaths, p)
+	}
+	sort.Strings(delPaths)
+
+	for _, p := range delPaths {
+		out.Deletions = append(out.Deletions, FileChange{
+			Path:       p,
+			OldContent: s.baseFiles[p],
+			IsDeleted:  true,
+		})
+	}
+
+	out.UnifiedDiff = unified.String()
+	out.ChangedFiles = len(out.Additions) + len(out.Deletions)
+	out.ChangedLines = countUnifiedDiffLines(out.UnifiedDiff)
+	return nil
+}
+
+func (s *Session) populateDiffFromListing(ctx context.Context, symlinkSet map[string]struct{}, out *DiffResult) error {
+	entries, err := s.client.ListFiles(ctx, s.workspaceDir, true)
+	if err != nil {
+		return fmt.Errorf("sandbox: list workspace files for diff: %w", err)
+	}
+	seen := make(map[string]struct{}, len(entries))
+	var unified strings.Builder
+
+	for _, e := range entries {
+		if e.Type != "file" || e.Name == ".git" || strings.HasPrefix(e.Name, ".git/") {
+			continue
+		}
+		seen[e.Name] = struct{}{}
+		_, isSymlink := symlinkSet[e.Name]
+		content, readErr := s.client.ReadFile(ctx, s.workspacePath(e.Name))
+		if readErr != nil {
+			return fmt.Errorf("sandbox: read file %q during diff: %w", e.Name, readErr)
+		}
+		oldContent, existed := s.baseFiles[e.Name]
+		if existed && bytes.Equal(oldContent, content) && !isSymlink {
+			continue
+		}
+		out.Additions = append(out.Additions, FileChange{
+			Path:       e.Name,
+			Content:    content,
+			OldContent: oldContent,
+			IsNew:      !existed,
+			IsSymlink:  isSymlink,
+			Mode:       e.Mode,
+		})
+		unified.WriteString(formatFallbackUnifiedDiff(e.Name, oldContent, content, !existed))
+	}
+
+	var delPaths []string
+	for p := range s.baseFiles {
+		if _, ok := seen[p]; !ok {
+			delPaths = append(delPaths, p)
+		}
+	}
+	sort.Strings(delPaths)
+	for _, p := range delPaths {
+		out.Deletions = append(out.Deletions, FileChange{
+			Path:       p,
+			OldContent: s.baseFiles[p],
+			IsDeleted:  true,
+		})
+		unified.WriteString(formatDeletedFileUnifiedDiff(p, s.baseFiles[p]))
+	}
+
+	sort.Slice(out.Additions, func(i, j int) bool { return out.Additions[i].Path < out.Additions[j].Path })
+	out.UnifiedDiff = unified.String()
+	out.ChangedFiles = len(out.Additions) + len(out.Deletions)
+	out.ChangedLines = countUnifiedDiffLines(out.UnifiedDiff)
+	return nil
+}
+
+// initOfflineGit sets up a local offline git repository inside /workspace so
+// Layer 2 git log and git diff work with zero credentials and zero egress.
+func (s *Session) initOfflineGit(ctx context.Context, hasGitDir bool, bundle *RepoBundle) error {
+	if hasGitDir {
+		return nil
+	}
+	var script strings.Builder
+	branch := "main"
+	if bundle != nil && strings.TrimSpace(bundle.DefaultBranch) != "" {
+		branch = shellQuote(strings.TrimSpace(bundle.DefaultBranch))
+	}
+	script.WriteString("set -e\n")
+	fmt.Fprintf(&script, "git init -q -b %s 2>/dev/null || (git init -q && git symbolic-ref HEAD refs/heads/%s)\n", branch, branch)
+	script.WriteString("git config user.name 'faber-sandbox'\n")
+	script.WriteString("git config user.email 'faber-sandbox@local'\n")
+
+	// Replay recent commit rationale (oldest to newest) before the baseline
+	// tree commit so `git log -n 10 -- <path>` surfaces Layer 2 commit history
+	// offline inside the sandbox.
+	if bundle != nil && len(bundle.RecentCommits) > 0 {
+		// Reconstruct oldest-first order (GitHub returns newest-first).
+		for i := len(bundle.RecentCommits) - 1; i >= 0; i-- {
+			c := bundle.RecentCommits[i]
+			msg := strings.TrimSpace(c.Message)
+			if msg == "" {
+				continue
+			}
+			author := strings.TrimSpace(c.Author)
+			if author == "" {
+				author = "faber-history <history@local>"
+			} else if !strings.Contains(author, "<") {
+				author += " <history@local>"
+			}
+			// Touch referenced paths via an empty marker commit or stage only
+			// referenced existing files if present, so git log -- <path> matches.
+			for _, f := range c.Files {
+				if clean, err := sanitizeRepoRelPath(f); err == nil {
+					fmt.Fprintf(&script, "if [ -f %s ]; then git add -f %s; fi\n", shellQuote(clean), shellQuote(clean))
+				}
+			}
+			envPrefix := ""
+			if strings.TrimSpace(c.Date) != "" {
+				envPrefix = fmt.Sprintf("GIT_AUTHOR_DATE=%s GIT_COMMITTER_DATE=%s ", shellQuote(c.Date), shellQuote(c.Date))
+			}
+			fmt.Fprintf(&script, "%sgit commit -q --allow-empty --author=%s -m %s\n",
+				envPrefix, shellQuote(author), shellQuote(msg))
+		}
+	}
+
+	baseMsg := "faber baseline snapshot"
+	if bundle != nil && strings.TrimSpace(bundle.BaseCommitSHA) != "" {
+		baseMsg = fmt.Sprintf("faber baseline snapshot (%s)", strings.TrimSpace(bundle.BaseCommitSHA))
+	}
+	script.WriteString("git add -A\n")
+	fmt.Fprintf(&script, "git commit -q --allow-empty -m %s\n", shellQuote(baseMsg))
+
+	res, err := s.client.Exec(ctx, ExecRequest{
+		Command: []string{"sh", "-c", script.String()},
+		Cwd:     s.absWorkspaceDir(),
+		Timeout: 30 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("git init exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	return nil
+}
+
+func (s *Session) execAndRecord(ctx context.Context, req ExecRequest) (*ExecResult, error) {
+	start := time.Now()
+	res, err := s.client.Exec(ctx, req)
+	dur := time.Since(start)
+	if s.provider != nil && s.provider.cfg.OnExec != nil {
+		recRes := res
+		if recRes == nil && err != nil {
+			recRes = &ExecResult{ExitCode: -1, Stderr: err.Error(), Duration: dur}
+		}
+		s.provider.cfg.OnExec(ctx, req.Command, recRes, dur)
+	}
+	return res, err
+}
+
+func (s *Session) workspacePath(rel string) string {
+	return s.workspaceDir + "/" + strings.TrimPrefix(rel, "/")
+}
+
+func (s *Session) absWorkspaceDir() string {
+	return "/" + s.workspaceDir
+}
+
+func hasReadyCondition(obj map[string]any) bool {
+	conds, found, err := unstructured.NestedSlice(obj, "status", "conditions")
+	if err != nil || !found {
+		return false
+	}
+	for _, item := range conds {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if m["type"] == "Ready" && m["status"] == "True" {
+			return true
+		}
+	}
+	return false
+}
+
+func makeClaimName(runID string) string {
+	var b strings.Builder
+	b.WriteString("faber-")
+	for _, r := range strings.ToLower(strings.TrimSpace(runID)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	name := strings.TrimRight(b.String(), "-")
+	if name == "faber" || name == "" {
+		name = fmt.Sprintf("faber-%d", time.Now().UTC().UnixNano())
+	}
+	// Sandbox with spec.service=true enforces metadata.name <= 63 chars.
+	if len(name) > 55 {
+		name = strings.TrimRight(name[:55], "-")
+	}
+	return name
+}
+
+func sanitizeLabelValue(v string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(v)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-_.")
+	if len(out) > 63 {
+		out = strings.TrimRight(out[:63], "-_.")
+	}
+	if out == "" {
+		return "unknown"
+	}
+	return out
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func formatNewFileUnifiedDiff(relPath string, content []byte) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n", relPath, relPath, relPath)
+	if len(content) == 0 {
+		return b.String()
+	}
+	lines := strings.Split(strings.TrimSuffix(string(content), "\n"), "\n")
+	fmt.Fprintf(&b, "@@ -0,0 +1,%d @@\n", len(lines))
+	for _, l := range lines {
+		b.WriteByte('+')
+		b.WriteString(l)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func formatDeletedFileUnifiedDiff(relPath string, oldContent []byte) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "diff --git a/%s b/%s\ndeleted file mode 100644\n--- a/%s\n+++ /dev/null\n", relPath, relPath, relPath)
+	if len(oldContent) == 0 {
+		return b.String()
+	}
+	lines := strings.Split(strings.TrimSuffix(string(oldContent), "\n"), "\n")
+	fmt.Fprintf(&b, "@@ -1,%d +0,0 @@\n", len(lines))
+	for _, l := range lines {
+		b.WriteByte('-')
+		b.WriteString(l)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func formatFallbackUnifiedDiff(relPath string, oldContent, newContent []byte, isNew bool) string {
+	if isNew {
+		return formatNewFileUnifiedDiff(relPath, newContent)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n", relPath, relPath, relPath, relPath)
+	oldLines := splitLines(oldContent)
+	newLines := splitLines(newContent)
+	fmt.Fprintf(&b, "@@ -1,%d +1,%d @@\n", len(oldLines), len(newLines))
+	for _, l := range oldLines {
+		b.WriteByte('-')
+		b.WriteString(l)
+		b.WriteByte('\n')
+	}
+	for _, l := range newLines {
+		b.WriteByte('+')
+		b.WriteString(l)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func splitLines(data []byte) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+}
+
+func countUnifiedDiffLines(diff string) int {
+	count := 0
+	for _, line := range strings.Split(diff, "\n") {
+		if len(line) == 0 {
+			continue
+		}
+		if strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") {
+			continue
+		}
+		if line[0] == '+' || line[0] == '-' {
+			count++
+		}
+	}
+	return count
+}

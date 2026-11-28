@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,7 +30,9 @@ import (
 	"github.com/janpuc/faber/internal/engine/llm"
 	"github.com/janpuc/faber/internal/engine/mcp"
 	"github.com/janpuc/faber/internal/engine/runner"
+	"github.com/janpuc/faber/internal/engine/sandbox"
 	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
+	gitopspolicy "github.com/janpuc/faber/internal/gitops/policy"
 	"github.com/janpuc/faber/internal/gitops/trigger"
 	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
@@ -48,20 +51,24 @@ type LLMClientFactory func(cfg llm.ClientConfig) (llm.Client, error)
 // etcd 64 KiB status hygiene, runs the Tier 0 engine loop and executes CEL routes.
 type RemediationRunReconciler struct {
 	client.Client
-	Scheme           *runtime.Scheme
-	DynamicClient    dynamic.Interface
-	Clientset        kubernetes.Interface
-	LogFetcher       k8stool.LogFetcher
-	Store            store.Store
-	Metrics          *observability.Metrics
-	CEL              *trigger.CELEvaluator
-	Assembler        *gitopscontext.Assembler
-	SandboxProvider  runner.SandboxProvider
-	RouteExecutor    *RouteExecutor
-	LLMClientFactory LLMClientFactory
-	HTTPClient       *http.Client
-	Logger           *slog.Logger
-	Now              func() time.Time
+	Scheme                  *runtime.Scheme
+	DynamicClient           dynamic.Interface
+	Clientset               kubernetes.Interface
+	LogFetcher              k8stool.LogFetcher
+	Store                   store.Store
+	Metrics                 *observability.Metrics
+	CEL                     *trigger.CELEvaluator
+	Assembler               *gitopscontext.Assembler
+	SandboxProvider         runner.SandboxProvider
+	SandboxFactory          SandboxProviderFactory
+	SandboxEndpointResolver sandbox.EndpointResolver
+	DiffEvaluator           *gitopspolicy.Evaluator
+	GitHubClientFactory     GitHubClientFactory
+	RouteExecutor           *RouteExecutor
+	LLMClientFactory        LLMClientFactory
+	HTTPClient              *http.Client
+	Logger                  *slog.Logger
+	Now                     func() time.Time
 }
 
 // Reconcile drives one RemediationRun toward its terminal phase.
@@ -155,7 +162,14 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{RequeueAfter: concurrencyRequeue}, nil
 	}
 
-	// 4. Transition to Running and create store record.
+	// 4. Transition to Running and create store record using the planned tier
+	//    consistently for status, store and faber_active_runs.
+	tier1Cfg := resolveTier1Config(&repo, &policy)
+	plannedTier := 0
+	if tier1Cfg.enabled || r.SandboxProvider != nil {
+		plannedTier = 1
+	}
+
 	runID := run.Status.TranscriptRef
 	if runID == "" {
 		runID = uuid.NewString()
@@ -163,7 +177,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	startedAt := metav1.NewTime(now)
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = faberv1alpha1.RunPhaseRunning
-	run.Status.Tier = 0
+	run.Status.Tier = int32(plannedTier) // #nosec G115 -- tier is 0 or 1
 	run.Status.StartedAt = &startedAt
 	run.Status.TranscriptRef = runID
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
@@ -191,7 +205,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		DedupeKey:     run.Spec.DedupeKey,
 		TriggerSource: run.Spec.TriggerSource,
 		Phase:         string(faberv1alpha1.RunPhaseRunning),
-		Tier:          0,
+		Tier:          plannedTier,
 		DryRun:        run.Spec.DryRun,
 		InputJSON:     string(inputRaw),
 		ModelPrimary:  policy.Spec.Model.Primary,
@@ -206,8 +220,8 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	if r.Metrics != nil {
-		r.Metrics.IncActiveRuns(policy.Name, 0)
-		defer r.Metrics.DecActiveRuns(policy.Name, 0)
+		r.Metrics.IncActiveRuns(policy.Name, plannedTier)
+		defer r.Metrics.DecActiveRuns(policy.Name, plannedTier)
 	}
 
 	// 5. Build LLM client, three-layer context and scoped tools.
@@ -245,6 +259,72 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		outputSchema = policy.Spec.OutputSchema.Raw
 	}
 
+	var stepCounter atomic.Int64
+	nextSeq := func() int {
+		return int(stepCounter.Add(1))
+	}
+
+	sandboxProvider, err := r.resolveSandboxProvider(ctx, &repo, &policy, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
+	if err != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
+	}
+
+	var tier1Res *Tier1ExecutionResult
+	beforeSandboxClose := func(hookCtx context.Context, sess runner.SandboxSession, _ *runner.RunResult) error {
+		t1Sess, ok := sess.(sandbox.Tier1Session)
+		if !ok {
+			return nil
+		}
+		diff, diffErr := t1Sess.ExtractDiff(hookCtx)
+		if diffErr != nil {
+			t1Sess.SetOutcome("diff_failed")
+			return fmt.Errorf("extract sandbox diff: %w", diffErr)
+		}
+		captured := &Tier1ExecutionResult{Diff: diff}
+		if captured.HasChanges() {
+			valRes, valErr := t1Sess.RunValidation(hookCtx, tier1Cfg.validationCommands)
+			if valErr != nil {
+				t1Sess.SetOutcome("validation_error")
+				return fmt.Errorf("run sandbox validation: %w", valErr)
+			}
+			captured.Validation = valRes
+			if !valRes.Passed {
+				t1Sess.SetOutcome("validation_failed")
+			}
+
+			if r.Store != nil && runID != "" {
+				if diff.UnifiedDiff != "" {
+					diffArt := &store.Artifact{
+						RunID:       runID,
+						Kind:        store.ArtifactKindGitDiff,
+						ContentType: "text/x-diff",
+						Body:        []byte(diff.UnifiedDiff),
+					}
+					if putErr := r.Store.PutArtifact(hookCtx, diffArt); putErr != nil {
+						logger.Warn("store git_diff artifact failed", slog.Any("error", putErr))
+					} else {
+						captured.DiffArtifactID = diffArt.ID
+					}
+				}
+				if valRes != nil && valRes.Log != "" {
+					valArt := &store.Artifact{
+						RunID:       runID,
+						Kind:        store.ArtifactKindValidationLog,
+						ContentType: "text/plain",
+						Body:        []byte(valRes.Log),
+					}
+					if putErr := r.Store.PutArtifact(hookCtx, valArt); putErr != nil {
+						logger.Warn("store validation_log artifact failed", slog.Any("error", putErr))
+					} else {
+						captured.ValidationArtifactID = valArt.ID
+					}
+				}
+			}
+		}
+		tier1Res = captured
+		return nil
+	}
+
 	eng := &runner.Runner{
 		LLM:     llmClient,
 		Store:   r.Store,
@@ -252,22 +332,24 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Logger:  logger,
 	}
 	res, runErr := eng.Run(ctx, runner.RunRequest{
-		RunID:           runID,
-		PolicyName:      policy.Name,
-		DedupeKey:       run.Spec.DedupeKey,
-		Model:           policy.Spec.Model.Primary,
-		FallbackModel:   policy.Spec.Model.Fallback,
-		MaxOutputTokens: int(policy.Spec.Model.MaxOutputTokens),
-		ReasoningEffort: policy.Spec.Model.ReasoningEffort,
-		RepoStandards:   assembled.RepoStandards,
-		SystemPrompt:    assembled.SystemPrompt,
-		UserMessage:     assembled.UserMessage,
-		InputJSON:       inputRaw,
-		InputSchema:     inputSchema,
-		OutputSchema:    outputSchema,
-		Limits:          policy.Spec.Limits,
-		Tools:           tools,
-		Sandbox:         r.SandboxProvider,
+		RunID:              runID,
+		PolicyName:         policy.Name,
+		DedupeKey:          run.Spec.DedupeKey,
+		Model:              policy.Spec.Model.Primary,
+		FallbackModel:      policy.Spec.Model.Fallback,
+		MaxOutputTokens:    int(policy.Spec.Model.MaxOutputTokens),
+		ReasoningEffort:    policy.Spec.Model.ReasoningEffort,
+		RepoStandards:      assembled.RepoStandards,
+		SystemPrompt:       assembled.SystemPrompt,
+		UserMessage:        assembled.UserMessage,
+		InputJSON:          inputRaw,
+		InputSchema:        inputSchema,
+		OutputSchema:       outputSchema,
+		Limits:             policy.Spec.Limits,
+		Tools:              tools,
+		Sandbox:            sandboxProvider,
+		BeforeSandboxClose: beforeSandboxClose,
+		NextSeq:            nextSeq,
 	})
 
 	finishedAt := nowFn().UTC()
@@ -317,12 +399,68 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	// Success path: record structured output, extract learning metadata and execute CEL routes.
+	// Success path: record structured output, evaluate hard diff policy gate
+	// unconditionally before any GitHub mutation, then execute CEL routes.
 	run.Status.Phase = faberv1alpha1.RunPhaseSucceeded
 	if len(res.Output) > 0 {
 		run.Status.Output = &apiextensionsv1.JSON{Raw: append([]byte(nil), res.Output...)}
 		storeRun.OutputJSON = string(res.Output)
 		extractOutputMetadata(res.Output, &run, storeRun)
+	}
+
+	if tier1Res.HasChanges() {
+		diffEval := r.DiffEvaluator
+		if diffEval == nil {
+			diffEval = gitopspolicy.NewEvaluator(r.Metrics)
+		}
+		gateStart := time.Now()
+		evalRes := diffEval.Evaluate(gitopspolicy.EvalRequest{
+			PolicyName: policy.Name,
+			Repository: &repo,
+			Policy:     &policy,
+			Diff:       tier1Res.Diff,
+			Validation: tier1Res.Validation,
+		})
+		appendStepAndPublish(ctx, r.Store, logger, policy.Name, &store.RunStep{
+			RunID: runID,
+			Seq:   nextSeq(),
+			Kind:  store.StepKindDiffGate,
+			Name:  "diff_policy_gate",
+			PayloadJSON: marshalJSONOrEmpty(map[string]any{
+				"allowed":              evalRes.Allowed,
+				"changedFiles":         evalRes.ChangedFiles,
+				"changedLines":         evalRes.ChangedLines,
+				"violations":           evalRes.Violations,
+				"diffArtifactId":       tier1Res.DiffArtifactID,
+				"validationArtifactId": tier1Res.ValidationArtifactID,
+			}),
+			RawBlobID:  tier1Res.DiffArtifactID,
+			DurationMs: time.Since(gateStart).Milliseconds(),
+		})
+		if !evalRes.Allowed {
+			gateErr := evalRes.Err()
+			run.Status.Phase = faberv1alpha1.RunPhaseFailed
+			run.Status.Error = truncateStatusText(gateErr.Error())
+			meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+				Type:               conditionTypeReady,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: run.Generation,
+				Reason:             "PolicyDenied",
+				Message:            run.Status.Error,
+			})
+			storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
+			storeRun.Error = gateErr.Error()
+			storeRun.FinishedAt = &finishedAt
+
+			if err := r.updateRunStatus(ctx, &run); err != nil {
+				return ctrl.Result{}, err
+			}
+			r.persistStoreRun(ctx, storeRun)
+			if r.Metrics != nil {
+				r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
+			}
+			return ctrl.Result{}, nil
+		}
 	}
 
 	routeExec := r.RouteExecutor
@@ -335,8 +473,29 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			HTTPClient: r.HTTPClient,
 			Logger:     logger,
 		}
+		if tier1Cfg.enabled {
+			routeExec.PRSink = &GitHubPRSink{
+				K8sReader:     r.Client,
+				ClientFactory: r.GitHubClientFactory,
+				Metrics:       r.Metrics,
+				HTTPClient:    r.HTTPClient,
+				Now:           r.Now,
+			}
+		}
+	} else if routeExec.PRSink == nil && tier1Cfg.enabled {
+		// Copy shallowly to avoid mutating a caller-shared RouteExecutor.
+		cp := *routeExec
+		cp.PRSink = &GitHubPRSink{
+			K8sReader:     r.Client,
+			ClientFactory: r.GitHubClientFactory,
+			Metrics:       r.Metrics,
+			HTTPClient:    r.HTTPClient,
+			Now:           r.Now,
+		}
+		routeExec = &cp
 	}
-	if routeErr := routeExec.Execute(ctx, &repo, &policy, &run, res.Output); routeErr != nil {
+
+	if routeErr := routeExec.ExecuteWithTier1(ctx, &repo, &policy, &run, res.Output, tier1Res); routeErr != nil {
 		run.Status.Phase = faberv1alpha1.RunPhaseFailed
 		run.Status.Error = truncateStatusText(routeErr.Error())
 		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{

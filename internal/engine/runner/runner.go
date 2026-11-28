@@ -33,23 +33,25 @@ type Runner struct {
 
 // RunRequest carries all inputs for executing a single RemediationRun.
 type RunRequest struct {
-	RunID           string
-	PolicyName      string
-	DedupeKey       string
-	Model           string
-	FallbackModel   string
-	MaxOutputTokens int
-	ReasoningEffort string
-	RepoStandards   string
-	SystemPrompt    string
-	UserMessage     string
-	InputJSON       []byte
-	InputSchema     []byte
-	OutputSchema    []byte
-	Limits          faberv1alpha1.RunLimits
-	GovernorConfig  *governor.Config
-	Tools           []Tool
-	Sandbox         SandboxProvider
+	RunID              string
+	PolicyName         string
+	DedupeKey          string
+	Model              string
+	FallbackModel      string
+	MaxOutputTokens    int
+	ReasoningEffort    string
+	RepoStandards      string
+	SystemPrompt       string
+	UserMessage        string
+	InputJSON          []byte
+	InputSchema        []byte
+	OutputSchema       []byte
+	Limits             faberv1alpha1.RunLimits
+	GovernorConfig     *governor.Config
+	Tools              []Tool
+	Sandbox            SandboxProvider
+	BeforeSandboxClose func(ctx context.Context, session SandboxSession, res *RunResult) error
+	NextSeq            func() int
 }
 
 // RunResult summarizes the outcome, structured output and resource usage of a run.
@@ -119,14 +121,16 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 	}
 
 	// Optional Stage 2 Tier 1 sandbox hook.
-	tools := make([]Tool, 0, len(req.Tools)+4)
+	tools := make([]Tool, 0, len(req.Tools)+5)
 	tools = append(tools, req.Tools...)
+	var sandboxSession SandboxSession
 	if req.Sandbox != nil {
 		session, acqErr := req.Sandbox.Acquire(runCtx, req.RunID)
 		if acqErr != nil {
 			r.publishEvent(ctx, req, "run.failed", map[string]any{"error": acqErr.Error()})
 			return res, fmt.Errorf("runner: acquire sandbox: %w", acqErr)
 		}
+		sandboxSession = session
 		res.Tier = 1
 		res.SandboxClaimName = session.ClaimName()
 		tools = append(tools, session.Tools()...)
@@ -137,6 +141,13 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 				logger.Warn("close sandbox session failed", slog.Any("error", closeErr))
 			}
 		}()
+	}
+
+	finalizeSandbox := func() error {
+		if sandboxSession == nil || req.BeforeSandboxClose == nil {
+			return nil
+		}
+		return req.BeforeSandboxClose(runCtx, sandboxSession, res)
 	}
 
 	toolMap := make(map[string]Tool, len(tools))
@@ -180,6 +191,13 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 		{Role: llm.RoleUser, Content: req.UserMessage},
 	}
 	seq := 0
+	nextSeq := func() int {
+		if req.NextSeq != nil {
+			return req.NextSeq()
+		}
+		seq++
+		return seq
+	}
 	forcedSubmit := false
 
 	syncStats := func() {
@@ -247,10 +265,9 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 		)
 		span.End()
 
-		seq++
 		r.recordStep(turnCtx, req, &store.RunStep{
 			RunID:        req.RunID,
-			Seq:          seq,
+			Seq:          nextSeq(),
 			Kind:         store.StepKindLLMTurn,
 			Model:        resp.Model,
 			Name:         fmt.Sprintf("turn-%d", res.Steps),
@@ -314,6 +331,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 			return res, valErr
 		}
 		res.Output = json.RawMessage(validated)
+		if hookErr := finalizeSandbox(); hookErr != nil {
+			r.publishEvent(ctx, req, "run.failed", map[string]any{"error": hookErr.Error()})
+			return res, hookErr
+		}
 		r.publishEvent(ctx, req, "run.completed", map[string]any{"steps": res.Steps, "costUsd": res.Usage.CostUSD})
 		return res, nil
 	}
@@ -344,6 +365,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 			trimmed := []byte(strings.TrimSpace(resp.Content))
 			if len(trimmed) > 0 && schema.ValidateOutput(req.OutputSchema, trimmed) == nil {
 				res.Output = json.RawMessage(trimmed)
+				if hookErr := finalizeSandbox(); hookErr != nil {
+					r.publishEvent(ctx, req, "run.failed", map[string]any{"error": hookErr.Error()})
+					return res, hookErr
+				}
 				r.publishEvent(ctx, req, "run.completed", map[string]any{"steps": res.Steps, "costUsd": res.Usage.CostUSD})
 				return res, nil
 			}
@@ -357,10 +382,9 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 
 		for _, tc := range resp.ToolCalls {
 			if tc.Name == schema.SubmitResultToolName {
-				seq++
 				r.recordStep(runCtx, req, &store.RunStep{
 					RunID:       req.RunID,
-					Seq:         seq,
+					Seq:         nextSeq(),
 					Kind:        store.StepKindToolCall,
 					Name:        tc.Name,
 					PayloadJSON: string(tc.Arguments),
@@ -376,15 +400,18 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 				if r.Metrics != nil {
 					r.Metrics.IncToolCall(req.PolicyName, tc.Name, "ok")
 				}
-				seq++
 				r.recordStep(runCtx, req, &store.RunStep{
 					RunID:       req.RunID,
-					Seq:         seq,
+					Seq:         nextSeq(),
 					Kind:        store.StepKindToolResult,
 					Name:        tc.Name,
 					PayloadJSON: `{"accepted":true}`,
 				})
 				res.Output = json.RawMessage(validated)
+				if hookErr := finalizeSandbox(); hookErr != nil {
+					r.publishEvent(ctx, req, "run.failed", map[string]any{"error": hookErr.Error()})
+					return res, hookErr
+				}
 				r.publishEvent(ctx, req, "run.completed", map[string]any{"steps": res.Steps, "costUsd": res.Usage.CostUSD})
 				return res, nil
 			}
@@ -394,10 +421,9 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 				return res, err
 			}
 
-			seq++
 			r.recordStep(runCtx, req, &store.RunStep{
 				RunID:       req.RunID,
-				Seq:         seq,
+				Seq:         nextSeq(),
 				Kind:        store.StepKindToolCall,
 				Name:        tc.Name,
 				PayloadJSON: string(tc.Arguments),
@@ -449,10 +475,9 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 				inlineContent, truncated = TruncateToolOutput(inlineContent, toolOutputBytes, artifactID)
 			}
 
-			seq++
 			r.recordStep(runCtx, req, &store.RunStep{
 				RunID:       req.RunID,
-				Seq:         seq,
+				Seq:         nextSeq(),
 				Kind:        store.StepKindToolResult,
 				Name:        tc.Name,
 				PayloadJSON: mustJSON(map[string]any{"output": inlineContent, "isError": toolErr != nil || toolOut.IsError}),

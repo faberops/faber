@@ -25,6 +25,7 @@ import (
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
 	"github.com/janpuc/faber/internal/gitops/controller"
+	"github.com/janpuc/faber/internal/gitops/policy"
 	"github.com/janpuc/faber/internal/gitops/trigger"
 	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
@@ -183,6 +184,11 @@ func run(args []string) error {
 		return fmt.Errorf("setup MaintenancePolicy controller: %w", err)
 	}
 
+	prSink := &controller.GitHubPRSink{
+		K8sReader: mgr.GetClient(),
+		Metrics:   metrics,
+	}
+
 	if err := (&controller.RemediationRunReconciler{
 		Client:        mgr.GetClient(),
 		Scheme:        mgr.GetScheme(),
@@ -191,6 +197,7 @@ func run(args []string) error {
 		Store:         st,
 		Metrics:       metrics,
 		CEL:           celEval,
+		DiffEvaluator: policy.NewEvaluator(metrics),
 		Assembler: &gitopscontext.Assembler{
 			K8sReader: mgr.GetClient(),
 			Store:     st,
@@ -200,6 +207,7 @@ func run(args []string) error {
 			CEL:       celEval,
 			Store:     st,
 			Metrics:   metrics,
+			PRSink:    prSink,
 			Logger:    logger,
 		},
 		Logger: logger,

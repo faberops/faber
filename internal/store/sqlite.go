@@ -534,6 +534,13 @@ func (s *SQLiteStore) AppendStep(ctx context.Context, step *RunStep) error {
 	if step.CreatedAt.IsZero() {
 		step.CreatedAt = time.Now().UTC()
 	}
+	if step.Seq <= 0 {
+		var nextSeq int
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) + 1 FROM run_steps WHERE run_id = ?`, step.RunID).Scan(&nextSeq); err != nil {
+			return fmt.Errorf("store: allocate next step seq for run %q: %w", step.RunID, err)
+		}
+		step.Seq = nextSeq
+	}
 
 	const q = `
 INSERT INTO run_steps (

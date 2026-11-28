@@ -1,0 +1,450 @@
+package github_test
+
+import (
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	dto "github.com/prometheus/client_model/go"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/engine/sandbox"
+	"github.com/janpuc/faber/internal/gitops/github"
+	"github.com/janpuc/faber/internal/observability"
+)
+
+func generateTestRSAKey(t *testing.T, pkcs8 bool) (*rsa.PrivateKey, []byte) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	if pkcs8 {
+		der, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			t.Fatalf("marshal pkcs8: %v", err)
+		}
+		return key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	}
+	return key, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+}
+
+func TestMintAppJWTRS256Verification(t *testing.T) {
+	for _, pkcs8 := range []bool{false, true} {
+		key, pemBytes := generateTestRSAKey(t, pkcs8)
+		parsed, err := github.ParseRSAPrivateKey(pemBytes)
+		if err != nil {
+			t.Fatalf("ParseRSAPrivateKey(pkcs8=%v): %v", pkcs8, err)
+		}
+
+		now := time.Date(2026, 11, 28, 13, 0, 0, 0, time.UTC)
+		tok, err := github.MintAppJWT(4242, parsed, now)
+		if err != nil {
+			t.Fatalf("MintAppJWT: %v", err)
+		}
+		parts := strings.Split(tok, ".")
+		if len(parts) != 3 {
+			t.Fatalf("invalid jwt format: %q", tok)
+		}
+
+		sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+		if err != nil {
+			t.Fatalf("decode signature: %v", err)
+		}
+		digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+		if err := rsa.VerifyPKCS1v15(&key.PublicKey, crypto.SHA256, digest[:], sig); err != nil {
+			t.Fatalf("RS256 signature verification failed: %v", err)
+		}
+
+		claimsBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			t.Fatalf("decode claims: %v", err)
+		}
+		var claims map[string]any
+		if err := json.Unmarshal(claimsBytes, &claims); err != nil {
+			t.Fatalf("unmarshal claims: %v", err)
+		}
+		if claims["iss"] != "4242" {
+			t.Fatalf("iss = %v, want 4242", claims["iss"])
+		}
+	}
+}
+
+func TestDeterministicBranchAndMainRefusal(t *testing.T) {
+	br, err := github.DeterministicBranchName("agent/", "ops-hygiene", "observability/silences:2026", "main")
+	if err != nil {
+		t.Fatalf("DeterministicBranchName: %v", err)
+	}
+	if br != "agent/ops-hygiene/observability-silences-2026" {
+		t.Fatalf("unexpected branch: %q", br)
+	}
+
+	for _, bad := range []string{"main", "MAIN", "master", "", "../escape", "refs/heads/foo"} {
+		if err := github.ValidateTargetBranch(bad, "main"); err == nil {
+			t.Fatalf("expected refusal for branch %q", bad)
+		}
+	}
+	if err := github.ValidateTargetBranch("production", "production"); err == nil {
+		t.Fatal("expected refusal for custom defaultBranch")
+	}
+}
+
+func TestSyncPullRequestSignedGraphQLIdempotentAndDryRun(t *testing.T) {
+	ctx := context.Background()
+	_, pemBytes := generateTestRSAKey(t, false)
+
+	var (
+		mu       sync.Mutex
+		branches = map[string]string{"main": "base000000000000000000000000000000000001"}
+		openPRs  = map[string]*struct {
+			Number int32
+			Title  string
+			Body   string
+			URL    string
+		}{}
+		tokenExchanges    int
+		gqlCommits        int
+		prCreates         int
+		prUpdates         int
+		lastGQLAdditions  []map[string]string
+		lastGQLDeletions  []map[string]string
+		nextCommitCounter int
+		returnVerified    = true
+	)
+
+	writeJSON := func(w http.ResponseWriter, v any) {
+		if err := json.NewEncoder(w).Encode(v); err != nil {
+			t.Errorf("encode json: %v", err)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/999/access_tokens":
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			tokenExchanges++
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]any{
+				"token":      "ghs_ephemeral_test_token_1234567890",
+				"expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+			})
+
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/janpuc/home-ops/git/ref/heads/"):
+			if r.Header.Get("Authorization") != "Bearer ghs_ephemeral_test_token_1234567890" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			br := strings.TrimPrefix(r.URL.Path, "/repos/janpuc/home-ops/git/ref/heads/")
+			sha, ok := branches[br]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			writeJSON(w, map[string]any{
+				"ref":    "refs/heads/" + br,
+				"object": map[string]string{"sha": sha},
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/janpuc/home-ops/git/refs":
+			var body struct {
+				Ref string `json:"ref"`
+				SHA string `json:"sha"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			br := strings.TrimPrefix(body.Ref, "refs/heads/")
+			branches[br] = body.SHA
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]any{"ref": body.Ref, "object": map[string]string{"sha": body.SHA}})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			if r.Header.Get("Authorization") != "Bearer ghs_ephemeral_test_token_1234567890" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var gqlReq struct {
+				Query     string `json:"query"`
+				Variables struct {
+					Input struct {
+						Branch struct {
+							RepositoryNameWithOwner string `json:"repositoryNameWithOwner"`
+							BranchName              string `json:"branchName"`
+						} `json:"branch"`
+						ExpectedHeadOID string `json:"expectedHeadOid"`
+						FileChanges     struct {
+							Additions []map[string]string `json:"additions"`
+							Deletions []map[string]string `json:"deletions"`
+						} `json:"fileChanges"`
+					} `json:"input"`
+				} `json:"variables"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&gqlReq); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			in := gqlReq.Variables.Input
+			if branches[in.Branch.BranchName] != in.ExpectedHeadOID {
+				writeJSON(w, map[string]any{
+					"errors": []map[string]string{{"message": "expectedHeadOid mismatch"}},
+				})
+				return
+			}
+			gqlCommits++
+			nextCommitCounter++
+			lastGQLAdditions = in.FileChanges.Additions
+			lastGQLDeletions = in.FileChanges.Deletions
+			newOID := "signed000000000000000000000000000000000" + string(rune('0'+nextCommitCounter))
+			branches[in.Branch.BranchName] = newOID
+			writeJSON(w, map[string]any{
+				"data": map[string]any{
+					"createCommitOnBranch": map[string]any{
+						"commit": map[string]any{
+							"oid": newOID,
+							"url": "https://github.com/janpuc/home-ops/commit/" + newOID,
+							"signature": map[string]any{
+								"isValid": returnVerified,
+								"state":   "VALID",
+							},
+						},
+					},
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/janpuc/home-ops/pulls":
+			head := strings.TrimPrefix(r.URL.Query().Get("head"), "janpuc:")
+			if pr, ok := openPRs[head]; ok {
+				writeJSON(w, []map[string]any{
+					{"number": pr.Number, "html_url": pr.URL, "state": "open"},
+				})
+				return
+			}
+			writeJSON(w, []any{})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/janpuc/home-ops/pulls":
+			var body struct {
+				Title string `json:"title"`
+				Body  string `json:"body"`
+				Head  string `json:"head"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			prCreates++
+			num := int32(41 + prCreates)
+			prURL := "https://github.com/janpuc/home-ops/pull/42"
+			openPRs[body.Head] = &struct {
+				Number int32
+				Title  string
+				Body   string
+				URL    string
+			}{Number: num, Title: body.Title, Body: body.Body, URL: prURL}
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]any{"number": num, "html_url": prURL, "state": "open"})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/janpuc/home-ops/pulls/42":
+			var body struct {
+				Title string `json:"title"`
+				Body  string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			prUpdates++
+			for _, pr := range openPRs {
+				if pr.Number == 42 {
+					pr.Title = body.Title
+					pr.Body = body.Body
+					writeJSON(w, map[string]any{"number": pr.Number, "html_url": pr.URL, "state": "open"})
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/janpuc/home-ops/tarball/"):
+			w.Header().Set("Content-Type", "application/gzip")
+			if _, err := w.Write([]byte("fake-tarball")); err != nil {
+				t.Errorf("write tarball: %v", err)
+			}
+
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/janpuc/home-ops/commits":
+			writeJSON(w, []map[string]any{
+				{
+					"sha": "hist123",
+					"commit": map[string]any{
+						"message": "fix(silences): add temporary silence",
+						"author":  map[string]string{"name": "Jan", "email": "jan@example.com", "date": "2026-11-09T10:00:00Z"},
+					},
+				},
+			})
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	metrics := observability.NewMetrics()
+	client, err := github.NewClient(github.ClientConfig{
+		AppID:          12345,
+		InstallationID: 999,
+		PrivateKeyPEM:  pemBytes,
+		APIBaseURL:     srv.URL,
+		Metrics:        metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 1. FetchRepoBundle downloads archive and Layer 2 commit history.
+	bundle, err := client.FetchRepoBundle(ctx, "janpuc", "home-ops", "main", []string{"kubernetes/apps/observability/silences.yaml"})
+	if err != nil {
+		t.Fatalf("FetchRepoBundle: %v", err)
+	}
+	if string(bundle.Archive) != "fake-tarball" || len(bundle.RecentCommits) != 1 || bundle.RecentCommits[0].SHA != "hist123" {
+		t.Fatalf("unexpected bundle: %+v", bundle)
+	}
+
+	req := github.SyncPRRequest{
+		Owner:         "janpuc",
+		Repo:          "home-ops",
+		DefaultBranch: "main",
+		BranchPrefix:  "agent/",
+		PolicyName:    "ops-hygiene",
+		DedupeKey:     "observability/silences",
+		RunID:         "run-1",
+		Title:         "chore(ops-hygiene): prune expired alertmanager silence",
+		Summary:       "Removed expired silence renplay-backup-size-collapsed.",
+		RootCause:     "Silence ended on 2026-11-09.",
+		SuggestedRule: "Always annotate temporary silences with expiry date.",
+		Diff: &sandbox.DiffResult{
+			Additions: []sandbox.FileChange{
+				{Path: "kubernetes/apps/observability/silences.yaml", Content: []byte("silences: []\n")},
+			},
+			Deletions: []sandbox.FileChange{
+				{Path: "kubernetes/apps/observability/old.yaml", IsDeleted: true},
+			},
+		},
+		Validation: &sandbox.ValidationResult{
+			Passed:   true,
+			Commands: []sandbox.ValidationCommandResult{{Command: "flate build", ExitCode: 0, Duration: "120ms"}},
+		},
+	}
+
+	// 2. DryRun skips all mutations.
+	dryReq := req
+	dryReq.DryRun = true
+	dryRes, err := client.SyncPullRequest(ctx, dryReq)
+	if err != nil {
+		t.Fatalf("SyncPullRequest dryRun: %v", err)
+	}
+	if dryRes.Status.State != faberv1alpha1.PullRequestStateSkipped || dryRes.Action != observability.PRActionSkipped {
+		t.Fatalf("unexpected dryRun result: %+v", dryRes)
+	}
+	if gqlCommits != 0 || prCreates != 0 {
+		t.Fatalf("dryRun must make zero mutations, got commits=%d prs=%d", gqlCommits, prCreates)
+	}
+
+	// 3. First real run opens PR #42 with Verified GraphQL commit (additions + deletions).
+	res1, err := client.SyncPullRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("SyncPullRequest run 1: %v", err)
+	}
+	if res1.Action != observability.PRActionOpened || res1.Status.Number != 42 || !res1.Status.Verified {
+		t.Fatalf("unexpected run 1 PR status: %+v", res1)
+	}
+	if len(lastGQLAdditions) != 1 || len(lastGQLDeletions) != 1 {
+		t.Fatalf("expected 1 addition and 1 deletion, got adds=%v dels=%v", lastGQLAdditions, lastGQLDeletions)
+	}
+	decodedAdd, err := base64.StdEncoding.DecodeString(lastGQLAdditions[0]["contents"])
+	if err != nil || string(decodedAdd) != "silences: []\n" {
+		t.Fatalf("unexpected base64 addition content: %q err=%v", string(decodedAdd), err)
+	}
+
+	// Verify structured PR body includes validation summary and suggestedRule.
+	br := res1.Status.Branch
+	if !strings.Contains(openPRs[br].Body, "Always annotate temporary silences") || !strings.Contains(openPRs[br].Body, "flate build") {
+		t.Fatalf("PR body missing expected sections:\n%s", openPRs[br].Body)
+	}
+
+	// 4. Second run on the same dedupeKey updates PR #42 in place with zero duplicate PRs.
+	req.RunID = "run-2"
+	res2, err := client.SyncPullRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("SyncPullRequest run 2: %v", err)
+	}
+	if res2.Action != observability.PRActionUpdated || res2.Status.Number != 42 || !res2.Status.Verified {
+		t.Fatalf("unexpected run 2 PR status: %+v", res2)
+	}
+	if prCreates != 1 || prUpdates != 1 || gqlCommits != 2 {
+		t.Fatalf("expected 1 create, 1 update, 2 commits; got creates=%d updates=%d commits=%d", prCreates, prUpdates, gqlCommits)
+	}
+
+	// 5. Direct CreateCommitOnBranch unconditionally refuses main.
+	if _, err := client.CreateCommitOnBranch(ctx, "tok", github.CreateCommitRequest{
+		Owner:           "janpuc",
+		Repo:            "home-ops",
+		Branch:          "main",
+		DefaultBranch:   "main",
+		ExpectedHeadOID: "abc",
+		Headline:        "bad",
+	}); err == nil {
+		t.Fatal("expected CreateCommitOnBranch to refuse main branch")
+	}
+
+	// 6. Verify faber_prs_total metrics recorded skipped, opened and updated accurately.
+	mfs, err := metrics.Registry().Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	checkPRMetric(t, mfs, "ops-hygiene", "skipped", "false", 1)
+	checkPRMetric(t, mfs, "ops-hygiene", "opened", "true", 1)
+	checkPRMetric(t, mfs, "ops-hygiene", "updated", "true", 1)
+	if tokenExchanges < 3 {
+		t.Fatalf("expected fresh installation token per call, got %d", tokenExchanges)
+	}
+}
+
+func checkPRMetric(t *testing.T, mfs []*dto.MetricFamily, policyName, action, verified string, want float64) {
+	t.Helper()
+	for _, mf := range mfs {
+		if mf.GetName() != "faber_prs_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			got := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				got[lp.GetName()] = lp.GetValue()
+			}
+			if got["policy"] == policyName && got["action"] == action && got["verified"] == verified {
+				if m.GetCounter().GetValue() != want {
+					t.Fatalf("faber_prs_total{%s,%s,%s} = %v, want %v", policyName, action, verified, m.GetCounter().GetValue(), want)
+				}
+				return
+			}
+		}
+	}
+	t.Fatalf("missing faber_prs_total{%s,%s,%s}", policyName, action, verified)
+}
