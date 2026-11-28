@@ -1,5 +1,5 @@
 // Package ui serves the faber HTTP JSON API, live SSE event stream and
-// (in Stage 3) the embedded web interface.
+// embedded web interface.
 package ui
 
 import (
@@ -7,37 +7,75 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
 )
 
 const sseKeepaliveInterval = 15 * time.Second
 
-// ServerConfig configures the faber HTTP API, webhook and GUI server.
+// ServerConfig configures the faber HTTP API, webhook and embedded GUI server.
 type ServerConfig struct {
 	BindAddress    string
 	Version        string
 	Store          store.Store
+	K8sReader      client.Reader
+	Metrics        *observability.Metrics
 	WebhookHandler http.Handler
+	WebFS          fs.FS
+	Now            func() time.Time
 	Logger         *slog.Logger
 }
 
+// PolicyView is the read-only API representation of a MaintenancePolicy CR.
+type PolicyView struct {
+	Name              string                                `json:"name"`
+	Namespace         string                                `json:"namespace"`
+	CreationTimestamp metav1.Time                           `json:"creationTimestamp"`
+	Spec              faberv1alpha1.MaintenancePolicySpec   `json:"spec"`
+	Status            faberv1alpha1.MaintenancePolicyStatus `json:"status"`
+}
+
+// RepositoryView is the read-only API representation of a GitOpsRepository CR.
+type RepositoryView struct {
+	Name               string                               `json:"name"`
+	Namespace          string                               `json:"namespace"`
+	CreationTimestamp  metav1.Time                          `json:"creationTimestamp"`
+	EffectiveDenyPaths []string                             `json:"effectiveDenyPaths"`
+	Spec               faberv1alpha1.GitOpsRepositorySpec   `json:"spec"`
+	Status             faberv1alpha1.GitOpsRepositoryStatus `json:"status"`
+}
+
 // Server serves /api/v1/* REST and SSE endpoints, optional /webhooks/* trigger
-// endpoints and implements controller-runtime's manager.Runnable interface.
+// endpoints, the embedded web SPA and implements controller-runtime's
+// manager.Runnable interface.
 type Server struct {
 	bindAddress    string
 	version        string
 	store          store.Store
+	k8sReader      client.Reader
+	metrics        *observability.Metrics
 	webhookHandler http.Handler
+	webFS          fs.FS
+	now            func() time.Time
 	logger         *slog.Logger
 	mux            *http.ServeMux
 }
 
-// NewServer creates a new HTTP API server backed by Store.
+// NewServer creates a new HTTP API and embedded GUI server backed by Store.
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("ui: store is required")
@@ -50,12 +88,28 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	webFS := cfg.WebFS
+	if webFS == nil {
+		var err error
+		webFS, err = defaultWebFS()
+		if err != nil {
+			return nil, fmt.Errorf("ui: load embedded web assets: %w", err)
+		}
+	}
 
 	s := &Server{
 		bindAddress:    addr,
 		version:        cfg.Version,
 		store:          cfg.Store,
+		k8sReader:      cfg.K8sReader,
+		metrics:        cfg.Metrics,
 		webhookHandler: cfg.WebhookHandler,
+		webFS:          webFS,
+		now:            nowFn,
 		logger:         logger,
 		mux:            http.NewServeMux(),
 	}
@@ -78,7 +132,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		s.logger.Info("starting HTTP API server", slog.String("addr", s.bindAddress))
+		s.logger.Info("starting HTTP API and GUI server", slog.String("addr", s.bindAddress))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 			return
@@ -101,12 +155,28 @@ func (s *Server) Start(ctx context.Context) error {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	s.mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRun)
+	s.mux.HandleFunc("GET /api/v1/artifacts/{id}", s.handleGetArtifact)
+	s.mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
+	s.mux.HandleFunc("GET /api/v1/repositories", s.handleListRepositories)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEventsSSE)
+	s.mux.HandleFunc("/api/", s.handleAPINotFound)
+
 	if s.webhookHandler != nil {
 		s.mux.Handle("/webhooks/", s.webhookHandler)
+	} else {
+		s.mux.HandleFunc("/webhooks/", s.handleAPINotFound)
 	}
+
+	if s.webFS != nil {
+		s.mux.Handle("/", newSPAHandler(s.webFS))
+	}
+}
+
+func (s *Server) handleAPINotFound(w http.ResponseWriter, _ *http.Request) {
+	s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -121,6 +191,131 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
 		"version": s.version,
+	})
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	stats, err := s.store.GetOverviewStats(r.Context(), s.now().UTC())
+	if err != nil {
+		s.logger.Error("compute overview stats failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to compute overview"})
+		return
+	}
+
+	s.mergeMetricDenials(stats)
+	s.mergeConfiguredPolicies(r.Context(), stats)
+
+	s.writeJSON(w, http.StatusOK, stats)
+}
+
+func (s *Server) mergeMetricDenials(stats *store.OverviewStats) {
+	if s.metrics == nil || s.metrics.PolicyDenialsTotal == nil || stats == nil {
+		return
+	}
+	ch := make(chan prometheus.Metric, 64)
+	go func() {
+		s.metrics.PolicyDenialsTotal.Collect(ch)
+		close(ch)
+	}()
+
+	byReason := map[string]int{}
+	byPolicy := map[string]int{}
+	for m := range ch {
+		var pb dto.Metric
+		if err := m.Write(&pb); err != nil {
+			continue
+		}
+		if pb.Counter == nil {
+			continue
+		}
+		val := int(pb.Counter.GetValue())
+		if val <= 0 {
+			continue
+		}
+		var policyName, reason string
+		for _, lp := range pb.Label {
+			switch lp.GetName() {
+			case "policy":
+				policyName = lp.GetValue()
+			case "reason":
+				reason = lp.GetValue()
+			}
+		}
+		if reason == "" {
+			reason = "unknown"
+		}
+		byReason[reason] += val
+		if policyName != "" {
+			byPolicy[policyName] += val
+		}
+	}
+
+	if len(byReason) == 0 {
+		return
+	}
+	if stats.PolicyDenials == nil {
+		stats.PolicyDenials = map[string]int{}
+	}
+	for reason, count := range byReason {
+		if count > stats.PolicyDenials[reason] {
+			stats.PolicyDenials[reason] = count
+		}
+	}
+	total := 0
+	for _, count := range stats.PolicyDenials {
+		total += count
+	}
+	stats.PolicyDenialsTotal = total
+
+	policyIndex := make(map[string]int, len(stats.Policies))
+	for i := range stats.Policies {
+		policyIndex[stats.Policies[i].PolicyName] = i
+	}
+	for policyName, count := range byPolicy {
+		if idx, ok := policyIndex[policyName]; ok {
+			if count > stats.Policies[idx].PolicyDenials {
+				stats.Policies[idx].PolicyDenials = count
+			}
+		} else {
+			stats.Policies = append(stats.Policies, store.PolicySummary{
+				PolicyName:    policyName,
+				PolicyDenials: count,
+			})
+		}
+	}
+	sort.Slice(stats.Policies, func(i, j int) bool {
+		return stats.Policies[i].PolicyName < stats.Policies[j].PolicyName
+	})
+}
+
+func (s *Server) mergeConfiguredPolicies(ctx context.Context, stats *store.OverviewStats) {
+	if s.k8sReader == nil || stats == nil {
+		return
+	}
+	var list faberv1alpha1.MaintenancePolicyList
+	if err := s.k8sReader.List(ctx, &list); err != nil {
+		s.logger.Warn("list MaintenancePolicies for overview failed", slog.Any("error", err))
+		return
+	}
+	known := make(map[string]int, len(stats.Policies))
+	for i := range stats.Policies {
+		known[stats.Policies[i].PolicyName] = i
+	}
+	for i := range list.Items {
+		item := &list.Items[i]
+		if idx, ok := known[item.Name]; ok {
+			if stats.Policies[idx].RepoName == "" {
+				stats.Policies[idx].RepoName = item.Spec.RepositoryRef.Name
+			}
+			continue
+		}
+		stats.Policies = append(stats.Policies, store.PolicySummary{
+			PolicyName: item.Name,
+			RepoName:   item.Spec.RepositoryRef.Name,
+		})
+	}
+	sort.Slice(stats.Policies, func(i, j int) bool {
+		return stats.Policies[i].PolicyName < stats.Policies[j].PolicyName
 	})
 }
 
@@ -139,6 +334,14 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		filter.Tier = &tier
+	}
+	if rawSince := q.Get("since"); rawSince != "" {
+		since, err := parseSinceParam(rawSince, s.now().UTC())
+		if err != nil {
+			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid since query parameter"})
+			return
+		}
+		filter.Since = &since
 	}
 	if rawLimit := q.Get("limit"); rawLimit != "" {
 		limit, err := strconv.Atoi(rawLimit)
@@ -206,6 +409,144 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		"run":       run,
 		"steps":     steps,
 		"artifacts": artifacts,
+	})
+}
+
+func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "artifact id is required"})
+		return
+	}
+	art, err := s.store.GetArtifact(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "artifact not found"})
+		return
+	}
+	if err != nil {
+		s.logger.Error("get artifact failed", slog.String("artifact_id", id), slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch artifact"})
+		return
+	}
+
+	contentType := sanitizeArtifactContentType(art.ContentType)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("X-Faber-Artifact-Id", art.ID)
+	w.Header().Set("X-Faber-Artifact-Kind", string(art.Kind))
+	w.Header().Set("X-Faber-Run-Id", art.RunID)
+	w.Header().Set("Content-Length", strconv.Itoa(len(art.Body)))
+	if r.URL.Query().Get("download") == "1" {
+		ext := artifactFileExtension(art.Kind, contentType)
+		safeID := strings.Map(func(c rune) rune {
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+				return c
+			}
+			return '_'
+		}, art.ID)
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s%s"`, safeID, ext))
+	}
+	w.WriteHeader(http.StatusOK)
+	// #nosec G705 -- response enforces nosniff, sandbox CSP and disallows active HTML/SVG MIME types
+	if _, err := w.Write(art.Body); err != nil {
+		s.logger.Warn("write artifact body failed", slog.String("artifact_id", id), slog.Any("error", err))
+	}
+}
+
+func sanitizeArtifactContentType(raw string) string {
+	ct := strings.TrimSpace(raw)
+	if ct == "" {
+		return "application/octet-stream"
+	}
+	lower := strings.ToLower(ct)
+	if strings.Contains(lower, "html") || strings.Contains(lower, "svg") || strings.Contains(lower, "javascript") {
+		return "text/plain; charset=utf-8"
+	}
+	return ct
+}
+
+func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
+	if s.k8sReader == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		return
+	}
+	var opts []client.ListOption
+	if ns := strings.TrimSpace(r.URL.Query().Get("namespace")); ns != "" {
+		opts = append(opts, client.InNamespace(ns))
+	}
+
+	var list faberv1alpha1.MaintenancePolicyList
+	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
+		s.logger.Error("list MaintenancePolicies failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list policies"})
+		return
+	}
+
+	items := make([]PolicyView, 0, len(list.Items))
+	for i := range list.Items {
+		p := list.Items[i]
+		items = append(items, PolicyView{
+			Name:              p.Name,
+			Namespace:         p.Namespace,
+			CreationTimestamp: p.CreationTimestamp,
+			Spec:              p.Spec,
+			Status:            p.Status,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Namespace != items[j].Namespace {
+			return items[i].Namespace < items[j].Namespace
+		}
+		return items[i].Name < items[j].Name
+	})
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"count": len(items),
+	})
+}
+
+func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) {
+	if s.k8sReader == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		return
+	}
+	var opts []client.ListOption
+	if ns := strings.TrimSpace(r.URL.Query().Get("namespace")); ns != "" {
+		opts = append(opts, client.InNamespace(ns))
+	}
+
+	var list faberv1alpha1.GitOpsRepositoryList
+	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
+		s.logger.Error("list GitOpsRepositories failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list repositories"})
+		return
+	}
+
+	items := make([]RepositoryView, 0, len(list.Items))
+	for i := range list.Items {
+		repo := list.Items[i]
+		items = append(items, RepositoryView{
+			Name:               repo.Name,
+			Namespace:          repo.Namespace,
+			CreationTimestamp:  repo.CreationTimestamp,
+			EffectiveDenyPaths: repo.Spec.Guardrails.EffectiveDenyPaths(),
+			Spec:               repo.Spec,
+			Status:             repo.Status,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Namespace != items[j].Namespace {
+			return items[i].Namespace < items[j].Namespace
+		}
+		return items[i].Name < items[j].Name
+	})
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"count": len(items),
 	})
 }
 
@@ -287,6 +628,44 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			lastSentID = ev.ID
 			flusher.Flush()
 		}
+	}
+}
+
+func parseSinceParam(raw string, now time.Time) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC(), nil
+	}
+	if strings.HasSuffix(raw, "d") {
+		days, err := strconv.Atoi(strings.TrimSuffix(raw, "d"))
+		if err != nil || days <= 0 {
+			return time.Time{}, errors.New("invalid day window")
+		}
+		return now.Add(-time.Duration(days) * 24 * time.Hour), nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return time.Time{}, errors.New("invalid duration window")
+	}
+	return now.Add(-d), nil
+}
+
+func artifactFileExtension(kind store.ArtifactKind, contentType string) string {
+	switch kind {
+	case store.ArtifactKindGitDiff:
+		return ".diff"
+	case store.ArtifactKindValidationLog, store.ArtifactKindToolStdout:
+		return ".log"
+	case store.ArtifactKindPromptSnapshot:
+		return ".json"
+	default:
+		if strings.Contains(contentType, "json") {
+			return ".json"
+		}
+		if strings.Contains(contentType, "text/") {
+			return ".txt"
+		}
+		return ".bin"
 	}
 }
 

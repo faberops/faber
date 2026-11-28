@@ -8,10 +8,15 @@ CMD_PKG := ./cmd/faber-controller
 CONTROLLER_GEN ?= controller-gen
 GOLANGCI_LINT ?= golangci-lint
 GO ?= go
+PNPM ?= pnpm
+UI_WEB_DIR := internal/ui/web
 
-.PHONY: all build build-linux-arm64 build-linux-amd64 generate manifests vet fmt test test-race lint tidy clean
+.PHONY: all ui-build build build-linux-arm64 build-linux-amd64 generate manifests vet fmt test test-race lint tidy clean
 
-all: generate manifests vet test-race build
+all: generate manifests ui-build vet test-race build
+
+ui-build:
+	cd $(UI_WEB_DIR) && $(PNPM) install --frozen-lockfile && $(PNPM) run build
 
 build:
 	@mkdir -p $(BIN_DIR)

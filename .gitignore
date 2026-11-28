@@ -35,3 +35,6 @@ coverage.html
 
 # Frontend artifacts (when web/ is added)
 internal/ui/web/node_modules/
+# Always track built embedded SPA assets even when global gitignore ignores dist/
+!internal/ui/dist/
+!internal/ui/dist/**

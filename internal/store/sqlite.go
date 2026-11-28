@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -810,6 +811,285 @@ func (s *SQLiteStore) ListEvents(ctx context.Context, filter EventFilter) (out [
 // Subscribe subscribes to live published RunEvents matching filter.
 func (s *SQLiteStore) Subscribe(ctx context.Context, filter EventFilter) (<-chan RunEvent, func()) {
 	return s.hub.Subscribe(ctx, filter)
+}
+
+type diffGateStepPayload struct {
+	Allowed    bool `json:"allowed"`
+	Violations []struct {
+		Reason string `json:"reason"`
+	} `json:"violations"`
+}
+
+// GetOverviewStats aggregates active runs, 7d and 30d run volumes by phase,
+// PR outcomes, total USD spend, prompt cache-hit ratio, diff policy denial
+// counts and per-policy health summaries.
+func (s *SQLiteStore) GetOverviewStats(ctx context.Context, now time.Time) (stats *OverviewStats, err error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	cutoff7d := now.Add(-7 * 24 * time.Hour)
+	cutoff30d := now.Add(-30 * 24 * time.Hour)
+
+	out := &OverviewStats{
+		GeneratedAt:   now,
+		ActiveByTier:  map[string]int{},
+		Runs7d:        WindowStats{ByPhase: map[string]int{}},
+		Runs30d:       WindowStats{ByPhase: map[string]int{}},
+		PolicyDenials: map[string]int{},
+		Policies:      []PolicySummary{},
+	}
+
+	const runsQuery = `
+SELECT
+	policy_name, repo_name, phase, tier,
+	input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd,
+	pr_url, pr_number, pr_verified, pr_state, started_at
+FROM runs
+ORDER BY started_at DESC, id DESC`
+
+	rows, err := s.db.QueryContext(ctx, runsQuery)
+	if err != nil {
+		return nil, fmt.Errorf("store: query runs for overview: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	policyMap := map[string]*PolicySummary{}
+	ensurePolicy := func(policyName, repoName string) *PolicySummary {
+		ps, ok := policyMap[policyName]
+		if !ok {
+			ps = &PolicySummary{
+				PolicyName: policyName,
+				RepoName:   repoName,
+			}
+			policyMap[policyName] = ps
+		} else if ps.RepoName == "" && repoName != "" {
+			ps.RepoName = repoName
+		}
+		return ps
+	}
+
+	for rows.Next() {
+		var (
+			policyName      string
+			repoName        string
+			phase           string
+			tier            int
+			inputTokens     int64
+			cachedTokens    int64
+			outputTokens    int64
+			reasoningTokens int64
+			costUSD         float64
+			prURL           string
+			prNumber        int
+			prVerifiedInt   int
+			prState         string
+			startedAtRaw    string
+		)
+		if scanErr := rows.Scan(
+			&policyName, &repoName, &phase, &tier,
+			&inputTokens, &cachedTokens, &outputTokens, &reasoningTokens, &costUSD,
+			&prURL, &prNumber, &prVerifiedInt, &prState, &startedAtRaw,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan overview run: %w", scanErr)
+		}
+		startedAt, parseErr := parseTime(startedAtRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse overview started_at: %w", parseErr)
+		}
+		prVerified := prVerifiedInt != 0
+
+		ps := ensurePolicy(policyName, repoName)
+		if ps.LastRunAt == nil || startedAt.After(*ps.LastRunAt) {
+			t := startedAt
+			ps.LastRunAt = &t
+			ps.LastPhase = phase
+		}
+
+		out.TotalRuns++
+		out.TotalCostUSD += costUSD
+		out.TotalInputTokens += inputTokens
+		out.TotalCachedTokens += cachedTokens
+		ps.InputTokens += inputTokens
+		ps.CachedTokens += cachedTokens
+
+		if !isTerminalPhase(phase) {
+			out.ActiveRuns++
+			tierKey := strconv.Itoa(tier)
+			out.ActiveByTier[tierKey]++
+			ps.ActiveRuns++
+		}
+
+		if !startedAt.Before(cutoff7d) {
+			out.Runs7d.Total++
+			out.Runs7d.ByPhase[phase]++
+			out.Runs7d.CostUSD += costUSD
+			out.Runs7d.InputTokens += inputTokens
+			out.Runs7d.CachedTokens += cachedTokens
+			out.Runs7d.OutputTokens += outputTokens
+			out.Runs7d.ReasoningTokens += reasoningTokens
+			ps.Runs7d++
+			ps.CostUSD7d += costUSD
+		}
+		if !startedAt.Before(cutoff30d) {
+			out.Runs30d.Total++
+			out.Runs30d.ByPhase[phase]++
+			out.Runs30d.CostUSD += costUSD
+			out.Runs30d.InputTokens += inputTokens
+			out.Runs30d.CachedTokens += cachedTokens
+			out.Runs30d.OutputTokens += outputTokens
+			out.Runs30d.ReasoningTokens += reasoningTokens
+			ps.Runs30d++
+			ps.CostUSD30d += costUSD
+			switch phase {
+			case "Succeeded":
+				ps.Succeeded30d++
+			case "Failed":
+				ps.Failed30d++
+			case "Skipped":
+				ps.Skipped30d++
+			}
+		}
+
+		stateLower := strings.ToLower(strings.TrimSpace(prState))
+		hasPR := prNumber > 0 || prURL != "" || stateLower == "open" || stateLower == "merged" || stateLower == "closed"
+		switch stateLower {
+		case "open":
+			out.PRs.Open++
+			out.PRs.Opened++
+			ps.PRsOpened++
+		case "merged":
+			out.PRs.Merged++
+			out.PRs.Opened++
+			ps.PRsMerged++
+			ps.PRsOpened++
+		case "closed":
+			out.PRs.Closed++
+			out.PRs.Opened++
+			ps.PRsClosed++
+			ps.PRsOpened++
+		case "skipped":
+			out.PRs.Skipped++
+		case "failed":
+			out.PRs.Failed++
+		default:
+			if hasPR {
+				out.PRs.Opened++
+				ps.PRsOpened++
+			}
+		}
+		if prVerified && hasPR {
+			out.PRs.Verified++
+			ps.PRsVerified++
+		}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate overview runs: %w", iterErr)
+	}
+
+	if err := s.accumulatePolicyDenials(ctx, out, policyMap); err != nil {
+		return nil, err
+	}
+
+	out.CacheHitRatio = computeCacheHitRatio(out.TotalInputTokens, out.TotalCachedTokens)
+	out.Runs7d.CacheHitRatio = computeCacheHitRatio(out.Runs7d.InputTokens, out.Runs7d.CachedTokens)
+	out.Runs30d.CacheHitRatio = computeCacheHitRatio(out.Runs30d.InputTokens, out.Runs30d.CachedTokens)
+
+	policyNames := make([]string, 0, len(policyMap))
+	for name := range policyMap {
+		policyNames = append(policyNames, name)
+	}
+	sort.Strings(policyNames)
+	for _, name := range policyNames {
+		ps := policyMap[name]
+		ps.CacheHitRatio = computeCacheHitRatio(ps.InputTokens, ps.CachedTokens)
+		out.Policies = append(out.Policies, *ps)
+	}
+
+	return out, nil
+}
+
+func (s *SQLiteStore) accumulatePolicyDenials(ctx context.Context, out *OverviewStats, policyMap map[string]*PolicySummary) (err error) {
+	const q = `
+SELECT r.policy_name, rs.payload_json
+FROM run_steps rs
+INNER JOIN runs r ON r.id = rs.run_id
+WHERE rs.kind = ?`
+
+	rows, err := s.db.QueryContext(ctx, q, string(StepKindDiffGate))
+	if err != nil {
+		return fmt.Errorf("store: query diff_gate steps: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	for rows.Next() {
+		var (
+			policyName  string
+			payloadJSON string
+		)
+		if scanErr := rows.Scan(&policyName, &payloadJSON); scanErr != nil {
+			return fmt.Errorf("store: scan diff_gate step: %w", scanErr)
+		}
+		if strings.TrimSpace(payloadJSON) == "" {
+			continue
+		}
+		var parsed diffGateStepPayload
+		if unmarshalErr := json.Unmarshal([]byte(payloadJSON), &parsed); unmarshalErr != nil {
+			continue
+		}
+		if parsed.Allowed {
+			continue
+		}
+		if len(parsed.Violations) == 0 {
+			out.PolicyDenials["unknown"]++
+			out.PolicyDenialsTotal++
+			if ps, ok := policyMap[policyName]; ok {
+				ps.PolicyDenials++
+			}
+			continue
+		}
+		for _, v := range parsed.Violations {
+			reason := strings.TrimSpace(v.Reason)
+			if reason == "" {
+				reason = "unknown"
+			}
+			out.PolicyDenials[reason]++
+			out.PolicyDenialsTotal++
+			if ps, ok := policyMap[policyName]; ok {
+				ps.PolicyDenials++
+			}
+		}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return fmt.Errorf("store: iterate diff_gate steps: %w", iterErr)
+	}
+	return nil
+}
+
+func isTerminalPhase(phase string) bool {
+	switch phase {
+	case "Succeeded", "Failed", "Skipped", "Cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+func computeCacheHitRatio(inputTokens, cachedTokens int64) float64 {
+	if inputTokens <= 0 || cachedTokens <= 0 {
+		return 0
+	}
+	ratio := float64(cachedTokens) / float64(inputTokens)
+	if ratio > 1 {
+		return 1
+	}
+	return ratio
 }
 
 type rowScanner interface {

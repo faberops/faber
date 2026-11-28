@@ -1,0 +1,69 @@
+import { useEffect, useRef, useState } from 'react';
+import type { RunEvent } from '../types';
+
+export type SSEStatus = 'connecting' | 'live' | 'reconnecting';
+
+export interface LiveEventState {
+  status: SSEStatus;
+  eventCount: number;
+  lastEvent: RunEvent | null;
+}
+
+const KNOWN_EVENTS = [
+  'run.started',
+  'run.step',
+  'run.completed',
+  'run.failed',
+  'run.updated',
+  'pr.synced',
+  'route.executed',
+];
+
+export function useLiveEvents(onEvent?: (ev: RunEvent) => void): LiveEventState {
+  const [status, setStatus] = useState<SSEStatus>('connecting');
+  const [eventCount, setEventCount] = useState(0);
+  const [lastEvent, setLastEvent] = useState<RunEvent | null>(null);
+  const callbackRef = useRef(onEvent);
+  callbackRef.current = onEvent;
+
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') {
+      return undefined;
+    }
+
+    const source = new EventSource('/api/v1/events');
+
+    const handleFrame = (msg: MessageEvent<string>) => {
+      try {
+        const parsed = JSON.parse(msg.data) as RunEvent;
+        setEventCount((n) => n + 1);
+        setLastEvent(parsed);
+        callbackRef.current?.(parsed);
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    source.onopen = () => {
+      setStatus('live');
+    };
+
+    source.onerror = () => {
+      setStatus('reconnecting');
+    };
+
+    source.onmessage = handleFrame;
+    for (const evType of KNOWN_EVENTS) {
+      source.addEventListener(evType, handleFrame as EventListener);
+    }
+
+    return () => {
+      for (const evType of KNOWN_EVENTS) {
+        source.removeEventListener(evType, handleFrame as EventListener);
+      }
+      source.close();
+    };
+  }, []);
+
+  return { status, eventCount, lastEvent };
+}

@@ -1,0 +1,14 @@
+.git
+.gitignore
+bin/
+*.db
+*.db-shm
+*.db-wal
+*.test
+coverage.txt
+coverage.html
+internal/ui/web/node_modules/
+sandbox-image/
+deploy/
+config/
+test/

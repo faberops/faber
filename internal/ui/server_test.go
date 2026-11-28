@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -11,10 +13,17 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
 )
 
-func newTestServer(t *testing.T) (*Server, *store.SQLiteStore) {
+func newTestServerWithConfig(t *testing.T, mutate func(*ServerConfig)) (*Server, *store.SQLiteStore) {
 	t.Helper()
 	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{
 		Path: filepath.Join(t.TempDir(), "ui.db"),
@@ -28,18 +37,40 @@ func newTestServer(t *testing.T) (*Server, *store.SQLiteStore) {
 		}
 	})
 
-	srv, err := NewServer(ServerConfig{
-		Version: "test",
+	cfg := ServerConfig{
+		Version: "0.1.0-test",
 		Store:   st,
-	})
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+
+	srv, err := NewServer(cfg)
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}
 	return srv, st
 }
 
+func newTestServer(t *testing.T) (*Server, *store.SQLiteStore) {
+	t.Helper()
+	return newTestServerWithConfig(t, nil)
+}
+
+func newFakeK8sReader(t *testing.T, objs ...client.Object) client.Reader {
+	t.Helper()
+	sc := runtime.NewScheme()
+	if err := faberv1alpha1.AddToScheme(sc); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+	return fake.NewClientBuilder().WithScheme(sc).WithObjects(objs...).Build()
+}
+
 func TestAPIHealthAndRuns(t *testing.T) {
-	srv, st := newTestServer(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	srv, st := newTestServerWithConfig(t, func(cfg *ServerConfig) {
+		cfg.Now = func() time.Time { return now }
+	})
 
 	// Health endpoint.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
@@ -60,7 +91,7 @@ func TestAPIHealthAndRuns(t *testing.T) {
 		t.Fatalf("expected empty items array, got: %s", rec.Body.String())
 	}
 
-	// Seed a run and query it via list and detail endpoints.
+	// Seed two runs at different ages.
 	if err := st.CreateRun(context.Background(), &store.Run{
 		ID:         "run-ui-1",
 		Namespace:  "faber",
@@ -69,11 +100,24 @@ func TestAPIHealthAndRuns(t *testing.T) {
 		RepoName:   "home-ops",
 		Phase:      "Succeeded",
 		Tier:       1,
+		StartedAt:  now.Add(-2 * time.Hour),
 	}); err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
+	if err := st.CreateRun(context.Background(), &store.Run{
+		ID:         "run-ui-old",
+		Namespace:  "faber",
+		Name:       "ops-hygiene-old",
+		PolicyName: "ops-hygiene",
+		RepoName:   "home-ops",
+		Phase:      "Succeeded",
+		Tier:       1,
+		StartedAt:  now.Add(-15 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateRun old: %v", err)
+	}
 
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/runs?policy=ops-hygiene&tier=1", nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/runs?policy=ops-hygiene&tier=1&since=7d", nil)
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -90,11 +134,463 @@ func TestAPIHealthAndRuns(t *testing.T) {
 		t.Fatalf("unexpected list response: %+v", listResp)
 	}
 
+	// Invalid query parameters return 400.
+	for _, badQuery := range []string{"?tier=abc", "?since=invalid", "?limit=0", "?offset=-1"} {
+		req = httptest.NewRequest(http.MethodGet, "/api/v1/runs"+badQuery, nil)
+		rec = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET /api/v1/runs%s status = %d, want 400", badQuery, rec.Code)
+		}
+	}
+
+	// Run detail and 404.
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/runs/run-ui-1", nil)
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/runs/run-ui-1 status = %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/runs/does-not-exist", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/v1/runs/does-not-exist status = %d, want 404", rec.Code)
+	}
+}
+
+func TestAPIOverviewEndpoint(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	metrics := observability.NewMetrics()
+	metrics.IncPolicyDenial("ops-hygiene", observability.DenialReasonSecretDetected)
+
+	k8sReader := newFakeK8sReader(t,
+		&faberv1alpha1.MaintenancePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
+			Spec: faberv1alpha1.MaintenancePolicySpec{
+				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
+				SystemPrompt:  "Check expired silences.",
+			},
+		},
+		&faberv1alpha1.MaintenancePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "idle-policy", Namespace: "faber"},
+			Spec: faberv1alpha1.MaintenancePolicySpec{
+				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
+				SystemPrompt:  "Idle policy with zero runs.",
+			},
+		},
+	)
+
+	srv, st := newTestServerWithConfig(t, func(cfg *ServerConfig) {
+		cfg.K8sReader = k8sReader
+		cfg.Metrics = metrics
+		cfg.Now = func() time.Time { return now }
+	})
+
+	finished := now.Add(-1 * time.Hour)
+	if err := st.CreateRun(context.Background(), &store.Run{
+		ID:           "ov-1",
+		Namespace:    "faber",
+		Name:         "ops-hygiene-1",
+		PolicyName:   "ops-hygiene",
+		RepoName:     "home-ops",
+		Phase:        "Succeeded",
+		Tier:         1,
+		InputTokens:  4000,
+		CachedTokens: 3000,
+		OutputTokens: 400,
+		CostUSD:      0.045,
+		PRNumber:     42,
+		PRURL:        "https://github.com/janpuc/home-ops/pull/42",
+		PRState:      "open",
+		PRVerified:   true,
+		StartedAt:    now.Add(-2 * time.Hour),
+		FinishedAt:   &finished,
+	}); err != nil {
+		t.Fatalf("CreateRun ov-1: %v", err)
+	}
+	if err := st.CreateRun(context.Background(), &store.Run{
+		ID:         "ov-2",
+		Namespace:  "faber",
+		Name:       "ops-hygiene-2",
+		PolicyName: "ops-hygiene",
+		RepoName:   "home-ops",
+		Phase:      "Running",
+		Tier:       0,
+		StartedAt:  now.Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateRun ov-2: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/overview status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var stats store.OverviewStats
+	if err := json.Unmarshal(rec.Body.Bytes(), &stats); err != nil {
+		t.Fatalf("decode overview response: %v", err)
+	}
+	if stats.ActiveRuns != 1 || stats.ActiveByTier["0"] != 1 {
+		t.Fatalf("activeRuns = %d (%v), want 1 tier 0", stats.ActiveRuns, stats.ActiveByTier)
+	}
+	if stats.Runs7d.Total != 2 || stats.Runs30d.Total != 2 {
+		t.Fatalf("window totals 7d=%d 30d=%d, want 2/2", stats.Runs7d.Total, stats.Runs30d.Total)
+	}
+	if stats.PRs.Opened != 1 || stats.PRs.Open != 1 || stats.PRs.Verified != 1 {
+		t.Fatalf("unexpected PRs: %+v", stats.PRs)
+	}
+	if math.Abs(stats.TotalCostUSD-0.045) > 1e-9 {
+		t.Fatalf("TotalCostUSD = %f, want 0.045", stats.TotalCostUSD)
+	}
+	if math.Abs(stats.CacheHitRatio-0.75) > 1e-9 {
+		t.Fatalf("CacheHitRatio = %f, want 0.75", stats.CacheHitRatio)
+	}
+	if stats.PolicyDenialsTotal != 1 || stats.PolicyDenials["secret_detected"] != 1 {
+		t.Fatalf("policy denials = %d (%v), want 1 secret_detected", stats.PolicyDenialsTotal, stats.PolicyDenials)
+	}
+	if len(stats.Policies) != 2 {
+		t.Fatalf("len(policies) = %d, want 2 (idle-policy + ops-hygiene)", len(stats.Policies))
+	}
+	if stats.Policies[0].PolicyName != "idle-policy" || stats.Policies[1].PolicyName != "ops-hygiene" {
+		t.Fatalf("unexpected policy summaries: %+v", stats.Policies)
+	}
+}
+
+func TestAPIArtifactEndpoint(t *testing.T) {
+	srv, st := newTestServer(t)
+
+	if err := st.CreateRun(context.Background(), &store.Run{
+		ID:         "run-art",
+		Namespace:  "faber",
+		Name:       "run-art",
+		PolicyName: "ops-hygiene",
+		RepoName:   "home-ops",
+		Phase:      "Succeeded",
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	fixtures := []struct {
+		id          string
+		kind        store.ArtifactKind
+		contentType string
+		body        string
+	}{
+		{
+			id:          "art-diff",
+			kind:        store.ArtifactKindGitDiff,
+			contentType: "text/x-diff",
+			body:        "diff --git a/a.yaml b/a.yaml\n--- a/a.yaml\n+++ b/a.yaml\n@@ -1 +1 @@\n-old\n+new\n",
+		},
+		{
+			id:          "art-val",
+			kind:        store.ArtifactKindValidationLog,
+			contentType: "text/plain",
+			body:        "$ kubeconform -strict silences.yaml\nSummary: 1 resource found - Valid: 1\n",
+		},
+		{
+			id:          "art-tool",
+			kind:        store.ArtifactKindToolStdout,
+			contentType: "application/json",
+			body:        `{"status":"success","data":{"result":[]}}`,
+		},
+	}
+
+	for _, f := range fixtures {
+		if err := st.PutArtifact(context.Background(), &store.Artifact{
+			ID:          f.id,
+			RunID:       "run-art",
+			Kind:        f.kind,
+			ContentType: f.contentType,
+			Body:        []byte(f.body),
+		}); err != nil {
+			t.Fatalf("PutArtifact %s: %v", f.id, err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/artifacts/"+f.id, nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/artifacts/%s status = %d, want 200", f.id, rec.Code)
+		}
+		if gotCT := rec.Header().Get("Content-Type"); gotCT != f.contentType {
+			t.Fatalf("artifact %s Content-Type = %q, want %q", f.id, gotCT, f.contentType)
+		}
+		if gotKind := rec.Header().Get("X-Faber-Artifact-Kind"); gotKind != string(f.kind) {
+			t.Fatalf("artifact %s X-Faber-Artifact-Kind = %q, want %q", f.id, gotKind, f.kind)
+		}
+		if rec.Body.String() != f.body {
+			t.Fatalf("artifact %s body mismatch: got %q, want %q", f.id, rec.Body.String(), f.body)
+		}
+	}
+
+	// Download flag sets Content-Disposition attachment.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/artifacts/art-diff?download=1", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, `attachment; filename="art-diff.diff"`) {
+		t.Fatalf("Content-Disposition = %q, want attachment diff filename", cd)
+	}
+
+	// Active HTML MIME types are downgraded to text/plain with sandbox CSP.
+	if err := st.PutArtifact(context.Background(), &store.Artifact{
+		ID:          "art-html",
+		RunID:       "run-art",
+		Kind:        store.ArtifactKindToolStdout,
+		ContentType: "text/html",
+		Body:        []byte("<script>alert(1)</script>"),
+	}); err != nil {
+		t.Fatalf("PutArtifact html: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/artifacts/art-html", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/artifacts/art-html status = %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("HTML artifact Content-Type = %q, want text/plain; charset=utf-8", ct)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
+		t.Fatalf("HTML artifact Content-Security-Policy = %q, want sandbox", csp)
+	}
+
+	// Missing artifact returns 404.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/artifacts/missing-id", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/v1/artifacts/missing-id status = %d, want 404", rec.Code)
+	}
+}
+
+func TestAPIPoliciesAndRepositories(t *testing.T) {
+	// Without K8sReader configured, both endpoints return 503.
+	noK8sSrv, _ := newTestServer(t)
+	for _, path := range []string{"/api/v1/policies", "/api/v1/repositories"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		noK8sSrv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET %s without K8sReader status = %d, want 503", path, rec.Code)
+		}
+	}
+
+	// With fake K8sReader populated across two namespaces.
+	reader := newFakeK8sReader(t,
+		&faberv1alpha1.GitOpsRepository{
+			ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+			Spec: faberv1alpha1.GitOpsRepositorySpec{
+				GitHub: faberv1alpha1.GitHubConfig{
+					Owner:          "janpuc",
+					Repo:           "home-ops",
+					DefaultBranch:  "main",
+					AppID:          100,
+					InstallationID: 200,
+					PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{
+						Name: "faber-github-app",
+						Key:  "privateKey",
+					},
+				},
+				Guardrails: faberv1alpha1.RepoGuardrails{
+					DenyPaths: []string{"secrets/**"},
+				},
+			},
+			Status: faberv1alpha1.GitOpsRepositoryStatus{Ready: true},
+		},
+		&faberv1alpha1.GitOpsRepository{
+			ObjectMeta: metav1.ObjectMeta{Name: "staging", Namespace: "other"},
+			Spec: faberv1alpha1.GitOpsRepositorySpec{
+				GitHub: faberv1alpha1.GitHubConfig{
+					Owner:          "janpuc",
+					Repo:           "staging",
+					AppID:          101,
+					InstallationID: 201,
+					PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{
+						Name: "staging-app",
+						Key:  "privateKey",
+					},
+				},
+			},
+		},
+		&faberv1alpha1.MaintenancePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
+			Spec: faberv1alpha1.MaintenancePolicySpec{
+				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
+				Model: faberv1alpha1.ModelConfig{
+					Primary: "opencode-go/deepseek-v4.1-flash",
+					EndpointRef: faberv1alpha1.ModelEndpointConfig{
+						BaseURL: "http://litellm.ai.svc.cluster.local:4000/v1",
+						APIKeySecretRef: faberv1alpha1.SecretKeyRef{
+							Name: "faber-litellm",
+							Key:  "apiKey",
+						},
+					},
+				},
+				SystemPrompt: "Audit silences.",
+			},
+			Status: faberv1alpha1.MaintenancePolicyStatus{Ready: true},
+		},
+		&faberv1alpha1.MaintenancePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-pol", Namespace: "other"},
+			Spec: faberv1alpha1.MaintenancePolicySpec{
+				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "staging"},
+				SystemPrompt:  "Other.",
+			},
+		},
+	)
+
+	srv, _ := newTestServerWithConfig(t, func(cfg *ServerConfig) {
+		cfg.K8sReader = reader
+	})
+
+	// List all policies.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/policies", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/policies status = %d", rec.Code)
+	}
+	var polResp struct {
+		Items []PolicyView `json:"items"`
+		Count int          `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &polResp); err != nil {
+		t.Fatalf("decode policies: %v", err)
+	}
+	if polResp.Count != 2 || polResp.Items[0].Name != "ops-hygiene" || polResp.Items[1].Name != "other-pol" {
+		t.Fatalf("unexpected policies response: %+v", polResp)
+	}
+
+	// Filter policies by namespace.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/policies?namespace=faber", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/policies?namespace=faber status = %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &polResp); err != nil {
+		t.Fatalf("decode filtered policies: %v", err)
+	}
+	if polResp.Count != 1 || polResp.Items[0].Namespace != "faber" {
+		t.Fatalf("unexpected filtered policies: %+v", polResp)
+	}
+
+	// List repositories and verify effectiveDenyPaths merges hardcoded defaults.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/repositories?namespace=faber", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/repositories status = %d", rec.Code)
+	}
+	var repoResp struct {
+		Items []RepositoryView `json:"items"`
+		Count int              `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &repoResp); err != nil {
+		t.Fatalf("decode repositories: %v", err)
+	}
+	if repoResp.Count != 1 || repoResp.Items[0].Name != "home-ops" {
+		t.Fatalf("unexpected repositories: %+v", repoResp)
+	}
+	denyJoined := strings.Join(repoResp.Items[0].EffectiveDenyPaths, ",")
+	for _, want := range []string{"talos/**", ".github/workflows/**", "flux/**", "secrets/**"} {
+		if !strings.Contains(denyJoined, want) {
+			t.Fatalf("effectiveDenyPaths %v missing %q", repoResp.Items[0].EffectiveDenyPaths, want)
+		}
+	}
+}
+
+func TestEmbeddedSPAServingAndFallback(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	// Root serves embedded index.html.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("GET / Content-Type = %q, want text/html", ct)
+	}
+	if !strings.Contains(rec.Body.String(), `<div id="root"></div>`) {
+		t.Fatalf("GET / missing SPA root element")
+	}
+
+	// Client-side SPA history routes fall back to index.html.
+	for _, route := range []string{"/runs", "/runs/run-123", "/policies", "/repositories"} {
+		req = httptest.NewRequest(http.MethodGet, route, nil)
+		rec = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", route, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), `<div id="root"></div>`) {
+			t.Fatalf("GET %s did not return SPA index.html", route)
+		}
+	}
+
+	// Embedded static assets (favicon + hashed Vite JS/CSS bundles) serve cleanly.
+	req = httptest.NewRequest(http.MethodGet, "/favicon.svg", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<svg") {
+		t.Fatalf("GET /favicon.svg status = %d", rec.Code)
+	}
+
+	distSub, err := defaultWebFS()
+	if err != nil {
+		t.Fatalf("defaultWebFS: %v", err)
+	}
+	assetEntries, err := fs.ReadDir(distSub, "assets")
+	if err != nil || len(assetEntries) == 0 {
+		t.Fatalf("expected built static files under dist/assets, err=%v count=%d", err, len(assetEntries))
+	}
+	for _, entry := range assetEntries {
+		assetPath := "/assets/" + entry.Name()
+		req = httptest.NewRequest(http.MethodGet, assetPath, nil)
+		rec = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", assetPath, rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+			t.Fatalf("GET %s Cache-Control = %q, want immutable", assetPath, cc)
+		}
+	}
+
+	// Missing static asset returns 404 rather than HTML.
+	req = httptest.NewRequest(http.MethodGet, "/assets/does-not-exist.js", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /assets/does-not-exist.js status = %d, want 404", rec.Code)
+	}
+
+	// Unknown /api/* and /webhooks/* return 404 JSON, never SPA index.html.
+	for _, p := range []string{"/api/v1/unknown", "/webhooks/unknown"} {
+		req = httptest.NewRequest(http.MethodGet, p, nil)
+		rec = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404", p, rec.Code)
+		}
+		if !strings.Contains(rec.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("GET %s Content-Type = %q, want application/json", p, rec.Header().Get("Content-Type"))
+		}
+	}
+
+	// Non-GET/HEAD on SPA route returns 405.
+	req = httptest.NewRequest(http.MethodPost, "/runs", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /runs status = %d, want 405", rec.Code)
 	}
 }
 

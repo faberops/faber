@@ -1,0 +1,311 @@
+export interface HealthResponse {
+  status: string;
+  version: string;
+  error?: string;
+}
+
+export interface WindowStats {
+  total: number;
+  byPhase: Record<string, number>;
+  costUsd: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheHitRatio: number;
+}
+
+export interface PRStats {
+  opened: number;
+  open: number;
+  merged: number;
+  closed: number;
+  skipped: number;
+  failed: number;
+  verified: number;
+}
+
+export interface PolicySummary {
+  policyName: string;
+  repoName?: string;
+  activeRuns: number;
+  runs7d: number;
+  runs30d: number;
+  succeeded30d: number;
+  failed30d: number;
+  skipped30d: number;
+  costUsd7d: number;
+  costUsd30d: number;
+  inputTokens: number;
+  cachedTokens: number;
+  cacheHitRatio: number;
+  prsOpened: number;
+  prsMerged: number;
+  prsClosed: number;
+  prsVerified: number;
+  policyDenials: number;
+  lastPhase?: string;
+  lastRunAt?: string;
+}
+
+export interface OverviewStats {
+  generatedAt: string;
+  activeRuns: number;
+  activeByTier: Record<string, number>;
+  runs7d: WindowStats;
+  runs30d: WindowStats;
+  prs: PRStats;
+  totalRuns: number;
+  totalCostUsd: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  cacheHitRatio: number;
+  policyDenialsTotal: number;
+  policyDenials: Record<string, number>;
+  policies: PolicySummary[];
+}
+
+export interface Run {
+  id: string;
+  namespace: string;
+  name: string;
+  policyName: string;
+  repoName: string;
+  dedupeKey?: string;
+  targetPath?: string;
+  rootCause?: string;
+  triggerSource?: string;
+  phase: string;
+  tier: number;
+  dryRun: boolean;
+  inputJson?: string;
+  outputJson?: string;
+  modelPrimary?: string;
+  modelVerifier?: string;
+  steps: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  costUsd: number;
+  prUrl?: string;
+  prNumber?: number;
+  prBranch?: string;
+  prCommitSha?: string;
+  prVerified?: boolean;
+  prState?: string;
+  lesson?: string;
+  suggestedRule?: string;
+  error?: string;
+  startedAt: string;
+  finishedAt?: string;
+  updatedAt: string;
+}
+
+export interface RunStep {
+  id: string;
+  runId: string;
+  seq: number;
+  kind: string;
+  model?: string;
+  name?: string;
+  payloadJson?: string;
+  truncated?: boolean;
+  rawBlobId?: string;
+  durationMs?: number;
+  inputTokens?: number;
+  cachedTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+  createdAt: string;
+}
+
+export interface ArtifactMeta {
+  id: string;
+  runId: string;
+  kind: string;
+  contentType: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface RunDetailResponse {
+  run: Run;
+  steps: RunStep[];
+  artifacts: ArtifactMeta[];
+}
+
+export interface RunListResponse {
+  items: Run[];
+  count: number;
+}
+
+export interface RunEvent {
+  id: number;
+  runId: string;
+  policyName?: string;
+  type: string;
+  payloadJson?: string;
+  createdAt: string;
+}
+
+export interface SecretKeyRef {
+  name: string;
+  key: string;
+}
+
+export interface ConfigMapKeyRef {
+  name: string;
+  key: string;
+}
+
+export interface ProtectedPodSelector {
+  name: string;
+  namespaces?: string[];
+  workloadNames?: string[];
+  pathPatterns?: string[];
+  forbidMemoryReduction?: boolean;
+  reason?: string;
+}
+
+export interface PolicyView {
+  name: string;
+  namespace: string;
+  creationTimestamp: string;
+  spec: {
+    suspended?: boolean;
+    repositoryRef: { name: string };
+    model: {
+      endpointRef: {
+        baseUrl: string;
+        protocol?: string;
+        apiKeySecretRef: SecretKeyRef;
+      };
+      primary: string;
+      fallback?: string;
+      verifier?: string;
+      reasoningEffort?: string;
+      maxOutputTokens?: number;
+    };
+    triggers?: Array<{
+      name?: string;
+      cron?: {
+        schedule: string;
+        timeZone?: string;
+        concurrencyPolicy?: string;
+      };
+      webhook?: {
+        path: string;
+        cloudEvent?: boolean;
+        match?: string;
+        input?: string;
+      };
+      kubernetes?: {
+        apiVersion: string;
+        kind: string;
+        namespaces?: string[];
+        match?: string;
+      };
+    }>;
+    policy?: {
+      dedupeKey?: string;
+      settleWindow?: string;
+      cooldown?: string;
+      maxConcurrent?: number;
+      maxRunsPerKey?: number;
+    };
+    limits?: {
+      maxSteps?: number;
+      maxInputTokens?: number;
+      maxOutputTokens?: number;
+      maxCostUsd?: string;
+      timeout?: string;
+      toolOutputBytes?: number;
+    };
+    systemPrompt: string;
+    tools?: {
+      mcp?: Array<{
+        name: string;
+        url: string;
+        allowTools?: string[];
+      }>;
+      kubernetes?: Array<{
+        apiGroups: string[];
+        resources: string[];
+        namespaces?: string[];
+        verbs?: string[];
+      }>;
+      sandbox?: {
+        enabled: boolean;
+        templateRef?: { name: string; namespace?: string };
+        timeout?: string;
+        validationCommands?: string[];
+      };
+    };
+    diffPolicy?: {
+      allowPaths?: string[];
+      denyPaths?: string[];
+      maxChangedFiles?: number;
+      maxChangedLines?: number;
+      requireValidation?: boolean;
+    };
+    inputSchema?: unknown;
+    outputSchema?: unknown;
+    routes?: Array<{
+      name: string;
+      when: string;
+      action: string;
+      target?: string;
+      maxDepth?: number;
+    }>;
+  };
+  status: {
+    observedGeneration?: number;
+    ready?: boolean;
+    lastRunTime?: string;
+    activeRuns?: number;
+  };
+}
+
+export interface RepositoryView {
+  name: string;
+  namespace: string;
+  creationTimestamp: string;
+  effectiveDenyPaths: string[];
+  spec: {
+    github: {
+      owner: string;
+      repo: string;
+      defaultBranch?: string;
+      appId: number;
+      installationId: number;
+      privateKeySecretRef: SecretKeyRef;
+      branchPrefix?: string;
+    };
+    context?: {
+      inline?: string;
+      configMapRef?: ConfigMapKeyRef;
+    };
+    validation?: {
+      sandboxTemplateRef?: { name: string; namespace?: string };
+      commands?: string[];
+      timeout?: string;
+    };
+    guardrails?: {
+      denyPaths?: string[];
+      maxChangedFiles?: number;
+      maxChangedLines?: number;
+      secretScan?: boolean;
+      protectedPodSelectors?: ProtectedPodSelector[];
+    };
+  };
+  status: {
+    observedGeneration?: number;
+    ready?: boolean;
+  };
+}
+
+export interface ListResponse<T> {
+  items: T[];
+  count: number;
+}

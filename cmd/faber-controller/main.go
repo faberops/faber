@@ -158,6 +158,8 @@ func run(args []string) error {
 		BindAddress:    cfg.apiAddr,
 		Version:        version,
 		Store:          st,
+		K8sReader:      mgr.GetClient(),
+		Metrics:        metrics,
 		WebhookHandler: webhookHandler,
 		Logger:         logger,
 	})

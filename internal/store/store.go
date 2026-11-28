@@ -171,6 +171,74 @@ type EventFilter struct {
 	Limit      int
 }
 
+// WindowStats summarizes run counts, phase distribution, tokens and USD spend
+// within a rolling time window.
+type WindowStats struct {
+	Total           int            `json:"total"`
+	ByPhase         map[string]int `json:"byPhase"`
+	CostUSD         float64        `json:"costUsd"`
+	InputTokens     int64          `json:"inputTokens"`
+	CachedTokens    int64          `json:"cachedTokens"`
+	OutputTokens    int64          `json:"outputTokens"`
+	ReasoningTokens int64          `json:"reasoningTokens"`
+	CacheHitRatio   float64        `json:"cacheHitRatio"`
+}
+
+// PRStats summarizes pull request outcomes across stored runs.
+type PRStats struct {
+	Opened   int `json:"opened"`
+	Open     int `json:"open"`
+	Merged   int `json:"merged"`
+	Closed   int `json:"closed"`
+	Skipped  int `json:"skipped"`
+	Failed   int `json:"failed"`
+	Verified int `json:"verified"`
+}
+
+// PolicySummary aggregates health, run volume, spend, cache efficiency and PR
+// outcomes for a single MaintenancePolicy.
+type PolicySummary struct {
+	PolicyName    string     `json:"policyName"`
+	RepoName      string     `json:"repoName,omitempty"`
+	ActiveRuns    int        `json:"activeRuns"`
+	Runs7d        int        `json:"runs7d"`
+	Runs30d       int        `json:"runs30d"`
+	Succeeded30d  int        `json:"succeeded30d"`
+	Failed30d     int        `json:"failed30d"`
+	Skipped30d    int        `json:"skipped30d"`
+	CostUSD7d     float64    `json:"costUsd7d"`
+	CostUSD30d    float64    `json:"costUsd30d"`
+	InputTokens   int64      `json:"inputTokens"`
+	CachedTokens  int64      `json:"cachedTokens"`
+	CacheHitRatio float64    `json:"cacheHitRatio"`
+	PRsOpened     int        `json:"prsOpened"`
+	PRsMerged     int        `json:"prsMerged"`
+	PRsClosed     int        `json:"prsClosed"`
+	PRsVerified   int        `json:"prsVerified"`
+	PolicyDenials int        `json:"policyDenials"`
+	LastPhase     string     `json:"lastPhase,omitempty"`
+	LastRunAt     *time.Time `json:"lastRunAt,omitempty"`
+}
+
+// OverviewStats aggregates fleet-wide run, PR, cost, cache and denial metrics
+// for the read-only HTTP overview endpoint.
+type OverviewStats struct {
+	GeneratedAt        time.Time       `json:"generatedAt"`
+	ActiveRuns         int             `json:"activeRuns"`
+	ActiveByTier       map[string]int  `json:"activeByTier"`
+	Runs7d             WindowStats     `json:"runs7d"`
+	Runs30d            WindowStats     `json:"runs30d"`
+	PRs                PRStats         `json:"prs"`
+	TotalRuns          int             `json:"totalRuns"`
+	TotalCostUSD       float64         `json:"totalCostUsd"`
+	TotalInputTokens   int64           `json:"totalInputTokens"`
+	TotalCachedTokens  int64           `json:"totalCachedTokens"`
+	CacheHitRatio      float64         `json:"cacheHitRatio"`
+	PolicyDenialsTotal int             `json:"policyDenialsTotal"`
+	PolicyDenials      map[string]int  `json:"policyDenials"`
+	Policies           []PolicySummary `json:"policies"`
+}
+
 // RunStore persists and queries RemediationRun records.
 type RunStore interface {
 	CreateRun(ctx context.Context, run *Run) error
@@ -203,6 +271,11 @@ type EventHub interface {
 	Subscribe(ctx context.Context, filter EventFilter) (<-chan RunEvent, func())
 }
 
+// StatsStore computes aggregated fleet and per-policy overview metrics.
+type StatsStore interface {
+	GetOverviewStats(ctx context.Context, now time.Time) (*OverviewStats, error)
+}
+
 // Store is the unified persistence interface implemented by SQLite (v0.1)
 // and designed for a drop-in PostgreSQL pgx driver (v0.3).
 type Store interface {
@@ -210,6 +283,7 @@ type Store interface {
 	StepStore
 	ArtifactStore
 	EventHub
+	StatsStore
 	Ping(ctx context.Context) error
 	Close() error
 }
