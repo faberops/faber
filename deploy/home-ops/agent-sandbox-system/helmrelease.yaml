@@ -50,9 +50,18 @@ spec:
       # Required for v1beta1 SandboxTemplate, SandboxClaim and SandboxWarmPool CRDs.
       extensions: true
       leaderElect: true
-    # No sandbox-router pod: faber dials sandboxd directly via ConnectivityInClusterService.
-    router:
-      enabled: false
+    podSecurityContext:
+      runAsNonRoot: true
+      seccompProfile:
+        type: RuntimeDefault
+    containerSecurityContext:
+      allowPrivilegeEscalation: false
+      runAsNonRoot: true
+      capabilities:
+        drop:
+          - ALL
+      seccompProfile:
+        type: RuntimeDefault
     resources:
       requests:
         cpu: 10m

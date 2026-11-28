@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "11.10.0"
+
+      - name: Build embedded Web GUI
+        working-directory: internal/ui/web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Build static Go binaries
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./...
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit and integration tests with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0
