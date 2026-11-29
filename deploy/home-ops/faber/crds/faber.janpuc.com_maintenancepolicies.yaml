@@ -617,6 +617,7 @@ spec:
                         apiVersion:
                           description: APIVersion is the watched resource apiVersion
                             (for example kustomize.toolkit.fluxcd.io/v1).
+                          maxLength: 128
                           minLength: 1
                           type: string
                         input:
@@ -626,6 +627,7 @@ spec:
                         kind:
                           description: Kind is the watched resource Kind (for example
                             Kustomization).
+                          maxLength: 128
                           minLength: 1
                           type: string
                         labelSelector:
@@ -688,6 +690,11 @@ spec:
                       - apiVersion
                       - kind
                       type: object
+                      x-kubernetes-validations:
+                      - message: kubernetes triggers must not watch core v1 Secret
+                          resources
+                        rule: '!(self.kind.lowerAscii() == ''secret'' && (self.apiVersion
+                          == ''v1'' || self.apiVersion == ''''))'
                     name:
                       description: Name uniquely identifies this trigger within the
                         policy.
@@ -732,6 +739,7 @@ spec:
                       - path
                       type: object
                   type: object
+                maxItems: 32
                 type: array
             required:
             - model
@@ -739,10 +747,6 @@ spec:
             - systemPrompt
             type: object
             x-kubernetes-validations:
-            - message: kubernetes triggers must not watch core v1 Secret resources
-              rule: '!has(self.triggers) || self.triggers.all(t, !has(t.kubernetes)
-                || !(t.kubernetes.kind.lowerAscii() == ''secret'' && (t.kubernetes.apiVersion
-                == ''v1'' || t.kubernetes.apiVersion == '''')))'
             - message: diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines
                 must be <= 50000
               rule: '!has(self.diffPolicy) || ((!has(self.diffPolicy.maxChangedFiles)

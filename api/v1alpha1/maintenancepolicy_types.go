@@ -128,13 +128,16 @@ type WebhookTrigger struct {
 }
 
 // KubernetesTrigger watches Kubernetes resources for changes (v0.2).
+// +kubebuilder:validation:XValidation:rule="!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' || self.apiVersion == ”))",message="kubernetes triggers must not watch core v1 Secret resources"
 type KubernetesTrigger struct {
 	// APIVersion is the watched resource apiVersion (for example kustomize.toolkit.fluxcd.io/v1).
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
 	APIVersion string `json:"apiVersion"`
 
 	// Kind is the watched resource Kind (for example Kustomization).
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
 	Kind string `json:"kind"`
 
 	// Namespaces restricts the watch to specific namespaces. Empty watches all namespaces.
@@ -513,7 +516,6 @@ type NotificationTarget struct {
 }
 
 // MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
-// +kubebuilder:validation:XValidation:rule="!has(self.triggers) || self.triggers.all(t, !has(t.kubernetes) || !(t.kubernetes.kind.lowerAscii() == 'secret' && (t.kubernetes.apiVersion == 'v1' || t.kubernetes.apiVersion == ”)))",message="kubernetes triggers must not watch core v1 Secret resources"
 // +kubebuilder:validation:XValidation:rule="!has(self.diffPolicy) || ((!has(self.diffPolicy.maxChangedFiles) || self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines) || self.diffPolicy.maxChangedLines <= 50000))",message="diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines must be <= 50000"
 type MaintenancePolicySpec struct {
 	// Suspended pauses automatic triggers for this policy while keeping manual runs possible.
@@ -527,6 +529,7 @@ type MaintenancePolicySpec struct {
 	Model ModelConfig `json:"model"`
 
 	// Triggers declares cron, webhook/CloudEvents or Kubernetes watch triggers.
+	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	Triggers []TriggerSpec `json:"triggers,omitempty"`
 

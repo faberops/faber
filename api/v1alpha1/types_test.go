@@ -2,13 +2,16 @@ package v1alpha1
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/ext"
+	apiextensionsinternal "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	crdvalidation "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	sigsyaml "sigs.k8s.io/yaml"
@@ -248,7 +251,7 @@ func TestEffectiveForge(t *testing.T) {
 }
 
 func TestCRDCELValidationRules(t *testing.T) {
-	loadSpecRules := func(filename string) []apiextensionsv1.ValidationRule {
+	loadCRD := func(filename string) *apiextensionsv1.CustomResourceDefinition {
 		t.Helper()
 		raw, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", filename))
 		if err != nil {
@@ -261,8 +264,7 @@ func TestCRDCELValidationRules(t *testing.T) {
 		if len(crd.Spec.Versions) == 0 || crd.Spec.Versions[0].Schema == nil || crd.Spec.Versions[0].Schema.OpenAPIV3Schema == nil {
 			t.Fatalf("CRD %s missing OpenAPI schema", filename)
 		}
-		specSchema := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
-		return specSchema.XValidations
+		return &crd
 	}
 
 	evalRules := func(rules []apiextensionsv1.ValidationRule, selfObj map[string]any) bool {
@@ -298,7 +300,8 @@ func TestCRDCELValidationRules(t *testing.T) {
 		return true
 	}
 
-	repoRules := loadSpecRules("faber.janpuc.com_gitopsrepositories.yaml")
+	repoCRD := loadCRD("faber.janpuc.com_gitopsrepositories.yaml")
+	repoRules := repoCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].XValidations
 	if len(repoRules) < 1 {
 		t.Fatalf("expected x-kubernetes-validations on GitOpsRepository.spec")
 	}
@@ -312,34 +315,32 @@ func TestCRDCELValidationRules(t *testing.T) {
 		t.Errorf("expected forge-only GitOpsRepository.spec to pass CEL validation")
 	}
 
-	policyRules := loadSpecRules("faber.janpuc.com_maintenancepolicies.yaml")
-	if len(policyRules) < 2 {
-		t.Fatalf("expected >= 2 x-kubernetes-validations on MaintenancePolicy.spec, got %d", len(policyRules))
+	policyCRD := loadCRD("faber.janpuc.com_maintenancepolicies.yaml")
+	policySpecSchema := policyCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+	policyRules := policySpecSchema.XValidations
+	if len(policyRules) < 1 {
+		t.Fatalf("expected >= 1 x-kubernetes-validations on MaintenancePolicy.spec, got %d", len(policyRules))
+	}
+	triggersSchema := policySpecSchema.Properties["triggers"]
+	if triggersSchema.MaxItems == nil || *triggersSchema.MaxItems <= 0 {
+		t.Fatalf("expected maxItems bound on MaintenancePolicy.spec.triggers")
+	}
+	k8sTriggerSchema := triggersSchema.Items.Schema.Properties["kubernetes"]
+	k8sTriggerRules := k8sTriggerSchema.XValidations
+	if len(k8sTriggerRules) < 1 {
+		t.Fatalf("expected x-kubernetes-validations on MaintenancePolicy.spec.triggers[].kubernetes")
 	}
 
 	// Secret trigger in core v1 or empty apiVersion must be rejected.
-	if evalRules(policyRules, map[string]any{
-		"triggers": []any{
-			map[string]any{"kubernetes": map[string]any{"apiVersion": "v1", "kind": "Secret"}},
-		},
-	}) {
+	if evalRules(k8sTriggerRules, map[string]any{"apiVersion": "v1", "kind": "Secret"}) {
 		t.Errorf("expected core v1 Secret trigger to fail CEL validation")
 	}
-	if evalRules(policyRules, map[string]any{
-		"triggers": []any{
-			map[string]any{"kubernetes": map[string]any{"apiVersion": "", "kind": "secret"}},
-		},
-	}) {
+	if evalRules(k8sTriggerRules, map[string]any{"apiVersion": "", "kind": "secret"}) {
 		t.Errorf("expected empty apiVersion secret trigger to fail CEL validation")
 	}
 	// Non-Secret or non-core Secret CRDs (e.g. external-secrets.io/v1 ExternalSecret) must pass.
-	if !evalRules(policyRules, map[string]any{
-		"triggers": []any{
-			map[string]any{"kubernetes": map[string]any{"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret"}},
-			map[string]any{"cron": map[string]any{"schedule": "0 * * * *"}},
-		},
-	}) {
-		t.Errorf("expected non-Secret triggers to pass CEL validation")
+	if !evalRules(k8sTriggerRules, map[string]any{"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret"}) {
+		t.Errorf("expected non-Secret trigger to pass CEL validation")
 	}
 
 	// DiffPolicy bounds checks.
@@ -357,5 +358,37 @@ func TestCRDCELValidationRules(t *testing.T) {
 		"diffPolicy": map[string]any{"maxChangedFiles": int64(10), "maxChangedLines": int64(50001)},
 	}) {
 		t.Errorf("expected diffPolicy.maxChangedLines=50001 to fail CEL validation")
+	}
+}
+
+func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
+	crdFiles := []string{
+		"faber.janpuc.com_gitopsrepositories.yaml",
+		"faber.janpuc.com_maintenancepolicies.yaml",
+		"faber.janpuc.com_remediationruns.yaml",
+	}
+
+	for _, filename := range crdFiles {
+		t.Run(filename, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", filename))
+			if err != nil {
+				t.Fatalf("read CRD %s: %v", filename, err)
+			}
+			var v1CRD apiextensionsv1.CustomResourceDefinition
+			if err := sigsyaml.Unmarshal(raw, &v1CRD); err != nil {
+				t.Fatalf("unmarshal CRD %s: %v", filename, err)
+			}
+			apiextensionsv1.SetObjectDefaults_CustomResourceDefinition(&v1CRD)
+
+			var internalCRD apiextensionsinternal.CustomResourceDefinition
+			if err := apiextensionsv1.Convert_v1_CustomResourceDefinition_To_apiextensions_CustomResourceDefinition(&v1CRD, &internalCRD, nil); err != nil {
+				t.Fatalf("convert CRD %s: %v", filename, err)
+			}
+
+			errs := crdvalidation.ValidateCustomResourceDefinition(context.Background(), &internalCRD)
+			if len(errs) > 0 {
+				t.Fatalf("Kubernetes API server CRD validation failed for %s: %v", filename, errs.ToAggregate())
+			}
+		})
 	}
 }
