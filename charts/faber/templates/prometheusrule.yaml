@@ -21,7 +21,7 @@ spec:
           expr: absent(up{job=~".*faber.*"} == 1)
           for: 10m
           labels:
-            severity: critical
+            severity: warning
           annotations:
             summary: faber controller metrics endpoint is down
             description: No faber-controller target has reported up == 1 for 10m. Check the deployment in namespace {{ .Release.Namespace }} and https://faber.janpuc.com.

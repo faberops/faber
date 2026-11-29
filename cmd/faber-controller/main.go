@@ -61,6 +61,7 @@ type config struct {
 	otelEndpoint            string
 	prSyncInterval          time.Duration
 	approvalSweepInterval   time.Duration
+	orphanSweepInterval     time.Duration
 	globalMaxCostUSD24h     float64
 	namespaceMaxCostUSD24h  float64
 	allowCrossNamespaceRefs bool
@@ -367,6 +368,22 @@ func run(args []string) error {
 			return fmt.Errorf("register approval expiry sweeper: %w", err)
 		}
 	}
+	if cfg.orphanSweepInterval > 0 {
+		orphanSweeper, err := controller.NewOrphanRunSweeper(controller.OrphanRunSweeperConfig{
+			Store:            st,
+			K8sClient:        mgr.GetClient(),
+			Reconciler:       reconciler,
+			WaitForCacheSync: mgr.GetCache().WaitForCacheSync,
+			Interval:         cfg.orphanSweepInterval,
+			Logger:           logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init orphan run sweeper: %w", err)
+		}
+		if err := mgr.Add(orphanSweeper); err != nil {
+			return fmt.Errorf("register orphan run sweeper: %w", err)
+		}
+	}
 	if cfg.retentionDays > 0 && cfg.retentionInterval > 0 {
 		retentionRunner, err := controller.NewStoreRetentionRunner(controller.StoreRetentionRunnerConfig{
 			Store:         st,
@@ -434,6 +451,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.otelEndpoint, "otel-endpoint", "", "Optional OTLP HTTP endpoint (defaults to OTEL_EXPORTER_OTLP_ENDPOINT).")
 	fs.DurationVar(&cfg.prSyncInterval, "pr-sync-interval", forge.DefaultPRSyncInterval, "Interval for syncing open PR/MR states from the configured forge (0 disables syncing).")
 	fs.DurationVar(&cfg.approvalSweepInterval, "approval-sweep-interval", controller.DefaultApprovalSweepInterval, "Interval for expiring overdue WaitingApproval checkpoints (0 disables sweeping).")
+	fs.DurationVar(&cfg.orphanSweepInterval, "orphan-sweep-interval", controller.DefaultOrphanSweepInterval, "Interval for reconciling orphaned non-terminal store runs (0 disables sweeping).")
 	var rawAuthMode string
 	fs.Float64Var(&cfg.globalMaxCostUSD24h, "global-max-cost-usd-24h", 0, "Rolling 24h global USD spend ceiling across all policies (0 disables cap).")
 	fs.Float64Var(&cfg.namespaceMaxCostUSD24h, "namespace-max-cost-usd-24h", 0, "Rolling 24h per-namespace USD spend ceiling (0 disables cap).")

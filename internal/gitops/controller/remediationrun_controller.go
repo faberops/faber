@@ -1485,6 +1485,22 @@ func (r *RemediationRunReconciler) releaseExecution(key string) {
 	delete(r.activeKeys, key)
 }
 
+// IsRunActive reports whether this controller process is currently executing the
+// specified RemediationRun or run ID.
+func (r *RemediationRunReconciler) IsRunActive(run *faberv1alpha1.RemediationRun, runID string) bool {
+	if r == nil {
+		return false
+	}
+	key := runExecutionKey(run, runID)
+	r.execMu.Lock()
+	_, active := r.activeKeys[key]
+	if !active && runID != "" {
+		_, active = r.activeKeys["run:"+runID]
+	}
+	r.execMu.Unlock()
+	return active
+}
+
 func (r *RemediationRunReconciler) isAlreadyTerminalInStore(ctx context.Context, run *faberv1alpha1.RemediationRun, runID string) bool {
 	if r.Store == nil || run == nil {
 		return false
