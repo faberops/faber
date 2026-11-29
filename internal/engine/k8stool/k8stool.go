@@ -50,11 +50,12 @@ const (
 	// ToolNameEvents is the tool name for listing Kubernetes Events.
 	ToolNameEvents = "k8s_events"
 
-	defaultListLimit = 50
-	maxListLimit     = 200
+	defaultListLimit = 200
+	maxListLimit     = 500
 	defaultTailLines = int64(200)
 	maxTailLines     = int64(2000)
 	maxLogReadBytes  = 2 * 1024 * 1024
+	maxSummaryMsgLen = 200
 )
 
 var (
@@ -165,7 +166,7 @@ func (t *Toolkit) Bindings() []ToolBinding {
 		{
 			Definition: llm.ToolDefinition{
 				Name:        ToolNameList,
-				Description: "List Kubernetes resources matching an optional label selector (read-only; Secrets are unconditionally blocked).",
+				Description: "List Kubernetes resources matching an optional label selector (read-only; Secrets are unconditionally blocked). Returns compact object summaries (namespace, name, Ready/conditions, phase, notAfter, health/sync) by default so large lists fit in context; pass full=true for complete objects or call k8s_get on one item.",
 				Parameters: json.RawMessage(`{
 					"type": "object",
 					"required": ["resource"],
@@ -175,7 +176,8 @@ func (t *Toolkit) Bindings() []ToolBinding {
 						"resource": {"type": "string", "description": "Plural resource name."},
 						"namespace": {"type": "string", "description": "Namespace to list in."},
 						"labelSelector": {"type": "string", "description": "Optional Kubernetes label selector."},
-						"limit": {"type": "integer", "description": "Maximum number of items (default 50, max 200)."}
+						"limit": {"type": "integer", "description": "Maximum number of items (default 200, max 500)."},
+						"full": {"type": "boolean", "description": "Return full objects instead of compact summaries (default false)."}
 					}
 				}`),
 			},
@@ -327,6 +329,7 @@ type ListArgs struct {
 	Namespace     string `json:"namespace"`
 	LabelSelector string `json:"labelSelector"`
 	Limit         int64  `json:"limit"`
+	Full          bool   `json:"full,omitempty"`
 }
 
 // List enumerates Kubernetes objects subject to policy scope and secret blocking.
@@ -373,17 +376,147 @@ func (t *Toolkit) List(ctx context.Context, args ListArgs) (string, error) {
 		if i >= int(limit) {
 			break
 		}
-		cleaned := stripManagedFields(&list.Items[i])
-		items = append(items, cleaned.Object)
+		if args.Full {
+			cleaned := stripManagedFields(&list.Items[i])
+			items = append(items, cleaned.Object)
+		} else {
+			items = append(items, summarizeObject(&list.Items[i]))
+		}
 	}
 	raw, err := json.Marshal(map[string]any{
-		"count": len(items),
-		"items": items,
+		"count":   len(items),
+		"summary": !args.Full,
+		"items":   items,
 	})
 	if err != nil {
 		return "", fmt.Errorf("k8s_list: marshal list: %w", err)
 	}
 	return string(raw), nil
+}
+
+func summarizeObject(obj *unstructured.Unstructured) map[string]any {
+	out := make(map[string]any, 8)
+	if kind := obj.GetKind(); kind != "" {
+		out["kind"] = kind
+	}
+	if ns := obj.GetNamespace(); ns != "" {
+		out["namespace"] = ns
+	}
+	out["name"] = obj.GetName()
+
+	status, ok := obj.Object["status"].(map[string]any)
+	if !ok || len(status) == 0 {
+		return out
+	}
+
+	if phase, ok := status["phase"].(string); ok && phase != "" {
+		out["phase"] = phase
+	}
+	if notAfter, ok := status["notAfter"].(string); ok && notAfter != "" {
+		out["notAfter"] = notAfter
+	}
+	if renewalTime, ok := status["renewalTime"].(string); ok && renewalTime != "" {
+		out["renewalTime"] = renewalTime
+	}
+	if health, ok := status["health"].(map[string]any); ok {
+		if hs, ok := health["status"].(string); ok && hs != "" {
+			out["health"] = hs
+		}
+	}
+	if syncMap, ok := status["sync"].(map[string]any); ok {
+		if ss, ok := syncMap["status"].(string); ok && ss != "" {
+			out["sync"] = ss
+		}
+	}
+
+	if rawConds, ok := status["conditions"].([]any); ok && len(rawConds) > 0 {
+		var nonHealthy []map[string]any
+		for _, rc := range rawConds {
+			cm, ok := rc.(map[string]any)
+			if !ok {
+				continue
+			}
+			ctype := stringField(cm, "type")
+			cstatus := stringField(cm, "status")
+			reason := stringField(cm, "reason")
+			msg := stringField(cm, "message")
+
+			if ctype == "Ready" {
+				out["ready"] = cstatus
+				if cstatus != "True" {
+					if reason != "" {
+						out["reason"] = reason
+					}
+					if msg != "" {
+						out["message"] = truncateSummary(msg, maxSummaryMsgLen)
+					}
+				}
+				continue
+			}
+			isAlerting := cstatus == "False" || cstatus == "Unknown" ||
+				(cstatus == "True" && (strings.HasSuffix(ctype, "Error") || ctype == "Stalled" || ctype == "Issuing"))
+			if isAlerting {
+				entry := map[string]any{
+					"type":   ctype,
+					"status": cstatus,
+				}
+				if reason != "" {
+					entry["reason"] = reason
+				}
+				if msg != "" {
+					entry["message"] = truncateSummary(msg, maxSummaryMsgLen)
+				}
+				nonHealthy = append(nonHealthy, entry)
+			}
+		}
+		if len(nonHealthy) > 0 {
+			out["conditions"] = nonHealthy
+		}
+	}
+
+	if rawCS, ok := status["containerStatuses"].([]any); ok && len(rawCS) > 0 {
+		var restarts int64
+		var unready int
+		for _, item := range rawCS {
+			cs, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if ready, ok := cs["ready"].(bool); ok && !ready {
+				unready++
+			}
+			switch rc := cs["restartCount"].(type) {
+			case int64:
+				restarts += rc
+			case float64:
+				restarts += int64(rc)
+			}
+		}
+		if restarts > 0 {
+			out["restarts"] = restarts
+		}
+		if unready > 0 {
+			out["unreadyContainers"] = unready
+		}
+	}
+
+	return out
+}
+
+func stringField(m map[string]any, key string) string {
+	v, ok := m[key].(string)
+	if !ok {
+		return ""
+	}
+	return v
+}
+
+func truncateSummary(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
 }
 
 // PodLogsArgs configures a k8s_pod_logs invocation.

@@ -175,3 +175,110 @@ func TestToolkitEnforcesReadOnlyVerbsAndWildcardSecretBlock(t *testing.T) {
 		t.Fatalf("non-read-only verb must be denied, got %v", err)
 	}
 }
+
+func TestToolkitListCompactSummaryForLargeFleet(t *testing.T) {
+	scheme := runtime.NewScheme()
+	objs := make([]runtime.Object, 0, 102)
+	for i := 0; i < 100; i++ {
+		readyStatus := "True"
+		reason := "SecretSynced"
+		msg := "Secret was synced"
+		if i == 77 {
+			readyStatus = "False"
+			reason = "SecretSyncedError"
+			msg = "1Password connect item missing"
+		}
+		objs = append(objs, &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "external-secrets.io/v1",
+				"kind":       "ExternalSecret",
+				"metadata": map[string]any{
+					"name":      "es-" + string(rune('a'+(i/26))) + string(rune('a'+(i%26))),
+					"namespace": "apps",
+					"annotations": map[string]any{
+						"kubectl.kubernetes.io/last-applied-configuration": strings.Repeat("x", 1500),
+					},
+				},
+				"spec": map[string]any{
+					"refreshInterval": "1h",
+					"data":            []any{map[string]any{"secretKey": "k", "remoteRef": map[string]any{"key": "vault/item"}}},
+				},
+				"status": map[string]any{
+					"conditions": []any{
+						map[string]any{
+							"type":    "Ready",
+							"status":  readyStatus,
+							"reason":  reason,
+							"message": msg,
+						},
+					},
+				},
+			},
+		})
+	}
+	objs = append(objs, &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "cert-manager.io/v1",
+			"kind":       "Certificate",
+			"metadata":   map[string]any{"name": "wildcard", "namespace": "network"},
+			"status": map[string]any{
+				"notAfter":    "2026-12-05T00:00:00Z",
+				"renewalTime": "2026-11-30T00:00:00Z",
+				"conditions": []any{
+					map[string]any{"type": "Ready", "status": "True", "reason": "Ready"},
+				},
+			},
+		},
+	})
+
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		{Group: "external-secrets.io", Version: "v1", Resource: "externalsecrets"}: "ExternalSecretList",
+		{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}:        "CertificateList",
+	}
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind, objs...)
+
+	tk, err := NewToolkit(Config{
+		Scopes: []Scope{
+			{
+				APIGroups: []string{"external-secrets.io", "cert-manager.io"},
+				Resources: []string{"externalsecrets", "certificates"},
+				Verbs:     []ReadVerb{ReadVerbGet, ReadVerbList},
+			},
+		},
+		DynamicClient: dynClient,
+	})
+	if err != nil {
+		t.Fatalf("NewToolkit: %v", err)
+	}
+
+	ctx := context.Background()
+	esOut, err := tk.List(ctx, ListArgs{APIGroup: "external-secrets.io", Version: "v1", Resource: "externalsecrets"})
+	if err != nil {
+		t.Fatalf("List externalsecrets: %v", err)
+	}
+	if len(esOut) >= 16384 {
+		t.Fatalf("compact summary for 100 ExternalSecrets should fit under 16 KiB, got %d bytes", len(esOut))
+	}
+	if !strings.Contains(esOut, `"count":100`) {
+		t.Fatalf("expected all 100 ExternalSecrets returned, got: %.200s", esOut)
+	}
+	if !strings.Contains(esOut, `"reason":"SecretSyncedError"`) || !strings.Contains(esOut, `"1Password connect item missing"`) {
+		t.Fatalf("expected failing ExternalSecret details preserved in summary")
+	}
+
+	certOut, err := tk.List(ctx, ListArgs{APIGroup: "cert-manager.io", Version: "v1", Resource: "certificates"})
+	if err != nil {
+		t.Fatalf("List certificates: %v", err)
+	}
+	if !strings.Contains(certOut, `"notAfter":"2026-12-05T00:00:00Z"`) || !strings.Contains(certOut, `"ready":"True"`) {
+		t.Fatalf("expected Certificate notAfter and ready in summary, got: %s", certOut)
+	}
+
+	fullOut, err := tk.List(ctx, ListArgs{APIGroup: "external-secrets.io", Version: "v1", Resource: "externalsecrets", Limit: 1, Full: true})
+	if err != nil {
+		t.Fatalf("List full externalsecrets: %v", err)
+	}
+	if !strings.Contains(fullOut, `"refreshInterval":"1h"`) {
+		t.Fatalf("expected Full=true to return full spec, got: %s", fullOut)
+	}
+}
