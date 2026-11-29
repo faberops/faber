@@ -1,9 +1,13 @@
 import {
   computeCachePct,
+  computePRRunRoles,
   formatDuration,
   formatRelativeTime,
+  formatTierLabel,
+  formatTriggerSource,
   formatUSD,
   isActivePhase,
+  summarizeRunOutcome,
   type RunQuery,
 } from '../api';
 import type { Run } from '../types';
@@ -63,6 +67,7 @@ export function RunsExplorerView({
   onCancelRun: (runId: string) => Promise<void>;
 }) {
   const hasActiveRun = runs.some((r) => isActivePhase(r.phase));
+  const prRoles = computePRRunRoles(runs);
   const hasFilter = Boolean(
     filter.policy ||
       filter.phase ||
@@ -140,8 +145,8 @@ export function RunsExplorerView({
             onChange={(e) => onChangeFilter({ ...filter, tier: e.target.value })}
           >
             <option value="">All tiers</option>
-            <option value="0">Tier 0</option>
-            <option value="1">Tier 1</option>
+            <option value="0">Tier 0 (Read-only)</option>
+            <option value="1">Tier 1 (Sandbox)</option>
           </select>
         </label>
 
@@ -228,10 +233,100 @@ export function RunsExplorerView({
                     </tr>
                   </thead>
                   <tbody>
-                    {runs.map((run) => (
-                      <tr
-                        key={run.id}
-                        className="clickable-row"
+                    {runs.map((run) => {
+                      const tierInfo = formatTierLabel(run.tier, run.phase, run.steps);
+                      const triggerLabel = formatTriggerSource(run.triggerSource);
+                      const outcome = summarizeRunOutcome(run);
+                      const prRole = prRoles.get(run.id);
+                      return (
+                        <tr
+                          key={run.id}
+                          className="clickable-row"
+                          tabIndex={0}
+                          onClick={() => onSelectRun(run.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectRun(run.id);
+                            }
+                          }}
+                        >
+                          <td>
+                            <div className="run-name-cell">
+                              <span className="mono label-strong">{run.name}</span>
+                              {run.dryRun && <span className="subtle-tag">Dry run</span>}
+                            </div>
+                            <div className="meta meta-pairs run-subline">
+                              <span className="mono truncate">{run.dedupeKey || run.id}</span>
+                              {triggerLabel && <span>{triggerLabel}</span>}
+                            </div>
+                            {outcome && (
+                              <div
+                                className={`run-outcome-hint run-outcome-${outcome.tone} truncate`}
+                                title={outcome.title}
+                              >
+                                {outcome.text}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <div className="label-strong">{run.policyName}</div>
+                            <div className="meta">{run.repoName}</div>
+                          </td>
+                          <td>
+                            <PhaseStatus phase={run.phase} />
+                          </td>
+                          <td className="mono meta" title={tierInfo.title}>
+                            {tierInfo.label}
+                          </td>
+                          <td className="mono num">{run.steps}</td>
+                          <td className="mono num">
+                            {computeCachePct(run.inputTokens, run.cachedTokens)}
+                          </td>
+                          <td className="mono num">{formatUSD(run.costUsd)}</td>
+                          <td>
+                            <PRMeta
+                              prNumber={run.prNumber}
+                              prUrl={run.prUrl}
+                              prState={run.prState}
+                              prVerified={run.prVerified}
+                              prCommitSha={run.prCommitSha}
+                              prRole={prRole}
+                              compact
+                            />
+                          </td>
+                          <td className="mono num">
+                            {formatDuration(run.startedAt, run.finishedAt)}
+                          </td>
+                          <td className="meta mono num">{formatRelativeTime(run.startedAt)}</td>
+                          {hasActiveRun && (
+                            <td className="num">
+                              <CancelRunControl
+                                runId={run.id}
+                                phase={run.phase}
+                                onCancel={onCancelRun}
+                              />
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Phone stacked list */}
+              <ul className="runs-mobile-list">
+                {runs.map((run) => {
+                  const tierInfo = formatTierLabel(run.tier, run.phase, run.steps);
+                  const triggerLabel = formatTriggerSource(run.triggerSource);
+                  const outcome = summarizeRunOutcome(run);
+                  const prRole = prRoles.get(run.id);
+                  return (
+                    <li key={run.id} className="run-mobile-item">
+                      <div
+                        className="run-mobile-body"
+                        role="button"
                         tabIndex={0}
                         onClick={() => onSelectRun(run.id)}
                         onKeyDown={(e) => {
@@ -241,109 +336,59 @@ export function RunsExplorerView({
                           }
                         }}
                       >
-                        <td>
-                          <div className="run-name-cell">
+                        <div className="spread">
+                          <span className="run-name-cell">
                             <span className="mono label-strong">{run.name}</span>
                             {run.dryRun && <span className="subtle-tag">Dry run</span>}
-                          </div>
-                          <div className="meta mono truncate">{run.dedupeKey || run.id}</div>
-                        </td>
-                        <td>
-                          <div className="label-strong">{run.policyName}</div>
-                          <div className="meta">{run.repoName}</div>
-                        </td>
-                        <td>
+                          </span>
                           <PhaseStatus phase={run.phase} />
-                        </td>
-                        <td className="mono meta">T{run.tier}</td>
-                        <td className="mono num">{run.steps}</td>
-                        <td className="mono num">
-                          {computeCachePct(run.inputTokens, run.cachedTokens)}
-                        </td>
-                        <td className="mono num">{formatUSD(run.costUsd)}</td>
-                        <td>
-                          <PRMeta
-                            prNumber={run.prNumber}
-                            prUrl={run.prUrl}
-                            prState={run.prState}
-                            prVerified={run.prVerified}
-                            compact
-                          />
-                        </td>
-                        <td className="mono num">
-                          {formatDuration(run.startedAt, run.finishedAt)}
-                        </td>
-                        <td className="meta mono num">{formatRelativeTime(run.startedAt)}</td>
-                        {hasActiveRun && (
-                          <td className="num">
-                            <CancelRunControl
-                              runId={run.id}
-                              phase={run.phase}
-                              onCancel={onCancelRun}
+                        </div>
+                        <div className="meta meta-pairs">
+                          <span>{run.policyName}</span>
+                          {triggerLabel && <span>{triggerLabel}</span>}
+                          <span className="mono" title={tierInfo.title}>
+                            {tierInfo.label}
+                          </span>
+                          <span>{run.repoName}</span>
+                          {(run.prNumber || run.prState) && (
+                            <PRMeta
+                              prNumber={run.prNumber}
+                              prUrl={run.prUrl}
+                              prState={run.prState}
+                              prVerified={run.prVerified}
+                              prCommitSha={run.prCommitSha}
+                              prRole={prRole}
                             />
-                          </td>
+                          )}
+                        </div>
+                        {outcome && (
+                          <div
+                            className={`run-outcome-hint run-outcome-${outcome.tone} truncate`}
+                            title={outcome.title}
+                          >
+                            {outcome.text}
+                          </div>
                         )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Phone stacked list */}
-              <ul className="runs-mobile-list">
-                {runs.map((run) => (
-                  <li key={run.id} className="run-mobile-item">
-                    <div
-                      className="run-mobile-body"
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => onSelectRun(run.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          onSelectRun(run.id);
-                        }
-                      }}
-                    >
-                      <div className="spread">
-                        <span className="run-name-cell">
-                          <span className="mono label-strong">{run.name}</span>
-                          {run.dryRun && <span className="subtle-tag">Dry run</span>}
-                        </span>
-                        <PhaseStatus phase={run.phase} />
+                        <div className="meta mono meta-pairs">
+                          <span>{run.steps} steps</span>
+                          <span>{computeCachePct(run.inputTokens, run.cachedTokens)} cache</span>
+                          <span>{formatUSD(run.costUsd)}</span>
+                          <span>{formatDuration(run.startedAt, run.finishedAt)}</span>
+                          <span>{formatRelativeTime(run.startedAt)}</span>
+                        </div>
                       </div>
-                      <div className="meta meta-pairs">
-                        <span>{run.policyName}</span>
-                        <span className="mono">T{run.tier}</span>
-                        <span>{run.repoName}</span>
-                        {(run.prNumber || run.prState) && (
-                          <PRMeta
-                            prNumber={run.prNumber}
-                            prUrl={run.prUrl}
-                            prState={run.prState}
-                            prVerified={run.prVerified}
+                      {isActivePhase(run.phase) && (
+                        <div className="run-mobile-actions">
+                          <CancelRunControl
+                            runId={run.id}
+                            phase={run.phase}
+                            onCancel={onCancelRun}
                           />
-                        )}
-                      </div>
-                      <div className="meta mono meta-pairs">
-                        <span>{run.steps} steps</span>
-                        <span>{computeCachePct(run.inputTokens, run.cachedTokens)} cache</span>
-                        <span>{formatUSD(run.costUsd)}</span>
-                        <span>{formatDuration(run.startedAt, run.finishedAt)}</span>
-                        <span>{formatRelativeTime(run.startedAt)}</span>
-                      </div>
-                    </div>
-                    {isActivePhase(run.phase) && (
-                      <div className="run-mobile-actions">
-                        <CancelRunControl
-                          runId={run.id}
-                          phase={run.phase}
-                          onCancel={onCancelRun}
-                        />
-                      </div>
-                    )}
-                  </li>
-                ))}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             </>
           )}

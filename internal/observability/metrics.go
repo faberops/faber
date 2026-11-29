@@ -88,6 +88,7 @@ const (
 const (
 	TriggerDropReasonConditionCleared = "condition_cleared"
 	TriggerDropReasonQueueFull        = "queue_full"
+	TriggerDropReasonOpenPRExists     = "open_pr_exists"
 )
 
 // Metrics holds the dedicated Prometheus registry and all faber metrics.

@@ -48,12 +48,16 @@ export function PRMeta({
   prUrl,
   prState,
   prVerified,
+  prCommitSha,
+  prRole,
   compact = false,
 }: {
   prNumber?: number;
   prUrl?: string;
   prState?: string;
   prVerified?: boolean;
+  prCommitSha?: string;
+  prRole?: 'opened' | 'updated';
   compact?: boolean;
 }) {
   if (!prNumber && !prUrl && !prState) {
@@ -67,8 +71,30 @@ export function PRMeta({
   else if (state === 'closed' || state === 'failed') stateClass = 'pr-state pr-state-closed';
 
   const label = prNumber ? `#${prNumber}` : prState || 'PR';
+  const shortSha = prCommitSha ? prCommitSha.slice(0, 7) : '';
+  const linkTitle = shortSha ? `Pull request ${label} at commit ${shortSha}` : `Pull request ${label}`;
 
-  return (
+  const roleMeta = prRole ? (
+    <span className="pr-role-line">
+      <span
+        className="subtle-tag"
+        title={
+          prRole === 'updated'
+            ? `Pushed a follow-up commit${shortSha ? ` (${shortSha})` : ''} to the existing PR branch`
+            : `Initial run that opened PR ${label}${shortSha ? ` (${shortSha})` : ''}`
+        }
+      >
+        {prRole === 'updated' ? 'Updated' : 'Opened'}
+      </span>
+      {shortSha && (
+        <span className="meta mono pr-commit-chip" title={`Commit ${prCommitSha}`}>
+          {shortSha}
+        </span>
+      )}
+    </span>
+  ) : null;
+
+  const mainLine = (
     <span className="pr-inline">
       {prUrl ? (
         <a
@@ -76,15 +102,19 @@ export function PRMeta({
           target="_blank"
           rel="noreferrer"
           className="pr-link mono"
+          title={linkTitle}
           onClick={(e) => e.stopPropagation()}
         >
           {label}
           <IconExternal size={12} className="icon-xs" />
         </a>
       ) : (
-        <span className="mono">{label}</span>
+        <span className="mono" title={linkTitle}>
+          {label}
+        </span>
       )}
       {prState && <span className={stateClass}>{prState}</span>}
+      {!compact && roleMeta}
       {prVerified && (
         <span className="pr-verified" title="GitHub signed Verified commit">
           <IconCheck size={12} className="icon-xs" />
@@ -93,6 +123,17 @@ export function PRMeta({
       )}
     </span>
   );
+
+  if (compact && roleMeta) {
+    return (
+      <span className="pr-stack">
+        {mainLine}
+        {roleMeta}
+      </span>
+    );
+  }
+
+  return mainLine;
 }
 
 export function stepKindLabel(kind: string): string {

@@ -457,13 +457,18 @@ func (s *Server) mergeConfiguredPolicies(ctx context.Context, stats *store.Overv
 		s.logger.Warn("list MaintenancePolicies for overview failed", slog.Any("error", err))
 		return
 	}
+	configuredTrue := true
+	configuredFalse := false
 	known := make(map[string]int, len(stats.Policies))
 	for i := range stats.Policies {
+		stats.Policies[i].Configured = &configuredFalse
 		known[stats.Policies[i].PolicyName] = i
 	}
 	for i := range list.Items {
 		item := &list.Items[i]
 		if idx, ok := known[item.Name]; ok {
+			stats.Policies[idx].Configured = &configuredTrue
+			stats.Policies[idx].Suspended = item.Spec.Suspended
 			if stats.Policies[idx].RepoName == "" {
 				stats.Policies[idx].RepoName = item.Spec.RepositoryRef.Name
 			}
@@ -472,6 +477,8 @@ func (s *Server) mergeConfiguredPolicies(ctx context.Context, stats *store.Overv
 		stats.Policies = append(stats.Policies, store.PolicySummary{
 			PolicyName: item.Name,
 			RepoName:   item.Spec.RepositoryRef.Name,
+			Configured: &configuredTrue,
+			Suspended:  item.Spec.Suspended,
 		})
 	}
 	sort.Slice(stats.Policies, func(i, j int) bool {

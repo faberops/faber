@@ -6,8 +6,11 @@ import {
   formatDuration,
   formatDurationMs,
   formatInt,
+  formatTierLabel,
   formatTimestamp,
+  formatTriggerSource,
   formatUSD,
+  parseRunOutputSummary,
   prettyJSON,
 } from '../api';
 import type { ArtifactMeta, RunDetailResponse, RunStep } from '../types';
@@ -257,14 +260,25 @@ export function RunDetailView({
             <div className="row">
               <h1 className="detail-title mono">{run.name}</h1>
               <PhaseStatus phase={run.phase} />
-              <span className="meta mono">Tier {run.tier}</span>
+              {(() => {
+                const tierInfo = formatTierLabel(run.tier, run.phase, run.steps);
+                return (
+                  <span className="meta mono" title={tierInfo.title}>
+                    {tierInfo.longLabel}
+                  </span>
+                );
+              })()}
               {run.dryRun && <span className="subtle-tag">Dry run</span>}
             </div>
             <div className="meta meta-pairs">
               <span>{run.policyName}</span>
               <span>{run.repoName}</span>
-              {run.triggerSource && <span>trigger {run.triggerSource}</span>}
-              {run.dedupeKey && <span className="mono">{run.dedupeKey}</span>}
+              {run.triggerSource && (
+                <span title={`Trigger source: ${run.triggerSource}`}>
+                  {formatTriggerSource(run.triggerSource)}
+                </span>
+              )}
+              {run.dedupeKey && <span className="mono">key {run.dedupeKey}</span>}
               <span className="inline-copy-pair mono">
                 <span>{run.id}</span>
                 <CopyButton text={run.id} label="Copy run ID" iconOnly onCopied={onCopied} />
@@ -406,13 +420,48 @@ export function RunDetailView({
           </div>
         )}
 
+        {(() => {
+          const out = parseRunOutputSummary(run.outputJson);
+          if (!out) return null;
+          return (
+            <div className="outcome-box">
+              <div className="spread">
+                <div className="row row-snug">
+                  <span className="eyebrow">Outcome</span>
+                  {out.action && <span className="subtle-tag mono">{out.action}</span>}
+                </div>
+              </div>
+              {out.summary && <p className="body-sm">{out.summary}</p>}
+              {out.recommendedAction && (
+                <p className="meta">Next: {out.recommendedAction}</p>
+              )}
+            </div>
+          );
+        })()}
+
         {run.error && (
-          <div className="callout callout-error">
+          <div
+            className={
+              run.phase === 'Skipped'
+                ? 'callout'
+                : run.phase === 'Cancelled'
+                  ? 'callout callout-warn'
+                  : 'callout callout-error'
+            }
+          >
             <div className="spread">
               <strong className="label-strong">
-                {run.phase === 'Cancelled' ? 'Cancellation note' : 'Run error'}
+                {run.phase === 'Skipped'
+                  ? 'Skip reason'
+                  : run.phase === 'Cancelled'
+                    ? 'Cancellation note'
+                    : 'Run error'}
               </strong>
-              <CopyButton text={run.error} label="Copy error" onCopied={onCopied} />
+              <CopyButton
+                text={run.error}
+                label={run.phase === 'Skipped' ? 'Copy reason' : 'Copy error'}
+                onCopied={onCopied}
+              />
             </div>
             <pre className="code-block">{run.error}</pre>
           </div>

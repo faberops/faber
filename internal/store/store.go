@@ -248,6 +248,8 @@ type PRStats struct {
 type PolicySummary struct {
 	PolicyName    string     `json:"policyName"`
 	RepoName      string     `json:"repoName,omitempty"`
+	Configured    *bool      `json:"configured,omitempty"`
+	Suspended     bool       `json:"suspended,omitempty"`
 	ActiveRuns    int        `json:"activeRuns"`
 	Runs7d        int        `json:"runs7d"`
 	Runs30d       int        `json:"runs30d"`

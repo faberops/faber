@@ -35,6 +35,8 @@ export interface PRStats {
 export interface PolicySummary {
   policyName: string;
   repoName?: string;
+  configured?: boolean;
+  suspended?: boolean;
   activeRuns: number;
   runs7d: number;
   runs30d: number;
@@ -246,7 +248,10 @@ export interface PolicyView {
       cooldown?: string;
       maxConcurrent?: number;
       maxRunsPerKey?: number;
+      maxQueuedRuns?: number;
       approvalTimeout?: string;
+      respondToPRFeedback?: boolean;
+      closeStalePRs?: boolean;
     };
     limits?: {
       maxSteps?: number;

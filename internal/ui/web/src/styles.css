@@ -935,6 +935,70 @@ code, pre {
   background: var(--blocked-dot);
 }
 
+.callout-warn::before {
+  background: var(--waiting-dot);
+}
+
+.outcome-box {
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 6px;
+}
+
+.run-outcome-hint {
+  display: block;
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  max-width: 38ch;
+}
+
+.run-outcome-error {
+  color: var(--blocked);
+}
+
+.run-outcome-wait {
+  color: var(--waiting);
+}
+
+.run-outcome-pass {
+  color: var(--working);
+}
+
+.phase-cell {
+  display: grid;
+  gap: 3px;
+  justify-items: start;
+}
+
+.run-subline {
+  max-width: 44ch;
+}
+
+.pr-commit-chip {
+  font-size: 11px;
+}
+
+.pr-stack {
+  display: inline-grid;
+  gap: 3px;
+  justify-items: start;
+}
+
+.pr-role-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.retired-policies {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
 .decision {
   position: relative;
   padding: 14px 16px 14px 20px;

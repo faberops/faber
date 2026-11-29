@@ -313,31 +313,47 @@ export function App() {
 
   const railPolicies = useMemo(() => {
     const suspendedMap = new Map<string, boolean>();
-    for (const p of policies) suspendedMap.set(p.name, Boolean(p.spec.suspended));
+    const configuredMap = new Map<string, boolean>();
+    for (const p of overview?.policies ?? []) {
+      if (p.configured !== undefined) configuredMap.set(p.policyName, p.configured);
+      if (p.suspended) suspendedMap.set(p.policyName, true);
+    }
+    for (const p of policies) {
+      configuredMap.set(p.name, true);
+      suspendedMap.set(p.name, Boolean(p.spec.suspended));
+    }
 
     const summaryMap = new Map<string, { lastPhase?: string; activeRuns: number }>();
     for (const p of overview?.policies ?? []) {
       summaryMap.set(p.policyName, { lastPhase: p.lastPhase, activeRuns: p.activeRuns });
     }
 
-    return knownPolicies.map((name) => {
-      const sum = summaryMap.get(name);
-      const suspended = suspendedMap.get(name) ?? false;
-      let tone: StatusTone = 'neutral';
-      if (suspended) {
-        tone = 'neutral';
-      } else if (sum?.activeRuns && sum.activeRuns > 0) {
-        tone = 'accent';
-      } else if (sum?.lastPhase) {
-        tone = phaseTone(sum.lastPhase);
-      }
-      return {
-        name,
-        tone,
-        title: suspended ? 'Suspended' : sum?.lastPhase || 'Idle',
-      };
-    });
-  }, [knownPolicies, overview?.policies, policies]);
+    const activeNames = new Set<string>();
+    for (const p of overview?.policies ?? []) {
+      if (p.configured !== false) activeNames.add(p.policyName);
+    }
+    for (const p of policies) activeNames.add(p.name);
+
+    return Array.from(activeNames)
+      .sort()
+      .map((name) => {
+        const sum = summaryMap.get(name);
+        const suspended = suspendedMap.get(name) ?? false;
+        let tone: StatusTone = 'neutral';
+        if (suspended) {
+          tone = 'neutral';
+        } else if (sum?.activeRuns && sum.activeRuns > 0) {
+          tone = 'accent';
+        } else if (sum?.lastPhase) {
+          tone = phaseTone(sum.lastPhase);
+        }
+        return {
+          name,
+          tone,
+          title: suspended ? 'Suspended' : sum?.lastPhase || 'Idle',
+        };
+      });
+  }, [overview?.policies, policies]);
 
   const openRunDetail = useCallback(
     (runId: string) => {

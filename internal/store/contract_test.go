@@ -671,6 +671,86 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 	})
 
+	t.Run("OverviewStatsDeduplicatesSamePR", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+		now := time.Now().UTC().Truncate(time.Second)
+
+		runs := []*Run{
+			{
+				ID:          "pr-dup-1",
+				Namespace:   "faber",
+				Name:        "flux-failure-fixer-aa",
+				PolicyName:  "flux-failure-fixer",
+				RepoName:    "home-ops",
+				Phase:       "Succeeded",
+				Tier:        1,
+				PRNumber:    1999,
+				PRURL:       "https://github.com/janpuc/home-ops/pull/1999",
+				PRState:     "open",
+				PRCommitSHA: "e79c6648",
+				PRVerified:  true,
+				StartedAt:   now.Add(-20 * time.Minute),
+			},
+			{
+				ID:          "pr-dup-2",
+				Namespace:   "faber",
+				Name:        "flux-failure-fixer-ed",
+				PolicyName:  "flux-failure-fixer",
+				RepoName:    "home-ops",
+				Phase:       "Succeeded",
+				Tier:        1,
+				PRNumber:    1999,
+				PRURL:       "https://github.com/janpuc/home-ops/pull/1999",
+				PRState:     "merged",
+				PRCommitSHA: "6fd1e0ad",
+				PRVerified:  true,
+				StartedAt:   now.Add(-10 * time.Minute),
+			},
+			{
+				ID:          "pr-other-repo",
+				Namespace:   "faber",
+				Name:        "other-policy-1",
+				PolicyName:  "other-policy",
+				RepoName:    "other-repo",
+				Phase:       "Succeeded",
+				Tier:        1,
+				PRNumber:    1999,
+				PRURL:       "https://github.com/janpuc/other-repo/pull/1999",
+				PRState:     "closed",
+				PRCommitSHA: "12345678",
+				PRVerified:  false,
+				StartedAt:   now.Add(-5 * time.Minute),
+			},
+		}
+		for _, r := range runs {
+			if err := st.CreateRun(ctx, r); err != nil {
+				t.Fatalf("CreateRun %s: %v", r.ID, err)
+			}
+		}
+
+		stats, err := st.GetOverviewStats(ctx, now)
+		if err != nil {
+			t.Fatalf("GetOverviewStats: %v", err)
+		}
+		if stats.PRs.Opened != 2 || stats.PRs.Open != 0 || stats.PRs.Merged != 1 || stats.PRs.Closed != 1 || stats.PRs.Verified != 1 {
+			t.Fatalf("unexpected deduped global PR stats: %+v", stats.PRs)
+		}
+		var fluxPol *PolicySummary
+		for i := range stats.Policies {
+			if stats.Policies[i].PolicyName == "flux-failure-fixer" {
+				fluxPol = &stats.Policies[i]
+				break
+			}
+		}
+		if fluxPol == nil {
+			t.Fatalf("missing flux-failure-fixer policy summary")
+		}
+		if fluxPol.PRsOpened != 1 || fluxPol.PRsMerged != 1 || fluxPol.PRsClosed != 0 || fluxPol.PRsVerified != 1 {
+			t.Fatalf("unexpected deduped per-policy PR stats: %+v", *fluxPol)
+		}
+	})
+
 	t.Run("EventsReplayAndSingleInstanceDedupe", func(t *testing.T) {
 		ctx := context.Background()
 		st := newStore(t)

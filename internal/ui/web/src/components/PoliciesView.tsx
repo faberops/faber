@@ -195,12 +195,30 @@ export function PoliciesView({
                       <span>maxSteps {p.spec.limits?.maxSteps ?? 20}</span>
                       <span>timeout {p.spec.limits?.timeout ?? 'default'}</span>
                       <span>maxConcurrent {p.spec.policy?.maxConcurrent ?? 1}</span>
+                      {p.spec.policy?.maxRunsPerKey !== undefined && (
+                        <span title="Maximum runs allowed per dedupe key within the cooldown window">
+                          maxRunsPerKey {p.spec.policy.maxRunsPerKey}
+                        </span>
+                      )}
+                      {p.spec.policy?.maxQueuedRuns !== undefined && (
+                        <span>maxQueue {p.spec.policy.maxQueuedRuns}</span>
+                      )}
                       {p.spec.policy?.cooldown && <span>cooldown {p.spec.policy.cooldown}</span>}
                       {p.spec.policy?.settleWindow && (
                         <span>settle {p.spec.policy.settleWindow}</span>
                       )}
                       {p.spec.policy?.approvalTimeout && (
                         <span>approvalTimeout {p.spec.policy.approvalTimeout}</span>
+                      )}
+                      {p.spec.policy?.respondToPRFeedback && (
+                        <span title="Automatically runs a bounded follow-up when a reviewer requests changes on an open agent PR">
+                          prFeedback on
+                        </span>
+                      )}
+                      {p.spec.policy?.closeStalePRs && (
+                        <span title="Closes open agent PRs automatically if a follow-up run confirms no changes are needed">
+                          closeStalePRs on
+                        </span>
                       )}
                     </dd>
                   </div>
@@ -263,6 +281,9 @@ export function PoliciesView({
                                 ? ` [${r.labels.join(', ')}]`
                                 : ''}
                               {r.requireApproval ? ' · approval required' : ''}
+                              {r.action === 'Notify' && (p.spec.notifications ?? []).length === 0
+                                ? ' · UI and audit log only (no external sink)'
+                                : ''}
                             </div>
                           ))}
                         </div>

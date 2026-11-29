@@ -258,6 +258,81 @@ func TestAPIOverviewEndpoint(t *testing.T) {
 	if stats.Policies[0].PolicyName != "idle-policy" || stats.Policies[1].PolicyName != "ops-hygiene" {
 		t.Fatalf("unexpected policy summaries: %+v", stats.Policies)
 	}
+	for _, pol := range stats.Policies {
+		if pol.Configured == nil || !*pol.Configured {
+			t.Fatalf("policy %q Configured = %v, want true", pol.PolicyName, pol.Configured)
+		}
+	}
+}
+
+func TestAPIOverviewMarksRetiredAndSuspendedPolicies(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	k8sReader := newFakeK8sClient(t,
+		&faberv1alpha1.MaintenancePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
+			Spec: faberv1alpha1.MaintenancePolicySpec{
+				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
+				SystemPrompt:  "Hygiene audit.",
+			},
+		},
+		&faberv1alpha1.MaintenancePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "paused-policy", Namespace: "faber"},
+			Spec: faberv1alpha1.MaintenancePolicySpec{
+				Suspended:     true,
+				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
+				SystemPrompt:  "Suspended policy.",
+			},
+		},
+	)
+	srv, st := newTestServerWithConfig(t, func(cfg *ServerConfig) {
+		cfg.K8sReader = k8sReader
+		cfg.Now = func() time.Time { return now }
+	})
+	ctx := context.Background()
+
+	if err := st.CreateRun(ctx, &store.Run{
+		ID:         "retired-run-1",
+		Namespace:  "faber",
+		Name:       "smoke-pr-1",
+		PolicyName: "smoke-pr",
+		RepoName:   "home-ops",
+		Phase:      "Succeeded",
+		Tier:       1,
+		StartedAt:  now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateRun retired: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/overview status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var stats store.OverviewStats
+	if err := json.Unmarshal(rec.Body.Bytes(), &stats); err != nil {
+		t.Fatalf("decode overview response: %v", err)
+	}
+	byName := map[string]store.PolicySummary{}
+	for _, p := range stats.Policies {
+		byName[p.PolicyName] = p
+	}
+	smoke, ok := byName["smoke-pr"]
+	if !ok {
+		t.Fatalf("expected smoke-pr in overview policies, got %+v", stats.Policies)
+	}
+	if smoke.Configured == nil || *smoke.Configured {
+		t.Fatalf("smoke-pr Configured = %v, want false", smoke.Configured)
+	}
+	live, ok := byName["ops-hygiene"]
+	if !ok || live.Configured == nil || !*live.Configured || live.Suspended {
+		t.Fatalf("ops-hygiene = %+v, want configured=true suspended=false", live)
+	}
+	paused, ok := byName["paused-policy"]
+	if !ok || paused.Configured == nil || !*paused.Configured || !paused.Suspended {
+		t.Fatalf("paused-policy = %+v, want configured=true suspended=true", paused)
+	}
 }
 
 func TestAPIArtifactEndpoint(t *testing.T) {

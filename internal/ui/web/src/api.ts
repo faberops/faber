@@ -7,6 +7,7 @@ import type {
   OverviewStats,
   PolicyView,
   RepositoryView,
+  Run,
   RunDetailResponse,
   RunListResponse,
   TriggerRunRequest,
@@ -308,4 +309,200 @@ export function prettyJSON(raw?: string | unknown): string {
   } catch {
     return String(raw);
   }
+}
+
+export function formatTriggerSource(source?: string): string {
+  switch ((source ?? '').trim().toLowerCase()) {
+    case 'kubernetes':
+      return 'K8s watch';
+    case 'cron':
+      return 'Cron';
+    case 'pr_feedback':
+      return 'PR feedback';
+    case 'sync_api':
+      return 'Sync API';
+    case 'gui':
+      return 'GUI';
+    case 'manual':
+      return 'Manual';
+    case 'mcp':
+      return 'MCP';
+    case 'webhook':
+      return 'Webhook';
+    case 'cloudevent':
+      return 'CloudEvent';
+    case 'policy':
+      return 'Policy route';
+    default:
+      return source ? source.replace(/_/g, ' ') : '';
+  }
+}
+
+export function formatTierLabel(
+  tier: number,
+  phase?: string,
+  steps?: number,
+): { label: string; longLabel: string; title: string } {
+  if (phase === 'Skipped' && (steps ?? 0) === 0) {
+    return {
+      label: 'n/a',
+      longLabel: 'Pre-execution skip',
+      title: 'Skipped before execution tier allocation',
+    };
+  }
+  if (tier === 1) {
+    return {
+      label: 'T1',
+      longLabel: 'Tier 1 (Sandbox)',
+      title: 'Tier 1: isolated gVisor sandbox with repository access',
+    };
+  }
+  return {
+    label: 'T0',
+    longLabel: 'Tier 0 (Read-only)',
+    title: 'Tier 0: read-only inspection without sandbox',
+  };
+}
+
+export interface RunOutputSummary {
+  action?: string;
+  summary?: string;
+  recommendedAction?: string;
+}
+
+export function parseRunOutputSummary(outputJson?: string): RunOutputSummary | null {
+  if (!outputJson) return null;
+  try {
+    const parsed = JSON.parse(outputJson) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const action = typeof parsed.action === 'string' ? parsed.action.trim() : undefined;
+    const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : undefined;
+    const recommendedAction =
+      typeof parsed.recommendedAction === 'string' ? parsed.recommendedAction.trim() : undefined;
+    if (!action && !summary && !recommendedAction) return null;
+    return { action, summary, recommendedAction };
+  } catch {
+    return null;
+  }
+}
+
+export interface RunOutcomeHint {
+  text: string;
+  title?: string;
+  tone: 'neutral' | 'error' | 'wait' | 'pass';
+}
+
+export function summarizeRunError(raw?: string): string {
+  if (!raw) return '';
+  const single = raw.replace(/\s+/g, ' ').trim();
+  const lower = single.toLowerCase();
+  if (lower.includes('condition cleared during settlewindow')) {
+    return 'Condition cleared during settle';
+  }
+  if (lower.includes('policy cooldown window')) {
+    return 'Policy cooldown active';
+  }
+  if (lower.includes('already exists for key')) {
+    const match = single.match(/PR\s+#(\d+)/i);
+    return match ? `Open PR #${match[1]} already exists` : 'Open PR already exists';
+  }
+  if (lower.includes('orphaned run')) {
+    return 'Orphaned run (CR removed or restarted)';
+  }
+  if (lower.includes('policy gate denied diff')) {
+    const match = single.match(/\[([a-z0-9_]+)\]/i);
+    if (match) {
+      return `Diff gate: ${match[1].replace(/_/g, ' ')}`;
+    }
+    return 'Diff gate denied changes';
+  }
+  if (lower.includes('context deadline exceeded') || lower.includes('timed out')) {
+    return 'Request timed out';
+  }
+  if (lower.includes('circuit breaker') || lower.includes('spend cap')) {
+    return 'Circuit breaker tripped';
+  }
+  if (single.length > 72) {
+    return single.slice(0, 72).trimEnd();
+  }
+  return single;
+}
+
+export function summarizeRunOutcome(run: Run): RunOutcomeHint | null {
+  if (run.phase === 'Skipped') {
+    const text = summarizeRunError(run.error) || 'Skipped before execution';
+    return { text, title: run.error || text, tone: 'neutral' };
+  }
+  if (run.phase === 'Cancelled') {
+    const text = summarizeRunError(run.error) || 'Cancelled by operator';
+    return { text, title: run.error || text, tone: 'wait' };
+  }
+  if (run.phase === 'Failed') {
+    const text = summarizeRunError(run.error);
+    return text ? { text, title: run.error, tone: 'error' } : null;
+  }
+  if (run.phase === 'Succeeded' && !run.prNumber && !run.prUrl) {
+    const out = parseRunOutputSummary(run.outputJson);
+    if (out?.action) {
+      const act = out.action.toLowerCase();
+      if (act === 'noop') {
+        return {
+          text: 'No action needed',
+          title: out.summary || 'Agent reported no changes or alerts needed',
+          tone: 'neutral',
+        };
+      }
+      if (act === 'notify') {
+        return {
+          text: 'Finding reported',
+          title: out.summary || 'Agent reported a finding for operator review',
+          tone: 'wait',
+        };
+      }
+      if (act === 'open_pr' && run.dryRun) {
+        return {
+          text: 'PR simulated (dry run)',
+          title: out.summary || 'Dry run validated changes without opening a pull request',
+          tone: 'pass',
+        };
+      }
+      return {
+        text: `Action: ${out.action}`,
+        title: out.summary || out.action,
+        tone: 'neutral',
+      };
+    }
+    if (run.dryRun) {
+      return { text: 'Dry run completed', tone: 'neutral' };
+    }
+  }
+  return null;
+}
+
+export function computePRRunRoles(runs: Run[]): Map<string, 'opened' | 'updated'> {
+  const groups = new Map<string, Run[]>();
+  for (const r of runs) {
+    if (!r.prNumber) continue;
+    const key = `${r.repoName}#${r.prNumber}`;
+    const list = groups.get(key);
+    if (list) list.push(r);
+    else groups.set(key, [r]);
+  }
+  const roles = new Map<string, 'opened' | 'updated'>();
+  for (const list of groups.values()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort(
+      (a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt),
+    );
+    sorted.forEach((run, idx) => {
+      roles.set(run.id, idx === 0 ? 'opened' : 'updated');
+    });
+  }
+  return roles;
+}
+
+export function formatPassRate(succeeded: number, failed: number): string {
+  const executed = succeeded + failed;
+  if (executed <= 0) return 'n/a';
+  return `${((succeeded / executed) * 100).toFixed(1)}%`;
 }

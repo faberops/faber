@@ -190,6 +190,15 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
+	// 1c. Skip automatic re-triggers when an open pull request already exists
+	//     for this policy and dedupe key so repeated watch retries do not push
+	//     duplicate commits while a human reviews the open PR.
+	if skipped, err := r.checkExistingOpenPR(ctx, &repo, &policy, &run, preRunID, now); err != nil {
+		return ctrl.Result{}, err
+	} else if skipped {
+		return ctrl.Result{}, nil
+	}
+
 	// 2. Enforce cooldown and maxRunsPerKey before starting execution.
 	if cooledDown, err := r.isCooledDown(ctx, &policy, &run, preRunID, now); err != nil {
 		return ctrl.Result{}, err
@@ -1229,6 +1238,82 @@ func (r *RemediationRunReconciler) countRunningRuns(ctx context.Context, namespa
 	return count, nil
 }
 
+func (r *RemediationRunReconciler) checkExistingOpenPR(
+	ctx context.Context,
+	repo *faberv1alpha1.GitOpsRepository,
+	policy *faberv1alpha1.MaintenancePolicy,
+	run *faberv1alpha1.RemediationRun,
+	runID string,
+	now time.Time,
+) (bool, error) {
+	if r.Store == nil || policy == nil || run == nil {
+		return false, nil
+	}
+	if run.Spec.DryRun || policy.Spec.Policy.CloseStalePRs {
+		return false, nil
+	}
+	if !isReactiveEventTrigger(run.Spec.TriggerSource) {
+		return false, nil
+	}
+	dedupeKey := strings.TrimSpace(run.Spec.DedupeKey)
+	if dedupeKey == "" {
+		return false, nil
+	}
+
+	openRuns, err := r.Store.ListRuns(ctx, store.RunFilter{
+		PolicyName: policy.Name,
+		DedupeKey:  dedupeKey,
+		PRState:    string(faberv1alpha1.PullRequestStateOpen),
+		Limit:      20,
+	})
+	if err != nil {
+		return false, fmt.Errorf("controller: check existing open PR: %w", err)
+	}
+	for i := range openRuns {
+		candidate := openRuns[i]
+		if candidate.PRNumber <= 0 {
+			continue
+		}
+		if candidate.ID == run.Status.TranscriptRef || (runID != "" && candidate.ID == runID) {
+			continue
+		}
+		if repo != nil && candidate.RepoName != "" && candidate.RepoName != repo.Name {
+			continue
+		}
+		msg := fmt.Sprintf("Skipped because open PR #%d already exists for key %s", candidate.PRNumber, dedupeKey)
+		r.logger().Info("existing open pull request found for dedupe key, skipping automatic re-trigger",
+			slog.String("run", run.Name),
+			slog.String("policy", policy.Name),
+			slog.String("dedupe_key", dedupeKey),
+			slog.Int("pr_number", candidate.PRNumber),
+			slog.String("trigger_source", run.Spec.TriggerSource),
+		)
+		if r.Metrics != nil {
+			r.Metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonOpenPRExists)
+		}
+		r.Audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventTriggerDropped,
+			Namespace: run.Namespace,
+			Policy:    policy.Name,
+			RunID:     runID,
+			Actor:     run.Spec.TriggerSource,
+			Outcome:   "dropped",
+			Reason:    observability.TriggerDropReasonOpenPRExists,
+			Details: map[string]any{
+				"runName":   run.Name,
+				"dedupeKey": dedupeKey,
+				"prNumber":  candidate.PRNumber,
+				"prUrl":     candidate.PRURL,
+			},
+		})
+		if err := r.skipRun(ctx, run, policy, runID, now, "OpenPRExists", msg); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (r *RemediationRunReconciler) isCooledDown(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, run *faberv1alpha1.RemediationRun, runID string, now time.Time) (bool, error) {
 	if run.Spec.DedupeKey == "" || policy.Spec.Policy.Cooldown == nil || policy.Spec.Policy.Cooldown.Duration <= 0 {
 		return false, nil
@@ -1298,6 +1383,15 @@ func resolveRunID(run *faberv1alpha1.RemediationRun) string {
 func isInteractiveTrigger(source string) bool {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "gui", "manual", "sync_api", "mcp":
+		return true
+	default:
+		return false
+	}
+}
+
+func isReactiveEventTrigger(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "kubernetes", "webhook", "cloudevent":
 		return true
 	default:
 		return false

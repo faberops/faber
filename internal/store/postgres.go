@@ -1290,6 +1290,7 @@ ORDER BY started_at DESC, id DESC`
 	defer rows.Close()
 
 	policyMap := map[string]*PolicySummary{}
+	prAcc := newPRStatsAccumulator()
 	ensurePolicy := func(policyName, repoName string) *PolicySummary {
 		ps, ok := policyMap[policyName]
 		if !ok {
@@ -1382,37 +1383,7 @@ ORDER BY started_at DESC, id DESC`
 			}
 		}
 
-		stateLower := strings.ToLower(strings.TrimSpace(prState))
-		hasPR := prNumber > 0 || prURL != "" || stateLower == "open" || stateLower == "merged" || stateLower == "closed"
-		switch stateLower {
-		case "open":
-			out.PRs.Open++
-			out.PRs.Opened++
-			ps.PRsOpened++
-		case "merged":
-			out.PRs.Merged++
-			out.PRs.Opened++
-			ps.PRsMerged++
-			ps.PRsOpened++
-		case "closed":
-			out.PRs.Closed++
-			out.PRs.Opened++
-			ps.PRsClosed++
-			ps.PRsOpened++
-		case "skipped":
-			out.PRs.Skipped++
-		case "failed":
-			out.PRs.Failed++
-		default:
-			if hasPR {
-				out.PRs.Opened++
-				ps.PRsOpened++
-			}
-		}
-		if prVerified && hasPR {
-			out.PRs.Verified++
-			ps.PRsVerified++
-		}
+		prAcc.record(out, ps, repoName, prURL, prNumber, prVerified, prState)
 	}
 	if iterErr := rows.Err(); iterErr != nil {
 		return nil, fmt.Errorf("store: iterate overview runs: %w", iterErr)
