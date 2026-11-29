@@ -24,11 +24,23 @@ controller:
   prSyncInterval: 10m
   approvalSweepInterval: 1m
   globalMaxCostUsd24h: 0
+  namespaceMaxCostUsd24h: 0
+  allowCrossNamespaceRefs: false
+  auditLogPath: ""
   retentionDays: 90
   retentionInterval: 6h
   otelEndpoint: ""
   extraArgs: []
   extraEnv: []
+
+auth:
+  # Optional native HTTP API authentication: "none" (default, for upstream proxy auth), "oidc", or "k8s".
+  mode: none
+  oidc:
+    issuerUrl: ""
+    audience: ""
+    jwksUrl: ""
+    usernameClaim: email
 
 store:
   # Persistence backend: "sqlite" (single-replica RWO PVC) or "postgres" (multi-replica HA).

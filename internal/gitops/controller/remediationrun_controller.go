@@ -64,6 +64,7 @@ type RemediationRunReconciler struct {
 	LogFetcher                 k8stool.LogFetcher
 	Store                      store.Store
 	Metrics                    *observability.Metrics
+	Audit                      *observability.AuditLogger
 	CEL                        *trigger.CELEvaluator
 	Assembler                  *gitopscontext.Assembler
 	CancelRegistry             *CancelRegistry
@@ -77,7 +78,9 @@ type RemediationRunReconciler struct {
 	Notifier                   EventNotifier
 	LLMClientFactory           LLMClientFactory
 	HTTPClient                 *http.Client
+	AllowCrossNamespaceRefs    bool
 	GlobalMaxCostUSD24h        float64
+	NamespaceMaxCostUSD24h     float64
 	GlobalCircuitAlertCooldown time.Duration
 	Logger                     *slog.Logger
 	Now                        func() time.Time
@@ -135,6 +138,11 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	var repo faberv1alpha1.GitOpsRepository
 	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: policy.Spec.RepositoryRef.Name}, &repo); err != nil {
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, fmt.Errorf("load GitOpsRepository %q: %w", policy.Spec.RepositoryRef.Name, err))
+	}
+
+	// 0. Enforce same-namespace isolation for sandbox template references unless explicitly allowed.
+	if err := validateSandboxTemplateNamespace(run.Namespace, r.AllowCrossNamespaceRefs, &repo, &policy); err != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, err)
 	}
 
 	// 1. Enforce settleWindow (Pending -> Settling -> Running), skipped for
@@ -542,6 +550,28 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			RawBlobID:  tier1Res.DiffArtifactID,
 			DurationMs: time.Since(gateStart).Milliseconds(),
 		})
+		gateOutcome := "allowed"
+		gateReason := ""
+		if !evalRes.Allowed {
+			gateOutcome = "denied"
+			if len(evalRes.Violations) > 0 {
+				gateReason = string(evalRes.Violations[0].Reason)
+			}
+		}
+		r.Audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventDiffGateEvaluated,
+			Namespace: run.Namespace,
+			Policy:    policy.Name,
+			RunID:     runID,
+			Outcome:   gateOutcome,
+			Reason:    gateReason,
+			CostUSD:   storeRun.CostUSD,
+			Details: map[string]any{
+				"changedFiles": evalRes.ChangedFiles,
+				"changedLines": evalRes.ChangedLines,
+				"violations":   len(evalRes.Violations),
+			},
+		})
 		if !evalRes.Allowed {
 			gateErr := evalRes.Err()
 			finishedAt = nowFn().UTC()
@@ -642,6 +672,32 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			}
 
 			if verErr != nil || verRes == nil || !verRes.Approved {
+				verOutcome := "rejected"
+				verReason := ""
+				verCost := 0.0
+				verUsedModel := verifierModel
+				if verErr != nil {
+					verOutcome = "failed"
+					verReason = verErr.Error()
+				} else if verRes != nil {
+					verReason = verRes.Summary
+					verCost = verRes.Usage.CostUSD
+					if verRes.Model != "" {
+						verUsedModel = verRes.Model
+					}
+				}
+				r.Audit.Record(observability.AuditEvent{
+					EventType: observability.AuditEventVerifierCompleted,
+					Namespace: run.Namespace,
+					Policy:    policy.Name,
+					RunID:     runID,
+					Outcome:   verOutcome,
+					Reason:    verReason,
+					CostUSD:   verCost,
+					Details: map[string]any{
+						"model": verUsedModel,
+					},
+				})
 				finishedAt = nowFn().UTC()
 				finishedMeta = metav1.NewTime(finishedAt)
 				run.Status.FinishedAt = &finishedMeta
@@ -682,6 +738,18 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				return ctrl.Result{}, nil
 			}
 
+			r.Audit.Record(observability.AuditEvent{
+				EventType: observability.AuditEventVerifierCompleted,
+				Namespace: run.Namespace,
+				Policy:    policy.Name,
+				RunID:     runID,
+				Outcome:   "approved",
+				Reason:    verRes.Summary,
+				CostUSD:   verRes.Usage.CostUSD,
+				Details: map[string]any{
+					"model": verRes.Model,
+				},
+			})
 			tier1Res.VerifierSummary = verRes.Summary
 			tier1Res.VerifierModel = verRes.Model
 			run.Status.Phase = faberv1alpha1.RunPhaseSucceeded
@@ -912,11 +980,16 @@ func (r *RemediationRunReconciler) failRun(
 		run.Status.TranscriptRef = runID
 	}
 	run.Status.Error = truncateStatusText(cause.Error())
+	failReason := "Failed"
+	var crossNSErr *crossNamespaceRefError
+	if errors.As(cause, &crossNSErr) {
+		failReason = reasonCrossNamespaceRefDenied
+	}
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               conditionTypeReady,
 		Status:             metav1.ConditionFalse,
 		ObservedGeneration: run.Generation,
-		Reason:             "Failed",
+		Reason:             failReason,
 		Message:            run.Status.Error,
 	})
 	if err := r.updateRunStatus(ctx, run); err != nil {
@@ -966,7 +1039,7 @@ func (r *RemediationRunReconciler) skipRun(
 		run.Status.TranscriptRef = runID
 	}
 	condStatus := metav1.ConditionTrue
-	if reason == reasonCircuitOpen {
+	if reason == reasonCircuitOpen || reason == reasonNamespaceCostCapExceeded {
 		condStatus = metav1.ConditionFalse
 	}
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{

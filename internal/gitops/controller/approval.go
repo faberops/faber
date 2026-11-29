@@ -224,6 +224,18 @@ func (r *RemediationRunReconciler) pauseForApproval(
 		slog.Any("matched_routes", matchedNames),
 	)
 	r.notifyWaitingApproval(ctx, policy, run, runID, tier1Res, matchedNames, storeRun, expiresAt)
+	r.Audit.Record(observability.AuditEvent{
+		EventType: observability.AuditEventApprovalRequested,
+		Namespace: run.Namespace,
+		Policy:    policy.Name,
+		RunID:     runID,
+		Outcome:   "pending",
+		CostUSD:   storeRun.CostUSD,
+		Details: map[string]any{
+			"expiresAt":     expiresAt.Format(time.RFC3339),
+			"matchedRoutes": matchedNames,
+		},
+	})
 
 	return ctrl.Result{RequeueAfter: requeueDelayUntil(expiresAt, now)}, nil
 }
@@ -260,6 +272,15 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 		decided, decErr := r.Store.DecideCheckpoint(ctx, runID, store.ApprovalDecisionRejected, "cancel", "remediation run cancelled", now)
 		if decErr == nil {
 			cp = decided
+			r.Audit.Record(observability.AuditEvent{
+				EventType: observability.AuditEventApprovalDecided,
+				Namespace: cp.PolicyNamespace,
+				Policy:    cp.PolicyName,
+				RunID:     cp.RunID,
+				Actor:     cp.DecidedBy,
+				Outcome:   string(cp.Decision),
+				Reason:    cp.Comment,
+			})
 			if r.Metrics != nil {
 				r.Metrics.DecWaitingApprovals(cp.PolicyName)
 			}
@@ -297,6 +318,15 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 				return ctrl.Result{}, decErr
 			default:
 				cp = decided
+				r.Audit.Record(observability.AuditEvent{
+					EventType: observability.AuditEventApprovalDecided,
+					Namespace: cp.PolicyNamespace,
+					Policy:    cp.PolicyName,
+					RunID:     cp.RunID,
+					Actor:     cp.DecidedBy,
+					Outcome:   string(cp.Decision),
+					Reason:    cp.Comment,
+				})
 			}
 		} else if !now.Before(cp.ExpiresAt) {
 			decided, decErr := r.Store.DecideCheckpoint(
@@ -317,6 +347,15 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 				return ctrl.Result{}, decErr
 			default:
 				cp = decided
+				r.Audit.Record(observability.AuditEvent{
+					EventType: observability.AuditEventApprovalDecided,
+					Namespace: cp.PolicyNamespace,
+					Policy:    cp.PolicyName,
+					RunID:     cp.RunID,
+					Actor:     cp.DecidedBy,
+					Outcome:   string(cp.Decision),
+					Reason:    cp.Comment,
+				})
 			}
 		} else {
 			return ctrl.Result{RequeueAfter: requeueDelayUntil(cp.ExpiresAt, now)}, nil
@@ -514,6 +553,30 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 			}),
 			RawBlobID:  tier1Res.DiffArtifactID,
 			DurationMs: time.Since(gateStart).Milliseconds(),
+		})
+		gateOutcome := "allowed"
+		gateReason := ""
+		if !evalRes.Allowed {
+			gateOutcome = "denied"
+			if len(evalRes.Violations) > 0 {
+				gateReason = string(evalRes.Violations[0].Reason)
+			}
+		}
+		r.Audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventDiffGateEvaluated,
+			Namespace: run.Namespace,
+			Policy:    policy.Name,
+			RunID:     cp.RunID,
+			Actor:     cp.DecidedBy,
+			Outcome:   gateOutcome,
+			Reason:    gateReason,
+			CostUSD:   storeRun.CostUSD,
+			Details: map[string]any{
+				"changedFiles":        evalRes.ChangedFiles,
+				"changedLines":        evalRes.ChangedLines,
+				"violations":          len(evalRes.Violations),
+				"reEvaluatedOnResume": true,
+			},
 		})
 		if !evalRes.Allowed {
 			return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, evalRes.Err())
@@ -808,6 +871,7 @@ func (r *RemediationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, l
 			CEL:        r.CEL,
 			Store:      r.Store,
 			Metrics:    r.Metrics,
+			Audit:      r.Audit,
 			Notifier:   NewNotifyAdapter(r.Notifier),
 			HTTPClient: r.HTTPClient,
 			Logger:     logger,
@@ -824,9 +888,12 @@ func (r *RemediationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, l
 		}
 		return routeExec
 	}
-	needsCopy := (routeExec.PRSink == nil && enableGitHubSink) || (routeExec.Notifier == nil && r.Notifier != nil)
+	needsCopy := (routeExec.PRSink == nil && enableGitHubSink) || (routeExec.Notifier == nil && r.Notifier != nil) || (routeExec.Audit == nil && r.Audit != nil)
 	if needsCopy {
 		cp := *routeExec
+		if cp.Audit == nil && r.Audit != nil {
+			cp.Audit = r.Audit
+		}
 		if cp.Notifier == nil && r.Notifier != nil {
 			cp.Notifier = NewNotifyAdapter(r.Notifier)
 		}
@@ -969,6 +1036,7 @@ type ApprovalExpirySweeperConfig struct {
 	K8sClient  client.Client
 	Reconciler *RemediationRunReconciler
 	Metrics    *observability.Metrics
+	Audit      *observability.AuditLogger
 	Interval   time.Duration
 	Now        func() time.Time
 	Logger     *slog.Logger
@@ -981,6 +1049,7 @@ type ApprovalExpirySweeper struct {
 	k8sClient  client.Client
 	reconciler *RemediationRunReconciler
 	metrics    *observability.Metrics
+	audit      *observability.AuditLogger
 	interval   time.Duration
 	now        func() time.Time
 	logger     *slog.Logger
@@ -1008,6 +1077,7 @@ func NewApprovalExpirySweeper(cfg ApprovalExpirySweeperConfig) (*ApprovalExpiryS
 		k8sClient:  cfg.K8sClient,
 		reconciler: cfg.Reconciler,
 		metrics:    cfg.Metrics,
+		audit:      cfg.Audit,
 		interval:   interval,
 		now:        nowFn,
 		logger:     logger,
@@ -1061,6 +1131,19 @@ func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
 
 	for i := range expired {
 		cp := &expired[i]
+		auditLog := s.audit
+		if auditLog == nil && rec != nil {
+			auditLog = rec.Audit
+		}
+		auditLog.Record(observability.AuditEvent{
+			EventType: observability.AuditEventApprovalDecided,
+			Namespace: cp.PolicyNamespace,
+			Policy:    cp.PolicyName,
+			RunID:     cp.RunID,
+			Actor:     cp.DecidedBy,
+			Outcome:   string(cp.Decision),
+			Reason:    cp.Comment,
+		})
 		var cr *faberv1alpha1.RemediationRun
 		if s.k8sClient != nil {
 			if stRun, getErr := s.store.GetRun(ctx, cp.RunID); getErr == nil && stRun.Namespace != "" && stRun.Name != "" {

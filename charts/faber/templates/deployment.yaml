@@ -4,6 +4,11 @@
 {{- if and (eq .Values.store.driver "postgres") (empty .Values.store.postgres.existingSecret) }}
 {{- fail "store.postgres.existingSecret is required when store.driver is postgres" }}
 {{- end }}
+{{- $authMode := (default "none" ((.Values.auth | default dict).mode)) }}
+{{- $oidc := ((.Values.auth | default dict).oidc | default dict) }}
+{{- if and (eq $authMode "oidc") (or (empty $oidc.issuerUrl) (empty $oidc.audience)) }}
+{{- fail "auth.oidc.issuerUrl and auth.oidc.audience are required when auth.mode is oidc" }}
+{{- end }}
 {{- $leaderElect := include "faber.leaderElectionEnabled" . }}
 apiVersion: apps/v1
 kind: Deployment
@@ -70,6 +75,28 @@ spec:
             {{- end }}
             {{- if gt (float64 (.Values.controller.globalMaxCostUsd24h | default 0)) 0.0 }}
             - --global-max-cost-usd-24h={{ .Values.controller.globalMaxCostUsd24h }}
+            {{- end }}
+            {{- if gt (float64 (.Values.controller.namespaceMaxCostUsd24h | default 0)) 0.0 }}
+            - --namespace-max-cost-usd-24h={{ .Values.controller.namespaceMaxCostUsd24h }}
+            {{- end }}
+            {{- if .Values.controller.allowCrossNamespaceRefs }}
+            - --allow-cross-namespace-refs=true
+            {{- end }}
+            {{- if .Values.controller.auditLogPath }}
+            - --audit-log-path={{ .Values.controller.auditLogPath }}
+            {{- end }}
+            {{- if ne $authMode "none" }}
+            - --auth-mode={{ $authMode }}
+            {{- if eq $authMode "oidc" }}
+            - --oidc-issuer-url={{ $oidc.issuerUrl }}
+            - --oidc-audience={{ $oidc.audience }}
+            {{- if $oidc.jwksUrl }}
+            - --oidc-jwks-url={{ $oidc.jwksUrl }}
+            {{- end }}
+            {{- if $oidc.usernameClaim }}
+            - --oidc-username-claim={{ $oidc.usernameClaim }}
+            {{- end }}
+            {{- end }}
             {{- end }}
             {{- if hasKey .Values.controller "retentionDays" }}
             - --retention-days={{ .Values.controller.retentionDays }}

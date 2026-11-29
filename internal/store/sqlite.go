@@ -1406,6 +1406,51 @@ func (s *SQLiteStore) SumCostSince(ctx context.Context, since time.Time) (total 
 	return total, nil
 }
 
+// SumCostSinceByNamespace returns the total estimated USD spend across runs in
+// namespace started at or after since (or all runs in namespace when since is zero).
+func (s *SQLiteStore) SumCostSinceByNamespace(ctx context.Context, namespace string, since time.Time) (total float64, err error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return 0, nil
+	}
+	if since.IsZero() {
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(cost_usd), 0) FROM runs WHERE namespace = ?`, ns).Scan(&total); err != nil {
+			return 0, fmt.Errorf("store: sum namespace %q cost: %w", ns, err)
+		}
+		return total, nil
+	}
+
+	cutoff := since.UTC()
+	rows, err := s.db.QueryContext(ctx, `SELECT started_at, cost_usd FROM runs WHERE namespace = ? AND cost_usd > 0`, ns)
+	if err != nil {
+		return 0, fmt.Errorf("store: sum namespace %q cost since %s: %w", ns, cutoff.Format(time.RFC3339), err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	for rows.Next() {
+		var (
+			startedAtRaw string
+			costUSD      float64
+		)
+		if scanErr := rows.Scan(&startedAtRaw, &costUSD); scanErr != nil {
+			return 0, fmt.Errorf("store: scan namespace cost row: %w", scanErr)
+		}
+		startedAt, parseErr := parseTime(startedAtRaw)
+		if parseErr != nil {
+			return 0, fmt.Errorf("store: parse namespace cost row started_at: %w", parseErr)
+		}
+		if !startedAt.Before(cutoff) {
+			total += costUSD
+		}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return 0, fmt.Errorf("store: iterate namespace cost rows: %w", iterErr)
+	}
+	return total, nil
+}
+
 type consecutiveFailureCandidate struct {
 	id          string
 	phase       string

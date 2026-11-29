@@ -1514,6 +1514,27 @@ func (s *PostgresStore) SumCostSince(ctx context.Context, since time.Time) (floa
 	return total, nil
 }
 
+// SumCostSinceByNamespace returns the total estimated USD spend across runs in
+// namespace started at or after since (or all runs in namespace when since is zero).
+func (s *PostgresStore) SumCostSinceByNamespace(ctx context.Context, namespace string, since time.Time) (float64, error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return 0, nil
+	}
+	var total float64
+	if since.IsZero() {
+		if err := s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(cost_usd), 0) FROM runs WHERE namespace = $1`, ns).Scan(&total); err != nil {
+			return 0, fmt.Errorf("store: sum namespace %q cost: %w", ns, err)
+		}
+		return total, nil
+	}
+	cutoff := since.UTC()
+	if err := s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(cost_usd), 0) FROM runs WHERE namespace = $1 AND started_at >= $2`, ns, cutoff).Scan(&total); err != nil {
+		return 0, fmt.Errorf("store: sum namespace %q cost since %s: %w", ns, cutoff.Format(time.RFC3339), err)
+	}
+	return total, nil
+}
+
 // CountConsecutiveFailures counts trailing consecutive Failed runs or
 // human-rejected Cancelled runs for policyName since the last Succeeded run.
 // When since is non-zero, only runs with an effective timestamp at or after

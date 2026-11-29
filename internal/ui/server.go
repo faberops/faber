@@ -44,6 +44,8 @@ type ServerConfig struct {
 	Canceller      RunCanceller
 	CEL            *trigger.CELEvaluator
 	Metrics        *observability.Metrics
+	Audit          *observability.AuditLogger
+	Auth           AuthConfig
 	WebhookHandler http.Handler
 	WebFS          fs.FS
 	Now            func() time.Time
@@ -82,11 +84,14 @@ type Server struct {
 	canceller      RunCanceller
 	cel            *trigger.CELEvaluator
 	metrics        *observability.Metrics
+	audit          *observability.AuditLogger
+	auth           *authController
 	webhookHandler http.Handler
 	webFS          fs.FS
 	now            func() time.Time
 	logger         *slog.Logger
 	mux            *http.ServeMux
+	handler        http.Handler
 }
 
 // NewServer creates a new HTTP API and embedded GUI server backed by Store.
@@ -127,6 +132,18 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 
+	authCfg := cfg.Auth
+	if authCfg.Logger == nil {
+		authCfg.Logger = logger
+	}
+	if authCfg.Now == nil && cfg.Now != nil {
+		authCfg.Now = cfg.Now
+	}
+	authCtrl, err := newAuthController(authCfg)
+	if err != nil {
+		return nil, err
+	}
+
 	s := &Server{
 		bindAddress:    addr,
 		version:        cfg.Version,
@@ -136,6 +153,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		canceller:      cfg.Canceller,
 		cel:            celEval,
 		metrics:        cfg.Metrics,
+		audit:          cfg.Audit,
+		auth:           authCtrl,
 		webhookHandler: cfg.WebhookHandler,
 		webFS:          webFS,
 		now:            nowFn,
@@ -143,6 +162,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		mux:            http.NewServeMux(),
 	}
 	s.registerRoutes()
+	s.handler = s.auth.middleware(s.mux)
 	return s, nil
 }
 
@@ -157,14 +177,14 @@ func (s *Server) NeedLeaderElection() bool {
 
 // Handler returns the HTTP handler for testing or embedding.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return s.handler
 }
 
 // Start runs the HTTP server until ctx is cancelled, then performs a graceful shutdown.
 func (s *Server) Start(ctx context.Context) error {
 	srv := &http.Server{
 		Addr:              s.bindAddress,
-		Handler:           s.mux,
+		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -193,6 +213,8 @@ func (s *Server) Start(ctx context.Context) error {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/whoami", s.handleWhoAmI)
+	s.mux.HandleFunc("GET /api/v1/audit", s.handleAudit)
 	s.mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	s.mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRun)
@@ -241,6 +263,94 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
 		"version": s.version,
+	})
+}
+
+func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
+	mode := AuthModeNone
+	if s.auth != nil {
+		mode = s.auth.mode
+	}
+	if mode == AuthModeNone {
+		s.writeJSON(w, http.StatusOK, WhoAmIResponse{
+			AuthMode:      AuthModeNone,
+			Authenticated: false,
+		})
+		return
+	}
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok || principal.Subject == "" {
+		s.writeJSON(w, http.StatusOK, WhoAmIResponse{
+			AuthMode:      mode,
+			Authenticated: false,
+		})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, WhoAmIResponse{
+		AuthMode:      principal.AuthMode,
+		Authenticated: true,
+		Subject:       principal.Subject,
+		Groups:        principal.Groups,
+	})
+}
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	query := observability.AuditQuery{
+		Policy:    strings.TrimSpace(q.Get("policy")),
+		Namespace: strings.TrimSpace(q.Get("namespace")),
+		EventType: strings.TrimSpace(q.Get("eventType")),
+	}
+	if rawSince := strings.TrimSpace(q.Get("since")); rawSince != "" {
+		since, err := parseSinceParam(rawSince, s.now().UTC())
+		if err != nil {
+			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid since query parameter"})
+			return
+		}
+		query.Since = since
+	}
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil || limit < 1 || limit > 5000 {
+			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be between 1 and 5000"})
+			return
+		}
+		query.Limit = limit
+	}
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	if format != "" && format != "json" && format != "jsonl" {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "format must be json or jsonl"})
+		return
+	}
+
+	events, err := s.audit.Query(query)
+	if err != nil {
+		s.logger.Error("query audit log failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to query audit log"})
+		return
+	}
+	if events == nil {
+		events = []observability.AuditEvent{}
+	}
+
+	wantJSONL := format == "jsonl" || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/x-ndjson")
+	if wantJSONL {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		enc := json.NewEncoder(w)
+		for i := range events {
+			if err := enc.Encode(events[i]); err != nil {
+				s.logger.Warn("encode audit jsonl line failed", slog.Any("error", err))
+				return
+			}
+		}
+		return
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"items": events,
+		"count": len(events),
 	})
 }
 

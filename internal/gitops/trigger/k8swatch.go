@@ -42,6 +42,7 @@ type K8sWatchManagerConfig struct {
 	RESTMapper    meta.RESTMapper
 	Store         store.RunStore
 	Metrics       *observability.Metrics
+	Audit         *observability.AuditLogger
 	CEL           *CELEvaluator
 	ResyncPeriod  time.Duration
 	Logger        *slog.Logger
@@ -86,6 +87,7 @@ type K8sWatchManager struct {
 	restMapper   meta.RESTMapper
 	store        store.RunStore
 	metrics      *observability.Metrics
+	audit        *observability.AuditLogger
 	cel          *CELEvaluator
 	resyncPeriod time.Duration
 	logger       *slog.Logger
@@ -134,6 +136,7 @@ func NewK8sWatchManager(cfg K8sWatchManagerConfig) (*K8sWatchManager, error) {
 		restMapper:   cfg.RESTMapper,
 		store:        cfg.Store,
 		metrics:      cfg.Metrics,
+		audit:        cfg.Audit,
 		cel:          celEval,
 		resyncPeriod: cfg.ResyncPeriod,
 		logger:       logger,
@@ -669,6 +672,20 @@ func (m *K8sWatchManager) createRunForEvent(
 		if m.metrics != nil {
 			m.metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonQueueFull)
 		}
+		m.audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventTriggerDropped,
+			Namespace: policy.Namespace,
+			Policy:    policy.Name,
+			Actor:     "kubernetes",
+			Outcome:   "dropped",
+			Reason:    observability.TriggerDropReasonQueueFull,
+			Details: map[string]any{
+				"trigger":       watchSpec.triggerName,
+				"dedupeKey":     dedupeKey,
+				"queuedRuns":    queuedCount,
+				"maxQueuedRuns": maxQueued,
+			},
+		})
 		return nil
 	}
 
@@ -707,6 +724,21 @@ func (m *K8sWatchManager) createRunForEvent(
 	if err := m.k8sClient.Create(ctx, run); err != nil {
 		return fmt.Errorf("create remediation run: %w", err)
 	}
+	m.audit.Record(observability.AuditEvent{
+		EventType: observability.AuditEventTriggerAccepted,
+		Namespace: run.Namespace,
+		Policy:    policy.Name,
+		Actor:     "kubernetes",
+		Outcome:   "accepted",
+		Details: map[string]any{
+			"runName":       run.Name,
+			"trigger":       watchSpec.triggerName,
+			"triggerSource": "kubernetes",
+			"dedupeKey":     dedupeKey,
+			"sourceKind":    sourceKind,
+			"sourceName":    obj.GetName(),
+		},
+	})
 	return nil
 }
 

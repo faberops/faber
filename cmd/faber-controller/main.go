@@ -62,6 +62,14 @@ type config struct {
 	prSyncInterval          time.Duration
 	approvalSweepInterval   time.Duration
 	globalMaxCostUSD24h     float64
+	namespaceMaxCostUSD24h  float64
+	allowCrossNamespaceRefs bool
+	auditLogPath            string
+	authMode                ui.AuthMode
+	oidcIssuerURL           string
+	oidcAudience            string
+	oidcJWKSURL             string
+	oidcUsernameClaim       string
 	retentionDays           int
 	retentionInterval       time.Duration
 	leaderElect             bool
@@ -134,6 +142,19 @@ func run(args []string) error {
 		return fmt.Errorf("register faber metrics: %w", err)
 	}
 
+	auditLogger, err := observability.NewAuditLogger(observability.AuditLoggerConfig{
+		Path:   cfg.auditLogPath,
+		Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init audit logger: %w", err)
+	}
+	defer func() {
+		if err := auditLogger.Close(); err != nil {
+			logger.Error("close audit logger failed", slog.Any("error", err))
+		}
+	}()
+
 	restCfg, err := ctrl.GetConfig()
 	if err != nil {
 		return fmt.Errorf("load kubernetes config: %w", err)
@@ -159,6 +180,7 @@ func run(args []string) error {
 	}
 	cronSched, err := trigger.NewCronScheduler(trigger.CronSchedulerConfig{
 		K8sClient: mgr.GetClient(),
+		Audit:     auditLogger,
 		CEL:       celEval,
 		Logger:    logger,
 	})
@@ -169,6 +191,7 @@ func run(args []string) error {
 		K8sClient: mgr.GetClient(),
 		Store:     st,
 		Metrics:   metrics,
+		Audit:     auditLogger,
 		CEL:       celEval,
 		Logger:    logger,
 	})
@@ -181,6 +204,7 @@ func run(args []string) error {
 		RESTMapper:    mgr.GetRESTMapper(),
 		Store:         st,
 		Metrics:       metrics,
+		Audit:         auditLogger,
 		CEL:           celEval,
 		Logger:        logger,
 	})
@@ -191,14 +215,24 @@ func run(args []string) error {
 	cancelRegistry := controller.NewCancelRegistry()
 
 	apiSrv, err := ui.NewServer(ui.ServerConfig{
-		BindAddress:    cfg.apiAddr,
-		Version:        version,
-		Store:          st,
-		K8sReader:      mgr.GetClient(),
-		K8sClient:      mgr.GetClient(),
-		Canceller:      cancelRegistry,
-		CEL:            celEval,
-		Metrics:        metrics,
+		BindAddress: cfg.apiAddr,
+		Version:     version,
+		Store:       st,
+		K8sReader:   mgr.GetClient(),
+		K8sClient:   mgr.GetClient(),
+		Canceller:   cancelRegistry,
+		CEL:         celEval,
+		Metrics:     metrics,
+		Audit:       auditLogger,
+		Auth: ui.AuthConfig{
+			Mode:              cfg.authMode,
+			OIDCIssuerURL:     cfg.oidcIssuerURL,
+			OIDCAudience:      cfg.oidcAudience,
+			OIDCJWKSURL:       cfg.oidcJWKSURL,
+			OIDCUsernameClaim: cfg.oidcUsernameClaim,
+			K8sAuthenticator:  ui.NewClientsetK8sAuthenticator(clientset),
+			Logger:            logger,
+		},
 		WebhookHandler: webhookHandler,
 		Logger:         logger,
 	})
@@ -215,14 +249,15 @@ func run(args []string) error {
 	}
 
 	if err := (&controller.MaintenancePolicyReconciler{
-		Client:     mgr.GetClient(),
-		Scheme:     mgr.GetScheme(),
-		RESTMapper: mgr.GetRESTMapper(),
-		CEL:        celEval,
-		Cron:       cronSched,
-		Webhook:    webhookHandler,
-		K8sWatch:   k8sWatchMgr,
-		Logger:     logger,
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		RESTMapper:              mgr.GetRESTMapper(),
+		CEL:                     celEval,
+		Cron:                    cronSched,
+		Webhook:                 webhookHandler,
+		K8sWatch:                k8sWatchMgr,
+		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
+		Logger:                  logger,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup MaintenancePolicy controller: %w", err)
 	}
@@ -250,18 +285,21 @@ func run(args []string) error {
 	}
 
 	reconciler := &controller.RemediationRunReconciler{
-		Client:              mgr.GetClient(),
-		Scheme:              mgr.GetScheme(),
-		RESTMapper:          mgr.GetRESTMapper(),
-		DynamicClient:       dynClient,
-		Clientset:           clientset,
-		Store:               st,
-		Metrics:             metrics,
-		CEL:                 celEval,
-		CancelRegistry:      cancelRegistry,
-		GlobalMaxCostUSD24h: cfg.globalMaxCostUSD24h,
-		DiffEvaluator:       policy.NewEvaluator(metrics),
-		Notifier:            notifierRouter,
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		RESTMapper:              mgr.GetRESTMapper(),
+		DynamicClient:           dynClient,
+		Clientset:               clientset,
+		Store:                   st,
+		Metrics:                 metrics,
+		Audit:                   auditLogger,
+		CEL:                     celEval,
+		CancelRegistry:          cancelRegistry,
+		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
+		GlobalMaxCostUSD24h:     cfg.globalMaxCostUSD24h,
+		NamespaceMaxCostUSD24h:  cfg.namespaceMaxCostUSD24h,
+		DiffEvaluator:           policy.NewEvaluator(metrics),
+		Notifier:                notifierRouter,
 		Assembler: &gitopscontext.Assembler{
 			K8sReader: mgr.GetClient(),
 			Store:     st,
@@ -271,6 +309,7 @@ func run(args []string) error {
 			CEL:       celEval,
 			Store:     st,
 			Metrics:   metrics,
+			Audit:     auditLogger,
 			Notifier:  controller.NewNotifyAdapter(notifierRouter),
 			PRSink:    prSink,
 			Logger:    logger,
@@ -317,6 +356,7 @@ func run(args []string) error {
 			K8sClient:  mgr.GetClient(),
 			Reconciler: reconciler,
 			Metrics:    metrics,
+			Audit:      auditLogger,
 			Interval:   cfg.approvalSweepInterval,
 			Logger:     logger,
 		})
@@ -356,6 +396,10 @@ func run(args []string) error {
 		slog.String("leader_election_id", cfg.leaderElectionID),
 		slog.Duration("pr_sync_interval", cfg.prSyncInterval),
 		slog.Float64("global_max_cost_usd_24h", cfg.globalMaxCostUSD24h),
+		slog.Float64("namespace_max_cost_usd_24h", cfg.namespaceMaxCostUSD24h),
+		slog.Bool("allow_cross_namespace_refs", cfg.allowCrossNamespaceRefs),
+		slog.String("auth_mode", string(cfg.authMode)),
+		slog.String("audit_log_path", cfg.auditLogPath),
 		slog.Int("retention_days", cfg.retentionDays),
 		slog.Duration("retention_interval", cfg.retentionInterval),
 		slog.String("public_url", cfg.publicURL),
@@ -390,7 +434,16 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.otelEndpoint, "otel-endpoint", "", "Optional OTLP HTTP endpoint (defaults to OTEL_EXPORTER_OTLP_ENDPOINT).")
 	fs.DurationVar(&cfg.prSyncInterval, "pr-sync-interval", forge.DefaultPRSyncInterval, "Interval for syncing open PR/MR states from the configured forge (0 disables syncing).")
 	fs.DurationVar(&cfg.approvalSweepInterval, "approval-sweep-interval", controller.DefaultApprovalSweepInterval, "Interval for expiring overdue WaitingApproval checkpoints (0 disables sweeping).")
+	var rawAuthMode string
 	fs.Float64Var(&cfg.globalMaxCostUSD24h, "global-max-cost-usd-24h", 0, "Rolling 24h global USD spend ceiling across all policies (0 disables cap).")
+	fs.Float64Var(&cfg.namespaceMaxCostUSD24h, "namespace-max-cost-usd-24h", 0, "Rolling 24h per-namespace USD spend ceiling (0 disables cap).")
+	fs.BoolVar(&cfg.allowCrossNamespaceRefs, "allow-cross-namespace-refs", false, "Allow MaintenancePolicy sandbox.templateRef to reference another namespace.")
+	fs.StringVar(&cfg.auditLogPath, "audit-log-path", os.Getenv("FABER_AUDIT_LOG_PATH"), "Immutable JSONL audit log sink: empty for memory ring only, stdout, or file path.")
+	fs.StringVar(&rawAuthMode, "auth-mode", envOrDefault("FABER_AUTH_MODE", string(ui.AuthModeNone)), "HTTP API authentication mode (none, oidc, or k8s).")
+	fs.StringVar(&cfg.oidcIssuerURL, "oidc-issuer-url", os.Getenv("FABER_OIDC_ISSUER_URL"), "OIDC issuer URL when --auth-mode=oidc.")
+	fs.StringVar(&cfg.oidcAudience, "oidc-audience", os.Getenv("FABER_OIDC_AUDIENCE"), "Expected JWT audience (aud) when --auth-mode=oidc.")
+	fs.StringVar(&cfg.oidcJWKSURL, "oidc-jwks-url", os.Getenv("FABER_OIDC_JWKS_URL"), "Optional JWKS URL override when --auth-mode=oidc (defaults to OIDC discovery).")
+	fs.StringVar(&cfg.oidcUsernameClaim, "oidc-username-claim", envOrDefault("FABER_OIDC_USERNAME_CLAIM", "email"), "JWT claim used for principal subject when --auth-mode=oidc (falls back to sub).")
 	fs.IntVar(&cfg.retentionDays, "retention-days", controller.DefaultRetentionDays, "Retention period in days for terminal run data (0 disables pruning).")
 	fs.DurationVar(&cfg.retentionInterval, "retention-interval", controller.DefaultRetentionInterval, "Interval for running background store retention pruning and compaction.")
 	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager (defaults to false for sqlite, true for postgres).")
@@ -408,6 +461,35 @@ func parseFlags(args []string) (config, error) {
 	if cfg.globalMaxCostUSD24h < 0 {
 		return config{}, fmt.Errorf("--global-max-cost-usd-24h must be non-negative")
 	}
+	if cfg.namespaceMaxCostUSD24h < 0 {
+		return config{}, fmt.Errorf("--namespace-max-cost-usd-24h must be non-negative")
+	}
+	authMode, err := ui.ParseAuthMode(rawAuthMode)
+	if err != nil {
+		return config{}, fmt.Errorf("--auth-mode: %w", err)
+	}
+	cfg.authMode = authMode
+	cfg.oidcIssuerURL = strings.TrimSpace(cfg.oidcIssuerURL)
+	cfg.oidcAudience = strings.TrimSpace(cfg.oidcAudience)
+	cfg.oidcJWKSURL = strings.TrimSpace(cfg.oidcJWKSURL)
+	cfg.oidcUsernameClaim = strings.TrimSpace(cfg.oidcUsernameClaim)
+	if cfg.oidcUsernameClaim == "" {
+		cfg.oidcUsernameClaim = "email"
+	}
+	if cfg.authMode == ui.AuthModeOIDC {
+		if parsed, err := url.Parse(cfg.oidcIssuerURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return config{}, fmt.Errorf("--oidc-issuer-url must be a valid http or https URL when --auth-mode=oidc")
+		}
+		if cfg.oidcAudience == "" {
+			return config{}, fmt.Errorf("--oidc-audience is required when --auth-mode=oidc")
+		}
+		if cfg.oidcJWKSURL != "" {
+			if parsed, err := url.Parse(cfg.oidcJWKSURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+				return config{}, fmt.Errorf("--oidc-jwks-url must be a valid http or https URL")
+			}
+		}
+	}
+	cfg.auditLogPath = strings.TrimSpace(cfg.auditLogPath)
 	if cfg.retentionDays < 0 {
 		return config{}, fmt.Errorf("--retention-days must be non-negative")
 	}

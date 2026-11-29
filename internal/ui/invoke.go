@@ -23,6 +23,7 @@ import (
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/engine/schema"
 	"github.com/janpuc/faber/internal/gitops/trigger"
+	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
 )
 
@@ -189,6 +190,11 @@ func (s *Server) handleTriggerPolicyRun(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if code, msg := s.auth.authorizeMutation(r.Context(), "create", policy.Namespace, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
 	resp, status, errMsg := s.startPolicyRun(r.Context(), policy, "", req.Input, req.DryRun, req.DedupeKey, "gui")
 	if errMsg != "" {
 		s.writeJSON(w, status, map[string]string{"error": errMsg})
@@ -212,6 +218,11 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.logger.Error("get run for cancel failed", slog.String("run_id", id), slog.Any("error", err))
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch run"})
+		return
+	}
+
+	if code, msg := s.auth.authorizeMutation(r.Context(), "update", run.Namespace, run.Name); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
 
@@ -320,7 +331,17 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	if code, msg := s.auth.authorizeMutation(r.Context(), "update", run.Namespace, run.Name); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
 	actor := strings.TrimSpace(req.Actor)
+	if s.auth != nil && s.auth.mode != AuthModeNone {
+		if principal, ok := PrincipalFromContext(r.Context()); ok && strings.TrimSpace(principal.Subject) != "" {
+			actor = strings.TrimSpace(principal.Subject)
+		}
+	}
 	if actor == "" {
 		actor = "operator"
 	}
@@ -355,6 +376,16 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, 
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to record approval decision"})
 		return
 	}
+
+	s.audit.Record(observability.AuditEvent{
+		EventType: observability.AuditEventApprovalDecided,
+		Namespace: run.Namespace,
+		Policy:    run.PolicyName,
+		RunID:     cp.RunID,
+		Actor:     cp.DecidedBy,
+		Outcome:   string(cp.Decision),
+		Reason:    cp.Comment,
+	})
 
 	if s.k8sClient != nil && run.Namespace != "" && run.Name != "" {
 		var cr faberv1alpha1.RemediationRun
@@ -442,7 +473,19 @@ func (s *Server) invokePolicySync(
 	if errPayload != nil {
 		return nil, status, errPayload
 	}
+	if code, msg := s.auth.authorizeMutation(ctx, "create", policy.Namespace, ""); code != 0 {
+		return nil, code, map[string]any{"error": msg}
+	}
 
+	return s.invokeResolvedPolicySync(ctx, policy, req, triggerSource)
+}
+
+func (s *Server) invokeResolvedPolicySync(
+	ctx context.Context,
+	policy *faberv1alpha1.MaintenancePolicy,
+	req InvokeRequest,
+	triggerSource string,
+) (*InvokeResponse, int, map[string]any) {
 	timeout := resolveInvokeTimeout(policy, req.TimeoutSeconds)
 	runID := uuid.NewString()
 
@@ -667,6 +710,25 @@ func (s *Server) startPolicyRun(
 	}); err != nil {
 		s.logger.Warn("publish run.created event failed", slog.String("run_id", runID), slog.Any("error", err))
 	}
+
+	triggerActor := triggerSource
+	if principal, ok := PrincipalFromContext(ctx); ok && strings.TrimSpace(principal.Subject) != "" {
+		triggerActor = strings.TrimSpace(principal.Subject)
+	}
+	s.audit.Record(observability.AuditEvent{
+		EventType: observability.AuditEventTriggerAccepted,
+		Namespace: policy.Namespace,
+		Policy:    policy.Name,
+		RunID:     runID,
+		Actor:     triggerActor,
+		Outcome:   "accepted",
+		Details: map[string]any{
+			"runName":       runName,
+			"triggerSource": triggerSource,
+			"dedupeKey":     dedupeKey,
+			"dryRun":        dryRun,
+		},
+	})
 
 	return &TriggerRunResponse{
 		RunID:      runID,

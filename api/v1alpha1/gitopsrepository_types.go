@@ -229,6 +229,7 @@ func (g RepoGuardrails) EffectiveDenyPaths() []string {
 }
 
 // GitOpsRepositorySpec defines the desired state of a GitOpsRepository.
+// +kubebuilder:validation:XValidation:rule="has(self.github) || has(self.forge)",message="either github or forge must be configured"
 type GitOpsRepositorySpec struct {
 	// GitHub configures the target GitHub repository and GitHub App credentials.
 	// Retained for full backwards compatibility with existing manifests.

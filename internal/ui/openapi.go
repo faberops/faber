@@ -47,6 +47,42 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 				},
 			},
 		},
+		"/api/v1/whoami": map[string]any{
+			"get": map[string]any{
+				"operationId": "getWhoAmI",
+				"summary":     "Return the active auth mode and verified caller principal",
+				"tags":        []string{"System", "Auth"},
+				"responses": map[string]any{
+					"200": jsonResponse("Caller identity", map[string]any{"$ref": "#/components/schemas/WhoAmIResponse"}),
+					"401": jsonResponse("Unauthorized", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/audit": map[string]any{
+			"get": map[string]any{
+				"operationId": "exportAudit",
+				"summary":     "Query or stream immutable governance and lifecycle audit records",
+				"tags":        []string{"Audit"},
+				"parameters": []map[string]any{
+					queryParam("policy", "Filter by MaintenancePolicy name", "string"),
+					queryParam("namespace", "Filter by Kubernetes namespace", "string"),
+					queryParam("eventType", "Filter by audit event type", "string"),
+					queryParam("since", "Relative window (24h, 7d) or RFC3339 timestamp", "string"),
+					queryParam("limit", "Maximum audit events to return (1 to 5000)", "integer"),
+					queryParam("format", "Output format (json or jsonl)", "string"),
+				},
+				"responses": map[string]any{
+					"200": map[string]any{
+						"description": "Audit records as JSON envelope or newline-delimited JSON",
+						"content": map[string]any{
+							"application/json":     map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/AuditListResponse"}},
+							"application/x-ndjson": map[string]any{"schema": map[string]any{"type": "string"}},
+						},
+					},
+					"400": jsonResponse("Invalid query parameter", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
 		"/api/v1/overview": map[string]any{
 			"get": map[string]any{
 				"operationId": "getOverview",
@@ -418,6 +454,42 @@ func openAPIComponentSchemas() map[string]any {
 				"error":   map[string]any{"type": "string"},
 			},
 			"required": []string{"status"},
+		},
+		"WhoAmIResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"authMode":      map[string]any{"type": "string", "enum": []string{"none", "oidc", "k8s"}},
+				"authenticated": map[string]any{"type": "boolean"},
+				"subject":       map[string]any{"type": "string"},
+				"groups":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+			"required": []string{"authMode", "authenticated"},
+		},
+		"AuditEvent": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"timestamp": map[string]any{"type": "string", "format": "date-time"},
+				"eventType": map[string]any{"type": "string"},
+				"namespace": map[string]any{"type": "string"},
+				"policy":    map[string]any{"type": "string"},
+				"runId":     map[string]any{"type": "string"},
+				"actor":     map[string]any{"type": "string"},
+				"outcome":   map[string]any{"type": "string"},
+				"reason":    map[string]any{"type": "string"},
+				"commitSha": map[string]any{"type": "string"},
+				"prUrl":     map[string]any{"type": "string"},
+				"costUsd":   map[string]any{"type": "number"},
+				"details":   map[string]any{"type": "object"},
+			},
+			"required": []string{"timestamp", "eventType"},
+		},
+		"AuditListResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/AuditEvent"}},
+				"count": map[string]any{"type": "integer"},
+			},
+			"required": []string{"items", "count"},
 		},
 		"ErrorResponse": map[string]any{
 			"type": "object",

@@ -200,7 +200,12 @@ func (s *Server) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req 
 		invokeReq.Namespace = matched.policy.Namespace
 	}
 
-	resp, status, errPayload := s.invokePolicySync(r.Context(), matched.policy.Name, invokeReq, "mcp")
+	if code, msg := s.auth.authorizeMutation(r.Context(), "create", matched.policy.Namespace, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
+	resp, status, errPayload := s.invokeResolvedPolicySync(r.Context(), &matched.policy, invokeReq, "mcp")
 	if errPayload != nil {
 		errPayload["httpStatus"] = status
 		s.writeMCPResult(w, req.ID, buildMCPErrorToolResult(errPayload))

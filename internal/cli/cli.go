@@ -92,6 +92,8 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runPolicies(ctx, subArgs, &gcfg, opts)
 	case "repos":
 		return runRepos(ctx, subArgs, &gcfg, opts)
+	case "audit":
+		return runAudit(ctx, subArgs, &gcfg, opts)
 	default:
 		printRootUsage(opts.Stderr)
 		return fmt.Errorf("unknown subcommand %q", subcmd)
@@ -681,6 +683,97 @@ func runRepos(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 	}
 }
 
+func runAudit(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	if len(args) == 0 {
+		printAuditUsage(opts.Stderr)
+		return errors.New("audit subcommand is required (export)")
+	}
+	action := args[0]
+	rest := args[1:]
+
+	switch action {
+	case "-h", "--help", "help":
+		printAuditUsage(opts.Stdout)
+		return nil
+	case "export":
+		fs := flag.NewFlagSet("faberctl audit export", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		var (
+			policy    string
+			namespace string
+			eventType string
+			since     string
+			limit     int
+			format    string
+		)
+		fs.StringVar(&policy, "policy", "", "Filter by MaintenancePolicy name")
+		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
+		fs.StringVar(&eventType, "type", "", "Filter by audit event type")
+		fs.StringVar(&since, "since", "", "Filter events at or after RFC3339 timestamp or duration (for example 24h)")
+		fs.IntVar(&limit, "limit", 0, "Maximum number of audit events to return")
+		fs.StringVar(&format, "format", "jsonl", "Output format (jsonl or table)")
+
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+		if fs.NArg() > 0 {
+			return fmt.Errorf("audit export accepts no positional arguments, got %q", fs.Arg(0))
+		}
+
+		normFormat := strings.ToLower(strings.TrimSpace(format))
+		if normFormat != "jsonl" && normFormat != "table" {
+			return fmt.Errorf("unsupported --format %q (expected jsonl or table)", format)
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+
+		filter := AuditFilter{
+			Policy:    policy,
+			Namespace: namespace,
+			EventType: eventType,
+			Since:     since,
+			Limit:     limit,
+		}
+
+		if gcfg.jsonOutput {
+			_, raw, err := client.ExportAudit(ctx, filter)
+			if err != nil {
+				return err
+			}
+			return writeRawJSON(opts.Stdout, raw)
+		}
+
+		if normFormat == "jsonl" {
+			raw, err := client.ExportAuditJSONL(ctx, filter)
+			if err != nil {
+				return err
+			}
+			if _, err := opts.Stdout.Write(raw); err != nil {
+				return err
+			}
+			return nil
+		}
+
+		res, _, err := client.ExportAudit(ctx, filter)
+		if err != nil {
+			return err
+		}
+		return formatAuditTable(opts.Stdout, res.Items)
+	default:
+		printAuditUsage(opts.Stderr)
+		return fmt.Errorf("unknown audit subcommand %q", action)
+	}
+}
+
 func loadInputJSON(inline, filePath string) (json.RawMessage, error) {
 	inline = strings.TrimSpace(inline)
 	filePath = strings.TrimSpace(filePath)
@@ -767,6 +860,7 @@ Commands:
   runs                  Inspect, stream, trigger, cancel, approve or reject runs
   policies              List MaintenancePolicy resources
   repos                 List GitOpsRepository resources
+  audit                 Export immutable governance audit logs
   help                  Show this usage summary
 `)
 }
@@ -793,5 +887,10 @@ func printPoliciesUsage(w io.Writer) {
 
 func printReposUsage(w io.Writer) {
 	writeUsage(w, `Usage: faberctl repos list [--namespace <ns>]
+`)
+}
+
+func printAuditUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl audit export [--policy <name>] [--namespace <ns>] [--type <eventType>] [--since <RFC3339|duration>] [--limit <n>] [--format jsonl|table]
 `)
 }

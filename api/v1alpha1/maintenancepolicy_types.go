@@ -513,6 +513,8 @@ type NotificationTarget struct {
 }
 
 // MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
+// +kubebuilder:validation:XValidation:rule="!has(self.triggers) || self.triggers.all(t, !has(t.kubernetes) || !(t.kubernetes.kind.lowerAscii() == 'secret' && (t.kubernetes.apiVersion == 'v1' || t.kubernetes.apiVersion == ”)))",message="kubernetes triggers must not watch core v1 Secret resources"
+// +kubebuilder:validation:XValidation:rule="!has(self.diffPolicy) || ((!has(self.diffPolicy.maxChangedFiles) || self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines) || self.diffPolicy.maxChangedLines <= 50000))",message="diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines must be <= 50000"
 type MaintenancePolicySpec struct {
 	// Suspended pauses automatic triggers for this policy while keeping manual runs possible.
 	// +optional

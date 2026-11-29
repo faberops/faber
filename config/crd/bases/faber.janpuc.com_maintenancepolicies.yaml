@@ -738,6 +738,16 @@ spec:
             - repositoryRef
             - systemPrompt
             type: object
+            x-kubernetes-validations:
+            - message: kubernetes triggers must not watch core v1 Secret resources
+              rule: '!has(self.triggers) || self.triggers.all(t, !has(t.kubernetes)
+                || !(t.kubernetes.kind.lowerAscii() == ''secret'' && (t.kubernetes.apiVersion
+                == ''v1'' || t.kubernetes.apiVersion == '''')))'
+            - message: diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines
+                must be <= 50000
+              rule: '!has(self.diffPolicy) || ((!has(self.diffPolicy.maxChangedFiles)
+                || self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines)
+                || self.diffPolicy.maxChangedLines <= 50000))'
           status:
             description: MaintenancePolicyStatus defines the observed state of a MaintenancePolicy.
             properties:

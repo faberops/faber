@@ -72,6 +72,7 @@ const (
 // Circuit breaker metric label values for faber_circuit_breaker_trips_total.
 const (
 	CircuitBreakerScopeGlobal               = "global"
+	CircuitBreakerScopeNamespace            = "namespace"
 	CircuitBreakerScopePolicy               = "policy"
 	CircuitBreakerReasonSpendCap24h         = "spend_cap_24h"
 	CircuitBreakerReasonConsecutiveFailures = "consecutive_failures"

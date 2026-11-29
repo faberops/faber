@@ -480,6 +480,29 @@ func formatRepositoriesList(w io.Writer, repos []RepositoryView) error {
 	return errors.Join(err, tw.Flush())
 }
 
+func formatAuditTable(w io.Writer, events []AuditEvent) error {
+	if len(events) == 0 {
+		return fprintf(w, "No audit events found.\n")
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	var err error
+	err = errors.Join(err, fprintf(tw, "TIMESTAMP\tTYPE\tNAMESPACE\tPOLICY\tRUN\tACTOR\tOUTCOME\tREASON\n"))
+	for i := range events {
+		ev := &events[i]
+		err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			formatTime(ev.Timestamp),
+			emptyDash(ev.EventType),
+			emptyDash(ev.Namespace),
+			emptyDash(ev.Policy),
+			emptyDash(ev.RunID),
+			emptyDash(ev.Actor),
+			emptyDash(ev.Outcome),
+			emptyDash(ev.Reason),
+		))
+	}
+	return errors.Join(err, tw.Flush())
+}
+
 func formatTime(t time.Time) string {
 	if t.IsZero() {
 		return "-"

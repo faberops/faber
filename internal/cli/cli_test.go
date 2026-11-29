@@ -820,6 +820,9 @@ func TestErrorHandlingAndValidation(t *testing.T) {
 		{"policies", "delete"},
 		{"repos"},
 		{"repos", "delete"},
+		{"audit"},
+		{"audit", "delete"},
+		{"audit", "export", "--format", "xml"},
 		{"--server", "ftp://invalid", "overview"},
 	} {
 		if _, _, err := runCLI(t, tc, nil); err == nil {
@@ -834,6 +837,7 @@ func TestErrorHandlingAndValidation(t *testing.T) {
 		{"runs", "--help"},
 		{"policies", "--help"},
 		{"repos", "--help"},
+		{"audit", "--help"},
 	} {
 		if _, _, err := runCLI(t, tc, nil); err != nil {
 			t.Fatalf("expected nil error for help args %v, got %v", tc, err)
@@ -846,5 +850,103 @@ func TestErrorHandlingAndValidation(t *testing.T) {
 	}
 	if strings.Contains(DefaultServerURL, "home-operations.com") {
 		t.Fatal("DefaultServerURL must never reference home-operations.com")
+	}
+}
+
+func TestAuditExportJSONLTableAndAuthToken(t *testing.T) {
+	var (
+		gotAuth   string
+		gotQuery  string
+		gotAccept string
+	)
+	ts := time.Date(2026, 11, 29, 2, 0, 0, 0, time.UTC)
+	events := []AuditEvent{
+		{
+			Timestamp: ts,
+			EventType: "approval.decided",
+			Namespace: "faber",
+			Policy:    "ops-hygiene",
+			RunID:     "run-42",
+			Actor:     "jan@example.com",
+			Outcome:   "approved",
+			Reason:    "lgtm",
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/audit" {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		gotQuery = r.URL.RawQuery
+		gotAccept = r.Header.Get("Accept")
+
+		if r.URL.Query().Get("format") == "jsonl" {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			enc := json.NewEncoder(w)
+			for _, ev := range events {
+				if err := enc.Encode(ev); err != nil {
+					t.Errorf("encode jsonl: %v", err)
+				}
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(AuditListResponse{Items: events, Count: len(events)}); err != nil {
+			t.Errorf("encode json: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Default format jsonl with --token and query filters.
+	out, _, err := runCLI(t, []string{
+		"--server", srv.URL,
+		"--token", "oidc-jwt-123",
+		"audit", "export",
+		"--policy", "ops-hygiene",
+		"--namespace", "faber",
+		"--type", "approval.decided",
+		"--since", "2026-11-29T00:00:00Z",
+		"--limit", "25",
+	}, nil)
+	if err != nil {
+		t.Fatalf("audit export jsonl failed: %v", err)
+	}
+	if gotAuth != "Bearer oidc-jwt-123" {
+		t.Fatalf("Authorization = %q, want Bearer oidc-jwt-123", gotAuth)
+	}
+	if gotAccept != "application/x-ndjson" {
+		t.Fatalf("Accept = %q, want application/x-ndjson", gotAccept)
+	}
+	for _, want := range []string{"policy=ops-hygiene", "namespace=faber", "eventType=approval.decided", "limit=25", "format=jsonl"} {
+		if !strings.Contains(gotQuery, want) {
+			t.Errorf("query %q missing %q", gotQuery, want)
+		}
+	}
+	var decoded AuditEvent
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &decoded); err != nil {
+		t.Fatalf("unmarshal jsonl output: %v (raw=%q)", err, out)
+	}
+	if decoded.Actor != "jan@example.com" || decoded.EventType != "approval.decided" {
+		t.Fatalf("unexpected decoded audit event: %+v", decoded)
+	}
+
+	// 2. Table format using FABER_TOKEN env variable.
+	out, _, err = runCLI(t, []string{
+		"--server", srv.URL,
+		"audit", "export",
+		"--format", "table",
+	}, map[string]string{"FABER_TOKEN": "env-tok-999"})
+	if err != nil {
+		t.Fatalf("audit export table failed: %v", err)
+	}
+	if gotAuth != "Bearer env-tok-999" {
+		t.Fatalf("FABER_TOKEN Authorization = %q, want Bearer env-tok-999", gotAuth)
+	}
+	for _, want := range []string{"TIMESTAMP", "approval.decided", "jan@example.com", "ops-hygiene"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("table output missing %q:\n%s", want, out)
+		}
 	}
 }

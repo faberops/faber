@@ -84,6 +84,22 @@ func (r *RemediationRunReconciler) checkPostSettleCondition(
 			if r.Metrics != nil {
 				r.Metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonConditionCleared)
 			}
+			r.Audit.Record(observability.AuditEvent{
+				EventType: observability.AuditEventTriggerDropped,
+				Namespace: run.Namespace,
+				Policy:    policy.Name,
+				RunID:     runID,
+				Actor:     "kubernetes",
+				Outcome:   "dropped",
+				Reason:    observability.TriggerDropReasonConditionCleared,
+				Details: map[string]any{
+					"runName":         run.Name,
+					"trigger":         triggerName,
+					"sourceKind":      kind,
+					"sourceNamespace": sourceNS,
+					"sourceName":      sourceName,
+				},
+			})
 			if err := r.skipRun(ctx, run, policy, runID, now, reasonConditionCleared, messageConditionCleared); err != nil {
 				return false, err
 			}
@@ -148,6 +164,22 @@ func (r *RemediationRunReconciler) checkPostSettleCondition(
 		if r.Metrics != nil {
 			r.Metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonConditionCleared)
 		}
+		r.Audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventTriggerDropped,
+			Namespace: run.Namespace,
+			Policy:    policy.Name,
+			RunID:     runID,
+			Actor:     "kubernetes",
+			Outcome:   "dropped",
+			Reason:    observability.TriggerDropReasonConditionCleared,
+			Details: map[string]any{
+				"runName":         run.Name,
+				"trigger":         triggerName,
+				"sourceKind":      kind,
+				"sourceNamespace": sourceNS,
+				"sourceName":      sourceName,
+			},
+		})
 		if err := r.skipRun(ctx, run, policy, runID, now, reasonConditionCleared, messageConditionCleared); err != nil {
 			return false, err
 		}

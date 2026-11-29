@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	conditionTypeCircuitOpen = "CircuitOpen"
-	reasonCircuitOpen        = "CircuitOpen"
+	conditionTypeCircuitOpen       = "CircuitOpen"
+	reasonCircuitOpen              = "CircuitOpen"
+	reasonNamespaceCostCapExceeded = "NamespaceCostCapExceeded"
 )
 
 // checkCircuitBreakers enforces the global 24h USD spend ceiling and per-policy
@@ -62,6 +63,20 @@ func (r *RemediationRunReconciler) checkCircuitBreakers(
 				spent,
 				r.GlobalMaxCostUSD24h,
 			)
+			r.Audit.Record(observability.AuditEvent{
+				EventType: observability.AuditEventCircuitBreakerTripped,
+				Namespace: run.Namespace,
+				Policy:    policy.Name,
+				RunID:     runID,
+				Outcome:   "skipped",
+				Reason:    observability.CircuitBreakerReasonSpendCap24h,
+				CostUSD:   spent,
+				Details: map[string]any{
+					"scope":       observability.CircuitBreakerScopeGlobal,
+					"spentUsd24h": spent,
+					"limitUsd24h": r.GlobalMaxCostUSD24h,
+				},
+			})
 			if err := r.skipRun(ctx, run, policy, runID, now, reasonCircuitOpen, msg); err != nil {
 				return false, err
 			}
@@ -76,6 +91,73 @@ func (r *RemediationRunReconciler) checkCircuitBreakers(
 				map[string]any{
 					"spentUsd24h": fmt.Sprintf("%.4f", spent),
 					"limitUsd24h": fmt.Sprintf("%.4f", r.GlobalMaxCostUSD24h),
+				},
+				now,
+				r.globalCircuitAlertWindow(),
+			)
+			return true, nil
+		}
+	}
+
+	// 1b. Per-namespace rolling 24h USD spend cap applies to all runs in that namespace.
+	if r.NamespaceMaxCostUSD24h > 0 && run.Namespace != "" {
+		nsSpent, err := r.Store.SumCostSinceByNamespace(ctx, run.Namespace, now.Add(-24*time.Hour))
+		if err != nil {
+			return false, fmt.Errorf("controller: sum namespace %q 24h spend: %w", run.Namespace, err)
+		}
+		if nsSpent >= r.NamespaceMaxCostUSD24h {
+			if r.Metrics != nil {
+				r.Metrics.IncCircuitBreakerTrip(
+					policy.Name,
+					observability.CircuitBreakerScopeNamespace,
+					observability.CircuitBreakerReasonSpendCap24h,
+				)
+			}
+			logger.Warn("circuit breaker tripped",
+				slog.String("run_id", runID),
+				slog.String("run", run.Name),
+				slog.String("namespace", run.Namespace),
+				slog.String("policy", policy.Name),
+				slog.String("scope", observability.CircuitBreakerScopeNamespace),
+				slog.String("reason", observability.CircuitBreakerReasonSpendCap24h),
+				slog.Float64("spent_usd_24h", nsSpent),
+				slog.Float64("limit_usd_24h", r.NamespaceMaxCostUSD24h),
+			)
+			msg := fmt.Sprintf(
+				"circuit breaker open (namespace_spend_cap): namespace %q 24h spend %.4f USD reached cap %.4f USD",
+				run.Namespace,
+				nsSpent,
+				r.NamespaceMaxCostUSD24h,
+			)
+			r.Audit.Record(observability.AuditEvent{
+				EventType: observability.AuditEventCircuitBreakerTripped,
+				Namespace: run.Namespace,
+				Policy:    policy.Name,
+				RunID:     runID,
+				Outcome:   "skipped",
+				Reason:    reasonNamespaceCostCapExceeded,
+				CostUSD:   nsSpent,
+				Details: map[string]any{
+					"scope":       observability.CircuitBreakerScopeNamespace,
+					"spentUsd24h": nsSpent,
+					"limitUsd24h": r.NamespaceMaxCostUSD24h,
+				},
+			})
+			if err := r.skipRun(ctx, run, policy, runID, now, reasonNamespaceCostCapExceeded, msg); err != nil {
+				return false, err
+			}
+			r.notifyCircuitOpen(
+				ctx,
+				policy,
+				run,
+				runID,
+				observability.CircuitBreakerScopeNamespace,
+				observability.CircuitBreakerReasonSpendCap24h,
+				msg,
+				map[string]any{
+					"namespace":   run.Namespace,
+					"spentUsd24h": fmt.Sprintf("%.4f", nsSpent),
+					"limitUsd24h": fmt.Sprintf("%.4f", r.NamespaceMaxCostUSD24h),
 				},
 				now,
 				r.globalCircuitAlertWindow(),
@@ -141,6 +223,20 @@ func (r *RemediationRunReconciler) checkCircuitBreakers(
 					policy.Spec.Policy.MaxConsecutiveFailures,
 					resetsAt.UTC().Format(time.RFC3339),
 				)
+				r.Audit.Record(observability.AuditEvent{
+					EventType: observability.AuditEventCircuitBreakerTripped,
+					Namespace: run.Namespace,
+					Policy:    policy.Name,
+					RunID:     runID,
+					Outcome:   "skipped",
+					Reason:    observability.CircuitBreakerReasonConsecutiveFailures,
+					Details: map[string]any{
+						"scope":                  observability.CircuitBreakerScopePolicy,
+						"consecutiveFailures":    failures,
+						"maxConsecutiveFailures": int(policy.Spec.Policy.MaxConsecutiveFailures),
+						"resetsAt":               resetsAt.UTC().Format(time.RFC3339),
+					},
+				})
 				if err := r.skipRun(ctx, run, policy, runID, now, reasonCircuitOpen, skipMsg); err != nil {
 					return false, err
 				}

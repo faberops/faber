@@ -400,6 +400,37 @@ type ListRepositoriesResponse struct {
 	Count int              `json:"count"`
 }
 
+// AuditEvent represents one immutable governance audit record returned by GET /api/v1/audit.
+type AuditEvent struct {
+	Timestamp time.Time      `json:"timestamp"`
+	EventType string         `json:"eventType"`
+	Namespace string         `json:"namespace,omitempty"`
+	Policy    string         `json:"policy,omitempty"`
+	RunID     string         `json:"runId,omitempty"`
+	Actor     string         `json:"actor,omitempty"`
+	Outcome   string         `json:"outcome,omitempty"`
+	Reason    string         `json:"reason,omitempty"`
+	CommitSHA string         `json:"commitSha,omitempty"`
+	PRURL     string         `json:"prUrl,omitempty"`
+	CostUSD   float64        `json:"costUsd,omitempty"`
+	Details   map[string]any `json:"details,omitempty"`
+}
+
+// AuditListResponse represents the JSON envelope returned by GET /api/v1/audit.
+type AuditListResponse struct {
+	Items []AuditEvent `json:"items"`
+	Count int          `json:"count"`
+}
+
+// AuditFilter configures query parameters for GET /api/v1/audit.
+type AuditFilter struct {
+	Policy    string
+	Namespace string
+	EventType string
+	Since     string
+	Limit     int
+}
+
 // APIError represents an HTTP error response returned by the faber API.
 type APIError struct {
 	StatusCode int

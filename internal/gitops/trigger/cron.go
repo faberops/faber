@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/observability"
 )
 
 const (
@@ -51,6 +52,7 @@ func ParseCronSchedule(schedule, timeZone string) (cron.Schedule, error) {
 // and implements controller-runtime's manager.Runnable interface.
 type CronScheduler struct {
 	k8sClient client.Client
+	audit     *observability.AuditLogger
 	cel       *CELEvaluator
 	logger    *slog.Logger
 	now       func() time.Time
@@ -64,6 +66,7 @@ type CronScheduler struct {
 // CronSchedulerConfig configures CronScheduler.
 type CronSchedulerConfig struct {
 	K8sClient client.Client
+	Audit     *observability.AuditLogger
 	CEL       *CELEvaluator
 	Logger    *slog.Logger
 	Now       func() time.Time
@@ -93,6 +96,7 @@ func NewCronScheduler(cfg CronSchedulerConfig) (*CronScheduler, error) {
 
 	return &CronScheduler{
 		k8sClient: cfg.K8sClient,
+		audit:     cfg.Audit,
 		cel:       celEval,
 		logger:    logger,
 		now:       nowFn,
@@ -303,6 +307,19 @@ func (s *CronScheduler) Fire(ctx context.Context, namespace, policyName, trigger
 	if err := s.k8sClient.Create(ctx, run); err != nil {
 		return nil, false, fmt.Errorf("trigger: create cron remediation run: %w", err)
 	}
+	s.audit.Record(observability.AuditEvent{
+		EventType: observability.AuditEventTriggerAccepted,
+		Namespace: run.Namespace,
+		Policy:    policyName,
+		Actor:     "cron",
+		Outcome:   "accepted",
+		Details: map[string]any{
+			"runName":       run.Name,
+			"trigger":       triggerName,
+			"triggerSource": "cron",
+			"dedupeKey":     dedupeKey,
+		},
+	})
 	return run, true, nil
 }
 

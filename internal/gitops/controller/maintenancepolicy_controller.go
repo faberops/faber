@@ -25,13 +25,53 @@ import (
 // their cron, webhook and Kubernetes watch triggers and maintains status.activeRuns and status.ready.
 type MaintenancePolicyReconciler struct {
 	client.Client
-	Scheme     *runtime.Scheme
-	RESTMapper meta.RESTMapper
-	CEL        *trigger.CELEvaluator
-	Cron       *trigger.CronScheduler
-	Webhook    *trigger.WebhookHandler
-	K8sWatch   *trigger.K8sWatchManager
-	Logger     *slog.Logger
+	Scheme                  *runtime.Scheme
+	RESTMapper              meta.RESTMapper
+	CEL                     *trigger.CELEvaluator
+	Cron                    *trigger.CronScheduler
+	Webhook                 *trigger.WebhookHandler
+	K8sWatch                *trigger.K8sWatchManager
+	AllowCrossNamespaceRefs bool
+	Logger                  *slog.Logger
+}
+
+const reasonCrossNamespaceRefDenied = "CrossNamespaceRefDenied"
+
+type crossNamespaceRefError struct {
+	msg string
+}
+
+func (e *crossNamespaceRefError) Error() string {
+	return e.msg
+}
+
+func validateSandboxTemplateNamespace(
+	policyNamespace string,
+	allowCrossNamespace bool,
+	repo *faberv1alpha1.GitOpsRepository,
+	policy *faberv1alpha1.MaintenancePolicy,
+) error {
+	if allowCrossNamespace || policy == nil {
+		return nil
+	}
+	if policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.TemplateRef != nil {
+		if refNS := strings.TrimSpace(policy.Spec.Tools.Sandbox.TemplateRef.Namespace); refNS != "" && refNS != policyNamespace {
+			return &crossNamespaceRefError{
+				msg: fmt.Sprintf("cross-namespace tools.sandbox.templateRef namespace %q denied for namespace %q", refNS, policyNamespace),
+			}
+		}
+	}
+	if policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.Enabled {
+		hasPolicyTemplate := policy.Spec.Tools.Sandbox.TemplateRef != nil && strings.TrimSpace(policy.Spec.Tools.Sandbox.TemplateRef.Name) != ""
+		if !hasPolicyTemplate && repo != nil && repo.Spec.Validation != nil && repo.Spec.Validation.SandboxTemplateRef != nil {
+			if refNS := strings.TrimSpace(repo.Spec.Validation.SandboxTemplateRef.Namespace); refNS != "" && refNS != policyNamespace {
+				return &crossNamespaceRefError{
+					msg: fmt.Sprintf("cross-namespace validation.sandboxTemplateRef namespace %q denied for namespace %q", refNS, policyNamespace),
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // Reconcile validates one MaintenancePolicy, syncs triggers and updates status.
@@ -102,11 +142,16 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	if valErr != nil {
 		policy.Status.Ready = false
+		reason := "ValidationFailed"
+		var crossNSErr *crossNamespaceRefError
+		if errors.As(valErr, &crossNSErr) {
+			reason = reasonCrossNamespaceRefDenied
+		}
 		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: policy.Generation,
-			Reason:             "ValidationFailed",
+			Reason:             reason,
 			Message:            valErr.Error(),
 		})
 	} else {
@@ -173,6 +218,9 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy
 		return fmt.Errorf("policy.circuitOpenCooldown must be non-negative")
 	}
 	if policy.Spec.Tools.Sandbox != nil {
+		if err := validateSandboxTemplateNamespace(policy.Namespace, r.AllowCrossNamespaceRefs, &repo, policy); err != nil {
+			return err
+		}
 		for i, profile := range policy.Spec.Tools.Sandbox.ValidationProfiles {
 			if !profile.IsValid() {
 				return fmt.Errorf("tools.sandbox.validationProfiles[%d] %q is unsupported", i, profile)

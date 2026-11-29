@@ -90,6 +90,7 @@ type RouteExecutor struct {
 	CEL        *trigger.CELEvaluator
 	Store      store.EventHub
 	Metrics    *observability.Metrics
+	Audit      *observability.AuditLogger
 	Notifier   Notifier
 	Emitter    CloudEventEmitter
 	PRSink     PRSink
@@ -413,11 +414,48 @@ func (e *RouteExecutor) dispatchOpenPR(
 	if err != nil {
 		run.Status.PR = &faberv1alpha1.PullRequestStatus{State: faberv1alpha1.PullRequestStateFailed}
 		e.recordPRSyncStep(ctx, run.Status.TranscriptRef, policy.Name, run.Status.PR, err, time.Since(start), logger)
+		e.Audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventPRSynced,
+			Namespace: run.Namespace,
+			Policy:    policy.Name,
+			RunID:     run.Status.TranscriptRef,
+			Outcome:   "failed",
+			Reason:    err.Error(),
+			Details: map[string]any{
+				"dryRun": run.Spec.DryRun,
+			},
+		})
 		return err
 	}
 	run.Status.PR = prStatus
 	e.recordPRSyncStep(ctx, run.Status.TranscriptRef, policy.Name, prStatus, nil, time.Since(start), logger)
 	e.publishRouteEvent(ctx, run.Status.TranscriptRef, policy.Name, "route.open_pr", prStatus)
+	var commitSHA, prURL, prOutcome, prBranch string
+	var prNumber int32
+	var prVerified bool
+	if prStatus != nil {
+		commitSHA = prStatus.CommitSHA
+		prURL = prStatus.URL
+		prOutcome = string(prStatus.State)
+		prBranch = prStatus.Branch
+		prNumber = prStatus.Number
+		prVerified = prStatus.Verified
+	}
+	e.Audit.Record(observability.AuditEvent{
+		EventType: observability.AuditEventPRSynced,
+		Namespace: run.Namespace,
+		Policy:    policy.Name,
+		RunID:     run.Status.TranscriptRef,
+		Outcome:   prOutcome,
+		CommitSHA: commitSHA,
+		PRURL:     prURL,
+		Details: map[string]any{
+			"number":   prNumber,
+			"branch":   prBranch,
+			"verified": prVerified,
+			"dryRun":   run.Spec.DryRun,
+		},
+	})
 	return nil
 }
 

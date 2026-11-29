@@ -44,6 +44,7 @@ type WebhookHandlerConfig struct {
 	K8sClient client.Client
 	Store     store.RunStore
 	Metrics   *observability.Metrics
+	Audit     *observability.AuditLogger
 	CEL       *CELEvaluator
 	Logger    *slog.Logger
 	Now       func() time.Time
@@ -57,6 +58,7 @@ type WebhookHandler struct {
 	k8sClient client.Client
 	store     store.RunStore
 	metrics   *observability.Metrics
+	audit     *observability.AuditLogger
 	cel       *CELEvaluator
 	logger    *slog.Logger
 	now       func() time.Time
@@ -93,6 +95,7 @@ func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
 		k8sClient:    cfg.K8sClient,
 		store:        cfg.Store,
 		metrics:      cfg.Metrics,
+		audit:        cfg.Audit,
 		cel:          celEval,
 		logger:       logger,
 		now:          nowFn,
@@ -286,6 +289,20 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.metrics != nil {
 			h.metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonQueueFull)
 		}
+		h.audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventTriggerDropped,
+			Namespace: policy.Namespace,
+			Policy:    policy.Name,
+			Actor:     triggerSource,
+			Outcome:   "dropped",
+			Reason:    observability.TriggerDropReasonQueueFull,
+			Details: map[string]any{
+				"trigger":       route.triggerName,
+				"dedupeKey":     dedupeKey,
+				"queuedRuns":    queuedCount,
+				"maxQueuedRuns": maxQueued,
+			},
+		})
 		h.writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"status":        "dropped",
 			"reason":        observability.TriggerDropReasonQueueFull,
@@ -319,6 +336,20 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.createMu.Unlock()
+
+	h.audit.Record(observability.AuditEvent{
+		EventType: observability.AuditEventTriggerAccepted,
+		Namespace: run.Namespace,
+		Policy:    policy.Name,
+		Actor:     triggerSource,
+		Outcome:   "accepted",
+		Details: map[string]any{
+			"runName":       run.Name,
+			"trigger":       route.triggerName,
+			"triggerSource": triggerSource,
+			"dedupeKey":     dedupeKey,
+		},
+	})
 
 	h.writeJSON(w, http.StatusCreated, map[string]string{
 		"status":        "accepted",

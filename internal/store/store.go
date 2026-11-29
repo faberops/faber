@@ -334,6 +334,9 @@ type StatsStore interface {
 	// SumCostSince returns the total USD spend across all runs started at or
 	// after since (or all runs when since is zero).
 	SumCostSince(ctx context.Context, since time.Time) (float64, error)
+	// SumCostSinceByNamespace returns the total USD spend across runs in
+	// namespace started at or after since (or all runs in namespace when since is zero).
+	SumCostSinceByNamespace(ctx context.Context, namespace string, since time.Time) (float64, error)
 	// CountConsecutiveFailures counts trailing consecutive Failed runs or
 	// human-rejected Cancelled runs for policyName since the last Succeeded run
 	// (bounded to runs at or after since when non-zero), returning the count and

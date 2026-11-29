@@ -25,6 +25,12 @@ func TestParseFlagsDefaults(t *testing.T) {
 	t.Setenv("FABER_NOTIFY_MATRIX_HOMESERVER", "")
 	t.Setenv("FABER_NOTIFY_MATRIX_ROOM", "")
 	t.Setenv("FABER_MATRIX_ACCESS_TOKEN", "")
+	t.Setenv("FABER_AUTH_MODE", "")
+	t.Setenv("FABER_OIDC_ISSUER_URL", "")
+	t.Setenv("FABER_OIDC_AUDIENCE", "")
+	t.Setenv("FABER_OIDC_JWKS_URL", "")
+	t.Setenv("FABER_OIDC_USERNAME_CLAIM", "")
+	t.Setenv("FABER_AUDIT_LOG_PATH", "")
 
 	cfg, err := parseFlags(nil)
 	if err != nil {
@@ -56,6 +62,21 @@ func TestParseFlagsDefaults(t *testing.T) {
 	}
 	if cfg.globalMaxCostUSD24h != 0 {
 		t.Errorf("globalMaxCostUSD24h = %v, want 0", cfg.globalMaxCostUSD24h)
+	}
+	if cfg.namespaceMaxCostUSD24h != 0 {
+		t.Errorf("namespaceMaxCostUSD24h = %v, want 0", cfg.namespaceMaxCostUSD24h)
+	}
+	if cfg.allowCrossNamespaceRefs {
+		t.Errorf("allowCrossNamespaceRefs = true, want false")
+	}
+	if cfg.authMode != ui.AuthModeNone {
+		t.Errorf("authMode = %q, want none", cfg.authMode)
+	}
+	if cfg.oidcUsernameClaim != "email" {
+		t.Errorf("oidcUsernameClaim = %q, want email", cfg.oidcUsernameClaim)
+	}
+	if cfg.auditLogPath != "" {
+		t.Errorf("auditLogPath = %q, want empty", cfg.auditLogPath)
 	}
 	if cfg.retentionDays != 90 {
 		t.Errorf("retentionDays = %d, want 90", cfg.retentionDays)
@@ -91,6 +112,42 @@ func TestParseFlagsDefaults(t *testing.T) {
 
 	if _, err := parseFlags([]string{"--global-max-cost-usd-24h=-1"}); err == nil {
 		t.Errorf("expected error for negative --global-max-cost-usd-24h")
+	}
+	if _, err := parseFlags([]string{"--namespace-max-cost-usd-24h=-0.5"}); err == nil {
+		t.Errorf("expected error for negative --namespace-max-cost-usd-24h")
+	}
+	if _, err := parseFlags([]string{"--auth-mode=basic"}); err == nil {
+		t.Errorf("expected error for invalid --auth-mode")
+	}
+	if _, err := parseFlags([]string{"--auth-mode=oidc"}); err == nil {
+		t.Errorf("expected error for --auth-mode=oidc without issuer and audience")
+	}
+	if _, err := parseFlags([]string{"--auth-mode=oidc", "--oidc-issuer-url=https://idp.example.com"}); err == nil {
+		t.Errorf("expected error for --auth-mode=oidc without audience")
+	}
+	oidcCfg, err := parseFlags([]string{
+		"--auth-mode=oidc",
+		"--oidc-issuer-url=https://idp.example.com",
+		"--oidc-audience=faber",
+		"--oidc-jwks-url=https://idp.example.com/jwks",
+		"--oidc-username-claim=preferred_username",
+		"--allow-cross-namespace-refs=true",
+		"--namespace-max-cost-usd-24h=1.25",
+		"--audit-log-path=/var/log/faber/audit.jsonl",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags(oidc/stage9a) failed: %v", err)
+	}
+	if oidcCfg.authMode != ui.AuthModeOIDC || oidcCfg.oidcAudience != "faber" || oidcCfg.oidcUsernameClaim != "preferred_username" ||
+		!oidcCfg.allowCrossNamespaceRefs || oidcCfg.namespaceMaxCostUSD24h != 1.25 || oidcCfg.auditLogPath != "/var/log/faber/audit.jsonl" {
+		t.Errorf("unexpected stage9a parsed config: %+v", oidcCfg)
+	}
+	k8sAuthCfg, err := parseFlags([]string{"--auth-mode=k8s", "--audit-log-path=stdout"})
+	if err != nil {
+		t.Fatalf("parseFlags(k8s auth) failed: %v", err)
+	}
+	if k8sAuthCfg.authMode != ui.AuthModeK8s || k8sAuthCfg.auditLogPath != "stdout" {
+		t.Errorf("unexpected k8s auth config: %+v", k8sAuthCfg)
 	}
 	if _, err := parseFlags([]string{"--retention-days=-5"}); err == nil {
 		t.Errorf("expected error for negative --retention-days")

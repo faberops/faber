@@ -172,6 +172,20 @@ func (r *RemediationRunReconciler) cleanupStalePRIfNeeded(
 		if r.Metrics != nil {
 			r.Metrics.IncPR(policy.Name, observability.PRActionClosed, false)
 		}
+		r.Audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventPRClosed,
+			Namespace: run.Namespace,
+			Policy:    policy.Name,
+			RunID:     runID,
+			Outcome:   "closed",
+			Reason:    "stale_noop",
+			PRURL:     sampleURL,
+			Details: map[string]any{
+				"prNumber":  prNum,
+				"branch":    sampleBranch,
+				"dedupeKey": dedupeKey,
+			},
+		})
 		logger.Info("closed stale pull request after noop run",
 			slog.String("run_id", runID),
 			slog.String("policy", policy.Name),

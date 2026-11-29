@@ -353,6 +353,72 @@ func (c *Client) ListRepositories(ctx context.Context, namespace string) (*ListR
 	return &out, json.RawMessage(raw), nil
 }
 
+// ExportAudit calls GET /api/v1/audit and returns the decoded JSON envelope and raw JSON.
+func (c *Client) ExportAudit(ctx context.Context, filter AuditFilter) (*AuditListResponse, json.RawMessage, error) {
+	q := buildAuditQuery(filter, "")
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/audit", q, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out AuditListResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode audit response: %w", err)
+	}
+	return &out, json.RawMessage(raw), nil
+}
+
+// ExportAuditJSONL calls GET /api/v1/audit?format=jsonl with Accept: application/x-ndjson
+// and returns the raw newline-delimited JSON stream.
+func (c *Client) ExportAuditJSONL(ctx context.Context, filter AuditFilter) (data []byte, err error) {
+	q := buildAuditQuery(filter, "jsonl")
+	req, err := c.newRequest(ctx, http.MethodGet, "/api/v1/audit", q, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/x-ndjson")
+
+	// #nosec G704 -- server URL is explicitly configured by the CLI operator via --server or FABER_SERVER
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, c.sanitizeError(err)
+	}
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
+
+	body, readErr := readBodyLimited(resp.Body, maxAPIResponseBytes)
+	if readErr != nil {
+		return nil, fmt.Errorf("read audit stream: %w", c.sanitizeError(readErr))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, c.parseError(resp.StatusCode, body)
+	}
+	return body, nil
+}
+
+func buildAuditQuery(filter AuditFilter, format string) url.Values {
+	q := url.Values{}
+	if v := strings.TrimSpace(filter.Policy); v != "" {
+		q.Set("policy", v)
+	}
+	if v := strings.TrimSpace(filter.Namespace); v != "" {
+		q.Set("namespace", v)
+	}
+	if v := strings.TrimSpace(filter.EventType); v != "" {
+		q.Set("eventType", v)
+	}
+	if v := strings.TrimSpace(filter.Since); v != "" {
+		q.Set("since", v)
+	}
+	if filter.Limit > 0 {
+		q.Set("limit", strconv.Itoa(filter.Limit))
+	}
+	if format != "" {
+		q.Set("format", format)
+	}
+	return q
+}
+
 // WatchRun streams SSE events from GET /api/v1/events?runId=<id>, invoking onEvent for
 // each decoded RunEvent until a terminal phase or WaitingApproval event arrives, the
 // stream closes, or ctx is cancelled.

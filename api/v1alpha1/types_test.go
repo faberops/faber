@@ -2,11 +2,16 @@ package v1alpha1
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/ext"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	sigsyaml "sigs.k8s.io/yaml"
 )
 
 func TestAddToScheme(t *testing.T) {
@@ -239,5 +244,118 @@ func TestEffectiveForge(t *testing.T) {
 				t.Fatalf("EffectiveForge().TokenSecretRef = %+v, want %+v", got.TokenSecretRef, tc.want.TokenSecretRef)
 			}
 		})
+	}
+}
+
+func TestCRDCELValidationRules(t *testing.T) {
+	loadSpecRules := func(filename string) []apiextensionsv1.ValidationRule {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", filename))
+		if err != nil {
+			t.Fatalf("read CRD %s: %v", filename, err)
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := sigsyaml.Unmarshal(raw, &crd); err != nil {
+			t.Fatalf("unmarshal CRD %s: %v", filename, err)
+		}
+		if len(crd.Spec.Versions) == 0 || crd.Spec.Versions[0].Schema == nil || crd.Spec.Versions[0].Schema.OpenAPIV3Schema == nil {
+			t.Fatalf("CRD %s missing OpenAPI schema", filename)
+		}
+		specSchema := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+		return specSchema.XValidations
+	}
+
+	evalRules := func(rules []apiextensionsv1.ValidationRule, selfObj map[string]any) bool {
+		t.Helper()
+		env, err := cel.NewEnv(
+			cel.Variable("self", cel.DynType),
+			ext.Strings(),
+		)
+		if err != nil {
+			t.Fatalf("cel.NewEnv: %v", err)
+		}
+		for _, r := range rules {
+			ast, issues := env.Compile(r.Rule)
+			if issues != nil && issues.Err() != nil {
+				t.Fatalf("compile CEL rule %q: %v", r.Rule, issues.Err())
+			}
+			prg, err := env.Program(ast)
+			if err != nil {
+				t.Fatalf("program CEL rule %q: %v", r.Rule, err)
+			}
+			out, _, err := prg.Eval(map[string]any{"self": selfObj})
+			if err != nil {
+				t.Fatalf("eval CEL rule %q on %+v: %v", r.Rule, selfObj, err)
+			}
+			b, ok := out.Value().(bool)
+			if !ok {
+				t.Fatalf("CEL rule %q returned non-bool %T", r.Rule, out.Value())
+			}
+			if !b {
+				return false
+			}
+		}
+		return true
+	}
+
+	repoRules := loadSpecRules("faber.janpuc.com_gitopsrepositories.yaml")
+	if len(repoRules) < 1 {
+		t.Fatalf("expected x-kubernetes-validations on GitOpsRepository.spec")
+	}
+	if evalRules(repoRules, map[string]any{}) {
+		t.Errorf("expected empty GitOpsRepository.spec to fail CEL validation")
+	}
+	if !evalRules(repoRules, map[string]any{"github": map[string]any{"owner": "janpuc", "repo": "home-ops"}}) {
+		t.Errorf("expected github-only GitOpsRepository.spec to pass CEL validation")
+	}
+	if !evalRules(repoRules, map[string]any{"forge": map[string]any{"provider": "gitlab", "owner": "o", "repo": "r"}}) {
+		t.Errorf("expected forge-only GitOpsRepository.spec to pass CEL validation")
+	}
+
+	policyRules := loadSpecRules("faber.janpuc.com_maintenancepolicies.yaml")
+	if len(policyRules) < 2 {
+		t.Fatalf("expected >= 2 x-kubernetes-validations on MaintenancePolicy.spec, got %d", len(policyRules))
+	}
+
+	// Secret trigger in core v1 or empty apiVersion must be rejected.
+	if evalRules(policyRules, map[string]any{
+		"triggers": []any{
+			map[string]any{"kubernetes": map[string]any{"apiVersion": "v1", "kind": "Secret"}},
+		},
+	}) {
+		t.Errorf("expected core v1 Secret trigger to fail CEL validation")
+	}
+	if evalRules(policyRules, map[string]any{
+		"triggers": []any{
+			map[string]any{"kubernetes": map[string]any{"apiVersion": "", "kind": "secret"}},
+		},
+	}) {
+		t.Errorf("expected empty apiVersion secret trigger to fail CEL validation")
+	}
+	// Non-Secret or non-core Secret CRDs (e.g. external-secrets.io/v1 ExternalSecret) must pass.
+	if !evalRules(policyRules, map[string]any{
+		"triggers": []any{
+			map[string]any{"kubernetes": map[string]any{"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret"}},
+			map[string]any{"cron": map[string]any{"schedule": "0 * * * *"}},
+		},
+	}) {
+		t.Errorf("expected non-Secret triggers to pass CEL validation")
+	}
+
+	// DiffPolicy bounds checks.
+	if !evalRules(policyRules, map[string]any{
+		"diffPolicy": map[string]any{"maxChangedFiles": int64(1000), "maxChangedLines": int64(50000)},
+	}) {
+		t.Errorf("expected boundary diffPolicy (1000/50000) to pass CEL validation")
+	}
+	if evalRules(policyRules, map[string]any{
+		"diffPolicy": map[string]any{"maxChangedFiles": int64(1001), "maxChangedLines": int64(500)},
+	}) {
+		t.Errorf("expected diffPolicy.maxChangedFiles=1001 to fail CEL validation")
+	}
+	if evalRules(policyRules, map[string]any{
+		"diffPolicy": map[string]any{"maxChangedFiles": int64(10), "maxChangedLines": int64(50001)},
+	}) {
+		t.Errorf("expected diffPolicy.maxChangedLines=50001 to fail CEL validation")
 	}
 }

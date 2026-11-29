@@ -894,6 +894,92 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 	})
 
+	t.Run("SumCostSinceByNamespace", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		now := time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC)
+		runs := []*Run{
+			{
+				ID:         "ns-a-old",
+				Namespace:  "team-a",
+				Name:       "ns-a-old",
+				PolicyName: "p-a",
+				RepoName:   "repo-a",
+				Phase:      "Succeeded",
+				CostUSD:    2.00,
+				StartedAt:  now.Add(-26 * time.Hour),
+			},
+			{
+				ID:         "ns-a-recent-1",
+				Namespace:  "team-a",
+				Name:       "ns-a-recent-1",
+				PolicyName: "p-a",
+				RepoName:   "repo-a",
+				Phase:      "Succeeded",
+				CostUSD:    0.60,
+				StartedAt:  now.Add(-24 * time.Hour),
+			},
+			{
+				ID:         "ns-a-recent-2",
+				Namespace:  "team-a",
+				Name:       "ns-a-recent-2",
+				PolicyName: "p-a-2",
+				RepoName:   "repo-a",
+				Phase:      "Failed",
+				CostUSD:    0.25,
+				StartedAt:  now.Add(-1 * time.Hour),
+			},
+			{
+				ID:         "ns-b-recent",
+				Namespace:  "team-b",
+				Name:       "ns-b-recent",
+				PolicyName: "p-b",
+				RepoName:   "repo-b",
+				Phase:      "Succeeded",
+				CostUSD:    4.50,
+				StartedAt:  now.Add(-30 * time.Minute),
+			},
+		}
+		for _, r := range runs {
+			if err := st.CreateRun(ctx, r); err != nil {
+				t.Fatalf("CreateRun %s: %v", r.ID, err)
+			}
+		}
+
+		gotA24h, err := st.SumCostSinceByNamespace(ctx, "team-a", now.Add(-24*time.Hour))
+		if err != nil {
+			t.Fatalf("SumCostSinceByNamespace(team-a, 24h): %v", err)
+		}
+		if math.Abs(gotA24h-0.85) > 1e-9 {
+			t.Fatalf("team-a 24h cost = %.6f, want 0.85", gotA24h)
+		}
+
+		gotAAll, err := st.SumCostSinceByNamespace(ctx, "team-a", time.Time{})
+		if err != nil {
+			t.Fatalf("SumCostSinceByNamespace(team-a, zero): %v", err)
+		}
+		if math.Abs(gotAAll-2.85) > 1e-9 {
+			t.Fatalf("team-a total cost = %.6f, want 2.85", gotAAll)
+		}
+
+		gotB24h, err := st.SumCostSinceByNamespace(ctx, "team-b", now.Add(-24*time.Hour))
+		if err != nil {
+			t.Fatalf("SumCostSinceByNamespace(team-b, 24h): %v", err)
+		}
+		if math.Abs(gotB24h-4.50) > 1e-9 {
+			t.Fatalf("team-b 24h cost = %.6f, want 4.50", gotB24h)
+		}
+
+		gotEmpty, err := st.SumCostSinceByNamespace(ctx, "team-c", now.Add(-24*time.Hour))
+		if err != nil {
+			t.Fatalf("SumCostSinceByNamespace(team-c, 24h): %v", err)
+		}
+		if gotEmpty != 0 {
+			t.Fatalf("team-c 24h cost = %.6f, want 0", gotEmpty)
+		}
+	})
+
 	t.Run("CountConsecutiveFailures", func(t *testing.T) {
 		ctx := context.Background()
 		st := newStore(t)
