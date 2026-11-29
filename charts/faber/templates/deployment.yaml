@@ -53,7 +53,7 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: controller
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}{{- if .Values.image.digest }}@{{ .Values.image.digest }}{{- end }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --api-bind-address=:{{ .Values.controller.apiPort }}
@@ -72,6 +72,9 @@ spec:
             {{- end }}
             {{- if .Values.controller.approvalSweepInterval }}
             - --approval-sweep-interval={{ .Values.controller.approvalSweepInterval }}
+            {{- end }}
+            {{- if .Values.controller.orphanSweepInterval }}
+            - --orphan-sweep-interval={{ .Values.controller.orphanSweepInterval }}
             {{- end }}
             {{- if gt (float64 (.Values.controller.globalMaxCostUsd24h | default 0)) 0.0 }}
             - --global-max-cost-usd-24h={{ .Values.controller.globalMaxCostUsd24h }}

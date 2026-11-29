@@ -65,6 +65,9 @@ rules:
       - update
       - patch
       - delete
+{{- with .Values.rbac.extraNamespaceRules }}
+{{- toYaml . | nindent 2 }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -172,6 +175,9 @@ rules:
       - subjectaccessreviews
     verbs:
       - create
+{{- end }}
+{{- with .Values.rbac.extraClusterRules }}
+{{- toYaml . | nindent 2 }}
 {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

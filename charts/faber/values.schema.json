@@ -16,6 +16,7 @@
       "properties": {
         "repository": { "type": "string", "minLength": 1 },
         "tag": { "type": "string" },
+        "digest": { "type": "string", "pattern": "^$|^sha256:[0-9a-f]{64}$" },
         "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
       }
     },
@@ -42,6 +43,7 @@
         "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "prSyncInterval": { "type": "string" },
         "approvalSweepInterval": { "type": "string" },
+        "orphanSweepInterval": { "type": "string" },
         "globalMaxCostUsd24h": {
           "oneOf": [
             { "type": "number", "minimum": 0 },
@@ -150,7 +152,33 @@
       "additionalProperties": false,
       "properties": {
         "create": { "type": "boolean" },
-        "argocdReadOnly": { "type": "boolean" }
+        "argocdReadOnly": { "type": "boolean" },
+        "extraClusterRules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["apiGroups", "resources", "verbs"],
+            "properties": {
+              "apiGroups": { "type": "array", "items": { "type": "string" } },
+              "resources": { "type": "array", "items": { "type": "string" } },
+              "resourceNames": { "type": "array", "items": { "type": "string" } },
+              "verbs": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "extraNamespaceRules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["apiGroups", "resources", "verbs"],
+            "properties": {
+              "apiGroups": { "type": "array", "items": { "type": "string" } },
+              "resources": { "type": "array", "items": { "type": "string" } },
+              "resourceNames": { "type": "array", "items": { "type": "string" } },
+              "verbs": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
       }
     },
     "deploymentAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -233,6 +261,7 @@
           "properties": {
             "repository": { "type": "string", "minLength": 1 },
             "tag": { "type": "string" },
+            "digest": { "type": "string", "pattern": "^$|^sha256:[0-9a-f]{64}$" },
             "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
           }
         },

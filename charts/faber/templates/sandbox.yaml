@@ -57,7 +57,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: sandboxd
-          image: "{{ .Values.sandbox.image.repository }}:{{ .Values.sandbox.image.tag | default .Chart.AppVersion }}"
+          image: "{{ .Values.sandbox.image.repository }}:{{ .Values.sandbox.image.tag | default .Chart.AppVersion }}{{- if .Values.sandbox.image.digest }}@{{ .Values.sandbox.image.digest }}{{- end }}"
           imagePullPolicy: {{ .Values.sandbox.image.pullPolicy }}
           securityContext:
             runAsNonRoot: true

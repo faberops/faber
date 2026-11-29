@@ -9,6 +9,8 @@ image:
   repository: ghcr.io/janpuc/faber-controller
   # Overrides the image tag whose default is the chart appVersion.
   tag: ""
+  # Optional immutable sha256 digest (for example "sha256:...").
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -23,6 +25,7 @@ controller:
   metricsPort: 9090
   prSyncInterval: 10m
   approvalSweepInterval: 1m
+  orphanSweepInterval: 5m
   globalMaxCostUsd24h: 0
   namespaceMaxCostUsd24h: 0
   allowCrossNamespaceRefs: false
@@ -81,6 +84,10 @@ rbac:
   # Grant least-privilege read-only access (get, list, watch) to argoproj.io
   # Applications and ApplicationSets for Argo CD watch triggers and inspection.
   argocdReadOnly: false
+  # Optional extra ClusterRole PolicyRules (for example read-only ExternalSecrets or Certificates).
+  extraClusterRules: []
+  # Optional extra Role PolicyRules scoped strictly to the release namespace.
+  extraNamespaceRules: []
 
 deploymentAnnotations: {}
 podAnnotations: {}
@@ -170,6 +177,8 @@ sandbox:
   image:
     repository: ghcr.io/janpuc/faber-sandbox
     tag: ""
+    # Optional immutable sha256 digest (for example "sha256:...").
+    digest: ""
     pullPolicy: IfNotPresent
   resources:
     requests:
