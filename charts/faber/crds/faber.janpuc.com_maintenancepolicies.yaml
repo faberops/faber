@@ -332,6 +332,15 @@ spec:
                     format: int32
                     minimum: 0
                     type: integer
+                  maxQueuedRuns:
+                    default: 10
+                    description: |-
+                      MaxQueuedRuns caps active or queued (Pending, Settling, Running, Verifying)
+                      RemediationRun objects for this policy before new watch or webhook triggers
+                      are dropped. Defaults to 10 when unset or zero.
+                    format: int32
+                    minimum: 0
+                    type: integer
                   maxRunsPerKey:
                     description: MaxRunsPerKey limits total runs executed for a single
                       dedupe key within the cooldown window.
@@ -549,6 +558,23 @@ spec:
                         description: ValidationCommands overrides or appends validation
                           commands executed inside the sandbox.
                         items:
+                          type: string
+                        type: array
+                      validationProfiles:
+                        description: |-
+                          ValidationProfiles selects built-in deterministic offline validation presets
+                          expanded and merged cleanly with ValidationCommands.
+                        items:
+                          description: |-
+                            ValidatorProfile selects a built-in deterministic offline validation preset
+                            executed inside Tier 1 gVisor sandboxes.
+                          enum:
+                          - kubeconform
+                          - helm-template
+                          - kustomize-build
+                          - kyverno
+                          - conftest
+                          - opentofu
                           type: string
                         type: array
                     required:

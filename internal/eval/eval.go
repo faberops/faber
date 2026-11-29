@@ -375,13 +375,7 @@ func limitsFromPolicy(limits faberv1alpha1.RunLimits) governor.LimitsSpec {
 }
 
 func resolveValidationCommands(repo *faberv1alpha1.GitOpsRepository, pol *faberv1alpha1.MaintenancePolicy) []string {
-	if pol != nil && pol.Spec.Tools.Sandbox != nil && len(pol.Spec.Tools.Sandbox.ValidationCommands) > 0 {
-		return append([]string(nil), pol.Spec.Tools.Sandbox.ValidationCommands...)
-	}
-	if repo != nil && repo.Spec.Validation != nil && len(repo.Spec.Validation.Commands) > 0 {
-		return append([]string(nil), repo.Spec.Validation.Commands...)
-	}
-	return nil
+	return controller.ResolveValidationCommands(repo, pol)
 }
 
 func diffHasChanges(d *sandbox.DiffResult) bool {

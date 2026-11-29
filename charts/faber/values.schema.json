@@ -124,7 +124,8 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "create": { "type": "boolean" }
+        "create": { "type": "boolean" },
+        "argocdReadOnly": { "type": "boolean" }
       }
     },
     "deploymentAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },

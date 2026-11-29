@@ -83,6 +83,12 @@ const (
 	NotificationStatusFailed = "failed"
 )
 
+// Trigger drop reason label values for faber_triggers_dropped_total.
+const (
+	TriggerDropReasonConditionCleared = "condition_cleared"
+	TriggerDropReasonQueueFull        = "queue_full"
+)
+
 // Metrics holds the dedicated Prometheus registry and all faber metrics.
 type Metrics struct {
 	registry *prometheus.Registry
@@ -103,6 +109,7 @@ type Metrics struct {
 	StorePrunedRunsTotal     prometheus.Counter
 	NotificationsTotal       *prometheus.CounterVec
 	PRFeedbackRunsTotal      *prometheus.CounterVec
+	TriggersDroppedTotal     *prometheus.CounterVec
 }
 
 // NewMetrics constructs an isolated Prometheus registry with all faber metrics
@@ -200,6 +207,10 @@ func newMetricVectors(reg *prometheus.Registry) *Metrics {
 			Name: "faber_pr_feedback_runs_total",
 			Help: "Total PR review feedback evaluations by policy and outcome.",
 		}, []string{"policy", "outcome"}),
+		TriggersDroppedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_triggers_dropped_total",
+			Help: "Total triggers dropped by watch and webhook storm guards by policy and reason.",
+		}, []string{"policy", "reason"}),
 	}
 }
 
@@ -221,6 +232,7 @@ func (m *Metrics) collectors() []prometheus.Collector {
 		m.StorePrunedRunsTotal,
 		m.NotificationsTotal,
 		m.PRFeedbackRunsTotal,
+		m.TriggersDroppedTotal,
 	}
 }
 
@@ -333,4 +345,9 @@ func (m *Metrics) IncNotification(policy, sink, event, status string) {
 // IncPRFeedbackRun increments faber_pr_feedback_runs_total.
 func (m *Metrics) IncPRFeedbackRun(policy, outcome string) {
 	m.PRFeedbackRunsTotal.WithLabelValues(policy, outcome).Inc()
+}
+
+// IncTriggerDropped increments faber_triggers_dropped_total.
+func (m *Metrics) IncTriggerDropped(policy, reason string) {
+	m.TriggersDroppedTotal.WithLabelValues(policy, reason).Inc()
 }

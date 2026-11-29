@@ -23,13 +23,13 @@ spec:
       kubernetes:
         apiVersion: kustomize.toolkit.fluxcd.io/v1
         kind: Kustomization
-        match: 'event.type in ["Added", "Modified"] && has(event.object.status) && has(event.object.status.conditions) && event.object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")'
+        match: 'event.type in ["Added", "Modified"] && has(event.object.status) && has(event.object.status.conditions) && event.object.status.conditions.exists(c, c.type == "Ready" && c.status == "False" && !(has(c.reason) && c.reason in ["DependencyNotReady", "Progressing", "ProgressingWithRetry", "WaitingForRevision"]))'
         input: '{"kind": "Kustomization", "namespace": event.object.metadata.namespace, "name": event.object.metadata.name, "path": has(event.object.spec) && has(event.object.spec.path) ? event.object.spec.path : "", "conditions": event.object.status.conditions}'
     - name: flux-helmrelease-not-ready
       kubernetes:
         apiVersion: helm.toolkit.fluxcd.io/v2
         kind: HelmRelease
-        match: 'event.type in ["Added", "Modified"] && has(event.object.status) && has(event.object.status.conditions) && event.object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")'
+        match: 'event.type in ["Added", "Modified"] && has(event.object.status) && has(event.object.status.conditions) && event.object.status.conditions.exists(c, c.type == "Ready" && c.status == "False" && !(has(c.reason) && c.reason in ["DependencyNotReady", "Progressing", "ProgressingWithRetry", "WaitingForRevision"]))'
         input: '{"kind": "HelmRelease", "namespace": event.object.metadata.namespace, "name": event.object.metadata.name, "conditions": event.object.status.conditions}'
   policy:
     dedupeKey: 'input.kind + "/" + input.namespace + "/" + input.name'
@@ -37,6 +37,7 @@ spec:
     cooldown: 2h
     maxConcurrent: 1
     maxRunsPerKey: 2
+    maxQueuedRuns: 5
   limits:
     maxSteps: 30
     maxCostUsd: "0.20"

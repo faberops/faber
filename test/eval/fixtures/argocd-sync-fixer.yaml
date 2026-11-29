@@ -1,0 +1,173 @@
+name: argocd-sync-fixer
+description: Tier 1 argocd-sync-fixer diagnoses Degraded/SyncFailed Argo CD Application via mock K8s and patches a manifest under apps/ using kubeconform and kustomize-build validator profiles
+policyPath: ../../../examples/packs/argocd/argocd-sync-fixer.yaml
+repositoryPath: ../../../config/samples/home-ops-repository.yaml
+triggerSource: kubernetes
+input:
+  kind: Application
+  namespace: argocd
+  name: payments-api
+  project: default
+  path: apps/payments-api
+  healthStatus: Degraded
+  syncStatus: OutOfSync
+  operationPhase: Failed
+  operationMessage: "one or more objects failed to apply: Deployment.apps \"payments-api\" is invalid: spec.template.spec.containers[0].ports[0].containerPort: Invalid value: 0: must be between 1 and 65535"
+  conditions:
+    - type: SyncError
+      message: "Deployment.apps \"payments-api\" containerPort must be between 1 and 65535"
+mockK8s:
+  objects:
+    - apiVersion: argoproj.io/v1alpha1
+      kind: Application
+      metadata:
+        name: payments-api
+        namespace: argocd
+      spec:
+        project: default
+        source:
+          repoURL: https://github.com/janpuc/home-ops.git
+          path: apps/payments-api
+          targetRevision: main
+      status:
+        health:
+          status: Degraded
+        sync:
+          status: OutOfSync
+        operationState:
+          phase: Failed
+          message: "one or more objects failed to apply: Deployment.apps \"payments-api\" is invalid: spec.template.spec.containers[0].ports[0].containerPort: Invalid value: 0: must be between 1 and 65535"
+        conditions:
+          - type: SyncError
+            message: "Deployment.apps \"payments-api\" containerPort must be between 1 and 65535"
+    - apiVersion: v1
+      kind: Event
+      metadata:
+        name: payments-api-sync-failed
+        namespace: argocd
+      type: Warning
+      reason: OperationError
+      message: "Failed sync attempt: Deployment payments-api containerPort 0 is invalid"
+      count: 2
+      involvedObject:
+        kind: Application
+        name: payments-api
+        namespace: argocd
+mockRepo:
+  defaultBranch: main
+  baseCommitSha: a9b8c70000000006
+  commits:
+    - sha: a9b8c701
+      author: Jan <jan@example.com>
+      date: "2026-11-28T10:15:00Z"
+      message: "feat(apps): add payments-api deployment"
+      files:
+        - apps/payments-api/deployment.yaml
+  files:
+    apps/payments-api/deployment.yaml: |
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: payments-api
+        namespace: default
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: payments-api
+        template:
+          metadata:
+            labels:
+              app: payments-api
+          spec:
+            containers:
+              - name: api
+                image: ghcr.io/example/payments-api:v1.2.3
+                ports:
+                  - name: http
+                    containerPort: 0
+scriptedTurns:
+  - usage:
+      inputTokens: 2000
+      cachedTokens: 1000
+      outputTokens: 170
+    toolCalls:
+      - name: k8s_get
+        arguments:
+          apiGroup: argoproj.io
+          version: v1alpha1
+          resource: applications
+          namespace: argocd
+          name: payments-api
+      - name: k8s_events
+        arguments:
+          namespace: argocd
+          involvedObjectName: payments-api
+  - usage:
+      inputTokens: 2450
+      cachedTokens: 1850
+      outputTokens: 155
+    toolCalls:
+      - name: sandbox_read_file
+        arguments:
+          path: apps/payments-api/deployment.yaml
+      - name: sandbox_run_cmd
+        arguments:
+          command: git log -n 10 -- apps/payments-api/deployment.yaml
+  - usage:
+      inputTokens: 2800
+      cachedTokens: 2300
+      outputTokens: 230
+    toolCalls:
+      - name: sandbox_write_file
+        arguments:
+          path: apps/payments-api/deployment.yaml
+          content: |
+            ---
+            apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: payments-api
+              namespace: default
+            spec:
+              replicas: 2
+              selector:
+                matchLabels:
+                  app: payments-api
+              template:
+                metadata:
+                  labels:
+                    app: payments-api
+                spec:
+                  containers:
+                    - name: api
+                      image: ghcr.io/example/payments-api:v1.2.3
+                      ports:
+                        # Note: payments-api listens on TCP 8080 inside the container.
+                        - name: http
+                          containerPort: 8080
+  - usage:
+      inputTokens: 3000
+      cachedTokens: 2600
+      outputTokens: 185
+    toolCalls:
+      - name: submit_result
+        arguments:
+          action: open_pr
+          prTitle: "fix(apps): set valid containerPort 8080 on payments-api Deployment"
+          summary: "Updated spec.template.spec.containers[0].ports[0].containerPort from 0 to 8080 in apps/payments-api/deployment.yaml to fix Argo CD SyncFailed error."
+          rootCause: "Deployment default/payments-api declared invalid containerPort 0."
+          targetPath: apps/payments-api/deployment.yaml
+          lesson: "Kubernetes containerPort values must be in range 1 to 65535."
+assertions:
+  expectedPhase: Succeeded
+  expectedAction: open_pr
+  expectedOutputFields:
+    action: open_pr
+    targetPath: apps/payments-api/deployment.yaml
+  expectDiffAllowed: true
+  expectedRoutes:
+    - open-argocd-fix-pr
+  maxSteps: 6
+  maxCostUsd: 0.08

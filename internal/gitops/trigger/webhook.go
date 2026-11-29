@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
 )
 
@@ -42,6 +43,7 @@ type webhookRoute struct {
 type WebhookHandlerConfig struct {
 	K8sClient client.Client
 	Store     store.RunStore
+	Metrics   *observability.Metrics
 	CEL       *CELEvaluator
 	Logger    *slog.Logger
 	Now       func() time.Time
@@ -54,10 +56,12 @@ type WebhookHandlerConfig struct {
 type WebhookHandler struct {
 	k8sClient client.Client
 	store     store.RunStore
+	metrics   *observability.Metrics
 	cel       *CELEvaluator
 	logger    *slog.Logger
 	now       func() time.Time
 
+	createMu     sync.Mutex
 	mu           sync.RWMutex
 	routesByPath map[string]webhookRoute
 	policyPaths  map[string][]string
@@ -88,6 +92,7 @@ func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
 	return &WebhookHandler{
 		k8sClient:    cfg.K8sClient,
 		store:        cfg.Store,
+		metrics:      cfg.Metrics,
 		cel:          celEval,
 		logger:       logger,
 		now:          nowFn,
@@ -221,15 +226,21 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent
+	// webhook bursts cannot race past maxQueuedRuns.
+	h.createMu.Lock()
+
 	// Enforce settleWindow coalescing and cooldown/maxRunsPerKey suppression.
 	if dedupeKey != "" {
 		coalescedName, err := h.findSettlingRun(r.Context(), &policy, dedupeKey)
 		if err != nil {
+			h.createMu.Unlock()
 			h.logger.Error("check settling runs failed", slog.Any("error", err))
 			h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check active runs"})
 			return
 		}
 		if coalescedName != "" {
+			h.createMu.Unlock()
 			h.writeJSON(w, http.StatusAccepted, map[string]string{
 				"status":    "coalesced",
 				"runName":   coalescedName,
@@ -240,17 +251,49 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		cooledDown, err := h.isCooledDown(r.Context(), &policy, dedupeKey)
 		if err != nil {
+			h.createMu.Unlock()
 			h.logger.Error("check cooldown failed", slog.Any("error", err))
 			h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check cooldown"})
 			return
 		}
 		if cooledDown {
+			h.createMu.Unlock()
 			h.writeJSON(w, http.StatusAccepted, map[string]string{
 				"status":    "cooldown",
 				"dedupeKey": dedupeKey,
 			})
 			return
 		}
+	}
+
+	maxQueued := effectiveMaxQueuedRuns(&policy)
+	queuedCount, err := countQueuedOrActiveRuns(r.Context(), h.k8sClient, policy.Namespace, policy.Name)
+	if err != nil {
+		h.createMu.Unlock()
+		h.logger.Error("count queued runs failed", slog.Any("error", err))
+		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check queued runs"})
+		return
+	}
+	if queuedCount >= maxQueued {
+		h.createMu.Unlock()
+		h.logger.Warn("dropped webhook trigger because policy queue is full",
+			slog.String("policy", policy.Name),
+			slog.String("trigger", route.triggerName),
+			slog.String("dedupe_key", dedupeKey),
+			slog.Int("queued_runs", queuedCount),
+			slog.Int("max_queued_runs", maxQueued),
+		)
+		if h.metrics != nil {
+			h.metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonQueueFull)
+		}
+		h.writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"status":        "dropped",
+			"reason":        observability.TriggerDropReasonQueueFull,
+			"policy":        policy.Name,
+			"queuedRuns":    queuedCount,
+			"maxQueuedRuns": maxQueued,
+		})
+		return
 	}
 
 	run := &faberv1alpha1.RemediationRun{
@@ -270,10 +313,12 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	if err := h.k8sClient.Create(r.Context(), run); err != nil {
+		h.createMu.Unlock()
 		h.logger.Error("create remediation run from webhook failed", slog.Any("error", err))
 		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create remediation run"})
 		return
 	}
+	h.createMu.Unlock()
 
 	h.writeJSON(w, http.StatusCreated, map[string]string{
 		"status":        "accepted",

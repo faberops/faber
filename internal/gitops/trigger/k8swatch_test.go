@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -543,5 +545,157 @@ func TestK8sWatchManagerEmitsInfoStartAndStopLogs(t *testing.T) {
 	}
 	if !sawStart || !sawStop {
 		t.Fatalf("expected both k8s informer watch started and stopped INFO logs (start=%v stop=%v), got:\n%s", sawStart, sawStop, logBuf.String())
+	}
+}
+
+func TestK8sWatchManagerSourceAnnotationsAndMaxQueuedRunsBurst(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scheme := newTriggerTestScheme(t)
+	mapper := newTestRESTMapper()
+
+	pol := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "flux-failure-fixer", Namespace: "faber"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			SystemPrompt: "fix flux failures",
+			Policy: faberv1alpha1.ExecutionPolicy{
+				DedupeKey:     `input.namespace + "/" + input.name`,
+				MaxQueuedRuns: 5,
+			},
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{
+					Name: "flux-kustomization-not-ready",
+					Kubernetes: &faberv1alpha1.KubernetesTrigger{
+						APIVersion: "kustomize.toolkit.fluxcd.io/v1",
+						Kind:       "Kustomization",
+						Namespaces: []string{"flux-system"},
+						Match:      `event.type in ["Added", "Modified"] && has(event.object.status) && event.object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")`,
+						Input:      `{"namespace": event.object.metadata.namespace, "name": event.object.metadata.name}`,
+					},
+				},
+			},
+		},
+	}
+
+	// Seed one Succeeded run and one WaitingApproval run to confirm neither counts
+	// against maxQueuedRuns (which counts only Pending, Settling, Running, Verifying).
+	succeededRun := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "prior-succeeded", Namespace: "faber"},
+		Spec:       faberv1alpha1.RemediationRunSpec{PolicyRef: faberv1alpha1.LocalObjectRef{Name: "flux-failure-fixer"}, TriggerSource: "kubernetes", DedupeKey: "prior/done"},
+		Status:     faberv1alpha1.RemediationRunStatus{Phase: faberv1alpha1.RunPhaseSucceeded},
+	}
+	waitingRun := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "prior-waiting", Namespace: "faber"},
+		Spec:       faberv1alpha1.RemediationRunSpec{PolicyRef: faberv1alpha1.LocalObjectRef{Name: "flux-failure-fixer"}, TriggerSource: "kubernetes", DedupeKey: "prior/wait"},
+		Status:     faberv1alpha1.RemediationRunStatus{Phase: faberv1alpha1.RunPhaseWaitingApproval},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+		WithObjects(pol, succeededRun, waitingRun).
+		Build()
+
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			fluxKustomizationGVR: "KustomizationList",
+		},
+	)
+
+	metrics := observability.NewMetrics()
+	mgr, err := NewK8sWatchManager(K8sWatchManagerConfig{
+		K8sClient:     k8sClient,
+		DynamicClient: dynClient,
+		RESTMapper:    mapper,
+		Metrics:       metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewK8sWatchManager: %v", err)
+	}
+	if err := mgr.SyncPolicy(pol); err != nil {
+		t.Fatalf("SyncPolicy: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- mgr.Start(ctx)
+	}()
+
+	syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer syncCancel()
+	if !mgr.WaitForSync(syncCtx) {
+		t.Fatal("WaitForSync timed out")
+	}
+
+	// Burst 20 distinct failing Kustomizations simultaneously.
+	for i := 0; i < 20; i++ {
+		name := fmt.Sprintf("app-%02d", i)
+		ks := makeFluxKustomization("flux-system", name, fmt.Sprintf("uid-%02d", i), "False", "reconcile failed", nil)
+		if _, err := dynClient.Resource(fluxKustomizationGVR).Namespace("flux-system").Create(ctx, ks, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create ks %s: %v", name, err)
+		}
+	}
+
+	// Wait until all 15 excess triggers are recorded as dropped (5 created + 15 dropped = 20).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		dropped := testutil.ToFloat64(metrics.TriggersDroppedTotal.WithLabelValues(
+			"flux-failure-fixer",
+			observability.TriggerDropReasonQueueFull,
+		))
+		if dropped >= 15 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	var list faberv1alpha1.RemediationRunList
+	if err := k8sClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+
+	newRuns := make([]faberv1alpha1.RemediationRun, 0)
+	for _, r := range list.Items {
+		if r.Name == "prior-succeeded" || r.Name == "prior-waiting" {
+			continue
+		}
+		newRuns = append(newRuns, r)
+	}
+	if len(newRuns) != 5 {
+		t.Fatalf("expected exactly 5 new RemediationRuns under maxQueuedRuns=5, got %d", len(newRuns))
+	}
+
+	for _, r := range newRuns {
+		ann := r.Annotations
+		if ann[faberv1alpha1.AnnotationSourceAPIVersion] != "kustomize.toolkit.fluxcd.io/v1" {
+			t.Errorf("run %s source-apiversion = %q", r.Name, ann[faberv1alpha1.AnnotationSourceAPIVersion])
+		}
+		if ann[faberv1alpha1.AnnotationSourceKind] != "Kustomization" {
+			t.Errorf("run %s source-kind = %q", r.Name, ann[faberv1alpha1.AnnotationSourceKind])
+		}
+		if ann[faberv1alpha1.AnnotationSourceNamespace] != "flux-system" {
+			t.Errorf("run %s source-namespace = %q", r.Name, ann[faberv1alpha1.AnnotationSourceNamespace])
+		}
+		if !strings.HasPrefix(ann[faberv1alpha1.AnnotationSourceName], "app-") {
+			t.Errorf("run %s source-name = %q", r.Name, ann[faberv1alpha1.AnnotationSourceName])
+		}
+		if ann[faberv1alpha1.AnnotationTriggerName] != "flux-kustomization-not-ready" {
+			t.Errorf("run %s trigger-name = %q", r.Name, ann[faberv1alpha1.AnnotationTriggerName])
+		}
+	}
+
+	dropped := testutil.ToFloat64(metrics.TriggersDroppedTotal.WithLabelValues(
+		"flux-failure-fixer",
+		observability.TriggerDropReasonQueueFull,
+	))
+	if dropped != 15 {
+		t.Fatalf("faber_triggers_dropped_total{queue_full} = %v, want 15", dropped)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
 	}
 }

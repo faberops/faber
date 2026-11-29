@@ -373,6 +373,23 @@ spec:
                     description: Timeout bounds default validation execution time
                       inside the sandbox.
                     type: string
+                  validationProfiles:
+                    description: |-
+                      ValidationProfiles selects built-in deterministic offline validation presets
+                      expanded before explicit Commands.
+                    items:
+                      description: |-
+                        ValidatorProfile selects a built-in deterministic offline validation preset
+                        executed inside Tier 1 gVisor sandboxes.
+                      enum:
+                      - kubeconform
+                      - helm-template
+                      - kustomize-build
+                      - kyverno
+                      - conftest
+                      - opentofu
+                      type: string
+                    type: array
                 type: object
             type: object
           status:

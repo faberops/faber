@@ -37,6 +37,8 @@ func TestMetricsAllTenFamiliesRegistered(t *testing.T) {
 	m.IncCircuitBreakerTrip("ops-hygiene", CircuitBreakerScopeGlobal, CircuitBreakerReasonSpendCap24h)
 	m.AddStorePrunedRuns(5)
 	m.IncNotification("ops-hygiene", "matrix", "waiting_approval", NotificationStatusSent)
+	m.IncTriggerDropped("ops-hygiene", TriggerDropReasonQueueFull)
+	m.IncTriggerDropped("ops-hygiene", TriggerDropReasonConditionCleared)
 	m.DecActiveRuns("ops-hygiene", 1)
 
 	families, err := m.Registry().Gather()
@@ -66,6 +68,7 @@ func TestMetricsAllTenFamiliesRegistered(t *testing.T) {
 		"faber_store_pruned_runs_total",
 		"faber_notifications_total",
 		"faber_pr_feedback_runs_total",
+		"faber_triggers_dropped_total",
 	}
 	for _, name := range want {
 		if !got[name] {

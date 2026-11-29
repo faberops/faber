@@ -32,8 +32,8 @@ func TestGoldenFixturesOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFixtures(%s): %v", fixturesDir, err)
 	}
-	if len(cases) != 5 {
-		t.Fatalf("loaded %d golden fixture(s), want 5", len(cases))
+	if len(cases) != 6 {
+		t.Fatalf("loaded %d golden fixture(s), want 6", len(cases))
 	}
 
 	report, err := eval.RunSuite(context.Background(), cases, eval.RunOptions{})
@@ -41,12 +41,12 @@ func TestGoldenFixturesOffline(t *testing.T) {
 		t.Fatalf("RunSuite: %v", err)
 	}
 
-	if report.TotalCases != 5 || report.PassedCases != 5 || report.FailedCases != 0 {
+	if report.TotalCases != 6 || report.PassedCases != 6 || report.FailedCases != 0 {
 		var buf bytes.Buffer
 		if wErr := eval.WriteTable(&buf, report); wErr != nil {
 			t.Logf("WriteTable: %v", wErr)
 		}
-		t.Fatalf("expected 5/5 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
+		t.Fatalf("expected 6/6 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
 	}
 
 	byName := make(map[string]eval.CaseReport, len(report.Cases))
@@ -97,6 +97,15 @@ func TestGoldenFixturesOffline(t *testing.T) {
 	}
 	if len(triage.MatchedRoutes) != 0 {
 		t.Fatalf("alert-triage-readonly-noop: expected 0 matched routes for noop, got %v", triage.MatchedRoutes)
+	}
+
+	// 6. argocd-sync-fixer
+	argocdFix := byName["argocd-sync-fixer"]
+	if argocdFix.Phase != faberv1alpha1.RunPhaseSucceeded || argocdFix.Action != "open_pr" {
+		t.Fatalf("argocd-sync-fixer: phase=%q action=%q", argocdFix.Phase, argocdFix.Action)
+	}
+	if argocdFix.DiffAllowed == nil || !*argocdFix.DiffAllowed || argocdFix.DiffChanged != 1 {
+		t.Fatalf("argocd-sync-fixer: diffAllowed=%v changed=%d", argocdFix.DiffAllowed, argocdFix.DiffChanged)
 	}
 	if report.TotalCostUSD <= 0 || report.AvgCacheHit <= 0 {
 		t.Fatalf("expected positive cost and cache hit metrics, got cost=%f cacheHit=%f", report.TotalCostUSD, report.AvgCacheHit)

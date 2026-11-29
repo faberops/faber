@@ -44,6 +44,25 @@ const (
 	// AnnotationPRCommentIDs records the comma-separated GitHub review comment IDs handled by a pr_feedback run.
 	AnnotationPRCommentIDs = "faber.janpuc.com/pr-comment-ids"
 
+	// AnnotationSourceAPIVersion records the watched Kubernetes source object apiVersion
+	// for post-settle live CEL re-evaluation.
+	AnnotationSourceAPIVersion = "faber.janpuc.com/source-apiversion"
+
+	// AnnotationSourceKind records the watched Kubernetes source object Kind
+	// for post-settle live CEL re-evaluation.
+	AnnotationSourceKind = "faber.janpuc.com/source-kind"
+
+	// AnnotationSourceNamespace records the watched Kubernetes source object namespace
+	// for post-settle live CEL re-evaluation.
+	AnnotationSourceNamespace = "faber.janpuc.com/source-namespace"
+
+	// AnnotationSourceName records the watched Kubernetes source object name
+	// for post-settle live CEL re-evaluation.
+	AnnotationSourceName = "faber.janpuc.com/source-name"
+
+	// AnnotationTriggerName records the policy trigger name that created this RemediationRun.
+	AnnotationTriggerName = "faber.janpuc.com/trigger-name"
+
 	// TriggerSourcePRFeedback identifies a bounded follow-up run triggered by PR review feedback.
 	TriggerSourcePRFeedback = "pr_feedback"
 )

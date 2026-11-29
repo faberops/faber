@@ -90,17 +90,83 @@ func resolveTier1Config(repo *faberv1alpha1.GitOpsRepository, policy *faberv1alp
 			cfg.templateNamespace = strings.TrimSpace(repo.Spec.Validation.SandboxTemplateRef.Namespace)
 		}
 	}
-	if len(sbCfg.ValidationCommands) > 0 {
-		cfg.validationCommands = append([]string(nil), sbCfg.ValidationCommands...)
-	} else if repo != nil && repo.Spec.Validation != nil && len(repo.Spec.Validation.Commands) > 0 {
-		cfg.validationCommands = append([]string(nil), repo.Spec.Validation.Commands...)
-	}
+	cfg.validationCommands = ResolveValidationCommands(repo, policy)
 	if sbCfg.Timeout != nil && sbCfg.Timeout.Duration > 0 {
 		cfg.timeout = sbCfg.Timeout.Duration
 	} else if repo != nil && repo.Spec.Validation != nil && repo.Spec.Validation.Timeout != nil && repo.Spec.Validation.Timeout.Duration > 0 {
 		cfg.timeout = repo.Spec.Validation.Timeout.Duration
 	}
 	return cfg
+}
+
+// ExpandValidatorProfile returns the deterministic offline-safe validation
+// command(s) for a built-in ValidatorProfile preset.
+func ExpandValidatorProfile(profile faberv1alpha1.ValidatorProfile) ([]string, bool) {
+	switch faberv1alpha1.ValidatorProfile(strings.ToLower(strings.TrimSpace(string(profile)))) {
+	case faberv1alpha1.ValidatorProfileKubeconform:
+		return []string{"kubeconform -strict -ignore-missing-schemas ."}, true
+	case faberv1alpha1.ValidatorProfileHelmTemplate:
+		return []string{`sh -eu -c 'for f in $(find . -maxdepth 4 -name Chart.yaml | sort); do helm template "$(dirname "$f")" >/dev/null; done'`}, true
+	case faberv1alpha1.ValidatorProfileKustomizeBuild:
+		return []string{`sh -eu -c 'for f in $(find . -maxdepth 4 \( -name kustomization.yaml -o -name kustomization.yml \) | sort); do kustomize build "$(dirname "$f")" >/dev/null; done'`}, true
+	case faberv1alpha1.ValidatorProfileKyverno:
+		return []string{"kyverno apply policies --resource ."}, true
+	case faberv1alpha1.ValidatorProfileConftest:
+		return []string{"conftest test --policy policy ."}, true
+	case faberv1alpha1.ValidatorProfileOpenTofu:
+		return []string{"tofu validate -no-color"}, true
+	default:
+		return nil, false
+	}
+}
+
+// ResolveValidationCommands expands built-in ValidationProfiles and merges them
+// cleanly with explicit custom validationCommands, deduplicated and preserving
+// declaration order. Policy-level sandbox validation overrides repository-level
+// validation when either validationProfiles or validationCommands is set on the
+// policy, keeping existing validationCommands unchanged.
+func ResolveValidationCommands(repo *faberv1alpha1.GitOpsRepository, policy *faberv1alpha1.MaintenancePolicy) []string {
+	var (
+		profiles []faberv1alpha1.ValidatorProfile
+		explicit []string
+	)
+	if policy != nil && policy.Spec.Tools.Sandbox != nil &&
+		(len(policy.Spec.Tools.Sandbox.ValidationProfiles) > 0 || len(policy.Spec.Tools.Sandbox.ValidationCommands) > 0) {
+		profiles = policy.Spec.Tools.Sandbox.ValidationProfiles
+		explicit = policy.Spec.Tools.Sandbox.ValidationCommands
+	} else if repo != nil && repo.Spec.Validation != nil {
+		profiles = repo.Spec.Validation.ValidationProfiles
+		explicit = repo.Spec.Validation.Commands
+	}
+
+	seen := make(map[string]struct{}, len(profiles)+len(explicit))
+	out := make([]string, 0, len(profiles)+len(explicit))
+	appendUnique := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		if _, exists := seen[trimmed]; exists {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+
+	for _, p := range profiles {
+		if cmds, ok := ExpandValidatorProfile(p); ok {
+			for _, cmd := range cmds {
+				appendUnique(cmd)
+			}
+		}
+	}
+	for _, cmd := range explicit {
+		appendUnique(cmd)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ForgePRSink implements PRSink using any configured internal/gitops/forge

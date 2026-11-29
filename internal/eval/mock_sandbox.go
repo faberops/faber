@@ -536,6 +536,9 @@ func (s *offlineSandboxSession) validateYAMLOffline(cmdStr string) MockCommandRe
 	for i := len(fields) - 1; i >= 1; i-- {
 		if !strings.HasPrefix(fields[i], "-") {
 			target = strings.TrimPrefix(fields[i], "./")
+			if target == "." {
+				target = ""
+			}
 			break
 		}
 	}

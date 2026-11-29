@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
 )
 
@@ -40,6 +41,7 @@ type K8sWatchManagerConfig struct {
 	DynamicClient dynamic.Interface
 	RESTMapper    meta.RESTMapper
 	Store         store.RunStore
+	Metrics       *observability.Metrics
 	CEL           *CELEvaluator
 	ResyncPeriod  time.Duration
 	Logger        *slog.Logger
@@ -54,6 +56,8 @@ type transitionKey struct {
 
 type desiredK8sWatch struct {
 	triggerName   string
+	apiVersion    string
+	kind          string
 	gvr           schema.GroupVersionResource
 	namespaces    []string
 	labelSelector string
@@ -81,11 +85,13 @@ type K8sWatchManager struct {
 	dynClient    dynamic.Interface
 	restMapper   meta.RESTMapper
 	store        store.RunStore
+	metrics      *observability.Metrics
 	cel          *CELEvaluator
 	resyncPeriod time.Duration
 	logger       *slog.Logger
 	now          func() time.Time
 
+	createMu     sync.Mutex
 	mu           sync.Mutex
 	runCtx       context.Context
 	startedCh    chan struct{}
@@ -127,6 +133,7 @@ func NewK8sWatchManager(cfg K8sWatchManagerConfig) (*K8sWatchManager, error) {
 		dynClient:    cfg.DynamicClient,
 		restMapper:   cfg.RESTMapper,
 		store:        cfg.Store,
+		metrics:      cfg.Metrics,
 		cel:          celEval,
 		resyncPeriod: cfg.ResyncPeriod,
 		logger:       logger,
@@ -386,6 +393,8 @@ func (m *K8sWatchManager) buildDesiredWatches(policy *faberv1alpha1.MaintenanceP
 		}
 		w := desiredK8sWatch{
 			triggerName:   trigName,
+			apiVersion:    strings.TrimSpace(trig.Kubernetes.APIVersion),
+			kind:          strings.TrimSpace(trig.Kubernetes.Kind),
 			gvr:           gvr,
 			namespaces:    namespaces,
 			labelSelector: labelSel,
@@ -617,6 +626,11 @@ func (m *K8sWatchManager) createRunForEvent(
 		dedupeKey = fmt.Sprintf("k8s:%s:%s/%s", watchSpec.triggerName, obj.GetNamespace(), obj.GetName())
 	}
 
+	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent
+	// watch bursts cannot race past maxQueuedRuns.
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+
 	// Deduplicate against any in-flight or settling run and enforce cooldown/maxRunsPerKey.
 	if existing, err := m.findActiveOrSettlingRun(ctx, &policy, dedupeKey); err != nil {
 		return fmt.Errorf("check active runs: %w", err)
@@ -639,6 +653,34 @@ func (m *K8sWatchManager) createRunForEvent(
 		return nil
 	}
 
+	maxQueued := effectiveMaxQueuedRuns(&policy)
+	queuedCount, err := countQueuedOrActiveRuns(ctx, m.k8sClient, policy.Namespace, policy.Name)
+	if err != nil {
+		return fmt.Errorf("count queued runs: %w", err)
+	}
+	if queuedCount >= maxQueued {
+		m.logger.Warn("dropped k8s watch trigger because policy queue is full",
+			slog.String("policy", policy.Name),
+			slog.String("trigger", watchSpec.triggerName),
+			slog.String("dedupe_key", dedupeKey),
+			slog.Int("queued_runs", queuedCount),
+			slog.Int("max_queued_runs", maxQueued),
+		)
+		if m.metrics != nil {
+			m.metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonQueueFull)
+		}
+		return nil
+	}
+
+	sourceAPIVersion := strings.TrimSpace(obj.GetAPIVersion())
+	if sourceAPIVersion == "" {
+		sourceAPIVersion = watchSpec.apiVersion
+	}
+	sourceKind := strings.TrimSpace(obj.GetKind())
+	if sourceKind == "" {
+		sourceKind = watchSpec.kind
+	}
+
 	run := &faberv1alpha1.RemediationRun{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      generateRunName(policy.Name),
@@ -646,6 +688,13 @@ func (m *K8sWatchManager) createRunForEvent(
 			Labels: map[string]string{
 				LabelPolicy:        policy.Name,
 				LabelTriggerSource: "kubernetes",
+			},
+			Annotations: map[string]string{
+				faberv1alpha1.AnnotationSourceAPIVersion: sourceAPIVersion,
+				faberv1alpha1.AnnotationSourceKind:       sourceKind,
+				faberv1alpha1.AnnotationSourceNamespace:  obj.GetNamespace(),
+				faberv1alpha1.AnnotationSourceName:       obj.GetName(),
+				faberv1alpha1.AnnotationTriggerName:      watchSpec.triggerName,
 			},
 		},
 		Spec: faberv1alpha1.RemediationRunSpec{

@@ -1,0 +1,36 @@
+# Least-privilege read-only Argo CD RBAC for faber-controller.
+# Apply this manifest when using the Argo CD policy pack outside the Helm chart,
+# or set rbac.argocdReadOnly=true in charts/faber/values.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: faber-argocd-readonly
+  labels:
+    app.kubernetes.io/part-of: faber
+    app.kubernetes.io/component: rbac
+rules:
+  - apiGroups:
+      - argoproj.io
+    resources:
+      - applications
+      - applicationsets
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: faber-argocd-readonly
+  labels:
+    app.kubernetes.io/part-of: faber
+    app.kubernetes.io/component: rbac
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: faber-argocd-readonly
+subjects:
+  - kind: ServiceAccount
+    name: faber-controller
+    namespace: faber

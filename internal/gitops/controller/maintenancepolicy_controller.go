@@ -163,11 +163,21 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy
 	if err := celEval.ValidateDedupeKey(policy.Spec.Policy.DedupeKey); err != nil {
 		return fmt.Errorf("policy.dedupeKey: %w", err)
 	}
+	if policy.Spec.Policy.MaxQueuedRuns < 0 {
+		return fmt.Errorf("policy.maxQueuedRuns must be non-negative")
+	}
 	if policy.Spec.Policy.MaxConsecutiveFailures < 0 {
 		return fmt.Errorf("policy.maxConsecutiveFailures must be non-negative")
 	}
 	if policy.Spec.Policy.CircuitOpenCooldown != nil && policy.Spec.Policy.CircuitOpenCooldown.Duration < 0 {
 		return fmt.Errorf("policy.circuitOpenCooldown must be non-negative")
+	}
+	if policy.Spec.Tools.Sandbox != nil {
+		for i, profile := range policy.Spec.Tools.Sandbox.ValidationProfiles {
+			if !profile.IsValid() {
+				return fmt.Errorf("tools.sandbox.validationProfiles[%d] %q is unsupported", i, profile)
+			}
+		}
 	}
 
 	for i, trig := range policy.Spec.Triggers {

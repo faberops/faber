@@ -78,3 +78,38 @@ type ProtectedPodSelector struct {
 	// +kubebuilder:validation:MaxLength=512
 	Reason string `json:"reason,omitempty"`
 }
+
+// ValidatorProfile selects a built-in deterministic offline validation preset
+// executed inside Tier 1 gVisor sandboxes.
+// +kubebuilder:validation:Enum=kubeconform;helm-template;kustomize-build;kyverno;conftest;opentofu
+type ValidatorProfile string
+
+const (
+	// ValidatorProfileKubeconform validates Kubernetes manifests offline with kubeconform.
+	ValidatorProfileKubeconform ValidatorProfile = "kubeconform"
+	// ValidatorProfileHelmTemplate renders local Helm charts offline with helm template.
+	ValidatorProfileHelmTemplate ValidatorProfile = "helm-template"
+	// ValidatorProfileKustomizeBuild renders local Kustomize overlays offline with kustomize build.
+	ValidatorProfileKustomizeBuild ValidatorProfile = "kustomize-build"
+	// ValidatorProfileKyverno evaluates Kyverno policies offline against repository manifests.
+	ValidatorProfileKyverno ValidatorProfile = "kyverno"
+	// ValidatorProfileConftest evaluates OPA Rego policies offline with conftest.
+	ValidatorProfileConftest ValidatorProfile = "conftest"
+	// ValidatorProfileOpenTofu validates OpenTofu modules offline with tofu validate.
+	ValidatorProfileOpenTofu ValidatorProfile = "opentofu"
+)
+
+// IsValid reports whether p is a supported ValidatorProfile value.
+func (p ValidatorProfile) IsValid() bool {
+	switch p {
+	case ValidatorProfileKubeconform,
+		ValidatorProfileHelmTemplate,
+		ValidatorProfileKustomizeBuild,
+		ValidatorProfileKyverno,
+		ValidatorProfileConftest,
+		ValidatorProfileOpenTofu:
+		return true
+	default:
+		return false
+	}
+}

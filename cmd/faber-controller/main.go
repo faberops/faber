@@ -168,6 +168,7 @@ func run(args []string) error {
 	webhookHandler, err := trigger.NewWebhookHandler(trigger.WebhookHandlerConfig{
 		K8sClient: mgr.GetClient(),
 		Store:     st,
+		Metrics:   metrics,
 		CEL:       celEval,
 		Logger:    logger,
 	})
@@ -179,6 +180,7 @@ func run(args []string) error {
 		DynamicClient: dynClient,
 		RESTMapper:    mgr.GetRESTMapper(),
 		Store:         st,
+		Metrics:       metrics,
 		CEL:           celEval,
 		Logger:        logger,
 	})
@@ -250,6 +252,7 @@ func run(args []string) error {
 	reconciler := &controller.RemediationRunReconciler{
 		Client:              mgr.GetClient(),
 		Scheme:              mgr.GetScheme(),
+		RESTMapper:          mgr.GetRESTMapper(),
 		DynamicClient:       dynClient,
 		Clientset:           clientset,
 		Store:               st,

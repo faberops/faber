@@ -15,6 +15,11 @@ const DefaultApprovalTimeout = 24 * time.Hour
 // stays open before automatically resetting.
 const DefaultCircuitOpenCooldown = 6 * time.Hour
 
+// DefaultMaxQueuedRuns is the default per-policy cap on active or queued
+// (Pending, Settling, Running, Verifying) RemediationRun objects before
+// incoming watch or webhook triggers are dropped.
+const DefaultMaxQueuedRuns int32 = 10
+
 // ModelProtocol selects the LLM HTTP API wire protocol.
 // +kubebuilder:validation:Enum=openai;anthropic
 type ModelProtocol string
@@ -193,6 +198,14 @@ type ExecutionPolicy struct {
 	// +optional
 	MaxRunsPerKey int32 `json:"maxRunsPerKey,omitempty"`
 
+	// MaxQueuedRuns caps active or queued (Pending, Settling, Running, Verifying)
+	// RemediationRun objects for this policy before new watch or webhook triggers
+	// are dropped. Defaults to 10 when unset or zero.
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxQueuedRuns int32 `json:"maxQueuedRuns,omitempty"`
+
 	// ApprovalTimeout bounds how long a WaitingApproval run waits for a human decision
 	// before expiring automatically. Defaults to 24h when omitted.
 	// +optional
@@ -322,6 +335,11 @@ type SandboxToolConfig struct {
 	// ValidationCommands overrides or appends validation commands executed inside the sandbox.
 	// +optional
 	ValidationCommands []string `json:"validationCommands,omitempty"`
+
+	// ValidationProfiles selects built-in deterministic offline validation presets
+	// expanded and merged cleanly with ValidationCommands.
+	// +optional
+	ValidationProfiles []ValidatorProfile `json:"validationProfiles,omitempty"`
 }
 
 // ToolsConfig declares the tools available to a MaintenancePolicy.

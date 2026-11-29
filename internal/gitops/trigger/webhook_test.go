@@ -7,19 +7,23 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
 )
 
@@ -302,4 +306,86 @@ func TestWebhookCloudEventsAuthCoalesceAndCooldown(t *testing.T) {
 
 func clientKey(ns, name string) types.NamespacedName {
 	return types.NamespacedName{Namespace: ns, Name: name}
+}
+
+func TestWebhookHandlerMaxQueuedRunsBurst(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTriggerTestScheme(t)
+
+	policy := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "alert-triage", Namespace: "faber"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			SystemPrompt: "triage",
+			Policy: faberv1alpha1.ExecutionPolicy{
+				DedupeKey:     `input.alert`,
+				MaxQueuedRuns: 5,
+			},
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{
+					Name: "alert-webhook",
+					Webhook: &faberv1alpha1.WebhookTrigger{
+						Path:  "/alert-burst",
+						Match: `event.status == "firing"`,
+						Input: `{"alert": event.name}`,
+					},
+				},
+			},
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+		WithObjects(policy).
+		Build()
+
+	metrics := observability.NewMetrics()
+	wh, err := NewWebhookHandler(WebhookHandlerConfig{
+		K8sClient: k8sClient,
+		Metrics:   metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookHandler: %v", err)
+	}
+	wh.SyncPolicy(policy)
+
+	created := 0
+	droppedHTTP := 0
+	for i := 0; i < 20; i++ {
+		body := []byte(fmt.Sprintf(`{"status":"firing","name":"alert-%02d"}`, i))
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/alert-burst", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		wh.ServeHTTP(rec, req)
+		switch rec.Code {
+		case http.StatusCreated:
+			created++
+		case http.StatusTooManyRequests:
+			if !bytes.Contains(rec.Body.Bytes(), []byte(`"queue_full"`)) {
+				t.Fatalf("429 response missing queue_full reason: %s", rec.Body.String())
+			}
+			droppedHTTP++
+		default:
+			t.Fatalf("request %d unexpected status %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	if created != 5 || droppedHTTP != 15 {
+		t.Fatalf("webhook burst created=%d dropped=%d, want 5 and 15", created, droppedHTTP)
+	}
+
+	var list faberv1alpha1.RemediationRunList
+	if err := k8sClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(list.Items) != 5 {
+		t.Fatalf("expected 5 RemediationRuns in cluster, got %d", len(list.Items))
+	}
+
+	droppedMetric := testutil.ToFloat64(metrics.TriggersDroppedTotal.WithLabelValues(
+		"alert-triage",
+		observability.TriggerDropReasonQueueFull,
+	))
+	if droppedMetric != 15 {
+		t.Fatalf("faber_triggers_dropped_total{queue_full} = %v, want 15", droppedMetric)
+	}
 }

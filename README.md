@@ -13,7 +13,7 @@
 
 ---
 
-`faber` (`faber.janpuc.com/v1alpha1`) is a single statically compiled Go operator (~64Mi request) that watches GitOps clusters, investigates failures or hygiene drift using bounded LLM loops, validates proposed manifest edits offline inside zero-secret, zero-egress gVisor sandboxes, and opens verified GitHub Pull Requests through a dedicated GitHub App.
+`faber` (`faber.janpuc.com/v1alpha1`) is a single statically compiled Go operator (~64Mi request) that watches Flux and Argo CD GitOps clusters, investigates failures or hygiene drift using bounded LLM loops, validates proposed manifest edits offline inside zero-secret, zero-egress gVisor sandboxes, and opens Pull or Merge Requests on GitHub, GitLab, Forgejo and Gitea.
 
 ## Architecture
 
@@ -38,7 +38,7 @@ flowchart LR
     end
     Engine -->|"sandboxd gRPC :9090 + HTTP :8080"| SB
     Gates -->|"Optional WaitingApproval checkpoint"| UI
-    Gates -->|"GraphQL createCommitOnBranch (Verified)"| GitHub["GitHub Pull Request"]
+    Gates -->|"GitHub / GitLab / Forgejo / Gitea PR or MR"| GitHub["Git Forge"]
 ```
 
 ## Quickstart with OCI Helm Chart
@@ -47,10 +47,12 @@ Install `faber` directly from the signed GHCR OCI chart:
 
 ```bash
 helm install faber oci://ghcr.io/janpuc/charts/faber \
-  --version 0.5.0 \
+  --version 0.6.0 \
   --namespace faber \
   --create-namespace
 ```
+
+For Argo CD clusters, enable least-privilege read-only Argo CD RBAC (`argoproj.io` `applications` and `applicationsets`) with `--set rbac.argocdReadOnly=true`.
 
 To verify the OCI chart signature with Cosign before installing, see [SECURITY.md](SECURITY.md).
 
@@ -67,11 +69,17 @@ kubectl -n faber port-forward svc/faber 8080:8080
 
 | CRD | Responsibility |
 | --- | --- |
-| `GitOpsRepository` | Declares target repository, default branch, GitHub App credentials secret reference, and pinned Layer 1 repository standards injected into the cached prompt prefix. |
-| `MaintenancePolicy` | Declares triggers (Cron, Webhook/CloudEvents, Kubernetes watch with CEL filters), LLM endpoints, hard execution budgets (`maxSteps`, tokens, USD cost, timeout), read-only K8s/MCP tools, Tier 1 sandbox validation commands, diff allowlists/denylists, optional independent verifier, and PR routing rules with optional `requireApproval`. |
-| `RemediationRun` | Immutable audit record of one execution with phase transitions (`Pending`, `Running`, `Verifying`, `WaitingApproval`, `Succeeded`, `Failed`, `Skipped`, `Cancelled`), token and USD usage, approval metadata, and PR link. |
+| `GitOpsRepository` | Declares target repository, forge driver (`github`, `gitlab`, `forgejo`, `gitea`), default branch, credentials secret reference, validator profiles and pinned Layer 1 repository standards injected into the cached prompt prefix. |
+| `MaintenancePolicy` | Declares triggers (Cron, Webhook/CloudEvents, Kubernetes watch with CEL filters), watch storm guards (`settleWindow`, `maxQueuedRuns`), LLM endpoints, hard execution budgets (`maxSteps`, tokens, USD cost, timeout), read-only K8s/MCP tools, Tier 1 sandbox `validationProfiles` and custom `validationCommands`, diff allowlists/denylists, optional independent verifier, and PR routing rules with optional `requireApproval`. |
+| `RemediationRun` | Immutable audit record of one execution with phase transitions (`Pending`, `Settling`, `Running`, `Verifying`, `WaitingApproval`, `Succeeded`, `Failed`, `Skipped`, `Cancelled`), token and USD usage, approval metadata, and PR link. |
 
-Sample manifests live under `config/samples/`.
+Sample manifests live under `config/samples/`, and turnkey Flux, Argo CD, rightsizer and platform packs live under `examples/packs/`.
+
+## Multi-Forge, Policy Packs & Validator Profiles
+
+- **GitHub, GitLab, Forgejo and Gitea**: Configure `spec.forge` (`provider: github | gitlab | forgejo | gitea`, `baseUrl`, `owner`, `repo`, `tokenSecretRef`) on `GitOpsRepository` while keeping legacy `spec.github` (GitHub App with GraphQL `createCommitOnBranch` Verified commits) 100% backwards-compatible.
+- **Starter policy packs (`examples/packs/`)**: Ready-to-apply manifests for Flux (`flux-failure-fixer`, `ops-hygiene`, `renovate-cochange-fixer`), Argo CD (`argocd-sync-fixer`, `rbac-argocd-readonly`), Prometheus p95 workload rightsizing (`resource-rightsizer` with `requireApproval: true` and GPU-pod guardrails), and read-only platform operations (`alert-triage`, `cert-and-secret-watch`). See [examples/packs/README.md](examples/packs/README.md).
+- **Pluggable validator profiles**: Set `validationProfiles` (`kubeconform`, `helm-template`, `kustomize-build`, `kyverno`, `conftest`, `opentofu`) on `GitOpsRepository.spec.validation` or `MaintenancePolicy.spec.tools.sandbox` to expand deterministic offline validation commands merged cleanly with explicit `validationCommands`.
 
 ## Human-in-the-Loop (`WaitingApproval`)
 
@@ -92,7 +100,7 @@ Any `MaintenancePolicy` route can set `requireApproval: true` with an optional `
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
-  --version 0.5.0 \
+  --version 0.6.0 \
   --namespace faber \
   --set replicaCount=2 \
   --set store.driver=postgres \
@@ -102,8 +110,9 @@ helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
 
 Plaintext PostgreSQL DSNs are intentionally disallowed in `values.yaml` and enforced by `values.schema.json`.
 
-## Production Hardening, Notifications & Feedback
+## Production Hardening, Storm Guards, Notifications & Feedback
 
+- **Three-layer Kubernetes watch storm guard**: Prevents cascade storms (such as Flux `DependencyNotReady` waves) from burning tokens or creating runaway sandboxes: (1) post-settle live object CEL re-check re-fetches the watched resource after `settleWindow` and marks recovered or deleted runs `Skipped` (`Reason=ConditionCleared`) with zero LLM or sandbox calls, (2) per-policy `spec.policy.maxQueuedRuns` (default `10`) caps queued and active runs across K8s watch and webhook triggers and increments `faber_triggers_dropped_total{policy,reason}`, and (3) Flux and Argo CD starter policies exclude transient cascade and progressing states at the CEL match layer.
 - **Circuit breakers & retention**: Enforce a rolling 24h USD spend ceiling (`--global-max-cost-usd-24h`) and per-policy consecutive-failure brakes (`spec.policy.maxConsecutiveFailures`, `circuitOpenCooldown`), ship `PrometheusRule` alerts (`deploy/home-ops/faber/alerts.yaml` and `prometheusRule.enabled` in Helm), prune expired terminal runs and artifacts (`--retention-days`, default `90`), and run periodic SQLite WAL compaction (`PRAGMA wal_checkpoint(TRUNCATE)`).
 - **Notification sinks**: Dispatch structured alerts with deep links (`--public-url`, default `https://faber.janpuc.com`) to Matrix, generic HMAC/Bearer webhooks, Slack, Discord and Apprise sinks for `Notify` routes, `WaitingApproval` pauses, circuit-breaker trips and failures.
 - **PR review feedback & stale PR cleanup**: Opt-in `spec.policy.respondToPRFeedback` ingests `CHANGES_REQUESTED` reviews and inline comments on open `agent/*` PRs into bounded follow-up runs, and `spec.policy.closeStalePRs` closes open `agent/*` PRs automatically when a later non-dry run confirms `noop` with zero diff.
@@ -116,7 +125,7 @@ Plaintext PostgreSQL DSNs are intentionally disallowed in `values.yaml` and enfo
 Install a prebuilt static binary from GitHub Releases (Linux and macOS, `amd64` and `arm64`, with `SHA256SUMS`), or build from source:
 
 ```bash
-go install github.com/janpuc/faber/cmd/faberctl@v0.5.0
+go install github.com/janpuc/faber/cmd/faberctl@v0.6.0
 ```
 
 Configure the target server with `--server` (or `FABER_SERVER`, defaulting to `https://faber.janpuc.com`), optional Bearer auth with `--token` (or `FABER_TOKEN`), `--timeout` (default `30s`) and `--json` for machine-readable output:

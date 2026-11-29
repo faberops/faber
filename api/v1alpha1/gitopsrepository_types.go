@@ -173,6 +173,11 @@ type ValidationConfig struct {
 	// +optional
 	Commands []string `json:"commands,omitempty"`
 
+	// ValidationProfiles selects built-in deterministic offline validation presets
+	// expanded before explicit Commands.
+	// +optional
+	ValidationProfiles []ValidatorProfile `json:"validationProfiles,omitempty"`
+
 	// Timeout bounds default validation execution time inside the sandbox.
 	// +optional
 	Timeout *metav1.Duration `json:"timeout,omitempty"`

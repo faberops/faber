@@ -65,6 +65,8 @@ func buildMockK8sEnv(scopes []faberv1alpha1.K8sToolScope, spec *MockK8sSpec) (*m
 		{Group: "external-secrets.io", Version: "v1", Resource: "externalsecrets"}:        "ExternalSecretList",
 		{Group: "external-secrets.io", Version: "v1beta1", Resource: "externalsecrets"}:   "ExternalSecretList",
 		{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}:               "CertificateList",
+		{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"}:             "ApplicationList",
+		{Group: "argoproj.io", Version: "v1alpha1", Resource: "applicationsets"}:          "ApplicationSetList",
 	}
 
 	var (

@@ -66,6 +66,9 @@ serviceAccount:
 
 rbac:
   create: true
+  # Grant least-privilege read-only access (get, list, watch) to argoproj.io
+  # Applications and ApplicationSets for Argo CD watch triggers and inspection.
+  argocdReadOnly: false
 
 deploymentAnnotations: {}
 podAnnotations: {}

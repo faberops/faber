@@ -126,6 +126,14 @@ func (r *GitOpsRepositoryReconciler) validateRepository(ctx context.Context, rep
 		}
 	}
 
+	if repo.Spec.Validation != nil {
+		for i, profile := range repo.Spec.Validation.ValidationProfiles {
+			if !profile.IsValid() {
+				return fmt.Errorf("validation.validationProfiles[%d] %q is unsupported", i, profile)
+			}
+		}
+	}
+
 	if repo.Spec.Context != nil && repo.Spec.Context.ConfigMapRef != nil {
 		cmRef := repo.Spec.Context.ConfigMapRef
 		var cm corev1.ConfigMap

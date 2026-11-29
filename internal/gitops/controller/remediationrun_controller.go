@@ -58,6 +58,7 @@ type LLMClientFactory func(cfg llm.ClientConfig) (llm.Client, error)
 type RemediationRunReconciler struct {
 	client.Client
 	Scheme                     *runtime.Scheme
+	RESTMapper                 meta.RESTMapper
 	DynamicClient              dynamic.Interface
 	Clientset                  kubernetes.Interface
 	LogFetcher                 k8stool.LogFetcher
@@ -170,6 +171,15 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			}
 			return ctrl.Result{RequeueAfter: settleUntil.Sub(now)}, nil
 		}
+	}
+
+	// 1b. Post-settle live object CEL re-check (Watch Storm Guard Layer 1):
+	//     verify the triggering Kubernetes object still exists and still matches
+	//     the policy trigger Match CEL expression before any LLM or sandbox work.
+	if cleared, err := r.checkPostSettleCondition(ctx, &policy, &run, preRunID, now); err != nil {
+		return ctrl.Result{}, err
+	} else if cleared {
+		return ctrl.Result{}, nil
 	}
 
 	// 2. Enforce cooldown and maxRunsPerKey before starting execution.
@@ -945,6 +955,9 @@ func (r *RemediationRunReconciler) skipRun(
 	now time.Time,
 	reason, message string,
 ) error {
+	if runID == "" && r.Store != nil {
+		runID = uuid.NewString()
+	}
 	finishedMeta := metav1.NewTime(now)
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = faberv1alpha1.RunPhaseSkipped
@@ -976,6 +989,37 @@ func (r *RemediationRunReconciler) skipRun(
 			existing.Error = message
 			existing.FinishedAt = &now
 			r.persistStoreRun(ctx, existing)
+		} else if errors.Is(err, store.ErrNotFound) {
+			var inputRaw []byte
+			if run.Spec.Input != nil {
+				inputRaw = run.Spec.Input.Raw
+			}
+			repoName := ""
+			modelPrimary := ""
+			if policy != nil {
+				repoName = policy.Spec.RepositoryRef.Name
+				modelPrimary = policy.Spec.Model.Primary
+			}
+			skippedRun := &store.Run{
+				ID:            runID,
+				Namespace:     run.Namespace,
+				Name:          run.Name,
+				PolicyName:    policyName,
+				RepoName:      repoName,
+				DedupeKey:     run.Spec.DedupeKey,
+				TriggerSource: run.Spec.TriggerSource,
+				Phase:         string(faberv1alpha1.RunPhaseSkipped),
+				Tier:          0,
+				DryRun:        run.Spec.DryRun,
+				InputJSON:     string(inputRaw),
+				ModelPrimary:  modelPrimary,
+				Error:         message,
+				StartedAt:     now,
+				FinishedAt:    &now,
+			}
+			if createErr := r.Store.CreateRun(ctx, skippedRun); createErr != nil {
+				r.logger().Warn("create skipped store run failed", slog.String("run_id", runID), slog.Any("error", createErr))
+			}
 		}
 		r.publishLifecycleEvent(ctx, runID, policyName, "run.skipped", map[string]any{
 			"phase":   string(faberv1alpha1.RunPhaseSkipped),

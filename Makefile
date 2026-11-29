@@ -64,6 +64,7 @@ helm-check:
 		--set replicaCount=2 \
 		--set store.driver=postgres \
 		--set store.postgres.existingSecret=faber-postgres \
+		--set rbac.argocdReadOnly=true \
 		--set serviceMonitor.enabled=true \
 		--set prometheusRule.enabled=true \
 		--set prometheusRule.additionalLabels.release=kube-prometheus-stack \
