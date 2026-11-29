@@ -1,0 +1,101 @@
+# Helm Chart Values Reference
+
+`faber` publishes a Cosign-signed OCI Helm chart at `oci://ghcr.io/janpuc/charts/faber`. Values are validated against `charts/faber/values.schema.json`.
+
+## Installing and Upgrading
+
+```bash
+helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
+  --version 1.0.0 \
+  --namespace faber \
+  --create-namespace
+```
+
+## Core Deployment and Image
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `replicaCount` | `1` | Controller replicas. Must be `1` when `store.driver` is `sqlite`, or `2+` when `store.driver` is `postgres`. |
+| `image.repository` | `ghcr.io/janpuc/faber-controller` | Operator container image repository. |
+| `image.tag` | `""` | Image tag override (defaults to chart `appVersion`, `v1.0.0`). |
+| `image.pullPolicy` | `IfNotPresent` | Container image pull policy. |
+| `resources.requests.cpu` | `10m` | Controller CPU request. |
+| `resources.requests.memory` | `64Mi` | Controller memory request. |
+| `resources.limits.memory` | `256Mi` | Controller memory limit. |
+| `nodeSelector` / `tolerations` / `affinity` | `{}` / `[]` / `{}` | Pod scheduling constraints (for example pinning off memory-tight nodes). |
+
+## Controller Flags (`controller.*`)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `controller.logLevel` | `info` | Structured slog level (`debug`, `info`, `warn`, `error`). |
+| `controller.publicUrl` | `https://faber.janpuc.com` | External base URL for run deep links in notifications. |
+| `controller.apiPort` | `8080` | HTTP API, Web GUI, SSE, `/v1/invoke`, `/mcp`, and `/webhooks/*` port. |
+| `controller.healthProbePort` | `8081` | `/healthz` and `/readyz` probe port. |
+| `controller.metricsPort` | `9090` | Prometheus `/metrics` port. |
+| `controller.prSyncInterval` | `10m` | Interval for syncing open PR/MR states and review feedback (`0` disables). |
+| `controller.approvalSweepInterval` | `1m` | Interval for expiring overdue `WaitingApproval` checkpoints (`0` disables). |
+| `controller.globalMaxCostUsd24h` | `0` | Rolling 24h global USD spend cap (`0` disables). |
+| `controller.namespaceMaxCostUsd24h` | `0` | Rolling 24h per-namespace USD spend cap (`0` disables). |
+| `controller.allowCrossNamespaceRefs` | `false` | Permit `MaintenancePolicy` `sandbox.templateRef` to reference another namespace. |
+| `controller.auditLogPath` | `""` | Immutable JSONL audit sink: `""` (memory ring), `stdout`, or a writable file path. |
+| `controller.retentionDays` | `90` | Days to retain terminal run records and artifacts (`0` disables pruning). |
+| `controller.retentionInterval` | `6h` | Background retention pruning and SQLite WAL compaction interval. |
+| `controller.otelEndpoint` | `""` | Optional OTLP HTTP tracing endpoint. |
+| `controller.extraArgs` / `controller.extraEnv` | `[]` | Additional CLI flags or environment variables passed to the controller container. |
+
+## Authentication (`auth.*`)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `auth.mode` | `none` | Native HTTP API authentication mode (`none`, `oidc`, or `k8s`). |
+| `auth.oidc.issuerUrl` | `""` | OIDC issuer URL (required when `auth.mode=oidc`). |
+| `auth.oidc.audience` | `""` | Expected JWT `aud` claim (required when `auth.mode=oidc`). |
+| `auth.oidc.jwksUrl` | `""` | Optional JWKS endpoint overriding OIDC discovery. |
+| `auth.oidc.usernameClaim` | `email` | JWT claim used as principal subject (falls back to `sub`). |
+
+## Persistence and Leader Election (`store.*`, `persistence.*`, `leaderElection.*`)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `store.driver` | `sqlite` | Persistence backend (`sqlite` or `postgres`). |
+| `store.sqlite.path` | `/data/faber.db` | Database path inside the mounted PVC for `sqlite`. |
+| `store.postgres.existingSecret` | `""` | Existing Secret holding the PostgreSQL DSN (plaintext DSNs are disallowed). |
+| `store.postgres.secretKey` | `dsn` | Key inside `existingSecret` containing the PostgreSQL DSN. |
+| `leaderElection.enabled` | `null` | `null` auto-enables for `postgres` and disables for `sqlite`, or set `true`/`false`. |
+| `leaderElection.id` | `faber-controller.faber.janpuc.com` | Lease object name for leader election. |
+| `leaderElection.namespace` | `""` | Optional Lease namespace (defaults to pod namespace). |
+| `persistence.enabled` | `true` | Provision a PVC when `store.driver` is `sqlite`. |
+| `persistence.size` | `2Gi` | PVC storage request. |
+| `persistence.storageClassName` | `""` | Optional StorageClass name. |
+| `persistence.existingClaim` | `""` | Reuse an existing PVC instead of creating one. |
+
+## RBAC, NetworkPolicy, Observability, and Gateway
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `rbac.create` | `true` | Create least-privilege Role and ClusterRole resources. |
+| `rbac.argocdReadOnly` | `false` | Add read-only RBAC (`get`, `list`, `watch`) for `argoproj.io` `applications` and `applicationsets`. |
+| `networkPolicy.enabled` | `true` | Deploy operator NetworkPolicy restricting ingress and egress. |
+| `networkPolicy.defaultDenyNamespace` | `false` | Optional namespace-wide default-deny NetworkPolicy. |
+| `networkPolicy.llmNamespaces` | `["ai"]` | Namespaces hosting LiteLLM and HTTP MCP endpoints reachable by the controller. |
+| `networkPolicy.llmPorts` | `[4000, 8080, 8081]` | TCP ports allowed toward `llmNamespaces`. |
+| `networkPolicy.allowPublicHTTPS` | `true` | Allow TCP `443` egress to public forge APIs while blocking RFC1918, CGNAT/tailnet, and link-local CIDRs. |
+| `networkPolicy.extraEgress` | `[]` | Additional egress rules (for example PostgreSQL TCP `5432`). |
+| `serviceMonitor.enabled` | `false` | Deploy a Prometheus `ServiceMonitor`. |
+| `prometheusRule.enabled` | `false` | Deploy `PrometheusRule` alerts for failures, spend spikes, and circuit breakers. |
+| `httpRoute.enabled` | `false` | Deploy a Gateway API `HTTPRoute` (default hostname `faber.janpuc.com`). |
+
+## Tier 1 Sandbox (`sandbox.*`)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `sandbox.enabled` | `false` | Deploy `v1beta1` `SandboxTemplate` and zero-replica `SandboxWarmPool` for `kubernetes-sigs/agent-sandbox`. |
+| `sandbox.name` | `faber-validator` | Name of the `SandboxTemplate` and `SandboxWarmPool`. |
+| `sandbox.warmPoolReplicas` | `0` | Pre-warmed sandbox pod count (`0` for zero idle RAM). |
+| `sandbox.runtimeClassName` | `gvisor` | RuntimeClass enforcing sandbox kernel isolation. |
+| `sandbox.image.repository` | `ghcr.io/janpuc/faber-sandbox` | Offline validator sandbox image. |
+| `sandbox.image.tag` | `""` | Tag override (defaults to chart `appVersion`, `v1.0.0`). |
+| `sandbox.resources.requests.memory` | `256Mi` | Sandbox memory request (`limits.memory` defaults to `1Gi`). |
+| `sandbox.workspaceSizeLimit` | `1Gi` | Ephemeral `/workspace` emptyDir size limit. |
+| `sandbox.tmpSizeLimit` | `256Mi` | Ephemeral `/tmp` emptyDir size limit. |

@@ -8,6 +8,7 @@ import {
   fetchRepositories,
   fetchRunDetail,
   fetchRuns,
+  fetchWhoAmI,
   rejectRun,
   type RunQuery,
 } from './api';
@@ -20,6 +21,7 @@ import {
   IconRepos,
   IconRuns,
   IconSun,
+  IconUser,
 } from './components/Icons';
 import { OverviewView } from './components/OverviewView';
 import { PoliciesView } from './components/PoliciesView';
@@ -41,6 +43,7 @@ import type {
   ToastItem,
   ToastTone,
   TriggerRunResponse,
+  WhoAmIResponse,
 } from './types';
 
 type Route =
@@ -86,6 +89,7 @@ export function App() {
   const { resolved: theme, toggleTheme } = useTheme();
   const [route, setRoute] = useState<Route>(() => parseLocation(window.location.pathname));
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [whoami, setWhoami] = useState<WhoAmIResponse | null>(null);
 
   const [overview, setOverview] = useState<OverviewStats | null>(null);
   const [recentRuns, setRecentRuns] = useState<Run[]>([]);
@@ -163,6 +167,11 @@ export function App() {
     const controller = new AbortController();
     fetchHealth(controller.signal)
       .then(setHealth)
+      .catch(() => {
+        // non-fatal header metadata
+      });
+    fetchWhoAmI(controller.signal)
+      .then(setWhoami)
       .catch(() => {
         // non-fatal header metadata
       });
@@ -463,6 +472,15 @@ export function App() {
         </div>
 
         <div className="band-actions">
+          {whoami?.authenticated && whoami.subject && (
+            <span
+              className="band-user mono"
+              title={`${whoami.subject} (${whoami.authMode})`}
+            >
+              <IconUser size={12} className="icon-xs" />
+              <span className="truncate">{whoami.subject}</span>
+            </span>
+          )}
           <button type="button" className="btn quiet sm" onClick={openApiModal}>
             <span className="label-desktop">API &amp; MCP</span>
             <span className="label-phone">API</span>

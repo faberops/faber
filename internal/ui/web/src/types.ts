@@ -4,6 +4,13 @@ export interface HealthResponse {
   error?: string;
 }
 
+export interface WhoAmIResponse {
+  authMode: 'none' | 'oidc' | 'k8s' | string;
+  authenticated: boolean;
+  subject?: string;
+  groups?: string[];
+}
+
 export interface WindowStats {
   total: number;
   byPhase: Record<string, number>;
@@ -266,6 +273,7 @@ export interface PolicyView {
         enabled: boolean;
         templateRef?: { name: string; namespace?: string };
         timeout?: string;
+        validationProfiles?: string[];
         validationCommands?: string[];
       };
     };
@@ -353,6 +361,7 @@ export interface RepositoryView {
     };
     validation?: {
       sandboxTemplateRef?: { name: string; namespace?: string };
+      validationProfiles?: string[];
       commands?: string[];
       timeout?: string;
     };

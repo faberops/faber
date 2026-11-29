@@ -20,14 +20,41 @@ import (
 	"github.com/janpuc/faber/internal/store"
 )
 
+// Event carries a structured lifecycle or step event emitted during Runner.Run
+// or Runner.Verify.
+type Event struct {
+	RunID      string         `json:"runId,omitempty"`
+	PolicyName string         `json:"policyName,omitempty"`
+	Type       string         `json:"type"`
+	Payload    map[string]any `json:"payload,omitempty"`
+	Timestamp  time.Time      `json:"timestamp"`
+}
+
+// EventSink receives structured run events emitted by Runner without requiring
+// a backing store.
+type EventSink interface {
+	Emit(ctx context.Context, event Event)
+}
+
+// EventSinkFunc adapts a function into an EventSink.
+type EventSinkFunc func(ctx context.Context, event Event)
+
+// Emit invokes the underlying function when non-nil.
+func (f EventSinkFunc) Emit(ctx context.Context, event Event) {
+	if f != nil {
+		f(ctx, event)
+	}
+}
+
 // Runner executes bounded ReAct loops integrating LLM calls, strict schemas,
 // external governors, staged tool-output truncation, SQLite steps, SSE events,
 // Prometheus metrics and OpenTelemetry spans.
 type Runner struct {
-	LLM     llm.Client
-	Store   store.Store
-	Metrics *observability.Metrics
-	Logger  *slog.Logger
+	LLM       llm.Client
+	Store     store.Store
+	EventSink EventSink
+	Metrics   *observability.Metrics
+	Logger    *slog.Logger
 }
 
 // RunRequest carries all inputs for executing a single RemediationRun.
@@ -47,6 +74,7 @@ type RunRequest struct {
 	OutputSchema       []byte
 	Limits             governor.LimitsSpec
 	GovernorConfig     *governor.Config
+	Governor           *governor.Governor
 	Tools              []Tool
 	Sandbox            SandboxProvider
 	BeforeSandboxClose func(ctx context.Context, session SandboxSession, res *RunResult) error
@@ -106,16 +134,23 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 		return res, fmt.Errorf("runner: %w", err)
 	}
 
-	govCfg, err := resolveGovernorConfig(req)
-	if err != nil {
-		return res, err
+	gov := req.Governor
+	var wallTimeout time.Duration
+	if gov == nil {
+		govCfg, err := resolveGovernorConfig(req)
+		if err != nil {
+			return res, err
+		}
+		gov = governor.New(govCfg)
+		wallTimeout = govCfg.WallTimeout
+	} else {
+		wallTimeout = gov.WallTimeout()
 	}
-	gov := governor.New(govCfg)
 
 	runCtx := ctx
 	var cancel context.CancelFunc
-	if govCfg.WallTimeout > 0 {
-		runCtx, cancel = context.WithTimeout(ctx, govCfg.WallTimeout)
+	if wallTimeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, wallTimeout)
 		defer cancel()
 	}
 
@@ -510,11 +545,10 @@ func (r *Runner) executeTool(ctx context.Context, toolMap map[string]Tool, tc ll
 }
 
 func (r *Runner) recordStep(ctx context.Context, req RunRequest, step *store.RunStep) {
-	if r.Store == nil || req.RunID == "" {
-		return
-	}
-	if err := r.Store.AppendStep(ctx, step); err != nil && r.Logger != nil {
-		r.Logger.Warn("append step failed", slog.String("run_id", req.RunID), slog.Int("seq", step.Seq), slog.Any("error", err))
+	if r.Store != nil && req.RunID != "" {
+		if err := r.Store.AppendStep(ctx, step); err != nil && r.Logger != nil {
+			r.Logger.Warn("append step failed", slog.String("run_id", req.RunID), slog.Int("seq", step.Seq), slog.Any("error", err))
+		}
 	}
 	r.publishEvent(ctx, req, "run.step", map[string]any{
 		"seq":       step.Seq,
@@ -526,6 +560,15 @@ func (r *Runner) recordStep(ctx context.Context, req RunRequest, step *store.Run
 }
 
 func (r *Runner) publishEvent(ctx context.Context, req RunRequest, eventType string, payload map[string]any) {
+	if r.EventSink != nil {
+		r.EventSink.Emit(ctx, Event{
+			RunID:      req.RunID,
+			PolicyName: req.PolicyName,
+			Type:       eventType,
+			Payload:    payload,
+			Timestamp:  time.Now().UTC(),
+		})
+	}
 	if r.Store == nil || req.RunID == "" {
 		return
 	}

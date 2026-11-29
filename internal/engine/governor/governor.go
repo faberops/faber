@@ -122,6 +122,16 @@ func New(cfg Config) *Governor {
 	}
 }
 
+// WallTimeout returns the configured wall-clock timeout for this governor.
+func (g *Governor) WallTimeout() time.Duration {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cfg.WallTimeout
+}
+
 // CheckBeforeTurn verifies all hard caps before issuing an LLM turn.
 func (g *Governor) CheckBeforeTurn(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {

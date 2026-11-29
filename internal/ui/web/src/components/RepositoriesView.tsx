@@ -157,6 +157,8 @@ export function RepositoriesView({
             const repoSlug = [ef.owner, ef.repo].filter(Boolean).join('/');
             const providerLabel = forgeDisplayName(ef.provider);
             const isGitHubApp = ef.provider === 'github' && Boolean(r.spec.github);
+            const validationProfiles = r.spec.validation?.validationProfiles ?? [];
+            const validationCommands = r.spec.validation?.commands ?? [];
             return (
               <article key={`${r.namespace}/${r.name}`} className="surface-panel stack-md">
                 <div className="spread">
@@ -176,9 +178,9 @@ export function RepositoriesView({
                             href={ef.webUrl}
                             target="_blank"
                             rel="noreferrer"
-                            className="pr-link"
+                            className="pr-link repo-url-link"
                           >
-                            {repoSlug}
+                            <span className="truncate">{ef.webUrl}</span>
                             <IconExternal size={12} className="icon-xs" />
                           </a>
                         ) : (
@@ -238,15 +240,26 @@ export function RepositoriesView({
                         <span>template {r.spec.validation?.sandboxTemplateRef?.name ?? 'none'}</span>
                         <span>timeout {r.spec.validation?.timeout ?? 'default'}</span>
                       </div>
-                      {(r.spec.validation?.commands ?? []).length > 0 ? (
-                        <div className="stack-xs mono body-xs">
-                          {r.spec.validation!.commands!.map((cmd, idx) => (
-                            <div key={idx}>{cmd}</div>
+                      {validationProfiles.length > 0 && (
+                        <div className="row row-snug">
+                          {validationProfiles.map((profile) => (
+                            <span key={profile} className="subtle-tag mono">
+                              {profile}
+                            </span>
                           ))}
                         </div>
-                      ) : (
-                        <span className="meta">No default commands configured</span>
                       )}
+                      {validationCommands.length > 0 ? (
+                        <div className="stack-xs mono body-xs">
+                          {validationCommands.map((cmd, idx) => (
+                            <div key={idx} className="wrap-anywhere">
+                              {cmd}
+                            </div>
+                          ))}
+                        </div>
+                      ) : validationProfiles.length === 0 ? (
+                        <span className="meta">No default commands or profiles configured</span>
+                      ) : null}
                     </dd>
                   </div>
 

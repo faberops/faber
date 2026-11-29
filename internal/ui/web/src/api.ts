@@ -11,6 +11,7 @@ import type {
   RunListResponse,
   TriggerRunRequest,
   TriggerRunResponse,
+  WhoAmIResponse,
 } from './types';
 
 export class APIError extends Error {
@@ -45,6 +46,10 @@ async function fetchJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
 
 export function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
   return fetchJSON<HealthResponse>('/api/v1/health', signal);
+}
+
+export function fetchWhoAmI(signal?: AbortSignal): Promise<WhoAmIResponse> {
+  return fetchJSON<WhoAmIResponse>('/api/v1/whoami', signal);
 }
 
 export function fetchOverview(signal?: AbortSignal): Promise<OverviewStats> {

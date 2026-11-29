@@ -1,0 +1,57 @@
+# Architecture
+
+`faber` (`faber.janpuc.com/v1alpha1`) is a single statically compiled Go Kubernetes operator (`CGO_ENABLED=0`, ~64Mi memory request) that automates GitOps cluster remediation and maintenance without deploying separate UI, webhook, or router pods.
+
+## Core Design Principles
+
+1. **Split Control and Execution Planes**: The operator pod (`faber-controller`) owns secrets, cluster watches, LLM calls, hard diff gates, persistence, and forge PR writes. Untrusted shell commands and manifest validation run inside ephemeral `kubernetes-sigs/agent-sandbox` (`v1beta1`) pods running under `runtimeClassName: gvisor` with zero secrets and zero network egress.
+2. **Engine vs GitOps Domain Split**: The reusable ReAct agent runtime lives under `internal/engine/` and is exposed publicly via `pkg/engine/`. Boundary tests (`internal/engine/boundary_test.go` and `pkg/engine/boundary_test.go`) verify that the engine never imports `internal/gitops`, `api/v1alpha1`, `internal/ui`, or `internal/store`.
+3. **Single Binary, Embedded UI**: The controller embeds the React SPA (`internal/ui/dist/` via `embed.FS`), REST/SSE API, synchronous `/v1/invoke/{policy}`, MCP server (`/mcp`), webhook/CloudEvents receiver (`/webhooks/*`), OpenAPI spec (`/openapi.json`), Prometheus `/metrics`, and OpenTelemetry tracing.
+
+## Component Topology
+
+```mermaid
+flowchart LR
+    Triggers["Triggers: Cron, Webhooks/CloudEvents, K8s Watches, GUI/API/MCP"] --> Reconcilers
+    subgraph Control["Trusted Control Plane (faber-controller)"]
+        Reconcilers["CR Reconcilers (GitOpsRepository, MaintenancePolicy, RemediationRun)"]
+        Engine["Agent Engine (pkg/engine -> internal/engine)"]
+        Gates["Hard Diff Policy Gates + Independent Verifier"]
+        Store["Persistence (SQLite WAL or PostgreSQL HA + LISTEN/NOTIFY)"]
+        UI["Embedded Web GUI + REST/SSE API + /v1/invoke + /mcp + /metrics"]
+        Audit["Immutable JSONL Audit Logger"]
+        Reconcilers --> Engine
+        Engine --> Gates
+        Reconcilers --> Store
+        Reconcilers --> Audit
+        UI --> Store
+        UI --> Audit
+    end
+    subgraph Sandbox["Untrusted Execution Plane (gVisor agent-sandbox)"]
+        SB["Ephemeral SandboxClaim (zero secrets, egress: [], offline kubeconform)"]
+    end
+    Engine -->|"sandboxd HTTP :8080 + gRPC :9090"| SB
+    Gates -->|"Optional WaitingApproval checkpoint"| UI
+    Gates -->|"PR or MR"| Forge["GitHub / GitLab / Forgejo / Gitea"]
+```
+
+## Custom Resources (`faber.janpuc.com/v1alpha1`)
+
+- **`GitOpsRepository`**: Declares the target Git repository, forge provider (`github`, `gitlab`, `forgejo`, `gitea`), credentials secret reference, Layer 1 repository standards, default validation profiles/commands, and repository-wide hard guardrails.
+- **`MaintenancePolicy`**: Declares triggers (Cron, Webhook/CloudEvents, Kubernetes watches with CEL filters), watch storm guards (`settleWindow`, `maxQueuedRuns`), LLM endpoints (`openai` or `anthropic` protocol), hard execution budgets (`maxSteps`, input/output tokens, USD cost, wall timeout), read-only Kubernetes and HTTP MCP tools, Tier 1 sandbox configuration, diff policy, optional independent verifier, notification sinks, and PR routing rules (including optional `requireApproval`).
+- **`RemediationRun`**: Immutable audit record for one execution with phases `Pending`, `Settling`, `Running`, `Verifying`, `WaitingApproval`, `Succeeded`, `Failed`, `Skipped`, and `Cancelled`. Large outputs over 64 KiB are automatically compacted off etcd into the backing store so `RemediationRun.status` stays strictly under 64 KiB.
+
+## Execution Tiers
+
+- **Tier 0 (Read-Only Investigation and Triage)**: Uses the LLM client (with deterministic prompt prefix caching and 429/5xx model fallback), external `Governor` hard caps, strict JSON Schema input/output validation with single-turn repair, read-only Kubernetes tools (which unconditionally refuse `Secret` access), and allowlisted Streamable HTTP MCP tools. No sandbox is provisioned.
+- **Tier 1 (Isolated Code Edit and Validation)**: Before the ReAct loop starts, the operator downloads a repository archive from the configured forge, prepares an offline baseline + recent commit history bundle, creates a `v1beta1` `SandboxClaim`, connects directly to `sandboxd` over `ConnectivityInClusterService` (HTTP `:8080` + gRPC `:9090`, no `sandbox-router` pod), and injects the archive into `/workspace`. Inside `BeforeSandboxClose`, the operator runs configured offline validation profiles and commands, extracts the unified diff and changed file set, tears down the sandbox, runs hard operator-side diff gates and an optional independent verifier turn, and then either pauses in `WaitingApproval` or opens/updates a PR or MR.
+
+## Three-Layer Context Model
+
+1. **Layer 1 (Pinned Standards)**: ~1 to 2 KiB of curated repository conventions declared on `GitOpsRepository.spec.context` (`inline` or `configMapRef`) and pinned in the cached prompt prefix.
+2. **Layer 2 (Local History and Comments)**: Inline `# Note:` comments in repository files plus recent commit rationale replayed into the offline git repository inside `/workspace` so `git log -n 10 -- <path>` works with zero network egress.
+3. **Layer 3 (Target-Scoped Past Runs)**: Recent outcomes and operator approval/rejection lessons queried from `internal/store` for the target path or dedupe key. Agents may propose durable rule updates via `suggestedRule` in PR descriptions, never via silent self-mutation.
+
+## Public `pkg/engine` Go SDK
+
+External Go applications can embed `faber`'s bounded agent runtime directly without Kubernetes or GitOps dependencies by importing `github.com/janpuc/faber/pkg/engine`. The package exports `Runner`, `RunRequest`, `RunResult`, `Event`, `EventSink`, `LLMClient`, `OpenAIClient`, `AnthropicClient`, `Governor`, `Tool`, `MCPClient`, `Sandbox`, and `StrictSchema`.
