@@ -288,6 +288,7 @@ func TestFluxFailureFixerCELRejectsTransientCascadeReasons(t *testing.T) {
 				"DependencyNotReady",
 				"Progressing",
 				"ProgressingWithRetry",
+				"SourceNotReady",
 				"WaitingForRevision",
 			}
 			for _, reason := range rejectedReasons {
