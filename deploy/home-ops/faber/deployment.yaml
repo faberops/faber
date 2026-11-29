@@ -46,7 +46,7 @@ spec:
       containers:
         - name: controller
           # Replace tag with the published GHCR digest or release tag before reconciling.
-          image: ghcr.io/janpuc/faber-controller:v1.0.5
+          image: ghcr.io/janpuc/faber-controller:v1.0.6
           imagePullPolicy: IfNotPresent
           args:
             - --api-bind-address=:8080
