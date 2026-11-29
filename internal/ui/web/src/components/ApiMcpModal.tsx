@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { useDialogA11y } from '../hooks/useDialogA11y';
 import type { PolicyView } from '../types';
 import { CopyButton } from './Badges';
 import { IconClose, IconExternal } from './Icons';
@@ -15,28 +16,15 @@ export function ApiMcpModal({
   onCopied: (label: string) => void;
 }) {
   const [selectedPolicyName, setSelectedPolicyName] = useState('');
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  useEffect(() => {
-    if (!open) return undefined;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-
-    const focusTimer = window.setTimeout(() => {
-      closeBtnRef.current?.focus();
-    }, 10);
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-
-    return () => {
-      window.clearTimeout(focusTimer);
-      window.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [open, onClose]);
+  useDialogA11y({
+    open,
+    dialogRef,
+    initialFocusRef: closeBtnRef,
+    onClose,
+  });
 
   const origin =
     typeof window !== 'undefined' &&
@@ -91,10 +79,12 @@ export function ApiMcpModal({
   return (
     <div className="modal-backdrop" role="presentation" onClick={onClose}>
       <div
+        ref={dialogRef}
         className="modal-dialog modal-dialog-wide"
         role="dialog"
         aria-modal="true"
         aria-labelledby="api-mcp-modal-title"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
@@ -123,7 +113,7 @@ export function ApiMcpModal({
                 <a
                   href="/openapi.json"
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="pr-link mono body-xs"
                 >
                   /openapi.json

@@ -5,8 +5,10 @@ import {
   formatPct,
   formatRelativeTime,
   formatTierLabel,
+  formatTimestamp,
   formatTriggerSource,
   formatUSD,
+  isPlainLeftClick,
   summarizeRunOutcome,
 } from '../api';
 import type { OverviewStats, PolicySummary, Run } from '../types';
@@ -19,6 +21,7 @@ export function OverviewView({
   loading,
   refreshing,
   error,
+  onRefresh,
   onSelectRun,
   onFilterPolicy,
   onTriggerPolicy,
@@ -30,6 +33,7 @@ export function OverviewView({
   loading: boolean;
   refreshing: boolean;
   error: string | null;
+  onRefresh: () => void;
   onSelectRun: (runId: string) => void;
   onFilterPolicy: (policyName: string) => void;
   onTriggerPolicy: (policyName: string) => void;
@@ -43,9 +47,16 @@ export function OverviewView({
   if (error && !overview) {
     return (
       <div className="page-stack">
-        <div className="callout callout-error">
-          <strong>Overview unavailable</strong>
-          <p className="body-sm">{error}</p>
+        <div className="callout callout-error" role="alert">
+          <div className="spread">
+            <div className="stack-xs">
+              <strong>Overview unavailable</strong>
+              <p className="body-sm">{error}</p>
+            </div>
+            <button type="button" className="btn sm" onClick={onRefresh}>
+              Retry
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -75,23 +86,30 @@ export function OverviewView({
       : p.suspended
         ? 'Suspended'
         : p.lastPhase || 'Idle';
+    const policyRunsHref = `/runs?policy=${encodeURIComponent(p.policyName)}`;
     return (
       <li key={p.policyName} className="ruled-row policy-summary-row">
-        <button
-          type="button"
+        <a
+          href={policyRunsHref}
           className="policy-summary-link"
-          onClick={() => onFilterPolicy(p.policyName)}
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              onFilterPolicy(p.policyName);
+            }
+          }}
         >
           <StatusDot tone={dotTone} title={dotTitle} />
           <span className="policy-summary-name">
             <span className="row row-snug">
-              <span className="label-strong">{p.policyName}</span>
+              <span className="label-strong wrap-anywhere">{p.policyName}</span>
               {p.suspended && !retired && <span className="subtle-tag">Suspended</span>}
               {retired && <span className="subtle-tag">Retired</span>}
             </span>
-            <span className="meta">{p.repoName || 'Unassigned repository'}</span>
+            <span className="meta truncate">{p.repoName || 'Unassigned repository'}</span>
           </span>
-        </button>
+          <span className="sr-only"> ({dotTitle})</span>
+        </a>
 
         <div className="policy-summary-metrics meta mono">
           <span>{p.runs30d} runs</span>
@@ -116,13 +134,18 @@ export function OverviewView({
 
         <div className="policy-summary-action">
           {retired ? (
-            <button
-              type="button"
+            <a
+              href={policyRunsHref}
               className="btn quiet sm"
-              onClick={() => onFilterPolicy(p.policyName)}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onFilterPolicy(p.policyName);
+                }
+              }}
             >
               History
-            </button>
+            </a>
           ) : (
             <button
               type="button"
@@ -143,15 +166,24 @@ export function OverviewView({
         <div className="stack-xs">
           <div className="row">
             <h1>Overview</h1>
-            {refreshing && <span className="meta">Syncing</span>}
+            {refreshing && (
+              <span className="meta" role="status" aria-live="polite">
+                Syncing
+              </span>
+            )}
           </div>
           <p className="page-sub">Fleet activity, policy health, and 30-day spend.</p>
         </div>
       </header>
 
       {error && (
-        <div className="callout callout-error">
-          <span className="body-sm">Refresh warning: {error}</span>
+        <div className="callout callout-error" role="alert">
+          <div className="spread">
+            <span className="body-sm">Refresh warning: {error}</span>
+            <button type="button" className="btn sm" onClick={onRefresh}>
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
@@ -234,9 +266,18 @@ export function OverviewView({
       <section className="surface-panel">
         <div className="panel-head">
           <h2>Recent activity</h2>
-          <button type="button" className="btn quiet sm" onClick={onNavigateRuns}>
+          <a
+            href="/runs"
+            className="btn quiet sm"
+            onClick={(e) => {
+              if (isPlainLeftClick(e)) {
+                e.preventDefault();
+                onNavigateRuns();
+              }
+            }}
+          >
             All runs
-          </button>
+          </a>
         </div>
 
         {recentRuns.length === 0 ? (
@@ -249,19 +290,29 @@ export function OverviewView({
               const outcome = summarizeRunOutcome(run);
               const prRole = prRoles.get(run.id);
               const shortSha = run.prCommitSha ? run.prCommitSha.slice(0, 7) : '';
+              const runHref = `/runs/${encodeURIComponent(run.id)}`;
               return (
                 <li key={run.id} className="ruled-row-wrap">
-                  <button
-                    type="button"
+                  <a
+                    href={runHref}
                     className="ruled-row-btn activity-row"
-                    onClick={() => onSelectRun(run.id)}
+                    onClick={(e) => {
+                      if (isPlainLeftClick(e)) {
+                        e.preventDefault();
+                        onSelectRun(run.id);
+                      }
+                    }}
                   >
-                    <span className="activity-time mono meta">
+                    <time
+                      dateTime={run.startedAt}
+                      title={formatTimestamp(run.startedAt)}
+                      className="activity-time mono meta"
+                    >
                       {formatRelativeTime(run.startedAt)}
-                    </span>
+                    </time>
                     <span className="activity-main">
                       <span className="activity-title">
-                        <span className="mono">{run.name}</span>
+                        <span className="mono wrap-anywhere">{run.name}</span>
                         {run.dryRun && <span className="subtle-tag">Dry run</span>}
                         {prRole && (
                           <span
@@ -289,7 +340,9 @@ export function OverviewView({
                             {prRole && shortSha ? ` (${shortSha})` : ''}
                           </span>
                         ) : null}
-                        {run.dedupeKey ? <span className="mono">{run.dedupeKey}</span> : null}
+                        {run.dedupeKey ? (
+                          <span className="mono truncate">{run.dedupeKey}</span>
+                        ) : null}
                       </span>
                       {outcome && (
                         <span
@@ -303,7 +356,7 @@ export function OverviewView({
                     <span className="activity-end">
                       <PhaseStatus phase={run.phase} />
                     </span>
-                  </button>
+                  </a>
                 </li>
               );
             })}
@@ -317,9 +370,18 @@ export function OverviewView({
             <h2>Policies</h2>
             <span className="meta mono">{activePolicies.length}</span>
           </div>
-          <button type="button" className="btn quiet sm" onClick={onNavigatePolicies}>
+          <a
+            href="/policies"
+            className="btn quiet sm"
+            onClick={(e) => {
+              if (isPlainLeftClick(e)) {
+                e.preventDefault();
+                onNavigatePolicies();
+              }
+            }}
+          >
             Configure
-          </button>
+          </a>
         </div>
 
         {!stats || (activePolicies.length === 0 && retiredPolicies.length === 0) ? (

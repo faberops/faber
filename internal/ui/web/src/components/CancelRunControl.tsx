@@ -1,4 +1,4 @@
-import { useState, type MouseEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { isActivePhase } from '../api';
 
 export function CancelRunControl({
@@ -12,6 +12,18 @@ export function CancelRunControl({
 }) {
   const [confirming, setConfirming] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const keepBtnRef = useRef<HTMLButtonElement | null>(null);
+  const shouldRestoreFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (confirming) {
+      keepBtnRef.current?.focus();
+    } else if (shouldRestoreFocusRef.current) {
+      shouldRestoreFocusRef.current = false;
+      cancelBtnRef.current?.focus();
+    }
+  }, [confirming]);
 
   if (!isActivePhase(phase)) {
     return null;
@@ -19,6 +31,15 @@ export function CancelRunControl({
 
   const stop = (e: MouseEvent) => {
     e.stopPropagation();
+  };
+
+  const handleGroupKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && !submitting) {
+      e.preventDefault();
+      e.stopPropagation();
+      shouldRestoreFocusRef.current = true;
+      setConfirming(false);
+    }
   };
 
   const handleConfirm = async (e: MouseEvent) => {
@@ -35,7 +56,13 @@ export function CancelRunControl({
 
   if (confirming) {
     return (
-      <span className="cancel-confirm-group" onClick={stop}>
+      <span
+        className="cancel-confirm-group"
+        role="group"
+        aria-label={`Confirm cancel run ${runId}`}
+        onClick={stop}
+        onKeyDown={handleGroupKeyDown}
+      >
         <button
           type="button"
           className="btn danger sm"
@@ -45,11 +72,13 @@ export function CancelRunControl({
           {submitting ? 'Cancelling' : 'Confirm cancel'}
         </button>
         <button
+          ref={keepBtnRef}
           type="button"
           className="btn quiet sm"
           disabled={submitting}
           onClick={(e) => {
             e.stopPropagation();
+            shouldRestoreFocusRef.current = true;
             setConfirming(false);
           }}
         >
@@ -61,8 +90,10 @@ export function CancelRunControl({
 
   return (
     <button
+      ref={cancelBtnRef}
       type="button"
       className="btn danger-quiet sm"
+      aria-label={`Cancel run ${runId}`}
       onClick={(e) => {
         e.stopPropagation();
         setConfirming(true);

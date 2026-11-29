@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   approveRun,
+  buildRunsPath,
   cancelRun,
   fetchHealth,
   fetchOverview,
@@ -9,6 +10,8 @@ import {
   fetchRunDetail,
   fetchRuns,
   fetchWhoAmI,
+  isAbortError,
+  isPlainLeftClick,
   rejectRun,
   type RunQuery,
 } from './api';
@@ -123,8 +126,23 @@ export function App() {
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeqRef = useRef(0);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+
+  const overviewSeqRef = useRef(0);
+  const overviewAbortRef = useRef<AbortController | null>(null);
+  const runsSeqRef = useRef(0);
+  const runsAbortRef = useRef<AbortController | null>(null);
+  const detailSeqRef = useRef(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const crSeqRef = useRef(0);
+  const crAbortRef = useRef<AbortController | null>(null);
 
   const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
@@ -133,12 +151,27 @@ export function App() {
       toastSeqRef.current += 1;
       const id = `toast-${toastSeqRef.current}`;
       setToasts((prev) => [...prev.slice(-3), { id, tone, title, detail }]);
-      window.setTimeout(() => {
+      const timer = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, 4500);
+      toastTimersRef.current.set(id, timer);
     },
     [],
   );
+
+  useEffect(() => {
+    return () => {
+      for (const timer of toastTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      toastTimersRef.current.clear();
+      overviewAbortRef.current?.abort();
+      runsAbortRef.current?.abort();
+      detailAbortRef.current?.abort();
+      crAbortRef.current?.abort();
+    };
+  }, []);
 
   const handleCopied = useCallback(
     (label: string) => {
@@ -164,6 +197,31 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    let title = 'faber';
+    if (route.view === 'overview') {
+      title = 'Overview · faber';
+    } else if (route.view === 'runs') {
+      title = runFilter.policy ? `Runs (${runFilter.policy}) · faber` : 'Runs · faber';
+    } else if (route.view === 'run-detail') {
+      const label = runDetail?.run.id === route.runId ? runDetail.run.name : route.runId;
+      title = `${label} · Runs · faber`;
+    } else if (route.view === 'policies') {
+      title = 'Policies · faber';
+    } else if (route.view === 'repositories') {
+      title = 'Repositories · faber';
+    }
+    document.title = title;
+  }, [route, runDetail, runFilter.policy]);
+
+  const handleChangeRunFilter = useCallback((next: RunQuery) => {
+    setRunFilter(next);
+    const nextPath = buildRunsPath(next);
+    if (window.location.pathname + window.location.search !== nextPath) {
+      window.history.replaceState(null, '', nextPath);
+    }
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     fetchHealth(controller.signal)
       .then(setHealth)
@@ -179,6 +237,11 @@ export function App() {
   }, []);
 
   const loadOverview = useCallback(async (background = false) => {
+    overviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    overviewAbortRef.current = controller;
+    const seq = ++overviewSeqRef.current;
+
     if (background) {
       setOverviewRefreshing(true);
     } else {
@@ -186,18 +249,30 @@ export function App() {
     }
     setOverviewError(null);
     try {
-      const [stats, recent] = await Promise.all([fetchOverview(), fetchRuns({ limit: 12 })]);
+      const [stats, recent] = await Promise.all([
+        fetchOverview(controller.signal),
+        fetchRuns({ limit: 12 }, controller.signal),
+      ]);
+      if (seq !== overviewSeqRef.current || controller.signal.aborted) return;
       setOverview(stats);
       setRecentRuns(recent.items);
     } catch (err) {
+      if (seq !== overviewSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
       setOverviewError(err instanceof Error ? err.message : 'Failed to load overview');
     } finally {
-      setOverviewLoading(false);
-      setOverviewRefreshing(false);
+      if (seq === overviewSeqRef.current) {
+        setOverviewLoading(false);
+        setOverviewRefreshing(false);
+      }
     }
   }, []);
 
   const loadRuns = useCallback(async (q: RunQuery, background = false) => {
+    runsAbortRef.current?.abort();
+    const controller = new AbortController();
+    runsAbortRef.current = controller;
+    const seq = ++runsSeqRef.current;
+
     if (background) {
       setRunsRefreshing(true);
     } else {
@@ -205,17 +280,26 @@ export function App() {
     }
     setRunsError(null);
     try {
-      const res = await fetchRuns({ ...q, limit: 100 });
+      const res = await fetchRuns({ ...q, limit: 100 }, controller.signal);
+      if (seq !== runsSeqRef.current || controller.signal.aborted) return;
       setRuns(res.items);
     } catch (err) {
+      if (seq !== runsSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
       setRunsError(err instanceof Error ? err.message : 'Failed to load runs');
     } finally {
-      setRunsLoading(false);
-      setRunsRefreshing(false);
+      if (seq === runsSeqRef.current) {
+        setRunsLoading(false);
+        setRunsRefreshing(false);
+      }
     }
   }, []);
 
   const loadDetail = useCallback(async (runId: string, background = false) => {
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+    const seq = ++detailSeqRef.current;
+
     if (background) {
       setDetailRefreshing(true);
     } else {
@@ -223,17 +307,26 @@ export function App() {
     }
     setDetailError(null);
     try {
-      const res = await fetchRunDetail(runId);
+      const res = await fetchRunDetail(runId, controller.signal);
+      if (seq !== detailSeqRef.current || controller.signal.aborted) return;
       setRunDetail(res);
     } catch (err) {
+      if (seq !== detailSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
       setDetailError(err instanceof Error ? err.message : 'Failed to load run detail');
     } finally {
-      setDetailLoading(false);
-      setDetailRefreshing(false);
+      if (seq === detailSeqRef.current) {
+        setDetailLoading(false);
+        setDetailRefreshing(false);
+      }
     }
   }, []);
 
   const loadPoliciesAndRepos = useCallback(async (background = false) => {
+    crAbortRef.current?.abort();
+    const controller = new AbortController();
+    crAbortRef.current = controller;
+    const seq = ++crSeqRef.current;
+
     if (background) {
       setCrRefreshing(true);
     } else {
@@ -241,26 +334,36 @@ export function App() {
     }
     setCrError(null);
     try {
-      const [polRes, repoRes] = await Promise.all([fetchPolicies(), fetchRepositories()]);
+      const [polRes, repoRes] = await Promise.all([
+        fetchPolicies(undefined, controller.signal),
+        fetchRepositories(undefined, controller.signal),
+      ]);
+      if (seq !== crSeqRef.current || controller.signal.aborted) return;
       setPolicies(polRes.items);
       setRepositories(repoRes.items);
     } catch (err) {
+      if (seq !== crSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
       setCrError(err instanceof Error ? err.message : 'Failed to load cluster CRs');
     } finally {
-      setCrLoading(false);
-      setCrRefreshing(false);
+      if (seq === crSeqRef.current) {
+        setCrLoading(false);
+        setCrRefreshing(false);
+      }
     }
   }, []);
 
   // Keep left rail policy summaries hydrated even when landing on another route.
   useEffect(() => {
     if (!overview && route.view !== 'overview') {
-      fetchOverview()
+      const controller = new AbortController();
+      fetchOverview(controller.signal)
         .then(setOverview)
         .catch(() => {
           // non-fatal rail hydration
         });
+      return () => controller.abort();
     }
+    return undefined;
   }, [overview, route.view]);
 
   useEffect(() => {
@@ -282,6 +385,14 @@ export function App() {
   }, [route, runFilter]);
 
   const refreshTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleSSEEvent = useCallback(
     (ev: RunEvent) => {
@@ -468,12 +579,26 @@ export function App() {
         : 'SSE connecting';
 
   const activeRunsCount = overview?.activeRuns ?? 0;
+  const runsBackHref = buildRunsPath(runFilter);
 
   return (
     <div className="app-shell">
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
+
       <header className="band">
         <div className="band-left">
-          <button type="button" className="brand" onClick={() => navigate('/')}>
+          <a
+            href="/"
+            className="brand"
+            onClick={(e) => {
+              if (isPlainLeftClick(e)) {
+                e.preventDefault();
+                navigate('/');
+              }
+            }}
+          >
             <span className="mark" aria-hidden="true">
               <svg width="22" height="22" viewBox="0 0 32 32" fill="none">
                 <rect width="32" height="32" rx="7" fill="#2563EB" />
@@ -483,7 +608,7 @@ export function App() {
               </svg>
             </span>
             <span>faber</span>
-          </button>
+          </a>
           {versionText && <span className="band-version mono meta">{versionText}</span>}
         </div>
 
@@ -522,28 +647,36 @@ export function App() {
       </header>
 
       <div className="shell-body">
-        <aside className="rail" aria-label="Primary navigation">
-          <nav>
-            <button
-              type="button"
+        <aside className="rail" aria-label="Workspace sidebar">
+          <nav aria-label="Primary navigation">
+            <a
+              href="/"
               className="navitem"
               aria-current={route.view === 'overview' ? 'page' : undefined}
-              onClick={() => navigate('/')}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  navigate('/');
+                }
+              }}
             >
               <span className="navitem-label">
                 <IconOverview size={15} />
                 <span>Overview</span>
               </span>
-            </button>
-            <button
-              type="button"
+            </a>
+            <a
+              href="/runs"
               className="navitem"
               aria-current={
                 route.view === 'runs' || route.view === 'run-detail' ? 'page' : undefined
               }
-              onClick={() => {
-                setRunFilter({});
-                navigate('/runs');
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  setRunFilter({});
+                  navigate('/runs');
+                }
               }}
             >
               <span className="navitem-label">
@@ -551,29 +684,39 @@ export function App() {
                 <span>Runs</span>
               </span>
               {activeRunsCount > 0 && <span className="count">{activeRunsCount}</span>}
-            </button>
-            <button
-              type="button"
+            </a>
+            <a
+              href="/policies"
               className="navitem"
               aria-current={route.view === 'policies' ? 'page' : undefined}
-              onClick={() => navigate('/policies')}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  navigate('/policies');
+                }
+              }}
             >
               <span className="navitem-label">
                 <IconPolicies size={15} />
                 <span>Policies</span>
               </span>
-            </button>
-            <button
-              type="button"
+            </a>
+            <a
+              href="/repositories"
               className="navitem"
               aria-current={route.view === 'repositories' ? 'page' : undefined}
-              onClick={() => navigate('/repositories')}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  navigate('/repositories');
+                }
+              }}
             >
               <span className="navitem-label">
                 <IconRepos size={15} />
                 <span>Repositories</span>
               </span>
-            </button>
+            </a>
           </nav>
 
           {railPolicies.length > 0 && (
@@ -582,17 +725,23 @@ export function App() {
               {railPolicies.map((pol) => {
                 const isSelected = route.view === 'runs' && runFilter.policy === pol.name;
                 return (
-                  <button
+                  <a
                     key={pol.name}
-                    type="button"
+                    href={`/runs?policy=${encodeURIComponent(pol.name)}`}
                     className="navitem"
-                    aria-pressed={isSelected || undefined}
-                    onClick={() => filterByPolicy(pol.name)}
+                    aria-current={isSelected ? 'page' : undefined}
+                    onClick={(e) => {
+                      if (isPlainLeftClick(e)) {
+                        e.preventDefault();
+                        filterByPolicy(pol.name);
+                      }
+                    }}
                     title={`${pol.name} (${pol.title})`}
                   >
                     <span className="truncate">{pol.name}</span>
                     <StatusDot tone={pol.tone} />
-                  </button>
+                    <span className="sr-only"> ({pol.title})</span>
+                  </a>
                 );
               })}
             </section>
@@ -611,6 +760,8 @@ export function App() {
         </aside>
 
         <main
+          id="main-content"
+          tabIndex={-1}
           className={`main-pane ${
             route.view === 'run-detail' || route.view === 'runs' ? 'main-pane-wide' : ''
           }`}
@@ -623,6 +774,7 @@ export function App() {
                 loading={overviewLoading}
                 refreshing={overviewRefreshing}
                 error={overviewError}
+                onRefresh={() => void loadOverview(overview !== null)}
                 onSelectRun={openRunDetail}
                 onFilterPolicy={filterByPolicy}
                 onTriggerPolicy={(policyName) => openTriggerModal({ policyName, dryRun: true })}
@@ -644,10 +796,9 @@ export function App() {
                 error={runsError}
                 autoRefresh={autoRefresh}
                 onToggleAutoRefresh={() => setAutoRefresh((v) => !v)}
-                onChangeFilter={setRunFilter}
+                onChangeFilter={handleChangeRunFilter}
                 onResetFilter={() => {
-                  setRunFilter({});
-                  navigate('/runs');
+                  handleChangeRunFilter({});
                 }}
                 onRefresh={() => void loadRuns(runFilter, runs.length > 0)}
                 onSelectRun={openRunDetail}
@@ -661,7 +812,8 @@ export function App() {
                 loading={detailLoading}
                 refreshing={detailRefreshing}
                 error={detailError}
-                onBack={() => navigate('/runs')}
+                backHref={runsBackHref}
+                onBack={() => navigate(runsBackHref)}
                 onRefresh={() => void loadDetail(route.runId, runDetail !== null)}
                 onCancelRun={handleCancelRun}
                 onApproveRun={handleApproveRun}
@@ -705,51 +857,71 @@ export function App() {
 
       {/* Mobile bottom tab bar */}
       <nav className="phone-nav" aria-label="Mobile navigation">
-        <button
-          type="button"
+        <a
+          href="/"
           className="phone-nav-item"
           aria-current={route.view === 'overview' ? 'page' : undefined}
-          onClick={() => navigate('/')}
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              navigate('/');
+            }
+          }}
         >
           <IconOverview size={18} />
           <span>Overview</span>
-        </button>
-        <button
-          type="button"
+        </a>
+        <a
+          href="/runs"
           className="phone-nav-item"
           aria-current={route.view === 'runs' || route.view === 'run-detail' ? 'page' : undefined}
-          onClick={() => {
-            setRunFilter({});
-            navigate('/runs');
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              setRunFilter({});
+              navigate('/runs');
+            }
           }}
         >
           <IconRuns size={18} />
           <span>Runs</span>
-        </button>
-        <button
-          type="button"
+        </a>
+        <a
+          href="/policies"
           className="phone-nav-item"
           aria-current={route.view === 'policies' ? 'page' : undefined}
-          onClick={() => navigate('/policies')}
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              navigate('/policies');
+            }
+          }}
         >
           <IconPolicies size={18} />
           <span>Policies</span>
-        </button>
-        <button
-          type="button"
+        </a>
+        <a
+          href="/repositories"
           className="phone-nav-item"
           aria-current={route.view === 'repositories' ? 'page' : undefined}
-          onClick={() => navigate('/repositories')}
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              navigate('/repositories');
+            }
+          }}
         >
           <IconRepos size={18} />
           <span>Repos</span>
-        </button>
+        </a>
       </nav>
 
       <TriggerRunModal
         open={triggerModal.open}
         policies={policies}
         policiesLoading={crLoading}
+        policiesError={crError}
+        onRetryPolicies={() => void loadPoliciesAndRepos(false)}
         initialPolicyName={triggerModal.policyName}
         initialNamespace={triggerModal.namespace}
         initialDryRun={triggerModal.dryRun}

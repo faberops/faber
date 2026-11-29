@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   computeCachePct,
   fetchArtifactText,
@@ -10,6 +10,8 @@ import {
   formatTimestamp,
   formatTriggerSource,
   formatUSD,
+  isAbortError,
+  isPlainLeftClick,
   parseRunOutputSummary,
   prettyJSON,
 } from '../api';
@@ -63,6 +65,7 @@ export function RunDetailView({
   loading,
   refreshing,
   error,
+  backHref = '/runs',
   onBack,
   onRefresh,
   onCancelRun,
@@ -74,6 +77,7 @@ export function RunDetailView({
   loading: boolean;
   refreshing: boolean;
   error: string | null;
+  backHref?: string;
   onBack: () => void;
   onRefresh: () => void;
   onCancelRun: (runId: string) => Promise<void>;
@@ -91,6 +95,29 @@ export function RunDetailView({
   const [approvalSubmitting, setApprovalSubmitting] = useState<'approve' | 'reject' | null>(null);
   const initializedRunRef = useRef<string>('');
   const fetchedArtifactsRef = useRef<Set<string>>(new Set());
+  const artifactControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const mobileTabRefs = useRef<Record<MobileTab, HTMLButtonElement | null>>({
+    timeline: null,
+    diff: null,
+    validation: null,
+    io: null,
+  });
+  const inspectorTabRefs = useRef<Record<InspectorTab, HTMLButtonElement | null>>({
+    diff: null,
+    validation: null,
+    io: null,
+  });
+
+  const abortAllArtifacts = useCallback(() => {
+    for (const ctrl of artifactControllersRef.current.values()) {
+      ctrl.abort();
+    }
+    artifactControllersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    return () => abortAllArtifacts();
+  }, [abortAllArtifacts]);
 
   const diffArtifacts = useMemo(
     () => (detail?.artifacts ?? []).filter((a) => a.kind === 'git_diff'),
@@ -101,27 +128,36 @@ export function RunDetailView({
     [detail?.artifacts],
   );
 
-  const loadArtifact = useCallback(async (artifactId: string) => {
+  const loadArtifact = useCallback(async (artifactId: string, force = false) => {
     if (!artifactId) return;
-    if (fetchedArtifactsRef.current.has(artifactId)) return;
+    if (!force && fetchedArtifactsRef.current.has(artifactId)) return;
+    artifactControllersRef.current.get(artifactId)?.abort();
+    const controller = new AbortController();
+    artifactControllersRef.current.set(artifactId, controller);
     fetchedArtifactsRef.current.add(artifactId);
     setArtifactsCache((prev) => ({
       ...prev,
       [artifactId]: { loading: true },
     }));
     try {
-      const res = await fetchArtifactText(artifactId);
+      const res = await fetchArtifactText(artifactId, controller.signal);
+      if (controller.signal.aborted) return;
       setArtifactsCache((prev) => ({
         ...prev,
         [artifactId]: { loading: false, text: res.text, contentType: res.contentType },
       }));
     } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) return;
       fetchedArtifactsRef.current.delete(artifactId);
       const msg = err instanceof Error ? err.message : 'Failed to fetch artifact';
       setArtifactsCache((prev) => ({
         ...prev,
         [artifactId]: { loading: false, error: msg },
       }));
+    } finally {
+      if (artifactControllersRef.current.get(artifactId) === controller) {
+        artifactControllersRef.current.delete(artifactId);
+      }
     }
   }, []);
 
@@ -130,6 +166,9 @@ export function RunDetailView({
     const runId = detail?.run.id ?? '';
     if (!runId || initializedRunRef.current === runId) return;
     initializedRunRef.current = runId;
+    abortAllArtifacts();
+    fetchedArtifactsRef.current.clear();
+    setArtifactsCache({});
     setInspectedArtifactId('');
     setApprovalComment('');
     setApprovalSubmitting(null);
@@ -145,7 +184,7 @@ export function RunDetailView({
       setInspectorTab('io');
     }
     setMobileTab('timeline');
-  }, [detail?.run.id, diffArtifacts, validationArtifacts]);
+  }, [detail?.run.id, diffArtifacts, validationArtifacts, abortAllArtifacts]);
 
   useEffect(() => {
     if (diffArtifacts.length > 0 && !activeDiffId) {
@@ -184,6 +223,38 @@ export function RunDetailView({
     }
   };
 
+  const handleMobileTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, current: MobileTab) => {
+    const order: MobileTab[] = ['timeline', 'diff', 'validation', 'io'];
+    const idx = order.indexOf(current);
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + order.length) % order.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = order.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const next = order[nextIdx];
+      selectMobileTab(next);
+      mobileTabRefs.current[next]?.focus();
+    }
+  };
+
+  const handleInspectorTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, current: InspectorTab) => {
+    const order: InspectorTab[] = ['diff', 'validation', 'io'];
+    const idx = order.indexOf(current);
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + order.length) % order.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = order.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const next = order[nextIdx];
+      selectInspectorTab(next);
+      inspectorTabRefs.current[next]?.focus();
+    }
+  };
+
   if (loading && !detail) {
     return <RunDetailSkeleton />;
   }
@@ -192,14 +263,30 @@ export function RunDetailView({
     return (
       <div className="page-stack">
         <div>
-          <button type="button" className="btn quiet sm" onClick={onBack}>
+          <a
+            href={backHref}
+            className="btn quiet sm"
+            onClick={(e) => {
+              if (isPlainLeftClick(e)) {
+                e.preventDefault();
+                onBack();
+              }
+            }}
+          >
             <IconChevronLeft size={14} className="icon-sm" />
             <span>Back to runs</span>
-          </button>
+          </a>
         </div>
-        <div className="callout callout-error">
-          <strong>Failed to load run</strong>
-          <p className="body-sm">{error}</p>
+        <div className="callout callout-error" role="alert">
+          <div className="spread">
+            <div className="stack-xs">
+              <strong>Failed to load run</strong>
+              <p className="body-sm">{error}</p>
+            </div>
+            <button type="button" className="btn sm" onClick={onRefresh}>
+              Retry
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -234,14 +321,32 @@ export function RunDetailView({
   return (
     <div className="page-stack detail-page">
       <div className="spread">
-        <button type="button" className="btn quiet sm bleed-l" onClick={onBack}>
+        <a
+          href={backHref}
+          className="btn quiet sm bleed-l"
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              onBack();
+            }
+          }}
+        >
           <IconChevronLeft size={14} className="icon-sm" />
           <span>Back to runs</span>
-        </button>
+        </a>
         <div className="row">
-          {refreshing && <span className="meta">Syncing</span>}
+          {refreshing && (
+            <span className="meta" role="status" aria-live="polite">
+              Syncing
+            </span>
+          )}
           <CancelRunControl runId={run.id} phase={run.phase} onCancel={onCancelRun} />
-          <button type="button" className="btn quiet sm" onClick={onRefresh}>
+          <button
+            type="button"
+            className="btn quiet sm"
+            onClick={onRefresh}
+            disabled={refreshing}
+          >
             <IconRefresh size={13} className="icon-sm" />
             <span>Refresh</span>
           </button>
@@ -249,8 +354,13 @@ export function RunDetailView({
       </div>
 
       {error && (
-        <div className="callout callout-error">
-          <span className="body-sm">Refresh warning: {error}</span>
+        <div className="callout callout-error" role="alert">
+          <div className="spread">
+            <span className="body-sm">Refresh warning: {error}</span>
+            <button type="button" className="btn sm" onClick={onRefresh}>
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
@@ -278,9 +388,9 @@ export function RunDetailView({
                   {formatTriggerSource(run.triggerSource)}
                 </span>
               )}
-              {run.dedupeKey && <span className="mono">key {run.dedupeKey}</span>}
+              {run.dedupeKey && <span className="mono wrap-anywhere">key {run.dedupeKey}</span>}
               <span className="inline-copy-pair mono">
-                <span>{run.id}</span>
+                <span className="wrap-anywhere">{run.id}</span>
                 <CopyButton text={run.id} label="Copy run ID" iconOnly onCopied={onCopied} />
               </span>
             </div>
@@ -288,17 +398,19 @@ export function RunDetailView({
 
           {(run.prNumber || run.prUrl || run.prBranch || run.prCommitSha) && (
             <div className="detail-pr-meta">
-              <div className="row row-snug">
-                <PRMeta
-                  prNumber={run.prNumber}
-                  prUrl={run.prUrl}
-                  prState={run.prState}
-                  prVerified={run.prVerified}
-                />
-                {run.prUrl && (
-                  <CopyButton text={run.prUrl} label="Copy PR URL" iconOnly onCopied={onCopied} />
-                )}
-              </div>
+              {(run.prNumber || run.prUrl || run.prState) && (
+                <div className="row row-snug">
+                  <PRMeta
+                    prNumber={run.prNumber}
+                    prUrl={run.prUrl}
+                    prState={run.prState}
+                    prVerified={run.prVerified}
+                  />
+                  {run.prUrl && (
+                    <CopyButton text={run.prUrl} label="Copy PR URL" iconOnly onCopied={onCopied} />
+                  )}
+                </div>
+              )}
               <div className="meta meta-pairs mono">
                 {run.prBranch && (
                   <span className="inline-copy-pair">
@@ -327,7 +439,7 @@ export function RunDetailView({
           )}
         </div>
 
-        <div className="summary-strip" aria-label="Run metrics">
+        <section className="summary-strip" aria-label="Run metrics">
           <div className="summary-cell">
             <span className="summary-label">Model</span>
             <span className="summary-val mono truncate" title={run.modelPrimary || 'n/a'}>
@@ -359,9 +471,11 @@ export function RunDetailView({
           <div className="summary-cell">
             <span className="summary-label">Duration</span>
             <span className="summary-val mono">{formatDuration(run.startedAt, run.finishedAt)}</span>
-            <span className="meta">{formatTimestamp(run.startedAt)}</span>
+            <time dateTime={run.startedAt} className="meta">
+              {formatTimestamp(run.startedAt)}
+            </time>
           </div>
-        </div>
+        </section>
 
         {isPendingApproval && (
           <div className="decision" role="region" aria-label="Approval required">
@@ -373,7 +487,9 @@ export function RunDetailView({
                 </p>
               </div>
               {approval?.expiresAt && (
-                <span className="meta mono">Expires {formatTimestamp(approval.expiresAt)}</span>
+                <span className="meta mono">
+                  Expires <time dateTime={approval.expiresAt}>{formatTimestamp(approval.expiresAt)}</time>
+                </span>
               )}
             </div>
             <label className="form-field">
@@ -495,42 +611,66 @@ export function RunDetailView({
       <div className="mobile-detail-tabs">
         <div className="segmented full-w" role="tablist" aria-label="Run inspection views">
           <button
+            ref={(el) => {
+              mobileTabRefs.current.timeline = el;
+            }}
+            id="mobile-tab-timeline"
             type="button"
             role="tab"
             aria-selected={mobileTab === 'timeline'}
+            aria-controls="detail-timeline-pane"
+            tabIndex={mobileTab === 'timeline' ? 0 : -1}
             className="seg-btn"
-            aria-pressed={mobileTab === 'timeline'}
             onClick={() => selectMobileTab('timeline')}
+            onKeyDown={(e) => handleMobileTabKeyDown(e, 'timeline')}
           >
             Timeline ({steps.length})
           </button>
           <button
+            ref={(el) => {
+              mobileTabRefs.current.diff = el;
+            }}
+            id="mobile-tab-diff"
             type="button"
             role="tab"
             aria-selected={mobileTab === 'diff'}
+            aria-controls="inspector-panel-diff"
+            tabIndex={mobileTab === 'diff' ? 0 : -1}
             className="seg-btn"
-            aria-pressed={mobileTab === 'diff'}
             onClick={() => selectMobileTab('diff')}
+            onKeyDown={(e) => handleMobileTabKeyDown(e, 'diff')}
           >
             Diff ({diffArtifacts.length})
           </button>
           <button
+            ref={(el) => {
+              mobileTabRefs.current.validation = el;
+            }}
+            id="mobile-tab-validation"
             type="button"
             role="tab"
             aria-selected={mobileTab === 'validation'}
+            aria-controls="inspector-panel-validation"
+            tabIndex={mobileTab === 'validation' ? 0 : -1}
             className="seg-btn"
-            aria-pressed={mobileTab === 'validation'}
             onClick={() => selectMobileTab('validation')}
+            onKeyDown={(e) => handleMobileTabKeyDown(e, 'validation')}
           >
             Validation ({validationArtifacts.length})
           </button>
           <button
+            ref={(el) => {
+              mobileTabRefs.current.io = el;
+            }}
+            id="mobile-tab-io"
             type="button"
             role="tab"
             aria-selected={mobileTab === 'io'}
+            aria-controls="inspector-panel-io"
+            tabIndex={mobileTab === 'io' ? 0 : -1}
             className="seg-btn"
-            aria-pressed={mobileTab === 'io'}
             onClick={() => selectMobileTab('io')}
+            onKeyDown={(e) => handleMobileTabKeyDown(e, 'io')}
           >
             I/O ({artifacts.length})
           </button>
@@ -539,7 +679,7 @@ export function RunDetailView({
 
       {/* Desktop 2-column split (Timeline left, Inspector right) */}
       <div className="detail-split" data-mobile-tab={mobileTab}>
-        <section className="surface-panel detail-pane detail-timeline-pane">
+        <section id="detail-timeline-pane" className="surface-panel detail-pane detail-timeline-pane">
           <div className="panel-head">
             <h2>Execution timeline</h2>
             <span className="meta mono">{steps.length} steps</span>
@@ -564,35 +704,54 @@ export function RunDetailView({
         </section>
 
         <section className="surface-panel detail-pane detail-inspector-pane">
+          <h2 className="sr-only">Run inspector</h2>
           <div className="panel-head inspector-head">
             <div className="segmented inspector-tabs" role="tablist" aria-label="Inspector pane">
               <button
+                ref={(el) => {
+                  inspectorTabRefs.current.diff = el;
+                }}
+                id="inspector-tab-diff"
                 type="button"
                 role="tab"
                 aria-selected={inspectorTab === 'diff'}
-                aria-pressed={inspectorTab === 'diff'}
+                aria-controls="inspector-panel-diff"
+                tabIndex={inspectorTab === 'diff' ? 0 : -1}
                 className="seg-btn"
                 onClick={() => selectInspectorTab('diff')}
+                onKeyDown={(e) => handleInspectorTabKeyDown(e, 'diff')}
               >
                 Diff ({diffArtifacts.length})
               </button>
               <button
+                ref={(el) => {
+                  inspectorTabRefs.current.validation = el;
+                }}
+                id="inspector-tab-validation"
                 type="button"
                 role="tab"
                 aria-selected={inspectorTab === 'validation'}
-                aria-pressed={inspectorTab === 'validation'}
+                aria-controls="inspector-panel-validation"
+                tabIndex={inspectorTab === 'validation' ? 0 : -1}
                 className="seg-btn"
                 onClick={() => selectInspectorTab('validation')}
+                onKeyDown={(e) => handleInspectorTabKeyDown(e, 'validation')}
               >
                 Validation ({validationArtifacts.length})
               </button>
               <button
+                ref={(el) => {
+                  inspectorTabRefs.current.io = el;
+                }}
+                id="inspector-tab-io"
                 type="button"
                 role="tab"
                 aria-selected={inspectorTab === 'io'}
-                aria-pressed={inspectorTab === 'io'}
+                aria-controls="inspector-panel-io"
+                tabIndex={inspectorTab === 'io' ? 0 : -1}
                 className="seg-btn"
                 onClick={() => selectInspectorTab('io')}
+                onKeyDown={(e) => handleInspectorTabKeyDown(e, 'io')}
               >
                 I/O ({artifacts.length})
               </button>
@@ -600,7 +759,12 @@ export function RunDetailView({
           </div>
 
           {inspectorTab === 'diff' && (
-            <div className="stack-sm">
+            <div
+              id="inspector-panel-diff"
+              role="tabpanel"
+              aria-labelledby="inspector-tab-diff"
+              className="stack-sm"
+            >
               {diffArtifacts.length === 0 ? (
                 <p className="empty-copy">No git diff artifact was recorded for this run.</p>
               ) : (
@@ -620,10 +784,19 @@ export function RunDetailView({
                       ))}
                     </div>
                   )}
-                  {activeDiff?.loading && <p className="empty-copy">Loading unified diff.</p>}
+                  {activeDiff?.loading && <p className="empty-copy" role="status">Loading unified diff.</p>}
                   {activeDiff?.error && (
-                    <div className="callout callout-error">
-                      <span className="body-sm">{activeDiff.error}</span>
+                    <div className="callout callout-error" role="alert">
+                      <div className="spread">
+                        <span className="body-sm">{activeDiff.error}</span>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => void loadArtifact(activeDiffId, true)}
+                        >
+                          Retry
+                        </button>
+                      </div>
                     </div>
                   )}
                   {activeDiff?.text !== undefined && (
@@ -639,7 +812,12 @@ export function RunDetailView({
           )}
 
           {inspectorTab === 'validation' && (
-            <div className="stack-sm">
+            <div
+              id="inspector-panel-validation"
+              role="tabpanel"
+              aria-labelledby="inspector-tab-validation"
+              className="stack-sm"
+            >
               {validationArtifacts.length === 0 ? (
                 <p className="empty-copy">No validation log artifact was recorded for this run.</p>
               ) : (
@@ -684,11 +862,20 @@ export function RunDetailView({
                     </div>
                   </div>
                   {activeValidation?.loading && (
-                    <p className="empty-copy">Loading validation log.</p>
+                    <p className="empty-copy" role="status">Loading validation log.</p>
                   )}
                   {activeValidation?.error && (
-                    <div className="callout callout-error">
-                      <span className="body-sm">{activeValidation.error}</span>
+                    <div className="callout callout-error" role="alert">
+                      <div className="spread">
+                        <span className="body-sm">{activeValidation.error}</span>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => void loadArtifact(activeValidationId, true)}
+                        >
+                          Retry
+                        </button>
+                      </div>
                     </div>
                   )}
                   {activeValidation?.text !== undefined && (
@@ -700,7 +887,12 @@ export function RunDetailView({
           )}
 
           {inspectorTab === 'io' && (
-            <div className="stack-md">
+            <div
+              id="inspector-panel-io"
+              role="tabpanel"
+              aria-labelledby="inspector-tab-io"
+              className="stack-md"
+            >
               <div className="stack-xs">
                 <div className="spread">
                   <h3>Trigger input</h3>
@@ -790,13 +982,22 @@ export function RunDetailView({
                       )}
                     </div>
                     {artifactsCache[inspectedArtifactId].loading && (
-                      <p className="meta">Loading artifact.</p>
+                      <p className="meta" role="status">Loading artifact.</p>
                     )}
                     {artifactsCache[inspectedArtifactId].error && (
-                      <div className="callout callout-error">
-                        <span className="body-sm">
-                          {artifactsCache[inspectedArtifactId].error}
-                        </span>
+                      <div className="callout callout-error" role="alert">
+                        <div className="spread">
+                          <span className="body-sm">
+                            {artifactsCache[inspectedArtifactId].error}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => void loadArtifact(inspectedArtifactId, true)}
+                          >
+                            Retry
+                          </button>
+                        </div>
                       </div>
                     )}
                     {artifactsCache[inspectedArtifactId].text !== undefined && (
@@ -825,7 +1026,7 @@ function StepDisclosure({
   step: RunStep;
   modelVerifier?: string;
   blobState?: LoadedArtifact;
-  onLoadArtifact: (id: string) => Promise<void>;
+  onLoadArtifact: (id: string, force?: boolean) => Promise<void>;
   onCopied: (label: string) => void;
 }) {
   const verifier = step.kind === 'verifier' ? parseVerifierPayload(step.payloadJson) : null;
@@ -924,8 +1125,17 @@ function StepDisclosure({
               </a>
             </div>
             {blobState?.error && (
-              <div className="callout callout-error">
-                <span className="body-sm">{blobState.error}</span>
+              <div className="callout callout-error" role="alert">
+                <div className="spread">
+                  <span className="body-sm">{blobState.error}</span>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => void onLoadArtifact(step.rawBlobId!, true)}
+                  >
+                    Retry
+                  </button>
+                </div>
               </div>
             )}
             {blobState?.text !== undefined && (
@@ -951,7 +1161,7 @@ function ValidationLogViewer({ logText }: { logText: string }) {
         <span>sandbox validation</span>
         <span>{lines.length} lines</span>
       </div>
-      <pre className="term-body" tabIndex={0} aria-label="Validation output">{lines.map((line, idx) => {
+      <pre className="term-body" role="region" tabIndex={0} aria-label="Validation output">{lines.map((line, idx) => {
         const lower = line.toLowerCase();
         const hasZeroErrors = /errors:\s*0\b/.test(lower) && /invalid:\s*0\b/.test(lower);
         const isErr =

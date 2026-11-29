@@ -68,6 +68,34 @@ export interface RunQuery {
   offset?: number;
 }
 
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException
+    ? err.name === 'AbortError'
+    : err instanceof Error && err.name === 'AbortError';
+}
+
+export function isPlainLeftClick(e: {
+  button: number;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+}): boolean {
+  return e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
+}
+
+export function buildRunsPath(query: RunQuery): string {
+  const params = new URLSearchParams();
+  if (query.policy) params.set('policy', query.policy);
+  if (query.phase) params.set('phase', query.phase);
+  if (query.tier !== undefined && query.tier !== '') params.set('tier', query.tier);
+  if (query.prState) params.set('prState', query.prState);
+  if (query.since) params.set('since', query.since);
+  if (query.dedupeKey) params.set('dedupeKey', query.dedupeKey);
+  const qs = params.toString();
+  return qs ? `/runs?${qs}` : '/runs';
+}
+
 export function fetchRuns(query: RunQuery = {}, signal?: AbortSignal): Promise<RunListResponse> {
   const params = new URLSearchParams();
   if (query.policy) params.set('policy', query.policy);
@@ -261,8 +289,9 @@ export function formatDurationMs(ms?: number): string {
   if (ms < 1000) return `${ms}ms`;
   const sec = ms / 1000;
   if (sec < 60) return `${sec.toFixed(1)}s`;
-  const mins = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
+  const totalSec = Math.round(sec);
+  const mins = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
   return `${mins}m ${rem}s`;
 }
 

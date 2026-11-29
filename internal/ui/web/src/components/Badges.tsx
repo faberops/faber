@@ -100,7 +100,7 @@ export function PRMeta({
         <a
           href={prUrl}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
           className="pr-link mono"
           title={linkTitle}
           onClick={(e) => e.stopPropagation()}
@@ -118,7 +118,7 @@ export function PRMeta({
       {prVerified && (
         <span className="pr-verified" title="GitHub signed Verified commit">
           <IconCheck size={12} className="icon-xs" />
-          {!compact && <span>Verified</span>}
+          {compact ? <span className="sr-only">Verified commit</span> : <span>Verified</span>}
         </span>
       )}
     </span>
@@ -171,6 +171,15 @@ export function CopyButton({
   onCopied?: (label: string) => void;
 }) {
   const [copied, setCopied] = React.useState(false);
+  const timerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopy = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -178,7 +187,13 @@ export function CopyButton({
     if (ok) {
       setCopied(true);
       onCopied?.(label);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        timerRef.current = null;
+      }, 1800);
     }
   };
 

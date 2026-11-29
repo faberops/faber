@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { APIError, triggerPolicyRun } from '../api';
+import { useDialogA11y } from '../hooks/useDialogA11y';
 import type {
   JSONSchemaObject,
   JSONSchemaProperty,
@@ -12,6 +13,8 @@ interface TriggerRunModalProps {
   open: boolean;
   policies: PolicyView[];
   policiesLoading: boolean;
+  policiesError?: string | null;
+  onRetryPolicies?: () => void;
   initialPolicyName?: string;
   initialNamespace?: string;
   initialDryRun?: boolean;
@@ -63,6 +66,8 @@ export function TriggerRunModal({
   open,
   policies,
   policiesLoading,
+  policiesError,
+  onRetryPolicies,
   initialPolicyName,
   initialNamespace,
   initialDryRun = true,
@@ -76,11 +81,24 @@ export function TriggerRunModal({
   const [formValues, setFormValues] = useState<Record<string, unknown>>({});
   const [rawJSON, setRawJSON] = useState('{}');
   const [jsonSyntaxError, setJsonSyntaxError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const policySelectRef = useRef<HTMLSelectElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const formTabRef = useRef<HTMLButtonElement | null>(null);
+  const jsonTabRef = useRef<HTMLButtonElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useDialogA11y({
+    open,
+    dialogRef,
+    initialFocusRef: policySelectRef,
+    disableClose: submitting,
+    onClose,
+  });
 
   const selectedPolicy = useMemo(
     () => policies.find((p) => policyKey(p) === selectedKey) ?? null,
@@ -108,11 +126,25 @@ export function TriggerRunModal({
   );
 
   useEffect(() => {
-    if (!open) return;
-    setDryRun(initialDryRun);
-    setDedupeKey('');
-    setSubmitError(null);
-    setJsonSyntaxError(null);
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+
+    if (!justOpened && selectedKey) {
+      return;
+    }
+
+    if (justOpened) {
+      setDryRun(initialDryRun);
+      setDedupeKey('');
+      setSubmitError(null);
+      setJsonSyntaxError(null);
+      setFieldErrors({});
+    }
 
     let chosen: PolicyView | undefined;
     if (initialPolicyName) {
@@ -132,53 +164,45 @@ export function TriggerRunModal({
       setFormValues(defaults);
       setRawJSON(JSON.stringify(defaults, null, 2));
       setInputMode(schema && Object.keys(schema.properties ?? {}).length > 0 ? 'form' : 'json');
-    } else {
+    } else if (justOpened) {
       setSelectedKey('');
       setFormValues({});
       setRawJSON('{}');
       setInputMode('json');
     }
-  }, [open, initialPolicyName, initialNamespace, initialDryRun, policies]);
-
-  useEffect(() => {
-    if (!open) return undefined;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-
-    const focusTimer = window.setTimeout(() => {
-      if (policySelectRef.current) {
-        policySelectRef.current.focus();
-      } else {
-        closeBtnRef.current?.focus();
-      }
-    }, 10);
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-
-    return () => {
-      window.clearTimeout(focusTimer);
-      window.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [open, submitting, onClose]);
+  }, [open, initialPolicyName, initialNamespace, initialDryRun, policies, selectedKey]);
 
   if (!open) return null;
+
+  const hasFieldErrors = Object.keys(fieldErrors).length > 0;
 
   const handleSelectPolicy = (nextKey: string) => {
     setSelectedKey(nextKey);
     setSubmitError(null);
     setJsonSyntaxError(null);
+    setFieldErrors({});
     const nextPolicy = policies.find((p) => policyKey(p) === nextKey) ?? null;
     const schema = parseInputSchema(nextPolicy?.spec.inputSchema);
     const defaults = buildDefaultsFromSchema(schema);
     setFormValues(defaults);
     setRawJSON(JSON.stringify(defaults, null, 2));
     setInputMode(schema && Object.keys(schema.properties ?? {}).length > 0 ? 'form' : 'json');
+  };
+
+  const handleInputModeKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      const next: InputMode =
+        e.key === 'Home'
+          ? 'form'
+          : e.key === 'End'
+            ? 'json'
+            : inputMode === 'form'
+              ? 'json'
+              : 'form';
+      setInputMode(next);
+      (next === 'form' ? formTabRef : jsonTabRef).current?.focus();
+    }
   };
 
   const updateFormField = (name: string, value: unknown) => {
@@ -277,10 +301,12 @@ export function TriggerRunModal({
       }}
     >
       <div
+        ref={dialogRef}
         className="modal-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="trigger-run-modal-title"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
@@ -305,12 +331,30 @@ export function TriggerRunModal({
         <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="modal-body stack-md">
           {policiesLoading && policies.length === 0 ? (
-            <p className="empty-copy">Loading cluster policies.</p>
+            <p className="empty-copy" role="status">Loading cluster policies.</p>
+          ) : policiesError && policies.length === 0 ? (
+            <div className="callout callout-error" role="alert">
+              <div className="spread">
+                <span className="body-sm">Failed to load policies: {policiesError}</span>
+                {onRetryPolicies && (
+                  <button type="button" className="btn sm" onClick={onRetryPolicies}>
+                    Retry
+                  </button>
+                )}
+              </div>
+            </div>
           ) : policies.length === 0 ? (
-            <div className="callout callout-error">
-              <span className="body-sm">
-                No MaintenancePolicy resources are currently available to trigger.
-              </span>
+            <div className="callout callout-error" role="alert">
+              <div className="spread">
+                <span className="body-sm">
+                  No MaintenancePolicy resources are currently available to trigger.
+                </span>
+                {onRetryPolicies && (
+                  <button type="button" className="btn sm" onClick={onRetryPolicies}>
+                    Retry
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <>
@@ -402,22 +446,30 @@ export function TriggerRunModal({
                     {schemaEntries.length > 0 && (
                       <div className="segmented" role="tablist" aria-label="Input editor mode">
                         <button
+                          ref={formTabRef}
+                          id="trigger-input-tab-form"
                           type="button"
                           role="tab"
                           aria-selected={inputMode === 'form'}
-                          aria-pressed={inputMode === 'form'}
+                          aria-controls="trigger-input-panel"
+                          tabIndex={inputMode === 'form' ? 0 : -1}
                           className="seg-btn"
                           onClick={() => setInputMode('form')}
+                          onKeyDown={handleInputModeKeyDown}
                         >
                           Form ({schemaEntries.length})
                         </button>
                         <button
+                          ref={jsonTabRef}
+                          id="trigger-input-tab-json"
                           type="button"
                           role="tab"
                           aria-selected={inputMode === 'json'}
-                          aria-pressed={inputMode === 'json'}
+                          aria-controls="trigger-input-panel"
+                          tabIndex={inputMode === 'json' ? 0 : -1}
                           className="seg-btn"
                           onClick={() => setInputMode('json')}
+                          onKeyDown={handleInputModeKeyDown}
                         >
                           Raw JSON
                         </button>
@@ -437,11 +489,21 @@ export function TriggerRunModal({
                 </div>
 
                 {inputMode === 'form' && schemaEntries.length > 0 ? (
-                  <div className="schema-grid">
+                  <div
+                    id="trigger-input-panel"
+                    role="tabpanel"
+                    aria-labelledby="trigger-input-tab-form"
+                    className="schema-grid"
+                  >
                     {schemaEntries.map(([fieldName, prop]) => {
                       const propType = primaryPropertyType(prop);
                       const isReq = requiredSet.has(fieldName);
                       const currentVal = formValues[fieldName];
+                      const safeId = `trigger-field-${fieldName.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                      const descId = prop.description ? `${safeId}-desc` : undefined;
+                      const fieldErr = fieldErrors[fieldName];
+                      const errId = fieldErr ? `${safeId}-err` : undefined;
+                      const describedBy = [descId, errId].filter(Boolean).join(' ') || undefined;
 
                       if (propType === 'boolean') {
                         return (
@@ -450,6 +512,7 @@ export function TriggerRunModal({
                               type="checkbox"
                               checked={Boolean(currentVal)}
                               onChange={(e) => updateFormField(fieldName, e.target.checked)}
+                              aria-describedby={descId}
                               disabled={submitting}
                             />
                             <span className="stack-xs">
@@ -457,7 +520,11 @@ export function TriggerRunModal({
                                 {fieldName}
                                 {isReq && <span className="text-blocked"> *</span>}
                               </span>
-                              {prop.description && <span className="meta">{prop.description}</span>}
+                              {prop.description && (
+                                <span id={descId} className="meta">
+                                  {prop.description}
+                                </span>
+                              )}
                             </span>
                           </label>
                         );
@@ -481,6 +548,7 @@ export function TriggerRunModal({
                                 const matched = prop.enum!.find((v) => String(v) === raw);
                                 updateFormField(fieldName, matched ?? raw);
                               }}
+                              aria-describedby={descId}
                               required={isReq}
                               disabled={submitting}
                             >
@@ -491,7 +559,11 @@ export function TriggerRunModal({
                                 </option>
                               ))}
                             </select>
-                            {prop.description && <span className="meta">{prop.description}</span>}
+                            {prop.description && (
+                              <span id={descId} className="meta">
+                                {prop.description}
+                              </span>
+                            )}
                           </label>
                         );
                       }
@@ -523,10 +595,15 @@ export function TriggerRunModal({
                                   updateFormField(fieldName, parsedNum);
                                 }
                               }}
+                              aria-describedby={descId}
                               required={isReq}
                               disabled={submitting}
                             />
-                            {prop.description && <span className="meta">{prop.description}</span>}
+                            {prop.description && (
+                              <span id={descId} className="meta">
+                                {prop.description}
+                              </span>
+                            )}
                           </label>
                         );
                       }
@@ -546,25 +623,64 @@ export function TriggerRunModal({
                             </span>
                             <input
                               type="text"
-                              className="mono"
+                              className={`mono ${fieldErr ? 'input-invalid' : ''}`}
                               value={serialized}
                               placeholder={propType === 'array' ? '["item"]' : '{}'}
                               onChange={(e) => {
                                 const text = e.target.value.trim();
                                 if (!text) {
+                                  setFieldErrors((prev) => {
+                                    if (!(fieldName in prev)) return prev;
+                                    const next = { ...prev };
+                                    delete next[fieldName];
+                                    return next;
+                                  });
                                   updateFormField(fieldName, undefined);
                                   return;
                                 }
                                 try {
-                                  updateFormField(fieldName, JSON.parse(text));
+                                  const parsed = JSON.parse(text) as unknown;
+                                  const validShape =
+                                    propType === 'array'
+                                      ? Array.isArray(parsed)
+                                      : Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed));
+                                  if (!validShape) {
+                                    setFieldErrors((prev) => ({
+                                      ...prev,
+                                      [fieldName]: `Expected JSON ${propType}`,
+                                    }));
+                                  } else {
+                                    setFieldErrors((prev) => {
+                                      if (!(fieldName in prev)) return prev;
+                                      const next = { ...prev };
+                                      delete next[fieldName];
+                                      return next;
+                                    });
+                                  }
+                                  updateFormField(fieldName, parsed);
                                 } catch {
+                                  setFieldErrors((prev) => ({
+                                    ...prev,
+                                    [fieldName]: `Enter valid JSON ${propType}`,
+                                  }));
                                   updateFormField(fieldName, text);
                                 }
                               }}
+                              aria-invalid={Boolean(fieldErr)}
+                              aria-describedby={describedBy}
                               required={isReq}
                               disabled={submitting}
                             />
-                            {prop.description && <span className="meta">{prop.description}</span>}
+                            {prop.description && (
+                              <span id={descId} className="meta">
+                                {prop.description}
+                              </span>
+                            )}
+                            {fieldErr && (
+                              <span id={errId} className="meta text-blocked" role="alert">
+                                {fieldErr}
+                              </span>
+                            )}
                           </label>
                         );
                       }
@@ -580,16 +696,26 @@ export function TriggerRunModal({
                             value={currentVal === undefined ? '' : String(currentVal)}
                             onChange={(e) => updateFormField(fieldName, e.target.value)}
                             placeholder={prop.description || `Enter ${fieldName}`}
+                            aria-describedby={descId}
                             required={isReq}
                             disabled={submitting}
                           />
-                          {prop.description && <span className="meta">{prop.description}</span>}
+                          {prop.description && (
+                            <span id={descId} className="meta">
+                              {prop.description}
+                            </span>
+                          )}
                         </label>
                       );
                     })}
                   </div>
                 ) : (
-                  <div className="stack-xs">
+                  <div
+                    id="trigger-input-panel"
+                    role={schemaEntries.length > 0 ? 'tabpanel' : undefined}
+                    aria-labelledby={schemaEntries.length > 0 ? 'trigger-input-tab-json' : undefined}
+                    className="stack-xs"
+                  >
                     <textarea
                       className={`json-editor mono ${jsonSyntaxError ? 'input-invalid' : ''}`}
                       rows={6}
@@ -598,12 +724,18 @@ export function TriggerRunModal({
                       spellCheck={false}
                       disabled={submitting}
                       aria-label="Run input JSON"
+                      aria-invalid={Boolean(jsonSyntaxError)}
+                      aria-describedby="trigger-json-status"
                     />
                     <div className="spread meta mono">
                       {jsonSyntaxError ? (
-                        <span className="text-blocked">Syntax error: {jsonSyntaxError}</span>
+                        <span id="trigger-json-status" className="text-blocked" role="alert">
+                          Syntax error: {jsonSyntaxError}
+                        </span>
                       ) : (
-                        <span className="text-working">Valid JSON</span>
+                        <span id="trigger-json-status" className="text-working" role="status">
+                          Valid JSON
+                        </span>
                       )}
                       <span>Synced with form</span>
                     </div>
@@ -628,7 +760,12 @@ export function TriggerRunModal({
             <button
               type="submit"
               className="btn primary"
-              disabled={submitting || !selectedPolicy || Boolean(jsonSyntaxError)}
+              disabled={
+                submitting ||
+                !selectedPolicy ||
+                Boolean(jsonSyntaxError) ||
+                (inputMode === 'form' && hasFieldErrors)
+              }
             >
               {submitting ? 'Starting' : dryRun ? 'Start dry run' : 'Start live run'}
             </button>

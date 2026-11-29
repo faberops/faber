@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { formatRelativeTime, prettyJSON } from '../api';
+import { formatRelativeTime, formatTimestamp, isPlainLeftClick, prettyJSON } from '../api';
 import type { PolicyView } from '../types';
 import { CopyButton } from './Badges';
 import { IconRefresh } from './Icons';
@@ -35,7 +35,11 @@ export function PoliciesView({
           <div className="row">
             <h1>Policies</h1>
             <span className="meta mono">{visible.length}</span>
-            {refreshing && <span className="meta">Syncing</span>}
+            {refreshing && (
+              <span className="meta" role="status" aria-live="polite">
+                Syncing
+              </span>
+            )}
           </div>
           <p className="page-sub">MaintenancePolicy definitions, triggers, budgets, and routes.</p>
         </div>
@@ -55,7 +59,12 @@ export function PoliciesView({
               ))}
             </select>
           )}
-          <button type="button" className="btn quiet sm" onClick={onRefresh}>
+          <button
+            type="button"
+            className="btn quiet sm"
+            onClick={onRefresh}
+            disabled={refreshing}
+          >
             <IconRefresh size={13} className="icon-sm" />
             <span>Refresh</span>
           </button>
@@ -63,8 +72,13 @@ export function PoliciesView({
       </header>
 
       {error && (
-        <div className="callout callout-error">
-          <span className="body-sm">{error}</span>
+        <div className="callout callout-error" role="alert">
+          <div className="spread">
+            <span className="body-sm">{error}</span>
+            <button type="button" className="btn sm" onClick={onRefresh}>
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
@@ -72,7 +86,18 @@ export function PoliciesView({
         <PoliciesSkeleton />
       ) : visible.length === 0 ? (
         <div className="surface-panel">
-          <p className="empty-copy">No MaintenancePolicy resources found.</p>
+          <div className="empty-state-row">
+            <p className="empty-copy">
+              {nsFilter
+                ? `No MaintenancePolicy resources found in namespace ${nsFilter}.`
+                : 'No MaintenancePolicy resources found.'}
+            </p>
+            {nsFilter && (
+              <button type="button" className="btn quiet sm" onClick={() => setNsFilter('')}>
+                Show all namespaces
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="stack-md">
@@ -93,7 +118,15 @@ export function PoliciesView({
                       <span className="mono">{p.namespace}</span>
                       <span>{isTier1 ? 'Tier 1 sandbox' : 'Tier 0 read-only'}</span>
                       {p.status.lastRunTime && (
-                        <span>Last run {formatRelativeTime(p.status.lastRunTime)}</span>
+                        <span>
+                          Last run{' '}
+                          <time
+                            dateTime={p.status.lastRunTime}
+                            title={formatTimestamp(p.status.lastRunTime)}
+                          >
+                            {formatRelativeTime(p.status.lastRunTime)}
+                          </time>
+                        </span>
                       )}
                     </div>
                   </div>
@@ -113,13 +146,18 @@ export function PoliciesView({
                     >
                       Dry run
                     </button>
-                    <button
-                      type="button"
+                    <a
+                      href={`/runs?policy=${encodeURIComponent(p.name)}`}
                       className="btn quiet sm"
-                      onClick={() => onFilterRunsByPolicy(p.name)}
+                      onClick={(e) => {
+                        if (isPlainLeftClick(e)) {
+                          e.preventDefault();
+                          onFilterRunsByPolicy(p.name);
+                        }
+                      }}
                     >
                       View runs
-                    </button>
+                    </a>
                   </div>
                 </div>
 

@@ -155,7 +155,10 @@ export function DiffViewer({
           <span>
             {parsed.files.length} {parsed.files.length === 1 ? 'file' : 'files'}
           </span>
-          <span className="diff-stats">
+          <span
+            className="diff-stats"
+            aria-label={`${parsed.totalAdded} additions, ${parsed.totalRemoved} deletions`}
+          >
             {parsed.totalAdded > 0 && <span className="plus">+{parsed.totalAdded}</span>}
             {parsed.totalRemoved > 0 && <span className="minus">{'\u2212'}{parsed.totalRemoved}</span>}
           </span>
@@ -184,13 +187,17 @@ export function DiffViewer({
                 </span>
                 <span className="truncate">{file.path}</span>
               </span>
-              <span className="diff-stats">
+              <span
+                className="diff-stats"
+                aria-label={`${file.added} additions, ${file.removed} deletions`}
+              >
                 {file.added > 0 && <span className="plus">+{file.added}</span>}
                 {file.removed > 0 && <span className="minus">{'\u2212'}{file.removed}</span>}
               </span>
             </summary>
             <pre
               className="diff"
+              role="region"
               tabIndex={0}
               aria-label={`Diff for ${file.path}`}
             >{file.lines.map((line, lineIdx) => (

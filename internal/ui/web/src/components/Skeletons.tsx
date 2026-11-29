@@ -1,6 +1,6 @@
 export function OverviewSkeleton() {
   return (
-    <div className="page-stack" aria-busy="true" aria-label="Loading overview">
+    <div className="page-stack" role="status" aria-busy="true" aria-label="Loading overview">
       <div className="page-head">
         <div className="stack-xs">
           <div className="skeleton skeleton-title" />
@@ -28,7 +28,7 @@ export function OverviewSkeleton() {
 
 export function RunsTableSkeleton() {
   return (
-    <div className="surface-panel" aria-busy="true" aria-label="Loading runs">
+    <div className="surface-panel" role="status" aria-busy="true" aria-label="Loading runs">
       {Array.from({ length: 6 }).map((_, idx) => (
         <div key={idx} className="skeleton skeleton-row" />
       ))}
@@ -38,7 +38,7 @@ export function RunsTableSkeleton() {
 
 export function RunDetailSkeleton() {
   return (
-    <div className="page-stack" aria-busy="true" aria-label="Loading run detail">
+    <div className="page-stack" role="status" aria-busy="true" aria-label="Loading run detail">
       <div className="surface-panel stack-md">
         <div className="skeleton skeleton-title" />
         <div className="skeleton skeleton-sub" />
@@ -67,7 +67,7 @@ export function RunDetailSkeleton() {
 
 export function PoliciesSkeleton() {
   return (
-    <div className="page-stack" aria-busy="true" aria-label="Loading resources">
+    <div className="page-stack" role="status" aria-busy="true" aria-label="Loading resources">
       {Array.from({ length: 2 }).map((_, idx) => (
         <div key={idx} className="surface-panel stack-md">
           <div className="skeleton skeleton-title" />

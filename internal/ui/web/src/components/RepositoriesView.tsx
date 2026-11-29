@@ -109,7 +109,11 @@ export function RepositoriesView({
           <div className="row">
             <h1>Repositories</h1>
             <span className="meta mono">{visible.length}</span>
-            {refreshing && <span className="meta">Syncing</span>}
+            {refreshing && (
+              <span className="meta" role="status" aria-live="polite">
+                Syncing
+              </span>
+            )}
           </div>
           <p className="page-sub">
             GitOpsRepository guardrails, sandbox validation, and Layer 1 standards.
@@ -131,7 +135,12 @@ export function RepositoriesView({
               ))}
             </select>
           )}
-          <button type="button" className="btn quiet sm" onClick={onRefresh}>
+          <button
+            type="button"
+            className="btn quiet sm"
+            onClick={onRefresh}
+            disabled={refreshing}
+          >
             <IconRefresh size={13} className="icon-sm" />
             <span>Refresh</span>
           </button>
@@ -139,8 +148,13 @@ export function RepositoriesView({
       </header>
 
       {error && (
-        <div className="callout callout-error">
-          <span className="body-sm">{error}</span>
+        <div className="callout callout-error" role="alert">
+          <div className="spread">
+            <span className="body-sm">{error}</span>
+            <button type="button" className="btn sm" onClick={onRefresh}>
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
@@ -148,7 +162,18 @@ export function RepositoriesView({
         <PoliciesSkeleton />
       ) : visible.length === 0 ? (
         <div className="surface-panel">
-          <p className="empty-copy">No GitOpsRepository resources found.</p>
+          <div className="empty-state-row">
+            <p className="empty-copy">
+              {nsFilter
+                ? `No GitOpsRepository resources found in namespace ${nsFilter}.`
+                : 'No GitOpsRepository resources found.'}
+            </p>
+            {nsFilter && (
+              <button type="button" className="btn quiet sm" onClick={() => setNsFilter('')}>
+                Show all namespaces
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="stack-md">
@@ -177,7 +202,7 @@ export function RepositoriesView({
                           <a
                             href={ef.webUrl}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="pr-link repo-url-link"
                           >
                             <span className="truncate">{ef.webUrl}</span>

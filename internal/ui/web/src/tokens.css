@@ -63,7 +63,7 @@
   --on-accent: #FFFFFF;
 
   /* Semantic statuses (>= 4.5:1 on surface and soft tint) */
-  --working: #15803D;
+  --working: #137538;
   --working-dot: #16A34A;
   --working-soft: rgba(22, 163, 74, 0.10);
   --waiting: #A15C07;
@@ -72,6 +72,8 @@
   --blocked: #BE123C;
   --blocked-dot: #E11D48;
   --blocked-soft: rgba(225, 29, 72, 0.09);
+  --danger-bg: #BE123C;
+  --danger-hover: #9F1239;
 
   /* Elevation */
   --veil: rgba(11, 13, 18, 0.42);
@@ -147,6 +149,8 @@
     --blocked: #FB7185;
     --blocked-dot: #F87171;
     --blocked-soft: rgba(248, 113, 113, 0.13);
+    --danger-bg: #BE123C;
+    --danger-hover: #D41645;
 
     --veil: rgba(4, 5, 8, 0.72);
     --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.32);
@@ -194,6 +198,8 @@
   --blocked: #FB7185;
   --blocked-dot: #F87171;
   --blocked-soft: rgba(248, 113, 113, 0.13);
+  --danger-bg: #BE123C;
+  --danger-hover: #D41645;
 
   --veil: rgba(4, 5, 8, 0.72);
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.32);

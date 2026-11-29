@@ -8,12 +8,20 @@ export function ToastStack({
   toasts: ToastItem[];
   onDismiss: (id: string) => void;
 }) {
-  if (toasts.length === 0) return null;
-
   return (
-    <div className="toast-stack" role="region" aria-label="Notifications" aria-live="polite">
+    <div
+      className="toast-stack"
+      role="region"
+      aria-label="Notifications"
+      aria-live="polite"
+      aria-atomic="false"
+    >
       {toasts.map((toast) => (
-        <div key={toast.id} className={`toast-card toast-${toast.tone}`} role="status">
+        <div
+          key={toast.id}
+          className={`toast-card toast-${toast.tone}`}
+          role={toast.tone === 'error' ? 'alert' : 'status'}
+        >
           <div className="toast-body">
             <div className="toast-title">{toast.title}</div>
             {toast.detail && <div className="toast-detail mono">{toast.detail}</div>}
@@ -22,7 +30,7 @@ export function ToastStack({
             type="button"
             className="toast-close"
             onClick={() => onDismiss(toast.id)}
-            aria-label="Dismiss notification"
+            aria-label={`Dismiss notification: ${toast.title}`}
           >
             <IconClose size={14} className="icon-sm" />
           </button>

@@ -1,12 +1,15 @@
+import type { MouseEvent } from 'react';
 import {
   computeCachePct,
   computePRRunRoles,
   formatDuration,
   formatRelativeTime,
   formatTierLabel,
+  formatTimestamp,
   formatTriggerSource,
   formatUSD,
   isActivePhase,
+  isPlainLeftClick,
   summarizeRunOutcome,
   type RunQuery,
 } from '../api';
@@ -77,6 +80,17 @@ export function RunsExplorerView({
       filter.dedupeKey,
   );
 
+  const handleRowPointerClick = (e: MouseEvent<HTMLElement>, runId: string) => {
+    if (!isPlainLeftClick(e)) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('a, button, input, select, textarea, summary, [role="button"]')) {
+      return;
+    }
+    const selection = window.getSelection?.()?.toString();
+    if (selection && selection.length > 0) return;
+    onSelectRun(runId);
+  };
+
   return (
     <div className="page-stack">
       <header className="page-head">
@@ -86,7 +100,11 @@ export function RunsExplorerView({
             <span className="meta mono">
               {loading && runs.length === 0 ? 'Loading' : `${runs.length}`}
             </span>
-            {refreshing && <span className="meta">Syncing</span>}
+            {refreshing && (
+              <span className="meta" role="status" aria-live="polite">
+                Syncing
+              </span>
+            )}
           </div>
           <p className="page-sub">Remediation executions with live SSE updates.</p>
         </div>
@@ -100,7 +118,12 @@ export function RunsExplorerView({
             <span className={`dot ${autoRefresh ? 'dot-pass' : 'dot-neutral'}`} aria-hidden="true" />
             <span>Auto-refresh</span>
           </button>
-          <button type="button" className="btn quiet sm" onClick={onRefresh}>
+          <button
+            type="button"
+            className="btn quiet sm"
+            onClick={onRefresh}
+            disabled={refreshing}
+          >
             <IconRefresh size={13} className="icon-sm" />
             <span>Refresh</span>
           </button>
@@ -201,8 +224,13 @@ export function RunsExplorerView({
       </section>
 
       {error && (
-        <div className="callout callout-error">
-          <span className="body-sm">Failed to load runs: {error}</span>
+        <div className="callout callout-error" role="alert">
+          <div className="spread">
+            <span className="body-sm">Failed to load runs: {error}</span>
+            <button type="button" className="btn sm" onClick={onRefresh}>
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
@@ -211,7 +239,18 @@ export function RunsExplorerView({
       ) : (
         <section className="surface-panel surface-panel-flush">
           {runs.length === 0 ? (
-            <p className="empty-copy">No runs match the active filters.</p>
+            <div className="empty-state-row">
+              <p className="empty-copy">
+                {hasFilter
+                  ? 'No runs match the active filters.'
+                  : 'No remediation runs recorded yet.'}
+              </p>
+              {hasFilter && (
+                <button type="button" className="btn quiet sm" onClick={onResetFilter}>
+                  Reset filters
+                </button>
+              )}
+            </div>
           ) : (
             <>
               {/* Desktop ruled table */}
@@ -238,22 +277,28 @@ export function RunsExplorerView({
                       const triggerLabel = formatTriggerSource(run.triggerSource);
                       const outcome = summarizeRunOutcome(run);
                       const prRole = prRoles.get(run.id);
+                      const runHref = `/runs/${encodeURIComponent(run.id)}`;
                       return (
                         <tr
                           key={run.id}
                           className="clickable-row"
-                          tabIndex={0}
-                          onClick={() => onSelectRun(run.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              onSelectRun(run.id);
-                            }
-                          }}
+                          onClick={(e) => handleRowPointerClick(e, run.id)}
                         >
                           <td>
                             <div className="run-name-cell">
-                              <span className="mono label-strong">{run.name}</span>
+                              <a
+                                href={runHref}
+                                className="run-row-link run-table-link mono label-strong truncate"
+                                title={run.name}
+                                onClick={(e) => {
+                                  if (isPlainLeftClick(e)) {
+                                    e.preventDefault();
+                                    onSelectRun(run.id);
+                                  }
+                                }}
+                              >
+                                {run.name}
+                              </a>
                               {run.dryRun && <span className="subtle-tag">Dry run</span>}
                             </div>
                             <div className="meta meta-pairs run-subline">
@@ -298,7 +343,14 @@ export function RunsExplorerView({
                           <td className="mono num">
                             {formatDuration(run.startedAt, run.finishedAt)}
                           </td>
-                          <td className="meta mono num">{formatRelativeTime(run.startedAt)}</td>
+                          <td className="meta mono num">
+                            <time
+                              dateTime={run.startedAt}
+                              title={formatTimestamp(run.startedAt)}
+                            >
+                              {formatRelativeTime(run.startedAt)}
+                            </time>
+                          </td>
                           {hasActiveRun && (
                             <td className="num">
                               <CancelRunControl
@@ -322,23 +374,27 @@ export function RunsExplorerView({
                   const triggerLabel = formatTriggerSource(run.triggerSource);
                   const outcome = summarizeRunOutcome(run);
                   const prRole = prRoles.get(run.id);
+                  const runHref = `/runs/${encodeURIComponent(run.id)}`;
                   return (
                     <li key={run.id} className="run-mobile-item">
                       <div
                         className="run-mobile-body"
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => onSelectRun(run.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            onSelectRun(run.id);
-                          }
-                        }}
+                        onClick={(e) => handleRowPointerClick(e, run.id)}
                       >
                         <div className="spread">
-                          <span className="run-name-cell">
-                            <span className="mono label-strong">{run.name}</span>
+                          <span className="run-name-cell min-w-0">
+                            <a
+                              href={runHref}
+                              className="run-row-link mono label-strong wrap-anywhere"
+                              onClick={(e) => {
+                                if (isPlainLeftClick(e)) {
+                                  e.preventDefault();
+                                  onSelectRun(run.id);
+                                }
+                              }}
+                            >
+                              {run.name}
+                            </a>
                             {run.dryRun && <span className="subtle-tag">Dry run</span>}
                           </span>
                           <PhaseStatus phase={run.phase} />
@@ -374,7 +430,9 @@ export function RunsExplorerView({
                           <span>{computeCachePct(run.inputTokens, run.cachedTokens)} cache</span>
                           <span>{formatUSD(run.costUsd)}</span>
                           <span>{formatDuration(run.startedAt, run.finishedAt)}</span>
-                          <span>{formatRelativeTime(run.startedAt)}</span>
+                          <time dateTime={run.startedAt} title={formatTimestamp(run.startedAt)}>
+                            {formatRelativeTime(run.startedAt)}
+                          </time>
                         </div>
                       </div>
                       {isActivePhase(run.phase) && (
