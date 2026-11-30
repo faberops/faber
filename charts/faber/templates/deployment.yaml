@@ -110,6 +110,18 @@ spec:
             {{- if .Values.controller.otelEndpoint }}
             - --otel-endpoint={{ .Values.controller.otelEndpoint }}
             {{- end }}
+            {{- $attribution := (.Values.controller.attribution | default dict) }}
+            {{- $attributionEnabled := true }}
+            {{- if hasKey $attribution "enabled" }}
+            {{- $attributionEnabled = $attribution.enabled }}
+            {{- end }}
+            - --attribution={{ $attributionEnabled }}
+            {{- if $attribution.name }}
+            - {{ printf "--attribution-name=%s" $attribution.name | quote }}
+            {{- end }}
+            {{- if $attribution.email }}
+            - {{ printf "--attribution-email=%s" $attribution.email | quote }}
+            {{- end }}
             {{- if eq $leaderElect "true" }}
             - --leader-elect=true
             - --leader-election-id={{ .Values.leaderElection.id }}

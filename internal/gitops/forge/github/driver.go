@@ -133,6 +133,15 @@ func (d *Driver) SyncPullRequest(ctx context.Context, req forgetypes.SyncPRReque
 		branchPrefix = d.branchPrefix
 	}
 
+	var attr *ghclient.Attribution
+	if req.Attribution != nil {
+		attr = &ghclient.Attribution{
+			Enabled: req.Attribution.Enabled,
+			Name:    req.Attribution.Name,
+			Email:   req.Attribution.Email,
+		}
+	}
+
 	res, err := d.client.SyncPullRequest(ctx, ghclient.SyncPRRequest{
 		Owner:           owner,
 		Repo:            repo,
@@ -153,6 +162,7 @@ func (d *Driver) SyncPullRequest(ctx context.Context, req forgetypes.SyncPRReque
 		VerifierModel:   req.VerifierModel,
 		Diff:            req.Diff,
 		Validation:      req.Validation,
+		Attribution:     attr,
 	})
 	if err != nil {
 		return nil, forgetypes.SanitizeError(err)

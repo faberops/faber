@@ -42,6 +42,9 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | `controller.retentionDays` | `90` | Days to retain terminal run records and artifacts (`0` disables pruning). |
 | `controller.retentionInterval` | `6h` | Background retention pruning and SQLite WAL compaction interval. |
 | `controller.otelEndpoint` | `""` | Optional OTLP HTTP tracing endpoint. |
+| `controller.attribution.enabled` | `true` | Append `Co-authored-by` commit trailers and PR footer attribution by default (overridable per `GitOpsRepository.spec.attribution`). |
+| `controller.attribution.name` | `FaberOps` | Default `Co-authored-by` author name for automated commits. |
+| `controller.attribution.email` | `noreply@faberops.dev` | Default `Co-authored-by` email address for automated commits. |
 | `controller.extraArgs` / `controller.extraEnv` | `[]` | Additional CLI flags or environment variables passed to the controller container. |
 
 ## Authentication (`auth.*`)

@@ -78,6 +78,7 @@ type RemediationRunReconciler struct {
 	DiffEvaluator              *gitopspolicy.Evaluator
 	ForgeFactory               forge.Factory
 	GitHubClientFactory        GitHubClientFactory
+	Attribution                *forge.Attribution
 	RouteExecutor              *RouteExecutor
 	Notifier                   EventNotifier
 	LLMClientFactory           LLMClientFactory

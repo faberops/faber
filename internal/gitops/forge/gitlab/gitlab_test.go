@@ -545,3 +545,113 @@ func TestGitLabDriverTokenRedaction(t *testing.T) {
 		t.Fatalf("expected [REDACTED] marker in error, got %q", err.Error())
 	}
 }
+
+func TestGitLabDriverAttributionCommitAndMRBody(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu             sync.Mutex
+		commitMessages []string
+		mrDescriptions []string
+	)
+
+	writeRaw := func(w http.ResponseWriter, body string) {
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/repository/branches/"):
+			writeRaw(w, `{"name":"branch","commit":{"id":"abc123"}}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/repository/commits"):
+			var body struct {
+				CommitMessage string `json:"commit_message"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			commitMessages = append(commitMessages, body.CommitMessage)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			writeRaw(w, `{"id":"commit-attr-1"}`)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/merge_requests"):
+			writeRaw(w, `[]`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/merge_requests"):
+			var body struct {
+				Description string `json:"description"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			mrDescriptions = append(mrDescriptions, body.Description)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			writeRaw(w, `{"iid":9,"web_url":"https://gitlab.example.com/org/repo/-/merge_requests/9","state":"opened"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := forgegitlab.New(forgegitlab.Config{
+		BaseURL: srv.URL,
+		Owner:   "org",
+		Repo:    "repo",
+		Token:   "glpat-attr",
+	})
+	if err != nil {
+		t.Fatalf("gitlab.New: %v", err)
+	}
+
+	req := forge.SyncPRRequest{
+		DefaultBranch: "main",
+		BranchPrefix:  "agent/",
+		PolicyName:    "ops",
+		DedupeKey:     "gl-attr",
+		RunID:         "run-gl-1",
+		Title:         "chore(ops): reconcile drift",
+		Summary:       "Fixed HelmRelease drift.",
+		Diff: &sandbox.DiffResult{
+			Additions: []sandbox.FileChange{{Path: "apps/demo.yaml", Content: []byte("ok: true\n")}},
+		},
+		Attribution: &forge.Attribution{
+			Enabled: true,
+			Name:    "FaberOps",
+			Email:   "noreply@faberops.dev",
+		},
+	}
+	if _, err := drv.SyncPullRequest(context.Background(), req); err != nil {
+		t.Fatalf("SyncPullRequest enabled: %v", err)
+	}
+
+	req.Attribution = &forge.Attribution{Enabled: false}
+	if _, err := drv.SyncPullRequest(context.Background(), req); err != nil {
+		t.Fatalf("SyncPullRequest disabled: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(commitMessages) != 2 || len(mrDescriptions) != 2 {
+		t.Fatalf("captured commits=%d mrs=%d, want 2 each", len(commitMessages), len(mrDescriptions))
+	}
+	const wantTrailer = "\n\nCo-authored-by: FaberOps <noreply@faberops.dev>"
+	if !strings.HasSuffix(commitMessages[0], wantTrailer) {
+		t.Fatalf("enabled GitLab commit_message missing trailer:\n%q", commitMessages[0])
+	}
+	if strings.Contains(commitMessages[1], "Co-authored-by:") {
+		t.Fatalf("disabled GitLab commit_message unexpectedly included trailer:\n%q", commitMessages[1])
+	}
+	if !strings.Contains(mrDescriptions[0], "---\n*Automated by [FaberOps](https://faberops.dev)*") {
+		t.Fatalf("enabled GitLab MR description missing footer:\n%s", mrDescriptions[0])
+	}
+	if strings.Contains(mrDescriptions[1], "Automated by [FaberOps]") {
+		t.Fatalf("disabled GitLab MR description unexpectedly included footer:\n%s", mrDescriptions[1])
+	}
+}

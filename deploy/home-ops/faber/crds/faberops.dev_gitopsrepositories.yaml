@@ -60,6 +60,25 @@ spec:
           spec:
             description: GitOpsRepositorySpec defines the desired state of a GitOpsRepository.
             properties:
+              attribution:
+                description: Attribution overrides controller-level Co-authored-by
+                  commit trailer and PR footer settings.
+                properties:
+                  email:
+                    description: Email overrides the Co-authored-by trailer email
+                      address (defaults to controller --attribution-email).
+                    maxLength: 254
+                    type: string
+                  enabled:
+                    description: Enabled overrides the controller-level --attribution
+                      default when set.
+                    type: boolean
+                  name:
+                    description: Name overrides the Co-authored-by trailer author
+                      name (defaults to controller --attribution-name).
+                    maxLength: 128
+                    type: string
+                type: object
               context:
                 description: Context supplies curated repository standards pinned
                   into the cached prompt prefix.

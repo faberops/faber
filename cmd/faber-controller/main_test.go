@@ -87,6 +87,33 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if cfg.publicURL != "https://faber.example.com" {
 		t.Errorf("publicURL = %q, want https://faber.example.com", cfg.publicURL)
 	}
+	if !cfg.attribution {
+		t.Errorf("attribution = false, want true")
+	}
+	if cfg.attributionName != forge.DefaultAttributionName {
+		t.Errorf("attributionName = %q, want %q", cfg.attributionName, forge.DefaultAttributionName)
+	}
+	if cfg.attributionEmail != forge.DefaultAttributionEmail {
+		t.Errorf("attributionEmail = %q, want %q", cfg.attributionEmail, forge.DefaultAttributionEmail)
+	}
+
+	disabledAttrCfg, err := parseFlags([]string{
+		"--attribution=false",
+		"--attribution-name=Acme Bot",
+		"--attribution-email=bot@acme.example",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags(attribution) failed: %v", err)
+	}
+	if disabledAttrCfg.attribution {
+		t.Errorf("attribution = true, want false")
+	}
+	if disabledAttrCfg.attributionName != "Acme Bot" {
+		t.Errorf("attributionName = %q, want Acme Bot", disabledAttrCfg.attributionName)
+	}
+	if disabledAttrCfg.attributionEmail != "bot@acme.example" {
+		t.Errorf("attributionEmail = %q, want bot@acme.example", disabledAttrCfg.attributionEmail)
+	}
 
 	disabledCfg, err := parseFlags([]string{
 		"--pr-sync-interval=0",

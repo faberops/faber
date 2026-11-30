@@ -30,7 +30,20 @@ const (
 	ReviewPageSize = 100
 	// MaxReviewPages caps pagination depth when listing reviews or discussions.
 	MaxReviewPages = 5
+	// DefaultAttributionName is the default Co-authored-by author name.
+	DefaultAttributionName = "FaberOps"
+	// DefaultAttributionEmail is the default Co-authored-by email address.
+	DefaultAttributionEmail = "noreply@faberops.dev"
+	// PRFooterAttribution is the markdown footer appended to PR or MR descriptions when attribution is enabled.
+	PRFooterAttribution = "---\n*Automated by [FaberOps](https://faberops.dev)*"
 )
+
+// Attribution controls Co-authored-by commit trailers and PR/MR footer attribution.
+type Attribution struct {
+	Enabled bool
+	Name    string
+	Email   string
+}
 
 // PRInfo holds the current state and head metadata of a pull or merge request.
 type PRInfo struct {
@@ -75,6 +88,7 @@ type SyncPRRequest struct {
 	VerifierModel   string
 	Diff            *sandbox.DiffResult
 	Validation      *sandbox.ValidationResult
+	Attribution     *Attribution
 }
 
 // SyncPRResult returns the updated PullRequestStatus and Prometheus action label.
@@ -145,6 +159,41 @@ func BuildPRTitle(req SyncPRRequest) string {
 	return title
 }
 
+// FormatCoAuthoredBy formats a sanitized single-line Co-authored-by trailer.
+func FormatCoAuthoredBy(name, email string) string {
+	cleanName := sanitizeTrailerField(name, DefaultAttributionName)
+	cleanEmail := sanitizeTrailerField(email, DefaultAttributionEmail)
+	return fmt.Sprintf("Co-authored-by: %s <%s>", cleanName, cleanEmail)
+}
+
+// AppendCoAuthoredBy appends a blank line and Co-authored-by trailer to body
+// when attribution is enabled, without duplicating an existing matching trailer.
+func AppendCoAuthoredBy(body string, attr *Attribution) string {
+	if attr == nil || !attr.Enabled {
+		return body
+	}
+	trailer := FormatCoAuthoredBy(attr.Name, attr.Email)
+	for _, line := range strings.Split(body, "\n") {
+		if strings.EqualFold(strings.TrimSpace(line), trailer) {
+			return body
+		}
+	}
+	trimmed := strings.TrimRight(body, "\n")
+	if strings.TrimSpace(trimmed) == "" {
+		return trailer
+	}
+	return trimmed + "\n\n" + trailer
+}
+
+func sanitizeTrailerField(raw, fallback string) string {
+	cleaned := strings.NewReplacer("\r", " ", "\n", " ").Replace(raw)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return fallback
+	}
+	return cleaned
+}
+
 // BuildCommitBody builds a concise multi-paragraph commit message body from req.
 func BuildCommitBody(req SyncPRRequest) string {
 	var parts []string
@@ -160,7 +209,7 @@ func BuildCommitBody(req SyncPRRequest) string {
 	if req.RunID != "" {
 		parts = append(parts, "Run: "+req.RunID)
 	}
-	return strings.Join(parts, "\n\n")
+	return AppendCoAuthoredBy(strings.Join(parts, "\n\n"), req.Attribution)
 }
 
 // BuildPRBody renders structured evidence, changed files, offline validation
@@ -219,6 +268,12 @@ func BuildPRBody(req SyncPRRequest) string {
 	if strings.TrimSpace(req.SuggestedRule) != "" {
 		b.WriteString("\n## Suggested Rule (Requires Human Approval)\n\n")
 		b.WriteString(strings.TrimSpace(req.SuggestedRule))
+		b.WriteString("\n")
+	}
+
+	if req.Attribution != nil && req.Attribution.Enabled {
+		b.WriteString("\n")
+		b.WriteString(PRFooterAttribution)
 		b.WriteString("\n")
 	}
 

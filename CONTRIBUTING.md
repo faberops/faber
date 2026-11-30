@@ -42,3 +42,7 @@ golangci-lint run ./...
 - **Embedded Web GUI**: Changes under `internal/ui/web/` must be compiled into committed `internal/ui/dist/` with `pnpm --dir internal/ui/web run build`. CI checks `git diff --exit-code -- internal/ui/dist/`.
 - **PostgreSQL store contract tests**: Set `FABER_TEST_POSTGRES_DSN` against a disposable PostgreSQL instance to run the shared `storetest` suite against PostgreSQL as well as SQLite.
 - **GitHub Actions**: Pin every action to a full 40-character commit SHA with a version comment, keep top-level `permissions: {}`, and validate changes with `actionlint` and `zizmor .github/workflows/`.
+
+## Contributor License Agreement
+
+`faber` is dual-licensed under GNU AGPL v3.0 (`AGPL-3.0-or-later`) and a FaberOps Commercial License, with the `pkg/engine` Go SDK licensed under Apache-2.0 (see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)). External contributions require signing a Contributor License Agreement (CLA) before merge so FaberOps can maintain dual licensing across open-source and commercial distributions.

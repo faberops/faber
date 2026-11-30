@@ -169,6 +169,39 @@ func ResolveValidationCommands(repo *faberv1alpha1.GitOpsRepository, policy *fab
 	return out
 }
 
+// ResolveAttribution computes effective PR and commit attribution by layering
+// per-repository GitOpsRepository.spec.attribution overrides on top of controller
+// defaults. When defaults is nil, attribution defaults to enabled with
+// FaberOps <noreply@faberops.dev>.
+func ResolveAttribution(defaults *forge.Attribution, repo *faberv1alpha1.GitOpsRepository) *forge.Attribution {
+	res := &forge.Attribution{
+		Enabled: true,
+		Name:    forge.DefaultAttributionName,
+		Email:   forge.DefaultAttributionEmail,
+	}
+	if defaults != nil {
+		res.Enabled = defaults.Enabled
+		if name := strings.TrimSpace(defaults.Name); name != "" {
+			res.Name = name
+		}
+		if email := strings.TrimSpace(defaults.Email); email != "" {
+			res.Email = email
+		}
+	}
+	if repo != nil && repo.Spec.Attribution != nil {
+		if repo.Spec.Attribution.Enabled != nil {
+			res.Enabled = *repo.Spec.Attribution.Enabled
+		}
+		if name := strings.TrimSpace(repo.Spec.Attribution.Name); name != "" {
+			res.Name = name
+		}
+		if email := strings.TrimSpace(repo.Spec.Attribution.Email); email != "" {
+			res.Email = email
+		}
+	}
+	return res
+}
+
 // ForgePRSink implements PRSink using any configured internal/gitops/forge
 // provider (GitHub, GitLab, Forgejo, or Gitea).
 type ForgePRSink struct {
@@ -178,6 +211,7 @@ type ForgePRSink struct {
 	Metrics       *observability.Metrics
 	HTTPClient    *http.Client
 	Now           func() time.Time
+	Attribution   *forge.Attribution
 }
 
 // GitHubPRSink is a backwards-compatible alias for ForgePRSink.
@@ -224,6 +258,7 @@ func (s *ForgePRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*f
 		VerifierModel:   req.VerifierModel,
 		Diff:            req.Diff,
 		Validation:      req.Validation,
+		Attribution:     ResolveAttribution(s.Attribution, req.Repository),
 	})
 	if err != nil {
 		return nil, err

@@ -33,6 +33,10 @@ controller:
   retentionDays: 90
   retentionInterval: 6h
   otelEndpoint: ""
+  attribution:
+    enabled: true
+    name: FaberOps
+    email: noreply@faberops.dev
   extraArgs: []
   extraEnv: []
 

@@ -23,7 +23,20 @@ const (
 	defaultBaseBranch   = "main"
 	reviewPageSize      = 100
 	maxReviewPages      = 5
+	// DefaultAttributionName is the default Co-authored-by author name.
+	DefaultAttributionName = "FaberOps"
+	// DefaultAttributionEmail is the default Co-authored-by email address.
+	DefaultAttributionEmail = "noreply@faberops.dev"
+	// PRFooterAttribution is the markdown footer appended to PR descriptions when attribution is enabled.
+	PRFooterAttribution = "---\n*Automated by [FaberOps](https://faberops.dev)*"
 )
+
+// Attribution controls Co-authored-by commit trailers and PR footer attribution.
+type Attribution struct {
+	Enabled bool
+	Name    string
+	Email   string
+}
 
 // PRReviewFeedback represents a normalized GitHub pull request review or inline review comment.
 type PRReviewFeedback struct {
@@ -60,6 +73,7 @@ type SyncPRRequest struct {
 	VerifierModel   string
 	Diff            *sandbox.DiffResult
 	Validation      *sandbox.ValidationResult
+	Attribution     *Attribution
 }
 
 // SyncPRResult returns the updated PullRequestStatus and Prometheus action label.
@@ -803,6 +817,12 @@ func BuildPRBody(req SyncPRRequest) string {
 		b.WriteString("\n")
 	}
 
+	if req.Attribution != nil && req.Attribution.Enabled {
+		b.WriteString("\n")
+		b.WriteString(PRFooterAttribution)
+		b.WriteString("\n")
+	}
+
 	return b.String()
 }
 
@@ -820,7 +840,35 @@ func buildCommitBody(req SyncPRRequest) string {
 	if req.RunID != "" {
 		parts = append(parts, "Run: "+req.RunID)
 	}
-	return strings.Join(parts, "\n\n")
+	return appendCoAuthoredBy(strings.Join(parts, "\n\n"), req.Attribution)
+}
+
+func appendCoAuthoredBy(body string, attr *Attribution) string {
+	if attr == nil || !attr.Enabled {
+		return body
+	}
+	name := sanitizeTrailerField(attr.Name, DefaultAttributionName)
+	email := sanitizeTrailerField(attr.Email, DefaultAttributionEmail)
+	trailer := fmt.Sprintf("Co-authored-by: %s <%s>", name, email)
+	for _, line := range strings.Split(body, "\n") {
+		if strings.EqualFold(strings.TrimSpace(line), trailer) {
+			return body
+		}
+	}
+	trimmed := strings.TrimRight(body, "\n")
+	if strings.TrimSpace(trimmed) == "" {
+		return trailer
+	}
+	return trimmed + "\n\n" + trailer
+}
+
+func sanitizeTrailerField(raw, fallback string) string {
+	cleaned := strings.NewReplacer("\r", " ", "\n", " ").Replace(raw)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return fallback
+	}
+	return cleaned
 }
 
 func (c *Client) recordPRMetric(policyName string, action observability.PRAction, verified bool) {

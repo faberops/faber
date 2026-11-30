@@ -84,6 +84,9 @@ type config struct {
 	notifyMatrixHomeserver  string
 	notifyMatrixRoom        string
 	notifyMatrixAccessToken string
+	attribution             bool
+	attributionName         string
+	attributionEmail        string
 }
 
 func main() {
@@ -288,9 +291,16 @@ func run(args []string) error {
 		return fmt.Errorf("setup MaintenancePolicy controller: %w", err)
 	}
 
+	defaultAttribution := &forge.Attribution{
+		Enabled: cfg.attribution,
+		Name:    cfg.attributionName,
+		Email:   cfg.attributionEmail,
+	}
+
 	prSink := &controller.ForgePRSink{
-		K8sReader: mgr.GetClient(),
-		Metrics:   metrics,
+		K8sReader:   mgr.GetClient(),
+		Metrics:     metrics,
+		Attribution: defaultAttribution,
 	}
 
 	notifierRouter, err := notify.NewRouter(notify.RouterConfig{
@@ -325,6 +335,7 @@ func run(args []string) error {
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
 		GlobalMaxCostUSD24h:     cfg.globalMaxCostUSD24h,
 		NamespaceMaxCostUSD24h:  cfg.namespaceMaxCostUSD24h,
+		Attribution:             defaultAttribution,
 		DiffEvaluator:           policy.NewEvaluator(metrics),
 		Notifier:                notifierRouter,
 		Assembler: &gitopscontext.Assembler{
@@ -467,6 +478,7 @@ func run(args []string) error {
 		slog.String("public_url", cfg.publicURL),
 		slog.Bool("notify_webhook_configured", cfg.notifyWebhookURL != ""),
 		slog.Bool("notify_matrix_configured", cfg.notifyMatrixHomeserver != ""),
+		slog.Bool("attribution_enabled", cfg.attribution),
 	}
 	if cfg.leaderElectionNamespace != "" {
 		startAttrs = append(startAttrs, slog.String("leader_election_namespace", cfg.leaderElectionNamespace))
@@ -522,10 +534,21 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.notifyWebhookURL, "notify-webhook-url", os.Getenv("FABER_NOTIFY_WEBHOOK_URL"), "Optional controller-level default JSON webhook URL for approval and circuit-breaker alerts.")
 	fs.StringVar(&cfg.notifyMatrixHomeserver, "notify-matrix-homeserver", os.Getenv("FABER_NOTIFY_MATRIX_HOMESERVER"), "Optional controller-level default Matrix homeserver base URL.")
 	fs.StringVar(&cfg.notifyMatrixRoom, "notify-matrix-room", os.Getenv("FABER_NOTIFY_MATRIX_ROOM"), "Optional controller-level default Matrix room ID.")
+	fs.BoolVar(&cfg.attribution, "attribution", true, "Enable Co-authored-by commit trailers and PR footer attribution by default.")
+	fs.StringVar(&cfg.attributionName, "attribution-name", forge.DefaultAttributionName, "Default Co-authored-by author name for automated commits.")
+	fs.StringVar(&cfg.attributionEmail, "attribution-email", forge.DefaultAttributionEmail, "Default Co-authored-by email address for automated commits.")
 	cfg.notifyMatrixAccessToken = strings.TrimSpace(os.Getenv("FABER_MATRIX_ACCESS_TOKEN"))
 	cfg.notifyWebhookSecret = strings.TrimSpace(os.Getenv("FABER_NOTIFY_WEBHOOK_SECRET"))
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
+	}
+	cfg.attributionName = strings.TrimSpace(cfg.attributionName)
+	if cfg.attributionName == "" {
+		cfg.attributionName = forge.DefaultAttributionName
+	}
+	cfg.attributionEmail = strings.TrimSpace(cfg.attributionEmail)
+	if cfg.attributionEmail == "" {
+		cfg.attributionEmail = forge.DefaultAttributionEmail
 	}
 	if cfg.globalMaxCostUSD24h < 0 {
 		return config{}, fmt.Errorf("--global-max-cost-usd-24h must be non-negative")

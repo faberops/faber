@@ -587,3 +587,122 @@ func TestGiteaDriverTokenRedaction(t *testing.T) {
 		t.Fatalf("expected [REDACTED] marker in error, got %q", err.Error())
 	}
 }
+
+func TestGiteaAndForgejoAttributionCommitAndPRBody(t *testing.T) {
+	t.Parallel()
+
+	for _, provider := range []faberv1alpha1.ForgeProvider{faberv1alpha1.ForgeProviderGitea, faberv1alpha1.ForgeProviderForgejo} {
+		t.Run(string(provider), func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				mu             sync.Mutex
+				commitMessages []string
+				prBodies       []string
+			)
+
+			writeRaw := func(w http.ResponseWriter, body string) {
+				if _, err := w.Write([]byte(body)); err != nil {
+					t.Errorf("write response: %v", err)
+				}
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/branches/"):
+					writeRaw(w, `{"name":"branch","commit":{"id":"base123"}}`)
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/contents/"):
+					writeRaw(w, `{"sha":"file-sha-1"}`)
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/contents"):
+					var body struct {
+						Message string `json:"message"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					mu.Lock()
+					commitMessages = append(commitMessages, body.Message)
+					mu.Unlock()
+					w.WriteHeader(http.StatusCreated)
+					writeRaw(w, `{"commit":{"sha":"commit-gitea-1"}}`)
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls"):
+					writeRaw(w, `[]`)
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+					var body struct {
+						Body string `json:"body"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					mu.Lock()
+					prBodies = append(prBodies, body.Body)
+					mu.Unlock()
+					w.WriteHeader(http.StatusCreated)
+					writeRaw(w, `{"number":5,"html_url":"https://code.example.org/infra/home-ops/pulls/5","state":"open"}`)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			drv, err := forgegitea.New(forgegitea.Config{
+				Provider: provider,
+				BaseURL:  srv.URL,
+				Owner:    "infra",
+				Repo:     "home-ops",
+				Token:    "tok-attr",
+			})
+			if err != nil {
+				t.Fatalf("gitea.New: %v", err)
+			}
+
+			req := forge.SyncPRRequest{
+				DefaultBranch: "main",
+				BranchPrefix:  "agent/",
+				PolicyName:    "ops",
+				DedupeKey:     "gt-attr",
+				RunID:         "run-gt-1",
+				Title:         "chore(ops): renew cert",
+				Summary:       "Updated certificate issuer ref.",
+				Diff: &sandbox.DiffResult{
+					Additions: []sandbox.FileChange{{Path: "apps/cert.yaml", Content: []byte("ok: true\n")}},
+				},
+				Attribution: &forge.Attribution{
+					Enabled: true,
+					Name:    "FaberOps",
+					Email:   "noreply@faberops.dev",
+				},
+			}
+			if _, err := drv.SyncPullRequest(context.Background(), req); err != nil {
+				t.Fatalf("SyncPullRequest enabled: %v", err)
+			}
+
+			req.Attribution = &forge.Attribution{Enabled: false}
+			if _, err := drv.SyncPullRequest(context.Background(), req); err != nil {
+				t.Fatalf("SyncPullRequest disabled: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(commitMessages) != 2 || len(prBodies) != 2 {
+				t.Fatalf("captured commits=%d prs=%d, want 2 each", len(commitMessages), len(prBodies))
+			}
+			const wantTrailer = "\n\nCo-authored-by: FaberOps <noreply@faberops.dev>"
+			if !strings.HasSuffix(commitMessages[0], wantTrailer) {
+				t.Fatalf("enabled %s commit message missing trailer:\n%q", provider, commitMessages[0])
+			}
+			if strings.Contains(commitMessages[1], "Co-authored-by:") {
+				t.Fatalf("disabled %s commit message unexpectedly included trailer:\n%q", provider, commitMessages[1])
+			}
+			if !strings.Contains(prBodies[0], "---\n*Automated by [FaberOps](https://faberops.dev)*") {
+				t.Fatalf("enabled %s PR body missing footer:\n%s", provider, prBodies[0])
+			}
+			if strings.Contains(prBodies[1], "Automated by [FaberOps]") {
+				t.Fatalf("disabled %s PR body unexpectedly included footer:\n%s", provider, prBodies[1])
+			}
+		})
+	}
+}

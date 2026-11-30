@@ -195,3 +195,12 @@ faberctl audit export --since 24h --format jsonl
 - **Supply-chain & sandbox security**: Tier 1 edits validate via offline `kubeconform` schemas inside zero-secret, zero-egress gVisor sandboxes. Multi-arch images (`ghcr.io/faberops/faber-controller`, `ghcr.io/faberops/faber-sandbox`) and `oci://ghcr.io/faberops/charts/faber` carry SBOM/SLSA provenance and keyless Cosign signatures. See [SECURITY.md](SECURITY.md) and [docs/threat-model.md](docs/threat-model.md).
 - **Offline evals**: Run `make eval` to replay Flux and Argo CD golden fixtures offline through the real engine, governors, CEL router, and diff gates.
 - **Development**: See [CONTRIBUTING.md](CONTRIBUTING.md) and [examples/packs/README.md](examples/packs/README.md).
+
+## License and Commercial Licensing
+
+`faber` is dual-licensed to balance open-source sustainability with permissive SDK adoption:
+
+- **Operator, Controller, Web GUI, CLI, and Helm Chart** (`cmd/`, `api/`, `charts/`, `internal/gitops/`, `internal/ui/`, `internal/cli/`, `internal/eval/`): Dual-licensed under [GNU AGPL v3.0 or later](LICENSE) (`AGPL-3.0-or-later`) OR a [FaberOps Commercial License](COMMERCIAL-LICENSE.md).
+- **Public Go SDK** (`pkg/engine` and its transitive internal packages `internal/engine`, `internal/observability`, `internal/store`): Licensed under the [Apache License 2.0](pkg/engine/LICENSE) (`Apache-2.0`), enforced mechanically by `TestApacheSDKLicenseBoundary`.
+
+For enterprise licensing (AGPL-3.0 exemption, white-label and attribution-off defaults, and support SLAs), see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) or email [sales@faberops.dev](mailto:sales@faberops.dev).

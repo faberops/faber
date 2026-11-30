@@ -879,3 +879,167 @@ func TestClosePullRequestWithComment(t *testing.T) {
 		t.Fatalf("patchedStates = %v, want [closed]", patchedStates)
 	}
 }
+
+func TestSyncPullRequestAttributionGraphQLCommitAndPRBody(t *testing.T) {
+	ctx := context.Background()
+	_, pemBytes := generateTestRSAKey(t, false)
+
+	var (
+		mu          sync.Mutex
+		commitTexts []string
+		prBodies    []string
+	)
+	writeJSON := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(v); err != nil {
+			t.Errorf("encode json: %v", err)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/999/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]any{
+				"token":      "ghs_attr_token",
+				"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/faberops/demo/git/ref/heads/main":
+			writeJSON(w, map[string]any{"object": map[string]any{"sha": "base111"}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/faberops/demo/git/ref/heads/agent/"):
+			writeJSON(w, map[string]any{"object": map[string]any{"sha": "head222"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			var body struct {
+				Variables struct {
+					Input struct {
+						Message struct {
+							Headline string `json:"headline"`
+							Body     string `json:"body"`
+						} `json:"message"`
+					} `json:"input"`
+				} `json:"variables"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			commitTexts = append(commitTexts, body.Variables.Input.Message.Body)
+			mu.Unlock()
+			writeJSON(w, map[string]any{
+				"data": map[string]any{
+					"createCommitOnBranch": map[string]any{
+						"commit": map[string]any{
+							"oid": "verified999",
+							"url": "https://github.com/faberops/demo/commit/verified999",
+							"signature": map[string]any{
+								"isValid": true,
+								"state":   "VALID",
+							},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/faberops/demo/pulls":
+			writeJSON(w, []any{})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/faberops/demo/pulls":
+			var body struct {
+				Body string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			prBodies = append(prBodies, body.Body)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]any{"number": 12, "html_url": "https://github.com/faberops/demo/pull/12", "state": "open"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := github.NewClient(github.ClientConfig{
+		AppID:          12345,
+		InstallationID: 999,
+		PrivateKeyPEM:  pemBytes,
+		APIBaseURL:     srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	baseReq := github.SyncPRRequest{
+		Owner:         "faberops",
+		Repo:          "demo",
+		DefaultBranch: "main",
+		BranchPrefix:  "agent/",
+		PolicyName:    "ops-hygiene",
+		DedupeKey:     "attr-test",
+		RunID:         "run-attr-1",
+		Title:         "chore(ops-hygiene): remove expired silence",
+		Summary:       "Removed expired Alertmanager silence.",
+		Diff: &sandbox.DiffResult{
+			Additions: []sandbox.FileChange{{Path: "kubernetes/apps/demo.yaml", Content: []byte("ok: true\n")}},
+		},
+	}
+
+	// 1. Enabled attribution appends Co-authored-by and PR footer while keeping Verified GraphQL signature.
+	enabledReq := baseReq
+	enabledReq.Attribution = &github.Attribution{
+		Enabled: true,
+		Name:    "FaberOps",
+		Email:   "noreply@faberops.dev",
+	}
+	resEnabled, err := client.SyncPullRequest(ctx, enabledReq)
+	if err != nil {
+		t.Fatalf("SyncPullRequest enabled: %v", err)
+	}
+	if !resEnabled.Status.Verified {
+		t.Fatalf("expected Verified=true to be preserved on GraphQL commit")
+	}
+
+	// 2. Duplicate Co-authored-by already present in summary is not duplicated.
+	dedupReq := enabledReq
+	dedupReq.Summary = "Removed expired silence.\n\nCo-authored-by: FaberOps <noreply@faberops.dev>"
+	if _, err := client.SyncPullRequest(ctx, dedupReq); err != nil {
+		t.Fatalf("SyncPullRequest dedup: %v", err)
+	}
+
+	// 3. Disabled attribution omits both trailer and PR footer.
+	disabledReq := baseReq
+	disabledReq.Attribution = &github.Attribution{
+		Enabled: false,
+		Name:    "FaberOps",
+		Email:   "noreply@faberops.dev",
+	}
+	if _, err := client.SyncPullRequest(ctx, disabledReq); err != nil {
+		t.Fatalf("SyncPullRequest disabled: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(commitTexts) != 3 || len(prBodies) != 3 {
+		t.Fatalf("captured commits=%d prs=%d, want 3 each", len(commitTexts), len(prBodies))
+	}
+
+	const wantTrailer = "Co-authored-by: FaberOps <noreply@faberops.dev>"
+	if !strings.HasSuffix(commitTexts[0], "\n\n"+wantTrailer) {
+		t.Fatalf("enabled commit body missing blank-line-separated trailer:\n%q", commitTexts[0])
+	}
+	if strings.Count(commitTexts[1], wantTrailer) != 1 {
+		t.Fatalf("dedup commit body duplicated trailer:\n%q", commitTexts[1])
+	}
+	if strings.Contains(commitTexts[2], "Co-authored-by:") {
+		t.Fatalf("disabled commit body unexpectedly included trailer:\n%q", commitTexts[2])
+	}
+
+	const wantFooter = "---\n*Automated by [FaberOps](https://faberops.dev)*"
+	if !strings.Contains(prBodies[0], wantFooter) {
+		t.Fatalf("enabled PR body missing footer:\n%s", prBodies[0])
+	}
+	if strings.Contains(prBodies[2], "Automated by [FaberOps]") || strings.Contains(prBodies[2], "\n---\n") {
+		t.Fatalf("disabled PR body unexpectedly included footer:\n%s", prBodies[2])
+	}
+}

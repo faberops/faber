@@ -10,6 +10,16 @@ import (
 	"github.com/faberops/faber/internal/gitops/forge/forgetypes"
 )
 
+// Attribution controls Co-authored-by commit trailers and PR/MR footer attribution.
+type Attribution = forgetypes.Attribution
+
+const (
+	// DefaultAttributionName is the default Co-authored-by author name.
+	DefaultAttributionName = forgetypes.DefaultAttributionName
+	// DefaultAttributionEmail is the default Co-authored-by email address.
+	DefaultAttributionEmail = forgetypes.DefaultAttributionEmail
+)
+
 // SyncPRRequest carries a validated diff, validation summary and run metadata
 // to create or update a single open pull or merge request.
 type SyncPRRequest = forgetypes.SyncPRRequest

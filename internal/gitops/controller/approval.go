@@ -897,6 +897,7 @@ func (r *RemediationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, l
 				Metrics:       r.Metrics,
 				HTTPClient:    r.HTTPClient,
 				Now:           r.Now,
+				Attribution:   r.Attribution,
 			}
 		}
 		return routeExec
@@ -918,6 +919,7 @@ func (r *RemediationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, l
 				Metrics:       r.Metrics,
 				HTTPClient:    r.HTTPClient,
 				Now:           r.Now,
+				Attribution:   r.Attribution,
 			}
 		}
 		return &cp

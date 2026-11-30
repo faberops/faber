@@ -228,6 +228,24 @@ func (g RepoGuardrails) EffectiveDenyPaths() []string {
 	return out
 }
 
+// AttributionConfig controls Co-authored-by commit trailers and PR footer attribution
+// for automated commits and pull or merge requests opened for this repository.
+type AttributionConfig struct {
+	// Enabled overrides the controller-level --attribution default when set.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// Name overrides the Co-authored-by trailer author name (defaults to controller --attribution-name).
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	Name string `json:"name,omitempty"`
+
+	// Email overrides the Co-authored-by trailer email address (defaults to controller --attribution-email).
+	// +optional
+	// +kubebuilder:validation:MaxLength=254
+	Email string `json:"email,omitempty"`
+}
+
 // GitOpsRepositorySpec defines the desired state of a GitOpsRepository.
 // +kubebuilder:validation:XValidation:rule="has(self.github) || has(self.forge)",message="either github or forge must be configured"
 type GitOpsRepositorySpec struct {
@@ -262,6 +280,10 @@ type GitOpsRepositorySpec struct {
 	// inherited by MaintenancePolicies targeting this repository.
 	// +optional
 	DefaultToolProfileRefs []LocalObjectRef `json:"defaultToolProfileRefs,omitempty"`
+
+	// Attribution overrides controller-level Co-authored-by commit trailer and PR footer settings.
+	// +optional
+	Attribution *AttributionConfig `json:"attribution,omitempty"`
 }
 
 // EffectiveForge resolves normalized forge settings from spec.forge or legacy

@@ -22,4 +22,5 @@ maintainers:
     url: https://github.com/janpuc
 annotations:
   artifacthub.io/category: integration-delivery
+  artifacthub.io/license: AGPL-3.0-or-later
   artifacthub.io/prerelease: "false"
