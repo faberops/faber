@@ -6,12 +6,12 @@ import {
   isPlainLeftClick,
   prettyJSON,
 } from '../api';
-import type { ActionProfileView, PolicyView, ToolProfileView } from '../types';
+import type { ActionProfileView, ClusterView, PolicyView, ToolProfileView } from '../types';
 import { CopyButton, SandboxVariantBadge, TrustModeBadge } from './Badges';
 import { IconClock, IconPreCheck, IconRefresh } from './Icons';
 import { PoliciesSkeleton } from './Skeletons';
 
-export type PoliciesTab = 'policies' | 'actionprofiles' | 'toolprofiles';
+export type PoliciesTab = 'policies' | 'actionprofiles' | 'toolprofiles' | 'clusters';
 
 function formatFreezeMode(mode?: string): string {
   switch ((mode ?? '').toLowerCase()) {
@@ -43,6 +43,7 @@ export function PoliciesView({
   policies,
   actionProfiles,
   toolProfiles = [],
+  clusters = [],
   activeTab,
   loading,
   refreshing,
@@ -58,6 +59,7 @@ export function PoliciesView({
   policies: PolicyView[];
   actionProfiles: ActionProfileView[];
   toolProfiles?: ToolProfileView[];
+  clusters?: ClusterView[];
   activeTab: PoliciesTab;
   loading: boolean;
   refreshing: boolean;
@@ -74,12 +76,14 @@ export function PoliciesView({
   const policiesTabRef = useRef<HTMLButtonElement | null>(null);
   const profilesTabRef = useRef<HTMLButtonElement | null>(null);
   const toolProfilesTabRef = useRef<HTMLButtonElement | null>(null);
+  const clustersTabRef = useRef<HTMLButtonElement | null>(null);
 
   const namespaces = Array.from(
     new Set([
       ...policies.map((p) => p.namespace),
       ...actionProfiles.map((ap) => ap.namespace),
       ...toolProfiles.map((tp) => tp.namespace),
+      ...clusters.map((c) => c.namespace),
     ]),
   ).sort();
   const visible = nsFilter ? policies.filter((p) => p.namespace === nsFilter) : policies;
@@ -89,6 +93,9 @@ export function PoliciesView({
   const visibleToolProfiles = nsFilter
     ? toolProfiles.filter((tp) => tp.namespace === nsFilter)
     : toolProfiles;
+  const visibleClusters = nsFilter
+    ? clusters.filter((c) => c.namespace === nsFilter)
+    : clusters;
 
   const toolProfileByKey = new Map<string, ToolProfileView>();
   for (const tp of toolProfiles) {
@@ -96,7 +103,7 @@ export function PoliciesView({
   }
 
   const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, current: PoliciesTab) => {
-    const order: PoliciesTab[] = ['policies', 'actionprofiles', 'toolprofiles'];
+    const order: PoliciesTab[] = ['policies', 'actionprofiles', 'toolprofiles', 'clusters'];
     const idx = order.indexOf(current);
     let nextIdx = -1;
     if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length;
@@ -111,6 +118,7 @@ export function PoliciesView({
         policies: policiesTabRef,
         actionprofiles: profilesTabRef,
         toolprofiles: toolProfilesTabRef,
+        clusters: clustersTabRef,
       };
       refMap[next].current?.focus();
     }
@@ -121,19 +129,25 @@ export function PoliciesView({
       ? 'ActionProfiles'
       : activeTab === 'toolprofiles'
         ? 'ToolProfiles'
-        : 'Policies';
+        : activeTab === 'clusters'
+          ? 'TargetClusters'
+          : 'Policies';
   const headingCount =
     activeTab === 'actionprofiles'
       ? visibleProfiles.length
       : activeTab === 'toolprofiles'
         ? visibleToolProfiles.length
-        : visible.length;
+        : activeTab === 'clusters'
+          ? visibleClusters.length
+          : visible.length;
   const headingSub =
     activeTab === 'actionprofiles'
       ? 'Trust modes, change freeze windows, post-check rollback rules, and action destinations.'
       : activeTab === 'toolprofiles'
         ? 'Reusable MCP servers, read-only Kubernetes scopes, and specialized sandbox variants.'
-        : 'MaintenancePolicy definitions, triggers, budgets, and routes.';
+        : activeTab === 'clusters'
+          ? 'Remote Kubernetes cluster targets, connectivity status, and namespace guardrails.'
+          : 'MaintenancePolicy definitions, triggers, budgets, and routes.';
 
   return (
     <div className="page-stack">
@@ -233,6 +247,21 @@ export function PoliciesView({
           >
             <span className="label-desktop">ToolProfiles ({visibleToolProfiles.length})</span>
             <span className="label-phone">Tools ({visibleToolProfiles.length})</span>
+          </button>
+          <button
+            ref={clustersTabRef}
+            id="tab-clusters"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'clusters'}
+            aria-controls="panel-clusters"
+            tabIndex={activeTab === 'clusters' ? 0 : -1}
+            className="seg-btn"
+            onClick={() => onChangeTab('clusters')}
+            onKeyDown={(e) => handleTabKeyDown(e, 'clusters')}
+          >
+            <span className="label-desktop">TargetClusters ({visibleClusters.length})</span>
+            <span className="label-phone">Clusters ({visibleClusters.length})</span>
           </button>
         </div>
       </div>
@@ -586,6 +615,191 @@ export function PoliciesView({
                         )}
                       </dd>
                     </div>
+                  </dl>
+                </article>
+              );
+            })
+          )}
+        </div>
+      ) : activeTab === 'clusters' ? (
+        <div
+          id="panel-clusters"
+          role="tabpanel"
+          aria-labelledby="tab-clusters"
+          className="stack-md"
+        >
+          {loading && clusters.length === 0 ? (
+            <PoliciesSkeleton />
+          ) : visibleClusters.length === 0 ? (
+            <div className="surface-panel">
+              <div className="empty-state-row">
+                <p className="empty-copy">
+                  {nsFilter
+                    ? `No TargetCluster resources found in namespace ${nsFilter}.`
+                    : 'No TargetCluster resources configured yet. Policies run against the local cluster by default.'}
+                </p>
+                {nsFilter && (
+                  <button type="button" className="btn quiet sm" onClick={() => setNsFilter('')}>
+                    Show all namespaces
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            visibleClusters.map((tc) => {
+              const allowedNS = tc.allowedNamespaces ?? [];
+              const labelEntries = Object.entries(tc.labels ?? {});
+              const conditions = tc.conditions ?? [];
+              return (
+                <article key={`${tc.namespace}/${tc.name}`} className="surface-panel stack-md">
+                  <div className="spread">
+                    <div className="stack-xs min-w-0">
+                      <div className="row row-snug">
+                        <h2>{tc.name}</h2>
+                        <span className={`status ${tc.ready ? 'status-pass' : 'status-wait'}`}>
+                          {tc.ready ? 'Ready' : 'Not ready'}
+                        </span>
+                        <span className="subtle-tag mono">{tc.mode}</span>
+                        <span
+                          className={`status ${tc.readOnly ? 'status-neutral' : 'status-wait'}`}
+                          title={
+                            tc.readOnly
+                              ? 'Read-only access enforced for this target cluster'
+                              : 'Write actions permitted according to ActionProfile guardrails'
+                          }
+                        >
+                          {tc.readOnly ? 'Read-only' : 'Read-write'}
+                        </span>
+                        {tc.kubernetesVersion && (
+                          <span className="subtle-tag subtle-tag-accent mono">
+                            {tc.kubernetesVersion}
+                          </span>
+                        )}
+                      </div>
+                      <div className="meta meta-pairs">
+                        <span className="mono">{tc.namespace}</span>
+                        {tc.creationTimestamp && (
+                          <span>
+                            Created{' '}
+                            <time
+                              dateTime={tc.creationTimestamp}
+                              title={formatTimestamp(tc.creationTimestamp)}
+                            >
+                              {formatRelativeTime(tc.creationTimestamp)}
+                            </time>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <dl className="meta-rows">
+                    <div className="meta-row">
+                      <dt>Mode &amp; endpoint</dt>
+                      <dd>
+                        {tc.endpoint ? (
+                          <span className="inline-copy-pair mono">
+                            <span className="wrap-anywhere">{tc.endpoint}</span>
+                            <CopyButton
+                              text={tc.endpoint}
+                              label="Copy cluster endpoint"
+                              iconOnly
+                              onCopied={onCopied}
+                            />
+                          </span>
+                        ) : (
+                          <span className="meta mono">
+                            {tc.mode === 'kubeconfig'
+                              ? 'kubeconfig secret reference (credentials hidden)'
+                              : tc.mode}
+                          </span>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div className="meta-row">
+                      <dt>Access &amp; default ns</dt>
+                      <dd className="meta-pairs mono">
+                        <span>{tc.readOnly ? 'Read-only' : 'Read-write'}</span>
+                        <span>
+                          defaultNamespace {tc.defaultNamespace || 'none'}
+                        </span>
+                      </dd>
+                    </div>
+
+                    <div className="meta-row">
+                      <dt>Allowed namespaces</dt>
+                      <dd>
+                        {allowedNS.length === 0 ? (
+                          <span className="meta">All accessible namespaces</span>
+                        ) : (
+                          <ul className="cluster-ns-list">
+                            {allowedNS.map((ns) => (
+                              <li key={ns}>
+                                <span className="subtle-tag mono">{ns}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div className="meta-row">
+                      <dt>Kubernetes version</dt>
+                      <dd className="meta-pairs mono">
+                        <span>{tc.kubernetesVersion || 'Unknown'}</span>
+                        {tc.lastCheckedAt && (
+                          <span className="meta">
+                            checked{' '}
+                            <time
+                              dateTime={tc.lastCheckedAt}
+                              title={formatTimestamp(tc.lastCheckedAt)}
+                            >
+                              {formatRelativeTime(tc.lastCheckedAt)}
+                            </time>
+                          </span>
+                        )}
+                      </dd>
+                    </div>
+
+                    {labelEntries.length > 0 && (
+                      <div className="meta-row">
+                        <dt>Labels</dt>
+                        <dd>
+                          <div className="row row-snug">
+                            {labelEntries.map(([k, v]) => (
+                              <span key={k} className="subtle-tag mono">
+                                {k}={v}
+                              </span>
+                            ))}
+                          </div>
+                        </dd>
+                      </div>
+                    )}
+
+                    {conditions.length > 0 && (
+                      <div className="meta-row">
+                        <dt>Conditions</dt>
+                        <dd>
+                          <div className="stack-xs body-xs">
+                            {conditions.map((cond, idx) => (
+                              <div key={`${cond.type}-${idx}`} className="meta-pairs">
+                                <span className="label-xs-strong mono">{cond.type}</span>
+                                <span
+                                  className={`status ${
+                                    cond.status === 'True' ? 'status-pass' : 'status-wait'
+                                  }`}
+                                >
+                                  {cond.status}
+                                </span>
+                                {cond.reason && <span className="mono">{cond.reason}</span>}
+                                {cond.message && <span className="meta">{cond.message}</span>}
+                              </div>
+                            ))}
+                          </div>
+                        </dd>
+                      </div>
+                    )}
                   </dl>
                 </article>
               );

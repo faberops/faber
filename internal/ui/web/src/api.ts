@@ -4,7 +4,14 @@ import type {
   ApprovalDecisionRequest,
   ApprovalDecisionResponse,
   CancelRunResponse,
+  ClusterView,
   CorrelationStatus,
+  FleetCluster,
+  FleetClusterSummary,
+  FleetCommand,
+  FleetDecisionRequest,
+  FleetRunMeta,
+  FleetRunSummary,
   HealthResponse,
   LearningProposal,
   LearningProposeNoopResponse,
@@ -39,11 +46,13 @@ export const FABER_ORIGIN_UI = 'ui';
 
 export class APIError extends Error {
   status: number;
+  data?: Record<string, unknown>;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, data?: Record<string, unknown>) {
     super(message);
     this.name = 'APIError';
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -54,15 +63,19 @@ async function fetchJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
   });
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let payload: Record<string, unknown> | undefined;
     try {
-      const data = (await res.json()) as { error?: string };
-      if (data.error) {
-        msg = data.error;
+      const raw = (await res.json()) as unknown;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        payload = raw as Record<string, unknown>;
+        if (typeof payload.error === 'string' && payload.error.trim().length > 0) {
+          msg = payload.error;
+        }
       }
     } catch {
       // keep default HTTP status message
     }
-    throw new APIError(res.status, msg);
+    throw new APIError(res.status, msg, payload);
   }
   return (await res.json()) as T;
 }
@@ -184,6 +197,53 @@ export function fetchToolProfiles(
   return fetchJSON<ListResponse<ToolProfileView>>(`/api/v1/toolprofiles${qs}`, signal);
 }
 
+export function fetchClusters(
+  namespace?: string,
+  signal?: AbortSignal,
+): Promise<ClusterView[]> {
+  const qs = namespace ? `?namespace=${encodeURIComponent(namespace)}` : '';
+  return fetchJSON<ClusterView[]>(`/api/v1/clusters${qs}`, signal);
+}
+
+export interface FleetRunsQuery {
+  cluster?: string;
+  status?: string;
+  approvalState?: string;
+  policy?: string;
+  namespace?: string;
+  limit?: number;
+}
+
+export function buildFleetPath(query: FleetRunsQuery): string {
+  const params = new URLSearchParams();
+  if (query.cluster) params.set('cluster', query.cluster);
+  if (query.status) params.set('status', query.status);
+  if (query.approvalState) params.set('approvalState', query.approvalState);
+  if (query.policy) params.set('policy', query.policy);
+  if (query.namespace) params.set('namespace', query.namespace);
+  const qs = params.toString();
+  return qs ? `/fleet?${qs}` : '/fleet';
+}
+
+export function fetchFleetClusters(signal?: AbortSignal): Promise<FleetCluster[]> {
+  return fetchJSON<FleetCluster[]>('/api/v1/fleet/clusters', signal);
+}
+
+export function fetchFleetRuns(
+  query: FleetRunsQuery = {},
+  signal?: AbortSignal,
+): Promise<FleetRunSummary[]> {
+  const params = new URLSearchParams();
+  if (query.cluster) params.set('cluster', query.cluster);
+  if (query.status) params.set('status', query.status);
+  if (query.approvalState) params.set('approvalState', query.approvalState);
+  if (query.policy) params.set('policy', query.policy);
+  if (query.namespace) params.set('namespace', query.namespace);
+  if (query.limit) params.set('limit', String(query.limit));
+  const qs = params.toString();
+  return fetchJSON<FleetRunSummary[]>(qs ? `/api/v1/fleet/runs?${qs}` : '/api/v1/fleet/runs', signal);
+}
+
 export interface LearningQuery {
   namespace?: string;
   repo?: string;
@@ -248,15 +308,19 @@ async function mutateJSON<T>(
   });
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let payload: Record<string, unknown> | undefined;
     try {
-      const data = (await res.json()) as { error?: string };
-      if (data.error) {
-        msg = data.error;
+      const raw = (await res.json()) as unknown;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        payload = raw as Record<string, unknown>;
+        if (typeof payload.error === 'string' && payload.error.trim().length > 0) {
+          msg = payload.error;
+        }
       }
     } catch {
       // keep default HTTP status message
     }
-    throw new APIError(res.status, msg);
+    throw new APIError(res.status, msg, payload);
   }
   return (await res.json()) as T;
 }
@@ -311,6 +375,32 @@ export function rejectRun(
 ): Promise<ApprovalDecisionResponse> {
   return postJSON<ApprovalDecisionResponse>(
     `/api/v1/runs/${encodeURIComponent(runId)}/reject`,
+    req ?? {},
+    signal,
+  );
+}
+
+export function approveFleetRun(
+  clusterId: string,
+  runId: string,
+  req?: FleetDecisionRequest,
+  signal?: AbortSignal,
+): Promise<FleetCommand> {
+  return postJSON<FleetCommand>(
+    `/api/v1/fleet/clusters/${encodeURIComponent(clusterId)}/runs/${encodeURIComponent(runId)}/approve`,
+    req ?? {},
+    signal,
+  );
+}
+
+export function rejectFleetRun(
+  clusterId: string,
+  runId: string,
+  req?: FleetDecisionRequest,
+  signal?: AbortSignal,
+): Promise<FleetCommand> {
+  return postJSON<FleetCommand>(
+    `/api/v1/fleet/clusters/${encodeURIComponent(clusterId)}/runs/${encodeURIComponent(runId)}/reject`,
     req ?? {},
     signal,
   );
@@ -459,6 +549,24 @@ export function formatRelativeTime(iso?: string): string {
   if (hours < 24) return `${hours}h ago`;
   const days = Math.floor(hours / 24);
   return `${days}d ago`;
+}
+
+export function formatExpiryTime(iso?: string): string {
+  if (!iso) return 'n/a';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const remainingSec = Math.round((ts - Date.now()) / 1000);
+  if (remainingSec <= 0) {
+    return `expired (${formatRelativeTime(iso)})`;
+  }
+  if (remainingSec < 60) return `in ${remainingSec}s`;
+  const mins = Math.floor(remainingSec / 60);
+  if (mins < 60) return `in ${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins > 0 ? `in ${hours}h ${remMins}m` : `in ${hours}h`;
+  const days = Math.floor(hours / 24);
+  return `in ${days}d`;
 }
 
 export function formatTimestamp(iso?: string): string {
@@ -929,4 +1037,170 @@ export function formatPassRate(succeeded: number, failed: number): string {
   const executed = succeeded + failed;
   if (executed <= 0) return 'n/a';
   return `${((succeeded / executed) * 100).toFixed(1)}%`;
+}
+
+function asFiniteNumber(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+export function parseFleetClusterSummary(summaryJson?: string): FleetClusterSummary | null {
+  if (!summaryJson) return null;
+  try {
+    const rec = asRecord(JSON.parse(summaryJson));
+    if (!rec) return null;
+    return {
+      activeRuns: asFiniteNumber(rec.activeRuns),
+      pendingApprovals: asFiniteNumber(rec.pendingApprovals),
+      runs7d: asFiniteNumber(rec.runs7d),
+      runs30d: asFiniteNumber(rec.runs30d),
+      totalRuns: asFiniteNumber(rec.totalRuns),
+      costUsd7d: asFiniteNumber(rec.costUsd7d),
+      costUsd30d: asFiniteNumber(rec.costUsd30d),
+      totalCostUsd: asFiniteNumber(rec.totalCostUsd),
+      paused: typeof rec.paused === 'boolean' ? rec.paused : undefined,
+      pauseReason: asString(rec.pauseReason),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseFleetRunMeta(summaryJson?: string): FleetRunMeta | null {
+  if (!summaryJson) return null;
+  try {
+    const rec = asRecord(JSON.parse(summaryJson));
+    if (!rec) return null;
+    return {
+      name: asString(rec.name),
+      repoName: asString(rec.repoName),
+      triggerSource: asString(rec.triggerSource),
+      approvalsCount: asFiniteNumber(rec.approvalsCount),
+      requiredApprovals: asFiniteNumber(rec.requiredApprovals),
+      expiresAt: asString(rec.expiresAt),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface RunApprovalProgressHint {
+  votes: number;
+  required: number;
+}
+
+export function extractRunApprovalHint(run: Run): RunApprovalProgressHint | null {
+  if (run.approval) {
+    const required = Math.max(1, run.approval.requiredApprovals ?? 1);
+    const votes = run.approval.approvals?.length ?? 0;
+    if (required > 1 || votes > 0) {
+      return { votes, required };
+    }
+  }
+  if (run.outputJson) {
+    try {
+      const rec = asRecord(JSON.parse(run.outputJson));
+      const ap = asRecord(rec?.approval);
+      if (ap) {
+        const required = Math.max(1, asFiniteNumber(ap.requiredApprovals) ?? 1);
+        const votes = Array.isArray(ap.approvals)
+          ? ap.approvals.length
+          : (asFiniteNumber(ap.approvalsCount) ?? 0);
+        if (required > 1 || votes > 0) {
+          return { votes, required };
+        }
+      }
+    } catch {
+      // ignore non-JSON output
+    }
+  }
+  return null;
+}
+
+export type ApprovalErrorKind =
+  | 'distinct-approver'
+  | 'ownership-acl'
+  | 'duplicate-vote'
+  | 'conflict'
+  | 'error';
+
+export interface ClassifiedApprovalError {
+  kind: ApprovalErrorKind;
+  tone: 'error' | 'warn';
+  title: string;
+  message: string;
+  guidance?: string;
+  shouldRefresh: boolean;
+}
+
+export function classifyApprovalError(err: unknown): ClassifiedApprovalError {
+  if (err instanceof APIError) {
+    const lower = err.message.toLowerCase();
+    if (err.status === 403) {
+      if (lower.includes('distinct approver') || lower.includes('triggered')) {
+        return {
+          kind: 'distinct-approver',
+          tone: 'error',
+          title: 'Distinct approver required',
+          message: err.message,
+          guidance: 'A different authorized approver must approve a run that you triggered.',
+          shouldRefresh: false,
+        };
+      }
+      if (lower.includes('ownership acl') || lower.includes('authorized owner') || lower.includes('approver')) {
+        return {
+          kind: 'ownership-acl',
+          tone: 'error',
+          title: 'Ownership ACL denied',
+          message: err.message,
+          guidance: lower.includes('authentication') || lower.includes('trusted proxy')
+            ? 'Authenticate via OIDC, Kubernetes token, or trusted proxy headers to satisfy policy ownership ACLs.'
+            : 'Your user or group is not listed in this policy or ActionProfile approvers list.',
+          shouldRefresh: false,
+        };
+      }
+      return {
+        kind: 'ownership-acl',
+        tone: 'error',
+        title: 'Access denied',
+        message: err.message,
+        shouldRefresh: false,
+      };
+    }
+    if (err.status === 409) {
+      const alreadyVoted =
+        err.data?.alreadyVoted === true || lower.includes('already voted');
+      if (alreadyVoted) {
+        return {
+          kind: 'duplicate-vote',
+          tone: 'warn',
+          title: 'Already voted',
+          message: err.message,
+          guidance: 'Your approval vote is already recorded. Another authorized approver is needed to reach quorum.',
+          shouldRefresh: true,
+        };
+      }
+      return {
+        kind: 'conflict',
+        tone: 'warn',
+        title: 'Approval state changed',
+        message: err.message,
+        guidance: 'The checkpoint was updated elsewhere. Run detail has been refreshed.',
+        shouldRefresh: true,
+      };
+    }
+    return {
+      kind: 'error',
+      tone: 'error',
+      title: 'Approval request failed',
+      message: err.message,
+      shouldRefresh: false,
+    };
+  }
+  return {
+    kind: 'error',
+    tone: 'error',
+    title: 'Approval request failed',
+    message: err instanceof Error ? err.message : 'Unexpected error submitting approval decision',
+    shouldRefresh: false,
+  };
 }

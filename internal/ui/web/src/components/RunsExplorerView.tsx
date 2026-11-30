@@ -2,6 +2,7 @@ import type { MouseEvent } from 'react';
 import {
   computeCachePct,
   computePRRunRoles,
+  extractRunApprovalHint,
   extractRunCorrelation,
   formatDuration,
   formatRelativeTime,
@@ -15,7 +16,7 @@ import {
   type RunQuery,
 } from '../api';
 import type { Run } from '../types';
-import { CorrelationBadge, PhaseStatus, PRMeta } from './Badges';
+import { ApprovalProgressBadge, CorrelationBadge, PhaseStatus, PRMeta } from './Badges';
 import { CancelRunControl } from './CancelRunControl';
 import { IconRefresh } from './Icons';
 import { RunsTableSkeleton } from './Skeletons';
@@ -73,6 +74,7 @@ export function RunsExplorerView({
   onCancelRun: (runId: string) => Promise<void>;
 }) {
   const hasActiveRun = runs.some((r) => isActivePhase(r.phase));
+  const waitingApprovalCount = runs.filter((r) => r.phase === 'WaitingApproval').length;
   const showCancelColumn = hasActiveRun && !uiReadOnly;
   const prRoles = computePRRunRoles(runs);
   const hasFilter = Boolean(
@@ -113,6 +115,24 @@ export function RunsExplorerView({
           <p className="page-sub">Remediation executions with live SSE updates.</p>
         </div>
         <div className="row">
+          {(waitingApprovalCount > 0 || filter.phase === 'WaitingApproval') && (
+            <button
+              type="button"
+              className="btn sm"
+              aria-pressed={filter.phase === 'WaitingApproval'}
+              onClick={() =>
+                onChangeFilter({
+                  ...filter,
+                  phase: filter.phase === 'WaitingApproval' ? '' : 'WaitingApproval',
+                })
+              }
+            >
+              <span className="dot dot-wait" aria-hidden="true" />
+              <span>
+                Waiting approval{waitingApprovalCount > 0 ? ` (${waitingApprovalCount})` : ''}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className="btn sm"
@@ -281,6 +301,7 @@ export function RunsExplorerView({
                       const triggerLabel = formatTriggerSource(run.triggerSource);
                       const outcome = summarizeRunOutcome(run);
                       const correlation = extractRunCorrelation(run);
+                      const approvalHint = extractRunApprovalHint(run);
                       const prRole = prRoles.get(run.id);
                       const runHref = `/runs/${encodeURIComponent(run.id)}`;
                       return (
@@ -332,7 +353,15 @@ export function RunsExplorerView({
                             <div className="meta">{run.repoName}</div>
                           </td>
                           <td>
-                            <PhaseStatus phase={run.phase} />
+                            <div className="phase-cell">
+                              <PhaseStatus phase={run.phase} />
+                              {approvalHint && (
+                                <ApprovalProgressBadge
+                                  votes={approvalHint.votes}
+                                  required={approvalHint.required}
+                                />
+                              )}
+                            </div>
                           </td>
                           <td className="mono meta" title={tierInfo.title}>
                             {tierInfo.label}
@@ -387,6 +416,7 @@ export function RunsExplorerView({
                   const triggerLabel = formatTriggerSource(run.triggerSource);
                   const outcome = summarizeRunOutcome(run);
                   const correlation = extractRunCorrelation(run);
+                  const approvalHint = extractRunApprovalHint(run);
                   const prRole = prRoles.get(run.id);
                   const runHref = `/runs/${encodeURIComponent(run.id)}`;
                   return (
@@ -415,7 +445,15 @@ export function RunsExplorerView({
                               <span className="subtle-tag mono">{run.triggerOrigin}</span>
                             )}
                           </span>
-                          <PhaseStatus phase={run.phase} />
+                          <div className="phase-cell">
+                            <PhaseStatus phase={run.phase} />
+                            {approvalHint && (
+                              <ApprovalProgressBadge
+                                votes={approvalHint.votes}
+                                required={approvalHint.required}
+                              />
+                            )}
+                          </div>
                         </div>
                         <div className="meta meta-pairs">
                           <span>{run.policyName}</span>

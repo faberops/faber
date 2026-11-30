@@ -4,9 +4,13 @@ export interface HealthResponse {
   error?: string;
 }
 
+export type FleetRole = 'standalone' | 'hub' | 'spoke' | string;
+
 export interface WhoAmIResponse {
-  authMode: 'none' | 'oidc' | 'k8s' | string;
+  authMode: 'none' | 'oidc' | 'k8s' | 'trusted-proxy' | string;
   authenticated: boolean;
+  trustedProxy?: boolean;
+  fleetRole?: FleetRole;
   subject?: string;
   groups?: string[];
   watchNamespaces?: string[];
@@ -14,6 +18,102 @@ export interface WhoAmIResponse {
   uiReadOnly?: boolean;
   webhookDedicated?: boolean;
   learningEnabled?: boolean;
+}
+
+export interface ClusterCondition {
+  type: string;
+  status: string;
+  reason?: string;
+  message?: string;
+  lastTransitionTime?: string;
+}
+
+export interface ClusterView {
+  name: string;
+  namespace: string;
+  mode: 'kubeconfig' | 'endpoint' | string;
+  endpoint?: string;
+  readOnly: boolean;
+  defaultNamespace?: string;
+  allowedNamespaces?: string[];
+  ready: boolean;
+  kubernetesVersion?: string;
+  lastCheckedAt?: string;
+  labels?: Record<string, string>;
+  conditions?: ClusterCondition[];
+  creationTimestamp: string;
+}
+
+export type FleetClusterStatus = 'online' | 'stale' | 'offline' | string;
+
+export interface FleetClusterSummary {
+  activeRuns?: number;
+  pendingApprovals?: number;
+  runs7d?: number;
+  runs30d?: number;
+  totalRuns?: number;
+  costUsd7d?: number;
+  costUsd30d?: number;
+  totalCostUsd?: number;
+  paused?: boolean;
+  pauseReason?: string;
+}
+
+export interface FleetCluster {
+  clusterId: string;
+  displayName?: string;
+  region?: string;
+  version?: string;
+  status: FleetClusterStatus;
+  summaryJson?: string;
+  lastHeartbeatAt: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface FleetRunMeta {
+  name?: string;
+  repoName?: string;
+  triggerSource?: string;
+  approvalsCount?: number;
+  requiredApprovals?: number;
+  expiresAt?: string;
+}
+
+export interface FleetRunSummary {
+  clusterId: string;
+  runId: string;
+  namespace: string;
+  policyName: string;
+  phase: string;
+  tier: number;
+  costUsd: number;
+  prUrl?: string;
+  approvalState?: string;
+  summaryJson?: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export interface FleetCommand {
+  id: string;
+  clusterId: string;
+  runId?: string;
+  action: 'approve' | 'reject' | 'pause' | 'resume' | string;
+  actor: string;
+  groupsJson?: string;
+  comment?: string;
+  reason?: string;
+  status: 'pending' | 'acked' | 'failed' | string;
+  resultMessage?: string;
+  createdAt: string;
+  ackedAt?: string;
+}
+
+export interface FleetDecisionRequest {
+  actor?: string;
+  comment?: string;
+  reason?: string;
 }
 
 export interface CorrelationStatus {
@@ -387,6 +487,7 @@ export interface Run {
   lesson?: string;
   suggestedRule?: string;
   error?: string;
+  approval?: RunApproval;
   startedAt: string;
   finishedAt?: string;
   updatedAt: string;
@@ -419,6 +520,12 @@ export interface ArtifactMeta {
   createdAt: string;
 }
 
+export interface ApprovalVote {
+  actor: string;
+  decidedAt: string;
+  comment?: string;
+}
+
 export interface RunApproval {
   required: boolean;
   state: 'Pending' | 'Approved' | 'Rejected' | 'Expired' | string;
@@ -427,6 +534,8 @@ export interface RunApproval {
   decidedAt?: string;
   comment?: string;
   expiresAt: string;
+  approvals?: ApprovalVote[];
+  requiredApprovals?: number;
 }
 
 export interface RunDetailResponse {
@@ -449,6 +558,9 @@ export interface ApprovalDecisionResponse {
   decidedAt?: string;
   comment?: string;
   expiresAt: string;
+  pendingQuorum?: boolean;
+  approvals?: ApprovalVote[];
+  requiredApprovals?: number;
 }
 
 export interface RunListResponse {

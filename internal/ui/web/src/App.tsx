@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  approveFleetRun,
   approveRun,
+  buildFleetPath,
   buildLearningPath,
   buildRunsPath,
   cancelRun,
+  classifyApprovalError,
   fetchActionProfiles,
+  fetchClusters,
+  fetchFleetClusters,
+  fetchFleetRuns,
   fetchHealth,
   fetchLearning,
   fetchOverview,
@@ -21,14 +27,18 @@ import {
   isAbortError,
   isPlainLeftClick,
   proposeLearningRules,
+  rejectFleetRun,
   rejectRun,
   setSystemPause,
+  type FleetRunsQuery,
   type LearningQuery,
   type RunQuery,
 } from './api';
 import { ApiMcpModal } from './components/ApiMcpModal';
 import { phaseTone, StatusDot, type StatusTone } from './components/Badges';
+import { FleetView } from './components/FleetView';
 import {
+  IconFleet,
   IconLearning,
   IconLock,
   IconMoon,
@@ -55,6 +65,11 @@ import { useLiveEvents } from './hooks/useLiveEvents';
 import { useTheme } from './hooks/useTheme';
 import type {
   ActionProfileView,
+  ApprovalDecisionResponse,
+  ClusterView,
+  FleetCluster,
+  FleetCommand,
+  FleetRunSummary,
   HealthResponse,
   LearningResponse,
   OverviewStats,
@@ -76,6 +91,7 @@ type Route =
   | { view: 'overview' }
   | { view: 'runs' }
   | { view: 'run-detail'; runId: string }
+  | { view: 'fleet' }
   | { view: 'policies' }
   | { view: 'learning' }
   | { view: 'repositories' };
@@ -95,7 +111,13 @@ function parseLocation(pathname: string): Route {
     const runId = decodeURIComponent(clean.slice('/runs/'.length));
     if (runId) return { view: 'run-detail', runId };
   }
-  if (clean === '/policies' || clean === '/actionprofiles' || clean === '/toolprofiles') {
+  if (clean === '/fleet') return { view: 'fleet' };
+  if (
+    clean === '/policies' ||
+    clean === '/actionprofiles' ||
+    clean === '/toolprofiles' ||
+    clean === '/clusters'
+  ) {
     return { view: 'policies' };
   }
   if (clean === '/learning') return { view: 'learning' };
@@ -107,11 +129,24 @@ function readInitialPoliciesTab(pathname = window.location.pathname, search = wi
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/actionprofiles') return 'actionprofiles';
   if (clean === '/toolprofiles') return 'toolprofiles';
+  if (clean === '/clusters') return 'clusters';
   const params = new URLSearchParams(search);
   const tab = params.get('tab');
   if (tab === 'actionprofiles') return 'actionprofiles';
   if (tab === 'toolprofiles') return 'toolprofiles';
+  if (tab === 'clusters') return 'clusters';
   return 'policies';
+}
+
+function readInitialFleetFilter(search = window.location.search): FleetRunsQuery {
+  const params = new URLSearchParams(search);
+  return {
+    cluster: params.get('cluster') || undefined,
+    status: params.get('status') || undefined,
+    approvalState: params.get('approvalState') || undefined,
+    policy: params.get('policy') || undefined,
+    namespace: params.get('namespace') || undefined,
+  };
 }
 
 function readInitialLearningFilter(search = window.location.search): LearningQuery {
@@ -170,11 +205,19 @@ export function App() {
   const [policies, setPolicies] = useState<PolicyView[]>([]);
   const [actionProfiles, setActionProfiles] = useState<ActionProfileView[]>([]);
   const [toolProfiles, setToolProfiles] = useState<ToolProfileView[]>([]);
+  const [clusters, setClusters] = useState<ClusterView[]>([]);
   const [policiesTab, setPoliciesTab] = useState<PoliciesTab>(() => readInitialPoliciesTab());
   const [repositories, setRepositories] = useState<RepositoryView[]>([]);
   const [crLoading, setCrLoading] = useState(false);
   const [crRefreshing, setCrRefreshing] = useState(false);
   const [crError, setCrError] = useState<string | null>(null);
+
+  const [fleetFilter, setFleetFilter] = useState<FleetRunsQuery>(() => readInitialFleetFilter());
+  const [fleetClusters, setFleetClusters] = useState<FleetCluster[]>([]);
+  const [fleetRuns, setFleetRuns] = useState<FleetRunSummary[]>([]);
+  const [fleetLoading, setFleetLoading] = useState(false);
+  const [fleetRefreshing, setFleetRefreshing] = useState(false);
+  const [fleetError, setFleetError] = useState<string | null>(null);
 
   const [learningFilter, setLearningFilter] = useState<LearningQuery>(() =>
     readInitialLearningFilter(),
@@ -205,6 +248,8 @@ export function App() {
   const crAbortRef = useRef<AbortController | null>(null);
   const learningSeqRef = useRef(0);
   const learningAbortRef = useRef<AbortController | null>(null);
+  const fleetSeqRef = useRef(0);
+  const fleetAbortRef = useRef<AbortController | null>(null);
 
   const dismissToast = useCallback((id: string) => {
     const timer = toastTimersRef.current.get(id);
@@ -240,6 +285,7 @@ export function App() {
       detailAbortRef.current?.abort();
       crAbortRef.current?.abort();
       learningAbortRef.current?.abort();
+      fleetAbortRef.current?.abort();
     };
   }, []);
 
@@ -257,11 +303,19 @@ export function App() {
     const [pathname, searchPart] = path.split('?');
     const search = searchPart ? `?${searchPart}` : '';
     setRoute(parseLocation(pathname));
-    if (pathname === '/policies' || pathname === '/actionprofiles' || pathname === '/toolprofiles') {
+    if (
+      pathname === '/policies' ||
+      pathname === '/actionprofiles' ||
+      pathname === '/toolprofiles' ||
+      pathname === '/clusters'
+    ) {
       setPoliciesTab(readInitialPoliciesTab(pathname, search));
     }
     if (pathname === '/learning') {
       setLearningFilter(readInitialLearningFilter(search));
+    }
+    if (pathname === '/fleet') {
+      setFleetFilter(readInitialFleetFilter(search));
     }
   }, []);
 
@@ -271,6 +325,7 @@ export function App() {
       setRunFilter(readInitialRunFilter());
       setPoliciesTab(readInitialPoliciesTab());
       setLearningFilter(readInitialLearningFilter());
+      setFleetFilter(readInitialFleetFilter());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -285,24 +340,36 @@ export function App() {
     } else if (route.view === 'run-detail') {
       const label = runDetail?.run.id === route.runId ? runDetail.run.name : route.runId;
       title = `${label} · Runs · faber`;
+    } else if (route.view === 'fleet') {
+      title = fleetFilter.cluster ? `Fleet Hub (${fleetFilter.cluster}) · faber` : 'Fleet Hub · faber';
     } else if (route.view === 'policies') {
       title =
         policiesTab === 'actionprofiles'
           ? 'ActionProfiles · faber'
           : policiesTab === 'toolprofiles'
             ? 'ToolProfiles · faber'
-            : 'Policies · faber';
+            : policiesTab === 'clusters'
+              ? 'TargetClusters · faber'
+              : 'Policies · faber';
     } else if (route.view === 'learning') {
       title = 'Active Learning · faber';
     } else if (route.view === 'repositories') {
       title = 'Repositories · faber';
     }
     document.title = title;
-  }, [route, runDetail, runFilter.policy, policiesTab]);
+  }, [route, runDetail, runFilter.policy, fleetFilter.cluster, policiesTab]);
 
   const handleChangeRunFilter = useCallback((next: RunQuery) => {
     setRunFilter(next);
     const nextPath = buildRunsPath(next);
+    if (window.location.pathname + window.location.search !== nextPath) {
+      window.history.replaceState(null, '', nextPath);
+    }
+  }, []);
+
+  const handleChangeFleetFilter = useCallback((next: FleetRunsQuery) => {
+    setFleetFilter(next);
+    const nextPath = buildFleetPath(next);
     if (window.location.pathname + window.location.search !== nextPath) {
       window.history.replaceState(null, '', nextPath);
     }
@@ -438,17 +505,19 @@ export function App() {
     }
     setCrError(null);
     try {
-      const [polRes, repoRes, apRes, tpRes] = await Promise.all([
+      const [polRes, repoRes, apRes, tpRes, clusterRes] = await Promise.all([
         fetchPolicies(undefined, controller.signal),
         fetchRepositories(undefined, controller.signal),
         fetchActionProfiles(undefined, controller.signal).catch(() => ({ items: [], count: 0 })),
         fetchToolProfiles(undefined, controller.signal).catch(() => ({ items: [], count: 0 })),
+        fetchClusters(undefined, controller.signal).catch(() => [] as ClusterView[]),
       ]);
       if (seq !== crSeqRef.current || controller.signal.aborted) return;
       setPolicies(polRes.items);
       setRepositories(repoRes.items);
       setActionProfiles(apRes.items);
       setToolProfiles(tpRes.items);
+      setClusters(Array.isArray(clusterRes) ? clusterRes : []);
     } catch (err) {
       if (seq !== crSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
       setCrError(err instanceof Error ? err.message : 'Failed to load cluster CRs');
@@ -493,6 +562,37 @@ export function App() {
     }
   }, []);
 
+  const loadFleet = useCallback(async (q: FleetRunsQuery, background = false) => {
+    fleetAbortRef.current?.abort();
+    const controller = new AbortController();
+    fleetAbortRef.current = controller;
+    const seq = ++fleetSeqRef.current;
+
+    if (background) {
+      setFleetRefreshing(true);
+    } else {
+      setFleetLoading(true);
+    }
+    setFleetError(null);
+    try {
+      const [clustersRes, runsRes] = await Promise.all([
+        fetchFleetClusters(controller.signal),
+        fetchFleetRuns({ ...q, limit: 100 }, controller.signal),
+      ]);
+      if (seq !== fleetSeqRef.current || controller.signal.aborted) return;
+      setFleetClusters(Array.isArray(clustersRes) ? clustersRes : []);
+      setFleetRuns(Array.isArray(runsRes) ? runsRes : []);
+    } catch (err) {
+      if (seq !== fleetSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
+      setFleetError(err instanceof Error ? err.message : 'Failed to load fleet data');
+    } finally {
+      if (seq === fleetSeqRef.current) {
+        setFleetLoading(false);
+        setFleetRefreshing(false);
+      }
+    }
+  }, []);
+
   // Keep left rail policy summaries hydrated even when landing on another route.
   useEffect(() => {
     if (!overview && route.view !== 'overview') {
@@ -520,12 +620,14 @@ export function App() {
         void loadDetail(route.runId, true);
       }
     } else if (route.view === 'policies' || route.view === 'repositories') {
-      void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0);
+      void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0 || clusters.length > 0);
     } else if (route.view === 'learning') {
       void loadLearning(learningFilter, learningData !== null);
+    } else if (route.view === 'fleet' && whoami?.fleetRole === 'hub') {
+      void loadFleet(fleetFilter, fleetClusters.length > 0 || fleetRuns.length > 0);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route, runFilter, learningFilter]);
+  }, [route, runFilter, learningFilter, fleetFilter, whoami?.fleetRole]);
 
   const refreshTimerRef = useRef<number | null>(null);
 
@@ -625,6 +727,7 @@ export function App() {
   );
 
   const uiReadOnly = Boolean(whoami?.uiReadOnly);
+  const isFleetHub = whoami?.fleetRole === 'hub';
 
   const openTriggerModal = useCallback(
     (opts?: { policyName?: string; namespace?: string; dryRun?: boolean }) => {
@@ -649,7 +752,9 @@ export function App() {
         ? '/policies?tab=actionprofiles'
         : nextTab === 'toolprofiles'
           ? '/policies?tab=toolprofiles'
-          : '/policies';
+          : nextTab === 'clusters'
+            ? '/policies?tab=clusters'
+            : '/policies';
     if (window.location.pathname + window.location.search !== nextPath) {
       window.history.replaceState(null, '', nextPath);
     }
@@ -753,31 +858,99 @@ export function App() {
   );
 
   const handleApproveRun = useCallback(
-    async (runId: string, comment: string) => {
+    async (runId: string, comment: string): Promise<ApprovalDecisionResponse> => {
       try {
-        await approveRun(runId, { actor: 'gui', comment: comment || undefined });
-        pushToast('success', 'Approval recorded', 'Resuming from checkpoint to open PR');
+        const res = await approveRun(runId, {
+          actor: whoami?.authenticated ? undefined : 'gui',
+          comment: comment || undefined,
+        });
+        if (res.pendingQuorum) {
+          const votes = res.approvals?.length ?? 1;
+          const req = Math.max(1, res.requiredApprovals ?? 2);
+          pushToast(
+            'info',
+            'Approval vote recorded',
+            `${votes}/${req} approvals collected. Waiting for quorum.`,
+          );
+        } else {
+          pushToast('success', 'Approval recorded', 'Resuming from checkpoint to open PR');
+        }
         void loadDetail(runId, true);
+        return res;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to approve run';
-        pushToast('error', 'Approve failed', msg);
+        const classified = classifyApprovalError(err);
+        pushToast(classified.tone === 'warn' ? 'warning' : 'error', classified.title, classified.message);
+        if (classified.shouldRefresh) {
+          void loadDetail(runId, true);
+        }
+        throw err;
       }
     },
-    [loadDetail, pushToast],
+    [whoami?.authenticated, loadDetail, pushToast],
   );
 
   const handleRejectRun = useCallback(
-    async (runId: string, comment: string) => {
+    async (runId: string, comment: string): Promise<ApprovalDecisionResponse> => {
       try {
-        await rejectRun(runId, { actor: 'gui', comment: comment || undefined });
+        const res = await rejectRun(runId, {
+          actor: whoami?.authenticated ? undefined : 'gui',
+          comment: comment || undefined,
+        });
         pushToast('warning', 'Run rejected', 'Feedback recorded for future runs');
         void loadDetail(runId, true);
+        return res;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to reject run';
-        pushToast('error', 'Reject failed', msg);
+        const classified = classifyApprovalError(err);
+        pushToast(classified.tone === 'warn' ? 'warning' : 'error', classified.title, classified.message);
+        if (classified.shouldRefresh) {
+          void loadDetail(runId, true);
+        }
+        throw err;
       }
     },
-    [loadDetail, pushToast],
+    [whoami?.authenticated, loadDetail, pushToast],
+  );
+
+  const handleApproveFleetRun = useCallback(
+    async (clusterId: string, runId: string, comment: string): Promise<FleetCommand> => {
+      try {
+        const cmd = await approveFleetRun(clusterId, runId, {
+          comment: comment || undefined,
+        });
+        pushToast(
+          'success',
+          'Remote approval queued',
+          `${clusterId} (${cmd.id.slice(0, 8)})`,
+        );
+        return cmd;
+      } catch (err) {
+        const classified = classifyApprovalError(err);
+        pushToast(classified.tone === 'warn' ? 'warning' : 'error', classified.title, classified.message);
+        throw err;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleRejectFleetRun = useCallback(
+    async (clusterId: string, runId: string, comment: string): Promise<FleetCommand> => {
+      try {
+        const cmd = await rejectFleetRun(clusterId, runId, {
+          comment: comment || undefined,
+        });
+        pushToast(
+          'warning',
+          'Remote rejection queued',
+          `${clusterId} (${cmd.id.slice(0, 8)})`,
+        );
+        return cmd;
+      } catch (err) {
+        const classified = classifyApprovalError(err);
+        pushToast(classified.tone === 'warn' ? 'warning' : 'error', classified.title, classified.message);
+        throw err;
+      }
+    },
+    [pushToast],
   );
 
   const versionText = health?.version ? `v${health.version.replace(/^v/, '')}` : '';
@@ -839,7 +1012,7 @@ export function App() {
           {whoami?.authenticated && whoami.subject && (
             <span
               className="band-user mono"
-              title={`${whoami.subject} (${whoami.authMode})`}
+              title={`${whoami.subject} (${whoami.trustedProxy ? 'trusted-proxy' : whoami.authMode})`}
             >
               <IconUser size={12} className="icon-xs" />
               <span className="truncate">{whoami.subject}</span>
@@ -965,6 +1138,27 @@ export function App() {
               </span>
               {activeRunsCount > 0 && <span className="count">{activeRunsCount}</span>}
             </a>
+            {isFleetHub && (
+              <a
+                href="/fleet"
+                className="navitem"
+                aria-current={route.view === 'fleet' ? 'page' : undefined}
+                onClick={(e) => {
+                  if (isPlainLeftClick(e)) {
+                    e.preventDefault();
+                    navigate('/fleet');
+                  }
+                }}
+              >
+                <span className="navitem-label">
+                  <IconFleet size={15} />
+                  <span>Fleet</span>
+                </span>
+                {fleetClusters.length > 0 && (
+                  <span className="count">{fleetClusters.length}</span>
+                )}
+              </a>
+            )}
             <a
               href="/policies"
               className="navitem"
@@ -1059,7 +1253,9 @@ export function App() {
           id="main-content"
           tabIndex={-1}
           className={`main-pane ${
-            route.view === 'run-detail' || route.view === 'runs' ? 'main-pane-wide' : ''
+            route.view === 'run-detail' || route.view === 'runs' || route.view === 'fleet'
+              ? 'main-pane-wide'
+              : ''
           }`}
         >
           <div className="main-inner">
@@ -1109,6 +1305,7 @@ export function App() {
             {route.view === 'run-detail' && (
               <RunDetailView
                 detail={runDetail}
+                whoami={whoami}
                 loading={detailLoading}
                 refreshing={detailRefreshing}
                 error={detailError}
@@ -1123,11 +1320,33 @@ export function App() {
               />
             )}
 
+            {route.view === 'fleet' && (
+              <FleetView
+                fleetRole={whoami?.fleetRole}
+                clusters={fleetClusters}
+                runs={fleetRuns}
+                filter={fleetFilter}
+                loading={fleetLoading}
+                refreshing={fleetRefreshing}
+                error={fleetError}
+                uiReadOnly={uiReadOnly}
+                onChangeFilter={handleChangeFleetFilter}
+                onResetFilter={() => handleChangeFleetFilter({})}
+                onRefresh={() =>
+                  void loadFleet(fleetFilter, fleetClusters.length > 0 || fleetRuns.length > 0)
+                }
+                onApproveRun={handleApproveFleetRun}
+                onRejectRun={handleRejectFleetRun}
+                onCopied={handleCopied}
+              />
+            )}
+
             {route.view === 'policies' && (
               <PoliciesView
                 policies={policies}
                 actionProfiles={actionProfiles}
                 toolProfiles={toolProfiles}
+                clusters={clusters}
                 activeTab={policiesTab}
                 loading={crLoading}
                 refreshing={crRefreshing}
@@ -1140,7 +1359,9 @@ export function App() {
                 }
                 onOpenCatalog={() => setCatalogModalOpen(true)}
                 onRefresh={() =>
-                  void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0)
+                  void loadPoliciesAndRepos(
+                    policies.length > 0 || repositories.length > 0 || clusters.length > 0,
+                  )
                 }
                 onCopied={handleCopied}
               />
@@ -1181,7 +1402,10 @@ export function App() {
       </div>
 
       {/* Mobile bottom tab bar */}
-      <nav className="phone-nav" aria-label="Mobile navigation">
+      <nav
+        className={`phone-nav ${isFleetHub ? 'phone-nav-6' : ''}`}
+        aria-label="Mobile navigation"
+      >
         <a
           href="/"
           className="phone-nav-item"
@@ -1211,6 +1435,22 @@ export function App() {
           <IconRuns size={18} />
           <span>Runs</span>
         </a>
+        {isFleetHub && (
+          <a
+            href="/fleet"
+            className="phone-nav-item"
+            aria-current={route.view === 'fleet' ? 'page' : undefined}
+            onClick={(e) => {
+              if (isPlainLeftClick(e)) {
+                e.preventDefault();
+                navigate('/fleet');
+              }
+            }}
+          >
+            <IconFleet size={18} />
+            <span>Fleet</span>
+          </a>
+        )}
         <a
           href="/policies"
           className="phone-nav-item"

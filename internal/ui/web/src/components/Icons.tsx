@@ -232,3 +232,32 @@ export function IconCorrelate(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function IconFleet(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="8" cy="8" r="2.1" />
+      <circle cx="3.2" cy="3.5" r="1.3" />
+      <circle cx="12.8" cy="3.5" r="1.3" />
+      <circle cx="3.2" cy="12.5" r="1.3" />
+      <circle cx="12.8" cy="12.5" r="1.3" />
+      <path d="M4.2 4.5 6.4 6.5" />
+      <path d="M11.8 4.5 9.6 6.5" />
+      <path d="M4.2 11.5 6.4 9.5" />
+      <path d="M11.8 11.5 9.6 9.5" />
+    </BaseIcon>
+  );
+}
+
+export function IconCluster(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="2.2" y="2.4" width="11.6" height="4.4" rx="1.2" />
+      <rect x="2.2" y="9.2" width="11.6" height="4.4" rx="1.2" />
+      <path d="M4.8 4.6h.01" />
+      <path d="M4.8 11.4h.01" />
+      <path d="M7.5 4.6h3.8" />
+      <path d="M7.5 11.4h3.8" />
+    </BaseIcon>
+  );
+}
