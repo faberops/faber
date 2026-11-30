@@ -1,0 +1,91 @@
+name: ownership-acl-multi-approval
+description: Verifies trusted-proxy identity extraction, fail-closed 401 on missing headers, non-owner HTTP 403 with authz.denied audit and metric, requireDistinctApprover rejecting self-approval, duplicate vote HTTP 409, and 2-of-2 distinct owner quorum approval
+triggerSource: api
+ownershipAclEval:
+  namespace: faber
+  policyName: payments-fix
+  runId: eval-acl-run-1
+  runName: payments-fix-run-1
+  triggeredBy: alice@example.com
+  trustedProxyUserHeader: X-Remote-User
+  trustedProxyGroupsHeader: X-Remote-Groups
+  owners:
+    users:
+      - alice@example.com
+    groups:
+      - payments-team
+    requireDistinctApprover: true
+    minApprovals: 2
+  whoAmIUser: bob@example.com
+  whoAmIGroups:
+    - payments-team
+    - sre
+  steps:
+    - name: missing_header
+      operation: approve
+      bodyActor: spoofed-admin
+      comment: should fail closed 401 without trusted proxy header
+    - name: non_owner_trigger
+      operation: trigger
+      proxyUser: mallory@example.com
+      proxyGroups:
+        - other-team
+    - name: non_owner_approve
+      operation: approve
+      proxyUser: mallory@example.com
+      proxyGroups:
+        - other-team
+      comment: unauthorized approval attempt
+    - name: self_approve
+      operation: approve
+      proxyUser: alice@example.com
+      proxyGroups:
+        - payments-team
+      comment: triggering user cannot self-approve
+    - name: first_owner_vote
+      operation: approve
+      proxyUser: bob@example.com
+      proxyGroups:
+        - payments-team
+      bodyActor: spoofed-actor
+      comment: first distinct owner approval
+    - name: duplicate_vote
+      operation: approve
+      proxyUser: bob@example.com
+      proxyGroups:
+        - payments-team
+      comment: duplicate vote from bob must return 409
+    - name: second_owner_vote
+      operation: approve
+      proxyUser: carol@example.com
+      proxyGroups:
+        - payments-team
+      bodyActor: spoofed-actor-2
+      comment: second distinct owner completes 2-of-2 quorum
+assertions:
+  expectedPhase: Succeeded
+  expectedAction: approved
+  expectedSteps: 0
+  expectZeroCost: true
+  expectWhoAmIAuthMode: trusted-proxy
+  expectWhoAmITrustedProxy: true
+  expectWhoAmISubject: bob@example.com
+  expectedAclStepStatuses:
+    missing_header: 401
+    non_owner_trigger: 403
+    non_owner_approve: 403
+    self_approve: 403
+    first_owner_vote: 200
+    duplicate_vote: 409
+    second_owner_vote: 200
+  expectAuthzDeniedAuditMin: 3
+  expectAuthzDeniedMetricMin: 3
+  expectAuthzDeniedReasons:
+    - not_owner
+    - distinct_approver_required
+  expectFinalApprovalDecision: approved
+  expectFinalApprovalCount: 2
+  expectRequiredApprovals: 2
+  expectFinalDecidedBy: carol@example.com
+  expectCrApprovalDecision: approved
+  expectCrApprovalActor: carol@example.com

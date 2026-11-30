@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end release verification suite for Faber running against a kind cluster.
-# Executes five sequential scenarios with zero external LLM spend:
+# Executes six sequential scenarios with zero external LLM spend:
 #   1. Zero-Git Tier 0 quickstart, namespace default ModelProfile, and RBAC pre-flight
 #   2. Multi-tenant isolation with rbac.namespaced=true and --watch-namespace
 #   3. One-command Tier 1 agent-sandbox subchart and real Forgejo pull request
@@ -11,6 +11,10 @@
 #      omission compatibility, HITL rejection signal -> .faber/rules.md PR on real
 #      Forgejo (agent/learning/rules-update), and 4-service CloudEvent burst collapsing
 #      into one correlated RemediationRun
+#   6. v1.6.0 TargetCluster, Trusted-Proxy Ownership ACL Quorum, and Hub/Spoke Fleet:
+#      9th CRD TargetCluster + GET /api/v1/clusters redaction, trusted-proxy 2-of-2
+#      distinct owner quorum enforcement (401/403/409/200), and real Hub/Spoke Fleet
+#      ingest + remote approve pull/execute/ack flow
 
 set -euo pipefail
 
@@ -86,11 +90,11 @@ dump_diagnostics() {
   kubectl get nodes -o wide || true
   kubectl get pods -A -o wide || true
   kubectl get events -A --sort-by=.lastTimestamp | tail -n 40 || true
-  kubectl get maintenancepolicies,modelprofiles,actionprofiles,gitopsrepositories,remediationruns -A -o yaml || true
+  kubectl get maintenancepolicies,modelprofiles,actionprofiles,gitopsrepositories,targetclusters,remediationruns -A -o yaml || true
   kubectl get sandboxtemplates,sandboxwarmpools,sandboxclaims,sandboxes -A -o yaml 2>/dev/null || true
 
   local ns
-  for ns in faber team-b faber-e2e-infra agent-sandbox-system forgejo e2e-v140; do
+  for ns in faber faber-spoke team-b faber-e2e-infra agent-sandbox-system forgejo e2e-v140; do
     if kubectl get namespace "${ns}" >/dev/null 2>&1; then
       log "--- Pod logs in namespace ${ns} ---"
       local pod
@@ -1346,6 +1350,395 @@ run_scenario_5() {
   log "Scenario 5 PASSED"
 }
 
+run_scenario_6() {
+  log "=== Scenario 6: v1.6.0 TargetCluster, Trusted-Proxy Ownership ACL Quorum, and Hub/Spoke Fleet ==="
+
+  # Clean up Scenario 5 policies so Scenario 6 starts with a clean policy set.
+  kubectl -n faber delete maintenancepolicy e2e-v150-learning-hitl e2e-v150-correlated-burst --ignore-not-found >/dev/null
+  kubectl -n faber delete actionprofile e2e-v150-hitl-profile --ignore-not-found >/dev/null
+
+  # --- 6(a) 9th CRD TargetCluster installation, chart default flag check, and GET /api/v1/clusters ---
+  log "Scenario 6(a): Verifying 9th CRD TargetCluster installation, default flag omission, and GET /api/v1/clusters"
+  kubectl get crd targetclusters.faberops.dev >/dev/null
+  local crd_count
+  crd_count="$(kubectl get crds -o json | jq '[.items[] | select(.metadata.name | endswith(".faberops.dev"))] | length')"
+  if [ "${crd_count}" -lt 9 ]; then
+    fail "Expected at least 9 faberops.dev CRDs installed (including TargetCluster), got ${crd_count}"
+  fi
+  log "Verified ${crd_count} faberops.dev CRDs installed including targetclusters.faberops.dev"
+
+  local deploy_s6_default
+  deploy_s6_default="$(kubectl -n faber get deployment faber -o json)"
+  if ! printf '%s' "${deploy_s6_default}" | jq -e '[.spec.template.spec.containers[0].args[]? | select(startswith("--trusted-proxy") or startswith("--fleet-"))] | length == 0' >/dev/null 2>&1; then
+    printf '%s\n' "${deploy_s6_default}" | jq '.spec.template.spec.containers[0].args'
+    fail "Expected default Deployment faber to omit --trusted-proxy-* and --fleet-* flags"
+  fi
+
+  kubectl -n faber create serviceaccount e2e-remote-reader --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  local remote_token remote_ca_file
+  remote_token="$(kubectl -n faber create token e2e-remote-reader --duration=1h)"
+  remote_ca_file="$(mktemp /tmp/faber-e2e-ca.XXXXXX)"
+  kubectl -n faber get configmap kube-root-ca.crt -o jsonpath='{.data.ca\.crt}' > "${remote_ca_file}"
+  kubectl -n faber create secret generic e2e-target-cluster-creds \
+    --from-literal=token="${remote_token}" \
+    --from-file=ca.crt="${remote_ca_file}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  rm -f "${remote_ca_file}"
+
+  cat <<'EOF' | kubectl apply -f - >/dev/null
+apiVersion: faberops.dev/v1alpha1
+kind: TargetCluster
+metadata:
+  name: e2e-remote-cluster
+  namespace: faber
+spec:
+  endpoint:
+    server: https://kubernetes.default.svc:443
+    bearerTokenSecretRef:
+      name: e2e-target-cluster-creds
+      key: token
+    caSecretRef:
+      name: e2e-target-cluster-creds
+      key: ca.crt
+  allowedNamespaces:
+    - e2e-v140
+  defaultNamespace: e2e-v140
+  labels:
+    env: e2e
+    tier: workload
+EOF
+
+  wait_for_json_condition \
+    "TargetCluster faber/e2e-remote-cluster reaches Ready=True with Kubernetes server version" \
+    60 faber "targetcluster/e2e-remote-cluster" \
+    '(.status.ready // false) == true and (.status.kubernetesVersion // "") != ""'
+
+  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/healthz"
+  local clusters_json
+  clusters_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/clusters")"
+  stop_port_forward
+
+  if printf '%s' "${clusters_json}" | grep -q "e2e-target-cluster-creds"; then
+    fail "GET /api/v1/clusters leaked credential Secret name: ${clusters_json}"
+  fi
+  if ! printf '%s' "${clusters_json}" | jq -e '
+    [.[] | select(
+      .name == "e2e-remote-cluster" and
+      .namespace == "faber" and
+      .ready == true and
+      .readOnly == true and
+      (.kubernetesVersion // "") != "" and
+      (.allowedNamespaces == ["e2e-v140"])
+    )] | length == 1
+  ' >/dev/null 2>&1; then
+    fail "GET /api/v1/clusters missing expected TargetCluster view: ${clusters_json}"
+  fi
+  log "Scenario 6(a) PASSED: TargetCluster ready and GET /api/v1/clusters returned redacted cluster view"
+
+  # --- 6(b) Trusted-Proxy Identity & Ownership ACL 2-of-2 Distinct Owner Quorum ---
+  log "Scenario 6(b): Upgrading faber to Fleet Hub with trusted-proxy headers and verifying 2-of-2 ownership ACL quorum"
+  local fleet_shared_token="e2e-v160-fleet-shared-token"
+  kubectl -n faber create secret generic e2e-fleet-token \
+    --from-literal=token="${fleet_shared_token}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+  helm upgrade --install faber "${REPO_ROOT}/charts/faber" \
+    --namespace faber \
+    --create-namespace \
+    --set image.repository="${FABER_IMAGE_REPO}" \
+    --set image.tag="${FABER_IMAGE_TAG}" \
+    --set image.pullPolicy=IfNotPresent \
+    --set auth.trustedProxy.userHeader=X-Remote-User \
+    --set auth.trustedProxy.groupsHeader=X-Remote-Groups \
+    --set fleet.role=hub \
+    --set fleet.tokenExistingSecret=e2e-fleet-token \
+    --set-json 'controller.watchNamespaces=["faber","e2e-v140"]' \
+    --set networkPolicy.enabled=true \
+    --set-json 'networkPolicy.llmNamespaces=["faber-e2e-infra"]' \
+    --wait --timeout 180s
+
+  kubectl apply -f "${SCRIPT_DIR}/manifests/scenario6-policies.yaml" >/dev/null
+  wait_for_json_condition "ActionProfile faber/e2e-v160-acl-profile ready" 60 faber "actionprofile/e2e-v160-acl-profile" '(.status.ready // false) == true'
+  wait_for_json_condition "MaintenancePolicy faber/e2e-v160-acl-quorum ready" 60 faber "maintenancepolicy/e2e-v160-acl-quorum" '(.status.ready // false) == true'
+
+  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/healthz"
+
+  local whoami_s6
+  whoami_s6="$(curl -fsS "http://127.0.0.1:18080/api/v1/whoami" \
+    -H "X-Remote-User: alice@example.com" \
+    -H "X-Remote-Groups: payments-team")"
+  if ! printf '%s' "${whoami_s6}" | jq -e '
+    .authenticated == true and
+    .trustedProxy == true and
+    .authMode == "trusted-proxy" and
+    .fleetRole == "hub" and
+    .subject == "alice@example.com"
+  ' >/dev/null 2>&1; then
+    fail "Scenario 6(b) GET /api/v1/whoami returned unexpected payload: ${whoami_s6}"
+  fi
+
+  local http_code body_file
+  body_file="$(mktemp /tmp/faber-e2e-s6.XXXXXX)"
+
+  # Unauthenticated trigger fails closed with HTTP 401.
+  http_code="$(curl -sS -o "${body_file}" -w '%{http_code}' -X POST \
+    "http://127.0.0.1:18080/api/v1/policies/faber/e2e-v160-acl-quorum/run" \
+    -H "Content-Type: application/json" \
+    -d '{}')"
+  if [ "${http_code}" -ne 401 ]; then
+    fail "Scenario 6(b) expected HTTP 401 on missing trusted-proxy header, got ${http_code}: $(cat "${body_file}")"
+  fi
+
+  # Non-owner trigger fails closed with HTTP 403.
+  http_code="$(curl -sS -o "${body_file}" -w '%{http_code}' -X POST \
+    "http://127.0.0.1:18080/api/v1/policies/faber/e2e-v160-acl-quorum/run" \
+    -H "Content-Type: application/json" \
+    -H "X-Remote-User: mallory@example.com" \
+    -H "X-Remote-Groups: other-team" \
+    -d '{}')"
+  if [ "${http_code}" -ne 403 ]; then
+    fail "Scenario 6(b) expected HTTP 403 on non-owner trigger, got ${http_code}: $(cat "${body_file}")"
+  fi
+
+  # Authorized owner alice@example.com triggers the run.
+  local acl_trigger_resp acl_run_name acl_run_json acl_run_id
+  acl_trigger_resp="$(curl -fsS -X POST \
+    "http://127.0.0.1:18080/api/v1/policies/faber/e2e-v160-acl-quorum/run" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -H "X-Remote-User: alice@example.com" \
+    -H "X-Remote-Groups: payments-team" \
+    -d '{}')"
+  acl_run_name="$(printf '%s' "${acl_trigger_resp}" | jq -r '.name // ""')"
+  if [ -z "${acl_run_name}" ]; then
+    fail "Scenario 6(b) authorized owner trigger did not return RemediationRun name: ${acl_trigger_resp}"
+  fi
+  log "Triggered Scenario 6(b) ACL quorum run faber/${acl_run_name} as alice@example.com"
+
+  wait_for_json_condition \
+    "RemediationRun faber/${acl_run_name} enters WaitingApproval requiring 2 approvals" \
+    120 faber "remediationrun/${acl_run_name}" \
+    '(.status.phase // "") == "WaitingApproval" and (.status.approval.state // "") == "Pending" and (.status.approval.requiredApprovals // 0) == 2'
+
+  acl_run_json="$(kubectl -n faber get remediationrun "${acl_run_name}" -o json)"
+  acl_run_id="$(printf '%s' "${acl_run_json}" | jq -r '.status.transcriptRef // ""')"
+  if [ -z "${acl_run_id}" ]; then
+    fail "Scenario 6(b) WaitingApproval run missing status.transcriptRef run ID"
+  fi
+
+  # Non-owner approve rejected with HTTP 403.
+  http_code="$(curl -sS -o "${body_file}" -w '%{http_code}' -X POST \
+    "http://127.0.0.1:18080/api/v1/runs/${acl_run_id}/approve" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -H "X-Remote-User: mallory@example.com" \
+    -H "X-Remote-Groups: other-team" \
+    -d '{"comment":"non-owner attempt"}')"
+  if [ "${http_code}" -ne 403 ]; then
+    fail "Scenario 6(b) expected HTTP 403 on non-owner approve, got ${http_code}: $(cat "${body_file}")"
+  fi
+
+  # Self-approval by triggering owner alice@example.com rejected with HTTP 403.
+  http_code="$(curl -sS -o "${body_file}" -w '%{http_code}' -X POST \
+    "http://127.0.0.1:18080/api/v1/runs/${acl_run_id}/approve" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -H "X-Remote-User: alice@example.com" \
+    -H "X-Remote-Groups: payments-team" \
+    -d '{"comment":"self-approval must fail"}')"
+  if [ "${http_code}" -ne 403 ]; then
+    fail "Scenario 6(b) expected HTTP 403 on self-approval, got ${http_code}: $(cat "${body_file}")"
+  fi
+
+  # First distinct owner vote by bob@example.com -> HTTP 200 PendingQuorum=true (ignoring spoofed actor).
+  local vote1_resp vote2_resp
+  vote1_resp="$(curl -fsS -X POST \
+    "http://127.0.0.1:18080/api/v1/runs/${acl_run_id}/approve" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -H "X-Remote-User: bob@example.com" \
+    -H "X-Remote-Groups: payments-team" \
+    -d '{"actor":"spoofed-actor","comment":"first distinct owner approval"}')"
+  if ! printf '%s' "${vote1_resp}" | jq -e '
+    .pendingQuorum == true and
+    .requiredApprovals == 2 and
+    (.approvals | length) == 1 and
+    .approvals[0].actor == "bob@example.com"
+  ' >/dev/null 2>&1; then
+    fail "Scenario 6(b) unexpected vote 1 response: ${vote1_resp}"
+  fi
+
+  # Duplicate vote by bob@example.com -> HTTP 409 Conflict.
+  http_code="$(curl -sS -o "${body_file}" -w '%{http_code}' -X POST \
+    "http://127.0.0.1:18080/api/v1/runs/${acl_run_id}/approve" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -H "X-Remote-User: bob@example.com" \
+    -H "X-Remote-Groups: payments-team" \
+    -d '{"comment":"duplicate vote must fail"}')"
+  if [ "${http_code}" -ne 409 ]; then
+    fail "Scenario 6(b) expected HTTP 409 on duplicate vote, got ${http_code}: $(cat "${body_file}")"
+  fi
+
+  # Second distinct owner vote by carol@example.com -> HTTP 200 quorum reached!
+  vote2_resp="$(curl -fsS -X POST \
+    "http://127.0.0.1:18080/api/v1/runs/${acl_run_id}/approve" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -H "X-Remote-User: carol@example.com" \
+    -H "X-Remote-Groups: payments-team" \
+    -d '{"comment":"second distinct owner completes quorum"}')"
+  if ! printf '%s' "${vote2_resp}" | jq -e '
+    .pendingQuorum == false and
+    .decision == "approved" and
+    (.approvals | length) == 2 and
+    .decidedBy == "carol@example.com"
+  ' >/dev/null 2>&1; then
+    fail "Scenario 6(b) unexpected vote 2 response: ${vote2_resp}"
+  fi
+  rm -f "${body_file}"
+
+  wait_for_run_succeeded faber "${acl_run_name}" 120
+  log "Scenario 6(b) PASSED: trusted-proxy ACL enforced 401/403/409 and completed 2-of-2 distinct owner quorum"
+
+  # --- 6(c) Hub/Spoke Fleet Sync + Remote Approval Command Flow ---
+  log "Scenario 6(c): Installing namespaced faber-spoke and verifying Hub/Spoke sync and remote approval execution"
+  ensure_namespace faber-spoke
+  kubectl -n faber-spoke create secret generic e2e-fleet-token \
+    --from-literal=token="${fleet_shared_token}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+  helm upgrade --install faber-spoke "${REPO_ROOT}/charts/faber" \
+    --namespace faber-spoke \
+    --skip-crds \
+    --set rbac.namespaced=true \
+    --set image.repository="${FABER_IMAGE_REPO}" \
+    --set image.tag="${FABER_IMAGE_TAG}" \
+    --set image.pullPolicy=IfNotPresent \
+    --set fleet.role=spoke \
+    --set fleet.hubUrl=http://faber.faber.svc.cluster.local:8080 \
+    --set fleet.clusterId=kind-spoke-eu \
+    --set "fleet.displayName=Kind Spoke EU" \
+    --set fleet.region=eu-central-1 \
+    --set fleet.syncInterval=3s \
+    --set fleet.tokenExistingSecret=e2e-fleet-token \
+    --set networkPolicy.enabled=true \
+    --set-json 'networkPolicy.llmNamespaces=["faber-e2e-infra"]' \
+    --set-json 'networkPolicy.extraEgress=[{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"faber"}}}],"ports":[{"protocol":"TCP","port":8080}]}]' \
+    --wait --timeout 180s
+
+  create_mockllm_secret_and_profile faber-spoke spoke-mockllm
+  kubectl apply -f "${SCRIPT_DIR}/manifests/scenario6-spoke-policies.yaml" >/dev/null
+  wait_for_json_condition "MaintenancePolicy faber-spoke/e2e-v160-spoke-hitl ready" 60 faber-spoke "maintenancepolicy/e2e-v160-spoke-hitl" '(.status.ready // false) == true'
+
+  local spoke_run_name="e2e-v160-spoke-run-1"
+  kubectl -n faber-spoke delete remediationrun "${spoke_run_name}" --ignore-not-found >/dev/null
+  cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: faberops.dev/v1alpha1
+kind: RemediationRun
+metadata:
+  name: ${spoke_run_name}
+  namespace: faber-spoke
+spec:
+  policyRef:
+    name: e2e-v160-spoke-hitl
+  triggerSource: manual
+  triggerOrigin: crd
+  actor: spoke-requester@example.com
+EOF
+
+  wait_for_json_condition \
+    "RemediationRun faber-spoke/${spoke_run_name} enters WaitingApproval" \
+    120 faber-spoke "remediationrun/${spoke_run_name}" \
+    '(.status.phase // "") == "WaitingApproval" and (.status.approval.state // "") == "Pending"'
+
+  local spoke_run_json spoke_run_id
+  spoke_run_json="$(kubectl -n faber-spoke get remediationrun "${spoke_run_name}" -o json)"
+  spoke_run_id="$(printf '%s' "${spoke_run_json}" | jq -r '.status.transcriptRef // ""')"
+  if [ -z "${spoke_run_id}" ]; then
+    fail "Scenario 6(c) spoke WaitingApproval run missing status.transcriptRef run ID"
+  fi
+
+  # Poll Hub until kind-spoke-eu is online and spoke_run_id appears in WaitingApproval.
+  local fleet_start fleet_now fleet_clusters_json fleet_runs_json
+  fleet_start="$(date +%s)"
+  while true; do
+    fleet_clusters_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/fleet/clusters")"
+    fleet_runs_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/fleet/runs?cluster=kind-spoke-eu")"
+    if printf '%s' "${fleet_clusters_json}" | jq -e '[.[] | select(.clusterId == "kind-spoke-eu" and .status == "online")] | length == 1' >/dev/null 2>&1 && \
+       printf '%s' "${fleet_runs_json}" | jq -e --arg rid "${spoke_run_id}" '[.[] | select(.clusterId == "kind-spoke-eu" and .runId == $rid and .phase == "WaitingApproval")] | length == 1' >/dev/null 2>&1; then
+      log "Verified Fleet Hub reports kind-spoke-eu online and run ${spoke_run_id} WaitingApproval"
+      break
+    fi
+    fleet_now="$(date +%s)"
+    if [ $((fleet_now - fleet_start)) -ge 60 ]; then
+      log "Hub fleet clusters: ${fleet_clusters_json}"
+      log "Hub fleet runs: ${fleet_runs_json}"
+      fail "Scenario 6(c) timed out waiting for spoke sync to Fleet Hub"
+    fi
+    sleep 2
+  done
+
+  # Queue remote approval command from Hub with trusted-proxy verified identity.
+  local fleet_cmd_file fleet_cmd_code fleet_cmd_json
+  fleet_cmd_file="$(mktemp /tmp/faber-e2e-fleet-cmd.XXXXXX)"
+  fleet_cmd_code="$(curl -sS -o "${fleet_cmd_file}" -w '%{http_code}' -X POST \
+    "http://127.0.0.1:18080/api/v1/fleet/clusters/kind-spoke-eu/runs/${spoke_run_id}/approve" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -H "X-Remote-User: alice@example.com" \
+    -H "X-Remote-Groups: sre" \
+    -d '{"comment":"Remote approval queued from Fleet Hub in kind E2E"}')"
+  fleet_cmd_json="$(cat "${fleet_cmd_file}")"
+  rm -f "${fleet_cmd_file}"
+  if [ "${fleet_cmd_code}" -ne 202 ]; then
+    fail "Scenario 6(c) expected HTTP 202 from Fleet approve endpoint, got ${fleet_cmd_code}: ${fleet_cmd_json}"
+  fi
+  if ! printf '%s' "${fleet_cmd_json}" | jq -e --arg rid "${spoke_run_id}" '
+    .clusterId == "kind-spoke-eu" and
+    .runId == $rid and
+    .action == "approve" and
+    .actor == "alice@example.com"
+  ' >/dev/null 2>&1; then
+    fail "Scenario 6(c) unexpected queued FleetCommand payload: ${fleet_cmd_json}"
+  fi
+  log "Queued Fleet approve command on Hub for kind-spoke-eu/${spoke_run_id} as alice@example.com"
+
+  # Wait for Spoke to pull, execute, ack, and complete RemediationRun as Succeeded.
+  wait_for_run_succeeded faber-spoke "${spoke_run_name}" 120
+  spoke_run_json="$(kubectl -n faber-spoke get remediationrun "${spoke_run_name}" -o json)"
+  if ! printf '%s' "${spoke_run_json}" | jq -e '
+    (.status.approval.state // "") == "Approved" and
+    (.status.approval.decidedBy // "") == "alice@example.com"
+  ' >/dev/null 2>&1; then
+    printf '%s\n' "${spoke_run_json}" | jq '.status'
+    fail "Scenario 6(c) Spoke RemediationRun missing Approved status or decidedBy=alice@example.com"
+  fi
+
+  # Verify Hub receives updated Succeeded phase on next spoke sync cycle.
+  fleet_start="$(date +%s)"
+  while true; do
+    fleet_runs_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/fleet/runs?cluster=kind-spoke-eu")"
+    if printf '%s' "${fleet_runs_json}" | jq -e --arg rid "${spoke_run_id}" '[.[] | select(.clusterId == "kind-spoke-eu" and .runId == $rid and .phase == "Succeeded")] | length == 1' >/dev/null 2>&1; then
+      log "Verified Fleet Hub synced Succeeded phase for kind-spoke-eu/${spoke_run_id}"
+      break
+    fi
+    fleet_now="$(date +%s)"
+    if [ $((fleet_now - fleet_start)) -ge 60 ]; then
+      log "Hub fleet runs: ${fleet_runs_json}"
+      fail "Scenario 6(c) timed out waiting for Fleet Hub to observe Succeeded phase"
+    fi
+    sleep 2
+  done
+
+  stop_port_forward
+  helm uninstall faber-spoke --namespace faber-spoke >/dev/null
+  kubectl -n faber-spoke wait --for=delete pod -l app.kubernetes.io/instance=faber-spoke --timeout=90s >/dev/null 2>&1 || true
+
+  log "Scenario 6(c) PASSED: Hub/Spoke Fleet sync and remote approval executed end-to-end"
+  log "Scenario 6 PASSED"
+}
+
 main() {
   require_cmd kubectl
   require_cmd helm
@@ -1359,8 +1752,9 @@ main() {
   run_scenario_3
   run_scenario_4
   run_scenario_5
+  run_scenario_6
 
-  log "All 5 v1.5.0 kind release E2E scenarios PASSED"
+  log "All 6 v1.6.0 kind release E2E scenarios PASSED"
 }
 
 main "$@"

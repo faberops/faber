@@ -89,6 +89,12 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	if c.LearningEval != nil {
 		return runLearningEvalCase(ctx, c, opts, nowFn, start)
 	}
+	if c.OwnershipACLEval != nil {
+		return runOwnershipACLEvalCase(ctx, c, opts, nowFn, start)
+	}
+	if c.MultiClusterFleetEval != nil {
+		return runMultiClusterFleetEvalCase(ctx, c, opts, nowFn, start)
+	}
 
 	pol, err := resolveCasePolicy(c, opts)
 	if err != nil {
@@ -1152,6 +1158,7 @@ func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspo
 	}
 
 	evaluateV150Assertions(want, rep, add)
+	evaluateV160Assertions(want, rep, add)
 
 	rep.Passed = rep.AssertionsFail == 0
 	if len(rep.Assertions) == 0 {

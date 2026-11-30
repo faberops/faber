@@ -692,3 +692,123 @@ func TestScenario5ManifestsAndMockLLMRoutes(t *testing.T) {
 		t.Fatalf("Scenario 5(b) response failed schema validation: %v\npayload=%s", err, corrResp.Content)
 	}
 }
+
+func TestMockLLMScenario6Policies(t *testing.T) {
+	hubRaw, err := os.ReadFile(filepath.Join("..", "manifests", "scenario6-policies.yaml"))
+	if err != nil {
+		t.Fatalf("read scenario6-policies.yaml: %v", err)
+	}
+
+	var (
+		aclAP  *faberv1alpha1.ActionProfile
+		aclPol *faberv1alpha1.MaintenancePolicy
+	)
+	for _, doc := range strings.Split(string(hubRaw), "\n---\n") {
+		trimmed := strings.TrimSpace(doc)
+		if trimmed == "" {
+			continue
+		}
+		var meta struct {
+			Kind string `json:"kind"`
+		}
+		if err := sigsyaml.Unmarshal([]byte(trimmed), &meta); err != nil {
+			t.Fatalf("unmarshal kind: %v", err)
+		}
+		switch meta.Kind {
+		case "ActionProfile":
+			var ap faberv1alpha1.ActionProfile
+			if err := sigsyaml.UnmarshalStrict([]byte(trimmed), &ap); err != nil {
+				t.Fatalf("unmarshal ActionProfile: %v", err)
+			}
+			aclAP = &ap
+		case "MaintenancePolicy":
+			var pol faberv1alpha1.MaintenancePolicy
+			if err := sigsyaml.UnmarshalStrict([]byte(trimmed), &pol); err != nil {
+				t.Fatalf("unmarshal MaintenancePolicy: %v", err)
+			}
+			aclPol = &pol
+		}
+	}
+	if aclAP == nil || aclPol == nil {
+		t.Fatalf("missing Scenario 6 Hub manifests: aclAP=%v aclPol=%v", aclAP != nil, aclPol != nil)
+	}
+	if aclPol.Spec.Owners == nil || !aclPol.Spec.Owners.RequireDistinctApprover || aclPol.Spec.Owners.MinApprovals != 2 {
+		t.Fatalf("unexpected Scenario 6 Hub Owners ACL: %+v", aclPol.Spec.Owners)
+	}
+
+	spokeRaw, err := os.ReadFile(filepath.Join("..", "manifests", "scenario6-spoke-policies.yaml"))
+	if err != nil {
+		t.Fatalf("read scenario6-spoke-policies.yaml: %v", err)
+	}
+	var spokePol faberv1alpha1.MaintenancePolicy
+	if err := sigsyaml.UnmarshalStrict(spokeRaw, &spokePol); err != nil {
+		t.Fatalf("unmarshal spoke MaintenancePolicy: %v", err)
+	}
+	if spokePol.Spec.Owners == nil || spokePol.Spec.Owners.MinApprovals != 1 {
+		t.Fatalf("unexpected Scenario 6 Spoke Owners ACL: %+v", spokePol.Spec.Owners)
+	}
+
+	srv := httptest.NewServer(NewHandler(nil))
+	defer srv.Close()
+	client := llm.NewOpenAIClient(llm.ClientConfig{BaseURL: srv.URL, APIKey: "test-key"})
+
+	// Validate Scenario 6(b) Hub ACL quorum response against schema and ActionProfile.
+	aclValidator, err := schema.Compile(aclPol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("compile acl outputSchema: %v", err)
+	}
+	aclRF, err := schema.BuildResponseFormat("s6_acl", aclPol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("BuildResponseFormat s6_acl: %v", err)
+	}
+	aclResp, err := client.Generate(context.Background(), llm.Request{
+		Model:          "mock-primary",
+		SystemPrompt:   aclPol.Spec.SystemPrompt,
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"triggerSource":"api"}`}},
+		ResponseFormat: aclRF,
+	})
+	if err != nil {
+		t.Fatalf("Scenario 6(b) Generate: %v", err)
+	}
+	if aclResp.Usage.CostUSD != 0 {
+		t.Fatalf("Scenario 6(b) cost = %v, want 0", aclResp.Usage.CostUSD)
+	}
+	if err := aclValidator.Validate([]byte(aclResp.Content)); err != nil {
+		t.Fatalf("Scenario 6(b) response failed schema validation: %v\npayload=%s", err, aclResp.Content)
+	}
+	var aclOut struct {
+		Action    string                  `json:"action"`
+		K8sAction action.K8sActionRequest `json:"k8sAction"`
+	}
+	if err := json.Unmarshal([]byte(aclResp.Content), &aclOut); err != nil {
+		t.Fatalf("decode Scenario 6(b) response: %v", err)
+	}
+	if err := action.ValidateK8sActionRequest(aclAP.Spec.K8sAction, aclOut.K8sAction); err != nil {
+		t.Fatalf("Scenario 6(b) k8sAction rejected by ActionProfile: %v", err)
+	}
+
+	// Validate Scenario 6(c) Spoke HITL response against schema.
+	spokeValidator, err := schema.Compile(spokePol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("compile spoke outputSchema: %v", err)
+	}
+	spokeRF, err := schema.BuildResponseFormat("s6_spoke", spokePol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("BuildResponseFormat s6_spoke: %v", err)
+	}
+	spokeResp, err := client.Generate(context.Background(), llm.Request{
+		Model:          "mock-primary",
+		SystemPrompt:   spokePol.Spec.SystemPrompt,
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"triggerSource":"manual"}`}},
+		ResponseFormat: spokeRF,
+	})
+	if err != nil {
+		t.Fatalf("Scenario 6(c) Generate: %v", err)
+	}
+	if spokeResp.Usage.CostUSD != 0 {
+		t.Fatalf("Scenario 6(c) cost = %v, want 0", spokeResp.Usage.CostUSD)
+	}
+	if err := spokeValidator.Validate([]byte(spokeResp.Content)); err != nil {
+		t.Fatalf("Scenario 6(c) response failed schema validation: %v\npayload=%s", err, spokeResp.Content)
+	}
+}

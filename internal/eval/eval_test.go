@@ -32,8 +32,8 @@ func TestGoldenFixturesOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFixtures(%s): %v", fixturesDir, err)
 	}
-	if len(cases) != 11 {
-		t.Fatalf("loaded %d golden fixture(s), want 11", len(cases))
+	if len(cases) != 13 {
+		t.Fatalf("loaded %d golden fixture(s), want 13", len(cases))
 	}
 
 	report, err := eval.RunSuite(context.Background(), cases, eval.RunOptions{})
@@ -41,12 +41,12 @@ func TestGoldenFixturesOffline(t *testing.T) {
 		t.Fatalf("RunSuite: %v", err)
 	}
 
-	if report.TotalCases != 11 || report.PassedCases != 11 || report.FailedCases != 0 {
+	if report.TotalCases != 13 || report.PassedCases != 13 || report.FailedCases != 0 {
 		var buf bytes.Buffer
 		if wErr := eval.WriteTable(&buf, report); wErr != nil {
 			t.Logf("WriteTable: %v", wErr)
 		}
-		t.Fatalf("expected 11/11 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
+		t.Fatalf("expected 13/13 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
 	}
 
 	byName := make(map[string]eval.CaseReport, len(report.Cases))
@@ -151,6 +151,24 @@ func TestGoldenFixturesOffline(t *testing.T) {
 	}
 	if corrRep.Correlation == nil || corrRep.Correlation.EmittedIncidents != 1 || corrRep.Correlation.AbsorbedCount != 11 || len(corrRep.Correlation.AffectedWorkloads) != 12 || !corrRep.Correlation.ContextInPrompt {
 		t.Fatalf("cross-service-correlation-burst: unexpected correlation report=%+v", corrRep.Correlation)
+	}
+
+	// 12. ownership-acl-multi-approval
+	aclRep := byName["ownership-acl-multi-approval"]
+	if aclRep.Phase != faberv1alpha1.RunPhaseSucceeded || aclRep.Steps != 0 || aclRep.CostUSD != 0 {
+		t.Fatalf("ownership-acl-multi-approval: phase=%q steps=%d cost=%f", aclRep.Phase, aclRep.Steps, aclRep.CostUSD)
+	}
+	if aclRep.OwnershipACL == nil || !aclRep.OwnershipACL.WhoAmITrustedProxy || aclRep.OwnershipACL.FinalDecision != "approved" || aclRep.OwnershipACL.FinalApprovalCount != 2 || aclRep.OwnershipACL.AuthzDeniedAuditCount < 3 || aclRep.OwnershipACL.AuthzDeniedMetricCount < 3 {
+		t.Fatalf("ownership-acl-multi-approval: unexpected report=%+v", aclRep.OwnershipACL)
+	}
+
+	// 13. multicluster-and-fleet-sync
+	mcfRep := byName["multicluster-and-fleet-sync"]
+	if mcfRep.Phase != faberv1alpha1.RunPhaseSucceeded || mcfRep.Steps != 0 || mcfRep.CostUSD != 0 {
+		t.Fatalf("multicluster-and-fleet-sync: phase=%q steps=%d cost=%f", mcfRep.Phase, mcfRep.Steps, mcfRep.CostUSD)
+	}
+	if mcfRep.MultiClusterFleet == nil || !mcfRep.MultiClusterFleet.ClustersEndpointNoSecretLeak || !mcfRep.MultiClusterFleet.FleetCommandAcked || mcfRep.MultiClusterFleet.SpokeCheckpointDecision != "approved" || mcfRep.MultiClusterFleet.SpokeCRApprovalActor != "alice@example.com" {
+		t.Fatalf("multicluster-and-fleet-sync: unexpected report=%+v", mcfRep.MultiClusterFleet)
 	}
 
 	if report.TotalCostUSD <= 0 || report.AvgCacheHit <= 0 {
@@ -726,5 +744,89 @@ func TestV150EvalActiveLearningAndCorrelationInvariants(t *testing.T) {
 		if !strings.Contains(userMsg, wantSubstr) {
 			t.Fatalf("correlated user prompt missing %q:\n%s", wantSubstr, userMsg)
 		}
+	}
+}
+
+func TestV160EvalOwnershipACLAndMultiClusterFleetInvariants(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC) }
+
+	// 1. Ownership ACL + multi-approval fixture must run at $0.00 without invoking any LLM,
+	//    reject spoofed JSON actors, emit authz.denied audit/metrics, enforce 409 on duplicate
+	//    vote, and sync 2-of-2 quorum onto the RemediationRun CR.
+	aclCases, err := eval.LoadFixtures(filepath.Join("..", "..", "test", "eval", "fixtures", "ownership-acl-multi-approval.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFixtures ownership-acl: %v", err)
+	}
+	sentinelACL := &failIfCalledLLMClient{}
+	aclRep, err := eval.RunCase(context.Background(), aclCases[0], eval.RunOptions{
+		LLMClient: sentinelACL,
+		Now:       fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("RunCase ownership-acl: %v", err)
+	}
+	if sentinelACL.called {
+		t.Fatal("expected ownership-acl eval to never invoke LLM")
+	}
+	if !aclRep.Passed || aclRep.OwnershipACL == nil {
+		t.Fatalf("expected ownership-acl eval to pass, got assertions=%+v err=%q", aclRep.Assertions, aclRep.Error)
+	}
+	if aclRep.OwnershipACL.CRApprovalCount != 2 || aclRep.OwnershipACL.ApprovalDecidedAudits < 1 {
+		t.Fatalf("expected CR approval count=2 and approval.decided audit, got %+v", aclRep.OwnershipACL)
+	}
+	if len(aclRep.OwnershipACL.FinalApprovers) != 2 || aclRep.OwnershipACL.FinalApprovers[0] != "bob@example.com" || aclRep.OwnershipACL.FinalApprovers[1] != "carol@example.com" {
+		t.Fatalf("expected verified approvers [bob@example.com carol@example.com], got %v", aclRep.OwnershipACL.FinalApprovers)
+	}
+
+	// Verify assertion failure detection when expected step status mismatches.
+	badACL := aclCases[0]
+	badACL.Assertions.ExpectedACLStepStatuses = map[string]int{"duplicate_vote": 200}
+	badACLRep, err := eval.RunCase(context.Background(), badACL, eval.RunOptions{Now: fixedNow})
+	if err != nil {
+		t.Fatalf("RunCase mismatched ownership-acl: %v", err)
+	}
+	if badACLRep.Passed {
+		t.Fatal("expected ownership-acl eval to fail when expectedAclStepStatuses mismatches")
+	}
+
+	// 2. Multi-cluster + Fleet sync fixture must run at $0.00 without invoking any LLM,
+	//    hard-deny remote Secrets, enforce AllowedNamespaces, redact secrets on /api/v1/clusters,
+	//    and execute full Hub/Spoke remote approval and ack.
+	mcfCases, err := eval.LoadFixtures(filepath.Join("..", "..", "test", "eval", "fixtures", "multicluster-and-fleet-sync.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFixtures multicluster-and-fleet: %v", err)
+	}
+	sentinelMCF := &failIfCalledLLMClient{}
+	mcfRep, err := eval.RunCase(context.Background(), mcfCases[0], eval.RunOptions{
+		LLMClient: sentinelMCF,
+		Now:       fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("RunCase multicluster-and-fleet: %v", err)
+	}
+	if sentinelMCF.called {
+		t.Fatal("expected multicluster-and-fleet eval to never invoke LLM")
+	}
+	if !mcfRep.Passed || mcfRep.MultiClusterFleet == nil {
+		t.Fatalf("expected multicluster-and-fleet eval to pass, got assertions=%+v err=%q", mcfRep.Assertions, mcfRep.Error)
+	}
+	if mcfRep.MultiClusterFleet.FleetCommandsQueuedMetric < 1 || mcfRep.MultiClusterFleet.FleetCommandsAckedMetric < 1 {
+		t.Fatalf("expected queued and acked fleet command metrics >= 1, got %+v", mcfRep.MultiClusterFleet)
+	}
+	if mcfRep.MultiClusterFleet.HubFleetAuditEventCount < 2 || mcfRep.MultiClusterFleet.SpokeFleetAuditEventCount < 1 {
+		t.Fatalf("expected hub and spoke fleet audit events, got %+v", mcfRep.MultiClusterFleet)
+	}
+
+	// Verify assertion failure detection when cluster probe outcome mismatches.
+	badMCF := mcfCases[0]
+	badMCF.Assertions.ExpectedClusterProbeStatuses = map[string]string{"remote_secret_hard_denied": "allowed"}
+	badMCFRep, err := eval.RunCase(context.Background(), badMCF, eval.RunOptions{Now: fixedNow})
+	if err != nil {
+		t.Fatalf("RunCase mismatched multicluster-and-fleet: %v", err)
+	}
+	if badMCFRep.Passed {
+		t.Fatal("expected multicluster-and-fleet eval to fail when expectedClusterProbeStatuses mismatches")
 	}
 }
