@@ -283,6 +283,14 @@ func BuildCompletionResponse(req ChatCompletionRequest) (ChatCompletionResponse,
 		return buildScenario4ShadowObserveResponse(model, req)
 	}
 
+	if isScenario5LearningHITLRequest(req) {
+		return buildScenario5LearningHITLResponse(model, req)
+	}
+
+	if isScenario5CorrelatedBurstRequest(req) {
+		return buildScenario5CorrelatedBurstResponse(model, req)
+	}
+
 	if isCertAndSecretWatchRequest(req) {
 		return buildCertAndSecretWatchResponse(model, req)
 	}
@@ -472,6 +480,61 @@ func buildScenario4ShadowObserveResponse(model string, req ChatCompletionRequest
 		return toolCallResponse(model, "chatcmpl-mock-s4-obs-submit", "call_s4_obs_submit", "submit_result", string(payload)), "scenario4_shadow_observe_submit", nil
 	}
 	return contentResponse(model, "chatcmpl-mock-s4-obs-final", string(payload)), "scenario4_shadow_observe_final", nil
+}
+
+func isScenario5LearningHITLRequest(req ChatCompletionRequest) bool {
+	return strings.Contains(combinedPromptText(req.Messages), "E2E_SCENARIO_5_LEARNING_HITL")
+}
+
+func isScenario5CorrelatedBurstRequest(req ChatCompletionRequest) bool {
+	return strings.Contains(combinedPromptText(req.Messages), "E2E_SCENARIO_5_CORRELATED_BURST")
+}
+
+func buildScenario5LearningHITLResponse(model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {
+	finalObj := map[string]any{
+		"action":  "k8s_action",
+		"summary": "Proposing HITL-gated rollout-restart on Deployment e2e-v140/e2e-healthy-app for active learning feedback verification.",
+		"k8sAction": map[string]any{
+			"operation": "rollout-restart",
+			"targets": []map[string]any{
+				{
+					"kind":      "Deployment",
+					"namespace": "e2e-v140",
+					"name":      "e2e-healthy-app",
+				},
+			},
+		},
+	}
+	payload, err := json.Marshal(finalObj)
+	if err != nil {
+		return ChatCompletionResponse{}, "", err
+	}
+	if hasTool(req.Tools, "submit_result") {
+		return toolCallResponse(model, "chatcmpl-mock-s5-hitl-submit", "call_s5_hitl_submit", "submit_result", string(payload)), "scenario5_learning_hitl_submit", nil
+	}
+	return contentResponse(model, "chatcmpl-mock-s5-hitl-final", string(payload)), "scenario5_learning_hitl_final", nil
+}
+
+func buildScenario5CorrelatedBurstResponse(model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {
+	finalObj := map[string]any{
+		"action":    "noop",
+		"rootCause": "Shared upstream database connection pool exhaustion (db-pool-exhausted) affected billing-api, checkout-api, orders-api, and payments-api simultaneously.",
+		"summary":   "Correlated 4 simultaneous db-pool-exhausted CloudEvents into one shared root-cause diagnosis without restarting individual victim services.",
+		"affectedWorkloads": []string{
+			"e2e-v140/Deployment/billing-api",
+			"e2e-v140/Deployment/checkout-api",
+			"e2e-v140/Deployment/orders-api",
+			"e2e-v140/Deployment/payments-api",
+		},
+	}
+	payload, err := json.Marshal(finalObj)
+	if err != nil {
+		return ChatCompletionResponse{}, "", err
+	}
+	if hasTool(req.Tools, "submit_result") {
+		return toolCallResponse(model, "chatcmpl-mock-s5-corr-submit", "call_s5_corr_submit", "submit_result", string(payload)), "scenario5_correlated_burst_submit", nil
+	}
+	return contentResponse(model, "chatcmpl-mock-s5-corr-final", string(payload)), "scenario5_correlated_burst_final", nil
 }
 
 func buildDefaultTier0Response(model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {

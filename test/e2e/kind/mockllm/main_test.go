@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -521,5 +522,173 @@ func TestScenario4ManifestsAndMockLLMFlows(t *testing.T) {
 	}
 	if err := action.ValidateK8sActionRequest(obsAP.Spec.K8sAction, obsOut.K8sAction); err != nil {
 		t.Fatalf("Scenario 4(e) k8sAction rejected by ActionProfile: %v", err)
+	}
+}
+
+func TestScenario5ManifestsAndMockLLMRoutes(t *testing.T) {
+	t.Parallel()
+
+	raw, err := os.ReadFile(filepath.Join("..", "manifests", "scenario5-policies.yaml"))
+	if err != nil {
+		t.Fatalf("read scenario5-policies.yaml: %v", err)
+	}
+
+	celEval, err := trigger.NewCELEvaluator()
+	if err != nil {
+		t.Fatalf("NewCELEvaluator: %v", err)
+	}
+
+	policies := make(map[string]*faberv1alpha1.MaintenancePolicy)
+	profiles := make(map[string]*faberv1alpha1.ActionProfile)
+
+	for idx, doc := range strings.Split(string(raw), "\n---") {
+		trimmed := strings.TrimSpace(doc)
+		if trimmed == "" {
+			continue
+		}
+		var meta struct {
+			Kind string `json:"kind"`
+		}
+		if unmarshalErr := sigsyaml.Unmarshal([]byte(trimmed), &meta); unmarshalErr != nil {
+			t.Fatalf("scenario5-policies.yaml doc[%d] decode kind: %v", idx, unmarshalErr)
+		}
+		switch meta.Kind {
+		case "ActionProfile":
+			var ap faberv1alpha1.ActionProfile
+			if unmarshalErr := sigsyaml.UnmarshalStrict([]byte(trimmed), &ap); unmarshalErr != nil {
+				t.Fatalf("scenario5-policies.yaml doc[%d] strict ActionProfile: %v", idx, unmarshalErr)
+			}
+			if valErr := faberv1alpha1.ValidateK8sActionConfig(ap.Spec.K8sAction, ap.Spec.TrustMode); valErr != nil {
+				t.Fatalf("ActionProfile %s invalid k8sAction: %v", ap.Name, valErr)
+			}
+			profiles[ap.Name] = &ap
+		case "MaintenancePolicy":
+			var pol faberv1alpha1.MaintenancePolicy
+			if unmarshalErr := sigsyaml.UnmarshalStrict([]byte(trimmed), &pol); unmarshalErr != nil {
+				t.Fatalf("scenario5-policies.yaml doc[%d] strict MaintenancePolicy: %v", idx, unmarshalErr)
+			}
+			if pol.Spec.OutputSchema != nil {
+				if _, scErr := schema.Compile(pol.Spec.OutputSchema.Raw); scErr != nil {
+					t.Fatalf("policy %s invalid outputSchema: %v", pol.Name, scErr)
+				}
+			}
+			for _, r := range pol.Spec.Routes {
+				if _, celErr := celEval.EvalRouteWhen(r.When, map[string]any{"action": "k8s_action"}); celErr != nil {
+					t.Fatalf("policy %s route %s invalid CEL: %v", pol.Name, r.Name, celErr)
+				}
+			}
+			policies[pol.Name] = &pol
+		default:
+			t.Fatalf("scenario5-policies.yaml doc[%d] unexpected kind %q", idx, meta.Kind)
+		}
+	}
+
+	hitlPol := policies["e2e-v150-learning-hitl"]
+	hitlAP := profiles["e2e-v150-hitl-profile"]
+	corrPol := policies["e2e-v150-correlated-burst"]
+	if hitlPol == nil || hitlAP == nil || corrPol == nil {
+		t.Fatalf("missing Scenario 5 manifests: hitlPol=%v hitlAP=%v corrPol=%v", hitlPol, hitlAP, corrPol)
+	}
+	if hitlPol.Spec.RepositoryRef.Name != "e2e-forgejo-repo" {
+		t.Fatalf("e2e-v150-learning-hitl repositoryRef = %q, want e2e-forgejo-repo", hitlPol.Spec.RepositoryRef.Name)
+	}
+
+	// Verify Scenario 5(b) correlation config and webhook CloudEvent CEL input mapping.
+	resolvedCorr, err := faberv1alpha1.ResolveCorrelation(nil, corrPol)
+	if err != nil {
+		t.Fatalf("ResolveCorrelation: %v", err)
+	}
+	if !resolvedCorr.Enabled || resolvedCorr.Window != 5*time.Second || resolvedCorr.GroupBy != "signature" || resolvedCorr.MaxGroupSize != 10 {
+		t.Fatalf("unexpected resolved correlation: %+v", resolvedCorr)
+	}
+	if len(corrPol.Spec.Triggers) != 1 || corrPol.Spec.Triggers[0].Webhook == nil {
+		t.Fatalf("expected 1 webhook trigger on e2e-v150-correlated-burst, got %+v", corrPol.Spec.Triggers)
+	}
+	sampleCE := map[string]any{
+		"specversion": "1.0",
+		"id":          "ce-s5-billing-api",
+		"source":      "svc/billing-api",
+		"type":        "dev.faberops.app.incident",
+		"data": map[string]any{
+			"signature": "db-pool-exhausted",
+			"namespace": "e2e-v140",
+			"service":   "billing-api",
+			"summary":   "billing-api hit db-pool-exhausted",
+		},
+	}
+	mappedRaw, err := celEval.EvalInput(corrPol.Spec.Triggers[0].Webhook.Input, sampleCE, map[string]string{})
+	if err != nil {
+		t.Fatalf("EvalInput on Scenario 5(b) webhook CEL: %v", err)
+	}
+	var mapped map[string]any
+	if err := json.Unmarshal(mappedRaw, &mapped); err != nil {
+		t.Fatalf("unmarshal mapped CloudEvent input: %v", err)
+	}
+	if mapped["signature"] != "db-pool-exhausted" || mapped["name"] != "billing-api" || mapped["kind"] != "Deployment" || mapped["namespace"] != "e2e-v140" {
+		t.Fatalf("unexpected mapped CloudEvent input: %+v", mapped)
+	}
+
+	srv := httptest.NewServer(NewHandler(nil))
+	defer srv.Close()
+	client := llm.NewOpenAIClient(llm.ClientConfig{BaseURL: srv.URL, APIKey: "test-key"})
+
+	// Validate Scenario 5(a) HITL learning route against schema and ActionProfile.
+	hitlValidator, err := schema.Compile(hitlPol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("compile hitl outputSchema: %v", err)
+	}
+	hitlRF, err := schema.BuildResponseFormat("s5_hitl", hitlPol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("BuildResponseFormat s5_hitl: %v", err)
+	}
+	hitlResp, err := client.Generate(context.Background(), llm.Request{
+		Model:          "mock-primary",
+		SystemPrompt:   hitlPol.Spec.SystemPrompt,
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"triggerSource":"manual"}`}},
+		ResponseFormat: hitlRF,
+	})
+	if err != nil {
+		t.Fatalf("Scenario 5(a) Generate: %v", err)
+	}
+	if hitlResp.Usage.CostUSD != 0 {
+		t.Fatalf("Scenario 5(a) cost = %v, want 0", hitlResp.Usage.CostUSD)
+	}
+	if err := hitlValidator.Validate([]byte(hitlResp.Content)); err != nil {
+		t.Fatalf("Scenario 5(a) response failed schema validation: %v\npayload=%s", err, hitlResp.Content)
+	}
+	var hitlOut struct {
+		Action    string                  `json:"action"`
+		K8sAction action.K8sActionRequest `json:"k8sAction"`
+	}
+	if err := json.Unmarshal([]byte(hitlResp.Content), &hitlOut); err != nil {
+		t.Fatalf("decode Scenario 5(a) response: %v", err)
+	}
+	if err := action.ValidateK8sActionRequest(hitlAP.Spec.K8sAction, hitlOut.K8sAction); err != nil {
+		t.Fatalf("Scenario 5(a) k8sAction rejected by ActionProfile: %v", err)
+	}
+
+	// Validate Scenario 5(b) correlated burst route against schema.
+	corrValidator, err := schema.Compile(corrPol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("compile corr outputSchema: %v", err)
+	}
+	corrRF, err := schema.BuildResponseFormat("s5_corr", corrPol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("BuildResponseFormat s5_corr: %v", err)
+	}
+	corrResp, err := client.Generate(context.Background(), llm.Request{
+		Model:          "mock-primary",
+		SystemPrompt:   corrPol.Spec.SystemPrompt,
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"signature":"db-pool-exhausted","correlation":{"absorbedCount":3}}`}},
+		ResponseFormat: corrRF,
+	})
+	if err != nil {
+		t.Fatalf("Scenario 5(b) Generate: %v", err)
+	}
+	if corrResp.Usage.CostUSD != 0 {
+		t.Fatalf("Scenario 5(b) cost = %v, want 0", corrResp.Usage.CostUSD)
+	}
+	if err := corrValidator.Validate([]byte(corrResp.Content)); err != nil {
+		t.Fatalf("Scenario 5(b) response failed schema validation: %v\npayload=%s", err, corrResp.Content)
 	}
 }
