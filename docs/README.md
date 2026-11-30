@@ -1,0 +1,32 @@
+# Faber Documentation
+
+Faber (`faberops.dev/v1alpha1`, maintained by FaberOps) is a single-binary Kubernetes operator for bounded GitOps remediation and maintenance, paired with Apache-2.0 Go SDKs (`pkg/engine` and `pkg/trigger`).
+
+## Getting Started
+
+- [Tier 0 Quickstart](getting-started/quickstart-tier0.md): 2-minute read-only cluster audit with no Git forge or sandbox required.
+- [Tier 1 Quickstart](getting-started/quickstart-tier1.md): 1-command sandboxed manifest edits and Pull/Merge Requests.
+- [Upgrading](getting-started/upgrading.md): Two-step zero-downtime upgrades (CRDs and chart first, pinned image digests second).
+
+## Concepts
+
+- [Architecture](concepts/architecture.md): Split control and execution planes, 8 CRDs, namespace defaults, three-layer context, and public Go SDKs.
+- [Threat Model](concepts/threat-model.md): Zero-egress sandbox isolation, RBAC and Secret boundaries, hard diff gates, and supply-chain signing.
+
+## Guides
+
+- [Triggers and Zero-Cost Pre-Checks](guides/triggers-and-prechecks.md): `LogQuery`, `PodLog` and failure-signature packs, `MetricQuery`, `HTTPPoll`, `pkg/trigger` CloudEvents, and `$0` deterministic `preChecks`.
+- [Actions, Trust Gradient, and Safety Controls](guides/actions-and-trust.md): `ActionProfile`, `Observe`/`HITL`/`AITL`/`Auto` trust modes, Shadow Mode 7-day scorecard, change freezes, opt-in `K8sAction`, `postCheck` auto-rollback and demotion, global kill switch, dedicated webhook listener, and read-only Web UI.
+- [Starlark Code Mode, Built-In Read-Only Tools, and Go SDKs](guides/codemode-and-sdk.md): Hermetic Starlark `run_script`, `batch([call(fn, args)])`, `help()`, read-only `oci` and `httpFetch` tools, and embedding `pkg/engine` and `pkg/trigger`.
+- [Git Forges](guides/forges.md): GitHub App Verified GraphQL commits, GitHub `tokenSecretRef` quickstart, GitLab REST v4, Forgejo, and Gitea REST v1.
+- [GitOps Engines & Storm Guards](guides/gitops-engines.md): Flux v2 and Argo CD packs, 3-layer watch storm guard, validator profiles, and offline evals.
+- [Human-in-the-Loop Approvals](guides/hitl-approvals.md): `WaitingApproval` checkpoints, pre-pause sandbox teardown, GUI/API/CLI sign-off, and verified `decidedBy`.
+- [SQLite & PostgreSQL HA](guides/ha-postgres.md): Single-replica SQLite WAL vs multi-replica PostgreSQL HA with advisory locks, `SKIP LOCKED`, `LISTEN`/`NOTIFY` SSE, and leader election.
+- [AuthN, RBAC & Multi-Tenancy](guides/authn-rbac.md): `--auth-mode=none|oidc|k8s`, `--watch-namespace`, `rbac.namespaced=true`, `whoami`, and JSONL audit export.
+- [Observability](guides/observability.md): Prometheus `/metrics`, `PrometheusRule` alerts, OTel tracing, and bundled Grafana dashboard.
+
+## Reference
+
+- [CRD API Reference](reference/api.md): Auto-generated OpenAPI schema, printer columns, and CEL validation rules for all 8 CRDs.
+- [`faberctl` CLI Reference](reference/cli.md): Auto-generated command, subcommand, and flag reference for `faberctl`.
+- [Helm Chart Values Reference](reference/helm-values.md): Complete values reference for `oci://ghcr.io/faberops/charts/faber`.

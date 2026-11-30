@@ -1,0 +1,93 @@
+apiVersion: faberops.dev/v1alpha1
+kind: MaintenancePolicy
+metadata:
+  name: podlog-db-pool-watch
+  namespace: faber
+spec:
+  suspended: true
+  trustMode: HITL
+  actionProfileRefs:
+    - name: default-action-profile
+  triggers:
+    - name: checkout-podlog-pool-errors
+      podLog:
+        namespaces:
+          - default
+        labelSelector:
+          matchLabels:
+            app: checkout
+        container: api
+        signaturePack: db-pool-exhausted
+        window: 5m
+        minMatches: 2
+        maxPods: 10
+  preChecks:
+    - name: deployment-ready
+      kubernetes:
+        apiVersion: apps/v1
+        kind: Deployment
+        namespace: default
+        labelSelector:
+          matchLabels:
+            app: checkout
+        passWhen: 'count > 0 && items.all(d, has(d.status.availableReplicas) && d.status.availableReplicas == d.spec.replicas)'
+    - name: healthz-ok
+      http:
+        url: http://checkout.default.svc.cluster.local:8080/healthz
+        method: GET
+        passWhen: 'statusCode == 200 && json.status == "ok"'
+  policy:
+    dedupeKey: 'has(input.pod) ? "podlog/" + input.pod : "podlog-db-pool-watch"'
+    settleWindow: 30s
+    cooldown: 30m
+    maxConcurrent: 1
+    maxRunsPerKey: 2
+  limits:
+    maxSteps: 12
+    maxCostUsd: "0.08"
+    timeout: 3m
+  systemPrompt: |
+    Investigate database connection pool exhaustion detected in checkout pod logs:
+    1. Review the failed preCheck evidence, pod logs and recent Kubernetes events using read-only tools.
+    2. Confirm whether the workload is stuck on a stale connection pool or experiencing an external database outage.
+    3. Return strict JSON with severity, rootCause, summary and recommended action (k8s_action for a bounded rollout-restart, notify for human escalation, or noop if self-recovered).
+  tools:
+    profileRefs:
+      - name: codemode-readonly
+    sandbox:
+      enabled: false
+  outputSchema:
+    type: object
+    additionalProperties: false
+    required:
+      - severity
+      - rootCause
+      - summary
+      - action
+    properties:
+      severity:
+        type: string
+        enum:
+          - critical
+          - warning
+          - info
+      rootCause:
+        type: string
+      summary:
+        type: string
+      action:
+        type: string
+        enum:
+          - k8s_action
+          - notify
+          - noop
+  routes:
+    - name: restart-checkout-hitl
+      when: 'output.action == "k8s_action"'
+      action: k8s_action
+      actionProfileRef:
+        name: default-action-profile
+      trustMode: HITL
+    - name: notify-on-escalation
+      when: 'output.action == "notify"'
+      action: Notify

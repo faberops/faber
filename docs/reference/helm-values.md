@@ -39,7 +39,7 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | `replicaCount` | `1` | Controller replicas. Must be `1` when `store.driver` is `sqlite`, or `2+` when `store.driver` is `postgres`. |
 | `image.repository` | `ghcr.io/faberops/faber-controller` | Operator container image repository. |
 | `image.tag` | `""` | Image tag override (defaults to chart `appVersion`). |
-| `image.digest` | `""` | Optional immutable image digest (for example `sha256:...`). |
+| `image.digest` | `""` | Optional immutable image digest (for example `sha256:<hex>`). |
 | `image.pullPolicy` | `IfNotPresent` | Container image pull policy. |
 | `imagePullSecrets` | `[]` | Image pull secrets for private registries. |
 | `nameOverride` | `""` | Override the chart name component in generated resource names. |
@@ -97,6 +97,32 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | `controller.extraArgs` | `[]` | Additional CLI flags passed to the controller container. |
 | `controller.extraEnv` | `[]` | Additional environment variables passed to the controller container. |
 
+## Embedded Web UI (`ui.*`)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `ui.enabled` | `true` | Serve the embedded Hubble-style Web UI on `controller.apiPort` (`--ui-enabled`). Set to `false` to run headless with zero browser UI surface while keeping CRDs, `faberctl`, and the HTTP API active. |
+| `ui.readOnly` | `false` | Restrict the embedded Web UI to read-only observability (`--ui-read-only`). Hides mutating UI controls and rejects browser-originated mutating requests (`X-Faber-Origin: ui`) with HTTP `403`, while keeping traces, scorecards, metrics, and CLI or API mutations available. |
+
+## Dedicated Webhook Listener (`webhook.*`)
+
+Run an isolated ingest-only listener when you want external alert or CI webhooks routed on a separate port with zero Web UI or `/api/v1/*` exposure.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `webhook.separatePort` | `false` | Run a dedicated ingest-only HTTP listener (`--webhook-bind-address`) serving only `POST /webhooks/*` and `GET /healthz`. When `false`, webhooks stay on `controller.apiPort` and no extra webhook Service or HTTPRoute is rendered. |
+| `webhook.port` | `8082` | Container listen port for the dedicated webhook listener when `webhook.separatePort` is `true` (must not collide with `apiPort`, `healthProbePort`, or `metricsPort`). |
+| `webhook.ingressFrom` | `[]` | Optional `NetworkPolicy` ingress `from` peer rules allowed to reach `webhook.port` when `webhook.separatePort` is `true`. Leave empty to allow same-cluster or gateway access to `webhook.port`. |
+| `webhook.service.type` | `ClusterIP` | Kubernetes `Service` type for `<fullname>-webhooks`. |
+| `webhook.service.port` | `8082` | Service port exposed by `<fullname>-webhooks`. |
+| `webhook.service.annotations` | `{}` | Additional annotations on the `<fullname>-webhooks` Service. |
+| `webhook.httpRoute.enabled` | `false` | Render a dedicated Gateway API `HTTPRoute` targeting `<fullname>-webhooks` when `webhook.separatePort` is `true`. |
+| `webhook.httpRoute.annotations` | `{}` | Additional annotations on the webhook `HTTPRoute`. |
+| `webhook.httpRoute.labels` | `{}` | Additional labels on the webhook `HTTPRoute`. |
+| `webhook.httpRoute.parentRefs` | `[]` | Gateway `parentRefs` for the webhook `HTTPRoute`. |
+| `webhook.httpRoute.hostnames` | `["hooks.faber.example.com"]` | Hostnames matched by the webhook `HTTPRoute`. |
+| `webhook.httpRoute.rules` | `[]` | Custom `HTTPRoute` rules override (defaults to forwarding `/webhooks` to `<fullname>-webhooks`). |
+
 ## Authentication (`auth.*`)
 
 | Key | Default | Description |
@@ -139,6 +165,7 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | `rbac.argocdReadOnly` | `false` | Grant least-privilege read-only access (`get`, `list`, `watch`) to `argoproj.io` `applications` and `applicationsets`. |
 | `rbac.extraClusterRules` | `[]` | Additional `ClusterRole` PolicyRules (used when `rbac.namespaced=false`, for example read-only ExternalSecrets or Certificates). |
 | `rbac.extraNamespaceRules` | `[]` | Additional `Role` PolicyRules scoped strictly to the release namespace. |
+| `rbac.writeRules` | `[]` | Strictly opt-in PolicyRules for read-write `K8sAction` policies (for example `rollout-restart`, `scale`, `delete-pod`, `cordon`, or `annotate`). Default workload RBAC stays strictly read-only for Tier 0 triage and Tier 1 GitOps PR remediation, so leave this empty unless you opt in to `ActionProfile.spec.k8sAction`. Appended to the `ClusterRole` when `rbac.namespaced=false`, or to the namespace-scoped `Role` when `rbac.namespaced=true`. For namespace-scoped writes in cluster mode, use `rbac.extraNamespaceRules` instead. |
 | `service.type` | `ClusterIP` | Kubernetes Service type for the controller. |
 | `service.httpPort` | `8080` | Service port exposing the HTTP API and embedded Web GUI. |
 | `service.metricsPort` | `9090` | Service port exposing Prometheus `/metrics`. |
@@ -194,7 +221,7 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | `sandbox.runtimeClassName` | `""` | Optional RuntimeClass for sandbox pods. Omitted when empty for universal cluster compatibility (EKS, GKE, AKS, kind). Set to `gvisor` (recommended for production kernel hardening) when a gVisor RuntimeClass is installed. |
 | `sandbox.image.repository` | `ghcr.io/faberops/faber-sandbox` | Offline validator sandbox image. |
 | `sandbox.image.tag` | `""` | Tag override (defaults to chart `appVersion`). |
-| `sandbox.image.digest` | `""` | Optional immutable image digest (for example `sha256:...`). |
+| `sandbox.image.digest` | `""` | Optional immutable image digest (for example `sha256:<hex>`). |
 | `sandbox.image.pullPolicy` | `IfNotPresent` | Sandbox container image pull policy. |
 | `sandbox.resources.requests.cpu` | `100m` | Sandbox CPU request. |
 | `sandbox.resources.requests.memory` | `256Mi` | Sandbox memory request. |

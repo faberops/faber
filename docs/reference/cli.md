@@ -22,6 +22,9 @@ Commands:
   policies              List MaintenancePolicy resources
   repos                 List GitOpsRepository resources
   audit                 Export immutable governance audit logs
+  pause                 Pause all runs via the global kill switch (--all)
+  resume                Resume runs via the global kill switch (--all)
+  scorecard             Show Shadow Mode runs, proposed actions and cost summary
   pack                  List, inspect, and render built-in policy presets
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
   help                  Show this usage summary
@@ -55,6 +58,9 @@ Global flags are accepted before or after any subcommand.
 | [`faberctl policies`](#faberctl-policies) | Inspect MaintenancePolicy resources managed by Faber. |
 | [`faberctl repos`](#faberctl-repos) | Inspect GitOpsRepository resources managed by Faber. |
 | [`faberctl audit`](#faberctl-audit) | Export immutable governance audit events. |
+| [`faberctl pause`](#faberctl-pause) | Pause all remediation runs via the global operator kill switch. |
+| [`faberctl resume`](#faberctl-resume) | Resume remediation runs after pausing the global operator kill switch. |
+| [`faberctl scorecard`](#faberctl-scorecard) | Display the rolling Shadow Mode scorecard of runs, proposed actions, and LLM cost. |
 | [`faberctl pack`](#faberctl-pack) | List, inspect, and render compiled-in policy presets locally without contacting a cluster. |
 | [`faberctl init`](#faberctl-init) | Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tier 1 clusters. |
 
@@ -236,6 +242,39 @@ Export audit events in JSONL or table format with optional policy, namespace, ty
 | `--policy` | `string` | - | Filter by MaintenancePolicy name |
 | `--since` | `string` | - | Filter events at or after RFC3339 timestamp or duration (for example 24h) |
 | `--type` | `string` | - | Filter by audit event type |
+
+## `faberctl pause`
+
+Pause all remediation runs via the global operator kill switch.
+
+**Synopsis**: `faberctl pause --all [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--all` | `bool` | `false` | Apply global kill switch across all policies and namespaces |
+| `--reason` | `string` | - | Optional operator reason recorded in the audit log |
+
+## `faberctl resume`
+
+Resume remediation runs after pausing the global operator kill switch.
+
+**Synopsis**: `faberctl resume --all [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--all` | `bool` | `false` | Apply global kill switch across all policies and namespaces |
+| `--reason` | `string` | - | Optional operator reason recorded in the audit log |
+
+## `faberctl scorecard`
+
+Display the rolling Shadow Mode scorecard of runs, proposed actions, and LLM cost.
+
+**Synopsis**: `faberctl scorecard [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--days` | `int` | `7` | Rolling lookback window in days (1 to 365) |
+| `--namespace` | `string` | - | Filter by Kubernetes namespace |
 
 ## `faberctl pack`
 
