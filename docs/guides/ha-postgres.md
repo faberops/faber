@@ -1,6 +1,6 @@
 # Persistence: SQLite and PostgreSQL HA
 
-`faber` runs against two persistence backends behind one `internal/store.Store` interface, selected with `--store-driver=sqlite` (default) or `--store-driver=postgres`.
+Faber runs against two persistence backends behind one `internal/store.Store` interface, selected with `--store-driver=sqlite` (default) or `--store-driver=postgres`.
 
 ## Comparison
 
@@ -23,7 +23,7 @@ SQLite is designed for low-footprint clusters and homelabs where an external dat
 
 ## PostgreSQL HA Architecture
 
-When `--store-driver=postgres` is selected, `faber` switches cleanly to multi-replica high availability:
+When `--store-driver=postgres` is selected, Faber switches cleanly to multi-replica high availability:
 
 ### 1. Advisory-Locked Schema Migrations
 
@@ -55,7 +55,7 @@ kubectl -n faber create secret generic faber-postgres \
   --from-literal=dsn='postgres://faber:CHANGE_ME@postgres-rw.db.svc.cluster.local:5432/faber?sslmode=require'
 
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.0.0 \
+  --version 1.3.0 \
   --namespace faber \
   --set replicaCount=2 \
   --set store.driver=postgres \

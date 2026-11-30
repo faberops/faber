@@ -22,10 +22,10 @@ spec:
 
 ## Checkpoint Lifecycle and Pre-Pause Sandbox Teardown
 
-1. **Investigate, Edit, and Validate**: `faber` executes the ReAct loop, runs offline Tier 1 validation commands inside the ephemeral gVisor sandbox, and extracts the unified diff and changed file set in `BeforeSandboxClose`.
-2. **Pre-Pause Sandbox Teardown**: The `SandboxClaim` is deleted immediately before pausing. A paused `WaitingApproval` run holds zero sandbox pods and zero gVisor memory.
+1. **Investigate, Edit, and Validate**: Faber executes the ReAct loop, runs offline Tier 1 validation commands inside the ephemeral sandbox, and extracts the unified diff and changed file set operator-side in `BeforeSandboxClose`.
+2. **Pre-Pause Sandbox Teardown**: The `SandboxClaim` is deleted immediately before pausing. A paused `WaitingApproval` run holds zero sandbox pods and zero sandbox memory.
 3. **Hard Diff Gates and Verifier**: The controller evaluates hard diff policy gates (allowlist, denylist, file/line limits, secret scanner, protected workload rules) and runs the optional independent verifier model before requesting approval.
-4. **Zstd Checkpoint Persistence**: The verified output JSON, file changes, unified diff, validation results, artifact IDs, matched routes, and exact token/USD usage are saved as a zstd-compressed `RunCheckpoint` in the backing store (`SQLite` or `PostgreSQL`).
+4. **Zstd Checkpoint Persistence**: The verified output JSON, file changes, unified diff, validation results, artifact IDs, matched routes, and exact token/USD usage are saved as a zstd-compressed `RunCheckpoint` in the backing store (SQLite or PostgreSQL).
 5. **Notification and Pause**: The `RemediationRun` enters phase `WaitingApproval`, emits an `approval.requested` audit event and SSE event, and dispatches configured notifications (Matrix, webhook, Slack, Discord, or Apprise) with a deep link to `https://faber.example.com/runs/<run-id>`.
 
 ## Approving or Rejecting a Run

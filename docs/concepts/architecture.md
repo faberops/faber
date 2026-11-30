@@ -1,0 +1,72 @@
+# Architecture
+
+Faber (`faberops.dev/v1alpha1`, maintained by FaberOps) is a single statically compiled Go Kubernetes operator (`CGO_ENABLED=0`, ~64Mi memory request) that automates GitOps cluster remediation and maintenance without deploying separate UI, webhook, or router pods.
+
+## Core Design Principles
+
+1. **Split Control and Execution Planes**: The operator pod (`faber-controller`) owns secrets, cluster watches, LLM calls, hard diff gates, persistence, and forge PR writes. Untrusted shell commands and manifest validation run inside ephemeral `kubernetes-sigs/agent-sandbox` (`v1beta1`) pods with zero secrets and zero network egress. For universal cluster compatibility, the Helm chart leaves `sandbox.runtimeClassName` empty by default and recommends `gvisor` for production kernel hardening.
+2. **Engine vs GitOps Domain Split**: The reusable ReAct agent runtime lives under `internal/engine/` and is exposed publicly via `pkg/engine/`. Boundary tests (`internal/engine/boundary_test.go` and `pkg/engine/boundary_test.go`) verify that the engine never imports `internal/gitops`, `api/v1alpha1`, `internal/ui`, or `internal/store`, and `TestApacheSDKLicenseBoundary` enforces Apache-2.0 isolation on the SDK subtrees.
+3. **Single Binary, Embedded UI**: The controller embeds the React SPA (`internal/ui/dist/` via `embed.FS`), REST/SSE API, synchronous `/v1/invoke/{policy}`, MCP server (`/mcp`), webhook/CloudEvents receiver (`/webhooks/*`), OpenAPI spec (`/openapi.json`), Prometheus `/metrics`, and OpenTelemetry tracing.
+
+## Component Topology
+
+```mermaid
+flowchart LR
+    Triggers["Triggers: Cron, Webhooks/CloudEvents, K8s Watches, GUI/API/MCP"] --> Reconcilers
+    subgraph Control["Trusted Control Plane (faber-controller)"]
+        Reconcilers["CR Reconcilers (7 CRDs: Profiles, PolicyTemplate, GitOpsRepository, MaintenancePolicy, RemediationRun)"]
+        Engine["Agent Engine (pkg/engine -> internal/engine)"]
+        Gates["Hard Diff Policy Gates + Independent Verifier"]
+        Store["Persistence (SQLite WAL or PostgreSQL HA + LISTEN/NOTIFY)"]
+        UI["Embedded Web GUI + REST/SSE API + /v1/invoke + /mcp + /metrics"]
+        Audit["Immutable JSONL Audit Logger"]
+        Reconcilers --> Engine
+        Engine --> Gates
+        Reconcilers --> Store
+        Reconcilers --> Audit
+        UI --> Store
+        UI --> Audit
+    end
+    subgraph Sandbox["Untrusted Execution Plane (agent-sandbox, gVisor recommended)"]
+        SB["Ephemeral SandboxClaim (zero secrets, egress: [], offline kubeconform)"]
+    end
+    Engine -->|"sandboxd HTTP :8080 + gRPC :9090"| SB
+    Gates -->|"Optional WaitingApproval checkpoint"| UI
+    Gates -->|"PR or MR"| Forge["GitHub / GitLab / Forgejo / Gitea"]
+```
+
+## Custom Resources (`faberops.dev/v1alpha1`)
+
+Faber exposes 7 orthogonal namespaced CRDs so shared profiles and organizational templates stay decoupled from per-repository and per-job policies. See the generated [CRD API Reference](../reference/api.md) for every field and CEL validation rule.
+
+- **`ModelProfile`** (`mprofile`, `mprof`): Declares reusable LLM endpoint, API key Secret reference, primary/fallback/verifier models, reasoning effort, output token ceiling, and default governor limits. Setting `spec.default: true` marks one `ModelProfile` per namespace as the automatic namespace default for policies without explicit or repository-inherited model profiles.
+- **`ToolProfile`** (`tprofile`, `tprof`): Declares reusable Streamable HTTP MCP tool servers and scoped read-only Kubernetes inspection rules (unconditionally denying core `v1` `Secret` access and deduplicating equivalent Kubernetes scopes automatically). Supports `spec.default: true` per namespace.
+- **`NotificationProfile`** (`fnp`): Declares reusable outbound notification targets (Webhook, Matrix, Slack, Discord, Apprise) and supports `spec.default: true` per namespace. Effective notifications resolve in ordered layers merged by `target.name` across namespace defaults, `GitOpsRepository.spec.defaultNotificationProfileRefs`, `PolicyTemplate`, and `MaintenancePolicy`.
+- **`PolicyTemplate`** (`fpt`): Declares a reusable organizational `MaintenancePolicy` template that can optionally extend a compiled-in `PolicyPreset` and be referenced by `MaintenancePolicy.spec.templateRef`. Resolution layers compiled-in preset, `PolicyTemplate.spec`, and `MaintenancePolicy.spec` overrides.
+- **`GitOpsRepository`** (`gitopsrepo`, `grepo`): Declares the target Git repository, forge provider (`github`, `gitlab`, `forgejo`, `gitea`), credentials Secret reference, Layer 1 repository standards, default `ModelProfile`/`ToolProfile`/`NotificationProfile` references, default validation profiles/commands, and repository-wide hard guardrails.
+- **`MaintenancePolicy`** (`mpolicy`, `mp`): Declares triggers (Cron, Webhook/CloudEvents, Kubernetes watches with CEL filters), watch storm guards (`settleWindow`, `maxQueuedRuns`), optional `spec.preset` or `spec.templateRef` (mutually exclusive), model/tool/notification overrides, hard execution budgets (`maxSteps`, input/output tokens, USD cost, wall timeout), Tier 1 sandbox configuration, diff policy, and deterministic CEL routing rules (including optional `requireApproval`).
+- **`RemediationRun`** (`remrun`, `rr`): Immutable audit record for one execution with phases `Pending`, `Settling`, `Running`, `Verifying`, `WaitingApproval`, `Succeeded`, `Failed`, `Skipped`, and `Cancelled`. Large outputs over 64 KiB are automatically compacted off etcd into the backing store so `RemediationRun.status` stays strictly under 64 KiB.
+
+## Multi-Tenancy and Namespace Scoping
+
+Faber supports both cluster-wide operations and strict single-namespace or multi-namespace tenancy:
+
+- **Watched Namespaces (`--watch-namespace`)**: Restricts controller caches, Kubernetes watches, webhooks, `/v1/invoke`, `/mcp`, and HTTP API list/detail/mutation endpoints strictly to the configured namespaces (configured in Helm via `controller.watchNamespaces`).
+- **Namespaced RBAC Mode (`rbac.namespaced=true`)**: Deploys a single namespace-scoped `Role` and `RoleBinding` with zero `ClusterRole` or `ClusterRoleBinding` resources and automatically scopes `--watch-namespace` to the release namespace.
+- **Same-Namespace Reference Isolation**: Cross-namespace `repositoryRef`, `secretRef`, and `sandbox.templateRef` references are denied by default (`--allow-cross-namespace-refs=false`), and `--namespace-max-cost-usd-24h` bounds rolling 24-hour LLM spend per namespace.
+- **RBAC Pre-Flight (`SelfSubjectAccessReview`)**: On `MaintenancePolicy` reconciliation, Faber checks whether its ServiceAccount holds the required read verbs for watched and inspected Kubernetes resources (scoped to the watched namespace when namespaced) and surfaces actionable `MissingRBAC` status conditions.
+
+## Execution Tiers
+
+- **Tier 0 (Read-Only Investigation and Triage)**: Uses the LLM client (with deterministic prompt prefix caching and 429/5xx model fallback), external `Governor` hard caps, strict JSON Schema input/output validation with single-turn repair, read-only Kubernetes tools (which unconditionally refuse `Secret` access), and allowlisted Streamable HTTP MCP tools. No sandbox is provisioned.
+- **Tier 1 (Isolated Code Edit and Validation)**: Before the ReAct loop starts, the operator downloads a repository archive from the configured forge, prepares an offline baseline plus recent commit history bundle, creates a `v1beta1` `SandboxClaim` (binding to a 0-replica `SandboxWarmPool` and `SandboxTemplate`), connects directly to `sandboxd` over `ConnectivityInClusterService` (HTTP `:8080` + gRPC `:9090`, no `sandbox-router` pod), and injects the archive into `/workspace`. Inside `BeforeSandboxClose`, the operator runs configured offline validation profiles and commands, extracts the unified diff and changed file set operator-side against the clean baseline, tears down the sandbox, runs hard operator-side diff gates and an optional independent verifier turn, and then either pauses in `WaitingApproval` or opens/updates a PR or MR.
+
+## Three-Layer Context Model
+
+1. **Layer 1 (Pinned Standards)**: ~1 to 2 KiB of curated repository conventions declared on `GitOpsRepository.spec.context` (`inline` or `configMapRef`) and pinned in the cached prompt prefix.
+2. **Layer 2 (Local History and Comments)**: Inline `# Note:` comments in repository files plus recent commit rationale replayed into the offline git repository inside `/workspace` so `git log -n 10 -- <path>` works with zero network egress.
+3. **Layer 3 (Target-Scoped Past Runs)**: Recent outcomes and operator approval/rejection lessons queried from `internal/store` for the target path or dedupe key. Agents may propose durable rule updates via `suggestedRule` in PR descriptions, never via silent self-mutation.
+
+## Public `pkg/engine` Go SDK
+
+External Go applications can embed Faber's bounded agent runtime directly without Kubernetes or GitOps dependencies by importing `github.com/faberops/faber/pkg/engine` (Apache-2.0 licensed). The package exports `Runner`, `RunRequest`, `RunResult`, `Event`, `EventSink`, `LLMClient`, `OpenAIClient`, `AnthropicClient`, `Governor`, `Tool`, `MCPClient`, `Sandbox`, and `StrictSchema`.

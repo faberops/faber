@@ -1,6 +1,6 @@
 # GitOps Engines, Policy Packs, and Storm Guards
 
-`faber` natively supports both **Flux v2** and **Argo CD** clusters, ships turnkey starter policy packs under `examples/packs/`, expands built-in offline validator profiles, and guards against Kubernetes watch cascade storms.
+Faber natively supports both **Flux v2** and **Argo CD** clusters, ships turnkey starter policy packs under `examples/packs/`, expands built-in offline validator profiles, and guards against Kubernetes watch cascade storms.
 
 ## Starter Policy Packs (`examples/packs/`)
 
@@ -15,14 +15,14 @@ For Argo CD clusters installed via the Helm chart, enable least-privilege read-o
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.0.0 \
+  --version 1.3.0 \
   --namespace faber \
   --set rbac.argocdReadOnly=true
 ```
 
 ## Three-Layer Kubernetes Watch Storm Guard
 
-When an upstream dependency fails (such as a Flux `DependencyNotReady` cascade or a transient Argo CD sync wave), naive watch triggers can enqueue dozens of redundant LLM runs. `faber` defends against watch storms in three layers:
+When an upstream dependency fails (such as a Flux `DependencyNotReady` cascade or a transient Argo CD sync wave), naive watch triggers can enqueue dozens of redundant LLM runs. Faber defends against watch storms in three layers:
 
 1. **CEL Match Exclusions at Watch Time**: Starter Flux and Argo CD policies filter out transient progressing and cascade states (such as `DependencyNotReady`, `Progressing`, or `ReconciliationInProgress`) directly in the trigger's CEL `match` expression.
 2. **Per-Policy Queue Cap (`spec.policy.maxQueuedRuns`)**: Before creating a new `RemediationRun`, `K8sWatchManager` and the webhook handler serialize queue checks and count all active or queued runs (including newly created runs whose `status.phase` is still empty `""`, plus `Pending`, `Settling`, `Running`, and `Verifying`). When the count reaches `maxQueuedRuns` (default `10`), excess triggers are dropped and recorded in `faber_triggers_dropped_total{policy,reason="queue_full"}` and the audit log.

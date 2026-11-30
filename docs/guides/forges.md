@@ -1,8 +1,9 @@
 # Git Forges
 
-`faber` supports GitHub, GitLab, Forgejo, and Gitea behind a unified `internal/gitops/forge` interface (`ForgePRSink` and forge-agnostic `PRFeedbackSyncer`).
+Faber supports GitHub, GitLab, Forgejo, and Gitea behind a unified `internal/gitops/forge` interface (`ForgePRSink` and forge-agnostic `PRFeedbackSyncer`).
 
 Every driver supports:
+
 - Downloading repository archives and recent commit history for offline sandbox injection
 - Creating or updating a single open PR or MR per deterministic `agent/<policy>/<key>` branch
 - Inspecting open PR or MR state, reviews, and inline comments for feedback loops

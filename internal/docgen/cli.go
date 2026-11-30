@@ -1,0 +1,489 @@
+package docgen
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/faberops/faber/internal/cli"
+)
+
+type cliFlagSpec struct {
+	Name    string
+	Type    string
+	Default string
+	Usage   string
+}
+
+type cliLeafSpec struct {
+	Path        []string
+	Synopsis    string
+	Description string
+}
+
+type cliGroupSpec struct {
+	Name        string
+	Description string
+	HasSubcmds  bool
+	Leaves      []cliLeafSpec
+}
+
+var cliCommandTree = []cliGroupSpec{
+	{
+		Name:        "version",
+		Description: "Print the `faberctl` version and query `/api/v1/health` on the configured Faber server.",
+		HasSubcmds:  false,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"version"},
+				Synopsis:    "faberctl version [flags]",
+				Description: "Print CLI version and server health status.",
+			},
+		},
+	},
+	{
+		Name:        "overview",
+		Description: "Display a compact fleet summary from `/api/v1/overview`.",
+		HasSubcmds:  false,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"overview"},
+				Synopsis:    "faberctl overview [flags]",
+				Description: "Show active runs, pending approvals, 24h spend, and policy health.",
+			},
+		},
+	},
+	{
+		Name:        "runs",
+		Description: "Inspect, stream, trigger, cancel, approve, or reject remediation runs.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"runs", "list"},
+				Synopsis:    "faberctl runs list [flags]",
+				Description: "List remediation runs with optional policy, phase, tier, PR state, time window, and limit filters.",
+			},
+			{
+				Path:        []string{"runs", "get"},
+				Synopsis:    "faberctl runs get <id> [flags]",
+				Description: "Show full run details, step timeline, token usage, and artifacts.",
+			},
+			{
+				Path:        []string{"runs", "watch"},
+				Synopsis:    "faberctl runs watch <id> [flags]",
+				Description: "Stream live SSE events for a running or completed run.",
+			},
+			{
+				Path:        []string{"runs", "diff"},
+				Synopsis:    "faberctl runs diff <id> [flags]",
+				Description: "Print the extracted unified diff produced by a Tier 1 run.",
+			},
+			{
+				Path:        []string{"runs", "trigger"},
+				Synopsis:    "faberctl runs trigger <policy> [flags]",
+				Description: "Trigger a MaintenancePolicy asynchronously or wait for terminal output with `--sync`.",
+			},
+			{
+				Path:        []string{"runs", "cancel"},
+				Synopsis:    "faberctl runs cancel <id> [flags]",
+				Description: "Cancel an active or queued run.",
+			},
+			{
+				Path:        []string{"runs", "approve"},
+				Synopsis:    "faberctl runs approve <id> [flags]",
+				Description: "Approve a `WaitingApproval` checkpoint to resume PR or MR creation.",
+			},
+			{
+				Path:        []string{"runs", "reject"},
+				Synopsis:    "faberctl runs reject <id> [flags]",
+				Description: "Reject a `WaitingApproval` checkpoint and record operator feedback.",
+			},
+		},
+	},
+	{
+		Name:        "policies",
+		Description: "Inspect MaintenancePolicy resources managed by Faber.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"policies", "list"},
+				Synopsis:    "faberctl policies list [flags]",
+				Description: "List MaintenancePolicy resources across all watched namespaces or one namespace.",
+			},
+		},
+	},
+	{
+		Name:        "repos",
+		Description: "Inspect GitOpsRepository resources managed by Faber.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"repos", "list"},
+				Synopsis:    "faberctl repos list [flags]",
+				Description: "List GitOpsRepository resources across all watched namespaces or one namespace.",
+			},
+		},
+	},
+	{
+		Name:        "audit",
+		Description: "Export immutable governance audit events.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"audit", "export"},
+				Synopsis:    "faberctl audit export [flags]",
+				Description: "Export audit events in JSONL or table format with optional policy, namespace, type, time, and limit filters.",
+			},
+		},
+	},
+	{
+		Name:        "pack",
+		Description: "List, inspect, and render compiled-in policy presets locally without contacting a cluster.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"pack", "list"},
+				Synopsis:    "faberctl pack list [flags]",
+				Description: "List all built-in policy presets, tiers, categories, and extra RBAC requirements.",
+			},
+			{
+				Path:        []string{"pack", "inspect"},
+				Synopsis:    "faberctl pack inspect <name> [flags]",
+				Description: "Show preset details, limits, validators, required Helm RBAC snippet, and minimal YAML.",
+			},
+			{
+				Path:        []string{"pack", "render"},
+				Synopsis:    "faberctl pack render <name> [flags]",
+				Description: "Render minimal preset YAML or full expanded standalone MaintenancePolicy YAML.",
+			},
+		},
+	},
+	{
+		Name:        "init",
+		Description: "Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tier 1 clusters.",
+		HasSubcmds:  false,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"init"},
+				Synopsis:    "faberctl init [flags]",
+				Description: "Probe cluster capabilities (or run `--offline`) and generate starter GitOps YAML files.",
+			},
+		},
+	},
+}
+
+// GenerateCLI renders docs/reference/cli.md directly from faberctl help output
+// and flag definitions.
+func GenerateCLI() (string, error) {
+	rootUsage, err := captureCLIHelp([]string{"help"})
+	if err != nil {
+		return "", fmt.Errorf("capture root help: %w", err)
+	}
+
+	if err := verifyCLICoverage(rootUsage); err != nil {
+		return "", err
+	}
+
+	// Capture global flags directly from a command that only registers global flags.
+	versionHelp, err := captureCLIHelp([]string{"version", "--help"})
+	if err != nil {
+		return "", fmt.Errorf("capture global flags: %w", err)
+	}
+	globalFlags := parseFlagHelp(versionHelp)
+	if len(globalFlags) == 0 {
+		return "", fmt.Errorf("failed to parse global flags from faberctl version --help")
+	}
+	globalFlagNames := make(map[string]bool, len(globalFlags))
+	for _, f := range globalFlags {
+		globalFlagNames[f.Name] = true
+	}
+
+	var b strings.Builder
+	b.WriteString(generatedHeader)
+	b.WriteString("# `faberctl` CLI Reference\n\n")
+	b.WriteString("This reference is generated directly from `faberctl` command usage and flag definitions in `internal/cli/`. Regenerate it with `make gen-docs`.\n\n")
+
+	b.WriteString("## Usage\n\n")
+	b.WriteString("```text\n")
+	b.WriteString(strings.TrimRight(rootUsage, "\n"))
+	b.WriteString("\n```\n\n")
+
+	b.WriteString("## Global Flags\n\n")
+	b.WriteString("Global flags are accepted before or after any subcommand.\n\n")
+	writeCLIFlagTable(&b, globalFlags)
+
+	b.WriteString("## Environment Variables\n\n")
+	b.WriteString("| Variable | Flag | Description |\n")
+	b.WriteString("| --- | --- | --- |\n")
+	b.WriteString("| `FABER_SERVER` | `--server` | Default Faber HTTP API base URL when `--server` is omitted. |\n")
+	b.WriteString("| `FABER_TOKEN` | `--token` | Default Bearer token when `--token` is omitted. |\n\n")
+
+	b.WriteString("## Commands\n\n")
+	b.WriteString("| Command | Description |\n")
+	b.WriteString("| --- | --- |\n")
+	for _, group := range cliCommandTree {
+		anchor := githubHeadingSlug("faberctl " + group.Name)
+		fmt.Fprintf(&b, "| [`faberctl %s`](#%s) | %s |\n", group.Name, anchor, group.Description)
+	}
+	b.WriteString("\n")
+
+	for _, group := range cliCommandTree {
+		fmt.Fprintf(&b, "## `faberctl %s`\n\n", group.Name)
+		b.WriteString(group.Description)
+		b.WriteString("\n\n")
+
+		if group.HasSubcmds {
+			groupHelp, helpErr := captureCLIHelp([]string{group.Name, "--help"})
+			if helpErr != nil {
+				return "", fmt.Errorf("capture %s help: %w", group.Name, helpErr)
+			}
+			b.WriteString("```text\n")
+			b.WriteString(strings.TrimRight(groupHelp, "\n"))
+			b.WriteString("\n```\n\n")
+		}
+
+		for _, leaf := range group.Leaves {
+			helpArgs := make([]string, 0, len(leaf.Path)+1)
+			helpArgs = append(helpArgs, leaf.Path...)
+			helpArgs = append(helpArgs, "--help")
+			leafHelp, helpErr := captureCLIHelp(helpArgs)
+			if helpErr != nil {
+				return "", fmt.Errorf("capture %s help: %w", strings.Join(leaf.Path, " "), helpErr)
+			}
+			allFlags := parseFlagHelp(leafHelp)
+			var cmdFlags []cliFlagSpec
+			for _, f := range allFlags {
+				if !globalFlagNames[f.Name] {
+					cmdFlags = append(cmdFlags, f)
+				}
+			}
+
+			if group.HasSubcmds {
+				fmt.Fprintf(&b, "### `faberctl %s`\n\n", strings.Join(leaf.Path, " "))
+				b.WriteString(leaf.Description)
+				b.WriteString("\n\n")
+			}
+
+			fmt.Fprintf(&b, "**Synopsis**: `%s`\n\n", leaf.Synopsis)
+			if len(cmdFlags) > 0 {
+				writeCLIFlagTable(&b, cmdFlags)
+			} else {
+				b.WriteString("Accepts global flags only.\n\n")
+			}
+		}
+	}
+
+	return b.String(), nil
+}
+
+func captureCLIHelp(args []string) (string, error) {
+	var stdout, stderr bytes.Buffer
+	err := cli.Run(context.Background(), args, cli.Options{
+		Version: "dev",
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+		EnvLookup: func(string) (string, bool) {
+			return "", false
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	if stdout.Len() > 0 {
+		return stdout.String(), nil
+	}
+	return stderr.String(), nil
+}
+
+func verifyCLICoverage(rootUsage string) error {
+	documentedGroups := make(map[string]cliGroupSpec, len(cliCommandTree))
+	for _, g := range cliCommandTree {
+		documentedGroups[g.Name] = g
+	}
+
+	inCommands := false
+	discoveredTop := map[string]bool{}
+	for _, line := range strings.Split(rootUsage, "\n") {
+		if strings.TrimSpace(line) == "Commands:" {
+			inCommands = true
+			continue
+		}
+		if !inCommands {
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "  ") {
+			inCommands = false
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		cmd := fields[0]
+		if cmd == "help" {
+			continue
+		}
+		discoveredTop[cmd] = true
+		if _, ok := documentedGroups[cmd]; !ok {
+			return fmt.Errorf("faberctl command %q appears in root help but is missing from docgen cliCommandTree", cmd)
+		}
+	}
+
+	for name := range documentedGroups {
+		if !discoveredTop[name] {
+			return fmt.Errorf("docgen cliCommandTree contains command %q not listed in root help", name)
+		}
+	}
+
+	for _, g := range cliCommandTree {
+		if !g.HasSubcmds {
+			continue
+		}
+		helpText, err := captureCLIHelp([]string{g.Name, "--help"})
+		if err != nil {
+			return fmt.Errorf("capture help for %s: %w", g.Name, err)
+		}
+		docLeaves := make(map[string]bool, len(g.Leaves))
+		for _, l := range g.Leaves {
+			if len(l.Path) >= 2 {
+				docLeaves[l.Path[1]] = true
+			}
+		}
+
+		discoveredSub := discoverSubcommands(g.Name, helpText)
+		for sub := range discoveredSub {
+			if !docLeaves[sub] {
+				return fmt.Errorf("faberctl %s subcommand %q appears in help but is missing from docgen cliCommandTree", g.Name, sub)
+			}
+		}
+		for sub := range docLeaves {
+			if !discoveredSub[sub] {
+				return fmt.Errorf("docgen cliCommandTree contains %s subcommand %q not listed in help", g.Name, sub)
+			}
+		}
+	}
+
+	return nil
+}
+
+func discoverSubcommands(group, helpText string) map[string]bool {
+	out := map[string]bool{}
+	inSub := false
+	usagePrefix := "Usage: faberctl " + group + " "
+	for _, line := range strings.Split(helpText, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, usagePrefix) {
+			rest := strings.TrimPrefix(trimmed, usagePrefix)
+			fields := strings.Fields(rest)
+			if len(fields) > 0 && !strings.HasPrefix(fields[0], "<") && !strings.HasPrefix(fields[0], "[") {
+				out[fields[0]] = true
+			}
+		}
+		if trimmed == "Subcommands:" {
+			inSub = true
+			continue
+		}
+		if !inSub {
+			continue
+		}
+		if trimmed == "" {
+			continue
+		}
+		// Continuation lines for a subcommand's flags are deeply indented (e.g. 16 spaces).
+		if strings.HasPrefix(line, "    ") {
+			continue
+		}
+		if strings.HasPrefix(line, "  ") {
+			fields := strings.Fields(trimmed)
+			if len(fields) > 0 && !strings.HasPrefix(fields[0], "-") && !strings.HasPrefix(fields[0], "[") {
+				out[fields[0]] = true
+			}
+		}
+	}
+	return out
+}
+
+var defaultSuffixRE = regexp.MustCompile(`\s+\(default ([^)]+)\)$`)
+
+func parseFlagHelp(helpText string) []cliFlagSpec {
+	lines := strings.Split(helpText, "\n")
+	var flags []cliFlagSpec
+	var cur *cliFlagSpec
+
+	for _, line := range lines {
+		if strings.HasPrefix(line, "  -") {
+			if cur != nil {
+				flags = append(flags, *cur)
+			}
+			specLine := strings.TrimPrefix(line, "  -")
+			// Some short-usage flags appear on the same line separated by tab.
+			var inlineUsage string
+			if tabIdx := strings.IndexByte(specLine, '\t'); tabIdx >= 0 {
+				inlineUsage = strings.TrimSpace(specLine[tabIdx+1:])
+				specLine = strings.TrimSpace(specLine[:tabIdx])
+			}
+			fields := strings.Fields(specLine)
+			name := fields[0]
+			flagType := "bool"
+			if len(fields) > 1 {
+				flagType = fields[1]
+			}
+			cur = &cliFlagSpec{
+				Name:  name,
+				Type:  flagType,
+				Usage: inlineUsage,
+			}
+			continue
+		}
+		if cur != nil && strings.HasPrefix(line, "    \t") {
+			part := strings.TrimSpace(strings.TrimPrefix(line, "    \t"))
+			if cur.Usage == "" {
+				cur.Usage = part
+			} else {
+				cur.Usage += " " + part
+			}
+		}
+	}
+	if cur != nil {
+		flags = append(flags, *cur)
+	}
+
+	for i := range flags {
+		f := &flags[i]
+		if m := defaultSuffixRE.FindStringSubmatchIndex(f.Usage); m != nil {
+			f.Default = f.Usage[m[2]:m[3]]
+			f.Usage = strings.TrimSpace(f.Usage[:m[0]])
+		} else if f.Type == "bool" {
+			f.Default = "false"
+		}
+	}
+
+	sort.Slice(flags, func(i, j int) bool {
+		return flags[i].Name < flags[j].Name
+	})
+	return flags
+}
+
+func writeCLIFlagTable(b *strings.Builder, flags []cliFlagSpec) {
+	b.WriteString("| Flag | Type | Default | Description |\n")
+	b.WriteString("| --- | --- | --- | --- |\n")
+	for _, f := range flags {
+		def := "-"
+		if f.Default != "" {
+			def = "`" + escapeCodeCell(f.Default) + "`"
+		}
+		fmt.Fprintf(b, "| `--%s` | `%s` | %s | %s |\n",
+			escapeTableCell(f.Name),
+			escapeTableCell(f.Type),
+			def,
+			cleanCell(f.Usage),
+		)
+	}
+	b.WriteString("\n")
+}
