@@ -24,6 +24,15 @@ spec:
       Never reduce memory requests or limits on AMD iGPU workloads (bge-embedding, bge-reranker, llmkube, plex) because GTT memory is invisible to cgroup metrics.
       Keep edits minimal, add a brief inline # Note: comment for non-obvious fixes and inspect git log -n 10 -- <path> before editing.
       Validate manifest changes offline with flate, helm or kubeconform inside the sandbox before submitting.
+  learning:
+    enabled: true
+    rulesFile: .faber/rules.md
+    cooldown: 24h
+    minSignals: 2
+    maxRules: 100
+    draft: true
+    prLabels:
+      - faber-learning
   validation:
     sandboxTemplateRef:
       name: faber-validator

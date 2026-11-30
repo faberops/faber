@@ -25,6 +25,7 @@ Commands:
   pause                 Pause all runs via the global kill switch (--all)
   resume                Resume runs via the global kill switch (--all)
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
+  learning              Inspect active learning signals and propose rules pull requests
   pack                  List, inspect, and render built-in policy presets
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
   help                  Show this usage summary
@@ -61,6 +62,7 @@ Global flags are accepted before or after any subcommand.
 | [`faberctl pause`](#faberctl-pause) | Pause all remediation runs via the global operator kill switch. |
 | [`faberctl resume`](#faberctl-resume) | Resume remediation runs after pausing the global operator kill switch. |
 | [`faberctl scorecard`](#faberctl-scorecard) | Display the rolling Shadow Mode scorecard of runs, proposed actions, and LLM cost. |
+| [`faberctl learning`](#faberctl-learning) | Inspect active learning feedback signals and trigger rules pull request proposals. |
 | [`faberctl pack`](#faberctl-pack) | List, inspect, and render compiled-in policy presets locally without contacting a cluster. |
 | [`faberctl init`](#faberctl-init) | Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tier 1 clusters. |
 
@@ -275,6 +277,43 @@ Display the rolling Shadow Mode scorecard of runs, proposed actions, and LLM cos
 | --- | --- | --- | --- |
 | `--days` | `int` | `7` | Rolling lookback window in days (1 to 365) |
 | `--namespace` | `string` | - | Filter by Kubernetes namespace |
+
+## `faberctl learning`
+
+Inspect active learning feedback signals and trigger rules pull request proposals.
+
+```text
+Usage: faberctl learning <subcommand> [flags]
+
+Subcommands:
+  list [--repo <name>] [--namespace <ns>] [--unconsumed] [--limit <n>]
+  propose --repo <name> [--namespace <ns>] [--force]
+```
+
+### `faberctl learning list`
+
+List recorded active learning signals and synthesized rules proposals.
+
+**Synopsis**: `faberctl learning list [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--limit` | `int` | - | Maximum number of signals and proposals to return |
+| `--namespace` | `string` | - | Filter by Kubernetes namespace |
+| `--repo` | `string` | - | Filter by GitOpsRepository name |
+| `--unconsumed` | `bool` | `false` | Show only unconsumed learning signals |
+
+### `faberctl learning propose`
+
+Distill unconsumed feedback signals into a repository rules pull request.
+
+**Synopsis**: `faberctl learning propose --repo <name> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--force` | `bool` | `false` | Bypass repository cooldown and minSignals threshold |
+| `--namespace` | `string` | - | Target Kubernetes namespace |
+| `--repo` | `string` | - | Target GitOpsRepository name (required) |
 
 ## `faberctl pack`
 

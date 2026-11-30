@@ -16,6 +16,8 @@ Faber (`faberops.dev/v1alpha1`, maintained by FaberOps) is a single-binary Kuber
 ## Guides
 
 - [Triggers and Zero-Cost Pre-Checks](guides/triggers-and-prechecks.md): `LogQuery`, `PodLog` and failure-signature packs, `MetricQuery`, `HTTPPoll`, `pkg/trigger` CloudEvents, and `$0` deterministic `preChecks`.
+- [Active Learning and Cross-Service Incident Correlation](guides/active-learning-and-correlation.md): Closed-loop `.faber/rules.md` learning from PR feedback and HITL rejections, `faberctl learning`, and short-window cross-service `spec.correlation`.
+- [Specialized Zero-Egress Sandbox Variants](guides/sandbox-variants.md): Base `faber-sandbox` vs opt-in `faber-sandbox-security` (`trivy`, `kyverno`, `pluto`, `kubeconform`) and `faber-sandbox-iac` (`tofu`, `tflint`) bound via `ToolProfile.spec.sandbox`.
 - [Actions, Trust Gradient, and Safety Controls](guides/actions-and-trust.md): `ActionProfile`, `Observe`/`HITL`/`AITL`/`Auto` trust modes, Shadow Mode 7-day scorecard, change freezes, opt-in `K8sAction`, `postCheck` auto-rollback and demotion, global kill switch, dedicated webhook listener, and read-only Web UI.
 - [Starlark Code Mode, Built-In Read-Only Tools, and Go SDKs](guides/codemode-and-sdk.md): Hermetic Starlark `run_script`, `batch([call(fn, args)])`, `help()`, read-only `oci` and `httpFetch` tools, and embedding `pkg/engine` and `pkg/trigger`.
 - [Git Forges](guides/forges.md): GitHub App Verified GraphQL commits, GitHub `tokenSecretRef` quickstart, GitLab REST v4, Forgejo, and Gitea REST v1.

@@ -99,10 +99,18 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 
 ## Embedded Web UI (`ui.*`)
 
+To support zero-downtime chart-first upgrades, the chart omits `--ui-enabled`, `--ui-read-only`, and `--learning` from controller container args whenever `ui.enabled`, `ui.readOnly`, and `learning.enabled` stay at their defaults. Each flag is rendered only when overridden to a non-default value.
+
 | Key | Default | Description |
 | --- | --- | --- |
-| `ui.enabled` | `true` | Serve the embedded Hubble-style Web UI on `controller.apiPort` (`--ui-enabled`). Set to `false` to run headless with zero browser UI surface while keeping CRDs, `faberctl`, and the HTTP API active. |
-| `ui.readOnly` | `false` | Restrict the embedded Web UI to read-only observability (`--ui-read-only`). Hides mutating UI controls and rejects browser-originated mutating requests (`X-Faber-Origin: ui`) with HTTP `403`, while keeping traces, scorecards, metrics, and CLI or API mutations available. |
+| `ui.enabled` | `true` | Serve the embedded Hubble-style Web UI on `controller.apiPort`. Omitted at default `true` and passes `--ui-enabled=false` when set to `false` to run headless with zero browser UI surface while keeping CRDs, `faberctl`, and the HTTP API active. |
+| `ui.readOnly` | `false` | Restrict the embedded Web UI to read-only observability. Omitted at default `false` and passes `--ui-read-only=true` when enabled, hiding mutating UI controls and rejecting browser-originated mutating requests (`X-Faber-Origin: ui`) with HTTP `403`, while keeping traces, scorecards, metrics, and CLI or API mutations available. |
+
+## Active Learning (`learning.*`)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `learning.enabled` | `true` | Enable closed-loop active learning from PR reviews, closed PRs, human commits on Faber branches, HITL rejections, and agent-suggested rules. Omitted at default `true` for chart-first upgrade compatibility, and passes `--learning=false` only when set to `false`. See [Active Learning and Incident Correlation](../guides/active-learning-and-correlation.md). |
 
 ## Dedicated Webhook Listener (`webhook.*`)
 
@@ -232,6 +240,18 @@ Run an isolated ingest-only listener when you want external alert or CI webhooks
 | `sandbox.nodeSelector` | `{}` | Sandbox pod node selector constraints. |
 | `sandbox.tolerations` | `[]` | Sandbox pod scheduling tolerations. |
 | `sandbox.affinity` | `{}` | Sandbox pod scheduling affinity rules. |
+| `sandbox.variants.security.enabled` | `false` | Deploy the opt-in zero-egress security validator `SandboxTemplate` and zero-replica `SandboxWarmPool` (`trivy config`, `kyverno`, `pluto`, offline `kubeconform`). Rendered only when `sandbox.enabled` is also `true`. See [Specialized Sandbox Variants](../guides/sandbox-variants.md). |
+| `sandbox.variants.security.templateName` | `faber-validator-security` | Name of the security variant `SandboxTemplate` and `SandboxWarmPool`. |
+| `sandbox.variants.security.image.repository` | `ghcr.io/faberops/faber-sandbox-security` | Zero-egress security scanner sandbox image repository. |
+| `sandbox.variants.security.image.tag` | `""` | Security sandbox image tag override (defaults to chart `appVersion`). |
+| `sandbox.variants.security.image.digest` | `""` | Optional immutable image digest for the security sandbox image (for example `sha256:<hex>`). |
+| `sandbox.variants.security.image.pullPolicy` | `IfNotPresent` | Image pull policy for the security sandbox container. |
+| `sandbox.variants.iac.enabled` | `false` | Deploy the opt-in zero-egress IaC validator `SandboxTemplate` and zero-replica `SandboxWarmPool` (`tofu`, `tflint`). Rendered only when `sandbox.enabled` is also `true`. See [Specialized Sandbox Variants](../guides/sandbox-variants.md). |
+| `sandbox.variants.iac.templateName` | `faber-validator-iac` | Name of the IaC variant `SandboxTemplate` and `SandboxWarmPool`. |
+| `sandbox.variants.iac.image.repository` | `ghcr.io/faberops/faber-sandbox-iac` | Zero-egress IaC validator sandbox image repository. |
+| `sandbox.variants.iac.image.tag` | `""` | IaC sandbox image tag override (defaults to chart `appVersion`). |
+| `sandbox.variants.iac.image.digest` | `""` | Optional immutable image digest for the IaC sandbox image (for example `sha256:<hex>`). |
+| `sandbox.variants.iac.image.pullPolicy` | `IfNotPresent` | Image pull policy for the IaC sandbox container. |
 
 ## Agent Sandbox Subchart (`agentSandbox.*`)
 

@@ -121,6 +121,8 @@ Browse the full [Documentation Index](docs/README.md) or jump straight to a guid
 | **Concepts** | [Architecture](docs/concepts/architecture.md) | Split control/execution planes, 8 CRDs, three-layer context, Go SDKs |
 | **Concepts** | [Threat Model](docs/concepts/threat-model.md) | Sandbox isolation, Secret/RBAC boundaries, diff gates, signing |
 | **Guides** | [Triggers & Pre-Checks](docs/guides/triggers-and-prechecks.md) | `LogQuery`, `PodLog` signature packs, `MetricQuery`, `HTTPPoll`, `pkg/trigger`, `$0` `preChecks` |
+| **Guides** | [Active Learning & Correlation](docs/guides/active-learning-and-correlation.md) | Closed-loop `.faber/rules.md` learning PRs, `faberctl learning`, cross-service `spec.correlation` |
+| **Guides** | [Sandbox Variants](docs/guides/sandbox-variants.md) | Base `faber-sandbox` vs zero-egress `faber-sandbox-security` and `faber-sandbox-iac` |
 | **Guides** | [Actions & Trust Gradient](docs/guides/actions-and-trust.md) | `ActionProfile`, `Observe`/`HITL`/`AITL`/`Auto`, 7-day scorecard, freezes, opt-in `K8sAction`, rollback, kill switch, dedicated webhook port, read-only UI |
 | **Guides** | [Code Mode & Go SDKs](docs/guides/codemode-and-sdk.md) | Starlark `run_script` and `batch()`, read-only `oci` and `httpFetch` tools, embedding `pkg/engine` and `pkg/trigger` |
 | **Guides** | [Git Forges](docs/guides/forges.md) | GitHub App, GitHub PAT, GitLab, Forgejo, and Gitea setup |

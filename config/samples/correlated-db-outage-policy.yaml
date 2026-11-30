@@ -1,0 +1,84 @@
+apiVersion: faberops.dev/v1alpha1
+kind: MaintenancePolicy
+metadata:
+  name: correlated-db-outage-triage
+  namespace: faber
+spec:
+  suspended: true
+  trustMode: HITL
+  actionProfileRefs:
+    - name: default-action-profile
+  triggers:
+    - name: apps-db-pool-burst
+      podLog:
+        namespaces:
+          - apps
+        signaturePack: db-pool-exhausted
+        window: 5m
+        minMatches: 2
+        maxPods: 25
+    - name: app-incident-cloudevents
+      webhook:
+        path: /webhooks/db-incidents
+        cloudEvent: true
+        authSecretRef:
+          name: faber-webhook-secret
+          key: token
+  correlation:
+    enabled: true
+    groupBy: signature
+    window: 30s
+    maxGroupSize: 20
+  policy:
+    dedupeKey: 'has(input.signature) ? "corr/" + input.signature : "correlated-db-outage-triage"'
+    settleWindow: 15s
+    cooldown: 30m
+    maxConcurrent: 1
+    maxRunsPerKey: 2
+  limits:
+    maxSteps: 12
+    maxCostUsd: "0.08"
+    timeout: 3m
+  systemPrompt: |
+    Investigate a correlated burst of database connection failures across multiple services:
+    1. Review the correlated incident summary and affected workload list provided in the trigger payload.
+    2. Inspect shared PostgreSQL pods, recent Kubernetes events, and representative failing workload logs using read-only tools.
+    3. Distinguish a single shared database outage from an isolated service misconfiguration and return strict JSON with severity, rootCause, affectedServices, summary, and recommended action.
+  tools:
+    profileRefs:
+      - name: codemode-readonly
+    sandbox:
+      enabled: false
+  outputSchema:
+    type: object
+    additionalProperties: false
+    required:
+      - severity
+      - rootCause
+      - affectedServices
+      - summary
+      - action
+    properties:
+      severity:
+        type: string
+        enum:
+          - critical
+          - warning
+          - info
+      rootCause:
+        type: string
+      affectedServices:
+        type: array
+        items:
+          type: string
+      summary:
+        type: string
+      action:
+        type: string
+        enum:
+          - notify
+          - noop
+  routes:
+    - name: escalate-db-outage
+      when: 'output.action == "notify"'
+      action: Notify
