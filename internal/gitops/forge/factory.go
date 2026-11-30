@@ -12,12 +12,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/gitops/forge/forgetypes"
-	forgegitea "github.com/janpuc/faber/internal/gitops/forge/gitea"
-	forgegithub "github.com/janpuc/faber/internal/gitops/forge/github"
-	forgegitlab "github.com/janpuc/faber/internal/gitops/forge/gitlab"
-	"github.com/janpuc/faber/internal/observability"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/forge/forgetypes"
+	forgegitea "github.com/faberops/faber/internal/gitops/forge/gitea"
+	forgegithub "github.com/faberops/faber/internal/gitops/forge/github"
+	forgegitlab "github.com/faberops/faber/internal/gitops/forge/gitlab"
+	"github.com/faberops/faber/internal/observability"
 )
 
 // Factory constructs a Forge driver for a GitOpsRepository.

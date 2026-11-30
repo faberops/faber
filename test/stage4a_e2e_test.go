@@ -29,16 +29,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	"github.com/janpuc/faber/internal/engine/sandbox/sandboxtest"
-	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
-	"github.com/janpuc/faber/internal/gitops/controller"
-	"github.com/janpuc/faber/internal/gitops/github"
-	"github.com/janpuc/faber/internal/gitops/policy"
-	"github.com/janpuc/faber/internal/gitops/trigger"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/engine/sandbox/sandboxtest"
+	gitopscontext "github.com/faberops/faber/internal/gitops/context"
+	"github.com/faberops/faber/internal/gitops/controller"
+	"github.com/faberops/faber/internal/gitops/github"
+	"github.com/faberops/faber/internal/gitops/policy"
+	"github.com/faberops/faber/internal/gitops/trigger"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 var stage4aFluxKustomizationGVR = schema.GroupVersionResource{
@@ -714,13 +714,13 @@ func TestStage4aVerifierRejectionBlocksPRMutation(t *testing.T) {
 }
 
 func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
-	// 1. Verify config/crd/bases/, deploy/home-ops/faber/crds/, and charts/faber/crds/ are identical and strictly faber.janpuc.com.
+	// 1. Verify config/crd/bases/, deploy/home-ops/faber/crds/, and charts/faber/crds/ are identical and strictly faberops.dev.
 	crdFiles := []string{
-		"faber.janpuc.com_gitopsrepositories.yaml",
-		"faber.janpuc.com_maintenancepolicies.yaml",
-		"faber.janpuc.com_modelprofiles.yaml",
-		"faber.janpuc.com_remediationruns.yaml",
-		"faber.janpuc.com_toolprofiles.yaml",
+		"faberops.dev_gitopsrepositories.yaml",
+		"faberops.dev_maintenancepolicies.yaml",
+		"faberops.dev_modelprofiles.yaml",
+		"faberops.dev_remediationruns.yaml",
+		"faberops.dev_toolprofiles.yaml",
 	}
 	for _, f := range crdFiles {
 		src, err := os.ReadFile(filepath.Join("..", "config", "crd", "bases", f))
@@ -741,8 +741,8 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 		if !bytes.Equal(src, chartDst) {
 			t.Fatalf("CRD %s differs between config/crd/bases and charts/faber/crds", f)
 		}
-		if strings.Contains(string(src), "faber.home-operations.com") {
-			t.Fatalf("CRD %s contains forbidden group faber.home-operations.com", f)
+		if !strings.Contains(string(src), "group: faberops.dev") || strings.Contains(string(src), "faber.home-operations.com") {
+			t.Fatalf("CRD %s must belong strictly to group faberops.dev", f)
 		}
 	}
 

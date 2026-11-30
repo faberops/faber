@@ -15,53 +15,53 @@ const (
 
 	// AnnotationRunID pre-assigns the internal/store run UUID on API/GUI-created
 	// RemediationRun objects so clients can open /runs/<runId> with zero 404 race.
-	AnnotationRunID = "faber.janpuc.com/run-id"
+	AnnotationRunID = "faberops.dev/run-id"
 
 	// AnnotationCancelRequested requests cooperative cancellation of an active or
 	// queued RemediationRun when set to "true".
-	AnnotationCancelRequested = "faber.janpuc.com/cancel-requested"
+	AnnotationCancelRequested = "faberops.dev/cancel-requested"
 
 	// AnnotationApprovalDecision records a human approval decision ("approved" or
 	// "rejected") on a WaitingApproval RemediationRun to resume reconciliation.
-	AnnotationApprovalDecision = "faber.janpuc.com/approval-decision"
+	AnnotationApprovalDecision = "faberops.dev/approval-decision"
 
 	// AnnotationApprovalActor identifies who approved or rejected a WaitingApproval run.
-	AnnotationApprovalActor = "faber.janpuc.com/approval-actor"
+	AnnotationApprovalActor = "faberops.dev/approval-actor"
 
 	// AnnotationApprovalComment carries an optional human review comment for an approval decision.
-	AnnotationApprovalComment = "faber.janpuc.com/approval-comment"
+	AnnotationApprovalComment = "faberops.dev/approval-comment"
 
 	// AnnotationPRFeedbackWatermark records the deterministic PR review feedback watermark
 	// processed by a pr_feedback follow-up RemediationRun so the same review never triggers twice.
-	AnnotationPRFeedbackWatermark = "faber.janpuc.com/pr-feedback-watermark"
+	AnnotationPRFeedbackWatermark = "faberops.dev/pr-feedback-watermark"
 
 	// AnnotationPRNumber records the target GitHub pull request number on a pr_feedback run.
-	AnnotationPRNumber = "faber.janpuc.com/pr-number"
+	AnnotationPRNumber = "faberops.dev/pr-number"
 
 	// AnnotationPRReviewIDs records the comma-separated GitHub review IDs handled by a pr_feedback run.
-	AnnotationPRReviewIDs = "faber.janpuc.com/pr-review-ids"
+	AnnotationPRReviewIDs = "faberops.dev/pr-review-ids"
 
 	// AnnotationPRCommentIDs records the comma-separated GitHub review comment IDs handled by a pr_feedback run.
-	AnnotationPRCommentIDs = "faber.janpuc.com/pr-comment-ids"
+	AnnotationPRCommentIDs = "faberops.dev/pr-comment-ids"
 
 	// AnnotationSourceAPIVersion records the watched Kubernetes source object apiVersion
 	// for post-settle live CEL re-evaluation.
-	AnnotationSourceAPIVersion = "faber.janpuc.com/source-apiversion"
+	AnnotationSourceAPIVersion = "faberops.dev/source-apiversion"
 
 	// AnnotationSourceKind records the watched Kubernetes source object Kind
 	// for post-settle live CEL re-evaluation.
-	AnnotationSourceKind = "faber.janpuc.com/source-kind"
+	AnnotationSourceKind = "faberops.dev/source-kind"
 
 	// AnnotationSourceNamespace records the watched Kubernetes source object namespace
 	// for post-settle live CEL re-evaluation.
-	AnnotationSourceNamespace = "faber.janpuc.com/source-namespace"
+	AnnotationSourceNamespace = "faberops.dev/source-namespace"
 
 	// AnnotationSourceName records the watched Kubernetes source object name
 	// for post-settle live CEL re-evaluation.
-	AnnotationSourceName = "faber.janpuc.com/source-name"
+	AnnotationSourceName = "faberops.dev/source-name"
 
 	// AnnotationTriggerName records the policy trigger name that created this RemediationRun.
-	AnnotationTriggerName = "faber.janpuc.com/trigger-name"
+	AnnotationTriggerName = "faberops.dev/trigger-name"
 
 	// TriggerSourcePRFeedback identifies a bounded follow-up run triggered by PR review feedback.
 	TriggerSourcePRFeedback = "pr_feedback"

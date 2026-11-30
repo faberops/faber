@@ -1,8 +1,8 @@
 package engine
 
 import (
-	"github.com/janpuc/faber/internal/engine/runner"
-	"github.com/janpuc/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/engine/runner"
+	"github.com/faberops/faber/internal/engine/sandbox"
 )
 
 // Sandbox is the narrow transport interface to a running sandboxd instance

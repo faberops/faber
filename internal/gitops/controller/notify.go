@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/gitops/notify"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/notify"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 // EventNotifier dispatches lifecycle alerts and deterministic Notify route actions.

@@ -16,11 +16,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	"github.com/janpuc/faber/internal/gitops/trigger"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/gitops/trigger"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 const (

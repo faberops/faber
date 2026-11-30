@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/janpuc/faber/internal/engine/schema"
+	"github.com/faberops/faber/internal/engine/schema"
 )
 
 // SubmitResultToolName is the forced tool name used on multi-step tool runs to

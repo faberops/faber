@@ -24,9 +24,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 const (
@@ -37,8 +37,8 @@ const (
 	maxFeedbackItems     = 25
 	maxFeedbackBodyBytes = 2000
 
-	labelPolicy        = "faber.janpuc.com/policy"
-	labelTriggerSource = "faber.janpuc.com/trigger-source"
+	labelPolicy        = "faberops.dev/policy"
+	labelTriggerSource = "faberops.dev/trigger-source"
 )
 
 // PullRequestInfo holds the current state and head metadata of a GitHub pull request.

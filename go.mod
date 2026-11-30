@@ -1,4 +1,4 @@
-module github.com/janpuc/faber
+module github.com/faberops/faber
 
 go 1.27
 

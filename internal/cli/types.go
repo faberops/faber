@@ -8,7 +8,7 @@ import (
 )
 
 // DefaultServerURL is the default faber HTTP API base URL.
-const DefaultServerURL = "https://faber.janpuc.com"
+const DefaultServerURL = "https://faber.example.com"
 
 // DefaultTimeout is the default HTTP request timeout for faberctl calls.
 const DefaultTimeout = 30 * time.Second

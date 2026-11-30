@@ -18,7 +18,7 @@ GitHub can be configured either via the legacy `spec.github` block (100% backwar
 - **GitHub Enterprise**: Set `apiBaseUrl` (or `spec.forge.baseUrl`) to your enterprise API URL (for example `https://github.example.com/api/v3`).
 
 ```yaml
-apiVersion: faber.janpuc.com/v1alpha1
+apiVersion: faberops.dev/v1alpha1
 kind: GitOpsRepository
 metadata:
   name: home-ops
@@ -46,7 +46,7 @@ GitLab works with both `https://gitlab.com` (default when `baseUrl` is omitted) 
 - **Draft MRs and Labels**: Draft status uses GitLab's `Draft: ` title prefix, and feedback sync reads MR state, discussions, and inline diff notes.
 
 ```yaml
-apiVersion: faber.janpuc.com/v1alpha1
+apiVersion: faberops.dev/v1alpha1
 kind: GitOpsRepository
 metadata:
   name: platform-gitops
@@ -73,7 +73,7 @@ Both `forgejo` and `gitea` use the REST API v1 driver (`internal/gitops/forge/gi
 - **Labels and Review Normalization**: Repository label names are resolved to integer label IDs automatically. Review states (`REQUEST_CHANGES`) are normalized to `CHANGES_REQUESTED`, and per-review inline comments are fetched for `PRFeedbackSyncer`.
 
 ```yaml
-apiVersion: faber.janpuc.com/v1alpha1
+apiVersion: faberops.dev/v1alpha1
 kind: GitOpsRepository
 metadata:
   name: homelab-gitops

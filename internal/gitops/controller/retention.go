@@ -6,8 +6,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 const (

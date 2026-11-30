@@ -3,7 +3,7 @@
 # transient Progressing health and Running sync operations.
 # Enable rbac.argocdReadOnly=true in the Helm chart or apply rbac-argocd-readonly.yaml
 # before unsuspending this policy.
-apiVersion: faber.janpuc.com/v1alpha1
+apiVersion: faberops.dev/v1alpha1
 kind: MaintenancePolicy
 metadata:
   name: argocd-sync-fixer

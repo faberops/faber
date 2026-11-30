@@ -849,7 +849,7 @@ func printRootUsage(w io.Writer) {
 	writeUsage(w, `Usage: faberctl [global flags] <command> [subcommand] [flags]
 
 Global flags:
-  --server <url>        Faber API base URL (default env FABER_SERVER or https://faber.janpuc.com)
+  --server <url>        Faber API base URL (default env FABER_SERVER or https://faber.example.com)
   --token <token>       Optional Bearer token (default env FABER_TOKEN)
   --json                Emit machine-readable JSON output
   --timeout <duration>  HTTP request timeout (default 30s)

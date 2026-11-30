@@ -49,4 +49,4 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/janpuc/faber
+        - github.com/faberops/faber

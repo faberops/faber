@@ -15,15 +15,15 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/governor"
-	"github.com/janpuc/faber/internal/engine/llm"
-	"github.com/janpuc/faber/internal/engine/runner"
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
-	"github.com/janpuc/faber/internal/gitops/controller"
-	gitopspolicy "github.com/janpuc/faber/internal/gitops/policy"
-	"github.com/janpuc/faber/internal/gitops/trigger"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/governor"
+	"github.com/faberops/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/runner"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	gitopscontext "github.com/faberops/faber/internal/gitops/context"
+	"github.com/faberops/faber/internal/gitops/controller"
+	gitopspolicy "github.com/faberops/faber/internal/gitops/policy"
+	"github.com/faberops/faber/internal/gitops/trigger"
 )
 
 // RunSuite executes every case in order using the real faber engine runner,

@@ -20,14 +20,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/llm"
-	"github.com/janpuc/faber/internal/engine/runner"
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
-	gitopspolicy "github.com/janpuc/faber/internal/gitops/policy"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/runner"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	gitopscontext "github.com/faberops/faber/internal/gitops/context"
+	gitopspolicy "github.com/faberops/faber/internal/gitops/policy"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 type approvalTestSandboxSession struct {

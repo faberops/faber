@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/janpuc/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/llm"
 )
 
 type scriptedLLMClient struct {

@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	"github.com/janpuc/faber/internal/observability"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/observability"
 )
 
 const (

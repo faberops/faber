@@ -1,7 +1,7 @@
 package engine
 
 import (
-	"github.com/janpuc/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/llm"
 )
 
 // Protocol selects the wire format used to communicate with an LLM gateway.

@@ -1,6 +1,6 @@
 # Architecture
 
-`faber` (`faber.janpuc.com/v1alpha1`) is a single statically compiled Go Kubernetes operator (`CGO_ENABLED=0`, ~64Mi memory request) that automates GitOps cluster remediation and maintenance without deploying separate UI, webhook, or router pods.
+`faber` (`faberops.dev/v1alpha1`) is a single statically compiled Go Kubernetes operator (`CGO_ENABLED=0`, ~64Mi memory request) that automates GitOps cluster remediation and maintenance without deploying separate UI, webhook, or router pods.
 
 ## Core Design Principles
 
@@ -35,7 +35,7 @@ flowchart LR
     Gates -->|"PR or MR"| Forge["GitHub / GitLab / Forgejo / Gitea"]
 ```
 
-## Custom Resources (`faber.janpuc.com/v1alpha1`)
+## Custom Resources (`faberops.dev/v1alpha1`)
 
 - **`GitOpsRepository`**: Declares the target Git repository, forge provider (`github`, `gitlab`, `forgejo`, `gitea`), credentials secret reference, Layer 1 repository standards, default validation profiles/commands, and repository-wide hard guardrails.
 - **`MaintenancePolicy`**: Declares triggers (Cron, Webhook/CloudEvents, Kubernetes watches with CEL filters), watch storm guards (`settleWindow`, `maxQueuedRuns`), LLM endpoints (`openai` or `anthropic` protocol), hard execution budgets (`maxSteps`, input/output tokens, USD cost, wall timeout), read-only Kubernetes and HTTP MCP tools, Tier 1 sandbox configuration, diff policy, optional independent verifier, notification sinks, and PR routing rules (including optional `requireApproval`).
@@ -54,4 +54,4 @@ flowchart LR
 
 ## Public `pkg/engine` Go SDK
 
-External Go applications can embed `faber`'s bounded agent runtime directly without Kubernetes or GitOps dependencies by importing `github.com/janpuc/faber/pkg/engine`. The package exports `Runner`, `RunRequest`, `RunResult`, `Event`, `EventSink`, `LLMClient`, `OpenAIClient`, `AnthropicClient`, `Governor`, `Tool`, `MCPClient`, `Sandbox`, and `StrictSchema`.
+External Go applications can embed `faber`'s bounded agent runtime directly without Kubernetes or GitOps dependencies by importing `github.com/faberops/faber/pkg/engine`. The package exports `Runner`, `RunRequest`, `RunResult`, `Event`, `EventSink`, `LLMClient`, `OpenAIClient`, `AnthropicClient`, `Governor`, `Tool`, `MCPClient`, `Sandbox`, and `StrictSchema`.

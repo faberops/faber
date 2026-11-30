@@ -11,10 +11,10 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 
-	"github.com/janpuc/faber/internal/engine/governor"
-	"github.com/janpuc/faber/internal/engine/llm"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	"github.com/faberops/faber/internal/engine/governor"
+	"github.com/faberops/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 type captureVerifierLLM struct {

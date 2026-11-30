@@ -1,6 +1,6 @@
 # Renovate co-change companion pack: assists with failing Renovate dependency
 # update PRs by proposing validated manifest co-changes as draft pull requests.
-apiVersion: faber.janpuc.com/v1alpha1
+apiVersion: faberops.dev/v1alpha1
 kind: MaintenancePolicy
 metadata:
   name: renovate-cochange-fixer

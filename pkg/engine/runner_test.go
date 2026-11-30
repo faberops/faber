@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/janpuc/faber/pkg/engine"
+	"github.com/faberops/faber/pkg/engine"
 )
 
 func TestRunnerGovernorAndStrictSchema(t *testing.T) {

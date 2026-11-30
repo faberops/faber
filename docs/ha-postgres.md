@@ -31,7 +31,7 @@ At startup, `store.Open` acquires a fixed PostgreSQL session advisory lock (`pg_
 
 ### 2. Leader Election and Active HTTP/SSE Serving on All Replicas
 
-- When `--store-driver=postgres` is set without an explicit `--leader-elect` flag, the controller automatically enables Kubernetes Lease leader election (`--leader-election-id=faber-controller.faber.janpuc.com`).
+- When `--store-driver=postgres` is set without an explicit `--leader-elect` flag, the controller automatically enables Kubernetes Lease leader election (`--leader-election-id=faber-controller.faberops.dev`).
 - Only the elected leader runs CR reconcilers, Cron triggers, Kubernetes watches, approval expiry sweeps, PR feedback sync, and retention pruning.
 - `ui.Server` implements `manager.LeaderElectionRunnable` with `NeedLeaderElection() == false`, so every replica serves the Web GUI, REST API, `/v1/invoke`, `/mcp`, `/webhooks/*`, and `/api/v1/events` SSE streams even while on standby.
 
@@ -54,7 +54,7 @@ Plaintext PostgreSQL DSNs are intentionally disallowed in `values.yaml` (enforce
 kubectl -n faber create secret generic faber-postgres \
   --from-literal=dsn='postgres://faber:CHANGE_ME@postgres-rw.db.svc.cluster.local:5432/faber?sslmode=require'
 
-helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
+helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
   --version 1.0.0 \
   --namespace faber \
   --set replicaCount=2 \

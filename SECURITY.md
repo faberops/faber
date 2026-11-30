@@ -4,7 +4,7 @@
 
 If you discover a security vulnerability in `faber`, please do not open a public GitHub issue.
 
-Report it privately using GitHub Security Advisories on `https://github.com/janpuc/faber/security/advisories/new`. Include reproduction steps, affected component (controller, sandbox image, Helm chart, or Web GUI), and impact assessment.
+Report it privately using GitHub Security Advisories on `https://github.com/faberops/faber/security/advisories/new`. Include reproduction steps, affected component (controller, sandbox image, Helm chart, or Web GUI), and impact assessment.
 
 ## Security Boundaries
 
@@ -25,27 +25,27 @@ Report it privately using GitHub Security Advisories on `https://github.com/janp
 
 ## Verifying Release Signatures with Cosign
 
-All multi-arch container images (`linux/amd64` and `linux/arm64`) and OCI Helm chart releases published from `github.com/janpuc/faber` are signed with keyless Sigstore Cosign using GitHub Actions OIDC, and images carry Buildx SBOM and SLSA provenance attestations.
+All multi-arch container images (`linux/amd64` and `linux/arm64`) and OCI Helm chart releases published from `github.com/faberops/faber` are signed with keyless Sigstore Cosign using GitHub Actions OIDC, and images carry Buildx SBOM and SLSA provenance attestations.
 
 Verify `faber-controller` and `faber-sandbox` images:
 
 ```bash
 cosign verify \
-  --certificate-identity-regexp '^https://github\.com/janpuc/faber/\.github/workflows/images\.yaml@refs/(tags/v.*|heads/main)$' \
+  --certificate-identity-regexp '^https://github\.com/faberops/faber/\.github/workflows/images\.yaml@refs/(tags/v.*|heads/main)$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/janpuc/faber-controller:v0.3.0
+  ghcr.io/faberops/faber-controller:v0.3.0
 
 cosign verify \
-  --certificate-identity-regexp '^https://github\.com/janpuc/faber/\.github/workflows/images\.yaml@refs/(tags/v.*|heads/main)$' \
+  --certificate-identity-regexp '^https://github\.com/faberops/faber/\.github/workflows/images\.yaml@refs/(tags/v.*|heads/main)$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/janpuc/faber-sandbox:v0.3.0
+  ghcr.io/faberops/faber-sandbox:v0.3.0
 ```
 
 Verify the OCI Helm chart:
 
 ```bash
 cosign verify \
-  --certificate-identity-regexp '^https://github\.com/janpuc/faber/\.github/workflows/images\.yaml@refs/tags/v.*$' \
+  --certificate-identity-regexp '^https://github\.com/faberops/faber/\.github/workflows/images\.yaml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/janpuc/charts/faber:0.3.0
+  ghcr.io/faberops/charts/faber:0.3.0
 ```

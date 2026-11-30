@@ -8,10 +8,10 @@ import (
 	"sort"
 	"strings"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
-const openAPIDefaultServerURL = "https://faber.janpuc.com"
+const openAPIDefaultServerURL = "https://faber.example.com"
 
 func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 	if code, msg := s.auth.authorizeRead(r.Context(), "list", "maintenancepolicies", "", ""); code != 0 {

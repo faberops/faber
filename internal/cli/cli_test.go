@@ -845,7 +845,7 @@ func TestErrorHandlingAndValidation(t *testing.T) {
 	}
 
 	// Ensure default server URL never references forbidden domain.
-	if DefaultServerURL != "https://faber.janpuc.com" {
+	if DefaultServerURL != "https://faber.example.com" {
 		t.Fatalf("unexpected DefaultServerURL: %q", DefaultServerURL)
 	}
 	if strings.Contains(DefaultServerURL, "home-operations.com") {

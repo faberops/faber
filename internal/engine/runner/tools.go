@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/janpuc/faber/internal/engine/k8stool"
-	"github.com/janpuc/faber/internal/engine/llm"
-	"github.com/janpuc/faber/internal/engine/mcp"
+	"github.com/faberops/faber/internal/engine/k8stool"
+	"github.com/faberops/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/mcp"
 )
 
 // ToolOutput carries the raw result returned by a Tool execution.

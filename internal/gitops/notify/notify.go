@@ -18,12 +18,12 @@ import (
 	"strings"
 	"time"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 const (
 	// DefaultPublicURL is the default external base URL used to construct run deep links.
-	DefaultPublicURL = "https://faber.janpuc.com"
+	DefaultPublicURL = "https://faber.example.com"
 	// DefaultHTTPTimeout caps outbound notification HTTP requests.
 	DefaultHTTPTimeout = 10 * time.Second
 	// SignatureHeader256 is the HTTP header carrying the HMAC-SHA256 signature for JSON webhooks.

@@ -3,8 +3,8 @@ package engine
 import (
 	"context"
 
-	"github.com/janpuc/faber/internal/engine/mcp"
-	"github.com/janpuc/faber/internal/engine/runner"
+	"github.com/faberops/faber/internal/engine/mcp"
+	"github.com/faberops/faber/internal/engine/runner"
 )
 
 // ErrMCPToolNotAllowed is returned when a caller invokes an MCP tool outside

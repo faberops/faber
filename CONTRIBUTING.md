@@ -37,7 +37,7 @@ golangci-lint run ./...
 
 ## Architecture Conventions
 
-- **Engine boundary (Rule of Three)**: `internal/engine/...` must never import `github.com/janpuc/faber/internal/gitops/...` or `github.com/janpuc/faber/api/v1alpha1`. This invariant is enforced automatically by `internal/engine/boundary_test.go`.
+- **Engine boundary (Rule of Three)**: `internal/engine/...` must never import `github.com/faberops/faber/internal/gitops/...` or `github.com/faberops/faber/api/v1alpha1`. This invariant is enforced automatically by `internal/engine/boundary_test.go`.
 - **CRD parity**: Whenever `api/v1alpha1` types change, run `make generate manifests sync-crds` so `config/crd/bases/`, `deploy/home-ops/faber/crds/`, and `charts/faber/crds/` remain byte-for-byte identical.
 - **Embedded Web GUI**: Changes under `internal/ui/web/` must be compiled into committed `internal/ui/dist/` with `pnpm --dir internal/ui/web run build`. CI checks `git diff --exit-code -- internal/ui/dist/`.
 - **PostgreSQL store contract tests**: Set `FABER_TEST_POSTGRES_DSN` against a disposable PostgreSQL instance to run the shared `storetest` suite against PostgreSQL as well as SQLite.

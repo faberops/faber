@@ -1,7 +1,7 @@
-// Package v1alpha1 contains API Schema definitions for the faber.janpuc.com v1alpha1 API group.
+// Package v1alpha1 contains API Schema definitions for the faberops.dev v1alpha1 API group.
 //
 // +kubebuilder:object:generate=true
-// +groupName=faber.janpuc.com
+// +groupName=faberops.dev
 package v1alpha1
 
 import (
@@ -12,7 +12,7 @@ import (
 
 var (
 	// GroupVersion is the group version used to register these objects.
-	GroupVersion = schema.GroupVersion{Group: "faber.janpuc.com", Version: "v1alpha1"}
+	GroupVersion = schema.GroupVersion{Group: "faberops.dev", Version: "v1alpha1"}
 
 	// SchemeBuilder is used to add Go types to the GroupVersionKind scheme.
 	SchemeBuilder = runtime.NewSchemeBuilder(addKnownTypes)

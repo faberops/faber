@@ -17,7 +17,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 )
 
-const instrumentationName = "github.com/janpuc/faber"
+const instrumentationName = "github.com/faberops/faber"
 
 // TracerConfig configures OpenTelemetry trace export.
 type TracerConfig struct {

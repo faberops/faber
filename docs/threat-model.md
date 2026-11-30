@@ -45,7 +45,7 @@ Before any commit, PR, or `WaitingApproval` checkpoint is accepted, `internal/gi
 ### 5. Supply Chain, UI Hardening, and Auditability
 
 - `GET /api/v1/artifacts/{id}` downgrades HTML, SVG, and JavaScript MIME types to `text/plain` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'`.
-- All container images (`ghcr.io/janpuc/faber-controller`, `ghcr.io/janpuc/faber-sandbox`) and the OCI Helm chart (`oci://ghcr.io/janpuc/charts/faber`) are built from SHA-pinned workflows and signed with keyless Cosign plus SBOM/SLSA provenance.
+- All container images (`ghcr.io/faberops/faber-controller`, `ghcr.io/faberops/faber-sandbox`) and the OCI Helm chart (`oci://ghcr.io/faberops/charts/faber`) are built from SHA-pinned workflows and signed with keyless Cosign plus SBOM/SLSA provenance.
 - Governance actions emit structured JSONL records to the immutable audit log (`--audit-log-path`) and `GET /api/v1/audit`.
 
 See [SECURITY.md](../SECURITY.md) for Cosign verification commands and vulnerability reporting.

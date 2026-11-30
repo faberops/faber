@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/janpuc/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/llm"
 )
 
 const (

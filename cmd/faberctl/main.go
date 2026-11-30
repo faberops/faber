@@ -9,7 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/janpuc/faber/internal/cli"
+	"github.com/faberops/faber/internal/cli"
 )
 
 var version = "dev"

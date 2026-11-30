@@ -15,7 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
-	"github.com/janpuc/faber/internal/engine/sandbox/processv1"
+	"github.com/faberops/faber/internal/engine/sandbox/processv1"
 )
 
 const (

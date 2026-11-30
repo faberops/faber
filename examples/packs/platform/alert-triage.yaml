@@ -1,7 +1,7 @@
 # Platform read-only Tier 0 Alertmanager triage pack: investigates firing
 # alerts with read-only K8s, Prometheus and VictoriaLogs tools and emits a
 # structured Notify route without touching Git manifests or Kubernetes Secrets.
-apiVersion: faber.janpuc.com/v1alpha1
+apiVersion: faberops.dev/v1alpha1
 kind: MaintenancePolicy
 metadata:
   name: alert-triage

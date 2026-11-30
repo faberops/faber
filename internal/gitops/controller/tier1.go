@@ -12,14 +12,14 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/runner"
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	"github.com/janpuc/faber/internal/gitops/forge"
-	forgegithub "github.com/janpuc/faber/internal/gitops/forge/github"
-	"github.com/janpuc/faber/internal/gitops/github"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/runner"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/gitops/forge"
+	forgegithub "github.com/faberops/faber/internal/gitops/forge/github"
+	"github.com/faberops/faber/internal/gitops/github"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 // GitHubClientFactory builds a GitHub App client for a GitOpsRepository.

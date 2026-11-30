@@ -12,7 +12,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/janpuc/faber/internal/engine/sandbox/processv1"
+	"github.com/faberops/faber/internal/engine/sandbox/processv1"
 )
 
 func TestProtoWireCompatibility(t *testing.T) {

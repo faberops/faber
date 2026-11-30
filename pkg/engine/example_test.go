@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/janpuc/faber/pkg/engine"
+	"github.com/faberops/faber/pkg/engine"
 )
 
 type scriptedLLM struct {

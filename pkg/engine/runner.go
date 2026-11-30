@@ -5,7 +5,7 @@ import (
 	"errors"
 	"log/slog"
 
-	"github.com/janpuc/faber/internal/engine/runner"
+	"github.com/faberops/faber/internal/engine/runner"
 )
 
 // DefaultToolOutputBytes is the default byte budget for inline tool output

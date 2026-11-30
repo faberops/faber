@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/janpuc/faber/internal/engine/llm"
-	"github.com/janpuc/faber/internal/engine/runner"
+	"github.com/faberops/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/runner"
 )
 
 const (

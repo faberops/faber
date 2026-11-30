@@ -32,7 +32,7 @@ JWKS keys are cached in memory for 15 minutes and refreshed automatically (rate-
 ## Kubernetes Mode (`--auth-mode=k8s`)
 
 1. **Authentication**: Every bearer token is verified through Kubernetes `TokenReview` (`authentication.k8s.io/v1`).
-2. **Mutation Authorization**: Mutating endpoints (`trigger`, `cancel`, `approve`, `reject`, `/v1/invoke/{policy}`, and `/mcp`) perform a namespace-scoped Kubernetes `SubjectAccessReview` (`authorization.k8s.io/v1`) checking whether the authenticated user and groups hold the required verb on `faber.janpuc.com/v1alpha1` `remediationruns` in the target policy or run namespace. Unauthorized callers receive HTTP `403`.
+2. **Mutation Authorization**: Mutating endpoints (`trigger`, `cancel`, `approve`, `reject`, `/v1/invoke/{policy}`, and `/mcp`) perform a namespace-scoped Kubernetes `SubjectAccessReview` (`authorization.k8s.io/v1`) checking whether the authenticated user and groups hold the required verb on `faberops.dev/v1alpha1` `remediationruns` in the target policy or run namespace. Unauthorized callers receive HTTP `403`.
 3. **RBAC Prerequisite**: Ensure the `faber-controller` ClusterRole includes `create` on `authentication.k8s.io` `tokenreviews` and `authorization.k8s.io` `subjectaccessreviews` (configured automatically by the Helm chart when `auth.mode=k8s`).
 
 ## Caller Identity (`GET /api/v1/whoami`) and Verified Approvals
@@ -43,7 +43,7 @@ JWKS keys are cached in memory for 15 minutes and refreshed automatically (rate-
 {
   "authMode": "oidc",
   "authenticated": true,
-  "subject": "jan@janpuc.com",
+  "subject": "ops@example.com",
   "groups": ["platform-admins"]
 }
 ```
@@ -74,7 +74,7 @@ Query or export audit events via HTTP or `faberctl`:
 ```bash
 # HTTP JSONL stream (or pass Accept: application/x-ndjson)
 curl -H "Authorization: Bearer $FABER_TOKEN" \
-  "https://faber.janpuc.com/api/v1/audit?namespace=faber&since=24h&format=jsonl"
+  "https://faber.example.com/api/v1/audit?namespace=faber&since=24h&format=jsonl"
 
 # Operator CLI export (table, jsonl, or --json)
 faberctl audit export --since 24h --format jsonl > faber-audit.jsonl

@@ -10,7 +10,7 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
-	"github.com/janpuc/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/llm"
 )
 
 // SubmitResultToolName is the forced tool name used on multi-step tool runs to

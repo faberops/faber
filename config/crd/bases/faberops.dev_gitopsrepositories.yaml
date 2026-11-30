@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.23.0
-  name: gitopsrepositories.faber.janpuc.com
+  name: gitopsrepositories.faberops.dev
 spec:
-  group: faber.janpuc.com
+  group: faberops.dev
   names:
     kind: GitOpsRepository
     listKind: GitOpsRepositoryList

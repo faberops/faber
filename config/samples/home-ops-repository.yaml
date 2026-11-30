@@ -1,4 +1,4 @@
-apiVersion: faber.janpuc.com/v1alpha1
+apiVersion: faberops.dev/v1alpha1
 kind: GitOpsRepository
 metadata:
   name: home-ops

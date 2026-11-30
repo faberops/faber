@@ -17,8 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
-	"github.com/janpuc/faber/internal/engine/runner"
-	"github.com/janpuc/faber/internal/observability"
+	"github.com/faberops/faber/internal/engine/runner"
+	"github.com/faberops/faber/internal/observability"
 )
 
 const (
@@ -277,7 +277,7 @@ func (p *AgentSandboxProvider) createClaim(ctx context.Context, claimName string
 				"namespace": p.cfg.Namespace,
 				"labels": map[string]any{
 					"app.kubernetes.io/managed-by": "faber",
-					"faber.janpuc.com/policy":      sanitizeLabelValue(p.cfg.PolicyName),
+					"faberops.dev/policy":          sanitizeLabelValue(p.cfg.PolicyName),
 				},
 			},
 			"spec": map[string]any{

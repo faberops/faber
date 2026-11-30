@@ -26,7 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 // AuthMode selects HTTP API authentication and authorization mode.

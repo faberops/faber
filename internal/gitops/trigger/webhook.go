@@ -25,9 +25,9 @@ import (
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 const (
@@ -38,7 +38,7 @@ const (
 	// and CloudEvents to prevent indirect policy trigger loops.
 	HeaderTriggerDepth = "X-Faber-Trigger-Depth"
 	// AnnotationTriggerDepth tracks follow-up TriggerPolicy fan-out depth on RemediationRun CRs.
-	AnnotationTriggerDepth = "faber.janpuc.com/trigger-depth"
+	AnnotationTriggerDepth = "faberops.dev/trigger-depth"
 	// MaxTriggerDepth caps direct and indirect policy fan-out depth at 1 hop.
 	MaxTriggerDepth = 1
 )

@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.23.0
-  name: remediationruns.faber.janpuc.com
+  name: remediationruns.faberops.dev
 spec:
-  group: faber.janpuc.com
+  group: faberops.dev
   names:
     kind: RemediationRun
     listKind: RemediationRunList

@@ -61,7 +61,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: sandboxd
-          image: ghcr.io/janpuc/faber-sandbox:v1.1.0
+          image: ghcr.io/faberops/faber-sandbox:v1.1.0
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsNonRoot: true

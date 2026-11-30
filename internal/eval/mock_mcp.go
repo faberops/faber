@@ -11,9 +11,9 @@ import (
 	"strings"
 	"sync"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/mcp"
-	"github.com/janpuc/faber/internal/engine/runner"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/mcp"
+	"github.com/faberops/faber/internal/engine/runner"
 )
 
 type mockMCPTransport struct {

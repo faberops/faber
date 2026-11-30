@@ -26,16 +26,16 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
-	"github.com/janpuc/faber/internal/gitops/controller"
-	"github.com/janpuc/faber/internal/gitops/forge"
-	"github.com/janpuc/faber/internal/gitops/notify"
-	"github.com/janpuc/faber/internal/gitops/policy"
-	"github.com/janpuc/faber/internal/gitops/trigger"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
-	"github.com/janpuc/faber/internal/ui"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	gitopscontext "github.com/faberops/faber/internal/gitops/context"
+	"github.com/faberops/faber/internal/gitops/controller"
+	"github.com/faberops/faber/internal/gitops/forge"
+	"github.com/faberops/faber/internal/gitops/notify"
+	"github.com/faberops/faber/internal/gitops/policy"
+	"github.com/faberops/faber/internal/gitops/trigger"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
+	"github.com/faberops/faber/internal/ui"
 )
 
 var (
@@ -48,7 +48,7 @@ func init() {
 	utilruntime.Must(faberv1alpha1.AddToScheme(scheme))
 }
 
-const defaultLeaderElectionID = "faber-controller.faber.janpuc.com"
+const defaultLeaderElectionID = "faber-controller.faberops.dev"
 
 type config struct {
 	healthProbeAddr         string

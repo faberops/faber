@@ -19,12 +19,12 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/llm"
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	"github.com/janpuc/faber/internal/gitops/notify"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/gitops/notify"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 func TestWaitingApprovalPauseTriggersNotifierWithDeepLink(t *testing.T) {
@@ -175,7 +175,7 @@ func TestWaitingApprovalPauseTriggersNotifierWithDeepLink(t *testing.T) {
 	router, err := notify.NewRouter(notify.RouterConfig{
 		K8sReader:  k8sClient,
 		HTTPClient: srv.Client(),
-		PublicURL:  "https://faber.janpuc.com",
+		PublicURL:  "https://faber.example.com",
 		Defaults: notify.DefaultSinksConfig{
 			WebhookURL: srv.URL + "/default-webhook",
 		},
@@ -224,7 +224,7 @@ func TestWaitingApprovalPauseTriggersNotifierWithDeepLink(t *testing.T) {
 		t.Fatalf("phase = %q, want WaitingApproval", updated.Status.Phase)
 	}
 
-	wantURL := "https://faber.janpuc.com/runs/" + runID
+	wantURL := "https://faber.example.com/runs/" + runID
 	wantExpiry := now.Add(12 * time.Hour).UTC().Format(time.RFC3339)
 
 	mu.Lock()
@@ -345,7 +345,7 @@ func TestCircuitBreakerTripsTriggerNotifierRateLimited(t *testing.T) {
 	router, err := notify.NewRouter(notify.RouterConfig{
 		K8sReader:  k8sClient,
 		HTTPClient: srv.Client(),
-		PublicURL:  "https://faber.janpuc.com",
+		PublicURL:  "https://faber.example.com",
 		Defaults:   notify.DefaultSinksConfig{WebhookURL: srv.URL},
 		Metrics:    metrics,
 		Now:        func() time.Time { return curTime },
@@ -520,7 +520,7 @@ func TestRouteActionNotifyDispatchesToNamedNotificationTarget(t *testing.T) {
 	router, err := notify.NewRouter(notify.RouterConfig{
 		K8sReader:  k8sClient,
 		HTTPClient: srv.Client(),
-		PublicURL:  "https://faber.janpuc.com",
+		PublicURL:  "https://faber.example.com",
 		Metrics:    metrics,
 		Now:        func() time.Time { return now },
 	})
@@ -554,7 +554,7 @@ func TestRouteActionNotifyDispatchesToNamedNotificationTarget(t *testing.T) {
 	if gotEvent.Event != notify.EventNotify || gotEvent.Policy != "alert-triage" || gotEvent.RunID != runID {
 		t.Errorf("unexpected route notification payload: %+v", gotEvent)
 	}
-	if gotEvent.RunURL != "https://faber.janpuc.com/runs/"+runID {
+	if gotEvent.RunURL != "https://faber.example.com/runs/"+runID {
 		t.Errorf("RunURL = %q, want deep link", gotEvent.RunURL)
 	}
 	if gotEvent.Summary != "Certificate expires in 5 days" {

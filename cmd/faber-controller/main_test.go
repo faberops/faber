@@ -7,12 +7,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/gitops/controller"
-	"github.com/janpuc/faber/internal/gitops/forge"
-	"github.com/janpuc/faber/internal/gitops/trigger"
-	"github.com/janpuc/faber/internal/store"
-	"github.com/janpuc/faber/internal/ui"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/controller"
+	"github.com/faberops/faber/internal/gitops/forge"
+	"github.com/faberops/faber/internal/gitops/trigger"
+	"github.com/faberops/faber/internal/store"
+	"github.com/faberops/faber/internal/ui"
 )
 
 func TestParseFlagsDefaults(t *testing.T) {
@@ -51,8 +51,8 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if cfg.leaderElect {
 		t.Errorf("leaderElect = true for sqlite default, want false")
 	}
-	if cfg.leaderElectionID != "faber-controller.faber.janpuc.com" {
-		t.Errorf("leaderElectionID = %q, want faber-controller.faber.janpuc.com", cfg.leaderElectionID)
+	if cfg.leaderElectionID != "faber-controller.faberops.dev" {
+		t.Errorf("leaderElectionID = %q, want faber-controller.faberops.dev", cfg.leaderElectionID)
 	}
 	if cfg.leaderElectionNamespace != "" {
 		t.Errorf("leaderElectionNamespace = %q, want empty", cfg.leaderElectionNamespace)
@@ -84,8 +84,8 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if cfg.retentionInterval != 6*time.Hour {
 		t.Errorf("retentionInterval = %v, want 6h", cfg.retentionInterval)
 	}
-	if cfg.publicURL != "https://faber.janpuc.com" {
-		t.Errorf("publicURL = %q, want https://faber.janpuc.com", cfg.publicURL)
+	if cfg.publicURL != "https://faber.example.com" {
+		t.Errorf("publicURL = %q, want https://faber.example.com", cfg.publicURL)
 	}
 
 	disabledCfg, err := parseFlags([]string{
@@ -164,7 +164,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 
 	t.Setenv("FABER_MATRIX_ACCESS_TOKEN", "syt_test_token")
 	notifyCfg, err := parseFlags([]string{
-		"--public-url=https://faber.janpuc.com/",
+		"--public-url=https://faber.example.com/",
 		"--notify-webhook-url=https://hooks.example.com/faber",
 		"--notify-matrix-homeserver=https://matrix.example.com/",
 		"--notify-matrix-room=!ops:example.com",
@@ -172,8 +172,8 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseFlags(notifications) failed: %v", err)
 	}
-	if notifyCfg.publicURL != "https://faber.janpuc.com" {
-		t.Errorf("trimmed publicURL = %q, want https://faber.janpuc.com", notifyCfg.publicURL)
+	if notifyCfg.publicURL != "https://faber.example.com" {
+		t.Errorf("trimmed publicURL = %q, want https://faber.example.com", notifyCfg.publicURL)
 	}
 	if notifyCfg.notifyWebhookURL != "https://hooks.example.com/faber" {
 		t.Errorf("notifyWebhookURL = %q", notifyCfg.notifyWebhookURL)
@@ -209,7 +209,7 @@ func TestParseFlagsPostgresAndLeaderElection(t *testing.T) {
 	}
 
 	opts := newManagerOptions(pgCfg)
-	if !opts.LeaderElection || opts.LeaderElectionID != "faber-controller.faber.janpuc.com" || opts.LeaderElectionNamespace != "faber" {
+	if !opts.LeaderElection || opts.LeaderElectionID != "faber-controller.faberops.dev" || opts.LeaderElectionNamespace != "faber" {
 		t.Fatalf("unexpected manager leader election options: enabled=%v id=%q ns=%q",
 			opts.LeaderElection, opts.LeaderElectionID, opts.LeaderElectionNamespace)
 	}

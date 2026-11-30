@@ -29,8 +29,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	"github.com/janpuc/faber/internal/engine/sandbox/processv1"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/engine/sandbox/processv1"
 )
 
 // MockSandboxd serves the sandboxd HTTP REST FilesystemService and gRPC

@@ -18,9 +18,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	engineMCP "github.com/janpuc/faber/internal/engine/mcp"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	engineMCP "github.com/faberops/faber/internal/engine/mcp"
+	"github.com/faberops/faber/internal/store"
 )
 
 type stubCanceller struct {
@@ -383,8 +383,8 @@ func TestOpenAPI31Endpoint(t *testing.T) {
 	if strings.Contains(rawBody, "faber.home-operations.com") {
 		t.Fatal("openapi.json must never contain faber.home-operations.com")
 	}
-	if !strings.Contains(rawBody, "https://faber.janpuc.com") {
-		t.Fatal("openapi.json should reference https://faber.janpuc.com")
+	if !strings.Contains(rawBody, "https://faber.example.com") {
+		t.Fatal("openapi.json should reference https://faber.example.com")
 	}
 
 	var doc struct {

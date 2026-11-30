@@ -15,13 +15,13 @@ import (
 	"github.com/robfig/cron/v3"
 	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/llm"
-	"github.com/janpuc/faber/internal/engine/schema"
-	"github.com/janpuc/faber/internal/eval"
-	"github.com/janpuc/faber/internal/gitops/controller"
-	"github.com/janpuc/faber/internal/gitops/trigger"
-	"github.com/janpuc/faber/internal/observability"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/schema"
+	"github.com/faberops/faber/internal/eval"
+	"github.com/faberops/faber/internal/gitops/controller"
+	"github.com/faberops/faber/internal/gitops/trigger"
+	"github.com/faberops/faber/internal/observability"
 )
 
 func TestGoldenFixturesOffline(t *testing.T) {

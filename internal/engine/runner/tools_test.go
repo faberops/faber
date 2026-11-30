@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/janpuc/faber/internal/engine/mcp"
+	"github.com/faberops/faber/internal/engine/mcp"
 )
 
 func TestToolsFromMCPInitializesStatefulSession(t *testing.T) {

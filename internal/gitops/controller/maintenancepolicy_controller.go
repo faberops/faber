@@ -17,10 +17,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/governor"
-	"github.com/janpuc/faber/internal/engine/schema"
-	"github.com/janpuc/faber/internal/gitops/trigger"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/governor"
+	"github.com/faberops/faber/internal/engine/schema"
+	"github.com/faberops/faber/internal/gitops/trigger"
 )
 
 // MaintenancePolicyReconciler validates MaintenancePolicy CRs, synchronizes

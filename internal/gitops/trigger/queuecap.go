@@ -7,7 +7,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 const defaultRecentRunTTL = 15 * time.Second

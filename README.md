@@ -13,7 +13,7 @@
 
 ---
 
-`faber` (`v1.0.0`, `faber.janpuc.com/v1alpha1`) is a single statically compiled Go Kubernetes operator (~64Mi memory request) and reusable Go agent SDK (`pkg/engine`). It watches Flux v2 and Argo CD GitOps clusters, investigates failures or drift with bounded LLM loops, validates proposed manifest edits offline inside zero-secret, zero-egress gVisor sandboxes, enforces hard diff policy gates and optional human approvals, and opens Pull or Merge Requests on GitHub, GitLab, Forgejo, and Gitea.
+`faber` (`v1.0.0`, `faberops.dev/v1alpha1`) is a single statically compiled Go Kubernetes operator (~64Mi memory request) and reusable Go agent SDK (`pkg/engine`). It watches Flux v2 and Argo CD GitOps clusters, investigates failures or drift with bounded LLM loops, validates proposed manifest edits offline inside zero-secret, zero-egress gVisor sandboxes, enforces hard diff policy gates and optional human approvals, and opens Pull or Merge Requests on GitHub, GitLab, Forgejo, and Gitea.
 
 ## Documentation
 
@@ -26,14 +26,14 @@
 | [HITL Approvals](docs/hitl-approvals.md) | `WaitingApproval` zstd checkpoints, pre-pause sandbox teardown, GUI/API/CLI sign-off, verified `decidedBy` |
 | [SQLite & PostgreSQL HA](docs/ha-postgres.md) | SQLite WAL vs multi-replica PostgreSQL HA, advisory locks, `SKIP LOCKED`, `LISTEN`/`NOTIFY` SSE, leader election |
 | [AuthN, RBAC & Audit Export](docs/authn-rbac.md) | `--auth-mode=none|oidc|k8s`, JWKS, TokenReview/SubjectAccessReview, `whoami`, JSONL audit export |
-| [Helm Values Reference](docs/helm-values.md) | Complete values reference for `oci://ghcr.io/janpuc/charts/faber` |
+| [Helm Values Reference](docs/helm-values.md) | Complete values reference for `oci://ghcr.io/faberops/charts/faber` |
 
 ## Quickstart with OCI Helm Chart
 
 Install `faber` directly from the Cosign-signed GHCR OCI chart (default single-replica SQLite mode):
 
 ```bash
-helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
+helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
   --version 1.0.0 \
   --namespace faber \
   --create-namespace
@@ -42,7 +42,7 @@ helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
 Deploy multi-replica PostgreSQL HA with Argo CD read-only RBAC and OIDC authentication:
 
 ```bash
-helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
+helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
   --version 1.0.0 \
   --namespace faber \
   --set replicaCount=2 \
@@ -58,7 +58,7 @@ Open the embedded Web GUI and OpenAPI/SSE server locally:
 
 ```bash
 kubectl -n faber port-forward svc/faber 8080:8080
-# Open http://127.0.0.1:8080 (or configure httpRoute for https://faber.janpuc.com)
+# Open http://127.0.0.1:8080 (or configure httpRoute for https://faber.example.com)
 ```
 
 ## Ergonomic Policies with `ModelProfile` and `ToolProfile`
@@ -66,7 +66,7 @@ kubectl -n faber port-forward svc/faber 8080:8080
 Define shared LLM credentials, default governor limits, MCP servers, and read-only Kubernetes scopes once per namespace using `ModelProfile` and `ToolProfile`, then reference them from `GitOpsRepository.spec.defaultModelProfileRef` or per-policy `profileRef` / `profileRefs`. When a `MaintenancePolicy` omits `spec.outputSchema` and `spec.routes`, `faber` automatically attaches the standard Tier 1 PR schema and `OpenPR` route (when `tools.sandbox.enabled: true`) or the standard Tier 0 audit schema and `Notify` route:
 
 ```yaml
-apiVersion: faber.janpuc.com/v1alpha1
+apiVersion: faberops.dev/v1alpha1
 kind: MaintenancePolicy
 metadata:
   name: ops-hygiene
@@ -107,7 +107,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/janpuc/faber/pkg/engine"
+	"github.com/faberops/faber/pkg/engine"
 )
 
 func main() {
@@ -169,10 +169,10 @@ Run the offline SDK examples and boundary tests with `go test -v ./pkg/engine/..
 Install a prebuilt binary from GitHub Releases or build from source:
 
 ```bash
-go install github.com/janpuc/faber/cmd/faberctl@v1.0.0
+go install github.com/faberops/faber/cmd/faberctl@v1.0.0
 ```
 
-Configure `--server` (or `FABER_SERVER`, default `https://faber.janpuc.com`) and optional `--token` (or `FABER_TOKEN`):
+Configure `--server` (or `FABER_SERVER`, default `https://faber.example.com`) and optional `--token` (or `FABER_TOKEN`):
 
 ```bash
 faberctl version
@@ -192,6 +192,6 @@ faberctl audit export --since 24h --format jsonl
 
 ## Security, Verification & Contributing
 
-- **Supply-chain & sandbox security**: Tier 1 edits validate via offline `kubeconform` schemas inside zero-secret, zero-egress gVisor sandboxes. Multi-arch images (`ghcr.io/janpuc/faber-controller`, `ghcr.io/janpuc/faber-sandbox`) and `oci://ghcr.io/janpuc/charts/faber` carry SBOM/SLSA provenance and keyless Cosign signatures. See [SECURITY.md](SECURITY.md) and [docs/threat-model.md](docs/threat-model.md).
+- **Supply-chain & sandbox security**: Tier 1 edits validate via offline `kubeconform` schemas inside zero-secret, zero-egress gVisor sandboxes. Multi-arch images (`ghcr.io/faberops/faber-controller`, `ghcr.io/faberops/faber-sandbox`) and `oci://ghcr.io/faberops/charts/faber` carry SBOM/SLSA provenance and keyless Cosign signatures. See [SECURITY.md](SECURITY.md) and [docs/threat-model.md](docs/threat-model.md).
 - **Offline evals**: Run `make eval` to replay Flux and Argo CD golden fixtures offline through the real engine, governors, CEL router, and diff gates.
 - **Development**: See [CONTRIBUTING.md](CONTRIBUTING.md) and [examples/packs/README.md](examples/packs/README.md).

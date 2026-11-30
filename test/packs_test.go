@@ -16,9 +16,9 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/schema"
-	"github.com/janpuc/faber/internal/gitops/trigger"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/schema"
+	"github.com/faberops/faber/internal/gitops/trigger"
 )
 
 func splitYAMLDocuments(raw []byte) ([][]byte, error) {

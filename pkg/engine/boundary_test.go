@@ -11,10 +11,10 @@ import (
 )
 
 var forbiddenSDKImportPrefixes = []string{
-	"github.com/janpuc/faber/internal/gitops",
-	"github.com/janpuc/faber/api/v1alpha1",
-	"github.com/janpuc/faber/internal/ui",
-	"github.com/janpuc/faber/internal/store",
+	"github.com/faberops/faber/internal/gitops",
+	"github.com/faberops/faber/api/v1alpha1",
+	"github.com/faberops/faber/internal/ui",
+	"github.com/faberops/faber/internal/store",
 }
 
 // TestSDKPackageBoundary enforces that the public pkg/engine SDK never imports

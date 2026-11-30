@@ -1,7 +1,7 @@
 # Flux v2 failure remediation pack: watches Kustomization and HelmRelease
 # Ready=False failures while excluding transient cascade reasons
 # (DependencyNotReady, Progressing, ProgressingWithRetry, WaitingForRevision).
-apiVersion: faber.janpuc.com/v1alpha1
+apiVersion: faberops.dev/v1alpha1
 kind: MaintenancePolicy
 metadata:
   name: flux-failure-fixer

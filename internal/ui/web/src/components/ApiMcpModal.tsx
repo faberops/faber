@@ -32,7 +32,7 @@ export function ApiMcpModal({
     !window.location.origin.startsWith('http://127.0.0.1') &&
     !window.location.origin.startsWith('http://localhost')
       ? window.location.origin
-      : 'https://faber.janpuc.com';
+      : 'https://faber.example.com';
 
   const openAPIURL = `${origin}/openapi.json`;
   const mcpURL = `${origin}/mcp`;

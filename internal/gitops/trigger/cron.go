@@ -16,15 +16,15 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/observability"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/observability"
 )
 
 const (
 	// LabelPolicy links a RemediationRun to its MaintenancePolicy name.
-	LabelPolicy = "faber.janpuc.com/policy"
+	LabelPolicy = "faberops.dev/policy"
 	// LabelTriggerSource records the trigger mechanism on a RemediationRun.
-	LabelTriggerSource = "faber.janpuc.com/trigger-source"
+	LabelTriggerSource = "faberops.dev/trigger-source"
 )
 
 var standardCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)

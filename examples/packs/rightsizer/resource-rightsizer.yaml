@@ -1,7 +1,7 @@
 # Resource rightsizer pack: inspects 7-day Prometheus p95 container memory
 # working set and CPU usage, then proposes human-approved rightsizing PRs while
 # respecting protected GPU-pod guardrails.
-apiVersion: faber.janpuc.com/v1alpha1
+apiVersion: faberops.dev/v1alpha1
 kind: MaintenancePolicy
 metadata:
   name: resource-rightsizer

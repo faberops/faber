@@ -19,11 +19,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	gitopscontext "github.com/janpuc/faber/internal/gitops/context"
-	"github.com/janpuc/faber/internal/gitops/github"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	gitopscontext "github.com/faberops/faber/internal/gitops/context"
+	"github.com/faberops/faber/internal/gitops/github"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 func TestPRFeedbackSyncerUpdatesStoreCRSSEAndLayer3Context(t *testing.T) {

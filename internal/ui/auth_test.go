@@ -28,9 +28,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/observability"
-	"github.com/janpuc/faber/internal/store"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/store"
 )
 
 func signRS256JWT(t *testing.T, priv *rsa.PrivateKey, header, claims map[string]any) string {
@@ -479,7 +479,7 @@ func TestK8sAuthTokenReviewAndSubjectAccessReview(t *testing.T) {
 		},
 		allowCheck: func(spec authorizationv1.SubjectAccessReviewSpec) (bool, string) {
 			if spec.ResourceAttributes == nil ||
-				spec.ResourceAttributes.Group != "faber.janpuc.com" ||
+				spec.ResourceAttributes.Group != "faberops.dev" ||
 				spec.ResourceAttributes.Resource != "remediationruns" ||
 				spec.ResourceAttributes.Namespace != "team-a" {
 				return false, "wrong scope"

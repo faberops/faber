@@ -1,11 +1,11 @@
 # Helm Chart Values Reference
 
-`faber` publishes a Cosign-signed OCI Helm chart at `oci://ghcr.io/janpuc/charts/faber`. Values are validated against `charts/faber/values.schema.json`.
+`faber` publishes a Cosign-signed OCI Helm chart at `oci://ghcr.io/faberops/charts/faber`. Values are validated against `charts/faber/values.schema.json`.
 
 ## Installing and Upgrading
 
 ```bash
-helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
+helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
   --version 1.0.0 \
   --namespace faber \
   --create-namespace
@@ -16,7 +16,7 @@ helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
 | Key | Default | Description |
 | --- | --- | --- |
 | `replicaCount` | `1` | Controller replicas. Must be `1` when `store.driver` is `sqlite`, or `2+` when `store.driver` is `postgres`. |
-| `image.repository` | `ghcr.io/janpuc/faber-controller` | Operator container image repository. |
+| `image.repository` | `ghcr.io/faberops/faber-controller` | Operator container image repository. |
 | `image.tag` | `""` | Image tag override (defaults to chart `appVersion`, `v1.0.0`). |
 | `image.pullPolicy` | `IfNotPresent` | Container image pull policy. |
 | `resources.requests.cpu` | `10m` | Controller CPU request. |
@@ -29,7 +29,7 @@ helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
 | Key | Default | Description |
 | --- | --- | --- |
 | `controller.logLevel` | `info` | Structured slog level (`debug`, `info`, `warn`, `error`). |
-| `controller.publicUrl` | `https://faber.janpuc.com` | External base URL for run deep links in notifications. |
+| `controller.publicUrl` | `https://faber.example.com` | External base URL for run deep links in notifications. |
 | `controller.apiPort` | `8080` | HTTP API, Web GUI, SSE, `/v1/invoke`, `/mcp`, and `/webhooks/*` port. |
 | `controller.healthProbePort` | `8081` | `/healthz` and `/readyz` probe port. |
 | `controller.metricsPort` | `9090` | Prometheus `/metrics` port. |
@@ -63,7 +63,7 @@ helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
 | `store.postgres.existingSecret` | `""` | Existing Secret holding the PostgreSQL DSN (plaintext DSNs are disallowed). |
 | `store.postgres.secretKey` | `dsn` | Key inside `existingSecret` containing the PostgreSQL DSN. |
 | `leaderElection.enabled` | `null` | `null` auto-enables for `postgres` and disables for `sqlite`, or set `true`/`false`. |
-| `leaderElection.id` | `faber-controller.faber.janpuc.com` | Lease object name for leader election. |
+| `leaderElection.id` | `faber-controller.faberops.dev` | Lease object name for leader election. |
 | `leaderElection.namespace` | `""` | Optional Lease namespace (defaults to pod namespace). |
 | `persistence.enabled` | `true` | Provision a PVC when `store.driver` is `sqlite`. |
 | `persistence.size` | `2Gi` | PVC storage request. |
@@ -84,7 +84,7 @@ helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
 | `networkPolicy.extraEgress` | `[]` | Additional egress rules (for example PostgreSQL TCP `5432`). |
 | `serviceMonitor.enabled` | `false` | Deploy a Prometheus `ServiceMonitor`. |
 | `prometheusRule.enabled` | `false` | Deploy `PrometheusRule` alerts for failures, spend spikes, and circuit breakers. |
-| `httpRoute.enabled` | `false` | Deploy a Gateway API `HTTPRoute` (default hostname `faber.janpuc.com`). |
+| `httpRoute.enabled` | `false` | Deploy a Gateway API `HTTPRoute` (default hostname `faber.example.com`). |
 
 ## Tier 1 Sandbox (`sandbox.*`)
 
@@ -94,7 +94,7 @@ helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
 | `sandbox.name` | `faber-validator` | Name of the `SandboxTemplate` and `SandboxWarmPool`. |
 | `sandbox.warmPoolReplicas` | `0` | Pre-warmed sandbox pod count (`0` for zero idle RAM). |
 | `sandbox.runtimeClassName` | `gvisor` | RuntimeClass enforcing sandbox kernel isolation. |
-| `sandbox.image.repository` | `ghcr.io/janpuc/faber-sandbox` | Offline validator sandbox image. |
+| `sandbox.image.repository` | `ghcr.io/faberops/faber-sandbox` | Offline validator sandbox image. |
 | `sandbox.image.tag` | `""` | Tag override (defaults to chart `appVersion`, `v1.0.0`). |
 | `sandbox.resources.requests.memory` | `256Mi` | Sandbox memory request (`limits.memory` defaults to `1Gi`). |
 | `sandbox.workspaceSizeLimit` | `1Gi` | Ephemeral `/workspace` emptyDir size limit. |

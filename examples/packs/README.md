@@ -1,6 +1,6 @@
 # faber Starter Policy Packs
 
-Ready-to-apply `faber.janpuc.com/v1alpha1` `MaintenancePolicy` packs for Flux v2, Argo CD, Prometheus workload rightsizing and read-only platform operations.
+Ready-to-apply `faberops.dev/v1alpha1` `MaintenancePolicy` packs for Flux v2, Argo CD, Prometheus workload rightsizing and read-only platform operations.
 
 Every pack ships with `spec.suspended: true` by default so you can adjust `spec.repositoryRef.name`, model endpoint URLs and `diffPolicy.allowPaths` before enabling automatic triggers.
 
@@ -34,7 +34,7 @@ kubectl apply -f examples/packs/platform/
 1. Enable least-privilege read-only Argo CD RBAC in the Helm chart:
 
 ```bash
-helm upgrade --install faber oci://ghcr.io/janpuc/charts/faber \
+helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
   --version 0.6.0 \
   --namespace faber \
   --set rbac.argocdReadOnly=true

@@ -26,7 +26,7 @@ spec:
 2. **Pre-Pause Sandbox Teardown**: The `SandboxClaim` is deleted immediately before pausing. A paused `WaitingApproval` run holds zero sandbox pods and zero gVisor memory.
 3. **Hard Diff Gates and Verifier**: The controller evaluates hard diff policy gates (allowlist, denylist, file/line limits, secret scanner, protected workload rules) and runs the optional independent verifier model before requesting approval.
 4. **Zstd Checkpoint Persistence**: The verified output JSON, file changes, unified diff, validation results, artifact IDs, matched routes, and exact token/USD usage are saved as a zstd-compressed `RunCheckpoint` in the backing store (`SQLite` or `PostgreSQL`).
-5. **Notification and Pause**: The `RemediationRun` enters phase `WaitingApproval`, emits an `approval.requested` audit event and SSE event, and dispatches configured notifications (Matrix, webhook, Slack, Discord, or Apprise) with a deep link to `https://faber.janpuc.com/runs/<run-id>`.
+5. **Notification and Pause**: The `RemediationRun` enters phase `WaitingApproval`, emits an `approval.requested` audit event and SSE event, and dispatches configured notifications (Matrix, webhook, Slack, Discord, or Apprise) with a deep link to `https://faber.example.com/runs/<run-id>`.
 
 ## Approving or Rejecting a Run
 
@@ -34,7 +34,7 @@ Operators can act on a `WaitingApproval` checkpoint from four interfaces:
 
 ### 1. Embedded Web GUI
 
-Open the run detail page (`https://faber.janpuc.com/runs/<run-id>`), inspect the syntax-highlighted unified diff, validation log, and verifier verdict, enter an optional comment, and click **Approve** or **Reject**.
+Open the run detail page (`https://faber.example.com/runs/<run-id>`), inspect the syntax-highlighted unified diff, validation log, and verifier verdict, enter an optional comment, and click **Approve** or **Reject**.
 
 ### 2. `faberctl` CLI
 
@@ -48,12 +48,12 @@ faberctl runs reject <run-id> --actor jan --comment "too aggressive on ingress p
 ### 3. HTTP REST API
 
 ```bash
-curl -X POST https://faber.janpuc.com/api/v1/runs/<run-id>/approve \
+curl -X POST https://faber.example.com/api/v1/runs/<run-id>/approve \
   -H "Authorization: Bearer $FABER_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"comment":"looks good"}'
 
-curl -X POST https://faber.janpuc.com/api/v1/runs/<run-id>/reject \
+curl -X POST https://faber.example.com/api/v1/runs/<run-id>/reject \
   -H "Authorization: Bearer $FABER_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"comment":"skip this workload"}'
@@ -65,9 +65,9 @@ Patching the `RemediationRun` CR directly also wakes the reconciler (via `remedi
 
 ```bash
 kubectl -n faber annotate remediationrun <name> \
-  faber.janpuc.com/approval-decision=approved \
-  faber.janpuc.com/approval-actor=jan \
-  faber.janpuc.com/approval-comment="approved via kubectl"
+  faberops.dev/approval-decision=approved \
+  faberops.dev/approval-actor=jan \
+  faberops.dev/approval-comment="approved via kubectl"
 ```
 
 ## Verified `decidedBy` Identity

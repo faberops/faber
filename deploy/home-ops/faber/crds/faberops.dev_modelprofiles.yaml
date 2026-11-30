@@ -4,26 +4,26 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.23.0
-  name: toolprofiles.faber.janpuc.com
+  name: modelprofiles.faberops.dev
 spec:
-  group: faber.janpuc.com
+  group: faberops.dev
   names:
-    kind: ToolProfile
-    listKind: ToolProfileList
-    plural: toolprofiles
+    kind: ModelProfile
+    listKind: ModelProfileList
+    plural: modelprofiles
     shortNames:
-    - tprofile
-    - tprof
-    singular: toolprofile
+    - mprofile
+    - mprof
+    singular: modelprofile
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .status.mcpCount
-      name: MCP
-      type: integer
-    - jsonPath: .status.k8sCount
-      name: K8s
-      type: integer
+    - jsonPath: .spec.primary
+      name: Primary
+      type: string
+    - jsonPath: .spec.verifier
+      name: Verifier
+      type: string
     - jsonPath: .status.ready
       name: Ready
       type: boolean
@@ -34,7 +34,7 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          ToolProfile declares reusable MCP server and read-only Kubernetes tool scopes
+          ModelProfile declares reusable LLM endpoint, model and default limit settings
           within one namespace.
         properties:
           apiVersion:
@@ -56,101 +56,117 @@ spec:
             type: object
           spec:
             description: |-
-              ToolProfileSpec defines a reusable set of MCP tool servers and read-only
-              Kubernetes inspection scopes shared across MaintenancePolicies in the same namespace.
+              ModelProfileSpec defines reusable LLM endpoint, model selection and default
+              execution limit settings shared across MaintenancePolicies in the same namespace.
             properties:
-              kubernetes:
+              defaultLimits:
                 description: |-
-                  Kubernetes configures scoped read-only cluster inspection tools.
-                  Core v1 Secret access is unconditionally forbidden.
-                items:
-                  description: K8sToolScope grants scoped read-only Kubernetes inspection
-                    access to a policy.
-                  properties:
-                    apiGroups:
-                      description: APIGroups lists allowed API groups ("" for core).
-                      items:
+                  DefaultLimits sets default governor limits inherited by policies using this profile.
+                  Non-zero fields on MaintenancePolicy.spec.limits override these defaults.
+                properties:
+                  maxCostUsd:
+                    description: MaxCostUSD caps cumulative estimated spend in USD
+                      as a decimal string (for example "0.10").
+                    pattern: ^[0-9]+(\.[0-9]+)?$
+                    type: string
+                  maxInputTokens:
+                    description: MaxInputTokens caps cumulative input tokens per run.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxOutputTokens:
+                    description: MaxOutputTokens caps cumulative output tokens per
+                      run.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxSteps:
+                    description: MaxSteps caps the number of ReAct loop steps per
+                      run.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  timeout:
+                    description: Timeout bounds total wall-clock execution duration
+                      for one run.
+                    type: string
+                  toolOutputBytes:
+                    description: ToolOutputBytes caps inline tool stdout/stderr before
+                      spilling full output to the store.
+                    format: int32
+                    minimum: 1024
+                    type: integer
+                type: object
+              endpoint:
+                description: Endpoint configures the LLM API base URL, wire protocol
+                  and API key Secret reference.
+                properties:
+                  apiKeySecretRef:
+                    description: APIKeySecretRef points to the Secret key holding
+                      the API key.
+                    properties:
+                      key:
+                        description: Key within the Secret data map.
+                        minLength: 1
                         type: string
-                      type: array
-                    namespaces:
-                      description: Namespaces scopes reads to specific namespaces.
-                        Empty allows all namespaces the operator may read.
-                      items:
+                      name:
+                        description: Name of the Secret in the same namespace.
+                        minLength: 1
                         type: string
-                      type: array
-                    resources:
-                      description: Resources lists allowed resource plural names (for
-                        example pods, deployments).
-                      items:
-                        type: string
-                      minItems: 1
-                      type: array
-                    verbs:
-                      default:
-                      - get
-                      - list
-                      description: Verbs restricts Kubernetes access strictly to read-only
-                        verbs (get, list, watch).
-                      items:
-                        description: K8sReadVerb enumerates read-only Kubernetes API
-                          verbs permitted for agent tools.
-                        enum:
-                        - get
-                        - list
-                        - watch
-                        type: string
-                      type: array
-                  required:
-                  - apiGroups
-                  - resources
-                  type: object
-                type: array
-              mcp:
-                description: MCP configures external Streamable HTTP MCP tool servers.
-                items:
-                  description: MCPServerConfig declares a Streamable HTTP MCP server
-                    and its tool allowlist.
-                  properties:
-                    allowTools:
-                      description: AllowTools restricts callable MCP tools to this
-                        allowlist.
-                      items:
-                        type: string
-                      type: array
-                    authSecretRef:
-                      description: AuthSecretRef optionally supplies a bearer token
-                        Secret for the MCP server.
-                      properties:
-                        key:
-                          description: Key within the Secret data map.
-                          minLength: 1
-                          type: string
-                        name:
-                          description: Name of the Secret in the same namespace.
-                          minLength: 1
-                          type: string
-                      required:
-                      - key
-                      - name
-                      type: object
-                    name:
-                      description: Name identifies this MCP server in tool names and
-                        metrics.
-                      minLength: 1
-                      type: string
-                    url:
-                      description: URL is the Streamable HTTP endpoint of the MCP
-                        server.
-                      minLength: 1
-                      type: string
-                  required:
-                  - name
-                  - url
-                  type: object
-                type: array
+                    required:
+                    - key
+                    - name
+                    type: object
+                  baseUrl:
+                    description: BaseURL is the base HTTP URL for the model API endpoint.
+                    minLength: 1
+                    type: string
+                  protocol:
+                    default: openai
+                    description: Protocol selects the wire protocol (openai or anthropic).
+                    enum:
+                    - openai
+                    - anthropic
+                    type: string
+                required:
+                - apiKeySecretRef
+                - baseUrl
+                type: object
+              fallback:
+                description: Fallback is an optional backup model identifier used
+                  when Primary is unavailable.
+                type: string
+              maxOutputTokens:
+                default: 4096
+                description: MaxOutputTokens sets the per-turn output token ceiling.
+                format: int32
+                minimum: 256
+                type: integer
+              primary:
+                description: Primary is the main model identifier used for the remediation
+                  loop.
+                minLength: 1
+                type: string
+              reasoningEffort:
+                description: ReasoningEffort hints reasoning token effort for reasoning-capable
+                  models.
+                enum:
+                - none
+                - low
+                - medium
+                - high
+                - xhigh
+                type: string
+              verifier:
+                description: Verifier is an optional second model identifier used
+                  for independent diff verification.
+                type: string
+            required:
+            - endpoint
+            - primary
             type: object
           status:
-            description: ToolProfileStatus defines the observed state of a ToolProfile.
+            description: ModelProfileStatus defines the observed state of a ModelProfile.
             properties:
               conditions:
                 description: Conditions represent the latest available observations
@@ -213,24 +229,14 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              k8sCount:
-                description: K8sCount is the number of configured Kubernetes read-only
-                  scopes in this profile.
-                format: int32
-                type: integer
-              mcpCount:
-                description: MCPCount is the number of configured MCP servers in this
-                  profile.
-                format: int32
-                type: integer
               observedGeneration:
                 description: ObservedGeneration is the most recent generation observed
                   by the controller.
                 format: int64
                 type: integer
               ready:
-                description: Ready indicates whether all MCP endpoints, auth Secrets
-                  and K8s scopes are valid.
+                description: Ready indicates whether the endpoint configuration and
+                  API key Secret reference are valid.
                 type: boolean
             type: object
         type: object

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/janpuc/faber/internal/eval"
+	"github.com/faberops/faber/internal/eval"
 )
 
 func TestCLIGoldenFixturesTableAndJSON(t *testing.T) {

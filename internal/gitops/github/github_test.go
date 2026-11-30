@@ -19,10 +19,10 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	"github.com/janpuc/faber/internal/gitops/github"
-	"github.com/janpuc/faber/internal/observability"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/gitops/github"
+	"github.com/faberops/faber/internal/observability"
 )
 
 func generateTestRSAKey(t *testing.T, pkcs8 bool) (*rsa.PrivateKey, []byte) {

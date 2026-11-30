@@ -7,10 +7,10 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	"github.com/janpuc/faber/internal/gitops/policy"
-	"github.com/janpuc/faber/internal/observability"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/gitops/policy"
+	"github.com/faberops/faber/internal/observability"
 )
 
 func boolPtr(v bool) *bool  { return &v }
@@ -29,7 +29,7 @@ func baseRepoAndPolicy() (*faberv1alpha1.GitOpsRepository, *faberv1alpha1.Mainte
 						Name:                  "amd-igpu-workloads",
 						WorkloadNames:         []string{"bge-embedding", "bge-reranker", "llmkube", "plex"},
 						PathPatterns:          []string{"**/bge-embedding/**", "**/bge-reranker/**", "**/llmkube/**", "**/plex/**"},
-						LabelSelector:         &metav1.LabelSelector{MatchLabels: map[string]string{"faber.janpuc.com/gpu": "true"}},
+						LabelSelector:         &metav1.LabelSelector{MatchLabels: map[string]string{"faberops.dev/gpu": "true"}},
 						ForbidMemoryReduction: boolPtr(true),
 						Reason:                "AMD iGPU GTT memory is invisible to cgroup metrics",
 					},

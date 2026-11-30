@@ -5,9 +5,9 @@ package forge
 import (
 	"context"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	"github.com/janpuc/faber/internal/gitops/forge/forgetypes"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/gitops/forge/forgetypes"
 )
 
 // SyncPRRequest carries a validated diff, validation summary and run metadata

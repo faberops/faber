@@ -303,7 +303,7 @@ func TestCRDCELValidationRules(t *testing.T) {
 		return true
 	}
 
-	repoCRD := loadCRD("faber.janpuc.com_gitopsrepositories.yaml")
+	repoCRD := loadCRD("faberops.dev_gitopsrepositories.yaml")
 	repoRules := repoCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].XValidations
 	if len(repoRules) < 1 {
 		t.Fatalf("expected x-kubernetes-validations on GitOpsRepository.spec")
@@ -318,7 +318,7 @@ func TestCRDCELValidationRules(t *testing.T) {
 		t.Errorf("expected forge-only GitOpsRepository.spec to pass CEL validation")
 	}
 
-	policyCRD := loadCRD("faber.janpuc.com_maintenancepolicies.yaml")
+	policyCRD := loadCRD("faberops.dev_maintenancepolicies.yaml")
 	policySpecSchema := policyCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
 	policyRules := policySpecSchema.XValidations
 	if len(policyRules) < 1 {
@@ -366,11 +366,11 @@ func TestCRDCELValidationRules(t *testing.T) {
 
 func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
 	crdFiles := []string{
-		"faber.janpuc.com_gitopsrepositories.yaml",
-		"faber.janpuc.com_maintenancepolicies.yaml",
-		"faber.janpuc.com_modelprofiles.yaml",
-		"faber.janpuc.com_remediationruns.yaml",
-		"faber.janpuc.com_toolprofiles.yaml",
+		"faberops.dev_gitopsrepositories.yaml",
+		"faberops.dev_maintenancepolicies.yaml",
+		"faberops.dev_modelprofiles.yaml",
+		"faberops.dev_remediationruns.yaml",
+		"faberops.dev_toolprofiles.yaml",
 	}
 
 	for _, filename := range crdFiles {
@@ -400,11 +400,11 @@ func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
 
 func TestCRDParityAcrossAllThreeLocations(t *testing.T) {
 	crdFiles := []string{
-		"faber.janpuc.com_gitopsrepositories.yaml",
-		"faber.janpuc.com_maintenancepolicies.yaml",
-		"faber.janpuc.com_modelprofiles.yaml",
-		"faber.janpuc.com_remediationruns.yaml",
-		"faber.janpuc.com_toolprofiles.yaml",
+		"faberops.dev_gitopsrepositories.yaml",
+		"faberops.dev_maintenancepolicies.yaml",
+		"faberops.dev_modelprofiles.yaml",
+		"faberops.dev_remediationruns.yaml",
+		"faberops.dev_toolprofiles.yaml",
 	}
 	dirs := []string{
 		filepath.Join("..", "..", "config", "crd", "bases"),

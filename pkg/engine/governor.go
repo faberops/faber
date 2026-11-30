@@ -1,7 +1,7 @@
 package engine
 
 import (
-	"github.com/janpuc/faber/internal/engine/governor"
+	"github.com/faberops/faber/internal/engine/governor"
 )
 
 var (

@@ -23,10 +23,10 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/janpuc/faber/internal/engine/runner"
-	"github.com/janpuc/faber/internal/engine/sandbox"
-	"github.com/janpuc/faber/internal/engine/sandbox/sandboxtest"
-	"github.com/janpuc/faber/internal/observability"
+	"github.com/faberops/faber/internal/engine/runner"
+	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/engine/sandbox/sandboxtest"
+	"github.com/faberops/faber/internal/observability"
 )
 
 func newMockDynamicClient() *dynamicfake.FakeDynamicClient {

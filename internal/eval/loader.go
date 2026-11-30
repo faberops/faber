@@ -11,7 +11,7 @@ import (
 
 	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 // LoadFixtures loads one or more eval cases from a single YAML/JSON file or

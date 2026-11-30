@@ -19,8 +19,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/observability"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/observability"
 )
 
 func newNotifyTestScheme(t *testing.T) *runtime.Scheme {
@@ -144,10 +144,10 @@ func TestMatrixSinkPUTAuthTxnIDAndFormatting(t *testing.T) {
 		if req.body.Format != "org.matrix.custom.html" {
 			t.Errorf("req[%d] format = %q, want org.matrix.custom.html", idx, req.body.Format)
 		}
-		if !strings.Contains(req.body.Body, "https://faber.janpuc.com/runs/run-42") {
+		if !strings.Contains(req.body.Body, "https://faber.example.com/runs/run-42") {
 			t.Errorf("plain body missing deep link: %q", req.body.Body)
 		}
-		if !strings.Contains(req.body.FormattedBody, `href="https://faber.janpuc.com/runs/run-42"`) {
+		if !strings.Contains(req.body.FormattedBody, `href="https://faber.example.com/runs/run-42"`) {
 			t.Errorf("formatted_body missing deep link: %q", req.body.FormattedBody)
 		}
 		if strings.Contains(req.body.FormattedBody, "<script>") {
@@ -198,7 +198,7 @@ func TestWebhookSinkHMACAndBearer(t *testing.T) {
 		Policy:    "ops-hygiene",
 		RunName:   "ops-hygiene-001",
 		RunID:     "run-99",
-		RunURL:    "https://faber.janpuc.com/runs/run-99",
+		RunURL:    "https://faber.example.com/runs/run-99",
 		Summary:   "Approval needed",
 		Details:   map[string]any{"diffSummary": "1 file(s), 3 line(s) changed"},
 		Timestamp: time.Date(2026, 11, 28, 22, 30, 0, 0, time.UTC),
@@ -227,7 +227,7 @@ func TestWebhookSinkHMACAndBearer(t *testing.T) {
 	if VerifyHMACSHA256("wrong-secret", gotBody, gotSig) {
 		t.Errorf("HMAC verification unexpectedly succeeded with wrong secret")
 	}
-	if gotEvent.Event != EventWaitingApproval || gotEvent.Policy != "ops-hygiene" || gotEvent.RunID != "run-99" || gotEvent.RunURL != "https://faber.janpuc.com/runs/run-99" {
+	if gotEvent.Event != EventWaitingApproval || gotEvent.Policy != "ops-hygiene" || gotEvent.RunID != "run-99" || gotEvent.RunURL != "https://faber.example.com/runs/run-99" {
 		t.Errorf("unexpected webhook JSON payload: %+v", gotEvent)
 	}
 	mu.Unlock()
@@ -283,7 +283,7 @@ func TestChatSinksSlackDiscordApprise(t *testing.T) {
 		Policy:  "flux-fixer",
 		RunName: "flux-fixer-009",
 		RunID:   "run-77",
-		RunURL:  "https://faber.janpuc.com/runs/run-77",
+		RunURL:  "https://faber.example.com/runs/run-77",
 		Summary: "Circuit breaker open after 3 consecutive failures",
 		Details: map[string]any{"scope": "policy"},
 	}
@@ -314,12 +314,12 @@ func TestChatSinksSlackDiscordApprise(t *testing.T) {
 	defer mu.Unlock()
 
 	slackPayload := payloads["/slack"]
-	if !strings.Contains(slackPayload["text"], "<https://faber.janpuc.com/runs/run-77|Inspect run in Faber>") {
+	if !strings.Contains(slackPayload["text"], "<https://faber.example.com/runs/run-77|Inspect run in Faber>") {
 		t.Errorf("unexpected Slack payload: %+v", slackPayload)
 	}
 
 	discordPayload := payloads["/discord"]
-	if !strings.Contains(discordPayload["content"], "[Inspect run in Faber](https://faber.janpuc.com/runs/run-77)") {
+	if !strings.Contains(discordPayload["content"], "[Inspect run in Faber](https://faber.example.com/runs/run-77)") {
 		t.Errorf("unexpected Discord payload: %+v", discordPayload)
 	}
 	if len([]rune(discordPayload["content"])) > 2000 {
@@ -330,7 +330,7 @@ func TestChatSinksSlackDiscordApprise(t *testing.T) {
 	if apprisePayload["format"] != "markdown" || apprisePayload["type"] != "failure" {
 		t.Errorf("unexpected Apprise metadata: %+v", apprisePayload)
 	}
-	if !strings.Contains(apprisePayload["title"], "flux-fixer") || !strings.Contains(apprisePayload["body"], "https://faber.janpuc.com/runs/run-77") {
+	if !strings.Contains(apprisePayload["title"], "flux-fixer") || !strings.Contains(apprisePayload["body"], "https://faber.example.com/runs/run-77") {
 		t.Errorf("unexpected Apprise title/body: %+v", apprisePayload)
 	}
 }
@@ -403,7 +403,7 @@ func TestRouterSecretResolutionZeroLeakageAndMetrics(t *testing.T) {
 	router, err := NewRouter(RouterConfig{
 		K8sReader:  k8sClient,
 		HTTPClient: srv.Client(),
-		PublicURL:  "https://faber.janpuc.com",
+		PublicURL:  "https://faber.example.com",
 		Metrics:    metrics,
 		Logger:     logger,
 	})
@@ -517,7 +517,7 @@ func TestRouterDefaultsAndRouteDispatch(t *testing.T) {
 	metrics := observability.NewMetrics()
 	router, err := NewRouter(RouterConfig{
 		HTTPClient: srv.Client(),
-		PublicURL:  "https://faber.janpuc.com",
+		PublicURL:  "https://faber.example.com",
 		Defaults: DefaultSinksConfig{
 			WebhookURL:        srv.URL + "/default-hook",
 			MatrixHomeserver:  srv.URL,

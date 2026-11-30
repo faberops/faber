@@ -6,7 +6,7 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/janpuc/faber-controller
+  repository: ghcr.io/faberops/faber-controller
   # Overrides the image tag whose default is the chart appVersion.
   tag: ""
   # Optional immutable sha256 digest (for example "sha256:...").
@@ -19,7 +19,7 @@ fullnameOverride: ""
 
 controller:
   logLevel: info
-  publicUrl: https://faber.janpuc.com
+  publicUrl: https://faber.example.com
   apiPort: 8080
   healthProbePort: 8081
   metricsPort: 9090
@@ -59,7 +59,7 @@ store:
 leaderElection:
   # Leave null to auto-enable for postgres and disable for sqlite, or set true/false explicitly.
   enabled: null
-  id: faber-controller.faber.janpuc.com
+  id: faber-controller.faberops.dev
   namespace: ""
 
 persistence:
@@ -165,7 +165,7 @@ httpRoute:
   labels: {}
   parentRefs: []
   hostnames:
-    - faber.janpuc.com
+    - faber.example.com
   rules: []
 
 sandbox:
@@ -175,7 +175,7 @@ sandbox:
   warmPoolReplicas: 0
   runtimeClassName: gvisor
   image:
-    repository: ghcr.io/janpuc/faber-sandbox
+    repository: ghcr.io/faberops/faber-sandbox
     tag: ""
     # Optional immutable sha256 digest (for example "sha256:...").
     digest: ""

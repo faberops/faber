@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/janpuc/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/llm"
 )
 
 func TestGovernorMaxSteps(t *testing.T) {

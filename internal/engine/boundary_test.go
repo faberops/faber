@@ -11,8 +11,8 @@ import (
 )
 
 var forbiddenImportPrefixes = []string{
-	"github.com/janpuc/faber/internal/gitops",
-	"github.com/janpuc/faber/api/v1alpha1",
+	"github.com/faberops/faber/internal/gitops",
+	"github.com/faberops/faber/api/v1alpha1",
 }
 
 // TestEnginePackageBoundary enforces the Rule-of-Three architecture invariant:

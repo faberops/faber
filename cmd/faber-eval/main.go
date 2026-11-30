@@ -12,9 +12,9 @@ import (
 	"os"
 	"strings"
 
-	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
-	"github.com/janpuc/faber/internal/engine/llm"
-	"github.com/janpuc/faber/internal/eval"
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/eval"
 )
 
 type cliConfig struct {

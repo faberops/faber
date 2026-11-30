@@ -78,7 +78,7 @@ metadata:
     app.kubernetes.io/name: faber-controller
 rules:
   - apiGroups:
-      - faber.janpuc.com
+      - faberops.dev
     resources:
       - gitopsrepositories
       - maintenancepolicies
@@ -92,7 +92,7 @@ rules:
       - patch
       - delete
   - apiGroups:
-      - faber.janpuc.com
+      - faberops.dev
     resources:
       - modelprofiles
       - toolprofiles
@@ -101,7 +101,7 @@ rules:
       - list
       - watch
   - apiGroups:
-      - faber.janpuc.com
+      - faberops.dev
     resources:
       - gitopsrepositories/status
       - maintenancepolicies/status
@@ -113,7 +113,7 @@ rules:
       - update
       - patch
   - apiGroups:
-      - faber.janpuc.com
+      - faberops.dev
     resources:
       - gitopsrepositories/finalizers
       - maintenancepolicies/finalizers
