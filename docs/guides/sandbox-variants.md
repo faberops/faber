@@ -24,7 +24,7 @@ Enable the security variant alongside the base sandbox:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.4.0 \
+  --version 1.5.0 \
   --namespace faber \
   --set sandbox.enabled=true \
   --set sandbox.variants.security.enabled=true
@@ -34,7 +34,7 @@ Enable both security and IaC variants with gVisor kernel hardening:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.4.0 \
+  --version 1.5.0 \
   --namespace faber \
   --set sandbox.enabled=true \
   --set sandbox.runtimeClassName=gvisor \

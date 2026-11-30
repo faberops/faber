@@ -104,7 +104,7 @@ Install with Helm:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.4.0 \
+  --version 1.5.0 \
   --namespace faber \
   --set serviceMonitor.enabled=true \
   --set prometheusRule.enabled=true \
@@ -133,7 +133,7 @@ Install with Helm:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.4.0 \
+  --version 1.5.0 \
   --namespace faber \
   --set grafanaDashboard.enabled=true \
   --set grafanaDashboard.sidecar.enabled=false \

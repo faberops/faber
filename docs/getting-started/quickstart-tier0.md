@@ -13,7 +13,7 @@ Install the Cosign-signed OCI Helm chart into namespace `faber`. Pass optional r
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.4.0 \
+  --version 1.5.0 \
   --namespace faber \
   --create-namespace
 ```
@@ -119,7 +119,7 @@ Apply those values with `helm upgrade` and Faber automatically clears `MissingRB
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.4.0 \
+  --version 1.5.0 \
   --namespace faber \
   -f rbac-values.yaml
 ```
