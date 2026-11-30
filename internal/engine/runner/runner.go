@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/faberops/faber/internal/engine/codemode"
 	"github.com/faberops/faber/internal/engine/governor"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/schema"
@@ -55,6 +56,7 @@ type Runner struct {
 	EventSink EventSink
 	Metrics   *observability.Metrics
 	Logger    *slog.Logger
+	CodeMode  CodeModeConfig
 }
 
 // RunRequest carries all inputs for executing a single RemediationRun.
@@ -75,6 +77,7 @@ type RunRequest struct {
 	Limits             governor.LimitsSpec
 	GovernorConfig     *governor.Config
 	Governor           *governor.Governor
+	CodeMode           *CodeModeConfig
 	Tools              []Tool
 	Sandbox            SandboxProvider
 	BeforeSandboxClose func(ctx context.Context, session SandboxSession, res *RunResult) error
@@ -184,15 +187,37 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 		return req.BeforeSandboxClose(runCtx, sandboxSession, res)
 	}
 
-	toolMap := make(map[string]Tool, len(tools))
-	toolDefs := make([]llm.ToolDefinition, 0, len(tools)+1)
+	codeModeCfg := r.CodeMode
+	if req.CodeMode != nil {
+		codeModeCfg = *req.CodeMode
+	}
+
+	toolMap := make(map[string]Tool, len(tools)+1)
+	toolDefs := make([]llm.ToolDefinition, 0, len(tools)+2)
+	codeModeActive := false
+
+	var codeModeRT *codemode.Runtime
+	if codeModeCfg.Enabled && len(tools) > 0 {
+		codeModeRT = r.buildCodeModeRuntime(codeModeCfg, req, gov, tools)
+		if codeModeRT.WrappedCount() > 0 {
+			codeModeActive = true
+			runScript := NewRunScriptTool(codeModeRT)
+			runScriptDef := runScript.Definition()
+			toolMap[runScriptDef.Name] = runScript
+			toolDefs = append(toolDefs, runScriptDef)
+		}
+	}
+
 	for _, t := range tools {
 		def := t.Definition()
+		if codeModeActive && codeModeCfg.HideWrappedTools && codeModeRT.IsWrapped(def.Name) {
+			continue
+		}
 		toolMap[def.Name] = t
 		toolDefs = append(toolDefs, def)
 	}
 
-	toolless := len(tools) == 0
+	toolless := len(toolMap) == 0
 	var responseFormat *llm.ResponseFormat
 	if toolless {
 		if len(req.OutputSchema) > 0 {
@@ -215,11 +240,15 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 		toolOutputBytes = DefaultToolOutputBytes
 	}
 
-	r.publishEvent(runCtx, req, "run.started", map[string]any{
+	startPayload := map[string]any{
 		"model": req.Model,
 		"tier":  res.Tier,
-		"tools": len(tools),
-	})
+		"tools": len(toolMap),
+	}
+	if codeModeActive {
+		startPayload["codeMode"] = true
+	}
+	r.publishEvent(runCtx, req, "run.started", startPayload)
 
 	messages := []llm.Message{
 		{Role: llm.RoleUser, Content: req.UserMessage},
@@ -478,6 +507,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 			toolStart := time.Now()
 			toolOut, toolErr := r.executeTool(toolCtx, toolMap, tc)
 			toolDur := time.Since(toolStart)
+			attachToolSpanMetadata(toolSpan, toolOut.Metadata)
 			statusLabel := "ok"
 			if toolErr != nil || toolOut.IsError {
 				statusLabel = "error"
@@ -518,16 +548,29 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 				inlineContent, truncated = TruncateToolOutput(inlineContent, toolOutputBytes, artifactID)
 			}
 
-			r.recordStep(runCtx, req, &store.RunStep{
+			stepPayload := map[string]any{
+				"output":  inlineContent,
+				"isError": toolErr != nil || toolOut.IsError,
+			}
+			if len(toolOut.Metadata) > 0 {
+				stepPayload["metadata"] = toolOut.Metadata
+			}
+
+			r.recordStepWithMetadata(runCtx, req, &store.RunStep{
 				RunID:       req.RunID,
 				Seq:         nextSeq(),
 				Kind:        store.StepKindToolResult,
 				Name:        tc.Name,
-				PayloadJSON: mustJSON(map[string]any{"output": inlineContent, "isError": toolErr != nil || toolOut.IsError}),
+				PayloadJSON: mustJSON(stepPayload),
 				Truncated:   truncated,
 				RawBlobID:   artifactID,
 				DurationMs:  toolDur.Milliseconds(),
-			})
+			}, toolOut.Metadata)
+
+			if governor.IsGovernorError(toolErr) {
+				r.publishEvent(ctx, req, "run.failed", map[string]any{"error": toolErr.Error()})
+				return res, toolErr
+			}
 
 			messages = append(messages, llm.Message{
 				Role:       llm.RoleTool,
@@ -601,18 +644,102 @@ func (r *Runner) executeTool(ctx context.Context, toolMap map[string]Tool, tc ll
 }
 
 func (r *Runner) recordStep(ctx context.Context, req RunRequest, step *store.RunStep) {
+	r.recordStepWithMetadata(ctx, req, step, nil)
+}
+
+func (r *Runner) recordStepWithMetadata(ctx context.Context, req RunRequest, step *store.RunStep, metadata map[string]any) {
 	if r.Store != nil && req.RunID != "" {
 		if err := r.Store.AppendStep(ctx, step); err != nil && r.Logger != nil {
 			r.Logger.Warn("append step failed", slog.String("run_id", req.RunID), slog.Int("seq", step.Seq), slog.Any("error", err))
 		}
 	}
-	r.publishEvent(ctx, req, "run.step", map[string]any{
+	payload := map[string]any{
 		"seq":       step.Seq,
 		"kind":      step.Kind,
 		"name":      step.Name,
 		"truncated": step.Truncated,
 		"rawBlobId": step.RawBlobID,
-	})
+	}
+	if len(metadata) > 0 {
+		payload["metadata"] = metadata
+		payload["durationMs"] = step.DurationMs
+	}
+	r.publishEvent(ctx, req, "run.step", payload)
+}
+
+func (r *Runner) buildCodeModeRuntime(cfg CodeModeConfig, req RunRequest, gov *governor.Governor, tools []Tool) *codemode.Runtime {
+	bindings := make([]codemode.ToolBinding, 0, len(tools))
+	for _, t := range tools {
+		origTool := t
+		def := origTool.Definition()
+		rawName := def.Name
+		var mcpSrv, mcpTool string
+		if meta, ok := origTool.(mcpToolMetadata); ok {
+			mcpSrv, mcpTool = meta.MCPCoordinates()
+		}
+		bindings = append(bindings, codemode.ToolBinding{
+			Definition: def,
+			MCPServer:  mcpSrv,
+			MCPTool:    mcpTool,
+			Execute: func(callCtx context.Context, args json.RawMessage) (codemode.ToolOutput, error) {
+				tCtx, tSpan := observability.Tracer().Start(callCtx, "faber.tool_call",
+					trace.WithAttributes(
+						attribute.String("faber.tool", rawName),
+						attribute.Bool("faber.codemode.nested", true),
+					),
+				)
+				out, callErr := origTool.Execute(tCtx, args)
+				statusLabel := "ok"
+				if callErr != nil || out.IsError {
+					statusLabel = "error"
+					if callErr != nil {
+						tSpan.RecordError(callErr)
+						tSpan.SetStatus(codes.Error, callErr.Error())
+					}
+				} else {
+					tSpan.SetStatus(codes.Ok, "ok")
+				}
+				tSpan.End()
+				if r.Metrics != nil {
+					r.Metrics.IncToolCall(req.PolicyName, rawName, statusLabel)
+				}
+				return codemode.ToolOutput{
+					Content:     out.Content,
+					ContentType: out.ContentType,
+					IsError:     out.IsError,
+				}, callErr
+			},
+		})
+	}
+
+	hooks := codemode.Hooks{
+		BeforeToolCall: func(callCtx context.Context, rawToolName string, args json.RawMessage) error {
+			return gov.CheckBeforeToolCall(callCtx, rawToolName, args)
+		},
+		IsAbortError: governor.IsGovernorError,
+	}
+	return codemode.NewRuntime(cfg, bindings, hooks)
+}
+
+func attachToolSpanMetadata(span trace.Span, meta map[string]any) {
+	if len(meta) == 0 {
+		return
+	}
+	if v, ok := meta["durationMs"].(int64); ok {
+		span.SetAttributes(attribute.Int64("faber.codemode.duration_ms", v))
+	}
+	if v, ok := meta["executionSteps"].(uint64); ok {
+		span.SetAttributes(attribute.Int64("faber.codemode.execution_steps", int64(min(v, uint64(1<<62)))))
+	}
+	if v, ok := meta["nestedToolCalls"].(int); ok {
+		span.SetAttributes(attribute.Int("faber.codemode.nested_tool_calls", v))
+	}
+	if v, ok := meta["resultBytes"].(int); ok {
+		span.SetAttributes(attribute.Int("faber.codemode.result_bytes", v))
+	}
+	if v, ok := meta["toolsInvoked"].([]string); ok && len(v) > 0 {
+		span.SetAttributes(attribute.StringSlice("faber.codemode.tools_invoked", v))
+	}
 }
 
 func (r *Runner) publishEvent(ctx context.Context, req RunRequest, eventType string, payload map[string]any) {

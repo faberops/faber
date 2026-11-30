@@ -168,3 +168,25 @@ func TestGovernorCheckAfterTurnRejectsBudgetOvershoot(t *testing.T) {
 		t.Fatalf("expected ErrMaxCostExceeded after overshoot, got %v", err)
 	}
 }
+
+func TestGovernorMaxToolCallsAndStats(t *testing.T) {
+	ctx := context.Background()
+	g := New(Config{MaxToolCalls: 2})
+
+	if err := g.CheckBeforeToolCall(ctx, "k8s_list", json.RawMessage(`{"resource":"pods"}`)); err != nil {
+		t.Fatalf("first tool call failed: %v", err)
+	}
+	if err := g.CheckBeforeToolCall(ctx, "k8s_get", json.RawMessage(`{"resource":"pods","name":"a"}`)); err != nil {
+		t.Fatalf("second tool call failed: %v", err)
+	}
+	if got := g.Stats().ToolCalls; got != 2 {
+		t.Fatalf("expected ToolCalls=2, got %d", got)
+	}
+	err := g.CheckBeforeToolCall(ctx, "k8s_pod_logs", json.RawMessage(`{"namespace":"default","name":"a"}`))
+	if !errors.Is(err, ErrMaxToolCallsExceeded) {
+		t.Fatalf("expected ErrMaxToolCallsExceeded, got %v", err)
+	}
+	if !IsGovernorError(err) {
+		t.Fatalf("expected IsGovernorError to return true for %v", err)
+	}
+}

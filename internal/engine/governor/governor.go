@@ -31,11 +31,25 @@ var (
 	ErrWallTimeoutExceeded = errors.New("governor: wall timeout exceeded")
 	// ErrLoopDetected is returned when the same tool call and arguments repeat consecutively.
 	ErrLoopDetected = errors.New("governor: repeated tool call loop detected")
+	// ErrMaxToolCallsExceeded is returned when cumulative tool calls exceed the cap.
+	ErrMaxToolCallsExceeded = errors.New("governor: max tool calls exceeded")
 )
+
+// IsGovernorError reports whether err matches any hard governor cap sentinel.
+func IsGovernorError(err error) bool {
+	return errors.Is(err, ErrMaxStepsExceeded) ||
+		errors.Is(err, ErrMaxInputTokensExceeded) ||
+		errors.Is(err, ErrMaxOutputTokensExceeded) ||
+		errors.Is(err, ErrMaxCostExceeded) ||
+		errors.Is(err, ErrWallTimeoutExceeded) ||
+		errors.Is(err, ErrLoopDetected) ||
+		errors.Is(err, ErrMaxToolCallsExceeded)
+}
 
 // Config defines external hard execution caps for a run.
 type Config struct {
 	MaxSteps             int
+	MaxToolCalls         int
 	MaxInputTokens       int64
 	MaxOutputTokens      int64
 	MaxCostUSD           float64
@@ -81,6 +95,7 @@ func ConfigFromLimits(limits LimitsSpec) (Config, error) {
 // Stats captures a point-in-time snapshot of governor counters.
 type Stats struct {
 	Steps           int
+	ToolCalls       int
 	InputTokens     int64
 	CachedTokens    int64
 	OutputTokens    int64
@@ -97,6 +112,7 @@ type Governor struct {
 
 	startedAt       time.Time
 	steps           int
+	toolCalls       int
 	inputTokens     int64
 	cachedTokens    int64
 	outputTokens    int64
@@ -200,6 +216,9 @@ func (g *Governor) CheckBeforeToolCall(ctx context.Context, toolName string, arg
 	if err := g.checkBudgetsLocked(); err != nil {
 		return err
 	}
+	if g.cfg.MaxToolCalls > 0 && g.toolCalls >= g.cfg.MaxToolCalls {
+		return fmt.Errorf("%w (%d/%d)", ErrMaxToolCallsExceeded, g.toolCalls, g.cfg.MaxToolCalls)
+	}
 
 	sig := toolSignature(toolName, args)
 	g.recentToolSigs = append(g.recentToolSigs, sig)
@@ -216,6 +235,7 @@ func (g *Governor) CheckBeforeToolCall(ctx context.Context, toolName string, arg
 			return fmt.Errorf("%w: tool %q repeated in period-%d cycle %d times", ErrLoopDetected, toolName, period, maxRep)
 		}
 	}
+	g.toolCalls++
 	return nil
 }
 
@@ -260,6 +280,7 @@ func (g *Governor) Stats() Stats {
 
 	return Stats{
 		Steps:           g.steps,
+		ToolCalls:       g.toolCalls,
 		InputTokens:     g.inputTokens,
 		CachedTokens:    g.cachedTokens,
 		OutputTokens:    g.outputTokens,
