@@ -183,6 +183,33 @@ spec:
                 description: Approval holds human-in-the-loop approval state when
                   a matching route required approval.
                 properties:
+                  approvals:
+                    description: Approvals records individual verified approvals collected
+                      so far for multi-approval runs.
+                    items:
+                      description: ApprovalRecord captures one verified individual
+                        approval decision in a multi-approval workflow.
+                      properties:
+                        actor:
+                          description: Actor identifies the verified user who submitted
+                            this approval.
+                          maxLength: 256
+                          minLength: 1
+                          type: string
+                        comment:
+                          description: Comment holds an optional short review note
+                            attached to this approval.
+                          maxLength: 512
+                          type: string
+                        decidedAt:
+                          description: DecidedAt records when this approval was recorded.
+                          format: date-time
+                          type: string
+                      required:
+                      - actor
+                      type: object
+                    maxItems: 10
+                    type: array
                   comment:
                     description: Comment holds an optional human review note attached
                       to the decision.
@@ -207,6 +234,14 @@ spec:
                     description: Required reports whether human approval was required
                       for this run.
                     type: boolean
+                  requiredApprovals:
+                    description: |-
+                      RequiredApprovals is the total number of distinct verified approvals required
+                      before this run transitions out of WaitingApproval.
+                    format: int32
+                    maximum: 5
+                    minimum: 1
+                    type: integer
                   state:
                     description: State is the current approval state (Pending, Approved,
                       Rejected or Expired).

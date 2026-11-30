@@ -93,6 +93,11 @@ type PolicyTemplateSpec struct {
 	// Notifications configures default inline outbound notification sinks for policies using this template.
 	// +optional
 	Notifications []NotificationTarget `json:"notifications,omitempty"`
+
+	// Owners configures default ownership-scoped user and group ACLs and approval controls
+	// inherited by MaintenancePolicies referencing this template.
+	// +optional
+	Owners *OwnerACLConfig `json:"owners,omitempty"`
 }
 
 // PolicyTemplateStatus defines the observed state of a PolicyTemplate.

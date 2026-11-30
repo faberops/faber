@@ -59,6 +59,43 @@ spec:
               ActionProfileSpec defines reusable output action targets, trust gradient settings,
               change freeze windows and post-action verification rules shared across policies in one namespace.
             properties:
+              approvers:
+                description: |-
+                  Approvers configures ownership-scoped user and group ACLs and multi-approval
+                  controls required to approve WaitingApproval runs using this ActionProfile.
+                properties:
+                  groups:
+                    description: Groups lists authorized group or team identities
+                      matched against verified groups.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 50
+                    type: array
+                  minApprovals:
+                    description: |-
+                      MinApprovals sets the minimum number of distinct verified approvals required before
+                      executing a mutating action (1 to 5). Defaults to 1 at runtime when omitted.
+                    format: int32
+                    maximum: 5
+                    minimum: 1
+                    type: integer
+                  requireDistinctApprover:
+                    description: |-
+                      RequireDistinctApprover requires the user approving a run to differ from the user
+                      who triggered it.
+                    type: boolean
+                  users:
+                    description: Users lists authorized user identities matched against
+                      verified username or email.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 50
+                    type: array
+                type: object
               changeFreeze:
                 description: ChangeFreeze configures recurring time windows that downgrade
                   or block autonomous actions.

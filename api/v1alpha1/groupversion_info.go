@@ -37,6 +37,8 @@ func addKnownTypes(s *runtime.Scheme) error {
 		&PolicyTemplateList{},
 		&RemediationRun{},
 		&RemediationRunList{},
+		&TargetCluster{},
+		&TargetClusterList{},
 		&ToolProfile{},
 		&ToolProfileList{},
 	)
