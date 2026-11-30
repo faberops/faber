@@ -1,6 +1,7 @@
 import React from 'react';
 import { copyToClipboard } from '../api';
-import { IconCheck, IconCopy, IconExternal } from './Icons';
+import type { CorrelationStatus } from '../types';
+import { IconCheck, IconCopy, IconCorrelate, IconExternal } from './Icons';
 
 export type StatusTone = 'pass' | 'wait' | 'block' | 'accent' | 'neutral';
 
@@ -121,6 +122,120 @@ export function OriginBadge({ origin, actor }: { origin?: string; actor?: string
       )}
     </span>
   );
+}
+
+export function CorrelationBadge({ correlation }: { correlation: CorrelationStatus }) {
+  const absorbed = correlation.absorbedCount ?? 0;
+  const workloadCount = correlation.affectedWorkloads?.length ?? 0;
+  if (absorbed <= 0 && workloadCount === 0) return null;
+  const label =
+    absorbed > 0
+      ? `Correlated (+${absorbed} absorbed)`
+      : `Correlated (${workloadCount} ${workloadCount === 1 ? 'workload' : 'workloads'})`;
+  const parts: string[] = [];
+  if (correlation.groupBy) parts.push(`grouped by ${correlation.groupBy}`);
+  if (correlation.groupId) parts.push(`group ${correlation.groupId}`);
+  if (workloadCount > 0) parts.push(`${workloadCount} affected workloads`);
+  return (
+    <span
+      className="subtle-tag subtle-tag-accent correlation-tag"
+      title={parts.length > 0 ? `Cross-service correlation (${parts.join(', ')})` : 'Cross-service correlation'}
+    >
+      <IconCorrelate size={11} className="icon-xs" />
+      <span>{label}</span>
+    </span>
+  );
+}
+
+export function SandboxVariantBadge({
+  variant,
+  templateName,
+}: {
+  variant?: string;
+  templateName?: string;
+}) {
+  const norm = (variant ?? '').trim().toLowerCase();
+  if (!norm) return null;
+  let variantClass = 'sandbox-variant-base';
+  let description = 'Base offline validation sandbox (kubeconform, Helm, Kustomize)';
+  if (norm === 'security') {
+    variantClass = 'sandbox-variant-security';
+    description = 'Zero-egress security scanner sandbox (Trivy, Kyverno, Pluto)';
+  } else if (norm === 'iac') {
+    variantClass = 'sandbox-variant-iac';
+    description = 'Zero-egress IaC validation sandbox (OpenTofu, TFLint)';
+  }
+  const title = templateName ? `${description}. Template: ${templateName}` : description;
+  return (
+    <span className={`sandbox-variant-badge ${variantClass} mono`} title={title}>
+      sandbox:{norm}
+    </span>
+  );
+}
+
+export function learningSourceLabel(source?: string): string {
+  switch ((source ?? '').trim().toLowerCase()) {
+    case 'pr_review':
+      return 'PR review';
+    case 'pr_closed':
+      return 'PR closed';
+    case 'pr_human_edit':
+      return 'Human edit';
+    case 'hitl_rejection':
+      return 'HITL rejection';
+    case 'suggested_rule':
+      return 'Suggested rule';
+    default:
+      return source ? source.replace(/_/g, ' ') : 'Signal';
+  }
+}
+
+export function learningSourceTone(source?: string): StatusTone {
+  switch ((source ?? '').trim().toLowerCase()) {
+    case 'pr_review':
+      return 'accent';
+    case 'pr_closed':
+    case 'hitl_rejection':
+      return 'block';
+    case 'pr_human_edit':
+      return 'wait';
+    case 'suggested_rule':
+      return 'pass';
+    default:
+      return 'neutral';
+  }
+}
+
+export function learningProposalStatusLabel(status?: string): string {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'pr_opened':
+      return 'PR opened';
+    case 'merged':
+      return 'Merged';
+    case 'pending':
+      return 'Pending';
+    case 'rejected':
+      return 'Rejected';
+    case 'superseded':
+      return 'Superseded';
+    default:
+      return status ? status.replace(/_/g, ' ') : 'Pending';
+  }
+}
+
+export function learningProposalStatusTone(status?: string): StatusTone {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'merged':
+      return 'pass';
+    case 'pr_opened':
+      return 'accent';
+    case 'pending':
+      return 'wait';
+    case 'rejected':
+      return 'block';
+    default:
+      return 'neutral';
+  }
 }
 
 export function StatusDot({ tone, title }: { tone: StatusTone; title?: string }) {

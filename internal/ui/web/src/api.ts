@@ -4,7 +4,13 @@ import type {
   ApprovalDecisionRequest,
   ApprovalDecisionResponse,
   CancelRunResponse,
+  CorrelationStatus,
   HealthResponse,
+  LearningProposal,
+  LearningProposeNoopResponse,
+  LearningProposeRequest,
+  LearningProposeResult,
+  LearningResponse,
   ListResponse,
   OverviewStats,
   PolicyView,
@@ -20,6 +26,7 @@ import type {
   ShadowScorecard,
   SystemPauseRequest,
   SystemPauseState,
+  ToolProfileView,
   TriggerOrigin,
   TriggerRunRequest,
   TriggerRunResponse,
@@ -169,6 +176,43 @@ export function fetchActionProfiles(
   return fetchJSON<ListResponse<ActionProfileView>>(`/api/v1/actionprofiles${qs}`, signal);
 }
 
+export function fetchToolProfiles(
+  namespace?: string,
+  signal?: AbortSignal,
+): Promise<ListResponse<ToolProfileView>> {
+  const qs = namespace ? `?namespace=${encodeURIComponent(namespace)}` : '';
+  return fetchJSON<ListResponse<ToolProfileView>>(`/api/v1/toolprofiles${qs}`, signal);
+}
+
+export interface LearningQuery {
+  namespace?: string;
+  repo?: string;
+  unconsumed?: boolean;
+  limit?: number;
+}
+
+export function buildLearningPath(query: LearningQuery): string {
+  const params = new URLSearchParams();
+  if (query.namespace) params.set('namespace', query.namespace);
+  if (query.repo) params.set('repo', query.repo);
+  if (query.unconsumed) params.set('unconsumed', 'true');
+  const qs = params.toString();
+  return qs ? `/learning?${qs}` : '/learning';
+}
+
+export function fetchLearning(
+  query: LearningQuery = {},
+  signal?: AbortSignal,
+): Promise<LearningResponse> {
+  const params = new URLSearchParams();
+  if (query.namespace) params.set('namespace', query.namespace);
+  if (query.repo) params.set('repo', query.repo);
+  if (query.unconsumed) params.set('unconsumed', 'true');
+  if (query.limit) params.set('limit', String(query.limit));
+  const qs = params.toString();
+  return fetchJSON<LearningResponse>(qs ? `/api/v1/learning?${qs}` : '/api/v1/learning', signal);
+}
+
 export function fetchScorecard(
   days = 7,
   namespace?: string,
@@ -270,6 +314,52 @@ export function rejectRun(
     req ?? {},
     signal,
   );
+}
+
+export async function proposeLearningRules(
+  req: LearningProposeRequest,
+  signal?: AbortSignal,
+): Promise<LearningProposeResult> {
+  const data = await postJSON<LearningProposal | LearningProposeNoopResponse>(
+    '/api/v1/learning/propose',
+    req,
+    signal,
+  );
+  if (
+    data &&
+    typeof data === 'object' &&
+    'status' in data &&
+    data.status === 'noop' &&
+    !('id' in data)
+  ) {
+    const noop = data as LearningProposeNoopResponse;
+    return {
+      outcome: 'noop',
+      reason: noop.reason || 'No eligible learning signals',
+    };
+  }
+  return {
+    outcome: 'created',
+    proposal: data as LearningProposal,
+  };
+}
+
+export function isSafeExternalURL(raw?: string): boolean {
+  if (!raw) return false;
+  return raw.startsWith('https://') || raw.startsWith('http://');
+}
+
+export function defaultSandboxTemplateForVariant(variant?: string): string | undefined {
+  switch ((variant ?? '').trim().toLowerCase()) {
+    case 'base':
+      return 'faber-validator';
+    case 'security':
+      return 'faber-validator-security';
+    case 'iac':
+      return 'faber-validator-iac';
+    default:
+      return undefined;
+  }
 }
 
 export function isActivePhase(phase?: string): boolean {
@@ -431,6 +521,8 @@ export function formatTriggerSource(source?: string): string {
       return 'Metric query';
     case 'http_poll':
       return 'HTTP poll';
+    case 'correlated':
+      return 'Correlated';
     default:
       return source ? source.replace(/_/g, ' ') : '';
   }
@@ -627,6 +719,47 @@ export function extractRunV140Meta(run: Run, steps: RunStep[] = []): RunV140Meta
     actionResults,
     postCheckResult,
   };
+}
+
+function parseCorrelationObject(raw: unknown): CorrelationStatus | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const absorbedCount =
+    typeof rec.absorbedCount === 'number' && Number.isFinite(rec.absorbedCount) && rec.absorbedCount > 0
+      ? Math.floor(rec.absorbedCount)
+      : 0;
+  const affectedWorkloads = asStringArray(rec.affectedWorkloads);
+  if (absorbedCount <= 0 && affectedWorkloads.length === 0) {
+    return null;
+  }
+  return {
+    groupId: asString(rec.groupId),
+    groupBy: asString(rec.groupBy),
+    absorbedCount,
+    affectedWorkloads: affectedWorkloads.length > 0 ? affectedWorkloads : undefined,
+    summary: asString(rec.summary),
+    windowStartedAt: asString(rec.windowStartedAt),
+    windowClosedAt: asString(rec.windowClosedAt),
+  };
+}
+
+export function extractRunCorrelation(run: Run): CorrelationStatus | null {
+  if (run.correlation) {
+    const direct = parseCorrelationObject(run.correlation);
+    if (direct) return direct;
+  }
+  for (const rawJson of [run.inputJson, run.outputJson]) {
+    if (!rawJson) continue;
+    try {
+      const parsed = asRecord(JSON.parse(rawJson));
+      if (!parsed) continue;
+      const corr = parseCorrelationObject(parsed.correlation);
+      if (corr) return corr;
+    } catch {
+      // ignore non-JSON payload
+    }
+  }
+  return null;
 }
 
 export function formatTierLabel(

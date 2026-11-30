@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   approveRun,
+  buildLearningPath,
   buildRunsPath,
   cancelRun,
   fetchActionProfiles,
   fetchHealth,
+  fetchLearning,
   fetchOverview,
   fetchPolicies,
   fetchRepositories,
@@ -12,18 +14,22 @@ import {
   fetchRuns,
   fetchScorecard,
   fetchSystemPause,
+  fetchToolProfiles,
   fetchWhoAmI,
   formatRelativeTime,
   formatTimestamp,
   isAbortError,
   isPlainLeftClick,
+  proposeLearningRules,
   rejectRun,
   setSystemPause,
+  type LearningQuery,
   type RunQuery,
 } from './api';
 import { ApiMcpModal } from './components/ApiMcpModal';
 import { phaseTone, StatusDot, type StatusTone } from './components/Badges';
 import {
+  IconLearning,
   IconLock,
   IconMoon,
   IconOverview,
@@ -35,6 +41,7 @@ import {
   IconSun,
   IconUser,
 } from './components/Icons';
+import { LearningView } from './components/LearningView';
 import { OverviewView } from './components/OverviewView';
 import { PoliciesView, type PoliciesTab } from './components/PoliciesView';
 import { PolicyCatalogModal } from './components/PolicyCatalogModal';
@@ -49,6 +56,7 @@ import { useTheme } from './hooks/useTheme';
 import type {
   ActionProfileView,
   HealthResponse,
+  LearningResponse,
   OverviewStats,
   PolicyView,
   RepositoryView,
@@ -59,6 +67,7 @@ import type {
   SystemPauseState,
   ToastItem,
   ToastTone,
+  ToolProfileView,
   TriggerRunResponse,
   WhoAmIResponse,
 } from './types';
@@ -68,6 +77,7 @@ type Route =
   | { view: 'runs' }
   | { view: 'run-detail'; runId: string }
   | { view: 'policies' }
+  | { view: 'learning' }
   | { view: 'repositories' };
 
 interface TriggerModalState {
@@ -85,7 +95,10 @@ function parseLocation(pathname: string): Route {
     const runId = decodeURIComponent(clean.slice('/runs/'.length));
     if (runId) return { view: 'run-detail', runId };
   }
-  if (clean === '/policies' || clean === '/actionprofiles') return { view: 'policies' };
+  if (clean === '/policies' || clean === '/actionprofiles' || clean === '/toolprofiles') {
+    return { view: 'policies' };
+  }
+  if (clean === '/learning') return { view: 'learning' };
   if (clean === '/repositories') return { view: 'repositories' };
   return { view: 'overview' };
 }
@@ -93,8 +106,24 @@ function parseLocation(pathname: string): Route {
 function readInitialPoliciesTab(pathname = window.location.pathname, search = window.location.search): PoliciesTab {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/actionprofiles') return 'actionprofiles';
+  if (clean === '/toolprofiles') return 'toolprofiles';
   const params = new URLSearchParams(search);
-  return params.get('tab') === 'actionprofiles' ? 'actionprofiles' : 'policies';
+  const tab = params.get('tab');
+  if (tab === 'actionprofiles') return 'actionprofiles';
+  if (tab === 'toolprofiles') return 'toolprofiles';
+  return 'policies';
+}
+
+function readInitialLearningFilter(search = window.location.search): LearningQuery {
+  const params = new URLSearchParams(search);
+  const namespace = params.get('namespace') ?? '';
+  const repo = params.get('repo') ?? '';
+  const unconsumed = params.get('unconsumed') === 'true';
+  return {
+    namespace: namespace || undefined,
+    repo: repo || undefined,
+    unconsumed: unconsumed || undefined,
+  };
 }
 
 function readInitialRunFilter(): RunQuery {
@@ -140,11 +169,20 @@ export function App() {
 
   const [policies, setPolicies] = useState<PolicyView[]>([]);
   const [actionProfiles, setActionProfiles] = useState<ActionProfileView[]>([]);
+  const [toolProfiles, setToolProfiles] = useState<ToolProfileView[]>([]);
   const [policiesTab, setPoliciesTab] = useState<PoliciesTab>(() => readInitialPoliciesTab());
   const [repositories, setRepositories] = useState<RepositoryView[]>([]);
   const [crLoading, setCrLoading] = useState(false);
   const [crRefreshing, setCrRefreshing] = useState(false);
   const [crError, setCrError] = useState<string | null>(null);
+
+  const [learningFilter, setLearningFilter] = useState<LearningQuery>(() =>
+    readInitialLearningFilter(),
+  );
+  const [learningData, setLearningData] = useState<LearningResponse | null>(null);
+  const [learningLoading, setLearningLoading] = useState(false);
+  const [learningRefreshing, setLearningRefreshing] = useState(false);
+  const [learningError, setLearningError] = useState<string | null>(null);
 
   const [triggerModal, setTriggerModal] = useState<TriggerModalState>({
     open: false,
@@ -165,6 +203,8 @@ export function App() {
   const detailAbortRef = useRef<AbortController | null>(null);
   const crSeqRef = useRef(0);
   const crAbortRef = useRef<AbortController | null>(null);
+  const learningSeqRef = useRef(0);
+  const learningAbortRef = useRef<AbortController | null>(null);
 
   const dismissToast = useCallback((id: string) => {
     const timer = toastTimersRef.current.get(id);
@@ -199,6 +239,7 @@ export function App() {
       runsAbortRef.current?.abort();
       detailAbortRef.current?.abort();
       crAbortRef.current?.abort();
+      learningAbortRef.current?.abort();
     };
   }, []);
 
@@ -216,8 +257,11 @@ export function App() {
     const [pathname, searchPart] = path.split('?');
     const search = searchPart ? `?${searchPart}` : '';
     setRoute(parseLocation(pathname));
-    if (pathname === '/policies' || pathname === '/actionprofiles') {
+    if (pathname === '/policies' || pathname === '/actionprofiles' || pathname === '/toolprofiles') {
       setPoliciesTab(readInitialPoliciesTab(pathname, search));
+    }
+    if (pathname === '/learning') {
+      setLearningFilter(readInitialLearningFilter(search));
     }
   }, []);
 
@@ -226,6 +270,7 @@ export function App() {
       setRoute(parseLocation(window.location.pathname));
       setRunFilter(readInitialRunFilter());
       setPoliciesTab(readInitialPoliciesTab());
+      setLearningFilter(readInitialLearningFilter());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -241,7 +286,14 @@ export function App() {
       const label = runDetail?.run.id === route.runId ? runDetail.run.name : route.runId;
       title = `${label} · Runs · faber`;
     } else if (route.view === 'policies') {
-      title = policiesTab === 'actionprofiles' ? 'ActionProfiles · faber' : 'Policies · faber';
+      title =
+        policiesTab === 'actionprofiles'
+          ? 'ActionProfiles · faber'
+          : policiesTab === 'toolprofiles'
+            ? 'ToolProfiles · faber'
+            : 'Policies · faber';
+    } else if (route.view === 'learning') {
+      title = 'Active Learning · faber';
     } else if (route.view === 'repositories') {
       title = 'Repositories · faber';
     }
@@ -251,6 +303,14 @@ export function App() {
   const handleChangeRunFilter = useCallback((next: RunQuery) => {
     setRunFilter(next);
     const nextPath = buildRunsPath(next);
+    if (window.location.pathname + window.location.search !== nextPath) {
+      window.history.replaceState(null, '', nextPath);
+    }
+  }, []);
+
+  const handleChangeLearningFilter = useCallback((next: LearningQuery) => {
+    setLearningFilter(next);
+    const nextPath = buildLearningPath(next);
     if (window.location.pathname + window.location.search !== nextPath) {
       window.history.replaceState(null, '', nextPath);
     }
@@ -378,15 +438,17 @@ export function App() {
     }
     setCrError(null);
     try {
-      const [polRes, repoRes, apRes] = await Promise.all([
+      const [polRes, repoRes, apRes, tpRes] = await Promise.all([
         fetchPolicies(undefined, controller.signal),
         fetchRepositories(undefined, controller.signal),
         fetchActionProfiles(undefined, controller.signal).catch(() => ({ items: [], count: 0 })),
+        fetchToolProfiles(undefined, controller.signal).catch(() => ({ items: [], count: 0 })),
       ]);
       if (seq !== crSeqRef.current || controller.signal.aborted) return;
       setPolicies(polRes.items);
       setRepositories(repoRes.items);
       setActionProfiles(apRes.items);
+      setToolProfiles(tpRes.items);
     } catch (err) {
       if (seq !== crSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
       setCrError(err instanceof Error ? err.message : 'Failed to load cluster CRs');
@@ -394,6 +456,39 @@ export function App() {
       if (seq === crSeqRef.current) {
         setCrLoading(false);
         setCrRefreshing(false);
+      }
+    }
+  }, []);
+
+  const loadLearning = useCallback(async (q: LearningQuery, background = false) => {
+    learningAbortRef.current?.abort();
+    const controller = new AbortController();
+    learningAbortRef.current = controller;
+    const seq = ++learningSeqRef.current;
+
+    if (background) {
+      setLearningRefreshing(true);
+    } else {
+      setLearningLoading(true);
+    }
+    setLearningError(null);
+    try {
+      const [learnRes, repoRes] = await Promise.all([
+        fetchLearning({ ...q, limit: 100 }, controller.signal),
+        fetchRepositories(undefined, controller.signal).catch(() => null),
+      ]);
+      if (seq !== learningSeqRef.current || controller.signal.aborted) return;
+      setLearningData(learnRes);
+      if (repoRes !== null) {
+        setRepositories(repoRes.items);
+      }
+    } catch (err) {
+      if (seq !== learningSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
+      setLearningError(err instanceof Error ? err.message : 'Failed to load learning data');
+    } finally {
+      if (seq === learningSeqRef.current) {
+        setLearningLoading(false);
+        setLearningRefreshing(false);
       }
     }
   }, []);
@@ -426,9 +521,11 @@ export function App() {
       }
     } else if (route.view === 'policies' || route.view === 'repositories') {
       void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0);
+    } else if (route.view === 'learning') {
+      void loadLearning(learningFilter, learningData !== null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route, runFilter]);
+  }, [route, runFilter, learningFilter]);
 
   const refreshTimerRef = useRef<number | null>(null);
 
@@ -547,11 +644,34 @@ export function App() {
 
   const handleChangePoliciesTab = useCallback((nextTab: PoliciesTab) => {
     setPoliciesTab(nextTab);
-    const nextPath = nextTab === 'actionprofiles' ? '/policies?tab=actionprofiles' : '/policies';
+    const nextPath =
+      nextTab === 'actionprofiles'
+        ? '/policies?tab=actionprofiles'
+        : nextTab === 'toolprofiles'
+          ? '/policies?tab=toolprofiles'
+          : '/policies';
     if (window.location.pathname + window.location.search !== nextPath) {
       window.history.replaceState(null, '', nextPath);
     }
   }, []);
+
+  const handleProposeLearning = useCallback(
+    async (namespace: string, repo: string) => {
+      const result = await proposeLearningRules({
+        namespace: namespace || undefined,
+        repo,
+      });
+      if (result.outcome === 'created') {
+        const prLabel = result.proposal.prNumber ? `PR #${result.proposal.prNumber}` : 'rules PR';
+        pushToast('success', 'Rules PR opened', `${repo} (${prLabel})`);
+        void loadLearning(learningFilter, true);
+      } else {
+        pushToast('info', 'No rules PR opened', result.reason);
+      }
+      return result;
+    },
+    [learningFilter, loadLearning, pushToast],
+  );
 
   const handleConfirmPause = useCallback(
     async (reason: string) => {
@@ -862,6 +982,22 @@ export function App() {
               </span>
             </a>
             <a
+              href="/learning"
+              className="navitem"
+              aria-current={route.view === 'learning' ? 'page' : undefined}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  navigate('/learning');
+                }
+              }}
+            >
+              <span className="navitem-label">
+                <IconLearning size={15} />
+                <span>Learning</span>
+              </span>
+            </a>
+            <a
               href="/repositories"
               className="navitem"
               aria-current={route.view === 'repositories' ? 'page' : undefined}
@@ -991,6 +1127,7 @@ export function App() {
               <PoliciesView
                 policies={policies}
                 actionProfiles={actionProfiles}
+                toolProfiles={toolProfiles}
                 activeTab={policiesTab}
                 loading={crLoading}
                 refreshing={crRefreshing}
@@ -1005,6 +1142,24 @@ export function App() {
                 onRefresh={() =>
                   void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0)
                 }
+                onCopied={handleCopied}
+              />
+            )}
+
+            {route.view === 'learning' && (
+              <LearningView
+                data={learningData}
+                whoamiLearningEnabled={whoami?.learningEnabled}
+                repositories={repositories}
+                filter={learningFilter}
+                loading={learningLoading}
+                refreshing={learningRefreshing}
+                error={learningError}
+                uiReadOnly={uiReadOnly}
+                onChangeFilter={handleChangeLearningFilter}
+                onRefresh={() => void loadLearning(learningFilter, learningData !== null)}
+                onSelectRun={openRunDetail}
+                onProposeRules={handleProposeLearning}
                 onCopied={handleCopied}
               />
             )}
@@ -1069,6 +1224,20 @@ export function App() {
         >
           <IconPolicies size={18} />
           <span>Policies</span>
+        </a>
+        <a
+          href="/learning"
+          className="phone-nav-item"
+          aria-current={route.view === 'learning' ? 'page' : undefined}
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              navigate('/learning');
+            }
+          }}
+        >
+          <IconLearning size={18} />
+          <span>Learning</span>
         </a>
         <a
           href="/repositories"

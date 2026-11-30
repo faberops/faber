@@ -390,6 +390,40 @@ main:focus {
   color: var(--working);
 }
 
+.correlation-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sandbox-variant-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+.sandbox-variant-base {
+  background: var(--bg-subtle);
+  border-color: var(--line);
+  color: var(--ink-secondary);
+}
+
+.sandbox-variant-security {
+  background: var(--waiting-soft);
+  color: var(--waiting);
+}
+
+.sandbox-variant-iac {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
 .inline-icon-meta {
   display: inline-flex;
   align-items: center;
@@ -583,6 +617,12 @@ main:focus {
   background: var(--bg-subtle);
   border: 1px solid var(--line);
   gap: 2px;
+  max-width: 100%;
+}
+
+.segmented-scroll {
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
 .segmented .seg-btn {
@@ -1197,6 +1237,68 @@ main:focus {
 
 .callout-warn::before {
   background: var(--waiting-dot);
+}
+
+.callout-pass::before {
+  background: var(--working-dot);
+}
+
+.correlation-card {
+  gap: 10px;
+}
+
+.correlation-meta-rows {
+  gap: 6px;
+}
+
+.correlation-workloads {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.learning-repo-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.learning-repo-action {
+  flex: none;
+}
+
+.learning-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.learning-signal-cell {
+  max-width: 44ch;
+}
+
+.learning-rule-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.learning-summary-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  margin-top: 2px;
+}
+
+.learning-proposal-card {
+  gap: 10px;
 }
 
 .outcome-box {
@@ -2446,9 +2548,9 @@ main:focus {
     bottom: 0;
     z-index: 40;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 2px;
-    padding: 5px 8px max(6px, env(safe-area-inset-bottom));
+    padding: 5px 6px max(6px, env(safe-area-inset-bottom));
     background: var(--bg-surface);
     border-top: 1px solid var(--line);
   }
@@ -2501,6 +2603,16 @@ main:focus {
 
   .surface-panel-flush {
     padding: 0;
+  }
+
+  .learning-section-head {
+    padding: 14px 14px 10px;
+  }
+
+  .learning-repo-action {
+    width: 100%;
+    display: flex;
+    justify-content: flex-end;
   }
 
   .activity-row {
