@@ -63,7 +63,51 @@ check-sandbox-schemas:
 
 helm-check: check-dashboards
 	$(HELM) lint charts/faber --strict
-	$(HELM) template faber charts/faber --namespace faber > /dev/null
+	$(HELM) lint charts/faber --strict --set agentSandbox.enabled=true --set sandbox.enabled=true
+	@out="$$($(HELM) template faber charts/faber --namespace faber --include-crds)"; \
+	! grep -Fq 'name: sandboxes.agents.x-k8s.io' <<< "$$out"; \
+	! grep -Fq 'name: sandboxclaims.extensions.agents.x-k8s.io' <<< "$$out"; \
+	! grep -Fq 'name: sandboxtemplates.extensions.agents.x-k8s.io' <<< "$$out"; \
+	! grep -Fq 'name: sandboxwarmpools.extensions.agents.x-k8s.io' <<< "$$out"; \
+	! grep -Fq 'name: agent-sandbox-controller' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber --include-crds \
+		--set agentSandbox.enabled=true \
+		--set sandbox.enabled=true)"; \
+	grep -Fq 'name: sandboxes.agents.x-k8s.io' <<< "$$out"; \
+	grep -Fq 'name: sandboxclaims.extensions.agents.x-k8s.io' <<< "$$out"; \
+	grep -Fq 'name: sandboxtemplates.extensions.agents.x-k8s.io' <<< "$$out"; \
+	grep -Fq 'name: sandboxwarmpools.extensions.agents.x-k8s.io' <<< "$$out"; \
+	grep -Fq 'name: agent-sandbox-controller' <<< "$$out"; \
+	grep -Fq -- '--extensions=true' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set agentSandbox.enabled=true \
+		--set sandbox.enabled=true \
+		-s templates/sandbox.yaml)"; \
+	grep -Fq 'kind: SandboxTemplate' <<< "$$out"; \
+	! grep -Fq 'runtimeClassName:' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set agentSandbox.enabled=true \
+		--set sandbox.enabled=true \
+		--set sandbox.runtimeClassName=gvisor \
+		-s templates/sandbox.yaml)"; \
+	grep -Fq 'kind: SandboxTemplate' <<< "$$out"; \
+	grep -Fq 'runtimeClassName: gvisor' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set rbac.namespaced=true)"; \
+	! grep -Fq 'kind: ClusterRole' <<< "$$out"; \
+	! grep -Fq 'kind: ClusterRoleBinding' <<< "$$out"; \
+	grep -Fq 'kind: Role' <<< "$$out"; \
+	grep -Fq 'faberops.dev' <<< "$$out"; \
+	grep -Fq -- '--watch-namespace=faber' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set 'controller.watchNamespaces={team-a,team-b}')"; \
+	grep -Fq -- '--watch-namespace=team-a,team-b' <<< "$$out"
+	@if $(HELM) template faber charts/faber --namespace faber \
+		--set rbac.namespaced=true \
+		--set auth.mode=k8s >/dev/null 2>&1; then \
+		echo "FAIL: rbac.namespaced=true with auth.mode=k8s must fail rendering" >&2; \
+		exit 1; \
+	fi
 	$(HELM) template faber charts/faber --namespace faber \
 		--set replicaCount=2 \
 		--set store.driver=postgres \

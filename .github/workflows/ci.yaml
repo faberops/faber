@@ -99,15 +99,17 @@ jobs:
           diff -ru config/crd/bases deploy/home-ops/faber/crds
           diff -ru config/crd/bases charts/faber/crds
 
-      - name: Lint Helm chart
-        run: helm lint charts/faber --strict
+      - name: Verify Grafana dashboard parity
+        run: make check-dashboards
 
       - name: Verify sandbox schemas and shell scripts
         run: make check-sandbox-schemas
 
-      - name: Template Helm chart (default SQLite and PostgreSQL HA)
+      - name: Lint and test Helm chart renders
+        run: make helm-check
+
+      - name: Template Helm chart with Gateway API HTTPRoute
         run: |
-          helm template faber charts/faber --namespace faber > /tmp/faber-sqlite.yaml
           helm template faber charts/faber --namespace faber \
             --set replicaCount=2 \
             --set store.driver=postgres \

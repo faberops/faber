@@ -1,0 +1,6 @@
+misconfigurations:
+  - id: KSV-0056
+    paths:
+      - charts/faber/charts/agent-sandbox/templates/rbac.generated.yaml
+      - charts/faber/charts/agent-sandbox/templates/extensions-rbac.generated.yaml
+    statement: Vendored upstream kubernetes-sigs/agent-sandbox controller requires managing per-sandbox Services and managed NetworkPolicies

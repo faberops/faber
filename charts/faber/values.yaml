@@ -37,6 +37,9 @@ controller:
     enabled: true
     name: FaberOps
     email: noreply@faberops.dev
+  # Optional list of namespaces for the controller to watch.
+  # Defaults to all namespaces, or the release namespace when rbac.namespaced is true.
+  watchNamespaces: []
   extraArgs: []
   extraEnv: []
 
@@ -85,6 +88,9 @@ serviceAccount:
 
 rbac:
   create: true
+  # Restrict all RBAC to a single namespace-scoped Role and RoleBinding with zero ClusterRole or ClusterRoleBinding.
+  # Automatically passes --watch-namespace=<release namespace> unless controller.watchNamespaces is set.
+  namespaced: false
   # Grant least-privilege read-only access (get, list, watch) to argoproj.io
   # Applications and ApplicationSets for Argo CD watch triggers and inspection.
   argocdReadOnly: false
@@ -200,7 +206,10 @@ sandbox:
   enabled: false
   name: faber-validator
   warmPoolReplicas: 0
-  runtimeClassName: gvisor
+  # Optional Kubernetes RuntimeClass name for sandbox pods.
+  # Leave empty for universal cluster compatibility (EKS, GKE, AKS, kind).
+  # Set to "gvisor" (recommended for production kernel hardening) when a gVisor RuntimeClass is installed.
+  runtimeClassName: ""
   image:
     repository: ghcr.io/faberops/faber-sandbox
     tag: ""
@@ -219,3 +228,30 @@ sandbox:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+
+# Optional vendored kubernetes-sigs/agent-sandbox subchart (v1.0.12, chart 0.1.5).
+# Set agentSandbox.enabled=true alongside sandbox.enabled=true for a one-command Tier 1 install.
+agentSandbox:
+  enabled: false
+  image:
+    tag: "v1.0.12"
+  controller:
+    extensions: true
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+    seccompProfile:
+      type: RuntimeDefault

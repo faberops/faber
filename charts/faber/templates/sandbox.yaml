@@ -33,7 +33,9 @@ spec:
         app.kubernetes.io/part-of: faber
         app.kubernetes.io/component: sandbox
     spec:
+      {{- if .Values.sandbox.runtimeClassName }}
       runtimeClassName: {{ .Values.sandbox.runtimeClassName }}
+      {{- end }}
       automountServiceAccountToken: false
       restartPolicy: Never
       {{- with .Values.sandbox.nodeSelector }}

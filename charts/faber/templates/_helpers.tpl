@@ -101,3 +101,95 @@ Grafana dashboard ConfigMap name.
 {{- printf "%s-dashboard" (include "faber.fullname" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}
 {{- end }}
+
+{{/*
+Shared RBAC rules for Faber CRDs and narrow read-only workload inspection.
+Rendered in ClusterRole by default, or folded into the namespace-scoped Role when rbac.namespaced is true.
+*/}}
+{{- define "faber.rbacWorkloadRules" -}}
+- apiGroups:
+    - faberops.dev
+  resources:
+    - gitopsrepositories
+    - maintenancepolicies
+    - remediationruns
+  verbs:
+    - get
+    - list
+    - watch
+    - create
+    - update
+    - patch
+    - delete
+- apiGroups:
+    - faberops.dev
+  resources:
+    - modelprofiles
+    - notificationprofiles
+    - policytemplates
+    - toolprofiles
+  verbs:
+    - get
+    - list
+    - watch
+- apiGroups:
+    - faberops.dev
+  resources:
+    - gitopsrepositories/status
+    - maintenancepolicies/status
+    - modelprofiles/status
+    - notificationprofiles/status
+    - policytemplates/status
+    - remediationruns/status
+    - toolprofiles/status
+  verbs:
+    - get
+    - update
+    - patch
+- apiGroups:
+    - faberops.dev
+  resources:
+    - gitopsrepositories/finalizers
+    - maintenancepolicies/finalizers
+    - remediationruns/finalizers
+  verbs:
+    - update
+# Narrow read-only inspection and K8s watch triggers (never secrets or configmaps)
+- apiGroups:
+    - ""
+  resources:
+    - pods
+    - pods/log
+    - events
+  verbs:
+    - get
+    - list
+    - watch
+- apiGroups:
+    - helm.toolkit.fluxcd.io
+  resources:
+    - helmreleases
+  verbs:
+    - get
+    - list
+    - watch
+- apiGroups:
+    - kustomize.toolkit.fluxcd.io
+  resources:
+    - kustomizations
+  verbs:
+    - get
+    - list
+    - watch
+{{- if .Values.rbac.argocdReadOnly }}
+- apiGroups:
+    - argoproj.io
+  resources:
+    - applications
+    - applicationsets
+  verbs:
+    - get
+    - list
+    - watch
+{{- end }}
+{{- end }}

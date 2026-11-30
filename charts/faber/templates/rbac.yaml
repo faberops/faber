@@ -1,3 +1,7 @@
+{{- $authMode := (default "none" ((.Values.auth | default dict).mode)) }}
+{{- if and .Values.rbac.namespaced (eq $authMode "k8s") }}
+{{- fail "auth.mode=k8s requires cluster-scoped RBAC for TokenReview and SubjectAccessReview and cannot be used with rbac.namespaced=true" }}
+{{- end }}
 {{- if .Values.rbac.create }}
 # Strict least-privilege RBAC for faber-controller.
 # Secrets and ConfigMaps are readable ONLY inside the release namespace, never cluster-wide.
@@ -65,6 +69,9 @@ rules:
       - update
       - patch
       - delete
+{{- if .Values.rbac.namespaced }}
+{{- include "faber.rbacWorkloadRules" . | nindent 2 }}
+{{- end }}
 {{- with .Values.rbac.extraNamespaceRules }}
 {{- toYaml . | nindent 2 }}
 {{- end }}
@@ -84,6 +91,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "faber.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- if not .Values.rbac.namespaced }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -92,92 +100,8 @@ metadata:
   labels:
     {{- include "faber.labels" . | nindent 4 }}
 rules:
-  - apiGroups:
-      - faberops.dev
-    resources:
-      - gitopsrepositories
-      - maintenancepolicies
-      - remediationruns
-    verbs:
-      - get
-      - list
-      - watch
-      - create
-      - update
-      - patch
-      - delete
-  - apiGroups:
-      - faberops.dev
-    resources:
-      - modelprofiles
-      - notificationprofiles
-      - policytemplates
-      - toolprofiles
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - faberops.dev
-    resources:
-      - gitopsrepositories/status
-      - maintenancepolicies/status
-      - modelprofiles/status
-      - notificationprofiles/status
-      - policytemplates/status
-      - remediationruns/status
-      - toolprofiles/status
-    verbs:
-      - get
-      - update
-      - patch
-  - apiGroups:
-      - faberops.dev
-    resources:
-      - gitopsrepositories/finalizers
-      - maintenancepolicies/finalizers
-      - remediationruns/finalizers
-    verbs:
-      - update
-  # Narrow cluster-wide read-only inspection and K8s watch triggers (never secrets or configmaps)
-  - apiGroups:
-      - ""
-    resources:
-      - pods
-      - pods/log
-      - events
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - helm.toolkit.fluxcd.io
-    resources:
-      - helmreleases
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - kustomize.toolkit.fluxcd.io
-    resources:
-      - kustomizations
-    verbs:
-      - get
-      - list
-      - watch
-{{- if .Values.rbac.argocdReadOnly }}
-  - apiGroups:
-      - argoproj.io
-    resources:
-      - applications
-      - applicationsets
-    verbs:
-      - get
-      - list
-      - watch
-{{- end }}
-{{- if eq (default "none" ((.Values.auth | default dict).mode)) "k8s" }}
+{{- include "faber.rbacWorkloadRules" . | nindent 2 }}
+{{- if eq $authMode "k8s" }}
   - apiGroups:
       - authentication.k8s.io
     resources:
@@ -209,4 +133,5 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "faber.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}

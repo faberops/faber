@@ -129,6 +129,11 @@ spec:
             {{- else }}
             - --leader-elect=false
             {{- end }}
+            {{- if .Values.controller.watchNamespaces }}
+            - --watch-namespace={{ join "," .Values.controller.watchNamespaces }}
+            {{- else if .Values.rbac.namespaced }}
+            - --watch-namespace={{ .Release.Namespace }}
+            {{- end }}
             {{- range .Values.controller.extraArgs }}
             - {{ . | quote }}
             {{- end }}

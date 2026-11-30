@@ -70,6 +70,10 @@
             "email": { "type": "string", "minLength": 1 }
           }
         },
+        "watchNamespaces": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
         "extraArgs": {
           "type": "array",
           "items": { "type": "string" }
@@ -161,6 +165,7 @@
       "additionalProperties": false,
       "properties": {
         "create": { "type": "boolean" },
+        "namespaced": { "type": "boolean" },
         "argocdReadOnly": { "type": "boolean" },
         "extraClusterRules": {
           "type": "array",
@@ -301,7 +306,7 @@
         "enabled": { "type": "boolean" },
         "name": { "type": "string", "minLength": 1 },
         "warmPoolReplicas": { "type": "integer", "minimum": 0 },
-        "runtimeClassName": { "type": "string", "minLength": 1 },
+        "runtimeClassName": { "type": "string" },
         "image": {
           "type": "object",
           "additionalProperties": false,
@@ -318,6 +323,13 @@
         "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },
         "tolerations": { "type": "array" },
         "affinity": { "type": "object" }
+      }
+    },
+    "agentSandbox": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": { "type": "boolean" }
       }
     }
   }

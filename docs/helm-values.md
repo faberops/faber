@@ -6,9 +6,30 @@
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.0.0 \
+  --version 1.3.0 \
   --namespace faber \
   --create-namespace
+```
+
+One-command Tier 1 install (bundles `kubernetes-sigs/agent-sandbox` CRDs, `agent-sandbox-controller` with extensions enabled, and Faber's `SandboxTemplate` and zero-replica `SandboxWarmPool`):
+
+```bash
+helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
+  --version 1.3.0 \
+  --namespace faber \
+  --create-namespace \
+  --set agentSandbox.enabled=true \
+  --set sandbox.enabled=true
+```
+
+Multi-tenant namespaced install (zero `ClusterRole` or `ClusterRoleBinding`, controller automatically watches only the release namespace):
+
+```bash
+helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
+  --version 1.3.0 \
+  --namespace team-a \
+  --create-namespace \
+  --set rbac.namespaced=true
 ```
 
 ## Core Deployment and Image
@@ -17,7 +38,7 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | --- | --- | --- |
 | `replicaCount` | `1` | Controller replicas. Must be `1` when `store.driver` is `sqlite`, or `2+` when `store.driver` is `postgres`. |
 | `image.repository` | `ghcr.io/faberops/faber-controller` | Operator container image repository. |
-| `image.tag` | `""` | Image tag override (defaults to chart `appVersion`, `v1.0.0`). |
+| `image.tag` | `""` | Image tag override (defaults to chart `appVersion`). |
 | `image.pullPolicy` | `IfNotPresent` | Container image pull policy. |
 | `resources.requests.cpu` | `10m` | Controller CPU request. |
 | `resources.requests.memory` | `64Mi` | Controller memory request. |
@@ -45,6 +66,7 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | `controller.attribution.enabled` | `true` | Append `Co-authored-by` commit trailers and PR footer attribution by default (overridable per `GitOpsRepository.spec.attribution`). |
 | `controller.attribution.name` | `FaberOps` | Default `Co-authored-by` author name for automated commits. |
 | `controller.attribution.email` | `noreply@faberops.dev` | Default `Co-authored-by` email address for automated commits. |
+| `controller.watchNamespaces` | `[]` | Optional list of namespaces passed via `--watch-namespace=<comma-joined-list>`. When empty and `rbac.namespaced=true`, the chart automatically passes `--watch-namespace=<release namespace>`. |
 | `controller.extraArgs` / `controller.extraEnv` | `[]` | Additional CLI flags or environment variables passed to the controller container. |
 
 ## Authentication (`auth.*`)
@@ -78,7 +100,10 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | Key | Default | Description |
 | --- | --- | --- |
 | `rbac.create` | `true` | Create least-privilege Role and ClusterRole resources. |
+| `rbac.namespaced` | `false` | Omit `ClusterRole` and `ClusterRoleBinding` and fold `faberops.dev` CRD and read-only workload inspection rules into the namespace-scoped `Role`. Automatically sets `--watch-namespace=<release namespace>` unless `controller.watchNamespaces` is set. Incompatible with `auth.mode=k8s`. |
 | `rbac.argocdReadOnly` | `false` | Add read-only RBAC (`get`, `list`, `watch`) for `argoproj.io` `applications` and `applicationsets`. |
+| `rbac.extraClusterRules` | `[]` | Optional extra `ClusterRole` PolicyRules (ignored when `rbac.namespaced=true`). |
+| `rbac.extraNamespaceRules` | `[]` | Optional extra `Role` PolicyRules scoped to the release namespace. |
 | `networkPolicy.enabled` | `true` | Deploy operator NetworkPolicy restricting ingress and egress. |
 | `networkPolicy.defaultDenyNamespace` | `false` | Optional namespace-wide default-deny NetworkPolicy. |
 | `networkPolicy.llmNamespaces` | `["ai"]` | Namespaces hosting LiteLLM and HTTP MCP endpoints reachable by the controller. |
@@ -115,9 +140,22 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | `sandbox.enabled` | `false` | Deploy `v1beta1` `SandboxTemplate` and zero-replica `SandboxWarmPool` for `kubernetes-sigs/agent-sandbox`. |
 | `sandbox.name` | `faber-validator` | Name of the `SandboxTemplate` and `SandboxWarmPool`. |
 | `sandbox.warmPoolReplicas` | `0` | Pre-warmed sandbox pod count (`0` for zero idle RAM). |
-| `sandbox.runtimeClassName` | `gvisor` | RuntimeClass enforcing sandbox kernel isolation. |
+| `sandbox.runtimeClassName` | `""` | Optional RuntimeClass for sandbox pods. Omitted when empty for universal cluster compatibility (EKS, GKE, AKS, kind). Set to `gvisor` (recommended for production kernel hardening) when a gVisor RuntimeClass is installed. |
 | `sandbox.image.repository` | `ghcr.io/faberops/faber-sandbox` | Offline validator sandbox image. |
-| `sandbox.image.tag` | `""` | Tag override (defaults to chart `appVersion`, `v1.0.0`). |
+| `sandbox.image.tag` | `""` | Tag override (defaults to chart `appVersion`). |
 | `sandbox.resources.requests.memory` | `256Mi` | Sandbox memory request (`limits.memory` defaults to `1Gi`). |
 | `sandbox.workspaceSizeLimit` | `1Gi` | Ephemeral `/workspace` emptyDir size limit. |
 | `sandbox.tmpSizeLimit` | `256Mi` | Ephemeral `/tmp` emptyDir size limit. |
+
+## Agent Sandbox Subchart (`agentSandbox.*`)
+
+Faber vendors the upstream `kubernetes-sigs/agent-sandbox` Helm chart (`v1.0.12`, chart `0.1.5`, Apache-2.0) under `charts/faber/charts/agent-sandbox/` with alias `agentSandbox`. It is disabled by default so clusters that already run `agent-sandbox` suffer zero CRD or controller conflicts. Any upstream `agent-sandbox` chart value can be passed under `agentSandbox.*`.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `agentSandbox.enabled` | `false` | Install the bundled `kubernetes-sigs/agent-sandbox` CRDs and `agent-sandbox-controller`. Pair with `sandbox.enabled=true` for a one-command Tier 1 setup. |
+| `agentSandbox.image.tag` | `"v1.0.12"` | Pinned `agent-sandbox-controller` image tag (kept in sync with `sandbox-image/Dockerfile`). |
+| `agentSandbox.controller.extensions` | `true` | Pass `--extensions=true` to enable `SandboxTemplate`, `SandboxWarmPool`, and `SandboxClaim` controllers. |
+| `agentSandbox.resources` | `requests: 10m / 64Mi`, `limits: 256Mi` | Resource requests and memory limit for `agent-sandbox-controller`. |
+| `agentSandbox.podSecurityContext` | `runAsNonRoot: true`, `seccompProfile: RuntimeDefault` | Hardened pod security context for `agent-sandbox-controller`. |
+| `agentSandbox.containerSecurityContext` | `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `drop: [ALL]`, `seccompProfile: RuntimeDefault` | Hardened container security context for `agent-sandbox-controller`. |

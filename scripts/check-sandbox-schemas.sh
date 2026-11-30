@@ -8,6 +8,9 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 DOCKERFILE="${REPO_ROOT}/sandbox-image/Dockerfile"
 WRAPPER="${REPO_ROOT}/sandbox-image/kubeconform-offline.sh"
 README="${REPO_ROOT}/README.md"
+AGENT_SANDBOX_CHART_YAML="${REPO_ROOT}/charts/faber/charts/agent-sandbox/Chart.yaml"
+CHART_VALUES="${REPO_ROOT}/charts/faber/values.yaml"
+EXPECTED_AGENT_SANDBOX_CHART_VERSION="0.1.5"
 
 ONLINE=0
 for arg in "$@"; do
@@ -159,6 +162,34 @@ echo "OK: sandbox-image/kubeconform-offline.sh matches Dockerfile schema layout"
 if [ -f "${README}" ] && ! grep -Fq "offline \`kubeconform\`" "${README}"; then
   fail "README.md does not document offline kubeconform validation"
 fi
+
+# Verify vendored agent-sandbox subchart version and values.yaml image tag stay aligned.
+[ -f "${AGENT_SANDBOX_CHART_YAML}" ] || fail "missing ${AGENT_SANDBOX_CHART_YAML}"
+[ -f "${CHART_VALUES}" ] || fail "missing ${CHART_VALUES}"
+
+SUBCHART_VERSION="$(awk '/^version:[[:space:]]*/ { sub(/^version:[[:space:]]*/, ""); gsub(/["'\''[:space:]]/, ""); print; exit }' "${AGENT_SANDBOX_CHART_YAML}")"
+if [ "${SUBCHART_VERSION}" != "${EXPECTED_AGENT_SANDBOX_CHART_VERSION}" ]; then
+  fail "charts/faber/charts/agent-sandbox/Chart.yaml version=${SUBCHART_VERSION} does not match expected ${EXPECTED_AGENT_SANDBOX_CHART_VERSION}"
+fi
+echo "OK: charts/faber/charts/agent-sandbox/Chart.yaml version=${SUBCHART_VERSION}"
+
+SUBCHART_IMAGE_TAG="$(awk '
+  /^agentSandbox:/ { in_as=1; next }
+  in_as && /^[^[:space:]#]/ { in_as=0 }
+  in_as && /^  image:/ { in_img=1; next }
+  in_img && /^  [^[:space:]#]/ { in_img=0 }
+  in_img && /^    tag:[[:space:]]*/ {
+    sub(/^    tag:[[:space:]]*/, "")
+    sub(/[[:space:]]*#.*/, "")
+    gsub(/["'\''[:space:]]/, "")
+    print
+    exit
+  }
+' "${CHART_VALUES}")"
+if [ "${SUBCHART_IMAGE_TAG}" != "${AGENT_SANDBOX_VERSION}" ]; then
+  fail "charts/faber/values.yaml agentSandbox.image.tag=${SUBCHART_IMAGE_TAG} does not match AGENT_SANDBOX_VERSION=${AGENT_SANDBOX_VERSION}"
+fi
+echo "OK: charts/faber/values.yaml agentSandbox.image.tag=${SUBCHART_IMAGE_TAG}"
 
 # Lint all shell scripts under scripts/ and sandbox-image/ when shellcheck is available.
 mapfile -t SHELL_SCRIPTS < <(find "${REPO_ROOT}/scripts" "${REPO_ROOT}/sandbox-image" -maxdepth 2 -type f -name '*.sh' | sort)
