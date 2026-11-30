@@ -25,6 +25,7 @@ import (
 	"github.com/faberops/faber/internal/gitops/action"
 	gitopscontext "github.com/faberops/faber/internal/gitops/context"
 	"github.com/faberops/faber/internal/gitops/controller"
+	"github.com/faberops/faber/internal/gitops/correlate"
 	gitopspolicy "github.com/faberops/faber/internal/gitops/policy"
 	"github.com/faberops/faber/internal/gitops/precheck"
 	"github.com/faberops/faber/internal/gitops/trigger"
@@ -84,6 +85,10 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		nowFn = time.Now
 	}
 	start := nowFn()
+
+	if c.LearningEval != nil {
+		return runLearningEvalCase(ctx, c, opts, nowFn, start)
+	}
 
 	pol, err := resolveCasePolicy(c, opts)
 	if err != nil {
@@ -211,6 +216,20 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		preCheckSuffix = formatEvalPreCheckEvidence(pcRes)
 	}
 
+	var corrReport *CorrelationReport
+	if c.CorrelationEval != nil {
+		var corrIncident *correlate.CorrelatedIncident
+		corrReport, corrIncident, err = runCorrelationBurst(ctx, pol, c.CorrelationEval, nowFn)
+		if err != nil {
+			return nil, err
+		}
+		if corrIncident != nil {
+			if attachErr := attachCorrelationToRun(runObj, corrIncident); attachErr != nil {
+				return nil, attachErr
+			}
+		}
+	}
+
 	assembler := &gitopscontext.Assembler{
 		K8sReader: k8sEnv.k8sReader,
 	}
@@ -221,6 +240,10 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	})
 	if err != nil {
 		return nil, fmt.Errorf("eval: assemble context: %w", err)
+	}
+	if corrReport != nil {
+		corrReport.ContextInPrompt = strings.Contains(assembled.UserMessage, "## Correlated Incident Context") &&
+			strings.Contains(assembled.UserMessage, fmt.Sprintf("AbsorbedEvents: %d", corrReport.AbsorbedCount))
 	}
 	if preCheckSuffix != "" {
 		assembled.UserMessage += preCheckSuffix
@@ -363,6 +386,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		CodeModeUsed:        capturedCMUsed,
 		CodeModeNestedCalls: capturedCMNested,
 		CodeModeNestedTools: capturedCMTools,
+		Correlation:         corrReport,
 	}
 
 	if runRes != nil {
@@ -1126,6 +1150,8 @@ func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspo
 			add("expectPostCheckDemoted", ok, msg)
 		}
 	}
+
+	evaluateV150Assertions(want, rep, add)
 
 	rep.Passed = rep.AssertionsFail == 0
 	if len(rep.Assertions) == 0 {

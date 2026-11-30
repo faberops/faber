@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # End-to-end release verification suite for Faber running against a kind cluster.
-# Executes four sequential scenarios with zero external LLM spend:
+# Executes five sequential scenarios with zero external LLM spend:
 #   1. Zero-Git Tier 0 quickstart, namespace default ModelProfile, and RBAC pre-flight
 #   2. Multi-tenant isolation with rbac.namespaced=true and --watch-namespace
 #   3. One-command Tier 1 agent-sandbox subchart and real Forgejo pull request
 #   4. v1.4.0 Full Loop: dedicated webhook listener, $0 preCheck short-circuit,
 #      podLog + RW K8sAction HITL + postCheck rollback/demotion, Global Kill Switch,
 #      and Observe Shadow Mode Scorecard
+#   5. v1.5.0 Active Learning & Cross-Service Correlation: chart default --learning
+#      omission compatibility, HITL rejection signal -> .faber/rules.md PR on real
+#      Forgejo (agent/learning/rules-update), and 4-service CloudEvent burst collapsing
+#      into one correlated RemediationRun
 
 set -euo pipefail
 
@@ -768,6 +772,7 @@ run_scenario_4() {
     --set image.pullPolicy=IfNotPresent \
     --set networkPolicy.enabled=true \
     --set-json 'networkPolicy.llmNamespaces=["faber-e2e-infra"]' \
+    --set-json 'networkPolicy.extraEgress=[{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"forgejo"}}}],"ports":[{"protocol":"TCP","port":3000}]}]' \
     --set webhook.separatePort=true \
     --set webhook.port=8082 \
     --set webhook.service.port=8082 \
@@ -1132,6 +1137,215 @@ EOF
   log "Scenario 4 PASSED"
 }
 
+run_scenario_5() {
+  log "=== Scenario 5: v1.5.0 Active Learning & Cross-Service Correlation ==="
+
+  # Clean up Scenario 4 policies so Scenario 5 runs cleanly alongside Forgejo and e2e-v140 workloads.
+  kubectl -n faber delete maintenancepolicy e2e-v140-k8s-action-rollback --ignore-not-found >/dev/null
+
+  # --- 5(c) Chart Backwards-Compatibility Check ---
+  log "Scenario 5(c): Verifying Deployment omits default --learning flag while GET /api/v1/whoami reports learningEnabled=true"
+  local deploy_s5_json whoami_s5
+  deploy_s5_json="$(kubectl -n faber get deployment faber -o json)"
+  if ! printf '%s' "${deploy_s5_json}" | jq -e '[.spec.template.spec.containers[0].args[]? | select(startswith("--learning"))] | length == 0' >/dev/null 2>&1; then
+    printf '%s\n' "${deploy_s5_json}" | jq '.spec.template.spec.containers[0].args'
+    fail "Expected Deployment faber to omit --learning flag at default for chart backwards compatibility"
+  fi
+
+  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/api/v1/whoami"
+  whoami_s5="$(curl -fsS "http://127.0.0.1:18080/api/v1/whoami")"
+  if ! printf '%s' "${whoami_s5}" | jq -e '(.learningEnabled // false) == true' >/dev/null 2>&1; then
+    fail "Expected GET /api/v1/whoami to report learningEnabled=true by default, got: ${whoami_s5}"
+  fi
+  log "Scenario 5(c) PASSED: Deployment omits default --learning flag and /api/v1/whoami reports learningEnabled=true"
+
+  kubectl apply -f "${SCRIPT_DIR}/manifests/scenario5-policies.yaml" >/dev/null
+  wait_for_json_condition "GitOpsRepository faber/e2e-forgejo-repo ready" 60 faber "gitopsrepository/e2e-forgejo-repo" '(.status.ready // false) == true'
+  wait_for_json_condition "ActionProfile faber/e2e-v150-hitl-profile ready" 60 faber "actionprofile/e2e-v150-hitl-profile" '(.status.ready // false) == true'
+  wait_for_json_condition "MaintenancePolicy faber/e2e-v150-learning-hitl ready" 60 faber "maintenancepolicy/e2e-v150-learning-hitl" '(.status.ready // false) == true'
+  wait_for_json_condition "MaintenancePolicy faber/e2e-v150-correlated-burst ready" 60 faber "maintenancepolicy/e2e-v150-correlated-burst" '(.status.ready // false) == true'
+
+  # --- 5(a) Active Learning .faber/rules.md PR on real Forgejo ---
+  log "Scenario 5(a): Triggering HITL rejection learning signal and proposing .faber/rules.md PR on real Forgejo"
+  local rule_text="Never restart Deployment e2e-healthy-app during database pool incidents; inspect connection poolers first."
+  local hitl_trigger_resp hitl_run_name hitl_run_json hitl_run_id reject_resp
+  hitl_trigger_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/policies/e2e-v150-learning-hitl/runs" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d '{"namespace":"faber"}')"
+  hitl_run_name="$(printf '%s' "${hitl_trigger_resp}" | jq -r '.name // ""')"
+  if [ -z "${hitl_run_name}" ]; then
+    fail "Scenario 5(a) trigger did not return a RemediationRun name: ${hitl_trigger_resp}"
+  fi
+  log "Triggered Scenario 5(a) HITL RemediationRun faber/${hitl_run_name}"
+
+  wait_for_json_condition \
+    "RemediationRun faber/${hitl_run_name} pauses in WaitingApproval" \
+    90 faber "remediationrun/${hitl_run_name}" \
+    '(.status.phase // "") == "WaitingApproval" and (.status.approval.state // "") == "Pending"'
+
+  hitl_run_json="$(kubectl -n faber get remediationrun "${hitl_run_name}" -o json)"
+  hitl_run_id="$(printf '%s' "${hitl_run_json}" | jq -r '.status.transcriptRef // ""')"
+  if [ -z "${hitl_run_id}" ]; then
+    fail "Scenario 5(a) WaitingApproval run missing status.transcriptRef run ID"
+  fi
+
+  reject_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/runs/${hitl_run_id}/reject" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d "{\"actor\":\"e2e-operator\",\"comment\":\"${rule_text}\"}")"
+  if ! printf '%s' "${reject_resp}" | jq -e '(.decision // "") == "rejected"' >/dev/null 2>&1; then
+    fail "Scenario 5(a) reject endpoint returned unexpected payload: ${reject_resp}"
+  fi
+  log "Rejected RemediationRun faber/${hitl_run_name} (runId=${hitl_run_id}) with learning rule comment"
+
+  wait_for_json_condition \
+    "RemediationRun faber/${hitl_run_name} reaches Cancelled after HITL rejection" \
+    60 faber "remediationrun/${hitl_run_name}" \
+    '(.status.phase // "") == "Cancelled" and (.status.approval.state // "") == "Rejected"'
+
+  local learn_before_json="" wait_start now_ts
+  wait_start="$(date +%s)"
+  while true; do
+    learn_before_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/learning?namespace=faber&repo=e2e-forgejo-repo" 2>/dev/null || true)"
+    if [ -n "${learn_before_json}" ] && printf '%s' "${learn_before_json}" | jq -e '
+      (.enabled // false) == true and
+      ([.signals[]? | select((.source // "") == "hitl_rejection" and ((.ruleCandidate // "") | contains("e2e-healthy-app")))] | length) >= 1
+    ' >/dev/null 2>&1; then
+      log "Verified GET /api/v1/learning captured hitl_rejection learning signal for faber/e2e-forgejo-repo"
+      break
+    fi
+    now_ts="$(date +%s)"
+    if [ $((now_ts - wait_start)) -ge 30 ]; then
+      log "Last GET /api/v1/learning payload: ${learn_before_json}"
+      fail "Timed out waiting for hitl_rejection learning signal in GET /api/v1/learning"
+    fi
+    sleep 2
+  done
+
+  local propose_resp learn_after_json learning_pr_number
+  propose_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/learning/propose" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d '{"namespace":"faber","repo":"e2e-forgejo-repo","force":true}')"
+  if ! printf '%s' "${propose_resp}" | jq -e '
+    (.status // "") == "pr_opened" and
+    (.rulesFile // "") == ".faber/rules.md" and
+    (.prNumber // 0) > 0
+  ' >/dev/null 2>&1; then
+    fail "Scenario 5(a) POST /api/v1/learning/propose returned unexpected payload: ${propose_resp}"
+  fi
+  learning_pr_number="$(printf '%s' "${propose_resp}" | jq -r '.prNumber // 0')"
+  log "POST /api/v1/learning/propose opened Forgejo PR #${learning_pr_number}"
+
+  learn_after_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/learning?namespace=faber&repo=e2e-forgejo-repo")"
+  stop_port_forward
+
+  if ! printf '%s' "${learn_after_json}" | jq -e '
+    (.enabled // false) == true and
+    ([.signals[]? | select((.source // "") == "hitl_rejection" and (.consumedByProposalId // "") != "")] | length) >= 1 and
+    ([.proposals[]? | select((.status // "") == "pr_opened" and (.rulesFile // "") == ".faber/rules.md" and (.prNumber // 0) > 0)] | length) >= 1
+  ' >/dev/null 2>&1; then
+    log "Observed GET /api/v1/learning after propose: ${learn_after_json}"
+    fail "Scenario 5(a) GET /api/v1/learning missing consumed signal or pr_opened proposal"
+  fi
+
+  start_port_forward forgejo svc/forgejo 13000 3000 "http://127.0.0.1:13000/api/v1/version"
+  local open_prs_json rules_file_json rules_file_content
+  open_prs_json="$(curl -fsS -H "Authorization: token ${FORGEJO_TOKEN}" \
+    "http://127.0.0.1:13000/api/v1/repos/faber-e2e/home-ops/pulls?state=open")"
+  if ! printf '%s' "${open_prs_json}" | jq -e '
+    [.[] | select((.head.ref // "") == "agent/learning/rules-update")] | length >= 1
+  ' >/dev/null 2>&1; then
+    log "Observed open Forgejo PRs: ${open_prs_json}"
+    fail "Scenario 5(a) Forgejo repo faber-e2e/home-ops missing open PR on branch agent/learning/rules-update"
+  fi
+
+  rules_file_json="$(curl -fsS -H "Authorization: token ${FORGEJO_TOKEN}" \
+    "http://127.0.0.1:13000/api/v1/repos/faber-e2e/home-ops/contents/.faber/rules.md?ref=agent/learning/rules-update")"
+  stop_port_forward
+
+  rules_file_content="$(printf '%s' "${rules_file_json}" | jq -r '.content // ""' | tr -d '\r\n' | base64 -d)"
+  if ! printf '%s' "${rules_file_content}" | grep -Fq 'Never restart Deployment e2e-healthy-app during database pool incidents'; then
+    log "Observed .faber/rules.md content: ${rules_file_content}"
+    fail "Scenario 5(a) Forgejo branch agent/learning/rules-update .faber/rules.md missing distilled HITL rule"
+  fi
+  if ! printf '%s' "${rules_file_content}" | grep -Fq 'source: hitl_rejection'; then
+    log "Observed .faber/rules.md content: ${rules_file_content}"
+    fail "Scenario 5(a) Forgejo branch agent/learning/rules-update .faber/rules.md missing hitl_rejection provenance"
+  fi
+  log "Scenario 5(a) PASSED: Real Forgejo PR #${learning_pr_number} on agent/learning/rules-update contains distilled .faber/rules.md rule"
+
+  # --- 5(b) Cross-Service Incident Correlation ---
+  log "Scenario 5(b): Firing 4 distinct service CloudEvents sharing signature db-pool-exhausted within 1s"
+  start_port_forward faber svc/faber-webhooks 18082 8082 "http://127.0.0.1:18082/healthz"
+
+  local svc ce_resp
+  for svc in billing-api checkout-api orders-api payments-api; do
+    ce_resp="$(curl -fsS -X POST "http://127.0.0.1:18082/webhooks/e2e-v150-correlated" \
+      -H "Content-Type: application/cloudevents+json" \
+      -d "{\"specversion\":\"1.0\",\"type\":\"dev.faberops.app.incident\",\"source\":\"svc/${svc}\",\"id\":\"e2e-v150-corr-${svc}\",\"datacontenttype\":\"application/json\",\"data\":{\"signature\":\"db-pool-exhausted\",\"namespace\":\"e2e-v140\",\"service\":\"${svc}\",\"summary\":\"${svc} failed with db-pool-exhausted\"}}")"
+    if ! printf '%s' "${ce_resp}" | jq -e '(.status // "") == "correlated"' >/dev/null 2>&1; then
+      fail "Scenario 5(b) webhook CloudEvent for ${svc} did not return status=correlated: ${ce_resp}"
+    fi
+  done
+  stop_port_forward
+  log "All 4 service CloudEvents accepted into 5s correlation window"
+
+  local corr_runs_json="" corr_run_count=0 corr_run_name="" corr_run_json=""
+  wait_start="$(date +%s)"
+  while true; do
+    corr_runs_json="$(kubectl -n faber get remediationruns -l faberops.dev/policy=e2e-v150-correlated-burst -o json 2>/dev/null || true)"
+    corr_run_count="$(printf '%s' "${corr_runs_json}" | jq -r '.items | length' 2>/dev/null || echo 0)"
+    if [ "${corr_run_count}" -ge 1 ]; then
+      break
+    fi
+    now_ts="$(date +%s)"
+    if [ $((now_ts - wait_start)) -ge 45 ]; then
+      fail "Timed out waiting for correlated RemediationRun for policy e2e-v150-correlated-burst after 5s window"
+    fi
+    sleep 2
+  done
+
+  # Wait briefly after flush to ensure no duplicate runs were emitted for the other 3 services.
+  sleep 2
+  corr_runs_json="$(kubectl -n faber get remediationruns -l faberops.dev/policy=e2e-v150-correlated-burst -o json)"
+  corr_run_count="$(printf '%s' "${corr_runs_json}" | jq -r '.items | length')"
+  if [ "${corr_run_count}" -ne 1 ]; then
+    printf '%s\n' "${corr_runs_json}" | jq '[.items[] | {name: .metadata.name, status: .status}]'
+    fail "Scenario 5(b) expected EXACTLY 1 correlated RemediationRun, got ${corr_run_count}"
+  fi
+
+  corr_run_name="$(printf '%s' "${corr_runs_json}" | jq -r '.items[0].metadata.name // ""')"
+  log "Verified 4-service CloudEvent burst collapsed into single RemediationRun faber/${corr_run_name}"
+
+  wait_for_run_succeeded faber "${corr_run_name}" 120
+
+  corr_runs_json="$(kubectl -n faber get remediationruns -l faberops.dev/policy=e2e-v150-correlated-burst -o json)"
+  corr_run_count="$(printf '%s' "${corr_runs_json}" | jq -r '.items | length')"
+  if [ "${corr_run_count}" -ne 1 ]; then
+    fail "Scenario 5(b) expected EXACTLY 1 correlated RemediationRun after completion, got ${corr_run_count}"
+  fi
+
+  corr_run_json="$(kubectl -n faber get remediationrun "${corr_run_name}" -o json)"
+  if ! printf '%s' "${corr_run_json}" | jq -e '
+    (.status.phase // "") == "Succeeded" and
+    (.status.correlation.groupBy // "") == "signature" and
+    (.status.correlation.absorbedCount // 0) == 3 and
+    ((.status.correlation.affectedWorkloads // []) | length) == 4 and
+    ([.status.correlation.affectedWorkloads[]? | select(contains("billing-api"))] | length) == 1 and
+    ([.status.correlation.affectedWorkloads[]? | select(contains("checkout-api"))] | length) == 1 and
+    ([.status.correlation.affectedWorkloads[]? | select(contains("orders-api"))] | length) == 1 and
+    ([.status.correlation.affectedWorkloads[]? | select(contains("payments-api"))] | length) == 1
+  ' >/dev/null 2>&1; then
+    printf '%s\n' "${corr_run_json}" | jq '.status'
+    fail "Scenario 5(b) correlated RemediationRun missing expected absorbedCount=3 or 4 affectedWorkloads"
+  fi
+  log "Scenario 5(b) PASSED: 4 distinct service CloudEvents collapsed into 1 Succeeded RemediationRun (absorbedCount=3, affectedWorkloads=4)"
+
+  log "Scenario 5 PASSED"
+}
+
 main() {
   require_cmd kubectl
   require_cmd helm
@@ -1144,8 +1358,9 @@ main() {
   run_scenario_2
   run_scenario_3
   run_scenario_4
+  run_scenario_5
 
-  log "All 4 v1.4.0 kind release E2E scenarios PASSED"
+  log "All 5 v1.5.0 kind release E2E scenarios PASSED"
 }
 
 main "$@"

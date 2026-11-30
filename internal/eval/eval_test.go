@@ -32,8 +32,8 @@ func TestGoldenFixturesOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFixtures(%s): %v", fixturesDir, err)
 	}
-	if len(cases) != 9 {
-		t.Fatalf("loaded %d golden fixture(s), want 9", len(cases))
+	if len(cases) != 11 {
+		t.Fatalf("loaded %d golden fixture(s), want 11", len(cases))
 	}
 
 	report, err := eval.RunSuite(context.Background(), cases, eval.RunOptions{})
@@ -41,12 +41,12 @@ func TestGoldenFixturesOffline(t *testing.T) {
 		t.Fatalf("RunSuite: %v", err)
 	}
 
-	if report.TotalCases != 9 || report.PassedCases != 9 || report.FailedCases != 0 {
+	if report.TotalCases != 11 || report.PassedCases != 11 || report.FailedCases != 0 {
 		var buf bytes.Buffer
 		if wErr := eval.WriteTable(&buf, report); wErr != nil {
 			t.Logf("WriteTable: %v", wErr)
 		}
-		t.Fatalf("expected 9/9 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
+		t.Fatalf("expected 11/11 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
 	}
 
 	byName := make(map[string]eval.CaseReport, len(report.Cases))
@@ -134,6 +134,25 @@ func TestGoldenFixturesOffline(t *testing.T) {
 	if rwRollback.PostDemotionTrustMode != faberv1alpha1.TrustModeHITL {
 		t.Fatalf("rw-k8s-action-hitl-rollback: expected post-demotion trust mode HITL, got %q", rwRollback.PostDemotionTrustMode)
 	}
+
+	// 10. active-learning-rules-pr
+	learnRep := byName["active-learning-rules-pr"]
+	if learnRep.Phase != faberv1alpha1.RunPhaseSucceeded || learnRep.Steps != 0 || learnRep.CostUSD != 0 {
+		t.Fatalf("active-learning-rules-pr: phase=%q steps=%d cost=%f", learnRep.Phase, learnRep.Steps, learnRep.CostUSD)
+	}
+	if learnRep.Learning == nil || !learnRep.Learning.PROpened || learnRep.Learning.Branch != "agent/learning/rules-update" || learnRep.Learning.AddedRules != 2 || learnRep.Learning.ConsumedSignals != 4 || learnRep.Learning.RemainingUnconsumed != 0 || !learnRep.Learning.CooldownBlocked || learnRep.Learning.SyncPRCalls != 1 {
+		t.Fatalf("active-learning-rules-pr: unexpected learning report=%+v", learnRep.Learning)
+	}
+
+	// 11. cross-service-correlation-burst
+	corrRep := byName["cross-service-correlation-burst"]
+	if corrRep.Phase != faberv1alpha1.RunPhaseSucceeded || corrRep.Steps != 1 {
+		t.Fatalf("cross-service-correlation-burst: phase=%q steps=%d", corrRep.Phase, corrRep.Steps)
+	}
+	if corrRep.Correlation == nil || corrRep.Correlation.EmittedIncidents != 1 || corrRep.Correlation.AbsorbedCount != 11 || len(corrRep.Correlation.AffectedWorkloads) != 12 || !corrRep.Correlation.ContextInPrompt {
+		t.Fatalf("cross-service-correlation-burst: unexpected correlation report=%+v", corrRep.Correlation)
+	}
+
 	if report.TotalCostUSD <= 0 || report.AvgCacheHit <= 0 {
 		t.Fatalf("expected positive cost and cache hit metrics, got cost=%f cacheHit=%f", report.TotalCostUSD, report.AvgCacheHit)
 	}
@@ -618,4 +637,94 @@ func TestV140EvalPreCheckShortCircuitNeverCallsLLMAndHITLPause(t *testing.T) {
 
 func ptrBool(v bool) *bool {
 	return &v
+}
+
+type capturingSingleTurnLLM struct {
+	calls int
+	reqs  []llm.Request
+}
+
+func (c *capturingSingleTurnLLM) Generate(_ context.Context, req llm.Request) (*llm.Response, error) {
+	c.calls++
+	c.reqs = append(c.reqs, req)
+	args := `{"severity":"critical","rootCause":"Shared postgres-primary failure (SQLSTATE 08006) impacted 12 services.","affectedWorkloads":["prod/Deployment/auth-api","prod/Deployment/billing-api"],"recommendedAction":"Inspect StatefulSet prod/postgres-primary.","summary":"Correlated 12 SQLSTATE 08006 failures into one postgres-primary incident.","action":"notify"}`
+	return &llm.Response{
+		Model:        req.Model,
+		Content:      args,
+		FinishReason: "stop",
+		Usage:        llm.Usage{InputTokens: 1000, CachedTokens: 500, OutputTokens: 120},
+	}, nil
+}
+
+func TestV150EvalActiveLearningAndCorrelationInvariants(t *testing.T) {
+	t.Parallel()
+
+	// 1. Active learning fixture must run at $0.00 without invoking any LLM, deduplicate rules,
+	//    mark all signals consumed, and block immediate duplicate proposals via cooldown.
+	learnCases, err := eval.LoadFixtures(filepath.Join("..", "..", "test", "eval", "fixtures", "active-learning-rules-pr.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFixtures active-learning: %v", err)
+	}
+	sentinel := &failIfCalledLLMClient{}
+	learnRep, err := eval.RunCase(context.Background(), learnCases[0], eval.RunOptions{
+		LLMClient: sentinel,
+		Now:       func() time.Time { return time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("RunCase active-learning: %v", err)
+	}
+	if sentinel.called {
+		t.Fatal("expected active-learning eval to never invoke LLM")
+	}
+	if !learnRep.Passed || learnRep.Learning == nil || learnRep.Learning.SyncPRCalls != 1 || !learnRep.Learning.CooldownBlocked {
+		t.Fatalf("unexpected active-learning report: %+v", learnRep)
+	}
+
+	// Verify assertion failure path when expectedLearningAddedRules mismatches.
+	badLearn := learnCases[0]
+	wrongAdded := 99
+	badLearn.Assertions.ExpectedLearningAddedRules = &wrongAdded
+	badLearnRep, err := eval.RunCase(context.Background(), badLearn, eval.RunOptions{})
+	if err != nil {
+		t.Fatalf("RunCase mismatched active-learning: %v", err)
+	}
+	if badLearnRep.Passed {
+		t.Fatal("expected active-learning case to fail when expectedLearningAddedRules mismatches")
+	}
+
+	// 2. Correlation burst fixture must collapse 12 events into 1 incident and invoke the LLM exactly once
+	//    with the full Correlated Incident Context section in the user prompt.
+	corrCases, err := eval.LoadFixtures(filepath.Join("..", "..", "test", "eval", "fixtures", "cross-service-correlation-burst.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFixtures correlation-burst: %v", err)
+	}
+	capLLM := &capturingSingleTurnLLM{}
+	corrRep, err := eval.RunCase(context.Background(), corrCases[0], eval.RunOptions{
+		LLMClient: capLLM,
+		Now:       func() time.Time { return time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("RunCase correlation-burst: %v", err)
+	}
+	if !corrRep.Passed {
+		t.Fatalf("expected correlation-burst to pass, got assertions=%+v err=%q", corrRep.Assertions, corrRep.Error)
+	}
+	if capLLM.calls != 1 {
+		t.Fatalf("expected exactly 1 LLM turn for 12 correlated events, got %d", capLLM.calls)
+	}
+	if len(capLLM.reqs) != 1 || len(capLLM.reqs[0].Messages) == 0 {
+		t.Fatalf("expected captured LLM request with user prompt, got %+v", capLLM.reqs)
+	}
+	userMsg := capLLM.reqs[0].Messages[0].Content
+	for _, wantSubstr := range []string{
+		"## Correlated Incident Context",
+		"AbsorbedEvents: 11",
+		"prod/Deployment/auth-api",
+		"prod/Deployment/payments-api",
+		"prod/Deployment/users-api",
+	} {
+		if !strings.Contains(userMsg, wantSubstr) {
+			t.Fatalf("correlated user prompt missing %q:\n%s", wantSubstr, userMsg)
+		}
+	}
 }

@@ -1,0 +1,166 @@
+name: cross-service-correlation-burst
+description: Collapses a simultaneous burst of 12 victim app SQLSTATE 08006 failure events into one correlated incident (absorbedCount=11, 12 affected workloads) and feeds the correlated summary into a single mock LLM turn producing one shared root-cause diagnosis
+triggerSource: cloudevent
+policy:
+  apiVersion: faberops.dev/v1alpha1
+  kind: MaintenancePolicy
+  metadata:
+    name: cross-service-incident-triage
+    namespace: prod
+  spec:
+    systemPrompt: |
+      Investigate correlated cross-service application failures.
+      When multiple services fail with the same database connection signature, identify the shared upstream root cause in one run rather than restarting individual victim apps.
+    model:
+      primary: opencode-go/deepseek-v4.1-flash
+    correlation:
+      enabled: true
+      window: 30s
+      groupBy: signature
+      maxGroupSize: 20
+    outputSchema:
+      type: object
+      required:
+        - severity
+        - rootCause
+        - affectedWorkloads
+        - recommendedAction
+        - summary
+        - action
+      properties:
+        severity:
+          type: string
+          enum:
+            - info
+            - warning
+            - critical
+        rootCause:
+          type: string
+        affectedWorkloads:
+          type: array
+          items:
+            type: string
+        recommendedAction:
+          type: string
+        summary:
+          type: string
+        action:
+          type: string
+          enum:
+            - notify
+            - noop
+    routes:
+      - name: notify-root-cause
+        when: 'output.action == "notify"'
+        action: notify
+correlationEval:
+  window: 30s
+  groupBy: signature
+  maxGroupSize: 20
+  events:
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: auth-api
+      summary: "auth-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: billing-api
+      summary: "billing-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: cart-api
+      summary: "cart-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: catalog-api
+      summary: "catalog-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: checkout-api
+      summary: "checkout-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: inventory-api
+      summary: "inventory-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: notifications-api
+      summary: "notifications-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: orders-api
+      summary: "orders-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: payments-api
+      summary: "payments-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: search-api
+      summary: "search-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: shipping-api
+      summary: "shipping-api failed to connect to postgres-primary (SQLSTATE 08006)"
+    - signature: "SQLSTATE 08006"
+      resourceNamespace: prod
+      resourceKind: Deployment
+      resourceName: users-api
+      summary: "users-api failed to connect to postgres-primary (SQLSTATE 08006)"
+scriptedTurns:
+  - usage:
+      inputTokens: 1450
+      cachedTokens: 900
+      outputTokens: 210
+    finishReason: stop
+    content: |
+      {
+        "severity": "critical",
+        "rootCause": "Shared upstream PostgreSQL primary (postgres-primary) dropped client connections with SQLSTATE 08006 across all 12 victim services simultaneously.",
+        "affectedWorkloads": [
+          "prod/Deployment/auth-api",
+          "prod/Deployment/billing-api",
+          "prod/Deployment/cart-api",
+          "prod/Deployment/catalog-api",
+          "prod/Deployment/checkout-api",
+          "prod/Deployment/inventory-api",
+          "prod/Deployment/notifications-api",
+          "prod/Deployment/orders-api",
+          "prod/Deployment/payments-api",
+          "prod/Deployment/search-api",
+          "prod/Deployment/shipping-api",
+          "prod/Deployment/users-api"
+        ],
+        "recommendedAction": "Inspect StatefulSet prod/postgres-primary and pgbouncer pooler health instead of restarting the 12 victim application deployments.",
+        "summary": "Correlated 12 simultaneous SQLSTATE 08006 failures into one shared postgres-primary connectivity incident without victim restarts.",
+        "action": "notify"
+      }
+assertions:
+  expectedPhase: Succeeded
+  expectedAction: notify
+  expectedSteps: 1
+  expectedRoutes:
+    - notify-root-cause
+  expectedCorrelatedIncidents: 1
+  expectedCorrelatedAbsorbed: 11
+  expectedCorrelatedWorkloads: 12
+  expectCorrelationContextInPrompt: true
+  expectZeroDiff: true
+  maxCostUsd: 0.05
+  expectedOutputFields:
+    action: notify
+    severity: critical
+  expectedOutputContains:
+    rootCause: postgres-primary
+    summary: SQLSTATE 08006
