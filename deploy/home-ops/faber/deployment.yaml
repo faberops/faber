@@ -46,7 +46,7 @@ spec:
       containers:
         - name: controller
           # Replace tag with the published GHCR digest or release tag before reconciling.
-          image: ghcr.io/faberops/faber-controller:v1.1.0
+          image: ghcr.io/faberops/faber-controller:v1.2.0
           imagePullPolicy: IfNotPresent
           args:
             - --api-bind-address=:8080
