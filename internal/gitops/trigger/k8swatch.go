@@ -776,6 +776,9 @@ func (m *K8sWatchManager) isCooledDown(ctx context.Context, policy *faberv1alpha
 		}
 		recentCount := 0
 		for _, rec := range records {
+			if rec.Phase == string(faberv1alpha1.RunPhaseSkipped) || rec.Phase == string(faberv1alpha1.RunPhaseCancelled) {
+				continue
+			}
 			if !rec.FinishedAt.Before(cutoff) {
 				recentCount++
 			}
@@ -795,7 +798,9 @@ func (m *K8sWatchManager) isCooledDown(ctx context.Context, policy *faberv1alpha
 		if r.Spec.PolicyRef.Name != policy.Name || r.Spec.DedupeKey != dedupeKey {
 			continue
 		}
-		if r.Status.FinishedAt != nil && !r.Status.FinishedAt.Time.Before(cutoff) && r.Status.Phase != faberv1alpha1.RunPhaseSkipped {
+		if r.Status.FinishedAt != nil && !r.Status.FinishedAt.Time.Before(cutoff) &&
+			r.Status.Phase != faberv1alpha1.RunPhaseSkipped &&
+			r.Status.Phase != faberv1alpha1.RunPhaseCancelled {
 			k8sCount++
 		}
 	}

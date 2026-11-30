@@ -699,3 +699,120 @@ func TestK8sWatchManagerSourceAnnotationsAndMaxQueuedRunsBurst(t *testing.T) {
 		t.Fatalf("Start returned error: %v", err)
 	}
 }
+
+func TestK8sWatchCooldownIgnoresSkippedAndCancelledRuns(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTriggerTestScheme(t)
+	now := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+
+	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "faber.db")})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	policy := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "flux-failure-fixer",
+			Namespace: "faber",
+		},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Policy: faberv1alpha1.ExecutionPolicy{
+				Cooldown:      &metav1.Duration{Duration: 30 * time.Minute},
+				MaxRunsPerKey: 1,
+			},
+		},
+	}
+
+	finishedAt := now.Add(-2 * time.Minute)
+	// Insert both a Skipped (ConditionCleared) and Cancelled run into store.
+	for _, tc := range []struct {
+		id    string
+		phase string
+	}{
+		{id: "run-skipped-store", phase: string(faberv1alpha1.RunPhaseSkipped)},
+		{id: "run-cancelled-store", phase: string(faberv1alpha1.RunPhaseCancelled)},
+	} {
+		if err := st.CreateRun(ctx, &store.Run{
+			ID:         tc.id,
+			Name:       tc.id,
+			PolicyName: policy.Name,
+			Namespace:  policy.Namespace,
+			DedupeKey:  "flux-system/app-a",
+			Phase:      tc.phase,
+			FinishedAt: &finishedAt,
+		}); err != nil {
+			t.Fatalf("CreateRun %s: %v", tc.id, err)
+		}
+	}
+
+	// Also create K8s RemediationRun CRs in Skipped and Cancelled phases.
+	finishedMeta := metav1.NewTime(finishedAt)
+	skippedCR := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "cr-skipped", Namespace: "faber"},
+		Spec: faberv1alpha1.RemediationRunSpec{
+			PolicyRef: faberv1alpha1.LocalObjectRef{Name: policy.Name},
+			DedupeKey: "flux-system/app-a",
+		},
+		Status: faberv1alpha1.RemediationRunStatus{
+			Phase:      faberv1alpha1.RunPhaseSkipped,
+			FinishedAt: &finishedMeta,
+		},
+	}
+	cancelledCR := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "cr-cancelled", Namespace: "faber"},
+		Spec: faberv1alpha1.RemediationRunSpec{
+			PolicyRef: faberv1alpha1.LocalObjectRef{Name: policy.Name},
+			DedupeKey: "flux-system/app-a",
+		},
+		Status: faberv1alpha1.RemediationRunStatus{
+			Phase:      faberv1alpha1.RunPhaseCancelled,
+			FinishedAt: &finishedMeta,
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+		WithObjects(policy, skippedCR, cancelledCR).
+		Build()
+
+	mgr, err := NewK8sWatchManager(K8sWatchManagerConfig{
+		K8sClient:     k8sClient,
+		DynamicClient: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+		RESTMapper:    meta.NewDefaultRESTMapper(nil),
+		Store:         st,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewK8sWatchManager: %v", err)
+	}
+
+	cooled, err := mgr.isCooledDown(ctx, policy, "flux-system/app-a")
+	if err != nil {
+		t.Fatalf("isCooledDown: %v", err)
+	}
+	if cooled {
+		t.Fatal("expected Skipped and Cancelled runs in store and K8s CRs not to trigger cooldown")
+	}
+
+	// Adding a genuine Succeeded run inside cooldown must trigger cooldown.
+	if err := st.CreateRun(ctx, &store.Run{
+		ID:         "run-succeeded-store",
+		Name:       "run-succeeded-store",
+		PolicyName: policy.Name,
+		Namespace:  policy.Namespace,
+		DedupeKey:  "flux-system/app-a",
+		Phase:      string(faberv1alpha1.RunPhaseSucceeded),
+		FinishedAt: &finishedAt,
+	}); err != nil {
+		t.Fatalf("CreateRun succeeded: %v", err)
+	}
+	cooled, err = mgr.isCooledDown(ctx, policy, "flux-system/app-a")
+	if err != nil {
+		t.Fatalf("isCooledDown after succeeded: %v", err)
+	}
+	if !cooled {
+		t.Fatal("expected Succeeded run inside cooldown window to trigger cooldown")
+	}
+}

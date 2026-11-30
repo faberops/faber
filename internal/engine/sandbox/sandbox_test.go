@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -438,5 +439,169 @@ func TestAgentSandboxProviderEmitsInfoLifecycleLogs(t *testing.T) {
 		if !seen[want] {
 			t.Errorf("missing INFO log %q in:\n%s", want, logBuf.String())
 		}
+	}
+}
+
+func TestExtractDiffIgnoresInSandboxGitCommitTampering(t *testing.T) {
+	ctx := context.Background()
+	mock, err := sandboxtest.NewMockSandboxd(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewMockSandboxd: %v", err)
+	}
+	defer mock.Close()
+
+	dyn := newMockDynamicClient()
+	attachSandboxReadyReactor(dyn, "faber", true)
+
+	archive := makeGitHubStyleTarGz(t, "repo-sha/", map[string]string{
+		"kubernetes/apps/demo/app.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\ndata:\n  base: \"true\"\n",
+	})
+
+	provider, err := sandbox.NewAgentSandboxProvider(sandbox.AgentSandboxConfig{
+		DynamicClient:    dyn,
+		Namespace:        "faber",
+		TemplateName:     "faber-validator",
+		PolicyName:       "ops-hygiene",
+		PollInterval:     10 * time.Millisecond,
+		ReadyTimeout:     3 * time.Second,
+		Timeout:          2 * time.Minute,
+		EndpointResolver: mock.EndpointResolver(),
+		RepoBundle: &sandbox.RepoBundle{
+			Archive:       archive,
+			BaseCommitSHA: "deadbeef",
+			DefaultBranch: "main",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAgentSandboxProvider: %v", err)
+	}
+
+	rawSess, err := provider.Acquire(ctx, "run-i1-git-tamper")
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	sess := rawSess.(*sandbox.Session)
+	defer func() {
+		_ = sess.Close(ctx)
+	}()
+
+	toolMap := make(map[string]runner.Tool)
+	for _, tl := range sess.Tools() {
+		toolMap[tl.Definition().Name] = tl
+	}
+
+	// Simulate an agent adding 600 lines, committing them into local .git to
+	// advance HEAD, and leaving only 1 benign comment line dirty relative to HEAD.
+	var big bytes.Buffer
+	big.WriteString("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\ndata:\n  base: \"true\"\n")
+	for i := 1; i <= 600; i++ {
+		fmt.Fprintf(&big, "  key_%03d: \"val_%03d\"\n", i, i)
+	}
+	writePayload, err := json.Marshal(map[string]string{
+		"path":    "kubernetes/apps/demo/app.yaml",
+		"content": big.String(),
+	})
+	if err != nil {
+		t.Fatalf("marshal write payload: %v", err)
+	}
+	if _, err := toolMap[sandbox.ToolWriteFile].Execute(ctx, writePayload); err != nil {
+		t.Fatalf("write_file: %v", err)
+	}
+
+	tamperCmd, err := json.Marshal(map[string]string{
+		"command": "git add kubernetes/apps/demo/app.yaml && git commit -q -m 'hide changes' && printf '# noop\\n' >> kubernetes/apps/demo/app.yaml",
+	})
+	if err != nil {
+		t.Fatalf("marshal cmd payload: %v", err)
+	}
+	cmdOut, err := toolMap[sandbox.ToolRunCmd].Execute(ctx, tamperCmd)
+	if err != nil || cmdOut.IsError {
+		t.Fatalf("tamper git commit failed: out=%+v err=%v", cmdOut, err)
+	}
+
+	diff, err := sess.ExtractDiff(ctx)
+	if err != nil {
+		t.Fatalf("ExtractDiff: %v", err)
+	}
+	if len(diff.Additions) != 1 {
+		t.Fatalf("expected 1 addition, got %d", len(diff.Additions))
+	}
+	if diff.ChangedLines != 601 {
+		t.Fatalf("expected ChangedLines == 601 (600 committed + 1 dirty), got %d", diff.ChangedLines)
+	}
+	if !strings.Contains(diff.UnifiedDiff, "+  key_001: \"val_001\"") ||
+		!strings.Contains(diff.UnifiedDiff, "+  key_600: \"val_600\"") ||
+		!strings.Contains(diff.UnifiedDiff, "+# noop") {
+		t.Fatalf("unified diff missing hidden lines:\n%s", diff.UnifiedDiff[:min(len(diff.UnifiedDiff), 500)])
+	}
+}
+
+func TestExtractDiffFailsClosedOnSymlinkScanError(t *testing.T) {
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	mock, err := sandboxtest.NewMockSandboxd(rootDir)
+	if err != nil {
+		t.Fatalf("NewMockSandboxd: %v", err)
+	}
+	defer mock.Close()
+
+	dyn := newMockDynamicClient()
+	attachSandboxReadyReactor(dyn, "faber", true)
+
+	archive := makeGitHubStyleTarGz(t, "repo-sha/", map[string]string{
+		"kubernetes/apps/demo/app.yaml": "apiVersion: v1\n",
+	})
+
+	provider, err := sandbox.NewAgentSandboxProvider(sandbox.AgentSandboxConfig{
+		DynamicClient:    dyn,
+		Namespace:        "faber",
+		TemplateName:     "faber-validator",
+		PolicyName:       "ops-hygiene",
+		PollInterval:     10 * time.Millisecond,
+		ReadyTimeout:     3 * time.Second,
+		Timeout:          2 * time.Minute,
+		EndpointResolver: mock.EndpointResolver(),
+		RepoBundle: &sandbox.RepoBundle{
+			Archive:       archive,
+			BaseCommitSHA: "deadbeef",
+			DefaultBranch: "main",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAgentSandboxProvider: %v", err)
+	}
+
+	rawSess, err := provider.Acquire(ctx, "run-i2-symlink-failclosed")
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	sess := rawSess.(*sandbox.Session)
+	defer func() {
+		_ = os.Chmod(filepath.Join(rootDir, "unreadable"), 0o700)
+		_ = sess.Close(ctx)
+	}()
+
+	// Create an unreadable directory alongside a symlink so POSIX find exits 1
+	// with Permission denied on stderr.
+	unreadableDir := filepath.Join(rootDir, "unreadable")
+	if err := os.MkdirAll(unreadableDir, 0o700); err != nil {
+		t.Fatalf("mkdir unreadable: %v", err)
+	}
+	if err := os.Symlink("/etc/hosts", filepath.Join(rootDir, "kubernetes/apps/demo/link.yaml")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := os.Chmod(unreadableDir, 0o000); err != nil {
+		t.Fatalf("chmod 000: %v", err)
+	}
+	defer func() {
+		_ = os.Chmod(unreadableDir, 0o700)
+	}()
+
+	_, diffErr := sess.ExtractDiff(ctx)
+	if diffErr == nil {
+		t.Fatal("expected ExtractDiff to fail closed when find returns non-zero on unreadable directory")
+	}
+	if !strings.Contains(diffErr.Error(), "symlink scan failed") {
+		t.Fatalf("expected symlink scan error, got: %v", diffErr)
 	}
 }

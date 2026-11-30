@@ -389,3 +389,106 @@ func TestWebhookHandlerMaxQueuedRunsBurst(t *testing.T) {
 		t.Fatalf("faber_triggers_dropped_total{queue_full} = %v, want 15", droppedMetric)
 	}
 }
+
+func TestWebhookCooldownIgnoresSkippedAndCancelledRuns(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTriggerTestScheme(t)
+	now := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+
+	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "faber.db")})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	policy := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "alert-triage",
+			Namespace: "faber",
+		},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Policy: faberv1alpha1.ExecutionPolicy{
+				DedupeKey:     "input.name",
+				Cooldown:      &metav1.Duration{Duration: 30 * time.Minute},
+				MaxRunsPerKey: 1,
+			},
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{
+					Name: "alert-hook",
+					Webhook: &faberv1alpha1.WebhookTrigger{
+						Path:  "/webhooks/cooldown-test",
+						Input: `{"name": event.name}`,
+					},
+				},
+			},
+		},
+	}
+
+	finishedAt := now.Add(-2 * time.Minute)
+	for _, tc := range []struct {
+		id    string
+		phase string
+	}{
+		{id: "wh-skipped-store", phase: string(faberv1alpha1.RunPhaseSkipped)},
+		{id: "wh-cancelled-store", phase: string(faberv1alpha1.RunPhaseCancelled)},
+	} {
+		if err := st.CreateRun(ctx, &store.Run{
+			ID:         tc.id,
+			Name:       tc.id,
+			PolicyName: policy.Name,
+			Namespace:  policy.Namespace,
+			DedupeKey:  "alert-db-high",
+			Phase:      tc.phase,
+			FinishedAt: &finishedAt,
+		}); err != nil {
+			t.Fatalf("CreateRun %s: %v", tc.id, err)
+		}
+	}
+
+	finishedMeta := metav1.NewTime(finishedAt)
+	skippedCR := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "wh-cr-skipped", Namespace: "faber"},
+		Spec: faberv1alpha1.RemediationRunSpec{
+			PolicyRef: faberv1alpha1.LocalObjectRef{Name: policy.Name},
+			DedupeKey: "alert-db-high",
+		},
+		Status: faberv1alpha1.RemediationRunStatus{
+			Phase:      faberv1alpha1.RunPhaseSkipped,
+			FinishedAt: &finishedMeta,
+		},
+	}
+	cancelledCR := &faberv1alpha1.RemediationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "wh-cr-cancelled", Namespace: "faber"},
+		Spec: faberv1alpha1.RemediationRunSpec{
+			PolicyRef: faberv1alpha1.LocalObjectRef{Name: policy.Name},
+			DedupeKey: "alert-db-high",
+		},
+		Status: faberv1alpha1.RemediationRunStatus{
+			Phase:      faberv1alpha1.RunPhaseCancelled,
+			FinishedAt: &finishedMeta,
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+		WithObjects(policy, skippedCR, cancelledCR).
+		Build()
+
+	wh, err := NewWebhookHandler(WebhookHandlerConfig{
+		K8sClient: k8sClient,
+		Store:     st,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookHandler: %v", err)
+	}
+	wh.SyncPolicy(policy)
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/cooldown-test", bytes.NewReader([]byte(`{"name":"alert-db-high"}`)))
+	rec := httptest.NewRecorder()
+	wh.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected webhook to create run despite recent Skipped/Cancelled runs, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}

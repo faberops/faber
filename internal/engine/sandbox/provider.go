@@ -530,154 +530,60 @@ func (s *Session) RunValidation(ctx context.Context, commands []string) (*Valida
 	return res, nil
 }
 
-// ExtractDiff inspects the sandbox workspace against the injected baseline and
-// returns file additions, deletions, unified git diff, changed line count and
-// any symlinks present in the modified set.
+// ExtractDiff inspects the sandbox workspace against the operator-held baseline
+// and returns file additions, deletions, unified diff, changed line count and
+// any symlinks present in the workspace. It never trusts in-sandbox git state.
 func (s *Session) ExtractDiff(ctx context.Context) (*DiffResult, error) {
 	diffRes := &DiffResult{}
 
 	// 1. Detect symlinks anywhere in /workspace (excluding .git) so policy gates can
-	//    unconditionally reject symlink escapes.
+	//    unconditionally reject symlink escapes. Fail closed if traversal fails.
 	symlinkSet := make(map[string]struct{})
 	findRes, findErr := s.client.Exec(ctx, ExecRequest{
 		Command: []string{"sh", "-c", `find . -path './.git' -prune -o -type l -print`},
 		Cwd:     s.processCwd(""),
 		Timeout: 15 * time.Second,
 	})
-	if findErr == nil && findRes.ExitCode == 0 {
+	if findRes != nil && strings.TrimSpace(findRes.Stdout) != "" {
 		for _, line := range strings.Split(strings.TrimSpace(findRes.Stdout), "\n") {
-			p := strings.TrimPrefix(strings.TrimSpace(line), "./")
-			if p == "" || p == "." {
+			p := normalizeRelDiffPath(line)
+			if p == "" || p == "." || p == ".git" || strings.HasPrefix(p, ".git/") {
 				continue
 			}
 			symlinkSet[p] = struct{}{}
-			diffRes.Symlinks = append(diffRes.Symlinks, p)
 		}
-		sort.Strings(diffRes.Symlinks)
+	}
+	if findErr != nil {
+		return nil, fmt.Errorf("sandbox: symlink scan failed: %w", findErr)
+	}
+	if findRes.ExitCode != 0 {
+		return nil, fmt.Errorf("sandbox: symlink scan failed (exit %d): %s", findRes.ExitCode, strings.TrimSpace(findRes.Stderr))
 	}
 
-	// 2. Ask git status for exact modified, added, deleted and untracked paths.
-	statusRes, statusErr := s.client.Exec(ctx, ExecRequest{
-		Command: []string{"git", "-c", "safe.directory=*", "status", "--porcelain=v1", "--untracked-files=all", "-z"},
-		Cwd:     s.processCwd(""),
-		Timeout: 15 * time.Second,
-	})
-	if statusErr == nil && statusRes.ExitCode == 0 {
-		if err := s.populateDiffFromGit(ctx, statusRes.Stdout, symlinkSet, diffRes); err != nil {
-			return nil, err
-		}
-		return diffRes, nil
-	}
-
-	// Fallback when git is unavailable inside a minimal mock sandbox: compare
-	// recursive sandboxd listing directly against operator-side baseFiles.
+	// 2. Compute diff strictly operator-side against s.baseFiles using sandboxd
+	//    file listing and file reads so in-sandbox .git tampering cannot hide edits.
 	if err := s.populateDiffFromListing(ctx, symlinkSet, diffRes); err != nil {
 		return nil, err
 	}
 	return diffRes, nil
 }
 
-func (s *Session) populateDiffFromGit(ctx context.Context, porcelainZ string, symlinkSet map[string]struct{}, out *DiffResult) error {
-	addedOrModified := make(map[string]bool) // path -> isNew
-	deleted := make(map[string]struct{})
-
-	tokens := strings.Split(porcelainZ, "\x00")
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
-		if len(tok) < 4 {
-			continue
-		}
-		xy := tok[:2]
-		relPath := tok[3:]
-		// Renamed or copied entries carry a second NUL-terminated path (original path).
-		if strings.ContainsAny(xy, "RC") && i+1 < len(tokens) {
-			origPath := tokens[i+1]
-			i++
-			if origPath != "" {
-				deleted[origPath] = struct{}{}
-			}
-			addedOrModified[relPath] = true
-			continue
-		}
-		if xy == "??" {
-			addedOrModified[relPath] = true
-			continue
-		}
-		if strings.Contains(xy, "D") {
-			deleted[relPath] = struct{}{}
-			continue
-		}
-		addedOrModified[relPath] = strings.Contains(xy, "A")
+func normalizeRelDiffPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	for strings.HasPrefix(p, "./") {
+		p = strings.TrimPrefix(p, "./")
 	}
+	p = strings.TrimPrefix(p, "/")
+	return p
+}
 
-	// Capture tracked unified diff from git.
-	diffExec, err := s.client.Exec(ctx, ExecRequest{
-		Command: []string{"git", "-c", "safe.directory=*", "diff", "HEAD", "--no-color"},
-		Cwd:     s.processCwd(""),
-		Timeout: 15 * time.Second,
-	})
-	var unified strings.Builder
-	if err == nil && diffExec.ExitCode == 0 && diffExec.Stdout != "" {
-		unified.WriteString(diffExec.Stdout)
-		if !strings.HasSuffix(diffExec.Stdout, "\n") {
-			unified.WriteByte('\n')
-		}
+func isEntrySymlink(e FileEntry) bool {
+	t := strings.ToLower(strings.TrimSpace(e.Type))
+	if t == "symlink" || t == "link" {
+		return true
 	}
-
-	addPaths := make([]string, 0, len(addedOrModified))
-	for p := range addedOrModified {
-		addPaths = append(addPaths, p)
-	}
-	sort.Strings(addPaths)
-
-	for _, p := range addPaths {
-		isNew := addedOrModified[p]
-		_, isSymlink := symlinkSet[p]
-		var content []byte
-		if !isSymlink {
-			data, readErr := s.client.ReadFile(ctx, s.workspacePath(p))
-			if readErr != nil {
-				return fmt.Errorf("sandbox: read changed file %q: %w", p, readErr)
-			}
-			content = data
-		}
-		oldContent := s.baseFiles[p]
-		if !isNew && oldContent == nil {
-			isNew = true
-		}
-		out.Additions = append(out.Additions, FileChange{
-			Path:       p,
-			Content:    content,
-			OldContent: oldContent,
-			IsNew:      isNew,
-			IsSymlink:  isSymlink,
-		})
-		if isNew {
-			unified.WriteString(formatNewFileUnifiedDiff(p, content))
-		}
-	}
-
-	delPaths := make([]string, 0, len(deleted))
-	for p := range deleted {
-		if _, alsoAdded := addedOrModified[p]; alsoAdded {
-			continue
-		}
-		delPaths = append(delPaths, p)
-	}
-	sort.Strings(delPaths)
-
-	for _, p := range delPaths {
-		out.Deletions = append(out.Deletions, FileChange{
-			Path:       p,
-			OldContent: s.baseFiles[p],
-			IsDeleted:  true,
-		})
-	}
-
-	out.UnifiedDiff = unified.String()
-	out.ChangedFiles = len(out.Additions) + len(out.Deletions)
-	out.ChangedLines = countUnifiedDiffLines(out.UnifiedDiff)
-	return nil
+	m := strings.TrimSpace(e.Mode)
+	return strings.HasPrefix(m, "l") || strings.HasPrefix(m, "L")
 }
 
 func (s *Session) populateDiffFromListing(ctx context.Context, symlinkSet map[string]struct{}, out *DiffResult) error {
@@ -685,33 +591,90 @@ func (s *Session) populateDiffFromListing(ctx context.Context, symlinkSet map[st
 	if err != nil {
 		return fmt.Errorf("sandbox: list workspace files for diff: %w", err)
 	}
-	seen := make(map[string]struct{}, len(entries))
-	var unified strings.Builder
 
+	type normalizedEntry struct {
+		rel   string
+		entry FileEntry
+	}
+	normEntries := make([]normalizedEntry, 0, len(entries))
 	for _, e := range entries {
-		if e.Type != "file" || e.Name == ".git" || strings.HasPrefix(e.Name, ".git/") {
+		rel := normalizeRelDiffPath(e.Name)
+		if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
 			continue
 		}
-		seen[e.Name] = struct{}{}
-		_, isSymlink := symlinkSet[e.Name]
-		content, readErr := s.client.ReadFile(ctx, s.workspacePath(e.Name))
-		if readErr != nil {
-			return fmt.Errorf("sandbox: read file %q during diff: %w", e.Name, readErr)
+		normEntries = append(normEntries, normalizedEntry{rel: rel, entry: e})
+	}
+	sort.Slice(normEntries, func(i, j int) bool { return normEntries[i].rel < normEntries[j].rel })
+
+	seen := make(map[string]struct{}, len(normEntries))
+	var unified strings.Builder
+
+	for _, item := range normEntries {
+		rel := item.rel
+		e := item.entry
+		_, inFindSet := symlinkSet[rel]
+		isSymlink := inFindSet || isEntrySymlink(e)
+		if isSymlink {
+			symlinkSet[rel] = struct{}{}
+			seen[rel] = struct{}{}
+			oldContent, existed := s.baseFiles[rel]
+			out.Additions = append(out.Additions, FileChange{
+				Path:       rel,
+				OldContent: oldContent,
+				IsNew:      !existed,
+				IsSymlink:  true,
+				Mode:       e.Mode,
+			})
+			continue
 		}
-		oldContent, existed := s.baseFiles[e.Name]
-		if existed && bytes.Equal(oldContent, content) && !isSymlink {
+		if e.Type != "file" {
+			continue
+		}
+		seen[rel] = struct{}{}
+		content, readErr := s.client.ReadFile(ctx, s.workspacePath(rel))
+		if readErr != nil {
+			return fmt.Errorf("sandbox: read file %q during diff: %w", rel, readErr)
+		}
+		oldContent, existed := s.baseFiles[rel]
+		if existed && bytes.Equal(oldContent, content) {
 			continue
 		}
 		out.Additions = append(out.Additions, FileChange{
-			Path:       e.Name,
+			Path:       rel,
 			Content:    content,
 			OldContent: oldContent,
 			IsNew:      !existed,
-			IsSymlink:  isSymlink,
+			IsSymlink:  false,
 			Mode:       e.Mode,
 		})
-		unified.WriteString(formatFallbackUnifiedDiff(e.Name, oldContent, content, !existed))
+		unified.WriteString(formatUnifiedDiff(rel, oldContent, content, !existed))
 	}
+
+	// Ensure any symlink discovered by find but omitted from ListFiles (for example
+	// a broken symlink or directory symlink) is still reported in Additions and Symlinks.
+	extraSymlinks := make([]string, 0, len(symlinkSet))
+	for p := range symlinkSet {
+		if _, ok := seen[p]; !ok {
+			extraSymlinks = append(extraSymlinks, p)
+		}
+	}
+	sort.Strings(extraSymlinks)
+	for _, p := range extraSymlinks {
+		seen[p] = struct{}{}
+		oldContent, existed := s.baseFiles[p]
+		out.Additions = append(out.Additions, FileChange{
+			Path:       p,
+			OldContent: oldContent,
+			IsNew:      !existed,
+			IsSymlink:  true,
+		})
+	}
+
+	out.Symlinks = make([]string, 0, len(symlinkSet))
+	for p := range symlinkSet {
+		out.Symlinks = append(out.Symlinks, p)
+	}
+	sort.Strings(out.Symlinks)
 
 	var delPaths []string
 	for p := range s.baseFiles {
@@ -750,7 +713,9 @@ func (s *Session) initOfflineGit(ctx context.Context, hasGitDir bool, bundle *Re
 	script.WriteString("set -e\n")
 	// Kubernetes emptyDir volumes mount owned by root while sandboxd runs as
 	// non-root uid 1000, so mark the workspace safe before running git commands.
-	script.WriteString("git config --global --add safe.directory \"$(pwd)\" 2>/dev/null || true\n")
+	// Skip writing $HOME/.gitconfig when HOME equals the workspace directory so
+	// offline git setup never leaves an untracked .gitconfig file in /workspace.
+	script.WriteString("if [ \"$HOME\" != \"$(pwd)\" ]; then git config --global --add safe.directory \"$(pwd)\" 2>/dev/null || true; fi\n")
 	fmt.Fprintf(&script, "git -c safe.directory=\"$(pwd)\" init -q -b %s 2>/dev/null || (git -c safe.directory=\"$(pwd)\" init -q && git -c safe.directory=\"$(pwd)\" symbolic-ref HEAD refs/heads/%s)\n", branch, branch)
 	script.WriteString("git config user.name 'faber-sandbox'\n")
 	script.WriteString("git config user.email 'faber-sandbox@local'\n")
@@ -909,81 +874,4 @@ func sanitizeLabelValue(v string) string {
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func formatNewFileUnifiedDiff(relPath string, content []byte) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n", relPath, relPath, relPath)
-	if len(content) == 0 {
-		return b.String()
-	}
-	lines := strings.Split(strings.TrimSuffix(string(content), "\n"), "\n")
-	fmt.Fprintf(&b, "@@ -0,0 +1,%d @@\n", len(lines))
-	for _, l := range lines {
-		b.WriteByte('+')
-		b.WriteString(l)
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func formatDeletedFileUnifiedDiff(relPath string, oldContent []byte) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "diff --git a/%s b/%s\ndeleted file mode 100644\n--- a/%s\n+++ /dev/null\n", relPath, relPath, relPath)
-	if len(oldContent) == 0 {
-		return b.String()
-	}
-	lines := strings.Split(strings.TrimSuffix(string(oldContent), "\n"), "\n")
-	fmt.Fprintf(&b, "@@ -1,%d +0,0 @@\n", len(lines))
-	for _, l := range lines {
-		b.WriteByte('-')
-		b.WriteString(l)
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func formatFallbackUnifiedDiff(relPath string, oldContent, newContent []byte, isNew bool) string {
-	if isNew {
-		return formatNewFileUnifiedDiff(relPath, newContent)
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n", relPath, relPath, relPath, relPath)
-	oldLines := splitLines(oldContent)
-	newLines := splitLines(newContent)
-	fmt.Fprintf(&b, "@@ -1,%d +1,%d @@\n", len(oldLines), len(newLines))
-	for _, l := range oldLines {
-		b.WriteByte('-')
-		b.WriteString(l)
-		b.WriteByte('\n')
-	}
-	for _, l := range newLines {
-		b.WriteByte('+')
-		b.WriteString(l)
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func splitLines(data []byte) []string {
-	if len(data) == 0 {
-		return nil
-	}
-	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-}
-
-func countUnifiedDiffLines(diff string) int {
-	count := 0
-	for _, line := range strings.Split(diff, "\n") {
-		if len(line) == 0 {
-			continue
-		}
-		if strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") {
-			continue
-		}
-		if line[0] == '+' || line[0] == '-' {
-			count++
-		}
-	}
-	return count
 }
