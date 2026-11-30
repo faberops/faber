@@ -13,6 +13,128 @@ export interface WhoAmIResponse {
   uiEnabled?: boolean;
   uiReadOnly?: boolean;
   webhookDedicated?: boolean;
+  learningEnabled?: boolean;
+}
+
+export interface CorrelationStatus {
+  groupId?: string;
+  groupBy?: string;
+  absorbedCount?: number;
+  affectedWorkloads?: string[];
+  summary?: string;
+  windowStartedAt?: string;
+  windowClosedAt?: string;
+}
+
+export type SandboxVariant = 'base' | 'security' | 'iac' | string;
+
+export interface SandboxVariantConfig {
+  variant?: SandboxVariant;
+  templateRef?: { name: string; namespace?: string };
+}
+
+export type LearningSignalSource =
+  | 'pr_review'
+  | 'pr_closed'
+  | 'pr_human_edit'
+  | 'hitl_rejection'
+  | 'suggested_rule'
+  | string;
+
+export interface LearningSignal {
+  id: string;
+  repoNamespace: string;
+  repoName: string;
+  policyName?: string;
+  runId?: string;
+  source: LearningSignalSource;
+  prNumber?: number;
+  actor?: string;
+  summary: string;
+  ruleCandidate?: string;
+  fingerprint: string;
+  createdAt: string;
+  consumedByProposalId?: string;
+}
+
+export type LearningProposalStatus =
+  | 'pending'
+  | 'pr_opened'
+  | 'merged'
+  | 'rejected'
+  | 'superseded'
+  | string;
+
+export interface LearningProposal {
+  id: string;
+  repoNamespace: string;
+  repoName: string;
+  rulesFile: string;
+  rulesMarkdown: string;
+  signalIds: string[];
+  prNumber?: number;
+  prUrl?: string;
+  status: LearningProposalStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LearningResponse {
+  enabled: boolean;
+  signals: LearningSignal[];
+  proposals: LearningProposal[];
+}
+
+export interface LearningProposeRequest {
+  namespace?: string;
+  repo: string;
+  force?: boolean;
+}
+
+export interface LearningProposeNoopResponse {
+  status: 'noop';
+  reason: string;
+}
+
+export type LearningProposeResult =
+  | { outcome: 'created'; proposal: LearningProposal }
+  | { outcome: 'noop'; reason: string };
+
+export interface ToolProfileView {
+  name: string;
+  namespace: string;
+  default: boolean;
+  creationTimestamp: string;
+  spec: {
+    default?: boolean;
+    mcp?: Array<{
+      name: string;
+      url: string;
+      allowTools?: string[];
+    }>;
+    kubernetes?: Array<{
+      apiGroups: string[];
+      resources: string[];
+      namespaces?: string[];
+      verbs?: string[];
+    }>;
+    sandbox?: SandboxVariantConfig;
+    codeMode?: {
+      enabled: boolean;
+    };
+    oci?: {
+      enabled: boolean;
+    };
+    httpFetch?: {
+      enabled: boolean;
+    };
+  };
+  status: {
+    observedGeneration?: number;
+    mcpCount?: number;
+    k8sCount?: number;
+    ready?: boolean;
+  };
 }
 
 export interface SystemPauseState {
@@ -242,6 +364,7 @@ export interface Run {
   dryRun: boolean;
   inputJson?: string;
   outputJson?: string;
+  correlation?: CorrelationStatus;
   preCheckResult?: PreCheckResultStatus;
   trustVerdict?: TrustVerdictStatus;
   shadowPlan?: ShadowPlanStatus;
@@ -394,6 +517,7 @@ export interface PolicyView {
       namespaces?: string[];
       verbs?: string[];
     }>;
+    sandbox?: SandboxVariantConfig;
   };
   effectiveRoutes?: Array<{
     name: string;
@@ -473,6 +597,12 @@ export interface PolicyView {
       approvalTimeout?: string;
       respondToPRFeedback?: boolean;
       closeStalePRs?: boolean;
+    };
+    correlation?: {
+      enabled: boolean;
+      window?: string;
+      groupBy?: string;
+      maxGroupSize?: number;
     };
     limits?: {
       maxSteps?: number;

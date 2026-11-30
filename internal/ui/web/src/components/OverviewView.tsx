@@ -1,5 +1,6 @@
 import {
   computePRRunRoles,
+  extractRunCorrelation,
   formatInt,
   formatPassRate,
   formatPct,
@@ -12,7 +13,7 @@ import {
   summarizeRunOutcome,
 } from '../api';
 import type { OverviewStats, PolicySummary, Run, ShadowScorecard } from '../types';
-import { PhaseStatus, phaseTone, StatusDot } from './Badges';
+import { CorrelationBadge, PhaseStatus, phaseTone, StatusDot } from './Badges';
 import { OverviewSkeleton } from './Skeletons';
 
 export function OverviewView({
@@ -391,6 +392,7 @@ export function OverviewView({
               const tierInfo = formatTierLabel(run.tier, run.phase, run.steps);
               const triggerLabel = formatTriggerSource(run.triggerSource);
               const outcome = summarizeRunOutcome(run);
+              const correlation = extractRunCorrelation(run);
               const prRole = prRoles.get(run.id);
               const shortSha = run.prCommitSha ? run.prCommitSha.slice(0, 7) : '';
               const runHref = `/runs/${encodeURIComponent(run.id)}`;
@@ -417,6 +419,7 @@ export function OverviewView({
                       <span className="activity-title">
                         <span className="mono wrap-anywhere">{run.name}</span>
                         {run.dryRun && <span className="subtle-tag">Dry run</span>}
+                        {correlation && <CorrelationBadge correlation={correlation} />}
                         {prRole && (
                           <span
                             className="subtle-tag"

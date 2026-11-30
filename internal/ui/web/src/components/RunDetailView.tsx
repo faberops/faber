@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   computeCachePct,
+  extractRunCorrelation,
   extractRunV140Meta,
   fetchArtifactText,
   formatBytes,
@@ -21,6 +22,7 @@ import {
   actionStatusTone,
   approvalTone,
   CopyButton,
+  CorrelationBadge,
   formatActionStatus,
   OriginBadge,
   PhaseStatus,
@@ -438,6 +440,7 @@ export function RunDetailView({
 
   const { run, steps, artifacts, approval } = detail;
   const v140 = extractRunV140Meta(run, steps);
+  const correlation = extractRunCorrelation(run);
   const activeDiff = activeDiffId ? artifactsCache[activeDiffId] : undefined;
   const activeValidation = activeValidationId ? artifactsCache[activeValidationId] : undefined;
   const isPendingApproval = run.phase === 'WaitingApproval' || approval?.state === 'Pending';
@@ -522,6 +525,7 @@ export function RunDetailView({
                 );
               })()}
               {run.dryRun && <span className="subtle-tag">Dry run</span>}
+              {correlation && <CorrelationBadge correlation={correlation} />}
               {v140.preCheckResult && (
                 <span
                   className={`status ${
@@ -723,6 +727,75 @@ export function RunDetailView({
             )}
             {approval.comment && <span>&quot;{approval.comment}&quot;</span>}
           </div>
+        )}
+
+        {correlation && (
+          <section className="outcome-box correlation-card" aria-label="Cross-service correlation">
+            <div className="spread">
+              <div className="row row-snug">
+                <span className="eyebrow">Cross-service correlation</span>
+                <CorrelationBadge correlation={correlation} />
+              </div>
+              {correlation.windowStartedAt && correlation.windowClosedAt && (
+                <span className="meta mono">
+                  <time
+                    dateTime={correlation.windowStartedAt}
+                    title={formatTimestamp(correlation.windowStartedAt)}
+                  >
+                    {formatTimestamp(correlation.windowStartedAt)}
+                  </time>
+                  {' to '}
+                  <time
+                    dateTime={correlation.windowClosedAt}
+                    title={formatTimestamp(correlation.windowClosedAt)}
+                  >
+                    {formatTimestamp(correlation.windowClosedAt)}
+                  </time>
+                </span>
+              )}
+            </div>
+            {correlation.summary && <p className="body-sm">{correlation.summary}</p>}
+            <dl className="meta-rows correlation-meta-rows">
+              {correlation.groupBy && (
+                <div className="meta-row">
+                  <dt>Group by</dt>
+                  <dd className="mono">{correlation.groupBy}</dd>
+                </div>
+              )}
+              {correlation.groupId && (
+                <div className="meta-row">
+                  <dt>Group ID</dt>
+                  <dd className="inline-copy-pair mono">
+                    <span className="wrap-anywhere">{correlation.groupId}</span>
+                    <CopyButton
+                      text={correlation.groupId}
+                      label="Copy correlation group ID"
+                      iconOnly
+                      onCopied={onCopied}
+                    />
+                  </dd>
+                </div>
+              )}
+              <div className="meta-row">
+                <dt>Absorbed events</dt>
+                <dd className="mono">{correlation.absorbedCount ?? 0}</dd>
+              </div>
+              {correlation.affectedWorkloads && correlation.affectedWorkloads.length > 0 && (
+                <div className="meta-row">
+                  <dt>Affected workloads</dt>
+                  <dd>
+                    <ul className="correlation-workloads">
+                      {correlation.affectedWorkloads.map((wl) => (
+                        <li key={wl}>
+                          <span className="subtle-tag mono wrap-anywhere">{wl}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </dd>
+                </div>
+              )}
+            </dl>
+          </section>
         )}
 
         {(() => {

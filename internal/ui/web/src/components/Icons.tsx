@@ -211,3 +211,24 @@ export function IconClock(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function IconLearning(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M2.5 3.5h4.2a1.8 1.8 0 0 1 1.3.6v9.2a1.6 1.6 0 0 0-1.3-.6H2.5V3.5Z" />
+      <path d="M13.5 3.5H9.3a1.8 1.8 0 0 0-1.3.6v9.2a1.6 1.6 0 0 1 1.3-.6h4.2V3.5Z" />
+    </BaseIcon>
+  );
+}
+
+export function IconCorrelate(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="4" cy="4" r="1.5" />
+      <circle cx="4" cy="12" r="1.5" />
+      <circle cx="12.5" cy="8" r="1.5" />
+      <path d="M5.5 4.6 11 7.4" />
+      <path d="M5.5 11.4 11 8.6" />
+    </BaseIcon>
+  );
+}

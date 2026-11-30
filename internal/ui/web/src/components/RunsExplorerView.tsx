@@ -2,6 +2,7 @@ import type { MouseEvent } from 'react';
 import {
   computeCachePct,
   computePRRunRoles,
+  extractRunCorrelation,
   formatDuration,
   formatRelativeTime,
   formatTierLabel,
@@ -14,7 +15,7 @@ import {
   type RunQuery,
 } from '../api';
 import type { Run } from '../types';
-import { PhaseStatus, PRMeta } from './Badges';
+import { CorrelationBadge, PhaseStatus, PRMeta } from './Badges';
 import { CancelRunControl } from './CancelRunControl';
 import { IconRefresh } from './Icons';
 import { RunsTableSkeleton } from './Skeletons';
@@ -279,6 +280,7 @@ export function RunsExplorerView({
                       const tierInfo = formatTierLabel(run.tier, run.phase, run.steps);
                       const triggerLabel = formatTriggerSource(run.triggerSource);
                       const outcome = summarizeRunOutcome(run);
+                      const correlation = extractRunCorrelation(run);
                       const prRole = prRoles.get(run.id);
                       const runHref = `/runs/${encodeURIComponent(run.id)}`;
                       return (
@@ -311,6 +313,11 @@ export function RunsExplorerView({
                               <span className="mono truncate">{run.dedupeKey || run.id}</span>
                               {triggerLabel && <span>{triggerLabel}</span>}
                             </div>
+                            {correlation && (
+                              <div className="mt-1">
+                                <CorrelationBadge correlation={correlation} />
+                              </div>
+                            )}
                             {outcome && (
                               <div
                                 className={`run-outcome-hint run-outcome-${outcome.tone} truncate`}
@@ -379,6 +386,7 @@ export function RunsExplorerView({
                   const tierInfo = formatTierLabel(run.tier, run.phase, run.steps);
                   const triggerLabel = formatTriggerSource(run.triggerSource);
                   const outcome = summarizeRunOutcome(run);
+                  const correlation = extractRunCorrelation(run);
                   const prRole = prRoles.get(run.id);
                   const runHref = `/runs/${encodeURIComponent(run.id)}`;
                   return (
@@ -402,6 +410,7 @@ export function RunsExplorerView({
                               {run.name}
                             </a>
                             {run.dryRun && <span className="subtle-tag">Dry run</span>}
+                            {correlation && <CorrelationBadge correlation={correlation} />}
                             {run.triggerOrigin && (
                               <span className="subtle-tag mono">{run.triggerOrigin}</span>
                             )}

@@ -1,11 +1,17 @@
 import { useRef, useState, type KeyboardEvent } from 'react';
-import { formatRelativeTime, formatTimestamp, isPlainLeftClick, prettyJSON } from '../api';
-import type { ActionProfileView, PolicyView } from '../types';
-import { CopyButton, TrustModeBadge } from './Badges';
+import {
+  defaultSandboxTemplateForVariant,
+  formatRelativeTime,
+  formatTimestamp,
+  isPlainLeftClick,
+  prettyJSON,
+} from '../api';
+import type { ActionProfileView, PolicyView, ToolProfileView } from '../types';
+import { CopyButton, SandboxVariantBadge, TrustModeBadge } from './Badges';
 import { IconClock, IconPreCheck, IconRefresh } from './Icons';
 import { PoliciesSkeleton } from './Skeletons';
 
-export type PoliciesTab = 'policies' | 'actionprofiles';
+export type PoliciesTab = 'policies' | 'actionprofiles' | 'toolprofiles';
 
 function formatFreezeMode(mode?: string): string {
   switch ((mode ?? '').toLowerCase()) {
@@ -36,6 +42,7 @@ function padHour(h: number): string {
 export function PoliciesView({
   policies,
   actionProfiles,
+  toolProfiles = [],
   activeTab,
   loading,
   refreshing,
@@ -50,6 +57,7 @@ export function PoliciesView({
 }: {
   policies: PolicyView[];
   actionProfiles: ActionProfileView[];
+  toolProfiles?: ToolProfileView[];
   activeTab: PoliciesTab;
   loading: boolean;
   refreshing: boolean;
@@ -65,54 +73,82 @@ export function PoliciesView({
   const [nsFilter, setNsFilter] = useState('');
   const policiesTabRef = useRef<HTMLButtonElement | null>(null);
   const profilesTabRef = useRef<HTMLButtonElement | null>(null);
+  const toolProfilesTabRef = useRef<HTMLButtonElement | null>(null);
 
   const namespaces = Array.from(
     new Set([
       ...policies.map((p) => p.namespace),
       ...actionProfiles.map((ap) => ap.namespace),
+      ...toolProfiles.map((tp) => tp.namespace),
     ]),
   ).sort();
   const visible = nsFilter ? policies.filter((p) => p.namespace === nsFilter) : policies;
   const visibleProfiles = nsFilter
     ? actionProfiles.filter((ap) => ap.namespace === nsFilter)
     : actionProfiles;
+  const visibleToolProfiles = nsFilter
+    ? toolProfiles.filter((tp) => tp.namespace === nsFilter)
+    : toolProfiles;
+
+  const toolProfileByKey = new Map<string, ToolProfileView>();
+  for (const tp of toolProfiles) {
+    toolProfileByKey.set(`${tp.namespace}/${tp.name}`, tp);
+  }
 
   const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, current: PoliciesTab) => {
-    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+    const order: PoliciesTab[] = ['policies', 'actionprofiles', 'toolprofiles'];
+    const idx = order.indexOf(current);
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + order.length) % order.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = order.length - 1;
+    if (nextIdx >= 0) {
       e.preventDefault();
-      const next: PoliciesTab =
-        e.key === 'Home'
-          ? 'policies'
-          : e.key === 'End'
-            ? 'actionprofiles'
-            : current === 'policies'
-              ? 'actionprofiles'
-              : 'policies';
+      const next = order[nextIdx];
       onChangeTab(next);
-      (next === 'policies' ? policiesTabRef : profilesTabRef).current?.focus();
+      const refMap = {
+        policies: policiesTabRef,
+        actionprofiles: profilesTabRef,
+        toolprofiles: toolProfilesTabRef,
+      };
+      refMap[next].current?.focus();
     }
   };
+
+  const headingTitle =
+    activeTab === 'actionprofiles'
+      ? 'ActionProfiles'
+      : activeTab === 'toolprofiles'
+        ? 'ToolProfiles'
+        : 'Policies';
+  const headingCount =
+    activeTab === 'actionprofiles'
+      ? visibleProfiles.length
+      : activeTab === 'toolprofiles'
+        ? visibleToolProfiles.length
+        : visible.length;
+  const headingSub =
+    activeTab === 'actionprofiles'
+      ? 'Trust modes, change freeze windows, post-check rollback rules, and action destinations.'
+      : activeTab === 'toolprofiles'
+        ? 'Reusable MCP servers, read-only Kubernetes scopes, and specialized sandbox variants.'
+        : 'MaintenancePolicy definitions, triggers, budgets, and routes.';
 
   return (
     <div className="page-stack">
       <header className="page-head">
         <div className="stack-xs">
           <div className="row">
-            <h1>{activeTab === 'actionprofiles' ? 'ActionProfiles' : 'Policies'}</h1>
-            <span className="meta mono">
-              {activeTab === 'actionprofiles' ? visibleProfiles.length : visible.length}
-            </span>
+            <h1>{headingTitle}</h1>
+            <span className="meta mono">{headingCount}</span>
             {refreshing && (
               <span className="meta" role="status" aria-live="polite">
                 Syncing
               </span>
             )}
           </div>
-          <p className="page-sub">
-            {activeTab === 'actionprofiles'
-              ? 'Trust modes, change freeze windows, post-check rollback rules, and action destinations.'
-              : 'MaintenancePolicy definitions, triggers, budgets, and routes.'}
-          </p>
+          <p className="page-sub">{headingSub}</p>
         </div>
         <div className="row">
           {namespaces.length > 1 && (
@@ -148,7 +184,11 @@ export function PoliciesView({
       </header>
 
       <div className="row">
-        <div className="segmented" role="tablist" aria-label="Policies and ActionProfiles">
+        <div
+          className="segmented segmented-scroll"
+          role="tablist"
+          aria-label="Policies and profile definitions"
+        >
           <button
             ref={policiesTabRef}
             id="tab-policies"
@@ -161,7 +201,8 @@ export function PoliciesView({
             onClick={() => onChangeTab('policies')}
             onKeyDown={(e) => handleTabKeyDown(e, 'policies')}
           >
-            MaintenancePolicies ({visible.length})
+            <span className="label-desktop">MaintenancePolicies ({visible.length})</span>
+            <span className="label-phone">Policies ({visible.length})</span>
           </button>
           <button
             ref={profilesTabRef}
@@ -175,7 +216,23 @@ export function PoliciesView({
             onClick={() => onChangeTab('actionprofiles')}
             onKeyDown={(e) => handleTabKeyDown(e, 'actionprofiles')}
           >
-            ActionProfiles ({visibleProfiles.length})
+            <span className="label-desktop">ActionProfiles ({visibleProfiles.length})</span>
+            <span className="label-phone">Actions ({visibleProfiles.length})</span>
+          </button>
+          <button
+            ref={toolProfilesTabRef}
+            id="tab-toolprofiles"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'toolprofiles'}
+            aria-controls="panel-toolprofiles"
+            tabIndex={activeTab === 'toolprofiles' ? 0 : -1}
+            className="seg-btn"
+            onClick={() => onChangeTab('toolprofiles')}
+            onKeyDown={(e) => handleTabKeyDown(e, 'toolprofiles')}
+          >
+            <span className="label-desktop">ToolProfiles ({visibleToolProfiles.length})</span>
+            <span className="label-phone">Tools ({visibleToolProfiles.length})</span>
           </button>
         </div>
       </div>
@@ -411,6 +468,130 @@ export function PoliciesView({
             })
           )}
         </div>
+      ) : activeTab === 'toolprofiles' ? (
+        <div
+          id="panel-toolprofiles"
+          role="tabpanel"
+          aria-labelledby="tab-toolprofiles"
+          className="stack-md"
+        >
+          {loading && toolProfiles.length === 0 ? (
+            <PoliciesSkeleton />
+          ) : visibleToolProfiles.length === 0 ? (
+            <div className="surface-panel">
+              <div className="empty-state-row">
+                <p className="empty-copy">
+                  {nsFilter
+                    ? `No ToolProfile resources found in namespace ${nsFilter}.`
+                    : 'No ToolProfile resources configured yet.'}
+                </p>
+                {nsFilter && (
+                  <button type="button" className="btn quiet sm" onClick={() => setNsFilter('')}>
+                    Show all namespaces
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            visibleToolProfiles.map((tp) => {
+              const variant = tp.spec.sandbox?.variant?.trim();
+              const templateName =
+                tp.spec.sandbox?.templateRef?.name ?? defaultSandboxTemplateForVariant(variant);
+              const mcpList = tp.spec.mcp ?? [];
+              const k8sList = tp.spec.kubernetes ?? [];
+              const extraCaps: string[] = [];
+              if (tp.spec.codeMode?.enabled) extraCaps.push('CodeMode');
+              if (tp.spec.oci?.enabled) extraCaps.push('OCI');
+              if (tp.spec.httpFetch?.enabled) extraCaps.push('HTTPFetch');
+              return (
+                <article key={`${tp.namespace}/${tp.name}`} className="surface-panel stack-md">
+                  <div className="spread">
+                    <div className="stack-xs min-w-0">
+                      <div className="row">
+                        <h2>{tp.name}</h2>
+                        <span
+                          className={`status ${tp.status.ready ? 'status-pass' : 'status-wait'}`}
+                        >
+                          {tp.status.ready ? 'Ready' : 'Not ready'}
+                        </span>
+                        {tp.default && (
+                          <span className="subtle-tag subtle-tag-accent">Default</span>
+                        )}
+                        {variant && (
+                          <SandboxVariantBadge variant={variant} templateName={templateName} />
+                        )}
+                      </div>
+                      <div className="meta meta-pairs mono">
+                        <span>{tp.namespace}</span>
+                        <span>{mcpList.length} MCP</span>
+                        <span>{k8sList.length} K8s scopes</span>
+                        {extraCaps.length > 0 && <span>{extraCaps.join(', ')}</span>}
+                      </div>
+                    </div>
+                  </div>
+
+                  <dl className="meta-rows">
+                    <div className="meta-row">
+                      <dt>Sandbox</dt>
+                      <dd className="meta-pairs mono">
+                        {variant ? (
+                          <SandboxVariantBadge variant={variant} templateName={templateName} />
+                        ) : (
+                          <span className="meta">Default (inherits repository template)</span>
+                        )}
+                        {templateName && (
+                          <span className="meta">template {templateName}</span>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div className="meta-row">
+                      <dt>MCP servers</dt>
+                      <dd>
+                        {mcpList.length === 0 ? (
+                          <span className="meta">None configured</span>
+                        ) : (
+                          <div className="stack-xs mono body-xs">
+                            {mcpList.map((m) => (
+                              <div key={m.name} className="meta-pairs">
+                                <span className="label-xs-strong">{m.name}</span>
+                                <span className="meta wrap-anywhere">{m.url}</span>
+                                <span>({m.allowTools?.join(', ') || 'all'})</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div className="meta-row">
+                      <dt>Kubernetes</dt>
+                      <dd>
+                        {k8sList.length === 0 ? (
+                          <span className="meta">None configured</span>
+                        ) : (
+                          <div className="stack-xs mono body-xs">
+                            {k8sList.map((k, idx) => (
+                              <div key={idx} className="meta-pairs">
+                                <span>{k.resources.join(', ')}</span>
+                                {k.namespaces && k.namespaces.length > 0 && (
+                                  <span className="meta">ns {k.namespaces.join(', ')}</span>
+                                )}
+                                {k.verbs && k.verbs.length > 0 && (
+                                  <span className="meta">verbs {k.verbs.join(', ')}</span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
+                </article>
+              );
+            })
+          )}
+        </div>
       ) : (
         <div
           id="panel-policies"
@@ -454,6 +635,25 @@ export function PoliciesView({
             const k8sTools = p.effectiveTools?.kubernetes ?? p.spec.tools?.kubernetes ?? [];
             const toolProfileNames =
               p.effectiveTools?.profileNames ?? (p.spec.tools?.profileRefs ?? []).map((r) => r.name);
+            let matchedProfileVariant: string | undefined;
+            let matchedProfileTemplate: string | undefined;
+            for (const tpName of toolProfileNames) {
+              const tp = toolProfileByKey.get(`${p.namespace}/${tpName}`);
+              if (tp?.spec.sandbox?.variant) {
+                matchedProfileVariant = tp.spec.sandbox.variant;
+              }
+              if (tp?.spec.sandbox?.templateRef?.name) {
+                matchedProfileTemplate = tp.spec.sandbox.templateRef.name;
+              }
+            }
+            const sandboxVariant =
+              p.effectiveTools?.sandbox?.variant?.trim() || matchedProfileVariant;
+            const sandboxTemplate =
+              p.spec.tools?.sandbox?.templateRef?.name ??
+              p.effectiveTools?.sandbox?.templateRef?.name ??
+              matchedProfileTemplate ??
+              defaultSandboxTemplateForVariant(sandboxVariant) ??
+              'repo default';
             const routes = p.effectiveRoutes ?? p.spec.routes ?? [];
             const triggers = p.effectiveTriggers ?? p.spec.triggers ?? [];
             const activePreset = p.status.activePreset ?? p.spec.preset;
@@ -472,6 +672,12 @@ export function PoliciesView({
                       </span>
                       {activePreset && (
                         <span className="subtle-tag mono">preset {activePreset}</span>
+                      )}
+                      {sandboxVariant && (
+                        <SandboxVariantBadge
+                          variant={sandboxVariant}
+                          templateName={sandboxTemplate}
+                        />
                       )}
                       {p.spec.suspended && <span className="subtle-tag">Suspended</span>}
                     </div>
@@ -592,9 +798,19 @@ export function PoliciesView({
                   <div className="meta-row">
                     <dt>Sandbox &amp; budgets</dt>
                     <dd className="meta-pairs mono">
-                      {isTier1 && (
-                        <span>
-                          template {p.spec.tools?.sandbox?.templateRef?.name ?? 'repo default'}
+                      {sandboxVariant && (
+                        <SandboxVariantBadge
+                          variant={sandboxVariant}
+                          templateName={sandboxTemplate}
+                        />
+                      )}
+                      {(isTier1 || sandboxVariant) && (
+                        <span>template {sandboxTemplate}</span>
+                      )}
+                      {p.spec.correlation?.enabled && (
+                        <span className="subtle-tag subtle-tag-accent">
+                          correlate {p.spec.correlation.groupBy || 'signature'}
+                          {p.spec.correlation.window ? ` (${p.spec.correlation.window})` : ''}
                         </span>
                       )}
                       <span>
