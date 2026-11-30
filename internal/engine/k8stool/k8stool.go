@@ -144,7 +144,7 @@ func (t *Toolkit) Bindings() []ToolBinding {
 		{
 			Definition: llm.ToolDefinition{
 				Name:        ToolNameGet,
-				Description: "Read a single Kubernetes resource (read-only; Secrets are unconditionally blocked).",
+				Description: "Read a single Kubernetes resource (read-only, Secrets are unconditionally blocked). Use this only on individual unhealthy or suspect items after identifying them with k8s_list.",
 				Parameters: json.RawMessage(`{
 					"type": "object",
 					"required": ["resource", "name"],
@@ -168,7 +168,7 @@ func (t *Toolkit) Bindings() []ToolBinding {
 		{
 			Definition: llm.ToolDefinition{
 				Name:        ToolNameList,
-				Description: "List Kubernetes resources matching an optional label selector (read-only, Secrets are unconditionally blocked). Returns compact object summaries (namespace, name, Ready/readyReason/conditions, refreshTime, phase, notAfter, health/sync) by default so large lists fit in context. Check hasMore and pass continue to paginate, or pass full=true for complete objects or call k8s_get on one item.",
+				Description: "List Kubernetes resources matching an optional label selector (read-only, Secrets are unconditionally blocked). Always start with the default compact summary mode (full=false), which returns namespace, name, Ready/readyReason/conditions, refreshTime, renewalTime, phase, notAfter, and health/sync so large fleets fit in context. If hasMore is true, paginate by passing the returned continue token until hasMore is false. Only call k8s_get on individual unhealthy or suspect items rather than requesting full=true on large lists.",
 				Parameters: json.RawMessage(`{
 					"type": "object",
 					"required": ["resource"],

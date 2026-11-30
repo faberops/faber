@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/presets"
 )
 
 const (
@@ -271,11 +272,18 @@ func (s *Server) listMCPPolicyTools(ctx context.Context) ([]mcpPolicyTool, error
 
 func buildMCPToolDescriptor(pt mcpPolicyTool) mcpToolDescriptor {
 	pol := &pt.policy
+	if expanded, err := presets.ExpandPolicy(pol); err == nil && expanded != nil {
+		pol = expanded
+	}
 	tier := "Tier 0 read-only"
 	if pol.Spec.Tools.Sandbox != nil && pol.Spec.Tools.Sandbox.Enabled {
 		tier = "Tier 1 sandbox"
 	}
-	desc := fmt.Sprintf("Invoke faber MaintenancePolicy %s/%s (%s, repo %s).", pol.Namespace, pol.Name, tier, pol.Spec.RepositoryRef.Name)
+	repoLabel := "cluster-only"
+	if repoName := strings.TrimSpace(pol.Spec.RepositoryRef.Name); repoName != "" {
+		repoLabel = "repo " + repoName
+	}
+	desc := fmt.Sprintf("Invoke faber MaintenancePolicy %s/%s (%s, %s).", pol.Namespace, pol.Name, tier, repoLabel)
 	if prompt := firstSentence(pol.Spec.SystemPrompt, 160); prompt != "" {
 		desc += " " + prompt
 	}

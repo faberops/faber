@@ -27,11 +27,14 @@ const (
 	defaultCommitLogLimit   = 10
 )
 
-// ClientConfig configures a GitHub App client for one GitOpsRepository.
+// ClientConfig configures a GitHub client for one GitOpsRepository using either
+// GitHub App credentials (recommended for Verified commits) or a static fine-grained
+// personal access token (quickstart mode).
 type ClientConfig struct {
 	AppID          int64
 	InstallationID int64
 	PrivateKeyPEM  []byte
+	StaticToken    string
 	APIBaseURL     string
 	HTTPClient     *http.Client
 	Metrics        *observability.Metrics
@@ -39,28 +42,35 @@ type ClientConfig struct {
 }
 
 // Client talks to the GitHub REST and GraphQL APIs using ephemeral 1-hour
-// GitHub App installation tokens minted per run.
+// GitHub App installation tokens minted per run, or an optional static bearer token.
 type Client struct {
 	appID          int64
 	installationID int64
 	privateKey     *rsa.PrivateKey
+	staticToken    string
 	apiBaseURL     string
 	httpClient     *http.Client
 	metrics        *observability.Metrics
 	now            func() time.Time
 }
 
-// NewClient constructs a GitHub App Client after validating its RSA PEM private key.
+// NewClient constructs a GitHub Client using either a static bearer token
+// (quickstart mode) or GitHub App credentials after validating its RSA PEM private key.
 func NewClient(cfg ClientConfig) (*Client, error) {
-	if cfg.AppID <= 0 {
-		return nil, errors.New("github: AppID must be positive")
-	}
-	if cfg.InstallationID <= 0 {
-		return nil, errors.New("github: InstallationID must be positive")
-	}
-	key, err := ParseRSAPrivateKey(cfg.PrivateKeyPEM)
-	if err != nil {
-		return nil, err
+	staticToken := strings.TrimSpace(cfg.StaticToken)
+	var key *rsa.PrivateKey
+	if staticToken == "" {
+		if cfg.AppID <= 0 {
+			return nil, errors.New("github: AppID must be positive")
+		}
+		if cfg.InstallationID <= 0 {
+			return nil, errors.New("github: InstallationID must be positive")
+		}
+		parsed, err := ParseRSAPrivateKey(cfg.PrivateKeyPEM)
+		if err != nil {
+			return nil, err
+		}
+		key = parsed
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.APIBaseURL), "/")
 	if baseURL == "" {
@@ -78,6 +88,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		appID:          cfg.AppID,
 		installationID: cfg.InstallationID,
 		privateKey:     key,
+		staticToken:    staticToken,
 		apiBaseURL:     baseURL,
 		httpClient:     hc,
 		metrics:        cfg.Metrics,

@@ -286,6 +286,7 @@ func run(args []string) error {
 		Cron:                    cronSched,
 		Webhook:                 webhookHandler,
 		K8sWatch:                k8sWatchMgr,
+		RBACChecker:             controller.NewClientsetRBACChecker(clientset),
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
 		Logger:                  logger,
 	}).SetupWithManager(mgr); err != nil {

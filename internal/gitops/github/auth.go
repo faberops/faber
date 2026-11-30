@@ -83,9 +83,13 @@ func MintAppJWT(appID int64, key *rsa.PrivateKey, now time.Time) (string, error)
 }
 
 // MintInstallationToken exchanges a fresh RS256 App JWT for a 1-hour installation
-// access token scoped optionally to a single repository. The returned token is
-// never logged and must never be passed into untrusted sandboxes.
+// access token scoped optionally to a single repository, or returns the configured
+// static bearer token in PAT quickstart mode. The returned token is never logged
+// and must never be passed into untrusted sandboxes.
 func (c *Client) MintInstallationToken(ctx context.Context, repo string) (token string, expiresAt time.Time, err error) {
+	if c.staticToken != "" {
+		return c.staticToken, time.Time{}, nil
+	}
 	appJWT, err := MintAppJWT(c.appID, c.privateKey, c.now())
 	if err != nil {
 		return "", time.Time{}, err

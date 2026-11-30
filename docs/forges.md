@@ -8,14 +8,37 @@ Every driver supports:
 - Inspecting open PR or MR state, reviews, and inline comments for feedback loops
 - Closing stale PRs or MRs with an explanatory comment when a later run confirms `noop`
 
-## GitHub (GitHub App with Verified GraphQL Commits)
+## GitHub (GitHub App or Fine-Grained PAT Quickstart)
 
-GitHub can be configured either via the legacy `spec.github` block (100% backwards-compatible) or with `spec.forge` (`provider: github`) plus `spec.github` credentials.
+GitHub supports two authentication modes:
 
-- **Authentication**: Dedicated GitHub App minting short-lived 1-hour installation tokens from the PEM key referenced by `privateKeySecretRef`.
-- **Required Permissions**: `contents: write`, `pull_requests: write`, and `metadata: read` on the target repository only. Exclude the app from branch-protection bypass rules.
-- **Verified Commits**: File additions and deletions are committed atomically via GitHub's GraphQL `createCommitOnBranch` mutation so GitHub marks commits `Verified` without storing a GPG key in the cluster.
+1. **GitHub App (Recommended for Production)**: Configured via `spec.github` (100% backwards-compatible) or `spec.forge` (`provider: github`) plus `spec.github` credentials. Mints short-lived 1-hour installation tokens from the PEM key referenced by `privateKeySecretRef` and produces GitHub-signed `Verified` commits via GraphQL `createCommitOnBranch`.
+2. **Fine-Grained PAT Quickstart (`spec.forge.tokenSecretRef`)**: Configured via `spec.forge` (`provider: github`) and `tokenSecretRef` without creating a GitHub App. Ideal for getting Tier 1 PRs running in minutes. Upgrade to `spec.github` later when you want short-lived installation tokens and `Verified` commit signatures.
+
+- **Required Permissions**: `contents: write`, `pull_requests: write`, and `metadata: read` on the target repository only. Exclude the app or token from branch-protection bypass rules.
 - **GitHub Enterprise**: Set `apiBaseUrl` (or `spec.forge.baseUrl`) to your enterprise API URL (for example `https://github.example.com/api/v3`).
+
+Fine-grained PAT quickstart example:
+
+```yaml
+apiVersion: faberops.dev/v1alpha1
+kind: GitOpsRepository
+metadata:
+  name: cluster-gitops
+  namespace: faber
+spec:
+  forge:
+    provider: github
+    owner: my-org
+    repo: cluster-gitops
+    defaultBranch: main
+    branchPrefix: agent/
+    tokenSecretRef:
+      name: faber-github-token
+      key: token
+```
+
+GitHub App production example (Verified GraphQL commits):
 
 ```yaml
 apiVersion: faberops.dev/v1alpha1

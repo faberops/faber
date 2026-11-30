@@ -17,12 +17,15 @@ import (
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/governor"
+	"github.com/faberops/faber/internal/gitops/presets"
 )
 
 // EffectivePolicyConfig holds the fully resolved model, limits, tools, output
-// JSON Schema and CEL routes for a MaintenancePolicy after applying ModelProfile,
-// ToolProfile, GitOpsRepository defaults and built-in Tier 0/Tier 1 defaults.
+// JSON Schema and CEL routes for a MaintenancePolicy after applying built-in
+// preset expansion, ModelProfile, ToolProfile, GitOpsRepository defaults and
+// built-in Tier 0/Tier 1 defaults.
 type EffectivePolicyConfig struct {
+	Policy       *faberv1alpha1.MaintenancePolicy
 	Model        faberv1alpha1.ResolvedModel
 	ModelProfile *faberv1alpha1.ModelProfile
 	Limits       faberv1alpha1.RunLimits
@@ -31,8 +34,9 @@ type EffectivePolicyConfig struct {
 	Routes       []faberv1alpha1.RouteRule
 }
 
-// ResolveEffectivePolicyConfig resolves ModelProfile, ToolProfiles, governor limits,
-// and effective outputSchema/routes for policy in policy.Namespace.
+// ResolveEffectivePolicyConfig resolves preset expansion, ModelProfile,
+// ToolProfiles, governor limits, and effective outputSchema/routes for policy
+// in policy.Namespace.
 func ResolveEffectivePolicyConfig(
 	ctx context.Context,
 	reader client.Reader,
@@ -42,6 +46,12 @@ func ResolveEffectivePolicyConfig(
 	if policy == nil {
 		return nil, errors.New("policy is required")
 	}
+
+	expanded, err := presets.ExpandPolicy(policy)
+	if err != nil {
+		return nil, err
+	}
+	policy = expanded
 
 	var modelProfile *faberv1alpha1.ModelProfile
 	if profileName := faberv1alpha1.EffectiveModelProfileName(repo, policy); profileName != "" {
@@ -82,6 +92,7 @@ func ResolveEffectivePolicyConfig(
 	outputSchema, routes := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(policy)
 
 	return &EffectivePolicyConfig{
+		Policy:       policy,
 		Model:        resolvedModel,
 		ModelProfile: modelProfile,
 		Limits:       resolvedLimits,

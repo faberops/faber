@@ -80,8 +80,8 @@ type ForgeConfig struct {
 	// +optional
 	BranchPrefix string `json:"branchPrefix,omitempty"`
 
-	// TokenSecretRef points to the Secret key holding the API token for gitlab,
-	// gitea, or forgejo.
+	// TokenSecretRef points to the Secret key holding the API token for github
+	// (optional fine-grained PAT quickstart mode), gitlab, gitea, or forgejo.
 	// +optional
 	TokenSecretRef *SecretKeyRef `json:"tokenSecretRef,omitempty"`
 }

@@ -20,7 +20,8 @@ import (
 
 const tokenRefreshSkew = 5 * time.Minute
 
-// Config configures a GitHub forge driver backed by a GitHub App.
+// Config configures a GitHub forge driver backed by either a GitHub App or
+// a static fine-grained personal access token.
 type Config struct {
 	Owner          string
 	Repo           string
@@ -29,6 +30,7 @@ type Config struct {
 	AppID          int64
 	InstallationID int64
 	PrivateKeyPEM  []byte
+	Token          string
 	APIBaseURL     string
 	HTTPClient     *http.Client
 	Metrics        *observability.Metrics
@@ -49,12 +51,13 @@ type Driver struct {
 	tokenExpiresAt time.Time
 }
 
-// New constructs a GitHub forge Driver from App credentials.
+// New constructs a GitHub forge Driver from App or static token credentials.
 func New(cfg Config) (*Driver, error) {
 	c, err := ghclient.NewClient(ghclient.ClientConfig{
 		AppID:          cfg.AppID,
 		InstallationID: cfg.InstallationID,
 		PrivateKeyPEM:  cfg.PrivateKeyPEM,
+		StaticToken:    cfg.Token,
 		APIBaseURL:     cfg.APIBaseURL,
 		HTTPClient:     forgetypes.EnsureHTTPClient(cfg.HTTPClient),
 		Metrics:        cfg.Metrics,

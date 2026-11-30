@@ -2,7 +2,9 @@
 
 Ready-to-apply `faberops.dev/v1alpha1` `MaintenancePolicy` packs for Flux v2, Argo CD, Prometheus workload rightsizing and read-only platform operations.
 
-Every pack ships with `spec.suspended: true` by default so you can adjust `spec.repositoryRef.name`, model endpoint URLs and `diffPolicy.allowPaths` before enabling automatic triggers.
+For the 5 core packs (`cert-and-secret-watch`, `flux-failure-fixer`, `argocd-sync-fixer`, `ops-hygiene`, and `renovate-cochange-fixer`), you can also use built-in versioned presets (`spec.preset`) directly or render minimal manifests with `faberctl pack render <name> --repo <repo>` (pass `--expanded` for standalone YAML).
+
+Every standalone pack file ships with `spec.suspended: true` by default so you can adjust `spec.repositoryRef.name`, model endpoint URLs and `diffPolicy.allowPaths` before enabling automatic triggers.
 
 ## Pack Catalog
 
@@ -35,7 +37,7 @@ kubectl apply -f examples/packs/platform/
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 0.6.0 \
+  --version 1.2.2 \
   --namespace faber \
   --set rbac.argocdReadOnly=true
 ```

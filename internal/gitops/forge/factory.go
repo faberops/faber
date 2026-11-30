@@ -32,7 +32,8 @@ func HasCredentials(repo *faberv1alpha1.GitOpsRepository) bool {
 	ef := repo.Spec.EffectiveForge()
 	switch ef.Provider {
 	case faberv1alpha1.ForgeProviderGitHub:
-		return repo.Spec.GitHub != nil && strings.TrimSpace(repo.Spec.GitHub.PrivateKeySecretRef.Name) != ""
+		return (repo.Spec.GitHub != nil && strings.TrimSpace(repo.Spec.GitHub.PrivateKeySecretRef.Name) != "") ||
+			(ef.TokenSecretRef != nil && strings.TrimSpace(ef.TokenSecretRef.Name) != "")
 	case faberv1alpha1.ForgeProviderGitLab, faberv1alpha1.ForgeProviderGitea, faberv1alpha1.ForgeProviderForgejo:
 		return ef.TokenSecretRef != nil && strings.TrimSpace(ef.TokenSecretRef.Name) != ""
 	default:
@@ -73,26 +74,44 @@ func NewFromRepository(
 
 	switch ef.Provider {
 	case faberv1alpha1.ForgeProviderGitHub:
-		if repo.Spec.GitHub == nil {
-			return nil, errors.New("forge: spec.github configuration is required for provider github")
+		switch {
+		case repo.Spec.GitHub != nil:
+			pemBytes, err := readSecretBytes(ctx, k8sReader, repo.Namespace, repo.Spec.GitHub.PrivateKeySecretRef, "GitHub App private key")
+			if err != nil {
+				return nil, err
+			}
+			return forgegithub.New(forgegithub.Config{
+				Owner:          ef.Owner,
+				Repo:           ef.Repo,
+				DefaultBranch:  ef.DefaultBranch,
+				BranchPrefix:   ef.BranchPrefix,
+				AppID:          repo.Spec.GitHub.AppID,
+				InstallationID: repo.Spec.GitHub.InstallationID,
+				PrivateKeyPEM:  pemBytes,
+				APIBaseURL:     ef.BaseURL,
+				HTTPClient:     boundedClient,
+				Metrics:        metrics,
+				Now:            nowFn,
+			})
+		case ef.TokenSecretRef != nil:
+			tokBytes, err := readSecretBytes(ctx, k8sReader, repo.Namespace, *ef.TokenSecretRef, "GitHub API token")
+			if err != nil {
+				return nil, err
+			}
+			return forgegithub.New(forgegithub.Config{
+				Owner:         ef.Owner,
+				Repo:          ef.Repo,
+				DefaultBranch: ef.DefaultBranch,
+				BranchPrefix:  ef.BranchPrefix,
+				Token:         strings.TrimSpace(string(tokBytes)),
+				APIBaseURL:    ef.BaseURL,
+				HTTPClient:    boundedClient,
+				Metrics:       metrics,
+				Now:           nowFn,
+			})
+		default:
+			return nil, errors.New("forge: either spec.github or spec.forge.tokenSecretRef is required for provider github")
 		}
-		pemBytes, err := readSecretBytes(ctx, k8sReader, repo.Namespace, repo.Spec.GitHub.PrivateKeySecretRef, "GitHub App private key")
-		if err != nil {
-			return nil, err
-		}
-		return forgegithub.New(forgegithub.Config{
-			Owner:          ef.Owner,
-			Repo:           ef.Repo,
-			DefaultBranch:  ef.DefaultBranch,
-			BranchPrefix:   ef.BranchPrefix,
-			AppID:          repo.Spec.GitHub.AppID,
-			InstallationID: repo.Spec.GitHub.InstallationID,
-			PrivateKeyPEM:  pemBytes,
-			APIBaseURL:     ef.BaseURL,
-			HTTPClient:     boundedClient,
-			Metrics:        metrics,
-			Now:            nowFn,
-		})
 
 	case faberv1alpha1.ForgeProviderGitLab:
 		if ef.TokenSecretRef == nil {

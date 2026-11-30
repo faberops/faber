@@ -147,6 +147,30 @@ func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("github tokenSecretRef quickstart mode", func(t *testing.T) {
+		repo := &faberv1alpha1.GitOpsRepository{
+			ObjectMeta: metav1.ObjectMeta{Name: "gh-pat", Namespace: "faber"},
+			Spec: faberv1alpha1.GitOpsRepositorySpec{
+				Forge: &faberv1alpha1.ForgeConfig{
+					Provider:       faberv1alpha1.ForgeProviderGitHub,
+					Owner:          "my-org",
+					Repo:           "fleet",
+					TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "forgejo-pat", Key: "token"},
+				},
+			},
+		}
+		if !forge.HasCredentials(repo) {
+			t.Fatal("HasCredentials(github tokenSecretRef) = false, want true")
+		}
+		drv, err := forge.NewFromRepository(ctx, k8s, repo, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewFromRepository github tokenSecretRef: %v", err)
+		}
+		if drv.Provider() != faberv1alpha1.ForgeProviderGitHub {
+			t.Fatalf("Provider() = %q, want github", drv.Provider())
+		}
+	})
+
 	errorCases := []struct {
 		name        string
 		repo        *faberv1alpha1.GitOpsRepository

@@ -135,7 +135,8 @@ func ResolveModel(policy *MaintenancePolicy, profile *ModelProfile) (ResolvedMod
 	if verifier := strings.TrimSpace(m.Verifier); verifier != "" {
 		res.Verifier = verifier
 	}
-	if m.DisableVerifier {
+	isTier1 := policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.Enabled
+	if m.DisableVerifier || !isTier1 {
 		res.Verifier = ""
 	}
 	if effort := strings.TrimSpace(m.ReasoningEffort); effort != "" {

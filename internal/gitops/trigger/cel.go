@@ -189,6 +189,34 @@ func (e *CELEvaluator) EvalDedupeKey(expr string, input map[string]any) (string,
 	return strings.TrimSpace(s), nil
 }
 
+// DefaultDedupeKey derives a clean default deduplication key when a
+// MaintenancePolicy omits spec.policy.dedupeKey. When input contains Kubernetes
+// resource coordinates (kind and name, plus optional namespace), it returns
+// "kind/namespace/name" (or "kind/name" for cluster-scoped resources).
+// Otherwise it falls back to policyName.
+func DefaultDedupeKey(policyName string, input map[string]any) string {
+	kind := inputStringField(input, "kind")
+	name := inputStringField(input, "name")
+	if kind != "" && name != "" {
+		if ns := inputStringField(input, "namespace"); ns != "" {
+			return kind + "/" + ns + "/" + name
+		}
+		return kind + "/" + name
+	}
+	return strings.TrimSpace(policyName)
+}
+
+func inputStringField(input map[string]any, key string) string {
+	if input == nil {
+		return ""
+	}
+	v, ok := input[key].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
 // EvalRouteWhen evaluates a post-run route condition against status.output.
 func (e *CELEvaluator) EvalRouteWhen(expr string, output map[string]any) (bool, error) {
 	if strings.TrimSpace(expr) == "" {

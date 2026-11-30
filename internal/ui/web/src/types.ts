@@ -247,9 +247,30 @@ export interface PolicyView {
     labels?: string[];
     requireApproval?: boolean;
   }>;
+  effectiveTriggers?: Array<{
+    name?: string;
+    cron?: {
+      schedule: string;
+      timeZone?: string;
+      concurrencyPolicy?: string;
+    };
+    webhook?: {
+      path: string;
+      cloudEvent?: boolean;
+      match?: string;
+      input?: string;
+    };
+    kubernetes?: {
+      apiVersion: string;
+      kind: string;
+      namespaces?: string[];
+      match?: string;
+    };
+  }>;
   spec: {
+    preset?: string;
     suspended?: boolean;
-    repositoryRef: { name: string };
+    repositoryRef?: { name: string };
     model?: {
       profileRef?: { name: string };
       endpointRef?: {
@@ -303,7 +324,7 @@ export interface PolicyView {
       timeout?: string;
       toolOutputBytes?: number;
     };
-    systemPrompt: string;
+    systemPrompt?: string;
     tools?: {
       profileRefs?: Array<{ name: string }>;
       mcp?: Array<{
@@ -362,7 +383,27 @@ export interface PolicyView {
     effectiveModel?: string;
     effectiveVerifier?: string;
     modelProfile?: string;
+    activePreset?: string;
   };
+}
+
+export interface PresetRBACRule {
+  apiGroups: string[];
+  resources: string[];
+  verbs: string[];
+}
+
+export interface PresetView {
+  name: string;
+  title: string;
+  description: string;
+  tier: number;
+  category?: string;
+  rbacRules?: PresetRBACRule[];
+  helmRbacValues?: string;
+  sampleYaml: string;
+  expandedYaml: string;
+  validationProfiles?: string[];
 }
 
 export type ForgeProvider = 'github' | 'gitlab' | 'gitea' | 'forgejo' | string;

@@ -1811,6 +1811,40 @@ main:focus {
   width: min(640px, 100%);
 }
 
+.catalog-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  border-top: 1px solid var(--line);
+}
+
+.catalog-row {
+  border-bottom: 1px solid var(--line);
+}
+
+.catalog-row.is-selected {
+  background: var(--bg-subtle);
+}
+
+.catalog-row-trigger {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  padding: 10px 8px;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  display: block;
+}
+
+.catalog-row-trigger:hover {
+  background: var(--bg-hover);
+}
+
+.catalog-detail {
+  padding-top: 4px;
+}
+
 @keyframes modal-enter {
   from {
     opacity: 0;

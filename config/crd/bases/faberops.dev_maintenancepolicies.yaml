@@ -368,9 +368,22 @@ spec:
                       flapping events coalesce.
                     type: string
                 type: object
+              preset:
+                description: |-
+                  Preset selects a curated built-in MaintenancePolicy template whose defaults
+                  are merged beneath any explicit fields set on this spec.
+                enum:
+                - cert-and-secret-watch
+                - flux-failure-fixer
+                - argocd-sync-fixer
+                - ops-hygiene
+                - renovate-cochange-fixer
+                type: string
               repositoryRef:
-                description: RepositoryRef references the target GitOpsRepository
-                  in the same namespace.
+                description: |-
+                  RepositoryRef references the target GitOpsRepository in the same namespace.
+                  Optional for Tier 0 read-only policies (no sandbox and no OpenPR route) when
+                  model.profileRef or model.endpointRef is configured directly.
                 properties:
                   name:
                     description: Name of the referenced object in the same namespace.
@@ -441,9 +454,9 @@ spec:
                   keeping manual runs possible.
                 type: boolean
               systemPrompt:
-                description: SystemPrompt provides concise task instructions appended
-                  after the cached repository standards.
-                minLength: 1
+                description: |-
+                  SystemPrompt provides concise task instructions appended after the cached repository standards.
+                  Optional when spec.preset is set.
                 type: string
               tools:
                 description: Tools configures MCP servers, scoped read-only Kubernetes
@@ -768,9 +781,6 @@ spec:
                   type: object
                 maxItems: 32
                 type: array
-            required:
-            - repositoryRef
-            - systemPrompt
             type: object
             x-kubernetes-validations:
             - message: diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines
@@ -778,9 +788,16 @@ spec:
               rule: '!has(self.diffPolicy) || ((!has(self.diffPolicy.maxChangedFiles)
                 || self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines)
                 || self.diffPolicy.maxChangedLines <= 50000))'
+            - message: either systemPrompt or preset must be configured
+              rule: (has(self.systemPrompt) && size(self.systemPrompt) > 0) || (has(self.preset)
+                && size(self.preset) > 0)
           status:
             description: MaintenancePolicyStatus defines the observed state of a MaintenancePolicy.
             properties:
+              activePreset:
+                description: ActivePreset records the built-in PolicyPreset active
+                  on this policy, if any.
+                type: string
               activeRuns:
                 description: ActiveRuns counts currently running RemediationRun objects
                   for this policy.

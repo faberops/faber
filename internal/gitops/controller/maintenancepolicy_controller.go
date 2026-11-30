@@ -20,6 +20,7 @@ import (
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/governor"
 	"github.com/faberops/faber/internal/engine/schema"
+	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/gitops/trigger"
 )
 
@@ -33,6 +34,7 @@ type MaintenancePolicyReconciler struct {
 	Cron                    *trigger.CronScheduler
 	Webhook                 *trigger.WebhookHandler
 	K8sWatch                *trigger.K8sWatchManager
+	RBACChecker             RBACChecker
 	AllowCrossNamespaceRefs bool
 	Logger                  *slog.Logger
 }
@@ -106,16 +108,20 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	effective, valErr := r.validatePolicy(ctx, &policy, celEval)
 	if valErr == nil {
+		syncTarget := &policy
+		if effective != nil && effective.Policy != nil {
+			syncTarget = effective.Policy
+		}
 		if r.Cron != nil {
-			if err := r.Cron.SyncPolicy(&policy); err != nil {
+			if err := r.Cron.SyncPolicy(syncTarget); err != nil {
 				valErr = err
 			}
 		}
 		if r.Webhook != nil && valErr == nil {
-			r.Webhook.SyncPolicy(&policy)
+			r.Webhook.SyncPolicy(syncTarget)
 		}
 		if r.K8sWatch != nil && valErr == nil {
-			if err := r.K8sWatch.SyncPolicy(&policy); err != nil {
+			if err := r.K8sWatch.SyncPolicy(syncTarget); err != nil {
 				valErr = err
 			}
 		}
@@ -138,6 +144,7 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	policy.Status.ObservedGeneration = policy.Generation
 	policy.Status.ActiveRuns = activeRuns
+	policy.Status.ActivePreset = strings.TrimSpace(string(policy.Spec.Preset))
 	if lastRunTime != nil {
 		policy.Status.LastRunTime = lastRunTime
 	}
@@ -147,7 +154,8 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		policy.Status.ModelProfile = effective.Model.ProfileName
 	} else {
 		policy.Status.EffectiveModel = strings.TrimSpace(policy.Spec.Model.Primary)
-		if policy.Spec.Model.DisableVerifier {
+		isTier1 := policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.Enabled
+		if policy.Spec.Model.DisableVerifier || !isTier1 {
 			policy.Status.EffectiveVerifier = ""
 		} else {
 			policy.Status.EffectiveVerifier = strings.TrimSpace(policy.Spec.Model.Verifier)
@@ -159,8 +167,12 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		policy.Status.Ready = false
 		reason := "ValidationFailed"
 		var crossNSErr *crossNamespaceRefError
-		if errors.As(valErr, &crossNSErr) {
+		var rbacErr *missingRBACError
+		switch {
+		case errors.As(valErr, &crossNSErr):
 			reason = reasonCrossNamespaceRefDenied
+		case errors.As(valErr, &rbacErr):
+			reason = reasonMissingRBAC
 		}
 		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
@@ -195,18 +207,43 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	return ctrl.Result{}, nil
 }
 
-func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, celEval *trigger.CELEvaluator) (*EffectivePolicyConfig, error) {
-	if strings.TrimSpace(policy.Spec.RepositoryRef.Name) == "" {
-		return nil, errors.New("repositoryRef.name is required")
+func hasOpenPRRoute(routes []faberv1alpha1.RouteRule) bool {
+	for _, rt := range routes {
+		if rt.Action == faberv1alpha1.RouteActionOpenPR {
+			return true
+		}
 	}
-	var repo faberv1alpha1.GitOpsRepository
-	if err := r.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: policy.Spec.RepositoryRef.Name}, &repo); err != nil {
-		return nil, fmt.Errorf("referenced GitOpsRepository %s/%s: %w", policy.Namespace, policy.Spec.RepositoryRef.Name, err)
-	}
+	return false
+}
 
-	effective, err := ResolveEffectivePolicyConfig(ctx, r.Client, &repo, policy)
+func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, rawPolicy *faberv1alpha1.MaintenancePolicy, celEval *trigger.CELEvaluator) (*EffectivePolicyConfig, error) {
+	policy, err := presets.ExpandPolicy(rawPolicy)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(policy.Spec.SystemPrompt) == "" {
+		return nil, errors.New("either systemPrompt or preset must be configured")
+	}
+
+	var repo *faberv1alpha1.GitOpsRepository
+	if repoName := strings.TrimSpace(policy.Spec.RepositoryRef.Name); repoName != "" {
+		var loaded faberv1alpha1.GitOpsRepository
+		if err := r.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: repoName}, &loaded); err != nil {
+			return nil, fmt.Errorf("referenced GitOpsRepository %s/%s: %w", policy.Namespace, repoName, err)
+		}
+		repo = &loaded
+	}
+
+	effective, err := ResolveEffectivePolicyConfig(ctx, r.Client, repo, policy)
+	if err != nil {
+		return nil, err
+	}
+
+	if repo == nil {
+		sandboxEnabled := policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.Enabled
+		if sandboxEnabled || hasOpenPRRoute(effective.Routes) {
+			return effective, errors.New("repositoryRef.name is required when sandbox execution or OpenPR routes are enabled")
+		}
 	}
 
 	if err := validateHTTPURL(effective.Model.Endpoint.BaseURL); err != nil {
@@ -251,7 +288,7 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy
 		return effective, fmt.Errorf("policy.circuitOpenCooldown must be non-negative")
 	}
 	if policy.Spec.Tools.Sandbox != nil {
-		if err := validateSandboxTemplateNamespace(policy.Namespace, r.AllowCrossNamespaceRefs, &repo, policy); err != nil {
+		if err := validateSandboxTemplateNamespace(policy.Namespace, r.AllowCrossNamespaceRefs, repo, policy); err != nil {
 			return effective, err
 		}
 		for i, profile := range policy.Spec.Tools.Sandbox.ValidationProfiles {
@@ -344,6 +381,10 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy
 				return effective, fmt.Errorf("notifications[%d].secretRef: %w", i, err)
 			}
 		}
+	}
+
+	if err := checkEffectiveK8sRBAC(ctx, r.RBACChecker, effective.Tools.Kubernetes); err != nil {
+		return effective, err
 	}
 
 	return effective, nil

@@ -177,8 +177,8 @@ spec:
                     type: string
                   tokenSecretRef:
                     description: |-
-                      TokenSecretRef points to the Secret key holding the API token for gitlab,
-                      gitea, or forgejo.
+                      TokenSecretRef points to the Secret key holding the API token for github
+                      (optional fine-grained PAT quickstart mode), gitlab, gitea, or forgejo.
                     properties:
                       key:
                         description: Key within the Secret data map.

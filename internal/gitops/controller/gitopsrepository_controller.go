@@ -104,19 +104,25 @@ func (r *GitOpsRepositoryReconciler) validateRepository(ctx context.Context, rep
 
 	switch ef.Provider {
 	case faberv1alpha1.ForgeProviderGitHub:
-		if repo.Spec.GitHub == nil {
-			return errors.New("github configuration (spec.github) is required for provider github")
-		}
-		if repo.Spec.GitHub.AppID <= 0 || repo.Spec.GitHub.InstallationID <= 0 {
-			return errors.New("github appId and installationId must be positive")
-		}
 		if ef.BaseURL != "" {
 			if err := validateHTTPURL(ef.BaseURL); err != nil {
 				return fmt.Errorf("github apiBaseUrl: %w", err)
 			}
 		}
-		if err := checkSecretKey(ctx, r.Client, repo.Namespace, repo.Spec.GitHub.PrivateKeySecretRef); err != nil {
-			return fmt.Errorf("github privateKeySecretRef: %w", err)
+		switch {
+		case repo.Spec.GitHub != nil:
+			if repo.Spec.GitHub.AppID <= 0 || repo.Spec.GitHub.InstallationID <= 0 {
+				return errors.New("github appId and installationId must be positive")
+			}
+			if err := checkSecretKey(ctx, r.Client, repo.Namespace, repo.Spec.GitHub.PrivateKeySecretRef); err != nil {
+				return fmt.Errorf("github privateKeySecretRef: %w", err)
+			}
+		case ef.TokenSecretRef != nil:
+			if err := checkSecretKey(ctx, r.Client, repo.Namespace, *ef.TokenSecretRef); err != nil {
+				return fmt.Errorf("github tokenSecretRef: %w", err)
+			}
+		default:
+			return errors.New("github requires either spec.github (GitHub App) or spec.forge.tokenSecretRef")
 		}
 
 	case faberv1alpha1.ForgeProviderGitLab:

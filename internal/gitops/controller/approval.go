@@ -20,6 +20,7 @@ import (
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	gitopspolicy "github.com/faberops/faber/internal/gitops/policy"
+	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
@@ -153,11 +154,15 @@ func (r *RemediationRunReconciler) pauseForApproval(
 		return ctrl.Result{}, r.failRun(ctx, run, policy, runID, startedAt, fmt.Errorf("marshal approval checkpoint: %w", err))
 	}
 
+	repoName := ""
+	if repo != nil {
+		repoName = repo.Name
+	}
 	cp := &store.Checkpoint{
 		RunID:           runID,
 		PolicyNamespace: policy.Namespace,
 		PolicyName:      policy.Name,
-		RepoName:        repo.Name,
+		RepoName:        repoName,
 		CheckpointBlob:  blob,
 		Decision:        store.ApprovalDecisionPending,
 		ExpiresAt:       expiresAt,
@@ -497,14 +502,23 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 		slog.String("decided_by", cp.DecidedBy),
 	)
 
-	var policy faberv1alpha1.MaintenancePolicy
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
+	var rawPolicy faberv1alpha1.MaintenancePolicy
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &rawPolicy); err != nil {
 		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("load MaintenancePolicy %q on resume: %w", run.Spec.PolicyRef.Name, err))
 	}
+	expandedPolicy, err := presets.ExpandPolicy(&rawPolicy)
+	if err != nil {
+		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("expand MaintenancePolicy preset %q on resume: %w", rawPolicy.Spec.Preset, err))
+	}
+	policy := *expandedPolicy
 
-	var repo faberv1alpha1.GitOpsRepository
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: policy.Spec.RepositoryRef.Name}, &repo); err != nil {
-		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("load GitOpsRepository %q on resume: %w", policy.Spec.RepositoryRef.Name, err))
+	var repo *faberv1alpha1.GitOpsRepository
+	if repoName := strings.TrimSpace(policy.Spec.RepositoryRef.Name); repoName != "" {
+		var loaded faberv1alpha1.GitOpsRepository
+		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: repoName}, &loaded); err != nil {
+			return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("load GitOpsRepository %q on resume: %w", repoName, err))
+		}
+		repo = &loaded
 	}
 
 	appendStepAndPublish(ctx, r.Store, logger, policy.Name, &store.RunStep{
@@ -538,7 +552,7 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 		gateStart := time.Now()
 		evalRes := diffEval.Evaluate(gitopspolicy.EvalRequest{
 			PolicyName: policy.Name,
-			Repository: &repo,
+			Repository: repo,
 			Policy:     &policy,
 			Diff:       tier1Res.Diff,
 			Validation: tier1Res.Validation,
@@ -588,7 +602,7 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 		}
 	}
 
-	tier1Cfg := resolveTier1Config(&repo, &policy)
+	tier1Cfg := resolveTier1Config(repo, &policy)
 	routeExec := r.resolveRouteExecutor(tier1Cfg.enabled || payload.Tier == 1, logger)
 	pendingRules, err := selectPendingRoutes(r.CEL, &policy, payload.Output, payload.MatchedRouteNames)
 	if err != nil {
@@ -600,7 +614,7 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 		nowFn = time.Now
 	}
 
-	routeErr := routeExec.ExecuteRulesWithTier1(ctx, &repo, &policy, run, payload.Output, tier1Res, pendingRules)
+	routeErr := routeExec.ExecuteRulesWithTier1(ctx, repo, &policy, run, payload.Output, tier1Res, pendingRules)
 	finishedAt := nowFn().UTC()
 	finishedMeta := metav1.NewTime(finishedAt)
 	run.Status.FinishedAt = &finishedMeta

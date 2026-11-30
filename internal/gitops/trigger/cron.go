@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/observability"
 )
 
@@ -124,6 +125,11 @@ func (s *CronScheduler) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) erro
 	if policy == nil {
 		return nil
 	}
+	expanded, err := presets.ExpandPolicy(policy)
+	if err != nil {
+		return err
+	}
+	policy = expanded
 	key := policy.Namespace + "/" + policy.Name
 
 	s.mu.Lock()
@@ -223,10 +229,15 @@ func (s *CronScheduler) EntryCount(namespace, name string) int {
 // ConcurrencyPolicy (Forbid, Replace or Allow), and returns the created
 // RemediationRun and whether a run was created.
 func (s *CronScheduler) Fire(ctx context.Context, namespace, policyName, triggerName string, cronSpec faberv1alpha1.CronTrigger) (*faberv1alpha1.RemediationRun, bool, error) {
-	var policy faberv1alpha1.MaintenancePolicy
-	if err := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: policyName}, &policy); err != nil {
+	var rawPolicy faberv1alpha1.MaintenancePolicy
+	if err := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: policyName}, &rawPolicy); err != nil {
 		return nil, false, fmt.Errorf("trigger: load policy %s/%s for cron: %w", namespace, policyName, err)
 	}
+	expanded, err := presets.ExpandPolicy(&rawPolicy)
+	if err != nil {
+		return nil, false, fmt.Errorf("trigger: expand policy preset %s/%s for cron: %w", namespace, policyName, err)
+	}
+	policy := *expanded
 	if policy.Spec.Suspended {
 		return nil, false, nil
 	}
@@ -280,7 +291,7 @@ func (s *CronScheduler) Fire(ctx context.Context, namespace, policyName, trigger
 		return nil, false, err
 	}
 	if dedupeKey == "" {
-		dedupeKey = "cron:" + triggerName
+		dedupeKey = DefaultDedupeKey(policyName, inputMap)
 	}
 
 	rawInput, err := s.cel.EvalInput("", inputMap, nil)

@@ -28,6 +28,7 @@ import {
 } from './components/Icons';
 import { OverviewView } from './components/OverviewView';
 import { PoliciesView } from './components/PoliciesView';
+import { PolicyCatalogModal } from './components/PolicyCatalogModal';
 import { RepositoriesView } from './components/RepositoriesView';
 import { RunDetailView } from './components/RunDetailView';
 import { RunsExplorerView } from './components/RunsExplorerView';
@@ -123,6 +124,7 @@ export function App() {
     dryRun: true,
   });
   const [apiModalOpen, setApiModalOpen] = useState(false);
+  const [catalogModalOpen, setCatalogModalOpen] = useState(false);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeqRef = useRef(0);
@@ -832,6 +834,7 @@ export function App() {
                 onTriggerPolicy={(policyName, namespace, dryRun) =>
                   openTriggerModal({ policyName, namespace, dryRun })
                 }
+                onOpenCatalog={() => setCatalogModalOpen(true)}
                 onRefresh={() =>
                   void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0)
                 }
@@ -933,6 +936,12 @@ export function App() {
         open={apiModalOpen}
         policies={policies}
         onClose={() => setApiModalOpen(false)}
+        onCopied={handleCopied}
+      />
+
+      <PolicyCatalogModal
+        open={catalogModalOpen}
+        onClose={() => setCatalogModalOpen(false)}
         onCopied={handleCopied}
       />
 

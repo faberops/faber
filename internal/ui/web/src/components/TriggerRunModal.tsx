@@ -407,7 +407,7 @@ export function TriggerRunModal({
                     : selectedPolicy.spec.model?.verifier);
                 return (
                   <div className="meta meta-pairs mono">
-                    <span>repo {selectedPolicy.spec.repositoryRef.name}</span>
+                    <span>repo {selectedPolicy.spec.repositoryRef?.name || 'cluster-only'}</span>
                     <span>model {effModel}</span>
                     {effVerifier && <span>verifier {effVerifier}</span>}
                     {selectedPolicy.spec.suspended && (

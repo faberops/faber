@@ -12,6 +12,7 @@ export function PoliciesView({
   error,
   onFilterRunsByPolicy,
   onTriggerPolicy,
+  onOpenCatalog,
   onRefresh,
   onCopied,
 }: {
@@ -21,6 +22,7 @@ export function PoliciesView({
   error: string | null;
   onFilterRunsByPolicy: (policyName: string) => void;
   onTriggerPolicy: (policyName: string, namespace: string, dryRun: boolean) => void;
+  onOpenCatalog: () => void;
   onRefresh: () => void;
   onCopied: (label: string) => void;
 }) {
@@ -59,6 +61,9 @@ export function PoliciesView({
               ))}
             </select>
           )}
+          <button type="button" className="btn sm" onClick={onOpenCatalog}>
+            Policy catalog
+          </button>
           <button
             type="button"
             className="btn quiet sm"
@@ -92,9 +97,13 @@ export function PoliciesView({
                 ? `No MaintenancePolicy resources found in namespace ${nsFilter}.`
                 : 'No MaintenancePolicy resources found.'}
             </p>
-            {nsFilter && (
+            {nsFilter ? (
               <button type="button" className="btn quiet sm" onClick={() => setNsFilter('')}>
                 Show all namespaces
+              </button>
+            ) : (
+              <button type="button" className="btn primary sm" onClick={onOpenCatalog}>
+                Browse policy catalog
               </button>
             )}
           </div>
@@ -102,7 +111,6 @@ export function PoliciesView({
       ) : (
         <div className="stack-md">
           {visible.map((p) => {
-            const isTier1 = Boolean(p.spec.tools?.sandbox?.enabled);
             const effectivePrimary =
               p.effectiveModel?.primary ?? p.status.effectiveModel ?? p.spec.model?.primary ?? 'unset';
             const effectiveFallback = p.effectiveModel?.fallback ?? p.spec.model?.fallback;
@@ -116,6 +124,12 @@ export function PoliciesView({
             const toolProfileNames =
               p.effectiveTools?.profileNames ?? (p.spec.tools?.profileRefs ?? []).map((r) => r.name);
             const routes = p.effectiveRoutes ?? p.spec.routes ?? [];
+            const triggers = p.effectiveTriggers ?? p.spec.triggers ?? [];
+            const activePreset = p.status.activePreset ?? p.spec.preset;
+            const repoName = p.spec.repositoryRef?.name?.trim() || '';
+            const isTier1 =
+              Boolean(p.spec.tools?.sandbox?.enabled) ||
+              routes.some((r) => r.action === 'OpenPR');
             return (
               <article key={`${p.namespace}/${p.name}`} className="surface-panel stack-md">
                 <div className="spread">
@@ -125,6 +139,9 @@ export function PoliciesView({
                       <span className={`status ${p.status.ready ? 'status-pass' : 'status-wait'}`}>
                         {p.status.ready ? 'Ready' : 'Not ready'}
                       </span>
+                      {activePreset && (
+                        <span className="subtle-tag mono">preset {activePreset}</span>
+                      )}
                       {p.spec.suspended && <span className="subtle-tag">Suspended</span>}
                     </div>
                     <div className="meta meta-pairs">
@@ -177,7 +194,9 @@ export function PoliciesView({
                 <dl className="meta-rows">
                   <div className="meta-row">
                     <dt>Repository</dt>
-                    <dd className="mono">{p.spec.repositoryRef.name}</dd>
+                    <dd className="mono">
+                      {repoName || <span className="meta">None (cluster-only Tier 0)</span>}
+                    </dd>
                   </div>
 
                   <div className="meta-row">
@@ -199,11 +218,11 @@ export function PoliciesView({
                   <div className="meta-row">
                     <dt>Triggers</dt>
                     <dd>
-                      {!p.spec.triggers || p.spec.triggers.length === 0 ? (
+                      {triggers.length === 0 ? (
                         <span className="meta">Manual, sync API, or MCP only</span>
                       ) : (
                         <div className="stack-xs mono body-xs">
-                          {p.spec.triggers.map((t, i) => (
+                          {triggers.map((t, i) => (
                             <div key={t.name || i}>
                               {t.cron && (
                                 <span>
@@ -373,17 +392,24 @@ export function PoliciesView({
                 <details className="quiet-disclosure">
                   <summary>System prompt and schemas</summary>
                   <div className="disclosure-body stack-md">
-                    <div className="stack-xs">
-                      <div className="spread">
-                        <span className="eyebrow">System prompt</span>
-                        <CopyButton
-                          text={p.spec.systemPrompt}
-                          label="Copy prompt"
-                          onCopied={onCopied}
-                        />
+                    {p.spec.systemPrompt ? (
+                      <div className="stack-xs">
+                        <div className="spread">
+                          <span className="eyebrow">System prompt</span>
+                          <CopyButton
+                            text={p.spec.systemPrompt}
+                            label="Copy prompt"
+                            onCopied={onCopied}
+                          />
+                        </div>
+                        <pre className="code-block">{p.spec.systemPrompt}</pre>
                       </div>
-                      <pre className="code-block">{p.spec.systemPrompt}</pre>
-                    </div>
+                    ) : (
+                      <p className="meta">
+                        Inherits built-in prompt and schemas from preset{' '}
+                        <span className="mono">{activePreset}</span>.
+                      </p>
+                    )}
 
                     {p.spec.inputSchema !== undefined && (
                       <div className="stack-xs">

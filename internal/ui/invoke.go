@@ -22,6 +22,7 @@ import (
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/schema"
+	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
@@ -594,6 +595,9 @@ func (s *Server) startPolicyRun(
 	dedupeOverride string,
 	triggerSource string,
 ) (*TriggerRunResponse, int, string) {
+	if expanded, err := presets.ExpandPolicy(policy); err == nil && expanded != nil {
+		policy = expanded
+	}
 	inputBytes, err := normalizeInputJSON(rawInput)
 	if err != nil {
 		return nil, http.StatusBadRequest, err.Error()
@@ -610,19 +614,23 @@ func (s *Server) startPolicyRun(
 		inputBytes = []byte(`{}`)
 	}
 
+	inputMap := map[string]any{}
+	if len(inputBytes) > 0 {
+		if unmarshalErr := json.Unmarshal(inputBytes, &inputMap); unmarshalErr != nil {
+			inputMap = map[string]any{}
+		}
+	}
+
 	dedupeKey := strings.TrimSpace(dedupeOverride)
 	if dedupeKey == "" && strings.TrimSpace(policy.Spec.Policy.DedupeKey) != "" {
-		inputMap := map[string]any{}
-		if len(inputBytes) > 0 {
-			if unmarshalErr := json.Unmarshal(inputBytes, &inputMap); unmarshalErr != nil {
-				inputMap = map[string]any{}
-			}
-		}
 		evaluated, celErr := s.cel.EvalDedupeKey(policy.Spec.Policy.DedupeKey, inputMap)
 		if celErr != nil {
 			return nil, http.StatusBadRequest, fmt.Sprintf("evaluate dedupeKey CEL: %v", celErr)
 		}
 		dedupeKey = evaluated
+	}
+	if dedupeKey == "" {
+		dedupeKey = trigger.DefaultDedupeKey(policy.Name, inputMap)
 	}
 
 	runID := strings.TrimSpace(preassignedRunID)
@@ -818,6 +826,9 @@ func (s *Server) resolveEffectiveModelPrimary(ctx context.Context, policy *faber
 }
 
 func (s *Server) resolveEffectiveInvokeTimeout(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, requestedSeconds int) time.Duration {
+	if expanded, err := presets.ExpandPolicy(policy); err == nil && expanded != nil {
+		policy = expanded
+	}
 	if requestedSeconds > 0 {
 		return resolveInvokeTimeout(policy, requestedSeconds)
 	}

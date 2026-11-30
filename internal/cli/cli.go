@@ -18,11 +18,12 @@ const defaultSyncInvokeTimeout = 6 * time.Minute
 
 // Options configures a single CLI invocation.
 type Options struct {
-	Version    string
-	Stdout     io.Writer
-	Stderr     io.Writer
-	EnvLookup  func(string) (string, bool)
-	HTTPClient *http.Client
+	Version      string
+	Stdout       io.Writer
+	Stderr       io.Writer
+	EnvLookup    func(string) (string, bool)
+	HTTPClient   *http.Client
+	ClusterProbe func(context.Context) (*ClusterCapabilities, error)
 }
 
 type globalConfig struct {
@@ -94,6 +95,10 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runRepos(ctx, subArgs, &gcfg, opts)
 	case "audit":
 		return runAudit(ctx, subArgs, &gcfg, opts)
+	case "pack":
+		return runPack(ctx, subArgs, &gcfg, opts)
+	case "init":
+		return runInit(ctx, subArgs, &gcfg, opts)
 	default:
 		printRootUsage(opts.Stderr)
 		return fmt.Errorf("unknown subcommand %q", subcmd)
@@ -861,6 +866,8 @@ Commands:
   policies              List MaintenancePolicy resources
   repos                 List GitOpsRepository resources
   audit                 Export immutable governance audit logs
+  pack                  List, inspect, and render built-in policy presets
+  init                  Scaffold GitOps onboarding manifests and Helm install snippet
   help                  Show this usage summary
 `)
 }

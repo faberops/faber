@@ -39,6 +39,7 @@ import (
 	gitopscontext "github.com/faberops/faber/internal/gitops/context"
 	"github.com/faberops/faber/internal/gitops/forge"
 	gitopspolicy "github.com/faberops/faber/internal/gitops/policy"
+	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
@@ -155,18 +156,55 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, r.cancelRun(ctx, &run, run.Spec.PolicyRef.Name, preRunID, now, now, 0, int(run.Status.Tier), nil)
 	}
 
-	var policy faberv1alpha1.MaintenancePolicy
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
+	var rawPolicy faberv1alpha1.MaintenancePolicy
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &rawPolicy); err != nil {
 		return ctrl.Result{}, r.failRun(ctx, &run, nil, preRunID, now, fmt.Errorf("load MaintenancePolicy %q: %w", run.Spec.PolicyRef.Name, err))
 	}
+	expandedPolicy, err := presets.ExpandPolicy(&rawPolicy)
+	if err != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &rawPolicy, preRunID, now, fmt.Errorf("expand MaintenancePolicy preset %q: %w", rawPolicy.Spec.Preset, err))
+	}
+	policy := *expandedPolicy
 
-	var repo faberv1alpha1.GitOpsRepository
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: policy.Spec.RepositoryRef.Name}, &repo); err != nil {
-		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, fmt.Errorf("load GitOpsRepository %q: %w", policy.Spec.RepositoryRef.Name, err))
+	var repo *faberv1alpha1.GitOpsRepository
+	if repoName := strings.TrimSpace(policy.Spec.RepositoryRef.Name); repoName != "" {
+		var loaded faberv1alpha1.GitOpsRepository
+		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: repoName}, &loaded); err != nil {
+			return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, fmt.Errorf("load GitOpsRepository %q: %w", repoName, err))
+		}
+		repo = &loaded
+	}
+
+	// Derive smart default dedupeKey in memory if the RemediationRun omitted one.
+	effectiveDedupeKey := strings.TrimSpace(run.Spec.DedupeKey)
+	if effectiveDedupeKey == "" {
+		var inputMap map[string]any
+		if run.Spec.Input != nil && len(run.Spec.Input.Raw) > 0 {
+			if err := json.Unmarshal(run.Spec.Input.Raw, &inputMap); err != nil {
+				inputMap = nil
+			}
+		}
+		if expr := strings.TrimSpace(policy.Spec.Policy.DedupeKey); expr != "" {
+			celEval := r.CEL
+			if celEval == nil {
+				if created, err := trigger.NewCELEvaluator(); err == nil {
+					celEval = created
+				}
+			}
+			if celEval != nil {
+				if derived, derr := celEval.EvalDedupeKey(expr, inputMap); derr == nil && derived != "" {
+					effectiveDedupeKey = derived
+				}
+			}
+		}
+		if effectiveDedupeKey == "" {
+			effectiveDedupeKey = trigger.DefaultDedupeKey(policy.Name, inputMap)
+		}
+		run.Spec.DedupeKey = effectiveDedupeKey
 	}
 
 	// 0. Enforce same-namespace isolation for sandbox template references unless explicitly allowed.
-	if err := validateSandboxTemplateNamespace(run.Namespace, r.AllowCrossNamespaceRefs, &repo, &policy); err != nil {
+	if err := validateSandboxTemplateNamespace(run.Namespace, r.AllowCrossNamespaceRefs, repo, &policy); err != nil {
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, err)
 	}
 
@@ -218,7 +256,7 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 	// 1c. Skip automatic re-triggers when an open pull request already exists
 	//     for this policy and dedupe key so repeated watch retries do not push
 	//     duplicate commits while a human reviews the open PR.
-	if skipped, err := r.checkExistingOpenPR(ctx, &repo, &policy, &run, preRunID, now); err != nil {
+	if skipped, err := r.checkExistingOpenPR(ctx, repo, &policy, &run, preRunID, now); err != nil {
 		return ctrl.Result{}, err
 	} else if skipped {
 		return ctrl.Result{}, nil
@@ -232,9 +270,15 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 2a. Resolve effective ModelProfile, ToolProfiles, governor limits and default schema/routes.
-	effective, err := ResolveEffectivePolicyConfig(ctx, r.Client, &repo, &policy)
+	effective, err := ResolveEffectivePolicyConfig(ctx, r.Client, repo, &policy)
 	if err != nil {
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, fmt.Errorf("resolve effective policy configuration: %w", err))
+	}
+	if repo == nil {
+		sandboxEnabled := policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.Enabled
+		if sandboxEnabled || hasOpenPRRoute(effective.Routes) {
+			return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, errors.New("repositoryRef.name is required when sandbox execution or OpenPR routes are enabled"))
+		}
 	}
 
 	// 2b. Enforce global 24h USD spend cap and per-policy consecutive-failure
@@ -281,7 +325,7 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 
 	// 4. Transition to Running and create store record using the planned tier
 	//    consistently for status, store and faber_active_runs.
-	tier1Cfg := resolveTier1Config(&repo, &policy)
+	tier1Cfg := resolveTier1Config(repo, &policy)
 	plannedTier := 0
 	if tier1Cfg.enabled || r.SandboxProvider != nil {
 		plannedTier = 1
@@ -322,18 +366,25 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 	if err := r.updateRunStatus(ctx, &run); err != nil {
 		return ctrl.Result{}, err
 	}
+	if strings.TrimSpace(run.Spec.DedupeKey) == "" && effectiveDedupeKey != "" {
+		run.Spec.DedupeKey = effectiveDedupeKey
+	}
 
 	var inputRaw []byte
 	if run.Spec.Input != nil {
 		inputRaw = run.Spec.Input.Raw
 	}
 
+	repoName := ""
+	if repo != nil {
+		repoName = repo.Name
+	}
 	storeRun := &store.Run{
 		ID:            runID,
 		Namespace:     run.Namespace,
 		Name:          run.Name,
 		PolicyName:    policy.Name,
-		RepoName:      repo.Name,
+		RepoName:      repoName,
 		DedupeKey:     run.Spec.DedupeKey,
 		TriggerSource: run.Spec.TriggerSource,
 		Phase:         string(faberv1alpha1.RunPhaseRunning),
@@ -384,7 +435,7 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		}
 	}
 	assembled, err := asm.Assemble(execCtx, gitopscontext.AssembleRequest{
-		Repository: &repo,
+		Repository: repo,
 		Policy:     &policy,
 		Run:        &run,
 	})
@@ -414,7 +465,7 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		return int(stepCounter.Add(1))
 	}
 
-	sandboxProvider, err := r.resolveSandboxProvider(execCtx, &repo, &policy, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
+	sandboxProvider, err := r.resolveSandboxProvider(execCtx, repo, &policy, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
 	if err != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
@@ -618,7 +669,7 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		gateStart := time.Now()
 		evalRes := diffEval.Evaluate(gitopspolicy.EvalRequest{
 			PolicyName: policy.Name,
-			Repository: &repo,
+			Repository: repo,
 			Policy:     &policy,
 			Diff:       tier1Res.Diff,
 			Validation: tier1Res.Validation,
@@ -911,10 +962,10 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 	// checkpoint the validated post-sandbox state (sandbox is already closed and
 	// deleted when eng.Run returned) and pause in WaitingApproval.
 	if !run.Spec.DryRun && AnyRouteRequiresApproval(matchedRoutes) {
-		return r.pauseForApproval(ctx, &repo, &policy, &run, storeRun, runID, res.Output, tier1Res, matchedRoutes, now, nextSeq)
+		return r.pauseForApproval(ctx, repo, &policy, &run, storeRun, runID, res.Output, tier1Res, matchedRoutes, now, nextSeq)
 	}
 
-	if routeErr := routeExec.ExecuteRulesWithTier1(execCtx, &repo, &policy, &run, res.Output, tier1Res, matchedRoutes); routeErr != nil {
+	if routeErr := routeExec.ExecuteRulesWithTier1(execCtx, repo, &policy, &run, res.Output, tier1Res, matchedRoutes); routeErr != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), int(run.Status.Tier), storeRun)
 		}
@@ -930,7 +981,7 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
 		storeRun.Error = routeErr.Error()
 	} else {
-		r.cleanupStalePRIfNeeded(execCtx, &repo, &policy, &run, runID, res.Output, tier1Res, nextSeq, logger)
+		r.cleanupStalePRIfNeeded(execCtx, repo, &policy, &run, runID, res.Output, tier1Res, nextSeq, logger)
 		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionTrue,

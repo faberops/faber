@@ -1,0 +1,132 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	authorizationv1 "k8s.io/api/authorization/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+
+	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+)
+
+const reasonMissingRBAC = "MissingRBAC"
+
+// RBACChecker checks whether the controller ServiceAccount is authorized to
+// perform a verb on an (apiGroup, resource) tuple.
+type RBACChecker interface {
+	Check(ctx context.Context, group, resource, verb string) (bool, error)
+}
+
+type clientsetRBACChecker struct {
+	cs kubernetes.Interface
+}
+
+// NewClientsetRBACChecker constructs an RBACChecker backed by Kubernetes
+// authorization.k8s.io/v1 SelfSubjectAccessReview calls.
+func NewClientsetRBACChecker(cs kubernetes.Interface) RBACChecker {
+	if cs == nil {
+		return nil
+	}
+	return &clientsetRBACChecker{cs: cs}
+}
+
+func (c *clientsetRBACChecker) Check(ctx context.Context, group, resource, verb string) (bool, error) {
+	res := strings.TrimSpace(resource)
+	sub := ""
+	if idx := strings.IndexByte(res, '/'); idx >= 0 {
+		sub = res[idx+1:]
+		res = res[:idx]
+	}
+	review := &authorizationv1.SelfSubjectAccessReview{
+		Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+			ResourceAttributes: &authorizationv1.ResourceAttributes{
+				Group:       strings.TrimSpace(group),
+				Resource:    res,
+				Subresource: sub,
+				Verb:        strings.TrimSpace(verb),
+			},
+		},
+	}
+	resp, err := c.cs.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, review, metav1.CreateOptions{})
+	if err != nil {
+		return false, fmt.Errorf("selfsubjectaccessreview %s/%s (%s): %w", formatAPIGroup(group), resource, verb, err)
+	}
+	return resp.Status.Allowed, nil
+}
+
+type missingRBACError struct {
+	missing []string
+}
+
+func (e *missingRBACError) Error() string {
+	return fmt.Sprintf(
+		"controller ServiceAccount lacks required cluster RBAC for %s. Grant read-only access via Helm values.rbac.extraClusterRules",
+		strings.Join(e.missing, ", "),
+	)
+}
+
+func checkEffectiveK8sRBAC(ctx context.Context, checker RBACChecker, scopes []faberv1alpha1.K8sToolScope) error {
+	if checker == nil || len(scopes) == 0 {
+		return nil
+	}
+	type checkKey struct {
+		group    string
+		resource string
+		verb     string
+	}
+	seen := make(map[checkKey]struct{})
+	var missing []string
+
+	for _, sc := range scopes {
+		groups := sc.APIGroups
+		if len(groups) == 0 {
+			groups = []string{""}
+		}
+		verbs := sc.Verbs
+		if len(verbs) == 0 {
+			verbs = []faberv1alpha1.K8sReadVerb{faberv1alpha1.K8sReadVerbGet, faberv1alpha1.K8sReadVerbList}
+		}
+		for _, g := range groups {
+			normGroup := strings.TrimSpace(g)
+			for _, r := range sc.Resources {
+				normRes := strings.TrimSpace(r)
+				if normRes == "" {
+					continue
+				}
+				for _, v := range verbs {
+					normVerb := strings.TrimSpace(string(v))
+					if normVerb == "" {
+						continue
+					}
+					key := checkKey{group: normGroup, resource: normRes, verb: normVerb}
+					if _, dup := seen[key]; dup {
+						continue
+					}
+					seen[key] = struct{}{}
+
+					allowed, err := checker.Check(ctx, normGroup, normRes, normVerb)
+					if err != nil {
+						return fmt.Errorf("rbac pre-flight check failed for %s/%s (%s): %w", formatAPIGroup(normGroup), normRes, normVerb, err)
+					}
+					if !allowed {
+						missing = append(missing, fmt.Sprintf("%s/%s (%s)", formatAPIGroup(normGroup), normRes, normVerb))
+					}
+				}
+			}
+		}
+	}
+	if len(missing) > 0 {
+		return &missingRBACError{missing: missing}
+	}
+	return nil
+}
+
+func formatAPIGroup(group string) string {
+	if strings.TrimSpace(group) == "" {
+		return "core"
+	}
+	return strings.TrimSpace(group)
+}

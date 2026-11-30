@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/presets"
 )
 
 const openAPIDefaultServerURL = "https://faber.example.com"
@@ -234,6 +235,20 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 				},
 			},
 		},
+		"/api/v1/presets": map[string]any{
+			"get": map[string]any{
+				"operationId": "listPresets",
+				"summary":     "List curated built-in MaintenancePolicy presets with required RBAC and sample YAML",
+				"tags":        []string{"Policies", "Presets"},
+				"parameters": []map[string]any{
+					queryParam("namespace", "Optional target namespace for rendered sample YAML (defaults to faber)", "string"),
+					queryParam("repo", "Optional GitOpsRepository name for rendered Tier 1 sample YAML", "string"),
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Built-in policy presets", map[string]any{"$ref": "#/components/schemas/PresetListResponse"}),
+				},
+			},
+		},
 		"/api/v1/policies/{name}/runs": map[string]any{
 			"post": map[string]any{
 				"operationId": "triggerPolicyRun",
@@ -404,6 +419,9 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 }
 
 func buildPolicyInvokeOperation(pol *faberv1alpha1.MaintenancePolicy) map[string]any {
+	if expanded, err := presets.ExpandPolicy(pol); err == nil && expanded != nil {
+		pol = expanded
+	}
 	inputSchema := map[string]any{"type": "object"}
 	if pol.Spec.InputSchema != nil && len(bytes.TrimSpace(pol.Spec.InputSchema.Raw)) > 0 {
 		if parsed := parseOpenAPI31Schema(pol.Spec.InputSchema.Raw); parsed != nil {
@@ -456,10 +474,15 @@ func buildPolicyInvokeOperation(pol *faberv1alpha1.MaintenancePolicy) map[string
 		tierLabel = "Tier 1 sandbox"
 	}
 
+	repoDesc := "Cluster-only (no GitOpsRepository)"
+	if repoName := strings.TrimSpace(pol.Spec.RepositoryRef.Name); repoName != "" {
+		repoDesc = "Repository " + repoName
+	}
+
 	return map[string]any{
 		"operationId": "invokePolicy_" + sanitizeIdentifier(pol.Name),
 		"summary":     "Invoke MaintenancePolicy " + pol.Name + " synchronously",
-		"description": "Repository " + pol.Spec.RepositoryRef.Name + " in namespace " + pol.Namespace + " (" + tierLabel + ").",
+		"description": repoDesc + " in namespace " + pol.Namespace + " (" + tierLabel + ").",
 		"tags":        []string{"Policies", "Invoke"},
 		"requestBody": map[string]any{
 			"required": false,
@@ -559,6 +582,40 @@ func openAPIComponentSchemas() map[string]any {
 			"type": "object",
 			"properties": map[string]any{
 				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ToolProfileView"}},
+				"count": map[string]any{"type": "integer"},
+			},
+			"required": []string{"items", "count"},
+		},
+		"PresetRBACRule": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"apiGroups": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"resources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"verbs":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+			"required": []string{"apiGroups", "resources", "verbs"},
+		},
+		"PresetView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":               map[string]any{"type": "string"},
+				"title":              map[string]any{"type": "string"},
+				"description":        map[string]any{"type": "string"},
+				"tier":               map[string]any{"type": "integer"},
+				"category":           map[string]any{"type": "string"},
+				"rbacRules":          map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PresetRBACRule"}},
+				"helmRbacValues":     map[string]any{"type": "string"},
+				"sampleYaml":         map[string]any{"type": "string"},
+				"expandedYaml":       map[string]any{"type": "string"},
+				"triggers":           map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"validationProfiles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+			"required": []string{"name", "title", "description", "tier", "sampleYaml", "expandedYaml"},
+		},
+		"PresetListResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PresetView"}},
 				"count": map[string]any{"type": "integer"},
 			},
 			"required": []string{"items", "count"},

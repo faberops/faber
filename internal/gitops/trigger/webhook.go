@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -132,6 +133,9 @@ func (h *WebhookHandler) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) {
 	if policy == nil {
 		return
 	}
+	if expanded, err := presets.ExpandPolicy(policy); err == nil {
+		policy = expanded
+	}
 	key := policy.Namespace + "/" + policy.Name
 
 	h.mu.Lock()
@@ -201,11 +205,17 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var policy faberv1alpha1.MaintenancePolicy
-	if err := h.k8sClient.Get(r.Context(), types.NamespacedName{Namespace: route.namespace, Name: route.policyName}, &policy); err != nil {
+	var rawPolicy faberv1alpha1.MaintenancePolicy
+	if err := h.k8sClient.Get(r.Context(), types.NamespacedName{Namespace: route.namespace, Name: route.policyName}, &rawPolicy); err != nil {
 		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "policy not found"})
 		return
 	}
+	expanded, err := presets.ExpandPolicy(&rawPolicy)
+	if err != nil {
+		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		return
+	}
+	policy := *expanded
 	if policy.Spec.Suspended {
 		h.writeJSON(w, http.StatusConflict, map[string]string{"status": "suspended"})
 		return
@@ -278,6 +288,9 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
+	}
+	if dedupeKey == "" {
+		dedupeKey = DefaultDedupeKey(policy.Name, inputMap)
 	}
 
 	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent

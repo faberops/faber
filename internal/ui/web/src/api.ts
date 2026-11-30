@@ -6,6 +6,7 @@ import type {
   ListResponse,
   OverviewStats,
   PolicyView,
+  PresetView,
   RepositoryView,
   Run,
   RunDetailResponse,
@@ -132,6 +133,10 @@ export async function fetchArtifactText(
 export function fetchPolicies(namespace?: string, signal?: AbortSignal): Promise<ListResponse<PolicyView>> {
   const qs = namespace ? `?namespace=${encodeURIComponent(namespace)}` : '';
   return fetchJSON<ListResponse<PolicyView>>(`/api/v1/policies${qs}`, signal);
+}
+
+export function fetchPresets(signal?: AbortSignal): Promise<ListResponse<PresetView>> {
+  return fetchJSON<ListResponse<PresetView>>('/api/v1/presets', signal);
 }
 
 export function fetchRepositories(

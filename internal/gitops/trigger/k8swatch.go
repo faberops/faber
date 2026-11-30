@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -249,6 +250,11 @@ func (m *K8sWatchManager) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) er
 	if policy == nil {
 		return nil
 	}
+	expanded, err := presets.ExpandPolicy(policy)
+	if err != nil {
+		return err
+	}
+	policy = expanded
 	key := policy.Namespace + "/" + policy.Name
 
 	if policy.Spec.Suspended {
@@ -610,10 +616,15 @@ func (m *K8sWatchManager) createRunForEvent(
 	obj *unstructured.Unstructured,
 	eventMap map[string]any,
 ) error {
-	var policy faberv1alpha1.MaintenancePolicy
-	if err := m.k8sClient.Get(ctx, types.NamespacedName{Namespace: policyNamespace, Name: policyName}, &policy); err != nil {
+	var rawPolicy faberv1alpha1.MaintenancePolicy
+	if err := m.k8sClient.Get(ctx, types.NamespacedName{Namespace: policyNamespace, Name: policyName}, &rawPolicy); err != nil {
 		return fmt.Errorf("load policy %s/%s: %w", policyNamespace, policyName, err)
 	}
+	expanded, err := presets.ExpandPolicy(&rawPolicy)
+	if err != nil {
+		return fmt.Errorf("expand policy preset %s/%s: %w", policyNamespace, policyName, err)
+	}
+	policy := *expanded
 	if policy.Spec.Suspended {
 		return nil
 	}
@@ -633,7 +644,7 @@ func (m *K8sWatchManager) createRunForEvent(
 		return fmt.Errorf("eval dedupeKey cel: %w", err)
 	}
 	if dedupeKey == "" {
-		dedupeKey = fmt.Sprintf("k8s:%s:%s/%s", watchSpec.triggerName, obj.GetNamespace(), obj.GetName())
+		dedupeKey = defaultK8sWatchDedupeKey(policy.Name, watchSpec.kind, obj, inputMap)
 	}
 
 	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent
@@ -845,6 +856,31 @@ func asUnstructured(obj any) *unstructured.Unstructured {
 		return nil
 	}
 	return u
+}
+
+func defaultK8sWatchDedupeKey(policyName, watchKind string, obj *unstructured.Unstructured, inputMap map[string]any) string {
+	if kind := inputStringField(inputMap, "kind"); kind != "" {
+		if name := inputStringField(inputMap, "name"); name != "" {
+			if ns := inputStringField(inputMap, "namespace"); ns != "" {
+				return kind + "/" + ns + "/" + name
+			}
+			return kind + "/" + name
+		}
+	}
+	if obj != nil {
+		kind := strings.TrimSpace(obj.GetKind())
+		if kind == "" {
+			kind = strings.TrimSpace(watchKind)
+		}
+		name := strings.TrimSpace(obj.GetName())
+		if kind != "" && name != "" {
+			if ns := strings.TrimSpace(obj.GetNamespace()); ns != "" {
+				return kind + "/" + ns + "/" + name
+			}
+			return kind + "/" + name
+		}
+	}
+	return DefaultDedupeKey(policyName, inputMap)
 }
 
 func objectIdentity(u *unstructured.Unstructured) string {

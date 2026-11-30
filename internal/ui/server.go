@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
@@ -62,6 +63,7 @@ type PolicyView struct {
 	EffectiveLimits   *faberv1alpha1.RunLimits              `json:"effectiveLimits,omitempty"`
 	EffectiveTools    *faberv1alpha1.ResolvedTools          `json:"effectiveTools,omitempty"`
 	EffectiveRoutes   []faberv1alpha1.RouteRule             `json:"effectiveRoutes,omitempty"`
+	EffectiveTriggers []faberv1alpha1.TriggerSpec           `json:"effectiveTriggers,omitempty"`
 	Spec              faberv1alpha1.MaintenancePolicySpec   `json:"spec"`
 	Status            faberv1alpha1.MaintenancePolicyStatus `json:"status"`
 }
@@ -248,6 +250,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/runs/{id}/reject", s.handleRejectRun)
 	s.mux.HandleFunc("GET /api/v1/artifacts/{id}", s.handleGetArtifact)
 	s.mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
+	s.mux.HandleFunc("GET /api/v1/presets", s.handleListPresets)
 	s.mux.HandleFunc("POST /api/v1/policies/{name}/runs", s.handleTriggerPolicyRun)
 	s.mux.HandleFunc("GET /api/v1/repositories", s.handleListRepositories)
 	s.mux.HandleFunc("GET /api/v1/modelprofiles", s.handleListModelProfiles)
@@ -754,6 +757,10 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 	items := make([]PolicyView, 0, len(list.Items))
 	for i := range list.Items {
 		p := list.Items[i]
+		expanded, expErr := presets.ExpandPolicy(&p)
+		if expErr != nil || expanded == nil {
+			expanded = &p
+		}
 		view := PolicyView{
 			Name:              p.Name,
 			Namespace:         p.Namespace,
@@ -761,18 +768,21 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 			Spec:              p.Spec,
 			Status:            p.Status,
 		}
-		repo := reposByKey[p.Namespace+"/"+strings.TrimSpace(p.Spec.RepositoryRef.Name)]
+		var repo *faberv1alpha1.GitOpsRepository
+		if repoName := strings.TrimSpace(expanded.Spec.RepositoryRef.Name); repoName != "" {
+			repo = reposByKey[p.Namespace+"/"+repoName]
+		}
 		var mp *faberv1alpha1.ModelProfile
-		if mpName := faberv1alpha1.EffectiveModelProfileName(repo, &p); mpName != "" {
+		if mpName := faberv1alpha1.EffectiveModelProfileName(repo, expanded); mpName != "" {
 			mp = modelProfilesByKey[p.Namespace+"/"+mpName]
 		}
-		if resolvedModel, err := faberv1alpha1.ResolveModel(&p, mp); err == nil {
+		if resolvedModel, err := faberv1alpha1.ResolveModel(expanded, mp); err == nil {
 			view.EffectiveModel = &resolvedModel
 		}
-		resolvedLimits := faberv1alpha1.ResolveLimits(&p, mp)
+		resolvedLimits := faberv1alpha1.ResolveLimits(expanded, mp)
 		view.EffectiveLimits = &resolvedLimits
 
-		tpNames := faberv1alpha1.EffectiveToolProfileNames(repo, &p)
+		tpNames := faberv1alpha1.EffectiveToolProfileNames(repo, expanded)
 		tps := make([]*faberv1alpha1.ToolProfile, 0, len(tpNames))
 		allTPFound := true
 		for _, tpName := range tpNames {
@@ -784,12 +794,15 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 			tps = append(tps, tp)
 		}
 		if allTPFound {
-			if resolvedTools, err := faberv1alpha1.ResolveTools(tps, p.Spec.Tools); err == nil {
+			if resolvedTools, err := faberv1alpha1.ResolveTools(tps, expanded.Spec.Tools); err == nil {
 				view.EffectiveTools = &resolvedTools
 			}
 		}
-		_, effectiveRoutes := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(&p)
+		_, effectiveRoutes := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(expanded)
 		view.EffectiveRoutes = effectiveRoutes
+		if len(expanded.Spec.Triggers) > 0 {
+			view.EffectiveTriggers = append([]faberv1alpha1.TriggerSpec(nil), expanded.Spec.Triggers...)
+		}
 
 		items = append(items, view)
 	}
@@ -800,6 +813,20 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 		return items[i].Name < items[j].Name
 	})
 
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"count": len(items),
+	})
+}
+
+func (s *Server) handleListPresets(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "maintenancepolicies", ns, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
+	items := presets.Catalog(ns, repo)
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"items": items,
 		"count": len(items),

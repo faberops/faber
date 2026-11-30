@@ -346,19 +346,36 @@ func TestCRDCELValidationRules(t *testing.T) {
 		t.Errorf("expected non-Secret trigger to pass CEL validation")
 	}
 
-	// DiffPolicy bounds checks.
+	// DiffPolicy bounds checks and systemPrompt/preset requirement.
 	if !evalRules(policyRules, map[string]any{
-		"diffPolicy": map[string]any{"maxChangedFiles": int64(1000), "maxChangedLines": int64(50000)},
+		"systemPrompt": "Check cluster health",
+		"diffPolicy":   map[string]any{"maxChangedFiles": int64(1000), "maxChangedLines": int64(50000)},
 	}) {
 		t.Errorf("expected boundary diffPolicy (1000/50000) to pass CEL validation")
 	}
+	if !evalRules(policyRules, map[string]any{
+		"preset": "cert-and-secret-watch",
+	}) {
+		t.Errorf("expected preset-only MaintenancePolicy.spec to pass CEL validation")
+	}
+	if evalRules(policyRules, map[string]any{}) {
+		t.Errorf("expected MaintenancePolicy.spec with neither systemPrompt nor preset to fail CEL validation")
+	}
 	if evalRules(policyRules, map[string]any{
-		"diffPolicy": map[string]any{"maxChangedFiles": int64(1001), "maxChangedLines": int64(500)},
+		"systemPrompt": "",
+		"preset":       "",
+	}) {
+		t.Errorf("expected MaintenancePolicy.spec with empty systemPrompt and empty preset to fail CEL validation")
+	}
+	if evalRules(policyRules, map[string]any{
+		"systemPrompt": "Check cluster health",
+		"diffPolicy":   map[string]any{"maxChangedFiles": int64(1001), "maxChangedLines": int64(500)},
 	}) {
 		t.Errorf("expected diffPolicy.maxChangedFiles=1001 to fail CEL validation")
 	}
 	if evalRules(policyRules, map[string]any{
-		"diffPolicy": map[string]any{"maxChangedFiles": int64(10), "maxChangedLines": int64(50001)},
+		"systemPrompt": "Check cluster health",
+		"diffPolicy":   map[string]any{"maxChangedFiles": int64(10), "maxChangedLines": int64(50001)},
 	}) {
 		t.Errorf("expected diffPolicy.maxChangedLines=50001 to fail CEL validation")
 	}
@@ -474,8 +491,12 @@ func TestResolveModelAndLimitsPrecedence(t *testing.T) {
 		},
 	}
 
-	// 1. Minimal policy inherits repository defaultModelProfileRef and defaultLimits.
-	minimal := &MaintenancePolicy{}
+	// 1. Minimal Tier 1 policy inherits repository defaultModelProfileRef (including verifier) and defaultLimits.
+	minimal := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			Tools: ToolsConfig{Sandbox: &SandboxToolConfig{Enabled: true}},
+		},
+	}
 	if got := EffectiveModelProfileName(repo, minimal); got != "repo-default" {
 		t.Fatalf("EffectiveModelProfileName = %q, want repo-default", got)
 	}
@@ -491,7 +512,22 @@ func TestResolveModelAndLimitsPrecedence(t *testing.T) {
 		t.Fatalf("unexpected resolved minimal limits: %+v", rl)
 	}
 
+	// 1b. Tier 0 policies (sandbox nil or disabled) automatically skip verifier without disableVerifier: true.
+	for _, tier0Pol := range []*MaintenancePolicy{
+		{},
+		{Spec: MaintenancePolicySpec{Tools: ToolsConfig{Sandbox: &SandboxToolConfig{Enabled: false}}}},
+	} {
+		rmTier0, err := ResolveModel(tier0Pol, repoDefault)
+		if err != nil {
+			t.Fatalf("ResolveModel tier0: %v", err)
+		}
+		if rmTier0.Verifier != "" {
+			t.Fatalf("expected Tier 0 verifier auto-skipped, got %q", rmTier0.Verifier)
+		}
+	}
+
 	// 2. Policy profileRef overrides repo defaultModelProfileRef; inline fields override profileRef.
+	//    Explicit disableVerifier: true continues to suppress verifier on Tier 1 policies.
 	overridePol := &MaintenancePolicy{
 		Spec: MaintenancePolicySpec{
 			Model: ModelConfig{
@@ -502,6 +538,7 @@ func TestResolveModelAndLimitsPrecedence(t *testing.T) {
 			Limits: RunLimits{
 				MaxCostUSD: "0.08",
 			},
+			Tools: ToolsConfig{Sandbox: &SandboxToolConfig{Enabled: true}},
 		},
 	}
 	if got := EffectiveModelProfileName(repo, overridePol); got != "policy-pro" {

@@ -528,15 +528,56 @@ type NotificationTarget struct {
 	Events []NotificationEvent `json:"events,omitempty"`
 }
 
+// PolicyPreset selects a curated built-in MaintenancePolicy template expanded
+// before profile resolution, trigger sync, and execution.
+// +kubebuilder:validation:Enum=cert-and-secret-watch;flux-failure-fixer;argocd-sync-fixer;ops-hygiene;renovate-cochange-fixer
+type PolicyPreset string
+
+const (
+	// PolicyPresetCertAndSecretWatch runs a Tier 0 daily audit of ExternalSecrets and cert-manager Certificates.
+	PolicyPresetCertAndSecretWatch PolicyPreset = "cert-and-secret-watch"
+	// PolicyPresetFluxFailureFixer watches Flux Kustomization and HelmRelease Ready=False failures.
+	PolicyPresetFluxFailureFixer PolicyPreset = "flux-failure-fixer"
+	// PolicyPresetArgoCDSyncFixer watches Argo CD Application Degraded and Failed sync states.
+	PolicyPresetArgoCDSyncFixer PolicyPreset = "argocd-sync-fixer"
+	// PolicyPresetOpsHygiene runs a weekly Alertmanager silence hygiene audit.
+	PolicyPresetOpsHygiene PolicyPreset = "ops-hygiene"
+	// PolicyPresetRenovateCochangeFixer opens draft PRs for failing Renovate dependency updates.
+	PolicyPresetRenovateCochangeFixer PolicyPreset = "renovate-cochange-fixer"
+)
+
+// IsValid reports whether p is a supported PolicyPreset value.
+func (p PolicyPreset) IsValid() bool {
+	switch p {
+	case PolicyPresetCertAndSecretWatch,
+		PolicyPresetFluxFailureFixer,
+		PolicyPresetArgoCDSyncFixer,
+		PolicyPresetOpsHygiene,
+		PolicyPresetRenovateCochangeFixer:
+		return true
+	default:
+		return false
+	}
+}
+
 // MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 // +kubebuilder:validation:XValidation:rule="!has(self.diffPolicy) || ((!has(self.diffPolicy.maxChangedFiles) || self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines) || self.diffPolicy.maxChangedLines <= 50000))",message="diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines must be <= 50000"
+// +kubebuilder:validation:XValidation:rule="(has(self.systemPrompt) && size(self.systemPrompt) > 0) || (has(self.preset) && size(self.preset) > 0)",message="either systemPrompt or preset must be configured"
 type MaintenancePolicySpec struct {
+	// Preset selects a curated built-in MaintenancePolicy template whose defaults
+	// are merged beneath any explicit fields set on this spec.
+	// +optional
+	Preset PolicyPreset `json:"preset,omitempty"`
+
 	// Suspended pauses automatic triggers for this policy while keeping manual runs possible.
 	// +optional
 	Suspended bool `json:"suspended,omitempty"`
 
 	// RepositoryRef references the target GitOpsRepository in the same namespace.
-	RepositoryRef LocalObjectRef `json:"repositoryRef"`
+	// Optional for Tier 0 read-only policies (no sandbox and no OpenPR route) when
+	// model.profileRef or model.endpointRef is configured directly.
+	// +optional
+	RepositoryRef LocalObjectRef `json:"repositoryRef,omitempty,omitzero"`
 
 	// Model configures the LLM endpoint, primary/fallback/verifier models and generation limits.
 	// Optional when inherited via GitOpsRepository.spec.defaultModelProfileRef.
@@ -557,8 +598,9 @@ type MaintenancePolicySpec struct {
 	Limits RunLimits `json:"limits,omitempty"`
 
 	// SystemPrompt provides concise task instructions appended after the cached repository standards.
-	// +kubebuilder:validation:MinLength=1
-	SystemPrompt string `json:"systemPrompt"`
+	// Optional when spec.preset is set.
+	// +optional
+	SystemPrompt string `json:"systemPrompt,omitempty"`
 
 	// Tools configures MCP servers, scoped read-only Kubernetes tools and optional sandbox execution.
 	// +optional
@@ -614,6 +656,10 @@ type MaintenancePolicyStatus struct {
 	// ModelProfile is the name of the ModelProfile applied to this policy, if any.
 	// +optional
 	ModelProfile string `json:"modelProfile,omitempty"`
+
+	// ActivePreset records the built-in PolicyPreset active on this policy, if any.
+	// +optional
+	ActivePreset string `json:"activePreset,omitempty"`
 
 	// Conditions represent the latest available observations of the policy state.
 	// +optional
