@@ -112,14 +112,15 @@ func (e *RouteExecutor) Execute(
 	return e.ExecuteWithTier1(ctx, repo, policy, run, outputJSON, nil)
 }
 
-// EvaluateMatchingRoutes evaluates every rule in policy.Spec.Routes against
+// EvaluateMatchingRoutes evaluates every effective route rule for policy against
 // outputJSON and returns the ordered subset of rules whose CEL condition matched.
 func EvaluateMatchingRoutes(
 	celEval *trigger.CELEvaluator,
 	policy *faberv1alpha1.MaintenancePolicy,
 	outputJSON []byte,
 ) ([]faberv1alpha1.RouteRule, error) {
-	if policy == nil || len(policy.Spec.Routes) == 0 {
+	_, effectiveRoutes := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(policy)
+	if policy == nil || len(effectiveRoutes) == 0 {
 		return nil, nil
 	}
 	if celEval == nil {
@@ -136,7 +137,7 @@ func EvaluateMatchingRoutes(
 		}
 	}
 	var matched []faberv1alpha1.RouteRule
-	for _, rule := range policy.Spec.Routes {
+	for _, rule := range effectiveRoutes {
 		ok, err := celEval.EvalRouteWhen(rule.When, outputMap)
 		if err != nil {
 			return nil, fmt.Errorf("route %q cel evaluation: %w", rule.Name, err)

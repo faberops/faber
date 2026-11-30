@@ -140,7 +140,7 @@ func TestGlobalSpendCapCircuitBreaker(t *testing.T) {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "litellm", Key: "api-key"},
 				},
@@ -242,7 +242,7 @@ func TestPerPolicyConsecutiveFailureCircuitBreakerAndRecovery(t *testing.T) {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "litellm", Key: "api-key"},
 				},
@@ -301,7 +301,7 @@ func TestPerPolicyConsecutiveFailureCircuitBreakerAndRecovery(t *testing.T) {
 	var logBuf lockedBuffer
 	logger := observability.NewLogger(&logBuf, slog.LevelInfo)
 	metrics := observability.NewMetrics()
-	llmStub := &cbCountingLLMClient{resp: &llm.Response{Content: `{"summary":"ok"}`}}
+	llmStub := &cbCountingLLMClient{resp: &llm.Response{Content: `{"action":"noop","summary":"ok"}`}}
 
 	rec := &RemediationRunReconciler{
 		Client:  k8sClient,
@@ -557,7 +557,7 @@ func TestApprovalLifecycleEmitsInfoLogs(t *testing.T) {
 			Spec: faberv1alpha1.MaintenancePolicySpec{
 				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 				Model: faberv1alpha1.ModelConfig{
-					EndpointRef: faberv1alpha1.ModelEndpointConfig{
+					EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 						BaseURL:         "http://litellm.local",
 						APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "litellm", Key: "api-key"},
 					},
@@ -592,7 +592,7 @@ func TestApprovalLifecycleEmitsInfoLogs(t *testing.T) {
 		Scheme: newControllerScheme(t),
 		Store:  st,
 		LLMClientFactory: func(_ llm.ClientConfig) (llm.Client, error) {
-			return &stubLLMClient{resp: &llm.Response{Content: `{"action":"notify"}`}}, nil
+			return &stubLLMClient{resp: &llm.Response{Content: `{"action":"notify","summary":"needs approval"}`}}, nil
 		},
 		RouteExecutor: &RouteExecutor{
 			K8sClient: k8sClient,

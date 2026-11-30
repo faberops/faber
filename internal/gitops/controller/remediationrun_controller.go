@@ -222,9 +222,15 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, r.skipRun(ctx, &run, &policy, preRunID, now, "Cooldown", "skipped due to policy cooldown window")
 	}
 
+	// 2a. Resolve effective ModelProfile, ToolProfiles, governor limits and default schema/routes.
+	effective, err := ResolveEffectivePolicyConfig(ctx, r.Client, &repo, &policy)
+	if err != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, fmt.Errorf("resolve effective policy configuration: %w", err))
+	}
+
 	// 2b. Enforce global 24h USD spend cap and per-policy consecutive-failure
 	//     circuit breaker before calling any LLM or creating any sandbox.
-	tripped, releaseSpend, err := r.checkCircuitBreakers(ctx, &policy, &run, preRunID, now)
+	tripped, releaseSpend, err := r.checkCircuitBreakers(ctx, &policy, effective.Limits, &run, preRunID, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -325,7 +331,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Tier:          plannedTier,
 		DryRun:        run.Spec.DryRun,
 		InputJSON:     string(inputRaw),
-		ModelPrimary:  policy.Spec.Model.Primary,
+		ModelPrimary:  effective.Model.Primary,
 		StartedAt:     now,
 	}
 	if r.Store != nil {
@@ -353,7 +359,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// 5. Build LLM client, three-layer context and scoped tools.
-	llmClient, err := r.buildLLMClient(execCtx, &policy)
+	llmClient, err := r.buildLLMClient(execCtx, policy.Namespace, effective.Model.Endpoint)
 	if err != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
@@ -380,7 +386,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
 	}
 
-	tools, err := r.buildTools(execCtx, &policy)
+	tools, err := r.buildTools(execCtx, policy.Namespace, effective.Tools)
 	if err != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
@@ -388,13 +394,11 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
 	}
 
-	var inputSchema, outputSchema []byte
+	var inputSchema []byte
 	if policy.Spec.InputSchema != nil {
 		inputSchema = policy.Spec.InputSchema.Raw
 	}
-	if policy.Spec.OutputSchema != nil {
-		outputSchema = policy.Spec.OutputSchema.Raw
-	}
+	outputSchema := effective.OutputSchema
 
 	var stepCounter atomic.Int64
 	nextSeq := func() int {
@@ -465,7 +469,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return nil
 	}
 
-	limitsSpec := limitsSpecFromRunLimits(policy.Spec.Limits)
+	limitsSpec := limitsSpecFromRunLimits(effective.Limits)
 	govCfg, govErr := governor.ConfigFromLimits(limitsSpec)
 	if govErr != nil {
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, fmt.Errorf("build run governor: %w", govErr))
@@ -482,10 +486,10 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		RunID:              runID,
 		PolicyName:         policy.Name,
 		DedupeKey:          run.Spec.DedupeKey,
-		Model:              policy.Spec.Model.Primary,
-		FallbackModel:      policy.Spec.Model.Fallback,
-		MaxOutputTokens:    int(policy.Spec.Model.MaxOutputTokens),
-		ReasoningEffort:    policy.Spec.Model.ReasoningEffort,
+		Model:              effective.Model.Primary,
+		FallbackModel:      effective.Model.Fallback,
+		MaxOutputTokens:    int(effective.Model.MaxOutputTokens),
+		ReasoningEffort:    effective.Model.ReasoningEffort,
 		RepoStandards:      assembled.RepoStandards,
 		SystemPrompt:       assembled.SystemPrompt,
 		UserMessage:        assembled.UserMessage,
@@ -645,8 +649,8 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 
 		// Two-model independent verifier stage (Stage 4a): runs after hard diff gate
-		// passes whenever policy.Spec.Model.Verifier is configured.
-		if verifierModel := strings.TrimSpace(policy.Spec.Model.Verifier); verifierModel != "" {
+		// passes whenever an effective verifier model is configured.
+		if verifierModel := strings.TrimSpace(effective.Model.Verifier); verifierModel != "" {
 			if r.wasCancelled(ctx, execCtx, &run, runID) {
 				return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), int(run.Status.Tier), storeRun)
 			}
@@ -679,8 +683,8 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				PolicyName:       policy.Name,
 				DedupeKey:        run.Spec.DedupeKey,
 				Model:            verifierModel,
-				MaxOutputTokens:  int(policy.Spec.Model.MaxOutputTokens),
-				ReasoningEffort:  policy.Spec.Model.ReasoningEffort,
+				MaxOutputTokens:  int(effective.Model.MaxOutputTokens),
+				ReasoningEffort:  effective.Model.ReasoningEffort,
 				RepoStandards:    assembled.RepoStandards,
 				PolicyPrompt:     assembled.SystemPrompt,
 				InputJSON:        inputRaw,
@@ -1117,7 +1121,10 @@ func (r *RemediationRunReconciler) skipRun(
 			modelPrimary := ""
 			if policy != nil {
 				repoName = policy.Spec.RepositoryRef.Name
-				modelPrimary = policy.Spec.Model.Primary
+				modelPrimary = strings.TrimSpace(policy.Status.EffectiveModel)
+				if modelPrimary == "" {
+					modelPrimary = strings.TrimSpace(policy.Spec.Model.Primary)
+				}
 			}
 			skippedRun := &store.Run{
 				ID:            runID,
@@ -1152,9 +1159,8 @@ func (r *RemediationRunReconciler) skipRun(
 	return nil
 }
 
-func (r *RemediationRunReconciler) buildLLMClient(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) (llm.Client, error) {
-	ep := policy.Spec.Model.EndpointRef
-	apiKey, err := r.readSecretString(ctx, policy.Namespace, ep.APIKeySecretRef)
+func (r *RemediationRunReconciler) buildLLMClient(ctx context.Context, namespace string, ep faberv1alpha1.ModelEndpointConfig) (llm.Client, error) {
+	apiKey, err := r.readSecretString(ctx, namespace, ep.APIKeySecretRef)
 	if err != nil {
 		return nil, fmt.Errorf("read model API key: %w", err)
 	}
@@ -1170,13 +1176,13 @@ func (r *RemediationRunReconciler) buildLLMClient(ctx context.Context, policy *f
 	})
 }
 
-func (r *RemediationRunReconciler) buildTools(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) ([]runner.Tool, error) {
+func (r *RemediationRunReconciler) buildTools(ctx context.Context, namespace string, resolved faberv1alpha1.ResolvedTools) ([]runner.Tool, error) {
 	var tools []runner.Tool
 
-	for _, mcpCfg := range policy.Spec.Tools.MCP {
+	for _, mcpCfg := range resolved.MCP {
 		var bearer string
 		if mcpCfg.AuthSecretRef != nil {
-			tok, err := r.readSecretString(ctx, policy.Namespace, *mcpCfg.AuthSecretRef)
+			tok, err := r.readSecretString(ctx, namespace, *mcpCfg.AuthSecretRef)
 			if err != nil {
 				return nil, fmt.Errorf("read MCP %q auth secret: %w", mcpCfg.Name, err)
 			}
@@ -1199,9 +1205,9 @@ func (r *RemediationRunReconciler) buildTools(ctx context.Context, policy *faber
 		tools = append(tools, mcpTools...)
 	}
 
-	if len(policy.Spec.Tools.Kubernetes) > 0 {
+	if len(resolved.Kubernetes) > 0 {
 		tk, err := k8stool.NewToolkit(k8stool.Config{
-			Scopes:        k8sScopesFromCRD(policy.Spec.Tools.Kubernetes),
+			Scopes:        k8sScopesFromCRD(resolved.Kubernetes),
 			DynamicClient: r.DynamicClient,
 			Clientset:     r.Clientset,
 			LogFetcher:    r.LogFetcher,

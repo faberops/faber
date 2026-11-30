@@ -16,6 +16,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 )
@@ -144,6 +146,25 @@ func (r *GitOpsRepositoryReconciler) validateRepository(ctx context.Context, rep
 			return fmt.Errorf("context configMap %s/%s missing key %q", repo.Namespace, cmRef.Name, cmRef.Key)
 		}
 	}
+
+	if repo.Spec.DefaultModelProfileRef != nil && strings.TrimSpace(repo.Spec.DefaultModelProfileRef.Name) != "" {
+		mpName := strings.TrimSpace(repo.Spec.DefaultModelProfileRef.Name)
+		var mp faberv1alpha1.ModelProfile
+		if err := r.Get(ctx, types.NamespacedName{Namespace: repo.Namespace, Name: mpName}, &mp); err != nil {
+			return fmt.Errorf("defaultModelProfileRef %s/%s: %w", repo.Namespace, mpName, err)
+		}
+	}
+
+	for i, tpRef := range repo.Spec.DefaultToolProfileRefs {
+		tpName := strings.TrimSpace(tpRef.Name)
+		if tpName == "" {
+			return fmt.Errorf("defaultToolProfileRefs[%d].name is required", i)
+		}
+		var tp faberv1alpha1.ToolProfile
+		if err := r.Get(ctx, types.NamespacedName{Namespace: repo.Namespace, Name: tpName}, &tp); err != nil {
+			return fmt.Errorf("defaultToolProfileRefs[%d] %s/%s: %w", i, repo.Namespace, tpName, err)
+		}
+	}
 	return nil
 }
 
@@ -159,7 +180,44 @@ func validateHTTPURL(raw string) error {
 func (r *GitOpsRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&faberv1alpha1.GitOpsRepository{}).
+		Watches(&faberv1alpha1.ModelProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueueReposForModelProfile)).
+		Watches(&faberv1alpha1.ToolProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueueReposForToolProfile)).
 		Complete(r)
+}
+
+func (r *GitOpsRepositoryReconciler) enqueueReposForModelProfile(ctx context.Context, obj client.Object) []reconcile.Request {
+	mpName := obj.GetName()
+	var list faberv1alpha1.GitOpsRepositoryList
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		repo := &list.Items[i]
+		if repo.Spec.DefaultModelProfileRef != nil && strings.TrimSpace(repo.Spec.DefaultModelProfileRef.Name) == mpName {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: repo.Namespace, Name: repo.Name}})
+		}
+	}
+	return reqs
+}
+
+func (r *GitOpsRepositoryReconciler) enqueueReposForToolProfile(ctx context.Context, obj client.Object) []reconcile.Request {
+	tpName := obj.GetName()
+	var list faberv1alpha1.GitOpsRepositoryList
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		repo := &list.Items[i]
+		for _, ref := range repo.Spec.DefaultToolProfileRefs {
+			if strings.TrimSpace(ref.Name) == tpName {
+				reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: repo.Namespace, Name: repo.Name}})
+				break
+			}
+		}
+	}
+	return reqs
 }
 
 func checkSecretKey(ctx context.Context, c client.Reader, namespace string, ref faberv1alpha1.SecretKeyRef) error {

@@ -101,7 +101,7 @@ func TestWaitingApprovalPauseTriggersNotifierWithDeepLink(t *testing.T) {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local/v1",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "litellm", Key: "apiKey"},
 				},
@@ -206,7 +206,7 @@ func TestWaitingApprovalPauseTriggersNotifierWithDeepLink(t *testing.T) {
 		SandboxProvider: sbProv,
 		LLMClientFactory: func(_ llm.ClientConfig) (llm.Client, error) {
 			return &approvalTestLLM{
-				content: `{"action":"open_pr","rootCause":"stale kustomization path"}`,
+				content: `{"action":"open_pr","summary":"Updated stale kustomization path","rootCause":"stale kustomization path"}`,
 			}, nil
 		},
 		Now: func() time.Time { return now },
@@ -294,7 +294,7 @@ func TestCircuitBreakerTripsTriggerNotifierRateLimited(t *testing.T) {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "litellm", Key: "api-key"},
 				},
@@ -456,7 +456,7 @@ func TestRouteActionNotifyDispatchesToNamedNotificationTarget(t *testing.T) {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local/v1",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "litellm", Key: "apiKey"},
 				},
@@ -588,7 +588,7 @@ func TestMaintenancePolicyValidationNotifications(t *testing.T) {
 			Spec: faberv1alpha1.MaintenancePolicySpec{
 				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 				Model: faberv1alpha1.ModelConfig{
-					EndpointRef: faberv1alpha1.ModelEndpointConfig{
+					EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 						BaseURL:         "http://litellm.local",
 						APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "litellm", Key: "apiKey"},
 					},

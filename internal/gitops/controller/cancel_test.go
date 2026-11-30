@@ -147,7 +147,7 @@ func TestInteractiveTriggerSkipsSettleAndReusesRunID(t *testing.T) {
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
 				Primary: "deepseek-v4.1-flash",
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm/v1",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-llm", Key: "apiKey"},
 				},
@@ -189,7 +189,7 @@ func TestInteractiveTriggerSkipsSettleAndReusesRunID(t *testing.T) {
 			return &stubLLMClient{
 				resp: &llm.Response{
 					Model:        "deepseek-v4.1-flash",
-					Content:      `{"status":"ok"}`,
+					Content:      `{"action":"noop","summary":"ok"}`,
 					FinishReason: "stop",
 				},
 			}, nil
@@ -254,7 +254,7 @@ func TestRemediationRunCancellationPendingSettlingAndMidRunning(t *testing.T) {
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
 				Primary: "deepseek-v4.1-flash",
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm/v1",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-llm", Key: "apiKey"},
 				},

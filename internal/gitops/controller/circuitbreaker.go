@@ -31,6 +31,7 @@ const (
 func (r *RemediationRunReconciler) checkCircuitBreakers(
 	ctx context.Context,
 	policy *faberv1alpha1.MaintenancePolicy,
+	limits faberv1alpha1.RunLimits,
 	run *faberv1alpha1.RemediationRun,
 	runID string,
 	now time.Time,
@@ -41,7 +42,7 @@ func (r *RemediationRunReconciler) checkCircuitBreakers(
 	}
 	logger := r.logger()
 
-	reserveUSD := effectiveRunReserveCostUSD(policy)
+	reserveUSD := effectiveRunReserveCostUSD(limits)
 	needSpendCap := r.GlobalMaxCostUSD24h > 0 || (r.NamespaceMaxCostUSD24h > 0 && run.Namespace != "")
 	releaseSpend := noop
 
@@ -326,11 +327,8 @@ func (r *RemediationRunReconciler) checkCircuitBreakers(
 	return false, releaseSpend, nil
 }
 
-func effectiveRunReserveCostUSD(policy *faberv1alpha1.MaintenancePolicy) float64 {
-	if policy == nil {
-		return 0
-	}
-	raw := strings.TrimSpace(policy.Spec.Limits.MaxCostUSD)
+func effectiveRunReserveCostUSD(limits faberv1alpha1.RunLimits) float64 {
+	raw := strings.TrimSpace(limits.MaxCostUSD)
 	if raw == "" {
 		return 0
 	}

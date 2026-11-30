@@ -71,7 +71,7 @@ func newPostSettleTestPolicy() *faberv1alpha1.MaintenancePolicy {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "litellm", Key: "api-key"},
 				},
@@ -526,7 +526,7 @@ func TestControllersRejectInvalidValidatorProfiles(t *testing.T) {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "good-repo"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "creds", Key: "key"},
 				},

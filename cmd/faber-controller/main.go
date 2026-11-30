@@ -250,6 +250,22 @@ func run(args []string) error {
 		return fmt.Errorf("create API server: %w", err)
 	}
 
+	if err := (&controller.ModelProfileReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Logger: logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup ModelProfile controller: %w", err)
+	}
+
+	if err := (&controller.ToolProfileReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Logger: logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup ToolProfile controller: %w", err)
+	}
+
 	if err := (&controller.GitOpsRepositoryReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),

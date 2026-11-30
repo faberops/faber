@@ -315,7 +315,7 @@ func TestMaxConcurrentParallelismAndStrictSlotSerialization(t *testing.T) {
 	}
 	modelCfg := faberv1alpha1.ModelConfig{
 		Primary: "test-model",
-		EndpointRef: faberv1alpha1.ModelEndpointConfig{
+		EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 			BaseURL:         "http://litellm.local/v1",
 			Protocol:        faberv1alpha1.ModelProtocolOpenAI,
 			APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "llm-key", Key: "apiKey"},
@@ -549,7 +549,7 @@ func TestHAParityStandbyWebhookSyncCrossReplicaCancelAndSpendReservation(t *test
 			SystemPrompt:  "check",
 			Model: faberv1alpha1.ModelConfig{
 				Primary: "test-model",
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local/v1",
 					Protocol:        faberv1alpha1.ModelProtocolOpenAI,
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "llm-key", Key: "apiKey"},

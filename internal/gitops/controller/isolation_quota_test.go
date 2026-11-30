@@ -46,7 +46,7 @@ func TestCrossNamespaceSandboxTemplateRefIsolation(t *testing.T) {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "team-a-repo"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "litellm", Key: "api-key"},
 				},
@@ -100,7 +100,7 @@ func TestCrossNamespaceSandboxTemplateRefIsolation(t *testing.T) {
 	}
 
 	// 2. RemediationRunReconciler also denies execution with zero LLM/sandbox calls.
-	llmStub := &cbCountingLLMClient{resp: &llm.Response{Content: `{"ok":true}`}}
+	llmStub := &cbCountingLLMClient{resp: &llm.Response{Content: `{"action":"noop","summary":"ok"}`}}
 	sbProv := &failingSandboxProvider{}
 	runRec := &RemediationRunReconciler{
 		Client:                  k8sClient,
@@ -180,7 +180,7 @@ func TestNamespaceCostQuotaCircuitBreakerAndAudit(t *testing.T) {
 				Spec: faberv1alpha1.MaintenancePolicySpec{
 					RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "repo"},
 					Model: faberv1alpha1.ModelConfig{
-						EndpointRef: faberv1alpha1.ModelEndpointConfig{
+						EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 							BaseURL:         "http://litellm.local",
 							APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "litellm", Key: "api-key"},
 						},
@@ -219,7 +219,7 @@ func TestNamespaceCostQuotaCircuitBreakerAndAudit(t *testing.T) {
 	}
 
 	metrics := observability.NewMetrics()
-	llmStub := &cbCountingLLMClient{resp: &llm.Response{Content: `{"ok":true}`}}
+	llmStub := &cbCountingLLMClient{resp: &llm.Response{Content: `{"action":"noop","summary":"ok"}`}}
 	rec := &RemediationRunReconciler{
 		Client:                 k8sClient,
 		Scheme:                 scheme,

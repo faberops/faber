@@ -165,7 +165,7 @@ func TestGitOpsRepositoryAndPolicyReconcilers(t *testing.T) {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local",
 					Protocol:        faberv1alpha1.ModelProtocolOpenAI,
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-llm", Key: "apiKey"},
@@ -321,7 +321,7 @@ func TestRemediationRunSettleConcurrencyRoutesAndEtcdCap(t *testing.T) {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local",
 					Protocol:        faberv1alpha1.ModelProtocolOpenAI,
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-llm", Key: "apiKey"},
@@ -333,6 +333,9 @@ func TestRemediationRunSettleConcurrencyRoutesAndEtcdCap(t *testing.T) {
 				MaxConcurrent: 1,
 			},
 			SystemPrompt: "Audit.",
+			OutputSchema: &apiextensionsv1.JSON{
+				Raw: []byte(`{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"suggestedRule":{"type":"string"}}}`),
+			},
 			Routes: []faberv1alpha1.RouteRule{
 				{Name: "notify", When: `output.action == "escalate"`, Action: faberv1alpha1.RouteActionNotify, Target: "slack"},
 				{Name: "emit", When: `output.action == "escalate"`, Action: faberv1alpha1.RouteActionEmitCloudEvent, Target: "bus"},
@@ -592,7 +595,7 @@ func TestRemediationRunVerifierApprovedAndRejected(t *testing.T) {
 				Spec: faberv1alpha1.MaintenancePolicySpec{
 					RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 					Model: faberv1alpha1.ModelConfig{
-						EndpointRef: faberv1alpha1.ModelEndpointConfig{
+						EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 							BaseURL:         "http://litellm.local",
 							Protocol:        faberv1alpha1.ModelProtocolOpenAI,
 							APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-llm", Key: "apiKey"},
@@ -601,6 +604,9 @@ func TestRemediationRunVerifierApprovedAndRejected(t *testing.T) {
 						Verifier: "deepseek-v4-pro",
 					},
 					SystemPrompt: "Clean expired silences.",
+					Tools: faberv1alpha1.ToolsConfig{
+						Sandbox: &faberv1alpha1.SandboxToolConfig{Enabled: true},
+					},
 					DiffPolicy: &faberv1alpha1.DiffPolicyConfig{
 						AllowPaths: []string{"kubernetes/apps/**"},
 					},

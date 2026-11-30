@@ -163,7 +163,7 @@ func TestStalePRAutoCleanupOnNoopAndDryRunProtection(t *testing.T) {
 				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 				Model: faberv1alpha1.ModelConfig{
 					Primary: "deepseek",
-					EndpointRef: faberv1alpha1.ModelEndpointConfig{
+					EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 						BaseURL:         "http://litellm",
 						APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-llm", Key: "apiKey"},
 					},

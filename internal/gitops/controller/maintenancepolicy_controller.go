@@ -14,6 +14,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
 	"github.com/janpuc/faber/internal/engine/governor"
@@ -102,7 +104,7 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 	}
 
-	valErr := r.validatePolicy(ctx, &policy, celEval)
+	effective, valErr := r.validatePolicy(ctx, &policy, celEval)
 	if valErr == nil {
 		if r.Cron != nil {
 			if err := r.Cron.SyncPolicy(&policy); err != nil {
@@ -138,6 +140,19 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	policy.Status.ActiveRuns = activeRuns
 	if lastRunTime != nil {
 		policy.Status.LastRunTime = lastRunTime
+	}
+	if effective != nil {
+		policy.Status.EffectiveModel = effective.Model.Primary
+		policy.Status.EffectiveVerifier = effective.Model.Verifier
+		policy.Status.ModelProfile = effective.Model.ProfileName
+	} else {
+		policy.Status.EffectiveModel = strings.TrimSpace(policy.Spec.Model.Primary)
+		if policy.Spec.Model.DisableVerifier {
+			policy.Status.EffectiveVerifier = ""
+		} else {
+			policy.Status.EffectiveVerifier = strings.TrimSpace(policy.Spec.Model.Verifier)
+		}
+		policy.Status.ModelProfile = ""
 	}
 
 	if valErr != nil {
@@ -177,53 +192,68 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	return ctrl.Result{}, nil
 }
 
-func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, celEval *trigger.CELEvaluator) error {
+func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, celEval *trigger.CELEvaluator) (*EffectivePolicyConfig, error) {
 	if strings.TrimSpace(policy.Spec.RepositoryRef.Name) == "" {
-		return errors.New("repositoryRef.name is required")
+		return nil, errors.New("repositoryRef.name is required")
 	}
 	var repo faberv1alpha1.GitOpsRepository
 	if err := r.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: policy.Spec.RepositoryRef.Name}, &repo); err != nil {
-		return fmt.Errorf("referenced GitOpsRepository %s/%s: %w", policy.Namespace, policy.Spec.RepositoryRef.Name, err)
+		return nil, fmt.Errorf("referenced GitOpsRepository %s/%s: %w", policy.Namespace, policy.Spec.RepositoryRef.Name, err)
 	}
 
-	if err := checkSecretKey(ctx, r.Client, policy.Namespace, policy.Spec.Model.EndpointRef.APIKeySecretRef); err != nil {
-		return fmt.Errorf("model apiKeySecretRef: %w", err)
+	effective, err := ResolveEffectivePolicyConfig(ctx, r.Client, &repo, policy)
+	if err != nil {
+		return nil, err
 	}
 
-	if _, err := governor.ConfigFromLimits(limitsSpecFromRunLimits(policy.Spec.Limits)); err != nil {
-		return err
+	if err := validateHTTPURL(effective.Model.Endpoint.BaseURL); err != nil {
+		return effective, fmt.Errorf("model endpoint baseUrl: %w", err)
+	}
+	if err := validateModelProtocol(effective.Model.Endpoint.Protocol); err != nil {
+		return effective, fmt.Errorf("model endpoint protocol: %w", err)
+	}
+	if err := checkSecretKey(ctx, r.Client, policy.Namespace, effective.Model.Endpoint.APIKeySecretRef); err != nil {
+		return effective, fmt.Errorf("model apiKeySecretRef: %w", err)
+	}
+
+	if err := validateMCPServers(ctx, r.Client, policy.Namespace, effective.Tools.MCP); err != nil {
+		return effective, fmt.Errorf("tools: %w", err)
+	}
+
+	if _, err := governor.ConfigFromLimits(limitsSpecFromRunLimits(effective.Limits)); err != nil {
+		return effective, err
 	}
 
 	if policy.Spec.InputSchema != nil && len(policy.Spec.InputSchema.Raw) > 0 {
 		if _, err := schema.Compile(policy.Spec.InputSchema.Raw); err != nil {
-			return fmt.Errorf("inputSchema: %w", err)
+			return effective, fmt.Errorf("inputSchema: %w", err)
 		}
 	}
-	if policy.Spec.OutputSchema != nil && len(policy.Spec.OutputSchema.Raw) > 0 {
-		if _, err := schema.Compile(policy.Spec.OutputSchema.Raw); err != nil {
-			return fmt.Errorf("outputSchema: %w", err)
+	if len(effective.OutputSchema) > 0 {
+		if _, err := schema.Compile(effective.OutputSchema); err != nil {
+			return effective, fmt.Errorf("outputSchema: %w", err)
 		}
 	}
 
 	if err := celEval.ValidateDedupeKey(policy.Spec.Policy.DedupeKey); err != nil {
-		return fmt.Errorf("policy.dedupeKey: %w", err)
+		return effective, fmt.Errorf("policy.dedupeKey: %w", err)
 	}
 	if policy.Spec.Policy.MaxQueuedRuns < 0 {
-		return fmt.Errorf("policy.maxQueuedRuns must be non-negative")
+		return effective, fmt.Errorf("policy.maxQueuedRuns must be non-negative")
 	}
 	if policy.Spec.Policy.MaxConsecutiveFailures < 0 {
-		return fmt.Errorf("policy.maxConsecutiveFailures must be non-negative")
+		return effective, fmt.Errorf("policy.maxConsecutiveFailures must be non-negative")
 	}
 	if policy.Spec.Policy.CircuitOpenCooldown != nil && policy.Spec.Policy.CircuitOpenCooldown.Duration < 0 {
-		return fmt.Errorf("policy.circuitOpenCooldown must be non-negative")
+		return effective, fmt.Errorf("policy.circuitOpenCooldown must be non-negative")
 	}
 	if policy.Spec.Tools.Sandbox != nil {
 		if err := validateSandboxTemplateNamespace(policy.Namespace, r.AllowCrossNamespaceRefs, &repo, policy); err != nil {
-			return err
+			return effective, err
 		}
 		for i, profile := range policy.Spec.Tools.Sandbox.ValidationProfiles {
 			if !profile.IsValid() {
-				return fmt.Errorf("tools.sandbox.validationProfiles[%d] %q is unsupported", i, profile)
+				return effective, fmt.Errorf("tools.sandbox.validationProfiles[%d] %q is unsupported", i, profile)
 			}
 		}
 	}
@@ -231,22 +261,22 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy
 	for i, trig := range policy.Spec.Triggers {
 		if trig.Cron != nil {
 			if _, err := trigger.ParseCronSchedule(trig.Cron.Schedule, trig.Cron.TimeZone); err != nil {
-				return fmt.Errorf("triggers[%d].cron: %w", i, err)
+				return effective, fmt.Errorf("triggers[%d].cron: %w", i, err)
 			}
 		}
 		if trig.Webhook != nil {
 			if strings.TrimSpace(trig.Webhook.Path) == "" {
-				return fmt.Errorf("triggers[%d].webhook.path is required", i)
+				return effective, fmt.Errorf("triggers[%d].webhook.path is required", i)
 			}
 			if err := celEval.ValidateMatch(trig.Webhook.Match); err != nil {
-				return fmt.Errorf("triggers[%d].webhook.match: %w", i, err)
+				return effective, fmt.Errorf("triggers[%d].webhook.match: %w", i, err)
 			}
 			if err := celEval.ValidateInput(trig.Webhook.Input); err != nil {
-				return fmt.Errorf("triggers[%d].webhook.input: %w", i, err)
+				return effective, fmt.Errorf("triggers[%d].webhook.input: %w", i, err)
 			}
 			if trig.Webhook.AuthSecretRef != nil {
 				if err := checkSecretKey(ctx, r.Client, policy.Namespace, *trig.Webhook.AuthSecretRef); err != nil {
-					return fmt.Errorf("triggers[%d].webhook.authSecretRef: %w", i, err)
+					return effective, fmt.Errorf("triggers[%d].webhook.authSecretRef: %w", i, err)
 				}
 			}
 		}
@@ -256,17 +286,17 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy
 				mapper = r.K8sWatch.RESTMapper()
 			}
 			if err := trigger.ValidateKubernetesTrigger(trig.Kubernetes, mapper, celEval); err != nil {
-				return fmt.Errorf("triggers[%d].kubernetes: %w", i, err)
+				return effective, fmt.Errorf("triggers[%d].kubernetes: %w", i, err)
 			}
 		}
 	}
 
-	for i, route := range policy.Spec.Routes {
+	for i, route := range effective.Routes {
 		if err := celEval.ValidateRouteWhen(route.When); err != nil {
-			return fmt.Errorf("routes[%d].when: %w", i, err)
+			return effective, fmt.Errorf("routes[%d].when: %w", i, err)
 		}
 		if route.MaxDepth > MaxTriggerPolicyDepth {
-			return fmt.Errorf("routes[%d].maxDepth %d exceeds maximum allowed depth %d", i, route.MaxDepth, MaxTriggerPolicyDepth)
+			return effective, fmt.Errorf("routes[%d].maxDepth %d exceeds maximum allowed depth %d", i, route.MaxDepth, MaxTriggerPolicyDepth)
 		}
 	}
 
@@ -274,46 +304,46 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, policy
 	for i, target := range policy.Spec.Notifications {
 		name := strings.TrimSpace(target.Name)
 		if name == "" {
-			return fmt.Errorf("notifications[%d].name is required", i)
+			return effective, fmt.Errorf("notifications[%d].name is required", i)
 		}
 		if _, dup := seenNotifiers[name]; dup {
-			return fmt.Errorf("notifications[%d].name %q is duplicated", i, name)
+			return effective, fmt.Errorf("notifications[%d].name %q is duplicated", i, name)
 		}
 		seenNotifiers[name] = struct{}{}
 
 		switch target.Type {
 		case faberv1alpha1.NotificationTargetWebhook:
 			if strings.TrimSpace(target.URL) == "" {
-				return fmt.Errorf("notifications[%d].url is required for webhook target", i)
+				return effective, fmt.Errorf("notifications[%d].url is required for webhook target", i)
 			}
 		case faberv1alpha1.NotificationTargetMatrix:
 			if strings.TrimSpace(target.URL) == "" {
-				return fmt.Errorf("notifications[%d].url (homeserver) is required for matrix target", i)
+				return effective, fmt.Errorf("notifications[%d].url (homeserver) is required for matrix target", i)
 			}
 			if strings.TrimSpace(target.RoomID) == "" {
-				return fmt.Errorf("notifications[%d].roomId is required for matrix target", i)
+				return effective, fmt.Errorf("notifications[%d].roomId is required for matrix target", i)
 			}
 			if target.SecretRef == nil {
-				return fmt.Errorf("notifications[%d].secretRef is required for matrix target", i)
+				return effective, fmt.Errorf("notifications[%d].secretRef is required for matrix target", i)
 			}
 		case faberv1alpha1.NotificationTargetSlack,
 			faberv1alpha1.NotificationTargetDiscord,
 			faberv1alpha1.NotificationTargetApprise:
 			if strings.TrimSpace(target.URL) == "" && target.SecretRef == nil {
-				return fmt.Errorf("notifications[%d] requires url or secretRef for %s target", i, target.Type)
+				return effective, fmt.Errorf("notifications[%d] requires url or secretRef for %s target", i, target.Type)
 			}
 		default:
-			return fmt.Errorf("notifications[%d].type %q is unsupported", i, target.Type)
+			return effective, fmt.Errorf("notifications[%d].type %q is unsupported", i, target.Type)
 		}
 
 		if target.SecretRef != nil {
 			if err := checkSecretKey(ctx, r.Client, policy.Namespace, *target.SecretRef); err != nil {
-				return fmt.Errorf("notifications[%d].secretRef: %w", i, err)
+				return effective, fmt.Errorf("notifications[%d].secretRef: %w", i, err)
 			}
 		}
 	}
 
-	return nil
+	return effective, nil
 }
 
 func (r *MaintenancePolicyReconciler) summarizeRuns(ctx context.Context, namespace, policyName string) (int32, *metav1.Time, error) {
@@ -347,5 +377,97 @@ func (r *MaintenancePolicyReconciler) summarizeRuns(ctx context.Context, namespa
 func (r *MaintenancePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&faberv1alpha1.MaintenancePolicy{}).
+		Watches(&faberv1alpha1.ModelProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForModelProfile)).
+		Watches(&faberv1alpha1.ToolProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForToolProfile)).
+		Watches(&faberv1alpha1.GitOpsRepository{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForRepository)).
 		Complete(r)
+}
+
+func (r *MaintenancePolicyReconciler) enqueuePoliciesForModelProfile(ctx context.Context, obj client.Object) []reconcile.Request {
+	mpName := obj.GetName()
+	ns := obj.GetNamespace()
+
+	var repos faberv1alpha1.GitOpsRepositoryList
+	if err := r.List(ctx, &repos, client.InNamespace(ns)); err != nil {
+		return nil
+	}
+	matchingRepos := make(map[string]struct{})
+	for i := range repos.Items {
+		repo := &repos.Items[i]
+		if repo.Spec.DefaultModelProfileRef != nil && strings.TrimSpace(repo.Spec.DefaultModelProfileRef.Name) == mpName {
+			matchingRepos[repo.Name] = struct{}{}
+		}
+	}
+
+	var policies faberv1alpha1.MaintenancePolicyList
+	if err := r.List(ctx, &policies, client.InNamespace(ns)); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range policies.Items {
+		pol := &policies.Items[i]
+		directMatch := pol.Spec.Model.ProfileRef != nil && strings.TrimSpace(pol.Spec.Model.ProfileRef.Name) == mpName
+		_, repoMatch := matchingRepos[strings.TrimSpace(pol.Spec.RepositoryRef.Name)]
+		if directMatch || repoMatch {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: pol.Namespace, Name: pol.Name}})
+		}
+	}
+	return reqs
+}
+
+func (r *MaintenancePolicyReconciler) enqueuePoliciesForToolProfile(ctx context.Context, obj client.Object) []reconcile.Request {
+	tpName := obj.GetName()
+	ns := obj.GetNamespace()
+
+	var repos faberv1alpha1.GitOpsRepositoryList
+	if err := r.List(ctx, &repos, client.InNamespace(ns)); err != nil {
+		return nil
+	}
+	matchingRepos := make(map[string]struct{})
+	for i := range repos.Items {
+		repo := &repos.Items[i]
+		for _, ref := range repo.Spec.DefaultToolProfileRefs {
+			if strings.TrimSpace(ref.Name) == tpName {
+				matchingRepos[repo.Name] = struct{}{}
+				break
+			}
+		}
+	}
+
+	var policies faberv1alpha1.MaintenancePolicyList
+	if err := r.List(ctx, &policies, client.InNamespace(ns)); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range policies.Items {
+		pol := &policies.Items[i]
+		directMatch := false
+		for _, ref := range pol.Spec.Tools.ProfileRefs {
+			if strings.TrimSpace(ref.Name) == tpName {
+				directMatch = true
+				break
+			}
+		}
+		_, repoMatch := matchingRepos[strings.TrimSpace(pol.Spec.RepositoryRef.Name)]
+		if directMatch || repoMatch {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: pol.Namespace, Name: pol.Name}})
+		}
+	}
+	return reqs
+}
+
+func (r *MaintenancePolicyReconciler) enqueuePoliciesForRepository(ctx context.Context, obj client.Object) []reconcile.Request {
+	repoName := obj.GetName()
+	var policies faberv1alpha1.MaintenancePolicyList
+	if err := r.List(ctx, &policies, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range policies.Items {
+		pol := &policies.Items[i]
+		if strings.TrimSpace(pol.Spec.RepositoryRef.Name) == repoName {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: pol.Namespace, Name: pol.Name}})
+		}
+	}
+	return reqs
 }

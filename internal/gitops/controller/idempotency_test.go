@@ -98,7 +98,7 @@ func TestRemediationRunStaleCacheDoesNotDoubleExecute(t *testing.T) {
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: repo.Name},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local/v1",
 					Protocol:        faberv1alpha1.ModelProtocolOpenAI,
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: secret.Name, Key: "apiKey"},

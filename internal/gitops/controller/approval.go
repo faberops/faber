@@ -931,7 +931,8 @@ func selectPendingRoutes(
 	output []byte,
 	matchedNames []string,
 ) ([]faberv1alpha1.RouteRule, error) {
-	if policy == nil || len(policy.Spec.Routes) == 0 {
+	_, effectiveRoutes := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(policy)
+	if policy == nil || len(effectiveRoutes) == 0 {
 		return nil, nil
 	}
 	if len(matchedNames) > 0 {
@@ -940,7 +941,7 @@ func selectPendingRoutes(
 			want[n] = struct{}{}
 		}
 		selected := make([]faberv1alpha1.RouteRule, 0, len(matchedNames))
-		for _, rule := range policy.Spec.Routes {
+		for _, rule := range effectiveRoutes {
 			if _, ok := want[rule.Name]; ok {
 				selected = append(selected, rule)
 			}
