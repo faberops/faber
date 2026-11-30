@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,11 +15,19 @@ import (
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/ext"
+	"go.yaml.in/yaml/v3"
 	apiextensionsinternal "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	crdvalidation "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/validation"
+	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	celvalidator "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
+	schemadefaulting "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/defaulting"
+	schemapruning "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/pruning"
+	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	celconfig "k8s.io/apiserver/pkg/apis/cel"
 	sigsyaml "sigs.k8s.io/yaml"
 )
 
@@ -970,4 +980,221 @@ func TestResolveToolsDeduplicatesEquivalentK8sScopes(t *testing.T) {
 	if !slices.Equal(resolved.Kubernetes[3].Namespaces, []string{"team-b", "team-a"}) {
 		t.Fatalf("scope[3] = %+v, want team-b/team-a scoped pods", resolved.Kubernetes[3])
 	}
+}
+
+type compiledCRDValidator struct {
+	schemaValidator apiservervalidation.SchemaValidator
+	structural      *structuralschema.Structural
+	celValidator    *celvalidator.Validator
+}
+
+func (v *compiledCRDValidator) validate(ctx context.Context, obj map[string]any) []string {
+	var errs []string
+
+	// Detect unknown fields before pruning, mirroring Kubernetes Strict field validation.
+	pruned := runtime.DeepCopyJSON(obj)
+	unknown := schemapruning.PruneWithOptions(pruned, v.structural, true, structuralschema.UnknownFieldPathOptions{
+		TrackUnknownFieldPaths: true,
+	})
+	for _, path := range unknown {
+		errs = append(errs, "unknown field: "+path)
+	}
+
+	// Apply CRD OpenAPI defaults before schema and CEL validation, matching kube-apiserver.
+	defaulted := runtime.DeepCopyJSON(obj)
+	schemadefaulting.Default(defaulted, v.structural)
+
+	for _, ferr := range apiservervalidation.ValidateCustomResource(nil, defaulted, v.schemaValidator) {
+		errs = append(errs, ferr.Error())
+	}
+
+	if v.celValidator != nil {
+		celErrs, _ := v.celValidator.Validate(ctx, nil, v.structural, defaulted, nil, celconfig.RuntimeCELCostBudget)
+		for _, ferr := range celErrs {
+			errs = append(errs, ferr.Error())
+		}
+	}
+	return errs
+}
+
+func loadCompiledCRDValidators(t *testing.T) map[string]*compiledCRDValidator {
+	t.Helper()
+
+	crdDir := filepath.Join("..", "..", "config", "crd", "bases")
+	entries, err := os.ReadDir(crdDir)
+	if err != nil {
+		t.Fatalf("read CRD directory: %v", err)
+	}
+
+	validators := make(map[string]*compiledCRDValidator)
+	for _, entry := range entries {
+		if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".yaml") && !strings.HasSuffix(entry.Name(), ".yml")) {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(crdDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("read CRD %s: %v", entry.Name(), err)
+		}
+		var v1CRD apiextensionsv1.CustomResourceDefinition
+		if err := sigsyaml.Unmarshal(raw, &v1CRD); err != nil {
+			t.Fatalf("unmarshal CRD %s: %v", entry.Name(), err)
+		}
+		apiextensionsv1.SetObjectDefaults_CustomResourceDefinition(&v1CRD)
+
+		var internalCRD apiextensionsinternal.CustomResourceDefinition
+		if err := apiextensionsv1.Convert_v1_CustomResourceDefinition_To_apiextensions_CustomResourceDefinition(&v1CRD, &internalCRD, nil); err != nil {
+			t.Fatalf("convert CRD %s: %v", entry.Name(), err)
+		}
+		var schemaProps *apiextensionsinternal.JSONSchemaProps
+		if len(internalCRD.Spec.Versions) > 0 && internalCRD.Spec.Versions[0].Schema != nil {
+			schemaProps = internalCRD.Spec.Versions[0].Schema.OpenAPIV3Schema
+		} else if internalCRD.Spec.Validation != nil {
+			schemaProps = internalCRD.Spec.Validation.OpenAPIV3Schema
+		}
+		if schemaProps == nil {
+			t.Fatalf("CRD %s missing OpenAPI schema", entry.Name())
+		}
+		sv, _, err := apiservervalidation.NewSchemaValidator(schemaProps)
+		if err != nil {
+			t.Fatalf("build OpenAPI validator for %s: %v", entry.Name(), err)
+		}
+		structural, err := structuralschema.NewStructural(schemaProps)
+		if err != nil {
+			t.Fatalf("build structural schema for %s: %v", entry.Name(), err)
+		}
+		cv := celvalidator.NewValidator(structural, true, celconfig.PerCallLimit)
+
+		validators[v1CRD.Spec.Names.Kind] = &compiledCRDValidator{
+			schemaValidator: sv,
+			structural:      structural,
+			celValidator:    cv,
+		}
+	}
+	return validators
+}
+
+func decodeYAMLObjects(raw []byte) ([]map[string]any, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var objs []map[string]any
+	for {
+		var node yaml.Node
+		err := dec.Decode(&node)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if node.Kind == 0 {
+			continue
+		}
+		docBytes, err := yaml.Marshal(&node)
+		if err != nil {
+			return nil, err
+		}
+		jsonBytes, err := sigsyaml.YAMLToJSON(docBytes)
+		if err != nil {
+			return nil, err
+		}
+		trimmed := bytes.TrimSpace(jsonBytes)
+		if len(trimmed) == 0 || string(trimmed) == "null" {
+			continue
+		}
+		var u unstructured.Unstructured
+		if err := u.UnmarshalJSON(trimmed); err != nil {
+			return nil, err
+		}
+		objs = append(objs, u.Object)
+	}
+	return objs, nil
+}
+
+func TestConfigSamplesValidAgainstCRDSchemas(t *testing.T) {
+	t.Parallel()
+
+	validators := loadCompiledCRDValidators(t)
+	if len(validators) != 7 {
+		t.Fatalf("expected 7 compiled CRD validators, got %d", len(validators))
+	}
+
+	samplesDir := filepath.Join("..", "..", "config", "samples")
+	entries, err := os.ReadDir(samplesDir)
+	if err != nil {
+		t.Fatalf("read config/samples: %v", err)
+	}
+
+	validated := 0
+	for _, entry := range entries {
+		if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".yaml") && !strings.HasSuffix(entry.Name(), ".yml")) {
+			continue
+		}
+		filename := entry.Name()
+		t.Run(filename, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join(samplesDir, filename))
+			if err != nil {
+				t.Fatalf("read sample %s: %v", filename, err)
+			}
+			docs, err := decodeYAMLObjects(raw)
+			if err != nil {
+				t.Fatalf("decode YAML %s: %v", filename, err)
+			}
+			if len(docs) == 0 {
+				t.Fatalf("sample %s contained zero YAML documents", filename)
+			}
+			for i, obj := range docs {
+				apiVersion, ok := obj["apiVersion"].(string)
+				if !ok || apiVersion != GroupVersion.String() {
+					continue
+				}
+				kind, ok := obj["kind"].(string)
+				if !ok || kind == "" {
+					t.Fatalf("%s doc[%d]: missing string kind", filename, i)
+				}
+				v, ok := validators[kind]
+				if !ok {
+					t.Fatalf("%s doc[%d]: unknown faberops.dev/v1alpha1 kind %q", filename, i, kind)
+				}
+				if errs := v.validate(context.Background(), obj); len(errs) > 0 {
+					t.Fatalf("%s doc[%d] (%s) failed CRD schema/CEL validation:\n  %s",
+						filename, i, kind, strings.Join(errs, "\n  "))
+				}
+			}
+		})
+		validated++
+	}
+
+	if validated == 0 {
+		t.Fatal("expected at least one YAML file under config/samples/")
+	}
+
+	// Negative sanity check proving OpenAPI schema, unknown-field detection, and CEL rules catch defects.
+	t.Run("rejects_invalid_manifest", func(t *testing.T) {
+		badPolicy := map[string]any{
+			"apiVersion": "faberops.dev/v1alpha1",
+			"kind":       "MaintenancePolicy",
+			"metadata": map[string]any{
+				"name":      "invalid-policy",
+				"namespace": "faber",
+			},
+			"spec": map[string]any{
+				"preset": "cert-and-secret-watch",
+				"templateRef": map[string]any{
+					"name": "conflict-template",
+				},
+				"triggers": []any{
+					map[string]any{
+						"kubernetes": map[string]any{
+							"apiVersion": "v1",
+							"kind":       "Secret",
+						},
+					},
+				},
+				"unknownField": true,
+			},
+		}
+		errs := validators["MaintenancePolicy"].validate(context.Background(), badPolicy)
+		if len(errs) < 3 {
+			t.Fatalf("expected >= 3 validation errors for invalid policy (unknown field + preset/templateRef + Secret trigger), got %d: %v", len(errs), errs)
+		}
+	})
 }

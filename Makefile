@@ -13,10 +13,12 @@ GO ?= go
 PNPM ?= pnpm
 HELM ?= helm
 UI_WEB_DIR := internal/ui/web
+API_DOC_OUT ?= docs/reference/api.md
+CLI_DOC_OUT ?= docs/reference/cli.md
 
-.PHONY: all ui-typecheck ui-build build build-faberctl build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas helm-check eval vet fmt test test-race lint tidy clean
+.PHONY: all ui-typecheck ui-build build build-faberctl build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas gen-docs check-docs helm-check eval vet fmt test test-race lint tidy clean
 
-all: generate manifests sync-crds ui-build check-sandbox-schemas vet test-race eval lint helm-check build build-faberctl
+all: generate manifests sync-crds ui-build check-sandbox-schemas check-docs vet test-race eval lint helm-check build build-faberctl
 
 ui-typecheck:
 	cd $(UI_WEB_DIR) && $(PNPM) run typecheck
@@ -60,6 +62,12 @@ check-dashboards:
 
 check-sandbox-schemas:
 	./scripts/check-sandbox-schemas.sh
+
+gen-docs:
+	$(GO) run ./cmd/faber-docgen generate --crd-dir config/crd/bases --api-out $(API_DOC_OUT) --cli-out $(CLI_DOC_OUT)
+
+check-docs:
+	./scripts/check-docs.sh
 
 helm-check: check-dashboards
 	$(HELM) lint charts/faber --strict
