@@ -127,9 +127,20 @@ rules:
   - apiGroups:
       - faber.janpuc.com
     resources:
+      - modelprofiles
+      - toolprofiles
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - faber.janpuc.com
+    resources:
       - gitopsrepositories/status
       - maintenancepolicies/status
+      - modelprofiles/status
       - remediationruns/status
+      - toolprofiles/status
     verbs:
       - get
       - update

@@ -47,21 +47,32 @@ type ModelEndpointConfig struct {
 }
 
 // ModelConfig selects models, fallback, verifier and generation parameters.
+// Fields left empty inherit from ProfileRef or GitOpsRepository.spec.defaultModelProfileRef.
 type ModelConfig struct {
-	// EndpointRef configures the LLM API endpoint and credentials.
-	EndpointRef ModelEndpointConfig `json:"endpointRef"`
+	// ProfileRef references a same-namespace ModelProfile supplying default endpoint,
+	// model and limit settings for this policy.
+	// +optional
+	ProfileRef *LocalObjectRef `json:"profileRef,omitempty"`
+
+	// EndpointRef configures or overrides the LLM API endpoint and credentials.
+	// +optional
+	EndpointRef *ModelEndpointConfig `json:"endpointRef,omitempty"`
 
 	// Primary is the main model identifier used for the remediation loop.
-	// +kubebuilder:validation:MinLength=1
-	Primary string `json:"primary"`
+	// +optional
+	Primary string `json:"primary,omitempty"`
 
 	// Fallback is an optional backup model identifier when the primary is unavailable.
 	// +optional
 	Fallback string `json:"fallback,omitempty"`
 
-	// Verifier is an optional second model used for independent diff verification (v0.2).
+	// Verifier is an optional second model used for independent diff verification.
 	// +optional
 	Verifier string `json:"verifier,omitempty"`
+
+	// DisableVerifier explicitly suppresses any verifier model inherited from a ModelProfile.
+	// +optional
+	DisableVerifier bool `json:"disableVerifier,omitempty"`
 
 	// ReasoningEffort hints reasoning token effort for reasoning-capable models.
 	// +kubebuilder:validation:Enum=none;low;medium;high;xhigh
@@ -69,7 +80,6 @@ type ModelConfig struct {
 	ReasoningEffort string `json:"reasoningEffort,omitempty"`
 
 	// MaxOutputTokens sets the per-turn output token ceiling (must leave headroom for reasoning tokens).
-	// +kubebuilder:default=4096
 	// +kubebuilder:validation:Minimum=256
 	// +optional
 	MaxOutputTokens int32 `json:"maxOutputTokens,omitempty"`
@@ -128,7 +138,7 @@ type WebhookTrigger struct {
 }
 
 // KubernetesTrigger watches Kubernetes resources for changes (v0.2).
-// +kubebuilder:validation:XValidation:rule="!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' || self.apiVersion == ”))",message="kubernetes triggers must not watch core v1 Secret resources"
+// +kubebuilder:validation:XValidation:rule="!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' || size(self.apiVersion) == 0))",message="kubernetes triggers must not watch core v1 Secret resources"
 type KubernetesTrigger struct {
 	// APIVersion is the watched resource apiVersion (for example kustomize.toolkit.fluxcd.io/v1).
 	// +kubebuilder:validation:MinLength=1
@@ -240,7 +250,6 @@ type ExecutionPolicy struct {
 // RunLimits defines external hard caps enforced by internal/engine/governor.
 type RunLimits struct {
 	// MaxSteps caps the number of ReAct loop steps per run.
-	// +kubebuilder:default=20
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	MaxSteps int32 `json:"maxSteps,omitempty"`
@@ -265,7 +274,6 @@ type RunLimits struct {
 	Timeout *metav1.Duration `json:"timeout,omitempty"`
 
 	// ToolOutputBytes caps inline tool stdout/stderr before spilling full output to the store.
-	// +kubebuilder:default=16384
 	// +kubebuilder:validation:Minimum=1024
 	// +optional
 	ToolOutputBytes int32 `json:"toolOutputBytes,omitempty"`
@@ -347,6 +355,11 @@ type SandboxToolConfig struct {
 
 // ToolsConfig declares the tools available to a MaintenancePolicy.
 type ToolsConfig struct {
+	// ProfileRefs references same-namespace ToolProfiles composed in order after
+	// repository defaultToolProfileRefs and before inline MCP and Kubernetes tools.
+	// +optional
+	ProfileRefs []LocalObjectRef `json:"profileRefs,omitempty"`
+
 	// MCP configures external Streamable HTTP MCP tool servers.
 	// +optional
 	MCP []MCPServerConfig `json:"mcp,omitempty"`
@@ -526,7 +539,9 @@ type MaintenancePolicySpec struct {
 	RepositoryRef LocalObjectRef `json:"repositoryRef"`
 
 	// Model configures the LLM endpoint, primary/fallback/verifier models and generation limits.
-	Model ModelConfig `json:"model"`
+	// Optional when inherited via GitOpsRepository.spec.defaultModelProfileRef.
+	// +optional
+	Model ModelConfig `json:"model,omitempty"`
 
 	// Triggers declares cron, webhook/CloudEvents or Kubernetes watch triggers.
 	// +kubebuilder:validation:MaxItems=32
@@ -588,6 +603,18 @@ type MaintenancePolicyStatus struct {
 	// +optional
 	ActiveRuns int32 `json:"activeRuns,omitempty"`
 
+	// EffectiveModel is the resolved primary model after applying ModelProfile inheritance.
+	// +optional
+	EffectiveModel string `json:"effectiveModel,omitempty"`
+
+	// EffectiveVerifier is the resolved verifier model after applying ModelProfile inheritance.
+	// +optional
+	EffectiveVerifier string `json:"effectiveVerifier,omitempty"`
+
+	// ModelProfile is the name of the ModelProfile applied to this policy, if any.
+	// +optional
+	ModelProfile string `json:"modelProfile,omitempty"`
+
 	// Conditions represent the latest available observations of the policy state.
 	// +optional
 	// +listType=map
@@ -599,7 +626,7 @@ type MaintenancePolicyStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=mpolicy;mp
 // +kubebuilder:printcolumn:name="Repository",type="string",JSONPath=".spec.repositoryRef.name"
-// +kubebuilder:printcolumn:name="Model",type="string",JSONPath=".spec.model.primary"
+// +kubebuilder:printcolumn:name="Model",type="string",JSONPath=".status.effectiveModel"
 // +kubebuilder:printcolumn:name="Suspended",type="boolean",JSONPath=".spec.suspended"
 // +kubebuilder:printcolumn:name="Active",type="integer",JSONPath=".status.activeRuns"
 // +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready"

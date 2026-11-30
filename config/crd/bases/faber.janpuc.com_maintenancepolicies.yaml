@@ -21,7 +21,7 @@ spec:
     - jsonPath: .spec.repositoryRef.name
       name: Repository
       type: string
-    - jsonPath: .spec.model.primary
+    - jsonPath: .status.effectiveModel
       name: Model
       type: string
     - jsonPath: .spec.suspended
@@ -121,7 +121,6 @@ spec:
                     minimum: 1
                     type: integer
                   maxSteps:
-                    default: 20
                     description: MaxSteps caps the number of ReAct loop steps per
                       run.
                     format: int32
@@ -132,7 +131,6 @@ spec:
                       for one run.
                     type: string
                   toolOutputBytes:
-                    default: 16384
                     description: ToolOutputBytes caps inline tool stdout/stderr before
                       spilling full output to the store.
                     format: int32
@@ -140,11 +138,17 @@ spec:
                     type: integer
                 type: object
               model:
-                description: Model configures the LLM endpoint, primary/fallback/verifier
-                  models and generation limits.
+                description: |-
+                  Model configures the LLM endpoint, primary/fallback/verifier models and generation limits.
+                  Optional when inherited via GitOpsRepository.spec.defaultModelProfileRef.
                 properties:
+                  disableVerifier:
+                    description: DisableVerifier explicitly suppresses any verifier
+                      model inherited from a ModelProfile.
+                    type: boolean
                   endpointRef:
-                    description: EndpointRef configures the LLM API endpoint and credentials.
+                    description: EndpointRef configures or overrides the LLM API endpoint
+                      and credentials.
                     properties:
                       apiKeySecretRef:
                         description: APIKeySecretRef points to the Secret key holding
@@ -184,7 +188,6 @@ spec:
                       the primary is unavailable.
                     type: string
                   maxOutputTokens:
-                    default: 4096
                     description: MaxOutputTokens sets the per-turn output token ceiling
                       (must leave headroom for reasoning tokens).
                     format: int32
@@ -193,8 +196,19 @@ spec:
                   primary:
                     description: Primary is the main model identifier used for the
                       remediation loop.
-                    minLength: 1
                     type: string
+                  profileRef:
+                    description: |-
+                      ProfileRef references a same-namespace ModelProfile supplying default endpoint,
+                      model and limit settings for this policy.
+                    properties:
+                      name:
+                        description: Name of the referenced object in the same namespace.
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
                   reasoningEffort:
                     description: ReasoningEffort hints reasoning token effort for
                       reasoning-capable models.
@@ -207,11 +221,8 @@ spec:
                     type: string
                   verifier:
                     description: Verifier is an optional second model used for independent
-                      diff verification (v0.2).
+                      diff verification.
                     type: string
-                required:
-                - endpointRef
-                - primary
                 type: object
               notifications:
                 description: Notifications configures outbound notification sinks
@@ -528,6 +539,22 @@ spec:
                       - url
                       type: object
                     type: array
+                  profileRefs:
+                    description: |-
+                      ProfileRefs references same-namespace ToolProfiles composed in order after
+                      repository defaultToolProfileRefs and before inline MCP and Kubernetes tools.
+                    items:
+                      description: LocalObjectRef references another object in the
+                        same namespace.
+                      properties:
+                        name:
+                          description: Name of the referenced object in the same namespace.
+                          minLength: 1
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
                   sandbox:
                     description: Sandbox configures optional Tier 1 gvisor sandbox
                       execution.
@@ -694,7 +721,7 @@ spec:
                       - message: kubernetes triggers must not watch core v1 Secret
                           resources
                         rule: '!(self.kind.lowerAscii() == ''secret'' && (self.apiVersion
-                          == ''v1'' || self.apiVersion == ''''))'
+                          == ''v1'' || size(self.apiVersion) == 0))'
                     name:
                       description: Name uniquely identifies this trigger within the
                         policy.
@@ -742,7 +769,6 @@ spec:
                 maxItems: 32
                 type: array
             required:
-            - model
             - repositoryRef
             - systemPrompt
             type: object
@@ -821,10 +847,22 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              effectiveModel:
+                description: EffectiveModel is the resolved primary model after applying
+                  ModelProfile inheritance.
+                type: string
+              effectiveVerifier:
+                description: EffectiveVerifier is the resolved verifier model after
+                  applying ModelProfile inheritance.
+                type: string
               lastRunTime:
                 description: LastRunTime records when the most recent RemediationRun
                   started.
                 format: date-time
+                type: string
+              modelProfile:
+                description: ModelProfile is the name of the ModelProfile applied
+                  to this policy, if any.
                 type: string
               observedGeneration:
                 description: ObservedGeneration is the most recent generation observed

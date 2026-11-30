@@ -27,8 +27,12 @@ func addKnownTypes(s *runtime.Scheme) error {
 		&GitOpsRepositoryList{},
 		&MaintenancePolicy{},
 		&MaintenancePolicyList{},
+		&ModelProfile{},
+		&ModelProfileList{},
 		&RemediationRun{},
 		&RemediationRunList{},
+		&ToolProfile{},
+		&ToolProfileList{},
 	)
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil

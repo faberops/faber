@@ -252,6 +252,16 @@ type GitOpsRepositorySpec struct {
 	// Guardrails configures repository-wide hard safety gates enforced by the operator.
 	// +optional
 	Guardrails RepoGuardrails `json:"guardrails,omitempty"`
+
+	// DefaultModelProfileRef references a default ModelProfile in the same namespace
+	// inherited by MaintenancePolicies targeting this repository.
+	// +optional
+	DefaultModelProfileRef *LocalObjectRef `json:"defaultModelProfileRef,omitempty"`
+
+	// DefaultToolProfileRefs lists default ToolProfiles in the same namespace
+	// inherited by MaintenancePolicies targeting this repository.
+	// +optional
+	DefaultToolProfileRefs []LocalObjectRef `json:"defaultToolProfileRefs,omitempty"`
 }
 
 // EffectiveForge resolves normalized forge settings from spec.forge or legacy

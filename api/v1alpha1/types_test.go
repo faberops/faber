@@ -3,9 +3,12 @@ package v1alpha1
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/ext"
@@ -23,7 +26,7 @@ func TestAddToScheme(t *testing.T) {
 		t.Fatalf("AddToScheme failed: %v", err)
 	}
 
-	for _, kind := range []string{"GitOpsRepository", "MaintenancePolicy", "RemediationRun"} {
+	for _, kind := range []string{"GitOpsRepository", "MaintenancePolicy", "ModelProfile", "RemediationRun", "ToolProfile"} {
 		gvk := GroupVersion.WithKind(kind)
 		if !scheme.Recognizes(gvk) {
 			t.Errorf("scheme does not recognize %s", gvk)
@@ -365,7 +368,9 @@ func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
 	crdFiles := []string{
 		"faber.janpuc.com_gitopsrepositories.yaml",
 		"faber.janpuc.com_maintenancepolicies.yaml",
+		"faber.janpuc.com_modelprofiles.yaml",
 		"faber.janpuc.com_remediationruns.yaml",
+		"faber.janpuc.com_toolprofiles.yaml",
 	}
 
 	for _, filename := range crdFiles {
@@ -390,5 +395,322 @@ func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
 				t.Fatalf("Kubernetes API server CRD validation failed for %s: %v", filename, errs.ToAggregate())
 			}
 		})
+	}
+}
+
+func TestCRDParityAcrossAllThreeLocations(t *testing.T) {
+	crdFiles := []string{
+		"faber.janpuc.com_gitopsrepositories.yaml",
+		"faber.janpuc.com_maintenancepolicies.yaml",
+		"faber.janpuc.com_modelprofiles.yaml",
+		"faber.janpuc.com_remediationruns.yaml",
+		"faber.janpuc.com_toolprofiles.yaml",
+	}
+	dirs := []string{
+		filepath.Join("..", "..", "config", "crd", "bases"),
+		filepath.Join("..", "..", "charts", "faber", "crds"),
+		filepath.Join("..", "..", "deploy", "home-ops", "faber", "crds"),
+	}
+	for _, filename := range crdFiles {
+		base, err := os.ReadFile(filepath.Join(dirs[0], filename))
+		if err != nil {
+			t.Fatalf("read %s in %s: %v", filename, dirs[0], err)
+		}
+		for _, dir := range dirs[1:] {
+			other, err := os.ReadFile(filepath.Join(dir, filename))
+			if err != nil {
+				t.Fatalf("read %s in %s: %v", filename, dir, err)
+			}
+			if !bytes.Equal(base, other) {
+				t.Fatalf("CRD %s differs between %s and %s", filename, dirs[0], dir)
+			}
+		}
+	}
+}
+
+func TestResolveModelAndLimitsPrecedence(t *testing.T) {
+	repoDefault := &ModelProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "repo-default", Namespace: "faber"},
+		Spec: ModelProfileSpec{
+			Endpoint: ModelEndpointConfig{
+				BaseURL:         "http://litellm.ai:4000/v1",
+				Protocol:        ModelProtocolOpenAI,
+				APIKeySecretRef: SecretKeyRef{Name: "litellm", Key: "apiKey"},
+			},
+			Primary:         "deepseek-flash",
+			Fallback:        "minimax-flash",
+			Verifier:        "minimax-verifier",
+			ReasoningEffort: "medium",
+			MaxOutputTokens: 4096,
+			DefaultLimits: &RunLimits{
+				MaxSteps:        30,
+				MaxCostUSD:      "0.20",
+				Timeout:         &metav1.Duration{Duration: 6 * time.Minute},
+				ToolOutputBytes: 16384,
+			},
+		},
+	}
+	policyProfile := &ModelProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy-pro", Namespace: "faber"},
+		Spec: ModelProfileSpec{
+			Endpoint: ModelEndpointConfig{
+				BaseURL:         "https://anthropic.example/v1",
+				Protocol:        ModelProtocolAnthropic,
+				APIKeySecretRef: SecretKeyRef{Name: "anthropic", Key: "key"},
+			},
+			Primary:         "claude-sonnet",
+			Verifier:        "claude-verifier",
+			MaxOutputTokens: 8192,
+			DefaultLimits: &RunLimits{
+				MaxSteps:   40,
+				MaxCostUSD: "0.50",
+			},
+		},
+	}
+
+	repo := &GitOpsRepository{
+		Spec: GitOpsRepositorySpec{
+			DefaultModelProfileRef: &LocalObjectRef{Name: "repo-default"},
+		},
+	}
+
+	// 1. Minimal policy inherits repository defaultModelProfileRef and defaultLimits.
+	minimal := &MaintenancePolicy{}
+	if got := EffectiveModelProfileName(repo, minimal); got != "repo-default" {
+		t.Fatalf("EffectiveModelProfileName = %q, want repo-default", got)
+	}
+	rm, err := ResolveModel(minimal, repoDefault)
+	if err != nil {
+		t.Fatalf("ResolveModel minimal: %v", err)
+	}
+	if rm.Primary != "deepseek-flash" || rm.Fallback != "minimax-flash" || rm.Verifier != "minimax-verifier" || rm.ProfileName != "repo-default" {
+		t.Fatalf("unexpected resolved minimal model: %+v", rm)
+	}
+	rl := ResolveLimits(minimal, repoDefault)
+	if rl.MaxSteps != 30 || rl.MaxCostUSD != "0.20" || rl.Timeout == nil || rl.Timeout.Duration != 6*time.Minute || rl.ToolOutputBytes != 16384 {
+		t.Fatalf("unexpected resolved minimal limits: %+v", rl)
+	}
+
+	// 2. Policy profileRef overrides repo defaultModelProfileRef; inline fields override profileRef.
+	overridePol := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			Model: ModelConfig{
+				ProfileRef:      &LocalObjectRef{Name: "policy-pro"},
+				Primary:         "custom-inline-model",
+				DisableVerifier: true,
+			},
+			Limits: RunLimits{
+				MaxCostUSD: "0.08",
+			},
+		},
+	}
+	if got := EffectiveModelProfileName(repo, overridePol); got != "policy-pro" {
+		t.Fatalf("EffectiveModelProfileName = %q, want policy-pro", got)
+	}
+	rm2, err := ResolveModel(overridePol, policyProfile)
+	if err != nil {
+		t.Fatalf("ResolveModel override: %v", err)
+	}
+	if rm2.Primary != "custom-inline-model" || rm2.Verifier != "" || rm2.Endpoint.Protocol != ModelProtocolAnthropic || rm2.MaxOutputTokens != 8192 {
+		t.Fatalf("unexpected resolved override model: %+v", rm2)
+	}
+	rl2 := ResolveLimits(overridePol, policyProfile)
+	if rl2.MaxSteps != 40 || rl2.MaxCostUSD != "0.08" {
+		t.Fatalf("unexpected resolved override limits: %+v", rl2)
+	}
+
+	// 3. Legacy inline-only policy without any profile remains 100% backward compatible.
+	legacyPol := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			Model: ModelConfig{
+				EndpointRef: &ModelEndpointConfig{
+					BaseURL:         "http://litellm.local/v1",
+					APIKeySecretRef: SecretKeyRef{Name: "legacy-key", Key: "apiKey"},
+				},
+				Primary: "legacy-model",
+			},
+		},
+	}
+	rm3, err := ResolveModel(legacyPol, nil)
+	if err != nil {
+		t.Fatalf("ResolveModel legacy: %v", err)
+	}
+	if rm3.Primary != "legacy-model" || rm3.Endpoint.Protocol != ModelProtocolOpenAI || rm3.MaxOutputTokens != DefaultMaxOutputTokens {
+		t.Fatalf("unexpected resolved legacy model: %+v", rm3)
+	}
+
+	// 4. Missing endpoint or primary fails clearly.
+	if _, err := ResolveModel(&MaintenancePolicy{}, nil); err == nil {
+		t.Fatal("expected error for missing model endpoint and primary")
+	}
+}
+
+func TestResolveToolsCompositionAndSecretBlocking(t *testing.T) {
+	repo := &GitOpsRepository{
+		Spec: GitOpsRepositorySpec{
+			DefaultToolProfileRefs: []LocalObjectRef{{Name: "base-obs"}, {Name: "extra"}},
+		},
+	}
+	pol := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			Tools: ToolsConfig{
+				ProfileRefs: []LocalObjectRef{{Name: "policy-obs"}, {Name: "base-obs"}},
+				MCP: []MCPServerConfig{
+					{Name: "prometheus", URL: "http://prom-inline:8080/mcp", AllowTools: []string{"execute_query"}},
+				},
+				Kubernetes: []K8sToolScope{
+					{APIGroups: []string{"external-secrets.io"}, Resources: []string{"externalsecrets"}, Verbs: []K8sReadVerb{K8sReadVerbGet, K8sReadVerbList}},
+				},
+			},
+		},
+	}
+
+	names := EffectiveToolProfileNames(repo, pol)
+	wantNames := []string{"extra", "policy-obs", "base-obs"}
+	if strings.Join(names, ",") != strings.Join(wantNames, ",") {
+		t.Fatalf("EffectiveToolProfileNames = %v, want %v", names, wantNames)
+	}
+
+	tp1 := &ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "base-obs"},
+		Spec: ToolProfileSpec{
+			MCP: []MCPServerConfig{
+				{Name: "prometheus", URL: "http://prom-base:8080/mcp"},
+				{Name: "victoria-logs", URL: "http://vlogs-base:8081/mcp"},
+			},
+			Kubernetes: []K8sToolScope{
+				{APIGroups: []string{""}, Resources: []string{"pods", "events"}, Verbs: []K8sReadVerb{K8sReadVerbGet, K8sReadVerbList}},
+			},
+		},
+	}
+	tp2 := &ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy-obs"},
+		Spec: ToolProfileSpec{
+			MCP: []MCPServerConfig{
+				{Name: "victoria-logs", URL: "http://vlogs-override:8081/mcp"},
+			},
+			Kubernetes: []K8sToolScope{
+				{APIGroups: []string{"kustomize.toolkit.fluxcd.io"}, Resources: []string{"kustomizations"}, Verbs: []K8sReadVerb{K8sReadVerbGet}},
+			},
+		},
+	}
+
+	resolved, err := ResolveTools([]*ToolProfile{tp1, tp2}, pol.Spec.Tools)
+	if err != nil {
+		t.Fatalf("ResolveTools: %v", err)
+	}
+	if len(resolved.MCP) != 2 {
+		t.Fatalf("resolved MCP len = %d, want 2: %+v", len(resolved.MCP), resolved.MCP)
+	}
+	if resolved.MCP[0].Name != "prometheus" || resolved.MCP[0].URL != "http://prom-inline:8080/mcp" {
+		t.Fatalf("expected inline MCP override to win, got %+v", resolved.MCP[0])
+	}
+	if resolved.MCP[1].Name != "victoria-logs" || resolved.MCP[1].URL != "http://vlogs-override:8081/mcp" {
+		t.Fatalf("expected later ToolProfile MCP override to win, got %+v", resolved.MCP[1])
+	}
+	if len(resolved.Kubernetes) != 3 {
+		t.Fatalf("resolved Kubernetes scopes len = %d, want 3", len(resolved.Kubernetes))
+	}
+
+	// Core v1 Secret scope must be rejected unconditionally in profiles and inline.
+	badProfiles := []*ToolProfile{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-secret"},
+			Spec: ToolProfileSpec{
+				Kubernetes: []K8sToolScope{
+					{APIGroups: []string{""}, Resources: []string{"secrets"}},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-wildcard"},
+			Spec: ToolProfileSpec{
+				Kubernetes: []K8sToolScope{
+					{APIGroups: []string{"*"}, Resources: []string{"*"}},
+				},
+			},
+		},
+	}
+	for _, bp := range badProfiles {
+		if _, err := ResolveTools([]*ToolProfile{bp}, ToolsConfig{}); err == nil {
+			t.Fatalf("expected ResolveTools to reject forbidden secret scope in %s", bp.Name)
+		}
+	}
+}
+
+func TestResolveEffectiveOutputSchemaAndRoutes(t *testing.T) {
+	// 1. Tier 1 policy with omitted schema and routes gets standard PR schema and default-open-pr route.
+	tier1 := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			Tools: ToolsConfig{Sandbox: &SandboxToolConfig{Enabled: true}},
+		},
+	}
+	s1, r1 := ResolveEffectiveOutputSchemaAndRoutes(tier1)
+	var parsed1 map[string]any
+	if err := json.Unmarshal(s1, &parsed1); err != nil {
+		t.Fatalf("unmarshal Tier 1 default schema: %v", err)
+	}
+	props1, ok := parsed1["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("Tier 1 default schema properties missing or wrong type: %T", parsed1["properties"])
+	}
+	for _, key := range []string{"action", "prTitle", "summary", "rootCause", "targetPath", "lesson", "suggestedRule"} {
+		if _, ok := props1[key]; !ok {
+			t.Errorf("Tier 1 default schema missing property %q", key)
+		}
+	}
+	if len(r1) != 1 || r1[0].Name != "default-open-pr" || r1[0].Action != RouteActionOpenPR || r1[0].When != `output.action == "open_pr"` {
+		t.Fatalf("unexpected Tier 1 default routes: %+v", r1)
+	}
+
+	// 2. Tier 0 policy with omitted schema and routes gets standard audit schema and default-notify route.
+	tier0 := &MaintenancePolicy{}
+	s0, r0 := ResolveEffectiveOutputSchemaAndRoutes(tier0)
+	var parsed0 map[string]any
+	if err := json.Unmarshal(s0, &parsed0); err != nil {
+		t.Fatalf("unmarshal Tier 0 default schema: %v", err)
+	}
+	props0, ok := parsed0["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("Tier 0 default schema properties missing or wrong type: %T", parsed0["properties"])
+	}
+	for _, key := range []string{"action", "summary", "findings", "recommendedAction"} {
+		if _, ok := props0[key]; !ok {
+			t.Errorf("Tier 0 default schema missing property %q", key)
+		}
+	}
+	if len(r0) != 1 || r0[0].Name != "default-notify" || r0[0].Action != RouteActionNotify || r0[0].When != `output.action == "notify"` {
+		t.Fatalf("unexpected Tier 0 default routes: %+v", r0)
+	}
+
+	// 3. Explicit outputSchema with empty routes stays unchanged (no default route injected).
+	explicitSchema := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			OutputSchema: &apiextensionsv1.JSON{Raw: []byte(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`)},
+		},
+	}
+	se, re := ResolveEffectiveOutputSchemaAndRoutes(explicitSchema)
+	if !bytes.Equal(se, explicitSchema.Spec.OutputSchema.Raw) {
+		t.Fatalf("explicit outputSchema was altered: %s", string(se))
+	}
+	if len(re) != 0 {
+		t.Fatalf("expected 0 routes when explicit outputSchema has no routes, got %+v", re)
+	}
+
+	// 4. Explicit routes with omitted outputSchema keeps explicit routes unchanged and uses built-in schema.
+	explicitRoutes := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			Tools: ToolsConfig{Sandbox: &SandboxToolConfig{Enabled: true}},
+			Routes: []RouteRule{
+				{Name: "custom-draft", When: `output.action == "open_pr"`, Action: RouteActionOpenPR, Draft: true},
+			},
+		},
+	}
+	sr, rr := ResolveEffectiveOutputSchemaAndRoutes(explicitRoutes)
+	if len(sr) == 0 {
+		t.Fatal("expected built-in Tier 1 outputSchema when omitted")
+	}
+	if len(rr) != 1 || rr[0].Name != "custom-draft" || !rr[0].Draft {
+		t.Fatalf("expected explicit routes unchanged, got %+v", rr)
 	}
 }

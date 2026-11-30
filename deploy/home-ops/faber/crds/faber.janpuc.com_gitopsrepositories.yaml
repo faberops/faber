@@ -86,6 +86,34 @@ spec:
                     maxLength: 8192
                     type: string
                 type: object
+              defaultModelProfileRef:
+                description: |-
+                  DefaultModelProfileRef references a default ModelProfile in the same namespace
+                  inherited by MaintenancePolicies targeting this repository.
+                properties:
+                  name:
+                    description: Name of the referenced object in the same namespace.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              defaultToolProfileRefs:
+                description: |-
+                  DefaultToolProfileRefs lists default ToolProfiles in the same namespace
+                  inherited by MaintenancePolicies targeting this repository.
+                items:
+                  description: LocalObjectRef references another object in the same
+                    namespace.
+                  properties:
+                    name:
+                      description: Name of the referenced object in the same namespace.
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
               forge:
                 description: |-
                   Forge configures a forge-agnostic Git provider (github, gitlab, gitea, or forgejo).
