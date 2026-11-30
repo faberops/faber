@@ -441,6 +441,13 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return nil
 	}
 
+	limitsSpec := limitsSpecFromRunLimits(policy.Spec.Limits)
+	govCfg, govErr := governor.ConfigFromLimits(limitsSpec)
+	if govErr != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, fmt.Errorf("build run governor: %w", govErr))
+	}
+	runGov := governor.New(govCfg)
+
 	eng := &runner.Runner{
 		LLM:     llmClient,
 		Store:   r.Store,
@@ -461,7 +468,8 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		InputJSON:          inputRaw,
 		InputSchema:        inputSchema,
 		OutputSchema:       outputSchema,
-		Limits:             limitsSpecFromRunLimits(policy.Spec.Limits),
+		Limits:             limitsSpec,
+		Governor:           runGov,
 		Tools:              tools,
 		Sandbox:            sandboxProvider,
 		BeforeSandboxClose: beforeSandboxClose,
@@ -655,6 +663,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				UnifiedDiff:      tier1Res.Diff.UnifiedDiff,
 				ValidationPassed: valPassed,
 				ValidationLog:    valLog,
+				Governor:         runGov,
 				NextSeq:          nextSeq,
 			})
 			if verRes != nil {

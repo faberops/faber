@@ -315,12 +315,32 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 		return resp, nil
 	}
 
-	validateOutput := func(candidate []byte, useSubmitTool bool) ([]byte, error) {
+	validateOutput := func(candidate []byte, useSubmitTool bool, submitCall *llm.ToolCall, extraSubmitCalls []llm.ToolCall) ([]byte, error) {
 		validated, repaired, valErr := schema.ValidateOrRepair(runCtx, req.OutputSchema, candidate, func(repairCtx context.Context, repairPrompt string) ([]byte, error) {
-			repairMsgs := append(append([]llm.Message(nil), messages...), llm.Message{
-				Role:    llm.RoleUser,
-				Content: repairPrompt,
-			})
+			repairMsgs := append([]llm.Message(nil), messages...)
+			if useSubmitTool && submitCall != nil {
+				// Pair every pending submit_result tool_call_id with a RoleTool
+				// response carrying the schema validation error before the repair turn.
+				repairMsgs = append(repairMsgs, llm.Message{
+					Role:       llm.RoleTool,
+					ToolCallID: submitCall.ID,
+					ToolName:   submitCall.Name,
+					Content:    repairPrompt,
+				})
+				for _, extra := range extraSubmitCalls {
+					repairMsgs = append(repairMsgs, llm.Message{
+						Role:       llm.RoleTool,
+						ToolCallID: extra.ID,
+						ToolName:   extra.Name,
+						Content:    "Ignored duplicate submit_result tool call.",
+					})
+				}
+			} else {
+				repairMsgs = append(repairMsgs, llm.Message{
+					Role:    llm.RoleUser,
+					Content: repairPrompt,
+				})
+			}
 			var choice *llm.ToolChoice
 			var rf *llm.ResponseFormat
 			if useSubmitTool {
@@ -354,15 +374,23 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 			r.publishEvent(ctx, req, "run.failed", map[string]any{"error": callErr.Error()})
 			return res, callErr
 		}
+		if budgetErr := gov.CheckAfterTurn(runCtx); budgetErr != nil {
+			r.publishEvent(ctx, req, "run.failed", map[string]any{"error": budgetErr.Error()})
+			return res, budgetErr
+		}
 		messages = append(messages, llm.Message{
 			Role:             llm.RoleAssistant,
 			Content:          resp.Content,
 			ReasoningContent: resp.ReasoningContent,
 		})
-		validated, valErr := validateOutput([]byte(strings.TrimSpace(resp.Content)), false)
+		validated, valErr := validateOutput([]byte(strings.TrimSpace(resp.Content)), false, nil, nil)
 		if valErr != nil {
 			r.publishEvent(ctx, req, "run.failed", map[string]any{"error": valErr.Error()})
 			return res, valErr
+		}
+		if budgetErr := gov.CheckAfterTurn(runCtx); budgetErr != nil {
+			r.publishEvent(ctx, req, "run.failed", map[string]any{"error": budgetErr.Error()})
+			return res, budgetErr
 		}
 		res.Output = json.RawMessage(validated)
 		if hookErr := finalizeSandbox(); hookErr != nil {
@@ -398,6 +426,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 		if len(resp.ToolCalls) == 0 {
 			trimmed := []byte(strings.TrimSpace(resp.Content))
 			if len(trimmed) > 0 && schema.ValidateOutput(req.OutputSchema, trimmed) == nil {
+				if budgetErr := gov.CheckAfterTurn(runCtx); budgetErr != nil {
+					r.publishEvent(ctx, req, "run.failed", map[string]any{"error": budgetErr.Error()})
+					return res, budgetErr
+				}
 				res.Output = json.RawMessage(trimmed)
 				if hookErr := finalizeSandbox(); hookErr != nil {
 					r.publishEvent(ctx, req, "run.failed", map[string]any{"error": hookErr.Error()})
@@ -414,42 +446,19 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 			continue
 		}
 
+		// Execute non-submit tool calls first so every companion tool call runs
+		// and produces a paired RoleTool message before validating submit_result.
+		otherCalls := make([]llm.ToolCall, 0, len(resp.ToolCalls))
+		var submitCalls []llm.ToolCall
 		for _, tc := range resp.ToolCalls {
 			if tc.Name == schema.SubmitResultToolName {
-				r.recordStep(runCtx, req, &store.RunStep{
-					RunID:       req.RunID,
-					Seq:         nextSeq(),
-					Kind:        store.StepKindToolCall,
-					Name:        tc.Name,
-					PayloadJSON: string(tc.Arguments),
-				})
-				validated, valErr := validateOutput(tc.Arguments, true)
-				if valErr != nil {
-					if r.Metrics != nil {
-						r.Metrics.IncToolCall(req.PolicyName, tc.Name, "error")
-					}
-					r.publishEvent(ctx, req, "run.failed", map[string]any{"error": valErr.Error()})
-					return res, valErr
-				}
-				if r.Metrics != nil {
-					r.Metrics.IncToolCall(req.PolicyName, tc.Name, "ok")
-				}
-				r.recordStep(runCtx, req, &store.RunStep{
-					RunID:       req.RunID,
-					Seq:         nextSeq(),
-					Kind:        store.StepKindToolResult,
-					Name:        tc.Name,
-					PayloadJSON: `{"accepted":true}`,
-				})
-				res.Output = json.RawMessage(validated)
-				if hookErr := finalizeSandbox(); hookErr != nil {
-					r.publishEvent(ctx, req, "run.failed", map[string]any{"error": hookErr.Error()})
-					return res, hookErr
-				}
-				r.publishEvent(ctx, req, "run.completed", map[string]any{"steps": res.Steps, "costUsd": res.Usage.CostUSD})
-				return res, nil
+				submitCalls = append(submitCalls, tc)
+			} else {
+				otherCalls = append(otherCalls, tc)
 			}
+		}
 
+		for _, tc := range otherCalls {
 			if err := gov.CheckBeforeToolCall(runCtx, tc.Name, tc.Arguments); err != nil {
 				r.publishEvent(ctx, req, "run.failed", map[string]any{"error": err.Error()})
 				return res, err
@@ -526,6 +535,53 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 				ToolName:   tc.Name,
 				Content:    inlineContent,
 			})
+		}
+
+		if len(submitCalls) > 0 {
+			tc := submitCalls[0]
+			if budgetErr := gov.CheckAfterTurn(runCtx); budgetErr != nil {
+				r.publishEvent(ctx, req, "run.failed", map[string]any{"error": budgetErr.Error()})
+				return res, budgetErr
+			}
+			r.recordStep(runCtx, req, &store.RunStep{
+				RunID:       req.RunID,
+				Seq:         nextSeq(),
+				Kind:        store.StepKindToolCall,
+				Name:        tc.Name,
+				PayloadJSON: string(tc.Arguments),
+			})
+			validated, valErr := validateOutput(tc.Arguments, true, &tc, submitCalls[1:])
+			if valErr != nil {
+				if r.Metrics != nil {
+					r.Metrics.IncToolCall(req.PolicyName, tc.Name, "error")
+				}
+				r.publishEvent(ctx, req, "run.failed", map[string]any{"error": valErr.Error()})
+				return res, valErr
+			}
+			if budgetErr := gov.CheckAfterTurn(runCtx); budgetErr != nil {
+				if r.Metrics != nil {
+					r.Metrics.IncToolCall(req.PolicyName, tc.Name, "error")
+				}
+				r.publishEvent(ctx, req, "run.failed", map[string]any{"error": budgetErr.Error()})
+				return res, budgetErr
+			}
+			if r.Metrics != nil {
+				r.Metrics.IncToolCall(req.PolicyName, tc.Name, "ok")
+			}
+			r.recordStep(runCtx, req, &store.RunStep{
+				RunID:       req.RunID,
+				Seq:         nextSeq(),
+				Kind:        store.StepKindToolResult,
+				Name:        tc.Name,
+				PayloadJSON: `{"accepted":true}`,
+			})
+			res.Output = json.RawMessage(validated)
+			if hookErr := finalizeSandbox(); hookErr != nil {
+				r.publishEvent(ctx, req, "run.failed", map[string]any{"error": hookErr.Error()})
+				return res, hookErr
+			}
+			r.publishEvent(ctx, req, "run.completed", map[string]any{"steps": res.Steps, "costUsd": res.Usage.CostUSD})
+			return res, nil
 		}
 	}
 }

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sort"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -166,7 +168,7 @@ func (t *Toolkit) Bindings() []ToolBinding {
 		{
 			Definition: llm.ToolDefinition{
 				Name:        ToolNameList,
-				Description: "List Kubernetes resources matching an optional label selector (read-only; Secrets are unconditionally blocked). Returns compact object summaries (namespace, name, Ready/conditions, phase, notAfter, health/sync) by default so large lists fit in context; pass full=true for complete objects or call k8s_get on one item.",
+				Description: "List Kubernetes resources matching an optional label selector (read-only, Secrets are unconditionally blocked). Returns compact object summaries (namespace, name, Ready/readyReason/conditions, refreshTime, phase, notAfter, health/sync) by default so large lists fit in context. Check hasMore and pass continue to paginate, or pass full=true for complete objects or call k8s_get on one item.",
 				Parameters: json.RawMessage(`{
 					"type": "object",
 					"required": ["resource"],
@@ -177,6 +179,7 @@ func (t *Toolkit) Bindings() []ToolBinding {
 						"namespace": {"type": "string", "description": "Namespace to list in."},
 						"labelSelector": {"type": "string", "description": "Optional Kubernetes label selector."},
 						"limit": {"type": "integer", "description": "Maximum number of items (default 200, max 500)."},
+						"continue": {"type": "string", "description": "Optional Kubernetes pagination continue token from a previous k8s_list response."},
 						"full": {"type": "boolean", "description": "Return full objects instead of compact summaries (default false)."}
 					}
 				}`),
@@ -295,15 +298,17 @@ func (t *Toolkit) Get(ctx context.Context, args GetArgs) (string, error) {
 		return "", errors.New("k8s_get: dynamic kubernetes client is not configured")
 	}
 
+	version, err := validateVersion(args.Version)
+	if err != nil {
+		return "", fmt.Errorf("k8s_get: %w", err)
+	}
+
 	gvr := schema.GroupVersionResource{
 		Group:    strings.TrimSpace(args.APIGroup),
-		Version:  defaultVersion(args.Version),
+		Version:  version,
 		Resource: strings.ToLower(strings.TrimSpace(args.Resource)),
 	}
-	var (
-		obj *unstructured.Unstructured
-		err error
-	)
+	var obj *unstructured.Unstructured
 	if args.Namespace != "" {
 		obj, err = t.dynamicClient.Resource(gvr).Namespace(args.Namespace).Get(ctx, args.Name, metav1.GetOptions{})
 	} else {
@@ -329,6 +334,7 @@ type ListArgs struct {
 	Namespace     string `json:"namespace"`
 	LabelSelector string `json:"labelSelector"`
 	Limit         int64  `json:"limit"`
+	Continue      string `json:"continue,omitempty"`
 	Full          bool   `json:"full,omitempty"`
 }
 
@@ -341,6 +347,11 @@ func (t *Toolkit) List(ctx context.Context, args ListArgs) (string, error) {
 		return "", errors.New("k8s_list: dynamic kubernetes client is not configured")
 	}
 
+	version, err := validateVersion(args.Version)
+	if err != nil {
+		return "", fmt.Errorf("k8s_list: %w", err)
+	}
+
 	limit := args.Limit
 	if limit <= 0 {
 		limit = defaultListLimit
@@ -351,17 +362,15 @@ func (t *Toolkit) List(ctx context.Context, args ListArgs) (string, error) {
 
 	gvr := schema.GroupVersionResource{
 		Group:    strings.TrimSpace(args.APIGroup),
-		Version:  defaultVersion(args.Version),
+		Version:  version,
 		Resource: strings.ToLower(strings.TrimSpace(args.Resource)),
 	}
 	opts := metav1.ListOptions{
 		LabelSelector: args.LabelSelector,
 		Limit:         limit,
+		Continue:      strings.TrimSpace(args.Continue),
 	}
-	var (
-		list *unstructured.UnstructuredList
-		err  error
-	)
+	var list *unstructured.UnstructuredList
 	if args.Namespace != "" {
 		list, err = t.dynamicClient.Resource(gvr).Namespace(args.Namespace).List(ctx, opts)
 	} else {
@@ -371,7 +380,7 @@ func (t *Toolkit) List(ctx context.Context, args ListArgs) (string, error) {
 		return "", fmt.Errorf("k8s_list %s: %w", args.Resource, err)
 	}
 
-	items := make([]map[string]any, 0, len(list.Items))
+	items := make([]map[string]any, 0, min(len(list.Items), int(limit)))
 	for i := range list.Items {
 		if i >= int(limit) {
 			break
@@ -383,11 +392,18 @@ func (t *Toolkit) List(ctx context.Context, args ListArgs) (string, error) {
 			items = append(items, summarizeObject(&list.Items[i]))
 		}
 	}
-	raw, err := json.Marshal(map[string]any{
+	contToken := list.GetContinue()
+	hasMore := contToken != "" || len(list.Items) > int(limit)
+	payload := map[string]any{
 		"count":   len(items),
 		"summary": !args.Full,
+		"hasMore": hasMore,
 		"items":   items,
-	})
+	}
+	if contToken != "" {
+		payload["continue"] = contToken
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return "", fmt.Errorf("k8s_list: marshal list: %w", err)
 	}
@@ -418,6 +434,9 @@ func summarizeObject(obj *unstructured.Unstructured) map[string]any {
 	if renewalTime, ok := status["renewalTime"].(string); ok && renewalTime != "" {
 		out["renewalTime"] = renewalTime
 	}
+	if refreshTime, ok := status["refreshTime"].(string); ok && refreshTime != "" {
+		out["refreshTime"] = refreshTime
+	}
 	if health, ok := status["health"].(map[string]any); ok {
 		if hs, ok := health["status"].(string); ok && hs != "" {
 			out["health"] = hs
@@ -443,6 +462,9 @@ func summarizeObject(obj *unstructured.Unstructured) map[string]any {
 
 			if ctype == "Ready" {
 				out["ready"] = cstatus
+				if reason != "" {
+					out["readyReason"] = reason
+				}
 				if cstatus != "True" {
 					if reason != "" {
 						out["reason"] = reason
@@ -603,7 +625,11 @@ func (t *Toolkit) Events(ctx context.Context, args EventsArgs) (string, error) {
 		return "", fmt.Errorf("k8s_events: list events: %w", err)
 	}
 
-	out := make([]eventSummary, 0, len(evList.Items))
+	type timedEvent struct {
+		ts      time.Time
+		summary eventSummary
+	}
+	matched := make([]timedEvent, 0, len(evList.Items))
 	for i := range evList.Items {
 		ev := &evList.Items[i]
 		if args.InvolvedObjectName != "" && ev.InvolvedObject.Name != args.InvolvedObjectName {
@@ -612,6 +638,7 @@ func (t *Toolkit) Events(ctx context.Context, args EventsArgs) (string, error) {
 		if args.InvolvedObjectKind != "" && !strings.EqualFold(ev.InvolvedObject.Kind, args.InvolvedObjectKind) {
 			continue
 		}
+		ts := eventSortTimestamp(ev)
 		summary := eventSummary{
 			Namespace:    ev.Namespace,
 			Name:         ev.Name,
@@ -624,24 +651,59 @@ func (t *Toolkit) Events(ctx context.Context, args EventsArgs) (string, error) {
 		}
 		if !ev.LastTimestamp.IsZero() {
 			summary.LastTimestamp = ev.LastTimestamp.UTC().Format(metav1.RFC3339Micro)
+		} else if !ts.IsZero() {
+			summary.LastTimestamp = ts.UTC().Format(metav1.RFC3339Micro)
 		}
 		if !ev.FirstTimestamp.IsZero() {
 			summary.FirstTimestamp = ev.FirstTimestamp.UTC().Format(metav1.RFC3339Micro)
 		}
-		out = append(out, summary)
-		if len(out) >= limit {
-			break
+		matched = append(matched, timedEvent{ts: ts, summary: summary})
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		if !matched[i].ts.Equal(matched[j].ts) {
+			return matched[i].ts.After(matched[j].ts)
 		}
+		if matched[i].summary.Namespace != matched[j].summary.Namespace {
+			return matched[i].summary.Namespace < matched[j].summary.Namespace
+		}
+		return matched[i].summary.Name < matched[j].summary.Name
+	})
+
+	truncated := len(matched) > limit
+	if truncated {
+		matched = matched[:limit]
+	}
+	out := make([]eventSummary, len(matched))
+	for i, m := range matched {
+		out[i] = m.summary
 	}
 
 	raw, err := json.Marshal(map[string]any{
-		"count":  len(out),
-		"events": out,
+		"count":     len(out),
+		"truncated": truncated,
+		"events":    out,
 	})
 	if err != nil {
 		return "", fmt.Errorf("k8s_events: marshal events: %w", err)
 	}
 	return string(raw), nil
+}
+
+func eventSortTimestamp(ev *corev1.Event) time.Time {
+	if !ev.LastTimestamp.IsZero() {
+		return ev.LastTimestamp.Time
+	}
+	if !ev.EventTime.IsZero() {
+		return ev.EventTime.Time
+	}
+	if !ev.CreationTimestamp.IsZero() {
+		return ev.CreationTimestamp.Time
+	}
+	if !ev.FirstTimestamp.IsZero() {
+		return ev.FirstTimestamp.Time
+	}
+	return time.Time{}
 }
 
 func isSecretResource(normResource string) bool {
@@ -706,11 +768,22 @@ func matchesVerb(verbs []ReadVerb, target ReadVerb) bool {
 	return false
 }
 
-func defaultVersion(v string) string {
-	if strings.TrimSpace(v) == "" {
-		return "v1"
+func validateVersion(v string) (string, error) {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return "v1", nil
 	}
-	return strings.TrimSpace(v)
+	if strings.Contains(trimmed, "..") {
+		return "", fmt.Errorf("invalid api version %q", v)
+	}
+	for i, r := range trimmed {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		isAllowedPunct := i > 0 && (r == '.' || r == '-' || r == '_')
+		if !isAlphaNum && !isAllowedPunct {
+			return "", fmt.Errorf("invalid api version %q", v)
+		}
+	}
+	return trimmed, nil
 }
 
 func stripManagedFields(obj *unstructured.Unstructured) *unstructured.Unstructured {

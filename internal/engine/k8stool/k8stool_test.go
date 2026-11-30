@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 type stubLogFetcher struct {
@@ -280,5 +282,135 @@ func TestToolkitListCompactSummaryForLargeFleet(t *testing.T) {
 	}
 	if !strings.Contains(fullOut, `"refreshInterval":"1h"`) {
 		t.Fatalf("expected Full=true to return full spec, got: %s", fullOut)
+	}
+}
+
+func TestToolkitVersionValidationListPaginationEventsSortingAndSummaryFields(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	esGVR := schema.GroupVersionResource{Group: "external-secrets.io", Version: "v1", Resource: "externalsecrets"}
+
+	es1 := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "external-secrets.io/v1",
+			"kind":       "ExternalSecret",
+			"metadata":   map[string]any{"name": "es-1", "namespace": "apps"},
+			"status": map[string]any{
+				"refreshTime": "2026-11-30T07:00:00Z",
+				"conditions": []any{
+					map[string]any{"type": "Ready", "status": "True", "reason": "SecretSynced"},
+				},
+			},
+		},
+	}
+	es2 := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "external-secrets.io/v1",
+			"kind":       "ExternalSecret",
+			"metadata":   map[string]any{"name": "es-2", "namespace": "apps"},
+			"status": map[string]any{
+				"refreshTime": "2026-11-30T07:05:00Z",
+				"conditions": []any{
+					map[string]any{"type": "Ready", "status": "True", "reason": "SecretSynced"},
+				},
+			},
+		},
+	}
+
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		esGVR: "ExternalSecretList",
+	}, es1, es2)
+
+	// Simulate API server pagination returning continue token on page 1.
+	dyn.PrependReactor("list", "externalsecrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listAction := action.(k8stesting.ListAction)
+		ul := &unstructured.UnstructuredList{}
+		if listAction.GetListRestrictions().Labels != nil {
+			_ = listAction
+		}
+		ul.SetContinue("page-token-2")
+		ul.Items = []unstructured.Unstructured{*es1}
+		return true, ul, nil
+	})
+
+	baseTime := time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)
+	cs := fake.NewClientset(
+		&corev1.Event{
+			ObjectMeta:    metav1.ObjectMeta{Name: "a-oldest-event", Namespace: "apps", CreationTimestamp: metav1.NewTime(baseTime)},
+			LastTimestamp: metav1.NewTime(baseTime),
+			Reason:        "Old",
+		},
+		&corev1.Event{
+			ObjectMeta:    metav1.ObjectMeta{Name: "b-middle-event", Namespace: "apps", CreationTimestamp: metav1.NewTime(baseTime.Add(5 * time.Minute))},
+			LastTimestamp: metav1.NewTime(baseTime.Add(5 * time.Minute)),
+			Reason:        "Middle",
+		},
+		&corev1.Event{
+			ObjectMeta:    metav1.ObjectMeta{Name: "z-newest-event", Namespace: "apps", CreationTimestamp: metav1.NewTime(baseTime.Add(10 * time.Minute))},
+			LastTimestamp: metav1.NewTime(baseTime.Add(10 * time.Minute)),
+			Reason:        "Newest",
+		},
+	)
+
+	tk, err := NewToolkit(Config{
+		Scopes: []Scope{
+			{APIGroups: []string{"external-secrets.io", ""}, Resources: []string{"externalsecrets", "events"}, Verbs: []ReadVerb{ReadVerbGet, ReadVerbList}},
+		},
+		DynamicClient: dyn,
+		Clientset:     cs,
+	})
+	if err != nil {
+		t.Fatalf("NewToolkit: %v", err)
+	}
+
+	// I-11 caveat: reject path traversal or slash characters in args.Version.
+	for _, badVer := range []string{"v1/secrets", "../v1", "v1 beta", "v1?x=1"} {
+		if _, err := tk.Get(ctx, GetArgs{APIGroup: "external-secrets.io", Version: badVer, Resource: "externalsecrets", Namespace: "apps", Name: "es-1"}); err == nil {
+			t.Fatalf("expected Get to reject invalid version %q", badVer)
+		}
+		if _, err := tk.List(ctx, ListArgs{APIGroup: "external-secrets.io", Version: badVer, Resource: "externalsecrets", Namespace: "apps"}); err == nil {
+			t.Fatalf("expected List to reject invalid version %q", badVer)
+		}
+	}
+
+	// I-12 + Morning Cron Trace Fix: hasMore, continue, readyReason, and refreshTime.
+	listRaw, err := tk.List(ctx, ListArgs{APIGroup: "external-secrets.io", Version: "v1", Resource: "externalsecrets", Namespace: "apps", Limit: 1})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var parsedList struct {
+		Count    int              `json:"count"`
+		HasMore  bool             `json:"hasMore"`
+		Continue string           `json:"continue"`
+		Items    []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(listRaw), &parsedList); err != nil {
+		t.Fatalf("unmarshal list: %v", err)
+	}
+	if !parsedList.HasMore || parsedList.Continue != "page-token-2" {
+		t.Fatalf("expected hasMore=true and continue=page-token-2, got %+v", parsedList)
+	}
+	if len(parsedList.Items) != 1 || parsedList.Items[0]["readyReason"] != "SecretSynced" || parsedList.Items[0]["refreshTime"] != "2026-11-30T07:00:00Z" {
+		t.Fatalf("expected readyReason and refreshTime in compact summary, got %+v", parsedList.Items)
+	}
+
+	// I-12: k8s_events sorts newest-first before applying limit and sets truncated.
+	evRaw, err := tk.Events(ctx, EventsArgs{Namespace: "apps", Limit: 2})
+	if err != nil {
+		t.Fatalf("Events: %v", err)
+	}
+	var parsedEv struct {
+		Count     int            `json:"count"`
+		Truncated bool           `json:"truncated"`
+		Events    []eventSummary `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(evRaw), &parsedEv); err != nil {
+		t.Fatalf("unmarshal events: %v", err)
+	}
+	if !parsedEv.Truncated || parsedEv.Count != 2 || len(parsedEv.Events) != 2 {
+		t.Fatalf("expected truncated=true count=2, got %+v", parsedEv)
+	}
+	if parsedEv.Events[0].Name != "z-newest-event" || parsedEv.Events[1].Name != "b-middle-event" {
+		t.Fatalf("expected events sorted newest-first, got %+v", parsedEv.Events)
 	}
 }

@@ -235,3 +235,126 @@ func TestRunnerGovernorLoopBreakerAndInputValidation(t *testing.T) {
 		t.Fatalf("expected ErrLoopDetected, got %v", err)
 	}
 }
+
+func TestRunnerRejectsOverBudgetSubmitResultBeforeFinalize(t *testing.T) {
+	overBudgetLLM := &scriptedLLM{
+		turns: []*llm.Response{
+			{
+				Model: "m",
+				ToolCalls: []llm.ToolCall{
+					{ID: "sub-1", Name: "submit_result", Arguments: json.RawMessage(`{"status":"ok"}`)},
+				},
+				Usage: llm.Usage{InputTokens: 100, OutputTokens: 20, CostUSD: 0.12},
+			},
+		},
+	}
+	finalized := false
+	r := &Runner{LLM: overBudgetLLM}
+	_, err := r.Run(context.Background(), RunRequest{
+		Model:          "m",
+		UserMessage:    "fix",
+		OutputSchema:   []byte(`{"type":"object","required":["status"],"properties":{"status":{"type":"string"}}}`),
+		GovernorConfig: &governor.Config{MaxSteps: 5, MaxCostUSD: 0.05},
+		Tools: []Tool{
+			FuncTool{
+				Def: llm.ToolDefinition{Name: "echo"},
+				Fn: func(_ context.Context, _ json.RawMessage) (ToolOutput, error) {
+					return ToolOutput{Content: "ok"}, nil
+				},
+			},
+		},
+		BeforeSandboxClose: func(_ context.Context, _ SandboxSession, _ *RunResult) error {
+			finalized = true
+			return nil
+		},
+	})
+	if !errors.Is(err, governor.ErrMaxCostExceeded) {
+		t.Fatalf("expected ErrMaxCostExceeded on over-budget submit_result, got %v", err)
+	}
+	if finalized {
+		t.Fatal("BeforeSandboxClose must not execute when final turn overshoots budget")
+	}
+}
+
+func TestRunnerSubmitResultRepairPairsToolCallIDsAndRunsCompanionTools(t *testing.T) {
+	companionExecuted := false
+	repairLLM := &scriptedLLM{
+		turns: []*llm.Response{
+			{
+				Model: "m",
+				ToolCalls: []llm.ToolCall{
+					{ID: "call-submit-1", Name: "submit_result", Arguments: json.RawMessage(`{"status":"invalid-enum"}`)},
+					{ID: "call-echo-1", Name: "echo", Arguments: json.RawMessage(`{"msg":"hi"}`)},
+				},
+				Usage: llm.Usage{InputTokens: 50, OutputTokens: 15, CostUSD: 0.001},
+			},
+			{
+				Model: "m",
+				ToolCalls: []llm.ToolCall{
+					{ID: "call-submit-2", Name: "submit_result", Arguments: json.RawMessage(`{"status":"ok"}`)},
+				},
+				Usage: llm.Usage{InputTokens: 60, OutputTokens: 10, CostUSD: 0.001},
+			},
+		},
+	}
+
+	r := &Runner{LLM: repairLLM}
+	res, err := r.Run(context.Background(), RunRequest{
+		Model:          "m",
+		UserMessage:    "inspect and submit",
+		OutputSchema:   []byte(`{"type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["ok"]}}}`),
+		GovernorConfig: &governor.Config{MaxSteps: 5},
+		Tools: []Tool{
+			FuncTool{
+				Def: llm.ToolDefinition{Name: "echo"},
+				Fn: func(_ context.Context, _ json.RawMessage) (ToolOutput, error) {
+					companionExecuted = true
+					return ToolOutput{Content: "echoed"}, nil
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+	if !companionExecuted {
+		t.Fatal("expected companion non-submit tool call to execute before submit_result")
+	}
+	if !res.Repaired {
+		t.Fatal("expected res.Repaired == true")
+	}
+	if len(repairLLM.reqs) != 2 {
+		t.Fatalf("expected 2 LLM requests (initial + repair), got %d", len(repairLLM.reqs))
+	}
+
+	// Verify that on the repair turn, the RoleAssistant message with ToolCalls
+	// is immediately followed by RoleTool responses covering every ToolCallID.
+	msgs := repairLLM.reqs[1].Messages
+	assistIdx := -1
+	for i, m := range msgs {
+		if m.Role == llm.RoleAssistant && len(m.ToolCalls) > 0 {
+			assistIdx = i
+		}
+	}
+	if assistIdx < 0 {
+		t.Fatalf("missing RoleAssistant with ToolCalls in repair turn messages: %+v", msgs)
+	}
+	expectedIDs := make(map[string]bool, len(msgs[assistIdx].ToolCalls))
+	for _, tc := range msgs[assistIdx].ToolCalls {
+		expectedIDs[tc.ID] = false
+	}
+	for i := assistIdx + 1; i < assistIdx+1+len(expectedIDs); i++ {
+		if i >= len(msgs) || msgs[i].Role != llm.RoleTool {
+			t.Fatalf("expected RoleTool immediately after RoleAssistant at index %d, got messages=%+v", i, msgs[assistIdx:])
+		}
+		if _, ok := expectedIDs[msgs[i].ToolCallID]; !ok {
+			t.Fatalf("unexpected ToolCallID %q in RoleTool message", msgs[i].ToolCallID)
+		}
+		expectedIDs[msgs[i].ToolCallID] = true
+	}
+	for id, seen := range expectedIDs {
+		if !seen {
+			t.Fatalf("ToolCallID %q missing paired RoleTool message in repair turn", id)
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/janpuc/faber/internal/engine/governor"
 	"github.com/janpuc/faber/internal/engine/llm"
 	"github.com/janpuc/faber/internal/engine/schema"
 	"github.com/janpuc/faber/internal/observability"
@@ -67,6 +68,7 @@ type VerifyRequest struct {
 	ValidationLog      string
 	MaxDiffBytes       int
 	MaxValidationBytes int
+	Governor           *governor.Governor
 	NextSeq            func() int
 }
 
@@ -122,16 +124,60 @@ func (r *Runner) Verify(ctx context.Context, req VerifyRequest) (res *VerifyResu
 	})
 
 	start := time.Now()
-	messages := []llm.Message{
-		{Role: llm.RoleUser, Content: buildVerifierUserMessage(req)},
-	}
-
 	out := &VerifyResult{
 		Model:  model,
 		Issues: []string{},
 	}
 
+	maxDiff := req.MaxDiffBytes
+	if maxDiff <= 0 {
+		maxDiff = DefaultVerifierMaxDiffBytes
+	}
+	if len(req.UnifiedDiff) > maxDiff {
+		issue := fmt.Sprintf("unified diff size (%d bytes) exceeds verifier inspection budget (%d bytes)", len(req.UnifiedDiff), maxDiff)
+		out.Approved = false
+		out.Summary = "Rejected because unified diff exceeds verifier inspection budget."
+		out.Issues = []string{issue}
+		out.Duration = time.Since(start)
+
+		span.SetAttributes(
+			attribute.String("faber.effective_model", out.Model),
+			attribute.Bool("faber.verifier.approved", false),
+			attribute.Int("faber.verifier.issues", len(out.Issues)),
+		)
+		seq := 0
+		if req.NextSeq != nil {
+			seq = req.NextSeq()
+		}
+		r.recordStep(ctx, RunRequest{RunID: req.RunID, PolicyName: req.PolicyName}, &store.RunStep{
+			RunID:       req.RunID,
+			Seq:         seq,
+			Kind:        store.StepKindVerifier,
+			Model:       out.Model,
+			Name:        "independent_verifier",
+			PayloadJSON: mustJSON(map[string]any{"approved": out.Approved, "summary": out.Summary, "issues": out.Issues}),
+			DurationMs:  out.Duration.Milliseconds(),
+		})
+		r.publishVerifyEvent(ctx, req, "verifier.completed", map[string]any{
+			"model":    out.Model,
+			"approved": out.Approved,
+			"summary":  out.Summary,
+			"issues":   out.Issues,
+			"costUsd":  0.0,
+		})
+		return out, nil
+	}
+
+	messages := []llm.Message{
+		{Role: llm.RoleUser, Content: buildVerifierUserMessage(req)},
+	}
+
 	callVerifier := func(callCtx context.Context, msgs []llm.Message) (*llm.Response, error) {
+		if req.Governor != nil {
+			if govErr := req.Governor.CheckBeforeTurn(callCtx); govErr != nil {
+				return nil, govErr
+			}
+		}
 		resp, callErr := r.LLM.Generate(callCtx, llm.Request{
 			Model:           model,
 			RepoStandards:   req.RepoStandards,
@@ -143,6 +189,9 @@ func (r *Runner) Verify(ctx context.Context, req VerifyRequest) (res *VerifyResu
 		})
 		if callErr != nil {
 			return nil, callErr
+		}
+		if req.Governor != nil {
+			req.Governor.RecordTurn(resp.Usage)
 		}
 		effectiveModel := strings.TrimSpace(resp.Model)
 		if effectiveModel == "" {
@@ -297,6 +346,7 @@ func capVerifierText(text string, maxBytes int) string {
 	if maxBytes <= 0 || len(text) <= maxBytes {
 		return text
 	}
-	omitted := len(text) - maxBytes
-	return fmt.Sprintf("%s\n... [truncated %d bytes for verifier budget]", text[:maxBytes], omitted)
+	prefix := sliceUTF8Prefix(text, maxBytes)
+	omitted := len(text) - len(prefix)
+	return fmt.Sprintf("%s\n[truncated %d bytes for verifier budget]", prefix, omitted)
 }

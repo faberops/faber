@@ -3,12 +3,15 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	dto "github.com/prometheus/client_model/go"
 
+	"github.com/janpuc/faber/internal/engine/governor"
 	"github.com/janpuc/faber/internal/engine/llm"
 	"github.com/janpuc/faber/internal/observability"
 	"github.com/janpuc/faber/internal/store"
@@ -63,21 +66,23 @@ func TestRunnerVerifyApprovedAndRejectedPaths(t *testing.T) {
 	}
 
 	r := &Runner{LLM: stub, Store: st, Metrics: metrics}
-	largeDiff := strings.Repeat("+line\n", 100)
+	validDiff := "-  expired: 'true'\n+  expired: 'false'\n"
+	longValLog := strings.Repeat("kubeconform ok line\n", 20)
 	res, err := r.Verify(ctx, VerifyRequest{
-		RunID:            "run-ver-1",
-		PolicyName:       "ops-hygiene",
-		DedupeKey:        "observability/silences",
-		Model:            "opencode-go/deepseek-v4-pro",
-		RepoStandards:    "Never touch talos/.",
-		PolicyPrompt:     "Remove expired silences.",
-		InputJSON:        []byte(`{"path":"silences.yaml"}`),
-		PrimaryOutput:    []byte(`{"action":"open_pr","summary":"Removed expired silence"}`),
-		UnifiedDiff:      largeDiff,
-		ValidationPassed: true,
-		ValidationLog:    "kubeconform: OK",
-		MaxDiffBytes:     128,
-		NextSeq:          func() int { return 5 },
+		RunID:              "run-ver-1",
+		PolicyName:         "ops-hygiene",
+		DedupeKey:          "observability/silences",
+		Model:              "opencode-go/deepseek-v4-pro",
+		RepoStandards:      "Never touch talos/.",
+		PolicyPrompt:       "Remove expired silences.",
+		InputJSON:          []byte(`{"path":"silences.yaml"}`),
+		PrimaryOutput:      []byte(`{"action":"open_pr","summary":"Removed expired silence"}`),
+		UnifiedDiff:        validDiff,
+		ValidationPassed:   true,
+		ValidationLog:      longValLog,
+		MaxDiffBytes:       1024,
+		MaxValidationBytes: 64,
+		NextSeq:            func() int { return 5 },
 	})
 	if err != nil {
 		t.Fatalf("Verify approved: %v", err)
@@ -95,7 +100,7 @@ func TestRunnerVerifyApprovedAndRejectedPaths(t *testing.T) {
 		t.Fatalf("verifier must request strict json_schema ResponseFormat")
 	}
 	if !strings.Contains(stub.requests[0].Messages[0].Content, "[truncated") {
-		t.Fatalf("expected oversized diff to be truncated in verifier user prompt")
+		t.Fatalf("expected oversized validation log to be truncated in verifier user prompt")
 	}
 
 	// Verify run_steps contains StepKindVerifier and events contain run.verifying + verifier.completed.
@@ -185,6 +190,71 @@ func TestRunnerVerifyApprovedAndRejectedPaths(t *testing.T) {
 	}
 	if payload["approved"] != false {
 		t.Fatalf("expected approved=false in verifier step payload, got %+v", payload)
+	}
+}
+
+func TestRunnerVerifyRespectsGovernorBudget(t *testing.T) {
+	ctx := context.Background()
+	stub := &captureVerifierLLM{
+		responses: []*llm.Response{
+			{Model: "m", Content: `{"approved":true,"summary":"ok","issues":[]}`},
+		},
+	}
+	gov := governor.New(governor.Config{MaxSteps: 5, MaxCostUSD: 0.05})
+	gov.RecordTurn(llm.Usage{CostUSD: 0.05})
+
+	r := &Runner{LLM: stub}
+	_, err := r.Verify(ctx, VerifyRequest{
+		RunID:       "run-ver-gov",
+		PolicyName:  "ops-hygiene",
+		Model:       "m",
+		UnifiedDiff: "+ok\n",
+		Governor:    gov,
+	})
+	if !errors.Is(err, governor.ErrMaxCostExceeded) {
+		t.Fatalf("expected ErrMaxCostExceeded when governor budget exhausted, got %v", err)
+	}
+	if len(stub.requests) != 0 {
+		t.Fatalf("expected 0 verifier LLM calls when budget exhausted, got %d", len(stub.requests))
+	}
+}
+
+func TestRunnerVerifyOversizedDiffFailsClosedAndCapTextIsUTF8Safe(t *testing.T) {
+	ctx := context.Background()
+	stub := &captureVerifierLLM{
+		responses: []*llm.Response{
+			{Model: "m", Content: `{"approved":true,"summary":"ok","issues":[]}`},
+		},
+	}
+	r := &Runner{LLM: stub}
+	largeDiff := strings.Repeat("+line\n", 100)
+	res, err := r.Verify(ctx, VerifyRequest{
+		RunID:        "run-ver-oversized",
+		PolicyName:   "ops-hygiene",
+		Model:        "m",
+		UnifiedDiff:  largeDiff,
+		MaxDiffBytes: 128,
+	})
+	if err != nil {
+		t.Fatalf("Verify oversized diff returned unexpected error: %v", err)
+	}
+	if res.Approved {
+		t.Fatal("expected oversized diff to fail closed (Approved=false)")
+	}
+	if len(res.Issues) == 0 || !strings.Contains(res.Issues[0], "exceeds verifier inspection budget") {
+		t.Fatalf("expected clear budget issue, got %+v", res.Issues)
+	}
+	if len(stub.requests) != 0 {
+		t.Fatalf("expected 0 verifier LLM calls for oversized diff, got %d", len(stub.requests))
+	}
+
+	// Verify capVerifierText never splits multi-byte UTF-8 runes.
+	multiByte := strings.Repeat("żółć", 10) // 4 runes * 2 bytes = 8 bytes per repeat
+	for limit := 1; limit < len(multiByte); limit++ {
+		capped := capVerifierText(multiByte, limit)
+		if !utf8.ValidString(capped) {
+			t.Fatalf("capVerifierText produced invalid UTF-8 at limit=%d: %q", limit, capped)
+		}
 	}
 }
 

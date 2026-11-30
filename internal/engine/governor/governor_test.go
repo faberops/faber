@@ -118,3 +118,53 @@ func TestConfigFromLimits(t *testing.T) {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 }
+
+func TestGovernorPeriod2And3LoopDetection(t *testing.T) {
+	ctx := context.Background()
+
+	// Period-2 alternating loop: A, B, A, B, A, B must trigger ErrLoopDetected.
+	g2 := New(Config{MaxRepeatedToolCalls: 3})
+	for i := 0; i < 2; i++ {
+		if err := g2.CheckBeforeToolCall(ctx, "k8s_get", json.RawMessage(`{"name":"a"}`)); err != nil {
+			t.Fatalf("period-2 iteration %d A failed unexpectedly: %v", i, err)
+		}
+		if err := g2.CheckBeforeToolCall(ctx, "k8s_get", json.RawMessage(`{"name":"b"}`)); err != nil {
+			t.Fatalf("period-2 iteration %d B failed unexpectedly: %v", i, err)
+		}
+	}
+	if err := g2.CheckBeforeToolCall(ctx, "k8s_get", json.RawMessage(`{"name":"a"}`)); err != nil {
+		t.Fatalf("period-2 3rd A failed early: %v", err)
+	}
+	if err := g2.CheckBeforeToolCall(ctx, "k8s_get", json.RawMessage(`{"name":"b"}`)); !errors.Is(err, ErrLoopDetected) {
+		t.Fatalf("expected ErrLoopDetected on period-2 3rd B, got %v", err)
+	}
+
+	// Period-3 loop: A, B, C repeated 3 times must trigger ErrLoopDetected.
+	g3 := New(Config{MaxRepeatedToolCalls: 3})
+	cycle := []string{`{"n":1}`, `{"n":2}`, `{"n":3}`}
+	for rep := 0; rep < 3; rep++ {
+		for idx, args := range cycle {
+			err := g3.CheckBeforeToolCall(ctx, "k8s_get", json.RawMessage(args))
+			if rep == 2 && idx == 2 {
+				if !errors.Is(err, ErrLoopDetected) {
+					t.Fatalf("expected ErrLoopDetected on period-3 completion, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("period-3 rep %d idx %d failed early: %v", rep, idx, err)
+			}
+		}
+	}
+}
+
+func TestGovernorCheckAfterTurnRejectsBudgetOvershoot(t *testing.T) {
+	ctx := context.Background()
+	g := New(Config{MaxCostUSD: 0.05})
+	g.RecordTurn(llm.Usage{CostUSD: 0.05})
+	if err := g.CheckAfterTurn(ctx); err != nil {
+		t.Fatalf("exact cap should pass CheckAfterTurn, got %v", err)
+	}
+	g.RecordTurn(llm.Usage{CostUSD: 0.01})
+	if err := g.CheckAfterTurn(ctx); !errors.Is(err, ErrMaxCostExceeded) {
+		t.Fatalf("expected ErrMaxCostExceeded after overshoot, got %v", err)
+	}
+}

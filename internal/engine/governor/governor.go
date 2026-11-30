@@ -15,6 +15,7 @@ import (
 const (
 	defaultMaxSteps             = 20
 	defaultMaxRepeatedToolCalls = 3
+	maxLoopDetectionPeriod      = 3
 )
 
 var (
@@ -102,8 +103,7 @@ type Governor struct {
 	reasoningTokens int64
 	costUSD         float64
 
-	lastToolSig   string
-	repeatedCount int
+	recentToolSigs []string
 }
 
 // New creates a Governor initialized with cfg and starts the wall-clock timer.
@@ -153,8 +153,36 @@ func (g *Governor) CheckBeforeTurn(ctx context.Context) error {
 	return g.checkBudgetsLocked()
 }
 
+// CheckAfterTurn verifies that a completed LLM turn did not overshoot hard
+// token, cost, or wall-clock budgets before finalization side effects execute.
+func (g *Governor) CheckAfterTurn(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w: %w", ErrWallTimeoutExceeded, ctx.Err())
+		}
+		return ctx.Err()
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.cfg.WallTimeout > 0 && g.now().Sub(g.startedAt) > g.cfg.WallTimeout {
+		return fmt.Errorf("%w (%s > %s)", ErrWallTimeoutExceeded, g.now().Sub(g.startedAt), g.cfg.WallTimeout)
+	}
+	if g.cfg.MaxInputTokens > 0 && g.inputTokens > g.cfg.MaxInputTokens {
+		return fmt.Errorf("%w (%d/%d)", ErrMaxInputTokensExceeded, g.inputTokens, g.cfg.MaxInputTokens)
+	}
+	if g.cfg.MaxOutputTokens > 0 && g.outputTokens > g.cfg.MaxOutputTokens {
+		return fmt.Errorf("%w (%d/%d)", ErrMaxOutputTokensExceeded, g.outputTokens, g.cfg.MaxOutputTokens)
+	}
+	if g.cfg.MaxCostUSD > 0 && g.costUSD > g.cfg.MaxCostUSD {
+		return fmt.Errorf("%w (%.6f/%.6f)", ErrMaxCostExceeded, g.costUSD, g.cfg.MaxCostUSD)
+	}
+	return nil
+}
+
 // CheckBeforeToolCall verifies wall timeout, budgets and the repeated-tool-call
-// loop breaker before executing a tool call.
+// loop breaker (periods 1 through 3) before executing a tool call.
 func (g *Governor) CheckBeforeToolCall(ctx context.Context, toolName string, args json.RawMessage) error {
 	if ctx != nil && ctx.Err() != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -174,16 +202,42 @@ func (g *Governor) CheckBeforeToolCall(ctx context.Context, toolName string, arg
 	}
 
 	sig := toolSignature(toolName, args)
-	if sig == g.lastToolSig {
-		g.repeatedCount++
-	} else {
-		g.lastToolSig = sig
-		g.repeatedCount = 1
-	}
-	if g.cfg.MaxRepeatedToolCalls > 0 && g.repeatedCount >= g.cfg.MaxRepeatedToolCalls {
-		return fmt.Errorf("%w: tool %q repeated %d times with identical arguments", ErrLoopDetected, toolName, g.repeatedCount)
+	g.recentToolSigs = append(g.recentToolSigs, sig)
+	maxRep := g.cfg.MaxRepeatedToolCalls
+	if maxRep > 0 {
+		maxHistory := maxLoopDetectionPeriod * maxRep
+		if len(g.recentToolSigs) > maxHistory {
+			g.recentToolSigs = append([]string(nil), g.recentToolSigs[len(g.recentToolSigs)-maxHistory:]...)
+		}
+		if period := detectRepeatingCycle(g.recentToolSigs, maxRep, maxLoopDetectionPeriod); period > 0 {
+			if period == 1 {
+				return fmt.Errorf("%w: tool %q repeated %d times with identical arguments", ErrLoopDetected, toolName, maxRep)
+			}
+			return fmt.Errorf("%w: tool %q repeated in period-%d cycle %d times", ErrLoopDetected, toolName, period, maxRep)
+		}
 	}
 	return nil
+}
+
+func detectRepeatingCycle(sigs []string, repeats, maxPeriod int) int {
+	for period := 1; period <= maxPeriod; period++ {
+		window := period * repeats
+		if len(sigs) < window {
+			continue
+		}
+		tail := sigs[len(sigs)-window:]
+		matched := true
+		for i := period; i < window; i++ {
+			if tail[i] != tail[i%period] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return period
+		}
+	}
+	return 0
 }
 
 // RecordTurn updates cumulative step, token and cost counters after an LLM turn.
