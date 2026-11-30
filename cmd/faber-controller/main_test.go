@@ -478,3 +478,87 @@ func TestParseFlagsLearningToggles(t *testing.T) {
 		t.Fatal("expected negative --learning-interval to fail")
 	}
 }
+
+func TestParseFlagsTrustedProxyAndFleet(t *testing.T) {
+	t.Setenv("FABER_TRUSTED_PROXY_USER_HEADER", "")
+	t.Setenv("FABER_TRUSTED_PROXY_GROUPS_HEADER", "")
+	t.Setenv("FABER_FLEET_ROLE", "")
+	t.Setenv("FABER_FLEET_HUB_URL", "")
+	t.Setenv("FABER_FLEET_CLUSTER_ID", "")
+	t.Setenv("FABER_FLEET_DISPLAY_NAME", "")
+	t.Setenv("FABER_FLEET_REGION", "")
+	t.Setenv("FABER_FLEET_TOKEN", "")
+
+	// Default standalone role requires no fleet token.
+	defCfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(default): %v", err)
+	}
+	if defCfg.fleetRole != "standalone" || defCfg.trustedProxyUserHeader != "" {
+		t.Fatalf("unexpected defaults: role=%q tpUser=%q", defCfg.fleetRole, defCfg.trustedProxyUserHeader)
+	}
+
+	// Trusted proxy headers parse cleanly.
+	tpCfg, err := parseFlags([]string{
+		"--trusted-proxy-user-header=X-Auth-Request-Email",
+		"--trusted-proxy-groups-header=X-Auth-Request-Groups",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags(trusted-proxy): %v", err)
+	}
+	if tpCfg.trustedProxyUserHeader != "X-Auth-Request-Email" || tpCfg.trustedProxyGroupsHeader != "X-Auth-Request-Groups" {
+		t.Fatalf("unexpected trusted proxy config: %+v", tpCfg)
+	}
+
+	// Unknown fleet role fails fast.
+	if _, err := parseFlags([]string{"--fleet-role=invalid"}); err == nil {
+		t.Fatal("expected invalid --fleet-role to fail")
+	}
+
+	// Hub role without FABER_FLEET_TOKEN fails fast.
+	if _, err := parseFlags([]string{"--fleet-role=hub"}); err == nil {
+		t.Fatal("expected hub role without FABER_FLEET_TOKEN to fail")
+	}
+
+	// Hub role parses both shared and clusterId=token entries.
+	t.Setenv("FABER_FLEET_TOKEN", "shared-tok-1, eu-prod=tok-eu, us-prod=tok-us")
+	hubCfg, err := parseFlags([]string{"--fleet-role=hub"})
+	if err != nil {
+		t.Fatalf("parseFlags(hub): %v", err)
+	}
+	if len(hubCfg.fleetSharedTokens) != 1 || hubCfg.fleetSharedTokens[0] != "shared-tok-1" {
+		t.Fatalf("unexpected shared tokens: %+v", hubCfg.fleetSharedTokens)
+	}
+	if hubCfg.fleetClusterTokens["eu-prod"] != "tok-eu" || hubCfg.fleetClusterTokens["us-prod"] != "tok-us" {
+		t.Fatalf("unexpected per-cluster tokens: %+v", hubCfg.fleetClusterTokens)
+	}
+
+	// Spoke role validates hub URL, cluster ID, and token.
+	t.Setenv("FABER_FLEET_TOKEN", "")
+	if _, err := parseFlags([]string{"--fleet-role=spoke", "--fleet-hub-url=https://hub.example.com", "--fleet-cluster-id=eu-prod"}); err == nil {
+		t.Fatal("expected spoke without token to fail")
+	}
+	t.Setenv("FABER_FLEET_TOKEN", "spoke-bearer-token")
+	if _, err := parseFlags([]string{"--fleet-role=spoke", "--fleet-cluster-id=eu-prod"}); err == nil {
+		t.Fatal("expected spoke without hub URL to fail")
+	}
+	if _, err := parseFlags([]string{"--fleet-role=spoke", "--fleet-hub-url=https://hub.example.com"}); err == nil {
+		t.Fatal("expected spoke without cluster ID to fail")
+	}
+	spokeCfg, err := parseFlags([]string{
+		"--fleet-role=spoke",
+		"--fleet-hub-url=https://hub.example.com/",
+		"--fleet-cluster-id=eu-prod",
+		"--fleet-display-name=EU Production",
+		"--fleet-region=eu-central-1",
+		"--fleet-sync-interval=45s",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags(spoke): %v", err)
+	}
+	if spokeCfg.fleetHubURL != "https://hub.example.com" || spokeCfg.fleetClusterID != "eu-prod" ||
+		spokeCfg.fleetDisplayName != "EU Production" || spokeCfg.fleetRegion != "eu-central-1" ||
+		spokeCfg.fleetSyncInterval != 45*time.Second || spokeCfg.fleetSpokeToken != "spoke-bearer-token" {
+		t.Fatalf("unexpected spoke config: %+v", spokeCfg)
+	}
+}

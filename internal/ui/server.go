@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/fleet"
 	"github.com/faberops/faber/internal/gitops/learning"
 	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/gitops/trigger"
@@ -78,6 +79,8 @@ type ServerConfig struct {
 	UIReadOnly       bool
 	LearningEnabled  bool
 	LearningProposer LearningProposer
+	FleetRole        fleet.Role
+	FleetHub         *fleet.HubService
 	WebFS            fs.FS
 	Now              func() time.Time
 	Logger           *slog.Logger
@@ -196,6 +199,9 @@ type Server struct {
 	metrics           *observability.Metrics
 	audit             *observability.AuditLogger
 	auth              *authController
+	authorizer        *Authorizer
+	fleetRole         fleet.Role
+	fleetHub          *fleet.HubService
 	watchNamespaces   []string
 	watchNamespaceSet map[string]struct{}
 	webhookHandler    http.Handler
@@ -271,6 +277,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	learningEnabled := cfg.LearningEnabled || (cfg.LearningProposer != nil && cfg.LearningProposer.Enabled())
+	fleetRole := cfg.FleetRole
+	if fleetRole == "" {
+		fleetRole = fleet.RoleStandalone
+	}
 
 	s := &Server{
 		bindAddress:       addr,
@@ -284,6 +294,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		metrics:           cfg.Metrics,
 		audit:             cfg.Audit,
 		auth:              authCtrl,
+		authorizer:        NewAuthorizer(reader, cfg.Metrics, cfg.Audit, logger),
+		fleetRole:         fleetRole,
+		fleetHub:          cfg.FleetHub,
 		watchNamespaces:   watched,
 		watchNamespaceSet: watchedSet,
 		webhookHandler:    cfg.WebhookHandler,
@@ -376,6 +389,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
 	s.mux.HandleFunc("GET /api/v1/presets", s.handleListPresets)
 	s.mux.HandleFunc("POST /api/v1/policies/{name}/runs", s.handleTriggerPolicyRun)
+	s.mux.HandleFunc("POST /api/v1/policies/{namespace}/{name}/run", s.handleTriggerPolicyRun)
+	s.mux.HandleFunc("GET /api/v1/clusters", s.handleListClusters)
+	s.mux.HandleFunc("POST /api/v1/fleet/ingest", s.handleFleetIngest)
+	s.mux.HandleFunc("POST /api/v1/fleet/commands/{id}/ack", s.handleFleetCommandAck)
+	s.mux.HandleFunc("GET /api/v1/fleet/clusters", s.handleFleetListClusters)
+	s.mux.HandleFunc("GET /api/v1/fleet/runs", s.handleFleetListRuns)
+	s.mux.HandleFunc("POST /api/v1/fleet/clusters/{clusterId}/runs/{runId}/approve", s.handleFleetApproveRun)
+	s.mux.HandleFunc("POST /api/v1/fleet/clusters/{clusterId}/runs/{runId}/reject", s.handleFleetRejectRun)
 	s.mux.HandleFunc("GET /api/v1/repositories", s.handleListRepositories)
 	s.mux.HandleFunc("GET /api/v1/modelprofiles", s.handleListModelProfiles)
 	s.mux.HandleFunc("GET /api/v1/toolprofiles", s.handleListToolProfiles)
@@ -501,14 +522,22 @@ func listOptionsForNamespace(ns string) []client.ListOption {
 
 func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 	mode := AuthModeNone
+	trustedProxy := false
 	if s.auth != nil {
 		mode = s.auth.mode
+		trustedProxy = s.auth.hasTrustedProxy()
 	}
 	watchNS := s.watchNamespacesCopy()
-	if mode == AuthModeNone {
+	fleetRole := string(s.fleetRole)
+	if fleetRole == "" {
+		fleetRole = string(fleet.RoleStandalone)
+	}
+	if mode == AuthModeNone && !trustedProxy {
 		s.writeJSON(w, http.StatusOK, WhoAmIResponse{
 			AuthMode:         AuthModeNone,
 			Authenticated:    false,
+			TrustedProxy:     false,
+			FleetRole:        fleetRole,
 			WatchNamespaces:  watchNS,
 			UIEnabled:        !s.uiDisabled,
 			UIReadOnly:       s.uiReadOnly,
@@ -522,6 +551,8 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusOK, WhoAmIResponse{
 			AuthMode:         mode,
 			Authenticated:    false,
+			TrustedProxy:     trustedProxy,
+			FleetRole:        fleetRole,
 			WatchNamespaces:  watchNS,
 			UIEnabled:        !s.uiDisabled,
 			UIReadOnly:       s.uiReadOnly,
@@ -533,6 +564,8 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, WhoAmIResponse{
 		AuthMode:         principal.AuthMode,
 		Authenticated:    true,
+		TrustedProxy:     trustedProxy,
+		FleetRole:        fleetRole,
 		Subject:          principal.Subject,
 		Groups:           principal.Groups,
 		WatchNamespaces:  watchNS,
@@ -2034,12 +2067,45 @@ func (s *Server) handleSetSystemPause(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) resolveRequestActor(ctx context.Context) string {
-	if s.auth != nil && s.auth.mode != AuthModeNone {
+	if s.auth != nil && s.auth.enforcesVerifiedIdentity() {
 		if principal, ok := PrincipalFromContext(ctx); ok && strings.TrimSpace(principal.Subject) != "" {
 			return strings.TrimSpace(principal.Subject)
 		}
 	}
 	return "operator"
+}
+
+func (s *Server) setSystemPauseInternal(ctx context.Context, paused bool, reason, actor string, origin faberv1alpha1.TriggerOrigin) (store.SystemPauseState, error) {
+	now := s.now().UTC()
+	if strings.TrimSpace(actor) == "" {
+		actor = "operator"
+	}
+	state := store.SystemPauseState{
+		Paused:    paused,
+		Reason:    strings.TrimSpace(reason),
+		Actor:     strings.TrimSpace(actor),
+		UpdatedAt: now,
+	}
+	if err := s.store.SetSystemPauseState(ctx, state); err != nil {
+		return store.SystemPauseState{}, err
+	}
+	eventType := observability.AuditEventSystemResumed
+	outcome := "resumed"
+	if state.Paused {
+		eventType = observability.AuditEventSystemPaused
+		outcome = "paused"
+	}
+	s.audit.Record(observability.AuditEvent{
+		EventType: eventType,
+		Actor:     state.Actor,
+		Outcome:   outcome,
+		Reason:    state.Reason,
+		Details: map[string]any{
+			"paused": state.Paused,
+			"origin": string(origin),
+		},
+	})
+	return state, nil
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {

@@ -41,6 +41,7 @@ import (
 	"github.com/faberops/faber/internal/gitops/action"
 	gitopscontext "github.com/faberops/faber/internal/gitops/context"
 	"github.com/faberops/faber/internal/gitops/forge"
+	"github.com/faberops/faber/internal/gitops/multicluster"
 	gitopspolicy "github.com/faberops/faber/internal/gitops/policy"
 	"github.com/faberops/faber/internal/gitops/precheck"
 	"github.com/faberops/faber/internal/gitops/presets"
@@ -71,6 +72,7 @@ type RemediationRunReconciler struct {
 	DynamicClient               dynamic.Interface
 	Clientset                   kubernetes.Interface
 	LogFetcher                  k8stool.LogFetcher
+	ClusterPool                 *multicluster.Pool
 	Store                       store.Store
 	Metrics                     *observability.Metrics
 	Audit                       *observability.AuditLogger
@@ -496,7 +498,7 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		assembled.UserMessage += preCheckEvidence
 	}
 
-	tools, err := r.buildTools(execCtx, policy.Namespace, effective.Tools)
+	tools, err := r.buildTools(execCtx, policy.Namespace, effective.Tools, effective.TargetClusterRefs)
 	if err != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
@@ -1455,7 +1457,12 @@ func (r *RemediationRunReconciler) buildLLMClient(ctx context.Context, namespace
 	})
 }
 
-func (r *RemediationRunReconciler) buildTools(ctx context.Context, namespace string, resolved faberv1alpha1.ResolvedTools) ([]runner.Tool, error) {
+func (r *RemediationRunReconciler) buildTools(
+	ctx context.Context,
+	namespace string,
+	resolved faberv1alpha1.ResolvedTools,
+	targetClusterRefs []faberv1alpha1.ObjectRef,
+) ([]runner.Tool, error) {
 	var tools []runner.Tool
 
 	for _, mcpCfg := range resolved.MCP {
@@ -1485,11 +1492,16 @@ func (r *RemediationRunReconciler) buildTools(ctx context.Context, namespace str
 	}
 
 	if len(resolved.Kubernetes) > 0 {
+		clusterClients, err := r.buildRemoteClusterClients(ctx, namespace, targetClusterRefs, resolved.Kubernetes)
+		if err != nil {
+			return nil, err
+		}
 		tk, err := k8stool.NewToolkit(k8stool.Config{
-			Scopes:        k8sScopesFromCRD(resolved.Kubernetes),
-			DynamicClient: r.DynamicClient,
-			Clientset:     r.Clientset,
-			LogFetcher:    r.LogFetcher,
+			Scopes:         k8sScopesFromCRD(resolved.Kubernetes),
+			DynamicClient:  r.DynamicClient,
+			Clientset:      r.Clientset,
+			LogFetcher:     r.LogFetcher,
+			ClusterClients: clusterClients,
 		})
 		if err != nil {
 			return nil, err
@@ -1526,6 +1538,49 @@ func limitsSpecFromRunLimits(limits faberv1alpha1.RunLimits) governor.LimitsSpec
 	return spec
 }
 
+func (r *RemediationRunReconciler) buildRemoteClusterClients(
+	ctx context.Context,
+	policyNamespace string,
+	refs []faberv1alpha1.ObjectRef,
+	scopes []faberv1alpha1.K8sToolScope,
+) (map[string]k8stool.ClusterClient, error) {
+	allRefs := collectTargetClusterRefs(policyNamespace, refs, scopes)
+	if len(allRefs) == 0 {
+		return nil, nil
+	}
+	if r.ClusterPool == nil {
+		return nil, errors.New("multi-cluster client pool is not configured for TargetClusterRefs")
+	}
+
+	out := make(map[string]k8stool.ClusterClient, len(allRefs))
+	for _, ref := range allRefs {
+		ns := strings.TrimSpace(ref.Namespace)
+		if ns == "" {
+			ns = policyNamespace
+		}
+		if ns != policyNamespace && !r.AllowCrossNamespaceRefs {
+			return nil, &crossNamespaceRefError{
+				msg: fmt.Sprintf("cross-namespace TargetCluster %s/%s denied for namespace %q", ns, ref.Name, policyNamespace),
+			}
+		}
+		var tc faberv1alpha1.TargetCluster
+		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, &tc); err != nil {
+			return nil, fmt.Errorf("load TargetCluster %s/%s: %w", ns, ref.Name, err)
+		}
+		clients, err := r.ClusterPool.GetClients(ctx, &tc)
+		if err != nil {
+			return nil, fmt.Errorf("resolve TargetCluster %s/%s clients: %w", ns, ref.Name, err)
+		}
+		out[tc.Name] = k8stool.ClusterClient{
+			DynamicClient:     clients.Dynamic,
+			Clientset:         clients.Clientset,
+			AllowedNamespaces: tc.Spec.AllowedNamespaces,
+			DefaultNamespace:  tc.Spec.DefaultNamespace,
+		}
+	}
+	return out, nil
+}
+
 func k8sScopesFromCRD(in []faberv1alpha1.K8sToolScope) []k8stool.Scope {
 	out := make([]k8stool.Scope, len(in))
 	for i, s := range in {
@@ -1534,6 +1589,7 @@ func k8sScopesFromCRD(in []faberv1alpha1.K8sToolScope) []k8stool.Scope {
 			verbs[j] = k8stool.ReadVerb(v)
 		}
 		out[i] = k8stool.Scope{
+			Cluster:    strings.TrimSpace(s.Cluster),
 			APIGroups:  s.APIGroups,
 			Resources:  s.Resources,
 			Namespaces: s.Namespaces,

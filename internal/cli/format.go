@@ -653,6 +653,89 @@ func formatLearningProposal(w io.Writer, resp *LearningProposeResponse) error {
 	return err
 }
 
+func formatClustersList(w io.Writer, clusters []ClusterView) error {
+	if len(clusters) == 0 {
+		return fprintf(w, "No target clusters found.\n")
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	err := fprintf(tw, "NAMESPACE\tNAME\tMODE\tREADY\tVERSION\tREAD-ONLY\tENDPOINT\tLAST CHECKED\n")
+	for _, c := range clusters {
+		checked := "-"
+		if c.LastCheckedAt != nil && !c.LastCheckedAt.IsZero() {
+			checked = formatTime(*c.LastCheckedAt)
+		}
+		err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%t\t%s\t%t\t%s\t%s\n",
+			emptyDash(c.Namespace),
+			emptyDash(c.Name),
+			emptyDash(c.Mode),
+			c.Ready,
+			emptyDash(c.KubernetesVersion),
+			c.ReadOnly,
+			emptyDash(c.Endpoint),
+			checked,
+		))
+	}
+	return errors.Join(err, tw.Flush())
+}
+
+func formatFleetClustersList(w io.Writer, clusters []FleetCluster) error {
+	if len(clusters) == 0 {
+		return fprintf(w, "No fleet clusters registered.\n")
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	err := fprintf(tw, "CLUSTER ID\tDISPLAY NAME\tREGION\tSTATUS\tVERSION\tLAST HEARTBEAT\n")
+	for _, c := range clusters {
+		err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			emptyDash(c.ClusterID),
+			emptyDash(c.DisplayName),
+			emptyDash(c.Region),
+			emptyDash(c.Status),
+			emptyDash(c.Version),
+			formatTime(c.LastHeartbeatAt),
+		))
+	}
+	return errors.Join(err, tw.Flush())
+}
+
+func formatFleetRunsList(w io.Writer, runs []FleetRunSummary) error {
+	if len(runs) == 0 {
+		return fprintf(w, "No fleet runs found.\n")
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	err := fprintf(tw, "CLUSTER\tRUN ID\tNAMESPACE\tPOLICY\tPHASE\tAPPROVAL\tTIER\tCOST USD\tSTARTED\n")
+	for _, r := range runs {
+		err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t$%.4f\t%s\n",
+			emptyDash(r.ClusterID),
+			emptyDash(r.RunID),
+			emptyDash(r.Namespace),
+			emptyDash(r.PolicyName),
+			emptyDash(r.Phase),
+			emptyDash(r.ApprovalState),
+			r.Tier,
+			r.CostUSD,
+			formatTime(r.StartedAt),
+		))
+	}
+	return errors.Join(err, tw.Flush())
+}
+
+func formatFleetCommand(w io.Writer, cmd *FleetCommand) error {
+	if cmd == nil {
+		return nil
+	}
+	var err error
+	err = errors.Join(err, fprintf(w, "Command ID: %s\n", emptyDash(cmd.ID)))
+	err = errors.Join(err, fprintf(w, "Cluster: %s\n", emptyDash(cmd.ClusterID)))
+	err = errors.Join(err, fprintf(w, "Run ID: %s\n", emptyDash(cmd.RunID)))
+	err = errors.Join(err, fprintf(w, "Action: %s\n", emptyDash(cmd.Action)))
+	err = errors.Join(err, fprintf(w, "Status: %s\n", emptyDash(cmd.Status)))
+	err = errors.Join(err, fprintf(w, "Actor: %s\n", emptyDash(cmd.Actor)))
+	if strings.TrimSpace(cmd.Reason) != "" {
+		err = errors.Join(err, fprintf(w, "Reason: %s\n", cmd.Reason))
+	}
+	return err
+}
+
 func shortLearningID(id string) string {
 	trimmed := strings.TrimSpace(id)
 	if len(trimmed) > 12 {

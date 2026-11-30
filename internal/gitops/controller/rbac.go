@@ -97,6 +97,11 @@ func checkEffectiveK8sRBAC(ctx context.Context, checker RBACChecker, scopes []fa
 	var missing []string
 
 	for _, sc := range scopes {
+		// Remote cluster scopes are executed against TargetCluster credentials,
+		// not the local controller ServiceAccount.
+		if cluster := strings.TrimSpace(sc.Cluster); cluster != "" && !strings.EqualFold(cluster, "local") {
+			continue
+		}
 		groups := sc.APIGroups
 		if len(groups) == 0 {
 			groups = []string{""}

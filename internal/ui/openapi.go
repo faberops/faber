@@ -435,6 +435,129 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 				},
 			},
 		},
+		"/api/v1/clusters": map[string]any{
+			"get": map[string]any{
+				"operationId": "listClusters",
+				"summary":     "List TargetCluster resources managed by Faber",
+				"tags":        []string{"Clusters"},
+				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
+				"responses": map[string]any{
+					"200": jsonResponse("TargetCluster list", map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ClusterView"}}),
+				},
+			},
+		},
+		"/api/v1/fleet/ingest": map[string]any{
+			"post": map[string]any{
+				"operationId": "fleetIngest",
+				"summary":     "Ingest a spoke cluster heartbeat and run summary batch (Hub mode, spoke Bearer auth)",
+				"tags":        []string{"Fleet"},
+				"requestBody": map[string]any{
+					"required": true,
+					"content": map[string]any{
+						"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/FleetIngestRequest"}},
+					},
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Ingest acknowledgement and pending spoke commands", map[string]any{"$ref": "#/components/schemas/FleetIngestResponse"}),
+					"401": jsonResponse("Unauthorized spoke token", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"501": jsonResponse("Fleet Hub mode disabled", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/fleet/commands/{id}/ack": map[string]any{
+			"post": map[string]any{
+				"operationId": "fleetAckCommand",
+				"summary":     "Acknowledge execution of a remote fleet command from a spoke (Hub mode, spoke Bearer auth)",
+				"tags":        []string{"Fleet"},
+				"parameters":  []map[string]any{pathParam("id", "Fleet command ID")},
+				"requestBody": map[string]any{
+					"required": true,
+					"content": map[string]any{
+						"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/FleetAckRequest"}},
+					},
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Command acknowledgement", map[string]any{"$ref": "#/components/schemas/FleetAckResponse"}),
+					"401": jsonResponse("Unauthorized spoke token", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Command not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"409": jsonResponse("Command already acknowledged", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"501": jsonResponse("Fleet Hub mode disabled", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/fleet/clusters": map[string]any{
+			"get": map[string]any{
+				"operationId": "listFleetClusters",
+				"summary":     "List federated spoke clusters with live online/stale status (Hub mode)",
+				"tags":        []string{"Fleet"},
+				"responses": map[string]any{
+					"200": jsonResponse("Federated fleet cluster list", map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/FleetCluster"}}),
+					"501": jsonResponse("Fleet Hub mode disabled", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/fleet/runs": map[string]any{
+			"get": map[string]any{
+				"operationId": "listFleetRuns",
+				"summary":     "List aggregated remediation runs across federated spoke clusters (Hub mode)",
+				"tags":        []string{"Fleet"},
+				"parameters": []map[string]any{
+					queryParam("cluster", "Filter by spoke cluster ID", "string"),
+					queryParam("status", "Filter by run phase", "string"),
+					queryParam("policy", "Filter by MaintenancePolicy name", "string"),
+					queryParam("namespace", "Filter by namespace", "string"),
+					queryParam("limit", "Maximum number of runs to return", "integer"),
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Aggregated fleet runs", map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/FleetRunSummary"}}),
+					"501": jsonResponse("Fleet Hub mode disabled", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/fleet/clusters/{clusterId}/runs/{runId}/approve": map[string]any{
+			"post": map[string]any{
+				"operationId": "fleetApproveRun",
+				"summary":     "Queue a remote approval command for a spoke run (Hub mode)",
+				"tags":        []string{"Fleet"},
+				"parameters": []map[string]any{
+					pathParam("clusterId", "Target spoke cluster ID"),
+					pathParam("runId", "Target remediation run UUID on the spoke"),
+				},
+				"requestBody": map[string]any{
+					"required": false,
+					"content": map[string]any{
+						"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/FleetDecisionRequest"}},
+					},
+				},
+				"responses": map[string]any{
+					"202": jsonResponse("Queued fleet approve command", map[string]any{"$ref": "#/components/schemas/FleetCommand"}),
+					"403": jsonResponse("Forbidden", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"501": jsonResponse("Fleet Hub mode disabled", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/fleet/clusters/{clusterId}/runs/{runId}/reject": map[string]any{
+			"post": map[string]any{
+				"operationId": "fleetRejectRun",
+				"summary":     "Queue a remote rejection command for a spoke run (Hub mode)",
+				"tags":        []string{"Fleet"},
+				"parameters": []map[string]any{
+					pathParam("clusterId", "Target spoke cluster ID"),
+					pathParam("runId", "Target remediation run UUID on the spoke"),
+				},
+				"requestBody": map[string]any{
+					"required": false,
+					"content": map[string]any{
+						"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/FleetDecisionRequest"}},
+					},
+				},
+				"responses": map[string]any{
+					"202": jsonResponse("Queued fleet reject command", map[string]any{"$ref": "#/components/schemas/FleetCommand"}),
+					"403": jsonResponse("Forbidden", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"501": jsonResponse("Fleet Hub mode disabled", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
 		"/api/v1/events": map[string]any{
 			"get": map[string]any{
 				"operationId": "streamEvents",
@@ -643,8 +766,10 @@ func openAPIComponentSchemas() map[string]any {
 		"WhoAmIResponse": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"authMode":         map[string]any{"type": "string", "enum": []string{"none", "oidc", "k8s"}},
+				"authMode":         map[string]any{"type": "string", "enum": []string{"none", "oidc", "k8s", "trusted-proxy"}},
 				"authenticated":    map[string]any{"type": "boolean"},
+				"trustedProxy":     map[string]any{"type": "boolean"},
+				"fleetRole":        map[string]any{"type": "string", "enum": []string{"standalone", "hub", "spoke"}},
 				"subject":          map[string]any{"type": "string"},
 				"groups":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"watchNamespaces":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -653,7 +778,7 @@ func openAPIComponentSchemas() map[string]any {
 				"webhookDedicated": map[string]any{"type": "boolean"},
 				"learningEnabled":  map[string]any{"type": "boolean"},
 			},
-			"required": []string{"authMode", "authenticated", "watchNamespaces", "uiEnabled", "uiReadOnly", "webhookDedicated", "learningEnabled"},
+			"required": []string{"authMode", "authenticated", "trustedProxy", "fleetRole", "watchNamespaces", "uiEnabled", "uiReadOnly", "webhookDedicated", "learningEnabled"},
 		},
 		"AuditEvent": map[string]any{
 			"type": "object",
@@ -979,31 +1104,164 @@ func openAPIComponentSchemas() map[string]any {
 				"comment": map[string]any{"type": "string", "description": "Optional review note or rejection rationale"},
 			},
 		},
+		"ApprovalVote": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"actor":     map[string]any{"type": "string"},
+				"decidedAt": map[string]any{"type": "string", "format": "date-time"},
+				"comment":   map[string]any{"type": "string"},
+			},
+			"required": []string{"actor", "decidedAt"},
+		},
 		"ApprovalDecisionResponse": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"runId":     map[string]any{"type": "string"},
-				"decision":  map[string]any{"type": "string", "enum": []string{"approved", "rejected", "expired"}},
-				"state":     map[string]any{"type": "string", "enum": []string{"Approved", "Rejected", "Expired"}},
-				"decidedBy": map[string]any{"type": "string"},
-				"decidedAt": map[string]any{"type": "string", "format": "date-time"},
-				"comment":   map[string]any{"type": "string"},
-				"expiresAt": map[string]any{"type": "string", "format": "date-time"},
+				"runId":             map[string]any{"type": "string"},
+				"decision":          map[string]any{"type": "string", "enum": []string{"pending", "approved", "rejected", "expired"}},
+				"state":             map[string]any{"type": "string", "enum": []string{"Pending", "Approved", "Rejected", "Expired"}},
+				"decidedBy":         map[string]any{"type": "string"},
+				"decidedAt":         map[string]any{"type": "string", "format": "date-time"},
+				"comment":           map[string]any{"type": "string"},
+				"expiresAt":         map[string]any{"type": "string", "format": "date-time"},
+				"pendingQuorum":     map[string]any{"type": "boolean"},
+				"approvals":         map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ApprovalVote"}},
+				"requiredApprovals": map[string]any{"type": "integer"},
 			},
 			"required": []string{"runId", "decision", "state", "decidedBy", "expiresAt"},
 		},
 		"RunApprovalView": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"required":  map[string]any{"type": "boolean"},
-				"state":     map[string]any{"type": "string", "enum": []string{"Pending", "Approved", "Rejected", "Expired"}},
-				"decision":  map[string]any{"type": "string", "enum": []string{"pending", "approved", "rejected", "expired"}},
-				"decidedBy": map[string]any{"type": "string"},
-				"decidedAt": map[string]any{"type": "string", "format": "date-time"},
-				"comment":   map[string]any{"type": "string"},
-				"expiresAt": map[string]any{"type": "string", "format": "date-time"},
+				"required":          map[string]any{"type": "boolean"},
+				"state":             map[string]any{"type": "string", "enum": []string{"Pending", "Approved", "Rejected", "Expired"}},
+				"decision":          map[string]any{"type": "string", "enum": []string{"pending", "approved", "rejected", "expired"}},
+				"decidedBy":         map[string]any{"type": "string"},
+				"decidedAt":         map[string]any{"type": "string", "format": "date-time"},
+				"comment":           map[string]any{"type": "string"},
+				"expiresAt":         map[string]any{"type": "string", "format": "date-time"},
+				"approvals":         map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ApprovalVote"}},
+				"requiredApprovals": map[string]any{"type": "integer"},
 			},
 			"required": []string{"required", "state", "decision", "expiresAt"},
+		},
+		"ClusterView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":              map[string]any{"type": "string"},
+				"namespace":         map[string]any{"type": "string"},
+				"mode":              map[string]any{"type": "string", "enum": []string{"kubeconfig", "endpoint"}},
+				"endpoint":          map[string]any{"type": "string"},
+				"readOnly":          map[string]any{"type": "boolean"},
+				"defaultNamespace":  map[string]any{"type": "string"},
+				"allowedNamespaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"ready":             map[string]any{"type": "boolean"},
+				"kubernetesVersion": map[string]any{"type": "string"},
+				"lastCheckedAt":     map[string]any{"type": "string", "format": "date-time"},
+				"labels":            map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+				"conditions":        map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
+			},
+			"required": []string{"name", "namespace", "mode", "readOnly", "ready"},
+		},
+		"FleetCluster": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"clusterId":       map[string]any{"type": "string"},
+				"displayName":     map[string]any{"type": "string"},
+				"region":          map[string]any{"type": "string"},
+				"version":         map[string]any{"type": "string"},
+				"status":          map[string]any{"type": "string", "enum": []string{"online", "stale", "offline"}},
+				"summaryJson":     map[string]any{"type": "string"},
+				"lastHeartbeatAt": map[string]any{"type": "string", "format": "date-time"},
+				"createdAt":       map[string]any{"type": "string", "format": "date-time"},
+				"updatedAt":       map[string]any{"type": "string", "format": "date-time"},
+			},
+			"required": []string{"clusterId", "status", "lastHeartbeatAt"},
+		},
+		"FleetRunSummary": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"clusterId":     map[string]any{"type": "string"},
+				"runId":         map[string]any{"type": "string"},
+				"namespace":     map[string]any{"type": "string"},
+				"policyName":    map[string]any{"type": "string"},
+				"phase":         map[string]any{"type": "string"},
+				"tier":          map[string]any{"type": "integer"},
+				"costUsd":       map[string]any{"type": "number"},
+				"prUrl":         map[string]any{"type": "string"},
+				"approvalState": map[string]any{"type": "string"},
+				"summaryJson":   map[string]any{"type": "string"},
+				"startedAt":     map[string]any{"type": "string", "format": "date-time"},
+				"updatedAt":     map[string]any{"type": "string", "format": "date-time"},
+			},
+			"required": []string{"clusterId", "runId", "namespace", "policyName", "phase"},
+		},
+		"FleetCommand": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":            map[string]any{"type": "string"},
+				"clusterId":     map[string]any{"type": "string"},
+				"runId":         map[string]any{"type": "string"},
+				"action":        map[string]any{"type": "string", "enum": []string{"approve", "reject", "pause", "resume"}},
+				"actor":         map[string]any{"type": "string"},
+				"groupsJson":    map[string]any{"type": "string"},
+				"comment":       map[string]any{"type": "string"},
+				"reason":        map[string]any{"type": "string"},
+				"status":        map[string]any{"type": "string", "enum": []string{"pending", "acked", "failed"}},
+				"resultMessage": map[string]any{"type": "string"},
+				"createdAt":     map[string]any{"type": "string", "format": "date-time"},
+				"ackedAt":       map[string]any{"type": "string", "format": "date-time"},
+			},
+			"required": []string{"id", "clusterId", "action", "status", "createdAt"},
+		},
+		"FleetDecisionRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"comment": map[string]any{"type": "string"},
+				"reason":  map[string]any{"type": "string"},
+			},
+		},
+		"FleetIngestRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"clusterId":   map[string]any{"type": "string"},
+				"displayName": map[string]any{"type": "string"},
+				"region":      map[string]any{"type": "string"},
+				"version":     map[string]any{"type": "string"},
+				"summary":     map[string]any{"type": "object"},
+				"runs":        map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/FleetRunSummary"}},
+				"sentAt":      map[string]any{"type": "string", "format": "date-time"},
+			},
+			"required": []string{"clusterId"},
+		},
+		"FleetIngestResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"clusterId":    map[string]any{"type": "string"},
+				"acceptedRuns": map[string]any{"type": "integer"},
+				"serverTime":   map[string]any{"type": "string", "format": "date-time"},
+				"commands":     map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/FleetCommand"}},
+			},
+			"required": []string{"clusterId", "acceptedRuns", "serverTime", "commands"},
+		},
+		"FleetAckRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"clusterId":     map[string]any{"type": "string"},
+				"action":        map[string]any{"type": "string"},
+				"status":        map[string]any{"type": "string", "enum": []string{"acked", "failed"}},
+				"resultMessage": map[string]any{"type": "string"},
+			},
+			"required": []string{"clusterId", "status"},
+		},
+		"FleetAckResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"commandId": map[string]any{"type": "string"},
+				"clusterId": map[string]any{"type": "string"},
+				"status":    map[string]any{"type": "string"},
+			},
+			"required": []string{"commandId", "clusterId", "status"},
 		},
 		"InvokeApprovalResponse": map[string]any{
 			"type": "object",

@@ -67,6 +67,67 @@ func (e *crossNamespaceRefError) Error() string {
 	return e.msg
 }
 
+type targetClusterNotFoundError struct {
+	msg string
+}
+
+func (e *targetClusterNotFoundError) Error() string {
+	return e.msg
+}
+
+type targetClusterNotReadyError struct {
+	msg string
+}
+
+func (e *targetClusterNotReadyError) Error() string {
+	return e.msg
+}
+
+func validateTargetClusterRefs(
+	ctx context.Context,
+	reader client.Reader,
+	policyNamespace string,
+	allowCrossNamespace bool,
+	refs []faberv1alpha1.ObjectRef,
+) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	if reader == nil {
+		return errors.New("kubernetes client is required to validate targetClusterRefs")
+	}
+	for _, ref := range refs {
+		name := strings.TrimSpace(ref.Name)
+		if name == "" {
+			continue
+		}
+		ns := strings.TrimSpace(ref.Namespace)
+		if ns == "" {
+			ns = policyNamespace
+		}
+		if ns != policyNamespace && !allowCrossNamespace {
+			return &crossNamespaceRefError{
+				msg: fmt.Sprintf("cross-namespace TargetCluster %s/%s denied for namespace %q", ns, name, policyNamespace),
+			}
+		}
+		var tc faberv1alpha1.TargetCluster
+		if err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &tc); err != nil {
+			if apierrors.IsNotFound(err) {
+				return &targetClusterNotFoundError{
+					msg: fmt.Sprintf("referenced TargetCluster %s/%s not found", ns, name),
+				}
+			}
+			return fmt.Errorf("load TargetCluster %s/%s: %w", ns, name, err)
+		}
+		if !tc.Status.Ready {
+			return &targetClusterNotReadyError{
+				msg: fmt.Sprintf("referenced TargetCluster %s/%s is not ready", ns, name),
+			}
+		}
+	}
+	return nil
+}
+
 func validateSandboxTemplateNamespace(
 	policyNamespace string,
 	allowCrossNamespace bool,
@@ -229,6 +290,8 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		var rbacErr *missingRBACError
 		var ambigErr *ambiguousDefaultProfileError
 		var nsNotWatchedErr *trigger.NamespaceNotWatchedError
+		var tcNotFoundErr *targetClusterNotFoundError
+		var tcNotReadyErr *targetClusterNotReadyError
 		switch {
 		case errors.As(valErr, &crossNSErr):
 			reason = reasonCrossNamespaceRefDenied
@@ -236,6 +299,10 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			reason = reasonAmbiguousDefaultProfile
 		case errors.As(valErr, &nsNotWatchedErr):
 			reason = reasonNamespaceNotWatched
+		case errors.As(valErr, &tcNotFoundErr):
+			reason = reasonTargetClusterNotFound
+		case errors.As(valErr, &tcNotReadyErr):
+			reason = reasonTargetClusterNotReady
 		case errors.As(valErr, &rbacErr):
 			reason = reasonMissingRBAC
 		}
@@ -479,6 +546,11 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, rawPol
 		return effective, err
 	}
 
+	allTargetClusterRefs := collectTargetClusterRefs(policy.Namespace, effective.TargetClusterRefs, effective.Tools.Kubernetes)
+	if err := validateTargetClusterRefs(ctx, r.Client, policy.Namespace, r.AllowCrossNamespaceRefs, allTargetClusterRefs); err != nil {
+		return effective, err
+	}
+
 	if err := checkEffectiveK8sRBAC(ctx, r.RBACChecker, effective.Tools.Kubernetes, r.effectiveWatchNamespaces()); err != nil {
 		return effective, err
 	}
@@ -523,7 +595,12 @@ func (r *MaintenancePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&faberv1alpha1.ActionProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForActionProfile)).
 		Watches(&faberv1alpha1.PolicyTemplate{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForPolicyTemplate)).
 		Watches(&faberv1alpha1.GitOpsRepository{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForRepository)).
+		Watches(&faberv1alpha1.TargetCluster{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForTargetCluster)).
 		Complete(r)
+}
+
+func (r *MaintenancePolicyReconciler) enqueuePoliciesForTargetCluster(ctx context.Context, obj client.Object) []reconcile.Request {
+	return r.enqueueAllPoliciesInNamespace(ctx, obj.GetNamespace())
 }
 
 func (r *MaintenancePolicyReconciler) enqueueAllPoliciesInNamespace(ctx context.Context, ns string) []reconcile.Request {

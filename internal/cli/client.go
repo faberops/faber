@@ -708,6 +708,92 @@ func (c *Client) ProposeLearning(ctx context.Context, req LearningProposeRequest
 	return &out, json.RawMessage(raw), nil
 }
 
+// ListClusters fetches GET /api/v1/clusters.
+func (c *Client) ListClusters(ctx context.Context, namespace string) ([]ClusterView, json.RawMessage, error) {
+	q := url.Values{}
+	if strings.TrimSpace(namespace) != "" {
+		q.Set("namespace", strings.TrimSpace(namespace))
+	}
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/clusters", q, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out []ClusterView
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode clusters response: %w", err)
+	}
+	return out, json.RawMessage(raw), nil
+}
+
+// ListFleetClusters fetches GET /api/v1/fleet/clusters.
+func (c *Client) ListFleetClusters(ctx context.Context) ([]FleetCluster, json.RawMessage, error) {
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/fleet/clusters", nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out []FleetCluster
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode fleet clusters response: %w", err)
+	}
+	return out, json.RawMessage(raw), nil
+}
+
+// ListFleetRuns fetches GET /api/v1/fleet/runs.
+func (c *Client) ListFleetRuns(ctx context.Context, filter FleetRunsFilter) ([]FleetRunSummary, json.RawMessage, error) {
+	q := url.Values{}
+	if strings.TrimSpace(filter.Cluster) != "" {
+		q.Set("cluster", strings.TrimSpace(filter.Cluster))
+	}
+	if strings.TrimSpace(filter.Status) != "" {
+		q.Set("status", strings.TrimSpace(filter.Status))
+	}
+	if strings.TrimSpace(filter.Policy) != "" {
+		q.Set("policy", strings.TrimSpace(filter.Policy))
+	}
+	if strings.TrimSpace(filter.Namespace) != "" {
+		q.Set("namespace", strings.TrimSpace(filter.Namespace))
+	}
+	if filter.Limit > 0 {
+		q.Set("limit", strconv.Itoa(filter.Limit))
+	}
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/fleet/runs", q, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out []FleetRunSummary
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode fleet runs response: %w", err)
+	}
+	return out, json.RawMessage(raw), nil
+}
+
+// DecideFleetRun queues an approve or reject command on a Hub for a spoke run.
+func (c *Client) DecideFleetRun(ctx context.Context, clusterID, runID string, approve bool, reason string) (*FleetCommand, json.RawMessage, error) {
+	cid := strings.TrimSpace(clusterID)
+	rid := strings.TrimSpace(runID)
+	if cid == "" || rid == "" {
+		return nil, nil, errors.New("cluster id and run id are required")
+	}
+	action := "reject"
+	if approve {
+		action = "approve"
+	}
+	path := fmt.Sprintf("/api/v1/fleet/clusters/%s/runs/%s/%s", url.PathEscape(cid), url.PathEscape(rid), action)
+	req := FleetDecisionRequest{
+		Reason:  strings.TrimSpace(reason),
+		Comment: strings.TrimSpace(reason),
+	}
+	raw, err := c.doJSON(ctx, http.MethodPost, path, nil, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out FleetCommand
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode fleet %s response: %w", action, err)
+	}
+	return &out, json.RawMessage(raw), nil
+}
+
 func (c *Client) newRequest(ctx context.Context, method, path string, query url.Values, body io.Reader) (*http.Request, error) {
 	fullURL := c.baseURL + path
 	if len(query) > 0 {
