@@ -37,7 +37,7 @@ kubectl apply -f examples/packs/platform/
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.2.2 \
+  --version 1.3.0 \
   --namespace faber \
   --set rbac.argocdReadOnly=true
 ```
