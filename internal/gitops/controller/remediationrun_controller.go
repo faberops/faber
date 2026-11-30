@@ -36,9 +36,11 @@ import (
 	"github.com/faberops/faber/internal/engine/mcp"
 	"github.com/faberops/faber/internal/engine/runner"
 	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/gitops/action"
 	gitopscontext "github.com/faberops/faber/internal/gitops/context"
 	"github.com/faberops/faber/internal/gitops/forge"
 	gitopspolicy "github.com/faberops/faber/internal/gitops/policy"
+	"github.com/faberops/faber/internal/gitops/precheck"
 	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/observability"
@@ -61,37 +63,43 @@ type LLMClientFactory func(cfg llm.ClientConfig) (llm.Client, error)
 // etcd 64 KiB status hygiene, runs the Tier 0 engine loop and executes CEL routes.
 type RemediationRunReconciler struct {
 	client.Client
-	APIReader                  client.Reader
-	Scheme                     *runtime.Scheme
-	RESTMapper                 meta.RESTMapper
-	DynamicClient              dynamic.Interface
-	Clientset                  kubernetes.Interface
-	LogFetcher                 k8stool.LogFetcher
-	Store                      store.Store
-	Metrics                    *observability.Metrics
-	Audit                      *observability.AuditLogger
-	CEL                        *trigger.CELEvaluator
-	Assembler                  *gitopscontext.Assembler
-	CancelRegistry             *CancelRegistry
-	SandboxProvider            runner.SandboxProvider
-	SandboxFactory             SandboxProviderFactory
-	SandboxEndpointResolver    sandbox.EndpointResolver
-	DiffEvaluator              *gitopspolicy.Evaluator
-	ForgeFactory               forge.Factory
-	GitHubClientFactory        GitHubClientFactory
-	Attribution                *forge.Attribution
-	RouteExecutor              *RouteExecutor
-	Notifier                   EventNotifier
-	LLMClientFactory           LLMClientFactory
-	HTTPClient                 *http.Client
-	AllowCrossNamespaceRefs    bool
-	GlobalMaxCostUSD24h        float64
-	NamespaceMaxCostUSD24h     float64
-	GlobalCircuitAlertCooldown time.Duration
-	MaxConcurrentReconciles    int
-	CancelPollInterval         time.Duration
-	Logger                     *slog.Logger
-	Now                        func() time.Time
+	APIReader                   client.Reader
+	Scheme                      *runtime.Scheme
+	RESTMapper                  meta.RESTMapper
+	DynamicClient               dynamic.Interface
+	Clientset                   kubernetes.Interface
+	LogFetcher                  k8stool.LogFetcher
+	Store                       store.Store
+	Metrics                     *observability.Metrics
+	Audit                       *observability.AuditLogger
+	CEL                         *trigger.CELEvaluator
+	Assembler                   *gitopscontext.Assembler
+	CancelRegistry              *CancelRegistry
+	SandboxProvider             runner.SandboxProvider
+	SandboxFactory              SandboxProviderFactory
+	SandboxEndpointResolver     sandbox.EndpointResolver
+	DiffEvaluator               *gitopspolicy.Evaluator
+	ForgeFactory                forge.Factory
+	GitHubClientFactory         GitHubClientFactory
+	Attribution                 *forge.Attribution
+	RouteExecutor               *RouteExecutor
+	PreCheckEvaluator           *precheck.Evaluator
+	K8sActionExecutor           *action.K8sActionExecutor
+	WebhookExecutor             *action.WebhookExecutor
+	PostCheckRunner             *action.PostCheckRunner
+	Notifier                    EventNotifier
+	LLMClientFactory            LLMClientFactory
+	HTTPClient                  *http.Client
+	WatchNamespaces             []string
+	AllowCrossNamespaceRefs     bool
+	AllowPrivateToolsForTesting bool
+	GlobalMaxCostUSD24h         float64
+	NamespaceMaxCostUSD24h      float64
+	GlobalCircuitAlertCooldown  time.Duration
+	MaxConcurrentReconciles     int
+	CancelPollInterval          time.Duration
+	Logger                      *slog.Logger
+	Now                         func() time.Time
 
 	execMu                   sync.Mutex
 	activeKeys               map[string]struct{}
@@ -206,7 +214,14 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		run.Spec.DedupeKey = effectiveDedupeKey
 	}
 
-	// 0. Enforce same-namespace isolation for sandbox template references unless explicitly allowed.
+	// 0. Check Global Kill Switch before doing any work (zero LLM calls, zero mutations).
+	if paused, pauseMsg, pauseErr := r.checkSystemPaused(ctx); pauseErr != nil {
+		return ctrl.Result{}, pauseErr
+	} else if paused {
+		return ctrl.Result{}, r.skipRun(ctx, &run, &policy, preRunID, now, reasonSystemPaused, pauseMsg)
+	}
+
+	// 0b. Enforce same-namespace isolation for sandbox template references unless explicitly allowed.
 	if err := validateSandboxTemplateNamespace(run.Namespace, r.AllowCrossNamespaceRefs, repo, &policy); err != nil {
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, err)
 	}
@@ -423,6 +438,23 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		defer r.CancelRegistry.Unregister(runID)
 	}
 
+	var stepCounter atomic.Int64
+	nextSeq := func() int {
+		return int(stepCounter.Add(1))
+	}
+
+	// 4b. Deterministic $0.00 PreCheck before waking any LLM loop.
+	preCheckShortCircuited, preCheckEvidence, preCheckErr := r.evaluateRunPreChecks(execCtx, &policy, &run, storeRun, runID, now, nextSeq, logger)
+	if preCheckErr != nil {
+		if r.wasCancelled(ctx, execCtx, &run, runID) {
+			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+		}
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, preCheckErr)
+	}
+	if preCheckShortCircuited {
+		return ctrl.Result{}, nil
+	}
+
 	// 5. Build LLM client, three-layer context and scoped tools.
 	llmClient, err := r.buildLLMClient(execCtx, policy.Namespace, effective.Model.Endpoint)
 	if err != nil {
@@ -450,6 +482,9 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		}
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, err)
 	}
+	if preCheckEvidence != "" {
+		assembled.UserMessage += preCheckEvidence
+	}
 
 	tools, err := r.buildTools(execCtx, policy.Namespace, effective.Tools)
 	if err != nil {
@@ -464,11 +499,6 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		inputSchema = policy.Spec.InputSchema.Raw
 	}
 	outputSchema := effective.OutputSchema
-
-	var stepCounter atomic.Int64
-	nextSeq := func() int {
-		return int(stepCounter.Add(1))
-	}
 
 	sandboxProvider, err := r.resolveSandboxProvider(execCtx, repo, &policy, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
 	if err != nil {
@@ -597,6 +627,7 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		OutputSchema:       outputSchema,
 		Limits:             limitsSpec,
 		Governor:           runGov,
+		CodeMode:           codeModeConfigFromCRD(effective.Tools.CodeMode),
 		Tools:              tools,
 		Sandbox:            sandboxProvider,
 		BeforeSandboxClose: beforeSandboxClose,
@@ -963,14 +994,124 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	// Stage 5a: if not dry-run and any matching route requires human approval,
-	// checkpoint the validated post-sandbox state (sandbox is already closed and
-	// deleted when eng.Run returned) and pause in WaitingApproval.
-	if !run.Spec.DryRun && AnyRouteRequiresApproval(matchedRoutes) {
+	// Check whether any matched route requires an independent AITL verifier even
+	// when no Tier 1 sandbox diff was produced (for example k8s_action or webhook).
+	verifierRan := tier1Res != nil && strings.TrimSpace(tier1Res.VerifierModel) != ""
+	verifierApproved := verifierRan
+	verifierReason := ""
+	if tier1Res != nil {
+		verifierReason = tier1Res.VerifierSummary
+	}
+	if !verifierRan && !run.Spec.DryRun && r.anyMatchedRouteUsesAITL(ctx, effective, &policy, matchedRoutes) {
+		aitlVerifierModel := resolvePolicyVerifierModel(&policy, effective.ModelProfile)
+		if aitlVerifierModel != "" {
+			if r.wasCancelled(ctx, execCtx, &run, runID) {
+				return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), int(run.Status.Tier), storeRun)
+			}
+			run.Status.Phase = faberv1alpha1.RunPhaseVerifying
+			meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+				Type:               conditionTypeReady,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: run.Generation,
+				Reason:             "Verifying",
+				Message:            fmt.Sprintf("verifying AITL action with %s", aitlVerifierModel),
+			})
+			if err := r.updateRunStatus(ctx, &run); err != nil {
+				return ctrl.Result{}, err
+			}
+			storeRun.Phase = string(faberv1alpha1.RunPhaseVerifying)
+			storeRun.ModelVerifier = aitlVerifierModel
+			r.persistStoreRun(ctx, storeRun)
+
+			verRes, verErr := eng.Verify(execCtx, runner.VerifyRequest{
+				RunID:           runID,
+				PolicyName:      policy.Name,
+				DedupeKey:       run.Spec.DedupeKey,
+				Model:           aitlVerifierModel,
+				MaxOutputTokens: int(effective.Model.MaxOutputTokens),
+				ReasoningEffort: effective.Model.ReasoningEffort,
+				RepoStandards:   assembled.RepoStandards,
+				PolicyPrompt:    assembled.SystemPrompt,
+				InputJSON:       inputRaw,
+				PrimaryOutput:   res.Output,
+				Governor:        runGov,
+				NextSeq:         nextSeq,
+			})
+			if verRes != nil {
+				if verRes.Model != "" {
+					storeRun.ModelVerifier = verRes.Model
+				}
+				storeRun.InputTokens += verRes.Usage.InputTokens
+				storeRun.CachedTokens += verRes.Usage.CachedTokens
+				storeRun.OutputTokens += verRes.Usage.OutputTokens
+				storeRun.ReasoningTokens += verRes.Usage.ReasoningTokens
+				storeRun.CostUSD += verRes.Usage.CostUSD
+				if run.Status.Usage == nil {
+					run.Status.Usage = &faberv1alpha1.TokenUsage{}
+				}
+				run.Status.Usage.InputTokens = storeRun.InputTokens
+				run.Status.Usage.CachedTokens = storeRun.CachedTokens
+				run.Status.Usage.OutputTokens = storeRun.OutputTokens
+				run.Status.Usage.ReasoningTokens = storeRun.ReasoningTokens
+				run.Status.Usage.CostUSD = formatUSD(storeRun.CostUSD)
+			}
+			verifierRan = true
+			if verErr != nil || verRes == nil || !verRes.Approved {
+				verifierApproved = false
+				if verErr != nil {
+					verifierReason = verErr.Error()
+				} else if verRes != nil {
+					verifierReason = formatVerifierRejection(verRes)
+				}
+			} else {
+				verifierApproved = true
+				verifierReason = verRes.Summary
+				if tier1Res == nil {
+					tier1Res = &Tier1ExecutionResult{}
+				}
+				tier1Res.VerifierSummary = verRes.Summary
+				tier1Res.VerifierModel = verRes.Model
+			}
+			run.Status.Phase = faberv1alpha1.RunPhaseSucceeded
+		}
+	}
+
+	dispatchOpts := routeDispatchOptions{
+		Effective:        effective,
+		Repo:             repo,
+		Policy:           &policy,
+		Run:              &run,
+		RunID:            runID,
+		Output:           res.Output,
+		Tier1:            tier1Res,
+		MatchedRoutes:    matchedRoutes,
+		RouteExec:        routeExec,
+		VerifierRan:      verifierRan,
+		VerifierApproved: verifierApproved,
+		VerifierReason:   verifierReason,
+		NextSeq:          nextSeq,
+		Logger:           logger,
+	}
+
+	// Stage 5a / v1.4.0 HITL: if not dry-run and any matching route requires human
+	// approval (via requireApproval or ActionProfile HITL/change-freeze/demotion),
+	// checkpoint validated post-sandbox state and pause in WaitingApproval.
+	needsApproval, approvalEvalErr := r.evaluateRoutesApprovalNeed(execCtx, dispatchOpts)
+	if approvalEvalErr != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, approvalEvalErr)
+	}
+	if needsApproval {
 		return r.pauseForApproval(ctx, repo, &policy, &run, storeRun, runID, res.Output, tier1Res, matchedRoutes, now, nextSeq)
 	}
 
-	if routeErr := routeExec.ExecuteRulesWithTier1(execCtx, repo, &policy, &run, res.Output, tier1Res, matchedRoutes); routeErr != nil {
+	// Re-check Global Kill Switch right before executing mutating route actions.
+	if paused, pauseMsg, pauseErr := r.checkSystemPaused(execCtx); pauseErr != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, runID, now, pauseErr)
+	} else if paused {
+		return ctrl.Result{}, r.skipRun(ctx, &run, &policy, runID, nowFn().UTC(), reasonSystemPaused, pauseMsg)
+	}
+
+	if routeErr := r.executeMatchedRoutes(execCtx, dispatchOpts); routeErr != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, policy.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), int(run.Status.Tier), storeRun)
 		}
@@ -1214,7 +1355,7 @@ func (r *RemediationRunReconciler) skipRun(
 		run.Status.TranscriptRef = runID
 	}
 	condStatus := metav1.ConditionTrue
-	if reason == reasonCircuitOpen || reason == reasonNamespaceCostCapExceeded {
+	if reason == reasonCircuitOpen || reason == reasonNamespaceCostCapExceeded || reason == reasonSystemPaused {
 		condStatus = metav1.ConditionFalse
 	}
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
@@ -1342,6 +1483,19 @@ func (r *RemediationRunReconciler) buildTools(ctx context.Context, namespace str
 		}
 		tools = append(tools, runner.ToolsFromK8s(tk)...)
 	}
+
+	ociTools, err := r.buildOCITools(ctx, namespace, resolved.OCI)
+	if err != nil {
+		return nil, err
+	}
+	tools = append(tools, ociTools...)
+
+	httpTools, err := r.buildHTTPFetchTools(resolved.HTTPFetch)
+	if err != nil {
+		return nil, err
+	}
+	tools = append(tools, httpTools...)
+
 	return tools, nil
 }
 

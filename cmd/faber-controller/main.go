@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +56,9 @@ type config struct {
 	healthProbeAddr         string
 	metricsAddr             string
 	apiAddr                 string
+	webhookBindAddr         string
+	uiEnabled               bool
+	uiReadOnly              bool
 	storeDriver             string
 	storePath               string
 	postgresDSN             string
@@ -225,8 +229,79 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("init k8s watch manager: %w", err)
 	}
+	logQueryMgr, err := trigger.NewLogQueryManager(trigger.LogQueryManagerConfig{
+		K8sClient: mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		QueueGate: queueGate,
+		Store:     st,
+		Metrics:   metrics,
+		Audit:     auditLogger,
+		CEL:       celEval,
+		Logger:    logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init log query manager: %w", err)
+	}
+	podLogMgr, err := trigger.NewPodLogManager(trigger.PodLogManagerConfig{
+		K8sClient:       mgr.GetClient(),
+		APIReader:       mgr.GetAPIReader(),
+		KubeClient:      clientset,
+		LogFetcher:      &trigger.KubePodLogFetcher{Client: clientset},
+		QueueGate:       queueGate,
+		Store:           st,
+		Metrics:         metrics,
+		Audit:           auditLogger,
+		CEL:             celEval,
+		WatchNamespaces: cfg.watchNamespaces,
+		Logger:          logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init pod log manager: %w", err)
+	}
+	metricQueryMgr, err := trigger.NewMetricQueryManager(trigger.MetricQueryManagerConfig{
+		K8sClient: mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		QueueGate: queueGate,
+		Store:     st,
+		Metrics:   metrics,
+		Audit:     auditLogger,
+		CEL:       celEval,
+		Logger:    logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init metric query manager: %w", err)
+	}
+	httpPollMgr, err := trigger.NewHTTPPollManager(trigger.HTTPPollManagerConfig{
+		K8sClient: mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		QueueGate: queueGate,
+		Store:     st,
+		Metrics:   metrics,
+		Audit:     auditLogger,
+		CEL:       celEval,
+		Logger:    logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init http poll manager: %w", err)
+	}
 
 	cancelRegistry := controller.NewCancelRegistry()
+
+	webhookDedicated := cfg.webhookBindAddr != ""
+	var adminWebhookHandler http.Handler
+	var dedicatedWebhookSrv *ui.WebhookServer
+	if webhookDedicated {
+		dedicatedWebhookSrv, err = ui.NewWebhookServer(ui.WebhookServerConfig{
+			BindAddress:    cfg.webhookBindAddr,
+			WebhookHandler: webhookHandler,
+			Logger:         logger,
+		})
+		if err != nil {
+			return fmt.Errorf("create dedicated webhook server: %w", err)
+		}
+	} else {
+		adminWebhookHandler = webhookHandler
+	}
 
 	apiSrv, err := ui.NewServer(ui.ServerConfig{
 		BindAddress: cfg.apiAddr,
@@ -250,9 +325,12 @@ func run(args []string) error {
 			K8sAuthenticator:   ui.NewClientsetK8sAuthenticator(clientset),
 			Logger:             logger,
 		},
-		WatchNamespaces: cfg.watchNamespaces,
-		WebhookHandler:  webhookHandler,
-		Logger:          logger,
+		WatchNamespaces:  cfg.watchNamespaces,
+		WebhookHandler:   adminWebhookHandler,
+		WebhookDedicated: webhookDedicated,
+		UIDisabled:       !cfg.uiEnabled,
+		UIReadOnly:       cfg.uiReadOnly,
+		Logger:           logger,
 	})
 	if err != nil {
 		return fmt.Errorf("create API server: %w", err)
@@ -282,6 +360,14 @@ func run(args []string) error {
 		return fmt.Errorf("setup NotificationProfile controller: %w", err)
 	}
 
+	if err := (&controller.ActionProfileReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Logger: logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup ActionProfile controller: %w", err)
+	}
+
 	if err := (&controller.PolicyTemplateReconciler{
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
@@ -309,6 +395,10 @@ func run(args []string) error {
 		Cron:                    cronSched,
 		Webhook:                 webhookHandler,
 		K8sWatch:                k8sWatchMgr,
+		LogQuery:                logQueryMgr,
+		PodLog:                  podLogMgr,
+		MetricQuery:             metricQueryMgr,
+		HTTPPoll:                httpPollMgr,
 		RBACChecker:             controller.NewClientsetRBACChecker(clientset),
 		WatchNamespaces:         cfg.watchNamespaces,
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
@@ -358,6 +448,7 @@ func run(args []string) error {
 		Audit:                   auditLogger,
 		CEL:                     celEval,
 		CancelRegistry:          cancelRegistry,
+		WatchNamespaces:         cfg.watchNamespaces,
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
 		GlobalMaxCostUSD24h:     cfg.globalMaxCostUSD24h,
 		NamespaceMaxCostUSD24h:  cfg.namespaceMaxCostUSD24h,
@@ -418,6 +509,18 @@ func run(args []string) error {
 	}
 	if err := mgr.Add(k8sWatchMgr); err != nil {
 		return fmt.Errorf("register k8s watch manager: %w", err)
+	}
+	if err := mgr.Add(logQueryMgr); err != nil {
+		return fmt.Errorf("register log query manager: %w", err)
+	}
+	if err := mgr.Add(podLogMgr); err != nil {
+		return fmt.Errorf("register pod log manager: %w", err)
+	}
+	if err := mgr.Add(metricQueryMgr); err != nil {
+		return fmt.Errorf("register metric query manager: %w", err)
+	}
+	if err := mgr.Add(httpPollMgr); err != nil {
+		return fmt.Errorf("register http poll manager: %w", err)
 	}
 	if cfg.prSyncInterval > 0 {
 		prFeedbackSyncer, err := forge.NewPRFeedbackSyncer(forge.PRFeedbackSyncerConfig{
@@ -485,12 +588,20 @@ func run(args []string) error {
 	if err := mgr.Add(apiSrv); err != nil {
 		return fmt.Errorf("register API server: %w", err)
 	}
+	if dedicatedWebhookSrv != nil {
+		if err := mgr.Add(dedicatedWebhookSrv); err != nil {
+			return fmt.Errorf("register dedicated webhook server: %w", err)
+		}
+	}
 
 	startAttrs := []any{
 		slog.String("version", version),
 		slog.String("health_addr", cfg.healthProbeAddr),
 		slog.String("metrics_addr", cfg.metricsAddr),
 		slog.String("api_addr", cfg.apiAddr),
+		slog.String("webhook_addr", cfg.webhookBindAddr),
+		slog.Bool("ui_enabled", cfg.uiEnabled),
+		slog.Bool("ui_read_only", cfg.uiReadOnly),
 		slog.String("store_driver", cfg.storeDriver),
 		slog.Bool("leader_elect", cfg.leaderElect),
 		slog.String("leader_election_id", cfg.leaderElectionID),
@@ -531,6 +642,9 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.healthProbeAddr, "health-probe-bind-address", ":8081", "Address for /healthz and /readyz probes.")
 	fs.StringVar(&cfg.metricsAddr, "metrics-bind-address", ":9090", "Address for Prometheus /metrics endpoint.")
 	fs.StringVar(&cfg.apiAddr, "api-bind-address", ":8080", "Address for HTTP JSON, webhook and SSE API server.")
+	fs.StringVar(&cfg.webhookBindAddr, "webhook-bind-address", os.Getenv("FABER_WEBHOOK_BIND_ADDRESS"), "Optional dedicated ingest-only bind address for POST /webhooks/* and GET /healthz (empty keeps /webhooks/* on --api-bind-address).")
+	fs.BoolVar(&cfg.uiEnabled, "ui-enabled", envBoolOrDefault("FABER_UI_ENABLED", true), "Serve the embedded web UI SPA on --api-bind-address (env FABER_UI_ENABLED).")
+	fs.BoolVar(&cfg.uiReadOnly, "ui-read-only", envBoolOrDefault("FABER_UI_READ_ONLY", false), "Reject mutating HTTP requests originating from the web UI (X-Faber-Origin: ui) with HTTP 403 (env FABER_UI_READ_ONLY).")
 	fs.StringVar(&cfg.storeDriver, "store-driver", envOrDefault("FABER_STORE_DRIVER", store.DriverSQLite), "Persistence store driver (sqlite or postgres).")
 	fs.StringVar(&cfg.storePath, "store-path", envOrDefault("FABER_STORE_PATH", "faber.db"), "SQLite database path when --store-driver=sqlite.")
 	fs.StringVar(&cfg.postgresDSN, "postgres-dsn", os.Getenv("FABER_POSTGRES_DSN"), "PostgreSQL DSN when --store-driver=postgres (defaults to FABER_POSTGRES_DSN).")
@@ -574,6 +688,7 @@ func parseFlags(args []string) (config, error) {
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
+	cfg.webhookBindAddr = strings.TrimSpace(cfg.webhookBindAddr)
 	cfg.attributionName = strings.TrimSpace(cfg.attributionName)
 	if cfg.attributionName == "" {
 		cfg.attributionName = forge.DefaultAttributionName
@@ -712,6 +827,18 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envBoolOrDefault(key string, fallback bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(raw)
+	if err != nil {
+		return fallback
+	}
+	return parsed
 }
 
 func splitCSVFlag(raw string) []string {

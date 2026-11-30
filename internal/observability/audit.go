@@ -31,6 +31,8 @@ const (
 	AuditEventCircuitBreakerTripped = "circuit_breaker.tripped"
 	AuditEventPRSynced              = "pr.synced"
 	AuditEventPRClosed              = "pr.closed"
+	AuditEventSystemPaused          = "system.paused"
+	AuditEventSystemResumed         = "system.resumed"
 )
 
 // AuditEvent is one immutable structured governance and lifecycle audit record.

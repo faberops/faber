@@ -196,7 +196,9 @@ func (s *Server) handleTriggerPolicyRun(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	resp, status, errMsg := s.startPolicyRun(r.Context(), policy, "", req.Input, req.DryRun, req.DedupeKey, "gui")
+	origin := parseRequestOrigin(r)
+	actor := s.resolveRequestActor(r.Context())
+	resp, status, errMsg := s.startPolicyRun(r.Context(), policy, "", req.Input, req.DryRun, req.DedupeKey, "gui", origin, actor)
 	if errMsg != "" {
 		s.writeJSON(w, status, map[string]string{"error": errMsg})
 		return
@@ -378,6 +380,7 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	origin := parseRequestOrigin(r)
 	s.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventApprovalDecided,
 		Namespace: run.Namespace,
@@ -386,6 +389,9 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, 
 		Actor:     cp.DecidedBy,
 		Outcome:   string(cp.Decision),
 		Reason:    cp.Comment,
+		Details: map[string]any{
+			"origin": string(origin),
+		},
 	})
 
 	if s.k8sClient != nil && run.Namespace != "" && run.Name != "" {
@@ -449,7 +455,9 @@ func (s *Server) handleInvokePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, status, errPayload := s.invokePolicySync(r.Context(), policyName, req, "sync_api")
+	origin := parseRequestOrigin(r)
+	actor := s.resolveRequestActor(r.Context())
+	resp, status, errPayload := s.invokePolicySync(r.Context(), policyName, req, "sync_api", origin, actor)
 	if errPayload != nil {
 		s.writeJSON(w, status, errPayload)
 		return
@@ -462,6 +470,8 @@ func (s *Server) invokePolicySync(
 	policyName string,
 	req InvokeRequest,
 	triggerSource string,
+	triggerOrigin faberv1alpha1.TriggerOrigin,
+	actor string,
 ) (*InvokeResponse, int, map[string]any) {
 	if s.k8sClient == nil {
 		return nil, http.StatusServiceUnavailable, map[string]any{"error": "kubernetes client is not configured for write operations"}
@@ -478,7 +488,7 @@ func (s *Server) invokePolicySync(
 		return nil, code, map[string]any{"error": msg}
 	}
 
-	return s.invokeResolvedPolicySync(ctx, policy, req, triggerSource)
+	return s.invokeResolvedPolicySync(ctx, policy, req, triggerSource, triggerOrigin, actor)
 }
 
 func (s *Server) invokeResolvedPolicySync(
@@ -486,6 +496,8 @@ func (s *Server) invokeResolvedPolicySync(
 	policy *faberv1alpha1.MaintenancePolicy,
 	req InvokeRequest,
 	triggerSource string,
+	triggerOrigin faberv1alpha1.TriggerOrigin,
+	actor string,
 ) (*InvokeResponse, int, map[string]any) {
 	timeout := s.resolveEffectiveInvokeTimeout(ctx, policy, req.TimeoutSeconds)
 	runID := uuid.NewString()
@@ -497,7 +509,7 @@ func (s *Server) invokeResolvedPolicySync(
 	evCh, unsub := s.store.Subscribe(waitCtx, store.EventFilter{RunID: runID})
 	defer unsub()
 
-	created, createStatus, errMsg := s.startPolicyRun(ctx, policy, runID, req.Input, req.DryRun, req.DedupeKey, triggerSource)
+	created, createStatus, errMsg := s.startPolicyRun(ctx, policy, runID, req.Input, req.DryRun, req.DedupeKey, triggerSource, triggerOrigin, actor)
 	if errMsg != "" {
 		return nil, createStatus, map[string]any{"error": errMsg}
 	}
@@ -594,6 +606,8 @@ func (s *Server) startPolicyRun(
 	dryRun bool,
 	dedupeOverride string,
 	triggerSource string,
+	triggerOrigin faberv1alpha1.TriggerOrigin,
+	actor string,
 ) (*TriggerRunResponse, int, string) {
 	if expanded, _, err := presets.ResolvePolicy(ctx, s.k8sReader, policy); err == nil && expanded != nil {
 		policy = expanded
@@ -685,6 +699,8 @@ func (s *Server) startPolicyRun(
 		Spec: faberv1alpha1.RemediationRunSpec{
 			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
 			TriggerSource: triggerSource,
+			TriggerOrigin: triggerOrigin,
+			Actor:         strings.TrimSpace(actor),
 			DedupeKey:     dedupeKey,
 			Input:         specInput,
 			DryRun:        dryRun,

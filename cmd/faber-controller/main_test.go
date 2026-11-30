@@ -401,3 +401,43 @@ func TestParseWatchNamespaceAndManagerCacheOptions(t *testing.T) {
 		t.Fatalf("env watchNamespaces = %v, want [ns-one ns-two]", envCfg.watchNamespaces)
 	}
 }
+
+func TestParseFlagsUIAndWebhookToggles(t *testing.T) {
+	t.Setenv("FABER_UI_ENABLED", "")
+	t.Setenv("FABER_UI_READ_ONLY", "")
+	t.Setenv("FABER_WEBHOOK_BIND_ADDRESS", "")
+
+	// Defaults: uiEnabled=true, uiReadOnly=false, webhookBindAddr="".
+	defCfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(default): %v", err)
+	}
+	if !defCfg.uiEnabled || defCfg.uiReadOnly || defCfg.webhookBindAddr != "" {
+		t.Fatalf("unexpected defaults: uiEnabled=%v uiReadOnly=%v webhookBindAddr=%q", defCfg.uiEnabled, defCfg.uiReadOnly, defCfg.webhookBindAddr)
+	}
+
+	// Explicit flags override defaults.
+	flagCfg, err := parseFlags([]string{
+		"--ui-enabled=false",
+		"--ui-read-only=true",
+		"--webhook-bind-address=:8082",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags(flags): %v", err)
+	}
+	if flagCfg.uiEnabled || !flagCfg.uiReadOnly || flagCfg.webhookBindAddr != ":8082" {
+		t.Fatalf("unexpected flag values: uiEnabled=%v uiReadOnly=%v webhookBindAddr=%q", flagCfg.uiEnabled, flagCfg.uiReadOnly, flagCfg.webhookBindAddr)
+	}
+
+	// Env fallbacks apply when flags are omitted.
+	t.Setenv("FABER_UI_ENABLED", "false")
+	t.Setenv("FABER_UI_READ_ONLY", "true")
+	t.Setenv("FABER_WEBHOOK_BIND_ADDRESS", " :8083 ")
+	envCfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(env): %v", err)
+	}
+	if envCfg.uiEnabled || !envCfg.uiReadOnly || envCfg.webhookBindAddr != ":8083" {
+		t.Fatalf("unexpected env values: uiEnabled=%v uiReadOnly=%v webhookBindAddr=%q", envCfg.uiEnabled, envCfg.uiReadOnly, envCfg.webhookBindAddr)
+	}
+}

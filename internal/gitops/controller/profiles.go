@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -137,21 +138,118 @@ func resolveNamespaceDefaultNotificationProfile(ctx context.Context, reader clie
 	return match, nil
 }
 
+func resolveNamespaceDefaultActionProfile(ctx context.Context, reader client.Reader, namespace string) (*faberv1alpha1.ActionProfile, error) {
+	if reader == nil || strings.TrimSpace(namespace) == "" {
+		return nil, nil
+	}
+	var list faberv1alpha1.ActionProfileList
+	if err := reader.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("list ActionProfiles in namespace %q: %w", namespace, err)
+	}
+	var (
+		match *faberv1alpha1.ActionProfile
+		names []string
+	)
+	for i := range list.Items {
+		if !list.Items[i].Spec.Default {
+			continue
+		}
+		names = append(names, list.Items[i].Name)
+		if match == nil {
+			match = list.Items[i].DeepCopy()
+		}
+	}
+	if len(names) > 1 {
+		sort.Strings(names)
+		return nil, &ambiguousDefaultProfileError{
+			kind:      "ActionProfile",
+			namespace: namespace,
+			names:     names,
+		}
+	}
+	return match, nil
+}
+
+func loadActionProfilesByName(
+	ctx context.Context,
+	reader client.Reader,
+	namespace string,
+	names []string,
+) ([]*faberv1alpha1.ActionProfile, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	out := make([]*faberv1alpha1.ActionProfile, 0, len(names))
+	for _, name := range names {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			continue
+		}
+		if reader == nil {
+			return nil, fmt.Errorf("referenced ActionProfile %s/%s cannot be loaded without a Kubernetes reader", namespace, trimmed)
+		}
+		var ap faberv1alpha1.ActionProfile
+		if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: trimmed}, &ap); err != nil {
+			return nil, fmt.Errorf("referenced ActionProfile %s/%s: %w", namespace, trimmed, err)
+		}
+		out = append(out, &ap)
+	}
+	return out, nil
+}
+
+func resolvePolicyActionProfiles(
+	ctx context.Context,
+	reader client.Reader,
+	expandedTmpl *faberv1alpha1.PolicyTemplate,
+	policy *faberv1alpha1.MaintenancePolicy,
+	route *faberv1alpha1.RouteRule,
+) ([]*faberv1alpha1.ActionProfile, faberv1alpha1.ResolvedActionProfile, error) {
+	if policy == nil {
+		return nil, faberv1alpha1.ResolvedActionProfile{}, nil
+	}
+	names := faberv1alpha1.EffectiveActionProfileNames(expandedTmpl, policy, route)
+	var (
+		profiles []*faberv1alpha1.ActionProfile
+		err      error
+	)
+	if len(names) > 0 {
+		profiles, err = loadActionProfilesByName(ctx, reader, policy.Namespace, names)
+		if err != nil {
+			return nil, faberv1alpha1.ResolvedActionProfile{}, err
+		}
+	} else {
+		defaultAP, defErr := resolveNamespaceDefaultActionProfile(ctx, reader, policy.Namespace)
+		if defErr != nil {
+			return nil, faberv1alpha1.ResolvedActionProfile{}, defErr
+		}
+		if defaultAP != nil {
+			profiles = []*faberv1alpha1.ActionProfile{defaultAP}
+		}
+	}
+	resolved, err := faberv1alpha1.ResolveActionProfile(profiles, policy, route)
+	if err != nil {
+		return nil, faberv1alpha1.ResolvedActionProfile{}, err
+	}
+	return profiles, resolved, nil
+}
+
 // EffectivePolicyConfig holds the fully resolved model, limits, tools,
-// notifications, output JSON Schema and CEL routes for a MaintenancePolicy
-// after applying PolicyTemplate and built-in preset expansion, ModelProfile,
-// ToolProfile, NotificationProfile, GitOpsRepository defaults and built-in
-// Tier 0/Tier 1 defaults.
+// notifications, action profile, output JSON Schema and CEL routes for a
+// MaintenancePolicy after applying PolicyTemplate and built-in preset
+// expansion, ModelProfile, ToolProfile, NotificationProfile, ActionProfile,
+// GitOpsRepository defaults and built-in Tier 0/Tier 1 defaults.
 type EffectivePolicyConfig struct {
-	Policy        *faberv1alpha1.MaintenancePolicy
-	Template      *faberv1alpha1.PolicyTemplate
-	Model         faberv1alpha1.ResolvedModel
-	ModelProfile  *faberv1alpha1.ModelProfile
-	Limits        faberv1alpha1.RunLimits
-	Tools         faberv1alpha1.ResolvedTools
-	Notifications faberv1alpha1.ResolvedNotifications
-	OutputSchema  []byte
-	Routes        []faberv1alpha1.RouteRule
+	Policy         *faberv1alpha1.MaintenancePolicy
+	Template       *faberv1alpha1.PolicyTemplate
+	Model          faberv1alpha1.ResolvedModel
+	ModelProfile   *faberv1alpha1.ModelProfile
+	Limits         faberv1alpha1.RunLimits
+	Tools          faberv1alpha1.ResolvedTools
+	Notifications  faberv1alpha1.ResolvedNotifications
+	ActionProfile  faberv1alpha1.ResolvedActionProfile
+	ActionProfiles []*faberv1alpha1.ActionProfile
+	OutputSchema   []byte
+	Routes         []faberv1alpha1.RouteRule
 }
 
 // ResolveEffectivePolicyConfig resolves PolicyTemplate and preset expansion,
@@ -232,18 +330,25 @@ func ResolveEffectivePolicyConfig(
 	}
 	policy.Spec.Notifications = resolvedNotifications.Targets
 
+	actionProfiles, resolvedAction, err := resolvePolicyActionProfiles(ctx, reader, expandedTmpl, policy, nil)
+	if err != nil {
+		return nil, err
+	}
+
 	outputSchema, routes := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(policy)
 
 	return &EffectivePolicyConfig{
-		Policy:        policy,
-		Template:      expandedTmpl,
-		Model:         resolvedModel,
-		ModelProfile:  modelProfile,
-		Limits:        resolvedLimits,
-		Tools:         resolvedTools,
-		Notifications: resolvedNotifications,
-		OutputSchema:  outputSchema,
-		Routes:        routes,
+		Policy:         policy,
+		Template:       expandedTmpl,
+		Model:          resolvedModel,
+		ModelProfile:   modelProfile,
+		Limits:         resolvedLimits,
+		Tools:          resolvedTools,
+		Notifications:  resolvedNotifications,
+		ActionProfile:  resolvedAction,
+		ActionProfiles: actionProfiles,
+		OutputSchema:   outputSchema,
+		Routes:         routes,
 	}, nil
 }
 
@@ -748,6 +853,161 @@ func (r *NotificationProfileReconciler) SetupWithManager(mgr ctrl.Manager) error
 
 func (r *NotificationProfileReconciler) enqueueSiblingNotificationProfiles(ctx context.Context, obj client.Object) []reconcile.Request {
 	var list faberv1alpha1.NotificationProfileList
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		if list.Items[i].Name == obj.GetName() {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}})
+	}
+	return reqs
+}
+
+// ActionProfileReconciler validates ActionProfile CRs, detects namespace
+// spec.default collisions and updates Ready status conditions.
+type ActionProfileReconciler struct {
+	client.Client
+	Scheme *runtime.Scheme
+	Logger *slog.Logger
+}
+
+// Reconcile validates one ActionProfile and updates its Ready status condition.
+func (r *ActionProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var profile faberv1alpha1.ActionProfile
+	if err := r.Get(ctx, req.NamespacedName, &profile); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	valErr := r.validateActionProfile(ctx, &profile)
+	profile.Status.ObservedGeneration = profile.Generation
+	if valErr != nil {
+		profile.Status.Ready = false
+		reason := "ValidationFailed"
+		var ambigErr *ambiguousDefaultProfileError
+		if errors.As(valErr, &ambigErr) {
+			reason = reasonAmbiguousDefaultProfile
+		}
+		meta.SetStatusCondition(&profile.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: profile.Generation,
+			Reason:             reason,
+			Message:            valErr.Error(),
+		})
+	} else {
+		profile.Status.Ready = true
+		meta.SetStatusCondition(&profile.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: profile.Generation,
+			Reason:             "Reconciled",
+			Message:            "ActionProfile trust policy, actions and Secret references verified",
+		})
+	}
+
+	if err := r.Status().Update(ctx, &profile); err != nil {
+		if res, ok := handleStatusConflict(err, r.Logger, "ActionProfile", req); ok {
+			return res, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("controller: update ActionProfile status: %w", err)
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *ActionProfileReconciler) validateActionProfile(ctx context.Context, profile *faberv1alpha1.ActionProfile) error {
+	if profile.Spec.Default {
+		if _, err := resolveNamespaceDefaultActionProfile(ctx, r.Client, profile.Namespace); err != nil {
+			return err
+		}
+	}
+	effectiveMode := profile.Spec.TrustMode
+	if effectiveMode != "" {
+		if !effectiveMode.IsValid() {
+			return fmt.Errorf("trustMode %q is unsupported", effectiveMode)
+		}
+	} else {
+		effectiveMode = faberv1alpha1.TrustModeHITL
+	}
+	if err := faberv1alpha1.ValidateK8sActionConfig(profile.Spec.K8sAction, effectiveMode); err != nil {
+		return err
+	}
+	if profile.Spec.ChangeFreeze != nil {
+		for i, win := range profile.Spec.ChangeFreeze.Windows {
+			if strings.TrimSpace(win.Name) == "" {
+				return fmt.Errorf("changeFreeze.windows[%d].name is required", i)
+			}
+			if win.StartHour < 0 || win.StartHour > 23 || win.EndHour < 0 || win.EndHour > 23 {
+				return fmt.Errorf("changeFreeze.windows[%d] (%s): hours must be between 0 and 23", i, win.Name)
+			}
+			if tz := strings.TrimSpace(win.Timezone); tz != "" {
+				if _, err := time.LoadLocation(tz); err != nil {
+					return fmt.Errorf("changeFreeze.windows[%d] (%s): invalid timezone %q: %w", i, win.Name, tz, err)
+				}
+			}
+		}
+	}
+	if profile.Spec.Webhook != nil && profile.Spec.Webhook.Enabled {
+		if strings.TrimSpace(profile.Spec.Webhook.URL) == "" {
+			return errors.New("webhook.url is required when webhook.enabled is true")
+		}
+		if err := validateHTTPURL(profile.Spec.Webhook.URL); err != nil {
+			return fmt.Errorf("webhook.url: %w", err)
+		}
+		if profile.Spec.Webhook.SecretRef != nil {
+			if err := checkSecretKey(ctx, r.Client, profile.Namespace, *profile.Spec.Webhook.SecretRef); err != nil {
+				return fmt.Errorf("webhook.secretRef: %w", err)
+			}
+		}
+	}
+	if profile.Spec.PostCheck != nil && profile.Spec.PostCheck.Enabled {
+		pc := profile.Spec.PostCheck
+		if pc.HTTP != nil {
+			if err := validateHTTPURL(pc.HTTP.URL); err != nil {
+				return fmt.Errorf("postCheck.http.url: %w", err)
+			}
+			if pc.HTTP.AuthSecretRef != nil {
+				if err := checkSecretKey(ctx, r.Client, profile.Namespace, *pc.HTTP.AuthSecretRef); err != nil {
+					return fmt.Errorf("postCheck.http.authSecretRef: %w", err)
+				}
+			}
+		}
+		if pc.Prometheus != nil {
+			if err := validateHTTPURL(pc.Prometheus.URL); err != nil {
+				return fmt.Errorf("postCheck.prometheus.url: %w", err)
+			}
+			if pc.Prometheus.AuthSecretRef != nil {
+				if err := checkSecretKey(ctx, r.Client, profile.Namespace, *pc.Prometheus.AuthSecretRef); err != nil {
+					return fmt.Errorf("postCheck.prometheus.authSecretRef: %w", err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// SetupWithManager registers ActionProfileReconciler with the controller manager.
+func (r *ActionProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&faberv1alpha1.ActionProfile{}).
+		Watches(
+			&faberv1alpha1.ActionProfile{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueSiblingActionProfiles),
+			builder.WithPredicates(defaultTogglePredicate(func(obj client.Object) bool {
+				ap, ok := obj.(*faberv1alpha1.ActionProfile)
+				return ok && ap.Spec.Default
+			})),
+		).
+		Complete(r)
+}
+
+func (r *ActionProfileReconciler) enqueueSiblingActionProfiles(ctx context.Context, obj client.Object) []reconcile.Request {
+	var list faberv1alpha1.ActionProfileList
 	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
 		return nil
 	}

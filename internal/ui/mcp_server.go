@@ -213,7 +213,9 @@ func (s *Server) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req 
 		return
 	}
 
-	resp, status, errPayload := s.invokeResolvedPolicySync(r.Context(), &matched.policy, invokeReq, "mcp")
+	origin := parseRequestOrigin(r)
+	actor := s.resolveRequestActor(r.Context())
+	resp, status, errPayload := s.invokeResolvedPolicySync(r.Context(), &matched.policy, invokeReq, "mcp", origin, actor)
 	if errPayload != nil {
 		errPayload["httpStatus"] = status
 		s.writeMCPResult(w, req.ID, buildMCPErrorToolResult(errPayload))

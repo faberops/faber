@@ -140,6 +140,42 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
+		Name:        "pause",
+		Description: "Pause all remediation runs via the global operator kill switch.",
+		HasSubcmds:  false,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"pause"},
+				Synopsis:    "faberctl pause --all [flags]",
+				Description: "Activate the global kill switch so no runs start or execute mutating actions.",
+			},
+		},
+	},
+	{
+		Name:        "resume",
+		Description: "Resume remediation runs after pausing the global operator kill switch.",
+		HasSubcmds:  false,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"resume"},
+				Synopsis:    "faberctl resume --all [flags]",
+				Description: "Deactivate the global kill switch and resume normal remediation execution.",
+			},
+		},
+	},
+	{
+		Name:        "scorecard",
+		Description: "Display the rolling Shadow Mode scorecard of runs, proposed actions, and LLM cost.",
+		HasSubcmds:  false,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"scorecard"},
+				Synopsis:    "faberctl scorecard [flags]",
+				Description: "Render a summary table or JSON report of Shadow Mode runs, proposed actions, and total spend.",
+			},
+		},
+	},
+	{
 		Name:        "pack",
 		Description: "List, inspect, and render compiled-in policy presets locally without contacting a cluster.",
 		HasSubcmds:  true,

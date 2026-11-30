@@ -95,6 +95,12 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runRepos(ctx, subArgs, &gcfg, opts)
 	case "audit":
 		return runAudit(ctx, subArgs, &gcfg, opts)
+	case "pause":
+		return runPauseOrResume(ctx, subArgs, &gcfg, opts, true)
+	case "resume":
+		return runPauseOrResume(ctx, subArgs, &gcfg, opts, false)
+	case "scorecard":
+		return runScorecard(ctx, subArgs, &gcfg, opts)
 	case "pack":
 		return runPack(ctx, subArgs, &gcfg, opts)
 	case "init":
@@ -850,6 +856,93 @@ func writeUsage(w io.Writer, msg string) {
 	}
 }
 
+func runPauseOrResume(ctx context.Context, args []string, gcfg *globalConfig, opts Options, pause bool) error {
+	name := "resume"
+	if pause {
+		name = "pause"
+	}
+	fs := flag.NewFlagSet("faberctl "+name, flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	var (
+		all    bool
+		reason string
+	)
+	fs.BoolVar(&all, "all", false, "Apply global kill switch across all policies and namespaces")
+	fs.StringVar(&reason, "reason", "", "Optional operator reason recorded in the audit log")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%s accepts no positional arguments, got %q", name, fs.Arg(0))
+	}
+	if !all {
+		return fmt.Errorf("--all is required to %s the global kill switch", name)
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+	state, raw, err := client.SetSystemPause(ctx, SystemPauseRequest{
+		Paused: pause,
+		Reason: strings.TrimSpace(reason),
+	})
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeRawJSON(opts.Stdout, raw)
+	}
+	return formatSystemPauseState(opts.Stdout, state)
+}
+
+func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	fs := flag.NewFlagSet("faberctl scorecard", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	var (
+		days      int
+		namespace string
+	)
+	fs.IntVar(&days, "days", 7, "Rolling lookback window in days (1 to 365)")
+	fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("scorecard accepts no positional arguments, got %q", fs.Arg(0))
+	}
+	if days < 1 || days > 365 {
+		return fmt.Errorf("--days must be between 1 and 365")
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+	card, raw, err := client.GetScorecard(ctx, days, namespace)
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeRawJSON(opts.Stdout, raw)
+	}
+	return formatScorecard(opts.Stdout, card)
+}
+
 func printRootUsage(w io.Writer) {
 	writeUsage(w, `Usage: faberctl [global flags] <command> [subcommand] [flags]
 
@@ -866,6 +959,9 @@ Commands:
   policies              List MaintenancePolicy resources
   repos                 List GitOpsRepository resources
   audit                 Export immutable governance audit logs
+  pause                 Pause all runs via the global kill switch (--all)
+  resume                Resume runs via the global kill switch (--all)
+  scorecard             Show Shadow Mode runs, proposed actions and cost summary
   pack                  List, inspect, and render built-in policy presets
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
   help                  Show this usage summary

@@ -509,6 +509,59 @@ func formatAuditTable(w io.Writer, events []AuditEvent) error {
 	return errors.Join(err, tw.Flush())
 }
 
+func formatSystemPauseState(w io.Writer, state *SystemPauseState) error {
+	if state == nil {
+		return nil
+	}
+	status := "ACTIVE"
+	if state.Paused {
+		status = "PAUSED"
+	}
+	var err error
+	err = errors.Join(err, fprintf(w, "System Kill Switch: %s\n", status))
+	if strings.TrimSpace(state.Reason) != "" {
+		err = errors.Join(err, fprintf(w, "Reason: %s\n", state.Reason))
+	}
+	if strings.TrimSpace(state.Actor) != "" {
+		err = errors.Join(err, fprintf(w, "Actor: %s\n", state.Actor))
+	}
+	if !state.UpdatedAt.IsZero() {
+		err = errors.Join(err, fprintf(w, "Updated: %s\n", formatTime(state.UpdatedAt)))
+	}
+	return err
+}
+
+func formatScorecard(w io.Writer, card *ShadowScorecard) error {
+	if card == nil {
+		return nil
+	}
+	var err error
+	err = errors.Join(err, fprintf(w, "Shadow Mode Scorecard (%dd)\n", card.WindowDays))
+	err = errors.Join(err, fprintf(w, "Total Runs: %d  Shadow Runs: %d  Proposed Actions: %d  Total Cost: $%.4f\n",
+		card.TotalRuns,
+		card.ShadowRuns,
+		card.ProposedActions,
+		card.TotalCostUSD,
+	))
+	if len(card.ByPolicy) == 0 {
+		return errors.Join(err, fprintf(w, "\nNo shadow mode runs recorded in the last %d days.\n", card.WindowDays))
+	}
+	err = errors.Join(err, fprintf(w, "\n"))
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	err = errors.Join(err, fprintf(tw, "NAMESPACE\tPOLICY\tSHADOW RUNS\tPROPOSED ACTIONS\tCOST USD\n"))
+	for i := range card.ByPolicy {
+		p := &card.ByPolicy[i]
+		err = errors.Join(err, fprintf(tw, "%s\t%s\t%d\t%d\t$%.4f\n",
+			emptyDash(p.Namespace),
+			emptyDash(p.PolicyName),
+			p.Runs,
+			p.ProposedActions,
+			p.CostUSD,
+		))
+	}
+	return errors.Join(err, tw.Flush())
+}
+
 func formatTime(t time.Time) string {
 	if t.IsZero() {
 		return "-"

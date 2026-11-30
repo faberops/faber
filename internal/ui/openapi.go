@@ -329,6 +329,61 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 				},
 			},
 		},
+		"/api/v1/actionprofiles": map[string]any{
+			"get": map[string]any{
+				"operationId": "listActionProfiles",
+				"summary":     "List ActionProfile resources",
+				"tags":        []string{"Profiles"},
+				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
+				"responses": map[string]any{
+					"200": jsonResponse("ActionProfile list", map[string]any{"$ref": "#/components/schemas/ActionProfileListResponse"}),
+					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/scorecard": map[string]any{
+			"get": map[string]any{
+				"operationId": "getShadowScorecard",
+				"summary":     "Aggregate Shadow Mode and Observe scorecard metrics",
+				"tags":        []string{"Overview"},
+				"parameters": []map[string]any{
+					queryParam("days", "Rolling lookback window in days (1 to 365, default 7)", "integer"),
+					queryParam("namespace", "Optional namespace filter", "string"),
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Shadow scorecard", map[string]any{"$ref": "#/components/schemas/ShadowScorecard"}),
+					"400": jsonResponse("Invalid query parameter", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/system/pause": map[string]any{
+			"get": map[string]any{
+				"operationId": "getSystemPauseState",
+				"summary":     "Read the global operator kill switch pause state",
+				"tags":        []string{"System"},
+				"responses": map[string]any{
+					"200": jsonResponse("Global pause state", map[string]any{"$ref": "#/components/schemas/SystemPauseState"}),
+				},
+			},
+			"post": map[string]any{
+				"operationId": "setSystemPauseState",
+				"summary":     "Pause or resume all remediation runs via the global kill switch",
+				"tags":        []string{"System"},
+				"requestBody": map[string]any{
+					"required": true,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/SystemPauseRequest"},
+						},
+					},
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Updated global pause state", map[string]any{"$ref": "#/components/schemas/SystemPauseState"}),
+					"400": jsonResponse("Invalid request payload", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"403": jsonResponse("Mutation forbidden", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
 		"/api/v1/policytemplates": map[string]any{
 			"get": map[string]any{
 				"operationId": "listPolicyTemplates",
@@ -549,13 +604,16 @@ func openAPIComponentSchemas() map[string]any {
 		"WhoAmIResponse": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"authMode":        map[string]any{"type": "string", "enum": []string{"none", "oidc", "k8s"}},
-				"authenticated":   map[string]any{"type": "boolean"},
-				"subject":         map[string]any{"type": "string"},
-				"groups":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"watchNamespaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"authMode":         map[string]any{"type": "string", "enum": []string{"none", "oidc", "k8s"}},
+				"authenticated":    map[string]any{"type": "boolean"},
+				"subject":          map[string]any{"type": "string"},
+				"groups":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"watchNamespaces":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"uiEnabled":        map[string]any{"type": "boolean"},
+				"uiReadOnly":       map[string]any{"type": "boolean"},
+				"webhookDedicated": map[string]any{"type": "boolean"},
 			},
-			"required": []string{"authMode", "authenticated", "watchNamespaces"},
+			"required": []string{"authMode", "authenticated", "watchNamespaces", "uiEnabled", "uiReadOnly", "webhookDedicated"},
 		},
 		"AuditEvent": map[string]any{
 			"type": "object",
@@ -642,6 +700,71 @@ func openAPIComponentSchemas() map[string]any {
 				"count": map[string]any{"type": "integer"},
 			},
 			"required": []string{"items", "count"},
+		},
+		"ActionProfileView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":              map[string]any{"type": "string"},
+				"namespace":         map[string]any{"type": "string"},
+				"default":           map[string]any{"type": "boolean"},
+				"trustMode":         map[string]any{"type": "string", "enum": []string{"Observe", "HITL", "AITL", "Auto"}},
+				"trustStreak":       map[string]any{"type": "integer"},
+				"demotedAt":         map[string]any{"type": "string", "format": "date-time"},
+				"ready":             map[string]any{"type": "boolean"},
+				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
+				"spec":              map[string]any{"type": "object"},
+				"status":            map[string]any{"type": "object"},
+			},
+			"required": []string{"name", "namespace", "default", "trustMode", "trustStreak", "ready", "spec", "status"},
+		},
+		"ActionProfileListResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ActionProfileView"}},
+				"count": map[string]any{"type": "integer"},
+			},
+			"required": []string{"items", "count"},
+		},
+		"PolicyShadowSummary": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"policyName":      map[string]any{"type": "string"},
+				"namespace":       map[string]any{"type": "string"},
+				"runs":            map[string]any{"type": "integer"},
+				"proposedActions": map[string]any{"type": "integer"},
+				"costUsd":         map[string]any{"type": "number"},
+			},
+			"required": []string{"policyName", "namespace", "runs", "proposedActions", "costUsd"},
+		},
+		"ShadowScorecard": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"windowDays":      map[string]any{"type": "integer"},
+				"totalRuns":       map[string]any{"type": "integer"},
+				"shadowRuns":      map[string]any{"type": "integer"},
+				"proposedActions": map[string]any{"type": "integer"},
+				"totalCostUsd":    map[string]any{"type": "number"},
+				"byPolicy":        map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PolicyShadowSummary"}},
+			},
+			"required": []string{"windowDays", "totalRuns", "shadowRuns", "proposedActions", "totalCostUsd", "byPolicy"},
+		},
+		"SystemPauseState": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"paused":    map[string]any{"type": "boolean"},
+				"reason":    map[string]any{"type": "string"},
+				"actor":     map[string]any{"type": "string"},
+				"updatedAt": map[string]any{"type": "string", "format": "date-time"},
+			},
+			"required": []string{"paused"},
+		},
+		"SystemPauseRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"paused": map[string]any{"type": "boolean"},
+				"reason": map[string]any{"type": "string"},
+			},
+			"required": []string{"paused"},
 		},
 		"PolicyTemplateView": map[string]any{
 			"type": "object",

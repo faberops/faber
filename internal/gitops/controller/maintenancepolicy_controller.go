@@ -24,7 +24,8 @@ import (
 )
 
 // MaintenancePolicyReconciler validates MaintenancePolicy CRs, synchronizes
-// their cron, webhook and Kubernetes watch triggers and maintains status.activeRuns and status.ready.
+// their cron, webhook, Kubernetes watch, log query, pod log, metric query and
+// HTTP poll triggers and maintains status.activeRuns and status.ready.
 type MaintenancePolicyReconciler struct {
 	client.Client
 	Scheme                  *runtime.Scheme
@@ -33,6 +34,10 @@ type MaintenancePolicyReconciler struct {
 	Cron                    *trigger.CronScheduler
 	Webhook                 *trigger.WebhookHandler
 	K8sWatch                *trigger.K8sWatchManager
+	LogQuery                *trigger.LogQueryManager
+	PodLog                  *trigger.PodLogManager
+	MetricQuery             *trigger.MetricQueryManager
+	HTTPPoll                *trigger.HTTPPollManager
 	RBACChecker             RBACChecker
 	WatchNamespaces         []string
 	AllowCrossNamespaceRefs bool
@@ -91,20 +96,36 @@ func validateSandboxTemplateNamespace(
 	return nil
 }
 
+func (r *MaintenancePolicyReconciler) removePolicyTriggers(namespace, name string) {
+	if r.Cron != nil {
+		r.Cron.RemovePolicy(namespace, name)
+	}
+	if r.Webhook != nil {
+		r.Webhook.RemovePolicy(namespace, name)
+	}
+	if r.K8sWatch != nil {
+		r.K8sWatch.RemovePolicy(namespace, name)
+	}
+	if r.LogQuery != nil {
+		r.LogQuery.RemovePolicy(namespace, name)
+	}
+	if r.PodLog != nil {
+		r.PodLog.RemovePolicy(namespace, name)
+	}
+	if r.MetricQuery != nil {
+		r.MetricQuery.RemovePolicy(namespace, name)
+	}
+	if r.HTTPPoll != nil {
+		r.HTTPPoll.RemovePolicy(namespace, name)
+	}
+}
+
 // Reconcile validates one MaintenancePolicy, syncs triggers and updates status.
 func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var policy faberv1alpha1.MaintenancePolicy
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		if apierrors.IsNotFound(err) {
-			if r.Cron != nil {
-				r.Cron.RemovePolicy(req.Namespace, req.Name)
-			}
-			if r.Webhook != nil {
-				r.Webhook.RemovePolicy(req.Namespace, req.Name)
-			}
-			if r.K8sWatch != nil {
-				r.K8sWatch.RemovePolicy(req.Namespace, req.Name)
-			}
+			r.removePolicyTriggers(req.Namespace, req.Name)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -138,16 +159,31 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 				valErr = err
 			}
 		}
+		if r.LogQuery != nil && valErr == nil {
+			if err := r.LogQuery.SyncPolicyContext(ctx, syncTarget); err != nil {
+				valErr = err
+			}
+		}
+		if r.PodLog != nil && valErr == nil {
+			if err := r.PodLog.SyncPolicyContext(ctx, syncTarget); err != nil {
+				valErr = err
+			}
+		}
+		if r.MetricQuery != nil && valErr == nil {
+			if err := r.MetricQuery.SyncPolicyContext(ctx, syncTarget); err != nil {
+				valErr = err
+			}
+		}
+		if r.HTTPPoll != nil && valErr == nil {
+			if err := r.HTTPPoll.SyncPolicyContext(ctx, syncTarget); err != nil {
+				valErr = err
+			}
+		}
+		if valErr != nil {
+			r.removePolicyTriggers(policy.Namespace, policy.Name)
+		}
 	} else {
-		if r.Cron != nil {
-			r.Cron.RemovePolicy(policy.Namespace, policy.Name)
-		}
-		if r.Webhook != nil {
-			r.Webhook.RemovePolicy(policy.Namespace, policy.Name)
-		}
-		if r.K8sWatch != nil {
-			r.K8sWatch.RemovePolicy(policy.Namespace, policy.Name)
-		}
+		r.removePolicyTriggers(policy.Namespace, policy.Name)
 	}
 
 	activeRuns, lastRunTime, err := r.summarizeRuns(ctx, policy.Namespace, policy.Name)
@@ -360,6 +396,65 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, rawPol
 				return effective, fmt.Errorf("triggers[%d].kubernetes: %w", i, err)
 			}
 		}
+		if trig.LogQuery != nil {
+			if err := validateHTTPURL(trig.LogQuery.URL); err != nil {
+				return effective, fmt.Errorf("triggers[%d].logQuery.url: %w", i, err)
+			}
+			if _, err := trigger.BuildLogQuery(trig.LogQuery.Backend, trig.LogQuery.Query, trig.LogQuery.SignaturePack); err != nil {
+				return effective, fmt.Errorf("triggers[%d].logQuery: %w", i, err)
+			}
+			if trig.LogQuery.AuthSecretRef != nil {
+				if err := checkSecretKey(ctx, r.Client, policy.Namespace, *trig.LogQuery.AuthSecretRef); err != nil {
+					return effective, fmt.Errorf("triggers[%d].logQuery.authSecretRef: %w", i, err)
+				}
+			}
+		}
+		if trig.PodLog != nil {
+			trigName := strings.TrimSpace(trig.Name)
+			if trigName == "" {
+				trigName = fmt.Sprintf("podlog-%d", i)
+			}
+			if err := trigger.ValidateTriggerWatchNamespaces(trigName, trig.PodLog.Namespaces, r.effectiveWatchNamespaces()); err != nil {
+				return effective, fmt.Errorf("triggers[%d].podLog: %w", i, err)
+			}
+			if _, err := trigger.CompileSignaturePatterns(trig.PodLog.SignaturePack, trig.PodLog.Patterns); err != nil {
+				return effective, fmt.Errorf("triggers[%d].podLog: %w", i, err)
+			}
+			if trig.PodLog.LabelSelector != nil {
+				if _, err := metav1.LabelSelectorAsSelector(trig.PodLog.LabelSelector); err != nil {
+					return effective, fmt.Errorf("triggers[%d].podLog.labelSelector: %w", i, err)
+				}
+			}
+		}
+		if trig.MetricQuery != nil {
+			if err := validateHTTPURL(trig.MetricQuery.URL); err != nil {
+				return effective, fmt.Errorf("triggers[%d].metricQuery.url: %w", i, err)
+			}
+			if strings.TrimSpace(trig.MetricQuery.Query) == "" {
+				return effective, fmt.Errorf("triggers[%d].metricQuery.query is required", i)
+			}
+			if err := celEval.ValidateMetricCondition(trig.MetricQuery.Condition); err != nil {
+				return effective, fmt.Errorf("triggers[%d].metricQuery.condition: %w", i, err)
+			}
+			if trig.MetricQuery.AuthSecretRef != nil {
+				if err := checkSecretKey(ctx, r.Client, policy.Namespace, *trig.MetricQuery.AuthSecretRef); err != nil {
+					return effective, fmt.Errorf("triggers[%d].metricQuery.authSecretRef: %w", i, err)
+				}
+			}
+		}
+		if trig.HTTPPoll != nil {
+			if err := validateHTTPURL(trig.HTTPPoll.URL); err != nil {
+				return effective, fmt.Errorf("triggers[%d].httpPoll.url: %w", i, err)
+			}
+			if err := celEval.ValidateHTTPFilter(trig.HTTPPoll.Filter); err != nil {
+				return effective, fmt.Errorf("triggers[%d].httpPoll.filter: %w", i, err)
+			}
+			if trig.HTTPPoll.AuthSecretRef != nil {
+				if err := checkSecretKey(ctx, r.Client, policy.Namespace, *trig.HTTPPoll.AuthSecretRef); err != nil {
+					return effective, fmt.Errorf("triggers[%d].httpPoll.authSecretRef: %w", i, err)
+				}
+			}
+		}
 	}
 
 	for i, route := range effective.Routes {
@@ -368,6 +463,11 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, rawPol
 		}
 		if route.MaxDepth > MaxTriggerPolicyDepth {
 			return effective, fmt.Errorf("routes[%d].maxDepth %d exceeds maximum allowed depth %d", i, route.MaxDepth, MaxTriggerPolicyDepth)
+		}
+		if route.ActionProfileRef != nil || route.TrustMode != "" {
+			if _, _, err := resolvePolicyActionProfiles(ctx, r.Client, effective.Template, policy, &route); err != nil {
+				return effective, fmt.Errorf("routes[%d]: %w", i, err)
+			}
 		}
 	}
 
@@ -419,6 +519,7 @@ func (r *MaintenancePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&faberv1alpha1.ModelProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForModelProfile)).
 		Watches(&faberv1alpha1.ToolProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForToolProfile)).
 		Watches(&faberv1alpha1.NotificationProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForNotificationProfile)).
+		Watches(&faberv1alpha1.ActionProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForActionProfile)).
 		Watches(&faberv1alpha1.PolicyTemplate{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForPolicyTemplate)).
 		Watches(&faberv1alpha1.GitOpsRepository{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePoliciesForRepository)).
 		Complete(r)
@@ -446,6 +547,10 @@ func (r *MaintenancePolicyReconciler) enqueuePoliciesForToolProfile(ctx context.
 }
 
 func (r *MaintenancePolicyReconciler) enqueuePoliciesForNotificationProfile(ctx context.Context, obj client.Object) []reconcile.Request {
+	return r.enqueueAllPoliciesInNamespace(ctx, obj.GetNamespace())
+}
+
+func (r *MaintenancePolicyReconciler) enqueuePoliciesForActionProfile(ctx context.Context, obj client.Object) []reconcile.Request {
 	return r.enqueueAllPoliciesInNamespace(ctx, obj.GetNamespace())
 }
 
