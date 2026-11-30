@@ -11,34 +11,40 @@ import {
   isPlainLeftClick,
   summarizeRunOutcome,
 } from '../api';
-import type { OverviewStats, PolicySummary, Run } from '../types';
+import type { OverviewStats, PolicySummary, Run, ShadowScorecard } from '../types';
 import { PhaseStatus, phaseTone, StatusDot } from './Badges';
 import { OverviewSkeleton } from './Skeletons';
 
 export function OverviewView({
   overview,
+  scorecard,
   recentRuns,
   loading,
   refreshing,
   error,
+  uiReadOnly = false,
   onRefresh,
   onSelectRun,
   onFilterPolicy,
   onTriggerPolicy,
   onNavigateRuns,
   onNavigatePolicies,
+  onNavigateActionProfiles,
 }: {
   overview: OverviewStats | null;
+  scorecard: ShadowScorecard | null;
   recentRuns: Run[];
   loading: boolean;
   refreshing: boolean;
   error: string | null;
+  uiReadOnly?: boolean;
   onRefresh: () => void;
   onSelectRun: (runId: string) => void;
   onFilterPolicy: (policyName: string) => void;
   onTriggerPolicy: (policyName: string) => void;
   onNavigateRuns: () => void;
   onNavigatePolicies: () => void;
+  onNavigateActionProfiles: () => void;
 }) {
   if (loading && !overview) {
     return <OverviewSkeleton />;
@@ -133,7 +139,7 @@ export function OverviewView({
         </div>
 
         <div className="policy-summary-action">
-          {retired ? (
+          {retired || uiReadOnly ? (
             <a
               href={policyRunsHref}
               className="btn quiet sm"
@@ -261,6 +267,103 @@ export function OverviewView({
             </span>
           </div>
         </div>
+      )}
+
+      {scorecard && scorecard.shadowRuns > 0 && (
+        <section className="surface-panel stack-md" aria-label="Shadow mode scorecard">
+          <div className="panel-head" style={{ marginBottom: 0 }}>
+            <div className="row">
+              <h2>Shadow mode scorecard</h2>
+              <span className="subtle-tag mono">{scorecard.windowDays}d</span>
+            </div>
+            <a
+              href="/policies?tab=actionprofiles"
+              className="btn quiet sm"
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onNavigateActionProfiles();
+                }
+              }}
+            >
+              ActionProfiles
+            </a>
+          </div>
+
+          <div className="scorecard-strip">
+            <div className="scorecard-stat">
+              <span className="metric-label">Shadow runs</span>
+              <span className="scorecard-value mono">{formatInt(scorecard.shadowRuns)}</span>
+              <span className="meta mono">of {formatInt(scorecard.totalRuns)} total</span>
+            </div>
+            <div className="scorecard-stat">
+              <span className="metric-label">Proposed actions</span>
+              <span className="scorecard-value mono">{formatInt(scorecard.proposedActions)}</span>
+              <span className="meta">Previewed without mutations</span>
+            </div>
+            <div className="scorecard-stat">
+              <span className="metric-label">Shadow spend</span>
+              <span className="scorecard-value mono">{formatUSD(scorecard.totalCostUsd)}</span>
+              <span className="meta mono">
+                {scorecard.byPolicy.length}{' '}
+                {scorecard.byPolicy.length === 1 ? 'policy' : 'policies'}
+              </span>
+            </div>
+          </div>
+
+          {scorecard.byPolicy.length > 0 && (
+            <ul className="ruled-list">
+              {scorecard.byPolicy.map((ps) => {
+                const policyHref = `/runs?policy=${encodeURIComponent(ps.policyName)}`;
+                const readyForPromotion = ps.runs >= 3;
+                return (
+                  <li
+                    key={`${ps.namespace}/${ps.policyName}`}
+                    className="ruled-row scorecard-policy-row"
+                  >
+                    <a
+                      href={policyHref}
+                      className="policy-summary-link"
+                      onClick={(e) => {
+                        if (isPlainLeftClick(e)) {
+                          e.preventDefault();
+                          onFilterPolicy(ps.policyName);
+                        }
+                      }}
+                    >
+                      <span className="policy-summary-name">
+                        <span className="label-strong wrap-anywhere">{ps.policyName}</span>
+                        <span className="meta mono">{ps.namespace}</span>
+                      </span>
+                    </a>
+                    <div className="policy-summary-metrics meta mono">
+                      <span>
+                        {ps.runs} shadow {ps.runs === 1 ? 'run' : 'runs'}
+                      </span>
+                      <span>
+                        {ps.proposedActions} proposed{' '}
+                        {ps.proposedActions === 1 ? 'action' : 'actions'}
+                      </span>
+                      <span>{formatUSD(ps.costUsd)}</span>
+                    </div>
+                    <div className="scorecard-readiness">
+                      <span
+                        className={`status ${readyForPromotion ? 'status-pass' : 'status-accent'}`}
+                        title={
+                          readyForPromotion
+                            ? 'Enough shadow runs recorded to review promotion to HITL'
+                            : 'Collecting baseline shadow runs before promotion'
+                        }
+                      >
+                        {readyForPromotion ? 'Ready for HITL' : 'Observing'}
+                      </span>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
       )}
 
       <section className="surface-panel">
@@ -412,6 +515,35 @@ export function OverviewView({
           </div>
         )}
       </section>
+
+      {scorecard && scorecard.shadowRuns === 0 && (
+        <section className="surface-panel scorecard-quiet" aria-label="Shadow mode scorecard">
+          <div className="spread">
+            <div className="stack-xs min-w-0">
+              <div className="row">
+                <h2>Shadow mode scorecard</h2>
+                <span className="subtle-tag mono">{scorecard.windowDays}d</span>
+              </div>
+              <p className="meta">
+                No shadow runs in the last {scorecard.windowDays} days. Set an ActionProfile trust
+                mode to Observe to preview actions before mutating the cluster.
+              </p>
+            </div>
+            <a
+              href="/policies?tab=actionprofiles"
+              className="btn quiet sm"
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onNavigateActionProfiles();
+                }
+              }}
+            >
+              ActionProfiles
+            </a>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

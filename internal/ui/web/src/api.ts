@@ -1,4 +1,6 @@
 import type {
+  ActionProfileView,
+  ActionResultStatus,
   ApprovalDecisionRequest,
   ApprovalDecisionResponse,
   CancelRunResponse,
@@ -6,15 +8,27 @@ import type {
   ListResponse,
   OverviewStats,
   PolicyView,
+  PostCheckResultStatus,
+  PreCheckResultStatus,
   PresetView,
   RepositoryView,
   Run,
   RunDetailResponse,
   RunListResponse,
+  RunStep,
+  ShadowPlanStatus,
+  ShadowScorecard,
+  SystemPauseRequest,
+  SystemPauseState,
+  TriggerOrigin,
   TriggerRunRequest,
   TriggerRunResponse,
+  TrustVerdictStatus,
   WhoAmIResponse,
 } from './types';
+
+export const HEADER_FABER_ORIGIN = 'X-Faber-Origin';
+export const FABER_ORIGIN_UI = 'ui';
 
 export class APIError extends Error {
   status: number;
@@ -147,12 +161,43 @@ export function fetchRepositories(
   return fetchJSON<ListResponse<RepositoryView>>(`/api/v1/repositories${qs}`, signal);
 }
 
-async function postJSON<T>(url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+export function fetchActionProfiles(
+  namespace?: string,
+  signal?: AbortSignal,
+): Promise<ListResponse<ActionProfileView>> {
+  const qs = namespace ? `?namespace=${encodeURIComponent(namespace)}` : '';
+  return fetchJSON<ListResponse<ActionProfileView>>(`/api/v1/actionprofiles${qs}`, signal);
+}
+
+export function fetchScorecard(
+  days = 7,
+  namespace?: string,
+  signal?: AbortSignal,
+): Promise<ShadowScorecard> {
+  const params = new URLSearchParams();
+  params.set('days', String(days));
+  if (namespace) params.set('namespace', namespace);
+  return fetchJSON<ShadowScorecard>(`/api/v1/scorecard?${params.toString()}`, signal);
+}
+
+export function fetchSystemPause(signal?: AbortSignal): Promise<SystemPauseState> {
+  return fetchJSON<SystemPauseState>('/api/v1/system/pause', signal);
+}
+
+type MutatingMethod = 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+async function mutateJSON<T>(
+  method: MutatingMethod,
+  url: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const res = await fetch(url, {
-    method: 'POST',
+    method,
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
+      [HEADER_FABER_ORIGIN]: FABER_ORIGIN_UI,
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal,
@@ -170,6 +215,17 @@ async function postJSON<T>(url: string, body?: unknown, signal?: AbortSignal): P
     throw new APIError(res.status, msg);
   }
   return (await res.json()) as T;
+}
+
+function postJSON<T>(url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return mutateJSON<T>('POST', url, body, signal);
+}
+
+export function setSystemPause(
+  req: SystemPauseRequest,
+  signal?: AbortSignal,
+): Promise<SystemPauseState> {
+  return postJSON<SystemPauseState>('/api/v1/system/pause', req, signal);
 }
 
 export function triggerPolicyRun(
@@ -367,9 +423,210 @@ export function formatTriggerSource(source?: string): string {
       return 'CloudEvent';
     case 'policy':
       return 'Policy route';
+    case 'log_query':
+      return 'Log query';
+    case 'pod_log':
+      return 'Pod log';
+    case 'metric_query':
+      return 'Metric query';
+    case 'http_poll':
+      return 'HTTP poll';
     default:
       return source ? source.replace(/_/g, ' ') : '';
   }
+}
+
+export function formatTriggerOrigin(origin?: string): string {
+  switch ((origin ?? '').trim().toLowerCase()) {
+    case 'trigger':
+      return 'trigger';
+    case 'crd':
+      return 'crd';
+    case 'cli':
+      return 'cli';
+    case 'api':
+      return 'api';
+    case 'ui':
+      return 'ui';
+    default:
+      return origin ? origin.trim() : '';
+  }
+}
+
+export interface RunV140Meta {
+  triggerOrigin?: TriggerOrigin;
+  actor?: string;
+  preCheckResult?: PreCheckResultStatus;
+  trustVerdict?: TrustVerdictStatus;
+  shadowPlan?: ShadowPlanStatus;
+  actionResults: ActionResultStatus[];
+  postCheckResult?: PostCheckResultStatus;
+}
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  return v as Record<string, unknown>;
+}
+
+function asString(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+}
+
+function asStringArray(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((s) => s.trim());
+}
+
+export function extractRunV140Meta(run: Run, steps: RunStep[] = []): RunV140Meta {
+  let outputObj: Record<string, unknown> | null = null;
+  if (run.outputJson) {
+    try {
+      outputObj = asRecord(JSON.parse(run.outputJson));
+    } catch {
+      outputObj = null;
+    }
+  }
+
+  const triggerOrigin =
+    asString(run.triggerOrigin) ??
+    asString(outputObj?.triggerOrigin);
+
+  const actor =
+    asString(run.actor) ??
+    asString(outputObj?.actor);
+
+  let preCheckResult = run.preCheckResult;
+  if (!preCheckResult && outputObj) {
+    const rawPre = asRecord(outputObj.preCheckResult);
+    if (rawPre && typeof rawPre.passed === 'boolean') {
+      preCheckResult = {
+        passed: rawPre.passed,
+        shortCircuited:
+          typeof rawPre.shortCircuited === 'boolean' ? rawPre.shortCircuited : rawPre.passed,
+        checkName: asString(rawPre.checkName),
+        summary: asString(rawPre.summary),
+        evaluatedAt: asString(rawPre.evaluatedAt),
+      };
+    } else if (typeof outputObj.preCheckPassed === 'boolean') {
+      preCheckResult = {
+        passed: outputObj.preCheckPassed,
+        shortCircuited: outputObj.preCheckPassed,
+        summary: asString(outputObj.summary),
+      };
+    }
+  }
+  if (!preCheckResult) {
+    const preStep = steps.find((s) => s.kind === 'pre_check' || s.kind === 'precheck');
+    if (preStep?.payloadJson) {
+      try {
+        const parsed = asRecord(JSON.parse(preStep.payloadJson));
+        if (parsed && typeof parsed.passed === 'boolean') {
+          preCheckResult = {
+            passed: parsed.passed,
+            shortCircuited:
+              typeof parsed.shortCircuited === 'boolean' ? parsed.shortCircuited : parsed.passed,
+            checkName: asString(parsed.checkName),
+            summary: asString(parsed.summary),
+            evaluatedAt: preStep.createdAt,
+          };
+        }
+      } catch {
+        // ignore malformed step JSON
+      }
+    }
+  }
+
+  let trustVerdict = run.trustVerdict;
+  if (!trustVerdict && outputObj) {
+    const rawTrust = asRecord(outputObj.trustVerdict);
+    if (rawTrust && (rawTrust.effectiveMode || rawTrust.requestedMode || typeof rawTrust.allowed === 'boolean')) {
+      trustVerdict = {
+        requestedMode: asString(rawTrust.requestedMode),
+        effectiveMode: asString(rawTrust.effectiveMode),
+        allowed: typeof rawTrust.allowed === 'boolean' ? rawTrust.allowed : true,
+        reason: asString(rawTrust.reason),
+        freezeWindow: asString(rawTrust.freezeWindow),
+        decidedAt: asString(rawTrust.decidedAt),
+      };
+    }
+  }
+
+  let shadowPlan = run.shadowPlan;
+  if (!shadowPlan && outputObj) {
+    const rawPlan = asRecord(outputObj.shadowPlan);
+    if (rawPlan) {
+      const wouldExecute = asStringArray(rawPlan.wouldExecute);
+      const targets = asStringArray(rawPlan.targets);
+      const summary = asString(rawPlan.summary);
+      if (wouldExecute.length > 0 || targets.length > 0 || summary) {
+        shadowPlan = { wouldExecute, targets, summary };
+      }
+    }
+  }
+
+  let actionResults: ActionResultStatus[] = Array.isArray(run.actionResults)
+    ? run.actionResults
+    : [];
+  if (actionResults.length === 0 && outputObj && Array.isArray(outputObj.actionResults)) {
+    actionResults = outputObj.actionResults
+      .map((item) => asRecord(item))
+      .filter((r): r is Record<string, unknown> => r !== null)
+      .map((r) => ({
+        routeName: asString(r.routeName) ?? 'action',
+        action: asString(r.action) ?? 'unknown',
+        status: asString(r.status) ?? 'unknown',
+        target: asString(r.target),
+        message: asString(r.message),
+        executedAt: asString(r.executedAt),
+      }));
+  }
+  if (actionResults.length === 0) {
+    const derived: ActionResultStatus[] = [];
+    for (const s of steps) {
+      if (s.kind !== 'action' || !s.payloadJson) continue;
+      try {
+        const parsed = asRecord(JSON.parse(s.payloadJson));
+        if (!parsed) continue;
+        derived.push({
+          routeName: asString(parsed.routeName) ?? s.name ?? 'action',
+          action: asString(parsed.action) ?? 'action',
+          status: asString(parsed.status) ?? (parsed.shadow ? 'shadow' : 'succeeded'),
+          target: asString(parsed.target),
+          message: asString(parsed.message),
+          executedAt: s.createdAt,
+        });
+      } catch {
+        // ignore malformed step JSON
+      }
+    }
+    actionResults = derived;
+  }
+
+  let postCheckResult = run.postCheckResult;
+  if (!postCheckResult && outputObj) {
+    const rawPost = asRecord(outputObj.postCheckResult);
+    if (rawPost && typeof rawPost.passed === 'boolean') {
+      postCheckResult = {
+        passed: rawPost.passed,
+        rolledBack: Boolean(rawPost.rolledBack),
+        demoted: Boolean(rawPost.demoted),
+        summary: asString(rawPost.summary),
+        evaluatedAt: asString(rawPost.evaluatedAt),
+      };
+    }
+  }
+
+  return {
+    triggerOrigin,
+    actor,
+    preCheckResult,
+    trustVerdict,
+    shadowPlan,
+    actionResults,
+    postCheckResult,
+  };
 }
 
 export function formatTierLabel(

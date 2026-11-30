@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   computeCachePct,
+  extractRunV140Meta,
   fetchArtifactText,
   formatBytes,
   formatDuration,
@@ -16,10 +17,27 @@ import {
   prettyJSON,
 } from '../api';
 import type { ArtifactMeta, RunDetailResponse, RunStep } from '../types';
-import { approvalTone, CopyButton, PhaseStatus, PRMeta, stepKindLabel } from './Badges';
+import {
+  actionStatusTone,
+  approvalTone,
+  CopyButton,
+  formatActionStatus,
+  OriginBadge,
+  PhaseStatus,
+  PRMeta,
+  stepKindLabel,
+  TrustModeBadge,
+} from './Badges';
 import { CancelRunControl } from './CancelRunControl';
 import { DiffViewer } from './DiffViewer';
-import { IconChevronDown, IconChevronLeft, IconDownload, IconRefresh } from './Icons';
+import {
+  IconAction,
+  IconChevronDown,
+  IconChevronLeft,
+  IconDownload,
+  IconPreCheck,
+  IconRefresh,
+} from './Icons';
 import { RunDetailSkeleton } from './Skeletons';
 
 type InspectorTab = 'diff' | 'validation' | 'io';
@@ -79,11 +97,113 @@ function parseVerifierPayload(raw?: string): ParsedVerifierPayload | null {
   }
 }
 
+interface ParsedPreCheckStep {
+  passed: boolean;
+  checkName?: string;
+  summary?: string;
+  error?: string;
+  checks: Array<{ name: string; passed: boolean; message?: string }>;
+}
+
+function parsePreCheckStepPayload(raw?: string): ParsedPreCheckStep | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (typeof parsed.passed !== 'boolean') return null;
+    const checks: Array<{ name: string; passed: boolean; message?: string }> = [];
+    if (Array.isArray(parsed.checks)) {
+      for (const item of parsed.checks) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        checks.push({
+          name: typeof rec.name === 'string' && rec.name ? rec.name : 'check',
+          passed: Boolean(rec.passed),
+          message:
+            typeof rec.message === 'string' && rec.message.trim()
+              ? rec.message.trim()
+              : typeof rec.summary === 'string' && rec.summary.trim()
+                ? rec.summary.trim()
+                : undefined,
+        });
+      }
+    }
+    return {
+      passed: parsed.passed,
+      checkName:
+        typeof parsed.checkName === 'string' && parsed.checkName.trim()
+          ? parsed.checkName.trim()
+          : undefined,
+      summary:
+        typeof parsed.summary === 'string' && parsed.summary.trim()
+          ? parsed.summary.trim()
+          : undefined,
+      error:
+        typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error.trim() : undefined,
+      checks,
+    };
+  } catch {
+    return null;
+  }
+}
+
+interface ParsedActionStep {
+  routeName?: string;
+  action?: string;
+  status: string;
+  shadow: boolean;
+  target?: string;
+  message?: string;
+  effectiveMode?: string;
+}
+
+function parseActionStepPayload(raw?: string): ParsedActionStep | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const status =
+      typeof parsed.status === 'string' && parsed.status.trim()
+        ? parsed.status.trim()
+        : parsed.shadow
+          ? 'shadow'
+          : '';
+    if (!status && typeof parsed.action !== 'string') return null;
+    return {
+      routeName:
+        typeof parsed.routeName === 'string' && parsed.routeName.trim()
+          ? parsed.routeName.trim()
+          : undefined,
+      action:
+        typeof parsed.action === 'string' && parsed.action.trim()
+          ? parsed.action.trim()
+          : undefined,
+      status: status || 'succeeded',
+      shadow: Boolean(parsed.shadow) || status.toLowerCase() === 'shadow',
+      target:
+        typeof parsed.target === 'string' && parsed.target.trim()
+          ? parsed.target.trim()
+          : undefined,
+      message:
+        typeof parsed.message === 'string' && parsed.message.trim()
+          ? parsed.message.trim()
+          : undefined,
+      effectiveMode:
+        typeof parsed.effectiveMode === 'string' && parsed.effectiveMode.trim()
+          ? parsed.effectiveMode.trim()
+          : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function RunDetailView({
   detail,
   loading,
   refreshing,
   error,
+  uiReadOnly = false,
   backHref = '/runs',
   onBack,
   onRefresh,
@@ -96,6 +216,7 @@ export function RunDetailView({
   loading: boolean;
   refreshing: boolean;
   error: string | null;
+  uiReadOnly?: boolean;
   backHref?: string;
   onBack: () => void;
   onRefresh: () => void;
@@ -316,6 +437,7 @@ export function RunDetailView({
   }
 
   const { run, steps, artifacts, approval } = detail;
+  const v140 = extractRunV140Meta(run, steps);
   const activeDiff = activeDiffId ? artifactsCache[activeDiffId] : undefined;
   const activeValidation = activeValidationId ? artifactsCache[activeValidationId] : undefined;
   const isPendingApproval = run.phase === 'WaitingApproval' || approval?.state === 'Pending';
@@ -359,7 +481,9 @@ export function RunDetailView({
               Syncing
             </span>
           )}
-          <CancelRunControl runId={run.id} phase={run.phase} onCancel={onCancelRun} />
+          {!uiReadOnly && (
+            <CancelRunControl runId={run.id} phase={run.phase} onCancel={onCancelRun} />
+          )}
           <button
             type="button"
             className="btn quiet sm"
@@ -398,6 +522,43 @@ export function RunDetailView({
                 );
               })()}
               {run.dryRun && <span className="subtle-tag">Dry run</span>}
+              {v140.preCheckResult && (
+                <span
+                  className={`status ${
+                    v140.preCheckResult.passed || v140.preCheckResult.shortCircuited
+                      ? 'status-pass'
+                      : 'status-wait'
+                  }`}
+                  title={v140.preCheckResult.summary || v140.preCheckResult.checkName}
+                >
+                  {v140.preCheckResult.passed || v140.preCheckResult.shortCircuited
+                    ? '$0 Healthy Short-Circuit'
+                    : 'Anomaly Detected'}
+                </span>
+              )}
+              {v140.trustVerdict && (
+                <TrustModeBadge
+                  mode={v140.trustVerdict.effectiveMode ?? v140.trustVerdict.requestedMode}
+                  requestedMode={v140.trustVerdict.requestedMode}
+                />
+              )}
+              {v140.postCheckResult && (
+                <>
+                  <span
+                    className={`status ${v140.postCheckResult.passed ? 'status-pass' : 'status-block'}`}
+                    title={v140.postCheckResult.summary}
+                  >
+                    {v140.postCheckResult.passed
+                      ? 'Post-check: Passed'
+                      : v140.postCheckResult.rolledBack
+                        ? 'Post-check: Rolled Back'
+                        : 'Post-check: Failed'}
+                  </span>
+                  {v140.postCheckResult.demoted && (
+                    <span className="status status-block">Demoted to HITL</span>
+                  )}
+                </>
+              )}
             </div>
             <div className="meta meta-pairs">
               <span>{run.policyName}</span>
@@ -407,6 +568,7 @@ export function RunDetailView({
                   {formatTriggerSource(run.triggerSource)}
                 </span>
               )}
+              <OriginBadge origin={v140.triggerOrigin} actor={v140.actor} />
               {run.dedupeKey && <span className="mono wrap-anywhere">key {run.dedupeKey}</span>}
               <span className="inline-copy-pair mono">
                 <span className="wrap-anywhere">{run.id}</span>
@@ -511,34 +673,42 @@ export function RunDetailView({
                 </span>
               )}
             </div>
-            <label className="form-field">
-              <span className="filter-label">Review comment (optional)</span>
-              <input
-                type="text"
-                placeholder="Optional approval note or rejection reason"
-                value={approvalComment}
-                disabled={approvalSubmitting !== null}
-                onChange={(e) => setApprovalComment(e.target.value)}
-              />
-            </label>
-            <div className="row">
-              <button
-                type="button"
-                className="btn primary sm"
-                disabled={approvalSubmitting !== null}
-                onClick={() => void handleApprovalAction('approve')}
-              >
-                {approvalSubmitting === 'approve' ? 'Approving' : 'Approve & open PR'}
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={approvalSubmitting !== null}
-                onClick={() => void handleApprovalAction('reject')}
-              >
-                {approvalSubmitting === 'reject' ? 'Rejecting' : 'Reject'}
-              </button>
-            </div>
+            {uiReadOnly ? (
+              <p className="meta">
+                Read-only mode is active. Approve or reject this run using faberctl or the API.
+              </p>
+            ) : (
+              <>
+                <label className="form-field">
+                  <span className="filter-label">Review comment (optional)</span>
+                  <input
+                    type="text"
+                    placeholder="Optional approval note or rejection reason"
+                    value={approvalComment}
+                    disabled={approvalSubmitting !== null}
+                    onChange={(e) => setApprovalComment(e.target.value)}
+                  />
+                </label>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    disabled={approvalSubmitting !== null}
+                    onClick={() => void handleApprovalAction('approve')}
+                  >
+                    {approvalSubmitting === 'approve' ? 'Approving' : 'Approve & open PR'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={approvalSubmitting !== null}
+                    onClick={() => void handleApprovalAction('reject')}
+                  >
+                    {approvalSubmitting === 'reject' ? 'Rejecting' : 'Reject'}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         )}
 
@@ -573,6 +743,168 @@ export function RunDetailView({
             </div>
           );
         })()}
+
+        {v140.preCheckResult && (v140.preCheckResult.summary || v140.preCheckResult.checkName) && (
+          <div className="outcome-box">
+            <div className="spread">
+              <div className="row row-snug">
+                <span className="eyebrow">Pre-check</span>
+                <span
+                  className={`status ${
+                    v140.preCheckResult.passed || v140.preCheckResult.shortCircuited
+                      ? 'status-pass'
+                      : 'status-wait'
+                  }`}
+                >
+                  {v140.preCheckResult.passed || v140.preCheckResult.shortCircuited
+                    ? '$0 Healthy Short-Circuit'
+                    : 'Anomaly Detected'}
+                </span>
+                {v140.preCheckResult.checkName && (
+                  <span className="subtle-tag mono">{v140.preCheckResult.checkName}</span>
+                )}
+              </div>
+              {v140.preCheckResult.evaluatedAt && (
+                <time
+                  dateTime={v140.preCheckResult.evaluatedAt}
+                  className="meta mono"
+                >
+                  {formatTimestamp(v140.preCheckResult.evaluatedAt)}
+                </time>
+              )}
+            </div>
+            {v140.preCheckResult.summary && (
+              <p className="body-sm">{v140.preCheckResult.summary}</p>
+            )}
+          </div>
+        )}
+
+        {v140.trustVerdict && (
+          <div className="outcome-box">
+            <div className="spread">
+              <div className="row row-snug">
+                <span className="eyebrow">Trust verdict</span>
+                <TrustModeBadge
+                  mode={v140.trustVerdict.effectiveMode ?? v140.trustVerdict.requestedMode}
+                  requestedMode={v140.trustVerdict.requestedMode}
+                />
+                <span
+                  className={`status ${v140.trustVerdict.allowed ? 'status-pass' : 'status-block'}`}
+                >
+                  {v140.trustVerdict.allowed ? 'Allowed' : 'Blocked'}
+                </span>
+                {v140.trustVerdict.freezeWindow && (
+                  <span className="subtle-tag mono">
+                    freeze {v140.trustVerdict.freezeWindow}
+                  </span>
+                )}
+              </div>
+              {v140.trustVerdict.decidedAt && (
+                <time dateTime={v140.trustVerdict.decidedAt} className="meta mono">
+                  {formatTimestamp(v140.trustVerdict.decidedAt)}
+                </time>
+              )}
+            </div>
+            {v140.trustVerdict.reason && <p className="body-sm">{v140.trustVerdict.reason}</p>}
+          </div>
+        )}
+
+        {v140.shadowPlan && (
+          <div className="outcome-box">
+            <div className="spread">
+              <div className="row row-snug">
+                <span className="eyebrow">Shadow plan</span>
+                <span className="subtle-tag subtle-tag-accent">Observe mode</span>
+              </div>
+            </div>
+            {v140.shadowPlan.summary && <p className="body-sm">{v140.shadowPlan.summary}</p>}
+            {v140.shadowPlan.wouldExecute && v140.shadowPlan.wouldExecute.length > 0 && (
+              <div className="row row-snug">
+                <span className="meta">Would execute:</span>
+                {v140.shadowPlan.wouldExecute.map((act, idx) => (
+                  <span key={`${act}-${idx}`} className="subtle-tag mono">
+                    {act}
+                  </span>
+                ))}
+              </div>
+            )}
+            {v140.shadowPlan.targets && v140.shadowPlan.targets.length > 0 && (
+              <div className="row row-snug">
+                <span className="meta">Targets:</span>
+                {v140.shadowPlan.targets.map((target, idx) => (
+                  <span key={`${target}-${idx}`} className="subtle-tag mono wrap-anywhere">
+                    {target}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {v140.actionResults.length > 0 && (
+          <div className="outcome-box">
+            <div className="spread">
+              <span className="eyebrow">Action results</span>
+              <span className="meta mono">{v140.actionResults.length}</span>
+            </div>
+            <ul className="ruled-list">
+              {v140.actionResults.map((ar, idx) => (
+                <li key={`${ar.routeName}-${ar.action}-${idx}`} className="ruled-row action-result-row">
+                  <div className="stack-xs min-w-0">
+                    <div className="row row-snug">
+                      <span className="label-xs-strong mono">{ar.routeName}</span>
+                      <span className="subtle-tag mono">{ar.action}</span>
+                      <span className={`status status-${actionStatusTone(ar.status)}`}>
+                        {formatActionStatus(ar.status)}
+                      </span>
+                    </div>
+                    {ar.target && (
+                      <div className="meta mono wrap-anywhere">target {ar.target}</div>
+                    )}
+                    {ar.message && <p className="body-sm">{ar.message}</p>}
+                  </div>
+                  {ar.executedAt && (
+                    <time dateTime={ar.executedAt} className="meta mono">
+                      {formatTimestamp(ar.executedAt)}
+                    </time>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {v140.postCheckResult && (
+          <div className="outcome-box">
+            <div className="spread">
+              <div className="row row-snug">
+                <span className="eyebrow">Post-check verification</span>
+                <span
+                  className={`status ${
+                    v140.postCheckResult.passed ? 'status-pass' : 'status-block'
+                  }`}
+                >
+                  {v140.postCheckResult.passed
+                    ? 'Passed'
+                    : v140.postCheckResult.rolledBack
+                      ? 'Rolled Back'
+                      : 'Failed'}
+                </span>
+                {v140.postCheckResult.demoted && (
+                  <span className="status status-block">Demoted to HITL</span>
+                )}
+              </div>
+              {v140.postCheckResult.evaluatedAt && (
+                <time dateTime={v140.postCheckResult.evaluatedAt} className="meta mono">
+                  {formatTimestamp(v140.postCheckResult.evaluatedAt)}
+                </time>
+              )}
+            </div>
+            {v140.postCheckResult.summary && (
+              <p className="body-sm">{v140.postCheckResult.summary}</p>
+            )}
+          </div>
+        )}
 
         {run.error && (
           <div
@@ -1048,7 +1380,11 @@ function StepDisclosure({
   onLoadArtifact: (id: string, force?: boolean) => Promise<void>;
   onCopied: (label: string) => void;
 }) {
+  const isPreCheck = step.kind === 'pre_check' || step.kind === 'precheck';
+  const isAction = step.kind === 'action';
   const verifier = step.kind === 'verifier' ? parseVerifierPayload(step.payloadJson) : null;
+  const preCheck = isPreCheck ? parsePreCheckStepPayload(step.payloadJson) : null;
+  const actionStep = isAction ? parseActionStepPayload(step.payloadJson) : null;
   const metaParts: string[] = [];
   if (step.durationMs) metaParts.push(formatDurationMs(step.durationMs));
   if (step.costUsd) metaParts.push(formatUSD(step.costUsd));
@@ -1059,10 +1395,22 @@ function StepDisclosure({
   if (step.outputTokens) detailMetaParts.push(`${formatInt(step.outputTokens)} out`);
   if (step.truncated) detailMetaParts.push('truncated');
 
+  const cardClass = isPreCheck
+    ? 'tool-card tool-card-precheck'
+    : isAction
+      ? 'tool-card tool-card-action'
+      : 'tool-card';
+
   return (
-    <details className="tool-card" open={step.kind === 'verifier'}>
+    <details className={cardClass} open={step.kind === 'verifier' || isPreCheck || isAction}>
       <summary>
         <span className="meta mono step-seq">#{step.seq}</span>
+        {isPreCheck && (
+          <IconPreCheck size={14} className="icon-sm step-kind-icon step-kind-icon-precheck" />
+        )}
+        {isAction && (
+          <IconAction size={14} className="icon-sm step-kind-icon step-kind-icon-action" />
+        )}
         <span className="tool-title">{stepKindLabel(step.kind)}</span>
         <span className="tool-summary truncate">{step.name || step.model || ''}</span>
         {verifier && (
@@ -1072,6 +1420,16 @@ function StepDisclosure({
               : verifier.verdict === 'error'
                 ? 'Error'
                 : 'Rejected'}
+          </span>
+        )}
+        {preCheck && (
+          <span className={`status ${preCheck.passed ? 'status-pass' : 'status-wait'}`}>
+            {preCheck.passed ? '$0 Healthy' : 'Anomaly'}
+          </span>
+        )}
+        {actionStep && (
+          <span className={`status status-${actionStatusTone(actionStep.status)}`}>
+            {formatActionStatus(actionStep.status)}
           </span>
         )}
         <span className="tool-end">
@@ -1121,6 +1479,57 @@ function StepDisclosure({
             {step.payloadJson && (
               <details className="quiet-disclosure">
                 <summary>Raw verifier JSON</summary>
+                <pre className="code-block mt-1">{prettyJSON(step.payloadJson)}</pre>
+              </details>
+            )}
+          </div>
+        ) : preCheck ? (
+          <div className="verifier-block stack-xs">
+            <div className="spread">
+              <span className={`status ${preCheck.passed ? 'status-pass' : 'status-wait'}`}>
+                {preCheck.passed ? '$0 Healthy Short-Circuit' : 'Anomaly Detected'}
+              </span>
+              {preCheck.checkName && <span className="meta mono">{preCheck.checkName}</span>}
+            </div>
+            {preCheck.summary && <p className="body-sm">{preCheck.summary}</p>}
+            {preCheck.error && <p className="body-sm text-blocked">{preCheck.error}</p>}
+            {preCheck.checks.length > 0 && (
+              <ul className="ruled-list">
+                {preCheck.checks.map((chk, idx) => (
+                  <li key={`${chk.name}-${idx}`} className="ruled-row spread">
+                    <span className="mono body-xs">{chk.name}</span>
+                    <span className={`status ${chk.passed ? 'status-pass' : 'status-wait'}`}>
+                      {chk.passed ? 'Passed' : 'Anomaly'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {step.payloadJson && (
+              <details className="quiet-disclosure">
+                <summary>Raw pre-check JSON</summary>
+                <pre className="code-block mt-1">{prettyJSON(step.payloadJson)}</pre>
+              </details>
+            )}
+          </div>
+        ) : actionStep ? (
+          <div className="verifier-block stack-xs">
+            <div className="spread">
+              <div className="row row-snug">
+                {actionStep.action && <span className="subtle-tag mono">{actionStep.action}</span>}
+                <span className={`status status-${actionStatusTone(actionStep.status)}`}>
+                  {formatActionStatus(actionStep.status)}
+                </span>
+              </div>
+              {actionStep.effectiveMode && <TrustModeBadge mode={actionStep.effectiveMode} />}
+            </div>
+            {actionStep.target && (
+              <div className="meta mono wrap-anywhere">target {actionStep.target}</div>
+            )}
+            {actionStep.message && <p className="body-sm">{actionStep.message}</p>}
+            {step.payloadJson && (
+              <details className="quiet-disclosure">
+                <summary>Raw action JSON</summary>
                 <pre className="code-block mt-1">{prettyJSON(step.payloadJson)}</pre>
               </details>
             )}
