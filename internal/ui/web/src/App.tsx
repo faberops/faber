@@ -3,23 +3,32 @@ import {
   approveRun,
   buildRunsPath,
   cancelRun,
+  fetchActionProfiles,
   fetchHealth,
   fetchOverview,
   fetchPolicies,
   fetchRepositories,
   fetchRunDetail,
   fetchRuns,
+  fetchScorecard,
+  fetchSystemPause,
   fetchWhoAmI,
+  formatRelativeTime,
+  formatTimestamp,
   isAbortError,
   isPlainLeftClick,
   rejectRun,
+  setSystemPause,
   type RunQuery,
 } from './api';
 import { ApiMcpModal } from './components/ApiMcpModal';
 import { phaseTone, StatusDot, type StatusTone } from './components/Badges';
 import {
+  IconLock,
   IconMoon,
   IconOverview,
+  IconPause,
+  IconPlay,
   IconPolicies,
   IconRepos,
   IconRuns,
@@ -27,16 +36,18 @@ import {
   IconUser,
 } from './components/Icons';
 import { OverviewView } from './components/OverviewView';
-import { PoliciesView } from './components/PoliciesView';
+import { PoliciesView, type PoliciesTab } from './components/PoliciesView';
 import { PolicyCatalogModal } from './components/PolicyCatalogModal';
 import { RepositoriesView } from './components/RepositoriesView';
 import { RunDetailView } from './components/RunDetailView';
 import { RunsExplorerView } from './components/RunsExplorerView';
+import { SystemPauseModal } from './components/SystemPauseModal';
 import { ToastStack } from './components/ToastStack';
 import { TriggerRunModal } from './components/TriggerRunModal';
 import { useLiveEvents } from './hooks/useLiveEvents';
 import { useTheme } from './hooks/useTheme';
 import type {
+  ActionProfileView,
   HealthResponse,
   OverviewStats,
   PolicyView,
@@ -44,6 +55,8 @@ import type {
   Run,
   RunDetailResponse,
   RunEvent,
+  ShadowScorecard,
+  SystemPauseState,
   ToastItem,
   ToastTone,
   TriggerRunResponse,
@@ -72,9 +85,16 @@ function parseLocation(pathname: string): Route {
     const runId = decodeURIComponent(clean.slice('/runs/'.length));
     if (runId) return { view: 'run-detail', runId };
   }
-  if (clean === '/policies') return { view: 'policies' };
+  if (clean === '/policies' || clean === '/actionprofiles') return { view: 'policies' };
   if (clean === '/repositories') return { view: 'repositories' };
   return { view: 'overview' };
+}
+
+function readInitialPoliciesTab(pathname = window.location.pathname, search = window.location.search): PoliciesTab {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/actionprofiles') return 'actionprofiles';
+  const params = new URLSearchParams(search);
+  return params.get('tab') === 'actionprofiles' ? 'actionprofiles' : 'policies';
 }
 
 function readInitialRunFilter(): RunQuery {
@@ -94,8 +114,13 @@ export function App() {
   const [route, setRoute] = useState<Route>(() => parseLocation(window.location.pathname));
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [whoami, setWhoami] = useState<WhoAmIResponse | null>(null);
+  const [pauseState, setPauseState] = useState<SystemPauseState | null>(null);
+  const [pauseModalOpen, setPauseModalOpen] = useState(false);
+  const [pauseSubmitting, setPauseSubmitting] = useState(false);
+  const [pauseError, setPauseError] = useState<string | null>(null);
 
   const [overview, setOverview] = useState<OverviewStats | null>(null);
+  const [scorecard, setScorecard] = useState<ShadowScorecard | null>(null);
   const [recentRuns, setRecentRuns] = useState<Run[]>([]);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [overviewRefreshing, setOverviewRefreshing] = useState(false);
@@ -114,6 +139,8 @@ export function App() {
   const [detailError, setDetailError] = useState<string | null>(null);
 
   const [policies, setPolicies] = useState<PolicyView[]>([]);
+  const [actionProfiles, setActionProfiles] = useState<ActionProfileView[]>([]);
+  const [policiesTab, setPoliciesTab] = useState<PoliciesTab>(() => readInitialPoliciesTab());
   const [repositories, setRepositories] = useState<RepositoryView[]>([]);
   const [crLoading, setCrLoading] = useState(false);
   const [crRefreshing, setCrRefreshing] = useState(false);
@@ -186,13 +213,19 @@ export function App() {
     if (window.location.pathname + window.location.search !== path) {
       window.history.pushState(null, '', path);
     }
-    setRoute(parseLocation(path.split('?')[0]));
+    const [pathname, searchPart] = path.split('?');
+    const search = searchPart ? `?${searchPart}` : '';
+    setRoute(parseLocation(pathname));
+    if (pathname === '/policies' || pathname === '/actionprofiles') {
+      setPoliciesTab(readInitialPoliciesTab(pathname, search));
+    }
   }, []);
 
   useEffect(() => {
     const onPopState = () => {
       setRoute(parseLocation(window.location.pathname));
       setRunFilter(readInitialRunFilter());
+      setPoliciesTab(readInitialPoliciesTab());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -208,12 +241,12 @@ export function App() {
       const label = runDetail?.run.id === route.runId ? runDetail.run.name : route.runId;
       title = `${label} · Runs · faber`;
     } else if (route.view === 'policies') {
-      title = 'Policies · faber';
+      title = policiesTab === 'actionprofiles' ? 'ActionProfiles · faber' : 'Policies · faber';
     } else if (route.view === 'repositories') {
       title = 'Repositories · faber';
     }
     document.title = title;
-  }, [route, runDetail, runFilter.policy]);
+  }, [route, runDetail, runFilter.policy, policiesTab]);
 
   const handleChangeRunFilter = useCallback((next: RunQuery) => {
     setRunFilter(next);
@@ -235,6 +268,11 @@ export function App() {
       .catch(() => {
         // non-fatal header metadata
       });
+    fetchSystemPause(controller.signal)
+      .then(setPauseState)
+      .catch(() => {
+        // non-fatal kill switch metadata
+      });
     return () => controller.abort();
   }, []);
 
@@ -251,13 +289,17 @@ export function App() {
     }
     setOverviewError(null);
     try {
-      const [stats, recent] = await Promise.all([
+      const [stats, recent, card, pause] = await Promise.all([
         fetchOverview(controller.signal),
         fetchRuns({ limit: 12 }, controller.signal),
+        fetchScorecard(7, undefined, controller.signal).catch(() => null),
+        fetchSystemPause(controller.signal).catch(() => null),
       ]);
       if (seq !== overviewSeqRef.current || controller.signal.aborted) return;
       setOverview(stats);
       setRecentRuns(recent.items);
+      if (card !== null) setScorecard(card);
+      if (pause !== null) setPauseState(pause);
     } catch (err) {
       if (seq !== overviewSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
       setOverviewError(err instanceof Error ? err.message : 'Failed to load overview');
@@ -336,13 +378,15 @@ export function App() {
     }
     setCrError(null);
     try {
-      const [polRes, repoRes] = await Promise.all([
+      const [polRes, repoRes, apRes] = await Promise.all([
         fetchPolicies(undefined, controller.signal),
         fetchRepositories(undefined, controller.signal),
+        fetchActionProfiles(undefined, controller.signal).catch(() => ({ items: [], count: 0 })),
       ]);
       if (seq !== crSeqRef.current || controller.signal.aborted) return;
       setPolicies(polRes.items);
       setRepositories(repoRes.items);
+      setActionProfiles(apRes.items);
     } catch (err) {
       if (seq !== crSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
       setCrError(err instanceof Error ? err.message : 'Failed to load cluster CRs');
@@ -483,8 +527,11 @@ export function App() {
     [navigate],
   );
 
+  const uiReadOnly = Boolean(whoami?.uiReadOnly);
+
   const openTriggerModal = useCallback(
     (opts?: { policyName?: string; namespace?: string; dryRun?: boolean }) => {
+      if (uiReadOnly) return;
       setTriggerModal({
         open: true,
         policyName: opts?.policyName,
@@ -495,8 +542,51 @@ export function App() {
         void loadPoliciesAndRepos(false);
       }
     },
-    [policies.length, crLoading, loadPoliciesAndRepos],
+    [uiReadOnly, policies.length, crLoading, loadPoliciesAndRepos],
   );
+
+  const handleChangePoliciesTab = useCallback((nextTab: PoliciesTab) => {
+    setPoliciesTab(nextTab);
+    const nextPath = nextTab === 'actionprofiles' ? '/policies?tab=actionprofiles' : '/policies';
+    if (window.location.pathname + window.location.search !== nextPath) {
+      window.history.replaceState(null, '', nextPath);
+    }
+  }, []);
+
+  const handleConfirmPause = useCallback(
+    async (reason: string) => {
+      if (uiReadOnly || pauseSubmitting) return;
+      setPauseSubmitting(true);
+      setPauseError(null);
+      try {
+        const next = await setSystemPause({ paused: true, reason: reason || undefined });
+        setPauseState(next);
+        setPauseModalOpen(false);
+        pushToast('warning', 'Automation paused', next.reason || 'Global kill switch enabled');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to pause automation';
+        setPauseError(msg);
+      } finally {
+        setPauseSubmitting(false);
+      }
+    },
+    [uiReadOnly, pauseSubmitting, pushToast],
+  );
+
+  const handleResumeAutomation = useCallback(async () => {
+    if (uiReadOnly || pauseSubmitting) return;
+    setPauseSubmitting(true);
+    try {
+      const next = await setSystemPause({ paused: false });
+      setPauseState(next);
+      pushToast('success', 'Automation resumed', 'Global kill switch cleared');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to resume automation';
+      pushToast('error', 'Resume failed', msg);
+    } finally {
+      setPauseSubmitting(false);
+    }
+  }, [uiReadOnly, pauseSubmitting, pushToast]);
 
   const openApiModal = useCallback(() => {
     setApiModalOpen(true);
@@ -615,6 +705,17 @@ export function App() {
         </div>
 
         <div className="band-actions">
+          {uiReadOnly && (
+            <span
+              className="band-readonly"
+              role="status"
+              title="Web GUI mutations are disabled on this server"
+            >
+              <IconLock size={12} className="icon-xs" />
+              <span className="label-desktop">Read-only mode</span>
+              <span className="label-phone">Read-only</span>
+            </span>
+          )}
           {whoami?.authenticated && whoami.subject && (
             <span
               className="band-user mono"
@@ -624,18 +725,35 @@ export function App() {
               <span className="truncate">{whoami.subject}</span>
             </span>
           )}
+          {!uiReadOnly && !pauseState?.paused && (
+            <button
+              type="button"
+              className="btn quiet sm"
+              aria-label="Pause automation"
+              onClick={() => {
+                setPauseError(null);
+                setPauseModalOpen(true);
+              }}
+              title="Pause all remediation actions globally"
+            >
+              <IconPause size={12} className="icon-xs" />
+              <span className="label-desktop">Pause</span>
+            </button>
+          )}
           <button type="button" className="btn quiet sm" onClick={openApiModal}>
             <span className="label-desktop">API &amp; MCP</span>
             <span className="label-phone">API</span>
           </button>
-          <button
-            type="button"
-            className="btn primary sm"
-            onClick={() => openTriggerModal({ dryRun: true })}
-          >
-            <span className="label-desktop">Run policy</span>
-            <span className="label-phone">Run</span>
-          </button>
+          {!uiReadOnly && (
+            <button
+              type="button"
+              className="btn primary sm"
+              onClick={() => openTriggerModal({ dryRun: true })}
+            >
+              <span className="label-desktop">Run policy</span>
+              <span className="label-phone">Run</span>
+            </button>
+          )}
           <button
             type="button"
             className="btn iconbtn theme-toggle"
@@ -647,6 +765,46 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {pauseState?.paused && (
+        <div className="kill-switch-banner" role="status" aria-live="polite">
+          <div className="kill-switch-inner">
+            <div className="kill-switch-copy">
+              <span className="kill-switch-pill">
+                <IconPause size={12} className="icon-xs" />
+                <span>Automation paused</span>
+              </span>
+              <span className="kill-switch-detail">
+                Paused by <strong className="mono">{pauseState.actor || 'operator'}</strong>
+                {pauseState.reason ? ` for: ${pauseState.reason}` : ''}
+                {pauseState.updatedAt && (
+                  <>
+                    {' '}
+                    <time
+                      dateTime={pauseState.updatedAt}
+                      title={formatTimestamp(pauseState.updatedAt)}
+                      className="kill-switch-time mono"
+                    >
+                      ({formatRelativeTime(pauseState.updatedAt)})
+                    </time>
+                  </>
+                )}
+              </span>
+            </div>
+            {!uiReadOnly && (
+              <button
+                type="button"
+                className="btn sm kill-switch-resume"
+                onClick={() => void handleResumeAutomation()}
+                disabled={pauseSubmitting}
+              >
+                <IconPlay size={12} className="icon-xs" />
+                <span>{pauseSubmitting ? 'Resuming' : 'Resume'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="shell-body">
         <aside className="rail" aria-label="Workspace sidebar">
@@ -772,10 +930,12 @@ export function App() {
             {route.view === 'overview' && (
               <OverviewView
                 overview={overview}
+                scorecard={scorecard}
                 recentRuns={recentRuns}
                 loading={overviewLoading}
                 refreshing={overviewRefreshing}
                 error={overviewError}
+                uiReadOnly={uiReadOnly}
                 onRefresh={() => void loadOverview(overview !== null)}
                 onSelectRun={openRunDetail}
                 onFilterPolicy={filterByPolicy}
@@ -785,6 +945,7 @@ export function App() {
                   navigate('/runs');
                 }}
                 onNavigatePolicies={() => navigate('/policies')}
+                onNavigateActionProfiles={() => navigate('/policies?tab=actionprofiles')}
               />
             )}
 
@@ -797,6 +958,7 @@ export function App() {
                 refreshing={runsRefreshing}
                 error={runsError}
                 autoRefresh={autoRefresh}
+                uiReadOnly={uiReadOnly}
                 onToggleAutoRefresh={() => setAutoRefresh((v) => !v)}
                 onChangeFilter={handleChangeRunFilter}
                 onResetFilter={() => {
@@ -814,6 +976,7 @@ export function App() {
                 loading={detailLoading}
                 refreshing={detailRefreshing}
                 error={detailError}
+                uiReadOnly={uiReadOnly}
                 backHref={runsBackHref}
                 onBack={() => navigate(runsBackHref)}
                 onRefresh={() => void loadDetail(route.runId, runDetail !== null)}
@@ -827,9 +990,13 @@ export function App() {
             {route.view === 'policies' && (
               <PoliciesView
                 policies={policies}
+                actionProfiles={actionProfiles}
+                activeTab={policiesTab}
                 loading={crLoading}
                 refreshing={crRefreshing}
                 error={crError}
+                uiReadOnly={uiReadOnly}
+                onChangeTab={handleChangePoliciesTab}
                 onFilterRunsByPolicy={filterByPolicy}
                 onTriggerPolicy={(policyName, namespace, dryRun) =>
                   openTriggerModal({ policyName, namespace, dryRun })
@@ -920,7 +1087,7 @@ export function App() {
       </nav>
 
       <TriggerRunModal
-        open={triggerModal.open}
+        open={!uiReadOnly && triggerModal.open}
         policies={policies}
         policiesLoading={crLoading}
         policiesError={crError}
@@ -930,6 +1097,17 @@ export function App() {
         initialDryRun={triggerModal.dryRun}
         onClose={() => setTriggerModal((prev) => ({ ...prev, open: false }))}
         onStarted={handleRunStarted}
+      />
+
+      <SystemPauseModal
+        open={!uiReadOnly && pauseModalOpen}
+        submitting={pauseSubmitting}
+        error={pauseError}
+        onClose={() => {
+          setPauseError(null);
+          setPauseModalOpen(false);
+        }}
+        onConfirmPause={handleConfirmPause}
       />
 
       <ApiMcpModal

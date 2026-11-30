@@ -9,6 +9,157 @@ export interface WhoAmIResponse {
   authenticated: boolean;
   subject?: string;
   groups?: string[];
+  watchNamespaces?: string[];
+  uiEnabled?: boolean;
+  uiReadOnly?: boolean;
+  webhookDedicated?: boolean;
+}
+
+export interface SystemPauseState {
+  paused: boolean;
+  reason?: string;
+  actor?: string;
+  origin?: string;
+  updatedAt: string;
+}
+
+export interface SystemPauseRequest {
+  paused: boolean;
+  reason?: string;
+}
+
+export interface PolicyShadowSummary {
+  policyName: string;
+  namespace: string;
+  runs: number;
+  proposedActions: number;
+  costUsd: number;
+}
+
+export interface ShadowScorecard {
+  windowDays: number;
+  totalRuns: number;
+  shadowRuns: number;
+  proposedActions: number;
+  totalCostUsd: number;
+  byPolicy: PolicyShadowSummary[];
+}
+
+export type TrustMode = 'Observe' | 'HITL' | 'AITL' | 'Auto' | string;
+
+export type TriggerOrigin = 'trigger' | 'crd' | 'cli' | 'api' | 'ui' | string;
+
+export interface PreCheckResultStatus {
+  passed: boolean;
+  shortCircuited?: boolean;
+  checkName?: string;
+  summary?: string;
+  evaluatedAt?: string;
+}
+
+export interface TrustVerdictStatus {
+  requestedMode?: TrustMode;
+  effectiveMode?: TrustMode;
+  allowed: boolean;
+  reason?: string;
+  freezeWindow?: string;
+  decidedAt?: string;
+}
+
+export interface ActionResultStatus {
+  routeName: string;
+  action: string;
+  status: 'succeeded' | 'failed' | 'skipped' | 'blocked' | 'pending_approval' | 'shadow' | string;
+  target?: string;
+  message?: string;
+  executedAt?: string;
+}
+
+export interface PostCheckResultStatus {
+  passed: boolean;
+  rolledBack?: boolean;
+  demoted?: boolean;
+  summary?: string;
+  evaluatedAt?: string;
+}
+
+export interface ShadowPlanStatus {
+  wouldExecute?: string[];
+  targets?: string[];
+  summary?: string;
+}
+
+export interface ChangeFreezeWindow {
+  name: string;
+  daysOfWeek?: string[];
+  startHour: number;
+  endHour: number;
+  timezone?: string;
+  mode?: 'downgrade_to_hitl' | 'observe_only' | 'block' | string;
+}
+
+export interface ActionProfileView {
+  name: string;
+  namespace: string;
+  default: boolean;
+  trustMode: TrustMode;
+  trustStreak: number;
+  demotedAt?: string;
+  ready: boolean;
+  creationTimestamp: string;
+  spec: {
+    default?: boolean;
+    trustMode?: TrustMode;
+    changeFreeze?: {
+      windows?: ChangeFreezeWindow[];
+    };
+    openPR?: {
+      draft?: boolean;
+      autoMerge?: boolean;
+      commentOnPR?: boolean;
+      pushToPR?: {
+        enabled: boolean;
+        allowedAuthors?: string[];
+      };
+    };
+    createIssue?: {
+      enabled: boolean;
+      labels?: string[];
+      assignees?: string[];
+      dedupeByTitle?: boolean;
+    };
+    webhook?: {
+      enabled: boolean;
+      url?: string;
+      method?: string;
+      cloudEventType?: string;
+    };
+    k8sAction?: {
+      enabled: boolean;
+      allowedOperations?: string[];
+      allowedNamespaces?: string[];
+      allowedKinds?: string[];
+      maxTargets?: number;
+      cooldown?: string;
+      minReplicas?: number;
+      maxReplicas?: number;
+    };
+    postCheck?: {
+      enabled: boolean;
+      delay?: string;
+      timeout?: string;
+      onFailure?: 'rollback_and_demote' | 'rollback' | 'alert' | string;
+      kubernetes?: unknown;
+      http?: unknown;
+      prometheus?: unknown;
+    };
+  };
+  status: {
+    observedGeneration?: number;
+    ready?: boolean;
+    trustStreak?: number;
+    demotedAt?: string;
+  };
 }
 
 export interface WindowStats {
@@ -84,11 +235,18 @@ export interface Run {
   targetPath?: string;
   rootCause?: string;
   triggerSource?: string;
+  triggerOrigin?: TriggerOrigin;
+  actor?: string;
   phase: string;
   tier: number;
   dryRun: boolean;
   inputJson?: string;
   outputJson?: string;
+  preCheckResult?: PreCheckResultStatus;
+  trustVerdict?: TrustVerdictStatus;
+  shadowPlan?: ShadowPlanStatus;
+  actionResults?: ActionResultStatus[];
+  postCheckResult?: PostCheckResultStatus;
   modelPrimary?: string;
   modelVerifier?: string;
   steps: number;

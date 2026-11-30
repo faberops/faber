@@ -1,15 +1,47 @@
-import { useState } from 'react';
+import { useRef, useState, type KeyboardEvent } from 'react';
 import { formatRelativeTime, formatTimestamp, isPlainLeftClick, prettyJSON } from '../api';
-import type { PolicyView } from '../types';
-import { CopyButton } from './Badges';
-import { IconRefresh } from './Icons';
+import type { ActionProfileView, PolicyView } from '../types';
+import { CopyButton, TrustModeBadge } from './Badges';
+import { IconClock, IconPreCheck, IconRefresh } from './Icons';
 import { PoliciesSkeleton } from './Skeletons';
+
+export type PoliciesTab = 'policies' | 'actionprofiles';
+
+function formatFreezeMode(mode?: string): string {
+  switch ((mode ?? '').toLowerCase()) {
+    case 'observe_only':
+      return 'observe only';
+    case 'block':
+      return 'block';
+    default:
+      return 'downgrade to HITL';
+  }
+}
+
+function formatPostCheckFailure(mode?: string): string {
+  switch ((mode ?? '').toLowerCase()) {
+    case 'rollback':
+      return 'Rollback';
+    case 'alert':
+      return 'Alert only';
+    default:
+      return 'Rollback and demote';
+  }
+}
+
+function padHour(h: number): string {
+  return `${String(h).padStart(2, '0')}:00`;
+}
 
 export function PoliciesView({
   policies,
+  actionProfiles,
+  activeTab,
   loading,
   refreshing,
   error,
+  uiReadOnly = false,
+  onChangeTab,
   onFilterRunsByPolicy,
   onTriggerPolicy,
   onOpenCatalog,
@@ -17,9 +49,13 @@ export function PoliciesView({
   onCopied,
 }: {
   policies: PolicyView[];
+  actionProfiles: ActionProfileView[];
+  activeTab: PoliciesTab;
   loading: boolean;
   refreshing: boolean;
   error: string | null;
+  uiReadOnly?: boolean;
+  onChangeTab: (tab: PoliciesTab) => void;
   onFilterRunsByPolicy: (policyName: string) => void;
   onTriggerPolicy: (policyName: string, namespace: string, dryRun: boolean) => void;
   onOpenCatalog: () => void;
@@ -27,23 +63,56 @@ export function PoliciesView({
   onCopied: (label: string) => void;
 }) {
   const [nsFilter, setNsFilter] = useState('');
-  const namespaces = Array.from(new Set(policies.map((p) => p.namespace))).sort();
+  const policiesTabRef = useRef<HTMLButtonElement | null>(null);
+  const profilesTabRef = useRef<HTMLButtonElement | null>(null);
+
+  const namespaces = Array.from(
+    new Set([
+      ...policies.map((p) => p.namespace),
+      ...actionProfiles.map((ap) => ap.namespace),
+    ]),
+  ).sort();
   const visible = nsFilter ? policies.filter((p) => p.namespace === nsFilter) : policies;
+  const visibleProfiles = nsFilter
+    ? actionProfiles.filter((ap) => ap.namespace === nsFilter)
+    : actionProfiles;
+
+  const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, current: PoliciesTab) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      const next: PoliciesTab =
+        e.key === 'Home'
+          ? 'policies'
+          : e.key === 'End'
+            ? 'actionprofiles'
+            : current === 'policies'
+              ? 'actionprofiles'
+              : 'policies';
+      onChangeTab(next);
+      (next === 'policies' ? policiesTabRef : profilesTabRef).current?.focus();
+    }
+  };
 
   return (
     <div className="page-stack">
       <header className="page-head">
         <div className="stack-xs">
           <div className="row">
-            <h1>Policies</h1>
-            <span className="meta mono">{visible.length}</span>
+            <h1>{activeTab === 'actionprofiles' ? 'ActionProfiles' : 'Policies'}</h1>
+            <span className="meta mono">
+              {activeTab === 'actionprofiles' ? visibleProfiles.length : visible.length}
+            </span>
             {refreshing && (
               <span className="meta" role="status" aria-live="polite">
                 Syncing
               </span>
             )}
           </div>
-          <p className="page-sub">MaintenancePolicy definitions, triggers, budgets, and routes.</p>
+          <p className="page-sub">
+            {activeTab === 'actionprofiles'
+              ? 'Trust modes, change freeze windows, post-check rollback rules, and action destinations.'
+              : 'MaintenancePolicy definitions, triggers, budgets, and routes.'}
+          </p>
         </div>
         <div className="row">
           {namespaces.length > 1 && (
@@ -61,9 +130,11 @@ export function PoliciesView({
               ))}
             </select>
           )}
-          <button type="button" className="btn sm" onClick={onOpenCatalog}>
-            Policy catalog
-          </button>
+          {activeTab === 'policies' && (
+            <button type="button" className="btn sm" onClick={onOpenCatalog}>
+              Policy catalog
+            </button>
+          )}
           <button
             type="button"
             className="btn quiet sm"
@@ -76,6 +147,39 @@ export function PoliciesView({
         </div>
       </header>
 
+      <div className="row">
+        <div className="segmented" role="tablist" aria-label="Policies and ActionProfiles">
+          <button
+            ref={policiesTabRef}
+            id="tab-policies"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'policies'}
+            aria-controls="panel-policies"
+            tabIndex={activeTab === 'policies' ? 0 : -1}
+            className="seg-btn"
+            onClick={() => onChangeTab('policies')}
+            onKeyDown={(e) => handleTabKeyDown(e, 'policies')}
+          >
+            MaintenancePolicies ({visible.length})
+          </button>
+          <button
+            ref={profilesTabRef}
+            id="tab-actionprofiles"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'actionprofiles'}
+            aria-controls="panel-actionprofiles"
+            tabIndex={activeTab === 'actionprofiles' ? 0 : -1}
+            className="seg-btn"
+            onClick={() => onChangeTab('actionprofiles')}
+            onKeyDown={(e) => handleTabKeyDown(e, 'actionprofiles')}
+          >
+            ActionProfiles ({visibleProfiles.length})
+          </button>
+        </div>
+      </div>
+
       {error && (
         <div className="callout callout-error" role="alert">
           <div className="spread">
@@ -87,6 +191,233 @@ export function PoliciesView({
         </div>
       )}
 
+      {activeTab === 'actionprofiles' ? (
+        <div
+          id="panel-actionprofiles"
+          role="tabpanel"
+          aria-labelledby="tab-actionprofiles"
+          className="stack-md"
+        >
+          {loading && actionProfiles.length === 0 ? (
+            <PoliciesSkeleton />
+          ) : visibleProfiles.length === 0 ? (
+            <div className="surface-panel">
+              <div className="empty-state-row">
+                <p className="empty-copy">
+                  {nsFilter
+                    ? `No ActionProfile resources found in namespace ${nsFilter}.`
+                    : 'No ActionProfile resources configured yet. Policies default to HITL trust mode.'}
+                </p>
+                {nsFilter && (
+                  <button type="button" className="btn quiet sm" onClick={() => setNsFilter('')}>
+                    Show all namespaces
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            visibleProfiles.map((ap) => {
+              const freezeWindows = ap.spec.changeFreeze?.windows ?? [];
+              const postCheckEnabled = Boolean(ap.spec.postCheck?.enabled);
+              const capabilities: string[] = [];
+              if (ap.spec.openPR) {
+                const prFlags: string[] = [];
+                if (ap.spec.openPR.draft) prFlags.push('draft');
+                if (ap.spec.openPR.autoMerge) prFlags.push('auto-merge');
+                if (ap.spec.openPR.commentOnPR) prFlags.push('comment');
+                if (ap.spec.openPR.pushToPR?.enabled) prFlags.push('push-to-PR');
+                capabilities.push(
+                  prFlags.length > 0 ? `OpenPR (${prFlags.join(', ')})` : 'OpenPR',
+                );
+              }
+              if (ap.spec.createIssue?.enabled) capabilities.push('CreateIssue');
+              if (ap.spec.webhook?.enabled) {
+                capabilities.push(
+                  ap.spec.webhook.cloudEventType
+                    ? `Webhook (${ap.spec.webhook.cloudEventType})`
+                    : 'Webhook',
+                );
+              }
+              if (ap.spec.k8sAction?.enabled) {
+                const ops = ap.spec.k8sAction.allowedOperations?.join(', ') || 'scoped';
+                capabilities.push(`K8sAction (${ops})`);
+              }
+              const postCheckKinds: string[] = [];
+              if (ap.spec.postCheck?.kubernetes) postCheckKinds.push('Kubernetes');
+              if (ap.spec.postCheck?.http) postCheckKinds.push('HTTP');
+              if (ap.spec.postCheck?.prometheus) postCheckKinds.push('Prometheus');
+
+              return (
+                <article key={`${ap.namespace}/${ap.name}`} className="surface-panel stack-md">
+                  <div className="spread">
+                    <div className="stack-xs min-w-0">
+                      <div className="row">
+                        <h2>{ap.name}</h2>
+                        <span className={`status ${ap.ready ? 'status-pass' : 'status-wait'}`}>
+                          {ap.ready ? 'Ready' : 'Not ready'}
+                        </span>
+                        {ap.default && (
+                          <span className="subtle-tag subtle-tag-accent">Default</span>
+                        )}
+                        <TrustModeBadge mode={ap.trustMode} />
+                        {ap.demotedAt && (
+                          <span
+                            className="status status-block"
+                            title={`Demoted to HITL at ${formatTimestamp(ap.demotedAt)}`}
+                          >
+                            Demoted {formatRelativeTime(ap.demotedAt)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="meta meta-pairs">
+                        <span className="mono">{ap.namespace}</span>
+                        <span
+                          className="mono"
+                          title="Consecutive approved and regression-free executions"
+                        >
+                          streak {ap.trustStreak}
+                        </span>
+                        {freezeWindows.length > 0 ? (
+                          <span className="inline-icon-meta">
+                            <IconClock size={12} className="icon-xs" />
+                            <span>
+                              Change freeze ({freezeWindows.length}{' '}
+                              {freezeWindows.length === 1 ? 'window' : 'windows'})
+                            </span>
+                          </span>
+                        ) : (
+                          <span>No change freeze</span>
+                        )}
+                        {postCheckEnabled ? (
+                          <span className="inline-icon-meta text-working">
+                            <IconPreCheck size={12} className="icon-xs" />
+                            <span>
+                              Post-check ({formatPostCheckFailure(ap.spec.postCheck?.onFailure)})
+                            </span>
+                          </span>
+                        ) : (
+                          <span>Post-check off</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <dl className="meta-rows">
+                    <div className="meta-row">
+                      <dt>Trust gradient</dt>
+                      <dd className="meta-pairs">
+                        <TrustModeBadge mode={ap.trustMode} />
+                        <span className="mono meta">trustStreak {ap.trustStreak}</span>
+                        {ap.demotedAt && (
+                          <span className="text-blocked mono body-xs">
+                            demoted{' '}
+                            <time
+                              dateTime={ap.demotedAt}
+                              title={formatTimestamp(ap.demotedAt)}
+                            >
+                              {formatTimestamp(ap.demotedAt)}
+                            </time>
+                          </span>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div className="meta-row">
+                      <dt>Change freeze</dt>
+                      <dd>
+                        {freezeWindows.length === 0 ? (
+                          <span className="meta">None configured</span>
+                        ) : (
+                          <div className="stack-xs mono body-xs">
+                            {freezeWindows.map((win) => (
+                              <div key={win.name} className="meta-pairs">
+                                <span className="label-xs-strong">{win.name}</span>
+                                <span>
+                                  {win.daysOfWeek && win.daysOfWeek.length > 0
+                                    ? win.daysOfWeek.join(', ')
+                                    : 'Daily'}
+                                </span>
+                                <span>
+                                  {padHour(win.startHour)} to {padHour(win.endHour)}{' '}
+                                  {win.timezone || 'UTC'}
+                                </span>
+                                <span className="subtle-tag">{formatFreezeMode(win.mode)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div className="meta-row">
+                      <dt>Post-check</dt>
+                      <dd>
+                        {postCheckEnabled ? (
+                          <div className="meta-pairs mono body-xs">
+                            <span className="status status-pass">Enabled</span>
+                            <span>onFailure {formatPostCheckFailure(ap.spec.postCheck?.onFailure)}</span>
+                            {ap.spec.postCheck?.delay && (
+                              <span>delay {ap.spec.postCheck.delay}</span>
+                            )}
+                            {ap.spec.postCheck?.timeout && (
+                              <span>timeout {ap.spec.postCheck.timeout}</span>
+                            )}
+                            {postCheckKinds.length > 0 && (
+                              <span>checks {postCheckKinds.join(', ')}</span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="meta">Disabled</span>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div className="meta-row">
+                      <dt>Actions</dt>
+                      <dd>
+                        {capabilities.length === 0 ? (
+                          <span className="meta">Default PR and notification routing</span>
+                        ) : (
+                          <div className="stack-xs">
+                            <div className="row row-snug">
+                              {capabilities.map((cap) => (
+                                <span key={cap} className="subtle-tag mono">
+                                  {cap}
+                                </span>
+                              ))}
+                            </div>
+                            {ap.spec.k8sAction?.enabled && (
+                              <div className="meta meta-pairs mono">
+                                {ap.spec.k8sAction.allowedNamespaces &&
+                                  ap.spec.k8sAction.allowedNamespaces.length > 0 && (
+                                    <span>
+                                      namespaces {ap.spec.k8sAction.allowedNamespaces.join(', ')}
+                                    </span>
+                                  )}
+                                {ap.spec.k8sAction.allowedKinds &&
+                                  ap.spec.k8sAction.allowedKinds.length > 0 && (
+                                    <span>kinds {ap.spec.k8sAction.allowedKinds.join(', ')}</span>
+                                  )}
+                                <span>maxTargets {ap.spec.k8sAction.maxTargets ?? 1}</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
+                </article>
+              );
+            })
+          )}
+        </div>
+      ) : (
+        <div
+          id="panel-policies"
+          role="tabpanel"
+          aria-labelledby="tab-policies"
+          className="stack-md"
+        >
       {loading && policies.length === 0 ? (
         <PoliciesSkeleton />
       ) : visible.length === 0 ? (
@@ -162,20 +493,24 @@ export function PoliciesView({
                   </div>
 
                   <div className="row row-snug">
-                    <button
-                      type="button"
-                      className="btn primary sm"
-                      onClick={() => onTriggerPolicy(p.name, p.namespace, false)}
-                    >
-                      Run
-                    </button>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => onTriggerPolicy(p.name, p.namespace, true)}
-                    >
-                      Dry run
-                    </button>
+                    {!uiReadOnly && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn primary sm"
+                          onClick={() => onTriggerPolicy(p.name, p.namespace, false)}
+                        >
+                          Run
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => onTriggerPolicy(p.name, p.namespace, true)}
+                        >
+                          Dry run
+                        </button>
+                      </>
+                    )}
                     <a
                       href={`/runs?policy=${encodeURIComponent(p.name)}`}
                       className="btn quiet sm"
@@ -443,6 +778,8 @@ export function PoliciesView({
               </article>
             );
           })}
+        </div>
+      )}
         </div>
       )}
     </div>

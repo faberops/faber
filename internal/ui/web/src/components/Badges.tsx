@@ -39,6 +39,90 @@ export function approvalTone(state?: string): StatusTone {
   return 'neutral';
 }
 
+export function trustModeTone(mode?: string): StatusTone {
+  const normalized = (mode ?? '').toLowerCase();
+  if (normalized === 'auto') return 'pass';
+  if (normalized === 'aitl') return 'accent';
+  if (normalized === 'hitl') return 'wait';
+  return 'neutral';
+}
+
+export function TrustModeBadge({
+  mode,
+  requestedMode,
+}: {
+  mode?: string;
+  requestedMode?: string;
+}) {
+  const effective = mode || 'HITL';
+  const downgraded = Boolean(requestedMode && requestedMode !== effective);
+  return (
+    <span
+      className={`status status-${trustModeTone(effective)}`}
+      title={
+        downgraded
+          ? `Trust mode downgraded from ${requestedMode} to ${effective}`
+          : `Trust mode: ${effective}`
+      }
+    >
+      {downgraded ? `${requestedMode} -> ${effective}` : effective}
+    </span>
+  );
+}
+
+export function actionStatusTone(status?: string): StatusTone {
+  const normalized = (status ?? '').toLowerCase();
+  if (normalized === 'succeeded') return 'pass';
+  if (normalized === 'failed' || normalized === 'blocked') return 'block';
+  if (normalized === 'pending_approval') return 'wait';
+  if (normalized === 'shadow') return 'accent';
+  return 'neutral';
+}
+
+export function formatActionStatus(status?: string): string {
+  switch ((status ?? '').toLowerCase()) {
+    case 'pending_approval':
+      return 'Pending approval';
+    case 'succeeded':
+      return 'Succeeded';
+    case 'failed':
+      return 'Failed';
+    case 'blocked':
+      return 'Blocked';
+    case 'shadow':
+      return 'Shadow';
+    case 'skipped':
+      return 'Skipped';
+    default:
+      return status || 'Unknown';
+  }
+}
+
+export function OriginBadge({ origin, actor }: { origin?: string; actor?: string }) {
+  if (!origin && !actor) return null;
+  const norm = (origin ?? '').trim().toLowerCase();
+  const originClass =
+    norm === 'ui' || norm === 'cli'
+      ? 'origin-tag origin-tag-human'
+      : norm === 'trigger'
+        ? 'origin-tag origin-tag-auto'
+        : 'origin-tag';
+  return (
+    <span className="row row-tight">
+      {origin && (
+        <span className={`${originClass} mono`} title={`Trigger origin: ${origin}`}>
+          origin {origin}
+        </span>
+      )}
+      {actor && (
+        <span className="subtle-tag mono" title={`Initiated by ${actor}`}>
+          actor {actor}
+        </span>
+      )}
+    </span>
+  );
+}
+
 export function StatusDot({ tone, title }: { tone: StatusTone; title?: string }) {
   return <span className={`dot dot-${tone}`} title={title} aria-hidden="true" />;
 }
@@ -156,6 +240,13 @@ export function stepKindLabel(kind: string): string {
       return 'Verifier';
     case 'approval':
       return 'Approval';
+    case 'pr_feedback':
+      return 'PR feedback';
+    case 'pre_check':
+    case 'precheck':
+      return 'Pre-check';
+    case 'action':
+      return 'Action';
     default:
       return kind.replace(/_/g, ' ');
   }

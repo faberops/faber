@@ -159,3 +159,55 @@ export function IconUser(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function IconPause(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="3.5" y="3" width="3" height="10" rx="0.8" />
+      <rect x="9.5" y="3" width="3" height="10" rx="0.8" />
+    </BaseIcon>
+  );
+}
+
+export function IconPlay(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M4.5 3.2 12.5 8l-8 4.8V3.2Z" />
+    </BaseIcon>
+  );
+}
+
+export function IconLock(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="3.2" y="7.2" width="9.6" height="6.3" rx="1.4" />
+      <path d="M5.4 7.2V5.3a2.6 2.6 0 0 1 5.2 0v1.9" />
+    </BaseIcon>
+  );
+}
+
+export function IconPreCheck(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="8" cy="8" r="5.8" />
+      <path d="m5.5 8.1 1.7 1.7 3.4-3.6" />
+    </BaseIcon>
+  );
+}
+
+export function IconAction(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M9 1.8 3.6 8.8h4L7 14.2l5.4-7h-4L9 1.8Z" />
+    </BaseIcon>
+  );
+}
+
+export function IconClock(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="8" cy="8" r="5.8" />
+      <path d="M8 4.6V8l2.4 1.5" />
+    </BaseIcon>
+  );
+}

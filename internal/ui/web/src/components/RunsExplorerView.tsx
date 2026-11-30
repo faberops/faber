@@ -48,6 +48,7 @@ export function RunsExplorerView({
   refreshing,
   error,
   autoRefresh,
+  uiReadOnly = false,
   onToggleAutoRefresh,
   onChangeFilter,
   onResetFilter,
@@ -62,6 +63,7 @@ export function RunsExplorerView({
   refreshing: boolean;
   error: string | null;
   autoRefresh: boolean;
+  uiReadOnly?: boolean;
   onToggleAutoRefresh: () => void;
   onChangeFilter: (next: RunQuery) => void;
   onResetFilter: () => void;
@@ -70,6 +72,7 @@ export function RunsExplorerView({
   onCancelRun: (runId: string) => Promise<void>;
 }) {
   const hasActiveRun = runs.some((r) => isActivePhase(r.phase));
+  const showCancelColumn = hasActiveRun && !uiReadOnly;
   const prRoles = computePRRunRoles(runs);
   const hasFilter = Boolean(
     filter.policy ||
@@ -268,7 +271,7 @@ export function RunsExplorerView({
                       <th>PR</th>
                       <th className="num">Duration</th>
                       <th className="num">Started</th>
-                      {hasActiveRun && <th className="num">Action</th>}
+                      {showCancelColumn && <th className="num">Action</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -300,6 +303,9 @@ export function RunsExplorerView({
                                 {run.name}
                               </a>
                               {run.dryRun && <span className="subtle-tag">Dry run</span>}
+                              {run.triggerOrigin && (
+                                <span className="subtle-tag mono">{run.triggerOrigin}</span>
+                              )}
                             </div>
                             <div className="meta meta-pairs run-subline">
                               <span className="mono truncate">{run.dedupeKey || run.id}</span>
@@ -351,7 +357,7 @@ export function RunsExplorerView({
                               {formatRelativeTime(run.startedAt)}
                             </time>
                           </td>
-                          {hasActiveRun && (
+                          {showCancelColumn && (
                             <td className="num">
                               <CancelRunControl
                                 runId={run.id}
@@ -396,6 +402,9 @@ export function RunsExplorerView({
                               {run.name}
                             </a>
                             {run.dryRun && <span className="subtle-tag">Dry run</span>}
+                            {run.triggerOrigin && (
+                              <span className="subtle-tag mono">{run.triggerOrigin}</span>
+                            )}
                           </span>
                           <PhaseStatus phase={run.phase} />
                         </div>
@@ -435,7 +444,7 @@ export function RunsExplorerView({
                           </time>
                         </div>
                       </div>
-                      {isActivePhase(run.phase) && (
+                      {!uiReadOnly && isActivePhase(run.phase) && (
                         <div className="run-mobile-actions">
                           <CancelRunControl
                             runId={run.id}
