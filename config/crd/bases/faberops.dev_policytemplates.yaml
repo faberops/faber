@@ -369,6 +369,43 @@ spec:
                 description: OutputSchema is an optional default OpenAPI v3 JSON Schema
                   enforced on completion.
                 x-kubernetes-preserve-unknown-fields: true
+              owners:
+                description: |-
+                  Owners configures default ownership-scoped user and group ACLs and approval controls
+                  inherited by MaintenancePolicies referencing this template.
+                properties:
+                  groups:
+                    description: Groups lists authorized group or team identities
+                      matched against verified groups.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 50
+                    type: array
+                  minApprovals:
+                    description: |-
+                      MinApprovals sets the minimum number of distinct verified approvals required before
+                      executing a mutating action (1 to 5). Defaults to 1 at runtime when omitted.
+                    format: int32
+                    maximum: 5
+                    minimum: 1
+                    type: integer
+                  requireDistinctApprover:
+                    description: |-
+                      RequireDistinctApprover requires the user approving a run to differ from the user
+                      who triggered it.
+                    type: boolean
+                  users:
+                    description: Users lists authorized user identities matched against
+                      verified username or email.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 50
+                    type: array
+                type: object
               policy:
                 description: Policy configures default deduplication, settle window,
                   cooldown and concurrency limits.
@@ -828,6 +865,12 @@ spec:
                           items:
                             type: string
                           type: array
+                        cluster:
+                          description: |-
+                            Cluster optionally names a TargetCluster in the same namespace to inspect.
+                            Empty targets the local cluster where Faber runs.
+                          maxLength: 63
+                          type: string
                         namespaces:
                           description: Namespaces scopes reads to specific namespaces.
                             Empty allows all namespaces the operator may read.

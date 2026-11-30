@@ -653,6 +653,12 @@ type K8sToolScope struct {
 	// +kubebuilder:default={"get","list"}
 	// +optional
 	Verbs []K8sReadVerb `json:"verbs,omitempty"`
+
+	// Cluster optionally names a TargetCluster in the same namespace to inspect.
+	// Empty targets the local cluster where Faber runs.
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	Cluster string `json:"cluster,omitempty"`
 }
 
 // SandboxToolConfig configures optional Tier 1 ephemeral gvisor sandbox execution.
@@ -1098,6 +1104,17 @@ type MaintenancePolicySpec struct {
 	// Notifications configures outbound notification sinks for lifecycle alerts and Notify routes.
 	// +optional
 	Notifications []NotificationTarget `json:"notifications,omitempty"`
+
+	// Owners configures ownership-scoped user and group ACLs and approval controls
+	// for approving runs, triggering runs, or changing pause state on this policy.
+	// +optional
+	Owners *OwnerACLConfig `json:"owners,omitempty"`
+
+	// TargetClusterRefs references TargetCluster resources that this policy may inspect
+	// or correlate across alongside the local cluster.
+	// +kubebuilder:validation:MaxItems=10
+	// +optional
+	TargetClusterRefs []ObjectRef `json:"targetClusterRefs,omitempty"`
 }
 
 // MaintenancePolicyStatus defines the observed state of a MaintenancePolicy.

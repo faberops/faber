@@ -45,6 +45,7 @@ func TestAddToScheme(t *testing.T) {
 		"NotificationProfile",
 		"PolicyTemplate",
 		"RemediationRun",
+		"TargetCluster",
 		"ToolProfile",
 	} {
 		gvk := GroupVersion.WithKind(kind)
@@ -676,6 +677,65 @@ func TestCRDCELValidationRules(t *testing.T) {
 			}
 		}
 	}
+	// v1.6.0 TargetCluster CEL validation rules: mutually exclusive kubeconfigSecretRef/endpoint,
+	// endpoint.server scheme check, and required endpoint.bearerTokenSecretRef.
+	tcCRD := loadCRD("faberops.dev_targetclusters.yaml")
+	tcSpecSchema := tcCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+	tcSpecRules := tcSpecSchema.XValidations
+	if len(tcSpecRules) < 1 {
+		t.Fatalf("expected x-kubernetes-validations on TargetCluster.spec")
+	}
+	if evalRules(tcSpecRules, map[string]any{}) {
+		t.Errorf("expected TargetCluster.spec with neither kubeconfigSecretRef nor endpoint to fail CEL validation")
+	}
+	if evalRules(tcSpecRules, map[string]any{
+		"kubeconfigSecretRef": map[string]any{"name": "kc", "key": "kubeconfig"},
+		"endpoint": map[string]any{
+			"server":               "https://k8s-dr.example.com:6443",
+			"bearerTokenSecretRef": map[string]any{"name": "tok", "key": "token"},
+		},
+	}) {
+		t.Errorf("expected TargetCluster.spec with both kubeconfigSecretRef and endpoint to fail CEL validation")
+	}
+	if !evalRules(tcSpecRules, map[string]any{
+		"kubeconfigSecretRef": map[string]any{"name": "kc", "key": "kubeconfig"},
+	}) {
+		t.Errorf("expected TargetCluster.spec with kubeconfigSecretRef only to pass CEL validation")
+	}
+	if !evalRules(tcSpecRules, map[string]any{
+		"endpoint": map[string]any{
+			"server":               "https://k8s-dr.example.com:6443",
+			"bearerTokenSecretRef": map[string]any{"name": "tok", "key": "token"},
+		},
+	}) {
+		t.Errorf("expected TargetCluster.spec with endpoint only to pass CEL validation")
+	}
+
+	tcEndpointRules := tcSpecSchema.Properties["endpoint"].XValidations
+	if len(tcEndpointRules) < 2 {
+		t.Fatalf("expected >= 2 x-kubernetes-validations on TargetCluster.spec.endpoint, got %d", len(tcEndpointRules))
+	}
+	for _, validSrv := range []string{"https://k8s-dr.example.com:6443", "http://10.0.0.10:6443"} {
+		if !evalRules(tcEndpointRules, map[string]any{
+			"server":               validSrv,
+			"bearerTokenSecretRef": map[string]any{"name": "tok", "key": "token"},
+		}) {
+			t.Errorf("expected endpoint server %q with bearerTokenSecretRef to pass CEL validation", validSrv)
+		}
+	}
+	for _, badSrv := range []string{"ftp://k8s.example.com", "k8s.example.com:6443", "file:///etc/passwd", "ws://k8s.example.com"} {
+		if evalRules(tcEndpointRules, map[string]any{
+			"server":               badSrv,
+			"bearerTokenSecretRef": map[string]any{"name": "tok", "key": "token"},
+		}) {
+			t.Errorf("expected endpoint server %q to fail CEL validation", badSrv)
+		}
+	}
+	if evalRules(tcEndpointRules, map[string]any{
+		"server": "https://k8s-dr.example.com:6443",
+	}) {
+		t.Errorf("expected endpoint without bearerTokenSecretRef to fail CEL validation")
+	}
 }
 
 func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
@@ -687,6 +747,7 @@ func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
 		"faberops.dev_notificationprofiles.yaml",
 		"faberops.dev_policytemplates.yaml",
 		"faberops.dev_remediationruns.yaml",
+		"faberops.dev_targetclusters.yaml",
 		"faberops.dev_toolprofiles.yaml",
 	}
 
@@ -724,6 +785,7 @@ func TestCRDParityAcrossAllThreeLocations(t *testing.T) {
 		"faberops.dev_notificationprofiles.yaml",
 		"faberops.dev_policytemplates.yaml",
 		"faberops.dev_remediationruns.yaml",
+		"faberops.dev_targetclusters.yaml",
 		"faberops.dev_toolprofiles.yaml",
 	}
 	dirs := []string{
@@ -1343,8 +1405,8 @@ func TestConfigSamplesValidAgainstCRDSchemas(t *testing.T) {
 	t.Parallel()
 
 	validators := loadCompiledCRDValidators(t)
-	if len(validators) != 8 {
-		t.Fatalf("expected 8 compiled CRD validators, got %d", len(validators))
+	if len(validators) != 9 {
+		t.Fatalf("expected 9 compiled CRD validators, got %d", len(validators))
 	}
 
 	samplesDir := filepath.Join("..", "..", "config", "samples")
@@ -1999,5 +2061,378 @@ func TestToolProfileSandboxVariantAndEffectiveSandbox(t *testing.T) {
 	}
 	if _, err := ResolveTools([]*ToolProfile{badProf}, ToolsConfig{}); err == nil {
 		t.Fatal("expected ResolveTools to reject unknown sandbox.variant")
+	}
+}
+
+func TestTargetClusterAdmissionAndHelpers(t *testing.T) {
+	t.Parallel()
+
+	validators := loadCompiledCRDValidators(t)
+	tcValidator, ok := validators["TargetCluster"]
+	if !ok {
+		t.Fatal("TargetCluster CRD validator not found in config/crd/bases")
+	}
+
+	ctx := context.Background()
+	makeObj := func(spec map[string]any) map[string]any {
+		return map[string]any{
+			"apiVersion": GroupVersion.String(),
+			"kind":       "TargetCluster",
+			"metadata": map[string]any{
+				"name":      "eu-west-dr",
+				"namespace": "faber",
+			},
+			"spec": spec,
+		}
+	}
+
+	// Rejects neither auth method set.
+	if errs := tcValidator.validate(ctx, makeObj(map[string]any{
+		"defaultNamespace": "apps",
+	})); len(errs) == 0 {
+		t.Fatal("expected TargetCluster with neither kubeconfigSecretRef nor endpoint to be rejected")
+	}
+
+	// Rejects both auth methods set simultaneously.
+	if errs := tcValidator.validate(ctx, makeObj(map[string]any{
+		"kubeconfigSecretRef": map[string]any{"name": "kc-secret", "key": "kubeconfig"},
+		"endpoint": map[string]any{
+			"server":               "https://dr.example.com:6443",
+			"bearerTokenSecretRef": map[string]any{"name": "tok-secret", "key": "token"},
+		},
+	})); len(errs) == 0 {
+		t.Fatal("expected TargetCluster with both kubeconfigSecretRef and endpoint to be rejected")
+	}
+
+	// Rejects non-http/https server URL.
+	if errs := tcValidator.validate(ctx, makeObj(map[string]any{
+		"endpoint": map[string]any{
+			"server":               "grpc://dr.example.com:6443",
+			"bearerTokenSecretRef": map[string]any{"name": "tok-secret", "key": "token"},
+		},
+	})); len(errs) == 0 {
+		t.Fatal("expected TargetCluster with non-http/https server to be rejected")
+	}
+
+	// Rejects endpoint missing bearerTokenSecretRef.
+	if errs := tcValidator.validate(ctx, makeObj(map[string]any{
+		"endpoint": map[string]any{
+			"server": "https://dr.example.com:6443",
+		},
+	})); len(errs) == 0 {
+		t.Fatal("expected TargetCluster with endpoint missing bearerTokenSecretRef to be rejected")
+	}
+
+	// Accepts valid kubeconfigSecretRef.
+	if errs := tcValidator.validate(ctx, makeObj(map[string]any{
+		"kubeconfigSecretRef": map[string]any{"name": "kc-secret", "key": "kubeconfig"},
+		"defaultNamespace":    "apps",
+		"allowedNamespaces":   []any{"apps", "observability"},
+		"labels":              map[string]any{"region": "eu-west", "tier": "dr"},
+	})); len(errs) > 0 {
+		t.Fatalf("expected valid kubeconfigSecretRef TargetCluster to pass, got %v", errs)
+	}
+
+	// Accepts valid endpoint with CA secret and explicit readOnly=false.
+	if errs := tcValidator.validate(ctx, makeObj(map[string]any{
+		"endpoint": map[string]any{
+			"server":                "https://dr.example.com:6443",
+			"caSecretRef":           map[string]any{"name": "dr-ca", "key": "ca.crt"},
+			"bearerTokenSecretRef":  map[string]any{"name": "dr-token", "key": "token"},
+			"insecureSkipTLSVerify": false,
+		},
+		"readOnly": false,
+	})); len(errs) > 0 {
+		t.Fatalf("expected valid endpoint TargetCluster to pass, got %v", errs)
+	}
+
+	// EffectiveReadOnly defaults to true when nil and honors explicit true/false.
+	var defaultSpec TargetClusterSpec
+	if !defaultSpec.EffectiveReadOnly() {
+		t.Fatal("expected nil ReadOnly to default to true")
+	}
+	if defaultSpec.EffectiveKubeconfigKey() != DefaultKubeconfigSecretKey {
+		t.Fatalf("expected default kubeconfig key %q, got %q", DefaultKubeconfigSecretKey, defaultSpec.EffectiveKubeconfigKey())
+	}
+	f := false
+	rwSpec := TargetClusterSpec{
+		ReadOnly:            &f,
+		KubeconfigSecretRef: &SecretKeyRef{Name: "kc", Key: " custom.yaml "},
+	}
+	if rwSpec.EffectiveReadOnly() {
+		t.Fatal("expected explicit ReadOnly=false to return false")
+	}
+	if rwSpec.EffectiveKubeconfigKey() != "custom.yaml" {
+		t.Fatalf("expected trimmed kubeconfig key custom.yaml, got %q", rwSpec.EffectiveKubeconfigKey())
+	}
+
+	// DeepCopy independence on TargetCluster.
+	orig := &TargetCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "dr", Namespace: "faber"},
+		Spec: TargetClusterSpec{
+			AllowedNamespaces: []string{"apps"},
+			Labels:            map[string]string{"env": "prod"},
+			Endpoint: &TargetClusterEndpoint{
+				Server:               "https://dr.example.com:6443",
+				BearerTokenSecretRef: &SecretKeyRef{Name: "tok", Key: "token"},
+			},
+		},
+	}
+	cp := orig.DeepCopy()
+	cp.Spec.AllowedNamespaces[0] = "mutated"
+	cp.Spec.Labels["env"] = "dev"
+	cp.Spec.Endpoint.BearerTokenSecretRef.Name = "mutated"
+	if orig.Spec.AllowedNamespaces[0] != "apps" || orig.Spec.Labels["env"] != "prod" || orig.Spec.Endpoint.BearerTokenSecretRef.Name != "tok" {
+		t.Fatal("TargetCluster.DeepCopy did not isolate nested fields")
+	}
+}
+
+func TestOwnerACLResolutionAndMultiApprovalStatus(t *testing.T) {
+	t.Parallel()
+
+	// 1. All nil -> unconfigured, default MinApprovals=1, allows any actor.
+	empty := ResolveOwnerACL(nil, nil, nil)
+	if empty.Configured || empty.HasSubjects() || empty.MinApprovals != 1 || empty.RequireDistinctApprover {
+		t.Fatalf("unexpected empty ResolveOwnerACL result: %+v", empty)
+	}
+	if !empty.Allows("anyone", nil) {
+		t.Fatal("expected unconfigured ACL to allow any actor")
+	}
+
+	tmpl := &PolicyTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "org-base", Namespace: "faber"},
+		Spec: PolicyTemplateSpec{
+			Owners: &OwnerACLConfig{
+				Users:        []string{"alice@example.com"},
+				Groups:       []string{"platform-sre"},
+				MinApprovals: 2,
+			},
+		},
+	}
+	polExtend := &MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "payments", Namespace: "faber"},
+		Spec: MaintenancePolicySpec{
+			Owners: &OwnerACLConfig{
+				Users:  []string{" bob@example.com ", "alice@example.com"},
+				Groups: []string{"payments-owners"},
+			},
+		},
+	}
+
+	// 2. Policy extends template users/groups and inherits template MinApprovals when omitted.
+	merged := ResolveOwnerACL(polExtend, tmpl, nil)
+	if !merged.Configured || merged.MinApprovals != 2 || merged.RequireDistinctApprover {
+		t.Fatalf("expected inherited MinApprovals=2 without RequireDistinctApprover, got %+v", merged)
+	}
+	if !slices.Equal(merged.Users, []string{"alice@example.com", "bob@example.com"}) {
+		t.Fatalf("unexpected merged Users: %v", merged.Users)
+	}
+	if !slices.Equal(merged.Groups, []string{"platform-sre", "payments-owners"}) {
+		t.Fatalf("unexpected merged Groups: %v", merged.Groups)
+	}
+	if !merged.Allows("bob@example.com", nil) || !merged.Allows("charlie", []string{"platform-sre"}) {
+		t.Fatal("expected merged ACL to allow matching user and group")
+	}
+	if merged.Allows("outsider@example.com", []string{"guests"}) {
+		t.Fatal("expected merged ACL to reject unauthorized actor")
+	}
+
+	// 3. Policy explicitly overrides template MinApprovals and enables RequireDistinctApprover.
+	polOverride := &MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "payments-strict", Namespace: "faber"},
+		Spec: MaintenancePolicySpec{
+			Owners: &OwnerACLConfig{
+				Users:                   []string{"bob@example.com"},
+				RequireDistinctApprover: true,
+				MinApprovals:            3,
+			},
+		},
+	}
+	overridden := ResolveOwnerACL(polOverride, tmpl, nil)
+	if overridden.MinApprovals != 3 || !overridden.RequireDistinctApprover {
+		t.Fatalf("expected policy override MinApprovals=3 and RequireDistinctApprover=true, got %+v", overridden)
+	}
+
+	// 4. ActionProfile without users/groups inherits policy/template subjects while tightening approval controls.
+	apControlsOnly := &ActionProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "two-person", Namespace: "faber"},
+		Spec: ActionProfileSpec{
+			Approvers: &OwnerACLConfig{
+				RequireDistinctApprover: true,
+				MinApprovals:            2,
+			},
+		},
+	}
+	withControls := ResolveOwnerACL(polExtend, tmpl, apControlsOnly)
+	if !slices.Equal(withControls.Users, []string{"alice@example.com", "bob@example.com"}) ||
+		!slices.Equal(withControls.Groups, []string{"platform-sre", "payments-owners"}) {
+		t.Fatalf("expected ActionProfile without subjects to inherit policy/template subjects, got %+v", withControls)
+	}
+	if !withControls.RequireDistinctApprover || withControls.MinApprovals != 2 {
+		t.Fatalf("expected ActionProfile controls applied, got %+v", withControls)
+	}
+
+	// 5. ActionProfile with explicit subjects scopes approvers and never weakens stricter policy MinApprovals.
+	apScoped := &ActionProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-k8s", Namespace: "faber"},
+		Spec: ActionProfileSpec{
+			Approvers: &OwnerACLConfig{
+				Groups:       []string{"prod-approvers"},
+				MinApprovals: 2,
+			},
+		},
+	}
+	scoped := ResolveOwnerACL(polOverride, tmpl, apScoped)
+	if len(scoped.Users) != 0 || !slices.Equal(scoped.Groups, []string{"prod-approvers"}) {
+		t.Fatalf("expected explicit ActionProfile approvers to scope subjects, got %+v", scoped)
+	}
+	if scoped.Allows("bob@example.com", []string{"payments-owners"}) {
+		t.Fatal("expected policy-only owner to be denied when ActionProfile restricts approvers")
+	}
+	if !scoped.Allows("dave@example.com", []string{"prod-approvers"}) {
+		t.Fatal("expected ActionProfile approver group member to be allowed")
+	}
+	if scoped.MinApprovals != 3 || !scoped.RequireDistinctApprover {
+		t.Fatalf("expected stricter policy MinApprovals=3 and RequireDistinctApprover=true preserved, got %+v", scoped)
+	}
+
+	// 6. ResolveActionProfile merges Approvers across ActionProfiles.
+	resolvedAP, err := ResolveActionProfile([]*ActionProfile{apControlsOnly, apScoped}, polExtend, nil)
+	if err != nil {
+		t.Fatalf("ResolveActionProfile failed: %v", err)
+	}
+	if resolvedAP.Approvers == nil || !resolvedAP.Approvers.RequireDistinctApprover || resolvedAP.Approvers.MinApprovals != 2 || !slices.Equal(resolvedAP.Approvers.Groups, []string{"prod-approvers"}) {
+		t.Fatalf("unexpected ResolvedActionProfile.Approvers: %+v", resolvedAP.Approvers)
+	}
+
+	// 7. CRD OpenAPI validation on OwnerACLConfig bounds (minApprovals 1..5).
+	validators := loadCompiledCRDValidators(t)
+	apVal := validators["ActionProfile"]
+	if errs := apVal.validate(context.Background(), map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "ActionProfile",
+		"metadata":   map[string]any{"name": "bad-ap", "namespace": "faber"},
+		"spec": map[string]any{
+			"approvers": map[string]any{"minApprovals": int64(6)},
+		},
+	}); len(errs) == 0 {
+		t.Fatal("expected ActionProfile approvers.minApprovals=6 to be rejected by CRD schema")
+	}
+	if errs := apVal.validate(context.Background(), map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "ActionProfile",
+		"metadata":   map[string]any{"name": "ok-ap", "namespace": "faber"},
+		"spec": map[string]any{
+			"approvers": map[string]any{
+				"users":                   []any{"alice@example.com"},
+				"groups":                  []any{"prod-approvers"},
+				"requireDistinctApprover": true,
+				"minApprovals":            int64(2),
+			},
+		},
+	}); len(errs) > 0 {
+		t.Fatalf("expected valid ActionProfile with approvers to pass, got %v", errs)
+	}
+
+	// 8. Multi-approval ApprovalStatus fits within 64 KiB etcd budget and DeepCopy isolates records.
+	now := metav1.Now()
+	status := &RemediationRunStatus{
+		Phase: RunPhaseWaitingApproval,
+		Approval: &ApprovalStatus{
+			Required:          true,
+			State:             ApprovalStatePending,
+			RequiredApprovals: 2,
+			Approvals: []ApprovalRecord{
+				{Actor: "alice@example.com", DecidedAt: &now, Comment: "verified diff"},
+			},
+		},
+	}
+	if err := ValidateStatusSize(status); err != nil {
+		t.Fatalf("expected multi-approval status within 64 KiB budget, got %v", err)
+	}
+	statusCopy := status.DeepCopy()
+	statusCopy.Approval.Approvals[0].Actor = "mutated"
+	if status.Approval.Approvals[0].Actor != "alice@example.com" {
+		t.Fatal("DeepCopy did not isolate ApprovalStatus.Approvals")
+	}
+}
+
+func TestEffectiveTargetClustersAndClusterScopedK8sTools(t *testing.T) {
+	t.Parallel()
+
+	tp1 := &ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "mesh-read", Namespace: "faber"},
+		Spec: ToolProfileSpec{
+			TargetClusterRefs: []ObjectRef{
+				{Name: "eu-west-dr"},
+				{Name: "us-east-prod", Namespace: "platform"},
+				{Name: "   "},
+			},
+			Kubernetes: []K8sToolScope{
+				{APIGroups: []string{""}, Resources: []string{"pods"}, Namespaces: []string{"apps"}},
+				{APIGroups: []string{""}, Resources: []string{"pods"}, Namespaces: []string{"apps"}, Cluster: "eu-west-dr"},
+			},
+		},
+	}
+	tp2 := &ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "extra-read", Namespace: "faber"},
+		Spec: ToolProfileSpec{
+			TargetClusterRefs: []ObjectRef{
+				{Name: "eu-west-dr", Namespace: "faber"}, // duplicate of omitted-ns ref in faber
+				{Name: "eu-west-dr", Namespace: "other"}, // distinct namespace
+			},
+			Kubernetes: []K8sToolScope{
+				{APIGroups: []string{""}, Resources: []string{"pods"}, Namespaces: []string{"apps"}, Cluster: "eu-west-dr"}, // duplicate
+			},
+		},
+	}
+	pol := &MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "mesh-policy", Namespace: "faber"},
+		Spec: MaintenancePolicySpec{
+			TargetClusterRefs: []ObjectRef{
+				{Name: "us-east-prod", Namespace: "platform"}, // duplicate
+				{Name: "ap-south-edge"},
+			},
+		},
+	}
+
+	got := EffectiveTargetClusters(pol, []*ToolProfile{nil, tp1, tp2})
+	want := []ObjectRef{
+		{Name: "eu-west-dr"},
+		{Name: "us-east-prod", Namespace: "platform"},
+		{Name: "eu-west-dr", Namespace: "other"},
+		{Name: "ap-south-edge"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("EffectiveTargetClusters() = %+v, want %+v", got, want)
+	}
+
+	// Nil inputs return nil cleanly.
+	if gotNil := EffectiveTargetClusters(nil, nil); gotNil != nil {
+		t.Fatalf("expected nil from EffectiveTargetClusters(nil, nil), got %+v", gotNil)
+	}
+
+	// ResolveTools keeps local and remote cluster scopes distinct while deduplicating identical remote scopes.
+	resolved, err := ResolveTools([]*ToolProfile{tp1, tp2}, ToolsConfig{
+		Kubernetes: []K8sToolScope{
+			{APIGroups: []string{""}, Resources: []string{"pods"}, Namespaces: []string{"apps"}, Cluster: "ap-south-edge"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveTools failed: %v", err)
+	}
+	if len(resolved.Kubernetes) != 3 {
+		t.Fatalf("expected 3 distinct cluster-scoped K8sToolScopes (local, eu-west-dr, ap-south-edge), got %d: %+v", len(resolved.Kubernetes), resolved.Kubernetes)
+	}
+	if resolved.Kubernetes[0].Cluster != "" || resolved.Kubernetes[1].Cluster != "eu-west-dr" || resolved.Kubernetes[2].Cluster != "ap-south-edge" {
+		t.Fatalf("unexpected scope cluster ordering: %+v", resolved.Kubernetes)
+	}
+	wantProfileRefs := []ObjectRef{
+		{Name: "eu-west-dr"},
+		{Name: "us-east-prod", Namespace: "platform"},
+		{Name: "eu-west-dr", Namespace: "other"},
+	}
+	if !slices.Equal(resolved.TargetClusterRefs, wantProfileRefs) {
+		t.Fatalf("ResolvedTools.TargetClusterRefs = %+v, want %+v", resolved.TargetClusterRefs, wantProfileRefs)
 	}
 }

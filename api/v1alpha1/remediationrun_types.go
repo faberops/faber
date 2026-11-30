@@ -141,6 +141,23 @@ const (
 	ApprovalStateExpired ApprovalState = "Expired"
 )
 
+// ApprovalRecord captures one verified individual approval decision in a multi-approval workflow.
+type ApprovalRecord struct {
+	// Actor identifies the verified user who submitted this approval.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Actor string `json:"actor"`
+
+	// DecidedAt records when this approval was recorded.
+	// +optional
+	DecidedAt *metav1.Time `json:"decidedAt,omitempty"`
+
+	// Comment holds an optional short review note attached to this approval.
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	Comment string `json:"comment,omitempty"`
+}
+
 // ApprovalStatus summarizes human-in-the-loop approval metadata on RemediationRunStatus.
 type ApprovalStatus struct {
 	// Required reports whether human approval was required for this run.
@@ -167,6 +184,18 @@ type ApprovalStatus struct {
 	// ExpiresAt records when a pending approval automatically expires.
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+
+	// RequiredApprovals is the total number of distinct verified approvals required
+	// before this run transitions out of WaitingApproval.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=5
+	// +optional
+	RequiredApprovals int32 `json:"requiredApprovals,omitempty"`
+
+	// Approvals records individual verified approvals collected so far for multi-approval runs.
+	// +kubebuilder:validation:MaxItems=10
+	// +optional
+	Approvals []ApprovalRecord `json:"approvals,omitempty"`
 }
 
 // PullRequestState represents the lifecycle state of a pull request created by a run.

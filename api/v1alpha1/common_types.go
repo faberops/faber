@@ -79,6 +79,44 @@ type ProtectedPodSelector struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// OwnerACLConfig defines ownership-scoped user and group authorization rules
+// and multi-approval controls for approving runs, triggering runs, or changing pause state.
+type OwnerACLConfig struct {
+	// Users lists authorized user identities matched against verified username or email.
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +optional
+	Users []string `json:"users,omitempty"`
+
+	// Groups lists authorized group or team identities matched against verified groups.
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +optional
+	Groups []string `json:"groups,omitempty"`
+
+	// RequireDistinctApprover requires the user approving a run to differ from the user
+	// who triggered it.
+	// +optional
+	RequireDistinctApprover bool `json:"requireDistinctApprover,omitempty"`
+
+	// MinApprovals sets the minimum number of distinct verified approvals required before
+	// executing a mutating action (1 to 5). Defaults to 1 at runtime when omitted.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=5
+	// +optional
+	MinApprovals int32 `json:"minApprovals,omitempty"`
+}
+
+// EffectiveMinApprovals returns MinApprovals when positive, otherwise 1.
+func (c OwnerACLConfig) EffectiveMinApprovals() int32 {
+	if c.MinApprovals <= 0 {
+		return 1
+	}
+	return c.MinApprovals
+}
+
 // ValidatorProfile selects a built-in deterministic offline validation preset
 // executed inside Tier 1 gVisor sandboxes.
 // +kubebuilder:validation:Enum=kubeconform;helm-template;kustomize-build;kyverno;conftest;opentofu

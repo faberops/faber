@@ -29,13 +29,14 @@ type ResolvedModel struct {
 // Sandbox variant, CodeMode, OCI, and HTTPFetch configurations after merging
 // repository defaults, policy profileRefs and inline tools.
 type ResolvedTools struct {
-	ProfileNames []string              `json:"profileNames,omitempty"`
-	MCP          []MCPServerConfig     `json:"mcp,omitempty"`
-	Kubernetes   []K8sToolScope        `json:"kubernetes,omitempty"`
-	Sandbox      *SandboxVariantConfig `json:"sandbox,omitempty"`
-	CodeMode     *CodeModeToolConfig   `json:"codeMode,omitempty"`
-	OCI          *OCIToolConfig        `json:"oci,omitempty"`
-	HTTPFetch    *HTTPFetchToolConfig  `json:"httpFetch,omitempty"`
+	ProfileNames      []string              `json:"profileNames,omitempty"`
+	MCP               []MCPServerConfig     `json:"mcp,omitempty"`
+	Kubernetes        []K8sToolScope        `json:"kubernetes,omitempty"`
+	TargetClusterRefs []ObjectRef           `json:"targetClusterRefs,omitempty"`
+	Sandbox           *SandboxVariantConfig `json:"sandbox,omitempty"`
+	CodeMode          *CodeModeToolConfig   `json:"codeMode,omitempty"`
+	OCI               *OCIToolConfig        `json:"oci,omitempty"`
+	HTTPFetch         *HTTPFetchToolConfig  `json:"httpFetch,omitempty"`
 }
 
 // ResolvedSandbox holds the effective sandbox template reference and variant resolved
@@ -67,6 +68,40 @@ type ResolvedActionProfile struct {
 	Webhook      *WebhookActionConfig     `json:"webhook,omitempty"`
 	K8sAction    *K8sActionConfig         `json:"k8sAction,omitempty"`
 	PostCheck    *PostCheckConfig         `json:"postCheck,omitempty"`
+	Approvers    *OwnerACLConfig          `json:"approvers,omitempty"`
+}
+
+// ResolvedOwnerACL holds the effective merged ownership-scoped ACL and multi-approval
+// rules across PolicyTemplate.spec.owners, MaintenancePolicy.spec.owners, and
+// ActionProfile.spec.approvers.
+type ResolvedOwnerACL struct {
+	Configured              bool     `json:"configured,omitempty"`
+	Users                   []string `json:"users,omitempty"`
+	Groups                  []string `json:"groups,omitempty"`
+	RequireDistinctApprover bool     `json:"requireDistinctApprover,omitempty"`
+	MinApprovals            int32    `json:"minApprovals"`
+}
+
+// HasSubjects reports whether this ACL restricts actions to specific users or groups.
+func (r ResolvedOwnerACL) HasSubjects() bool {
+	return len(r.Users) > 0 || len(r.Groups) > 0
+}
+
+// Allows reports whether a verified actor with the given username and groups satisfies
+// this ACL's subject restrictions. When no users or groups are configured, Allows returns true.
+func (r ResolvedOwnerACL) Allows(user string, groups []string) bool {
+	if !r.HasSubjects() {
+		return true
+	}
+	if u := strings.TrimSpace(user); u != "" && slices.Contains(r.Users, u) {
+		return true
+	}
+	for _, g := range groups {
+		if norm := strings.TrimSpace(g); norm != "" && slices.Contains(r.Groups, norm) {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolvedNotifications holds the effective composed outbound notification
@@ -350,7 +385,8 @@ func k8sToolScopeDedupeKey(sc K8sToolScope) string {
 		verbs = slices.Compact(verbs)
 	}
 
-	return strings.Join(groups, "\x1f") + "\x1e" +
+	return strings.TrimSpace(sc.Cluster) + "\x1e" +
+		strings.Join(groups, "\x1f") + "\x1e" +
 		strings.Join(resources, "\x1f") + "\x1e" +
 		strings.Join(namespaces, "\x1f") + "\x1e" +
 		strings.Join(verbs, "\x1f")
@@ -580,6 +616,8 @@ func ResolveTools(profiles []*ToolProfile, inline ToolsConfig) (ResolvedTools, e
 	if err := mergeHTTPFetchToolConfig(&res.HTTPFetch, "policy tools", inline.HTTPFetch); err != nil {
 		return ResolvedTools{}, err
 	}
+
+	res.TargetClusterRefs = EffectiveTargetClusters(nil, profiles)
 
 	return res, nil
 }
@@ -1067,6 +1105,7 @@ func ResolveActionProfile(profiles []*ActionProfile, policy *MaintenancePolicy, 
 		mergeWebhookActionConfig(&res.Webhook, prof.Spec.Webhook)
 		mergeK8sActionConfig(&res.K8sAction, prof.Spec.K8sAction)
 		mergePostCheckConfig(&res.PostCheck, prof.Spec.PostCheck)
+		mergeOwnerACLConfig(&res.Approvers, prof.Spec.Approvers)
 	}
 
 	if policy != nil {
@@ -1312,4 +1351,165 @@ func ResolveCorrelation(tmpl *PolicyTemplate, policy *MaintenancePolicy) (Resolv
 		res.MaxGroupSize = merged.MaxGroupSize
 	}
 	return res, nil
+}
+
+func mergeOwnerACLConfig(dst **OwnerACLConfig, src *OwnerACLConfig) {
+	if src == nil {
+		return
+	}
+	users := appendUniqueTrimmedStrings(nil, src.Users)
+	groups := appendUniqueTrimmedStrings(nil, src.Groups)
+	if len(users) == 0 && len(groups) == 0 && !src.RequireDistinctApprover && src.MinApprovals <= 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = &OwnerACLConfig{
+			Users:                   users,
+			Groups:                  groups,
+			RequireDistinctApprover: src.RequireDistinctApprover,
+			MinApprovals:            src.MinApprovals,
+		}
+		return
+	}
+	cur := *dst
+	cur.Users = appendUniqueTrimmedStrings(cur.Users, users)
+	cur.Groups = appendUniqueTrimmedStrings(cur.Groups, groups)
+	if src.RequireDistinctApprover {
+		cur.RequireDistinctApprover = true
+	}
+	if src.MinApprovals > cur.MinApprovals {
+		cur.MinApprovals = src.MinApprovals
+	}
+}
+
+// EffectiveTargetClusters combines and deduplicates TargetCluster references from
+// ordered ToolProfiles and MaintenancePolicy.spec.targetClusterRefs, preserving
+// first-seen order. Empty names are skipped. Matching references whose omitted
+// namespace resolves to the same owning namespace are deduplicated while preserving
+// explicit namespaces on returned ObjectRefs.
+func EffectiveTargetClusters(policy *MaintenancePolicy, profiles []*ToolProfile) []ObjectRef {
+	var policyNS string
+	if policy != nil {
+		policyNS = strings.TrimSpace(policy.Namespace)
+	}
+
+	seen := make(map[string]struct{})
+	var out []ObjectRef
+
+	addRefs := func(defaultNS string, refs []ObjectRef) {
+		for _, ref := range refs {
+			name := strings.TrimSpace(ref.Name)
+			if name == "" {
+				continue
+			}
+			ns := strings.TrimSpace(ref.Namespace)
+			effNS := ns
+			if effNS == "" {
+				effNS = defaultNS
+			}
+			key := effNS + "/" + name
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, ObjectRef{
+				Name:      name,
+				Namespace: ns,
+			})
+		}
+	}
+
+	for _, prof := range profiles {
+		if prof == nil {
+			continue
+		}
+		ownerNS := strings.TrimSpace(prof.Namespace)
+		if ownerNS == "" {
+			ownerNS = policyNS
+		}
+		addRefs(ownerNS, prof.Spec.TargetClusterRefs)
+	}
+
+	if policy != nil {
+		addRefs(policyNS, policy.Spec.TargetClusterRefs)
+	}
+
+	return out
+}
+
+// ResolveOwnerACL resolves the effective ownership-scoped ACL and multi-approval rules
+// across PolicyTemplate.spec.owners, MaintenancePolicy.spec.owners, and
+// ActionProfile.spec.approvers:
+//  1. PolicyTemplate.spec.owners supplies base users, groups, distinct-approver flag, and minApprovals.
+//  2. MaintenancePolicy.spec.owners extends users/groups (union), monotonically enables
+//     requireDistinctApprover, and overrides minApprovals when explicitly set (> 0).
+//  3. ActionProfile.spec.approvers, when present, scopes users/groups to its explicit
+//     approver lists (inheriting template/policy subjects when neither users nor groups
+//     are set on the ActionProfile), monotonically enables requireDistinctApprover, and
+//     enforces the stricter minApprovals threshold (max).
+//
+// When no layer sets minApprovals, MinApprovals defaults to 1.
+func ResolveOwnerACL(policy *MaintenancePolicy, tmpl *PolicyTemplate, actionProfile *ActionProfile) ResolvedOwnerACL {
+	res := ResolvedOwnerACL{
+		MinApprovals: 1,
+	}
+	var rawMin int32
+	var configured bool
+
+	if tmpl != nil && tmpl.Spec.Owners != nil {
+		src := tmpl.Spec.Owners
+		res.Users = appendUniqueTrimmedStrings(res.Users, src.Users)
+		res.Groups = appendUniqueTrimmedStrings(res.Groups, src.Groups)
+		if src.RequireDistinctApprover {
+			res.RequireDistinctApprover = true
+		}
+		if src.MinApprovals > 0 {
+			rawMin = src.MinApprovals
+		}
+		if len(res.Users) > 0 || len(res.Groups) > 0 || src.RequireDistinctApprover || src.MinApprovals > 0 {
+			configured = true
+		}
+	}
+
+	if policy != nil && policy.Spec.Owners != nil {
+		src := policy.Spec.Owners
+		res.Users = appendUniqueTrimmedStrings(res.Users, src.Users)
+		res.Groups = appendUniqueTrimmedStrings(res.Groups, src.Groups)
+		if src.RequireDistinctApprover {
+			res.RequireDistinctApprover = true
+		}
+		if src.MinApprovals > 0 {
+			rawMin = src.MinApprovals
+		}
+		if len(res.Users) > 0 || len(res.Groups) > 0 || src.RequireDistinctApprover || src.MinApprovals > 0 {
+			configured = true
+		}
+	}
+
+	if actionProfile != nil && actionProfile.Spec.Approvers != nil {
+		src := actionProfile.Spec.Approvers
+		apUsers := appendUniqueTrimmedStrings(nil, src.Users)
+		apGroups := appendUniqueTrimmedStrings(nil, src.Groups)
+		if len(apUsers) > 0 || len(apGroups) > 0 {
+			res.Users = apUsers
+			res.Groups = apGroups
+			configured = true
+		}
+		if src.RequireDistinctApprover {
+			res.RequireDistinctApprover = true
+			configured = true
+		}
+		if src.MinApprovals > 0 {
+			if src.MinApprovals > rawMin {
+				rawMin = src.MinApprovals
+			}
+			configured = true
+		}
+	}
+
+	if rawMin > 0 {
+		res.MinApprovals = rawMin
+	}
+	res.Configured = configured
+	return res
 }

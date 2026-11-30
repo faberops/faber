@@ -15,6 +15,7 @@ This reference is generated directly from the Kubernetes CustomResourceDefinitio
 | [`NotificationProfile`](#notificationprofile) | `faberops.dev/v1alpha1` | `Namespaced` | `fnp` | `notificationprofiles` |
 | [`PolicyTemplate`](#policytemplate) | `faberops.dev/v1alpha1` | `Namespaced` | `fpt` | `policytemplates` |
 | [`RemediationRun`](#remediationrun) | `faberops.dev/v1alpha1` | `Namespaced` | `remrun`, `rr` | `remediationruns` |
+| [`TargetCluster`](#targetcluster) | `faberops.dev/v1alpha1` | `Namespaced` | `ftc`, `tcluster` | `targetclusters` |
 | [`ToolProfile`](#toolprofile) | `faberops.dev/v1alpha1` | `Namespaced` | `tprofile`, `tprof` | `toolprofiles` |
 
 ## ActionProfile
@@ -52,6 +53,11 @@ ActionProfileSpec defines reusable output action targets, trust gradient setting
 
 | Field | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `spec.approvers` | `object` | no | - | - | Approvers configures ownership-scoped user and group ACLs and multi-approval controls required to approve WaitingApproval runs using this ActionProfile. |
+| `spec.approvers.groups` | `[]string` | no | - | maxItems: `50` | Groups lists authorized group or team identities matched against verified groups. |
+| `spec.approvers.minApprovals` | `integer (int32)` | no | - | min: `1`, max: `5` | MinApprovals sets the minimum number of distinct verified approvals required before executing a mutating action (1 to 5). Defaults to 1 at runtime when omitted. |
+| `spec.approvers.requireDistinctApprover` | `boolean` | no | - | - | RequireDistinctApprover requires the user approving a run to differ from the user who triggered it. |
+| `spec.approvers.users` | `[]string` | no | - | maxItems: `50` | Users lists authorized user identities matched against verified username or email. |
 | `spec.changeFreeze` | `object` | no | - | - | ChangeFreeze configures recurring time windows that downgrade or block autonomous actions. |
 | `spec.changeFreeze.windows` | `[]object` | no | - | maxItems: `32` | Windows lists recurring change freeze windows evaluated in order. |
 | `spec.changeFreeze.windows[].daysOfWeek` | `[]string` | no | - | maxItems: `7` | DaysOfWeek lists days when this window applies (for example Mon, Tue, Sat, Sun). Empty matches every day. |
@@ -354,6 +360,11 @@ MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 | `spec.notifications[].type` | `string` | yes | - | enum: `"webhook"`, `"matrix"`, `"slack"`, `"discord"`, `"apprise"` | Type selects the sink implementation (webhook, matrix, slack, discord or apprise). |
 | `spec.notifications[].url` | `string` | no | - | - | URL is the target webhook URL or Matrix homeserver base URL. |
 | `spec.outputSchema` | `any (raw JSON)` | no | - | - | OutputSchema is an optional OpenAPI v3 JSON Schema enforced on completion. |
+| `spec.owners` | `object` | no | - | - | Owners configures ownership-scoped user and group ACLs and approval controls for approving runs, triggering runs, or changing pause state on this policy. |
+| `spec.owners.groups` | `[]string` | no | - | maxItems: `50` | Groups lists authorized group or team identities matched against verified groups. |
+| `spec.owners.minApprovals` | `integer (int32)` | no | - | min: `1`, max: `5` | MinApprovals sets the minimum number of distinct verified approvals required before executing a mutating action (1 to 5). Defaults to 1 at runtime when omitted. |
+| `spec.owners.requireDistinctApprover` | `boolean` | no | - | - | RequireDistinctApprover requires the user approving a run to differ from the user who triggered it. |
+| `spec.owners.users` | `[]string` | no | - | maxItems: `50` | Users lists authorized user identities matched against verified username or email. |
 | `spec.policy` | `object` | no | - | - | Policy configures deduplication, settle window, cooldown and concurrency limits. |
 | `spec.policy.approvalTimeout` | `string` | no | - | - | ApprovalTimeout bounds how long a WaitingApproval run waits for a human decision before expiring automatically. Defaults to 24h when omitted. |
 | `spec.policy.circuitOpenCooldown` | `string` | no | `"6h"` | - | CircuitOpenCooldown bounds how long a per-policy circuit breaker stays open before automatically resetting. Defaults to 6h when omitted. |
@@ -411,6 +422,9 @@ MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 | `spec.shadowMode` | `boolean` | no | - | - | ShadowMode forces non-mutating Observe execution and captures proposed plans in status.shadowPlan. |
 | `spec.suspended` | `boolean` | no | - | - | Suspended pauses automatic triggers for this policy while keeping manual runs possible. |
 | `spec.systemPrompt` | `string` | no | - | - | SystemPrompt provides concise task instructions appended after the cached repository standards. Optional when spec.preset is set. |
+| `spec.targetClusterRefs` | `[]object` | no | - | maxItems: `10` | TargetClusterRefs references TargetCluster resources that this policy may inspect or correlate across alongside the local cluster. |
+| `spec.targetClusterRefs[].name` | `string` | yes | - | minLength: `1` | Name of the referenced object. |
+| `spec.targetClusterRefs[].namespace` | `string` | no | - | - | Namespace of the referenced object. Defaults to the referrer's namespace when omitted. |
 | `spec.templateRef` | `object` | no | - | - | TemplateRef references a same-namespace PolicyTemplate whose defaults (including any compiled-in preset on that template) are merged beneath any explicit fields set on this spec. Cannot be combined with preset. |
 | `spec.templateRef.name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
 | `spec.tools` | `object` | no | - | - | Tools configures MCP servers, scoped read-only Kubernetes tools and optional sandbox execution. |
@@ -429,6 +443,7 @@ MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 | `spec.tools.httpFetch.timeout` | `string` | no | - | - | Timeout bounds wall-clock duration per HTTP fetch request. |
 | `spec.tools.kubernetes` | `[]object` | no | - | - | Kubernetes configures scoped read-only cluster inspection tools. |
 | `spec.tools.kubernetes[].apiGroups` | `[]string` | yes | - | - | APIGroups lists allowed API groups ("" for core). |
+| `spec.tools.kubernetes[].cluster` | `string` | no | - | maxLength: `63` | Cluster optionally names a TargetCluster in the same namespace to inspect. Empty targets the local cluster where Faber runs. |
 | `spec.tools.kubernetes[].namespaces` | `[]string` | no | - | - | Namespaces scopes reads to specific namespaces. Empty allows all namespaces the operator may read. |
 | `spec.tools.kubernetes[].resources` | `[]string` | yes | - | minItems: `1` | Resources lists allowed resource plural names (for example pods, deployments). |
 | `spec.tools.kubernetes[].verbs` | `[]string` | no | `["get","list"]` | item enum: `"get"`, `"list"`, `"watch"` | Verbs restricts Kubernetes access strictly to read-only verbs (get, list, watch). |
@@ -755,6 +770,11 @@ PolicyTemplateSpec defines a reusable organizational MaintenancePolicy template 
 | `spec.notifications[].type` | `string` | yes | - | enum: `"webhook"`, `"matrix"`, `"slack"`, `"discord"`, `"apprise"` | Type selects the sink implementation (webhook, matrix, slack, discord or apprise). |
 | `spec.notifications[].url` | `string` | no | - | - | URL is the target webhook URL or Matrix homeserver base URL. |
 | `spec.outputSchema` | `any (raw JSON)` | no | - | - | OutputSchema is an optional default OpenAPI v3 JSON Schema enforced on completion. |
+| `spec.owners` | `object` | no | - | - | Owners configures default ownership-scoped user and group ACLs and approval controls inherited by MaintenancePolicies referencing this template. |
+| `spec.owners.groups` | `[]string` | no | - | maxItems: `50` | Groups lists authorized group or team identities matched against verified groups. |
+| `spec.owners.minApprovals` | `integer (int32)` | no | - | min: `1`, max: `5` | MinApprovals sets the minimum number of distinct verified approvals required before executing a mutating action (1 to 5). Defaults to 1 at runtime when omitted. |
+| `spec.owners.requireDistinctApprover` | `boolean` | no | - | - | RequireDistinctApprover requires the user approving a run to differ from the user who triggered it. |
+| `spec.owners.users` | `[]string` | no | - | maxItems: `50` | Users lists authorized user identities matched against verified username or email. |
 | `spec.policy` | `object` | no | - | - | Policy configures default deduplication, settle window, cooldown and concurrency limits. |
 | `spec.policy.approvalTimeout` | `string` | no | - | - | ApprovalTimeout bounds how long a WaitingApproval run waits for a human decision before expiring automatically. Defaults to 24h when omitted. |
 | `spec.policy.circuitOpenCooldown` | `string` | no | `"6h"` | - | CircuitOpenCooldown bounds how long a per-policy circuit breaker stays open before automatically resetting. Defaults to 6h when omitted. |
@@ -825,6 +845,7 @@ PolicyTemplateSpec defines a reusable organizational MaintenancePolicy template 
 | `spec.tools.httpFetch.timeout` | `string` | no | - | - | Timeout bounds wall-clock duration per HTTP fetch request. |
 | `spec.tools.kubernetes` | `[]object` | no | - | - | Kubernetes configures scoped read-only cluster inspection tools. |
 | `spec.tools.kubernetes[].apiGroups` | `[]string` | yes | - | - | APIGroups lists allowed API groups ("" for core). |
+| `spec.tools.kubernetes[].cluster` | `string` | no | - | maxLength: `63` | Cluster optionally names a TargetCluster in the same namespace to inspect. Empty targets the local cluster where Faber runs. |
 | `spec.tools.kubernetes[].namespaces` | `[]string` | no | - | - | Namespaces scopes reads to specific namespaces. Empty allows all namespaces the operator may read. |
 | `spec.tools.kubernetes[].resources` | `[]string` | yes | - | minItems: `1` | Resources lists allowed resource plural names (for example pods, deployments). |
 | `spec.tools.kubernetes[].verbs` | `[]string` | no | `["get","list"]` | item enum: `"get"`, `"list"`, `"watch"` | Verbs restricts Kubernetes access strictly to read-only verbs (get, list, watch). |
@@ -989,11 +1010,16 @@ RemediationRunStatus holds compact execution metadata kept strictly under 64 KiB
 | `status.actionResults[].status` | `string` | yes | - | enum: `"succeeded"`, `"failed"`, `"skipped"`, `"blocked"`, `"pending_approval"`, `"shadow"` | Status summarizes the outcome (succeeded, failed, skipped, blocked, pending_approval, or shadow). |
 | `status.actionResults[].target` | `string` | no | - | maxLength: `512` | Target identifies the affected resource, PR, issue, or webhook endpoint. |
 | `status.approval` | `object` | no | - | - | Approval holds human-in-the-loop approval state when a matching route required approval. |
+| `status.approval.approvals` | `[]object` | no | - | maxItems: `10` | Approvals records individual verified approvals collected so far for multi-approval runs. |
+| `status.approval.approvals[].actor` | `string` | yes | - | minLength: `1`, maxLength: `256` | Actor identifies the verified user who submitted this approval. |
+| `status.approval.approvals[].comment` | `string` | no | - | maxLength: `512` | Comment holds an optional short review note attached to this approval. |
+| `status.approval.approvals[].decidedAt` | `string (date-time)` | no | - | - | DecidedAt records when this approval was recorded. |
 | `status.approval.comment` | `string` | no | - | maxLength: `2048` | Comment holds an optional human review note attached to the decision. |
 | `status.approval.decidedAt` | `string (date-time)` | no | - | - | DecidedAt records when the approval decision was made. |
 | `status.approval.decidedBy` | `string` | no | - | maxLength: `256` | DecidedBy identifies the human actor or system that decided the approval. |
 | `status.approval.expiresAt` | `string (date-time)` | no | - | - | ExpiresAt records when a pending approval automatically expires. |
 | `status.approval.required` | `boolean` | yes | - | - | Required reports whether human approval was required for this run. |
+| `status.approval.requiredApprovals` | `integer (int32)` | no | - | min: `1`, max: `5` | RequiredApprovals is the total number of distinct verified approvals required before this run transitions out of WaitingApproval. |
 | `status.approval.state` | `string` | no | - | enum: `"Pending"`, `"Approved"`, `"Rejected"`, `"Expired"` | State is the current approval state (Pending, Approved, Rejected or Expired). |
 | `status.conditions` | `[]object` | no | - | - | Conditions represent the latest available observations of the run state. |
 | `status.conditions[].lastTransitionTime` | `string (date-time)` | yes | - | - | lastTransitionTime is the last time the condition transitioned from one status to another. This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable. |
@@ -1058,6 +1084,75 @@ RemediationRunStatus holds compact execution metadata kept strictly under 64 KiB
 | `status.usage.outputTokens` | `integer (int64)` | no | - | - | OutputTokens is the total output token count across all LLM turns. |
 | `status.usage.reasoningTokens` | `integer (int64)` | no | - | - | ReasoningTokens is the reasoning token count reported by reasoning models. |
 
+## TargetCluster
+
+TargetCluster declares connection credentials and namespace boundaries for an optional remote Kubernetes cluster within one namespace.
+
+- **API Version**: `faberops.dev/v1alpha1`
+- **Kind**: `TargetCluster`
+- **Scope**: `Namespaced`
+- **Resource Names**: plural `targetclusters`, singular `targetcluster`, shortNames `ftc`, `tcluster`
+- **Subresources**: `status`
+
+### TargetCluster Printer Columns
+
+| Name | Type | JSONPath | Description |
+| --- | --- | --- | --- |
+| `Endpoint` | `string` | `.spec.endpoint.server` | - |
+| `ReadOnly` | `boolean` | `.spec.readOnly` | - |
+| `Version` | `string` | `.status.kubernetesVersion` | - |
+| `Ready` | `boolean` | `.status.ready` | - |
+| `Age` | `date` | `.metadata.creationTimestamp` | - |
+
+### TargetCluster CEL Validation Rules
+
+| Schema Path | Rule | Message |
+| --- | --- | --- |
+| `spec` | `has(self.kubeconfigSecretRef) != has(self.endpoint)` | exactly one of kubeconfigSecretRef or endpoint must be set |
+| `spec.endpoint` | `self.server.startsWith('https://') \|\| self.server.startsWith('http://')` | endpoint.server must start with https:// or http:// |
+| `spec.endpoint` | `has(self.bearerTokenSecretRef)` | endpoint.bearerTokenSecretRef is required when endpoint is set |
+
+### TargetCluster Spec
+
+TargetClusterSpec defines connection credentials and namespace boundaries for a remote Kubernetes cluster inspected or operated on by Faber.
+
+| Field | Type | Required | Default | Constraints | Description |
+| --- | --- | --- | --- | --- | --- |
+| `spec.allowedNamespaces` | `[]string` | no | - | maxItems: `50` | AllowedNamespaces restricts inspection and actions on this cluster to these namespaces. Empty allows all namespaces permitted by the cluster credentials. |
+| `spec.defaultNamespace` | `string` | no | - | maxLength: `63` | DefaultNamespace sets the default namespace used when queries omit a namespace. |
+| `spec.endpoint` | `object` | no | - | - | Endpoint configures direct Kubernetes API server access with a bearer token Secret. Mutually exclusive with kubeconfigSecretRef. |
+| `spec.endpoint.bearerTokenSecretRef` | `object` | no | - | - | BearerTokenSecretRef references a same-namespace Secret key holding a scoped bearer token. Required when endpoint is configured. |
+| `spec.endpoint.bearerTokenSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.endpoint.bearerTokenSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.endpoint.caSecretRef` | `object` | no | - | - | CASecretRef references a same-namespace Secret key holding PEM-encoded CA certificate data. |
+| `spec.endpoint.caSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.endpoint.caSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.endpoint.insecureSkipTLSVerify` | `boolean` | no | - | - | InsecureSkipTLSVerify disables TLS server certificate verification for lab or dev clusters. |
+| `spec.endpoint.server` | `string` | yes | - | minLength: `1`, maxLength: `512` | Server is the Kubernetes API server base URL (must start with https:// or http://). |
+| `spec.kubeconfigSecretRef` | `object` | no | - | - | KubeconfigSecretRef references a same-namespace Secret holding kubeconfig YAML (default key kubeconfig). Mutually exclusive with endpoint. |
+| `spec.kubeconfigSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.kubeconfigSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.labels` | `map[string]string` | no | - | - | Labels holds arbitrary cluster metadata tags (for example region, env, or tier) used for fleet grouping and routing. |
+| `spec.readOnly` | `boolean` | no | - | - | ReadOnly restricts operations against this TargetCluster to read-only inspection. Defaults to true at runtime when omitted. |
+
+### TargetCluster Status
+
+TargetClusterStatus defines the observed connectivity state of a TargetCluster.
+
+| Field | Type | Required | Default | Constraints | Description |
+| --- | --- | --- | --- | --- | --- |
+| `status.conditions` | `[]object` | no | - | - | Conditions represent the latest available observations of the cluster state. |
+| `status.conditions[].lastTransitionTime` | `string (date-time)` | yes | - | - | lastTransitionTime is the last time the condition transitioned from one status to another. This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable. |
+| `status.conditions[].message` | `string` | yes | - | maxLength: `32768` | message is a human readable message indicating details about the transition. This may be an empty string. |
+| `status.conditions[].observedGeneration` | `integer (int64)` | no | - | min: `0` | observedGeneration represents the .metadata.generation that the condition was set based upon. For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date with respect to the current state of the instance. |
+| `status.conditions[].reason` | `string` | yes | - | pattern: `^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`, minLength: `1`, maxLength: `1024` | reason contains a programmatic identifier indicating the reason for the condition's last transition. Producers of specific condition types may define expected values and meanings for this field, and whether the values are considered a guaranteed API. The value should be a CamelCase string. This field may not be empty. |
+| `status.conditions[].status` | `string` | yes | - | enum: `"True"`, `"False"`, `"Unknown"` | status of the condition, one of True, False, Unknown. |
+| `status.conditions[].type` | `string` | yes | - | pattern: `^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$`, maxLength: `316` | type of condition in CamelCase or in foo.example.com/CamelCase. |
+| `status.kubernetesVersion` | `string` | no | - | maxLength: `64` | KubernetesVersion is the server version reported by the remote cluster discovery endpoint. |
+| `status.lastCheckedAt` | `string (date-time)` | no | - | - | LastCheckedAt records when connectivity to the remote cluster was last verified. |
+| `status.observedGeneration` | `integer (int64)` | no | - | - | ObservedGeneration is the most recent generation observed by the controller. |
+| `status.ready` | `boolean` | no | - | - | Ready indicates whether credentials are valid and the remote API server is reachable. |
+
 ## ToolProfile
 
 ToolProfile declares reusable MCP server and read-only Kubernetes tool scopes within one namespace.
@@ -1107,6 +1202,7 @@ ToolProfileSpec defines a reusable set of MCP tool servers and read-only Kuberne
 | `spec.httpFetch.timeout` | `string` | no | - | - | Timeout bounds wall-clock duration per HTTP fetch request. |
 | `spec.kubernetes` | `[]object` | no | - | - | Kubernetes configures scoped read-only cluster inspection tools. Core v1 Secret access is unconditionally forbidden. |
 | `spec.kubernetes[].apiGroups` | `[]string` | yes | - | - | APIGroups lists allowed API groups ("" for core). |
+| `spec.kubernetes[].cluster` | `string` | no | - | maxLength: `63` | Cluster optionally names a TargetCluster in the same namespace to inspect. Empty targets the local cluster where Faber runs. |
 | `spec.kubernetes[].namespaces` | `[]string` | no | - | - | Namespaces scopes reads to specific namespaces. Empty allows all namespaces the operator may read. |
 | `spec.kubernetes[].resources` | `[]string` | yes | - | minItems: `1` | Resources lists allowed resource plural names (for example pods, deployments). |
 | `spec.kubernetes[].verbs` | `[]string` | no | `["get","list"]` | item enum: `"get"`, `"list"`, `"watch"` | Verbs restricts Kubernetes access strictly to read-only verbs (get, list, watch). |
@@ -1128,6 +1224,9 @@ ToolProfileSpec defines a reusable set of MCP tool servers and read-only Kuberne
 | `spec.sandbox.templateRef.name` | `string` | yes | - | minLength: `1` | Name of the referenced object. |
 | `spec.sandbox.templateRef.namespace` | `string` | no | - | - | Namespace of the referenced object. Defaults to the referrer's namespace when omitted. |
 | `spec.sandbox.variant` | `string` | no | - | enum: `"base"`, `"security"`, `"iac"` | Variant selects a built-in zero-egress sandbox image variant (base, security, or iac). |
+| `spec.targetClusterRefs` | `[]object` | no | - | maxItems: `10` | TargetClusterRefs references TargetCluster resources that read-only inspection scopes in this ToolProfile may query alongside the local cluster. |
+| `spec.targetClusterRefs[].name` | `string` | yes | - | minLength: `1` | Name of the referenced object. |
+| `spec.targetClusterRefs[].namespace` | `string` | no | - | - | Namespace of the referenced object. Defaults to the referrer's namespace when omitted. |
 
 ### ToolProfile Status
 

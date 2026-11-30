@@ -62,6 +62,12 @@ type ToolProfileSpec struct {
 	// inherited by Tier 1 policies referencing this ToolProfile.
 	// +optional
 	Sandbox *SandboxVariantConfig `json:"sandbox,omitempty"`
+
+	// TargetClusterRefs references TargetCluster resources that read-only inspection
+	// scopes in this ToolProfile may query alongside the local cluster.
+	// +kubebuilder:validation:MaxItems=10
+	// +optional
+	TargetClusterRefs []ObjectRef `json:"targetClusterRefs,omitempty"`
 }
 
 // ToolProfileStatus defines the observed state of a ToolProfile.

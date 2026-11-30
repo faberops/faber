@@ -331,6 +331,11 @@ type ActionProfileSpec struct {
 	// PostCheck configures post-action recovery verification and automated rollback or demotion.
 	// +optional
 	PostCheck *PostCheckConfig `json:"postCheck,omitempty"`
+
+	// Approvers configures ownership-scoped user and group ACLs and multi-approval
+	// controls required to approve WaitingApproval runs using this ActionProfile.
+	// +optional
+	Approvers *OwnerACLConfig `json:"approvers,omitempty"`
 }
 
 // ActionProfileStatus defines the observed state of an ActionProfile.
