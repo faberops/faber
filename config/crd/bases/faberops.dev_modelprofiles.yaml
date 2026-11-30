@@ -24,6 +24,9 @@ spec:
     - jsonPath: .spec.verifier
       name: Verifier
       type: string
+    - jsonPath: .spec.default
+      name: Default
+      type: boolean
     - jsonPath: .status.ready
       name: Ready
       type: boolean
@@ -59,6 +62,13 @@ spec:
               ModelProfileSpec defines reusable LLM endpoint, model selection and default
               execution limit settings shared across MaintenancePolicies in the same namespace.
             properties:
+              default:
+                description: |-
+                  Default marks this ModelProfile as the namespace-scoped default for
+                  MaintenancePolicies that do not set an explicit model profile or inherit
+                  one from a GitOpsRepository. At most one ModelProfile per namespace may
+                  set default to true.
+                type: boolean
               defaultLimits:
                 description: |-
                   DefaultLimits sets default governor limits inherited by policies using this profile.

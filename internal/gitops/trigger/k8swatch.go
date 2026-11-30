@@ -38,18 +38,113 @@ const (
 
 // K8sWatchManagerConfig configures K8sWatchManager.
 type K8sWatchManagerConfig struct {
-	K8sClient     client.Client
-	APIReader     client.Reader
-	QueueGate     *PolicyQueueGate
-	DynamicClient dynamic.Interface
-	RESTMapper    meta.RESTMapper
-	Store         store.RunStore
-	Metrics       *observability.Metrics
-	Audit         *observability.AuditLogger
-	CEL           *CELEvaluator
-	ResyncPeriod  time.Duration
-	Logger        *slog.Logger
-	Now           func() time.Time
+	K8sClient       client.Client
+	APIReader       client.Reader
+	QueueGate       *PolicyQueueGate
+	DynamicClient   dynamic.Interface
+	RESTMapper      meta.RESTMapper
+	Store           store.RunStore
+	Metrics         *observability.Metrics
+	Audit           *observability.AuditLogger
+	CEL             *CELEvaluator
+	WatchNamespaces []string
+	ResyncPeriod    time.Duration
+	Logger          *slog.Logger
+	Now             func() time.Time
+}
+
+// NamespaceNotWatchedError indicates a Kubernetes trigger targets a namespace
+// outside the configured --watch-namespace set, or requests a cluster-wide
+// watch when namespace-scoped mode is active.
+type NamespaceNotWatchedError struct {
+	TriggerName     string
+	Namespaces      []string
+	WatchNamespaces []string
+}
+
+func (e *NamespaceNotWatchedError) Error() string {
+	watched := strings.Join(e.WatchNamespaces, ", ")
+	if len(e.Namespaces) == 0 {
+		return fmt.Sprintf(
+			"trigger %q watches all namespaces, which is not permitted when --watch-namespace is restricted to [%s]: set triggers[].kubernetes.namespaces to one or more watched namespaces",
+			e.TriggerName, watched,
+		)
+	}
+	return fmt.Sprintf(
+		"trigger %q targets unwatched namespace(s) [%s] outside --watch-namespace [%s]: restrict triggers[].kubernetes.namespaces to watched namespaces",
+		e.TriggerName, strings.Join(e.Namespaces, ", "), watched,
+	)
+}
+
+// NormalizeWatchNamespaces trims whitespace, ignores empty entries and
+// deduplicates namespaces while preserving deterministic order.
+func NormalizeWatchNamespaces(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, ns := range raw {
+		trimmed := strings.TrimSpace(ns)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ValidateTriggerWatchNamespaces enforces that a Kubernetes trigger only
+// watches namespaces inside watchNamespaces when watchNamespaces is non-empty.
+func ValidateTriggerWatchNamespaces(triggerName string, triggerNamespaces []string, watchNamespaces []string) error {
+	watched := NormalizeWatchNamespaces(watchNamespaces)
+	if len(watched) == 0 {
+		return nil
+	}
+	sortedWatched := append([]string(nil), watched...)
+	sort.Strings(sortedWatched)
+
+	watchedSet := make(map[string]struct{}, len(watched))
+	for _, ns := range watched {
+		watchedSet[ns] = struct{}{}
+	}
+
+	normTargets := normalizeNamespaces(triggerNamespaces)
+	if len(normTargets) == 0 || (len(normTargets) == 1 && normTargets[0] == metav1.NamespaceAll) {
+		return &NamespaceNotWatchedError{
+			TriggerName:     triggerName,
+			WatchNamespaces: sortedWatched,
+		}
+	}
+
+	var unwatched []string
+	for _, ns := range normTargets {
+		if ns == metav1.NamespaceAll {
+			return &NamespaceNotWatchedError{
+				TriggerName:     triggerName,
+				WatchNamespaces: sortedWatched,
+			}
+		}
+		if _, ok := watchedSet[ns]; !ok {
+			unwatched = append(unwatched, ns)
+		}
+	}
+	if len(unwatched) > 0 {
+		sort.Strings(unwatched)
+		return &NamespaceNotWatchedError{
+			TriggerName:     triggerName,
+			Namespaces:      unwatched,
+			WatchNamespaces: sortedWatched,
+		}
+	}
+	return nil
 }
 
 type transitionKey struct {
@@ -85,17 +180,18 @@ type activePolicyWatches struct {
 // non-suspended MaintenancePolicy objects. It implements controller-runtime's
 // manager.Runnable interface.
 type K8sWatchManager struct {
-	k8sClient    client.Client
-	queueGate    *PolicyQueueGate
-	dynClient    dynamic.Interface
-	restMapper   meta.RESTMapper
-	store        store.RunStore
-	metrics      *observability.Metrics
-	audit        *observability.AuditLogger
-	cel          *CELEvaluator
-	resyncPeriod time.Duration
-	logger       *slog.Logger
-	now          func() time.Time
+	k8sClient       client.Client
+	queueGate       *PolicyQueueGate
+	dynClient       dynamic.Interface
+	restMapper      meta.RESTMapper
+	store           store.RunStore
+	metrics         *observability.Metrics
+	audit           *observability.AuditLogger
+	cel             *CELEvaluator
+	watchNamespaces []string
+	resyncPeriod    time.Duration
+	logger          *slog.Logger
+	now             func() time.Time
 
 	mu           sync.Mutex
 	runCtx       context.Context
@@ -138,20 +234,21 @@ func NewK8sWatchManager(cfg K8sWatchManagerConfig) (*K8sWatchManager, error) {
 	}
 
 	return &K8sWatchManager{
-		k8sClient:    cfg.K8sClient,
-		queueGate:    gate,
-		dynClient:    cfg.DynamicClient,
-		restMapper:   cfg.RESTMapper,
-		store:        cfg.Store,
-		metrics:      cfg.Metrics,
-		audit:        cfg.Audit,
-		cel:          celEval,
-		resyncPeriod: cfg.ResyncPeriod,
-		logger:       logger,
-		now:          nowFn,
-		startedCh:    make(chan struct{}),
-		policies:     make(map[string]*activePolicyWatches),
-		matchedState: make(map[transitionKey]bool),
+		k8sClient:       cfg.K8sClient,
+		queueGate:       gate,
+		dynClient:       cfg.DynamicClient,
+		restMapper:      cfg.RESTMapper,
+		store:           cfg.Store,
+		metrics:         cfg.Metrics,
+		audit:           cfg.Audit,
+		cel:             celEval,
+		watchNamespaces: NormalizeWatchNamespaces(cfg.WatchNamespaces),
+		resyncPeriod:    cfg.ResyncPeriod,
+		logger:          logger,
+		now:             nowFn,
+		startedCh:       make(chan struct{}),
+		policies:        make(map[string]*activePolicyWatches),
+		matchedState:    make(map[transitionKey]bool),
 	}, nil
 }
 
@@ -161,6 +258,15 @@ func (m *K8sWatchManager) RESTMapper() meta.RESTMapper {
 		return nil
 	}
 	return m.restMapper
+}
+
+// WatchNamespaces returns a copy of the configured watched namespace list
+// (empty when running cluster-wide).
+func (m *K8sWatchManager) WatchNamespaces() []string {
+	if m == nil || len(m.watchNamespaces) == 0 {
+		return nil
+	}
+	return append([]string(nil), m.watchNamespaces...)
 }
 
 // ResolveKubernetesTriggerGVR validates a KubernetesTrigger's apiVersion/kind,
@@ -264,6 +370,7 @@ func (m *K8sWatchManager) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) er
 
 	watches, fp, err := m.buildDesiredWatches(policy)
 	if err != nil {
+		m.RemovePolicy(policy.Namespace, policy.Name)
 		return err
 	}
 
@@ -395,6 +502,9 @@ func (m *K8sWatchManager) buildDesiredWatches(policy *faberv1alpha1.MaintenanceP
 		trigName := strings.TrimSpace(trig.Name)
 		if trigName == "" {
 			trigName = fmt.Sprintf("kubernetes-%d", idx)
+		}
+		if err := ValidateTriggerWatchNamespaces(trigName, trig.Kubernetes.Namespaces, m.watchNamespaces); err != nil {
+			return nil, "", fmt.Errorf("triggers[%d].kubernetes: %w", idx, err)
 		}
 		namespaces := normalizeNamespaces(trig.Kubernetes.Namespaces)
 		labelSel := ""

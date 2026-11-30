@@ -395,6 +395,18 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (out []Run
 		clauses []string
 		args    []any
 	)
+	if len(filter.Namespaces) > 0 {
+		placeholders := make([]string, 0, len(filter.Namespaces))
+		for _, ns := range filter.Namespaces {
+			if trimmed := strings.TrimSpace(ns); trimmed != "" {
+				placeholders = append(placeholders, "?")
+				args = append(args, trimmed)
+			}
+		}
+		if len(placeholders) > 0 {
+			clauses = append(clauses, "namespace IN ("+strings.Join(placeholders, ", ")+")")
+		}
+	}
 	if filter.PolicyName != "" {
 		clauses = append(clauses, "policy_name = ?")
 		args = append(args, filter.PolicyName)

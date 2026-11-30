@@ -700,10 +700,11 @@ func (h *WebhookHandler) writeJSON(w http.ResponseWriter, status int, payload an
 // WebhookRouteSyncer keeps WebhookHandler routes synchronized with MaintenancePolicy
 // objects on ALL replicas (leader and standbys) by implementing NeedLeaderElection() == false.
 type WebhookRouteSyncer struct {
-	Cache   ctrlcache.Cache
-	Reader  client.Reader
-	Handler *WebhookHandler
-	Logger  *slog.Logger
+	Cache           ctrlcache.Cache
+	Reader          client.Reader
+	Handler         *WebhookHandler
+	WatchNamespaces []string
+	Logger          *slog.Logger
 }
 
 // NeedLeaderElection returns false so standby replicas also maintain live webhook routes.
@@ -771,12 +772,25 @@ func (s *WebhookRouteSyncer) SyncOnce(ctx context.Context) error {
 	if reader == nil {
 		return nil
 	}
-	var list faberv1alpha1.MaintenancePolicyList
-	if err := reader.List(ctx, &list); err != nil {
-		return fmt.Errorf("trigger: list MaintenancePolicies for webhook route sync: %w", err)
+	watched := NormalizeWatchNamespaces(s.WatchNamespaces)
+	var items []faberv1alpha1.MaintenancePolicy
+	if len(watched) > 0 {
+		for _, ns := range watched {
+			var list faberv1alpha1.MaintenancePolicyList
+			if err := reader.List(ctx, &list, client.InNamespace(ns)); err != nil {
+				return fmt.Errorf("trigger: list MaintenancePolicies in namespace %q for webhook route sync: %w", ns, err)
+			}
+			items = append(items, list.Items...)
+		}
+	} else {
+		var list faberv1alpha1.MaintenancePolicyList
+		if err := reader.List(ctx, &list); err != nil {
+			return fmt.Errorf("trigger: list MaintenancePolicies for webhook route sync: %w", err)
+		}
+		items = list.Items
 	}
-	for i := range list.Items {
-		pol := &list.Items[i]
+	for i := range items {
+		pol := &items[i]
 		if pol.Spec.Suspended {
 			s.Handler.RemovePolicy(pol.Namespace, pol.Name)
 		} else {

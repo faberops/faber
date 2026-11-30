@@ -24,6 +24,9 @@ spec:
     - jsonPath: .status.k8sCount
       name: K8s
       type: integer
+    - jsonPath: .spec.default
+      name: Default
+      type: boolean
     - jsonPath: .status.ready
       name: Ready
       type: boolean
@@ -59,6 +62,13 @@ spec:
               ToolProfileSpec defines a reusable set of MCP tool servers and read-only
               Kubernetes inspection scopes shared across MaintenancePolicies in the same namespace.
             properties:
+              default:
+                description: |-
+                  Default marks this ToolProfile as the namespace-scoped default for
+                  MaintenancePolicies that do not set explicit tool profiles or inherit
+                  defaults from a GitOpsRepository. At most one ToolProfile per namespace
+                  may set default to true.
+                type: boolean
               kubernetes:
                 description: |-
                   Kubernetes configures scoped read-only cluster inspection tools.

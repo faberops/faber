@@ -578,7 +578,7 @@ func TestWatchFanOutForNotificationProfileAndPolicyTemplate(t *testing.T) {
 		polNPNames = append(polNPNames, r.Name)
 	}
 	slices.Sort(polNPNames)
-	wantNPPolicies := []string{"pol-direct-np", "pol-via-repo-np", "pol-via-tmpl-np"}
+	wantNPPolicies := []string{"pol-direct-np", "pol-unrelated", "pol-via-repo-np", "pol-via-tmpl-np"}
 	if !slices.Equal(polNPNames, wantNPPolicies) {
 		t.Fatalf("enqueuePoliciesForNotificationProfile = %v, want %v", polNPNames, wantNPPolicies)
 	}

@@ -248,12 +248,85 @@ func ValidateK8sToolScopes(scopes []K8sToolScope) error {
 	return nil
 }
 
+// DeduplicateK8sToolScopes removes equivalent Kubernetes tool scopes while
+// preserving first-seen deterministic order. Comparison is order-insensitive
+// across apiGroups, resources, namespaces and verbs (with omitted verbs treated
+// as the default read-only set get and list, and omitted apiGroups treated as
+// the core group).
+func DeduplicateK8sToolScopes(scopes []K8sToolScope) []K8sToolScope {
+	if len(scopes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(scopes))
+	out := make([]K8sToolScope, 0, len(scopes))
+	for _, sc := range scopes {
+		key := k8sToolScopeDedupeKey(sc)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, *sc.DeepCopy())
+	}
+	return out
+}
+
+func k8sToolScopeDedupeKey(sc K8sToolScope) string {
+	groups := make([]string, 0, len(sc.APIGroups))
+	if len(sc.APIGroups) == 0 {
+		groups = append(groups, "")
+	} else {
+		for _, g := range sc.APIGroups {
+			groups = append(groups, strings.TrimSpace(g))
+		}
+		slices.Sort(groups)
+		groups = slices.Compact(groups)
+	}
+
+	resources := make([]string, 0, len(sc.Resources))
+	for _, r := range sc.Resources {
+		if norm := strings.ToLower(strings.TrimSpace(r)); norm != "" {
+			resources = append(resources, norm)
+		}
+	}
+	slices.Sort(resources)
+	resources = slices.Compact(resources)
+
+	namespaces := make([]string, 0, len(sc.Namespaces))
+	for _, ns := range sc.Namespaces {
+		if norm := strings.TrimSpace(ns); norm != "" {
+			namespaces = append(namespaces, norm)
+		}
+	}
+	slices.Sort(namespaces)
+	namespaces = slices.Compact(namespaces)
+
+	verbs := make([]string, 0, len(sc.Verbs))
+	for _, v := range sc.Verbs {
+		if norm := strings.ToLower(strings.TrimSpace(string(v))); norm != "" {
+			verbs = append(verbs, norm)
+		}
+	}
+	if len(verbs) == 0 {
+		verbs = []string{string(K8sReadVerbGet), string(K8sReadVerbList)}
+	} else {
+		slices.Sort(verbs)
+		verbs = slices.Compact(verbs)
+	}
+
+	return strings.Join(groups, "\x1f") + "\x1e" +
+		strings.Join(resources, "\x1f") + "\x1e" +
+		strings.Join(namespaces, "\x1f") + "\x1e" +
+		strings.Join(verbs, "\x1f")
+}
+
 // ResolveTools composes ordered ToolProfiles with inline MaintenancePolicy tools.
 // MCP servers are deduplicated by name with later definitions winning.
-// Kubernetes scopes are unioned and unconditionally checked against core v1 Secret access.
+// Kubernetes scopes are unioned, deduplicated in first-seen deterministic order
+// and unconditionally checked against core v1 Secret access.
 func ResolveTools(profiles []*ToolProfile, inline ToolsConfig) (ResolvedTools, error) {
 	var res ResolvedTools
 	mcpByName := make(map[string]int)
+	seenK8s := make(map[string]struct{})
 
 	appendMCP := func(servers []MCPServerConfig) error {
 		for _, srv := range servers {
@@ -279,6 +352,11 @@ func ResolveTools(profiles []*ToolProfile, inline ToolsConfig) (ResolvedTools, e
 			return fmt.Errorf("%s: %w", source, err)
 		}
 		for _, sc := range scopes {
+			key := k8sToolScopeDedupeKey(sc)
+			if _, dup := seenK8s[key]; dup {
+				continue
+			}
+			seenK8s[key] = struct{}{}
 			res.Kubernetes = append(res.Kubernetes, *sc.DeepCopy())
 		}
 		return nil

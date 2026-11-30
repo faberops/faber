@@ -20,6 +20,9 @@ spec:
     - jsonPath: .status.targetCount
       name: Targets
       type: integer
+    - jsonPath: .spec.default
+      name: Default
+      type: boolean
     - jsonPath: .status.ready
       name: Ready
       type: boolean
@@ -56,6 +59,13 @@ spec:
               targets shared across GitOpsRepositories, PolicyTemplates, and
               MaintenancePolicies in the same namespace.
             properties:
+              default:
+                description: |-
+                  Default marks this NotificationProfile as the namespace-scoped default for
+                  MaintenancePolicies that do not set explicit notification profiles or
+                  inline targets or inherit defaults from a GitOpsRepository. At most one
+                  NotificationProfile per namespace may set default to true.
+                type: boolean
               targets:
                 description: Targets configures one or more reusable outbound notification
                   sinks.

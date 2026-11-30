@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -818,5 +819,121 @@ func TestK8sWatchCooldownIgnoresSkippedAndCancelledRuns(t *testing.T) {
 	}
 	if !cooled {
 		t.Fatal("expected Succeeded run inside cooldown window to trigger cooldown")
+	}
+}
+
+func TestK8sWatchManagerWatchNamespaceEnforcement(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scheme := runtime.NewScheme()
+	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+	mapper := newTestRESTMapper()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		fluxKustomizationGVR: "KustomizationList",
+	})
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	mgr, err := NewK8sWatchManager(K8sWatchManagerConfig{
+		K8sClient:       k8sClient,
+		DynamicClient:   dyn,
+		RESTMapper:      mapper,
+		WatchNamespaces: []string{"team-a", "team-b"},
+	})
+	if err != nil {
+		t.Fatalf("NewK8sWatchManager: %v", err)
+	}
+
+	// 1. Cluster-wide trigger (empty namespaces) must be refused with NamespaceNotWatchedError.
+	clusterWidePol := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster-wide", Namespace: "team-a"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{
+					Name: "flux-all",
+					Kubernetes: &faberv1alpha1.KubernetesTrigger{
+						APIVersion: "kustomize.toolkit.fluxcd.io/v1",
+						Kind:       "Kustomization",
+						Match:      `event.type == "Modified"`,
+					},
+				},
+			},
+		},
+	}
+	err = mgr.SyncPolicy(clusterWidePol)
+	var nsErr *NamespaceNotWatchedError
+	if !errors.As(err, &nsErr) {
+		t.Fatalf("expected NamespaceNotWatchedError for cluster-wide trigger, got %v", err)
+	}
+	if mgr.ActiveWatchCount("team-a", "cluster-wide") != 0 {
+		t.Fatalf("expected 0 active watches after refusal, got %d", mgr.ActiveWatchCount("team-a", "cluster-wide"))
+	}
+
+	// 2. Trigger targeting an unwatched namespace must be refused.
+	unwatchedPol := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "unwatched-target", Namespace: "team-a"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{
+					Name: "flux-team-c",
+					Kubernetes: &faberv1alpha1.KubernetesTrigger{
+						APIVersion: "kustomize.toolkit.fluxcd.io/v1",
+						Kind:       "Kustomization",
+						Namespaces: []string{"team-a", "team-c"},
+						Match:      `event.type == "Modified"`,
+					},
+				},
+			},
+		},
+	}
+	err = mgr.SyncPolicy(unwatchedPol)
+	nsErr = nil
+	if !errors.As(err, &nsErr) {
+		t.Fatalf("expected NamespaceNotWatchedError for unwatched namespace, got %v", err)
+	}
+	if len(nsErr.Namespaces) != 1 || nsErr.Namespaces[0] != "team-c" {
+		t.Fatalf("unwatched namespaces = %v, want [team-c]", nsErr.Namespaces)
+	}
+	if mgr.ActiveWatchCount("team-a", "unwatched-target") != 0 {
+		t.Fatalf("expected 0 active watches after refusal, got %d", mgr.ActiveWatchCount("team-a", "unwatched-target"))
+	}
+
+	// 3. Trigger targeting watched namespaces succeeds and starts informers.
+	watchedPol := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "watched-target", Namespace: "team-a"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{
+					Name: "flux-team-a",
+					Kubernetes: &faberv1alpha1.KubernetesTrigger{
+						APIVersion: "kustomize.toolkit.fluxcd.io/v1",
+						Kind:       "Kustomization",
+						Namespaces: []string{"team-a"},
+						Match:      `event.type == "Modified"`,
+					},
+				},
+			},
+		},
+	}
+	if err := mgr.SyncPolicy(watchedPol); err != nil {
+		t.Fatalf("SyncPolicy(watched-target): %v", err)
+	}
+	if mgr.ActiveWatchCount("team-a", "watched-target") != 1 {
+		t.Fatalf("expected 1 active watch for watched-target, got %d", mgr.ActiveWatchCount("team-a", "watched-target"))
+	}
+
+	// Start and sync cleanly.
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	syncCtx, syncCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer syncCancel()
+	if !mgr.WaitForSync(syncCtx) {
+		t.Fatal("WaitForSync returned false")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
 	}
 }

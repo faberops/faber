@@ -887,3 +887,87 @@ func TestResolveNotificationsFiveLayerPrecedence(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveToolsDeduplicatesEquivalentK8sScopes(t *testing.T) {
+	obsReadOnly := &ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "observability-readonly"},
+		Spec: ToolProfileSpec{
+			Kubernetes: []K8sToolScope{
+				{
+					APIGroups: []string{""},
+					Resources: []string{"pods", "pods/log", "events"},
+					Verbs:     []K8sReadVerb{K8sReadVerbGet, K8sReadVerbList},
+				},
+				{
+					APIGroups: []string{"kustomize.toolkit.fluxcd.io"},
+					Resources: []string{"kustomizations"},
+					Verbs:     []K8sReadVerb{K8sReadVerbGet, K8sReadVerbList},
+				},
+				{
+					APIGroups: []string{"helm.toolkit.fluxcd.io"},
+					Resources: []string{"helmreleases"},
+					Verbs:     []K8sReadVerb{K8sReadVerbGet, K8sReadVerbList},
+				},
+			},
+		},
+	}
+
+	// Simulate preset + inline rules with identical semantics in different orders,
+	// omitted default verbs, omitted core group, plus one distinct additional rule.
+	inline := ToolsConfig{
+		Kubernetes: []K8sToolScope{
+			{
+				// Reordered resources and verbs on core group.
+				APIGroups: nil,
+				Resources: []string{"events", "pods/log", "pods"},
+				Verbs:     []K8sReadVerb{K8sReadVerbList, K8sReadVerbGet},
+			},
+			{
+				// Omitted verbs default to get+list, equivalent to explicit get+list.
+				APIGroups: []string{"kustomize.toolkit.fluxcd.io"},
+				Resources: []string{"kustomizations"},
+			},
+			{
+				// Exact duplicate of helmreleases rule.
+				APIGroups: []string{"helm.toolkit.fluxcd.io"},
+				Resources: []string{"helmreleases"},
+				Verbs:     []K8sReadVerb{K8sReadVerbGet, K8sReadVerbList},
+			},
+			{
+				// Distinct namespace-scoped rule must be preserved.
+				APIGroups:  []string{""},
+				Resources:  []string{"pods"},
+				Namespaces: []string{"team-b", "team-a"},
+				Verbs:      []K8sReadVerb{K8sReadVerbGet},
+			},
+			{
+				// Equivalent namespace-scoped rule with reordered namespaces must be deduplicated.
+				APIGroups:  []string{""},
+				Resources:  []string{"pods"},
+				Namespaces: []string{"team-a", "team-b"},
+				Verbs:      []K8sReadVerb{K8sReadVerbGet},
+			},
+		},
+	}
+
+	resolved, err := ResolveTools([]*ToolProfile{obsReadOnly}, inline)
+	if err != nil {
+		t.Fatalf("ResolveTools: %v", err)
+	}
+	if len(resolved.Kubernetes) != 4 {
+		t.Fatalf("resolved Kubernetes scopes len = %d, want 4: %+v", len(resolved.Kubernetes), resolved.Kubernetes)
+	}
+	// Deterministic first-seen order: 3 scopes from ToolProfile followed by 1 distinct inline scope.
+	if !slices.Equal(resolved.Kubernetes[0].Resources, []string{"pods", "pods/log", "events"}) {
+		t.Fatalf("scope[0] = %+v, want pods/pods/log/events", resolved.Kubernetes[0])
+	}
+	if !slices.Equal(resolved.Kubernetes[1].APIGroups, []string{"kustomize.toolkit.fluxcd.io"}) {
+		t.Fatalf("scope[1] = %+v, want kustomize.toolkit.fluxcd.io", resolved.Kubernetes[1])
+	}
+	if !slices.Equal(resolved.Kubernetes[2].APIGroups, []string{"helm.toolkit.fluxcd.io"}) {
+		t.Fatalf("scope[2] = %+v, want helm.toolkit.fluxcd.io", resolved.Kubernetes[2])
+	}
+	if !slices.Equal(resolved.Kubernetes[3].Namespaces, []string{"team-b", "team-a"}) {
+		t.Fatalf("scope[3] = %+v, want team-b/team-a scoped pods", resolved.Kubernetes[3])
+	}
+}

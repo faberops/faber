@@ -768,16 +768,29 @@ func (s *Server) resolvePolicy(ctx context.Context, name, namespace string) (*fa
 		return &pol, http.StatusOK, nil
 	}
 
-	var list faberv1alpha1.MaintenancePolicyList
-	if err := s.k8sReader.List(ctx, &list); err != nil {
-		s.logger.Error("list MaintenancePolicies failed", slog.String("policy", name), slog.Any("error", err))
-		return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up maintenance policy"}
+	var items []faberv1alpha1.MaintenancePolicy
+	if len(s.watchNamespaces) > 0 {
+		for _, queryNS := range s.watchNamespaces {
+			var list faberv1alpha1.MaintenancePolicyList
+			if err := s.k8sReader.List(ctx, &list, listOptionsForNamespace(queryNS)...); err != nil {
+				s.logger.Error("list MaintenancePolicies failed", slog.String("policy", name), slog.String("namespace", queryNS), slog.Any("error", err))
+				return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up maintenance policy"}
+			}
+			items = append(items, list.Items...)
+		}
+	} else {
+		var list faberv1alpha1.MaintenancePolicyList
+		if err := s.k8sReader.List(ctx, &list); err != nil {
+			s.logger.Error("list MaintenancePolicies failed", slog.String("policy", name), slog.Any("error", err))
+			return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up maintenance policy"}
+		}
+		items = list.Items
 	}
 
 	var matches []faberv1alpha1.MaintenancePolicy
-	for i := range list.Items {
-		if list.Items[i].Name == name {
-			matches = append(matches, list.Items[i])
+	for i := range items {
+		if items[i].Name == name {
+			matches = append(matches, items[i])
 		}
 	}
 	switch len(matches) {
@@ -816,12 +829,9 @@ func (s *Server) resolveEffectiveModelPrimary(ctx context.Context, policy *faber
 				repoPtr = &repo
 			}
 		}
-		if mpName := faberv1alpha1.EffectiveModelProfileName(repoPtr, policy); mpName != "" {
-			var mp faberv1alpha1.ModelProfile
-			if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: mpName}, &mp); err == nil {
-				if resolved, err := faberv1alpha1.ResolveModel(policy, &mp); err == nil && resolved.Primary != "" {
-					return resolved.Primary
-				}
+		if mp := s.resolveModelProfileForPolicy(ctx, repoPtr, policy); mp != nil {
+			if resolved, err := faberv1alpha1.ResolveModel(policy, mp); err == nil && resolved.Primary != "" {
+				return resolved.Primary
 			}
 		}
 	}
@@ -843,21 +853,50 @@ func (s *Server) resolveEffectiveInvokeTimeout(ctx context.Context, policy *fabe
 				repoPtr = &repo
 			}
 		}
-		if mpName := faberv1alpha1.EffectiveModelProfileName(repoPtr, policy); mpName != "" {
-			var mp faberv1alpha1.ModelProfile
-			if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: mpName}, &mp); err == nil {
-				limits := faberv1alpha1.ResolveLimits(policy, &mp)
-				if limits.Timeout != nil && limits.Timeout.Duration > 0 {
-					d := limits.Timeout.Duration + invokeTimeoutBuffer
-					if d > defaultInvokeMaxWait {
-						return defaultInvokeMaxWait
-					}
-					return d
+		if mp := s.resolveModelProfileForPolicy(ctx, repoPtr, policy); mp != nil {
+			limits := faberv1alpha1.ResolveLimits(policy, mp)
+			if limits.Timeout != nil && limits.Timeout.Duration > 0 {
+				d := limits.Timeout.Duration + invokeTimeoutBuffer
+				if d > defaultInvokeMaxWait {
+					return defaultInvokeMaxWait
 				}
+				return d
 			}
 		}
 	}
 	return resolveInvokeTimeout(policy, requestedSeconds)
+}
+
+func (s *Server) resolveModelProfileForPolicy(ctx context.Context, repo *faberv1alpha1.GitOpsRepository, policy *faberv1alpha1.MaintenancePolicy) *faberv1alpha1.ModelProfile {
+	if s.k8sReader == nil || policy == nil {
+		return nil
+	}
+	if mpName := faberv1alpha1.EffectiveModelProfileName(repo, policy); mpName != "" {
+		var mp faberv1alpha1.ModelProfile
+		if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: mpName}, &mp); err == nil {
+			return &mp
+		}
+		return nil
+	}
+	if policy.Spec.Model.EndpointRef != nil {
+		return nil
+	}
+	var mpList faberv1alpha1.ModelProfileList
+	if err := s.k8sReader.List(ctx, &mpList, listOptionsForNamespace(policy.Namespace)...); err != nil {
+		return nil
+	}
+	var match *faberv1alpha1.ModelProfile
+	count := 0
+	for i := range mpList.Items {
+		if mpList.Items[i].Spec.Default {
+			count++
+			match = mpList.Items[i].DeepCopy()
+		}
+	}
+	if count == 1 {
+		return match
+	}
+	return nil
 }
 
 func resolveInvokeTimeout(policy *faberv1alpha1.MaintenancePolicy, requestedSeconds int) time.Duration {

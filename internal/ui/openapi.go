@@ -15,17 +15,19 @@ import (
 const openAPIDefaultServerURL = "https://faber.example.com"
 
 func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "maintenancepolicies", "", ""); code != 0 {
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "maintenancepolicies", "")
+	if code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
 	var policies []faberv1alpha1.MaintenancePolicy
 	if s.k8sReader != nil {
-		var list faberv1alpha1.MaintenancePolicyList
-		if err := s.k8sReader.List(r.Context(), &list); err != nil {
-			s.logger.Warn("list MaintenancePolicies for openapi.json failed", slog.Any("error", err))
-		} else {
-			policies = make([]faberv1alpha1.MaintenancePolicy, 0, len(list.Items))
+		for _, queryNS := range targetNS {
+			var list faberv1alpha1.MaintenancePolicyList
+			if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
+				s.logger.Warn("list MaintenancePolicies for openapi.json failed", slog.String("namespace", queryNS), slog.Any("error", err))
+				continue
+			}
 			for i := range list.Items {
 				pol := list.Items[i]
 				if expanded, _, err := presets.ResolvePolicy(r.Context(), s.k8sReader, &pol); err == nil && expanded != nil {
@@ -111,6 +113,7 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 				"summary":     "List stored RemediationRun records",
 				"tags":        []string{"Runs"},
 				"parameters": []map[string]any{
+					queryParam("namespace", "Filter by Kubernetes namespace", "string"),
 					queryParam("policy", "Filter by MaintenancePolicy name", "string"),
 					queryParam("phase", "Filter by run phase", "string"),
 					queryParam("tier", "Filter by execution tier (0 or 1)", "integer"),
@@ -546,12 +549,13 @@ func openAPIComponentSchemas() map[string]any {
 		"WhoAmIResponse": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"authMode":      map[string]any{"type": "string", "enum": []string{"none", "oidc", "k8s"}},
-				"authenticated": map[string]any{"type": "boolean"},
-				"subject":       map[string]any{"type": "string"},
-				"groups":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"authMode":        map[string]any{"type": "string", "enum": []string{"none", "oidc", "k8s"}},
+				"authenticated":   map[string]any{"type": "boolean"},
+				"subject":         map[string]any{"type": "string"},
+				"groups":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"watchNamespaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			},
-			"required": []string{"authMode", "authenticated"},
+			"required": []string{"authMode", "authenticated", "watchNamespaces"},
 		},
 		"AuditEvent": map[string]any{
 			"type": "object",
@@ -584,11 +588,12 @@ func openAPIComponentSchemas() map[string]any {
 			"properties": map[string]any{
 				"name":              map[string]any{"type": "string"},
 				"namespace":         map[string]any{"type": "string"},
+				"default":           map[string]any{"type": "boolean"},
 				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
 				"spec":              map[string]any{"type": "object"},
 				"status":            map[string]any{"type": "object"},
 			},
-			"required": []string{"name", "namespace", "spec", "status"},
+			"required": []string{"name", "namespace", "default", "spec", "status"},
 		},
 		"ModelProfileListResponse": map[string]any{
 			"type": "object",
@@ -603,11 +608,12 @@ func openAPIComponentSchemas() map[string]any {
 			"properties": map[string]any{
 				"name":              map[string]any{"type": "string"},
 				"namespace":         map[string]any{"type": "string"},
+				"default":           map[string]any{"type": "boolean"},
 				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
 				"spec":              map[string]any{"type": "object"},
 				"status":            map[string]any{"type": "object"},
 			},
-			"required": []string{"name", "namespace", "spec", "status"},
+			"required": []string{"name", "namespace", "default", "spec", "status"},
 		},
 		"ToolProfileListResponse": map[string]any{
 			"type": "object",
@@ -622,11 +628,12 @@ func openAPIComponentSchemas() map[string]any {
 			"properties": map[string]any{
 				"name":              map[string]any{"type": "string"},
 				"namespace":         map[string]any{"type": "string"},
+				"default":           map[string]any{"type": "boolean"},
 				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
 				"spec":              map[string]any{"type": "object"},
 				"status":            map[string]any{"type": "object"},
 			},
-			"required": []string{"name", "namespace", "spec", "status"},
+			"required": []string{"name", "namespace", "default", "spec", "status"},
 		},
 		"NotificationProfileListResponse": map[string]any{
 			"type": "object",

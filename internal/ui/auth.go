@@ -76,10 +76,11 @@ type Principal struct {
 
 // WhoAmIResponse is returned by GET /api/v1/whoami.
 type WhoAmIResponse struct {
-	AuthMode      AuthMode `json:"authMode"`
-	Authenticated bool     `json:"authenticated"`
-	Subject       string   `json:"subject,omitempty"`
-	Groups        []string `json:"groups,omitempty"`
+	AuthMode        AuthMode `json:"authMode"`
+	Authenticated   bool     `json:"authenticated"`
+	Subject         string   `json:"subject,omitempty"`
+	Groups          []string `json:"groups,omitempty"`
+	WatchNamespaces []string `json:"watchNamespaces"`
 }
 
 type principalContextKey struct{}

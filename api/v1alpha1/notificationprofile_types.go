@@ -8,6 +8,13 @@ import (
 // targets shared across GitOpsRepositories, PolicyTemplates, and
 // MaintenancePolicies in the same namespace.
 type NotificationProfileSpec struct {
+	// Default marks this NotificationProfile as the namespace-scoped default for
+	// MaintenancePolicies that do not set explicit notification profiles or
+	// inline targets or inherit defaults from a GitOpsRepository. At most one
+	// NotificationProfile per namespace may set default to true.
+	// +optional
+	Default bool `json:"default,omitempty"`
+
 	// Targets configures one or more reusable outbound notification sinks.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=32
@@ -39,6 +46,7 @@ type NotificationProfileStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=fnp
 // +kubebuilder:printcolumn:name="Targets",type="integer",JSONPath=".status.targetCount"
+// +kubebuilder:printcolumn:name="Default",type="boolean",JSONPath=".spec.default"
 // +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 

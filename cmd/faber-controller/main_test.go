@@ -31,6 +31,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 	t.Setenv("FABER_OIDC_JWKS_URL", "")
 	t.Setenv("FABER_OIDC_USERNAME_CLAIM", "")
 	t.Setenv("FABER_AUDIT_LOG_PATH", "")
+	t.Setenv("FABER_WATCH_NAMESPACE", "")
 
 	cfg, err := parseFlags(nil)
 	if err != nil {
@@ -328,5 +329,75 @@ func TestManagerOptionsDisablesSecretAndConfigMapCache(t *testing.T) {
 	}
 	if !hasSecret || !hasConfigMap {
 		t.Fatalf("DisableFor missing required uncached types: secret=%v configMap=%v", hasSecret, hasConfigMap)
+	}
+}
+
+func TestParseWatchNamespaceAndManagerCacheOptions(t *testing.T) {
+	t.Setenv("FABER_WATCH_NAMESPACE", "")
+
+	// Default empty leaves Cache.DefaultNamespaces empty (cluster-wide).
+	defaultCfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(nil): %v", err)
+	}
+	if len(defaultCfg.watchNamespaces) != 0 {
+		t.Fatalf("default watchNamespaces = %v, want empty", defaultCfg.watchNamespaces)
+	}
+	defaultOpts := newManagerOptions(defaultCfg)
+	if len(defaultOpts.Cache.DefaultNamespaces) != 0 {
+		t.Fatalf("default Cache.DefaultNamespaces = %v, want empty", defaultOpts.Cache.DefaultNamespaces)
+	}
+
+	// Single namespace.
+	singleCfg, err := parseFlags([]string{"--watch-namespace=team-a"})
+	if err != nil {
+		t.Fatalf("parseFlags(single): %v", err)
+	}
+	if len(singleCfg.watchNamespaces) != 1 || singleCfg.watchNamespaces[0] != "team-a" {
+		t.Fatalf("single watchNamespaces = %v, want [team-a]", singleCfg.watchNamespaces)
+	}
+
+	// Comma-separated list trims whitespace, drops empties, and deduplicates preserving order.
+	multiCfg, err := parseFlags([]string{"--watch-namespace", " team-a , , team-b, team-a , team-c "})
+	if err != nil {
+		t.Fatalf("parseFlags(multi): %v", err)
+	}
+	want := []string{"team-a", "team-b", "team-c"}
+	if len(multiCfg.watchNamespaces) != len(want) {
+		t.Fatalf("multi watchNamespaces = %v, want %v", multiCfg.watchNamespaces, want)
+	}
+	for i := range want {
+		if multiCfg.watchNamespaces[i] != want[i] {
+			t.Fatalf("multi watchNamespaces[%d] = %q, want %q", i, multiCfg.watchNamespaces[i], want[i])
+		}
+	}
+
+	multiOpts := newManagerOptions(multiCfg)
+	if len(multiOpts.Cache.DefaultNamespaces) != len(want) {
+		t.Fatalf("Cache.DefaultNamespaces len = %d, want %d (%+v)", len(multiOpts.Cache.DefaultNamespaces), len(want), multiOpts.Cache.DefaultNamespaces)
+	}
+	for _, ns := range want {
+		if _, ok := multiOpts.Cache.DefaultNamespaces[ns]; !ok {
+			t.Fatalf("Cache.DefaultNamespaces missing %q: %+v", ns, multiOpts.Cache.DefaultNamespaces)
+		}
+	}
+
+	// Whitespace/commas only behaves as cluster-wide.
+	emptyCSVCfg, err := parseFlags([]string{"--watch-namespace= , , "})
+	if err != nil {
+		t.Fatalf("parseFlags(empty CSV): %v", err)
+	}
+	if len(emptyCSVCfg.watchNamespaces) != 0 {
+		t.Fatalf("empty CSV watchNamespaces = %v, want empty", emptyCSVCfg.watchNamespaces)
+	}
+
+	// Environment variable fallback works when flag is omitted.
+	t.Setenv("FABER_WATCH_NAMESPACE", "ns-one, ns-two")
+	envCfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(env): %v", err)
+	}
+	if len(envCfg.watchNamespaces) != 2 || envCfg.watchNamespaces[0] != "ns-one" || envCfg.watchNamespaces[1] != "ns-two" {
+		t.Fatalf("env watchNamespaces = %v, want [ns-one ns-two]", envCfg.watchNamespaces)
 	}
 }

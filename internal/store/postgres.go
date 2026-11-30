@@ -448,6 +448,18 @@ func (s *PostgresStore) ListRuns(ctx context.Context, filter RunFilter) ([]Run, 
 		clauses = append(clauses, fmt.Sprintf("%s $%d", col, len(args)))
 	}
 
+	if len(filter.Namespaces) > 0 {
+		placeholders := make([]string, 0, len(filter.Namespaces))
+		for _, ns := range filter.Namespaces {
+			if trimmed := strings.TrimSpace(ns); trimmed != "" {
+				args = append(args, trimmed)
+				placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
+			}
+		}
+		if len(placeholders) > 0 {
+			clauses = append(clauses, "namespace IN ("+strings.Join(placeholders, ", ")+")")
+		}
+	}
 	if filter.PolicyName != "" {
 		addClause("policy_name =", filter.PolicyName)
 	}
