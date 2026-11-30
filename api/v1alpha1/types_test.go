@@ -37,7 +37,16 @@ func TestAddToScheme(t *testing.T) {
 		t.Fatalf("AddToScheme failed: %v", err)
 	}
 
-	for _, kind := range []string{"GitOpsRepository", "MaintenancePolicy", "ModelProfile", "RemediationRun", "ToolProfile"} {
+	for _, kind := range []string{
+		"ActionProfile",
+		"GitOpsRepository",
+		"MaintenancePolicy",
+		"ModelProfile",
+		"NotificationProfile",
+		"PolicyTemplate",
+		"RemediationRun",
+		"ToolProfile",
+	} {
 		gvk := GroupVersion.WithKind(kind)
 		if !scheme.Recognizes(gvk) {
 			t.Errorf("scheme does not recognize %s", gvk)
@@ -448,10 +457,186 @@ func TestCRDCELValidationRules(t *testing.T) {
 	if !slices.Contains(notifCRD.Spec.Names.ShortNames, "fnp") {
 		t.Errorf("expected NotificationProfile shortName fnp, got %v", notifCRD.Spec.Names.ShortNames)
 	}
+
+	// TriggerSpec requires at least one of the 7 trigger types.
+	triggerItemRules := triggersSchema.Items.Schema.XValidations
+	if len(triggerItemRules) < 1 {
+		t.Fatalf("expected x-kubernetes-validations on MaintenancePolicy.spec.triggers[]")
+	}
+	if evalRules(triggerItemRules, map[string]any{"name": "empty"}) {
+		t.Errorf("expected empty TriggerSpec to fail CEL validation")
+	}
+	for _, field := range []string{"cron", "webhook", "kubernetes", "logQuery", "podLog", "metricQuery", "httpPoll"} {
+		if !evalRules(triggerItemRules, map[string]any{field: map[string]any{}}) {
+			t.Errorf("expected TriggerSpec with %q set to pass CEL validation", field)
+		}
+	}
+
+	logQueryRules := triggersSchema.Items.Schema.Properties["logQuery"].XValidations
+	if evalRules(logQueryRules, map[string]any{"backend": "victorialogs", "url": "http://vl:9428"}) {
+		t.Errorf("expected logQuery without query or signaturePack to fail CEL validation")
+	}
+	if !evalRules(logQueryRules, map[string]any{"backend": "victorialogs", "url": "http://vl:9428", "signaturePack": "db-pool-exhausted"}) {
+		t.Errorf("expected logQuery with signaturePack to pass CEL validation")
+	}
+
+	podLogRules := triggersSchema.Items.Schema.Properties["podLog"].XValidations
+	if evalRules(podLogRules, map[string]any{}) {
+		t.Errorf("expected podLog without patterns or signaturePack to fail CEL validation")
+	}
+	if !evalRules(podLogRules, map[string]any{"patterns": []any{"SQLSTATE 08006"}}) {
+		t.Errorf("expected podLog with patterns to pass CEL validation")
+	}
+
+	// PreCheckSpec requires exactly one backend and forbids core v1 Secret in kubernetes preCheck.
+	preChecksSchema := policySpecSchema.Properties["preChecks"]
+	preCheckRules := preChecksSchema.Items.Schema.XValidations
+	if evalRules(preCheckRules, map[string]any{"name": "none"}) {
+		t.Errorf("expected empty preCheck to fail CEL validation")
+	}
+	if evalRules(preCheckRules, map[string]any{"name": "both", "http": map[string]any{}, "prometheus": map[string]any{}}) {
+		t.Errorf("expected preCheck with multiple backends to fail CEL validation")
+	}
+	if !evalRules(preCheckRules, map[string]any{"name": "prom", "prometheus": map[string]any{}}) {
+		t.Errorf("expected preCheck with single backend to pass CEL validation")
+	}
+	k8sPreCheckRules := preChecksSchema.Items.Schema.Properties["kubernetes"].XValidations
+	if evalRules(k8sPreCheckRules, map[string]any{"apiVersion": "v1", "kind": "Secret"}) {
+		t.Errorf("expected core v1 Secret preCheck to fail CEL validation")
+	}
+	if !evalRules(k8sPreCheckRules, map[string]any{"apiVersion": "apps/v1", "kind": "Deployment"}) {
+		t.Errorf("expected Deployment preCheck to pass CEL validation")
+	}
+
+	// OCI and HTTPFetch wildcard rejection on both MaintenancePolicy.spec.tools and ToolProfile.spec.
+	toolCRD := loadCRD("faberops.dev_toolprofiles.yaml")
+	toolSpecSchema := toolCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+	for _, ociRules := range [][]apiextensionsv1.ValidationRule{
+		policySpecSchema.Properties["tools"].Properties["oci"].XValidations,
+		toolSpecSchema.Properties["oci"].XValidations,
+	} {
+		if len(ociRules) < 1 {
+			t.Fatalf("expected x-kubernetes-validations on oci tool config")
+		}
+		if evalRules(ociRules, map[string]any{"enabled": true, "allowedRegistries": []any{"*"}}) {
+			t.Errorf("expected wildcard '*' in oci.allowedRegistries to fail CEL validation")
+		}
+		if evalRules(ociRules, map[string]any{"enabled": true, "allowedRegistries": []any{"*.ghcr.io"}}) {
+			t.Errorf("expected partial wildcard '*.ghcr.io' in oci.allowedRegistries to fail CEL validation")
+		}
+		if !evalRules(ociRules, map[string]any{"enabled": true, "allowedRegistries": []any{"ghcr.io", "registry.k8s.io"}}) {
+			t.Errorf("expected explicit registries in oci.allowedRegistries to pass CEL validation")
+		}
+	}
+	for _, httpRules := range [][]apiextensionsv1.ValidationRule{
+		policySpecSchema.Properties["tools"].Properties["httpFetch"].XValidations,
+		toolSpecSchema.Properties["httpFetch"].XValidations,
+	} {
+		if len(httpRules) < 1 {
+			t.Fatalf("expected x-kubernetes-validations on httpFetch tool config")
+		}
+		if evalRules(httpRules, map[string]any{"enabled": true, "allowedHosts": []any{"*"}}) {
+			t.Errorf("expected wildcard '*' in httpFetch.allowedHosts to fail CEL validation")
+		}
+		if evalRules(httpRules, map[string]any{"enabled": true, "allowedHosts": []any{"*.github.com"}}) {
+			t.Errorf("expected partial wildcard '*.github.com' in httpFetch.allowedHosts to fail CEL validation")
+		}
+		if !evalRules(httpRules, map[string]any{"enabled": true, "allowedHosts": []any{"api.osv.dev"}}) {
+			t.Errorf("expected explicit hosts in httpFetch.allowedHosts to pass CEL validation")
+		}
+	}
+
+	// ActionProfile shortNames, K8sAction forbidden kinds, enabled constraints, and Auto + destructive op guard.
+	apCRD := loadCRD("faberops.dev_actionprofiles.yaml")
+	if !slices.Contains(apCRD.Spec.Names.ShortNames, "fap") || !slices.Contains(apCRD.Spec.Names.ShortNames, "aprof") {
+		t.Errorf("expected ActionProfile shortNames fap and aprof, got %v", apCRD.Spec.Names.ShortNames)
+	}
+	apSpecSchema := apCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+	apSpecRules := apSpecSchema.XValidations
+	k8sActionRules := apSpecSchema.Properties["k8sAction"].XValidations
+	if len(apSpecRules) < 1 || len(k8sActionRules) < 2 {
+		t.Fatalf("expected ActionProfile spec and k8sAction CEL rules, got spec=%d k8sAction=%d", len(apSpecRules), len(k8sActionRules))
+	}
+	for _, forbiddenKind := range []string{
+		"Secret", "secrets", "SECRET",
+		"Role", "Roles",
+		"ClusterRole", "clusterroles",
+		"CustomResourceDefinition", "CustomResourceDefinitions",
+		"PersistentVolumeClaim", "persistentvolumeclaims",
+	} {
+		if evalRules(k8sActionRules, map[string]any{
+			"enabled":           true,
+			"allowedOperations": []any{"annotate"},
+			"allowedNamespaces": []any{"default"},
+			"allowedKinds":      []any{"Deployment", forbiddenKind},
+		}) {
+			t.Errorf("expected forbidden kind %q in k8sAction.allowedKinds to fail CEL validation", forbiddenKind)
+		}
+	}
+	if evalRules(k8sActionRules, map[string]any{"enabled": true, "allowedNamespaces": []any{"default"}}) {
+		t.Errorf("expected enabled k8sAction without allowedOperations to fail CEL validation")
+	}
+	if evalRules(k8sActionRules, map[string]any{"enabled": true, "allowedOperations": []any{"rollout-restart"}}) {
+		t.Errorf("expected enabled k8sAction without allowedNamespaces to fail CEL validation")
+	}
+	if !evalRules(k8sActionRules, map[string]any{
+		"enabled":           true,
+		"allowedOperations": []any{"rollout-restart", "scale"},
+		"allowedNamespaces": []any{"default"},
+		"allowedKinds":      []any{"Deployment", "StatefulSet"},
+		"minReplicas":       int64(1),
+		"maxReplicas":       int64(5),
+	}) {
+		t.Errorf("expected valid k8sAction to pass CEL validation")
+	}
+	if evalRules(k8sActionRules, map[string]any{
+		"enabled":           true,
+		"allowedOperations": []any{"scale"},
+		"allowedNamespaces": []any{"default"},
+		"minReplicas":       int64(5),
+		"maxReplicas":       int64(2),
+	}) {
+		t.Errorf("expected minReplicas > maxReplicas to fail CEL validation")
+	}
+
+	// Auto trustMode with destructive delete-pod or cordon must be rejected.
+	for _, destructiveOp := range []string{"delete-pod", "cordon"} {
+		if evalRules(apSpecRules, map[string]any{
+			"trustMode": "Auto",
+			"k8sAction": map[string]any{
+				"enabled":           true,
+				"allowedOperations": []any{"rollout-restart", destructiveOp},
+				"allowedNamespaces": []any{"default"},
+			},
+		}) {
+			t.Errorf("expected trustMode Auto with %q to fail CEL validation", destructiveOp)
+		}
+		if !evalRules(apSpecRules, map[string]any{
+			"trustMode": "AITL",
+			"k8sAction": map[string]any{
+				"enabled":           true,
+				"allowedOperations": []any{destructiveOp},
+				"allowedNamespaces": []any{"default"},
+			},
+		}) {
+			t.Errorf("expected trustMode AITL with %q to pass CEL validation", destructiveOp)
+		}
+	}
+	if !evalRules(apSpecRules, map[string]any{
+		"trustMode": "Auto",
+		"k8sAction": map[string]any{
+			"enabled":           true,
+			"allowedOperations": []any{"rollout-restart", "scale", "annotate"},
+			"allowedNamespaces": []any{"default"},
+		},
+	}) {
+		t.Errorf("expected trustMode Auto with non-destructive operations to pass CEL validation")
+	}
 }
 
 func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
 	crdFiles := []string{
+		"faberops.dev_actionprofiles.yaml",
 		"faberops.dev_gitopsrepositories.yaml",
 		"faberops.dev_maintenancepolicies.yaml",
 		"faberops.dev_modelprofiles.yaml",
@@ -488,6 +673,7 @@ func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
 
 func TestCRDParityAcrossAllThreeLocations(t *testing.T) {
 	crdFiles := []string{
+		"faberops.dev_actionprofiles.yaml",
 		"faberops.dev_gitopsrepositories.yaml",
 		"faberops.dev_maintenancepolicies.yaml",
 		"faberops.dev_modelprofiles.yaml",
@@ -1113,8 +1299,8 @@ func TestConfigSamplesValidAgainstCRDSchemas(t *testing.T) {
 	t.Parallel()
 
 	validators := loadCompiledCRDValidators(t)
-	if len(validators) != 7 {
-		t.Fatalf("expected 7 compiled CRD validators, got %d", len(validators))
+	if len(validators) != 8 {
+		t.Fatalf("expected 8 compiled CRD validators, got %d", len(validators))
 	}
 
 	samplesDir := filepath.Join("..", "..", "config", "samples")
@@ -1197,4 +1383,268 @@ func TestConfigSamplesValidAgainstCRDSchemas(t *testing.T) {
 			t.Fatalf("expected >= 3 validation errors for invalid policy (unknown field + preset/templateRef + Secret trigger), got %d: %v", len(errs), errs)
 		}
 	})
+
+	t.Run("rejects_invalid_action_profile_and_wildcards", func(t *testing.T) {
+		badAP := map[string]any{
+			"apiVersion": "faberops.dev/v1alpha1",
+			"kind":       "ActionProfile",
+			"metadata": map[string]any{
+				"name":      "unsafe-action-profile",
+				"namespace": "faber",
+			},
+			"spec": map[string]any{
+				"trustMode": "Auto",
+				"k8sAction": map[string]any{
+					"enabled":           true,
+					"allowedOperations": []any{"delete-pod"},
+					"allowedNamespaces": []any{"default"},
+					"allowedKinds":      []any{"Secret"},
+				},
+			},
+		}
+		errs := validators["ActionProfile"].validate(context.Background(), badAP)
+		if len(errs) < 2 {
+			t.Fatalf("expected >= 2 validation errors for unsafe ActionProfile (Auto+delete-pod and Secret kind), got %d: %v", len(errs), errs)
+		}
+
+		badTP := map[string]any{
+			"apiVersion": "faberops.dev/v1alpha1",
+			"kind":       "ToolProfile",
+			"metadata": map[string]any{
+				"name":      "wildcard-tools",
+				"namespace": "faber",
+			},
+			"spec": map[string]any{
+				"oci": map[string]any{
+					"enabled":           true,
+					"allowedRegistries": []any{"*"},
+				},
+				"httpFetch": map[string]any{
+					"enabled":      true,
+					"allowedHosts": []any{"*"},
+				},
+			},
+		}
+		tpErrs := validators["ToolProfile"].validate(context.Background(), badTP)
+		if len(tpErrs) < 2 {
+			t.Fatalf("expected >= 2 validation errors for wildcard ToolProfile, got %d: %v", len(tpErrs), tpErrs)
+		}
+	})
+}
+
+func TestResolveToolsV140CodeModeOCIHTTPFetch(t *testing.T) {
+	t.Parallel()
+
+	hideTrue := true
+	hideFalse := false
+	prof1 := &ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "base-tools", Namespace: "faber"},
+		Spec: ToolProfileSpec{
+			CodeMode: &CodeModeToolConfig{
+				Enabled:             true,
+				HideWrappedTools:    &hideTrue,
+				MaxSteps:            100000,
+				MaxToolCalls:        25,
+				MaxOutputBytes:      32768,
+				MaxBatchConcurrency: 4,
+				Timeout:             &metav1.Duration{Duration: 15 * time.Second},
+			},
+			OCI: &OCIToolConfig{
+				Enabled:           true,
+				AllowedRegistries: []string{"ghcr.io", "registry.k8s.io"},
+				AuthSecretRef:     &SecretKeyRef{Name: "oci-creds", Key: "config.json"},
+			},
+			HTTPFetch: &HTTPFetchToolConfig{
+				Enabled:      true,
+				AllowedHosts: []string{"api.osv.dev"},
+				MaxBytes:     65536,
+				Timeout:      &metav1.Duration{Duration: 10 * time.Second},
+			},
+		},
+	}
+
+	inline := ToolsConfig{
+		CodeMode: &CodeModeToolConfig{
+			Enabled:          true,
+			HideWrappedTools: &hideFalse,
+			MaxSteps:         200000,
+		},
+		OCI: &OCIToolConfig{
+			Enabled:           true,
+			AllowedRegistries: []string{"registry.k8s.io", "docker.io"},
+		},
+		HTTPFetch: &HTTPFetchToolConfig{
+			Enabled:      true,
+			AllowedHosts: []string{"api.github.com", "api.osv.dev"},
+			MaxBytes:     131072,
+		},
+	}
+
+	resolved, err := ResolveTools([]*ToolProfile{prof1}, inline)
+	if err != nil {
+		t.Fatalf("ResolveTools failed: %v", err)
+	}
+	if resolved.CodeMode == nil || !resolved.CodeMode.Enabled {
+		t.Fatalf("expected CodeMode enabled, got %+v", resolved.CodeMode)
+	}
+	if resolved.CodeMode.HideWrappedTools == nil || *resolved.CodeMode.HideWrappedTools {
+		t.Errorf("expected inline hideWrappedTools=false to override profile")
+	}
+	if resolved.CodeMode.MaxSteps != 200000 || resolved.CodeMode.MaxToolCalls != 25 || resolved.CodeMode.MaxBatchConcurrency != 4 {
+		t.Errorf("unexpected merged CodeMode limits: %+v", resolved.CodeMode)
+	}
+	if resolved.OCI == nil || !slices.Equal(resolved.OCI.AllowedRegistries, []string{"ghcr.io", "registry.k8s.io", "docker.io"}) {
+		t.Errorf("unexpected merged OCI config: %+v", resolved.OCI)
+	}
+	if resolved.OCI.AuthSecretRef == nil || resolved.OCI.AuthSecretRef.Name != "oci-creds" {
+		t.Errorf("expected inherited OCI authSecretRef, got %+v", resolved.OCI.AuthSecretRef)
+	}
+	if resolved.HTTPFetch == nil || !slices.Equal(resolved.HTTPFetch.AllowedHosts, []string{"api.osv.dev", "api.github.com"}) || resolved.HTTPFetch.MaxBytes != 131072 {
+		t.Errorf("unexpected merged HTTPFetch config: %+v", resolved.HTTPFetch)
+	}
+
+	// Wildcards must be rejected in Go resolution as defense-in-depth.
+	if _, err := ResolveTools(nil, ToolsConfig{OCI: &OCIToolConfig{Enabled: true, AllowedRegistries: []string{"*"}}}); err == nil {
+		t.Error("expected wildcard OCI registry to fail ResolveTools")
+	}
+	if _, err := ResolveTools(nil, ToolsConfig{HTTPFetch: &HTTPFetchToolConfig{Enabled: true, AllowedHosts: []string{"*.example.com"}}}); err == nil {
+		t.Error("expected wildcard HTTPFetch host to fail ResolveTools")
+	}
+}
+
+func TestResolveActionProfileAndSafetyInvariants(t *testing.T) {
+	t.Parallel()
+
+	minRep := int32(1)
+	maxRep := int32(4)
+
+	tmpl := &PolicyTemplate{
+		Spec: PolicyTemplateSpec{
+			ActionProfileRefs: []LocalObjectRef{{Name: "base-actions"}, {Name: "shared"}},
+		},
+	}
+	pol := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			ActionProfileRefs: []LocalObjectRef{{Name: "shared"}, {Name: "policy-actions"}},
+			TrustMode:         TrustModeAITL,
+		},
+	}
+	route := &RouteRule{
+		Name:             "restart-app",
+		Action:           RouteActionK8sAction,
+		ActionProfileRef: &LocalObjectRef{Name: "route-actions"},
+		Draft:            true,
+	}
+
+	names := EffectiveActionProfileNames(tmpl, pol, route)
+	wantNames := []string{"base-actions", "shared", "policy-actions", "route-actions"}
+	if !slices.Equal(names, wantNames) {
+		t.Fatalf("EffectiveActionProfileNames = %v, want %v", names, wantNames)
+	}
+
+	baseAP := &ActionProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "base-actions", Namespace: "faber"},
+		Spec: ActionProfileSpec{
+			TrustMode: TrustModeHITL,
+			ChangeFreeze: &ChangeFreezeConfig{
+				Windows: []ChangeFreezeWindow{{Name: "weekend", DaysOfWeek: []string{"Sat", "Sun"}, StartHour: 0, EndHour: 23, Mode: ChangeFreezeModeDowngradeToHITL}},
+			},
+			OpenPR: &OpenPRActionConfig{CommentOnPR: true, PushToPR: &PushToPRActionConfig{Enabled: true, AllowedAuthors: []string{"renovate[bot]"}}},
+			K8sAction: &K8sActionConfig{
+				Enabled:           true,
+				AllowedOperations: []K8sActionOperation{K8sActionOperationRolloutRestart},
+				AllowedNamespaces: []string{"apps"},
+				AllowedKinds:      []string{"Deployment"},
+				MaxTargets:        1,
+				MinReplicas:       &minRep,
+				MaxReplicas:       &maxRep,
+			},
+			PostCheck: &PostCheckConfig{
+				Enabled:   true,
+				Delay:     &metav1.Duration{Duration: time.Minute},
+				OnFailure: PostCheckFailureRollbackAndDemote,
+			},
+		},
+	}
+	extraAP := &ActionProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "route-actions", Namespace: "faber"},
+		Spec: ActionProfileSpec{
+			CreateIssue: &CreateIssueActionConfig{Enabled: true, Labels: []string{"ops"}, DedupeByTitle: true},
+			Webhook:     &WebhookActionConfig{Enabled: true, URL: "https://hooks.example.com/faber", Headers: map[string]string{"X-Env": "prod"}},
+			K8sAction: &K8sActionConfig{
+				Enabled:           true,
+				AllowedOperations: []K8sActionOperation{K8sActionOperationScale},
+				AllowedNamespaces: []string{"payments"},
+				AllowedKinds:      []string{"StatefulSet"},
+				MaxTargets:        2,
+			},
+		},
+	}
+
+	resolved, err := ResolveActionProfile([]*ActionProfile{baseAP, extraAP}, pol, route)
+	if err != nil {
+		t.Fatalf("ResolveActionProfile failed: %v", err)
+	}
+	if resolved.TrustMode != TrustModeAITL {
+		t.Errorf("TrustMode = %q, want %q", resolved.TrustMode, TrustModeAITL)
+	}
+	if resolved.OpenPR == nil || !resolved.OpenPR.Draft || !resolved.OpenPR.CommentOnPR {
+		t.Errorf("unexpected OpenPR config: %+v", resolved.OpenPR)
+	}
+	if resolved.K8sAction == nil || resolved.K8sAction.MaxTargets != 2 || len(resolved.K8sAction.AllowedOperations) != 2 || len(resolved.K8sAction.AllowedNamespaces) != 2 {
+		t.Errorf("unexpected merged K8sAction: %+v", resolved.K8sAction)
+	}
+
+	// ShadowMode forces Observe regardless of policy or route TrustMode.
+	shadowPol := pol.DeepCopy()
+	shadowPol.Spec.ShadowMode = true
+	shadowRes, err := ResolveActionProfile([]*ActionProfile{baseAP}, shadowPol, &RouteRule{Name: "r", TrustMode: TrustModeAuto})
+	if err != nil {
+		t.Fatalf("shadow ResolveActionProfile failed: %v", err)
+	}
+	if !shadowRes.ShadowMode || shadowRes.TrustMode != TrustModeObserve {
+		t.Errorf("expected ShadowMode to force Observe, got shadow=%v mode=%q", shadowRes.ShadowMode, shadowRes.TrustMode)
+	}
+
+	// Legacy route.RequireApproval downgrades Auto/AITL to HITL.
+	hitlRes, err := ResolveActionProfile([]*ActionProfile{baseAP}, pol, &RouteRule{Name: "r", RequireApproval: true})
+	if err != nil {
+		t.Fatalf("requireApproval ResolveActionProfile failed: %v", err)
+	}
+	if hitlRes.TrustMode != TrustModeHITL {
+		t.Errorf("expected requireApproval to downgrade to HITL, got %q", hitlRes.TrustMode)
+	}
+
+	// Auto + delete-pod must fail runtime validation.
+	destructiveAP := &ActionProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad", Namespace: "faber"},
+		Spec: ActionProfileSpec{
+			TrustMode: TrustModeAuto,
+			K8sAction: &K8sActionConfig{
+				Enabled:           true,
+				AllowedOperations: []K8sActionOperation{K8sActionOperationDeletePod},
+				AllowedNamespaces: []string{"default"},
+			},
+		},
+	}
+	if _, err := ResolveActionProfile([]*ActionProfile{destructiveAP}, nil, nil); err == nil {
+		t.Error("expected Auto + delete-pod to fail ResolveActionProfile")
+	}
+
+	// Forbidden kind Secret must fail runtime validation.
+	secretAP := &ActionProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad-secret", Namespace: "faber"},
+		Spec: ActionProfileSpec{
+			TrustMode: TrustModeHITL,
+			K8sAction: &K8sActionConfig{
+				Enabled:           true,
+				AllowedOperations: []K8sActionOperation{K8sActionOperationAnnotate},
+				AllowedNamespaces: []string{"default"},
+				AllowedKinds:      []string{"Secrets"},
+			},
+		},
+	}
+	if _, err := ResolveActionProfile([]*ActionProfile{secretAP}, nil, nil); err == nil {
+		t.Error("expected forbidden kind Secrets to fail ResolveActionProfile")
+	}
 }

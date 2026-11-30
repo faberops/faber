@@ -592,6 +592,7 @@ func ExpandTemplateSpec(spec faberv1alpha1.PolicyTemplateSpec) (faberv1alpha1.Po
 		Preset:        preset.Name,
 		Model:         base.Model,
 		Triggers:      base.Triggers,
+		PreChecks:     base.PreChecks,
 		Policy:        base.Policy,
 		Limits:        base.Limits,
 		SystemPrompt:  base.SystemPrompt,
@@ -600,6 +601,8 @@ func ExpandTemplateSpec(spec faberv1alpha1.PolicyTemplateSpec) (faberv1alpha1.Po
 		InputSchema:   base.InputSchema,
 		OutputSchema:  base.OutputSchema,
 		Routes:        base.Routes,
+		TrustMode:     base.TrustMode,
+		ShadowMode:    base.ShadowMode,
 		Notifications: base.Notifications,
 	}
 
@@ -608,6 +611,12 @@ func ExpandTemplateSpec(spec faberv1alpha1.PolicyTemplateSpec) (faberv1alpha1.Po
 		out.Triggers = make([]faberv1alpha1.TriggerSpec, len(spec.Triggers))
 		for i := range spec.Triggers {
 			out.Triggers[i] = *spec.Triggers[i].DeepCopy()
+		}
+	}
+	if len(spec.PreChecks) > 0 {
+		out.PreChecks = make([]faberv1alpha1.PreCheckSpec, len(spec.PreChecks))
+		for i := range spec.PreChecks {
+			out.PreChecks[i] = *spec.PreChecks[i].DeepCopy()
 		}
 	}
 	if strings.TrimSpace(spec.SystemPrompt) != "" {
@@ -628,6 +637,16 @@ func ExpandTemplateSpec(spec faberv1alpha1.PolicyTemplateSpec) (faberv1alpha1.Po
 		for i := range spec.Routes {
 			out.Routes[i] = *spec.Routes[i].DeepCopy()
 		}
+	}
+	if len(spec.ActionProfileRefs) > 0 {
+		out.ActionProfileRefs = make([]faberv1alpha1.LocalObjectRef, len(spec.ActionProfileRefs))
+		copy(out.ActionProfileRefs, spec.ActionProfileRefs)
+	}
+	if spec.TrustMode != "" {
+		out.TrustMode = spec.TrustMode
+	}
+	if spec.ShadowMode {
+		out.ShadowMode = true
 	}
 	if len(spec.NotificationProfileRefs) > 0 {
 		out.NotificationProfileRefs = make([]faberv1alpha1.LocalObjectRef, len(spec.NotificationProfileRefs))
@@ -674,12 +693,24 @@ func ExpandPolicyWithTemplate(policy *faberv1alpha1.MaintenancePolicy, tmpl *fab
 		Limits:        *expandedTmpl.Spec.Limits.DeepCopy(),
 		SystemPrompt:  expandedTmpl.Spec.SystemPrompt,
 		Tools:         *expandedTmpl.Spec.Tools.DeepCopy(),
+		TrustMode:     expandedTmpl.Spec.TrustMode,
+		ShadowMode:    expandedTmpl.Spec.ShadowMode,
 	}
 	if len(expandedTmpl.Spec.Triggers) > 0 {
 		out.Triggers = make([]faberv1alpha1.TriggerSpec, len(expandedTmpl.Spec.Triggers))
 		for i := range expandedTmpl.Spec.Triggers {
 			out.Triggers[i] = *expandedTmpl.Spec.Triggers[i].DeepCopy()
 		}
+	}
+	if len(expandedTmpl.Spec.PreChecks) > 0 {
+		out.PreChecks = make([]faberv1alpha1.PreCheckSpec, len(expandedTmpl.Spec.PreChecks))
+		for i := range expandedTmpl.Spec.PreChecks {
+			out.PreChecks[i] = *expandedTmpl.Spec.PreChecks[i].DeepCopy()
+		}
+	}
+	if len(expandedTmpl.Spec.ActionProfileRefs) > 0 {
+		out.ActionProfileRefs = make([]faberv1alpha1.LocalObjectRef, len(expandedTmpl.Spec.ActionProfileRefs))
+		copy(out.ActionProfileRefs, expandedTmpl.Spec.ActionProfileRefs)
 	}
 	if expandedTmpl.Spec.DiffPolicy != nil {
 		out.DiffPolicy = expandedTmpl.Spec.DiffPolicy.DeepCopy()
@@ -805,6 +836,13 @@ func mergePolicySpecOverrides(dst *faberv1alpha1.MaintenancePolicySpec, ov faber
 		}
 	}
 
+	if len(ov.PreChecks) > 0 {
+		dst.PreChecks = make([]faberv1alpha1.PreCheckSpec, len(ov.PreChecks))
+		for i := range ov.PreChecks {
+			dst.PreChecks[i] = *ov.PreChecks[i].DeepCopy()
+		}
+	}
+
 	if strings.TrimSpace(ov.SystemPrompt) != "" {
 		dst.SystemPrompt = ov.SystemPrompt
 	}
@@ -823,6 +861,19 @@ func mergePolicySpecOverrides(dst *faberv1alpha1.MaintenancePolicySpec, ov faber
 		for i := range ov.Routes {
 			dst.Routes[i] = *ov.Routes[i].DeepCopy()
 		}
+	}
+
+	if len(ov.ActionProfileRefs) > 0 {
+		dst.ActionProfileRefs = make([]faberv1alpha1.LocalObjectRef, len(ov.ActionProfileRefs))
+		copy(dst.ActionProfileRefs, ov.ActionProfileRefs)
+	}
+
+	if ov.TrustMode != "" {
+		dst.TrustMode = ov.TrustMode
+	}
+
+	if ov.ShadowMode {
+		dst.ShadowMode = true
 	}
 
 	if len(ov.NotificationProfileRefs) > 0 {
@@ -985,6 +1036,15 @@ func mergeToolsConfig(dst *faberv1alpha1.ToolsConfig, ov faberv1alpha1.ToolsConf
 				}
 			}
 		}
+	}
+	if ov.CodeMode != nil {
+		dst.CodeMode = ov.CodeMode.DeepCopy()
+	}
+	if ov.OCI != nil {
+		dst.OCI = ov.OCI.DeepCopy()
+	}
+	if ov.HTTPFetch != nil {
+		dst.HTTPFetch = ov.HTTPFetch.DeepCopy()
 	}
 }
 

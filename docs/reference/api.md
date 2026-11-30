@@ -8,6 +8,7 @@ This reference is generated directly from the Kubernetes CustomResourceDefinitio
 
 | Kind | Group / Version | Scope | Short Names | Plural |
 | --- | --- | --- | --- | --- |
+| [`ActionProfile`](#actionprofile) | `faberops.dev/v1alpha1` | `Namespaced` | `fap`, `aprof` | `actionprofiles` |
 | [`GitOpsRepository`](#gitopsrepository) | `faberops.dev/v1alpha1` | `Namespaced` | `gitopsrepo`, `grepo` | `gitopsrepositories` |
 | [`MaintenancePolicy`](#maintenancepolicy) | `faberops.dev/v1alpha1` | `Namespaced` | `mpolicy`, `mp` | `maintenancepolicies` |
 | [`ModelProfile`](#modelprofile) | `faberops.dev/v1alpha1` | `Namespaced` | `mprofile`, `mprof` | `modelprofiles` |
@@ -15,6 +16,131 @@ This reference is generated directly from the Kubernetes CustomResourceDefinitio
 | [`PolicyTemplate`](#policytemplate) | `faberops.dev/v1alpha1` | `Namespaced` | `fpt` | `policytemplates` |
 | [`RemediationRun`](#remediationrun) | `faberops.dev/v1alpha1` | `Namespaced` | `remrun`, `rr` | `remediationruns` |
 | [`ToolProfile`](#toolprofile) | `faberops.dev/v1alpha1` | `Namespaced` | `tprofile`, `tprof` | `toolprofiles` |
+
+## ActionProfile
+
+ActionProfile declares reusable output action destinations, trust gradient rules, change freeze windows and post-action verification settings within one namespace.
+
+- **API Version**: `faberops.dev/v1alpha1`
+- **Kind**: `ActionProfile`
+- **Scope**: `Namespaced`
+- **Resource Names**: plural `actionprofiles`, singular `actionprofile`, shortNames `fap`, `aprof`
+- **Subresources**: `status`
+
+### ActionProfile Printer Columns
+
+| Name | Type | JSONPath | Description |
+| --- | --- | --- | --- |
+| `TrustMode` | `string` | `.spec.trustMode` | - |
+| `Default` | `boolean` | `.spec.default` | - |
+| `Ready` | `boolean` | `.status.ready` | - |
+| `Age` | `date` | `.metadata.creationTimestamp` | - |
+
+### ActionProfile CEL Validation Rules
+
+| Schema Path | Rule | Message |
+| --- | --- | --- |
+| `spec` | `!(has(self.trustMode) && self.trustMode == 'Auto' && has(self.k8sAction) && self.k8sAction.enabled && has(self.k8sAction.allowedOperations) && self.k8sAction.allowedOperations.exists(op, op == 'delete-pod' \|\| op == 'cordon'))` | trustMode Auto is forbidden when k8sAction enables destructive operations (delete-pod or cordon), use Observe, HITL, or AITL instead |
+| `spec.k8sAction` | `!has(self.allowedKinds) \|\| self.allowedKinds.all(k, !(k.lowerAscii() in ['secret', 'secrets', 'role', 'roles', 'clusterrole', 'clusterroles', 'customresourcedefinition', 'customresourcedefinitions', 'persistentvolumeclaim', 'persistentvolumeclaims']))` | allowedKinds must not include forbidden kinds (Secret, Role, ClusterRole, CustomResourceDefinition, or PersistentVolumeClaim) |
+| `spec.k8sAction` | `!self.enabled \|\| (has(self.allowedOperations) && size(self.allowedOperations) > 0 && has(self.allowedNamespaces) && size(self.allowedNamespaces) > 0)` | when k8sAction.enabled is true, at least one allowedOperations entry and one allowedNamespaces entry must be configured |
+| `spec.k8sAction` | `!has(self.minReplicas) \|\| !has(self.maxReplicas) \|\| self.minReplicas <= self.maxReplicas` | minReplicas must be less than or equal to maxReplicas |
+| `spec.postCheck.kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes preChecks must not inspect core v1 Secret resources |
+
+### ActionProfile Spec
+
+ActionProfileSpec defines reusable output action targets, trust gradient settings, change freeze windows and post-action verification rules shared across policies in one namespace.
+
+| Field | Type | Required | Default | Constraints | Description |
+| --- | --- | --- | --- | --- | --- |
+| `spec.changeFreeze` | `object` | no | - | - | ChangeFreeze configures recurring time windows that downgrade or block autonomous actions. |
+| `spec.changeFreeze.windows` | `[]object` | no | - | maxItems: `32` | Windows lists recurring change freeze windows evaluated in order. |
+| `spec.changeFreeze.windows[].daysOfWeek` | `[]string` | no | - | maxItems: `7` | DaysOfWeek lists days when this window applies (for example Mon, Tue, Sat, Sun). Empty matches every day. |
+| `spec.changeFreeze.windows[].endHour` | `integer (int32)` | yes | - | min: `0`, max: `23` | EndHour is the window end hour in 24-hour time (0 to 23). |
+| `spec.changeFreeze.windows[].mode` | `string` | no | `"downgrade_to_hitl"` | enum: `"downgrade_to_hitl"`, `"observe_only"`, `"block"` | Mode controls how actions are restricted while the window is active. |
+| `spec.changeFreeze.windows[].name` | `string` | yes | - | minLength: `1`, maxLength: `128` | Name identifies this change freeze window. |
+| `spec.changeFreeze.windows[].startHour` | `integer (int32)` | yes | - | min: `0`, max: `23` | StartHour is the inclusive window start hour in 24-hour time (0 to 23). |
+| `spec.changeFreeze.windows[].timezone` | `string` | no | `"UTC"` | maxLength: `64` | Timezone is an IANA time zone name for evaluating daysOfWeek and hours. Defaults to UTC. |
+| `spec.createIssue` | `object` | no | - | - | CreateIssue configures forge issue creation and deduplication. |
+| `spec.createIssue.assignees` | `[]string` | no | - | maxItems: `16` | Assignees assigns newly created issues to these forge usernames. |
+| `spec.createIssue.dedupeByTitle` | `boolean` | no | - | - | DedupeByTitle skips creating a duplicate issue when an open issue with the same title exists. |
+| `spec.createIssue.enabled` | `boolean` | yes | - | - | Enabled permits creating issues in the configured forge repository. |
+| `spec.createIssue.labels` | `[]string` | no | - | maxItems: `32` | Labels applies these labels to newly created issues. |
+| `spec.default` | `boolean` | no | - | - | Default marks this ActionProfile as the namespace-scoped default for MaintenancePolicies that do not set explicit actionProfileRefs. At most one ActionProfile per namespace may set default to true. |
+| `spec.k8sAction` | `object` | no | - | - | K8sAction configures opt-in scoped read-write Kubernetes actions and blast-radius caps. |
+| `spec.k8sAction.allowedKinds` | `[]string` | no | - | maxItems: `32` | AllowedKinds restricts target Kubernetes resource kinds (for example Deployment, StatefulSet, Pod). Forbidden sensitive kinds are unconditionally rejected by schema validation and runtime guards. |
+| `spec.k8sAction.allowedNamespaces` | `[]string` | no | - | maxItems: `64` | AllowedNamespaces restricts target resources to these explicit namespaces. |
+| `spec.k8sAction.allowedOperations` | `[]string` | no | - | maxItems: `16`, item enum: `"rollout-restart"`, `"scale"`, `"delete-pod"`, `"cordon"`, `"annotate"` | AllowedOperations restricts executable Kubernetes operations to this explicit allowlist. |
+| `spec.k8sAction.cooldown` | `string` | no | - | - | Cooldown enforces a minimum interval between Kubernetes write actions against the same target. |
+| `spec.k8sAction.enabled` | `boolean` | yes | - | - | Enabled activates scoped read-write Kubernetes actions when true. |
+| `spec.k8sAction.maxReplicas` | `integer (int32)` | no | - | min: `1` | MaxReplicas sets the upper replica bound permitted for scale operations. |
+| `spec.k8sAction.maxTargets` | `integer (int32)` | no | `1` | min: `1`, max: `10` | MaxTargets caps the number of Kubernetes objects mutated in a single run. Defaults to 1. |
+| `spec.k8sAction.minReplicas` | `integer (int32)` | no | - | min: `0` | MinReplicas sets the lower replica bound permitted for scale operations. |
+| `spec.openPR` | `object` | no | - | - | OpenPR configures pull request creation, auto-merge, commenting and push-to-PR behavior. |
+| `spec.openPR.autoMerge` | `boolean` | no | - | - | AutoMerge enables forge auto-merge after required CI checks and trust gates pass. |
+| `spec.openPR.commentOnPR` | `boolean` | no | - | - | CommentOnPR allows posting diagnostic or blast-radius comments on existing pull requests. |
+| `spec.openPR.draft` | `boolean` | no | - | - | Draft opens newly created pull requests in draft mode. |
+| `spec.openPR.pushToPR` | `object` | no | - | - | PushToPR configures pushing validated fix commits onto existing pull request branches. |
+| `spec.openPR.pushToPR.allowedAuthors` | `[]string` | no | - | maxItems: `32` | AllowedAuthors restricts push-to-PR to pull requests authored by these exact logins (for example renovate[bot] or dependabot[bot]). |
+| `spec.openPR.pushToPR.enabled` | `boolean` | yes | - | - | Enabled permits pushing validated commits directly to existing pull request branches. |
+| `spec.postCheck` | `object` | no | - | - | PostCheck configures post-action recovery verification and automated rollback or demotion. |
+| `spec.postCheck.delay` | `string` | no | - | - | Delay waits after action completion before evaluating recovery checks. |
+| `spec.postCheck.enabled` | `boolean` | yes | - | - | Enabled activates post-action verification after a write action completes. |
+| `spec.postCheck.http` | `object` | no | - | - | HTTP verifies recovery against an HTTP endpoint using a CEL predicate. |
+| `spec.postCheck.http.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the HTTP probe. |
+| `spec.postCheck.http.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.postCheck.http.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.postCheck.http.method` | `string` | no | `"GET"` | enum: `"GET"`, `"HEAD"`, `"POST"` | Method is the HTTP method used for the probe. Defaults to GET. |
+| `spec.postCheck.http.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
+| `spec.postCheck.http.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the target HTTP or HTTPS endpoint to probe. |
+| `spec.postCheck.kubernetes` | `object` | no | - | - | Kubernetes verifies recovery against Kubernetes objects using a CEL predicate. |
+| `spec.postCheck.kubernetes.apiVersion` | `string` | yes | - | minLength: `1`, maxLength: `128` | APIVersion is the target Kubernetes resource apiVersion (for example apps/v1 or v1). |
+| `spec.postCheck.kubernetes.kind` | `string` | yes | - | minLength: `1`, maxLength: `128` | Kind is the target Kubernetes resource Kind (for example Deployment or Pod). |
+| `spec.postCheck.kubernetes.labelSelector` | `object` | no | - | - | LabelSelector filters inspected Kubernetes objects by labels. |
+| `spec.postCheck.kubernetes.labelSelector.matchExpressions` | `[]object` | no | - | - | matchExpressions is a list of label selector requirements. The requirements are ANDed. |
+| `spec.postCheck.kubernetes.labelSelector.matchExpressions[].key` | `string` | yes | - | - | key is the label key that the selector applies to. |
+| `spec.postCheck.kubernetes.labelSelector.matchExpressions[].operator` | `string` | yes | - | - | operator represents a key's relationship to a set of values. Valid operators are In, NotIn, Exists and DoesNotExist. |
+| `spec.postCheck.kubernetes.labelSelector.matchExpressions[].values` | `[]string` | no | - | - | values is an array of string values. If the operator is In or NotIn, the values array must be non-empty. If the operator is Exists or DoesNotExist, the values array must be empty. This array is replaced during a strategic merge patch. |
+| `spec.postCheck.kubernetes.labelSelector.matchLabels` | `map[string]string` | no | - | - | matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed. |
+| `spec.postCheck.kubernetes.namespace` | `string` | no | - | maxLength: `253` | Namespace restricts the query to a single namespace. Empty queries across permitted namespaces. |
+| `spec.postCheck.kubernetes.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
+| `spec.postCheck.onFailure` | `string` | no | `"rollback_and_demote"` | enum: `"rollback_and_demote"`, `"rollback"`, `"alert"` | OnFailure selects the response when post-action verification fails. Defaults to rollback_and_demote. |
+| `spec.postCheck.prometheus` | `object` | no | - | - | Prometheus verifies recovery against a PromQL query using a CEL predicate. |
+| `spec.postCheck.prometheus.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the Prometheus endpoint. |
+| `spec.postCheck.prometheus.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.postCheck.prometheus.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.postCheck.prometheus.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
+| `spec.postCheck.prometheus.query` | `string` | yes | - | minLength: `1`, maxLength: `4096` | Query is the PromQL expression executed for this check. |
+| `spec.postCheck.prometheus.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the base HTTP endpoint of the Prometheus-compatible query API. |
+| `spec.postCheck.timeout` | `string` | no | - | - | Timeout bounds total time spent running post-action verification checks. |
+| `spec.trustMode` | `string` | no | `"HITL"` | enum: `"Observe"`, `"HITL"`, `"AITL"`, `"Auto"` | TrustMode selects the progressive autonomy mode (Observe, HITL, AITL, or Auto). Defaults to HITL. |
+| `spec.webhook` | `object` | no | - | - | Webhook configures signed outbound HTTP webhook or CloudEvent action dispatch. |
+| `spec.webhook.cloudEventType` | `string` | no | - | maxLength: `256` | CloudEventType sets the CloudEvents ce-type header when emitting structured or binary CloudEvents. |
+| `spec.webhook.enabled` | `boolean` | yes | - | - | Enabled permits dispatching signed outbound webhooks or CloudEvents. |
+| `spec.webhook.headers` | `map[string]string` | no | - | - | Headers supplies additional static non-secret HTTP headers included with each request. |
+| `spec.webhook.hmacHeader` | `string` | no | `"X-Faber-Signature-256"` | maxLength: `128` | HMACHeader sets the HTTP header carrying the HMAC-SHA256 signature. Defaults to X-Faber-Signature-256. |
+| `spec.webhook.method` | `string` | no | `"POST"` | enum: `"POST"`, `"PUT"`, `"PATCH"` | Method is the HTTP method used for delivery. Defaults to POST. |
+| `spec.webhook.secretRef` | `object` | no | - | - | SecretRef references a same-namespace Secret key used to sign outbound requests with HMAC-SHA256. |
+| `spec.webhook.secretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.webhook.secretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.webhook.url` | `string` | no | - | maxLength: `2048` | URL is the destination HTTP or HTTPS endpoint for webhook delivery. |
+
+### ActionProfile Status
+
+ActionProfileStatus defines the observed state of an ActionProfile.
+
+| Field | Type | Required | Default | Constraints | Description |
+| --- | --- | --- | --- | --- | --- |
+| `status.conditions` | `[]object` | no | - | - | Conditions represent the latest available observations of the profile state. |
+| `status.conditions[].lastTransitionTime` | `string (date-time)` | yes | - | - | lastTransitionTime is the last time the condition transitioned from one status to another. This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable. |
+| `status.conditions[].message` | `string` | yes | - | maxLength: `32768` | message is a human readable message indicating details about the transition. This may be an empty string. |
+| `status.conditions[].observedGeneration` | `integer (int64)` | no | - | min: `0` | observedGeneration represents the .metadata.generation that the condition was set based upon. For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date with respect to the current state of the instance. |
+| `status.conditions[].reason` | `string` | yes | - | pattern: `^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`, minLength: `1`, maxLength: `1024` | reason contains a programmatic identifier indicating the reason for the condition's last transition. Producers of specific condition types may define expected values and meanings for this field, and whether the values are considered a guaranteed API. The value should be a CamelCase string. This field may not be empty. |
+| `status.conditions[].status` | `string` | yes | - | enum: `"True"`, `"False"`, `"Unknown"` | status of the condition, one of True, False, Unknown. |
+| `status.conditions[].type` | `string` | yes | - | pattern: `^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$`, maxLength: `316` | type of condition in CamelCase or in foo.example.com/CamelCase. |
+| `status.demotedAt` | `string (date-time)` | no | - | - | DemotedAt records when a post-check failure automatically demoted this profile to HITL. |
+| `status.observedGeneration` | `integer (int64)` | no | - | - | ObservedGeneration is the most recent generation observed by the controller. |
+| `status.ready` | `boolean` | no | - | - | Ready indicates whether the ActionProfile configuration and Secret references are valid. |
+| `status.trustStreak` | `integer (int32)` | no | - | - | TrustStreak counts consecutive approved and regression-free executions using this profile. |
 
 ## GitOpsRepository
 
@@ -154,7 +280,14 @@ MaintenancePolicy declares one bounded GitOps maintenance job bound to a GitOpsR
 | `spec` | `!has(self.diffPolicy) \|\| ((!has(self.diffPolicy.maxChangedFiles) \|\| self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines) \|\| self.diffPolicy.maxChangedLines <= 50000))` | diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines must be <= 50000 |
 | `spec` | `(has(self.systemPrompt) && size(self.systemPrompt) > 0) \|\| (has(self.preset) && size(self.preset) > 0) \|\| has(self.templateRef)` | at least one of systemPrompt, preset, or templateRef must be configured |
 | `spec` | `!(has(self.preset) && size(self.preset) > 0 && has(self.templateRef))` | preset and templateRef cannot both be set on the same MaintenancePolicy |
+| `spec.preChecks[]` | `(has(self.kubernetes) ? 1 : 0) + (has(self.http) ? 1 : 0) + (has(self.prometheus) ? 1 : 0) == 1` | exactly one of kubernetes, http, or prometheus must be configured on a preCheck |
+| `spec.preChecks[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes preChecks must not inspect core v1 Secret resources |
+| `spec.tools.httpFetch` | `!has(self.allowedHosts) \|\| self.allowedHosts.all(h, !h.contains('*'))` | allowedHosts must not contain wildcard entries |
+| `spec.tools.oci` | `!has(self.allowedRegistries) \|\| self.allowedRegistries.all(r, !r.contains('*'))` | allowedRegistries must not contain wildcard entries |
+| `spec.triggers[]` | `has(self.cron) \|\| has(self.webhook) \|\| has(self.kubernetes) \|\| has(self.logQuery) \|\| has(self.podLog) \|\| has(self.metricQuery) \|\| has(self.httpPoll)` | at least one trigger type (cron, webhook, kubernetes, logQuery, podLog, metricQuery, or httpPoll) must be configured |
 | `spec.triggers[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes triggers must not watch core v1 Secret resources |
+| `spec.triggers[].logQuery` | `(has(self.query) && size(self.query) > 0) \|\| (has(self.signaturePack) && size(self.signaturePack) > 0)` | either query or signaturePack must be configured on a logQuery trigger |
+| `spec.triggers[].podLog` | `(has(self.patterns) && size(self.patterns) > 0) \|\| (has(self.signaturePack) && size(self.signaturePack) > 0)` | either patterns or signaturePack must be configured on a podLog trigger |
 
 ### MaintenancePolicy Spec
 
@@ -162,6 +295,8 @@ MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 
 | Field | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `spec.actionProfileRefs` | `[]object` | no | - | maxItems: `16` | ActionProfileRefs references same-namespace ActionProfiles supplying output action destinations, trust mode, change freeze windows and post-action verification. |
+| `spec.actionProfileRefs[].name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
 | `spec.diffPolicy` | `object` | no | - | - | DiffPolicy configures allowed and denied paths and validation requirements for proposed changes. |
 | `spec.diffPolicy.allowPaths` | `[]string` | no | - | - | AllowPaths restricts modified files to matching globs (for example kubernetes/apps/**). |
 | `spec.diffPolicy.denyPaths` | `[]string` | no | - | - | DenyPaths adds policy-specific forbidden path globs on top of GitOpsRepository guardrails. |
@@ -216,23 +351,67 @@ MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 | `spec.policy.maxRunsPerKey` | `integer (int32)` | no | - | min: `1` | MaxRunsPerKey limits total runs executed for a single dedupe key within the cooldown window. |
 | `spec.policy.respondToPRFeedback` | `boolean` | no | - | - | RespondToPRFeedback enables automatic bounded follow-up runs when open agent PRs receive CHANGES_REQUESTED reviews or actionable inline review comments. |
 | `spec.policy.settleWindow` | `string` | no | - | - | SettleWindow waits before starting a run so transient flapping events coalesce. |
+| `spec.preChecks` | `[]object` | no | - | maxItems: `16` | PreChecks declares deterministic zero-cost checks evaluated before waking the LLM. |
+| `spec.preChecks[].http` | `object` | no | - | - | HTTP checks an HTTP endpoint response with a deterministic CEL expression. |
+| `spec.preChecks[].http.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the HTTP probe. |
+| `spec.preChecks[].http.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.preChecks[].http.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.preChecks[].http.method` | `string` | no | `"GET"` | enum: `"GET"`, `"HEAD"`, `"POST"` | Method is the HTTP method used for the probe. Defaults to GET. |
+| `spec.preChecks[].http.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
+| `spec.preChecks[].http.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the target HTTP or HTTPS endpoint to probe. |
+| `spec.preChecks[].kubernetes` | `object` | no | - | - | Kubernetes checks cluster objects with a deterministic CEL expression. |
+| `spec.preChecks[].kubernetes.apiVersion` | `string` | yes | - | minLength: `1`, maxLength: `128` | APIVersion is the target Kubernetes resource apiVersion (for example apps/v1 or v1). |
+| `spec.preChecks[].kubernetes.kind` | `string` | yes | - | minLength: `1`, maxLength: `128` | Kind is the target Kubernetes resource Kind (for example Deployment or Pod). |
+| `spec.preChecks[].kubernetes.labelSelector` | `object` | no | - | - | LabelSelector filters inspected Kubernetes objects by labels. |
+| `spec.preChecks[].kubernetes.labelSelector.matchExpressions` | `[]object` | no | - | - | matchExpressions is a list of label selector requirements. The requirements are ANDed. |
+| `spec.preChecks[].kubernetes.labelSelector.matchExpressions[].key` | `string` | yes | - | - | key is the label key that the selector applies to. |
+| `spec.preChecks[].kubernetes.labelSelector.matchExpressions[].operator` | `string` | yes | - | - | operator represents a key's relationship to a set of values. Valid operators are In, NotIn, Exists and DoesNotExist. |
+| `spec.preChecks[].kubernetes.labelSelector.matchExpressions[].values` | `[]string` | no | - | - | values is an array of string values. If the operator is In or NotIn, the values array must be non-empty. If the operator is Exists or DoesNotExist, the values array must be empty. This array is replaced during a strategic merge patch. |
+| `spec.preChecks[].kubernetes.labelSelector.matchLabels` | `map[string]string` | no | - | - | matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed. |
+| `spec.preChecks[].kubernetes.namespace` | `string` | no | - | maxLength: `253` | Namespace restricts the query to a single namespace. Empty queries across permitted namespaces. |
+| `spec.preChecks[].kubernetes.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
+| `spec.preChecks[].name` | `string` | yes | - | minLength: `1`, maxLength: `128` | Name uniquely identifies this pre-check within the policy. |
+| `spec.preChecks[].prometheus` | `object` | no | - | - | Prometheus checks a PromQL query result with a deterministic CEL expression. |
+| `spec.preChecks[].prometheus.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the Prometheus endpoint. |
+| `spec.preChecks[].prometheus.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.preChecks[].prometheus.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.preChecks[].prometheus.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
+| `spec.preChecks[].prometheus.query` | `string` | yes | - | minLength: `1`, maxLength: `4096` | Query is the PromQL expression executed for this check. |
+| `spec.preChecks[].prometheus.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the base HTTP endpoint of the Prometheus-compatible query API. |
 | `spec.preset` | `string` | no | - | enum: `"cert-and-secret-watch"`, `"flux-failure-fixer"`, `"argocd-sync-fixer"`, `"ops-hygiene"`, `"renovate-cochange-fixer"` | Preset selects a curated built-in MaintenancePolicy template whose defaults are merged beneath any explicit fields set on this spec. Cannot be combined with templateRef. |
 | `spec.repositoryRef` | `object` | no | - | - | RepositoryRef references the target GitOpsRepository in the same namespace. Optional for Tier 0 read-only policies (no sandbox and no OpenPR route) when model.profileRef or model.endpointRef is configured directly. |
 | `spec.repositoryRef.name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
 | `spec.routes` | `[]object` | no | - | - | Routes declares deterministic CEL post-run routing rules. |
-| `spec.routes[].action` | `string` | yes | - | enum: `"OpenPR"`, `"Notify"`, `"EmitCloudEvent"`, `"TriggerPolicy"` | Action selects the post-run action to perform when the expression evaluates true. |
+| `spec.routes[].action` | `string` | yes | - | enum: `"OpenPR"`, `"Notify"`, `"EmitCloudEvent"`, `"TriggerPolicy"`, `"create_issue"`, `"webhook"`, `"k8s_action"`, `"comment_on_pr"`, `"push_to_pr"` | Action selects the post-run action to perform when the expression evaluates true. |
+| `spec.routes[].actionProfileRef` | `object` | no | - | - | ActionProfileRef references a same-namespace ActionProfile supplying action settings and trust policy for this route. |
+| `spec.routes[].actionProfileRef.name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
 | `spec.routes[].draft` | `boolean` | no | - | - | Draft opens new pull requests in draft mode when action is OpenPR. |
 | `spec.routes[].labels` | `[]string` | no | - | - | Labels applies GitHub labels to pull requests when action is OpenPR. |
 | `spec.routes[].maxDepth` | `integer (int32)` | no | `1` | min: `0`, max: `1` | MaxDepth bounds follow-up policy fan-out depth (capped at 1 to prevent cycles). |
 | `spec.routes[].name` | `string` | yes | - | minLength: `1` | Name identifies the route rule. |
 | `spec.routes[].requireApproval` | `boolean` | no | - | - | RequireApproval pauses the run in WaitingApproval before executing this route so a human can inspect the diff and approve or reject it. |
 | `spec.routes[].target` | `string` | no | - | - | Target identifies the destination (for example follow-up policy name or notification sink). |
+| `spec.routes[].trustMode` | `string` | no | - | enum: `"Observe"`, `"HITL"`, `"AITL"`, `"Auto"` | TrustMode overrides the effective TrustMode for this route rule. |
 | `spec.routes[].when` | `string` | yes | - | minLength: `1` | When is a CEL boolean expression evaluated against status.output. |
+| `spec.shadowMode` | `boolean` | no | - | - | ShadowMode forces non-mutating Observe execution and captures proposed plans in status.shadowPlan. |
 | `spec.suspended` | `boolean` | no | - | - | Suspended pauses automatic triggers for this policy while keeping manual runs possible. |
 | `spec.systemPrompt` | `string` | no | - | - | SystemPrompt provides concise task instructions appended after the cached repository standards. Optional when spec.preset is set. |
 | `spec.templateRef` | `object` | no | - | - | TemplateRef references a same-namespace PolicyTemplate whose defaults (including any compiled-in preset on that template) are merged beneath any explicit fields set on this spec. Cannot be combined with preset. |
 | `spec.templateRef.name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
 | `spec.tools` | `object` | no | - | - | Tools configures MCP servers, scoped read-only Kubernetes tools and optional sandbox execution. |
+| `spec.tools.codeMode` | `object` | no | - | - | CodeMode configures hermetic Starlark Code Mode wrapping authorized read-only tools. |
+| `spec.tools.codeMode.enabled` | `boolean` | yes | - | - | Enabled activates Starlark Code Mode when true. |
+| `spec.tools.codeMode.hideWrappedTools` | `boolean` | no | - | - | HideWrappedTools hides individual wrapped read-only tools from the LLM tool list when Code Mode is active. Defaults to true when omitted. |
+| `spec.tools.codeMode.maxBatchConcurrency` | `integer (int32)` | no | - | min: `1`, max: `16` | MaxBatchConcurrency caps concurrent tool calls inside a batch() invocation. |
+| `spec.tools.codeMode.maxOutputBytes` | `integer (int32)` | no | - | min: `256` | MaxOutputBytes caps serialized output bytes returned by result() in one script. |
+| `spec.tools.codeMode.maxSteps` | `integer (int64)` | no | - | min: `1` | MaxSteps caps the Starlark bytecode step budget per script execution. |
+| `spec.tools.codeMode.maxToolCalls` | `integer (int32)` | no | - | min: `1` | MaxToolCalls caps nested tool invocations made from within a single script. |
+| `spec.tools.codeMode.timeout` | `string` | no | - | - | Timeout bounds wall-clock execution duration for one script invocation. |
+| `spec.tools.httpFetch` | `object` | no | - | - | HTTPFetch configures SSRF-guarded read-only HTTP fetch tools. |
+| `spec.tools.httpFetch.allowedHosts` | `[]string` | no | - | maxItems: `64` | AllowedHosts is the explicit destination host allowlist. Wildcards are unconditionally rejected. |
+| `spec.tools.httpFetch.enabled` | `boolean` | yes | - | - | Enabled activates SSRF-guarded read-only HTTP fetch tools when true. |
+| `spec.tools.httpFetch.maxBytes` | `integer (int32)` | no | - | min: `1024`, max: `10485760` | MaxBytes caps response body bytes read per fetch. |
+| `spec.tools.httpFetch.timeout` | `string` | no | - | - | Timeout bounds wall-clock duration per HTTP fetch request. |
 | `spec.tools.kubernetes` | `[]object` | no | - | - | Kubernetes configures scoped read-only cluster inspection tools. |
 | `spec.tools.kubernetes[].apiGroups` | `[]string` | yes | - | - | APIGroups lists allowed API groups ("" for core). |
 | `spec.tools.kubernetes[].namespaces` | `[]string` | no | - | - | Namespaces scopes reads to specific namespaces. Empty allows all namespaces the operator may read. |
@@ -245,6 +424,12 @@ MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 | `spec.tools.mcp[].authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
 | `spec.tools.mcp[].name` | `string` | yes | - | minLength: `1` | Name identifies this MCP server in tool names and metrics. |
 | `spec.tools.mcp[].url` | `string` | yes | - | minLength: `1` | URL is the Streamable HTTP endpoint of the MCP server. |
+| `spec.tools.oci` | `object` | no | - | - | OCI configures SSRF-guarded read-only OCI registry inspection tools. |
+| `spec.tools.oci.allowedRegistries` | `[]string` | no | - | maxItems: `64` | AllowedRegistries is the explicit host allowlist (for example ghcr.io or registry.k8s.io). Wildcards are unconditionally rejected. |
+| `spec.tools.oci.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies registry pull credentials from a same-namespace Secret. |
+| `spec.tools.oci.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.tools.oci.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.tools.oci.enabled` | `boolean` | yes | - | - | Enabled activates read-only OCI registry tools when true. |
 | `spec.tools.profileRefs` | `[]object` | no | - | - | ProfileRefs references same-namespace ToolProfiles composed in order after repository defaultToolProfileRefs and before inline MCP and Kubernetes tools. |
 | `spec.tools.profileRefs[].name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
 | `spec.tools.sandbox` | `object` | no | - | - | Sandbox configures optional Tier 1 gvisor sandbox execution. |
@@ -255,11 +440,20 @@ MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 | `spec.tools.sandbox.timeout` | `string` | no | - | - | Timeout bounds sandbox lifetime for one run. |
 | `spec.tools.sandbox.validationCommands` | `[]string` | no | - | - | ValidationCommands overrides or appends validation commands executed inside the sandbox. |
 | `spec.tools.sandbox.validationProfiles` | `[]string` | no | - | item enum: `"kubeconform"`, `"helm-template"`, `"kustomize-build"`, `"kyverno"`, `"conftest"`, `"opentofu"` | ValidationProfiles selects built-in deterministic offline validation presets expanded and merged cleanly with ValidationCommands. |
-| `spec.triggers` | `[]object` | no | - | maxItems: `32` | Triggers declares cron, webhook/CloudEvents or Kubernetes watch triggers. |
+| `spec.triggers` | `[]object` | no | - | maxItems: `32` | Triggers declares cron, webhook/CloudEvents, Kubernetes watch, log, metric, or HTTP poll triggers. |
 | `spec.triggers[].cron` | `object` | no | - | - | Cron schedules runs on a cron cadence. |
 | `spec.triggers[].cron.concurrencyPolicy` | `string` | no | `"Forbid"` | enum: `"Allow"`, `"Forbid"`, `"Replace"` | ConcurrencyPolicy specifies how to treat concurrent executions of the cron trigger. |
 | `spec.triggers[].cron.schedule` | `string` | yes | - | minLength: `1` | Schedule is a standard 5-field cron expression. |
 | `spec.triggers[].cron.timeZone` | `string` | no | - | - | TimeZone is an optional IANA time zone name (for example Europe/Warsaw). |
+| `spec.triggers[].httpPoll` | `object` | no | - | - | HTTPPoll polls an HTTP feed or JSON endpoint with ETag and cursor tracking. |
+| `spec.triggers[].httpPoll.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the polled endpoint. |
+| `spec.triggers[].httpPoll.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.triggers[].httpPoll.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.triggers[].httpPoll.cursorKey` | `string` | no | - | maxLength: `256` | CursorKey is the JSON field or expression identifying seen items for cursor persistence. |
+| `spec.triggers[].httpPoll.filter` | `string` | no | - | maxLength: `2048` | Filter is an optional CEL boolean expression filtering fetched items before triggering a run. |
+| `spec.triggers[].httpPoll.interval` | `string` | no | - | - | Interval sets how frequently the endpoint is polled. |
+| `spec.triggers[].httpPoll.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the HTTP or HTTPS endpoint to poll. |
+| `spec.triggers[].httpPoll.useETag` | `boolean` | no | `true` | - | UseETag sends If-None-Match headers and skips unchanged 304 responses when true. Defaults to true. |
 | `spec.triggers[].kubernetes` | `object` | no | - | - | Kubernetes watches cluster objects for condition transitions (v0.2). |
 | `spec.triggers[].kubernetes.apiVersion` | `string` | yes | - | minLength: `1`, maxLength: `128` | APIVersion is the watched resource apiVersion (for example kustomize.toolkit.fluxcd.io/v1). |
 | `spec.triggers[].kubernetes.input` | `string` | no | - | - | Input is an optional CEL expression building run input JSON from the watched object. |
@@ -272,7 +466,41 @@ MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 | `spec.triggers[].kubernetes.labelSelector.matchLabels` | `map[string]string` | no | - | - | matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed. |
 | `spec.triggers[].kubernetes.match` | `string` | no | - | - | Match is an optional CEL boolean expression filtering watched object events. |
 | `spec.triggers[].kubernetes.namespaces` | `[]string` | no | - | - | Namespaces restricts the watch to specific namespaces. Empty watches all namespaces. |
+| `spec.triggers[].logQuery` | `object` | no | - | - | LogQuery polls a VictoriaLogs, Loki, or HTTP log backend for matching error patterns. |
+| `spec.triggers[].logQuery.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the log backend. |
+| `spec.triggers[].logQuery.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.triggers[].logQuery.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.triggers[].logQuery.backend` | `string` | yes | - | enum: `"victorialogs"`, `"loki"`, `"http"` | Backend selects the log API dialect (victorialogs, loki, or http). |
+| `spec.triggers[].logQuery.interval` | `string` | no | - | - | Interval sets how frequently the log backend is polled. |
+| `spec.triggers[].logQuery.minMatches` | `integer (int32)` | no | `1` | min: `1` | MinMatches is the minimum matching log lines required within window to trigger a run. |
+| `spec.triggers[].logQuery.query` | `string` | no | - | maxLength: `4096` | Query is the LogsQL, LogQL, or HTTP query string executed on each poll. Optional when signaturePack is set. |
+| `spec.triggers[].logQuery.signaturePack` | `string` | no | - | maxLength: `128` | SignaturePack selects a curated built-in failure-signature pack (for example db-pool-exhausted or tls-cert-expired-in-memory). |
+| `spec.triggers[].logQuery.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the base HTTP endpoint of the log backend. |
+| `spec.triggers[].logQuery.window` | `string` | no | - | - | Window sets the lookback time window evaluated on each poll. |
+| `spec.triggers[].metricQuery` | `object` | no | - | - | MetricQuery polls a Prometheus-compatible endpoint and evaluates a CEL threshold condition. |
+| `spec.triggers[].metricQuery.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the metrics endpoint. |
+| `spec.triggers[].metricQuery.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.triggers[].metricQuery.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.triggers[].metricQuery.condition` | `string` | yes | - | minLength: `1`, maxLength: `2048` | Condition is a CEL boolean expression evaluated against the query result. |
+| `spec.triggers[].metricQuery.forDuration` | `string` | no | - | - | ForDuration requires condition to hold continuously for this duration before triggering a run. |
+| `spec.triggers[].metricQuery.interval` | `string` | no | - | - | Interval sets how frequently the metrics endpoint is polled. |
+| `spec.triggers[].metricQuery.query` | `string` | yes | - | minLength: `1`, maxLength: `4096` | Query is the PromQL expression evaluated on each poll. |
+| `spec.triggers[].metricQuery.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the base HTTP endpoint of the Prometheus-compatible query API. |
 | `spec.triggers[].name` | `string` | no | - | - | Name uniquely identifies this trigger within the policy. |
+| `spec.triggers[].podLog` | `object` | no | - | - | PodLog inspects bounded Kubernetes pod logs directly against RE2 patterns or a signature pack. |
+| `spec.triggers[].podLog.container` | `string` | no | - | maxLength: `128` | Container restricts log inspection to this container name. Empty uses the default container. |
+| `spec.triggers[].podLog.labelSelector` | `object` | no | - | - | LabelSelector selects target pods whose logs are inspected. |
+| `spec.triggers[].podLog.labelSelector.matchExpressions` | `[]object` | no | - | - | matchExpressions is a list of label selector requirements. The requirements are ANDed. |
+| `spec.triggers[].podLog.labelSelector.matchExpressions[].key` | `string` | yes | - | - | key is the label key that the selector applies to. |
+| `spec.triggers[].podLog.labelSelector.matchExpressions[].operator` | `string` | yes | - | - | operator represents a key's relationship to a set of values. Valid operators are In, NotIn, Exists and DoesNotExist. |
+| `spec.triggers[].podLog.labelSelector.matchExpressions[].values` | `[]string` | no | - | - | values is an array of string values. If the operator is In or NotIn, the values array must be non-empty. If the operator is Exists or DoesNotExist, the values array must be empty. This array is replaced during a strategic merge patch. |
+| `spec.triggers[].podLog.labelSelector.matchLabels` | `map[string]string` | no | - | - | matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed. |
+| `spec.triggers[].podLog.maxPods` | `integer (int32)` | no | `20` | min: `1`, max: `50` | MaxPods caps the number of pods watched concurrently to bound controller memory. |
+| `spec.triggers[].podLog.minMatches` | `integer (int32)` | no | `1` | min: `1` | MinMatches is the minimum matching log lines required within window to trigger a run. |
+| `spec.triggers[].podLog.namespaces` | `[]string` | no | - | maxItems: `64` | Namespaces restricts watched pods to these namespaces. Empty watches permitted namespaces. |
+| `spec.triggers[].podLog.patterns` | `[]string` | no | - | maxItems: `32` | Patterns lists RE2 regular expressions matched against log lines. Optional when signaturePack is set. |
+| `spec.triggers[].podLog.signaturePack` | `string` | no | - | maxLength: `128` | SignaturePack selects a curated built-in failure-signature pack. |
+| `spec.triggers[].podLog.window` | `string` | no | - | - | Window sets the rolling time window over which matching log lines are counted. |
 | `spec.triggers[].webhook` | `object` | no | - | - | Webhook accepts HTTP webhook or CloudEvent payloads. |
 | `spec.triggers[].webhook.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally validates incoming webhook signatures or bearer tokens. |
 | `spec.triggers[].webhook.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
@@ -281,6 +509,7 @@ MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 | `spec.triggers[].webhook.input` | `string` | no | - | - | Input is an optional CEL expression transforming the incoming event into run input JSON. |
 | `spec.triggers[].webhook.match` | `string` | no | - | - | Match is an optional CEL boolean expression filtering incoming events. |
 | `spec.triggers[].webhook.path` | `string` | yes | - | minLength: `1` | Path is the HTTP path suffix handled by the operator webhook server. |
+| `spec.trustMode` | `string` | no | - | enum: `"Observe"`, `"HITL"`, `"AITL"`, `"Auto"` | TrustMode overrides the default progressive autonomy mode for actions in this policy. |
 
 ### MaintenancePolicy Status
 
@@ -445,7 +674,14 @@ PolicyTemplate declares a reusable organizational MaintenancePolicy template wit
 | --- | --- | --- |
 | `spec` | `!has(self.diffPolicy) \|\| ((!has(self.diffPolicy.maxChangedFiles) \|\| self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines) \|\| self.diffPolicy.maxChangedLines <= 50000))` | diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines must be <= 50000 |
 | `spec` | `(has(self.systemPrompt) && size(self.systemPrompt) > 0) \|\| (has(self.preset) && size(self.preset) > 0)` | either systemPrompt or preset must be configured |
+| `spec.preChecks[]` | `(has(self.kubernetes) ? 1 : 0) + (has(self.http) ? 1 : 0) + (has(self.prometheus) ? 1 : 0) == 1` | exactly one of kubernetes, http, or prometheus must be configured on a preCheck |
+| `spec.preChecks[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes preChecks must not inspect core v1 Secret resources |
+| `spec.tools.httpFetch` | `!has(self.allowedHosts) \|\| self.allowedHosts.all(h, !h.contains('*'))` | allowedHosts must not contain wildcard entries |
+| `spec.tools.oci` | `!has(self.allowedRegistries) \|\| self.allowedRegistries.all(r, !r.contains('*'))` | allowedRegistries must not contain wildcard entries |
+| `spec.triggers[]` | `has(self.cron) \|\| has(self.webhook) \|\| has(self.kubernetes) \|\| has(self.logQuery) \|\| has(self.podLog) \|\| has(self.metricQuery) \|\| has(self.httpPoll)` | at least one trigger type (cron, webhook, kubernetes, logQuery, podLog, metricQuery, or httpPoll) must be configured |
 | `spec.triggers[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes triggers must not watch core v1 Secret resources |
+| `spec.triggers[].logQuery` | `(has(self.query) && size(self.query) > 0) \|\| (has(self.signaturePack) && size(self.signaturePack) > 0)` | either query or signaturePack must be configured on a logQuery trigger |
+| `spec.triggers[].podLog` | `(has(self.patterns) && size(self.patterns) > 0) \|\| (has(self.signaturePack) && size(self.signaturePack) > 0)` | either patterns or signaturePack must be configured on a podLog trigger |
 
 ### PolicyTemplate Spec
 
@@ -453,6 +689,8 @@ PolicyTemplateSpec defines a reusable organizational MaintenancePolicy template 
 
 | Field | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `spec.actionProfileRefs` | `[]object` | no | - | maxItems: `16` | ActionProfileRefs references same-namespace ActionProfiles applied before MaintenancePolicy actionProfileRefs. |
+| `spec.actionProfileRefs[].name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
 | `spec.description` | `string` | no | - | maxLength: `1024` | Description summarizes the purpose of this reusable policy template. |
 | `spec.diffPolicy` | `object` | no | - | - | DiffPolicy configures default allowed and denied paths and validation requirements. |
 | `spec.diffPolicy.allowPaths` | `[]string` | no | - | - | AllowPaths restricts modified files to matching globs (for example kubernetes/apps/**). |
@@ -508,18 +746,62 @@ PolicyTemplateSpec defines a reusable organizational MaintenancePolicy template 
 | `spec.policy.maxRunsPerKey` | `integer (int32)` | no | - | min: `1` | MaxRunsPerKey limits total runs executed for a single dedupe key within the cooldown window. |
 | `spec.policy.respondToPRFeedback` | `boolean` | no | - | - | RespondToPRFeedback enables automatic bounded follow-up runs when open agent PRs receive CHANGES_REQUESTED reviews or actionable inline review comments. |
 | `spec.policy.settleWindow` | `string` | no | - | - | SettleWindow waits before starting a run so transient flapping events coalesce. |
+| `spec.preChecks` | `[]object` | no | - | maxItems: `16` | PreChecks declares default deterministic zero-cost checks evaluated before waking the LLM. |
+| `spec.preChecks[].http` | `object` | no | - | - | HTTP checks an HTTP endpoint response with a deterministic CEL expression. |
+| `spec.preChecks[].http.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the HTTP probe. |
+| `spec.preChecks[].http.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.preChecks[].http.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.preChecks[].http.method` | `string` | no | `"GET"` | enum: `"GET"`, `"HEAD"`, `"POST"` | Method is the HTTP method used for the probe. Defaults to GET. |
+| `spec.preChecks[].http.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
+| `spec.preChecks[].http.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the target HTTP or HTTPS endpoint to probe. |
+| `spec.preChecks[].kubernetes` | `object` | no | - | - | Kubernetes checks cluster objects with a deterministic CEL expression. |
+| `spec.preChecks[].kubernetes.apiVersion` | `string` | yes | - | minLength: `1`, maxLength: `128` | APIVersion is the target Kubernetes resource apiVersion (for example apps/v1 or v1). |
+| `spec.preChecks[].kubernetes.kind` | `string` | yes | - | minLength: `1`, maxLength: `128` | Kind is the target Kubernetes resource Kind (for example Deployment or Pod). |
+| `spec.preChecks[].kubernetes.labelSelector` | `object` | no | - | - | LabelSelector filters inspected Kubernetes objects by labels. |
+| `spec.preChecks[].kubernetes.labelSelector.matchExpressions` | `[]object` | no | - | - | matchExpressions is a list of label selector requirements. The requirements are ANDed. |
+| `spec.preChecks[].kubernetes.labelSelector.matchExpressions[].key` | `string` | yes | - | - | key is the label key that the selector applies to. |
+| `spec.preChecks[].kubernetes.labelSelector.matchExpressions[].operator` | `string` | yes | - | - | operator represents a key's relationship to a set of values. Valid operators are In, NotIn, Exists and DoesNotExist. |
+| `spec.preChecks[].kubernetes.labelSelector.matchExpressions[].values` | `[]string` | no | - | - | values is an array of string values. If the operator is In or NotIn, the values array must be non-empty. If the operator is Exists or DoesNotExist, the values array must be empty. This array is replaced during a strategic merge patch. |
+| `spec.preChecks[].kubernetes.labelSelector.matchLabels` | `map[string]string` | no | - | - | matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed. |
+| `spec.preChecks[].kubernetes.namespace` | `string` | no | - | maxLength: `253` | Namespace restricts the query to a single namespace. Empty queries across permitted namespaces. |
+| `spec.preChecks[].kubernetes.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
+| `spec.preChecks[].name` | `string` | yes | - | minLength: `1`, maxLength: `128` | Name uniquely identifies this pre-check within the policy. |
+| `spec.preChecks[].prometheus` | `object` | no | - | - | Prometheus checks a PromQL query result with a deterministic CEL expression. |
+| `spec.preChecks[].prometheus.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the Prometheus endpoint. |
+| `spec.preChecks[].prometheus.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.preChecks[].prometheus.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.preChecks[].prometheus.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
+| `spec.preChecks[].prometheus.query` | `string` | yes | - | minLength: `1`, maxLength: `4096` | Query is the PromQL expression executed for this check. |
+| `spec.preChecks[].prometheus.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the base HTTP endpoint of the Prometheus-compatible query API. |
 | `spec.preset` | `string` | no | - | enum: `"cert-and-secret-watch"`, `"flux-failure-fixer"`, `"argocd-sync-fixer"`, `"ops-hygiene"`, `"renovate-cochange-fixer"` | Preset optionally selects a compiled-in PolicyPreset that this template extends. |
 | `spec.routes` | `[]object` | no | - | - | Routes declares default deterministic CEL post-run routing rules. |
-| `spec.routes[].action` | `string` | yes | - | enum: `"OpenPR"`, `"Notify"`, `"EmitCloudEvent"`, `"TriggerPolicy"` | Action selects the post-run action to perform when the expression evaluates true. |
+| `spec.routes[].action` | `string` | yes | - | enum: `"OpenPR"`, `"Notify"`, `"EmitCloudEvent"`, `"TriggerPolicy"`, `"create_issue"`, `"webhook"`, `"k8s_action"`, `"comment_on_pr"`, `"push_to_pr"` | Action selects the post-run action to perform when the expression evaluates true. |
+| `spec.routes[].actionProfileRef` | `object` | no | - | - | ActionProfileRef references a same-namespace ActionProfile supplying action settings and trust policy for this route. |
+| `spec.routes[].actionProfileRef.name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
 | `spec.routes[].draft` | `boolean` | no | - | - | Draft opens new pull requests in draft mode when action is OpenPR. |
 | `spec.routes[].labels` | `[]string` | no | - | - | Labels applies GitHub labels to pull requests when action is OpenPR. |
 | `spec.routes[].maxDepth` | `integer (int32)` | no | `1` | min: `0`, max: `1` | MaxDepth bounds follow-up policy fan-out depth (capped at 1 to prevent cycles). |
 | `spec.routes[].name` | `string` | yes | - | minLength: `1` | Name identifies the route rule. |
 | `spec.routes[].requireApproval` | `boolean` | no | - | - | RequireApproval pauses the run in WaitingApproval before executing this route so a human can inspect the diff and approve or reject it. |
 | `spec.routes[].target` | `string` | no | - | - | Target identifies the destination (for example follow-up policy name or notification sink). |
+| `spec.routes[].trustMode` | `string` | no | - | enum: `"Observe"`, `"HITL"`, `"AITL"`, `"Auto"` | TrustMode overrides the effective TrustMode for this route rule. |
 | `spec.routes[].when` | `string` | yes | - | minLength: `1` | When is a CEL boolean expression evaluated against status.output. |
+| `spec.shadowMode` | `boolean` | no | - | - | ShadowMode defaults policies using this template to non-mutating Observe execution. |
 | `spec.systemPrompt` | `string` | no | - | - | SystemPrompt provides default task instructions appended after cached repository standards. Optional when spec.preset is set. |
 | `spec.tools` | `object` | no | - | - | Tools configures default MCP servers, scoped read-only Kubernetes tools and optional sandbox execution. |
+| `spec.tools.codeMode` | `object` | no | - | - | CodeMode configures hermetic Starlark Code Mode wrapping authorized read-only tools. |
+| `spec.tools.codeMode.enabled` | `boolean` | yes | - | - | Enabled activates Starlark Code Mode when true. |
+| `spec.tools.codeMode.hideWrappedTools` | `boolean` | no | - | - | HideWrappedTools hides individual wrapped read-only tools from the LLM tool list when Code Mode is active. Defaults to true when omitted. |
+| `spec.tools.codeMode.maxBatchConcurrency` | `integer (int32)` | no | - | min: `1`, max: `16` | MaxBatchConcurrency caps concurrent tool calls inside a batch() invocation. |
+| `spec.tools.codeMode.maxOutputBytes` | `integer (int32)` | no | - | min: `256` | MaxOutputBytes caps serialized output bytes returned by result() in one script. |
+| `spec.tools.codeMode.maxSteps` | `integer (int64)` | no | - | min: `1` | MaxSteps caps the Starlark bytecode step budget per script execution. |
+| `spec.tools.codeMode.maxToolCalls` | `integer (int32)` | no | - | min: `1` | MaxToolCalls caps nested tool invocations made from within a single script. |
+| `spec.tools.codeMode.timeout` | `string` | no | - | - | Timeout bounds wall-clock execution duration for one script invocation. |
+| `spec.tools.httpFetch` | `object` | no | - | - | HTTPFetch configures SSRF-guarded read-only HTTP fetch tools. |
+| `spec.tools.httpFetch.allowedHosts` | `[]string` | no | - | maxItems: `64` | AllowedHosts is the explicit destination host allowlist. Wildcards are unconditionally rejected. |
+| `spec.tools.httpFetch.enabled` | `boolean` | yes | - | - | Enabled activates SSRF-guarded read-only HTTP fetch tools when true. |
+| `spec.tools.httpFetch.maxBytes` | `integer (int32)` | no | - | min: `1024`, max: `10485760` | MaxBytes caps response body bytes read per fetch. |
+| `spec.tools.httpFetch.timeout` | `string` | no | - | - | Timeout bounds wall-clock duration per HTTP fetch request. |
 | `spec.tools.kubernetes` | `[]object` | no | - | - | Kubernetes configures scoped read-only cluster inspection tools. |
 | `spec.tools.kubernetes[].apiGroups` | `[]string` | yes | - | - | APIGroups lists allowed API groups ("" for core). |
 | `spec.tools.kubernetes[].namespaces` | `[]string` | no | - | - | Namespaces scopes reads to specific namespaces. Empty allows all namespaces the operator may read. |
@@ -532,6 +814,12 @@ PolicyTemplateSpec defines a reusable organizational MaintenancePolicy template 
 | `spec.tools.mcp[].authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
 | `spec.tools.mcp[].name` | `string` | yes | - | minLength: `1` | Name identifies this MCP server in tool names and metrics. |
 | `spec.tools.mcp[].url` | `string` | yes | - | minLength: `1` | URL is the Streamable HTTP endpoint of the MCP server. |
+| `spec.tools.oci` | `object` | no | - | - | OCI configures SSRF-guarded read-only OCI registry inspection tools. |
+| `spec.tools.oci.allowedRegistries` | `[]string` | no | - | maxItems: `64` | AllowedRegistries is the explicit host allowlist (for example ghcr.io or registry.k8s.io). Wildcards are unconditionally rejected. |
+| `spec.tools.oci.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies registry pull credentials from a same-namespace Secret. |
+| `spec.tools.oci.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.tools.oci.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.tools.oci.enabled` | `boolean` | yes | - | - | Enabled activates read-only OCI registry tools when true. |
 | `spec.tools.profileRefs` | `[]object` | no | - | - | ProfileRefs references same-namespace ToolProfiles composed in order after repository defaultToolProfileRefs and before inline MCP and Kubernetes tools. |
 | `spec.tools.profileRefs[].name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
 | `spec.tools.sandbox` | `object` | no | - | - | Sandbox configures optional Tier 1 gvisor sandbox execution. |
@@ -542,11 +830,20 @@ PolicyTemplateSpec defines a reusable organizational MaintenancePolicy template 
 | `spec.tools.sandbox.timeout` | `string` | no | - | - | Timeout bounds sandbox lifetime for one run. |
 | `spec.tools.sandbox.validationCommands` | `[]string` | no | - | - | ValidationCommands overrides or appends validation commands executed inside the sandbox. |
 | `spec.tools.sandbox.validationProfiles` | `[]string` | no | - | item enum: `"kubeconform"`, `"helm-template"`, `"kustomize-build"`, `"kyverno"`, `"conftest"`, `"opentofu"` | ValidationProfiles selects built-in deterministic offline validation presets expanded and merged cleanly with ValidationCommands. |
-| `spec.triggers` | `[]object` | no | - | maxItems: `32` | Triggers declares default cron, webhook/CloudEvents or Kubernetes watch triggers. |
+| `spec.triggers` | `[]object` | no | - | maxItems: `32` | Triggers declares default cron, webhook/CloudEvents, Kubernetes watch, log, metric, or HTTP poll triggers. |
 | `spec.triggers[].cron` | `object` | no | - | - | Cron schedules runs on a cron cadence. |
 | `spec.triggers[].cron.concurrencyPolicy` | `string` | no | `"Forbid"` | enum: `"Allow"`, `"Forbid"`, `"Replace"` | ConcurrencyPolicy specifies how to treat concurrent executions of the cron trigger. |
 | `spec.triggers[].cron.schedule` | `string` | yes | - | minLength: `1` | Schedule is a standard 5-field cron expression. |
 | `spec.triggers[].cron.timeZone` | `string` | no | - | - | TimeZone is an optional IANA time zone name (for example Europe/Warsaw). |
+| `spec.triggers[].httpPoll` | `object` | no | - | - | HTTPPoll polls an HTTP feed or JSON endpoint with ETag and cursor tracking. |
+| `spec.triggers[].httpPoll.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the polled endpoint. |
+| `spec.triggers[].httpPoll.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.triggers[].httpPoll.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.triggers[].httpPoll.cursorKey` | `string` | no | - | maxLength: `256` | CursorKey is the JSON field or expression identifying seen items for cursor persistence. |
+| `spec.triggers[].httpPoll.filter` | `string` | no | - | maxLength: `2048` | Filter is an optional CEL boolean expression filtering fetched items before triggering a run. |
+| `spec.triggers[].httpPoll.interval` | `string` | no | - | - | Interval sets how frequently the endpoint is polled. |
+| `spec.triggers[].httpPoll.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the HTTP or HTTPS endpoint to poll. |
+| `spec.triggers[].httpPoll.useETag` | `boolean` | no | `true` | - | UseETag sends If-None-Match headers and skips unchanged 304 responses when true. Defaults to true. |
 | `spec.triggers[].kubernetes` | `object` | no | - | - | Kubernetes watches cluster objects for condition transitions (v0.2). |
 | `spec.triggers[].kubernetes.apiVersion` | `string` | yes | - | minLength: `1`, maxLength: `128` | APIVersion is the watched resource apiVersion (for example kustomize.toolkit.fluxcd.io/v1). |
 | `spec.triggers[].kubernetes.input` | `string` | no | - | - | Input is an optional CEL expression building run input JSON from the watched object. |
@@ -559,7 +856,41 @@ PolicyTemplateSpec defines a reusable organizational MaintenancePolicy template 
 | `spec.triggers[].kubernetes.labelSelector.matchLabels` | `map[string]string` | no | - | - | matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed. |
 | `spec.triggers[].kubernetes.match` | `string` | no | - | - | Match is an optional CEL boolean expression filtering watched object events. |
 | `spec.triggers[].kubernetes.namespaces` | `[]string` | no | - | - | Namespaces restricts the watch to specific namespaces. Empty watches all namespaces. |
+| `spec.triggers[].logQuery` | `object` | no | - | - | LogQuery polls a VictoriaLogs, Loki, or HTTP log backend for matching error patterns. |
+| `spec.triggers[].logQuery.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the log backend. |
+| `spec.triggers[].logQuery.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.triggers[].logQuery.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.triggers[].logQuery.backend` | `string` | yes | - | enum: `"victorialogs"`, `"loki"`, `"http"` | Backend selects the log API dialect (victorialogs, loki, or http). |
+| `spec.triggers[].logQuery.interval` | `string` | no | - | - | Interval sets how frequently the log backend is polled. |
+| `spec.triggers[].logQuery.minMatches` | `integer (int32)` | no | `1` | min: `1` | MinMatches is the minimum matching log lines required within window to trigger a run. |
+| `spec.triggers[].logQuery.query` | `string` | no | - | maxLength: `4096` | Query is the LogsQL, LogQL, or HTTP query string executed on each poll. Optional when signaturePack is set. |
+| `spec.triggers[].logQuery.signaturePack` | `string` | no | - | maxLength: `128` | SignaturePack selects a curated built-in failure-signature pack (for example db-pool-exhausted or tls-cert-expired-in-memory). |
+| `spec.triggers[].logQuery.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the base HTTP endpoint of the log backend. |
+| `spec.triggers[].logQuery.window` | `string` | no | - | - | Window sets the lookback time window evaluated on each poll. |
+| `spec.triggers[].metricQuery` | `object` | no | - | - | MetricQuery polls a Prometheus-compatible endpoint and evaluates a CEL threshold condition. |
+| `spec.triggers[].metricQuery.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies authentication credentials for the metrics endpoint. |
+| `spec.triggers[].metricQuery.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.triggers[].metricQuery.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.triggers[].metricQuery.condition` | `string` | yes | - | minLength: `1`, maxLength: `2048` | Condition is a CEL boolean expression evaluated against the query result. |
+| `spec.triggers[].metricQuery.forDuration` | `string` | no | - | - | ForDuration requires condition to hold continuously for this duration before triggering a run. |
+| `spec.triggers[].metricQuery.interval` | `string` | no | - | - | Interval sets how frequently the metrics endpoint is polled. |
+| `spec.triggers[].metricQuery.query` | `string` | yes | - | minLength: `1`, maxLength: `4096` | Query is the PromQL expression evaluated on each poll. |
+| `spec.triggers[].metricQuery.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the base HTTP endpoint of the Prometheus-compatible query API. |
 | `spec.triggers[].name` | `string` | no | - | - | Name uniquely identifies this trigger within the policy. |
+| `spec.triggers[].podLog` | `object` | no | - | - | PodLog inspects bounded Kubernetes pod logs directly against RE2 patterns or a signature pack. |
+| `spec.triggers[].podLog.container` | `string` | no | - | maxLength: `128` | Container restricts log inspection to this container name. Empty uses the default container. |
+| `spec.triggers[].podLog.labelSelector` | `object` | no | - | - | LabelSelector selects target pods whose logs are inspected. |
+| `spec.triggers[].podLog.labelSelector.matchExpressions` | `[]object` | no | - | - | matchExpressions is a list of label selector requirements. The requirements are ANDed. |
+| `spec.triggers[].podLog.labelSelector.matchExpressions[].key` | `string` | yes | - | - | key is the label key that the selector applies to. |
+| `spec.triggers[].podLog.labelSelector.matchExpressions[].operator` | `string` | yes | - | - | operator represents a key's relationship to a set of values. Valid operators are In, NotIn, Exists and DoesNotExist. |
+| `spec.triggers[].podLog.labelSelector.matchExpressions[].values` | `[]string` | no | - | - | values is an array of string values. If the operator is In or NotIn, the values array must be non-empty. If the operator is Exists or DoesNotExist, the values array must be empty. This array is replaced during a strategic merge patch. |
+| `spec.triggers[].podLog.labelSelector.matchLabels` | `map[string]string` | no | - | - | matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed. |
+| `spec.triggers[].podLog.maxPods` | `integer (int32)` | no | `20` | min: `1`, max: `50` | MaxPods caps the number of pods watched concurrently to bound controller memory. |
+| `spec.triggers[].podLog.minMatches` | `integer (int32)` | no | `1` | min: `1` | MinMatches is the minimum matching log lines required within window to trigger a run. |
+| `spec.triggers[].podLog.namespaces` | `[]string` | no | - | maxItems: `64` | Namespaces restricts watched pods to these namespaces. Empty watches permitted namespaces. |
+| `spec.triggers[].podLog.patterns` | `[]string` | no | - | maxItems: `32` | Patterns lists RE2 regular expressions matched against log lines. Optional when signaturePack is set. |
+| `spec.triggers[].podLog.signaturePack` | `string` | no | - | maxLength: `128` | SignaturePack selects a curated built-in failure-signature pack. |
+| `spec.triggers[].podLog.window` | `string` | no | - | - | Window sets the rolling time window over which matching log lines are counted. |
 | `spec.triggers[].webhook` | `object` | no | - | - | Webhook accepts HTTP webhook or CloudEvent payloads. |
 | `spec.triggers[].webhook.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally validates incoming webhook signatures or bearer tokens. |
 | `spec.triggers[].webhook.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
@@ -568,6 +899,7 @@ PolicyTemplateSpec defines a reusable organizational MaintenancePolicy template 
 | `spec.triggers[].webhook.input` | `string` | no | - | - | Input is an optional CEL expression transforming the incoming event into run input JSON. |
 | `spec.triggers[].webhook.match` | `string` | no | - | - | Match is an optional CEL boolean expression filtering incoming events. |
 | `spec.triggers[].webhook.path` | `string` | yes | - | minLength: `1` | Path is the HTTP path suffix handled by the operator webhook server. |
+| `spec.trustMode` | `string` | no | - | enum: `"Observe"`, `"HITL"`, `"AITL"`, `"Auto"` | TrustMode configures the default progressive autonomy mode for policies using this template. |
 
 ### PolicyTemplate Status
 
@@ -613,11 +945,13 @@ RemediationRunSpec defines the immutable execution inputs of one RemediationRun.
 
 | Field | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `spec.actor` | `string` | no | - | maxLength: `256` | Actor identifies the verified human user or service account that initiated the run, when applicable. |
 | `spec.dedupeKey` | `string` | no | - | maxLength: `256` | DedupeKey identifies the logical target used for deduplication, cooldown and history lookup. |
 | `spec.dryRun` | `boolean` | no | - | - | DryRun runs investigation, sandbox validation and diff gates without creating or updating a PR. |
 | `spec.input` | `any (raw JSON)` | no | - | - | Input carries structured JSON input validated against MaintenancePolicy.spec.inputSchema. |
 | `spec.policyRef` | `object` | yes | - | - | PolicyRef references the MaintenancePolicy in the same namespace. |
 | `spec.policyRef.name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
+| `spec.triggerOrigin` | `string` | no | - | enum: `"trigger"`, `"crd"`, `"cli"`, `"api"`, `"ui"` | TriggerOrigin identifies the trust boundary that created this run (trigger, crd, cli, api, or ui). |
 | `spec.triggerSource` | `string` | yes | - | minLength: `1`, maxLength: `64` | TriggerSource identifies what created this run (cron, webhook, cloudevent, manual, gui, policy, pr_feedback). |
 
 ### RemediationRun Status
@@ -626,6 +960,13 @@ RemediationRunStatus holds compact execution metadata kept strictly under 64 KiB
 
 | Field | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `status.actionResults` | `[]object` | no | - | maxItems: `32` | ActionResults holds compact execution outcomes for routed actions triggered by this run. |
+| `status.actionResults[].action` | `string` | yes | - | enum: `"OpenPR"`, `"Notify"`, `"EmitCloudEvent"`, `"TriggerPolicy"`, `"create_issue"`, `"webhook"`, `"k8s_action"`, `"comment_on_pr"`, `"push_to_pr"` | Action is the RouteActionType executed for this route. |
+| `status.actionResults[].executedAt` | `string (date-time)` | no | - | - | ExecutedAt records when the action finished executing. |
+| `status.actionResults[].message` | `string` | no | - | maxLength: `1024` | Message holds a compact human-readable status or error message. |
+| `status.actionResults[].routeName` | `string` | yes | - | minLength: `1`, maxLength: `128` | RouteName identifies the RouteRule that triggered this action. |
+| `status.actionResults[].status` | `string` | yes | - | enum: `"succeeded"`, `"failed"`, `"skipped"`, `"blocked"`, `"pending_approval"`, `"shadow"` | Status summarizes the outcome (succeeded, failed, skipped, blocked, pending_approval, or shadow). |
+| `status.actionResults[].target` | `string` | no | - | maxLength: `512` | Target identifies the affected resource, PR, issue, or webhook endpoint. |
 | `status.approval` | `object` | no | - | - | Approval holds human-in-the-loop approval state when a matching route required approval. |
 | `status.approval.comment` | `string` | no | - | maxLength: `2048` | Comment holds an optional human review note attached to the decision. |
 | `status.approval.decidedAt` | `string (date-time)` | no | - | - | DecidedAt records when the approval decision was made. |
@@ -645,6 +986,12 @@ RemediationRunStatus holds compact execution metadata kept strictly under 64 KiB
 | `status.observedGeneration` | `integer (int64)` | no | - | - | ObservedGeneration is the most recent generation observed by the controller. |
 | `status.output` | `any (raw JSON)` | no | - | - | Output holds compact structured JSON matching MaintenancePolicy.spec.outputSchema. |
 | `status.phase` | `string` | no | - | enum: `"Pending"`, `"Settling"`, `"Running"`, `"Verifying"`, `"WaitingApproval"`, `"Succeeded"`, `"Failed"`, `"Skipped"`, `"Cancelled"` | Phase is the current lifecycle phase of the run. |
+| `status.postCheckResult` | `object` | no | - | - | PostCheckResult holds post-action recovery verification and rollback or demotion status. |
+| `status.postCheckResult.demoted` | `boolean` | no | - | - | Demoted reports whether the ActionProfile was automatically demoted to HITL after failure. |
+| `status.postCheckResult.evaluatedAt` | `string (date-time)` | no | - | - | EvaluatedAt records when post-action verification finished. |
+| `status.postCheckResult.passed` | `boolean` | yes | - | - | Passed reports whether post-action verification confirmed recovery. |
+| `status.postCheckResult.rolledBack` | `boolean` | no | - | - | RolledBack reports whether an automated rollback or revert PR was executed after failure. |
+| `status.postCheckResult.summary` | `string` | no | - | maxLength: `1024` | Summary holds a compact summary of the post-check outcome. |
 | `status.pr` | `object` | no | - | - | PR holds pull request metadata created or updated by this run. |
 | `status.pr.branch` | `string` | no | - | - | Branch is the head branch name used for the pull request (agent/<policy>/<key>). |
 | `status.pr.commitSha` | `string` | no | - | - | CommitSHA is the latest commit SHA created via GitHub GraphQL createCommitOnBranch. |
@@ -652,12 +999,29 @@ RemediationRunStatus holds compact execution metadata kept strictly under 64 KiB
 | `status.pr.state` | `string` | no | - | enum: `"open"`, `"merged"`, `"closed"`, `"skipped"`, `"failed"` | State is the last observed state of the pull request. |
 | `status.pr.url` | `string` | no | - | - | URL is the HTML URL of the pull request. |
 | `status.pr.verified` | `boolean` | no | - | - | Verified reports whether the commit carries a GitHub Verified signature. |
+| `status.preCheckResult` | `object` | no | - | - | PreCheckResult holds the outcome of deterministic pre-checks evaluated before LLM execution. |
+| `status.preCheckResult.checkName` | `string` | no | - | maxLength: `128` | CheckName identifies the first failing check or the last evaluated check name. |
+| `status.preCheckResult.evaluatedAt` | `string (date-time)` | no | - | - | EvaluatedAt records when pre-checks finished evaluating. |
+| `status.preCheckResult.passed` | `boolean` | yes | - | - | Passed reports whether all deterministic pre-checks passed (true means healthy short-circuit). |
+| `status.preCheckResult.shortCircuited` | `boolean` | no | - | - | ShortCircuited reports whether LLM execution was skipped because pre-checks reported healthy state. |
+| `status.preCheckResult.summary` | `string` | no | - | maxLength: `1024` | Summary holds a compact human-readable pre-check evaluation summary. |
 | `status.sandboxClaimName` | `string` | no | - | maxLength: `253` | SandboxClaimName records the ephemeral agent-sandbox SandboxClaim name when Tier 1 ran. |
+| `status.shadowPlan` | `object` | no | - | - | ShadowPlan holds the proposed non-mutating action plan captured in Observe or ShadowMode. |
+| `status.shadowPlan.summary` | `string` | no | - | maxLength: `2048` | Summary holds a concise description of the proposed changes. |
+| `status.shadowPlan.targets` | `[]string` | no | - | maxItems: `32` | Targets lists compact identifiers of workloads, files, or external endpoints that would have been mutated. |
+| `status.shadowPlan.wouldExecute` | `[]string` | no | - | maxItems: `16`, item enum: `"OpenPR"`, `"Notify"`, `"EmitCloudEvent"`, `"TriggerPolicy"`, `"create_issue"`, `"webhook"`, `"k8s_action"`, `"comment_on_pr"`, `"push_to_pr"` | WouldExecute lists the planned action types that would have executed outside Observe or ShadowMode. |
 | `status.startedAt` | `string (date-time)` | no | - | - | StartedAt records when execution started. |
 | `status.steps` | `integer (int32)` | no | - | - | Steps is the number of ReAct steps executed. |
 | `status.suggestedRule` | `string` | no | - | maxLength: `2048` | SuggestedRule holds an optional human-reviewed repository rule proposed by the run. |
 | `status.tier` | `integer (int32)` | no | - | min: `0`, max: `1` | Tier records the highest execution tier used (0 for read-only, 1 for sandboxed edits). |
 | `status.transcriptRef` | `string` | no | - | maxLength: `256` | TranscriptRef is an opaque reference pointing to the full run record and artifacts stored off-etcd in internal/store. |
+| `status.trustVerdict` | `object` | no | - | - | TrustVerdict holds the resolved trust mode and gating decision applied to this run. |
+| `status.trustVerdict.allowed` | `boolean` | yes | - | - | Allowed reports whether execution was permitted to proceed under EffectiveMode. |
+| `status.trustVerdict.decidedAt` | `string (date-time)` | no | - | - | DecidedAt records when the trust verdict was computed. |
+| `status.trustVerdict.effectiveMode` | `string` | no | - | enum: `"Observe"`, `"HITL"`, `"AITL"`, `"Auto"` | EffectiveMode is the final trust mode applied after change freezes, demotions, or shadow mode. |
+| `status.trustVerdict.freezeWindow` | `string` | no | - | maxLength: `128` | FreezeWindow records the active change freeze window name if a freeze downgraded or blocked the action. |
+| `status.trustVerdict.reason` | `string` | no | - | maxLength: `512` | Reason explains why the trust mode was allowed, downgraded, paused, or blocked. |
+| `status.trustVerdict.requestedMode` | `string` | no | - | enum: `"Observe"`, `"HITL"`, `"AITL"`, `"Auto"` | RequestedMode is the trust mode configured on the matching route, policy, or ActionProfile. |
 | `status.usage` | `object` | no | - | - | Usage summarizes token counts and estimated USD spend. |
 | `status.usage.cachedTokens` | `integer (int64)` | no | - | - | CachedTokens is the subset of input tokens served from prompt cache. |
 | `status.usage.costUsd` | `string` | no | - | pattern: `^[0-9]+(\.[0-9]+)?$` | CostUSD is the cumulative estimated cost in USD as a decimal string. |
@@ -685,13 +1049,33 @@ ToolProfile declares reusable MCP server and read-only Kubernetes tool scopes wi
 | `Ready` | `boolean` | `.status.ready` | - |
 | `Age` | `date` | `.metadata.creationTimestamp` | - |
 
+### ToolProfile CEL Validation Rules
+
+| Schema Path | Rule | Message |
+| --- | --- | --- |
+| `spec.httpFetch` | `!has(self.allowedHosts) \|\| self.allowedHosts.all(h, !h.contains('*'))` | allowedHosts must not contain wildcard entries |
+| `spec.oci` | `!has(self.allowedRegistries) \|\| self.allowedRegistries.all(r, !r.contains('*'))` | allowedRegistries must not contain wildcard entries |
+
 ### ToolProfile Spec
 
 ToolProfileSpec defines a reusable set of MCP tool servers and read-only Kubernetes inspection scopes shared across MaintenancePolicies in the same namespace.
 
 | Field | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `spec.codeMode` | `object` | no | - | - | CodeMode configures hermetic Starlark Code Mode wrapping authorized read-only tools. |
+| `spec.codeMode.enabled` | `boolean` | yes | - | - | Enabled activates Starlark Code Mode when true. |
+| `spec.codeMode.hideWrappedTools` | `boolean` | no | - | - | HideWrappedTools hides individual wrapped read-only tools from the LLM tool list when Code Mode is active. Defaults to true when omitted. |
+| `spec.codeMode.maxBatchConcurrency` | `integer (int32)` | no | - | min: `1`, max: `16` | MaxBatchConcurrency caps concurrent tool calls inside a batch() invocation. |
+| `spec.codeMode.maxOutputBytes` | `integer (int32)` | no | - | min: `256` | MaxOutputBytes caps serialized output bytes returned by result() in one script. |
+| `spec.codeMode.maxSteps` | `integer (int64)` | no | - | min: `1` | MaxSteps caps the Starlark bytecode step budget per script execution. |
+| `spec.codeMode.maxToolCalls` | `integer (int32)` | no | - | min: `1` | MaxToolCalls caps nested tool invocations made from within a single script. |
+| `spec.codeMode.timeout` | `string` | no | - | - | Timeout bounds wall-clock execution duration for one script invocation. |
 | `spec.default` | `boolean` | no | - | - | Default marks this ToolProfile as the namespace-scoped default for MaintenancePolicies that do not set explicit tool profiles or inherit defaults from a GitOpsRepository. At most one ToolProfile per namespace may set default to true. |
+| `spec.httpFetch` | `object` | no | - | - | HTTPFetch configures SSRF-guarded read-only HTTP fetch tools. |
+| `spec.httpFetch.allowedHosts` | `[]string` | no | - | maxItems: `64` | AllowedHosts is the explicit destination host allowlist. Wildcards are unconditionally rejected. |
+| `spec.httpFetch.enabled` | `boolean` | yes | - | - | Enabled activates SSRF-guarded read-only HTTP fetch tools when true. |
+| `spec.httpFetch.maxBytes` | `integer (int32)` | no | - | min: `1024`, max: `10485760` | MaxBytes caps response body bytes read per fetch. |
+| `spec.httpFetch.timeout` | `string` | no | - | - | Timeout bounds wall-clock duration per HTTP fetch request. |
 | `spec.kubernetes` | `[]object` | no | - | - | Kubernetes configures scoped read-only cluster inspection tools. Core v1 Secret access is unconditionally forbidden. |
 | `spec.kubernetes[].apiGroups` | `[]string` | yes | - | - | APIGroups lists allowed API groups ("" for core). |
 | `spec.kubernetes[].namespaces` | `[]string` | no | - | - | Namespaces scopes reads to specific namespaces. Empty allows all namespaces the operator may read. |
@@ -704,6 +1088,12 @@ ToolProfileSpec defines a reusable set of MCP tool servers and read-only Kuberne
 | `spec.mcp[].authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
 | `spec.mcp[].name` | `string` | yes | - | minLength: `1` | Name identifies this MCP server in tool names and metrics. |
 | `spec.mcp[].url` | `string` | yes | - | minLength: `1` | URL is the Streamable HTTP endpoint of the MCP server. |
+| `spec.oci` | `object` | no | - | - | OCI configures SSRF-guarded read-only OCI registry inspection tools. |
+| `spec.oci.allowedRegistries` | `[]string` | no | - | maxItems: `64` | AllowedRegistries is the explicit host allowlist (for example ghcr.io or registry.k8s.io). Wildcards are unconditionally rejected. |
+| `spec.oci.authSecretRef` | `object` | no | - | - | AuthSecretRef optionally supplies registry pull credentials from a same-namespace Secret. |
+| `spec.oci.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
+| `spec.oci.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
+| `spec.oci.enabled` | `boolean` | yes | - | - | Enabled activates read-only OCI registry tools when true. |
 
 ### ToolProfile Status
 

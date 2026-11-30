@@ -124,6 +124,7 @@ Rendered in ClusterRole by default, or folded into the namespace-scoped Role whe
 - apiGroups:
     - faberops.dev
   resources:
+    - actionprofiles
     - modelprofiles
     - notificationprofiles
     - policytemplates
@@ -135,6 +136,7 @@ Rendered in ClusterRole by default, or folded into the namespace-scoped Role whe
 - apiGroups:
     - faberops.dev
   resources:
+    - actionprofiles/status
     - gitopsrepositories/status
     - maintenancepolicies/status
     - modelprofiles/status

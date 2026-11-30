@@ -23,6 +23,8 @@ var (
 
 func addKnownTypes(s *runtime.Scheme) error {
 	s.AddKnownTypes(GroupVersion,
+		&ActionProfile{},
+		&ActionProfileList{},
 		&GitOpsRepository{},
 		&GitOpsRepositoryList{},
 		&MaintenancePolicy{},

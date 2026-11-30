@@ -167,7 +167,174 @@ type KubernetesTrigger struct {
 	Input string `json:"input,omitempty"`
 }
 
+// LogQueryBackend selects the log query API dialect for a LogQueryTrigger.
+// +kubebuilder:validation:Enum=victorialogs;loki;http
+type LogQueryBackend string
+
+const (
+	// LogQueryBackendVictoriaLogs queries a VictoriaLogs LogsQL endpoint.
+	LogQueryBackendVictoriaLogs LogQueryBackend = "victorialogs"
+	// LogQueryBackendLoki queries a Grafana Loki LogQL endpoint.
+	LogQueryBackendLoki LogQueryBackend = "loki"
+	// LogQueryBackendHTTP queries a generic JSON HTTP log search endpoint.
+	LogQueryBackendHTTP LogQueryBackend = "http"
+)
+
+// LogQueryTrigger polls a log backend on an interval and triggers when matching lines meet minMatches.
+// +kubebuilder:validation:XValidation:rule="(has(self.query) && size(self.query) > 0) || (has(self.signaturePack) && size(self.signaturePack) > 0)",message="either query or signaturePack must be configured on a logQuery trigger"
+type LogQueryTrigger struct {
+	// Backend selects the log API dialect (victorialogs, loki, or http).
+	Backend LogQueryBackend `json:"backend"`
+
+	// URL is the base HTTP endpoint of the log backend.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	URL string `json:"url"`
+
+	// AuthSecretRef optionally supplies authentication credentials for the log backend.
+	// +optional
+	AuthSecretRef *SecretKeyRef `json:"authSecretRef,omitempty"`
+
+	// Query is the LogsQL, LogQL, or HTTP query string executed on each poll.
+	// Optional when signaturePack is set.
+	// +kubebuilder:validation:MaxLength=4096
+	// +optional
+	Query string `json:"query,omitempty"`
+
+	// SignaturePack selects a curated built-in failure-signature pack
+	// (for example db-pool-exhausted or tls-cert-expired-in-memory).
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	SignaturePack string `json:"signaturePack,omitempty"`
+
+	// Interval sets how frequently the log backend is polled.
+	// +optional
+	Interval *metav1.Duration `json:"interval,omitempty"`
+
+	// Window sets the lookback time window evaluated on each poll.
+	// +optional
+	Window *metav1.Duration `json:"window,omitempty"`
+
+	// MinMatches is the minimum matching log lines required within window to trigger a run.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MinMatches int32 `json:"minMatches,omitempty"`
+}
+
+// PodLogTrigger inspects bounded Kubernetes pod logs against RE2 patterns or a signature pack.
+// +kubebuilder:validation:XValidation:rule="(has(self.patterns) && size(self.patterns) > 0) || (has(self.signaturePack) && size(self.signaturePack) > 0)",message="either patterns or signaturePack must be configured on a podLog trigger"
+type PodLogTrigger struct {
+	// Namespaces restricts watched pods to these namespaces. Empty watches permitted namespaces.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	// +optional
+	Namespaces []string `json:"namespaces,omitempty"`
+
+	// LabelSelector selects target pods whose logs are inspected.
+	// +optional
+	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
+
+	// Container restricts log inspection to this container name. Empty uses the default container.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	Container string `json:"container,omitempty"`
+
+	// Patterns lists RE2 regular expressions matched against log lines.
+	// Optional when signaturePack is set.
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	// +optional
+	Patterns []string `json:"patterns,omitempty"`
+
+	// SignaturePack selects a curated built-in failure-signature pack.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	SignaturePack string `json:"signaturePack,omitempty"`
+
+	// Window sets the rolling time window over which matching log lines are counted.
+	// +optional
+	Window *metav1.Duration `json:"window,omitempty"`
+
+	// MinMatches is the minimum matching log lines required within window to trigger a run.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MinMatches int32 `json:"minMatches,omitempty"`
+
+	// MaxPods caps the number of pods watched concurrently to bound controller memory.
+	// +kubebuilder:default=20
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=50
+	// +optional
+	MaxPods int32 `json:"maxPods,omitempty"`
+}
+
+// MetricQueryTrigger polls a Prometheus-compatible endpoint and triggers when condition holds.
+type MetricQueryTrigger struct {
+	// URL is the base HTTP endpoint of the Prometheus-compatible query API.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	URL string `json:"url"`
+
+	// AuthSecretRef optionally supplies authentication credentials for the metrics endpoint.
+	// +optional
+	AuthSecretRef *SecretKeyRef `json:"authSecretRef,omitempty"`
+
+	// Query is the PromQL expression evaluated on each poll.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=4096
+	Query string `json:"query"`
+
+	// Interval sets how frequently the metrics endpoint is polled.
+	// +optional
+	Interval *metav1.Duration `json:"interval,omitempty"`
+
+	// Condition is a CEL boolean expression evaluated against the query result.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	Condition string `json:"condition"`
+
+	// ForDuration requires condition to hold continuously for this duration before triggering a run.
+	// +optional
+	ForDuration *metav1.Duration `json:"forDuration,omitempty"`
+}
+
+// HTTPPollTrigger polls an HTTP JSON or feed endpoint with cursor or ETag state and triggers on CEL matches.
+type HTTPPollTrigger struct {
+	// URL is the HTTP or HTTPS endpoint to poll.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	URL string `json:"url"`
+
+	// AuthSecretRef optionally supplies authentication credentials for the polled endpoint.
+	// +optional
+	AuthSecretRef *SecretKeyRef `json:"authSecretRef,omitempty"`
+
+	// Interval sets how frequently the endpoint is polled.
+	// +optional
+	Interval *metav1.Duration `json:"interval,omitempty"`
+
+	// CursorKey is the JSON field or expression identifying seen items for cursor persistence.
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	CursorKey string `json:"cursorKey,omitempty"`
+
+	// Filter is an optional CEL boolean expression filtering fetched items before triggering a run.
+	// +kubebuilder:validation:MaxLength=2048
+	// +optional
+	Filter string `json:"filter,omitempty"`
+
+	// UseETag sends If-None-Match headers and skips unchanged 304 responses when true. Defaults to true.
+	// +kubebuilder:default=true
+	// +optional
+	UseETag *bool `json:"useETag,omitempty"`
+}
+
 // TriggerSpec defines one event source for a MaintenancePolicy.
+// +kubebuilder:validation:XValidation:rule="has(self.cron) || has(self.webhook) || has(self.kubernetes) || has(self.logQuery) || has(self.podLog) || has(self.metricQuery) || has(self.httpPoll)",message="at least one trigger type (cron, webhook, kubernetes, logQuery, podLog, metricQuery, or httpPoll) must be configured"
 type TriggerSpec struct {
 	// Name uniquely identifies this trigger within the policy.
 	// +optional
@@ -184,6 +351,117 @@ type TriggerSpec struct {
 	// Kubernetes watches cluster objects for condition transitions (v0.2).
 	// +optional
 	Kubernetes *KubernetesTrigger `json:"kubernetes,omitempty"`
+
+	// LogQuery polls a VictoriaLogs, Loki, or HTTP log backend for matching error patterns.
+	// +optional
+	LogQuery *LogQueryTrigger `json:"logQuery,omitempty"`
+
+	// PodLog inspects bounded Kubernetes pod logs directly against RE2 patterns or a signature pack.
+	// +optional
+	PodLog *PodLogTrigger `json:"podLog,omitempty"`
+
+	// MetricQuery polls a Prometheus-compatible endpoint and evaluates a CEL threshold condition.
+	// +optional
+	MetricQuery *MetricQueryTrigger `json:"metricQuery,omitempty"`
+
+	// HTTPPoll polls an HTTP feed or JSON endpoint with ETag and cursor tracking.
+	// +optional
+	HTTPPoll *HTTPPollTrigger `json:"httpPoll,omitempty"`
+}
+
+// K8sPreCheck evaluates a deterministic CEL predicate against Kubernetes objects.
+// Core v1 Secret resources are unconditionally forbidden.
+// +kubebuilder:validation:XValidation:rule="!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' || size(self.apiVersion) == 0))",message="kubernetes preChecks must not inspect core v1 Secret resources"
+type K8sPreCheck struct {
+	// APIVersion is the target Kubernetes resource apiVersion (for example apps/v1 or v1).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	APIVersion string `json:"apiVersion"`
+
+	// Kind is the target Kubernetes resource Kind (for example Deployment or Pod).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Kind string `json:"kind"`
+
+	// Namespace restricts the query to a single namespace. Empty queries across permitted namespaces.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+
+	// LabelSelector filters inspected Kubernetes objects by labels.
+	// +optional
+	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
+
+	// PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	PassWhen string `json:"passWhen"`
+}
+
+// HTTPPreCheck evaluates a deterministic CEL predicate against an HTTP endpoint response.
+type HTTPPreCheck struct {
+	// URL is the target HTTP or HTTPS endpoint to probe.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	URL string `json:"url"`
+
+	// Method is the HTTP method used for the probe. Defaults to GET.
+	// +kubebuilder:default="GET"
+	// +kubebuilder:validation:Enum=GET;HEAD;POST
+	// +optional
+	Method string `json:"method,omitempty"`
+
+	// AuthSecretRef optionally supplies authentication credentials for the HTTP probe.
+	// +optional
+	AuthSecretRef *SecretKeyRef `json:"authSecretRef,omitempty"`
+
+	// PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	PassWhen string `json:"passWhen"`
+}
+
+// PrometheusPreCheck evaluates a deterministic CEL predicate against a PromQL query result.
+type PrometheusPreCheck struct {
+	// URL is the base HTTP endpoint of the Prometheus-compatible query API.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	URL string `json:"url"`
+
+	// AuthSecretRef optionally supplies authentication credentials for the Prometheus endpoint.
+	// +optional
+	AuthSecretRef *SecretKeyRef `json:"authSecretRef,omitempty"`
+
+	// Query is the PromQL expression executed for this check.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=4096
+	Query string `json:"query"`
+
+	// PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	PassWhen string `json:"passWhen"`
+}
+
+// PreCheckSpec defines one deterministic zero-cost check evaluated before waking the LLM.
+// +kubebuilder:validation:XValidation:rule="(has(self.kubernetes) ? 1 : 0) + (has(self.http) ? 1 : 0) + (has(self.prometheus) ? 1 : 0) == 1",message="exactly one of kubernetes, http, or prometheus must be configured on a preCheck"
+type PreCheckSpec struct {
+	// Name uniquely identifies this pre-check within the policy.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Name string `json:"name"`
+
+	// Kubernetes checks cluster objects with a deterministic CEL expression.
+	// +optional
+	Kubernetes *K8sPreCheck `json:"kubernetes,omitempty"`
+
+	// HTTP checks an HTTP endpoint response with a deterministic CEL expression.
+	// +optional
+	HTTP *HTTPPreCheck `json:"http,omitempty"`
+
+	// Prometheus checks a PromQL query result with a deterministic CEL expression.
+	// +optional
+	Prometheus *PrometheusPreCheck `json:"prometheus,omitempty"`
 }
 
 // ExecutionPolicy controls deduplication, settle windows, cooldowns and concurrency.
@@ -353,6 +631,86 @@ type SandboxToolConfig struct {
 	ValidationProfiles []ValidatorProfile `json:"validationProfiles,omitempty"`
 }
 
+// CodeModeToolConfig configures hermetic pure-Go Starlark Code Mode execution
+// exposing a single run_script tool backed by the policy's authorized read-only tools.
+type CodeModeToolConfig struct {
+	// Enabled activates Starlark Code Mode when true.
+	Enabled bool `json:"enabled"`
+
+	// HideWrappedTools hides individual wrapped read-only tools from the LLM tool list
+	// when Code Mode is active. Defaults to true when omitted.
+	// +optional
+	HideWrappedTools *bool `json:"hideWrappedTools,omitempty"`
+
+	// MaxSteps caps the Starlark bytecode step budget per script execution.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxSteps int64 `json:"maxSteps,omitempty"`
+
+	// Timeout bounds wall-clock execution duration for one script invocation.
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+
+	// MaxToolCalls caps nested tool invocations made from within a single script.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxToolCalls int32 `json:"maxToolCalls,omitempty"`
+
+	// MaxOutputBytes caps serialized output bytes returned by result() in one script.
+	// +kubebuilder:validation:Minimum=256
+	// +optional
+	MaxOutputBytes int32 `json:"maxOutputBytes,omitempty"`
+
+	// MaxBatchConcurrency caps concurrent tool calls inside a batch() invocation.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16
+	// +optional
+	MaxBatchConcurrency int32 `json:"maxBatchConcurrency,omitempty"`
+}
+
+// OCIToolConfig configures read-only OCI registry inspection tools (oci_list_tags and oci_resolve_digest).
+// +kubebuilder:validation:XValidation:rule="!has(self.allowedRegistries) || self.allowedRegistries.all(r, !r.contains('*'))",message="allowedRegistries must not contain wildcard entries"
+type OCIToolConfig struct {
+	// Enabled activates read-only OCI registry tools when true.
+	Enabled bool `json:"enabled"`
+
+	// AllowedRegistries is the explicit host allowlist (for example ghcr.io or registry.k8s.io).
+	// Wildcards are unconditionally rejected.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	// +optional
+	AllowedRegistries []string `json:"allowedRegistries,omitempty"`
+
+	// AuthSecretRef optionally supplies registry pull credentials from a same-namespace Secret.
+	// +optional
+	AuthSecretRef *SecretKeyRef `json:"authSecretRef,omitempty"`
+}
+
+// HTTPFetchToolConfig configures SSRF-guarded read-only HTTP fetch tools.
+// +kubebuilder:validation:XValidation:rule="!has(self.allowedHosts) || self.allowedHosts.all(h, !h.contains('*'))",message="allowedHosts must not contain wildcard entries"
+type HTTPFetchToolConfig struct {
+	// Enabled activates SSRF-guarded read-only HTTP fetch tools when true.
+	Enabled bool `json:"enabled"`
+
+	// AllowedHosts is the explicit destination host allowlist. Wildcards are unconditionally rejected.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	// +optional
+	AllowedHosts []string `json:"allowedHosts,omitempty"`
+
+	// MaxBytes caps response body bytes read per fetch.
+	// +kubebuilder:validation:Minimum=1024
+	// +kubebuilder:validation:Maximum=10485760
+	// +optional
+	MaxBytes int32 `json:"maxBytes,omitempty"`
+
+	// Timeout bounds wall-clock duration per HTTP fetch request.
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+}
+
 // ToolsConfig declares the tools available to a MaintenancePolicy.
 type ToolsConfig struct {
 	// ProfileRefs references same-namespace ToolProfiles composed in order after
@@ -371,6 +729,18 @@ type ToolsConfig struct {
 	// Sandbox configures optional Tier 1 gvisor sandbox execution.
 	// +optional
 	Sandbox *SandboxToolConfig `json:"sandbox,omitempty"`
+
+	// CodeMode configures hermetic Starlark Code Mode wrapping authorized read-only tools.
+	// +optional
+	CodeMode *CodeModeToolConfig `json:"codeMode,omitempty"`
+
+	// OCI configures SSRF-guarded read-only OCI registry inspection tools.
+	// +optional
+	OCI *OCIToolConfig `json:"oci,omitempty"`
+
+	// HTTPFetch configures SSRF-guarded read-only HTTP fetch tools.
+	// +optional
+	HTTPFetch *HTTPFetchToolConfig `json:"httpFetch,omitempty"`
 }
 
 // DiffPolicyConfig narrows allowed repository edits for one MaintenancePolicy.
@@ -400,7 +770,7 @@ type DiffPolicyConfig struct {
 }
 
 // RouteActionType enumerates deterministic post-run actions.
-// +kubebuilder:validation:Enum=OpenPR;Notify;EmitCloudEvent;TriggerPolicy
+// +kubebuilder:validation:Enum=OpenPR;Notify;EmitCloudEvent;TriggerPolicy;create_issue;webhook;k8s_action;comment_on_pr;push_to_pr
 type RouteActionType string
 
 const (
@@ -412,6 +782,16 @@ const (
 	RouteActionEmitCloudEvent RouteActionType = "EmitCloudEvent"
 	// RouteActionTriggerPolicy creates a follow-up RemediationRun for another policy.
 	RouteActionTriggerPolicy RouteActionType = "TriggerPolicy"
+	// RouteActionCreateIssue creates or deduplicates a forge issue from the run output.
+	RouteActionCreateIssue RouteActionType = "create_issue"
+	// RouteActionWebhook dispatches a signed outbound HTTP webhook or CloudEvent action.
+	RouteActionWebhook RouteActionType = "webhook"
+	// RouteActionK8sAction executes an allowlisted scoped read-write Kubernetes action.
+	RouteActionK8sAction RouteActionType = "k8s_action"
+	// RouteActionCommentOnPR posts a diagnostic comment on an existing pull request.
+	RouteActionCommentOnPR RouteActionType = "comment_on_pr"
+	// RouteActionPushToPR pushes validated fix commits onto an existing pull request branch.
+	RouteActionPushToPR RouteActionType = "push_to_pr"
 )
 
 // RouteRule defines one deterministic CEL post-run routing rule.
@@ -450,6 +830,15 @@ type RouteRule struct {
 	// so a human can inspect the diff and approve or reject it.
 	// +optional
 	RequireApproval bool `json:"requireApproval,omitempty"`
+
+	// ActionProfileRef references a same-namespace ActionProfile supplying action settings
+	// and trust policy for this route.
+	// +optional
+	ActionProfileRef *LocalObjectRef `json:"actionProfileRef,omitempty"`
+
+	// TrustMode overrides the effective TrustMode for this route rule.
+	// +optional
+	TrustMode TrustMode `json:"trustMode,omitempty"`
 }
 
 // NotificationTargetType enumerates supported outbound notification sinks.
@@ -592,10 +981,15 @@ type MaintenancePolicySpec struct {
 	// +optional
 	Model ModelConfig `json:"model,omitempty"`
 
-	// Triggers declares cron, webhook/CloudEvents or Kubernetes watch triggers.
+	// Triggers declares cron, webhook/CloudEvents, Kubernetes watch, log, metric, or HTTP poll triggers.
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	Triggers []TriggerSpec `json:"triggers,omitempty"`
+
+	// PreChecks declares deterministic zero-cost checks evaluated before waking the LLM.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	PreChecks []PreCheckSpec `json:"preChecks,omitempty"`
 
 	// Policy configures deduplication, settle window, cooldown and concurrency limits.
 	// +optional
@@ -629,6 +1023,20 @@ type MaintenancePolicySpec struct {
 	// Routes declares deterministic CEL post-run routing rules.
 	// +optional
 	Routes []RouteRule `json:"routes,omitempty"`
+
+	// ActionProfileRefs references same-namespace ActionProfiles supplying output action
+	// destinations, trust mode, change freeze windows and post-action verification.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	ActionProfileRefs []LocalObjectRef `json:"actionProfileRefs,omitempty"`
+
+	// TrustMode overrides the default progressive autonomy mode for actions in this policy.
+	// +optional
+	TrustMode TrustMode `json:"trustMode,omitempty"`
+
+	// ShadowMode forces non-mutating Observe execution and captures proposed plans in status.shadowPlan.
+	// +optional
+	ShadowMode bool `json:"shadowMode,omitempty"`
 
 	// NotificationProfileRefs references same-namespace NotificationProfiles merged
 	// after repository defaults and PolicyTemplate notifications and before inline notifications.

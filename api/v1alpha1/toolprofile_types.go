@@ -22,6 +22,18 @@ type ToolProfileSpec struct {
 	// Core v1 Secret access is unconditionally forbidden.
 	// +optional
 	Kubernetes []K8sToolScope `json:"kubernetes,omitempty"`
+
+	// CodeMode configures hermetic Starlark Code Mode wrapping authorized read-only tools.
+	// +optional
+	CodeMode *CodeModeToolConfig `json:"codeMode,omitempty"`
+
+	// OCI configures SSRF-guarded read-only OCI registry inspection tools.
+	// +optional
+	OCI *OCIToolConfig `json:"oci,omitempty"`
+
+	// HTTPFetch configures SSRF-guarded read-only HTTP fetch tools.
+	// +optional
+	HTTPFetch *HTTPFetchToolConfig `json:"httpFetch,omitempty"`
 }
 
 // ToolProfileStatus defines the observed state of a ToolProfile.

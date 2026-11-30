@@ -24,12 +24,30 @@ type ResolvedModel struct {
 	MaxOutputTokens int32               `json:"maxOutputTokens,omitempty"`
 }
 
-// ResolvedTools holds the effective composed MCP servers and Kubernetes scopes
-// after merging repository defaults, policy profileRefs and inline tools.
+// ResolvedTools holds the effective composed MCP servers, Kubernetes scopes,
+// CodeMode, OCI, and HTTPFetch configurations after merging repository defaults,
+// policy profileRefs and inline tools.
 type ResolvedTools struct {
-	ProfileNames []string          `json:"profileNames,omitempty"`
-	MCP          []MCPServerConfig `json:"mcp,omitempty"`
-	Kubernetes   []K8sToolScope    `json:"kubernetes,omitempty"`
+	ProfileNames []string             `json:"profileNames,omitempty"`
+	MCP          []MCPServerConfig    `json:"mcp,omitempty"`
+	Kubernetes   []K8sToolScope       `json:"kubernetes,omitempty"`
+	CodeMode     *CodeModeToolConfig  `json:"codeMode,omitempty"`
+	OCI          *OCIToolConfig       `json:"oci,omitempty"`
+	HTTPFetch    *HTTPFetchToolConfig `json:"httpFetch,omitempty"`
+}
+
+// ResolvedActionProfile holds the effective merged action configuration and trust policy
+// after combining ordered ActionProfiles with optional MaintenancePolicy and RouteRule overrides.
+type ResolvedActionProfile struct {
+	ProfileNames []string                 `json:"profileNames,omitempty"`
+	TrustMode    TrustMode                `json:"trustMode,omitempty"`
+	ShadowMode   bool                     `json:"shadowMode,omitempty"`
+	ChangeFreeze *ChangeFreezeConfig      `json:"changeFreeze,omitempty"`
+	OpenPR       *OpenPRActionConfig      `json:"openPR,omitempty"`
+	CreateIssue  *CreateIssueActionConfig `json:"createIssue,omitempty"`
+	Webhook      *WebhookActionConfig     `json:"webhook,omitempty"`
+	K8sAction    *K8sActionConfig         `json:"k8sAction,omitempty"`
+	PostCheck    *PostCheckConfig         `json:"postCheck,omitempty"`
 }
 
 // ResolvedNotifications holds the effective composed outbound notification
@@ -319,10 +337,153 @@ func k8sToolScopeDedupeKey(sc K8sToolScope) string {
 		strings.Join(verbs, "\x1f")
 }
 
+// ValidateOCIToolConfig verifies that an OCIToolConfig does not contain empty
+// or wildcard registry allowlist entries.
+func ValidateOCIToolConfig(cfg *OCIToolConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	for i, raw := range cfg.AllowedRegistries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return fmt.Errorf("oci.allowedRegistries[%d]: registry host must not be empty", i)
+		}
+		if strings.Contains(entry, "*") {
+			return fmt.Errorf("oci.allowedRegistries[%d]: wildcard entry %q is forbidden", i, raw)
+		}
+	}
+	return nil
+}
+
+// ValidateHTTPFetchToolConfig verifies that an HTTPFetchToolConfig does not contain
+// empty or wildcard destination host entries.
+func ValidateHTTPFetchToolConfig(cfg *HTTPFetchToolConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	for i, raw := range cfg.AllowedHosts {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return fmt.Errorf("httpFetch.allowedHosts[%d]: host must not be empty", i)
+		}
+		if strings.Contains(entry, "*") {
+			return fmt.Errorf("httpFetch.allowedHosts[%d]: wildcard entry %q is forbidden", i, raw)
+		}
+	}
+	return nil
+}
+
+func mergeCodeModeConfig(dst **CodeModeToolConfig, src *CodeModeToolConfig) {
+	if src == nil {
+		return
+	}
+	if *dst == nil {
+		*dst = src.DeepCopy()
+		return
+	}
+	cur := *dst
+	cur.Enabled = src.Enabled
+	if src.HideWrappedTools != nil {
+		v := *src.HideWrappedTools
+		cur.HideWrappedTools = &v
+	}
+	if src.MaxSteps > 0 {
+		cur.MaxSteps = src.MaxSteps
+	}
+	if src.Timeout != nil && src.Timeout.Duration > 0 {
+		cp := *src.Timeout
+		cur.Timeout = &cp
+	}
+	if src.MaxToolCalls > 0 {
+		cur.MaxToolCalls = src.MaxToolCalls
+	}
+	if src.MaxOutputBytes > 0 {
+		cur.MaxOutputBytes = src.MaxOutputBytes
+	}
+	if src.MaxBatchConcurrency > 0 {
+		cur.MaxBatchConcurrency = src.MaxBatchConcurrency
+	}
+}
+
+func appendUniqueTrimmedStrings(base, extra []string) []string {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, item := range list {
+			trimmed := strings.TrimSpace(item)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := seen[trimmed]; ok {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func mergeOCIToolConfig(dst **OCIToolConfig, source string, src *OCIToolConfig) error {
+	if src == nil {
+		return nil
+	}
+	if err := ValidateOCIToolConfig(src); err != nil {
+		return fmt.Errorf("%s: %w", source, err)
+	}
+	if *dst == nil {
+		cp := src.DeepCopy()
+		cp.AllowedRegistries = appendUniqueTrimmedStrings(nil, cp.AllowedRegistries)
+		*dst = cp
+		return nil
+	}
+	cur := *dst
+	cur.Enabled = src.Enabled
+	cur.AllowedRegistries = appendUniqueTrimmedStrings(cur.AllowedRegistries, src.AllowedRegistries)
+	if src.AuthSecretRef != nil {
+		cur.AuthSecretRef = src.AuthSecretRef.DeepCopy()
+	}
+	return nil
+}
+
+func mergeHTTPFetchToolConfig(dst **HTTPFetchToolConfig, source string, src *HTTPFetchToolConfig) error {
+	if src == nil {
+		return nil
+	}
+	if err := ValidateHTTPFetchToolConfig(src); err != nil {
+		return fmt.Errorf("%s: %w", source, err)
+	}
+	if *dst == nil {
+		cp := src.DeepCopy()
+		cp.AllowedHosts = appendUniqueTrimmedStrings(nil, cp.AllowedHosts)
+		*dst = cp
+		return nil
+	}
+	cur := *dst
+	cur.Enabled = src.Enabled
+	cur.AllowedHosts = appendUniqueTrimmedStrings(cur.AllowedHosts, src.AllowedHosts)
+	if src.MaxBytes > 0 {
+		cur.MaxBytes = src.MaxBytes
+	}
+	if src.Timeout != nil && src.Timeout.Duration > 0 {
+		cp := *src.Timeout
+		cur.Timeout = &cp
+	}
+	return nil
+}
+
 // ResolveTools composes ordered ToolProfiles with inline MaintenancePolicy tools.
 // MCP servers are deduplicated by name with later definitions winning.
 // Kubernetes scopes are unioned, deduplicated in first-seen deterministic order
 // and unconditionally checked against core v1 Secret access.
+// CodeMode, OCI, and HTTPFetch configurations compose in order with later entries
+// overriding scalar settings and unioning host or registry allowlists.
 func ResolveTools(profiles []*ToolProfile, inline ToolsConfig) (ResolvedTools, error) {
 	var res ResolvedTools
 	mcpByName := make(map[string]int)
@@ -366,11 +527,19 @@ func ResolveTools(profiles []*ToolProfile, inline ToolsConfig) (ResolvedTools, e
 		if prof == nil {
 			continue
 		}
+		source := fmt.Sprintf("toolProfile %q", prof.Name)
 		res.ProfileNames = append(res.ProfileNames, prof.Name)
 		if err := appendMCP(prof.Spec.MCP); err != nil {
-			return ResolvedTools{}, fmt.Errorf("toolProfile %q: %w", prof.Name, err)
+			return ResolvedTools{}, fmt.Errorf("%s: %w", source, err)
 		}
-		if err := appendK8s(fmt.Sprintf("toolProfile %q", prof.Name), prof.Spec.Kubernetes); err != nil {
+		if err := appendK8s(source, prof.Spec.Kubernetes); err != nil {
+			return ResolvedTools{}, err
+		}
+		mergeCodeModeConfig(&res.CodeMode, prof.Spec.CodeMode)
+		if err := mergeOCIToolConfig(&res.OCI, source, prof.Spec.OCI); err != nil {
+			return ResolvedTools{}, err
+		}
+		if err := mergeHTTPFetchToolConfig(&res.HTTPFetch, source, prof.Spec.HTTPFetch); err != nil {
 			return ResolvedTools{}, err
 		}
 	}
@@ -379,6 +548,13 @@ func ResolveTools(profiles []*ToolProfile, inline ToolsConfig) (ResolvedTools, e
 		return ResolvedTools{}, fmt.Errorf("policy tools: %w", err)
 	}
 	if err := appendK8s("policy tools", inline.Kubernetes); err != nil {
+		return ResolvedTools{}, err
+	}
+	mergeCodeModeConfig(&res.CodeMode, inline.CodeMode)
+	if err := mergeOCIToolConfig(&res.OCI, "policy tools", inline.OCI); err != nil {
+		return ResolvedTools{}, err
+	}
+	if err := mergeHTTPFetchToolConfig(&res.HTTPFetch, "policy tools", inline.HTTPFetch); err != nil {
 		return ResolvedTools{}, err
 	}
 
@@ -578,6 +754,338 @@ func ResolveNotifications(
 	}
 	if err := applyTargets("policy notifications", policyInline); err != nil {
 		return ResolvedNotifications{}, err
+	}
+
+	return res, nil
+}
+
+// EffectiveActionProfileNames returns the ordered ActionProfile names to apply
+// across PolicyTemplate, MaintenancePolicy, and an optional RouteRule, keeping
+// the last occurrence of any repeated profile name so later refs keep precedence.
+func EffectiveActionProfileNames(tmpl *PolicyTemplate, policy *MaintenancePolicy, route *RouteRule) []string {
+	var raw []string
+	if tmpl != nil {
+		for _, ref := range tmpl.Spec.ActionProfileRefs {
+			if name := strings.TrimSpace(ref.Name); name != "" {
+				raw = append(raw, name)
+			}
+		}
+	}
+	if policy != nil {
+		for _, ref := range policy.Spec.ActionProfileRefs {
+			if name := strings.TrimSpace(ref.Name); name != "" {
+				raw = append(raw, name)
+			}
+		}
+	}
+	if route != nil && route.ActionProfileRef != nil {
+		if name := strings.TrimSpace(route.ActionProfileRef.Name); name != "" {
+			raw = append(raw, name)
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for i, name := range raw {
+		if slices.Contains(raw[i+1:], name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
+// IsForbiddenK8sActionKind reports whether kind is on the unconditional
+// read-write Kubernetes action deny list (case-insensitive).
+func IsForbiddenK8sActionKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "secret", "secrets",
+		"role", "roles",
+		"clusterrole", "clusterroles",
+		"customresourcedefinition", "customresourcedefinitions",
+		"persistentvolumeclaim", "persistentvolumeclaims":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateK8sActionConfig verifies runtime safety invariants on K8sActionConfig
+// combined with its effective TrustMode.
+func ValidateK8sActionConfig(cfg *K8sActionConfig, mode TrustMode) error {
+	if cfg == nil {
+		return nil
+	}
+	for i, k := range cfg.AllowedKinds {
+		if IsForbiddenK8sActionKind(k) {
+			return fmt.Errorf("k8sAction.allowedKinds[%d]: forbidden kind %q", i, k)
+		}
+	}
+	if cfg.MinReplicas != nil && cfg.MaxReplicas != nil && *cfg.MinReplicas > *cfg.MaxReplicas {
+		return fmt.Errorf("k8sAction: minReplicas (%d) must be <= maxReplicas (%d)", *cfg.MinReplicas, *cfg.MaxReplicas)
+	}
+	if !cfg.Enabled {
+		return nil
+	}
+	if len(cfg.AllowedOperations) == 0 {
+		return errors.New("k8sAction: at least one allowedOperations entry is required when enabled")
+	}
+	if len(cfg.AllowedNamespaces) == 0 {
+		return errors.New("k8sAction: at least one allowedNamespaces entry is required when enabled")
+	}
+	if mode == TrustModeAuto {
+		for _, op := range cfg.AllowedOperations {
+			if op == K8sActionOperationDeletePod || op == K8sActionOperationCordon {
+				return fmt.Errorf("k8sAction: trustMode Auto is forbidden when destructive operation %q is enabled", op)
+			}
+		}
+	}
+	return nil
+}
+
+func mergeChangeFreezeConfig(dst **ChangeFreezeConfig, src *ChangeFreezeConfig) {
+	if src == nil {
+		return
+	}
+	if *dst == nil {
+		*dst = src.DeepCopy()
+		return
+	}
+	cur := *dst
+	byName := make(map[string]int, len(cur.Windows))
+	for i, w := range cur.Windows {
+		byName[strings.TrimSpace(w.Name)] = i
+	}
+	for _, w := range src.Windows {
+		cp := *w.DeepCopy()
+		key := strings.TrimSpace(cp.Name)
+		if idx, exists := byName[key]; exists && key != "" {
+			cur.Windows[idx] = cp
+		} else {
+			if key != "" {
+				byName[key] = len(cur.Windows)
+			}
+			cur.Windows = append(cur.Windows, cp)
+		}
+	}
+}
+
+func mergeOpenPRActionConfig(dst **OpenPRActionConfig, src *OpenPRActionConfig) {
+	if src == nil {
+		return
+	}
+	if *dst == nil {
+		*dst = src.DeepCopy()
+		return
+	}
+	cur := *dst
+	cur.Draft = src.Draft
+	cur.AutoMerge = src.AutoMerge
+	cur.CommentOnPR = src.CommentOnPR
+	if src.PushToPR != nil {
+		if cur.PushToPR == nil {
+			cur.PushToPR = src.PushToPR.DeepCopy()
+		} else {
+			cur.PushToPR.Enabled = src.PushToPR.Enabled
+			cur.PushToPR.AllowedAuthors = appendUniqueTrimmedStrings(cur.PushToPR.AllowedAuthors, src.PushToPR.AllowedAuthors)
+		}
+	}
+}
+
+func mergeCreateIssueActionConfig(dst **CreateIssueActionConfig, src *CreateIssueActionConfig) {
+	if src == nil {
+		return
+	}
+	if *dst == nil {
+		*dst = src.DeepCopy()
+		return
+	}
+	cur := *dst
+	cur.Enabled = src.Enabled
+	cur.Labels = appendUniqueTrimmedStrings(cur.Labels, src.Labels)
+	cur.Assignees = appendUniqueTrimmedStrings(cur.Assignees, src.Assignees)
+	cur.DedupeByTitle = src.DedupeByTitle
+}
+
+func mergeWebhookActionConfig(dst **WebhookActionConfig, src *WebhookActionConfig) {
+	if src == nil {
+		return
+	}
+	if *dst == nil {
+		*dst = src.DeepCopy()
+		return
+	}
+	cur := *dst
+	cur.Enabled = src.Enabled
+	if url := strings.TrimSpace(src.URL); url != "" {
+		cur.URL = url
+	}
+	if method := strings.TrimSpace(src.Method); method != "" {
+		cur.Method = method
+	}
+	if src.SecretRef != nil {
+		cur.SecretRef = src.SecretRef.DeepCopy()
+	}
+	if hdr := strings.TrimSpace(src.HMACHeader); hdr != "" {
+		cur.HMACHeader = hdr
+	}
+	if ceType := strings.TrimSpace(src.CloudEventType); ceType != "" {
+		cur.CloudEventType = ceType
+	}
+	if len(src.Headers) > 0 {
+		if cur.Headers == nil {
+			cur.Headers = make(map[string]string, len(src.Headers))
+		}
+		for k, v := range src.Headers {
+			cur.Headers[k] = v
+		}
+	}
+}
+
+func mergeK8sActionConfig(dst **K8sActionConfig, src *K8sActionConfig) {
+	if src == nil {
+		return
+	}
+	if *dst == nil {
+		*dst = src.DeepCopy()
+		return
+	}
+	cur := *dst
+	cur.Enabled = src.Enabled
+	if len(src.AllowedOperations) > 0 {
+		for _, op := range src.AllowedOperations {
+			if !slices.Contains(cur.AllowedOperations, op) {
+				cur.AllowedOperations = append(cur.AllowedOperations, op)
+			}
+		}
+	}
+	cur.AllowedNamespaces = appendUniqueTrimmedStrings(cur.AllowedNamespaces, src.AllowedNamespaces)
+	cur.AllowedKinds = appendUniqueTrimmedStrings(cur.AllowedKinds, src.AllowedKinds)
+	if src.MaxTargets > 0 {
+		cur.MaxTargets = src.MaxTargets
+	}
+	if src.Cooldown != nil {
+		cp := *src.Cooldown
+		cur.Cooldown = &cp
+	}
+	if src.MinReplicas != nil {
+		v := *src.MinReplicas
+		cur.MinReplicas = &v
+	}
+	if src.MaxReplicas != nil {
+		v := *src.MaxReplicas
+		cur.MaxReplicas = &v
+	}
+}
+
+func mergePostCheckConfig(dst **PostCheckConfig, src *PostCheckConfig) {
+	if src == nil {
+		return
+	}
+	if *dst == nil {
+		*dst = src.DeepCopy()
+		return
+	}
+	cur := *dst
+	cur.Enabled = src.Enabled
+	if src.Delay != nil {
+		cp := *src.Delay
+		cur.Delay = &cp
+	}
+	if src.Timeout != nil {
+		cp := *src.Timeout
+		cur.Timeout = &cp
+	}
+	if src.Kubernetes != nil {
+		cur.Kubernetes = src.Kubernetes.DeepCopy()
+	}
+	if src.HTTP != nil {
+		cur.HTTP = src.HTTP.DeepCopy()
+	}
+	if src.Prometheus != nil {
+		cur.Prometheus = src.Prometheus.DeepCopy()
+	}
+	if src.OnFailure != "" {
+		cur.OnFailure = src.OnFailure
+	}
+}
+
+// ResolveActionProfile merges ordered ActionProfiles with optional MaintenancePolicy
+// and RouteRule overrides and validates resulting Kubernetes action safety invariants.
+//
+// Precedence for TrustMode (lowest to highest):
+//  1. ActionProfiles in slice order
+//  2. MaintenancePolicy.spec.trustMode
+//  3. RouteRule.trustMode
+//  4. Legacy RouteRule.requireApproval (downgrades Auto or AITL to HITL when true)
+//  5. MaintenancePolicy.spec.shadowMode (forces Observe when true)
+//
+// When no TrustMode is configured anywhere, TrustMode defaults to HITL.
+func ResolveActionProfile(profiles []*ActionProfile, policy *MaintenancePolicy, route *RouteRule) (ResolvedActionProfile, error) {
+	var res ResolvedActionProfile
+
+	for _, prof := range profiles {
+		if prof == nil {
+			continue
+		}
+		if prof.Name != "" && !slices.Contains(res.ProfileNames, prof.Name) {
+			res.ProfileNames = append(res.ProfileNames, prof.Name)
+		}
+		if prof.Spec.TrustMode != "" {
+			if !prof.Spec.TrustMode.IsValid() {
+				return ResolvedActionProfile{}, fmt.Errorf("actionProfile %q: invalid trustMode %q", prof.Name, prof.Spec.TrustMode)
+			}
+			res.TrustMode = prof.Spec.TrustMode
+		}
+		mergeChangeFreezeConfig(&res.ChangeFreeze, prof.Spec.ChangeFreeze)
+		mergeOpenPRActionConfig(&res.OpenPR, prof.Spec.OpenPR)
+		mergeCreateIssueActionConfig(&res.CreateIssue, prof.Spec.CreateIssue)
+		mergeWebhookActionConfig(&res.Webhook, prof.Spec.Webhook)
+		mergeK8sActionConfig(&res.K8sAction, prof.Spec.K8sAction)
+		mergePostCheckConfig(&res.PostCheck, prof.Spec.PostCheck)
+	}
+
+	if policy != nil {
+		if policy.Spec.TrustMode != "" {
+			if !policy.Spec.TrustMode.IsValid() {
+				return ResolvedActionProfile{}, fmt.Errorf("policy: invalid trustMode %q", policy.Spec.TrustMode)
+			}
+			res.TrustMode = policy.Spec.TrustMode
+		}
+		if policy.Spec.ShadowMode {
+			res.ShadowMode = true
+		}
+	}
+
+	if route != nil {
+		if route.TrustMode != "" {
+			if !route.TrustMode.IsValid() {
+				return ResolvedActionProfile{}, fmt.Errorf("route %q: invalid trustMode %q", route.Name, route.TrustMode)
+			}
+			res.TrustMode = route.TrustMode
+		}
+		if route.Draft {
+			if res.OpenPR == nil {
+				res.OpenPR = &OpenPRActionConfig{Draft: true}
+			} else {
+				res.OpenPR.Draft = true
+			}
+		}
+		if route.RequireApproval && res.TrustMode != TrustModeObserve {
+			res.TrustMode = TrustModeHITL
+		}
+	}
+
+	if res.ShadowMode {
+		res.TrustMode = TrustModeObserve
+	}
+	if res.TrustMode == "" {
+		res.TrustMode = TrustModeHITL
+	}
+
+	if err := ValidateK8sActionConfig(res.K8sAction, res.TrustMode); err != nil {
+		return ResolvedActionProfile{}, err
 	}
 
 	return res, nil

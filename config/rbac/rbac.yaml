@@ -126,6 +126,7 @@ rules:
   - apiGroups:
       - faberops.dev
     resources:
+      - actionprofiles
       - modelprofiles
       - notificationprofiles
       - policytemplates
@@ -137,6 +138,7 @@ rules:
   - apiGroups:
       - faberops.dev
     resources:
+      - actionprofiles/status
       - gitopsrepositories/status
       - maintenancepolicies/status
       - modelprofiles/status

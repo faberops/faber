@@ -1,0 +1,61 @@
+apiVersion: faberops.dev/v1alpha1
+kind: ActionProfile
+metadata:
+  name: default-action-profile
+  namespace: faber
+spec:
+  default: true
+  trustMode: HITL
+  changeFreeze:
+    windows:
+      - name: weekend-freeze
+        daysOfWeek:
+          - Sat
+          - Sun
+        startHour: 0
+        endHour: 23
+        timezone: UTC
+        mode: downgrade_to_hitl
+  openPR:
+    draft: true
+    autoMerge: false
+    commentOnPR: true
+    pushToPR:
+      enabled: true
+      allowedAuthors:
+        - renovate[bot]
+  createIssue:
+    enabled: true
+    labels:
+      - faber-triage
+    dedupeByTitle: true
+  webhook:
+    enabled: false
+    url: https://hooks.example.com/faber-actions
+    method: POST
+    hmacHeader: X-Faber-Signature-256
+    cloudEventType: dev.faberops.action.v1
+  k8sAction:
+    enabled: true
+    allowedOperations:
+      - rollout-restart
+      - scale
+    allowedNamespaces:
+      - default
+    allowedKinds:
+      - Deployment
+      - StatefulSet
+    maxTargets: 1
+    cooldown: 15m
+    minReplicas: 1
+    maxReplicas: 5
+  postCheck:
+    enabled: true
+    delay: 1m
+    timeout: 3m
+    onFailure: rollback_and_demote
+    kubernetes:
+      apiVersion: apps/v1
+      kind: Deployment
+      namespace: default
+      passWhen: items.all(d, d.status.availableReplicas == d.spec.replicas)
