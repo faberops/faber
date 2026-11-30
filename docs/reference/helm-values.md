@@ -6,7 +6,7 @@ Faber publishes a Cosign-signed OCI Helm chart at `oci://ghcr.io/faberops/charts
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.5.0 \
+  --version 1.6.0 \
   --namespace faber \
   --create-namespace
 ```
@@ -15,7 +15,7 @@ One-command Tier 1 install (bundles `kubernetes-sigs/agent-sandbox` CRDs, `agent
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.5.0 \
+  --version 1.6.0 \
   --namespace faber \
   --create-namespace \
   --set agentSandbox.enabled=true \
@@ -26,7 +26,7 @@ Multi-tenant namespaced install (zero `ClusterRole` or `ClusterRoleBinding`, con
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.5.0 \
+  --version 1.6.0 \
   --namespace team-a \
   --create-namespace \
   --set rbac.namespaced=true

@@ -33,7 +33,7 @@ Try Faber safely on any Kubernetes cluster with zero write permissions. See the 
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.5.0 \
+  --version 1.6.0 \
   --namespace faber \
   --create-namespace
 ```
@@ -79,7 +79,7 @@ Upgrade to sandboxed manifest edits and Pull/Merge Requests when you are ready. 
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.5.0 \
+  --version 1.6.0 \
   --namespace faber \
   --set agentSandbox.enabled=true \
   --set sandbox.enabled=true
