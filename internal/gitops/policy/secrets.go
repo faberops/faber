@@ -67,7 +67,7 @@ func scanDiffForSecrets(diff *sandbox.DiffResult) []Violation {
 			flaggedPaths[add.Path] = struct{}{}
 			continue
 		}
-		if isYAMLPath(add.Path) {
+		if isManifestPath(add.Path) {
 			if k8sMsg := checkK8sSecretManifest(add.Content); k8sMsg != "" {
 				violations = append(violations, Violation{
 					Reason:  observability.DenialReasonSecretDetected,
@@ -110,35 +110,97 @@ func matchSecretPattern(text string) string {
 }
 
 // checkK8sSecretManifest detects Kubernetes v1 Secret documents carrying inline
-// stringData or data fields while permitting ExternalSecret and SealedSecret CRs.
+// stringData or data fields across YAML and JSON manifests (including kind: List
+// wrappers and multi-document YAML streams containing non-map documents), while
+// permitting ExternalSecret and SealedSecret CRs.
 func checkK8sSecretManifest(raw []byte) string {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	for {
-		var doc map[string]any
-		err := dec.Decode(&doc)
+		var rawDoc any
+		err := dec.Decode(&rawDoc)
 		if errors.Is(err, io.EOF) {
 			return ""
 		}
 		if err != nil {
-			return ""
+			// If one document in a multi-document stream fails to parse, inspect
+			// remaining document chunks independently so a malformed prefix cannot
+			// blind the scanner to a later Secret document.
+			return checkK8sSecretManifestChunks(raw)
 		}
-		if len(doc) == 0 {
-			continue
-		}
-		kind := asString(doc["kind"])
-		apiVersion := asString(doc["apiVersion"])
-		if strings.EqualFold(strings.TrimSpace(kind), "Secret") && (apiVersion == "" || apiVersion == "v1") {
-			if m, ok := doc["stringData"].(map[string]any); ok && len(m) > 0 {
-				return "Kubernetes Secret manifest contains inline stringData"
-			}
-			if m, ok := doc["data"].(map[string]any); ok && len(m) > 0 {
-				return "Kubernetes Secret manifest contains inline data"
-			}
+		if msg := checkK8sSecretNode(rawDoc); msg != "" {
+			return msg
 		}
 	}
 }
 
-func isYAMLPath(p string) bool {
+func checkK8sSecretManifestChunks(raw []byte) string {
+	for _, chunk := range splitYAMLDocuments(raw) {
+		var rawDoc any
+		if err := yaml.Unmarshal(chunk, &rawDoc); err != nil {
+			continue
+		}
+		if msg := checkK8sSecretNode(rawDoc); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
+func splitYAMLDocuments(raw []byte) [][]byte {
+	lines := bytes.Split(raw, []byte("\n"))
+	var (
+		docs [][]byte
+		cur  [][]byte
+	)
+	for _, line := range lines {
+		if bytes.Equal(bytes.TrimSpace(line), []byte("---")) {
+			if len(cur) > 0 {
+				docs = append(docs, bytes.Join(cur, []byte("\n")))
+				cur = nil
+			}
+			continue
+		}
+		cur = append(cur, line)
+	}
+	if len(cur) > 0 {
+		docs = append(docs, bytes.Join(cur, []byte("\n")))
+	}
+	return docs
+}
+
+func checkK8sSecretNode(node any) string {
+	switch v := node.(type) {
+	case map[string]any:
+		kind := strings.TrimSpace(asString(v["kind"]))
+		apiVersion := strings.TrimSpace(asString(v["apiVersion"]))
+		if strings.EqualFold(kind, "Secret") && (apiVersion == "" || apiVersion == "v1") {
+			if m, ok := v["stringData"].(map[string]any); ok && len(m) > 0 {
+				return "Kubernetes Secret manifest contains inline stringData"
+			}
+			if m, ok := v["data"].(map[string]any); ok && len(m) > 0 {
+				return "Kubernetes Secret manifest contains inline data"
+			}
+		}
+		if strings.EqualFold(kind, "List") || strings.HasSuffix(strings.ToLower(kind), "list") {
+			if items, ok := v["items"].([]any); ok {
+				for _, item := range items {
+					if msg := checkK8sSecretNode(item); msg != "" {
+						return msg
+					}
+				}
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if msg := checkK8sSecretNode(item); msg != "" {
+				return msg
+			}
+		}
+	}
+	return ""
+}
+
+func isManifestPath(p string) bool {
 	lower := strings.ToLower(p)
-	return strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml")
+	return strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".json")
 }

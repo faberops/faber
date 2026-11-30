@@ -473,7 +473,9 @@ func (s *Session) Close(ctx context.Context) error {
 }
 
 // RunValidation executes all configured offline validation commands inside /workspace.
-// Validation passes only when every command exits with status 0.
+// Validation passes only when every command exits with status 0. When commands is
+// empty, Commands is empty and policy.Evaluate rejects the result whenever
+// requireValidation is true (preventing vacuous validation passes).
 func (s *Session) RunValidation(ctx context.Context, commands []string) (*ValidationResult, error) {
 	res := &ValidationResult{
 		Passed:   true,

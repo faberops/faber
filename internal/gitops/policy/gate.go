@@ -126,7 +126,14 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 			})
 			continue
 		}
-		if matched, pat := matchesAnyGlob(denyPatterns, clean); matched {
+		if matched, pat, globErr := checkDenyGlob(denyPatterns, clean); globErr != nil {
+			res.addViolation(Violation{
+				Reason:  observability.DenialReasonDeniedPath,
+				Path:    clean,
+				Message: fmt.Sprintf("invalid denyPaths pattern %q: %v (fail closed)", pat, globErr),
+			})
+			continue
+		} else if matched {
 			res.addViolation(Violation{
 				Reason:  observability.DenialReasonDeniedPath,
 				Path:    clean,
@@ -189,17 +196,25 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 	}
 
 	// 6. Offline sandbox validation exit-0 check (required by default).
+	// When requireValidation is true, at least one validation command must have
+	// executed and exited 0 so an empty command list cannot vacuously pass.
 	requireValidation := true
 	if diffPolicy != nil && diffPolicy.RequireValidation != nil {
 		requireValidation = *diffPolicy.RequireValidation
 	}
 	if requireValidation {
-		if req.Validation == nil {
+		switch {
+		case req.Validation == nil:
 			res.addViolation(Violation{
 				Reason:  observability.DenialReasonValidationFailed,
 				Message: "sandbox validation result is required before opening a PR",
 			})
-		} else if !req.Validation.Passed || hasNonZeroValidationExit(req.Validation) {
+		case len(req.Validation.Commands) == 0:
+			res.addViolation(Violation{
+				Reason:  observability.DenialReasonValidationFailed,
+				Message: "at least one sandbox validation command must run when requireValidation is true",
+			})
+		case !req.Validation.Passed || hasNonZeroValidationExit(req.Validation):
 			res.addViolation(Violation{
 				Reason:  observability.DenialReasonValidationFailed,
 				Message: "one or more sandbox validation commands exited non-zero",
@@ -269,6 +284,33 @@ func validateSafeRepoPath(raw string) (string, error) {
 		return "", errors.New("modifying .git metadata is forbidden")
 	}
 	return clean, nil
+}
+
+// checkDenyGlob matches relPath against denyPatterns and fails closed on any
+// syntactically invalid glob pattern so a misconfigured deny rule never opens
+// access to protected paths.
+func checkDenyGlob(patterns []string, relPath string) (bool, string, error) {
+	for _, rawPat := range patterns {
+		pat := strings.TrimSpace(rawPat)
+		if pat == "" {
+			continue
+		}
+		ok, err := doublestar.Match(pat, relPath)
+		if err != nil {
+			return true, pat, err
+		}
+		if ok {
+			return true, pat, nil
+		}
+		// Ensure directory-prefix patterns like "talos/**" also match an exact file named "talos".
+		if strings.HasSuffix(pat, "/**") {
+			base := strings.TrimSuffix(pat, "/**")
+			if relPath == base || strings.HasPrefix(relPath, base+"/") {
+				return true, pat, nil
+			}
+		}
+	}
+	return false, "", nil
 }
 
 func matchesAnyGlob(patterns []string, relPath string) (bool, string) {

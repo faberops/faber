@@ -491,4 +491,285 @@ func TestNegativeValidationFailureBlocked(t *testing.T) {
 	if res2.Allowed || counterVal(t, metrics2, "ops-hygiene", observability.DenialReasonValidationFailed) != 1 {
 		t.Fatalf("expected validation_failed denial on exit 1, got allowed=%v", res2.Allowed)
 	}
+
+	// I-7: Empty Commands slice when requireValidation=true must NOT vacuously pass.
+	metrics3 := observability.NewMetrics()
+	res3 := policy.NewEvaluator(metrics3).Evaluate(policy.EvalRequest{
+		PolicyName: "ops-hygiene",
+		Repository: repo,
+		Policy:     pol,
+		Diff:       diff,
+		Validation: &sandbox.ValidationResult{
+			Passed:   true,
+			Commands: nil,
+		},
+	})
+	if res3.Allowed || counterVal(t, metrics3, "ops-hygiene", observability.DenialReasonValidationFailed) != 1 {
+		t.Fatalf("expected validation_failed denial when zero validation commands executed, got allowed=%v err=%v", res3.Allowed, res3.Err())
+	}
+
+	// Explicitly setting requireValidation=false permits empty validation.
+	polNoVal := pol.DeepCopy()
+	polNoVal.Spec.DiffPolicy.RequireValidation = boolPtr(false)
+	res4 := policy.NewEvaluator(nil).Evaluate(policy.EvalRequest{
+		PolicyName: "ops-hygiene",
+		Repository: repo,
+		Policy:     polNoVal,
+		Diff:       diff,
+		Validation: &sandbox.ValidationResult{Passed: true},
+	})
+	if !res4.Allowed {
+		t.Fatalf("expected allowed when requireValidation=false, got err=%v", res4.Err())
+	}
+}
+
+func TestNegativeInvalidDenyPathsGlobFailsClosed(t *testing.T) {
+	repo, pol := baseRepoAndPolicy()
+	pol.Spec.DiffPolicy.DenyPaths = append(pol.Spec.DiffPolicy.DenyPaths, "kubernetes/apps/[unclosed/**")
+
+	metrics := observability.NewMetrics()
+	res := policy.NewEvaluator(metrics).Evaluate(policy.EvalRequest{
+		PolicyName: "ops-hygiene",
+		Repository: repo,
+		Policy:     pol,
+		Diff: &sandbox.DiffResult{
+			Additions:    []sandbox.FileChange{{Path: "kubernetes/apps/observability/silences.yaml", Content: []byte("ok: true\n")}},
+			ChangedFiles: 1,
+			ChangedLines: 1,
+		},
+		Validation: passingValidation(),
+	})
+	if res.Allowed {
+		t.Fatal("expected malformed denyPaths glob to fail closed")
+	}
+	if got := counterVal(t, metrics, "ops-hygiene", observability.DenialReasonDeniedPath); got != 1 {
+		t.Fatalf("faber_policy_denials_total(denied_path) = %v, want 1", got)
+	}
+	if !strings.Contains(res.Err().Error(), "invalid denyPaths pattern") {
+		t.Fatalf("expected invalid denyPaths error, got: %v", res.Err())
+	}
+}
+
+func TestNegativeSecretScannerJSONListAndMultiDocYAML(t *testing.T) {
+	repo, pol := baseRepoAndPolicy()
+	cases := []struct {
+		name    string
+		path    string
+		content string
+	}{
+		{
+			name:    "JSON Kubernetes Secret manifest",
+			path:    "kubernetes/apps/observability/secret.json",
+			content: `{"apiVersion":"v1","kind":"Secret","metadata":{"name":"leaked"},"stringData":{"password":"plain-value"}}`,
+		},
+		{
+			name: "kind List wrapping v1 Secret",
+			path: "kubernetes/apps/observability/bundle.yaml",
+			content: `apiVersion: v1
+kind: List
+items:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: ok
+  - apiVersion: v1
+    kind: Secret
+    metadata:
+      name: hidden
+    data:
+      token: c2VjcmV0
+`,
+		},
+		{
+			name: "multi-doc YAML with leading sequence document before Secret",
+			path: "kubernetes/apps/observability/multidoc.yaml",
+			content: `- item1
+- item2
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: hidden-after-seq
+stringData:
+  apiKey: plain-secret
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics := observability.NewMetrics()
+			res := policy.NewEvaluator(metrics).Evaluate(policy.EvalRequest{
+				PolicyName: "ops-hygiene",
+				Repository: repo,
+				Policy:     pol,
+				Diff: &sandbox.DiffResult{
+					Additions: []sandbox.FileChange{
+						{Path: tc.path, Content: []byte(tc.content)},
+					},
+					ChangedFiles: 1,
+					ChangedLines: 5,
+				},
+				Validation: passingValidation(),
+			})
+			if res.Allowed {
+				t.Fatalf("expected secret denial for %s, got Allowed", tc.name)
+			}
+			if got := counterVal(t, metrics, "ops-hygiene", observability.DenialReasonSecretDetected); got != 1 {
+				t.Fatalf("faber_policy_denials_total(secret_detected) = %v, want 1", got)
+			}
+		})
+	}
+}
+
+func TestNegativeGPUPodProtectionPatchesMultiDocAndJSON(t *testing.T) {
+	repo, pol := baseRepoAndPolicy()
+
+	cases := []struct {
+		name    string
+		changes []sandbox.FileChange
+	}{
+		{
+			name: "inline Kustomize JSON6902 patch targeting protected workload",
+			changes: []sandbox.FileChange{
+				{
+					Path:       "kubernetes/apps/ai/kustomization.yaml",
+					OldContent: []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - llmkube/helmrelease.yaml\n"),
+					Content: []byte(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - llmkube/helmrelease.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: llmkube
+      namespace: ai
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: 1Gi
+`),
+				},
+			},
+		},
+		{
+			name: "standalone new SMP patch file with empty OldContent",
+			changes: []sandbox.FileChange{
+				{
+					Path:       "kubernetes/apps/ai/llmkube/mem-patch.yaml",
+					OldContent: nil,
+					IsNew:      true,
+					Content: []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llmkube
+  namespace: ai
+spec:
+  template:
+    spec:
+      containers:
+        - name: llmkube
+          resources:
+            limits:
+              memory: 1Gi
+`),
+				},
+			},
+		},
+		{
+			name: "leading non-map YAML document before protected workload reduction",
+			changes: []sandbox.FileChange{
+				{
+					Path: "kubernetes/apps/media/plex/deployment.yaml",
+					OldContent: []byte(`- leading-sequence-item
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: plex
+  namespace: media
+spec:
+  template:
+    spec:
+      containers:
+        - name: plex
+          resources:
+            limits:
+              memory: 8Gi
+`),
+					Content: []byte(`- leading-sequence-item
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: plex
+  namespace: media
+spec:
+  template:
+    spec:
+      containers:
+        - name: plex
+          resources:
+            limits:
+              memory: 2Gi
+`),
+				},
+			},
+		},
+		{
+			name: "JSON manifest memory reduction on protected workload",
+			changes: []sandbox.FileChange{
+				{
+					Path:       "kubernetes/apps/media/plex/deployment.json",
+					OldContent: []byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"plex","namespace":"media"},"spec":{"template":{"spec":{"containers":[{"name":"plex","resources":{"limits":{"memory":"8Gi"}}}]}}}}`),
+					Content:    []byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"plex","namespace":"media"},"spec":{"template":{"spec":{"containers":[{"name":"plex","resources":{"limits":{"memory":"2Gi"}}}]}}}}`),
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics := observability.NewMetrics()
+			res := policy.NewEvaluator(metrics).Evaluate(policy.EvalRequest{
+				PolicyName: "ops-hygiene",
+				Repository: repo,
+				Policy:     pol,
+				Diff: &sandbox.DiffResult{
+					Additions:    tc.changes,
+					ChangedFiles: len(tc.changes),
+					ChangedLines: 10,
+				},
+				Validation: passingValidation(),
+			})
+			if res.Allowed {
+				t.Fatalf("expected GPU pod protection denial for %s, got Allowed", tc.name)
+			}
+			if got := counterVal(t, metrics, "ops-hygiene", observability.DenialReasonGPUPodProtected); got != 1 {
+				t.Fatalf("faber_policy_denials_total(gpu_pod_protected) = %v, want 1", got)
+			}
+		})
+	}
+}
+
+func TestOversizedOperatorDiffDeniedWithDiffTooLarge(t *testing.T) {
+	repo, pol := baseRepoAndPolicy()
+	metrics := observability.NewMetrics()
+	res := policy.NewEvaluator(metrics).Evaluate(policy.EvalRequest{
+		PolicyName: "ops-hygiene",
+		Repository: repo,
+		Policy:     pol,
+		Diff: &sandbox.DiffResult{
+			Additions:    []sandbox.FileChange{{Path: "kubernetes/apps/demo/app.yaml", Content: []byte("ok: true\n")}},
+			ChangedFiles: 1,
+			ChangedLines: 601,
+		},
+		Validation: passingValidation(),
+	})
+	if res.Allowed {
+		t.Fatal("expected 601 changed lines to be denied with diff_too_large")
+	}
+	if got := counterVal(t, metrics, "ops-hygiene", observability.DenialReasonDiffTooLarge); got != 1 {
+		t.Fatalf("faber_policy_denials_total(diff_too_large) = %v, want 1", got)
+	}
 }

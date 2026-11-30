@@ -661,8 +661,9 @@ func TestRemediationRunVerifierApprovedAndRejected(t *testing.T) {
 							ChangedLines: 2,
 						},
 						val: &sandbox.ValidationResult{
-							Passed: true,
-							Log:    "kubeconform: ok",
+							Passed:   true,
+							Commands: []sandbox.ValidationCommandResult{{Command: "kubeconform", ExitCode: 0}},
+							Log:      "kubeconform: ok",
 						},
 					},
 				},

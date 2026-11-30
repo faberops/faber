@@ -48,8 +48,9 @@ func (s *stage5aSandboxSession) Close(_ context.Context) error {
 func (s *stage5aSandboxSession) SetOutcome(_ string) {}
 func (s *stage5aSandboxSession) RunValidation(_ context.Context, _ []string) (*sandbox.ValidationResult, error) {
 	return &sandbox.ValidationResult{
-		Passed: true,
-		Log:    "$ kubeconform -strict\nexit_code: 0\n",
+		Passed:   true,
+		Commands: []sandbox.ValidationCommandResult{{Command: "kubeconform -strict", ExitCode: 0}},
+		Log:      "$ kubeconform -strict\nexit_code: 0\n",
 	}, nil
 }
 func (s *stage5aSandboxSession) ExtractDiff(_ context.Context) (*sandbox.DiffResult, error) {

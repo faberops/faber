@@ -213,7 +213,10 @@ func TestStalePRAutoCleanupOnNoopAndDryRunProtection(t *testing.T) {
 			sbProvider = &fakeTier1Provider{
 				sess: &fakeTier1Session{
 					diff: diff,
-					val:  &sandbox.ValidationResult{Passed: true},
+					val: &sandbox.ValidationResult{
+						Passed:   true,
+						Commands: []sandbox.ValidationCommandResult{{Command: "kubeconform -strict", ExitCode: 0}},
+					},
 				},
 			}
 		}

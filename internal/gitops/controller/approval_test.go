@@ -64,8 +64,9 @@ func (p *approvalTestSandboxProvider) Acquire(_ context.Context, runID string) (
 		claimName: "claim-" + runID[:8],
 		diff:      p.diff,
 		validation: &sandbox.ValidationResult{
-			Passed: true,
-			Log:    "$ kubeconform -strict\nexit_code: 0\n",
+			Passed:   true,
+			Commands: []sandbox.ValidationCommandResult{{Command: "kubeconform -strict", ExitCode: 0}},
+			Log:      "$ kubeconform -strict\nexit_code: 0\n",
 		},
 	}
 	p.mu.Lock()
