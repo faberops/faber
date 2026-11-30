@@ -23,6 +23,12 @@ import (
 // Factory constructs a Forge driver for a GitOpsRepository.
 type Factory func(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) (Forge, error)
 
+var (
+	_ Client = (*forgegithub.Driver)(nil)
+	_ Client = (*forgegitlab.Driver)(nil)
+	_ Client = (*forgegitea.Driver)(nil)
+)
+
 // HasCredentials reports whether repo declares a secret reference for its
 // configured forge provider.
 func HasCredentials(repo *faberv1alpha1.GitOpsRepository) bool {

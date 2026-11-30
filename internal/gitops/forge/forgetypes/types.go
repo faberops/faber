@@ -45,12 +45,96 @@ type Attribution struct {
 	Email   string
 }
 
-// PRInfo holds the current state and head metadata of a pull or merge request.
+// PRInfo holds the current state, author and head/base metadata of a pull or merge request.
 type PRInfo struct {
 	State   faberv1alpha1.PullRequestState
 	HeadSHA string
 	HeadRef string
+	BaseRef string
+	Author  string
+	NodeID  string
 	HTMLURL string
+}
+
+// MergeMethod selects the merge strategy used by EnableAutoMerge and MergePR.
+type MergeMethod string
+
+const (
+	// MergeMethodSquash squashes PR/MR commits into a single commit on merge.
+	MergeMethodSquash MergeMethod = "squash"
+	// MergeMethodMerge creates a standard merge commit.
+	MergeMethodMerge MergeMethod = "merge"
+	// MergeMethodRebase rebases PR/MR commits onto the base branch.
+	MergeMethodRebase MergeMethod = "rebase"
+)
+
+// CreateIssueRequest specifies a forge issue to create or deduplicate by title.
+type CreateIssueRequest struct {
+	Title         string
+	Body          string
+	Labels        []string
+	Assignees     []string
+	DedupeByTitle bool
+	Attribution   *Attribution
+}
+
+// IssueResult describes the created or deduplicated forge issue.
+type IssueResult struct {
+	Number       int32
+	URL          string
+	Deduplicated bool
+}
+
+// CommentOnPRRequest specifies a markdown comment to post on an existing PR/MR.
+type CommentOnPRRequest struct {
+	PRNumber    int
+	Body        string
+	Attribution *Attribution
+}
+
+// CommentResult describes a comment posted on an existing PR/MR.
+type CommentResult struct {
+	ID  int64
+	URL string
+}
+
+// PushToPRRequest specifies validated file changes to push onto an existing PR/MR
+// head branch after verifying the PR author against AllowedAuthors.
+type PushToPRRequest struct {
+	PRNumber       int
+	AllowedAuthors []string
+	Headline       string
+	Body           string
+	Diff           *sandbox.DiffResult
+	Attribution    *Attribution
+}
+
+// PRResult describes a commit pushed onto an existing PR/MR head branch.
+type PRResult struct {
+	Number    int32
+	URL       string
+	Branch    string
+	CommitSHA string
+	Verified  bool
+	Author    string
+}
+
+// AutoMergeRequest configures enabling auto-merge or directly merging an existing PR/MR.
+type AutoMergeRequest struct {
+	PRNumber      int
+	MergeMethod   MergeMethod
+	CommitTitle   string
+	CommitMessage string
+	ExpectedHead  string
+}
+
+// AutoMergeResult summarizes the result of EnableAutoMerge or MergePR.
+type AutoMergeResult struct {
+	PRNumber    int32
+	Enabled     bool
+	Merged      bool
+	MergeMethod MergeMethod
+	CommitSHA   string
 }
 
 // PRReviewFeedback represents a normalized pull or merge request review or inline comment.
@@ -299,6 +383,77 @@ func NormalizeLabels(labels []string) []string {
 		out = append(out, label)
 	}
 	return out
+}
+
+// NormalizeAssignees trims, drops empty strings and deduplicates forge usernames while preserving order.
+func NormalizeAssignees(assignees []string) []string {
+	return NormalizeLabels(assignees)
+}
+
+// AppendFooterAttribution appends the FaberOps markdown footer when attribution
+// is enabled, avoiding duplication if the footer is already present.
+func AppendFooterAttribution(body string, attr *Attribution) string {
+	trimmed := strings.TrimSpace(body)
+	if attr == nil || !attr.Enabled {
+		return trimmed
+	}
+	if strings.Contains(trimmed, PRFooterAttribution) {
+		return trimmed
+	}
+	if trimmed == "" {
+		return PRFooterAttribution
+	}
+	return trimmed + "\n\n" + PRFooterAttribution
+}
+
+// ValidatePushToPRAuthor verifies that author matches an explicit entry in
+// allowedAuthors (case-insensitive exact login match, wildcards forbidden).
+// Fails closed if allowedAuthors is empty, contains a wildcard, or author is empty.
+func ValidatePushToPRAuthor(author string, allowedAuthors []string) error {
+	var validAllowed []string
+	for _, raw := range allowedAuthors {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "*") {
+			return fmt.Errorf("forge: push_to_pr denied: wildcard author pattern %q is forbidden", raw)
+		}
+		validAllowed = append(validAllowed, entry)
+	}
+	if len(validAllowed) == 0 {
+		return errors.New("forge: push_to_pr denied: allowedAuthors allowlist is empty")
+	}
+	actual := strings.TrimSpace(author)
+	if actual == "" {
+		return errors.New("forge: push_to_pr denied: pull request author is unknown")
+	}
+	for _, allowed := range validAllowed {
+		if strings.EqualFold(actual, allowed) {
+			return nil
+		}
+	}
+	return fmt.Errorf("forge: push_to_pr denied: pull request author %q is not in allowedAuthors", actual)
+}
+
+// NormalizeMergeMethod validates and defaults a MergeMethod (empty defaults to squash).
+func NormalizeMergeMethod(method MergeMethod) (MergeMethod, error) {
+	norm := MergeMethod(strings.ToLower(strings.TrimSpace(string(method))))
+	if norm == "" {
+		return MergeMethodSquash, nil
+	}
+	switch norm {
+	case MergeMethodSquash, MergeMethodMerge, MergeMethodRebase:
+		return norm, nil
+	default:
+		return "", fmt.Errorf("forge: unsupported merge method %q", method)
+	}
+}
+
+// BuildPushToPRCommitBody formats the commit body for PushToPR with optional
+// Co-authored-by attribution.
+func BuildPushToPRCommitBody(req PushToPRRequest) string {
+	return AppendCoAuthoredBy(strings.TrimSpace(req.Body), req.Attribution)
 }
 
 // ParseTimestamp parses RFC3339Nano or RFC3339 timestamps into UTC, returning zero on failure.

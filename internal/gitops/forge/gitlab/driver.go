@@ -300,8 +300,12 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 		MergedAt     *string `json:"merged_at"`
 		SHA          string  `json:"sha"`
 		SourceBranch string  `json:"source_branch"`
+		TargetBranch string  `json:"target_branch"`
 		WebURL       string  `json:"web_url"`
-		DiffRefs     *struct {
+		Author       *struct {
+			Username string `json:"username"`
+		} `json:"author"`
+		DiffRefs *struct {
 			HeadSHA string `json:"head_sha"`
 		} `json:"diff_refs"`
 	}
@@ -313,9 +317,15 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 	if headSHA == "" && parsed.DiffRefs != nil {
 		headSHA = strings.TrimSpace(parsed.DiffRefs.HeadSHA)
 	}
+	author := ""
+	if parsed.Author != nil {
+		author = strings.TrimSpace(parsed.Author.Username)
+	}
 	out := &forgetypes.PRInfo{
 		HeadSHA: headSHA,
 		HeadRef: strings.TrimSpace(parsed.SourceBranch),
+		BaseRef: strings.TrimSpace(parsed.TargetBranch),
+		Author:  author,
 		HTMLURL: strings.TrimSpace(parsed.WebURL),
 	}
 	if parsed.MergedAt != nil && strings.TrimSpace(*parsed.MergedAt) != "" {

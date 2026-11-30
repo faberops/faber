@@ -41,11 +41,14 @@ const (
 	labelTriggerSource = "faberops.dev/trigger-source"
 )
 
-// PullRequestInfo holds the current state and head metadata of a GitHub pull request.
+// PullRequestInfo holds the current state, author and head/base metadata of a GitHub pull request.
 type PullRequestInfo struct {
 	State   faberv1alpha1.PullRequestState
 	HeadSHA string
 	HeadRef string
+	BaseRef string
+	Author  string
+	NodeID  string
 	HTMLURL string
 }
 
@@ -116,10 +119,17 @@ func (c *Client) GetPullRequestInfo(ctx context.Context, token, owner, repo stri
 		Merged   bool    `json:"merged"`
 		MergedAt *string `json:"merged_at"`
 		HTMLURL  string  `json:"html_url"`
-		Head     *struct {
+		NodeID   string  `json:"node_id"`
+		User     *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Head *struct {
 			SHA string `json:"sha"`
 			Ref string `json:"ref"`
 		} `json:"head"`
+		Base *struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return PullRequestInfo{}, fmt.Errorf("github: decode pull request #%d response: %w", number, err)
@@ -127,10 +137,17 @@ func (c *Client) GetPullRequestInfo(ctx context.Context, token, owner, repo stri
 
 	out := PullRequestInfo{
 		HTMLURL: strings.TrimSpace(parsed.HTMLURL),
+		NodeID:  strings.TrimSpace(parsed.NodeID),
+	}
+	if parsed.User != nil {
+		out.Author = strings.TrimSpace(parsed.User.Login)
 	}
 	if parsed.Head != nil {
 		out.HeadSHA = strings.TrimSpace(parsed.Head.SHA)
 		out.HeadRef = strings.TrimSpace(parsed.Head.Ref)
+	}
+	if parsed.Base != nil {
+		out.BaseRef = strings.TrimSpace(parsed.Base.Ref)
 	}
 
 	if parsed.Merged || (parsed.MergedAt != nil && strings.TrimSpace(*parsed.MergedAt) != "") {

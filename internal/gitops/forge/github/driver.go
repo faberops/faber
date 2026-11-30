@@ -190,6 +190,9 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (*forgety
 		State:   info.State,
 		HeadSHA: info.HeadSHA,
 		HeadRef: info.HeadRef,
+		BaseRef: info.BaseRef,
+		Author:  info.Author,
+		NodeID:  info.NodeID,
 		HTMLURL: info.HTMLURL,
 	}, nil
 }

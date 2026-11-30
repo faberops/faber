@@ -320,10 +320,16 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 		Merged   bool    `json:"merged"`
 		MergedAt *string `json:"merged_at"`
 		HTMLURL  string  `json:"html_url"`
-		Head     *struct {
+		User     *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Head *struct {
 			SHA string `json:"sha"`
 			Ref string `json:"ref"`
 		} `json:"head"`
+		Base *struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("gitea: decode PR #%d response: %w", prNumber, err)
@@ -332,9 +338,15 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 	out := &forgetypes.PRInfo{
 		HTMLURL: strings.TrimSpace(parsed.HTMLURL),
 	}
+	if parsed.User != nil {
+		out.Author = strings.TrimSpace(parsed.User.Login)
+	}
 	if parsed.Head != nil {
 		out.HeadSHA = strings.TrimSpace(parsed.Head.SHA)
 		out.HeadRef = strings.TrimSpace(parsed.Head.Ref)
+	}
+	if parsed.Base != nil {
+		out.BaseRef = strings.TrimSpace(parsed.Base.Ref)
 	}
 	if parsed.Merged || (parsed.MergedAt != nil && strings.TrimSpace(*parsed.MergedAt) != "") {
 		out.State = faberv1alpha1.PullRequestStateMerged

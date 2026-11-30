@@ -33,6 +33,42 @@ type PRInfo = forgetypes.PRInfo
 // PRReviewFeedback represents a normalized pull or merge request review or inline comment.
 type PRReviewFeedback = forgetypes.PRReviewFeedback
 
+// MergeMethod selects the merge strategy used by EnableAutoMerge and MergePR.
+type MergeMethod = forgetypes.MergeMethod
+
+const (
+	// MergeMethodSquash squashes PR/MR commits into a single commit on merge.
+	MergeMethodSquash = forgetypes.MergeMethodSquash
+	// MergeMethodMerge creates a standard merge commit.
+	MergeMethodMerge = forgetypes.MergeMethodMerge
+	// MergeMethodRebase rebases PR/MR commits onto the base branch.
+	MergeMethodRebase = forgetypes.MergeMethodRebase
+)
+
+// CreateIssueRequest specifies a forge issue to create or deduplicate by title.
+type CreateIssueRequest = forgetypes.CreateIssueRequest
+
+// IssueResult describes the created or deduplicated forge issue.
+type IssueResult = forgetypes.IssueResult
+
+// CommentOnPRRequest specifies a markdown comment to post on an existing PR/MR.
+type CommentOnPRRequest = forgetypes.CommentOnPRRequest
+
+// CommentResult describes a comment posted on an existing PR/MR.
+type CommentResult = forgetypes.CommentResult
+
+// PushToPRRequest specifies validated file changes to push onto an existing PR/MR head branch.
+type PushToPRRequest = forgetypes.PushToPRRequest
+
+// PRResult describes a commit pushed onto an existing PR/MR head branch.
+type PRResult = forgetypes.PRResult
+
+// AutoMergeRequest configures enabling auto-merge or directly merging an existing PR/MR.
+type AutoMergeRequest = forgetypes.AutoMergeRequest
+
+// AutoMergeResult summarizes the result of EnableAutoMerge or MergePR.
+type AutoMergeResult = forgetypes.AutoMergeResult
+
 // Forge defines the unified Git hosting operations used by the controller,
 // Tier 1 sandbox bundle loader, PR sink, feedback syncer and stale PR cleanup.
 type Forge interface {
@@ -43,6 +79,27 @@ type Forge interface {
 	ListPullRequestReviews(ctx context.Context, prNumber int) ([]PRReviewFeedback, error)
 	ListPullRequestReviewComments(ctx context.Context, prNumber int) ([]PRReviewFeedback, error)
 	ClosePullRequestWithComment(ctx context.Context, prNumber int, comment string) error
+}
+
+// Client extends Forge with v1.4.0 write action operations (issue creation,
+// PR commenting, author-guarded push-to-PR, auto-merge and direct merge) implemented
+// across GitHub, GitLab, Gitea and Forgejo.
+type Client interface {
+	Forge
+	CreateIssue(ctx context.Context, req CreateIssueRequest) (*IssueResult, error)
+	CommentOnPR(ctx context.Context, req CommentOnPRRequest) (*CommentResult, error)
+	PushToPR(ctx context.Context, req PushToPRRequest) (*PRResult, error)
+	EnableAutoMerge(ctx context.Context, req AutoMergeRequest) (*AutoMergeResult, error)
+	MergePR(ctx context.Context, req AutoMergeRequest) (*AutoMergeResult, error)
+}
+
+// AsClient narrows a Forge to Client when supported by the underlying driver.
+func AsClient(f Forge) (Client, bool) {
+	if f == nil {
+		return nil, false
+	}
+	fc, ok := f.(Client)
+	return fc, ok
 }
 
 // DeterministicBranchName builds <branchPrefix><policy>/<sanitized-key> and
