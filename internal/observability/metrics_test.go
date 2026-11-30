@@ -1,0 +1,122 @@
+package observability
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+)
+
+func TestV150CorrelationAndLearningMetrics(t *testing.T) {
+	t.Parallel()
+
+	m := NewMetrics()
+
+	// IncCorrelatedEvents adds positive counts and ignores non-positive values.
+	m.IncCorrelatedEvents("pg-incident-guard", "signature", 11)
+	m.IncCorrelatedEvents("pg-incident-guard", "signature", 3)
+	m.IncCorrelatedEvents("pg-incident-guard", "signature", 0)
+	m.IncCorrelatedEvents("pg-incident-guard", "signature", -5)
+	m.IncCorrelatedEvents("ops-hygiene", "namespace", 2)
+
+	if got := testutil.ToFloat64(m.CorrelatedEventsTotal.WithLabelValues("pg-incident-guard", "signature")); got != 14 {
+		t.Fatalf("faber_correlated_events_total{pg-incident-guard,signature} = %v, want 14", got)
+	}
+	if got := testutil.ToFloat64(m.CorrelatedEventsTotal.WithLabelValues("ops-hygiene", "namespace")); got != 2 {
+		t.Fatalf("faber_correlated_events_total{ops-hygiene,namespace} = %v, want 2", got)
+	}
+
+	// IncLearningSignal increments per source.
+	for _, src := range []string{"pr_review", "pr_closed", "pr_human_edit", "hitl_rejection", "suggested_rule"} {
+		m.IncLearningSignal(src)
+	}
+	m.IncLearningSignal("pr_review")
+
+	if got := testutil.ToFloat64(m.LearningSignalsTotal.WithLabelValues("pr_review")); got != 2 {
+		t.Fatalf("faber_learning_signals_total{pr_review} = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(m.LearningSignalsTotal.WithLabelValues("hitl_rejection")); got != 1 {
+		t.Fatalf("faber_learning_signals_total{hitl_rejection} = %v, want 1", got)
+	}
+
+	// IncLearningProposal increments per status.
+	for _, st := range []string{"pending", "pr_opened", "merged", "rejected", "superseded"} {
+		m.IncLearningProposal(st)
+	}
+	m.IncLearningProposal("merged")
+
+	if got := testutil.ToFloat64(m.LearningProposalsTotal.WithLabelValues("merged")); got != 2 {
+		t.Fatalf("faber_learning_proposals_total{merged} = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(m.LearningProposalsTotal.WithLabelValues("pending")); got != 1 {
+		t.Fatalf("faber_learning_proposals_total{pending} = %v, want 1", got)
+	}
+
+	// Verify Prometheus registry registration and /metrics exposition output.
+	families, err := m.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Gather failed: %v", err)
+	}
+	seen := make(map[string]bool, len(families))
+	for _, f := range families {
+		seen[f.GetName()] = true
+	}
+	wantFamilies := []string{
+		"faber_correlated_events_total",
+		"faber_learning_signals_total",
+		"faber_learning_proposals_total",
+	}
+	for _, name := range wantFamilies {
+		if !seen[name] {
+			t.Errorf("expected metric family %q to be registered", name)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, name := range wantFamilies {
+		if !strings.Contains(body, name) {
+			t.Errorf("GET /metrics output missing %q", name)
+		}
+	}
+}
+
+func TestV150MetricsRegisteredWithNewMetricsFor(t *testing.T) {
+	t.Parallel()
+
+	reg := prometheus.NewRegistry()
+	m, err := NewMetricsFor(reg)
+	if err != nil {
+		t.Fatalf("NewMetricsFor: %v", err)
+	}
+
+	m.IncCorrelatedEvents("db-healer", "owner", 4)
+	m.IncLearningSignal("pr_closed")
+	m.IncLearningProposal("pr_opened")
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather custom registry: %v", err)
+	}
+	seen := make(map[string]bool, len(families))
+	for _, f := range families {
+		seen[f.GetName()] = true
+	}
+	for _, name := range []string{
+		"faber_correlated_events_total",
+		"faber_learning_signals_total",
+		"faber_learning_proposals_total",
+	} {
+		if !seen[name] {
+			t.Errorf("NewMetricsFor registry missing %q", name)
+		}
+	}
+}

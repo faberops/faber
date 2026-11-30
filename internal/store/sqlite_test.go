@@ -585,3 +585,137 @@ func TestSQLiteV140StateSurvivesReopen(t *testing.T) {
 		t.Fatalf("unexpected pause state after reopen: %+v", pause)
 	}
 }
+
+func TestSQLiteV150LearningSurvivesReopen(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "learning.db")
+
+	st, err := OpenSQLite(ctx, SQLiteOptions{Path: dbPath})
+	if err != nil {
+		t.Fatalf("OpenSQLite initial: %v", err)
+	}
+
+	t0 := time.Date(2026, 11, 30, 19, 30, 0, 500000000, time.UTC)
+	t1 := t0.Add(5 * time.Minute)
+	created, err := st.RecordLearningSignal(ctx, &LearningSignal{
+		ID:            "sig-reopen-1",
+		RepoNamespace: "faber",
+		RepoName:      "home-ops",
+		PolicyName:    "ops-hygiene",
+		RunID:         "run-99",
+		Source:        LearningSignalSourcePRReview,
+		PRNumber:      310,
+		Actor:         "janpuc",
+		Summary:       "Keep helm chart versions pinned",
+		RuleCandidate: "Never replace explicit chart versions with ranges.",
+		Fingerprint:   "reopen-fp-1",
+		CreatedAt:     t0,
+	})
+	if err != nil || !created {
+		t.Fatalf("RecordLearningSignal initial: created=%v err=%v", created, err)
+	}
+	created, err = st.RecordLearningSignal(ctx, &LearningSignal{
+		ID:            "sig-reopen-2",
+		RepoNamespace: "faber",
+		RepoName:      "home-ops",
+		PolicyName:    "ops-hygiene",
+		Source:        LearningSignalSourceHITLRejection,
+		Actor:         "janpuc",
+		Summary:       "Do not restart database during maintenance",
+		Fingerprint:   "reopen-fp-2",
+		CreatedAt:     t1,
+	})
+	if err != nil || !created {
+		t.Fatalf("RecordLearningSignal second: created=%v err=%v", created, err)
+	}
+
+	propTime := t1.Add(2 * time.Minute)
+	if err := st.CreateLearningProposal(ctx, &LearningProposal{
+		ID:            "prop-reopen-1",
+		RepoNamespace: "faber",
+		RepoName:      "home-ops",
+		RulesFile:     ".faber/rules.md",
+		RulesMarkdown: "# Repo Rules\n- Keep helm chart versions pinned.\n",
+		SignalIDs:     []string{"sig-reopen-1"},
+		Status:        LearningProposalStatusPending,
+		CreatedAt:     propTime,
+	}); err != nil {
+		t.Fatalf("CreateLearningProposal: %v", err)
+	}
+	if err := st.MarkSignalsConsumed(ctx, []string{"sig-reopen-1"}, "prop-reopen-1"); err != nil {
+		t.Fatalf("MarkSignalsConsumed: %v", err)
+	}
+	if err := st.UpdateLearningProposal(ctx, "prop-reopen-1", LearningProposalStatusPROpened, 311, "https://github.com/faberops/home-ops/pull/311"); err != nil {
+		t.Fatalf("UpdateLearningProposal: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close initial store: %v", err)
+	}
+
+	reopened, err := OpenSQLite(ctx, SQLiteOptions{Path: dbPath})
+	if err != nil {
+		t.Fatalf("OpenSQLite reopen: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close reopened store: %v", err)
+		}
+	})
+
+	// Fingerprint idempotency persists across reopen.
+	dupCreated, err := reopened.RecordLearningSignal(ctx, &LearningSignal{
+		RepoNamespace: "faber",
+		RepoName:      "home-ops",
+		Source:        LearningSignalSourcePRReview,
+		Fingerprint:   "reopen-fp-1",
+	})
+	if err != nil || dupCreated {
+		t.Fatalf("duplicate signal after reopen: created=%v err=%v, want false, nil", dupCreated, err)
+	}
+
+	unconsumed, err := reopened.ListLearningSignals(ctx, LearningSignalFilter{
+		RepoNamespace:  "faber",
+		RepoName:       "home-ops",
+		UnconsumedOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("ListLearningSignals unconsumed after reopen: %v", err)
+	}
+	if len(unconsumed) != 1 || unconsumed[0].ID != "sig-reopen-2" || !unconsumed[0].CreatedAt.Equal(t1) {
+		t.Fatalf("unexpected unconsumed signals after reopen: %+v", unconsumed)
+	}
+
+	allSigs, err := reopened.ListLearningSignals(ctx, LearningSignalFilter{
+		RepoNamespace: "faber",
+		RepoName:      "home-ops",
+	})
+	if err != nil {
+		t.Fatalf("ListLearningSignals all after reopen: %v", err)
+	}
+	if len(allSigs) != 2 || allSigs[1].ConsumedByProposalID != "prop-reopen-1" || !allSigs[1].CreatedAt.Equal(t0) {
+		t.Fatalf("unexpected all signals after reopen: %+v", allSigs)
+	}
+
+	props, err := reopened.ListLearningProposals(ctx, LearningProposalFilter{
+		RepoNamespace: "faber",
+		RepoName:      "home-ops",
+		Status:        LearningProposalStatusPROpened,
+	})
+	if err != nil {
+		t.Fatalf("ListLearningProposals after reopen: %v", err)
+	}
+	if len(props) != 1 {
+		t.Fatalf("proposals len after reopen = %d, want 1", len(props))
+	}
+	if props[0].ID != "prop-reopen-1" || props[0].PRNumber != 311 || props[0].PRURL != "https://github.com/faberops/home-ops/pull/311" || len(props[0].SignalIDs) != 1 || props[0].SignalIDs[0] != "sig-reopen-1" || !props[0].CreatedAt.Equal(propTime) {
+		t.Fatalf("unexpected proposal after reopen: %+v", props[0])
+	}
+
+	lastTime, err := reopened.LastLearningProposalTime(ctx, "faber", "home-ops")
+	if err != nil {
+		t.Fatalf("LastLearningProposalTime after reopen: %v", err)
+	}
+	if lastTime == nil || !lastTime.Equal(propTime) {
+		t.Fatalf("LastLearningProposalTime after reopen = %v, want %v", lastTime, propTime)
+	}
+}
