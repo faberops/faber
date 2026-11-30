@@ -234,7 +234,7 @@ func extractKustomizePatchEntries(doc map[string]any) []kustomizePatchEntry {
 				if trimmed == "" {
 					continue
 				}
-				// Inline YAML/JSON contains newlines or colons; otherwise treat as file path.
+				// Inline YAML/JSON contains newlines or colons, otherwise treat as file path.
 				if strings.Contains(trimmed, "\n") || strings.Contains(trimmed, ":") {
 					out = append(out, kustomizePatchEntry{patch: trimmed})
 				} else {
@@ -582,7 +582,7 @@ func matchProtectedSelector(filePath string, doc parsedYAMLDoc, selectors []fabe
 		}
 
 		if len(sel.PathPatterns) > 0 {
-			if ok, _ := matchesAnyGlob(sel.PathPatterns, filePath); ok {
+			if matchesAnyGlob(sel.PathPatterns, filePath) {
 				return sel
 			}
 		}

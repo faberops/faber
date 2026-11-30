@@ -323,11 +323,10 @@ func TestToolkitVersionValidationListPaginationEventsSortingAndSummaryFields(t *
 
 	// Simulate API server pagination returning continue token on page 1.
 	dyn.PrependReactor("list", "externalsecrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		listAction := action.(k8stesting.ListAction)
-		ul := &unstructured.UnstructuredList{}
-		if listAction.GetListRestrictions().Labels != nil {
+		if listAction, ok := action.(k8stesting.ListAction); ok && listAction.GetListRestrictions().Labels != nil {
 			_ = listAction
 		}
+		ul := &unstructured.UnstructuredList{}
 		ul.SetContinue("page-token-2")
 		ul.Items = []unstructured.Unstructured{*es1}
 		return true, ul, nil

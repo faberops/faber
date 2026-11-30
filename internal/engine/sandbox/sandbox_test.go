@@ -480,10 +480,15 @@ func TestExtractDiffIgnoresInSandboxGitCommitTampering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
-	sess := rawSess.(*sandbox.Session)
-	defer func() {
-		_ = sess.Close(ctx)
-	}()
+	sess, ok := rawSess.(*sandbox.Session)
+	if !ok {
+		t.Fatalf("expected *sandbox.Session, got %T", rawSess)
+	}
+	t.Cleanup(func() {
+		if closeErr := sess.Close(ctx); closeErr != nil {
+			t.Errorf("close session: %v", closeErr)
+		}
+	})
 
 	toolMap := make(map[string]runner.Tool)
 	for _, tl := range sess.Tools() {
@@ -575,15 +580,22 @@ func TestExtractDiffFailsClosedOnSymlinkScanError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
-	sess := rawSess.(*sandbox.Session)
-	defer func() {
-		_ = os.Chmod(filepath.Join(rootDir, "unreadable"), 0o700)
-		_ = sess.Close(ctx)
-	}()
+	sess, ok := rawSess.(*sandbox.Session)
+	if !ok {
+		t.Fatalf("expected *sandbox.Session, got %T", rawSess)
+	}
+	unreadableDir := filepath.Join(rootDir, "unreadable")
+	t.Cleanup(func() {
+		if chmodErr := os.Chmod(unreadableDir, 0o700); chmodErr != nil && !os.IsNotExist(chmodErr) {
+			t.Errorf("restore unreadable dir perms: %v", chmodErr)
+		}
+		if closeErr := sess.Close(ctx); closeErr != nil {
+			t.Errorf("close session: %v", closeErr)
+		}
+	})
 
 	// Create an unreadable directory alongside a symlink so POSIX find exits 1
 	// with Permission denied on stderr.
-	unreadableDir := filepath.Join(rootDir, "unreadable")
 	if err := os.MkdirAll(unreadableDir, 0o700); err != nil {
 		t.Fatalf("mkdir unreadable: %v", err)
 	}
@@ -593,9 +605,6 @@ func TestExtractDiffFailsClosedOnSymlinkScanError(t *testing.T) {
 	if err := os.Chmod(unreadableDir, 0o000); err != nil {
 		t.Fatalf("chmod 000: %v", err)
 	}
-	defer func() {
-		_ = os.Chmod(unreadableDir, 0o700)
-	}()
 
 	_, diffErr := sess.ExtractDiff(ctx)
 	if diffErr == nil {

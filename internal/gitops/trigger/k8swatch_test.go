@@ -709,7 +709,11 @@ func TestK8sWatchCooldownIgnoresSkippedAndCancelledRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
-	defer func() { _ = st.Close() }()
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close store: %v", closeErr)
+		}
+	})
 
 	policy := &faberv1alpha1.MaintenancePolicy{
 		ObjectMeta: metav1.ObjectMeta{

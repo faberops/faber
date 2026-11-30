@@ -237,11 +237,11 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			slog.Int("max_trigger_depth", MaxTriggerDepth),
 		)
 		h.writeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"status":        "dropped",
-			"reason":        "loop_depth_exceeded",
-			"policy":        policy.Name,
-			"triggerDepth":  incomingDepth,
-			"maxDepth":      MaxTriggerDepth,
+			"status":       "dropped",
+			"reason":       "loop_depth_exceeded",
+			"policy":       policy.Name,
+			"triggerDepth": incomingDepth,
+			"maxDepth":     MaxTriggerDepth,
 		})
 		return
 	}
@@ -777,6 +777,9 @@ func asMaintenancePolicy(obj any) *faberv1alpha1.MaintenancePolicy {
 	if tombstone, ok := obj.(clientcache.DeletedFinalStateUnknown); ok {
 		obj = tombstone.Obj
 	}
-	pol, _ := obj.(*faberv1alpha1.MaintenancePolicy)
+	pol, ok := obj.(*faberv1alpha1.MaintenancePolicy)
+	if !ok {
+		return nil
+	}
 	return pol
 }

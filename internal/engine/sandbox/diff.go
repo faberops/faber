@@ -162,11 +162,12 @@ func lcsDiffOps(oldMid, newMid []string) []diffOp {
 		rowOffset := i * cols
 		nextRowOffset := (i + 1) * cols
 		for j := n - 1; j >= 0; j-- {
-			if oldMid[i] == newMid[j] {
+			switch {
+			case oldMid[i] == newMid[j]:
 				dp[rowOffset+j] = dp[nextRowOffset+j+1] + 1
-			} else if dp[nextRowOffset+j] >= dp[rowOffset+j+1] {
+			case dp[nextRowOffset+j] >= dp[rowOffset+j+1]:
 				dp[rowOffset+j] = dp[nextRowOffset+j]
-			} else {
+			default:
 				dp[rowOffset+j] = dp[rowOffset+j+1]
 			}
 		}
@@ -175,14 +176,15 @@ func lcsDiffOps(oldMid, newMid []string) []diffOp {
 	ops := make([]diffOp, 0, m+n)
 	i, j := 0, 0
 	for i < m && j < n {
-		if oldMid[i] == newMid[j] {
+		switch {
+		case oldMid[i] == newMid[j]:
 			ops = append(ops, diffOp{kind: diffEqual, line: oldMid[i]})
 			i++
 			j++
-		} else if dp[(i+1)*cols+j] >= dp[i*cols+j+1] {
+		case dp[(i+1)*cols+j] >= dp[i*cols+j+1]:
 			ops = append(ops, diffOp{kind: diffDelete, line: oldMid[i]})
 			i++
-		} else {
+		default:
 			ops = append(ops, diffOp{kind: diffInsert, line: newMid[j]})
 			j++
 		}

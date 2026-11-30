@@ -142,7 +142,7 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 			continue
 		}
 		if len(allowPatterns) > 0 {
-			if matched, _ := matchesAnyGlob(allowPatterns, clean); !matched {
+			if !matchesAnyGlob(allowPatterns, clean) {
 				res.addViolation(Violation{
 					Reason:  observability.DenialReasonDeniedPath,
 					Path:    clean,
@@ -313,24 +313,24 @@ func checkDenyGlob(patterns []string, relPath string) (bool, string, error) {
 	return false, "", nil
 }
 
-func matchesAnyGlob(patterns []string, relPath string) (bool, string) {
+func matchesAnyGlob(patterns []string, relPath string) bool {
 	for _, rawPat := range patterns {
 		pat := strings.TrimSpace(rawPat)
 		if pat == "" {
 			continue
 		}
 		if ok, err := doublestar.Match(pat, relPath); err == nil && ok {
-			return true, pat
+			return true
 		}
 		// Ensure directory-prefix patterns like "talos/**" also match an exact file named "talos".
 		if strings.HasSuffix(pat, "/**") {
 			base := strings.TrimSuffix(pat, "/**")
 			if relPath == base || strings.HasPrefix(relPath, base+"/") {
-				return true, pat
+				return true
 			}
 		}
 	}
-	return false, ""
+	return false
 }
 
 func resolveTighterLimit(repoCap, fallback int, policyCap *int) int {

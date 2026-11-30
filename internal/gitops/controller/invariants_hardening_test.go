@@ -64,7 +64,9 @@ func TestRouteExecutorIndirectWebhookLoopPrevented(t *testing.T) {
 		wh.ServeHTTP(rec, r)
 		lastStatus = rec.Code
 		w.WriteHeader(rec.Code)
-		_, _ = w.Write(rec.Body.Bytes())
+		if _, wErr := w.Write(rec.Body.Bytes()); wErr != nil {
+			t.Errorf("write webhook response: %v", wErr)
+		}
 	}))
 	defer srv.Close()
 
@@ -150,7 +152,11 @@ func TestApprovalResumeIdempotentOnStatusUpdateErrorAndNonNegativeGauge(t *testi
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close store: %v", closeErr)
+		}
+	})
 
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
@@ -522,7 +528,11 @@ func TestHAParityStandbyWebhookSyncCrossReplicaCancelAndSpendReservation(t *test
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close store: %v", closeErr)
+		}
+	})
 
 	repo := &faberv1alpha1.GitOpsRepository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},

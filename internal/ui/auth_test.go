@@ -824,11 +824,16 @@ func TestOIDCGroupRBACDiscoveryIssuerAndRSAKeySize(t *testing.T) {
 
 	// 1. parseJWKPublicKey rejects RSA modulus < 2048 bits.
 	weakRaw := rsaPublicJWK("weak-rsa", &weakRSAKey.PublicKey)
+	weakN, okN := weakRaw["n"].(string)
+	weakE, okE := weakRaw["e"].(string)
+	if !okN || !okE {
+		t.Fatalf("unexpected weak JWK fields: %+v", weakRaw)
+	}
 	if _, err := parseJWKPublicKey(jwkRaw{
 		Kty: "RSA",
 		Kid: "weak-rsa",
-		N:   weakRaw["n"].(string),
-		E:   weakRaw["e"].(string),
+		N:   weakN,
+		E:   weakE,
 	}); err == nil || !strings.Contains(err.Error(), "below minimum 2048") {
 		t.Fatalf("expected weak 1024-bit RSA key rejection, got err=%v", err)
 	}
@@ -837,10 +842,12 @@ func TestOIDCGroupRBACDiscoveryIssuerAndRSAKeySize(t *testing.T) {
 	var mismatchSrv *httptest.Server
 	mismatchSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.well-known/openid-configuration" {
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if encErr := json.NewEncoder(w).Encode(map[string]any{
 				"issuer":   "https://spoofed-issuer.example",
 				"jwks_uri": mismatchSrv.URL + "/jwks.json",
-			})
+			}); encErr != nil {
+				t.Errorf("encode mismatch discovery: %v", encErr)
+			}
 			return
 		}
 		http.NotFound(w, r)
@@ -866,14 +873,18 @@ func TestOIDCGroupRBACDiscoveryIssuerAndRSAKeySize(t *testing.T) {
 	idpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if encErr := json.NewEncoder(w).Encode(map[string]any{
 				"issuer":   idpSrv.URL,
 				"jwks_uri": idpSrv.URL + "/jwks.json",
-			})
+			}); encErr != nil {
+				t.Errorf("encode discovery: %v", encErr)
+			}
 		case "/jwks.json":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if encErr := json.NewEncoder(w).Encode(map[string]any{
 				"keys": []map[string]any{rsaPublicJWK("rsa-1", &rsaKey.PublicKey)},
-			})
+			}); encErr != nil {
+				t.Errorf("encode jwks: %v", encErr)
+			}
 		default:
 			http.NotFound(w, r)
 		}
