@@ -304,7 +304,7 @@ EOF
   wait_for_json_condition \
     "MaintenancePolicy faber/e2e-cert-watch reports Ready=False with Reason=MissingRBAC" \
     60 faber "maintenancepolicy/e2e-cert-watch" \
-    '.status.ready == false and ([.status.conditions[]? | select(.type == "Ready" and .status == "False" and .reason == "MissingRBAC")] | length > 0)'
+    '(.status.ready // false) == false and ([.status.conditions[]? | select(.type == "Ready" and .status == "False" and .reason == "MissingRBAC")] | length > 0)'
 
   log "Upgrading Faber release with rbac.extraClusterRules for external-secrets.io and cert-manager.io"
   helm upgrade --install faber "${REPO_ROOT}/charts/faber" \
@@ -417,7 +417,7 @@ EOF
   wait_for_json_condition \
     "MaintenancePolicy team-b/team-b-pod-watch fails closed with Reason=NamespaceNotWatched" \
     60 team-b "maintenancepolicy/team-b-pod-watch" \
-    '.status.ready == false and ([.status.conditions[]? | select(.type == "Ready" and .status == "False" and .reason == "NamespaceNotWatched")] | length > 0)'
+    '(.status.ready // false) == false and ([.status.conditions[]? | select(.type == "Ready" and .status == "False" and .reason == "NamespaceNotWatched")] | length > 0)'
 
   log "Patching trigger namespace on team-b/team-b-pod-watch from default to team-b"
   kubectl -n team-b patch maintenancepolicy team-b-pod-watch \
