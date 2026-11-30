@@ -1525,6 +1525,328 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("unexpected namespace scorecard: %+v", nsCard)
 		}
 	})
+
+	t.Run("LearningSignalsAndProposals", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		// Validation errors.
+		if _, err := st.RecordLearningSignal(ctx, nil); err == nil {
+			t.Fatalf("expected error for nil signal")
+		}
+		if _, err := st.RecordLearningSignal(ctx, &LearningSignal{RepoNamespace: "faber", RepoName: "home-ops", Source: LearningSignalSourcePRReview}); err == nil {
+			t.Fatalf("expected error for empty fingerprint")
+		}
+		if err := st.CreateLearningProposal(ctx, nil); err == nil {
+			t.Fatalf("expected error for nil proposal")
+		}
+		if err := st.MarkSignalsConsumed(ctx, []string{"sig-1"}, ""); err == nil {
+			t.Fatalf("expected error for empty proposal id")
+		}
+		if err := st.MarkSignalsConsumed(ctx, nil, "prop-1"); err != nil {
+			t.Fatalf("MarkSignalsConsumed empty slice should be no-op: %v", err)
+		}
+
+		// LastLearningProposalTime returns nil when no proposals exist.
+		lastBefore, err := st.LastLearningProposalTime(ctx, "faber", "home-ops")
+		if err != nil {
+			t.Fatalf("LastLearningProposalTime empty: %v", err)
+		}
+		if lastBefore != nil {
+			t.Fatalf("expected nil LastLearningProposalTime when empty, got %v", lastBefore)
+		}
+
+		t0 := time.Date(2026, 11, 30, 12, 0, 0, 123000000, time.UTC)
+		signals := []*LearningSignal{
+			{
+				ID:            "sig-1",
+				RepoNamespace: "faber",
+				RepoName:      "home-ops",
+				PolicyName:    "ops-hygiene",
+				RunID:         "run-1",
+				Source:        LearningSignalSourcePRReview,
+				PRNumber:      101,
+				Actor:         "janpuc",
+				Summary:       "Never edit gpu pod resource limits",
+				RuleCandidate: "Do not modify CPU or memory limits on GPU workloads.",
+				Fingerprint:   "fp-1",
+				CreatedAt:     t0,
+			},
+			{
+				ID:            "sig-2",
+				RepoNamespace: "faber",
+				RepoName:      "home-ops",
+				PolicyName:    "ops-hygiene",
+				RunID:         "run-2",
+				Source:        LearningSignalSourcePRClosed,
+				PRNumber:      102,
+				Actor:         "janpuc",
+				Summary:       "Closed unmerged because flux kustomization handles it",
+				RuleCandidate: "Leave Flux-managed annotations untouched.",
+				Fingerprint:   "fp-2",
+				CreatedAt:     t0.Add(1 * time.Minute),
+			},
+			{
+				// Empty ID should be auto-populated.
+				RepoNamespace: "faber",
+				RepoName:      "home-ops",
+				PolicyName:    "db-healer",
+				RunID:         "run-3",
+				Source:        LearningSignalSourcePRHumanEdit,
+				PRNumber:      103,
+				Actor:         "janpuc",
+				Summary:       "Human pinned chart digest before merge",
+				RuleCandidate: "Always preserve pinned image digests.",
+				Fingerprint:   "fp-3",
+				CreatedAt:     t0.Add(2 * time.Minute),
+			},
+			{
+				ID:            "sig-4",
+				RepoNamespace: "faber",
+				RepoName:      "home-ops",
+				PolicyName:    "db-healer",
+				RunID:         "run-4",
+				Source:        LearningSignalSourceHITLRejection,
+				Actor:         "janpuc",
+				Summary:       "Rejected restart during backup window",
+				RuleCandidate: "Avoid restarting Postgres during 02:00-03:00 UTC backup window.",
+				Fingerprint:   "fp-4",
+				CreatedAt:     t0.Add(3 * time.Minute),
+			},
+			{
+				ID:            "sig-5",
+				RepoNamespace: "team-a",
+				RepoName:      "platform-gitops",
+				PolicyName:    "cert-watch",
+				RunID:         "run-5",
+				Source:        LearningSignalSourceSuggestedRule,
+				Summary:       "Use staging issuer for preview namespaces",
+				RuleCandidate: "Use letsencrypt-staging for preview-* namespaces.",
+				Fingerprint:   "fp-5",
+				CreatedAt:     t0.Add(4 * time.Minute),
+			},
+		}
+
+		for _, s := range signals {
+			created, recErr := st.RecordLearningSignal(ctx, s)
+			if recErr != nil {
+				t.Fatalf("RecordLearningSignal(%s): %v", s.Fingerprint, recErr)
+			}
+			if !created {
+				t.Fatalf("RecordLearningSignal(%s) created = false, want true", s.Fingerprint)
+			}
+			if s.ID == "" {
+				t.Fatalf("expected non-empty ID after RecordLearningSignal(%s)", s.Fingerprint)
+			}
+		}
+
+		// Duplicate fingerprint is idempotent and returns (false, nil).
+		dup := &LearningSignal{
+			RepoNamespace: "faber",
+			RepoName:      "home-ops",
+			Source:        LearningSignalSourcePRReview,
+			Summary:       "Should not overwrite",
+			Fingerprint:   "fp-1",
+		}
+		createdDup, err := st.RecordLearningSignal(ctx, dup)
+		if err != nil {
+			t.Fatalf("RecordLearningSignal duplicate: %v", err)
+		}
+		if createdDup {
+			t.Fatalf("expected created=false for duplicate fingerprint")
+		}
+
+		// List signals for faber/home-ops ordered newest first.
+		homeOpsSignals, err := st.ListLearningSignals(ctx, LearningSignalFilter{
+			RepoNamespace:  "faber",
+			RepoName:       "home-ops",
+			UnconsumedOnly: true,
+		})
+		if err != nil {
+			t.Fatalf("ListLearningSignals home-ops: %v", err)
+		}
+		if len(homeOpsSignals) != 4 {
+			t.Fatalf("home-ops signals len = %d, want 4", len(homeOpsSignals))
+		}
+		if homeOpsSignals[0].ID != "sig-4" || homeOpsSignals[3].ID != "sig-1" {
+			t.Fatalf("unexpected signal order: first=%s last=%s", homeOpsSignals[0].ID, homeOpsSignals[3].ID)
+		}
+		if homeOpsSignals[3].Summary != "Never edit gpu pod resource limits" {
+			t.Fatalf("duplicate fingerprint overwrote summary: %q", homeOpsSignals[3].Summary)
+		}
+
+		// Limit filtering.
+		limitedSignals, err := st.ListLearningSignals(ctx, LearningSignalFilter{
+			RepoNamespace: "faber",
+			RepoName:      "home-ops",
+			Limit:         2,
+		})
+		if err != nil {
+			t.Fatalf("ListLearningSignals limit: %v", err)
+		}
+		if len(limitedSignals) != 2 || limitedSignals[0].ID != "sig-4" {
+			t.Fatalf("unexpected limited signals: %+v", limitedSignals)
+		}
+
+		// Create first proposal (empty status defaults to pending).
+		p1Time := t0.Add(10 * time.Minute)
+		p1 := &LearningProposal{
+			ID:            "prop-1",
+			RepoNamespace: "faber",
+			RepoName:      "home-ops",
+			RulesFile:     ".faber/rules.md",
+			RulesMarkdown: "# Rules\n- Do not modify GPU pod limits.\n",
+			SignalIDs:     []string{"sig-1", "sig-2"},
+			CreatedAt:     p1Time,
+		}
+		if err := st.CreateLearningProposal(ctx, p1); err != nil {
+			t.Fatalf("CreateLearningProposal p1: %v", err)
+		}
+		if p1.Status != LearningProposalStatusPending {
+			t.Fatalf("default proposal status = %q, want %q", p1.Status, LearningProposalStatusPending)
+		}
+
+		// Mark sig-1 and sig-2 consumed by prop-1.
+		if err := st.MarkSignalsConsumed(ctx, []string{"sig-1", "sig-2"}, p1.ID); err != nil {
+			t.Fatalf("MarkSignalsConsumed: %v", err)
+		}
+		// Calling again with a different proposal ID must not overwrite already-consumed signals.
+		if err := st.MarkSignalsConsumed(ctx, []string{"sig-1"}, "prop-other"); err != nil {
+			t.Fatalf("MarkSignalsConsumed second proposal: %v", err)
+		}
+
+		unconsumed, err := st.ListLearningSignals(ctx, LearningSignalFilter{
+			RepoNamespace:  "faber",
+			RepoName:       "home-ops",
+			UnconsumedOnly: true,
+		})
+		if err != nil {
+			t.Fatalf("ListLearningSignals unconsumed: %v", err)
+		}
+		if len(unconsumed) != 2 {
+			t.Fatalf("unconsumed len = %d, want 2", len(unconsumed))
+		}
+
+		allHomeOps, err := st.ListLearningSignals(ctx, LearningSignalFilter{
+			RepoNamespace: "faber",
+			RepoName:      "home-ops",
+		})
+		if err != nil {
+			t.Fatalf("ListLearningSignals all: %v", err)
+		}
+		if len(allHomeOps) != 4 {
+			t.Fatalf("allHomeOps len = %d, want 4", len(allHomeOps))
+		}
+		if allHomeOps[3].ConsumedByProposalID != "prop-1" {
+			t.Fatalf("sig-1 ConsumedByProposalID = %q, want prop-1", allHomeOps[3].ConsumedByProposalID)
+		}
+
+		// Create second proposal for same repo and one for another repo.
+		p2Time := t0.Add(20 * time.Minute)
+		p2 := &LearningProposal{
+			RepoNamespace: "faber",
+			RepoName:      "home-ops",
+			RulesFile:     ".faber/rules.md",
+			RulesMarkdown: "# Rules\n- Updated.\n",
+			SignalIDs:     []string{"sig-4"},
+			Status:        LearningProposalStatusPending,
+			CreatedAt:     p2Time,
+		}
+		if err := st.CreateLearningProposal(ctx, p2); err != nil {
+			t.Fatalf("CreateLearningProposal p2: %v", err)
+		}
+		if p2.ID == "" {
+			t.Fatalf("expected auto-generated proposal ID for p2")
+		}
+
+		pOther := &LearningProposal{
+			ID:            "prop-team-a",
+			RepoNamespace: "team-a",
+			RepoName:      "platform-gitops",
+			RulesFile:     ".faber/rules.md",
+			RulesMarkdown: "# Team A Rules\n",
+			Status:        LearningProposalStatusRejected,
+			CreatedAt:     t0.Add(30 * time.Minute),
+		}
+		if err := st.CreateLearningProposal(ctx, pOther); err != nil {
+			t.Fatalf("CreateLearningProposal pOther: %v", err)
+		}
+
+		// UpdateLearningProposal transitions and ErrNotFound check.
+		if err := st.UpdateLearningProposal(ctx, "does-not-exist", LearningProposalStatusPROpened, 1, "https://example.invalid/pr/1"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("UpdateLearningProposal missing = %v, want ErrNotFound", err)
+		}
+		if err := st.UpdateLearningProposal(ctx, p1.ID, LearningProposalStatusPROpened, 201, "https://github.com/faberops/home-ops/pull/201"); err != nil {
+			t.Fatalf("UpdateLearningProposal pr_opened: %v", err)
+		}
+		// Transition to merged without re-passing PR metadata should preserve PRNumber and PRURL.
+		if err := st.UpdateLearningProposal(ctx, p1.ID, LearningProposalStatusMerged, 0, ""); err != nil {
+			t.Fatalf("UpdateLearningProposal merged: %v", err)
+		}
+		if err := st.UpdateLearningProposal(ctx, p2.ID, LearningProposalStatusSuperseded, 202, "https://github.com/faberops/home-ops/pull/202"); err != nil {
+			t.Fatalf("UpdateLearningProposal superseded: %v", err)
+		}
+
+		// ListLearningProposals with filters.
+		homeOpsProposals, err := st.ListLearningProposals(ctx, LearningProposalFilter{
+			RepoNamespace: "faber",
+			RepoName:      "home-ops",
+		})
+		if err != nil {
+			t.Fatalf("ListLearningProposals home-ops: %v", err)
+		}
+		if len(homeOpsProposals) != 2 {
+			t.Fatalf("homeOpsProposals len = %d, want 2", len(homeOpsProposals))
+		}
+		if homeOpsProposals[0].ID != p2.ID || homeOpsProposals[1].ID != p1.ID {
+			t.Fatalf("unexpected proposal order: %+v", homeOpsProposals)
+		}
+		gotP1 := homeOpsProposals[1]
+		if gotP1.Status != LearningProposalStatusMerged || gotP1.PRNumber != 201 || gotP1.PRURL != "https://github.com/faberops/home-ops/pull/201" {
+			t.Fatalf("unexpected updated p1: %+v", gotP1)
+		}
+		if len(gotP1.SignalIDs) != 2 || gotP1.SignalIDs[0] != "sig-1" || gotP1.SignalIDs[1] != "sig-2" {
+			t.Fatalf("unexpected p1 SignalIDs: %+v", gotP1.SignalIDs)
+		}
+
+		mergedOnly, err := st.ListLearningProposals(ctx, LearningProposalFilter{
+			Status: LearningProposalStatusMerged,
+		})
+		if err != nil {
+			t.Fatalf("ListLearningProposals merged: %v", err)
+		}
+		if len(mergedOnly) != 1 || mergedOnly[0].ID != p1.ID {
+			t.Fatalf("unexpected mergedOnly proposals: %+v", mergedOnly)
+		}
+
+		limitedProposals, err := st.ListLearningProposals(ctx, LearningProposalFilter{
+			RepoNamespace: "faber",
+			RepoName:      "home-ops",
+			Limit:         1,
+		})
+		if err != nil {
+			t.Fatalf("ListLearningProposals limit: %v", err)
+		}
+		if len(limitedProposals) != 1 || limitedProposals[0].ID != p2.ID {
+			t.Fatalf("unexpected limitedProposals: %+v", limitedProposals)
+		}
+
+		// LastLearningProposalTime returns newest proposal per repository.
+		lastHomeOps, err := st.LastLearningProposalTime(ctx, "faber", "home-ops")
+		if err != nil {
+			t.Fatalf("LastLearningProposalTime home-ops: %v", err)
+		}
+		if lastHomeOps == nil || !lastHomeOps.Equal(p2Time) {
+			t.Fatalf("LastLearningProposalTime home-ops = %v, want %v", lastHomeOps, p2Time)
+		}
+		lastTeamA, err := st.LastLearningProposalTime(ctx, "team-a", "platform-gitops")
+		if err != nil {
+			t.Fatalf("LastLearningProposalTime team-a: %v", err)
+		}
+		if lastTeamA == nil || !lastTeamA.Equal(pOther.CreatedAt) {
+			t.Fatalf("LastLearningProposalTime team-a = %v, want %v", lastTeamA, pOther.CreatedAt)
+		}
+	})
 }
 
 func TestPostgresIdempotentMigrationsAndZstdStorage(t *testing.T) {

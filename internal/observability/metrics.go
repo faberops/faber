@@ -122,6 +122,9 @@ type Metrics struct {
 	TriggersDroppedTotal       *prometheus.CounterVec
 	ExtractDiffDurationSeconds *prometheus.HistogramVec
 	VerifierVerdictsTotal      *prometheus.CounterVec
+	CorrelatedEventsTotal      *prometheus.CounterVec
+	LearningSignalsTotal       *prometheus.CounterVec
+	LearningProposalsTotal     *prometheus.CounterVec
 
 	waitingMu     sync.Mutex
 	waitingCounts map[string]int64
@@ -235,6 +238,18 @@ func newMetricVectors(reg *prometheus.Registry) *Metrics {
 			Name: "faber_verifier_verdicts_total",
 			Help: "Total independent verifier verdicts by policy and verdict.",
 		}, []string{"policy", "verdict"}),
+		CorrelatedEventsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_correlated_events_total",
+			Help: "Total trigger events absorbed by cross-service incident correlation by policy and group_by.",
+		}, []string{"policy", "group_by"}),
+		LearningSignalsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_learning_signals_total",
+			Help: "Total active learning feedback signals recorded by source.",
+		}, []string{"source"}),
+		LearningProposalsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_learning_proposals_total",
+			Help: "Total active learning rules proposals tracked by status.",
+		}, []string{"status"}),
 		waitingCounts: make(map[string]int64),
 	}
 }
@@ -260,6 +275,9 @@ func (m *Metrics) collectors() []prometheus.Collector {
 		m.TriggersDroppedTotal,
 		m.ExtractDiffDurationSeconds,
 		m.VerifierVerdictsTotal,
+		m.CorrelatedEventsTotal,
+		m.LearningSignalsTotal,
+		m.LearningProposalsTotal,
 	}
 }
 
@@ -415,4 +433,22 @@ func (m *Metrics) ObserveExtractDiffDuration(policy string, d time.Duration) {
 // IncVerifierVerdict increments faber_verifier_verdicts_total for the policy and verdict.
 func (m *Metrics) IncVerifierVerdict(policy, verdict string) {
 	m.VerifierVerdictsTotal.WithLabelValues(policy, verdict).Inc()
+}
+
+// IncCorrelatedEvents adds n absorbed events to faber_correlated_events_total when n is positive.
+func (m *Metrics) IncCorrelatedEvents(policy, groupBy string, n int) {
+	if n <= 0 {
+		return
+	}
+	m.CorrelatedEventsTotal.WithLabelValues(policy, groupBy).Add(float64(n))
+}
+
+// IncLearningSignal increments faber_learning_signals_total for the given signal source.
+func (m *Metrics) IncLearningSignal(source string) {
+	m.LearningSignalsTotal.WithLabelValues(source).Inc()
+}
+
+// IncLearningProposal increments faber_learning_proposals_total for the given proposal status.
+func (m *Metrics) IncLearningProposal(status string) {
+	m.LearningProposalsTotal.WithLabelValues(status).Inc()
 }

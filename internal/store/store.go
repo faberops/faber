@@ -341,6 +341,82 @@ type ShadowScorecard struct {
 	ByPolicy        []PolicyShadowSummary `json:"byPolicy"`
 }
 
+// Learning signal source values persisted in learning_signals.source.
+const (
+	// LearningSignalSourcePRReview indicates feedback from a pull request review.
+	LearningSignalSourcePRReview = "pr_review"
+	// LearningSignalSourcePRClosed indicates a closed unmerged pull request rationale.
+	LearningSignalSourcePRClosed = "pr_closed"
+	// LearningSignalSourcePRHumanEdit indicates a human commit pushed on top of a Faber PR branch before merge.
+	LearningSignalSourcePRHumanEdit = "pr_human_edit"
+	// LearningSignalSourceHITLRejection indicates a human rejection comment on a WaitingApproval checkpoint.
+	LearningSignalSourceHITLRejection = "hitl_rejection"
+	// LearningSignalSourceSuggestedRule indicates an agent-suggested rule from a completed run.
+	LearningSignalSourceSuggestedRule = "suggested_rule"
+)
+
+// Learning proposal status values persisted in learning_proposals.status.
+const (
+	// LearningProposalStatusPending indicates a synthesized proposal awaiting PR creation.
+	LearningProposalStatusPending = "pending"
+	// LearningProposalStatusPROpened indicates a rules update pull request has been opened.
+	LearningProposalStatusPROpened = "pr_opened"
+	// LearningProposalStatusMerged indicates the rules update pull request was merged.
+	LearningProposalStatusMerged = "merged"
+	// LearningProposalStatusRejected indicates the rules update pull request was closed without merge.
+	LearningProposalStatusRejected = "rejected"
+	// LearningProposalStatusSuperseded indicates a newer proposal replaced this one.
+	LearningProposalStatusSuperseded = "superseded"
+)
+
+// LearningSignal records one human or agent feedback signal for active learning.
+type LearningSignal struct {
+	ID                   string    `json:"id"`
+	RepoNamespace        string    `json:"repoNamespace"`
+	RepoName             string    `json:"repoName"`
+	PolicyName           string    `json:"policyName,omitempty"`
+	RunID                string    `json:"runId,omitempty"`
+	Source               string    `json:"source"`
+	PRNumber             int       `json:"prNumber,omitempty"`
+	Actor                string    `json:"actor,omitempty"`
+	Summary              string    `json:"summary"`
+	RuleCandidate        string    `json:"ruleCandidate,omitempty"`
+	Fingerprint          string    `json:"fingerprint"`
+	CreatedAt            time.Time `json:"createdAt"`
+	ConsumedByProposalID string    `json:"consumedByProposalId,omitempty"`
+}
+
+// LearningProposal records a synthesized repository rules update proposal and its PR lifecycle.
+type LearningProposal struct {
+	ID            string    `json:"id"`
+	RepoNamespace string    `json:"repoNamespace"`
+	RepoName      string    `json:"repoName"`
+	RulesFile     string    `json:"rulesFile"`
+	RulesMarkdown string    `json:"rulesMarkdown"`
+	SignalIDs     []string  `json:"signalIds"`
+	PRNumber      int       `json:"prNumber,omitempty"`
+	PRURL         string    `json:"prUrl,omitempty"`
+	Status        string    `json:"status"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+// LearningSignalFilter restricts ListLearningSignals queries.
+type LearningSignalFilter struct {
+	RepoNamespace  string
+	RepoName       string
+	UnconsumedOnly bool
+	Limit          int
+}
+
+// LearningProposalFilter restricts ListLearningProposals queries.
+type LearningProposalFilter struct {
+	RepoNamespace string
+	RepoName      string
+	Status        string
+	Limit         int
+}
+
 // RunStore persists and queries RemediationRun records.
 type RunStore interface {
 	CreateRun(ctx context.Context, run *Run) error
@@ -432,6 +508,26 @@ type CheckpointStore interface {
 	ExpirePendingCheckpoints(ctx context.Context, now time.Time) ([]Checkpoint, error)
 }
 
+// LearningStore persists active learning feedback signals and synthesized rules proposals.
+type LearningStore interface {
+	// RecordLearningSignal inserts a signal idempotently by Fingerprint.
+	// Duplicate fingerprints return (false, nil) without modifying the existing row.
+	RecordLearningSignal(ctx context.Context, sig *LearningSignal) (created bool, err error)
+	// ListLearningSignals returns persisted learning signals matching filter, ordered newest first.
+	ListLearningSignals(ctx context.Context, filter LearningSignalFilter) ([]LearningSignal, error)
+	// MarkSignalsConsumed marks the listed signal IDs as consumed by proposalID.
+	MarkSignalsConsumed(ctx context.Context, signalIDs []string, proposalID string) error
+	// CreateLearningProposal persists a new synthesized learning proposal.
+	CreateLearningProposal(ctx context.Context, prop *LearningProposal) error
+	// ListLearningProposals returns persisted learning proposals matching filter, ordered newest first.
+	ListLearningProposals(ctx context.Context, filter LearningProposalFilter) ([]LearningProposal, error)
+	// UpdateLearningProposal updates a proposal's status and PR metadata, returning ErrNotFound when missing.
+	UpdateLearningProposal(ctx context.Context, proposalID, status string, prNumber int, prURL string) error
+	// LastLearningProposalTime returns the creation timestamp of the most recent proposal
+	// for the given repository, or (nil, nil) when no proposals exist.
+	LastLearningProposalTime(ctx context.Context, repoNamespace, repoName string) (*time.Time, error)
+}
+
 // Store is the unified persistence interface implemented by SQLite (v0.1)
 // and designed for a drop-in PostgreSQL pgx driver (v0.3).
 type Store interface {
@@ -443,6 +539,7 @@ type Store interface {
 	StatsStore
 	TriggerCursorStore
 	SystemStateStore
+	LearningStore
 	MaintenanceStore
 	Ping(ctx context.Context) error
 	Close() error

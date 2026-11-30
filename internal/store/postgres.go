@@ -1836,6 +1836,288 @@ func (s *PostgresStore) GetShadowScorecard(ctx context.Context, since time.Time,
 	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts), nil
 }
 
+// RecordLearningSignal persists an active learning signal idempotently by Fingerprint.
+// Duplicate fingerprints return (false, nil) without modifying the existing row.
+func (s *PostgresStore) RecordLearningSignal(ctx context.Context, sig *LearningSignal) (bool, error) {
+	if sig == nil {
+		return false, errors.New("store: learning signal is nil")
+	}
+	fp := strings.TrimSpace(sig.Fingerprint)
+	if fp == "" {
+		return false, errors.New("store: learning signal fingerprint is required")
+	}
+	sig.Fingerprint = fp
+	if strings.TrimSpace(sig.ID) == "" {
+		sig.ID = uuid.NewString()
+	}
+	if sig.CreatedAt.IsZero() {
+		sig.CreatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	} else {
+		sig.CreatedAt = sig.CreatedAt.UTC()
+	}
+
+	const q = `
+INSERT INTO learning_signals (
+	id, repo_namespace, repo_name, policy_name, run_id, source, pr_number,
+	actor, summary, rule_candidate, fingerprint, created_at, consumed_by_proposal_id
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+ON CONFLICT (fingerprint) DO NOTHING`
+	tag, err := s.pool.Exec(ctx, q,
+		sig.ID, sig.RepoNamespace, sig.RepoName, sig.PolicyName, sig.RunID, sig.Source, sig.PRNumber,
+		sig.Actor, sig.Summary, sig.RuleCandidate, sig.Fingerprint, sig.CreatedAt, sig.ConsumedByProposalID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("store: record learning signal %q: %w", sig.Fingerprint, err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// ListLearningSignals returns persisted learning signals matching filter, ordered newest first.
+func (s *PostgresStore) ListLearningSignals(ctx context.Context, filter LearningSignalFilter) ([]LearningSignal, error) {
+	var (
+		clauses []string
+		args    []any
+		argIdx  = 1
+	)
+	if filter.RepoNamespace != "" {
+		clauses = append(clauses, fmt.Sprintf("repo_namespace = $%d", argIdx))
+		args = append(args, filter.RepoNamespace)
+		argIdx++
+	}
+	if filter.RepoName != "" {
+		clauses = append(clauses, fmt.Sprintf("repo_name = $%d", argIdx))
+		args = append(args, filter.RepoName)
+		argIdx++
+	}
+	if filter.UnconsumedOnly {
+		clauses = append(clauses, "consumed_by_proposal_id = ''")
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT id, repo_namespace, repo_name, policy_name, run_id, source, pr_number, actor, summary, rule_candidate, fingerprint, created_at, consumed_by_proposal_id FROM learning_signals`)
+	if len(clauses) > 0 {
+		b.WriteString(` WHERE `)
+		b.WriteString(strings.Join(clauses, ` AND `))
+	}
+	fmt.Fprintf(&b, ` ORDER BY created_at DESC, id DESC LIMIT $%d`, argIdx)
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultLearningListLimit
+	}
+	args = append(args, limit)
+
+	rows, err := s.pool.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list learning signals: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]LearningSignal, 0)
+	for rows.Next() {
+		var (
+			sig       LearningSignal
+			createdAt time.Time
+		)
+		if scanErr := rows.Scan(
+			&sig.ID, &sig.RepoNamespace, &sig.RepoName, &sig.PolicyName, &sig.RunID,
+			&sig.Source, &sig.PRNumber, &sig.Actor, &sig.Summary, &sig.RuleCandidate,
+			&sig.Fingerprint, &createdAt, &sig.ConsumedByProposalID,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan learning signal: %w", scanErr)
+		}
+		sig.CreatedAt = createdAt.UTC()
+		out = append(out, sig)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate learning signals: %w", iterErr)
+	}
+	return out, nil
+}
+
+// MarkSignalsConsumed marks the listed unconsumed signal IDs as consumed by proposalID.
+func (s *PostgresStore) MarkSignalsConsumed(ctx context.Context, signalIDs []string, proposalID string) error {
+	cleanIDs := dedupeNonEmptyStrings(signalIDs)
+	if len(cleanIDs) == 0 {
+		return nil
+	}
+	pid := strings.TrimSpace(proposalID)
+	if pid == "" {
+		return errors.New("store: learning proposal id is required")
+	}
+
+	const q = `
+UPDATE learning_signals
+SET consumed_by_proposal_id = $1
+WHERE id = ANY($2) AND (consumed_by_proposal_id = '' OR consumed_by_proposal_id = $1)`
+	if _, err := s.pool.Exec(ctx, q, pid, cleanIDs); err != nil {
+		return fmt.Errorf("store: mark learning signals consumed for proposal %q: %w", pid, err)
+	}
+	return nil
+}
+
+// CreateLearningProposal persists a new synthesized learning proposal.
+func (s *PostgresStore) CreateLearningProposal(ctx context.Context, prop *LearningProposal) error {
+	if prop == nil {
+		return errors.New("store: learning proposal is nil")
+	}
+	if strings.TrimSpace(prop.ID) == "" {
+		prop.ID = uuid.NewString()
+	}
+	if strings.TrimSpace(prop.Status) == "" {
+		prop.Status = LearningProposalStatusPending
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if prop.CreatedAt.IsZero() {
+		prop.CreatedAt = now
+	} else {
+		prop.CreatedAt = prop.CreatedAt.UTC()
+	}
+	if prop.UpdatedAt.IsZero() {
+		prop.UpdatedAt = prop.CreatedAt
+	} else {
+		prop.UpdatedAt = prop.UpdatedAt.UTC()
+	}
+	signalIDsJSON, err := marshalSignalIDs(prop.SignalIDs)
+	if err != nil {
+		return err
+	}
+
+	const q = `
+INSERT INTO learning_proposals (
+	id, repo_namespace, repo_name, rules_file, rules_markdown, signal_ids_json,
+	pr_number, pr_url, status, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
+	if _, err := s.pool.Exec(ctx, q,
+		prop.ID, prop.RepoNamespace, prop.RepoName, prop.RulesFile, prop.RulesMarkdown,
+		signalIDsJSON, prop.PRNumber, prop.PRURL, prop.Status,
+		prop.CreatedAt, prop.UpdatedAt,
+	); err != nil {
+		return fmt.Errorf("store: create learning proposal %q: %w", prop.ID, err)
+	}
+	return nil
+}
+
+// ListLearningProposals returns persisted learning proposals matching filter, ordered newest first.
+func (s *PostgresStore) ListLearningProposals(ctx context.Context, filter LearningProposalFilter) ([]LearningProposal, error) {
+	var (
+		clauses []string
+		args    []any
+		argIdx  = 1
+	)
+	if filter.RepoNamespace != "" {
+		clauses = append(clauses, fmt.Sprintf("repo_namespace = $%d", argIdx))
+		args = append(args, filter.RepoNamespace)
+		argIdx++
+	}
+	if filter.RepoName != "" {
+		clauses = append(clauses, fmt.Sprintf("repo_name = $%d", argIdx))
+		args = append(args, filter.RepoName)
+		argIdx++
+	}
+	if filter.Status != "" {
+		clauses = append(clauses, fmt.Sprintf("status = $%d", argIdx))
+		args = append(args, filter.Status)
+		argIdx++
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT id, repo_namespace, repo_name, rules_file, rules_markdown, signal_ids_json, pr_number, pr_url, status, created_at, updated_at FROM learning_proposals`)
+	if len(clauses) > 0 {
+		b.WriteString(` WHERE `)
+		b.WriteString(strings.Join(clauses, ` AND `))
+	}
+	fmt.Fprintf(&b, ` ORDER BY created_at DESC, id DESC LIMIT $%d`, argIdx)
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultLearningListLimit
+	}
+	args = append(args, limit)
+
+	rows, err := s.pool.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list learning proposals: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]LearningProposal, 0)
+	for rows.Next() {
+		var (
+			prop          LearningProposal
+			signalIDsJSON string
+			createdAt     time.Time
+			updatedAt     time.Time
+		)
+		if scanErr := rows.Scan(
+			&prop.ID, &prop.RepoNamespace, &prop.RepoName, &prop.RulesFile, &prop.RulesMarkdown,
+			&signalIDsJSON, &prop.PRNumber, &prop.PRURL, &prop.Status, &createdAt, &updatedAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan learning proposal: %w", scanErr)
+		}
+		signalIDs, unmarshalErr := unmarshalSignalIDs(signalIDsJSON)
+		if unmarshalErr != nil {
+			return nil, unmarshalErr
+		}
+		prop.SignalIDs = signalIDs
+		prop.CreatedAt = createdAt.UTC()
+		prop.UpdatedAt = updatedAt.UTC()
+		out = append(out, prop)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate learning proposals: %w", iterErr)
+	}
+	return out, nil
+}
+
+// UpdateLearningProposal updates a learning proposal status and PR metadata.
+func (s *PostgresStore) UpdateLearningProposal(ctx context.Context, proposalID, status string, prNumber int, prURL string) error {
+	pid := strings.TrimSpace(proposalID)
+	if pid == "" {
+		return errors.New("store: learning proposal id is required")
+	}
+	status = strings.TrimSpace(status)
+	prURL = strings.TrimSpace(prURL)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	const q = `
+UPDATE learning_proposals
+SET status = CASE WHEN $1 <> '' THEN $1 ELSE status END,
+    pr_number = CASE WHEN $2 > 0 THEN $2 ELSE pr_number END,
+    pr_url = CASE WHEN $3 <> '' THEN $3 ELSE pr_url END,
+    updated_at = $4
+WHERE id = $5`
+	tag, err := s.pool.Exec(ctx, q, status, prNumber, prURL, now, pid)
+	if err != nil {
+		return fmt.Errorf("store: update learning proposal %q: %w", pid, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// LastLearningProposalTime returns the creation timestamp of the most recent proposal
+// for the given repository, or (nil, nil) when none exist.
+func (s *PostgresStore) LastLearningProposalTime(ctx context.Context, repoNamespace, repoName string) (*time.Time, error) {
+	const q = `
+SELECT created_at
+FROM learning_proposals
+WHERE repo_namespace = $1 AND repo_name = $2
+ORDER BY created_at DESC, id DESC
+LIMIT 1`
+	var createdAt time.Time
+	err := s.pool.QueryRow(ctx, q, repoNamespace, repoName).Scan(&createdAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: last learning proposal time for %s/%s: %w", repoNamespace, repoName, err)
+	}
+	u := createdAt.UTC()
+	return &u, nil
+}
+
 func scanPGRun(row rowScanner) (*Run, error) {
 	var (
 		r          Run

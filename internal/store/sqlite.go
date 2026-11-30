@@ -1930,6 +1930,325 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts), nil
 }
 
+// RecordLearningSignal persists an active learning signal idempotently by Fingerprint.
+// Duplicate fingerprints return (false, nil) without modifying the existing row.
+func (s *SQLiteStore) RecordLearningSignal(ctx context.Context, sig *LearningSignal) (bool, error) {
+	if sig == nil {
+		return false, errors.New("store: learning signal is nil")
+	}
+	fp := strings.TrimSpace(sig.Fingerprint)
+	if fp == "" {
+		return false, errors.New("store: learning signal fingerprint is required")
+	}
+	sig.Fingerprint = fp
+	if strings.TrimSpace(sig.ID) == "" {
+		sig.ID = uuid.NewString()
+	}
+	if sig.CreatedAt.IsZero() {
+		sig.CreatedAt = time.Now().UTC()
+	} else {
+		sig.CreatedAt = sig.CreatedAt.UTC()
+	}
+
+	const q = `
+INSERT INTO learning_signals (
+	id, repo_namespace, repo_name, policy_name, run_id, source, pr_number,
+	actor, summary, rule_candidate, fingerprint, created_at, consumed_by_proposal_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(fingerprint) DO NOTHING`
+	res, err := s.db.ExecContext(ctx, q,
+		sig.ID, sig.RepoNamespace, sig.RepoName, sig.PolicyName, sig.RunID, sig.Source, sig.PRNumber,
+		sig.Actor, sig.Summary, sig.RuleCandidate, sig.Fingerprint, formatSortableTime(sig.CreatedAt), sig.ConsumedByProposalID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("store: record learning signal %q: %w", sig.Fingerprint, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: record learning signal rows affected: %w", err)
+	}
+	return affected > 0, nil
+}
+
+// ListLearningSignals returns persisted learning signals matching filter, ordered newest first.
+func (s *SQLiteStore) ListLearningSignals(ctx context.Context, filter LearningSignalFilter) (out []LearningSignal, err error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	if filter.RepoNamespace != "" {
+		clauses = append(clauses, "repo_namespace = ?")
+		args = append(args, filter.RepoNamespace)
+	}
+	if filter.RepoName != "" {
+		clauses = append(clauses, "repo_name = ?")
+		args = append(args, filter.RepoName)
+	}
+	if filter.UnconsumedOnly {
+		clauses = append(clauses, "consumed_by_proposal_id = ''")
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT id, repo_namespace, repo_name, policy_name, run_id, source, pr_number, actor, summary, rule_candidate, fingerprint, created_at, consumed_by_proposal_id FROM learning_signals`)
+	if len(clauses) > 0 {
+		b.WriteString(` WHERE `)
+		b.WriteString(strings.Join(clauses, ` AND `))
+	}
+	b.WriteString(` ORDER BY created_at DESC, id DESC LIMIT ?`)
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultLearningListLimit
+	}
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list learning signals: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	out = make([]LearningSignal, 0)
+	for rows.Next() {
+		var (
+			sig        LearningSignal
+			createdRaw string
+		)
+		if scanErr := rows.Scan(
+			&sig.ID, &sig.RepoNamespace, &sig.RepoName, &sig.PolicyName, &sig.RunID,
+			&sig.Source, &sig.PRNumber, &sig.Actor, &sig.Summary, &sig.RuleCandidate,
+			&sig.Fingerprint, &createdRaw, &sig.ConsumedByProposalID,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan learning signal: %w", scanErr)
+		}
+		createdAt, parseErr := parseTime(createdRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse learning signal created_at: %w", parseErr)
+		}
+		sig.CreatedAt = createdAt.UTC()
+		out = append(out, sig)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate learning signals: %w", iterErr)
+	}
+	return out, nil
+}
+
+// MarkSignalsConsumed marks the listed unconsumed signal IDs as consumed by proposalID.
+func (s *SQLiteStore) MarkSignalsConsumed(ctx context.Context, signalIDs []string, proposalID string) error {
+	cleanIDs := dedupeNonEmptyStrings(signalIDs)
+	if len(cleanIDs) == 0 {
+		return nil
+	}
+	pid := strings.TrimSpace(proposalID)
+	if pid == "" {
+		return errors.New("store: learning proposal id is required")
+	}
+
+	placeholders := make([]string, len(cleanIDs))
+	args := make([]any, 0, len(cleanIDs)+2)
+	args = append(args, pid)
+	for i, id := range cleanIDs {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	args = append(args, pid)
+
+	var b strings.Builder
+	b.WriteString(`UPDATE learning_signals SET consumed_by_proposal_id = ? WHERE id IN (`)
+	b.WriteString(strings.Join(placeholders, `, `))
+	b.WriteString(`) AND (consumed_by_proposal_id = '' OR consumed_by_proposal_id = ?)`)
+
+	if _, err := s.db.ExecContext(ctx, b.String(), args...); err != nil {
+		return fmt.Errorf("store: mark learning signals consumed for proposal %q: %w", pid, err)
+	}
+	return nil
+}
+
+// CreateLearningProposal persists a new synthesized learning proposal.
+func (s *SQLiteStore) CreateLearningProposal(ctx context.Context, prop *LearningProposal) error {
+	if prop == nil {
+		return errors.New("store: learning proposal is nil")
+	}
+	if strings.TrimSpace(prop.ID) == "" {
+		prop.ID = uuid.NewString()
+	}
+	if strings.TrimSpace(prop.Status) == "" {
+		prop.Status = LearningProposalStatusPending
+	}
+	now := time.Now().UTC()
+	if prop.CreatedAt.IsZero() {
+		prop.CreatedAt = now
+	} else {
+		prop.CreatedAt = prop.CreatedAt.UTC()
+	}
+	if prop.UpdatedAt.IsZero() {
+		prop.UpdatedAt = prop.CreatedAt
+	} else {
+		prop.UpdatedAt = prop.UpdatedAt.UTC()
+	}
+	signalIDsJSON, err := marshalSignalIDs(prop.SignalIDs)
+	if err != nil {
+		return err
+	}
+
+	const q = `
+INSERT INTO learning_proposals (
+	id, repo_namespace, repo_name, rules_file, rules_markdown, signal_ids_json,
+	pr_number, pr_url, status, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	if _, err := s.db.ExecContext(ctx, q,
+		prop.ID, prop.RepoNamespace, prop.RepoName, prop.RulesFile, prop.RulesMarkdown,
+		signalIDsJSON, prop.PRNumber, prop.PRURL, prop.Status,
+		formatSortableTime(prop.CreatedAt), formatSortableTime(prop.UpdatedAt),
+	); err != nil {
+		return fmt.Errorf("store: create learning proposal %q: %w", prop.ID, err)
+	}
+	return nil
+}
+
+// ListLearningProposals returns persisted learning proposals matching filter, ordered newest first.
+func (s *SQLiteStore) ListLearningProposals(ctx context.Context, filter LearningProposalFilter) (out []LearningProposal, err error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	if filter.RepoNamespace != "" {
+		clauses = append(clauses, "repo_namespace = ?")
+		args = append(args, filter.RepoNamespace)
+	}
+	if filter.RepoName != "" {
+		clauses = append(clauses, "repo_name = ?")
+		args = append(args, filter.RepoName)
+	}
+	if filter.Status != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, filter.Status)
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT id, repo_namespace, repo_name, rules_file, rules_markdown, signal_ids_json, pr_number, pr_url, status, created_at, updated_at FROM learning_proposals`)
+	if len(clauses) > 0 {
+		b.WriteString(` WHERE `)
+		b.WriteString(strings.Join(clauses, ` AND `))
+	}
+	b.WriteString(` ORDER BY created_at DESC, id DESC LIMIT ?`)
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultLearningListLimit
+	}
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list learning proposals: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	out = make([]LearningProposal, 0)
+	for rows.Next() {
+		var (
+			prop          LearningProposal
+			signalIDsJSON string
+			createdRaw    string
+			updatedRaw    string
+		)
+		if scanErr := rows.Scan(
+			&prop.ID, &prop.RepoNamespace, &prop.RepoName, &prop.RulesFile, &prop.RulesMarkdown,
+			&signalIDsJSON, &prop.PRNumber, &prop.PRURL, &prop.Status, &createdRaw, &updatedRaw,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan learning proposal: %w", scanErr)
+		}
+		signalIDs, unmarshalErr := unmarshalSignalIDs(signalIDsJSON)
+		if unmarshalErr != nil {
+			return nil, unmarshalErr
+		}
+		createdAt, parseErr := parseTime(createdRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse learning proposal created_at: %w", parseErr)
+		}
+		updatedAt, parseErr := parseTime(updatedRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse learning proposal updated_at: %w", parseErr)
+		}
+		prop.SignalIDs = signalIDs
+		prop.CreatedAt = createdAt.UTC()
+		prop.UpdatedAt = updatedAt.UTC()
+		out = append(out, prop)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate learning proposals: %w", iterErr)
+	}
+	return out, nil
+}
+
+// UpdateLearningProposal updates a learning proposal status and PR metadata.
+func (s *SQLiteStore) UpdateLearningProposal(ctx context.Context, proposalID, status string, prNumber int, prURL string) error {
+	pid := strings.TrimSpace(proposalID)
+	if pid == "" {
+		return errors.New("store: learning proposal id is required")
+	}
+	status = strings.TrimSpace(status)
+	prURL = strings.TrimSpace(prURL)
+	now := time.Now().UTC()
+
+	const q = `
+UPDATE learning_proposals
+SET status = CASE WHEN ? <> '' THEN ? ELSE status END,
+    pr_number = CASE WHEN ? > 0 THEN ? ELSE pr_number END,
+    pr_url = CASE WHEN ? <> '' THEN ? ELSE pr_url END,
+    updated_at = ?
+WHERE id = ?`
+	res, err := s.db.ExecContext(ctx, q,
+		status, status,
+		prNumber, prNumber,
+		prURL, prURL,
+		formatSortableTime(now),
+		pid,
+	)
+	if err != nil {
+		return fmt.Errorf("store: update learning proposal %q: %w", pid, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: update learning proposal rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// LastLearningProposalTime returns the creation timestamp of the most recent proposal
+// for the given repository, or (nil, nil) when none exist.
+func (s *SQLiteStore) LastLearningProposalTime(ctx context.Context, repoNamespace, repoName string) (*time.Time, error) {
+	const q = `
+SELECT created_at
+FROM learning_proposals
+WHERE repo_namespace = ? AND repo_name = ?
+ORDER BY created_at DESC, id DESC
+LIMIT 1`
+	var createdRaw string
+	err := s.db.QueryRowContext(ctx, q, repoNamespace, repoName).Scan(&createdRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: last learning proposal time for %s/%s: %w", repoNamespace, repoName, err)
+	}
+	t, parseErr := parseTime(createdRaw)
+	if parseErr != nil {
+		return nil, fmt.Errorf("store: parse last learning proposal created_at: %w", parseErr)
+	}
+	u := t.UTC()
+	return &u, nil
+}
+
 func boolToInt(b bool) int {
 	if b {
 		return 1
