@@ -23,10 +23,15 @@ type PolicyTemplateSpec struct {
 	// +optional
 	Model ModelConfig `json:"model,omitempty"`
 
-	// Triggers declares default cron, webhook/CloudEvents or Kubernetes watch triggers.
+	// Triggers declares default cron, webhook/CloudEvents, Kubernetes watch, log, metric, or HTTP poll triggers.
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	Triggers []TriggerSpec `json:"triggers,omitempty"`
+
+	// PreChecks declares default deterministic zero-cost checks evaluated before waking the LLM.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	PreChecks []PreCheckSpec `json:"preChecks,omitempty"`
 
 	// Policy configures default deduplication, settle window, cooldown and concurrency limits.
 	// +optional
@@ -60,6 +65,20 @@ type PolicyTemplateSpec struct {
 	// Routes declares default deterministic CEL post-run routing rules.
 	// +optional
 	Routes []RouteRule `json:"routes,omitempty"`
+
+	// ActionProfileRefs references same-namespace ActionProfiles applied before
+	// MaintenancePolicy actionProfileRefs.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	ActionProfileRefs []LocalObjectRef `json:"actionProfileRefs,omitempty"`
+
+	// TrustMode configures the default progressive autonomy mode for policies using this template.
+	// +optional
+	TrustMode TrustMode `json:"trustMode,omitempty"`
+
+	// ShadowMode defaults policies using this template to non-mutating Observe execution.
+	// +optional
+	ShadowMode bool `json:"shadowMode,omitempty"`
 
 	// NotificationProfileRefs references same-namespace NotificationProfiles applied before
 	// template inline notifications and MaintenancePolicy notification settings.

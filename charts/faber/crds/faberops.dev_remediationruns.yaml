@@ -65,6 +65,11 @@ spec:
             description: RemediationRunSpec defines the immutable execution inputs
               of one RemediationRun.
             properties:
+              actor:
+                description: Actor identifies the verified human user or service account
+                  that initiated the run, when applicable.
+                maxLength: 256
+                type: string
               dedupeKey:
                 description: DedupeKey identifies the logical target used for deduplication,
                   cooldown and history lookup.
@@ -89,6 +94,16 @@ spec:
                 required:
                 - name
                 type: object
+              triggerOrigin:
+                description: TriggerOrigin identifies the trust boundary that created
+                  this run (trigger, crd, cli, api, or ui).
+                enum:
+                - trigger
+                - crd
+                - cli
+                - api
+                - ui
+                type: string
               triggerSource:
                 description: TriggerSource identifies what created this run (cron,
                   webhook, cloudevent, manual, gui, policy, pr_feedback).
@@ -105,6 +120,65 @@ spec:
               for etcd hygiene. Full turn transcripts, raw tool stdout/stderr and full diffs
               live in internal/store and are referenced via TranscriptRef.
             properties:
+              actionResults:
+                description: ActionResults holds compact execution outcomes for routed
+                  actions triggered by this run.
+                items:
+                  description: ActionResultStatus records the compact execution outcome
+                    of one routed action.
+                  properties:
+                    action:
+                      description: Action is the RouteActionType executed for this
+                        route.
+                      enum:
+                      - OpenPR
+                      - Notify
+                      - EmitCloudEvent
+                      - TriggerPolicy
+                      - create_issue
+                      - webhook
+                      - k8s_action
+                      - comment_on_pr
+                      - push_to_pr
+                      type: string
+                    executedAt:
+                      description: ExecutedAt records when the action finished executing.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Message holds a compact human-readable status or
+                        error message.
+                      maxLength: 1024
+                      type: string
+                    routeName:
+                      description: RouteName identifies the RouteRule that triggered
+                        this action.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    status:
+                      description: Status summarizes the outcome (succeeded, failed,
+                        skipped, blocked, pending_approval, or shadow).
+                      enum:
+                      - succeeded
+                      - failed
+                      - skipped
+                      - blocked
+                      - pending_approval
+                      - shadow
+                      type: string
+                    target:
+                      description: Target identifies the affected resource, PR, issue,
+                        or webhook endpoint.
+                      maxLength: 512
+                      type: string
+                  required:
+                  - action
+                  - routeName
+                  - status
+                  type: object
+                maxItems: 32
+                type: array
               approval:
                 description: Approval holds human-in-the-loop approval state when
                   a matching route required approval.
@@ -236,6 +310,35 @@ spec:
                 - Skipped
                 - Cancelled
                 type: string
+              postCheckResult:
+                description: PostCheckResult holds post-action recovery verification
+                  and rollback or demotion status.
+                properties:
+                  demoted:
+                    description: Demoted reports whether the ActionProfile was automatically
+                      demoted to HITL after failure.
+                    type: boolean
+                  evaluatedAt:
+                    description: EvaluatedAt records when post-action verification
+                      finished.
+                    format: date-time
+                    type: string
+                  passed:
+                    description: Passed reports whether post-action verification confirmed
+                      recovery.
+                    type: boolean
+                  rolledBack:
+                    description: RolledBack reports whether an automated rollback
+                      or revert PR was executed after failure.
+                    type: boolean
+                  summary:
+                    description: Summary holds a compact summary of the post-check
+                      outcome.
+                    maxLength: 1024
+                    type: string
+                required:
+                - passed
+                type: object
               pr:
                 description: PR holds pull request metadata created or updated by
                   this run.
@@ -269,11 +372,77 @@ spec:
                       Verified signature.
                     type: boolean
                 type: object
+              preCheckResult:
+                description: PreCheckResult holds the outcome of deterministic pre-checks
+                  evaluated before LLM execution.
+                properties:
+                  checkName:
+                    description: CheckName identifies the first failing check or the
+                      last evaluated check name.
+                    maxLength: 128
+                    type: string
+                  evaluatedAt:
+                    description: EvaluatedAt records when pre-checks finished evaluating.
+                    format: date-time
+                    type: string
+                  passed:
+                    description: Passed reports whether all deterministic pre-checks
+                      passed (true means healthy short-circuit).
+                    type: boolean
+                  shortCircuited:
+                    description: ShortCircuited reports whether LLM execution was
+                      skipped because pre-checks reported healthy state.
+                    type: boolean
+                  summary:
+                    description: Summary holds a compact human-readable pre-check
+                      evaluation summary.
+                    maxLength: 1024
+                    type: string
+                required:
+                - passed
+                type: object
               sandboxClaimName:
                 description: SandboxClaimName records the ephemeral agent-sandbox
                   SandboxClaim name when Tier 1 ran.
                 maxLength: 253
                 type: string
+              shadowPlan:
+                description: ShadowPlan holds the proposed non-mutating action plan
+                  captured in Observe or ShadowMode.
+                properties:
+                  summary:
+                    description: Summary holds a concise description of the proposed
+                      changes.
+                    maxLength: 2048
+                    type: string
+                  targets:
+                    description: Targets lists compact identifiers of workloads, files,
+                      or external endpoints that would have been mutated.
+                    items:
+                      maxLength: 256
+                      type: string
+                    maxItems: 32
+                    type: array
+                  wouldExecute:
+                    description: WouldExecute lists the planned action types that
+                      would have executed outside Observe or ShadowMode.
+                    items:
+                      description: RouteActionType enumerates deterministic post-run
+                        actions.
+                      enum:
+                      - OpenPR
+                      - Notify
+                      - EmitCloudEvent
+                      - TriggerPolicy
+                      - create_issue
+                      - webhook
+                      - k8s_action
+                      - comment_on_pr
+                      - push_to_pr
+                      type: string
+                    maxItems: 16
+                    type: array
+                type: object
               startedAt:
                 description: StartedAt records when execution started.
                 format: date-time
@@ -300,6 +469,49 @@ spec:
                   artifacts stored off-etcd in internal/store.
                 maxLength: 256
                 type: string
+              trustVerdict:
+                description: TrustVerdict holds the resolved trust mode and gating
+                  decision applied to this run.
+                properties:
+                  allowed:
+                    description: Allowed reports whether execution was permitted to
+                      proceed under EffectiveMode.
+                    type: boolean
+                  decidedAt:
+                    description: DecidedAt records when the trust verdict was computed.
+                    format: date-time
+                    type: string
+                  effectiveMode:
+                    description: EffectiveMode is the final trust mode applied after
+                      change freezes, demotions, or shadow mode.
+                    enum:
+                    - Observe
+                    - HITL
+                    - AITL
+                    - Auto
+                    type: string
+                  freezeWindow:
+                    description: FreezeWindow records the active change freeze window
+                      name if a freeze downgraded or blocked the action.
+                    maxLength: 128
+                    type: string
+                  reason:
+                    description: Reason explains why the trust mode was allowed, downgraded,
+                      paused, or blocked.
+                    maxLength: 512
+                    type: string
+                  requestedMode:
+                    description: RequestedMode is the trust mode configured on the
+                      matching route, policy, or ActionProfile.
+                    enum:
+                    - Observe
+                    - HITL
+                    - AITL
+                    - Auto
+                    type: string
+                required:
+                - allowed
+                type: object
               usage:
                 description: Usage summarizes token counts and estimated USD spend.
                 properties:

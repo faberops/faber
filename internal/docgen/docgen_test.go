@@ -24,6 +24,7 @@ func TestGenerateAPIDeterministic(t *testing.T) {
 	}
 
 	for _, kind := range []string{
+		"ActionProfile",
 		"GitOpsRepository",
 		"MaintenancePolicy",
 		"ModelProfile",
@@ -35,6 +36,9 @@ func TestGenerateAPIDeterministic(t *testing.T) {
 		if !strings.Contains(first, "## "+kind+"\n") {
 			t.Errorf("expected generated API reference to contain section for %s", kind)
 		}
+	}
+	if !strings.Contains(first, "### ActionProfile CEL Validation Rules") {
+		t.Error("expected ActionProfile CEL Validation Rules section")
 	}
 	if !strings.Contains(first, "### MaintenancePolicy CEL Validation Rules") {
 		t.Error("expected MaintenancePolicy CEL Validation Rules section")

@@ -213,6 +213,146 @@ type PullRequestStatus struct {
 	State PullRequestState `json:"state,omitempty"`
 }
 
+// TriggerOrigin identifies the trust boundary and entry channel that created a RemediationRun.
+// +kubebuilder:validation:Enum=trigger;crd;cli;api;ui
+type TriggerOrigin string
+
+const (
+	// TriggerOriginTrigger indicates an automated controller trigger (cron, watch, log, metric, webhook, or poll).
+	TriggerOriginTrigger TriggerOrigin = "trigger"
+	// TriggerOriginCRD indicates a RemediationRun created directly via the Kubernetes API.
+	TriggerOriginCRD TriggerOrigin = "crd"
+	// TriggerOriginCLI indicates a run initiated through faberctl.
+	TriggerOriginCLI TriggerOrigin = "cli"
+	// TriggerOriginAPI indicates a run initiated through the HTTP or MCP API.
+	TriggerOriginAPI TriggerOrigin = "api"
+	// TriggerOriginUI indicates a run initiated interactively through the Faber Web UI.
+	TriggerOriginUI TriggerOrigin = "ui"
+)
+
+// PreCheckResultStatus summarizes the outcome of deterministic pre-checks evaluated before LLM execution.
+type PreCheckResultStatus struct {
+	// Passed reports whether all deterministic pre-checks passed (true means healthy short-circuit).
+	Passed bool `json:"passed"`
+
+	// ShortCircuited reports whether LLM execution was skipped because pre-checks reported healthy state.
+	// +optional
+	ShortCircuited bool `json:"shortCircuited,omitempty"`
+
+	// CheckName identifies the first failing check or the last evaluated check name.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	CheckName string `json:"checkName,omitempty"`
+
+	// Summary holds a compact human-readable pre-check evaluation summary.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Summary string `json:"summary,omitempty"`
+
+	// EvaluatedAt records when pre-checks finished evaluating.
+	// +optional
+	EvaluatedAt *metav1.Time `json:"evaluatedAt,omitempty"`
+}
+
+// TrustVerdictStatus records the effective trust mode and gating decision for a RemediationRun.
+type TrustVerdictStatus struct {
+	// RequestedMode is the trust mode configured on the matching route, policy, or ActionProfile.
+	// +optional
+	RequestedMode TrustMode `json:"requestedMode,omitempty"`
+
+	// EffectiveMode is the final trust mode applied after change freezes, demotions, or shadow mode.
+	// +optional
+	EffectiveMode TrustMode `json:"effectiveMode,omitempty"`
+
+	// Allowed reports whether execution was permitted to proceed under EffectiveMode.
+	Allowed bool `json:"allowed"`
+
+	// Reason explains why the trust mode was allowed, downgraded, paused, or blocked.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	Reason string `json:"reason,omitempty"`
+
+	// FreezeWindow records the active change freeze window name if a freeze downgraded or blocked the action.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	FreezeWindow string `json:"freezeWindow,omitempty"`
+
+	// DecidedAt records when the trust verdict was computed.
+	// +optional
+	DecidedAt *metav1.Time `json:"decidedAt,omitempty"`
+}
+
+// ActionResultStatus records the compact execution outcome of one routed action.
+type ActionResultStatus struct {
+	// RouteName identifies the RouteRule that triggered this action.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	RouteName string `json:"routeName"`
+
+	// Action is the RouteActionType executed for this route.
+	Action RouteActionType `json:"action"`
+
+	// Status summarizes the outcome (succeeded, failed, skipped, blocked, pending_approval, or shadow).
+	// +kubebuilder:validation:Enum=succeeded;failed;skipped;blocked;pending_approval;shadow
+	Status string `json:"status"`
+
+	// Target identifies the affected resource, PR, issue, or webhook endpoint.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	Target string `json:"target,omitempty"`
+
+	// Message holds a compact human-readable status or error message.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Message string `json:"message,omitempty"`
+
+	// ExecutedAt records when the action finished executing.
+	// +optional
+	ExecutedAt *metav1.Time `json:"executedAt,omitempty"`
+}
+
+// PostCheckResultStatus summarizes post-action verification and any triggered rollback or demotion.
+type PostCheckResultStatus struct {
+	// Passed reports whether post-action verification confirmed recovery.
+	Passed bool `json:"passed"`
+
+	// RolledBack reports whether an automated rollback or revert PR was executed after failure.
+	// +optional
+	RolledBack bool `json:"rolledBack,omitempty"`
+
+	// Demoted reports whether the ActionProfile was automatically demoted to HITL after failure.
+	// +optional
+	Demoted bool `json:"demoted,omitempty"`
+
+	// Summary holds a compact summary of the post-check outcome.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Summary string `json:"summary,omitempty"`
+
+	// EvaluatedAt records when post-action verification finished.
+	// +optional
+	EvaluatedAt *metav1.Time `json:"evaluatedAt,omitempty"`
+}
+
+// ShadowPlanStatus records the proposed non-mutating plan captured when running in Observe or ShadowMode.
+type ShadowPlanStatus struct {
+	// WouldExecute lists the planned action types that would have executed outside Observe or ShadowMode.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	WouldExecute []RouteActionType `json:"wouldExecute,omitempty"`
+
+	// Targets lists compact identifiers of workloads, files, or external endpoints that would have been mutated.
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=256
+	// +optional
+	Targets []string `json:"targets,omitempty"`
+
+	// Summary holds a concise description of the proposed changes.
+	// +optional
+	// +kubebuilder:validation:MaxLength=2048
+	Summary string `json:"summary,omitempty"`
+}
+
 // RemediationRunSpec defines the immutable execution inputs of one RemediationRun.
 type RemediationRunSpec struct {
 	// PolicyRef references the MaintenancePolicy in the same namespace.
@@ -222,6 +362,15 @@ type RemediationRunSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=64
 	TriggerSource string `json:"triggerSource"`
+
+	// TriggerOrigin identifies the trust boundary that created this run (trigger, crd, cli, api, or ui).
+	// +optional
+	TriggerOrigin TriggerOrigin `json:"triggerOrigin,omitempty"`
+
+	// Actor identifies the verified human user or service account that initiated the run, when applicable.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	Actor string `json:"actor,omitempty"`
 
 	// DedupeKey identifies the logical target used for deduplication, cooldown and history lookup.
 	// +optional
@@ -287,6 +436,27 @@ type RemediationRunStatus struct {
 	// Approval holds human-in-the-loop approval state when a matching route required approval.
 	// +optional
 	Approval *ApprovalStatus `json:"approval,omitempty"`
+
+	// PreCheckResult holds the outcome of deterministic pre-checks evaluated before LLM execution.
+	// +optional
+	PreCheckResult *PreCheckResultStatus `json:"preCheckResult,omitempty"`
+
+	// TrustVerdict holds the resolved trust mode and gating decision applied to this run.
+	// +optional
+	TrustVerdict *TrustVerdictStatus `json:"trustVerdict,omitempty"`
+
+	// ActionResults holds compact execution outcomes for routed actions triggered by this run.
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	ActionResults []ActionResultStatus `json:"actionResults,omitempty"`
+
+	// PostCheckResult holds post-action recovery verification and rollback or demotion status.
+	// +optional
+	PostCheckResult *PostCheckResultStatus `json:"postCheckResult,omitempty"`
+
+	// ShadowPlan holds the proposed non-mutating action plan captured in Observe or ShadowMode.
+	// +optional
+	ShadowPlan *ShadowPlanStatus `json:"shadowPlan,omitempty"`
 
 	// SuggestedRule holds an optional human-reviewed repository rule proposed by the run.
 	// +optional
