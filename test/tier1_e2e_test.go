@@ -412,7 +412,7 @@ func buildTier1PolicyAndRepo(llmURL, ghURL string) (*faberv1alpha1.GitOpsReposit
 		Spec: faberv1alpha1.MaintenancePolicySpec{
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         llmURL,
 					Protocol:        faberv1alpha1.ModelProtocolOpenAI,
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},

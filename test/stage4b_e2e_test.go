@@ -143,7 +143,7 @@ func TestStage4bOfflineEndToEndInteractiveSyncMCPAndCancel(t *testing.T) {
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 			Model: faberv1alpha1.ModelConfig{
 				Primary: "opencode-go/deepseek-v4.1-flash",
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local/v1",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
 				},

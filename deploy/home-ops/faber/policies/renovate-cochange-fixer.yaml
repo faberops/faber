@@ -7,17 +7,6 @@ spec:
   suspended: true
   repositoryRef:
     name: home-ops
-  model:
-    endpointRef:
-      baseUrl: http://litellm.ai.svc.cluster.local:4000/v1
-      protocol: openai
-      apiKeySecretRef:
-        name: faber-litellm
-        key: apiKey
-    primary: opencode-go/deepseek-v4.1-flash
-    verifier: minimax/MiniMax-M3.1-Flash
-    reasoningEffort: medium
-    maxOutputTokens: 4096
   triggers:
     - name: renovate-pr-check-failed
       webhook:
@@ -31,11 +20,6 @@ spec:
     cooldown: 4h
     maxConcurrent: 1
     maxRunsPerKey: 2
-  limits:
-    maxSteps: 30
-    maxCostUsd: "0.20"
-    timeout: 6m
-    toolOutputBytes: 16384
   systemPrompt: |
     Assist with failing Renovate dependency update PRs in janpuc/home-ops (strictly additional to Renovate, never replacing Renovate):
     1. Inspect the failing Renovate PR metadata and target manifest path under kubernetes/apps/.
@@ -58,30 +42,6 @@ spec:
     maxChangedFiles: 6
     maxChangedLines: 200
     requireValidation: true
-  outputSchema:
-    type: object
-    required:
-      - action
-      - summary
-    properties:
-      action:
-        type: string
-        enum:
-          - noop
-          - notify
-          - open_pr
-      prTitle:
-        type: string
-      summary:
-        type: string
-      rootCause:
-        type: string
-      targetPath:
-        type: string
-      lesson:
-        type: string
-      suggestedRule:
-        type: string
   routes:
     - name: open-renovate-cochange-pr
       when: 'output.action == "open_pr"'

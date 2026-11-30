@@ -8,16 +8,7 @@ spec:
   repositoryRef:
     name: home-ops
   model:
-    endpointRef:
-      baseUrl: http://litellm.ai.svc.cluster.local:4000/v1
-      protocol: openai
-      apiKeySecretRef:
-        name: faber-litellm
-        key: apiKey
-    primary: opencode-go/deepseek-v4.1-flash
-    fallback: minimax/MiniMax-M3.1-Flash
-    reasoningEffort: medium
-    maxOutputTokens: 4096
+    disableVerifier: true
   triggers:
     - name: alertmanager-firing
       webhook:
@@ -35,7 +26,6 @@ spec:
     maxSteps: 15
     maxCostUsd: "0.08"
     timeout: 3m
-    toolOutputBytes: 16384
   systemPrompt: |
     Perform read-only Tier 0 triage for a firing Alertmanager webhook alert in janpuc/home-ops:
     1. Inspect the firing alert labels, annotations and affected namespace or workload from the structured input.
@@ -44,24 +34,8 @@ spec:
     4. Determine whether the alert indicates an actionable incident (action notify) or a transient/self-resolved condition that needs no paging (action noop).
     5. Call submit_result with severity, rootCause, affectedWorkloads, recommendedAction, summary and action.
   tools:
-    mcp:
-      - name: prometheus
-        url: http://prometheus-mcp.ai.svc.cluster.local:8080/mcp
-        allowTools:
-          - execute_query
-          - execute_range_query
-      - name: victoria-logs
-        url: http://victoria-logs-mcp.ai.svc.cluster.local:8081/mcp
-    kubernetes:
-      - apiGroups:
-          - ""
-        resources:
-          - pods
-          - pods/log
-          - events
-        verbs:
-          - get
-          - list
+    profileRefs:
+      - name: observability-readonly
     sandbox:
       enabled: false
   outputSchema:

@@ -103,6 +103,19 @@ export function PoliciesView({
         <div className="stack-md">
           {visible.map((p) => {
             const isTier1 = Boolean(p.spec.tools?.sandbox?.enabled);
+            const effectivePrimary =
+              p.effectiveModel?.primary ?? p.status.effectiveModel ?? p.spec.model?.primary ?? 'unset';
+            const effectiveFallback = p.effectiveModel?.fallback ?? p.spec.model?.fallback;
+            const effectiveVerifier =
+              p.effectiveModel?.verifier ?? p.status.effectiveVerifier ?? (p.spec.model?.disableVerifier ? undefined : p.spec.model?.verifier);
+            const modelProfileName =
+              p.effectiveModel?.profileName ?? p.status.modelProfile ?? p.spec.model?.profileRef?.name;
+            const limits = p.effectiveLimits ?? p.spec.limits;
+            const mcpTools = p.effectiveTools?.mcp ?? p.spec.tools?.mcp ?? [];
+            const k8sTools = p.effectiveTools?.kubernetes ?? p.spec.tools?.kubernetes ?? [];
+            const toolProfileNames =
+              p.effectiveTools?.profileNames ?? (p.spec.tools?.profileRefs ?? []).map((r) => r.name);
+            const routes = p.effectiveRoutes ?? p.spec.routes ?? [];
             return (
               <article key={`${p.namespace}/${p.name}`} className="surface-panel stack-md">
                 <div className="spread">
@@ -170,12 +183,15 @@ export function PoliciesView({
                   <div className="meta-row">
                     <dt>Models</dt>
                     <dd className="meta-pairs mono">
-                      <span>{p.spec.model.primary}</span>
-                      {p.spec.model.fallback && (
-                        <span className="meta">fallback {p.spec.model.fallback}</span>
+                      <span>{effectivePrimary}</span>
+                      {modelProfileName && (
+                        <span className="subtle-tag">profile {modelProfileName}</span>
                       )}
-                      {p.spec.model.verifier && (
-                        <span className="meta">verifier {p.spec.model.verifier}</span>
+                      {effectiveFallback && (
+                        <span className="meta">fallback {effectiveFallback}</span>
+                      )}
+                      {effectiveVerifier && (
+                        <span className="meta">verifier {effectiveVerifier}</span>
                       )}
                     </dd>
                   </div>
@@ -228,10 +244,10 @@ export function PoliciesView({
                         </span>
                       )}
                       <span>
-                        maxCost {p.spec.limits?.maxCostUsd ? `$${p.spec.limits.maxCostUsd}` : 'default'}
+                        maxCost {limits?.maxCostUsd ? `$${limits.maxCostUsd}` : 'default'}
                       </span>
-                      <span>maxSteps {p.spec.limits?.maxSteps ?? 20}</span>
-                      <span>timeout {p.spec.limits?.timeout ?? 'default'}</span>
+                      <span>maxSteps {limits?.maxSteps ?? 20}</span>
+                      <span>timeout {limits?.timeout ?? 'default'}</span>
                       <span>maxConcurrent {p.spec.policy?.maxConcurrent ?? 1}</span>
                       {p.spec.policy?.maxRunsPerKey !== undefined && (
                         <span title="Maximum runs allowed per dedupe key within the cooldown window">
@@ -296,21 +312,26 @@ export function PoliciesView({
                     <dt>Tools &amp; routes</dt>
                     <dd className="stack-xs">
                       <div className="meta-pairs mono body-xs">
-                        {(p.spec.tools?.mcp ?? []).map((m) => (
+                        {toolProfileNames.map((name) => (
+                          <span key={`tp:${name}`} className="subtle-tag">
+                            toolProfile:{name}
+                          </span>
+                        ))}
+                        {mcpTools.map((m) => (
                           <span key={m.name}>
                             mcp:{m.name} ({m.allowTools?.join(', ') || 'all'})
                           </span>
                         ))}
-                        {(p.spec.tools?.kubernetes ?? []).map((k, i) => (
+                        {k8sTools.map((k, i) => (
                           <span key={i}>k8s:{k.resources.join(', ')}</span>
                         ))}
-                        {(p.spec.tools?.mcp ?? []).length === 0 &&
-                          (p.spec.tools?.kubernetes ?? []).length === 0 &&
+                        {mcpTools.length === 0 &&
+                          k8sTools.length === 0 &&
                           !isTier1 && <span className="meta">None</span>}
                       </div>
-                      {(p.spec.routes ?? []).length > 0 && (
+                      {routes.length > 0 && (
                         <div className="stack-xs">
-                          {p.spec.routes!.map((r) => (
+                          {routes.map((r) => (
                             <div key={r.name} className="meta mono">
                               {r.name}: {r.when} -&gt; {r.action}
                               {r.target ? ` (${r.target})` : ''}

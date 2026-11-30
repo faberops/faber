@@ -486,7 +486,7 @@ func (s *Server) invokeResolvedPolicySync(
 	req InvokeRequest,
 	triggerSource string,
 ) (*InvokeResponse, int, map[string]any) {
-	timeout := resolveInvokeTimeout(policy, req.TimeoutSeconds)
+	timeout := s.resolveEffectiveInvokeTimeout(ctx, policy, req.TimeoutSeconds)
 	runID := uuid.NewString()
 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -635,6 +635,8 @@ func (s *Server) startPolicyRun(
 		plannedTier = 1
 	}
 
+	modelPrimary := s.resolveEffectiveModelPrimary(ctx, policy)
+
 	now := s.now().UTC()
 	storeRun := &store.Run{
 		ID:            runID,
@@ -648,7 +650,7 @@ func (s *Server) startPolicyRun(
 		Tier:          plannedTier,
 		DryRun:        dryRun,
 		InputJSON:     string(inputBytes),
-		ModelPrimary:  policy.Spec.Model.Primary,
+		ModelPrimary:  modelPrimary,
 		StartedAt:     now,
 	}
 	if err := s.store.CreateRun(ctx, storeRun); err != nil {
@@ -786,6 +788,62 @@ func (s *Server) resolvePolicy(ctx context.Context, name, namespace string) (*fa
 			"namespaces": namespaces,
 		}
 	}
+}
+
+func (s *Server) resolveEffectiveModelPrimary(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) string {
+	if policy == nil {
+		return ""
+	}
+	if p := strings.TrimSpace(policy.Spec.Model.Primary); p != "" {
+		return p
+	}
+	if s.k8sReader != nil {
+		var repoPtr *faberv1alpha1.GitOpsRepository
+		if repoName := strings.TrimSpace(policy.Spec.RepositoryRef.Name); repoName != "" {
+			var repo faberv1alpha1.GitOpsRepository
+			if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: repoName}, &repo); err == nil {
+				repoPtr = &repo
+			}
+		}
+		if mpName := faberv1alpha1.EffectiveModelProfileName(repoPtr, policy); mpName != "" {
+			var mp faberv1alpha1.ModelProfile
+			if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: mpName}, &mp); err == nil {
+				if resolved, err := faberv1alpha1.ResolveModel(policy, &mp); err == nil && resolved.Primary != "" {
+					return resolved.Primary
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(policy.Status.EffectiveModel)
+}
+
+func (s *Server) resolveEffectiveInvokeTimeout(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, requestedSeconds int) time.Duration {
+	if requestedSeconds > 0 {
+		return resolveInvokeTimeout(policy, requestedSeconds)
+	}
+	if policy != nil && (policy.Spec.Limits.Timeout == nil || policy.Spec.Limits.Timeout.Duration <= 0) && s.k8sReader != nil {
+		var repoPtr *faberv1alpha1.GitOpsRepository
+		if repoName := strings.TrimSpace(policy.Spec.RepositoryRef.Name); repoName != "" {
+			var repo faberv1alpha1.GitOpsRepository
+			if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: repoName}, &repo); err == nil {
+				repoPtr = &repo
+			}
+		}
+		if mpName := faberv1alpha1.EffectiveModelProfileName(repoPtr, policy); mpName != "" {
+			var mp faberv1alpha1.ModelProfile
+			if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: mpName}, &mp); err == nil {
+				limits := faberv1alpha1.ResolveLimits(policy, &mp)
+				if limits.Timeout != nil && limits.Timeout.Duration > 0 {
+					d := limits.Timeout.Duration + invokeTimeoutBuffer
+					if d > defaultInvokeMaxWait {
+						return defaultInvokeMaxWait
+					}
+					return d
+				}
+			}
+		}
+	}
+	return resolveInvokeTimeout(policy, requestedSeconds)
 }
 
 func resolveInvokeTimeout(policy *faberv1alpha1.MaintenancePolicy, requestedSeconds int) time.Duration {

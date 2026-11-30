@@ -497,7 +497,7 @@ func TestAPIPoliciesAndRepositories(t *testing.T) {
 				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 				Model: faberv1alpha1.ModelConfig{
 					Primary: "opencode-go/deepseek-v4.1-flash",
-					EndpointRef: faberv1alpha1.ModelEndpointConfig{
+					EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 						BaseURL: "http://litellm.ai.svc.cluster.local:4000/v1",
 						APIKeySecretRef: faberv1alpha1.SecretKeyRef{
 							Name: "faber-litellm",
@@ -779,5 +779,116 @@ func TestAPIEventsSSEStream(t *testing.T) {
 	joined := strings.Join(lines, "\n")
 	if !strings.Contains(joined, "event: run.step") || !strings.Contains(joined, `"runId":"run-sse"`) {
 		t.Fatalf("unexpected SSE frame:\n%s", joined)
+	}
+}
+
+func TestProfileEndpointsAndResolvedPolicyView(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "faber.db")})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite store: %v", closeErr)
+		}
+	}()
+
+	scheme := runtime.NewScheme()
+	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+
+	mp := &faberv1alpha1.ModelProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "default-flash", Namespace: "faber"},
+		Spec: faberv1alpha1.ModelProfileSpec{
+			Endpoint: faberv1alpha1.ModelEndpointConfig{
+				BaseURL:         "http://litellm.ai:4000/v1",
+				Protocol:        faberv1alpha1.ModelProtocolOpenAI,
+				APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
+			},
+			Primary:  "opencode-go/deepseek-v4.1-flash",
+			Verifier: "minimax/MiniMax-M3.1-Flash",
+			DefaultLimits: &faberv1alpha1.RunLimits{
+				MaxSteps:   30,
+				MaxCostUSD: "0.20",
+			},
+		},
+		Status: faberv1alpha1.ModelProfileStatus{Ready: true},
+	}
+	tp := &faberv1alpha1.ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "obs-readonly", Namespace: "faber"},
+		Spec: faberv1alpha1.ToolProfileSpec{
+			MCP: []faberv1alpha1.MCPServerConfig{
+				{Name: "prometheus", URL: "http://prometheus-mcp.ai:8080/mcp"},
+			},
+		},
+		Status: faberv1alpha1.ToolProfileStatus{Ready: true, MCPCount: 1},
+	}
+	repo := &faberv1alpha1.GitOpsRepository{
+		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+		Spec: faberv1alpha1.GitOpsRepositorySpec{
+			GitHub:                 &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"},
+			DefaultModelProfileRef: &faberv1alpha1.LocalObjectRef{Name: "default-flash"},
+			DefaultToolProfileRefs: []faberv1alpha1.LocalObjectRef{{Name: "obs-readonly"}},
+		},
+	}
+	pol := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "minimal-policy", Namespace: "faber"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
+			SystemPrompt:  "Fix Flux errors.",
+			Tools: faberv1alpha1.ToolsConfig{
+				Sandbox: &faberv1alpha1.SandboxToolConfig{Enabled: true},
+			},
+		},
+		Status: faberv1alpha1.MaintenancePolicyStatus{
+			Ready:             true,
+			EffectiveModel:    "opencode-go/deepseek-v4.1-flash",
+			EffectiveVerifier: "minimax/MiniMax-M3.1-Flash",
+			ModelProfile:      "default-flash",
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mp, tp, repo, pol).Build()
+	srv, err := NewServer(ServerConfig{Store: st, K8sReader: k8sClient})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// 1. /api/v1/policies returns resolved effectiveModel, effectiveLimits, effectiveTools, effectiveRoutes.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/policies?namespace=faber", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/policies = %d: %s", rec.Code, rec.Body.String())
+	}
+	var polResp struct {
+		Items []PolicyView `json:"items"`
+		Count int          `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &polResp); err != nil {
+		t.Fatalf("unmarshal policies: %v", err)
+	}
+	if polResp.Count != 1 || polResp.Items[0].EffectiveModel == nil || polResp.Items[0].EffectiveModel.Primary != "opencode-go/deepseek-v4.1-flash" {
+		t.Fatalf("unexpected policies response: %+v", polResp)
+	}
+	if polResp.Items[0].EffectiveTools == nil || len(polResp.Items[0].EffectiveTools.MCP) != 1 {
+		t.Fatalf("expected resolved MCP tools on PolicyView: %+v", polResp.Items[0].EffectiveTools)
+	}
+	if len(polResp.Items[0].EffectiveRoutes) != 1 || polResp.Items[0].EffectiveRoutes[0].Name != "default-open-pr" {
+		t.Fatalf("expected default-open-pr effectiveRoute on PolicyView: %+v", polResp.Items[0].EffectiveRoutes)
+	}
+
+	// 2. /api/v1/modelprofiles and /api/v1/toolprofiles list profiles cleanly.
+	recMP := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recMP, httptest.NewRequest(http.MethodGet, "/api/v1/modelprofiles?namespace=faber", nil))
+	if recMP.Code != http.StatusOK || !strings.Contains(recMP.Body.String(), `"default-flash"`) {
+		t.Fatalf("GET /api/v1/modelprofiles = %d: %s", recMP.Code, recMP.Body.String())
+	}
+
+	recTP := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recTP, httptest.NewRequest(http.MethodGet, "/api/v1/toolprofiles?namespace=faber", nil))
+	if recTP.Code != http.StatusOK || !strings.Contains(recTP.Body.String(), `"obs-readonly"`) {
+		t.Fatalf("GET /api/v1/toolprofiles = %d: %s", recTP.Code, recTP.Body.String())
 	}
 }

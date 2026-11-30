@@ -6,7 +6,9 @@ resources:
   - ./namespace.yaml
   - ./crds/faber.janpuc.com_gitopsrepositories.yaml
   - ./crds/faber.janpuc.com_maintenancepolicies.yaml
+  - ./crds/faber.janpuc.com_modelprofiles.yaml
   - ./crds/faber.janpuc.com_remediationruns.yaml
+  - ./crds/faber.janpuc.com_toolprofiles.yaml
   - ./rbac.yaml
   - ../../../config/networkpolicy/sandbox-namespace-default-deny.yaml
   - ../../../config/networkpolicy/operator-networkpolicy.yaml
@@ -19,6 +21,8 @@ resources:
   - ./servicemonitor.yaml
   - ./alerts.yaml
   - ./httproute.yaml
+  - ../../../config/samples/default-model-profile.yaml
+  - ../../../config/samples/observability-tool-profile.yaml
   - ../../../config/samples/home-ops-repository.yaml
   - ../../../config/samples/ops-hygiene-policy.yaml
   - ./policies/flux-failure-fixer.yaml

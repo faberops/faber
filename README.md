@@ -61,6 +61,39 @@ kubectl -n faber port-forward svc/faber 8080:8080
 # Open http://127.0.0.1:8080 (or configure httpRoute for https://faber.janpuc.com)
 ```
 
+## Ergonomic Policies with `ModelProfile` and `ToolProfile`
+
+Define shared LLM credentials, default governor limits, MCP servers, and read-only Kubernetes scopes once per namespace using `ModelProfile` and `ToolProfile`, then reference them from `GitOpsRepository.spec.defaultModelProfileRef` or per-policy `profileRef` / `profileRefs`. When a `MaintenancePolicy` omits `spec.outputSchema` and `spec.routes`, `faber` automatically attaches the standard Tier 1 PR schema and `OpenPR` route (when `tools.sandbox.enabled: true`) or the standard Tier 0 audit schema and `Notify` route:
+
+```yaml
+apiVersion: faber.janpuc.com/v1alpha1
+kind: MaintenancePolicy
+metadata:
+  name: ops-hygiene
+  namespace: faber
+spec:
+  repositoryRef:
+    name: home-ops
+  triggers:
+    - name: weekly-ops-hygiene
+      cron:
+        schedule: "0 6 * * 1"
+        timeZone: Europe/Warsaw
+  systemPrompt: |
+    Audit kubernetes/apps/observability/silence-operator/silences/silences.yaml
+    and remove expired Alertmanager Silence entries.
+  tools:
+    profileRefs:
+      - name: observability-readonly
+    sandbox:
+      enabled: true
+  diffPolicy:
+    allowPaths:
+      - "kubernetes/apps/**"
+```
+
+See [config/samples/default-model-profile.yaml](config/samples/default-model-profile.yaml) and [config/samples/observability-tool-profile.yaml](config/samples/observability-tool-profile.yaml) for reusable profile examples.
+
 ## Public `pkg/engine` Go SDK
 
 Embed `faber`'s bounded ReAct runtime directly in any Go service with zero Kubernetes, GitOps, UI, or store coupling:

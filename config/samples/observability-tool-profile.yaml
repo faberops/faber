@@ -1,0 +1,38 @@
+apiVersion: faber.janpuc.com/v1alpha1
+kind: ToolProfile
+metadata:
+  name: observability-readonly
+  namespace: faber
+spec:
+  mcp:
+    - name: victoria-logs
+      url: http://victoria-logs-mcp.ai.svc.cluster.local:8081/mcp
+    - name: prometheus
+      url: http://prometheus-mcp.ai.svc.cluster.local:8080/mcp
+      allowTools:
+        - execute_query
+        - execute_range_query
+  kubernetes:
+    - apiGroups:
+        - ""
+      resources:
+        - pods
+        - pods/log
+        - events
+      verbs:
+        - get
+        - list
+    - apiGroups:
+        - kustomize.toolkit.fluxcd.io
+      resources:
+        - kustomizations
+      verbs:
+        - get
+        - list
+    - apiGroups:
+        - helm.toolkit.fluxcd.io
+      resources:
+        - helmreleases
+      verbs:
+        - get
+        - list

@@ -7,17 +7,6 @@ spec:
   suspended: true
   repositoryRef:
     name: home-ops
-  model:
-    endpointRef:
-      baseUrl: http://litellm.ai.svc.cluster.local:4000/v1
-      protocol: openai
-      apiKeySecretRef:
-        name: faber-litellm
-        key: apiKey
-    primary: opencode-go/deepseek-v4.1-flash
-    verifier: minimax/MiniMax-M3.1-Flash
-    reasoningEffort: medium
-    maxOutputTokens: 4096
   triggers:
     - name: flux-kustomization-not-ready
       kubernetes:
@@ -38,11 +27,6 @@ spec:
     maxConcurrent: 1
     maxRunsPerKey: 2
     maxQueuedRuns: 5
-  limits:
-    maxSteps: 30
-    maxCostUsd: "0.20"
-    timeout: 6m
-    toolOutputBytes: 16384
   systemPrompt: |
     Diagnose and fix Flux Kustomization or HelmRelease Ready=False reconciliation failures in janpuc/home-ops:
     1. Inspect the failing Flux object status, related Kubernetes events and pod logs using read-only K8s tools plus victoria-logs-mcp and prometheus-mcp.
@@ -51,38 +35,8 @@ spec:
     4. Never touch talos/, .github/workflows/ or flux/, and never reduce memory requests or limits on AMD iGPU workloads (bge-embedding, bge-reranker, llmkube, plex).
     5. Apply the minimal manifest fix inside the sandbox, validate offline with kubeconform and call submit_result with structured evidence.
   tools:
-    mcp:
-      - name: victoria-logs
-        url: http://victoria-logs-mcp.ai.svc.cluster.local:8081/mcp
-      - name: prometheus
-        url: http://prometheus-mcp.ai.svc.cluster.local:8080/mcp
-        allowTools:
-          - execute_query
-          - execute_range_query
-    kubernetes:
-      - apiGroups:
-          - ""
-        resources:
-          - pods
-          - pods/log
-          - events
-        verbs:
-          - get
-          - list
-      - apiGroups:
-          - kustomize.toolkit.fluxcd.io
-        resources:
-          - kustomizations
-        verbs:
-          - get
-          - list
-      - apiGroups:
-          - helm.toolkit.fluxcd.io
-        resources:
-          - helmreleases
-        verbs:
-          - get
-          - list
+    profileRefs:
+      - name: observability-readonly
     sandbox:
       enabled: true
       templateRef:
@@ -97,32 +51,3 @@ spec:
     maxChangedFiles: 5
     maxChangedLines: 150
     requireValidation: true
-  outputSchema:
-    type: object
-    required:
-      - action
-      - summary
-    properties:
-      action:
-        type: string
-        enum:
-          - noop
-          - notify
-          - open_pr
-      prTitle:
-        type: string
-      summary:
-        type: string
-      rootCause:
-        type: string
-      targetPath:
-        type: string
-      lesson:
-        type: string
-      suggestedRule:
-        type: string
-  routes:
-    - name: open-flux-fix-pr
-      when: 'output.action == "open_pr"'
-      action: OpenPR
-      # Use labels: [skip-kritika] only for opt-out or throwaway smoke policies.

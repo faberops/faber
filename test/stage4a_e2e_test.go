@@ -714,11 +714,13 @@ func TestStage4aVerifierRejectionBlocksPRMutation(t *testing.T) {
 }
 
 func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
-	// 1. Verify config/crd/bases/ and deploy/home-ops/faber/crds/ are identical and strictly faber.janpuc.com.
+	// 1. Verify config/crd/bases/, deploy/home-ops/faber/crds/, and charts/faber/crds/ are identical and strictly faber.janpuc.com.
 	crdFiles := []string{
 		"faber.janpuc.com_gitopsrepositories.yaml",
 		"faber.janpuc.com_maintenancepolicies.yaml",
+		"faber.janpuc.com_modelprofiles.yaml",
 		"faber.janpuc.com_remediationruns.yaml",
+		"faber.janpuc.com_toolprofiles.yaml",
 	}
 	for _, f := range crdFiles {
 		src, err := os.ReadFile(filepath.Join("..", "config", "crd", "bases", f))
@@ -732,9 +734,25 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 		if !bytes.Equal(src, dst) {
 			t.Fatalf("CRD %s differs between config/crd/bases and deploy/home-ops/faber/crds", f)
 		}
+		chartDst, err := os.ReadFile(filepath.Join("..", "charts", "faber", "crds", f))
+		if err != nil {
+			t.Fatalf("read chart CRD %s: %v", f, err)
+		}
+		if !bytes.Equal(src, chartDst) {
+			t.Fatalf("CRD %s differs between config/crd/bases and charts/faber/crds", f)
+		}
 		if strings.Contains(string(src), "faber.home-operations.com") {
 			t.Fatalf("CRD %s contains forbidden group faber.home-operations.com", f)
 		}
+	}
+
+	mpRaw, err := os.ReadFile(filepath.Join("..", "config", "samples", "default-model-profile.yaml"))
+	if err != nil {
+		t.Fatalf("read default-model-profile.yaml: %v", err)
+	}
+	var defaultMP faberv1alpha1.ModelProfile
+	if err := sigsyaml.UnmarshalStrict(mpRaw, &defaultMP); err != nil {
+		t.Fatalf("unmarshal default-model-profile.yaml: %v", err)
 	}
 
 	// 2. Verify new policies match samples, are suspended: true, and all CEL expressions compile.
@@ -769,8 +787,12 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 		if !pol.Spec.Suspended {
 			t.Fatalf("%s must default to suspended: true", pair[0])
 		}
-		if pol.Spec.Model.Verifier != "minimax/MiniMax-M3.1-Flash" {
-			t.Fatalf("%s verifier = %q, want minimax/MiniMax-M3.1-Flash", pair[0], pol.Spec.Model.Verifier)
+		resolvedModel, err := faberv1alpha1.ResolveModel(&pol, &defaultMP)
+		if err != nil {
+			t.Fatalf("%s ResolveModel: %v", pair[0], err)
+		}
+		if resolvedModel.Verifier != "minimax/MiniMax-M3.1-Flash" {
+			t.Fatalf("%s verifier = %q, want minimax/MiniMax-M3.1-Flash", pair[0], resolvedModel.Verifier)
 		}
 		if pol.Spec.Tools.Sandbox != nil {
 			for _, cmd := range pol.Spec.Tools.Sandbox.ValidationCommands {

@@ -319,11 +319,17 @@ type ApprovalDecisionResponse struct {
 
 // PolicyView is the compact view of a MaintenancePolicy returned by GET /api/v1/policies.
 type PolicyView struct {
-	Name              string           `json:"name"`
-	Namespace         string           `json:"namespace"`
-	CreationTimestamp time.Time        `json:"creationTimestamp"`
-	Spec              PolicySpecView   `json:"spec"`
-	Status            PolicyStatusView `json:"status"`
+	Name              string    `json:"name"`
+	Namespace         string    `json:"namespace"`
+	CreationTimestamp time.Time `json:"creationTimestamp"`
+	EffectiveModel    *struct {
+		ProfileName string `json:"profileName,omitempty"`
+		Primary     string `json:"primary"`
+		Fallback    string `json:"fallback,omitempty"`
+		Verifier    string `json:"verifier,omitempty"`
+	} `json:"effectiveModel,omitempty"`
+	Spec   PolicySpecView   `json:"spec"`
+	Status PolicyStatusView `json:"status"`
 }
 
 // PolicySpecView holds the subset of MaintenancePolicySpec needed for table formatting.
@@ -345,9 +351,12 @@ type PolicySpecView struct {
 
 // PolicyStatusView holds the subset of MaintenancePolicyStatus needed for table formatting.
 type PolicyStatusView struct {
-	Ready       bool       `json:"ready"`
-	ActiveRuns  int32      `json:"activeRuns"`
-	LastRunTime *time.Time `json:"lastRunTime,omitempty"`
+	Ready             bool       `json:"ready"`
+	ActiveRuns        int32      `json:"activeRuns"`
+	EffectiveModel    string     `json:"effectiveModel,omitempty"`
+	EffectiveVerifier string     `json:"effectiveVerifier,omitempty"`
+	ModelProfile      string     `json:"modelProfile,omitempty"`
+	LastRunTime       *time.Time `json:"lastRunTime,omitempty"`
 }
 
 // ListPoliciesResponse represents GET /api/v1/policies.

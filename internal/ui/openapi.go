@@ -382,8 +382,9 @@ func buildPolicyInvokeOperation(pol *faberv1alpha1.MaintenancePolicy) map[string
 		}
 	}
 	outputSchema := map[string]any{"type": "object"}
-	if pol.Spec.OutputSchema != nil && len(bytes.TrimSpace(pol.Spec.OutputSchema.Raw)) > 0 {
-		if parsed := parseOpenAPI31Schema(pol.Spec.OutputSchema.Raw); parsed != nil {
+	effectiveOutputRaw, _ := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(pol)
+	if len(bytes.TrimSpace(effectiveOutputRaw)) > 0 {
+		if parsed := parseOpenAPI31Schema(effectiveOutputRaw); parsed != nil {
 			outputSchema = parsed
 		}
 	}

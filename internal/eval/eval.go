@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"time"
@@ -89,6 +90,11 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		return nil, err
 	}
 
+	resolvedModel, resolvedLimits, resolvedTools, err := resolveCaseProfiles(c, opts, repo, pol)
+	if err != nil {
+		return nil, err
+	}
+
 	celEval, err := trigger.NewCELEvaluator()
 	if err != nil {
 		return nil, fmt.Errorf("eval: init CEL evaluator: %w", err)
@@ -124,7 +130,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		},
 	}
 
-	k8sEnv, err := buildMockK8sEnv(pol.Spec.Tools.Kubernetes, c.MockK8s)
+	k8sEnv, err := buildMockK8sEnv(resolvedTools.Kubernetes, c.MockK8s)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +151,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	if k8sEnv.toolkit != nil {
 		tools = append(tools, runner.ToolsFromK8s(k8sEnv.toolkit)...)
 	}
-	mcpTools, err := buildMockMCPTools(ctx, pol.Spec.Tools.MCP, c.MockMCP)
+	mcpTools, err := buildMockMCPTools(ctx, resolvedTools.MCP, c.MockMCP)
 	if err != nil {
 		return nil, err
 	}
@@ -157,29 +163,27 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		sandboxProvider = newOfflineSandboxProvider(c.MockRepo)
 	}
 
-	llmClient, liveMode, err := resolveLLMClient(c, pol, opts)
+	llmClient, liveMode, err := resolveLLMClient(c, resolvedModel, opts)
 	if err != nil {
 		return nil, err
 	}
 
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
-		model = pol.Spec.Model.Primary
+		model = resolvedModel.Primary
+	}
+	if model == "" && !liveMode && len(c.ScriptedTurns) > 0 {
+		model = "scripted-eval"
 	}
 	if model == "" {
 		return nil, errors.New("eval: model is required on policy or --model flag")
 	}
 
-	var (
-		inputSchema  []byte
-		outputSchema []byte
-	)
+	var inputSchema []byte
 	if pol.Spec.InputSchema != nil {
 		inputSchema = pol.Spec.InputSchema.Raw
 	}
-	if pol.Spec.OutputSchema != nil {
-		outputSchema = pol.Spec.OutputSchema.Raw
-	}
+	outputSchema, _ := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(pol)
 
 	validationCommands := resolveValidationCommands(repo, pol)
 
@@ -198,16 +202,16 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		PolicyName:      pol.Name,
 		DedupeKey:       dedupeKey,
 		Model:           model,
-		FallbackModel:   pol.Spec.Model.Fallback,
-		MaxOutputTokens: int(pol.Spec.Model.MaxOutputTokens),
-		ReasoningEffort: pol.Spec.Model.ReasoningEffort,
+		FallbackModel:   resolvedModel.Fallback,
+		MaxOutputTokens: int(resolvedModel.MaxOutputTokens),
+		ReasoningEffort: resolvedModel.ReasoningEffort,
 		RepoStandards:   assembled.RepoStandards,
 		SystemPrompt:    assembled.SystemPrompt,
 		UserMessage:     assembled.UserMessage,
 		InputJSON:       inputRaw,
 		InputSchema:     inputSchema,
 		OutputSchema:    outputSchema,
-		Limits:          limitsFromPolicy(pol.Spec.Limits),
+		Limits:          limitsFromPolicy(resolvedLimits),
 		Tools:           tools,
 		Sandbox:         sandboxProvider,
 		BeforeSandboxClose: func(sbCtx context.Context, session runner.SandboxSession, _ *runner.RunResult) error {
@@ -320,7 +324,92 @@ func resolveCaseRepository(c Case, opts RunOptions) (*faberv1alpha1.GitOpsReposi
 	return LoadRepository(resolved)
 }
 
-func resolveLLMClient(c Case, pol *faberv1alpha1.MaintenancePolicy, opts RunOptions) (llm.Client, bool, error) {
+func resolveCaseProfiles(
+	c Case,
+	opts RunOptions,
+	repo *faberv1alpha1.GitOpsRepository,
+	pol *faberv1alpha1.MaintenancePolicy,
+) (faberv1alpha1.ResolvedModel, faberv1alpha1.RunLimits, faberv1alpha1.ResolvedTools, error) {
+	var searchDirs []string
+	if strings.TrimSpace(c.RepositoryPath) != "" {
+		searchDirs = append(searchDirs, filepath.Dir(ResolveRelativePath(c.SourceFile, c.RepositoryPath)))
+	}
+	if strings.TrimSpace(c.PolicyPath) != "" {
+		searchDirs = append(searchDirs, filepath.Dir(ResolveRelativePath(c.SourceFile, c.PolicyPath)))
+	}
+	modelProfiles, toolProfiles := discoverSiblingProfiles(searchDirs...)
+	for _, mp := range opts.ModelProfiles {
+		if mp != nil && mp.Name != "" {
+			modelProfiles[mp.Name] = mp
+		}
+	}
+	for _, tp := range opts.ToolProfiles {
+		if tp != nil && tp.Name != "" {
+			toolProfiles[tp.Name] = tp
+		}
+	}
+
+	var mp *faberv1alpha1.ModelProfile
+	if mpName := faberv1alpha1.EffectiveModelProfileName(repo, pol); mpName != "" {
+		mp = modelProfiles[mpName]
+	}
+
+	var resolvedModel faberv1alpha1.ResolvedModel
+	if rm, err := faberv1alpha1.ResolveModel(pol, mp); err == nil {
+		resolvedModel = rm
+	} else {
+		// Offline scripted evals may omit endpointRef when overriding --model.
+		resolvedModel = faberv1alpha1.ResolvedModel{
+			Primary:         strings.TrimSpace(pol.Spec.Model.Primary),
+			Fallback:        strings.TrimSpace(pol.Spec.Model.Fallback),
+			Verifier:        strings.TrimSpace(pol.Spec.Model.Verifier),
+			ReasoningEffort: strings.TrimSpace(pol.Spec.Model.ReasoningEffort),
+			MaxOutputTokens: pol.Spec.Model.MaxOutputTokens,
+		}
+		if mp != nil {
+			resolvedModel.ProfileName = mp.Name
+			resolvedModel.Endpoint = mp.Spec.Endpoint
+			if resolvedModel.Primary == "" {
+				resolvedModel.Primary = strings.TrimSpace(mp.Spec.Primary)
+			}
+			if resolvedModel.Fallback == "" {
+				resolvedModel.Fallback = strings.TrimSpace(mp.Spec.Fallback)
+			}
+			if resolvedModel.Verifier == "" && !pol.Spec.Model.DisableVerifier {
+				resolvedModel.Verifier = strings.TrimSpace(mp.Spec.Verifier)
+			}
+			if resolvedModel.ReasoningEffort == "" {
+				resolvedModel.ReasoningEffort = strings.TrimSpace(mp.Spec.ReasoningEffort)
+			}
+			if resolvedModel.MaxOutputTokens <= 0 {
+				resolvedModel.MaxOutputTokens = mp.Spec.MaxOutputTokens
+			}
+		}
+		if pol.Spec.Model.EndpointRef != nil {
+			resolvedModel.Endpoint = *pol.Spec.Model.EndpointRef
+		}
+		if resolvedModel.MaxOutputTokens <= 0 {
+			resolvedModel.MaxOutputTokens = faberv1alpha1.DefaultMaxOutputTokens
+		}
+	}
+
+	resolvedLimits := faberv1alpha1.ResolveLimits(pol, mp)
+
+	tpNames := faberv1alpha1.EffectiveToolProfileNames(repo, pol)
+	tps := make([]*faberv1alpha1.ToolProfile, 0, len(tpNames))
+	for _, name := range tpNames {
+		if tp, ok := toolProfiles[name]; ok {
+			tps = append(tps, tp)
+		}
+	}
+	resolvedTools, err := faberv1alpha1.ResolveTools(tps, pol.Spec.Tools)
+	if err != nil {
+		return faberv1alpha1.ResolvedModel{}, faberv1alpha1.RunLimits{}, faberv1alpha1.ResolvedTools{}, fmt.Errorf("eval: resolve tools: %w", err)
+	}
+	return resolvedModel, resolvedLimits, resolvedTools, nil
+}
+
+func resolveLLMClient(c Case, resolvedModel faberv1alpha1.ResolvedModel, opts RunOptions) (llm.Client, bool, error) {
 	if opts.LLMClient != nil {
 		return opts.LLMClient, strings.TrimSpace(opts.LiveEndpoint) != "", nil
 	}
@@ -329,8 +418,8 @@ func resolveLLMClient(c Case, pol *faberv1alpha1.MaintenancePolicy, opts RunOpti
 			return nil, true, errors.New("eval: live endpoint requires an API key via environment variable")
 		}
 		proto := opts.Protocol
-		if proto == "" && pol != nil && pol.Spec.Model.EndpointRef.Protocol != "" {
-			proto = llm.Protocol(pol.Spec.Model.EndpointRef.Protocol)
+		if proto == "" && resolvedModel.Endpoint.Protocol != "" {
+			proto = llm.Protocol(resolvedModel.Endpoint.Protocol)
 		}
 		if proto == "" {
 			proto = llm.ProtocolOpenAI

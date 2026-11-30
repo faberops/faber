@@ -1,0 +1,22 @@
+apiVersion: faber.janpuc.com/v1alpha1
+kind: ModelProfile
+metadata:
+  name: default-flash
+  namespace: faber
+spec:
+  endpoint:
+    baseUrl: http://litellm.ai.svc.cluster.local:4000/v1
+    protocol: openai
+    apiKeySecretRef:
+      name: faber-litellm
+      key: apiKey
+  primary: opencode-go/deepseek-v4.1-flash
+  fallback: minimax/MiniMax-M3.1-Flash
+  verifier: minimax/MiniMax-M3.1-Flash
+  reasoningEffort: medium
+  maxOutputTokens: 4096
+  defaultLimits:
+    maxSteps: 30
+    maxCostUsd: "0.20"
+    timeout: 6m
+    toolOutputBytes: 16384

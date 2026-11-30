@@ -720,7 +720,7 @@ spec:
 			Spec: faberv1alpha1.MaintenancePolicySpec{
 				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: repoName},
 				Model: faberv1alpha1.ModelConfig{
-					EndpointRef: faberv1alpha1.ModelEndpointConfig{
+					EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 						BaseURL:         llmSrv.URL,
 						Protocol:        faberv1alpha1.ModelProtocolOpenAI,
 						APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},

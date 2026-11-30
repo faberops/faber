@@ -289,7 +289,7 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 				Spec: faberv1alpha1.MaintenancePolicySpec{
 					RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
 					Model: faberv1alpha1.ModelConfig{
-						EndpointRef: faberv1alpha1.ModelEndpointConfig{
+						EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 							BaseURL:         llmSrv.URL,
 							Protocol:        faberv1alpha1.ModelProtocolOpenAI,
 							APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},

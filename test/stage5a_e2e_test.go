@@ -173,7 +173,7 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: repo.Name},
 			Model: faberv1alpha1.ModelConfig{
 				Primary: "opencode-go/deepseek-v4.1-flash",
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL:         "http://litellm.local/v1",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: llmSecret.Name, Key: "apiKey"},
 				},

@@ -136,6 +136,15 @@ func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
 		},
 	}
 
+	defaultModelProfile, err := eval.LoadModelProfile(filepath.Join("..", "..", "config", "samples", "default-model-profile.yaml"))
+	if err != nil {
+		t.Fatalf("LoadModelProfile: %v", err)
+	}
+	obsToolProfile, err := eval.LoadToolProfile(filepath.Join("..", "..", "config", "samples", "observability-tool-profile.yaml"))
+	if err != nil {
+		t.Fatalf("LoadToolProfile: %v", err)
+	}
+
 	policiesByName := make(map[string]*faberv1alpha1.MaintenancePolicy, len(pairs))
 	for _, pair := range pairs {
 		deployBytes, err := os.ReadFile(pair[0])
@@ -163,16 +172,34 @@ func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
 		if pol.Spec.Tools.Sandbox != nil && pol.Spec.Tools.Sandbox.Enabled {
 			t.Fatalf("%s must keep sandbox disabled (Tier 0 read-only)", pair[0])
 		}
-		if !allowedModels[pol.Spec.Model.Primary] {
-			t.Fatalf("%s primary model %q not in allowed set", pair[0], pol.Spec.Model.Primary)
+		resolvedModel, err := faberv1alpha1.ResolveModel(&pol, defaultModelProfile)
+		if err != nil {
+			t.Fatalf("%s ResolveModel: %v", pair[0], err)
 		}
-		if pol.Spec.Model.Fallback != "" && !allowedModels[pol.Spec.Model.Fallback] {
-			t.Fatalf("%s fallback model %q not in allowed set", pair[0], pol.Spec.Model.Fallback)
+		if !allowedModels[resolvedModel.Primary] {
+			t.Fatalf("%s primary model %q not in allowed set", pair[0], resolvedModel.Primary)
 		}
-		if pol.Spec.Limits.MaxSteps != 15 || pol.Spec.Limits.MaxCostUSD != "0.08" {
-			t.Fatalf("%s limits = (steps=%d, cost=%q), want (15, \"0.08\")", pair[0], pol.Spec.Limits.MaxSteps, pol.Spec.Limits.MaxCostUSD)
+		if resolvedModel.Fallback != "" && !allowedModels[resolvedModel.Fallback] {
+			t.Fatalf("%s fallback model %q not in allowed set", pair[0], resolvedModel.Fallback)
 		}
-		for _, kScope := range pol.Spec.Tools.Kubernetes {
+		if resolvedModel.Verifier != "" {
+			t.Fatalf("%s expected verifier disabled on Tier 0 policy, got %q", pair[0], resolvedModel.Verifier)
+		}
+		resolvedLimits := faberv1alpha1.ResolveLimits(&pol, defaultModelProfile)
+		if resolvedLimits.MaxSteps != 15 || resolvedLimits.MaxCostUSD != "0.08" {
+			t.Fatalf("%s limits = (steps=%d, cost=%q), want (15, \"0.08\")", pair[0], resolvedLimits.MaxSteps, resolvedLimits.MaxCostUSD)
+		}
+		var tps []*faberv1alpha1.ToolProfile
+		for _, ref := range pol.Spec.Tools.ProfileRefs {
+			if ref.Name == obsToolProfile.Name {
+				tps = append(tps, obsToolProfile)
+			}
+		}
+		resolvedTools, err := faberv1alpha1.ResolveTools(tps, pol.Spec.Tools)
+		if err != nil {
+			t.Fatalf("%s ResolveTools: %v", pair[0], err)
+		}
+		for _, kScope := range resolvedTools.Kubernetes {
 			for _, res := range kScope.Resources {
 				if strings.EqualFold(res, "secrets") || strings.EqualFold(res, "secret") {
 					t.Fatalf("%s must never grant Kubernetes secrets access", pair[0])
@@ -329,8 +356,10 @@ func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
 	}
 
 	certReport, err := eval.RunCase(context.Background(), certCase, eval.RunOptions{
-		Policy:     certPol,
-		Repository: repo,
+		Policy:        certPol,
+		Repository:    repo,
+		ModelProfiles: []*faberv1alpha1.ModelProfile{defaultModelProfile},
+		ToolProfiles:  []*faberv1alpha1.ToolProfile{obsToolProfile},
 	})
 	if err != nil {
 		t.Fatalf("RunCase cert-and-secret-watch: %v", err)
@@ -396,6 +425,10 @@ func TestEvalLiveEndpointAndReportFormatting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadPolicy: %v", err)
 	}
+	obsProfile, err := eval.LoadToolProfile(filepath.Join("..", "..", "config", "samples", "observability-tool-profile.yaml"))
+	if err != nil {
+		t.Fatalf("LoadToolProfile: %v", err)
+	}
 
 	c := eval.Case{
 		Name:  "live-ab-minimax",
@@ -410,6 +443,7 @@ func TestEvalLiveEndpointAndReportFormatting(t *testing.T) {
 
 	suiteRep, err := eval.RunSuite(context.Background(), []eval.Case{c}, eval.RunOptions{
 		Policy:       alertPol,
+		ToolProfiles: []*faberv1alpha1.ToolProfile{obsProfile},
 		LiveEndpoint: srv.URL,
 		Protocol:     llm.ProtocolOpenAI,
 		Model:        "minimax/MiniMax-M3.1-Flash",
@@ -456,6 +490,10 @@ func TestEvalEnforcesGovernorAndSecretDenial(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadPolicy: %v", err)
 	}
+	obsProfile, err := eval.LoadToolProfile(filepath.Join("..", "..", "config", "samples", "observability-tool-profile.yaml"))
+	if err != nil {
+		t.Fatalf("LoadToolProfile: %v", err)
+	}
 	alertPol.Spec.Limits.MaxSteps = 1
 
 	// Case 1: Governor maxSteps=1 blocks a 2-step scripted run.
@@ -478,7 +516,10 @@ func TestEvalEnforcesGovernorAndSecretDenial(t *testing.T) {
 		},
 	}
 
-	rep, err := eval.RunCase(context.Background(), overSteps, eval.RunOptions{Policy: alertPol})
+	rep, err := eval.RunCase(context.Background(), overSteps, eval.RunOptions{
+		Policy:       alertPol,
+		ToolProfiles: []*faberv1alpha1.ToolProfile{obsProfile},
+	})
 	if err != nil {
 		t.Fatalf("RunCase: %v", err)
 	}

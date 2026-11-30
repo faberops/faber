@@ -150,6 +150,85 @@ func LoadRepository(path string) (*faberv1alpha1.GitOpsRepository, error) {
 	return &repo, nil
 }
 
+// LoadModelProfile reads and strictly unmarshals a ModelProfile YAML or JSON file.
+func LoadModelProfile(path string) (*faberv1alpha1.ModelProfile, error) {
+	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied profile file path
+	if err != nil {
+		return nil, fmt.Errorf("eval: read model profile %q: %w", path, err)
+	}
+	var mp faberv1alpha1.ModelProfile
+	if err := sigsyaml.UnmarshalStrict(raw, &mp); err != nil {
+		return nil, fmt.Errorf("eval: unmarshal ModelProfile %q: %w", path, err)
+	}
+	if mp.Kind != "" && mp.Kind != "ModelProfile" {
+		return nil, fmt.Errorf("eval: %q has kind %q, want ModelProfile", path, mp.Kind)
+	}
+	return &mp, nil
+}
+
+// LoadToolProfile reads and strictly unmarshals a ToolProfile YAML or JSON file.
+func LoadToolProfile(path string) (*faberv1alpha1.ToolProfile, error) {
+	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied profile file path
+	if err != nil {
+		return nil, fmt.Errorf("eval: read tool profile %q: %w", path, err)
+	}
+	var tp faberv1alpha1.ToolProfile
+	if err := sigsyaml.UnmarshalStrict(raw, &tp); err != nil {
+		return nil, fmt.Errorf("eval: unmarshal ToolProfile %q: %w", path, err)
+	}
+	if tp.Kind != "" && tp.Kind != "ToolProfile" {
+		return nil, fmt.Errorf("eval: %q has kind %q, want ToolProfile", path, tp.Kind)
+	}
+	return &tp, nil
+}
+
+func discoverSiblingProfiles(dirs ...string) (map[string]*faberv1alpha1.ModelProfile, map[string]*faberv1alpha1.ToolProfile) {
+	models := make(map[string]*faberv1alpha1.ModelProfile)
+	tools := make(map[string]*faberv1alpha1.ToolProfile)
+	visited := make(map[string]struct{})
+	for _, dir := range dirs {
+		clean := filepath.Clean(strings.TrimSpace(dir))
+		if clean == "" || clean == "." {
+			continue
+		}
+		if _, seen := visited[clean]; seen {
+			continue
+		}
+		visited[clean] = struct{}{}
+		entries, err := os.ReadDir(clean)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !isFixtureFile(entry.Name()) {
+				continue
+			}
+			fullPath := filepath.Join(clean, entry.Name())
+			raw, readErr := os.ReadFile(fullPath) // #nosec G304 -- sibling manifest discovery in fixture directory
+			if readErr != nil {
+				continue
+			}
+			var metaProbe struct {
+				Kind string `json:"kind"`
+			}
+			if unmarshalErr := sigsyaml.Unmarshal(raw, &metaProbe); unmarshalErr != nil {
+				continue
+			}
+			switch metaProbe.Kind {
+			case "ModelProfile":
+				if mp, loadErr := LoadModelProfile(fullPath); loadErr == nil && mp.Name != "" {
+					models[mp.Name] = mp
+				}
+			case "ToolProfile":
+				if tp, loadErr := LoadToolProfile(fullPath); loadErr == nil && tp.Name != "" {
+					tools[tp.Name] = tp
+				}
+			}
+		}
+	}
+	return models, tools
+}
+
 // ResolveRelativePath resolves a path referenced inside a fixture file against
 // the fixture's parent directory first, falling back to the current working directory.
 func ResolveRelativePath(sourceFile, target string) string {

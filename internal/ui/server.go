@@ -57,8 +57,30 @@ type PolicyView struct {
 	Name              string                                `json:"name"`
 	Namespace         string                                `json:"namespace"`
 	CreationTimestamp metav1.Time                           `json:"creationTimestamp"`
+	EffectiveModel    *faberv1alpha1.ResolvedModel          `json:"effectiveModel,omitempty"`
+	EffectiveLimits   *faberv1alpha1.RunLimits              `json:"effectiveLimits,omitempty"`
+	EffectiveTools    *faberv1alpha1.ResolvedTools          `json:"effectiveTools,omitempty"`
+	EffectiveRoutes   []faberv1alpha1.RouteRule             `json:"effectiveRoutes,omitempty"`
 	Spec              faberv1alpha1.MaintenancePolicySpec   `json:"spec"`
 	Status            faberv1alpha1.MaintenancePolicyStatus `json:"status"`
+}
+
+// ModelProfileView is the read-only API representation of a ModelProfile CR.
+type ModelProfileView struct {
+	Name              string                           `json:"name"`
+	Namespace         string                           `json:"namespace"`
+	CreationTimestamp metav1.Time                      `json:"creationTimestamp"`
+	Spec              faberv1alpha1.ModelProfileSpec   `json:"spec"`
+	Status            faberv1alpha1.ModelProfileStatus `json:"status"`
+}
+
+// ToolProfileView is the read-only API representation of a ToolProfile CR.
+type ToolProfileView struct {
+	Name              string                          `json:"name"`
+	Namespace         string                          `json:"namespace"`
+	CreationTimestamp metav1.Time                     `json:"creationTimestamp"`
+	Spec              faberv1alpha1.ToolProfileSpec   `json:"spec"`
+	Status            faberv1alpha1.ToolProfileStatus `json:"status"`
 }
 
 // RepositoryView is the read-only API representation of a GitOpsRepository CR.
@@ -225,6 +247,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
 	s.mux.HandleFunc("POST /api/v1/policies/{name}/runs", s.handleTriggerPolicyRun)
 	s.mux.HandleFunc("GET /api/v1/repositories", s.handleListRepositories)
+	s.mux.HandleFunc("GET /api/v1/modelprofiles", s.handleListModelProfiles)
+	s.mux.HandleFunc("GET /api/v1/toolprofiles", s.handleListToolProfiles)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEventsSSE)
 	s.mux.HandleFunc("/api/", s.handleAPINotFound)
 
@@ -698,15 +722,164 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Best-effort index of repositories and profiles to enrich policies with resolved values.
+	reposByKey := make(map[string]*faberv1alpha1.GitOpsRepository)
+	var repoList faberv1alpha1.GitOpsRepositoryList
+	if err := s.k8sReader.List(r.Context(), &repoList, opts...); err == nil {
+		for i := range repoList.Items {
+			repo := &repoList.Items[i]
+			reposByKey[repo.Namespace+"/"+repo.Name] = repo
+		}
+	}
+	modelProfilesByKey := make(map[string]*faberv1alpha1.ModelProfile)
+	var mpList faberv1alpha1.ModelProfileList
+	if err := s.k8sReader.List(r.Context(), &mpList, opts...); err == nil {
+		for i := range mpList.Items {
+			mp := &mpList.Items[i]
+			modelProfilesByKey[mp.Namespace+"/"+mp.Name] = mp
+		}
+	}
+	toolProfilesByKey := make(map[string]*faberv1alpha1.ToolProfile)
+	var tpList faberv1alpha1.ToolProfileList
+	if err := s.k8sReader.List(r.Context(), &tpList, opts...); err == nil {
+		for i := range tpList.Items {
+			tp := &tpList.Items[i]
+			toolProfilesByKey[tp.Namespace+"/"+tp.Name] = tp
+		}
+	}
+
 	items := make([]PolicyView, 0, len(list.Items))
 	for i := range list.Items {
 		p := list.Items[i]
-		items = append(items, PolicyView{
+		view := PolicyView{
 			Name:              p.Name,
 			Namespace:         p.Namespace,
 			CreationTimestamp: p.CreationTimestamp,
 			Spec:              p.Spec,
 			Status:            p.Status,
+		}
+		repo := reposByKey[p.Namespace+"/"+strings.TrimSpace(p.Spec.RepositoryRef.Name)]
+		var mp *faberv1alpha1.ModelProfile
+		if mpName := faberv1alpha1.EffectiveModelProfileName(repo, &p); mpName != "" {
+			mp = modelProfilesByKey[p.Namespace+"/"+mpName]
+		}
+		if resolvedModel, err := faberv1alpha1.ResolveModel(&p, mp); err == nil {
+			view.EffectiveModel = &resolvedModel
+		}
+		resolvedLimits := faberv1alpha1.ResolveLimits(&p, mp)
+		view.EffectiveLimits = &resolvedLimits
+
+		tpNames := faberv1alpha1.EffectiveToolProfileNames(repo, &p)
+		tps := make([]*faberv1alpha1.ToolProfile, 0, len(tpNames))
+		allTPFound := true
+		for _, tpName := range tpNames {
+			tp, ok := toolProfilesByKey[p.Namespace+"/"+tpName]
+			if !ok {
+				allTPFound = false
+				break
+			}
+			tps = append(tps, tp)
+		}
+		if allTPFound {
+			if resolvedTools, err := faberv1alpha1.ResolveTools(tps, p.Spec.Tools); err == nil {
+				view.EffectiveTools = &resolvedTools
+			}
+		}
+		_, effectiveRoutes := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(&p)
+		view.EffectiveRoutes = effectiveRoutes
+
+		items = append(items, view)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Namespace != items[j].Namespace {
+			return items[i].Namespace < items[j].Namespace
+		}
+		return items[i].Name < items[j].Name
+	})
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"count": len(items),
+	})
+}
+
+func (s *Server) handleListModelProfiles(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "modelprofiles", ns, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	if s.k8sReader == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		return
+	}
+	var opts []client.ListOption
+	if ns != "" {
+		opts = append(opts, client.InNamespace(ns))
+	}
+
+	var list faberv1alpha1.ModelProfileList
+	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
+		s.logger.Error("list ModelProfiles failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list model profiles"})
+		return
+	}
+
+	items := make([]ModelProfileView, 0, len(list.Items))
+	for i := range list.Items {
+		mp := list.Items[i]
+		items = append(items, ModelProfileView{
+			Name:              mp.Name,
+			Namespace:         mp.Namespace,
+			CreationTimestamp: mp.CreationTimestamp,
+			Spec:              mp.Spec,
+			Status:            mp.Status,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Namespace != items[j].Namespace {
+			return items[i].Namespace < items[j].Namespace
+		}
+		return items[i].Name < items[j].Name
+	})
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"count": len(items),
+	})
+}
+
+func (s *Server) handleListToolProfiles(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "toolprofiles", ns, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	if s.k8sReader == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		return
+	}
+	var opts []client.ListOption
+	if ns != "" {
+		opts = append(opts, client.InNamespace(ns))
+	}
+
+	var list faberv1alpha1.ToolProfileList
+	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
+		s.logger.Error("list ToolProfiles failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list tool profiles"})
+		return
+	}
+
+	items := make([]ToolProfileView, 0, len(list.Items))
+	for i := range list.Items {
+		tp := list.Items[i]
+		items = append(items, ToolProfileView{
+			Name:              tp.Name,
+			Namespace:         tp.Namespace,
+			CreationTimestamp: tp.CreationTimestamp,
+			Spec:              tp.Spec,
+			Status:            tp.Status,
 		})
 	}
 	sort.Slice(items, func(i, j int) bool {

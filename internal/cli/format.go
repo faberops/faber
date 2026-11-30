@@ -412,12 +412,18 @@ func formatPoliciesList(w io.Writer, policies []PolicyView) error {
 		if p.Spec.Tools.Sandbox != nil && p.Spec.Tools.Sandbox.Enabled {
 			tier = 1
 		}
+		modelName := p.Spec.Model.Primary
+		if p.EffectiveModel != nil && p.EffectiveModel.Primary != "" {
+			modelName = p.EffectiveModel.Primary
+		} else if p.Status.EffectiveModel != "" {
+			modelName = p.Status.EffectiveModel
+		}
 		err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%t\t%d\t%t\n",
 			p.Namespace,
 			p.Name,
 			emptyDash(p.Spec.RepositoryRef.Name),
 			tier,
-			emptyDash(p.Spec.Model.Primary),
+			emptyDash(modelName),
 			p.Spec.Suspended,
 			p.Status.ActiveRuns,
 			p.Status.Ready,

@@ -207,18 +207,60 @@ export interface PolicyView {
   name: string;
   namespace: string;
   creationTimestamp: string;
+  effectiveModel?: {
+    profileName?: string;
+    primary: string;
+    fallback?: string;
+    verifier?: string;
+    reasoningEffort?: string;
+    maxOutputTokens?: number;
+  };
+  effectiveLimits?: {
+    maxSteps?: number;
+    maxInputTokens?: number;
+    maxOutputTokens?: number;
+    maxCostUsd?: string;
+    timeout?: string;
+    toolOutputBytes?: number;
+  };
+  effectiveTools?: {
+    profileNames?: string[];
+    mcp?: Array<{
+      name: string;
+      url: string;
+      allowTools?: string[];
+    }>;
+    kubernetes?: Array<{
+      apiGroups: string[];
+      resources: string[];
+      namespaces?: string[];
+      verbs?: string[];
+    }>;
+  };
+  effectiveRoutes?: Array<{
+    name: string;
+    when: string;
+    action: string;
+    target?: string;
+    maxDepth?: number;
+    draft?: boolean;
+    labels?: string[];
+    requireApproval?: boolean;
+  }>;
   spec: {
     suspended?: boolean;
     repositoryRef: { name: string };
-    model: {
-      endpointRef: {
+    model?: {
+      profileRef?: { name: string };
+      endpointRef?: {
         baseUrl: string;
         protocol?: string;
         apiKeySecretRef: SecretKeyRef;
       };
-      primary: string;
+      primary?: string;
       fallback?: string;
       verifier?: string;
+      disableVerifier?: boolean;
       reasoningEffort?: string;
       maxOutputTokens?: number;
     };
@@ -263,6 +305,7 @@ export interface PolicyView {
     };
     systemPrompt: string;
     tools?: {
+      profileRefs?: Array<{ name: string }>;
       mcp?: Array<{
         name: string;
         url: string;
@@ -316,6 +359,9 @@ export interface PolicyView {
     ready?: boolean;
     lastRunTime?: string;
     activeRuns?: number;
+    effectiveModel?: string;
+    effectiveVerifier?: string;
+    modelProfile?: string;
   };
 }
 

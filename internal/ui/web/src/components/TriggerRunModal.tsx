@@ -393,18 +393,29 @@ export function TriggerRunModal({
                 </label>
               </div>
 
-              {selectedPolicy && (
-                <div className="meta meta-pairs mono">
-                  <span>repo {selectedPolicy.spec.repositoryRef.name}</span>
-                  <span>model {selectedPolicy.spec.model.primary}</span>
-                  {selectedPolicy.spec.model.verifier && (
-                    <span>verifier {selectedPolicy.spec.model.verifier}</span>
-                  )}
-                  {selectedPolicy.spec.suspended && (
-                    <span className="text-waiting">auto-triggers paused, manual run allowed</span>
-                  )}
-                </div>
-              )}
+              {selectedPolicy && (() => {
+                const effModel =
+                  selectedPolicy.effectiveModel?.primary ??
+                  selectedPolicy.status.effectiveModel ??
+                  selectedPolicy.spec.model?.primary ??
+                  'unset';
+                const effVerifier =
+                  selectedPolicy.effectiveModel?.verifier ??
+                  selectedPolicy.status.effectiveVerifier ??
+                  (selectedPolicy.spec.model?.disableVerifier
+                    ? undefined
+                    : selectedPolicy.spec.model?.verifier);
+                return (
+                  <div className="meta meta-pairs mono">
+                    <span>repo {selectedPolicy.spec.repositoryRef.name}</span>
+                    <span>model {effModel}</span>
+                    {effVerifier && <span>verifier {effVerifier}</span>}
+                    {selectedPolicy.spec.suspended && (
+                      <span className="text-waiting">auto-triggers paused, manual run allowed</span>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="stack-xs">
                 <span className="form-label">Execution mode</span>

@@ -57,7 +57,7 @@ func samplePolicyWithSchemas(namespace, name string) *faberv1alpha1.MaintenanceP
 			Model: faberv1alpha1.ModelConfig{
 				Primary:  "opencode-go/deepseek-v4.1-flash",
 				Verifier: "minimax/MiniMax-M3.1-Flash",
-				EndpointRef: faberv1alpha1.ModelEndpointConfig{
+				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
 					BaseURL: "http://litellm.ai.svc.cluster.local:4000/v1",
 					APIKeySecretRef: faberv1alpha1.SecretKeyRef{
 						Name: "faber-litellm",

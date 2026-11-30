@@ -103,6 +103,6 @@ assertions:
     targetPath: kubernetes/apps/observability/silence-operator/silences/silences.yaml
   expectDiffAllowed: true
   expectedRoutes:
-    - open-hygiene-pr
+    - default-open-pr
   maxSteps: 5
   maxCostUsd: 0.05

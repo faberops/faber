@@ -123,15 +123,17 @@ type CaseAssertions struct {
 
 // RunOptions controls policy/repository overrides and optional live LLM benchmarking.
 type RunOptions struct {
-	Policy       *faberv1alpha1.MaintenancePolicy
-	Repository   *faberv1alpha1.GitOpsRepository
-	Model        string
-	LiveEndpoint string
-	Protocol     llm.Protocol
-	APIKey       string
-	LLMClient    llm.Client
-	Pricing      *llm.PriceTable
-	Now          func() time.Time
+	Policy        *faberv1alpha1.MaintenancePolicy
+	Repository    *faberv1alpha1.GitOpsRepository
+	ModelProfiles []*faberv1alpha1.ModelProfile
+	ToolProfiles  []*faberv1alpha1.ToolProfile
+	Model         string
+	LiveEndpoint  string
+	Protocol      llm.Protocol
+	APIKey        string
+	LLMClient     llm.Client
+	Pricing       *llm.PriceTable
+	Now           func() time.Time
 }
 
 // AssertionResult records one evaluated assertion check.
