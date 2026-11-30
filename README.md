@@ -44,7 +44,7 @@ Run read-only cluster audits on any Kubernetes cluster with zero Git forge setup
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.3.0 \
+  --version 1.3.1 \
   --namespace faber \
   --create-namespace
 ```
@@ -97,7 +97,7 @@ Upgrade to sandboxed manifest edits and Pull/Merge Requests when you are ready. 
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.3.0 \
+  --version 1.3.1 \
   --namespace faber \
   --set agentSandbox.enabled=true \
   --set sandbox.enabled=true
@@ -145,7 +145,7 @@ For multi-replica PostgreSQL HA with Argo CD read-only RBAC and OIDC authenticat
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.3.0 \
+  --version 1.3.1 \
   --namespace faber \
   --set replicaCount=2 \
   --set store.driver=postgres \
