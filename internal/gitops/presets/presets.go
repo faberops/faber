@@ -2,6 +2,8 @@ package presets
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -9,6 +11,8 @@ import (
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	sigsyaml "sigs.k8s.io/yaml"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
@@ -552,6 +556,199 @@ func Catalog(namespace, repo string) []CatalogEntry {
 	return out
 }
 
+// ExpandTemplate returns a deep copy of tmpl with spec.preset defaults merged
+// beneath any explicitly configured fields on tmpl.Spec. When spec.preset is
+// empty, a deep copy of tmpl is returned unchanged.
+func ExpandTemplate(tmpl *faberv1alpha1.PolicyTemplate) (*faberv1alpha1.PolicyTemplate, error) {
+	if tmpl == nil {
+		return nil, nil
+	}
+	cp := tmpl.DeepCopy()
+	expandedSpec, err := ExpandTemplateSpec(cp.Spec)
+	if err != nil {
+		return nil, err
+	}
+	cp.Spec = expandedSpec
+	return cp, nil
+}
+
+// ExpandTemplateSpec merges the compiled-in defaults for spec.Preset beneath any
+// field explicitly set on spec. Expanding an already-expanded template spec is
+// idempotent.
+func ExpandTemplateSpec(spec faberv1alpha1.PolicyTemplateSpec) (faberv1alpha1.PolicyTemplateSpec, error) {
+	presetName := faberv1alpha1.PolicyPreset(strings.ToLower(strings.TrimSpace(string(spec.Preset))))
+	if presetName == "" {
+		return *spec.DeepCopy(), nil
+	}
+
+	preset, ok := Get(presetName)
+	if !ok {
+		return faberv1alpha1.PolicyTemplateSpec{}, fmt.Errorf("unknown policy preset %q", spec.Preset)
+	}
+
+	base := *preset.DefaultSpec.DeepCopy()
+	out := faberv1alpha1.PolicyTemplateSpec{
+		Description:   spec.Description,
+		Preset:        preset.Name,
+		Model:         base.Model,
+		Triggers:      base.Triggers,
+		Policy:        base.Policy,
+		Limits:        base.Limits,
+		SystemPrompt:  base.SystemPrompt,
+		Tools:         base.Tools,
+		DiffPolicy:    base.DiffPolicy,
+		InputSchema:   base.InputSchema,
+		OutputSchema:  base.OutputSchema,
+		Routes:        base.Routes,
+		Notifications: base.Notifications,
+	}
+
+	mergeModelConfig(&out.Model, spec.Model)
+	if len(spec.Triggers) > 0 {
+		out.Triggers = make([]faberv1alpha1.TriggerSpec, len(spec.Triggers))
+		for i := range spec.Triggers {
+			out.Triggers[i] = *spec.Triggers[i].DeepCopy()
+		}
+	}
+	if strings.TrimSpace(spec.SystemPrompt) != "" {
+		out.SystemPrompt = spec.SystemPrompt
+	}
+	mergeExecutionPolicy(&out.Policy, spec.Policy)
+	mergeRunLimits(&out.Limits, spec.Limits)
+	mergeToolsConfig(&out.Tools, spec.Tools)
+	mergeDiffPolicy(&out.DiffPolicy, spec.DiffPolicy)
+	if spec.InputSchema != nil && len(bytes.TrimSpace(spec.InputSchema.Raw)) > 0 {
+		out.InputSchema = spec.InputSchema.DeepCopy()
+	}
+	if spec.OutputSchema != nil && len(bytes.TrimSpace(spec.OutputSchema.Raw)) > 0 {
+		out.OutputSchema = spec.OutputSchema.DeepCopy()
+	}
+	if len(spec.Routes) > 0 {
+		out.Routes = make([]faberv1alpha1.RouteRule, len(spec.Routes))
+		for i := range spec.Routes {
+			out.Routes[i] = *spec.Routes[i].DeepCopy()
+		}
+	}
+	if len(spec.NotificationProfileRefs) > 0 {
+		out.NotificationProfileRefs = make([]faberv1alpha1.LocalObjectRef, len(spec.NotificationProfileRefs))
+		copy(out.NotificationProfileRefs, spec.NotificationProfileRefs)
+	}
+	if len(spec.Notifications) > 0 {
+		out.Notifications = mergeNotificationTargets(out.Notifications, spec.Notifications)
+	}
+
+	return out, nil
+}
+
+// ExpandPolicyWithTemplate returns a deep copy of policy with tmpl defaults
+// (including any compiled-in preset on tmpl) merged beneath any explicitly
+// configured fields on policy.Spec. When policy sets neither preset nor
+// templateRef, a deep copy of policy is returned unchanged.
+func ExpandPolicyWithTemplate(policy *faberv1alpha1.MaintenancePolicy, tmpl *faberv1alpha1.PolicyTemplate) (*faberv1alpha1.MaintenancePolicy, error) {
+	if policy == nil {
+		return nil, nil
+	}
+	hasPreset := strings.TrimSpace(string(policy.Spec.Preset)) != ""
+	hasTemplateRef := policy.Spec.TemplateRef != nil && strings.TrimSpace(policy.Spec.TemplateRef.Name) != ""
+	if hasPreset && hasTemplateRef {
+		return nil, errors.New("preset and templateRef cannot both be set on the same MaintenancePolicy")
+	}
+	if !hasTemplateRef {
+		return ExpandPolicy(policy)
+	}
+	if tmpl == nil {
+		return nil, fmt.Errorf("referenced PolicyTemplate %q is required", strings.TrimSpace(policy.Spec.TemplateRef.Name))
+	}
+
+	expandedTmpl, err := ExpandTemplate(tmpl)
+	if err != nil {
+		return nil, fmt.Errorf("expand PolicyTemplate %q: %w", tmpl.Name, err)
+	}
+
+	out := faberv1alpha1.MaintenancePolicySpec{
+		TemplateRef:   policy.Spec.TemplateRef.DeepCopy(),
+		Suspended:     policy.Spec.Suspended,
+		RepositoryRef: policy.Spec.RepositoryRef,
+		Model:         *expandedTmpl.Spec.Model.DeepCopy(),
+		Policy:        *expandedTmpl.Spec.Policy.DeepCopy(),
+		Limits:        *expandedTmpl.Spec.Limits.DeepCopy(),
+		SystemPrompt:  expandedTmpl.Spec.SystemPrompt,
+		Tools:         *expandedTmpl.Spec.Tools.DeepCopy(),
+	}
+	if len(expandedTmpl.Spec.Triggers) > 0 {
+		out.Triggers = make([]faberv1alpha1.TriggerSpec, len(expandedTmpl.Spec.Triggers))
+		for i := range expandedTmpl.Spec.Triggers {
+			out.Triggers[i] = *expandedTmpl.Spec.Triggers[i].DeepCopy()
+		}
+	}
+	if expandedTmpl.Spec.DiffPolicy != nil {
+		out.DiffPolicy = expandedTmpl.Spec.DiffPolicy.DeepCopy()
+	}
+	if expandedTmpl.Spec.InputSchema != nil {
+		out.InputSchema = expandedTmpl.Spec.InputSchema.DeepCopy()
+	}
+	if expandedTmpl.Spec.OutputSchema != nil {
+		out.OutputSchema = expandedTmpl.Spec.OutputSchema.DeepCopy()
+	}
+	if len(expandedTmpl.Spec.Routes) > 0 {
+		out.Routes = make([]faberv1alpha1.RouteRule, len(expandedTmpl.Spec.Routes))
+		for i := range expandedTmpl.Spec.Routes {
+			out.Routes[i] = *expandedTmpl.Spec.Routes[i].DeepCopy()
+		}
+	}
+	if len(expandedTmpl.Spec.Notifications) > 0 {
+		out.Notifications = make([]faberv1alpha1.NotificationTarget, len(expandedTmpl.Spec.Notifications))
+		for i := range expandedTmpl.Spec.Notifications {
+			out.Notifications[i] = *expandedTmpl.Spec.Notifications[i].DeepCopy()
+		}
+	}
+
+	mergePolicySpecOverrides(&out, policy.Spec)
+
+	cp := policy.DeepCopy()
+	cp.Spec = out
+	return cp, nil
+}
+
+// ResolvePolicy loads any referenced PolicyTemplate from reader and expands
+// compiled-in preset -> PolicyTemplate -> MaintenancePolicy. Returns the
+// expanded policy and the expanded PolicyTemplate (nil when templateRef is unset).
+func ResolvePolicy(
+	ctx context.Context,
+	reader client.Reader,
+	policy *faberv1alpha1.MaintenancePolicy,
+) (*faberv1alpha1.MaintenancePolicy, *faberv1alpha1.PolicyTemplate, error) {
+	if policy == nil {
+		return nil, nil, nil
+	}
+	hasPreset := strings.TrimSpace(string(policy.Spec.Preset)) != ""
+	hasTemplateRef := policy.Spec.TemplateRef != nil && strings.TrimSpace(policy.Spec.TemplateRef.Name) != ""
+	if hasPreset && hasTemplateRef {
+		return nil, nil, errors.New("preset and templateRef cannot both be set on the same MaintenancePolicy")
+	}
+	if !hasTemplateRef {
+		expanded, err := ExpandPolicy(policy)
+		return expanded, nil, err
+	}
+	tmplName := strings.TrimSpace(policy.Spec.TemplateRef.Name)
+	if reader == nil {
+		return nil, nil, fmt.Errorf("referenced PolicyTemplate %s/%s cannot be loaded without a Kubernetes reader", policy.Namespace, tmplName)
+	}
+	var tmpl faberv1alpha1.PolicyTemplate
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: tmplName}, &tmpl); err != nil {
+		return nil, nil, fmt.Errorf("referenced PolicyTemplate %s/%s: %w", policy.Namespace, tmplName, err)
+	}
+	expandedTmpl, err := ExpandTemplate(&tmpl)
+	if err != nil {
+		return nil, nil, fmt.Errorf("expand PolicyTemplate %s/%s: %w", policy.Namespace, tmplName, err)
+	}
+	expandedPolicy, err := ExpandPolicyWithTemplate(policy, expandedTmpl)
+	if err != nil {
+		return nil, nil, err
+	}
+	return expandedPolicy, expandedTmpl, nil
+}
+
 // ExpandPolicy returns a deep copy of policy with spec.preset defaults merged
 // beneath any explicitly configured fields on policy.Spec. When spec.preset is
 // empty, a deep copy of policy is returned unchanged.
@@ -577,6 +774,9 @@ func ExpandPolicySpec(spec faberv1alpha1.MaintenancePolicySpec) (faberv1alpha1.M
 	if presetName == "" {
 		return *spec.DeepCopy(), nil
 	}
+	if spec.TemplateRef != nil && strings.TrimSpace(spec.TemplateRef.Name) != "" {
+		return faberv1alpha1.MaintenancePolicySpec{}, errors.New("preset and templateRef cannot both be set on the same MaintenancePolicy")
+	}
 
 	preset, ok := Get(presetName)
 	if !ok {
@@ -587,47 +787,74 @@ func ExpandPolicySpec(spec faberv1alpha1.MaintenancePolicySpec) (faberv1alpha1.M
 	out.Preset = preset.Name
 	out.Suspended = spec.Suspended
 	out.RepositoryRef = spec.RepositoryRef
-	if spec.InputSchema != nil {
-		out.InputSchema = spec.InputSchema.DeepCopy()
-	}
-
-	mergeModelConfig(&out.Model, spec.Model)
-
-	if len(spec.Triggers) > 0 {
-		out.Triggers = make([]faberv1alpha1.TriggerSpec, len(spec.Triggers))
-		for i := range spec.Triggers {
-			out.Triggers[i] = *spec.Triggers[i].DeepCopy()
-		}
-	}
-
-	if strings.TrimSpace(spec.SystemPrompt) != "" {
-		out.SystemPrompt = spec.SystemPrompt
-	}
-
-	mergeExecutionPolicy(&out.Policy, spec.Policy)
-	mergeRunLimits(&out.Limits, spec.Limits)
-	mergeToolsConfig(&out.Tools, spec.Tools)
-	mergeDiffPolicy(&out.DiffPolicy, spec.DiffPolicy)
-
-	if spec.OutputSchema != nil && len(bytes.TrimSpace(spec.OutputSchema.Raw)) > 0 {
-		out.OutputSchema = spec.OutputSchema.DeepCopy()
-	}
-
-	if len(spec.Routes) > 0 {
-		out.Routes = make([]faberv1alpha1.RouteRule, len(spec.Routes))
-		for i := range spec.Routes {
-			out.Routes[i] = *spec.Routes[i].DeepCopy()
-		}
-	}
-
-	if len(spec.Notifications) > 0 {
-		out.Notifications = make([]faberv1alpha1.NotificationTarget, len(spec.Notifications))
-		for i := range spec.Notifications {
-			out.Notifications[i] = *spec.Notifications[i].DeepCopy()
-		}
-	}
-
+	mergePolicySpecOverrides(&out, spec)
 	return out, nil
+}
+
+func mergePolicySpecOverrides(dst *faberv1alpha1.MaintenancePolicySpec, ov faberv1alpha1.MaintenancePolicySpec) {
+	if ov.InputSchema != nil && len(bytes.TrimSpace(ov.InputSchema.Raw)) > 0 {
+		dst.InputSchema = ov.InputSchema.DeepCopy()
+	}
+
+	mergeModelConfig(&dst.Model, ov.Model)
+
+	if len(ov.Triggers) > 0 {
+		dst.Triggers = make([]faberv1alpha1.TriggerSpec, len(ov.Triggers))
+		for i := range ov.Triggers {
+			dst.Triggers[i] = *ov.Triggers[i].DeepCopy()
+		}
+	}
+
+	if strings.TrimSpace(ov.SystemPrompt) != "" {
+		dst.SystemPrompt = ov.SystemPrompt
+	}
+
+	mergeExecutionPolicy(&dst.Policy, ov.Policy)
+	mergeRunLimits(&dst.Limits, ov.Limits)
+	mergeToolsConfig(&dst.Tools, ov.Tools)
+	mergeDiffPolicy(&dst.DiffPolicy, ov.DiffPolicy)
+
+	if ov.OutputSchema != nil && len(bytes.TrimSpace(ov.OutputSchema.Raw)) > 0 {
+		dst.OutputSchema = ov.OutputSchema.DeepCopy()
+	}
+
+	if len(ov.Routes) > 0 {
+		dst.Routes = make([]faberv1alpha1.RouteRule, len(ov.Routes))
+		for i := range ov.Routes {
+			dst.Routes[i] = *ov.Routes[i].DeepCopy()
+		}
+	}
+
+	if len(ov.NotificationProfileRefs) > 0 {
+		dst.NotificationProfileRefs = make([]faberv1alpha1.LocalObjectRef, len(ov.NotificationProfileRefs))
+		copy(dst.NotificationProfileRefs, ov.NotificationProfileRefs)
+	}
+
+	if len(ov.Notifications) > 0 {
+		dst.Notifications = mergeNotificationTargets(dst.Notifications, ov.Notifications)
+	}
+}
+
+func mergeNotificationTargets(base, override []faberv1alpha1.NotificationTarget) []faberv1alpha1.NotificationTarget {
+	out := make([]faberv1alpha1.NotificationTarget, 0, len(base)+len(override))
+	byName := make(map[string]int, len(base)+len(override))
+	appendList := func(items []faberv1alpha1.NotificationTarget) {
+		for i := range items {
+			cp := *items[i].DeepCopy()
+			key := strings.TrimSpace(cp.Name)
+			if key != "" {
+				if idx, ok := byName[key]; ok {
+					out[idx] = cp
+					continue
+				}
+				byName[key] = len(out)
+			}
+			out = append(out, cp)
+		}
+	}
+	appendList(base)
+	appendList(override)
+	return out
 }
 
 func mergeModelConfig(dst *faberv1alpha1.ModelConfig, ov faberv1alpha1.ModelConfig) {

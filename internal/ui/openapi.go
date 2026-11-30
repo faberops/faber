@@ -25,7 +25,14 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 		if err := s.k8sReader.List(r.Context(), &list); err != nil {
 			s.logger.Warn("list MaintenancePolicies for openapi.json failed", slog.Any("error", err))
 		} else {
-			policies = list.Items
+			policies = make([]faberv1alpha1.MaintenancePolicy, 0, len(list.Items))
+			for i := range list.Items {
+				pol := list.Items[i]
+				if expanded, _, err := presets.ResolvePolicy(r.Context(), s.k8sReader, &pol); err == nil && expanded != nil {
+					pol = *expanded
+				}
+				policies = append(policies, pol)
+			}
 		}
 	}
 
@@ -303,6 +310,30 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
 				"responses": map[string]any{
 					"200": jsonResponse("ToolProfile list", map[string]any{"$ref": "#/components/schemas/ToolProfileListResponse"}),
+					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/notificationprofiles": map[string]any{
+			"get": map[string]any{
+				"operationId": "listNotificationProfiles",
+				"summary":     "List NotificationProfile resources",
+				"tags":        []string{"Profiles"},
+				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
+				"responses": map[string]any{
+					"200": jsonResponse("NotificationProfile list", map[string]any{"$ref": "#/components/schemas/NotificationProfileListResponse"}),
+					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/policytemplates": map[string]any{
+			"get": map[string]any{
+				"operationId": "listPolicyTemplates",
+				"summary":     "List PolicyTemplate resources",
+				"tags":        []string{"Policies", "Templates"},
+				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
+				"responses": map[string]any{
+					"200": jsonResponse("PolicyTemplate list", map[string]any{"$ref": "#/components/schemas/PolicyTemplateListResponse"}),
 					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 				},
 			},
@@ -585,6 +616,57 @@ func openAPIComponentSchemas() map[string]any {
 				"count": map[string]any{"type": "integer"},
 			},
 			"required": []string{"items", "count"},
+		},
+		"NotificationProfileView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":              map[string]any{"type": "string"},
+				"namespace":         map[string]any{"type": "string"},
+				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
+				"spec":              map[string]any{"type": "object"},
+				"status":            map[string]any{"type": "object"},
+			},
+			"required": []string{"name", "namespace", "spec", "status"},
+		},
+		"NotificationProfileListResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/NotificationProfileView"}},
+				"count": map[string]any{"type": "integer"},
+			},
+			"required": []string{"items", "count"},
+		},
+		"PolicyTemplateView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":              map[string]any{"type": "string"},
+				"namespace":         map[string]any{"type": "string"},
+				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
+				"spec":              map[string]any{"type": "object"},
+				"status":            map[string]any{"type": "object"},
+			},
+			"required": []string{"name", "namespace", "spec", "status"},
+		},
+		"PolicyTemplateListResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PolicyTemplateView"}},
+				"count": map[string]any{"type": "integer"},
+			},
+			"required": []string{"items", "count"},
+		},
+		"EffectiveNotificationView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":         map[string]any{"type": "string"},
+				"type":         map[string]any{"type": "string", "enum": []string{"webhook", "matrix", "slack", "discord", "apprise"}},
+				"url":          map[string]any{"type": "string"},
+				"roomId":       map[string]any{"type": "string"},
+				"authMode":     map[string]any{"type": "string", "enum": []string{"hmac", "bearer"}},
+				"hasSecretRef": map[string]any{"type": "boolean"},
+				"events":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+			"required": []string{"name", "type"},
 		},
 		"PresetRBACRule": map[string]any{
 			"type": "object",

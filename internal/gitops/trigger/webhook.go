@@ -136,6 +136,26 @@ func (h *WebhookHandler) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) {
 	if expanded, err := presets.ExpandPolicy(policy); err == nil {
 		policy = expanded
 	}
+	h.syncExpandedPolicy(policy)
+}
+
+// SyncPolicyContext resolves any referenced PolicyTemplate using ctx before
+// updating the registered webhook routes for policy.
+func (h *WebhookHandler) SyncPolicyContext(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) {
+	if policy == nil {
+		return
+	}
+	if h.k8sClient != nil && policy.Spec.TemplateRef != nil {
+		if expanded, _, err := presets.ResolvePolicy(ctx, h.k8sClient, policy); err == nil && expanded != nil {
+			policy = expanded
+		}
+	} else if expanded, err := presets.ExpandPolicy(policy); err == nil {
+		policy = expanded
+	}
+	h.syncExpandedPolicy(policy)
+}
+
+func (h *WebhookHandler) syncExpandedPolicy(policy *faberv1alpha1.MaintenancePolicy) {
 	key := policy.Namespace + "/" + policy.Name
 
 	h.mu.Lock()
@@ -210,7 +230,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "policy not found"})
 		return
 	}
-	expanded, err := presets.ExpandPolicy(&rawPolicy)
+	expanded, _, err := presets.ResolvePolicy(r.Context(), h.k8sClient, &rawPolicy)
 	if err != nil {
 		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
@@ -709,10 +729,10 @@ func (s *WebhookRouteSyncer) Start(ctx context.Context) error {
 		}
 		_, err = inf.AddEventHandler(clientcache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj any) {
-				s.applyPolicyObj(obj)
+				s.applyPolicyObj(ctx, obj)
 			},
 			UpdateFunc: func(_, newObj any) {
-				s.applyPolicyObj(newObj)
+				s.applyPolicyObj(ctx, newObj)
 			},
 			DeleteFunc: func(obj any) {
 				s.removePolicyObj(obj)
@@ -760,13 +780,13 @@ func (s *WebhookRouteSyncer) SyncOnce(ctx context.Context) error {
 		if pol.Spec.Suspended {
 			s.Handler.RemovePolicy(pol.Namespace, pol.Name)
 		} else {
-			s.Handler.SyncPolicy(pol)
+			s.Handler.SyncPolicyContext(ctx, pol)
 		}
 	}
 	return nil
 }
 
-func (s *WebhookRouteSyncer) applyPolicyObj(obj any) {
+func (s *WebhookRouteSyncer) applyPolicyObj(ctx context.Context, obj any) {
 	pol := asMaintenancePolicy(obj)
 	if pol == nil {
 		return
@@ -775,7 +795,7 @@ func (s *WebhookRouteSyncer) applyPolicyObj(obj any) {
 		s.Handler.RemovePolicy(pol.Namespace, pol.Name)
 		return
 	}
-	s.Handler.SyncPolicy(pol)
+	s.Handler.SyncPolicyContext(ctx, pol)
 }
 
 func (s *WebhookRouteSyncer) removePolicyObj(obj any) {

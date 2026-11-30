@@ -190,6 +190,17 @@ func (r *GitOpsRepositoryReconciler) validateRepository(ctx context.Context, rep
 			return fmt.Errorf("defaultToolProfileRefs[%d] %s/%s: %w", i, repo.Namespace, tpName, err)
 		}
 	}
+
+	for i, npRef := range repo.Spec.DefaultNotificationProfileRefs {
+		npName := strings.TrimSpace(npRef.Name)
+		if npName == "" {
+			return fmt.Errorf("defaultNotificationProfileRefs[%d].name is required", i)
+		}
+		var np faberv1alpha1.NotificationProfile
+		if err := r.Get(ctx, types.NamespacedName{Namespace: repo.Namespace, Name: npName}, &np); err != nil {
+			return fmt.Errorf("defaultNotificationProfileRefs[%d] %s/%s: %w", i, repo.Namespace, npName, err)
+		}
+	}
 	return nil
 }
 
@@ -207,6 +218,7 @@ func (r *GitOpsRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&faberv1alpha1.GitOpsRepository{}).
 		Watches(&faberv1alpha1.ModelProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueueReposForModelProfile)).
 		Watches(&faberv1alpha1.ToolProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueueReposForToolProfile)).
+		Watches(&faberv1alpha1.NotificationProfile{}, handler.EnqueueRequestsFromMapFunc(r.enqueueReposForNotificationProfile)).
 		Complete(r)
 }
 
@@ -237,6 +249,25 @@ func (r *GitOpsRepositoryReconciler) enqueueReposForToolProfile(ctx context.Cont
 		repo := &list.Items[i]
 		for _, ref := range repo.Spec.DefaultToolProfileRefs {
 			if strings.TrimSpace(ref.Name) == tpName {
+				reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: repo.Namespace, Name: repo.Name}})
+				break
+			}
+		}
+	}
+	return reqs
+}
+
+func (r *GitOpsRepositoryReconciler) enqueueReposForNotificationProfile(ctx context.Context, obj client.Object) []reconcile.Request {
+	npName := obj.GetName()
+	var list faberv1alpha1.GitOpsRepositoryList
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		repo := &list.Items[i]
+		for _, ref := range repo.Spec.DefaultNotificationProfileRefs {
+			if strings.TrimSpace(ref.Name) == npName {
 				reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: repo.Namespace, Name: repo.Name}})
 				break
 			}

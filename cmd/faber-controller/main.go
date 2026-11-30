@@ -270,6 +270,25 @@ func run(args []string) error {
 		return fmt.Errorf("setup ToolProfile controller: %w", err)
 	}
 
+	if err := (&controller.NotificationProfileReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Logger: logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup NotificationProfile controller: %w", err)
+	}
+
+	if err := (&controller.PolicyTemplateReconciler{
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		RESTMapper:              mgr.GetRESTMapper(),
+		CEL:                     celEval,
+		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
+		Logger:                  logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup PolicyTemplate controller: %w", err)
+	}
+
 	if err := (&controller.GitOpsRepositoryReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),

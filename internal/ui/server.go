@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,18 +55,32 @@ type ServerConfig struct {
 	Logger         *slog.Logger
 }
 
+// EffectiveNotificationView is the safe, read-only API representation of a
+// resolved outbound notification target with secret references redacted and
+// no secret values exposed.
+type EffectiveNotificationView struct {
+	Name         string                               `json:"name"`
+	Type         faberv1alpha1.NotificationTargetType `json:"type"`
+	URL          string                               `json:"url,omitempty"`
+	RoomID       string                               `json:"roomId,omitempty"`
+	AuthMode     faberv1alpha1.WebhookAuthMode        `json:"authMode,omitempty"`
+	HasSecretRef bool                                 `json:"hasSecretRef,omitempty"`
+	Events       []faberv1alpha1.NotificationEvent    `json:"events,omitempty"`
+}
+
 // PolicyView is the read-only API representation of a MaintenancePolicy CR.
 type PolicyView struct {
-	Name              string                                `json:"name"`
-	Namespace         string                                `json:"namespace"`
-	CreationTimestamp metav1.Time                           `json:"creationTimestamp"`
-	EffectiveModel    *faberv1alpha1.ResolvedModel          `json:"effectiveModel,omitempty"`
-	EffectiveLimits   *faberv1alpha1.RunLimits              `json:"effectiveLimits,omitempty"`
-	EffectiveTools    *faberv1alpha1.ResolvedTools          `json:"effectiveTools,omitempty"`
-	EffectiveRoutes   []faberv1alpha1.RouteRule             `json:"effectiveRoutes,omitempty"`
-	EffectiveTriggers []faberv1alpha1.TriggerSpec           `json:"effectiveTriggers,omitempty"`
-	Spec              faberv1alpha1.MaintenancePolicySpec   `json:"spec"`
-	Status            faberv1alpha1.MaintenancePolicyStatus `json:"status"`
+	Name                   string                                `json:"name"`
+	Namespace              string                                `json:"namespace"`
+	CreationTimestamp      metav1.Time                           `json:"creationTimestamp"`
+	EffectiveModel         *faberv1alpha1.ResolvedModel          `json:"effectiveModel,omitempty"`
+	EffectiveLimits        *faberv1alpha1.RunLimits              `json:"effectiveLimits,omitempty"`
+	EffectiveTools         *faberv1alpha1.ResolvedTools          `json:"effectiveTools,omitempty"`
+	EffectiveRoutes        []faberv1alpha1.RouteRule             `json:"effectiveRoutes,omitempty"`
+	EffectiveTriggers      []faberv1alpha1.TriggerSpec           `json:"effectiveTriggers,omitempty"`
+	EffectiveNotifications []EffectiveNotificationView           `json:"effectiveNotifications,omitempty"`
+	Spec                   faberv1alpha1.MaintenancePolicySpec   `json:"spec"`
+	Status                 faberv1alpha1.MaintenancePolicyStatus `json:"status"`
 }
 
 // ModelProfileView is the read-only API representation of a ModelProfile CR.
@@ -84,6 +99,24 @@ type ToolProfileView struct {
 	CreationTimestamp metav1.Time                     `json:"creationTimestamp"`
 	Spec              faberv1alpha1.ToolProfileSpec   `json:"spec"`
 	Status            faberv1alpha1.ToolProfileStatus `json:"status"`
+}
+
+// NotificationProfileView is the read-only API representation of a NotificationProfile CR.
+type NotificationProfileView struct {
+	Name              string                                  `json:"name"`
+	Namespace         string                                  `json:"namespace"`
+	CreationTimestamp metav1.Time                             `json:"creationTimestamp"`
+	Spec              faberv1alpha1.NotificationProfileSpec   `json:"spec"`
+	Status            faberv1alpha1.NotificationProfileStatus `json:"status"`
+}
+
+// PolicyTemplateView is the read-only API representation of a PolicyTemplate CR.
+type PolicyTemplateView struct {
+	Name              string                             `json:"name"`
+	Namespace         string                             `json:"namespace"`
+	CreationTimestamp metav1.Time                        `json:"creationTimestamp"`
+	Spec              faberv1alpha1.PolicyTemplateSpec   `json:"spec"`
+	Status            faberv1alpha1.PolicyTemplateStatus `json:"status"`
 }
 
 // RepositoryView is the read-only API representation of a GitOpsRepository CR.
@@ -255,6 +288,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/repositories", s.handleListRepositories)
 	s.mux.HandleFunc("GET /api/v1/modelprofiles", s.handleListModelProfiles)
 	s.mux.HandleFunc("GET /api/v1/toolprofiles", s.handleListToolProfiles)
+	s.mux.HandleFunc("GET /api/v1/notificationprofiles", s.handleListNotificationProfiles)
+	s.mux.HandleFunc("GET /api/v1/policytemplates", s.handleListPolicyTemplates)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEventsSSE)
 	s.mux.HandleFunc("/api/", s.handleAPINotFound)
 
@@ -753,11 +788,41 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 			toolProfilesByKey[tp.Namespace+"/"+tp.Name] = tp
 		}
 	}
+	notificationProfilesByKey := make(map[string]*faberv1alpha1.NotificationProfile)
+	var npList faberv1alpha1.NotificationProfileList
+	if err := s.k8sReader.List(r.Context(), &npList, opts...); err == nil {
+		for i := range npList.Items {
+			np := &npList.Items[i]
+			notificationProfilesByKey[np.Namespace+"/"+np.Name] = np
+		}
+	}
+	policyTemplatesByKey := make(map[string]*faberv1alpha1.PolicyTemplate)
+	var tmplList faberv1alpha1.PolicyTemplateList
+	if err := s.k8sReader.List(r.Context(), &tmplList, opts...); err == nil {
+		for i := range tmplList.Items {
+			tmpl := &tmplList.Items[i]
+			policyTemplatesByKey[tmpl.Namespace+"/"+tmpl.Name] = tmpl
+		}
+	}
 
 	items := make([]PolicyView, 0, len(list.Items))
 	for i := range list.Items {
 		p := list.Items[i]
-		expanded, expErr := presets.ExpandPolicy(&p)
+		var (
+			expanded     *faberv1alpha1.MaintenancePolicy
+			expandedTmpl *faberv1alpha1.PolicyTemplate
+			expErr       error
+		)
+		if p.Spec.TemplateRef != nil && strings.TrimSpace(p.Spec.TemplateRef.Name) != "" {
+			if rawTmpl, ok := policyTemplatesByKey[p.Namespace+"/"+strings.TrimSpace(p.Spec.TemplateRef.Name)]; ok {
+				if et, err := presets.ExpandTemplate(rawTmpl); err == nil {
+					expandedTmpl = et
+					expanded, expErr = presets.ExpandPolicyWithTemplate(&p, expandedTmpl)
+				}
+			}
+		} else {
+			expanded, expErr = presets.ExpandPolicy(&p)
+		}
 		if expErr != nil || expanded == nil {
 			expanded = &p
 		}
@@ -802,6 +867,10 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 		view.EffectiveRoutes = effectiveRoutes
 		if len(expanded.Spec.Triggers) > 0 {
 			view.EffectiveTriggers = append([]faberv1alpha1.TriggerSpec(nil), expanded.Spec.Triggers...)
+		}
+
+		if effNotifs := resolveEffectiveNotificationViews(p.Namespace, repo, expandedTmpl, &p, notificationProfilesByKey); len(effNotifs) > 0 {
+			view.EffectiveNotifications = effNotifs
 		}
 
 		items = append(items, view)
@@ -923,6 +992,198 @@ func (s *Server) handleListToolProfiles(w http.ResponseWriter, r *http.Request) 
 		"items": items,
 		"count": len(items),
 	})
+}
+
+func (s *Server) handleListNotificationProfiles(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "notificationprofiles", ns, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	if s.k8sReader == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		return
+	}
+	var opts []client.ListOption
+	if ns != "" {
+		opts = append(opts, client.InNamespace(ns))
+	}
+
+	var list faberv1alpha1.NotificationProfileList
+	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
+		s.logger.Error("list NotificationProfiles failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list notification profiles"})
+		return
+	}
+
+	items := make([]NotificationProfileView, 0, len(list.Items))
+	for i := range list.Items {
+		np := list.Items[i]
+		items = append(items, NotificationProfileView{
+			Name:              np.Name,
+			Namespace:         np.Namespace,
+			CreationTimestamp: np.CreationTimestamp,
+			Spec:              np.Spec,
+			Status:            np.Status,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Namespace != items[j].Namespace {
+			return items[i].Namespace < items[j].Namespace
+		}
+		return items[i].Name < items[j].Name
+	})
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"count": len(items),
+	})
+}
+
+func (s *Server) handleListPolicyTemplates(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "policytemplates", ns, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	if s.k8sReader == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		return
+	}
+	var opts []client.ListOption
+	if ns != "" {
+		opts = append(opts, client.InNamespace(ns))
+	}
+
+	var list faberv1alpha1.PolicyTemplateList
+	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
+		s.logger.Error("list PolicyTemplates failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list policy templates"})
+		return
+	}
+
+	items := make([]PolicyTemplateView, 0, len(list.Items))
+	for i := range list.Items {
+		tmpl := list.Items[i]
+		items = append(items, PolicyTemplateView{
+			Name:              tmpl.Name,
+			Namespace:         tmpl.Namespace,
+			CreationTimestamp: tmpl.CreationTimestamp,
+			Spec:              tmpl.Spec,
+			Status:            tmpl.Status,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Namespace != items[j].Namespace {
+			return items[i].Namespace < items[j].Namespace
+		}
+		return items[i].Name < items[j].Name
+	})
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"count": len(items),
+	})
+}
+
+func resolveEffectiveNotificationViews(
+	namespace string,
+	repo *faberv1alpha1.GitOpsRepository,
+	expandedTmpl *faberv1alpha1.PolicyTemplate,
+	rawPolicy *faberv1alpha1.MaintenancePolicy,
+	profilesByKey map[string]*faberv1alpha1.NotificationProfile,
+) []EffectiveNotificationView {
+	lookup := func(refs []faberv1alpha1.LocalObjectRef) ([]*faberv1alpha1.NotificationProfile, bool) {
+		if len(refs) == 0 {
+			return nil, true
+		}
+		out := make([]*faberv1alpha1.NotificationProfile, 0, len(refs))
+		for _, ref := range refs {
+			name := strings.TrimSpace(ref.Name)
+			if name == "" {
+				continue
+			}
+			np, ok := profilesByKey[namespace+"/"+name]
+			if !ok {
+				return nil, false
+			}
+			out = append(out, np)
+		}
+		return out, true
+	}
+
+	var repoProfiles []*faberv1alpha1.NotificationProfile
+	if repo != nil {
+		var ok bool
+		repoProfiles, ok = lookup(repo.Spec.DefaultNotificationProfileRefs)
+		if !ok {
+			return nil
+		}
+	}
+	var (
+		tmplProfiles []*faberv1alpha1.NotificationProfile
+		tmplInline   []faberv1alpha1.NotificationTarget
+	)
+	if expandedTmpl != nil {
+		var ok bool
+		tmplProfiles, ok = lookup(expandedTmpl.Spec.NotificationProfileRefs)
+		if !ok {
+			return nil
+		}
+		tmplInline = expandedTmpl.Spec.Notifications
+	}
+	policyProfiles, ok := lookup(rawPolicy.Spec.NotificationProfileRefs)
+	if !ok {
+		return nil
+	}
+
+	resolved, err := faberv1alpha1.ResolveNotifications(
+		repoProfiles,
+		tmplProfiles,
+		tmplInline,
+		policyProfiles,
+		rawPolicy.Spec.Notifications,
+	)
+	if err != nil || len(resolved.Targets) == 0 {
+		return nil
+	}
+
+	views := make([]EffectiveNotificationView, 0, len(resolved.Targets))
+	for _, target := range resolved.Targets {
+		views = append(views, EffectiveNotificationView{
+			Name:         target.Name,
+			Type:         target.Type,
+			URL:          sanitizeNotificationURL(target.Type, target.URL),
+			RoomID:       target.RoomID,
+			AuthMode:     target.AuthMode,
+			HasSecretRef: target.SecretRef != nil,
+			Events:       append([]faberv1alpha1.NotificationEvent(nil), target.Events...),
+		})
+	}
+	return views
+}
+
+func sanitizeNotificationURL(targetType faberv1alpha1.NotificationTargetType, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "[REDACTED]"
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	switch targetType {
+	case faberv1alpha1.NotificationTargetSlack,
+		faberv1alpha1.NotificationTargetDiscord,
+		faberv1alpha1.NotificationTargetApprise:
+		if parsed.Path != "" && parsed.Path != "/" {
+			return parsed.Scheme + "://" + parsed.Host + "/[REDACTED]"
+		}
+	}
+	return parsed.String()
 }
 
 func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) {

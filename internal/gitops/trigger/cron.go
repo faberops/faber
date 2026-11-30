@@ -233,9 +233,9 @@ func (s *CronScheduler) Fire(ctx context.Context, namespace, policyName, trigger
 	if err := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: policyName}, &rawPolicy); err != nil {
 		return nil, false, fmt.Errorf("trigger: load policy %s/%s for cron: %w", namespace, policyName, err)
 	}
-	expanded, err := presets.ExpandPolicy(&rawPolicy)
+	expanded, _, err := presets.ResolvePolicy(ctx, s.k8sClient, &rawPolicy)
 	if err != nil {
-		return nil, false, fmt.Errorf("trigger: expand policy preset %s/%s for cron: %w", namespace, policyName, err)
+		return nil, false, fmt.Errorf("trigger: resolve policy %s/%s for cron: %w", namespace, policyName, err)
 	}
 	policy := *expanded
 	if policy.Spec.Suspended {

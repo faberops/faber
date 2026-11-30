@@ -1,0 +1,38 @@
+apiVersion: faberops.dev/v1alpha1
+kind: PolicyTemplate
+metadata:
+  name: org-flux-remediation
+  namespace: faber
+spec:
+  description: Organization-wide Flux remediation baseline extending the built-in flux-failure-fixer preset with shared tools, notifications, and approval gates.
+  preset: flux-failure-fixer
+  model:
+    profileRef:
+      name: default-flash
+  limits:
+    maxSteps: 30
+    maxCostUsd: "0.25"
+    timeout: 8m
+  tools:
+    profileRefs:
+      - name: observability-readonly
+  diffPolicy:
+    allowPaths:
+      - kubernetes/apps/**
+    maxChangedFiles: 6
+    maxChangedLines: 200
+    requireValidation: true
+  routes:
+    - name: open-pr-with-approval
+      when: output.action == "open_pr"
+      action: OpenPR
+      requireApproval: true
+      labels:
+        - faber
+        - flux-fix
+    - name: notify-ops
+      when: output.action == "notify"
+      action: Notify
+      target: ops-webhook
+  notificationProfileRefs:
+    - name: default-ops-notifications

@@ -506,9 +506,9 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &rawPolicy); err != nil {
 		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("load MaintenancePolicy %q on resume: %w", run.Spec.PolicyRef.Name, err))
 	}
-	expandedPolicy, err := presets.ExpandPolicy(&rawPolicy)
+	expandedPolicy, expandedTmpl, err := presets.ResolvePolicy(ctx, r.Client, &rawPolicy)
 	if err != nil {
-		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("expand MaintenancePolicy preset %q on resume: %w", rawPolicy.Spec.Preset, err))
+		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("resolve MaintenancePolicy %q on resume: %w", rawPolicy.Name, err))
 	}
 	policy := *expandedPolicy
 
@@ -519,6 +519,9 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 			return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("load GitOpsRepository %q on resume: %w", repoName, err))
 		}
 		repo = &loaded
+	}
+	if resolvedNotifs, nerr := resolvePolicyNotifications(ctx, r.Client, repo, expandedTmpl, &rawPolicy); nerr == nil {
+		policy.Spec.Notifications = resolvedNotifs.Targets
 	}
 
 	appendStepAndPublish(ctx, r.Store, logger, policy.Name, &store.RunStep{

@@ -1,0 +1,31 @@
+apiVersion: faberops.dev/v1alpha1
+kind: NotificationProfile
+metadata:
+  name: default-ops-notifications
+  namespace: faber
+spec:
+  targets:
+    - name: ops-webhook
+      type: webhook
+      url: https://alerts.example.com/faber
+      authMode: hmac
+      secretRef:
+        name: faber-notify-webhook
+        key: hmacSecret
+      events:
+        - waiting_approval
+        - circuit_open
+        - pr_opened
+        - failed
+        - notify
+    - name: ops-matrix
+      type: matrix
+      url: https://matrix.example.com
+      roomId: "!ops:example.com"
+      secretRef:
+        name: faber-notify-matrix
+        key: accessToken
+      events:
+        - waiting_approval
+        - circuit_open
+        - notify

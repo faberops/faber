@@ -110,6 +110,8 @@ rules:
       - faberops.dev
     resources:
       - modelprofiles
+      - notificationprofiles
+      - policytemplates
       - toolprofiles
     verbs:
       - get
@@ -121,6 +123,8 @@ rules:
       - gitopsrepositories/status
       - maintenancepolicies/status
       - modelprofiles/status
+      - notificationprofiles/status
+      - policytemplates/status
       - remediationruns/status
       - toolprofiles/status
     verbs:

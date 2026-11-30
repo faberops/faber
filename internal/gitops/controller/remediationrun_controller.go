@@ -160,9 +160,9 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &rawPolicy); err != nil {
 		return ctrl.Result{}, r.failRun(ctx, &run, nil, preRunID, now, fmt.Errorf("load MaintenancePolicy %q: %w", run.Spec.PolicyRef.Name, err))
 	}
-	expandedPolicy, err := presets.ExpandPolicy(&rawPolicy)
+	expandedPolicy, expandedTmpl, err := presets.ResolvePolicy(ctx, r.Client, &rawPolicy)
 	if err != nil {
-		return ctrl.Result{}, r.failRun(ctx, &run, &rawPolicy, preRunID, now, fmt.Errorf("expand MaintenancePolicy preset %q: %w", rawPolicy.Spec.Preset, err))
+		return ctrl.Result{}, r.failRun(ctx, &run, &rawPolicy, preRunID, now, fmt.Errorf("resolve MaintenancePolicy %q: %w", rawPolicy.Name, err))
 	}
 	policy := *expandedPolicy
 
@@ -173,6 +173,9 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 			return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, fmt.Errorf("load GitOpsRepository %q: %w", repoName, err))
 		}
 		repo = &loaded
+	}
+	if resolvedNotifs, nerr := resolvePolicyNotifications(ctx, r.Client, repo, expandedTmpl, &rawPolicy); nerr == nil {
+		policy.Spec.Notifications = resolvedNotifs.Targets
 	}
 
 	// Derive smart default dedupeKey in memory if the RemediationRun omitted one.
@@ -269,11 +272,13 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, r.skipRun(ctx, &run, &policy, preRunID, now, "Cooldown", "skipped due to policy cooldown window")
 	}
 
-	// 2a. Resolve effective ModelProfile, ToolProfiles, governor limits and default schema/routes.
-	effective, err := ResolveEffectivePolicyConfig(ctx, r.Client, repo, &policy)
+	// 2a. Resolve effective PolicyTemplate, ModelProfile, ToolProfiles, NotificationProfiles,
+	//     governor limits and default schema/routes.
+	effective, err := ResolveEffectivePolicyConfig(ctx, r.Client, repo, &rawPolicy)
 	if err != nil {
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, fmt.Errorf("resolve effective policy configuration: %w", err))
 	}
+	policy = *effective.Policy
 	if repo == nil {
 		sandboxEnabled := policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.Enabled
 		if sandboxEnabled || hasOpenPRRoute(effective.Routes) {

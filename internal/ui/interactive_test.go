@@ -403,6 +403,8 @@ func TestOpenAPI31Endpoint(t *testing.T) {
 		"/api/v1/policies/{name}/runs",
 		"/api/v1/modelprofiles",
 		"/api/v1/toolprofiles",
+		"/api/v1/notificationprofiles",
+		"/api/v1/policytemplates",
 		"/api/v1/runs/{id}/cancel",
 		"/v1/invoke/{policy}",
 		"/v1/invoke/ops-hygiene",
@@ -464,6 +466,8 @@ func TestOpenAPIProfilesAndPublicURL(t *testing.T) {
 	}{
 		{path: "/api/v1/modelprofiles", opID: "listModelProfiles", schema: "ModelProfileListResponse"},
 		{path: "/api/v1/toolprofiles", opID: "listToolProfiles", schema: "ToolProfileListResponse"},
+		{path: "/api/v1/notificationprofiles", opID: "listNotificationProfiles", schema: "NotificationProfileListResponse"},
+		{path: "/api/v1/policytemplates", opID: "listPolicyTemplates", schema: "PolicyTemplateListResponse"},
 	} {
 		pathObj, ok := doc.Paths[tc.path]
 		if !ok {

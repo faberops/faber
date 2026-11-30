@@ -892,3 +892,172 @@ func TestProfileEndpointsAndResolvedPolicyView(t *testing.T) {
 		t.Fatalf("GET /api/v1/toolprofiles = %d: %s", recTP.Code, recTP.Body.String())
 	}
 }
+
+func TestNotificationProfilesPolicyTemplatesAndEffectiveNotificationsAPI(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "faber.db")})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite store: %v", closeErr)
+		}
+	}()
+
+	scheme := runtime.NewScheme()
+	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+
+	repoNP := &faberv1alpha1.NotificationProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "repo-notifs", Namespace: "faber"},
+		Spec: faberv1alpha1.NotificationProfileSpec{
+			Targets: []faberv1alpha1.NotificationTarget{
+				{
+					Name:      "ops",
+					Type:      faberv1alpha1.NotificationTargetWebhook,
+					URL:       "https://user:pass@repo.example/ops?token=leaked",
+					SecretRef: &faberv1alpha1.SecretKeyRef{Name: "super-secret-repo-name", Key: "hmac"},
+					Events:    []faberv1alpha1.NotificationEvent{faberv1alpha1.NotificationEventFailed},
+				},
+				{
+					Name: "chat",
+					Type: faberv1alpha1.NotificationTargetSlack,
+					URL:  "https://hooks.slack.com/services/T000/B000/SECRETTOKEN",
+				},
+			},
+		},
+		Status: faberv1alpha1.NotificationProfileStatus{Ready: true, TargetCount: 2},
+	}
+	policyNP := &faberv1alpha1.NotificationProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy-notifs", Namespace: "faber"},
+		Spec: faberv1alpha1.NotificationProfileSpec{
+			Targets: []faberv1alpha1.NotificationTarget{
+				{
+					Name:      "ops",
+					Type:      faberv1alpha1.NotificationTargetMatrix,
+					URL:       "https://matrix.example.com",
+					RoomID:    "!ops:example.com",
+					SecretRef: &faberv1alpha1.SecretKeyRef{Name: "super-secret-matrix-name", Key: "accessToken"},
+					Events:    []faberv1alpha1.NotificationEvent{faberv1alpha1.NotificationEventWaitingApproval},
+				},
+			},
+		},
+		Status: faberv1alpha1.NotificationProfileStatus{Ready: true, TargetCount: 1},
+	}
+	tmpl := &faberv1alpha1.PolicyTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "org-audit", Namespace: "faber"},
+		Spec: faberv1alpha1.PolicyTemplateSpec{
+			Description:  "Org audit template",
+			SystemPrompt: "Audit cluster state.",
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{Name: "daily", Cron: &faberv1alpha1.CronTrigger{Schedule: "0 8 * * *"}},
+			},
+		},
+		Status: faberv1alpha1.PolicyTemplateStatus{Ready: true},
+	}
+	repo := &faberv1alpha1.GitOpsRepository{
+		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+		Spec: faberv1alpha1.GitOpsRepositorySpec{
+			GitHub: &faberv1alpha1.GitHubConfig{
+				Owner:               "faberops",
+				Repo:                "home-ops",
+				AppID:               1,
+				InstallationID:      2,
+				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "gh-key", Key: "pem"},
+			},
+			DefaultNotificationProfileRefs: []faberv1alpha1.LocalObjectRef{{Name: "repo-notifs"}},
+		},
+	}
+	pol := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "audit-policy", Namespace: "faber"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			TemplateRef:             &faberv1alpha1.LocalObjectRef{Name: "org-audit"},
+			RepositoryRef:           faberv1alpha1.LocalObjectRef{Name: "home-ops"},
+			NotificationProfileRefs: []faberv1alpha1.LocalObjectRef{{Name: "policy-notifs"}},
+		},
+		Status: faberv1alpha1.MaintenancePolicyStatus{
+			Ready:          true,
+			ActiveTemplate: "org-audit",
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(repoNP, policyNP, tmpl, repo, pol).Build()
+	srv, err := NewServer(ServerConfig{Store: st, K8sReader: k8sClient})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// 1. GET /api/v1/notificationprofiles
+	recNP := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNP, httptest.NewRequest(http.MethodGet, "/api/v1/notificationprofiles?namespace=faber", nil))
+	if recNP.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/notificationprofiles = %d: %s", recNP.Code, recNP.Body.String())
+	}
+	var npResp struct {
+		Items []NotificationProfileView `json:"items"`
+		Count int                       `json:"count"`
+	}
+	if err := json.Unmarshal(recNP.Body.Bytes(), &npResp); err != nil {
+		t.Fatalf("unmarshal notificationprofiles: %v", err)
+	}
+	if npResp.Count != 2 || npResp.Items[0].Name != "policy-notifs" || npResp.Items[1].Name != "repo-notifs" {
+		t.Fatalf("unexpected notificationprofiles response: %+v", npResp)
+	}
+
+	// 2. GET /api/v1/policytemplates
+	recPT := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPT, httptest.NewRequest(http.MethodGet, "/api/v1/policytemplates?namespace=faber", nil))
+	if recPT.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/policytemplates = %d: %s", recPT.Code, recPT.Body.String())
+	}
+	var ptResp struct {
+		Items []PolicyTemplateView `json:"items"`
+		Count int                  `json:"count"`
+	}
+	if err := json.Unmarshal(recPT.Body.Bytes(), &ptResp); err != nil {
+		t.Fatalf("unmarshal policytemplates: %v", err)
+	}
+	if ptResp.Count != 1 || ptResp.Items[0].Name != "org-audit" {
+		t.Fatalf("unexpected policytemplates response: %+v", ptResp)
+	}
+
+	// 3. GET /api/v1/policies returns template triggers + effectiveNotifications with redacted secret refs and URLs.
+	recPol := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPol, httptest.NewRequest(http.MethodGet, "/api/v1/policies?namespace=faber", nil))
+	if recPol.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/policies = %d: %s", recPol.Code, recPol.Body.String())
+	}
+	body := recPol.Body.String()
+	if strings.Contains(body, "super-secret-matrix-name") || strings.Contains(body, "super-secret-repo-name") || strings.Contains(body, "SECRETTOKEN") {
+		t.Fatalf("effectiveNotifications leaked secret name or webhook token in /api/v1/policies: %s", body)
+	}
+	var polResp struct {
+		Items []PolicyView `json:"items"`
+		Count int          `json:"count"`
+	}
+	if err := json.Unmarshal(recPol.Body.Bytes(), &polResp); err != nil {
+		t.Fatalf("unmarshal policies: %v", err)
+	}
+	if polResp.Count != 1 {
+		t.Fatalf("policies count = %d, want 1", polResp.Count)
+	}
+	pv := polResp.Items[0]
+	if len(pv.EffectiveTriggers) != 1 || pv.EffectiveTriggers[0].Name != "daily" {
+		t.Fatalf("expected PolicyTemplate trigger on PolicyView, got %+v", pv.EffectiveTriggers)
+	}
+	if len(pv.EffectiveNotifications) != 2 {
+		t.Fatalf("expected 2 effectiveNotifications, got %+v", pv.EffectiveNotifications)
+	}
+	byName := make(map[string]EffectiveNotificationView, len(pv.EffectiveNotifications))
+	for _, n := range pv.EffectiveNotifications {
+		byName[n.Name] = n
+	}
+	if byName["ops"].Type != faberv1alpha1.NotificationTargetMatrix || !byName["ops"].HasSecretRef || byName["ops"].RoomID != "!ops:example.com" {
+		t.Fatalf("expected policy-notifs to override ops target safely, got %+v", byName["ops"])
+	}
+	if byName["chat"].URL != "https://hooks.slack.com/[REDACTED]" {
+		t.Fatalf("expected redacted Slack webhook URL, got %q", byName["chat"].URL)
+	}
+}

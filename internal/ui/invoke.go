@@ -595,7 +595,7 @@ func (s *Server) startPolicyRun(
 	dedupeOverride string,
 	triggerSource string,
 ) (*TriggerRunResponse, int, string) {
-	if expanded, err := presets.ExpandPolicy(policy); err == nil && expanded != nil {
+	if expanded, _, err := presets.ResolvePolicy(ctx, s.k8sReader, policy); err == nil && expanded != nil {
 		policy = expanded
 	}
 	inputBytes, err := normalizeInputJSON(rawInput)
@@ -802,6 +802,9 @@ func (s *Server) resolveEffectiveModelPrimary(ctx context.Context, policy *faber
 	if policy == nil {
 		return ""
 	}
+	if expanded, _, err := presets.ResolvePolicy(ctx, s.k8sReader, policy); err == nil && expanded != nil {
+		policy = expanded
+	}
 	if p := strings.TrimSpace(policy.Spec.Model.Primary); p != "" {
 		return p
 	}
@@ -826,7 +829,7 @@ func (s *Server) resolveEffectiveModelPrimary(ctx context.Context, policy *faber
 }
 
 func (s *Server) resolveEffectiveInvokeTimeout(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, requestedSeconds int) time.Duration {
-	if expanded, err := presets.ExpandPolicy(policy); err == nil && expanded != nil {
+	if expanded, _, err := presets.ResolvePolicy(ctx, s.k8sReader, policy); err == nil && expanded != nil {
 		policy = expanded
 	}
 	if requestedSeconds > 0 {

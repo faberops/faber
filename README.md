@@ -152,9 +152,19 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
   --set auth.oidc.audience=faber
 ```
 
-## Built-In Policy Presets, `ModelProfile`, and `ToolProfile`
+## Seven-CRD Model, Built-In Presets, and Reusable Profiles
 
-`faber` ships 5 curated versioned presets selectable via `spec.preset`: `cert-and-secret-watch`, `flux-failure-fixer`, `argocd-sync-fixer`, `ops-hygiene`, and `renovate-cochange-fixer`. Any field explicitly set on `MaintenancePolicy.spec` (triggers, limits, tools, diffPolicy, routes, notifications, or systemPrompt) overrides the preset default. When `spec.policy.dedupeKey` is omitted, `faber` derives `kind/namespace/name` for Kubernetes watch events or falls back to the policy name.
+`faber` (`faberops.dev/v1alpha1`) separates reusable defaults from per-job policy declarations across 7 CRDs:
+
+- **`ModelProfile`** (`mprofile`, `mprof`): Reusable LLM endpoint, credentials Secret reference, primary/fallback/verifier models, and default governor limits per namespace.
+- **`ToolProfile`** (`tprofile`, `tprof`): Reusable Streamable HTTP MCP servers and scoped read-only Kubernetes inspection rules per namespace.
+- **`NotificationProfile`** (`fnp`): Reusable outbound notification targets (Webhook, Matrix, Slack, Discord, Apprise) layered from `GitOpsRepository.spec.defaultNotificationProfileRefs`, `PolicyTemplate`, and `MaintenancePolicy`, merged cleanly by target name.
+- **`PolicyTemplate`** (`fpt`): Reusable organizational policy template that can optionally extend a compiled-in `PolicyPreset` and is referenced from `MaintenancePolicy.spec.templateRef`.
+- **`GitOpsRepository`** (`gitopsrepo`, `grepo`): Target Git repository, forge provider (`github`, `gitlab`, `forgejo`, `gitea`), Layer 1 curated standards, default profiles, and repository-wide hard guardrails.
+- **`MaintenancePolicy`** (`mpolicy`, `mp`): One bounded maintenance job combining triggers, budgets, tools, diff policy, routes, and optional `spec.preset` or `spec.templateRef`.
+- **`RemediationRun`**: Immutable audit record for one execution with off-etcd compaction keeping `status` under 64 KiB.
+
+`faber` ships 5 curated versioned presets selectable via `spec.preset` (or extended inside a `PolicyTemplate`): `cert-and-secret-watch`, `flux-failure-fixer`, `argocd-sync-fixer`, `ops-hygiene`, and `renovate-cochange-fixer`. Any field explicitly set on `MaintenancePolicy.spec` (triggers, limits, tools, diffPolicy, routes, notifications, or systemPrompt) overrides the template or preset default. When `spec.policy.dedupeKey` is omitted, `faber` derives `kind/namespace/name` for Kubernetes watch events or falls back to the policy name.
 
 Inspect and render presets locally with `faberctl pack`:
 
@@ -166,7 +176,7 @@ faberctl pack render cert-and-secret-watch --schedule "0 8 * * *" --tz Europe/Wa
 faberctl pack render argocd-sync-fixer --repo cluster-gitops --expanded
 ```
 
-Define shared LLM credentials, default governor limits, MCP servers, and read-only Kubernetes scopes once per namespace using `ModelProfile` and `ToolProfile`, then reference them from `GitOpsRepository.spec.defaultModelProfileRef` or per-policy `profileRef` / `profileRefs`. See [config/samples/default-model-profile.yaml](config/samples/default-model-profile.yaml) and [config/samples/observability-tool-profile.yaml](config/samples/observability-tool-profile.yaml) for reusable profile examples.
+Define shared LLM credentials, tools, notification sinks, and organizational policy templates once per namespace and reference them from `GitOpsRepository` or `MaintenancePolicy`. See [config/samples/default-model-profile.yaml](config/samples/default-model-profile.yaml), [config/samples/observability-tool-profile.yaml](config/samples/observability-tool-profile.yaml), [config/samples/default-notification-profile.yaml](config/samples/default-notification-profile.yaml), and [config/samples/custom-policy-template.yaml](config/samples/custom-policy-template.yaml).
 
 ## Public `pkg/engine` Go SDK
 

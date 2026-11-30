@@ -562,12 +562,20 @@ func (p PolicyPreset) IsValid() bool {
 
 // MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 // +kubebuilder:validation:XValidation:rule="!has(self.diffPolicy) || ((!has(self.diffPolicy.maxChangedFiles) || self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines) || self.diffPolicy.maxChangedLines <= 50000))",message="diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines must be <= 50000"
-// +kubebuilder:validation:XValidation:rule="(has(self.systemPrompt) && size(self.systemPrompt) > 0) || (has(self.preset) && size(self.preset) > 0)",message="either systemPrompt or preset must be configured"
+// +kubebuilder:validation:XValidation:rule="(has(self.systemPrompt) && size(self.systemPrompt) > 0) || (has(self.preset) && size(self.preset) > 0) || has(self.templateRef)",message="at least one of systemPrompt, preset, or templateRef must be configured"
+// +kubebuilder:validation:XValidation:rule="!(has(self.preset) && size(self.preset) > 0 && has(self.templateRef))",message="preset and templateRef cannot both be set on the same MaintenancePolicy"
 type MaintenancePolicySpec struct {
 	// Preset selects a curated built-in MaintenancePolicy template whose defaults
 	// are merged beneath any explicit fields set on this spec.
+	// Cannot be combined with templateRef.
 	// +optional
 	Preset PolicyPreset `json:"preset,omitempty"`
+
+	// TemplateRef references a same-namespace PolicyTemplate whose defaults
+	// (including any compiled-in preset on that template) are merged beneath any
+	// explicit fields set on this spec. Cannot be combined with preset.
+	// +optional
+	TemplateRef *LocalObjectRef `json:"templateRef,omitempty"`
 
 	// Suspended pauses automatic triggers for this policy while keeping manual runs possible.
 	// +optional
@@ -622,6 +630,11 @@ type MaintenancePolicySpec struct {
 	// +optional
 	Routes []RouteRule `json:"routes,omitempty"`
 
+	// NotificationProfileRefs references same-namespace NotificationProfiles merged
+	// after repository defaults and PolicyTemplate notifications and before inline notifications.
+	// +optional
+	NotificationProfileRefs []LocalObjectRef `json:"notificationProfileRefs,omitempty"`
+
 	// Notifications configures outbound notification sinks for lifecycle alerts and Notify routes.
 	// +optional
 	Notifications []NotificationTarget `json:"notifications,omitempty"`
@@ -660,6 +673,10 @@ type MaintenancePolicyStatus struct {
 	// ActivePreset records the built-in PolicyPreset active on this policy, if any.
 	// +optional
 	ActivePreset string `json:"activePreset,omitempty"`
+
+	// ActiveTemplate records the PolicyTemplate name active on this policy, if any.
+	// +optional
+	ActiveTemplate string `json:"activeTemplate,omitempty"`
 
 	// Conditions represent the latest available observations of the policy state.
 	// +optional

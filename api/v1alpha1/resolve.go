@@ -32,6 +32,14 @@ type ResolvedTools struct {
 	Kubernetes   []K8sToolScope    `json:"kubernetes,omitempty"`
 }
 
+// ResolvedNotifications holds the effective composed outbound notification
+// targets after merging repository default NotificationProfiles, PolicyTemplate
+// profiles and inline targets, and MaintenancePolicy profiles and inline targets.
+type ResolvedNotifications struct {
+	ProfileNames []string             `json:"profileNames,omitempty"`
+	Targets      []NotificationTarget `json:"targets,omitempty"`
+}
+
 // EffectiveModelProfileName returns the ModelProfile name to apply for policy
 // and repo, following precedence: policy.spec.model.profileRef over
 // repo.spec.defaultModelProfileRef.
@@ -418,4 +426,81 @@ func ResolveEffectiveOutputSchemaAndRoutes(policy *MaintenancePolicy) ([]byte, [
 			Action: RouteActionNotify,
 		},
 	}
+}
+
+// ResolveNotifications merges outbound notification targets across all five
+// precedence layers, with later layers overriding earlier targets with the same
+// target.Name:
+//  1. GitOpsRepository.spec.defaultNotificationProfileRefs
+//  2. PolicyTemplate.spec.notificationProfileRefs
+//  3. PolicyTemplate.spec.notifications
+//  4. MaintenancePolicy.spec.notificationProfileRefs
+//  5. MaintenancePolicy.spec.notifications
+func ResolveNotifications(
+	repoProfiles []*NotificationProfile,
+	templateProfiles []*NotificationProfile,
+	templateInline []NotificationTarget,
+	policyProfiles []*NotificationProfile,
+	policyInline []NotificationTarget,
+) (ResolvedNotifications, error) {
+	var res ResolvedNotifications
+	byName := make(map[string]int)
+
+	recordProfile := func(name string) {
+		if name == "" || slices.Contains(res.ProfileNames, name) {
+			return
+		}
+		res.ProfileNames = append(res.ProfileNames, name)
+	}
+
+	applyTargets := func(source string, targets []NotificationTarget) error {
+		for _, target := range targets {
+			name := strings.TrimSpace(target.Name)
+			if name == "" {
+				return fmt.Errorf("%s: notification target name is required", source)
+			}
+			cp := *target.DeepCopy()
+			cp.Name = name
+			cp.URL = strings.TrimSpace(cp.URL)
+			cp.RoomID = strings.TrimSpace(cp.RoomID)
+			if idx, exists := byName[name]; exists {
+				res.Targets[idx] = cp
+			} else {
+				byName[name] = len(res.Targets)
+				res.Targets = append(res.Targets, cp)
+			}
+		}
+		return nil
+	}
+
+	applyProfiles := func(profiles []*NotificationProfile) error {
+		for _, prof := range profiles {
+			if prof == nil {
+				continue
+			}
+			recordProfile(prof.Name)
+			if err := applyTargets(fmt.Sprintf("notificationProfile %q", prof.Name), prof.Spec.Targets); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := applyProfiles(repoProfiles); err != nil {
+		return ResolvedNotifications{}, err
+	}
+	if err := applyProfiles(templateProfiles); err != nil {
+		return ResolvedNotifications{}, err
+	}
+	if err := applyTargets("policyTemplate notifications", templateInline); err != nil {
+		return ResolvedNotifications{}, err
+	}
+	if err := applyProfiles(policyProfiles); err != nil {
+		return ResolvedNotifications{}, err
+	}
+	if err := applyTargets("policy notifications", policyInline); err != nil {
+		return ResolvedNotifications{}, err
+	}
+
+	return res, nil
 }

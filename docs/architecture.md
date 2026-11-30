@@ -14,7 +14,7 @@
 flowchart LR
     Triggers["Triggers: Cron, Webhooks/CloudEvents, K8s Watches, GUI/API/MCP"] --> Reconcilers
     subgraph Control["Trusted Control Plane (faber-controller)"]
-        Reconcilers["CR Reconcilers (GitOpsRepository, MaintenancePolicy, RemediationRun)"]
+        Reconcilers["CR Reconcilers (7 CRDs: Profiles, PolicyTemplate, GitOpsRepository, MaintenancePolicy, RemediationRun)"]
         Engine["Agent Engine (pkg/engine -> internal/engine)"]
         Gates["Hard Diff Policy Gates + Independent Verifier"]
         Store["Persistence (SQLite WAL or PostgreSQL HA + LISTEN/NOTIFY)"]
@@ -37,8 +37,14 @@ flowchart LR
 
 ## Custom Resources (`faberops.dev/v1alpha1`)
 
-- **`GitOpsRepository`**: Declares the target Git repository, forge provider (`github`, `gitlab`, `forgejo`, `gitea`), credentials secret reference, Layer 1 repository standards, default validation profiles/commands, and repository-wide hard guardrails.
-- **`MaintenancePolicy`**: Declares triggers (Cron, Webhook/CloudEvents, Kubernetes watches with CEL filters), watch storm guards (`settleWindow`, `maxQueuedRuns`), LLM endpoints (`openai` or `anthropic` protocol), hard execution budgets (`maxSteps`, input/output tokens, USD cost, wall timeout), read-only Kubernetes and HTTP MCP tools, Tier 1 sandbox configuration, diff policy, optional independent verifier, notification sinks, and PR routing rules (including optional `requireApproval`).
+`faber` exposes 7 orthogonal namespaced CRDs so shared profiles and organizational templates stay decoupled from per-repository and per-job policies:
+
+- **`ModelProfile`** (`mprofile`, `mprof`): Declares reusable LLM endpoint, API key Secret reference, primary/fallback/verifier models, reasoning effort, output token ceiling, and default governor limits.
+- **`ToolProfile`** (`tprofile`, `tprof`): Declares reusable Streamable HTTP MCP tool servers and scoped read-only Kubernetes inspection rules (unconditionally denying core `v1` `Secret` access).
+- **`NotificationProfile`** (`fnp`): Declares reusable outbound notification targets (Webhook, Matrix, Slack, Discord, Apprise). Effective notifications resolve in five ordered layers merged by `target.name`: `GitOpsRepository.spec.defaultNotificationProfileRefs`, `PolicyTemplate.spec.notificationProfileRefs`, `PolicyTemplate.spec.notifications`, `MaintenancePolicy.spec.notificationProfileRefs`, and `MaintenancePolicy.spec.notifications`.
+- **`PolicyTemplate`** (`fpt`): Declares a reusable organizational `MaintenancePolicy` template that can optionally extend a compiled-in `PolicyPreset` and be referenced by `MaintenancePolicy.spec.templateRef`. Resolution layers compiled-in preset, `PolicyTemplate.spec`, and `MaintenancePolicy.spec` overrides.
+- **`GitOpsRepository`** (`gitopsrepo`, `grepo`): Declares the target Git repository, forge provider (`github`, `gitlab`, `forgejo`, `gitea`), credentials Secret reference, Layer 1 repository standards, default `ModelProfile`/`ToolProfile`/`NotificationProfile` references, default validation profiles/commands, and repository-wide hard guardrails.
+- **`MaintenancePolicy`** (`mpolicy`, `mp`): Declares triggers (Cron, Webhook/CloudEvents, Kubernetes watches with CEL filters), watch storm guards (`settleWindow`, `maxQueuedRuns`), optional `spec.preset` or `spec.templateRef` (mutually exclusive), model/tool/notification overrides, hard execution budgets (`maxSteps`, input/output tokens, USD cost, wall timeout), Tier 1 sandbox configuration, diff policy, and deterministic CEL routing rules (including optional `requireApproval`).
 - **`RemediationRun`**: Immutable audit record for one execution with phases `Pending`, `Settling`, `Running`, `Verifying`, `WaitingApproval`, `Succeeded`, `Failed`, `Skipped`, and `Cancelled`. Large outputs over 64 KiB are automatically compacted off etcd into the backing store so `RemediationRun.status` stays strictly under 64 KiB.
 
 ## Execution Tiers

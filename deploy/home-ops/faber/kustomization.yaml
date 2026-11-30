@@ -7,6 +7,8 @@ resources:
   - ./crds/faberops.dev_gitopsrepositories.yaml
   - ./crds/faberops.dev_maintenancepolicies.yaml
   - ./crds/faberops.dev_modelprofiles.yaml
+  - ./crds/faberops.dev_notificationprofiles.yaml
+  - ./crds/faberops.dev_policytemplates.yaml
   - ./crds/faberops.dev_remediationruns.yaml
   - ./crds/faberops.dev_toolprofiles.yaml
   - ./rbac.yaml

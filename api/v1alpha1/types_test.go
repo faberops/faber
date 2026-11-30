@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -358,8 +359,19 @@ func TestCRDCELValidationRules(t *testing.T) {
 	}) {
 		t.Errorf("expected preset-only MaintenancePolicy.spec to pass CEL validation")
 	}
+	if !evalRules(policyRules, map[string]any{
+		"templateRef": map[string]any{"name": "org-template"},
+	}) {
+		t.Errorf("expected templateRef-only MaintenancePolicy.spec to pass CEL validation")
+	}
+	if evalRules(policyRules, map[string]any{
+		"preset":      "cert-and-secret-watch",
+		"templateRef": map[string]any{"name": "org-template"},
+	}) {
+		t.Errorf("expected MaintenancePolicy.spec with both preset and templateRef to fail CEL validation")
+	}
 	if evalRules(policyRules, map[string]any{}) {
-		t.Errorf("expected MaintenancePolicy.spec with neither systemPrompt nor preset to fail CEL validation")
+		t.Errorf("expected MaintenancePolicy.spec with none of systemPrompt, preset, or templateRef to fail CEL validation")
 	}
 	if evalRules(policyRules, map[string]any{
 		"systemPrompt": "",
@@ -379,6 +391,53 @@ func TestCRDCELValidationRules(t *testing.T) {
 	}) {
 		t.Errorf("expected diffPolicy.maxChangedLines=50001 to fail CEL validation")
 	}
+
+	tmplCRD := loadCRD("faberops.dev_policytemplates.yaml")
+	tmplSpecSchema := tmplCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+	tmplRules := tmplSpecSchema.XValidations
+	if len(tmplRules) < 2 {
+		t.Fatalf("expected >= 2 x-kubernetes-validations on PolicyTemplate.spec, got %d", len(tmplRules))
+	}
+	if !evalRules(tmplRules, map[string]any{"systemPrompt": "Audit workloads"}) {
+		t.Errorf("expected systemPrompt-only PolicyTemplate.spec to pass CEL validation")
+	}
+	if !evalRules(tmplRules, map[string]any{"preset": "flux-failure-fixer"}) {
+		t.Errorf("expected preset-only PolicyTemplate.spec to pass CEL validation")
+	}
+	if evalRules(tmplRules, map[string]any{}) {
+		t.Errorf("expected empty PolicyTemplate.spec to fail CEL validation")
+	}
+	if evalRules(tmplRules, map[string]any{
+		"systemPrompt": "Audit workloads",
+		"diffPolicy":   map[string]any{"maxChangedFiles": int64(1001)},
+	}) {
+		t.Errorf("expected PolicyTemplate diffPolicy.maxChangedFiles=1001 to fail CEL validation")
+	}
+	if evalRules(tmplRules, map[string]any{
+		"systemPrompt": "Audit workloads",
+		"diffPolicy":   map[string]any{"maxChangedLines": int64(50001)},
+	}) {
+		t.Errorf("expected PolicyTemplate diffPolicy.maxChangedLines=50001 to fail CEL validation")
+	}
+	tmplTriggersSchema := tmplSpecSchema.Properties["triggers"]
+	if tmplTriggersSchema.MaxItems == nil || *tmplTriggersSchema.MaxItems != 32 {
+		t.Fatalf("expected maxItems=32 on PolicyTemplate.spec.triggers")
+	}
+	if !slices.Contains(tmplCRD.Spec.Names.ShortNames, "fpt") {
+		t.Errorf("expected PolicyTemplate shortName fpt, got %v", tmplCRD.Spec.Names.ShortNames)
+	}
+
+	notifCRD := loadCRD("faberops.dev_notificationprofiles.yaml")
+	notifTargetsSchema := notifCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["targets"]
+	if notifTargetsSchema.MinItems == nil || *notifTargetsSchema.MinItems != 1 {
+		t.Fatalf("expected minItems=1 on NotificationProfile.spec.targets")
+	}
+	if notifTargetsSchema.MaxItems == nil || *notifTargetsSchema.MaxItems != 32 {
+		t.Fatalf("expected maxItems=32 on NotificationProfile.spec.targets")
+	}
+	if !slices.Contains(notifCRD.Spec.Names.ShortNames, "fnp") {
+		t.Errorf("expected NotificationProfile shortName fnp, got %v", notifCRD.Spec.Names.ShortNames)
+	}
 }
 
 func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
@@ -386,6 +445,8 @@ func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
 		"faberops.dev_gitopsrepositories.yaml",
 		"faberops.dev_maintenancepolicies.yaml",
 		"faberops.dev_modelprofiles.yaml",
+		"faberops.dev_notificationprofiles.yaml",
+		"faberops.dev_policytemplates.yaml",
 		"faberops.dev_remediationruns.yaml",
 		"faberops.dev_toolprofiles.yaml",
 	}
@@ -420,6 +481,8 @@ func TestCRDParityAcrossAllThreeLocations(t *testing.T) {
 		"faberops.dev_gitopsrepositories.yaml",
 		"faberops.dev_maintenancepolicies.yaml",
 		"faberops.dev_modelprofiles.yaml",
+		"faberops.dev_notificationprofiles.yaml",
+		"faberops.dev_policytemplates.yaml",
 		"faberops.dev_remediationruns.yaml",
 		"faberops.dev_toolprofiles.yaml",
 	}
@@ -749,5 +812,78 @@ func TestResolveEffectiveOutputSchemaAndRoutes(t *testing.T) {
 	}
 	if len(rr) != 1 || rr[0].Name != "custom-draft" || !rr[0].Draft {
 		t.Fatalf("expected explicit routes unchanged, got %+v", rr)
+	}
+}
+
+func TestResolveNotificationsFiveLayerPrecedence(t *testing.T) {
+	repoProf := &NotificationProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "repo-default", Namespace: "faber"},
+		Spec: NotificationProfileSpec{
+			Targets: []NotificationTarget{
+				{Name: "ops", Type: NotificationTargetWebhook, URL: "https://repo.example/ops", Events: []NotificationEvent{NotificationEventFailed}},
+				{Name: "audit", Type: NotificationTargetWebhook, URL: "https://repo.example/audit", Events: []NotificationEvent{NotificationEventPROpened}},
+			},
+		},
+	}
+	tmplProf := &NotificationProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "tmpl-prof", Namespace: "faber"},
+		Spec: NotificationProfileSpec{
+			Targets: []NotificationTarget{
+				{Name: "ops", Type: NotificationTargetWebhook, URL: "https://tmpl-prof.example/ops", Events: []NotificationEvent{NotificationEventWaitingApproval}},
+				{Name: "sec", Type: NotificationTargetWebhook, URL: "https://tmpl-prof.example/sec", Events: []NotificationEvent{NotificationEventNotify}},
+			},
+		},
+	}
+	tmplInline := []NotificationTarget{
+		{Name: "ops", Type: NotificationTargetWebhook, URL: "https://tmpl-inline.example/ops", Events: []NotificationEvent{NotificationEventCircuitOpen}},
+		{Name: "tmpl-only", Type: NotificationTargetWebhook, URL: "https://tmpl-inline.example/only", Events: []NotificationEvent{NotificationEventNotify}},
+	}
+	policyProf := &NotificationProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy-prof", Namespace: "faber"},
+		Spec: NotificationProfileSpec{
+			Targets: []NotificationTarget{
+				{Name: "ops", Type: NotificationTargetWebhook, URL: "https://policy-prof.example/ops", Events: []NotificationEvent{NotificationEventFailed}},
+			},
+		},
+	}
+	policyInline := []NotificationTarget{
+		{Name: "sec", Type: NotificationTargetWebhook, URL: "https://policy-inline.example/sec", Events: []NotificationEvent{NotificationEventNotify}},
+		{Name: "policy-only", Type: NotificationTargetWebhook, URL: "https://policy-inline.example/only", Events: []NotificationEvent{NotificationEventPROpened}},
+	}
+
+	resolved, err := ResolveNotifications(
+		[]*NotificationProfile{repoProf},
+		[]*NotificationProfile{tmplProf},
+		tmplInline,
+		[]*NotificationProfile{policyProf},
+		policyInline,
+	)
+	if err != nil {
+		t.Fatalf("ResolveNotifications: %v", err)
+	}
+
+	wantProfiles := []string{"repo-default", "tmpl-prof", "policy-prof"}
+	if !slices.Equal(resolved.ProfileNames, wantProfiles) {
+		t.Fatalf("ProfileNames = %v, want %v", resolved.ProfileNames, wantProfiles)
+	}
+
+	gotByName := make(map[string]NotificationTarget, len(resolved.Targets))
+	for _, target := range resolved.Targets {
+		gotByName[target.Name] = target
+	}
+	wantURLs := map[string]string{
+		"ops":         "https://policy-prof.example/ops",   // layer 4 overrides layer 3, 2, 1
+		"audit":       "https://repo.example/audit",        // layer 1 preserved
+		"sec":         "https://policy-inline.example/sec", // layer 5 overrides layer 2
+		"tmpl-only":   "https://tmpl-inline.example/only",  // layer 3 preserved
+		"policy-only": "https://policy-inline.example/only",
+	}
+	if len(gotByName) != len(wantURLs) {
+		t.Fatalf("got %d targets (%+v), want %d", len(gotByName), resolved.Targets, len(wantURLs))
+	}
+	for name, wantURL := range wantURLs {
+		if got := gotByName[name].URL; got != wantURL {
+			t.Errorf("target %q URL = %q, want %q", name, got, wantURL)
+		}
 	}
 }

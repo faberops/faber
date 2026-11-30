@@ -140,6 +140,9 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		descriptors := make([]mcpToolDescriptor, 0, len(tools))
 		for _, pt := range tools {
+			if expanded, _, err := presets.ResolvePolicy(r.Context(), s.k8sReader, &pt.policy); err == nil && expanded != nil {
+				pt.policy = *expanded
+			}
 			descriptors = append(descriptors, buildMCPToolDescriptor(pt))
 		}
 		s.writeMCPResult(w, req.ID, map[string]any{

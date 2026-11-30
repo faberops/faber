@@ -1,12 +1,15 @@
 package presets_test
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	sigsyaml "sigs.k8s.io/yaml"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
@@ -222,5 +225,106 @@ func TestRenderHelmRBACValues(t *testing.T) {
 	}
 	if got := presets.RenderHelmRBACValues(nil); got != "" {
 		t.Fatalf("expected empty string for nil rules, got %q", got)
+	}
+}
+
+func TestExpandTemplateAndResolvePolicyPrecedence(t *testing.T) {
+	maxFiles := int32(8)
+	tmpl := &faberv1alpha1.PolicyTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "org-flux", Namespace: "faber"},
+		Spec: faberv1alpha1.PolicyTemplateSpec{
+			Description: "Org Flux template extending built-in preset",
+			Preset:      faberv1alpha1.PolicyPresetFluxFailureFixer,
+			Model: faberv1alpha1.ModelConfig{
+				ProfileRef: &faberv1alpha1.LocalObjectRef{Name: "tmpl-model"},
+			},
+			Limits: faberv1alpha1.RunLimits{
+				MaxSteps:   40,
+				MaxCostUSD: "0.30",
+			},
+			DiffPolicy: &faberv1alpha1.DiffPolicyConfig{
+				MaxChangedFiles: &maxFiles,
+			},
+			NotificationProfileRefs: []faberv1alpha1.LocalObjectRef{{Name: "org-notifs"}},
+			Notifications: []faberv1alpha1.NotificationTarget{
+				{Name: "ops", Type: faberv1alpha1.NotificationTargetWebhook, URL: "https://tmpl.example/ops"},
+			},
+		},
+	}
+
+	expandedTmpl, err := presets.ExpandTemplate(tmpl)
+	if err != nil {
+		t.Fatalf("ExpandTemplate: %v", err)
+	}
+	if strings.TrimSpace(expandedTmpl.Spec.SystemPrompt) == "" {
+		t.Fatal("expected ExpandTemplate to inherit preset systemPrompt")
+	}
+	if expandedTmpl.Spec.Limits.MaxSteps != 40 || expandedTmpl.Spec.Limits.MaxCostUSD != "0.30" {
+		t.Fatalf("expected template limit overrides, got %+v", expandedTmpl.Spec.Limits)
+	}
+	if expandedTmpl.Spec.DiffPolicy == nil || *expandedTmpl.Spec.DiffPolicy.MaxChangedFiles != 8 {
+		t.Fatalf("expected template diffPolicy override, got %+v", expandedTmpl.Spec.DiffPolicy)
+	}
+
+	policy := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster-flux", Namespace: "faber"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			TemplateRef:   &faberv1alpha1.LocalObjectRef{Name: "org-flux"},
+			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
+			Limits: faberv1alpha1.RunLimits{
+				MaxCostUSD: "0.45",
+			},
+			Notifications: []faberv1alpha1.NotificationTarget{
+				{Name: "ops", Type: faberv1alpha1.NotificationTargetWebhook, URL: "https://policy.example/ops"},
+			},
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tmpl, policy).Build()
+
+	resolved, loadedTmpl, err := presets.ResolvePolicy(context.Background(), cl, policy)
+	if err != nil {
+		t.Fatalf("ResolvePolicy: %v", err)
+	}
+	if loadedTmpl == nil || loadedTmpl.Spec.Preset != faberv1alpha1.PolicyPresetFluxFailureFixer {
+		t.Fatalf("expected expanded template with preset flux-failure-fixer, got %+v", loadedTmpl)
+	}
+	if resolved.Spec.Preset != "" {
+		t.Fatalf("expected resolved policy Preset empty when TemplateRef set, got %q", resolved.Spec.Preset)
+	}
+	if resolved.Spec.Model.ProfileRef == nil || resolved.Spec.Model.ProfileRef.Name != "tmpl-model" {
+		t.Fatalf("expected template model.profileRef inherited, got %+v", resolved.Spec.Model)
+	}
+	if resolved.Spec.Limits.MaxSteps != 40 || resolved.Spec.Limits.MaxCostUSD != "0.45" {
+		t.Fatalf("expected preset -> template -> policy limits merge, got %+v", resolved.Spec.Limits)
+	}
+	if len(resolved.Spec.Triggers) == 0 {
+		t.Fatal("expected compiled-in preset triggers inherited via PolicyTemplate")
+	}
+	if len(resolved.Spec.Notifications) != 1 || resolved.Spec.Notifications[0].URL != "https://policy.example/ops" {
+		t.Fatalf("expected policy inline notification override, got %+v", resolved.Spec.Notifications)
+	}
+
+	resolvedTwice, _, err := presets.ResolvePolicy(context.Background(), cl, resolved)
+	if err != nil {
+		t.Fatalf("second ResolvePolicy: %v", err)
+	}
+	if !reflect.DeepEqual(resolved.Spec, resolvedTwice.Spec) {
+		t.Fatalf("ResolvePolicy is not idempotent:\nfirst:  %+v\nsecond: %+v", resolved.Spec, resolvedTwice.Spec)
+	}
+
+	conflict := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad", Namespace: "faber"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Preset:      faberv1alpha1.PolicyPresetCertAndSecretWatch,
+			TemplateRef: &faberv1alpha1.LocalObjectRef{Name: "org-flux"},
+		},
+	}
+	if _, _, err := presets.ResolvePolicy(context.Background(), cl, conflict); err == nil {
+		t.Fatal("expected error when both preset and templateRef are set")
 	}
 }

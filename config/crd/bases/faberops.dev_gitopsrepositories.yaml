@@ -117,6 +117,22 @@ spec:
                 required:
                 - name
                 type: object
+              defaultNotificationProfileRefs:
+                description: |-
+                  DefaultNotificationProfileRefs lists default NotificationProfiles in the same namespace
+                  inherited by MaintenancePolicies targeting this repository.
+                items:
+                  description: LocalObjectRef references another object in the same
+                    namespace.
+                  properties:
+                    name:
+                      description: Name of the referenced object in the same namespace.
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
               defaultToolProfileRefs:
                 description: |-
                   DefaultToolProfileRefs lists default ToolProfiles in the same namespace

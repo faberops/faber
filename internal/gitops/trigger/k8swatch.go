@@ -620,9 +620,9 @@ func (m *K8sWatchManager) createRunForEvent(
 	if err := m.k8sClient.Get(ctx, types.NamespacedName{Namespace: policyNamespace, Name: policyName}, &rawPolicy); err != nil {
 		return fmt.Errorf("load policy %s/%s: %w", policyNamespace, policyName, err)
 	}
-	expanded, err := presets.ExpandPolicy(&rawPolicy)
+	expanded, _, err := presets.ResolvePolicy(ctx, m.k8sClient, &rawPolicy)
 	if err != nil {
-		return fmt.Errorf("expand policy preset %s/%s: %w", policyNamespace, policyName, err)
+		return fmt.Errorf("resolve policy %s/%s: %w", policyNamespace, policyName, err)
 	}
 	policy := *expanded
 	if policy.Spec.Suspended {

@@ -281,6 +281,11 @@ type GitOpsRepositorySpec struct {
 	// +optional
 	DefaultToolProfileRefs []LocalObjectRef `json:"defaultToolProfileRefs,omitempty"`
 
+	// DefaultNotificationProfileRefs lists default NotificationProfiles in the same namespace
+	// inherited by MaintenancePolicies targeting this repository.
+	// +optional
+	DefaultNotificationProfileRefs []LocalObjectRef `json:"defaultNotificationProfileRefs,omitempty"`
+
 	// Attribution overrides controller-level Co-authored-by commit trailer and PR footer settings.
 	// +optional
 	Attribution *AttributionConfig `json:"attribution,omitempty"`
