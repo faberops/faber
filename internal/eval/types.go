@@ -17,24 +17,41 @@ type Suite struct {
 	Cases          []Case `json:"cases,omitempty"`
 }
 
+// ActionSimulationSpec configures deterministic offline simulation of HITL
+// approval handshakes and PostCheck verification polling for ActionProfile cases.
+type ActionSimulationSpec struct {
+	// ApproveAfterWait pauses at the HITL trust gate, verifies zero premature
+	// mutations, then re-dispatches with HumanApproved=true to exercise action
+	// execution and PostCheck verification.
+	ApproveAfterWait bool `json:"approveAfterWait,omitempty"`
+	// PostCheckPollIntervalMs overrides PostCheckRunner poll interval in ms (default 10ms).
+	PostCheckPollIntervalMs int `json:"postCheckPollIntervalMs,omitempty"`
+}
+
 // Case defines one self-contained incident evaluation case with mock cluster
 // state, mock MCP responses, optional mock repository snapshot, scripted LLM
 // turns and expected assertions.
 type Case struct {
-	Name           string                       `json:"name"`
-	Description    string                       `json:"description,omitempty"`
-	SourceFile     string                       `json:"-"`
-	PolicyPath     string                       `json:"policyPath,omitempty"`
-	RepositoryPath string                       `json:"repositoryPath,omitempty"`
-	TriggerSource  string                       `json:"triggerSource,omitempty"`
-	DedupeKey      string                       `json:"dedupeKey,omitempty"`
-	DryRun         bool                         `json:"dryRun,omitempty"`
-	Input          json.RawMessage              `json:"input,omitempty"`
-	MockK8s        *MockK8sSpec                 `json:"mockK8s,omitempty"`
-	MockMCP        map[string]MockMCPServerSpec `json:"mockMcp,omitempty"`
-	MockRepo       *MockRepoSpec                `json:"mockRepo,omitempty"`
-	ScriptedTurns  []ScriptedLLMTurn            `json:"scriptedTurns,omitempty"`
-	Assertions     CaseAssertions               `json:"assertions"`
+	Name              string                            `json:"name"`
+	Description       string                            `json:"description,omitempty"`
+	SourceFile        string                            `json:"-"`
+	PolicyPath        string                            `json:"policyPath,omitempty"`
+	RepositoryPath    string                            `json:"repositoryPath,omitempty"`
+	ActionProfilePath string                            `json:"actionProfilePath,omitempty"`
+	Policy            *faberv1alpha1.MaintenancePolicy  `json:"policy,omitempty"`
+	PreChecks         []faberv1alpha1.PreCheckSpec      `json:"preChecks,omitempty"`
+	CodeMode          *faberv1alpha1.CodeModeToolConfig `json:"codeMode,omitempty"`
+	ActionProfile     *faberv1alpha1.ActionProfileSpec  `json:"actionProfile,omitempty"`
+	ActionSimulation  *ActionSimulationSpec             `json:"actionSimulation,omitempty"`
+	TriggerSource     string                            `json:"triggerSource,omitempty"`
+	DedupeKey         string                            `json:"dedupeKey,omitempty"`
+	DryRun            bool                              `json:"dryRun,omitempty"`
+	Input             json.RawMessage                   `json:"input,omitempty"`
+	MockK8s           *MockK8sSpec                      `json:"mockK8s,omitempty"`
+	MockMCP           map[string]MockMCPServerSpec      `json:"mockMcp,omitempty"`
+	MockRepo          *MockRepoSpec                     `json:"mockRepo,omitempty"`
+	ScriptedTurns     []ScriptedLLMTurn                 `json:"scriptedTurns,omitempty"`
+	Assertions        CaseAssertions                    `json:"assertions"`
 }
 
 // MockK8sSpec declares fake Kubernetes objects and pod log fixtures served
@@ -109,31 +126,44 @@ type MockToolCall struct {
 
 // CaseAssertions defines expected outcomes checked after executing an eval case.
 type CaseAssertions struct {
-	ExpectedPhase          string            `json:"expectedPhase,omitempty"`
-	ExpectedAction         string            `json:"expectedAction,omitempty"`
-	ExpectedOutputFields   map[string]any    `json:"expectedOutputFields,omitempty"`
-	ExpectedOutputContains map[string]string `json:"expectedOutputContains,omitempty"`
-	ExpectDiffAllowed      *bool             `json:"expectDiffAllowed,omitempty"`
-	ExpectDenialReason     string            `json:"expectDenialReason,omitempty"`
-	ExpectZeroDiff         *bool             `json:"expectZeroDiff,omitempty"`
-	ExpectedRoutes         []string          `json:"expectedRoutes,omitempty"`
-	MaxSteps               int               `json:"maxSteps,omitempty"`
-	MaxCostUSD             float64           `json:"maxCostUsd,omitempty"`
+	ExpectedPhase                string            `json:"expectedPhase,omitempty"`
+	ExpectedAction               string            `json:"expectedAction,omitempty"`
+	ExpectedOutputFields         map[string]any    `json:"expectedOutputFields,omitempty"`
+	ExpectedOutputContains       map[string]string `json:"expectedOutputContains,omitempty"`
+	ExpectDiffAllowed            *bool             `json:"expectDiffAllowed,omitempty"`
+	ExpectDenialReason           string            `json:"expectDenialReason,omitempty"`
+	ExpectZeroDiff               *bool             `json:"expectZeroDiff,omitempty"`
+	ExpectedRoutes               []string          `json:"expectedRoutes,omitempty"`
+	MaxSteps                     int               `json:"maxSteps,omitempty"`
+	ExpectedSteps                *int              `json:"expectedSteps,omitempty"`
+	MaxCostUSD                   float64           `json:"maxCostUsd,omitempty"`
+	ExpectZeroCost               *bool             `json:"expectZeroCost,omitempty"`
+	ExpectPreCheckPassed         *bool             `json:"expectPreCheckPassed,omitempty"`
+	ExpectPreCheckShortCircuited *bool             `json:"expectPreCheckShortCircuited,omitempty"`
+	ExpectCodeModeUsed           *bool             `json:"expectCodeModeUsed,omitempty"`
+	ExpectedCodeModeTools        []string          `json:"expectedCodeModeTools,omitempty"`
+	MinCodeModeNestedCalls       int               `json:"minCodeModeNestedCalls,omitempty"`
+	ExpectHITLPaused             *bool             `json:"expectHitlPaused,omitempty"`
+	ExpectTrustEffectiveMode     string            `json:"expectTrustEffectiveMode,omitempty"`
+	ExpectPostCheckPassed        *bool             `json:"expectPostCheckPassed,omitempty"`
+	ExpectPostCheckRolledBack    *bool             `json:"expectPostCheckRolledBack,omitempty"`
+	ExpectPostCheckDemoted       *bool             `json:"expectPostCheckDemoted,omitempty"`
 }
 
 // RunOptions controls policy/repository overrides and optional live LLM benchmarking.
 type RunOptions struct {
-	Policy        *faberv1alpha1.MaintenancePolicy
-	Repository    *faberv1alpha1.GitOpsRepository
-	ModelProfiles []*faberv1alpha1.ModelProfile
-	ToolProfiles  []*faberv1alpha1.ToolProfile
-	Model         string
-	LiveEndpoint  string
-	Protocol      llm.Protocol
-	APIKey        string
-	LLMClient     llm.Client
-	Pricing       *llm.PriceTable
-	Now           func() time.Time
+	Policy         *faberv1alpha1.MaintenancePolicy
+	Repository     *faberv1alpha1.GitOpsRepository
+	ModelProfiles  []*faberv1alpha1.ModelProfile
+	ToolProfiles   []*faberv1alpha1.ToolProfile
+	ActionProfiles []*faberv1alpha1.ActionProfile
+	Model          string
+	LiveEndpoint   string
+	Protocol       llm.Protocol
+	APIKey         string
+	LLMClient      llm.Client
+	Pricing        *llm.PriceTable
+	Now            func() time.Time
 }
 
 // AssertionResult records one evaluated assertion check.
@@ -146,29 +176,39 @@ type AssertionResult struct {
 // CaseReport captures metrics, outputs, diff gate outcomes and assertion
 // results for one evaluated fixture case.
 type CaseReport struct {
-	Name           string                 `json:"name"`
-	Description    string                 `json:"description,omitempty"`
-	PolicyName     string                 `json:"policyName"`
-	Model          string                 `json:"model"`
-	LiveMode       bool                   `json:"liveMode"`
-	Passed         bool                   `json:"passed"`
-	Phase          faberv1alpha1.RunPhase `json:"phase"`
-	Action         string                 `json:"action,omitempty"`
-	Steps          int                    `json:"steps"`
-	Usage          llm.Usage              `json:"usage"`
-	CacheHitPct    float64                `json:"cacheHitPct"`
-	CostUSD        float64                `json:"costUsd"`
-	DurationMs     int64                  `json:"durationMs"`
-	MatchedRoutes  []string               `json:"matchedRoutes,omitempty"`
-	DiffChanged    int                    `json:"diffChangedFiles,omitempty"`
-	DiffLines      int                    `json:"diffChangedLines,omitempty"`
-	DiffAllowed    *bool                  `json:"diffAllowed,omitempty"`
-	Violations     []policy.Violation     `json:"violations,omitempty"`
-	Output         json.RawMessage        `json:"output,omitempty"`
-	Error          string                 `json:"error,omitempty"`
-	Assertions     []AssertionResult      `json:"assertions"`
-	AssertionsPass int                    `json:"assertionsPassed"`
-	AssertionsFail int                    `json:"assertionsFailed"`
+	Name                   string                               `json:"name"`
+	Description            string                               `json:"description,omitempty"`
+	PolicyName             string                               `json:"policyName"`
+	Model                  string                               `json:"model"`
+	LiveMode               bool                                 `json:"liveMode"`
+	Passed                 bool                                 `json:"passed"`
+	Phase                  faberv1alpha1.RunPhase               `json:"phase"`
+	Action                 string                               `json:"action,omitempty"`
+	Steps                  int                                  `json:"steps"`
+	Usage                  llm.Usage                            `json:"usage"`
+	CacheHitPct            float64                              `json:"cacheHitPct"`
+	CostUSD                float64                              `json:"costUsd"`
+	DurationMs             int64                                `json:"durationMs"`
+	MatchedRoutes          []string                             `json:"matchedRoutes,omitempty"`
+	DiffChanged            int                                  `json:"diffChangedFiles,omitempty"`
+	DiffLines              int                                  `json:"diffChangedLines,omitempty"`
+	DiffAllowed            *bool                                `json:"diffAllowed,omitempty"`
+	Violations             []policy.Violation                   `json:"violations,omitempty"`
+	PreCheckPassed         *bool                                `json:"preCheckPassed,omitempty"`
+	PreCheckShortCircuited bool                                 `json:"preCheckShortCircuited,omitempty"`
+	CodeModeUsed           bool                                 `json:"codeModeUsed,omitempty"`
+	CodeModeNestedCalls    int                                  `json:"codeModeNestedCalls,omitempty"`
+	CodeModeNestedTools    []string                             `json:"codeModeNestedTools,omitempty"`
+	HITLPaused             bool                                 `json:"hitlPaused,omitempty"`
+	TrustVerdict           *faberv1alpha1.TrustVerdictStatus    `json:"trustVerdict,omitempty"`
+	ActionResults          []faberv1alpha1.ActionResultStatus   `json:"actionResults,omitempty"`
+	PostCheckResult        *faberv1alpha1.PostCheckResultStatus `json:"postCheckResult,omitempty"`
+	PostDemotionTrustMode  faberv1alpha1.TrustMode              `json:"postDemotionTrustMode,omitempty"`
+	Output                 json.RawMessage                      `json:"output,omitempty"`
+	Error                  string                               `json:"error,omitempty"`
+	Assertions             []AssertionResult                    `json:"assertions"`
+	AssertionsPass         int                                  `json:"assertionsPassed"`
+	AssertionsFail         int                                  `json:"assertionsFailed"`
 }
 
 // SuiteReport aggregates results across all evaluated fixture cases.

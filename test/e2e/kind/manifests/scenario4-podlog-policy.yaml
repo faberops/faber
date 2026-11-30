@@ -1,0 +1,78 @@
+apiVersion: faberops.dev/v1alpha1
+kind: MaintenancePolicy
+metadata:
+  name: e2e-v140-k8s-action-rollback
+  namespace: faber
+spec:
+  actionProfileRefs:
+    - name: e2e-v140-k8s-profile
+  systemPrompt: |
+    E2E_SCENARIO_4_K8S_ACTION_ROLLBACK
+    Diagnose db-pool-exhausted pod logs on e2e-v140/e2e-error-app and propose a rollout-restart K8sAction.
+  policy:
+    cooldown: 10m
+  triggers:
+    - name: pod-log-db-pool
+      podLog:
+        namespaces:
+          - e2e-v140
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: e2e-error-app
+        signaturePack: db-pool-exhausted
+        window: 5m
+        minMatches: 1
+  preChecks:
+    - name: error-app-ready
+      kubernetes:
+        apiVersion: apps/v1
+        kind: Deployment
+        namespace: e2e-v140
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: e2e-error-app
+        passWhen: 'count == 1 && items.all(d, has(d.status.readyReplicas) && d.status.readyReplicas == d.spec.replicas)'
+  outputSchema:
+    type: object
+    required:
+      - action
+      - summary
+      - k8sAction
+    properties:
+      action:
+        type: string
+        enum:
+          - k8s_action
+          - noop
+      summary:
+        type: string
+      k8sAction:
+        type: object
+        required:
+          - operation
+          - targets
+        properties:
+          operation:
+            type: string
+            enum:
+              - rollout-restart
+          targets:
+            type: array
+            items:
+              type: object
+              required:
+                - kind
+                - namespace
+                - name
+              properties:
+                kind:
+                  type: string
+                namespace:
+                  type: string
+                name:
+                  type: string
+  routes:
+    - name: restart-error-app
+      when: 'output.action == "k8s_action"'
+      action: k8s_action
+      requireApproval: true

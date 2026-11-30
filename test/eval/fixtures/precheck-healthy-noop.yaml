@@ -1,0 +1,49 @@
+name: precheck-healthy-noop
+description: Deterministic $0.00 preCheck against a healthy Deployment short-circuits before waking the LLM with 0 steps and $0.00 cost
+triggerSource: cron
+policy:
+  apiVersion: faberops.dev/v1alpha1
+  kind: MaintenancePolicy
+  metadata:
+    name: precheck-healthy-watch
+    namespace: prod
+  spec:
+    systemPrompt: Investigate degraded deployments in prod when deterministic preChecks fail.
+    model:
+      primary: opencode-go/deepseek-v4.1-flash
+    preChecks:
+      - name: payments-deployment-ready
+        kubernetes:
+          apiVersion: apps/v1
+          kind: Deployment
+          namespace: prod
+          labelSelector:
+            matchLabels:
+              app: payments-api
+          passWhen: 'count == 1 && items.all(d, has(d.status.readyReplicas) && d.status.readyReplicas == d.spec.replicas)'
+mockK8s:
+  objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: payments-api
+        namespace: prod
+        labels:
+          app: payments-api
+      spec:
+        replicas: 2
+      status:
+        replicas: 2
+        readyReplicas: 2
+        availableReplicas: 2
+assertions:
+  expectedPhase: Succeeded
+  expectedAction: noop
+  expectedSteps: 0
+  expectZeroCost: true
+  expectPreCheckPassed: true
+  expectPreCheckShortCircuited: true
+  expectZeroDiff: true
+  expectedOutputFields:
+    action: noop
+    preCheckPassed: true

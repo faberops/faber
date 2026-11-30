@@ -182,6 +182,22 @@ func LoadToolProfile(path string) (*faberv1alpha1.ToolProfile, error) {
 	return &tp, nil
 }
 
+// LoadActionProfile reads and strictly unmarshals an ActionProfile YAML or JSON file.
+func LoadActionProfile(path string) (*faberv1alpha1.ActionProfile, error) {
+	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied profile file path
+	if err != nil {
+		return nil, fmt.Errorf("eval: read action profile %q: %w", path, err)
+	}
+	var ap faberv1alpha1.ActionProfile
+	if err := sigsyaml.UnmarshalStrict(raw, &ap); err != nil {
+		return nil, fmt.Errorf("eval: unmarshal ActionProfile %q: %w", path, err)
+	}
+	if ap.Kind != "" && ap.Kind != "ActionProfile" {
+		return nil, fmt.Errorf("eval: %q has kind %q, want ActionProfile", path, ap.Kind)
+	}
+	return &ap, nil
+}
+
 func discoverSiblingProfiles(dirs ...string) (map[string]*faberv1alpha1.ModelProfile, map[string]*faberv1alpha1.ToolProfile) {
 	models := make(map[string]*faberv1alpha1.ModelProfile)
 	tools := make(map[string]*faberv1alpha1.ToolProfile)

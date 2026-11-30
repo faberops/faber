@@ -1,0 +1,165 @@
+name: codemode-multi-tool
+description: Starlark Code Mode run_script with batch([call(...)]) invokes k8s.list, k8s.logs, k8s.events, and mcp.prometheus.execute_query in a single LLM turn
+triggerSource: webhook
+input:
+  namespace: prod
+  alertname: WorkerRestarting
+policy:
+  apiVersion: faberops.dev/v1alpha1
+  kind: MaintenancePolicy
+  metadata:
+    name: codemode-triage
+    namespace: prod
+  spec:
+    systemPrompt: Use run_script in Starlark Code Mode to correlate Kubernetes pods, logs, events, and Prometheus metrics in one batch turn.
+    model:
+      primary: opencode-go/deepseek-v4.1-flash
+    tools:
+      codeMode:
+        enabled: true
+        maxToolCalls: 12
+        maxBatchConcurrency: 4
+      kubernetes:
+        - apiGroups: [""]
+          resources: ["pods", "pods/log", "events"]
+          namespaces: ["prod"]
+          verbs: ["get", "list"]
+      mcp:
+        - name: prometheus
+          url: http://prometheus-mcp.monitoring.svc.cluster.local:8080/mcp
+          allowTools: ["execute_query"]
+    outputSchema:
+      type: object
+      required:
+        - action
+        - severity
+        - pod
+        - rootCause
+        - restarts
+        - summary
+      properties:
+        action:
+          type: string
+          enum: ["noop", "notify"]
+        severity:
+          type: string
+          enum: ["info", "warning", "critical"]
+        pod:
+          type: string
+        rootCause:
+          type: string
+        restarts:
+          type: integer
+        summary:
+          type: string
+mockK8s:
+  objects:
+    - apiVersion: v1
+      kind: Pod
+      metadata:
+        name: api-0
+        namespace: prod
+      status:
+        phase: Running
+        containerStatuses:
+          - name: api
+            ready: true
+            restartCount: 0
+    - apiVersion: v1
+      kind: Pod
+      metadata:
+        name: worker-1
+        namespace: prod
+      status:
+        phase: Running
+        containerStatuses:
+          - name: worker
+            ready: false
+            restartCount: 4
+    - apiVersion: v1
+      kind: Event
+      metadata:
+        name: worker-1-unhealthy
+        namespace: prod
+      type: Warning
+      reason: Unhealthy
+      message: "Readiness probe failed after connection pool exhaustion"
+      count: 4
+      involvedObject:
+        kind: Pod
+        name: worker-1
+        namespace: prod
+  podLogs:
+    prod/worker-1: |
+      2026-11-30T18:00:01Z INFO worker starting
+      2026-11-30T18:01:12Z ERROR connection pool exhausted: SQLSTATE 53300
+      2026-11-30T18:01:14Z WARN readiness probe failing
+mockMcp:
+  prometheus:
+    tools:
+      execute_query:
+        description: Run an instant PromQL query
+        inputSchema:
+          type: object
+          required: ["query"]
+          properties:
+            query:
+              type: string
+        response: '{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"prod","pod":"worker-1"},"value":[1795814400,"4"]}]}}'
+scriptedTurns:
+  - usage:
+      inputTokens: 1200
+      cachedTokens: 600
+      outputTokens: 180
+    toolCalls:
+      - name: run_script
+        arguments:
+          description: Correlate prod pods, logs, events, and Prometheus restarts in one batch turn
+          script: |
+            pods = k8s.list(apiGroup="", version="v1", resource="pods", namespace="prod")
+            target = [p["name"] for p in pods["items"] if p["name"] == "worker-1"][0]
+            logs, events, prom = batch([
+                call(k8s.logs, namespace="prod", name=target),
+                call(k8s.events, namespace="prod", involvedObjectName=target),
+                call(mcp.prometheus.execute_query, query='kube_pod_container_status_restarts_total{namespace="prod",pod="worker-1"}'),
+            ])
+            err_lines = [l for l in logs.splitlines() if "ERROR" in l]
+            restarts = int(prom["data"]["result"][0]["value"][1])
+            result({
+                "pod": target,
+                "errorLine": err_lines[0],
+                "eventCount": len(events["events"]) if "events" in events else len(events["items"]),
+                "restarts": restarts,
+            })
+  - usage:
+      inputTokens: 1550
+      cachedTokens: 1150
+      outputTokens: 140
+    toolCalls:
+      - name: submit_result
+        arguments:
+          action: noop
+          severity: warning
+          pod: worker-1
+          rootCause: "Pod prod/worker-1 logged SQLSTATE 53300 connection pool exhaustion with 4 restarts confirmed in Prometheus."
+          restarts: 4
+          summary: "Correlated pods, logs, events, and Prometheus metrics via a single Starlark batch turn for prod/worker-1."
+assertions:
+  expectedPhase: Succeeded
+  expectedAction: noop
+  expectedSteps: 2
+  expectCodeModeUsed: true
+  minCodeModeNestedCalls: 4
+  expectedCodeModeTools:
+    - k8s_list
+    - k8s_pod_logs
+    - k8s_events
+    - mcp_prometheus_execute_query
+  expectedOutputFields:
+    action: noop
+    severity: warning
+    pod: worker-1
+    restarts: 4
+  expectZeroDiff: true
+  maxSteps: 3
+  maxCostUsd: 0.05

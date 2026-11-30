@@ -29,7 +29,10 @@ func TestCLIGoldenFixturesTableAndJSON(t *testing.T) {
 		"flux-failure-fixer-manifest-fix",
 		"alert-triage-readonly-noop",
 		"argocd-sync-fixer",
-		"6/6 passed",
+		"precheck-healthy-noop",
+		"codemode-multi-tool",
+		"rw-k8s-action-hitl-rollback",
+		"9/9 passed",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("CLI table output missing %q:\n%s", want, out)
@@ -50,8 +53,8 @@ func TestCLIGoldenFixturesTableAndJSON(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatalf("unmarshal CLI JSON output: %v\nraw:\n%s", err, stdout.String())
 	}
-	if report.TotalCases != 6 || report.PassedCases != 6 || report.FailedCases != 0 {
-		t.Fatalf("JSON report got %d/%d passed, want 6/6", report.PassedCases, report.TotalCases)
+	if report.TotalCases != 9 || report.PassedCases != 9 || report.FailedCases != 0 {
+		t.Fatalf("JSON report got %d/%d passed, want 9/9", report.PassedCases, report.TotalCases)
 	}
 	if report.Model != "minimax/MiniMax-M3.1-Flash" {
 		t.Fatalf("JSON report model = %q, want minimax/MiniMax-M3.1-Flash", report.Model)
