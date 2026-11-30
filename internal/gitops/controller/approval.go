@@ -447,6 +447,11 @@ func (r *RemediationRunReconciler) finalizeDecidedCheckpoint(
 	}
 
 	if faberv1alpha1.RunPhase(storeRun.Phase).IsTerminal() {
+		if run != nil && !run.Status.Phase.IsTerminal() {
+			if err := r.syncCRStatusFromStoreRun(ctx, run, storeRun, cp); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
@@ -636,10 +641,12 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 	}
 	storeRun.FinishedAt = &finishedAt
 
+	// Persist terminal store state BEFORE updating Kubernetes CR status so a
+	// transient API status update error never re-executes external routes on retry.
+	r.persistStoreRun(ctx, storeRun)
 	if err := r.updateRunStatus(ctx, run); err != nil {
 		return err
 	}
-	r.persistStoreRun(ctx, storeRun)
 
 	r.publishLifecycleEvent(ctx, cp.RunID, policy.Name, store.EventRunApproved, map[string]any{
 		"phase":     storeRun.Phase,
@@ -706,14 +713,14 @@ func (r *RemediationRunReconciler) failApprovedResume(
 		Reason:             "PolicyDenied",
 		Message:            run.Status.Error,
 	})
-	if err := r.updateRunStatus(ctx, run); err != nil {
-		return err
-	}
-
 	storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
 	storeRun.Error = cause.Error()
 	storeRun.FinishedAt = &now
 	r.persistStoreRun(ctx, storeRun)
+
+	if err := r.updateRunStatus(ctx, run); err != nil {
+		return err
+	}
 
 	r.publishLifecycleEvent(ctx, cp.RunID, cp.PolicyName, store.EventRunApproved, map[string]any{
 		"phase":     storeRun.Phase,
@@ -791,6 +798,12 @@ func (r *RemediationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 
 	finishedAt := now
 	finishedMeta := metav1.NewTime(finishedAt)
+	storeRun.Phase = string(faberv1alpha1.RunPhaseCancelled)
+	storeRun.Error = lesson
+	storeRun.Lesson = lesson
+	storeRun.FinishedAt = &finishedAt
+	r.persistStoreRun(ctx, storeRun)
+
 	if run != nil {
 		run.Status.ObservedGeneration = run.Generation
 		run.Status.Phase = faberv1alpha1.RunPhaseCancelled

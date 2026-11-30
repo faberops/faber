@@ -5,6 +5,7 @@ package observability
 import (
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -112,6 +113,9 @@ type Metrics struct {
 	NotificationsTotal       *prometheus.CounterVec
 	PRFeedbackRunsTotal      *prometheus.CounterVec
 	TriggersDroppedTotal     *prometheus.CounterVec
+
+	waitingMu     sync.Mutex
+	waitingCounts map[string]int64
 }
 
 // NewMetrics constructs an isolated Prometheus registry with all faber metrics
@@ -213,6 +217,7 @@ func newMetricVectors(reg *prometheus.Registry) *Metrics {
 			Name: "faber_triggers_dropped_total",
 			Help: "Total triggers dropped by watch and webhook storm guards by policy and reason.",
 		}, []string{"policy", "reason"}),
+		waitingCounts: make(map[string]int64),
 	}
 }
 
@@ -313,16 +318,44 @@ func (m *Metrics) IncApproval(policy, decision string) {
 
 // IncWaitingApprovals increments faber_waiting_approvals for the policy.
 func (m *Metrics) IncWaitingApprovals(policy string) {
-	m.WaitingApprovals.WithLabelValues(policy).Inc()
+	m.waitingMu.Lock()
+	if m.waitingCounts == nil {
+		m.waitingCounts = make(map[string]int64)
+	}
+	m.waitingCounts[policy]++
+	val := float64(m.waitingCounts[policy])
+	m.waitingMu.Unlock()
+	m.WaitingApprovals.WithLabelValues(policy).Set(val)
 }
 
-// DecWaitingApprovals decrements faber_waiting_approvals for the policy.
+// DecWaitingApprovals decrements faber_waiting_approvals for the policy,
+// clamping at zero so pod restarts or retries never drive the gauge negative.
 func (m *Metrics) DecWaitingApprovals(policy string) {
-	m.WaitingApprovals.WithLabelValues(policy).Dec()
+	m.waitingMu.Lock()
+	if m.waitingCounts == nil {
+		m.waitingCounts = make(map[string]int64)
+	}
+	if m.waitingCounts[policy] > 0 {
+		m.waitingCounts[policy]--
+	} else {
+		m.waitingCounts[policy] = 0
+	}
+	val := float64(m.waitingCounts[policy])
+	m.waitingMu.Unlock()
+	m.WaitingApprovals.WithLabelValues(policy).Set(val)
 }
 
-// SetWaitingApprovals sets faber_waiting_approvals for the policy.
+// SetWaitingApprovals sets faber_waiting_approvals for the policy, clamped at zero.
 func (m *Metrics) SetWaitingApprovals(policy string, count float64) {
+	if count < 0 {
+		count = 0
+	}
+	m.waitingMu.Lock()
+	if m.waitingCounts == nil {
+		m.waitingCounts = make(map[string]int64)
+	}
+	m.waitingCounts[policy] = int64(count)
+	m.waitingMu.Unlock()
 	m.WaitingApprovals.WithLabelValues(policy).Set(count)
 }
 

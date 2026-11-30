@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -44,9 +45,11 @@ import (
 )
 
 const (
-	maxStatusTextBytes    = 2000
-	concurrencyRequeue    = 5 * time.Second
-	maxCompletedKeyMemory = 4096
+	maxStatusTextBytes             = 2000
+	concurrencyRequeue             = 5 * time.Second
+	maxCompletedKeyMemory          = 4096
+	defaultMaxConcurrentReconciles = 8
+	defaultCancelPollInterval      = 2 * time.Second
 )
 
 // LLMClientFactory constructs an llm.Client for a MaintenancePolicy endpoint.
@@ -57,6 +60,7 @@ type LLMClientFactory func(cfg llm.ClientConfig) (llm.Client, error)
 // etcd 64 KiB status hygiene, runs the Tier 0 engine loop and executes CEL routes.
 type RemediationRunReconciler struct {
 	client.Client
+	APIReader                  client.Reader
 	Scheme                     *runtime.Scheme
 	RESTMapper                 meta.RESTMapper
 	DynamicClient              dynamic.Interface
@@ -82,15 +86,21 @@ type RemediationRunReconciler struct {
 	GlobalMaxCostUSD24h        float64
 	NamespaceMaxCostUSD24h     float64
 	GlobalCircuitAlertCooldown time.Duration
+	MaxConcurrentReconciles    int
+	CancelPollInterval         time.Duration
 	Logger                     *slog.Logger
 	Now                        func() time.Time
 
-	execMu           sync.Mutex
-	activeKeys       map[string]struct{}
-	completedKeys    map[string]struct{}
-	completedRing    []string
-	alertMu          sync.Mutex
-	circuitAlertSent map[string]time.Time
+	execMu                   sync.Mutex
+	activeKeys               map[string]struct{}
+	completedKeys            map[string]struct{}
+	completedRing            []string
+	policyActiveSlots        map[string]map[string]struct{}
+	spendMu                  sync.Mutex
+	reservedGlobalCostUSD    float64
+	reservedNamespaceCostUSD map[string]float64
+	alertMu                  sync.Mutex
+	circuitAlertSent         map[string]time.Time
 }
 
 // Reconcile drives one RemediationRun toward its terminal phase.
@@ -116,7 +126,13 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	preRunID := resolveRunID(&run)
 	execKey := runExecutionKey(&run, preRunID)
-	if r.isCompletedKey(execKey) || r.isAlreadyTerminalInStore(ctx, &run, preRunID) {
+	if r.isCompletedKey(execKey) {
+		return ctrl.Result{}, nil
+	}
+	if termRun, ok := r.findTerminalStoreRun(ctx, &run, preRunID); ok {
+		if err := r.syncCRStatusFromStoreRun(ctx, &run, termRun, nil); err != nil {
+			return ctrl.Result{}, err
+		}
 		r.markCompletedKey(execKey)
 		return ctrl.Result{}, nil
 	}
@@ -208,22 +224,25 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	// 2b. Enforce global 24h USD spend cap and per-policy consecutive-failure
 	//     circuit breaker before calling any LLM or creating any sandbox.
-	if tripped, err := r.checkCircuitBreakers(ctx, &policy, &run, preRunID, now); err != nil {
+	tripped, releaseSpend, err := r.checkCircuitBreakers(ctx, &policy, &run, preRunID, now)
+	if err != nil {
 		return ctrl.Result{}, err
-	} else if tripped {
+	}
+	if tripped {
 		return ctrl.Result{}, nil
 	}
+	defer releaseSpend()
 
-	// 3. Enforce maxConcurrent.
+	// 3. Atomically enforce maxConcurrent across concurrent reconcile workers.
 	maxConcurrent := int(policy.Spec.Policy.MaxConcurrent)
 	if maxConcurrent <= 0 {
 		maxConcurrent = 1
 	}
-	activeCount, err := r.countRunningRuns(ctx, run.Namespace, policy.Name, run.Name)
+	slotClaimed, activeCount, err := r.tryClaimPolicySlot(ctx, run.Namespace, policy.Name, run.Name, maxConcurrent)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if activeCount >= maxConcurrent {
+	if !slotClaimed {
 		if run.Status.Phase == "" {
 			run.Status.ObservedGeneration = run.Generation
 			run.Status.Phase = faberv1alpha1.RunPhasePending
@@ -243,6 +262,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 		return ctrl.Result{RequeueAfter: concurrencyRequeue}, nil
 	}
+	defer r.releasePolicySlot(run.Namespace, policy.Name, run.Name)
 
 	// 4. Transition to Running and create store record using the planned tier
 	//    consistently for status, store and faber_active_runs.
@@ -322,7 +342,11 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	execCtx, execCancel := context.WithCancel(ctx)
-	defer execCancel()
+	cancelWatcherDone := r.startRemoteCancelWatcher(execCtx, execCancel, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, runID)
+	defer func() {
+		execCancel()
+		<-cancelWatcherDone
+	}()
 	if r.CancelRegistry != nil {
 		r.CancelRegistry.Register(runID, execCancel)
 		defer r.CancelRegistry.Unregister(runID)
@@ -517,10 +541,11 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		storeRun.Error = runErr.Error()
 		storeRun.FinishedAt = &finishedAt
 
+		r.persistStoreRun(ctx, storeRun)
+		releaseSpend()
 		if err := r.updateRunStatus(ctx, &run); err != nil {
 			return ctrl.Result{}, err
 		}
-		r.persistStoreRun(ctx, storeRun)
 		r.publishLifecycleEvent(ctx, runID, policy.Name, "run.updated", map[string]any{"phase": storeRun.Phase, "error": storeRun.Error})
 		if r.Metrics != nil {
 			r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
@@ -856,10 +881,13 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	storeRun.FinishedAt = &finishedAt
 
+	// Persist terminal store state BEFORE updating Kubernetes CR status so a
+	// transient API status update error never re-executes external routes on retry.
+	r.persistStoreRun(ctx, storeRun)
+	releaseSpend()
 	if err := r.updateRunStatus(ctx, &run); err != nil {
 		return ctrl.Result{}, err
 	}
-	r.persistStoreRun(ctx, storeRun)
 	r.publishLifecycleEvent(ctx, runID, policy.Name, "run.updated", map[string]any{
 		"phase":   storeRun.Phase,
 		"steps":   storeRun.Steps,
@@ -1229,24 +1257,6 @@ func (r *RemediationRunReconciler) readSecretString(ctx context.Context, namespa
 	return strings.TrimSpace(string(val)), nil
 }
 
-func (r *RemediationRunReconciler) countRunningRuns(ctx context.Context, namespace, policyName, excludeName string) (int, error) {
-	var list faberv1alpha1.RemediationRunList
-	if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
-		return 0, fmt.Errorf("controller: list active runs: %w", err)
-	}
-	count := 0
-	for i := range list.Items {
-		item := &list.Items[i]
-		if item.Name == excludeName || item.Spec.PolicyRef.Name != policyName {
-			continue
-		}
-		if item.Status.Phase == faberv1alpha1.RunPhaseRunning || item.Status.Phase == faberv1alpha1.RunPhaseVerifying {
-			count++
-		}
-	}
-	return count, nil
-}
-
 func (r *RemediationRunReconciler) checkExistingOpenPR(
 	ctx context.Context,
 	repo *faberv1alpha1.GitOpsRepository,
@@ -1476,8 +1486,13 @@ func (r *RemediationRunReconciler) logger() *slog.Logger {
 
 // SetupWithManager registers RemediationRunReconciler with the controller manager.
 func (r *RemediationRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	workers := r.MaxConcurrentReconciles
+	if workers <= 0 {
+		workers = defaultMaxConcurrentReconciles
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&faberv1alpha1.RemediationRun{}).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: workers}).
 		WithEventFilter(remediationRunEventPredicate()).
 		Complete(r)
 }
@@ -1604,26 +1619,186 @@ func (r *RemediationRunReconciler) IsRunActive(run *faberv1alpha1.RemediationRun
 	return active
 }
 
+func (r *RemediationRunReconciler) tryClaimPolicySlot(
+	ctx context.Context,
+	namespace, policyName, runName string,
+	maxConcurrent int,
+) (bool, int, error) {
+	key := namespace + "/" + policyName
+	r.execMu.Lock()
+	defer r.execMu.Unlock()
+
+	var list faberv1alpha1.RemediationRunList
+	if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return false, 0, fmt.Errorf("controller: list active runs: %w", err)
+	}
+	activeSet := make(map[string]struct{})
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.Name == runName || item.Spec.PolicyRef.Name != policyName {
+			continue
+		}
+		if item.Status.Phase == faberv1alpha1.RunPhaseRunning || item.Status.Phase == faberv1alpha1.RunPhaseVerifying {
+			activeSet[item.Name] = struct{}{}
+		}
+	}
+	for name := range r.policyActiveSlots[key] {
+		if name != runName {
+			activeSet[name] = struct{}{}
+		}
+	}
+	if len(activeSet) >= maxConcurrent {
+		return false, len(activeSet), nil
+	}
+	if r.policyActiveSlots == nil {
+		r.policyActiveSlots = make(map[string]map[string]struct{})
+	}
+	if r.policyActiveSlots[key] == nil {
+		r.policyActiveSlots[key] = make(map[string]struct{})
+	}
+	r.policyActiveSlots[key][runName] = struct{}{}
+	return true, len(activeSet) + 1, nil
+}
+
+func (r *RemediationRunReconciler) releasePolicySlot(namespace, policyName, runName string) {
+	key := namespace + "/" + policyName
+	r.execMu.Lock()
+	if slots := r.policyActiveSlots[key]; slots != nil {
+		delete(slots, runName)
+		if len(slots) == 0 {
+			delete(r.policyActiveSlots, key)
+		}
+	}
+	r.execMu.Unlock()
+}
+
+func (r *RemediationRunReconciler) startRemoteCancelWatcher(
+	execCtx context.Context,
+	execCancel context.CancelFunc,
+	key types.NamespacedName,
+	runID string,
+) <-chan struct{} {
+	done := make(chan struct{})
+	interval := r.CancelPollInterval
+	if interval <= 0 {
+		interval = defaultCancelPollInterval
+	}
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-execCtx.Done():
+				return
+			case <-ticker.C:
+				if reader != nil {
+					var latest faberv1alpha1.RemediationRun
+					if err := reader.Get(execCtx, key, &latest); err == nil {
+						if r.isCancellationRequested(&latest, runID) {
+							execCancel()
+							return
+						}
+					}
+				}
+				if r.Store != nil && runID != "" {
+					if stRun, err := r.Store.GetRun(execCtx, runID); err == nil &&
+						faberv1alpha1.RunPhase(stRun.Phase) == faberv1alpha1.RunPhaseCancelled {
+						execCancel()
+						return
+					}
+				}
+			}
+		}
+	}()
+	return done
+}
+
 func (r *RemediationRunReconciler) isAlreadyTerminalInStore(ctx context.Context, run *faberv1alpha1.RemediationRun, runID string) bool {
+	_, ok := r.findTerminalStoreRun(ctx, run, runID)
+	return ok
+}
+
+func (r *RemediationRunReconciler) findTerminalStoreRun(ctx context.Context, run *faberv1alpha1.RemediationRun, runID string) (*store.Run, bool) {
 	if r.Store == nil || run == nil {
-		return false
+		return nil, false
 	}
 	if runID != "" {
 		if existing, err := r.Store.GetRun(ctx, runID); err == nil && faberv1alpha1.RunPhase(existing.Phase).IsTerminal() {
-			return true
+			return existing, true
 		}
 	}
 	existing, err := r.Store.GetRunByNamespacedName(ctx, run.Namespace, run.Name)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	if !faberv1alpha1.RunPhase(existing.Phase).IsTerminal() {
-		return false
+		return nil, false
 	}
 	if !run.CreationTimestamp.IsZero() && existing.StartedAt.Before(run.CreationTimestamp.Add(-5*time.Second)) {
-		return false
+		return nil, false
 	}
-	return true
+	return existing, true
+}
+
+func (r *RemediationRunReconciler) syncCRStatusFromStoreRun(
+	ctx context.Context,
+	run *faberv1alpha1.RemediationRun,
+	storeRun *store.Run,
+	cp *store.Checkpoint,
+) error {
+	if run == nil || storeRun == nil || run.Status.Phase.IsTerminal() {
+		return nil
+	}
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.Phase = faberv1alpha1.RunPhase(storeRun.Phase)
+	if storeRun.ID != "" {
+		run.Status.TranscriptRef = storeRun.ID
+	}
+	run.Status.Steps = int32(storeRun.Steps) // #nosec G115 -- step counts are bounded by governor maxSteps
+	run.Status.Tier = int32(storeRun.Tier)   // #nosec G115 -- tier is 0 or 1
+	if storeRun.Error != "" {
+		run.Status.Error = truncateStatusText(storeRun.Error)
+	}
+	if storeRun.FinishedAt != nil {
+		fm := metav1.NewTime(*storeRun.FinishedAt)
+		run.Status.FinishedAt = &fm
+	}
+	if storeRun.PRURL != "" || storeRun.PRNumber > 0 {
+		run.Status.PR = &faberv1alpha1.PullRequestStatus{
+			URL:       storeRun.PRURL,
+			Number:    int32(storeRun.PRNumber), // #nosec G115 -- PR numbers fit int32
+			Branch:    storeRun.PRBranch,
+			CommitSHA: storeRun.PRCommitSHA,
+			Verified:  storeRun.PRVerified,
+			State:     faberv1alpha1.PullRequestState(storeRun.PRState),
+		}
+	}
+	if cp != nil {
+		run.Status.Approval = buildApprovalStatus(cp)
+	}
+	condStatus := metav1.ConditionFalse
+	condReason := string(run.Status.Phase)
+	condMsg := run.Status.Error
+	if run.Status.Phase == faberv1alpha1.RunPhaseSucceeded {
+		condStatus = metav1.ConditionTrue
+		condReason = "Succeeded"
+		if condMsg == "" {
+			condMsg = "remediation run completed"
+		}
+	}
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeReady,
+		Status:             condStatus,
+		ObservedGeneration: run.Generation,
+		Reason:             condReason,
+		Message:            condMsg,
+	})
+	return r.updateRunStatus(ctx, run)
 }
 
 func formatVerifierRejection(res *runner.VerifyResult) string {

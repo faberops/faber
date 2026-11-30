@@ -292,6 +292,7 @@ func run(args []string) error {
 
 	reconciler := &controller.RemediationRunReconciler{
 		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
 		Scheme:                  mgr.GetScheme(),
 		RESTMapper:              mgr.GetRESTMapper(),
 		DynamicClient:           dynClient,
@@ -335,6 +336,25 @@ func run(args []string) error {
 		return fmt.Errorf("add readyz check: %w", err)
 	}
 
+	if err := mgr.Add(&trigger.WebhookRouteSyncer{
+		Cache:   mgr.GetCache(),
+		Reader:  mgr.GetClient(),
+		Handler: webhookHandler,
+		Logger:  logger,
+	}); err != nil {
+		return fmt.Errorf("register webhook route syncer: %w", err)
+	}
+	if pending, err := st.ListPendingApprovals(ctx, ""); err == nil {
+		counts := make(map[string]float64)
+		for _, cp := range pending {
+			counts[cp.PolicyName]++
+		}
+		for pol, count := range counts {
+			metrics.SetWaitingApprovals(pol, count)
+		}
+	} else {
+		logger.Warn("seed waiting approvals metric from store failed", slog.Any("error", err))
+	}
 	if err := mgr.Add(cronSched); err != nil {
 		return fmt.Errorf("register cron scheduler: %w", err)
 	}

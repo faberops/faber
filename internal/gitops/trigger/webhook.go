@@ -21,6 +21,8 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	clientcache "k8s.io/client-go/tools/cache"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/janpuc/faber/api/v1alpha1"
@@ -660,4 +662,121 @@ func (h *WebhookHandler) writeJSON(w http.ResponseWriter, status int, payload an
 	if err := json.NewEncoder(w).Encode(payload); err != nil {
 		h.logger.Warn("encode webhook json response failed", slog.Any("error", err))
 	}
+}
+
+// WebhookRouteSyncer keeps WebhookHandler routes synchronized with MaintenancePolicy
+// objects on ALL replicas (leader and standbys) by implementing NeedLeaderElection() == false.
+type WebhookRouteSyncer struct {
+	Cache   ctrlcache.Cache
+	Reader  client.Reader
+	Handler *WebhookHandler
+	Logger  *slog.Logger
+}
+
+// NeedLeaderElection returns false so standby replicas also maintain live webhook routes.
+func (*WebhookRouteSyncer) NeedLeaderElection() bool {
+	return false
+}
+
+// Start registers MaintenancePolicy informer event handlers (or performs an initial
+// list sync when Cache is nil) and blocks until ctx is cancelled.
+func (s *WebhookRouteSyncer) Start(ctx context.Context) error {
+	if s == nil || s.Handler == nil {
+		return nil
+	}
+	logger := s.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	if s.Cache != nil {
+		inf, err := s.Cache.GetInformer(ctx, &faberv1alpha1.MaintenancePolicy{})
+		if err != nil {
+			return fmt.Errorf("trigger: get MaintenancePolicy informer for webhook route sync: %w", err)
+		}
+		_, err = inf.AddEventHandler(clientcache.ResourceEventHandlerFuncs{
+			AddFunc: func(obj any) {
+				s.applyPolicyObj(obj)
+			},
+			UpdateFunc: func(_, newObj any) {
+				s.applyPolicyObj(newObj)
+			},
+			DeleteFunc: func(obj any) {
+				s.removePolicyObj(obj)
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("trigger: add MaintenancePolicy event handler for webhook route sync: %w", err)
+		}
+		if !s.Cache.WaitForCacheSync(ctx) {
+			return ctx.Err()
+		}
+		if err := s.SyncOnce(ctx); err != nil {
+			logger.Warn("initial webhook route sync failed", slog.Any("error", err))
+		}
+		<-ctx.Done()
+		return nil
+	}
+
+	if err := s.SyncOnce(ctx); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return nil
+}
+
+// SyncOnce lists all MaintenancePolicy objects from Reader (or Cache) and syncs
+// their webhook routes into Handler.
+func (s *WebhookRouteSyncer) SyncOnce(ctx context.Context) error {
+	if s == nil || s.Handler == nil {
+		return nil
+	}
+	reader := s.Reader
+	if reader == nil && s.Cache != nil {
+		reader = s.Cache
+	}
+	if reader == nil {
+		return nil
+	}
+	var list faberv1alpha1.MaintenancePolicyList
+	if err := reader.List(ctx, &list); err != nil {
+		return fmt.Errorf("trigger: list MaintenancePolicies for webhook route sync: %w", err)
+	}
+	for i := range list.Items {
+		pol := &list.Items[i]
+		if pol.Spec.Suspended {
+			s.Handler.RemovePolicy(pol.Namespace, pol.Name)
+		} else {
+			s.Handler.SyncPolicy(pol)
+		}
+	}
+	return nil
+}
+
+func (s *WebhookRouteSyncer) applyPolicyObj(obj any) {
+	pol := asMaintenancePolicy(obj)
+	if pol == nil {
+		return
+	}
+	if pol.Spec.Suspended {
+		s.Handler.RemovePolicy(pol.Namespace, pol.Name)
+		return
+	}
+	s.Handler.SyncPolicy(pol)
+}
+
+func (s *WebhookRouteSyncer) removePolicyObj(obj any) {
+	pol := asMaintenancePolicy(obj)
+	if pol == nil {
+		return
+	}
+	s.Handler.RemovePolicy(pol.Namespace, pol.Name)
+}
+
+func asMaintenancePolicy(obj any) *faberv1alpha1.MaintenancePolicy {
+	if tombstone, ok := obj.(clientcache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	pol, _ := obj.(*faberv1alpha1.MaintenancePolicy)
+	return pol
 }
