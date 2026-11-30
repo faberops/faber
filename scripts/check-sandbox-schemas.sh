@@ -139,8 +139,8 @@ echo "OK: ${#CRD_SCHEMAS[@]} pinned CRD schemas validated"
 for dockerfile_line in \
   "USER 1000:1000" \
   "git config --system safe.directory /workspace" \
-  "COPY --from=builder /out/kubeconform /usr/local/libexec/kubeconform" \
-  "COPY --from=builder /out/schemas /usr/local/share/kubeconform-schemas" \
+  "COPY --from=tools-builder /out/kubeconform /usr/local/libexec/kubeconform" \
+  "COPY --from=schemas /out/schemas /usr/local/share/kubeconform-schemas" \
   "COPY --chmod=0755 kubeconform-offline.sh /usr/local/bin/kubeconform"; do
   if ! grep -Fq "${dockerfile_line}" "${DOCKERFILE}"; then
     fail "sandbox-image/Dockerfile missing required line: ${dockerfile_line}"

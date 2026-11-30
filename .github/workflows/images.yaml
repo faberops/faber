@@ -15,8 +15,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  changes:
+    name: Detect changed images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      images: ${{ steps.detect.outputs.images }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Determine images to build
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          build_sandbox=false
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] || [[ "${REF}" == refs/tags/v* ]]; then
+            build_sandbox=true
+          elif [ -z "${BEFORE}" ] || [ "${BEFORE}" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            build_sandbox=true
+          elif [ -n "$(git diff --name-only "${BEFORE}" "${AFTER}" -- sandbox-image/)" ]; then
+            build_sandbox=true
+          fi
+
+          if [ "${build_sandbox}" = "true" ]; then
+            echo 'images=[{"name":"faber-controller","dockerfile":"./Dockerfile","context":"."},{"name":"faber-sandbox","dockerfile":"./sandbox-image/Dockerfile","context":"./sandbox-image"}]' >> "${GITHUB_OUTPUT}"
+          else
+            echo 'images=[{"name":"faber-controller","dockerfile":"./Dockerfile","context":"."}]' >> "${GITHUB_OUTPUT}"
+          fi
+
   build-and-push:
     name: Build and sign ${{ matrix.name }}
+    needs: changes
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -26,13 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: faber-controller
-            dockerfile: ./Dockerfile
-            context: .
-          - name: faber-sandbox
-            dockerfile: ./sandbox-image/Dockerfile
-            context: ./sandbox-image
+        include: ${{ fromJson(needs.changes.outputs.images) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,6 +73,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up QEMU
+        if: matrix.name == 'faber-sandbox'
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx

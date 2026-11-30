@@ -63,15 +63,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: "11.10.0"
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: internal/ui/web/pnpm-lock.yaml
 
       - name: Install, typecheck and build Web GUI
         working-directory: internal/ui/web
@@ -154,6 +156,7 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           severity: CRITICAL,HIGH
+          cache: true
 
       - name: Run Trivy misconfiguration scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -163,3 +166,5 @@ jobs:
           format: table
           exit-code: "1"
           severity: CRITICAL,HIGH
+          cache: true
+          skip-setup-trivy: true
