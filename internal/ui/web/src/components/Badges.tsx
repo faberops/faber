@@ -40,6 +40,47 @@ export function approvalTone(state?: string): StatusTone {
   return 'neutral';
 }
 
+export function fleetClusterStatusTone(status?: string): StatusTone {
+  const normalized = (status ?? '').trim().toLowerCase();
+  if (normalized === 'online') return 'pass';
+  if (normalized === 'stale') return 'wait';
+  if (normalized === 'offline') return 'block';
+  return 'neutral';
+}
+
+export function fleetClusterStatusLabel(status?: string): string {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'online':
+      return 'Online';
+    case 'stale':
+      return 'Stale';
+    case 'offline':
+      return 'Offline';
+    default:
+      return status || 'Unknown';
+  }
+}
+
+export function ApprovalProgressBadge({
+  votes,
+  required,
+}: {
+  votes: number;
+  required: number;
+}) {
+  const safeReq = Math.max(1, required);
+  const safeVotes = Math.max(0, votes);
+  const met = safeVotes >= safeReq;
+  return (
+    <span
+      className={`subtle-tag mono ${met ? '' : 'subtle-tag-accent'}`}
+      title={`${safeVotes} of ${safeReq} required ${safeReq === 1 ? 'approval' : 'approvals'} recorded`}
+    >
+      {safeVotes}/{safeReq} {safeReq === 1 ? 'approval' : 'approvals'}
+    </span>
+  );
+}
+
 export function trustModeTone(mode?: string): StatusTone {
   const normalized = (mode ?? '').toLowerCase();
   if (normalized === 'auto') return 'pass';

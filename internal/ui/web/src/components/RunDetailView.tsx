@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
+  classifyApprovalError,
   computeCachePct,
   extractRunCorrelation,
   extractRunV140Meta,
@@ -8,6 +9,7 @@ import {
   formatDuration,
   formatDurationMs,
   formatInt,
+  formatRelativeTime,
   formatTierLabel,
   formatTimestamp,
   formatTriggerSource,
@@ -16,10 +18,18 @@ import {
   isPlainLeftClick,
   parseRunOutputSummary,
   prettyJSON,
+  type ClassifiedApprovalError,
 } from '../api';
-import type { ArtifactMeta, RunDetailResponse, RunStep } from '../types';
+import type {
+  ApprovalDecisionResponse,
+  ArtifactMeta,
+  RunDetailResponse,
+  RunStep,
+  WhoAmIResponse,
+} from '../types';
 import {
   actionStatusTone,
+  ApprovalProgressBadge,
   approvalTone,
   CopyButton,
   CorrelationBadge,
@@ -202,6 +212,7 @@ function parseActionStepPayload(raw?: string): ParsedActionStep | null {
 
 export function RunDetailView({
   detail,
+  whoami,
   loading,
   refreshing,
   error,
@@ -215,6 +226,7 @@ export function RunDetailView({
   onCopied,
 }: {
   detail: RunDetailResponse | null;
+  whoami?: WhoAmIResponse | null;
   loading: boolean;
   refreshing: boolean;
   error: string | null;
@@ -223,8 +235,8 @@ export function RunDetailView({
   onBack: () => void;
   onRefresh: () => void;
   onCancelRun: (runId: string) => Promise<void>;
-  onApproveRun: (runId: string, comment: string) => Promise<void>;
-  onRejectRun: (runId: string, comment: string) => Promise<void>;
+  onApproveRun: (runId: string, comment: string) => Promise<ApprovalDecisionResponse>;
+  onRejectRun: (runId: string, comment: string) => Promise<ApprovalDecisionResponse>;
   onCopied: (label: string) => void;
 }) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('diff');
@@ -235,6 +247,8 @@ export function RunDetailView({
   const [inspectedArtifactId, setInspectedArtifactId] = useState<string>('');
   const [approvalComment, setApprovalComment] = useState<string>('');
   const [approvalSubmitting, setApprovalSubmitting] = useState<'approve' | 'reject' | null>(null);
+  const [approvalError, setApprovalError] = useState<ClassifiedApprovalError | null>(null);
+  const [approvalNotice, setApprovalNotice] = useState<string | null>(null);
   const initializedRunRef = useRef<string>('');
   const fetchedArtifactsRef = useRef<Set<string>>(new Set());
   const artifactControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -314,6 +328,8 @@ export function RunDetailView({
     setInspectedArtifactId('');
     setApprovalComment('');
     setApprovalSubmitting(null);
+    setApprovalError(null);
+    setApprovalNotice(null);
     const firstDiff = diffArtifacts[0]?.id ?? '';
     const firstVal = validationArtifacts[0]?.id ?? '';
     setActiveDiffId(firstDiff);
@@ -445,18 +461,41 @@ export function RunDetailView({
   const activeValidation = activeValidationId ? artifactsCache[activeValidationId] : undefined;
   const isPendingApproval = run.phase === 'WaitingApproval' || approval?.state === 'Pending';
   const hasApprovalReceipt = Boolean(approval && approval.state !== 'Pending');
+  const requiredApprovals = Math.max(1, approval?.requiredApprovals ?? 1);
+  const approvalVotes = approval?.approvals ?? [];
+  const voteCount = approvalVotes.length;
+  const isMultiApproval = requiredApprovals > 1;
+  const remainingVotes = Math.max(0, requiredApprovals - voteCount);
+  const progressPct = Math.min(100, Math.round((voteCount / requiredApprovals) * 100));
+  const currentSubject = whoami?.authenticated ? (whoami.subject ?? '').trim().toLowerCase() : '';
+  const hasCurrentUserVoted = Boolean(
+    currentSubject &&
+      approvalVotes.some((v) => v.actor.trim().toLowerCase() === currentSubject),
+  );
 
   const handleApprovalAction = async (kind: 'approve' | 'reject') => {
     if (approvalSubmitting) return;
     setApprovalSubmitting(kind);
+    setApprovalError(null);
+    setApprovalNotice(null);
     try {
       const trimmed = approvalComment.trim();
-      if (kind === 'approve') {
-        await onApproveRun(run.id, trimmed);
-      } else {
-        await onRejectRun(run.id, trimmed);
-      }
+      const res =
+        kind === 'approve'
+          ? await onApproveRun(run.id, trimmed)
+          : await onRejectRun(run.id, trimmed);
       setApprovalComment('');
+      if (kind === 'approve' && res.pendingQuorum) {
+        const nextVotes = res.approvals?.length ?? voteCount + 1;
+        const nextReq = Math.max(1, res.requiredApprovals ?? requiredApprovals);
+        const left = Math.max(0, nextReq - nextVotes);
+        setApprovalNotice(
+          `Approval vote recorded (${nextVotes}/${nextReq}). Waiting for ${left} more distinct ${left === 1 ? 'approval' : 'approvals'} to reach quorum.`,
+        );
+      }
+    } catch (err) {
+      const classified = classifyApprovalError(err);
+      setApprovalError(classified);
     } finally {
       setApprovalSubmitting(null);
     }
@@ -666,9 +705,16 @@ export function RunDetailView({
           <div className="decision" role="region" aria-label="Approval required">
             <div className="spread">
               <div className="stack-xs">
-                <span className="status status-wait">Approval required</span>
+                <div className="row row-snug">
+                  <span className="status status-wait">Approval required</span>
+                  {(isMultiApproval || voteCount > 0) && (
+                    <ApprovalProgressBadge votes={voteCount} required={requiredApprovals} />
+                  )}
+                </div>
                 <p className="meta">
-                  Sandbox torn down. Review the diff and validation output before opening a PR.
+                  {isMultiApproval
+                    ? `${voteCount} of ${requiredApprovals} approvals recorded. ${remainingVotes} more distinct ${remainingVotes === 1 ? 'approval' : 'approvals'} needed before resuming from checkpoint.`
+                    : 'Sandbox torn down. Review the diff and validation output before opening a PR.'}
                 </p>
               </div>
               {approval?.expiresAt && (
@@ -677,6 +723,111 @@ export function RunDetailView({
                 </span>
               )}
             </div>
+
+            {isMultiApproval && (
+              <div className="approval-progress-row">
+                <div
+                  className="approval-progress-track"
+                  role="progressbar"
+                  aria-label="Approval quorum progress"
+                  aria-valuenow={voteCount}
+                  aria-valuemin={0}
+                  aria-valuemax={requiredApprovals}
+                >
+                  <div
+                    className="approval-progress-fill"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+                <span className="meta mono">
+                  {voteCount}/{requiredApprovals} quorum
+                </span>
+              </div>
+            )}
+
+            {approvalVotes.length > 0 && (
+              <div className="stack-xs">
+                <span className="eyebrow">Recorded approvals ({approvalVotes.length})</span>
+                <ul className="ruled-list approval-votes-list">
+                  {approvalVotes.map((vote, idx) => {
+                    const isSelf =
+                      Boolean(currentSubject) &&
+                      vote.actor.trim().toLowerCase() === currentSubject;
+                    return (
+                      <li key={`${vote.actor}-${vote.decidedAt}-${idx}`} className="ruled-row approval-vote-row">
+                        <div className="stack-xs min-w-0">
+                          <div className="row row-snug">
+                            <span className="label-xs-strong mono wrap-anywhere">{vote.actor}</span>
+                            {isSelf && <span className="subtle-tag">You</span>}
+                          </div>
+                          {vote.comment && (
+                            <p className="body-sm">&quot;{vote.comment}&quot;</p>
+                          )}
+                        </div>
+                        {vote.decidedAt && (
+                          <time
+                            dateTime={vote.decidedAt}
+                            title={formatTimestamp(vote.decidedAt)}
+                            className="meta mono"
+                          >
+                            {formatRelativeTime(vote.decidedAt)}
+                          </time>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+
+            {approvalNotice && (
+              <div className="callout callout-pass" role="status" aria-live="polite">
+                <div className="spread">
+                  <span className="body-sm">{approvalNotice}</span>
+                  <button
+                    type="button"
+                    className="btn quiet sm"
+                    onClick={() => setApprovalNotice(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {approvalError && (
+              <div
+                className={`callout ${
+                  approvalError.tone === 'warn' ? 'callout-warn' : 'callout-error'
+                }`}
+                role="alert"
+              >
+                <div className="spread">
+                  <div className="stack-xs min-w-0">
+                    <strong className="label-xs-strong">{approvalError.title}</strong>
+                    <p className="body-sm">{approvalError.message}</p>
+                    {approvalError.guidance && (
+                      <p className="meta">{approvalError.guidance}</p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn quiet sm"
+                    onClick={() => setApprovalError(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {hasCurrentUserVoted && !approvalError && (
+              <p className="meta">
+                Your vote is already recorded on this run. Another authorized approver is needed to
+                complete quorum.
+              </p>
+            )}
+
             {uiReadOnly ? (
               <p className="meta">
                 Read-only mode is active. Approve or reject this run using faberctl or the API.
@@ -700,7 +851,11 @@ export function RunDetailView({
                     disabled={approvalSubmitting !== null}
                     onClick={() => void handleApprovalAction('approve')}
                   >
-                    {approvalSubmitting === 'approve' ? 'Approving' : 'Approve & open PR'}
+                    {approvalSubmitting === 'approve'
+                      ? 'Approving'
+                      : isMultiApproval && remainingVotes > 1
+                        ? 'Record approval vote'
+                        : 'Approve & open PR'}
                   </button>
                   <button
                     type="button"
@@ -717,15 +872,41 @@ export function RunDetailView({
         )}
 
         {hasApprovalReceipt && approval && (
-          <div className="meta meta-pairs">
-            <span className={`status status-${approvalTone(approval.state)}`}>
-              Approval {approval.state.toLowerCase()}
-            </span>
-            {approval.decidedBy && <span>by {approval.decidedBy}</span>}
-            {approval.decidedAt && (
-              <span className="mono">{formatTimestamp(approval.decidedAt)}</span>
+          <div className="outcome-box">
+            <div className="meta meta-pairs">
+              <span className={`status status-${approvalTone(approval.state)}`}>
+                Approval {approval.state.toLowerCase()}
+              </span>
+              {(isMultiApproval || approvalVotes.length > 0) && (
+                <ApprovalProgressBadge votes={voteCount} required={requiredApprovals} />
+              )}
+              {approval.decidedBy && <span>by {approval.decidedBy}</span>}
+              {approval.decidedAt && (
+                <span className="mono">{formatTimestamp(approval.decidedAt)}</span>
+              )}
+              {approval.comment && <span>&quot;{approval.comment}&quot;</span>}
+            </div>
+            {approvalVotes.length > 0 && (
+              <ul className="ruled-list approval-votes-list">
+                {approvalVotes.map((vote, idx) => (
+                  <li key={`${vote.actor}-${vote.decidedAt}-${idx}`} className="ruled-row approval-vote-row">
+                    <div className="stack-xs min-w-0">
+                      <span className="label-xs-strong mono wrap-anywhere">{vote.actor}</span>
+                      {vote.comment && <p className="body-sm">&quot;{vote.comment}&quot;</p>}
+                    </div>
+                    {vote.decidedAt && (
+                      <time
+                        dateTime={vote.decidedAt}
+                        title={formatTimestamp(vote.decidedAt)}
+                        className="meta mono"
+                      >
+                        {formatRelativeTime(vote.decidedAt)}
+                      </time>
+                    )}
+                  </li>
+                ))}
+              </ul>
             )}
-            {approval.comment && <span>&quot;{approval.comment}&quot;</span>}
           </div>
         )}
 
