@@ -56,6 +56,13 @@ faber {{ .Chart.AppVersion }} has been installed into namespace {{ .Release.Name
    Bundled kubernetes-sigs/agent-sandbox controller enabled (image tag: {{ .Values.agentSandbox.image.tag }}).
 {{- if .Values.sandbox.enabled }}
    SandboxTemplate {{ .Values.sandbox.name }} deployed in {{ .Release.Namespace }}{{ if .Values.sandbox.runtimeClassName }} (runtimeClassName: {{ .Values.sandbox.runtimeClassName }}){{ else }} (default container runtime, set sandbox.runtimeClassName=gvisor for production kernel hardening){{ end }}.
+{{- $variants := (.Values.sandbox.variants | default dict) }}
+{{- range $variantKey := (list "security" "iac") }}
+{{- $variant := (index $variants $variantKey | default dict) }}
+{{- if $variant.enabled }}
+   SandboxTemplate variant {{ $variant.templateName | default (printf "faber-validator-%s" $variantKey) }} ({{ $variantKey }}) deployed in {{ $.Release.Namespace }}.
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 

@@ -72,6 +72,7 @@ check-docs:
 helm-check: check-dashboards
 	$(HELM) lint charts/faber --strict
 	$(HELM) lint charts/faber --strict --set agentSandbox.enabled=true --set sandbox.enabled=true
+	$(HELM) lint charts/faber --strict --set sandbox.enabled=true --set sandbox.variants.security.enabled=true --set sandbox.variants.iac.enabled=true
 	$(HELM) lint charts/faber --strict --set webhook.separatePort=true --set webhook.httpRoute.enabled=true
 	@out="$$($(HELM) template faber charts/faber --namespace faber --include-crds)"; \
 	! grep -Fq 'name: sandboxes.agents.x-k8s.io' <<< "$$out"; \
@@ -79,8 +80,11 @@ helm-check: check-dashboards
 	! grep -Fq 'name: sandboxtemplates.extensions.agents.x-k8s.io' <<< "$$out"; \
 	! grep -Fq 'name: sandboxwarmpools.extensions.agents.x-k8s.io' <<< "$$out"; \
 	! grep -Fq 'name: agent-sandbox-controller' <<< "$$out"; \
-	grep -Fq -- '--ui-enabled=true' <<< "$$out"; \
-	grep -Fq -- '--ui-read-only=false' <<< "$$out"; \
+	! grep -Fq -- '--ui-enabled' <<< "$$out"; \
+	! grep -Fq -- '--ui-read-only' <<< "$$out"; \
+	! grep -Fq -- '--learning' <<< "$$out"; \
+	! grep -Fq 'name: faber-validator-security' <<< "$$out"; \
+	! grep -Fq 'name: faber-validator-iac' <<< "$$out"; \
 	! grep -Fq 'name: faber-webhooks' <<< "$$out"; \
 	! grep -Fq -- '--webhook-bind-address=' <<< "$$out"
 	@out="$$($(HELM) template faber charts/faber --namespace faber --include-crds \
@@ -97,7 +101,43 @@ helm-check: check-dashboards
 		--set sandbox.enabled=true \
 		-s templates/sandbox.yaml)"; \
 	grep -Fq 'kind: SandboxTemplate' <<< "$$out"; \
-	! grep -Fq 'runtimeClassName:' <<< "$$out"
+	! grep -Fq 'runtimeClassName:' <<< "$$out"; \
+	! grep -Fq 'name: faber-validator-security' <<< "$$out"; \
+	! grep -Fq 'name: faber-validator-iac' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set sandbox.enabled=false \
+		--set sandbox.variants.security.enabled=true \
+		--set sandbox.variants.iac.enabled=true)"; \
+	! grep -Fq 'kind: SandboxTemplate' <<< "$$out"; \
+	! grep -Fq 'kind: SandboxWarmPool' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set sandbox.enabled=true \
+		--set sandbox.runtimeClassName=gvisor \
+		--set sandbox.variants.security.enabled=true \
+		--set sandbox.variants.iac.enabled=true \
+		-s templates/sandbox.yaml)"; \
+	sec_tpl="$$(awk 'BEGIN{RS="---"} /kind: SandboxTemplate\n/ && /name: faber-validator-security\n/' <<< "$$out")"; \
+	sec_pool="$$(awk 'BEGIN{RS="---"} /kind: SandboxWarmPool\n/ && /name: faber-validator-security\n/' <<< "$$out")"; \
+	iac_tpl="$$(awk 'BEGIN{RS="---"} /kind: SandboxTemplate\n/ && /name: faber-validator-iac\n/' <<< "$$out")"; \
+	iac_pool="$$(awk 'BEGIN{RS="---"} /kind: SandboxWarmPool\n/ && /name: faber-validator-iac\n/' <<< "$$out")"; \
+	grep -Fq 'name: faber-validator-security' <<< "$$sec_tpl"; \
+	grep -Fq 'ghcr.io/faberops/faber-sandbox-security:' <<< "$$sec_tpl"; \
+	grep -Fq 'automountServiceAccountToken: false' <<< "$$sec_tpl"; \
+	grep -Fq 'egress: []' <<< "$$sec_tpl"; \
+	grep -Fq 'runAsUser: 65532' <<< "$$sec_tpl"; \
+	grep -Fq 'readOnlyRootFilesystem: true' <<< "$$sec_tpl"; \
+	grep -Fq 'runtimeClassName: gvisor' <<< "$$sec_tpl"; \
+	grep -Fq 'name: faber-validator-security' <<< "$$sec_pool"; \
+	grep -Fq 'replicas: 0' <<< "$$sec_pool"; \
+	grep -Fq 'name: faber-validator-iac' <<< "$$iac_tpl"; \
+	grep -Fq 'ghcr.io/faberops/faber-sandbox-iac:' <<< "$$iac_tpl"; \
+	grep -Fq 'automountServiceAccountToken: false' <<< "$$iac_tpl"; \
+	grep -Fq 'egress: []' <<< "$$iac_tpl"; \
+	grep -Fq 'runAsUser: 65532' <<< "$$iac_tpl"; \
+	grep -Fq 'readOnlyRootFilesystem: true' <<< "$$iac_tpl"; \
+	grep -Fq 'runtimeClassName: gvisor' <<< "$$iac_tpl"; \
+	grep -Fq 'name: faber-validator-iac' <<< "$$iac_pool"; \
+	grep -Fq 'replicas: 0' <<< "$$iac_pool"
 	@out="$$($(HELM) template faber charts/faber --namespace faber \
 		--set agentSandbox.enabled=true \
 		--set sandbox.enabled=true \
@@ -148,9 +188,11 @@ helm-check: check-dashboards
 	@out="$$($(HELM) template faber charts/faber --namespace faber \
 		--set ui.enabled=false \
 		--set ui.readOnly=true \
+		--set learning.enabled=false \
 		-s templates/deployment.yaml)"; \
 	grep -Fq -- '--ui-enabled=false' <<< "$$out"; \
-	grep -Fq -- '--ui-read-only=true' <<< "$$out"
+	grep -Fq -- '--ui-read-only=true' <<< "$$out"; \
+	grep -Fq -- '--learning=false' <<< "$$out"
 	@out="$$($(HELM) template faber charts/faber --namespace faber \
 		--set webhook.separatePort=true \
 		--set webhook.httpRoute.enabled=true \

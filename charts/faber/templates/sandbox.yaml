@@ -111,4 +111,128 @@ spec:
   replicas: {{ .Values.sandbox.warmPoolReplicas }}
   sandboxTemplateRef:
     name: {{ .Values.sandbox.name }}
+{{- $variants := (.Values.sandbox.variants | default dict) }}
+{{- range $variantKey := (list "security" "iac") }}
+{{- $variant := (index $variants $variantKey | default dict) }}
+{{- if $variant.enabled }}
+{{- $variantImg := ($variant.image | default dict) }}
+{{- $variantName := ($variant.templateName | default (printf "faber-validator-%s" $variantKey)) }}
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: {{ $variantName }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "faber.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: sandbox
+    faberops.dev/sandbox-variant: {{ $variantKey }}
+spec:
+  service: true
+  networkPolicyManagement: Managed
+  envVarsInjectionPolicy: Disallowed
+  volumeClaimTemplatesPolicy: Disallowed
+  networkPolicy:
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: {{ $.Release.Namespace }}
+            podSelector:
+              matchLabels:
+                {{- include "faber.selectorLabels" $ | nindent 16 }}
+        ports:
+          - protocol: TCP
+            port: 8080
+          - protocol: TCP
+            port: 9090
+    egress: []
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: faber
+        app.kubernetes.io/component: sandbox
+        faberops.dev/sandbox-variant: {{ $variantKey }}
+    spec:
+      {{- if $.Values.sandbox.runtimeClassName }}
+      runtimeClassName: {{ $.Values.sandbox.runtimeClassName }}
+      {{- end }}
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      {{- with $.Values.sandbox.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.sandbox.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.sandbox.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sandboxd
+          image: "{{ $variantImg.repository }}:{{ $variantImg.tag | default $.Chart.AppVersion }}{{- if $variantImg.digest }}@{{ $variantImg.digest }}{{- end }}"
+          imagePullPolicy: {{ $variantImg.pullPolicy | default "IfNotPresent" }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml $.Values.sandbox.resources | nindent 12 }}
+          ports:
+            - name: http-fs
+              containerPort: 8080
+              protocol: TCP
+            - name: grpc-proc
+              containerPort: 9090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 2
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: {{ $.Values.sandbox.workspaceSizeLimit }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ $.Values.sandbox.tmpSizeLimit }}
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: {{ $variantName }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "faber.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: sandbox
+    faberops.dev/sandbox-variant: {{ $variantKey }}
+spec:
+  replicas: {{ $.Values.sandbox.warmPoolReplicas }}
+  sandboxTemplateRef:
+    name: {{ $variantName }}
+{{- end }}
+{{- end }}
 {{- end }}

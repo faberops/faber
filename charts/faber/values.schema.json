@@ -92,6 +92,13 @@
         "readOnly": { "type": "boolean" }
       }
     },
+    "learning": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "webhook": {
       "type": "object",
       "additionalProperties": false,
@@ -376,7 +383,49 @@
         "tmpSizeLimit": { "type": "string", "minLength": 1 },
         "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },
         "tolerations": { "type": "array" },
-        "affinity": { "type": "object" }
+        "affinity": { "type": "object" },
+        "variants": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "security": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "templateName": { "type": "string", "minLength": 1 },
+                "image": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "repository": { "type": "string", "minLength": 1 },
+                    "tag": { "type": "string" },
+                    "digest": { "type": "string", "pattern": "^$|^sha256:[0-9a-f]{64}$" },
+                    "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+                  }
+                }
+              }
+            },
+            "iac": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "templateName": { "type": "string", "minLength": 1 },
+                "image": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "repository": { "type": "string", "minLength": 1 },
+                    "tag": { "type": "string" },
+                    "digest": { "type": "string", "pattern": "^$|^sha256:[0-9a-f]{64}$" },
+                    "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "agentSandbox": {

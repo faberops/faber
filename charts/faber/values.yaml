@@ -50,6 +50,11 @@ ui:
   # Restrict the Web UI to read-only observability (hides mutating UI controls while keeping traces, scorecards and metrics visible).
   readOnly: false
 
+learning:
+  # Enable closed-loop learning from merged PRs and operator feedback.
+  # Set to false to disable learning (--learning=false).
+  enabled: true
+
 webhook:
   # Run a dedicated ingest-only HTTP listener serving only POST /webhooks/* (zero Web UI or /api/v1/* surface).
   # When false, webhooks stay on controller.apiPort and zero extra webhook resources are rendered.
@@ -263,6 +268,24 @@ sandbox:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # Optional specialized zero-egress sandbox variants (rendered only when sandbox.enabled and variants.<name>.enabled are true).
+  variants:
+    security:
+      enabled: false
+      templateName: faber-validator-security
+      image:
+        repository: ghcr.io/faberops/faber-sandbox-security
+        tag: ""
+        digest: ""
+        pullPolicy: IfNotPresent
+    iac:
+      enabled: false
+      templateName: faber-validator-iac
+      image:
+        repository: ghcr.io/faberops/faber-sandbox-iac
+        tag: ""
+        digest: ""
+        pullPolicy: IfNotPresent
 
 # Optional vendored kubernetes-sigs/agent-sandbox subchart (v1.0.12, chart 0.1.5).
 # Set agentSandbox.enabled=true alongside sandbox.enabled=true for a one-command Tier 1 install.

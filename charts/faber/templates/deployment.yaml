@@ -18,6 +18,11 @@
 {{- if hasKey $ui "readOnly" }}
 {{- $uiReadOnly = $ui.readOnly }}
 {{- end }}
+{{- $learning := (.Values.learning | default dict) }}
+{{- $learningEnabled := true }}
+{{- if hasKey $learning "enabled" }}
+{{- $learningEnabled = $learning.enabled }}
+{{- end }}
 {{- $webhook := (.Values.webhook | default dict) }}
 {{- $webhookSeparatePort := false }}
 {{- if hasKey $webhook "separatePort" }}
@@ -79,8 +84,15 @@ spec:
             - --api-bind-address=:{{ .Values.controller.apiPort }}
             - --health-probe-bind-address=:{{ .Values.controller.healthProbePort }}
             - --metrics-bind-address=:{{ .Values.controller.metricsPort }}
-            - --ui-enabled={{ $uiEnabled }}
-            - --ui-read-only={{ $uiReadOnly }}
+            {{- if not $uiEnabled }}
+            - --ui-enabled=false
+            {{- end }}
+            {{- if $uiReadOnly }}
+            - --ui-read-only=true
+            {{- end }}
+            {{- if not $learningEnabled }}
+            - --learning=false
+            {{- end }}
             {{- if $webhookSeparatePort }}
             - --webhook-bind-address=:{{ $webhookPort }}
             {{- end }}
