@@ -726,7 +726,8 @@ ORDER BY created_at ASC, id ASC`
 
 const checkpointSelectColumns = `
 	run_id, policy_namespace, policy_name, repo_name, checkpoint_blob,
-	decision, decided_by, decided_at, comment, expires_at, created_at, updated_at`
+	decision, decided_by, decided_at, comment, approvals_json, required_approvals,
+	expires_at, created_at, updated_at`
 
 // SaveCheckpoint compresses cp.CheckpointBlob using zstd and stores a checkpoint row.
 func (s *SQLiteStore) SaveCheckpoint(ctx context.Context, cp *Checkpoint) error {
@@ -739,6 +740,9 @@ func (s *SQLiteStore) SaveCheckpoint(ctx context.Context, cp *Checkpoint) error 
 	now := time.Now().UTC()
 	if cp.Decision == "" {
 		cp.Decision = ApprovalDecisionPending
+	}
+	if cp.RequiredApprovals <= 0 {
+		cp.RequiredApprovals = 1
 	}
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = now
@@ -755,17 +759,23 @@ func (s *SQLiteStore) SaveCheckpoint(ctx context.Context, cp *Checkpoint) error 
 	} else {
 		cp.ExpiresAt = cp.ExpiresAt.UTC()
 	}
+	approvalsJSON, err := marshalApprovalVotes(cp.Approvals)
+	if err != nil {
+		return err
+	}
 	compressed := s.encoder.EncodeAll(cp.CheckpointBlob, nil)
 
 	const q = `
 INSERT INTO run_checkpoints (
 	run_id, policy_namespace, policy_name, repo_name, checkpoint_blob,
-	decision, decided_by, decided_at, comment, expires_at, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, q,
+	decision, decided_by, decided_at, comment, approvals_json, required_approvals,
+	expires_at, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	_, err = s.db.ExecContext(ctx, q,
 		cp.RunID, cp.PolicyNamespace, cp.PolicyName, cp.RepoName, compressed,
 		string(cp.Decision), cp.DecidedBy, formatNullSortableTime(cp.DecidedAt),
-		cp.Comment, formatSortableTime(cp.ExpiresAt), formatSortableTime(cp.CreatedAt), formatSortableTime(cp.UpdatedAt),
+		cp.Comment, approvalsJSON, cp.RequiredApprovals,
+		formatSortableTime(cp.ExpiresAt), formatSortableTime(cp.CreatedAt), formatSortableTime(cp.UpdatedAt),
 	)
 	if err != nil {
 		return fmt.Errorf("store: save checkpoint %q: %w", cp.RunID, err)
@@ -854,6 +864,119 @@ WHERE run_id = ? AND decision = ?`
 		return nil, fmt.Errorf("store: commit decide checkpoint %q: %w", runID, err)
 	}
 	return cp, nil
+}
+
+// RecordApprovalVote atomically records an approval vote on a pending checkpoint.
+// Duplicate votes from the same actor are rejected with ErrAlreadyVoted. Once the
+// vote count reaches required, Decision transitions atomically to approved.
+func (s *SQLiteStore) RecordApprovalVote(
+	ctx context.Context,
+	runID string,
+	vote ApprovalVote,
+	required int,
+) (checkpoint *RunCheckpoint, completed bool, err error) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return nil, false, errors.New("store: checkpoint run_id is required")
+	}
+	actor := strings.TrimSpace(vote.Actor)
+	if actor == "" {
+		return nil, false, errors.New("store: approval vote actor is required")
+	}
+	vote.Actor = actor
+	if vote.DecidedAt.IsZero() {
+		vote.DecidedAt = time.Now().UTC()
+	} else {
+		vote.DecidedAt = vote.DecidedAt.UTC()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("store: begin record approval vote %q: %w", runID, err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	cp, err := s.scanCheckpoint(tx.QueryRowContext(ctx, `SELECT `+checkpointSelectColumns+` FROM run_checkpoints WHERE run_id = ?`, runID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("store: load checkpoint %q for approval vote: %w", runID, err)
+	}
+	if cp.Decision != ApprovalDecisionPending {
+		return nil, false, ErrConflict
+	}
+	for _, existing := range cp.Approvals {
+		if strings.EqualFold(strings.TrimSpace(existing.Actor), vote.Actor) {
+			return nil, false, ErrAlreadyVoted
+		}
+	}
+
+	effectiveRequired := required
+	if effectiveRequired <= 0 {
+		if cp.RequiredApprovals > 0 {
+			effectiveRequired = cp.RequiredApprovals
+		} else {
+			effectiveRequired = 1
+		}
+	}
+
+	approvals := make([]ApprovalVote, len(cp.Approvals), len(cp.Approvals)+1)
+	copy(approvals, cp.Approvals)
+	approvals = append(approvals, vote)
+
+	approvalsJSON, err := marshalApprovalVotes(approvals)
+	if err != nil {
+		return nil, false, err
+	}
+	completed = len(approvals) >= effectiveRequired
+	nowStr := formatSortableTime(vote.DecidedAt)
+
+	var res sql.Result
+	if completed {
+		const completeQ = `
+UPDATE run_checkpoints
+SET decision = ?, decided_by = ?, decided_at = ?, comment = ?,
+    approvals_json = ?, required_approvals = ?, updated_at = ?
+WHERE run_id = ? AND decision = ?`
+		res, err = tx.ExecContext(ctx, completeQ,
+			string(ApprovalDecisionApproved), vote.Actor, nowStr, vote.Comment,
+			approvalsJSON, effectiveRequired, nowStr,
+			runID, string(ApprovalDecisionPending),
+		)
+	} else {
+		const voteQ = `
+UPDATE run_checkpoints
+SET approvals_json = ?, required_approvals = ?, updated_at = ?
+WHERE run_id = ? AND decision = ?`
+		res, err = tx.ExecContext(ctx, voteQ,
+			approvalsJSON, effectiveRequired, nowStr,
+			runID, string(ApprovalDecisionPending),
+		)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("store: update approval vote %q: %w", runID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, fmt.Errorf("store: approval vote rows affected %q: %w", runID, err)
+	}
+	if affected == 0 {
+		return nil, false, ErrConflict
+	}
+
+	updated, err := s.scanCheckpoint(tx.QueryRowContext(ctx, `SELECT `+checkpointSelectColumns+` FROM run_checkpoints WHERE run_id = ?`, runID))
+	if err != nil {
+		return nil, false, fmt.Errorf("store: reload voted checkpoint %q: %w", runID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, fmt.Errorf("store: commit approval vote %q: %w", runID, err)
+	}
+	return updated, completed, nil
 }
 
 // ListPendingApprovals returns all pending checkpoints, optionally filtered by policyName,
@@ -975,17 +1098,19 @@ WHERE run_id = ? AND decision = ?`
 
 func (s *SQLiteStore) scanCheckpoint(row rowScanner) (*Checkpoint, error) {
 	var (
-		cp         Checkpoint
-		compressed []byte
-		decision   string
-		decidedAt  sql.NullString
-		expiresAt  string
-		createdAt  string
-		updatedAt  string
+		cp            Checkpoint
+		compressed    []byte
+		decision      string
+		decidedAt     sql.NullString
+		approvalsJSON string
+		expiresAt     string
+		createdAt     string
+		updatedAt     string
 	)
 	err := row.Scan(
 		&cp.RunID, &cp.PolicyNamespace, &cp.PolicyName, &cp.RepoName, &compressed,
-		&decision, &cp.DecidedBy, &decidedAt, &cp.Comment, &expiresAt, &createdAt, &updatedAt,
+		&decision, &cp.DecidedBy, &decidedAt, &cp.Comment, &approvalsJSON, &cp.RequiredApprovals,
+		&expiresAt, &createdAt, &updatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -996,6 +1121,11 @@ func (s *SQLiteStore) scanCheckpoint(row rowScanner) (*Checkpoint, error) {
 	}
 	cp.CheckpointBlob = decoded
 	cp.Decision = ApprovalDecision(decision)
+	approvals, err := unmarshalApprovalVotes(approvalsJSON)
+	if err != nil {
+		return nil, err
+	}
+	cp.Approvals = approvals
 
 	if decidedAt.Valid && decidedAt.String != "" {
 		t, parseErr := parseTime(decidedAt.String)
@@ -2247,6 +2377,414 @@ LIMIT 1`
 	}
 	u := t.UTC()
 	return &u, nil
+}
+
+// UpsertFleetCluster inserts or updates a federated spoke cluster heartbeat record.
+func (s *SQLiteStore) UpsertFleetCluster(ctx context.Context, cluster *FleetCluster) error {
+	if cluster == nil {
+		return errors.New("store: fleet cluster is nil")
+	}
+	clusterID := strings.TrimSpace(cluster.ClusterID)
+	if clusterID == "" {
+		return errors.New("store: fleet cluster_id is required")
+	}
+	cluster.ClusterID = clusterID
+	if strings.TrimSpace(cluster.Status) == "" {
+		cluster.Status = FleetClusterStatusOnline
+	}
+	if !isValidFleetClusterStatus(cluster.Status) {
+		return fmt.Errorf("store: invalid fleet cluster status %q", cluster.Status)
+	}
+	cluster.SummaryJSON = normalizeJSONObject(cluster.SummaryJSON)
+	now := time.Now().UTC()
+	if cluster.LastHeartbeatAt.IsZero() {
+		cluster.LastHeartbeatAt = now
+	} else {
+		cluster.LastHeartbeatAt = cluster.LastHeartbeatAt.UTC()
+	}
+	if cluster.CreatedAt.IsZero() {
+		cluster.CreatedAt = now
+	} else {
+		cluster.CreatedAt = cluster.CreatedAt.UTC()
+	}
+	if cluster.UpdatedAt.IsZero() {
+		cluster.UpdatedAt = now
+	} else {
+		cluster.UpdatedAt = cluster.UpdatedAt.UTC()
+	}
+
+	const q = `
+INSERT INTO fleet_clusters (
+	cluster_id, display_name, region, version, status, summary_json,
+	last_heartbeat_at, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(cluster_id) DO UPDATE SET
+	display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE fleet_clusters.display_name END,
+	region = CASE WHEN excluded.region <> '' THEN excluded.region ELSE fleet_clusters.region END,
+	version = CASE WHEN excluded.version <> '' THEN excluded.version ELSE fleet_clusters.version END,
+	status = excluded.status,
+	summary_json = excluded.summary_json,
+	last_heartbeat_at = excluded.last_heartbeat_at,
+	updated_at = excluded.updated_at`
+	if _, err := s.db.ExecContext(ctx, q,
+		cluster.ClusterID, cluster.DisplayName, cluster.Region, cluster.Version,
+		cluster.Status, cluster.SummaryJSON,
+		formatSortableTime(cluster.LastHeartbeatAt),
+		formatSortableTime(cluster.CreatedAt),
+		formatSortableTime(cluster.UpdatedAt),
+	); err != nil {
+		return fmt.Errorf("store: upsert fleet cluster %q: %w", cluster.ClusterID, err)
+	}
+	return nil
+}
+
+// ListFleetClusters returns all registered federated spoke clusters ordered by cluster_id.
+func (s *SQLiteStore) ListFleetClusters(ctx context.Context) (out []FleetCluster, err error) {
+	const q = `
+SELECT cluster_id, display_name, region, version, status, summary_json,
+       last_heartbeat_at, created_at, updated_at
+FROM fleet_clusters
+ORDER BY cluster_id ASC`
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("store: list fleet clusters: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	out = make([]FleetCluster, 0)
+	for rows.Next() {
+		var (
+			c          FleetCluster
+			hbRaw      string
+			createdRaw string
+			updatedRaw string
+		)
+		if scanErr := rows.Scan(
+			&c.ClusterID, &c.DisplayName, &c.Region, &c.Version, &c.Status,
+			&c.SummaryJSON, &hbRaw, &createdRaw, &updatedRaw,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan fleet cluster: %w", scanErr)
+		}
+		hb, parseErr := parseTime(hbRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse fleet cluster last_heartbeat_at: %w", parseErr)
+		}
+		created, parseErr := parseTime(createdRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse fleet cluster created_at: %w", parseErr)
+		}
+		updated, parseErr := parseTime(updatedRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse fleet cluster updated_at: %w", parseErr)
+		}
+		c.LastHeartbeatAt = hb.UTC()
+		c.CreatedAt = created.UTC()
+		c.UpdatedAt = updated.UTC()
+		out = append(out, c)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate fleet clusters: %w", iterErr)
+	}
+	return out, nil
+}
+
+// UpsertFleetRunSummaries atomically upserts a batch of rolled-up run summaries for clusterID.
+func (s *SQLiteStore) UpsertFleetRunSummaries(ctx context.Context, clusterID string, runs []FleetRunSummary) (err error) {
+	clusterID = strings.TrimSpace(clusterID)
+	if clusterID == "" {
+		return errors.New("store: fleet cluster_id is required")
+	}
+	if len(runs) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin upsert fleet runs for %q: %w", clusterID, err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	const q = `
+INSERT INTO fleet_run_summaries (
+	cluster_id, run_id, namespace, policy_name, phase, tier, cost_usd,
+	pr_url, approval_state, summary_json, started_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(cluster_id, run_id) DO UPDATE SET
+	namespace = excluded.namespace,
+	policy_name = excluded.policy_name,
+	phase = excluded.phase,
+	tier = excluded.tier,
+	cost_usd = excluded.cost_usd,
+	pr_url = excluded.pr_url,
+	approval_state = excluded.approval_state,
+	summary_json = excluded.summary_json,
+	started_at = excluded.started_at,
+	updated_at = excluded.updated_at`
+
+	now := time.Now().UTC()
+	for i := range runs {
+		r := runs[i]
+		runID := strings.TrimSpace(r.RunID)
+		if runID == "" {
+			return errors.New("store: fleet run summary run_id is required")
+		}
+		if r.ClusterID != "" && strings.TrimSpace(r.ClusterID) != clusterID {
+			return fmt.Errorf("store: fleet run summary %q cluster_id %q does not match %q", runID, r.ClusterID, clusterID)
+		}
+		startedAt := r.StartedAt
+		if startedAt.IsZero() {
+			startedAt = now
+		} else {
+			startedAt = startedAt.UTC()
+		}
+		updatedAt := r.UpdatedAt
+		if updatedAt.IsZero() {
+			updatedAt = now
+		} else {
+			updatedAt = updatedAt.UTC()
+		}
+		if _, execErr := tx.ExecContext(ctx, q,
+			clusterID, runID, r.Namespace, r.PolicyName, r.Phase, r.Tier, r.CostUSD,
+			r.PRURL, r.ApprovalState, normalizeJSONObject(r.SummaryJSON),
+			formatSortableTime(startedAt), formatSortableTime(updatedAt),
+		); execErr != nil {
+			return fmt.Errorf("store: upsert fleet run summary %s/%s: %w", clusterID, runID, execErr)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit upsert fleet runs for %q: %w", clusterID, err)
+	}
+	return nil
+}
+
+// ListFleetRuns returns rolled-up run summaries matching filter, ordered newest first.
+func (s *SQLiteStore) ListFleetRuns(ctx context.Context, filter FleetRunFilter) (out []FleetRunSummary, err error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	if cid := strings.TrimSpace(filter.ClusterID); cid != "" {
+		clauses = append(clauses, "cluster_id = ?")
+		args = append(args, cid)
+	}
+	if phase := strings.TrimSpace(filter.Phase); phase != "" {
+		clauses = append(clauses, "phase = ?")
+		args = append(args, phase)
+	}
+	if approvalState := strings.TrimSpace(filter.ApprovalState); approvalState != "" {
+		clauses = append(clauses, "approval_state = ?")
+		args = append(args, approvalState)
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT cluster_id, run_id, namespace, policy_name, phase, tier, cost_usd, pr_url, approval_state, summary_json, started_at, updated_at FROM fleet_run_summaries`)
+	if len(clauses) > 0 {
+		b.WriteString(` WHERE `)
+		b.WriteString(strings.Join(clauses, ` AND `))
+	}
+	b.WriteString(` ORDER BY started_at DESC, updated_at DESC, run_id DESC LIMIT ?`)
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultFleetRunLimit
+	}
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list fleet runs: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	out = make([]FleetRunSummary, 0)
+	for rows.Next() {
+		var (
+			r          FleetRunSummary
+			startedRaw string
+			updatedRaw string
+		)
+		if scanErr := rows.Scan(
+			&r.ClusterID, &r.RunID, &r.Namespace, &r.PolicyName, &r.Phase, &r.Tier,
+			&r.CostUSD, &r.PRURL, &r.ApprovalState, &r.SummaryJSON, &startedRaw, &updatedRaw,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan fleet run summary: %w", scanErr)
+		}
+		startedAt, parseErr := parseTime(startedRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse fleet run started_at: %w", parseErr)
+		}
+		updatedAt, parseErr := parseTime(updatedRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse fleet run updated_at: %w", parseErr)
+		}
+		r.StartedAt = startedAt.UTC()
+		r.UpdatedAt = updatedAt.UTC()
+		out = append(out, r)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate fleet runs: %w", iterErr)
+	}
+	return out, nil
+}
+
+// EnqueueFleetCommand persists a new hub-to-spoke command for outbound pickup.
+func (s *SQLiteStore) EnqueueFleetCommand(ctx context.Context, cmd *FleetCommand) error {
+	if cmd == nil {
+		return errors.New("store: fleet command is nil")
+	}
+	clusterID := strings.TrimSpace(cmd.ClusterID)
+	if clusterID == "" {
+		return errors.New("store: fleet command cluster_id is required")
+	}
+	cmd.ClusterID = clusterID
+	if !isValidFleetCommandAction(cmd.Action) {
+		return fmt.Errorf("store: invalid fleet command action %q", cmd.Action)
+	}
+	if strings.TrimSpace(cmd.ID) == "" {
+		cmd.ID = uuid.NewString()
+	}
+	if strings.TrimSpace(cmd.Status) == "" {
+		cmd.Status = FleetCommandStatusPending
+	}
+	if !isValidFleetCommandStatus(cmd.Status) {
+		return fmt.Errorf("store: invalid fleet command status %q", cmd.Status)
+	}
+	cmd.GroupsJSON = normalizeJSONArray(cmd.GroupsJSON)
+	if cmd.CreatedAt.IsZero() {
+		cmd.CreatedAt = time.Now().UTC()
+	} else {
+		cmd.CreatedAt = cmd.CreatedAt.UTC()
+	}
+	if cmd.AckedAt != nil {
+		t := cmd.AckedAt.UTC()
+		cmd.AckedAt = &t
+	}
+
+	const q = `
+INSERT INTO fleet_commands (
+	id, cluster_id, run_id, action, actor, groups_json, comment, reason,
+	status, result_message, created_at, acked_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	if _, err := s.db.ExecContext(ctx, q,
+		cmd.ID, cmd.ClusterID, cmd.RunID, cmd.Action, cmd.Actor, cmd.GroupsJSON,
+		cmd.Comment, cmd.Reason, cmd.Status, cmd.ResultMessage,
+		formatSortableTime(cmd.CreatedAt), formatNullSortableTime(cmd.AckedAt),
+	); err != nil {
+		return fmt.Errorf("store: enqueue fleet command %q: %w", cmd.ID, err)
+	}
+	return nil
+}
+
+// ListPendingFleetCommands returns pending commands for clusterID in FIFO order.
+func (s *SQLiteStore) ListPendingFleetCommands(ctx context.Context, clusterID string, limit int) (out []FleetCommand, err error) {
+	clusterID = strings.TrimSpace(clusterID)
+	if clusterID == "" {
+		return nil, errors.New("store: fleet cluster_id is required")
+	}
+	if limit <= 0 {
+		limit = defaultFleetCommandLimit
+	}
+
+	const q = `
+SELECT id, cluster_id, run_id, action, actor, groups_json, comment, reason,
+       status, result_message, created_at, acked_at
+FROM fleet_commands
+WHERE cluster_id = ? AND status = ?
+ORDER BY created_at ASC, id ASC
+LIMIT ?`
+	rows, err := s.db.QueryContext(ctx, q, clusterID, FleetCommandStatusPending, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list pending fleet commands for %q: %w", clusterID, err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	out = make([]FleetCommand, 0)
+	for rows.Next() {
+		var (
+			c          FleetCommand
+			createdRaw string
+			ackedRaw   sql.NullString
+		)
+		if scanErr := rows.Scan(
+			&c.ID, &c.ClusterID, &c.RunID, &c.Action, &c.Actor, &c.GroupsJSON,
+			&c.Comment, &c.Reason, &c.Status, &c.ResultMessage, &createdRaw, &ackedRaw,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan fleet command: %w", scanErr)
+		}
+		createdAt, parseErr := parseTime(createdRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("store: parse fleet command created_at: %w", parseErr)
+		}
+		c.CreatedAt = createdAt.UTC()
+		if ackedRaw.Valid && ackedRaw.String != "" {
+			t, parseErr := parseTime(ackedRaw.String)
+			if parseErr != nil {
+				return nil, fmt.Errorf("store: parse fleet command acked_at: %w", parseErr)
+			}
+			u := t.UTC()
+			c.AckedAt = &u
+		}
+		out = append(out, c)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate fleet commands: %w", iterErr)
+	}
+	return out, nil
+}
+
+// AckFleetCommand atomically marks a pending fleet command owned by clusterID as acked or failed.
+// Returns ErrNotFound if missing or owned by another cluster, and ErrConflict if already acknowledged.
+func (s *SQLiteStore) AckFleetCommand(ctx context.Context, commandID, clusterID, status, resultMsg string) error {
+	commandID = strings.TrimSpace(commandID)
+	clusterID = strings.TrimSpace(clusterID)
+	status = strings.TrimSpace(status)
+	if commandID == "" {
+		return errors.New("store: fleet command id is required")
+	}
+	if clusterID == "" {
+		return errors.New("store: fleet cluster_id is required")
+	}
+	if !isValidFleetAckStatus(status) {
+		return fmt.Errorf("store: invalid fleet command ack status %q", status)
+	}
+
+	nowStr := formatSortableTime(time.Now().UTC())
+	const updateQ = `
+UPDATE fleet_commands
+SET status = ?, result_message = ?, acked_at = ?
+WHERE id = ? AND cluster_id = ? AND status = ?`
+	res, err := s.db.ExecContext(ctx, updateQ, status, resultMsg, nowStr, commandID, clusterID, FleetCommandStatusPending)
+	if err != nil {
+		return fmt.Errorf("store: ack fleet command %q: %w", commandID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: ack fleet command rows affected %q: %w", commandID, err)
+	}
+	if affected > 0 {
+		return nil
+	}
+
+	var exists int
+	checkErr := s.db.QueryRowContext(ctx, `SELECT 1 FROM fleet_commands WHERE id = ? AND cluster_id = ?`, commandID, clusterID).Scan(&exists)
+	if errors.Is(checkErr, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if checkErr != nil {
+		return fmt.Errorf("store: check fleet command %q: %w", commandID, checkErr)
+	}
+	return ErrConflict
 }
 
 func boolToInt(b bool) int {

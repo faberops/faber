@@ -34,6 +34,9 @@ const (
 	AuditEventSystemPaused          = "system.paused"
 	AuditEventSystemResumed         = "system.resumed"
 	AuditEventLearningProposed      = "learning.proposed"
+	AuditEventAuthzDenied           = "authz.denied"
+	AuditEventFleetCommandQueued    = "fleet.command.queued"
+	AuditEventFleetCommandExecuted  = "fleet.command.executed"
 )
 
 // AuditEvent is one immutable structured governance and lifecycle audit record.

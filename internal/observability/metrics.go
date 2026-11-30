@@ -125,6 +125,9 @@ type Metrics struct {
 	CorrelatedEventsTotal      *prometheus.CounterVec
 	LearningSignalsTotal       *prometheus.CounterVec
 	LearningProposalsTotal     *prometheus.CounterVec
+	AuthzDeniedTotal           *prometheus.CounterVec
+	FleetClustersOnline        prometheus.Gauge
+	FleetCommandsTotal         *prometheus.CounterVec
 
 	waitingMu     sync.Mutex
 	waitingCounts map[string]int64
@@ -250,6 +253,18 @@ func newMetricVectors(reg *prometheus.Registry) *Metrics {
 			Name: "faber_learning_proposals_total",
 			Help: "Total active learning rules proposals tracked by status.",
 		}, []string{"status"}),
+		AuthzDeniedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_authz_denied_total",
+			Help: "Total authorization denials by action and reason.",
+		}, []string{"action", "reason"}),
+		FleetClustersOnline: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "faber_fleet_clusters_online",
+			Help: "Current number of federated spoke clusters reporting online.",
+		}),
+		FleetCommandsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_fleet_commands_total",
+			Help: "Total federated fleet commands by action and status.",
+		}, []string{"action", "status"}),
 		waitingCounts: make(map[string]int64),
 	}
 }
@@ -278,6 +293,9 @@ func (m *Metrics) collectors() []prometheus.Collector {
 		m.CorrelatedEventsTotal,
 		m.LearningSignalsTotal,
 		m.LearningProposalsTotal,
+		m.AuthzDeniedTotal,
+		m.FleetClustersOnline,
+		m.FleetCommandsTotal,
 	}
 }
 
@@ -451,4 +469,31 @@ func (m *Metrics) IncLearningSignal(source string) {
 // IncLearningProposal increments faber_learning_proposals_total for the given proposal status.
 func (m *Metrics) IncLearningProposal(status string) {
 	m.LearningProposalsTotal.WithLabelValues(status).Inc()
+}
+
+// IncAuthzDenied increments faber_authz_denied_total for the denied action and reason.
+func (m *Metrics) IncAuthzDenied(action, reason string) {
+	if m == nil {
+		return
+	}
+	m.AuthzDeniedTotal.WithLabelValues(action, reason).Inc()
+}
+
+// SetFleetClustersOnline sets faber_fleet_clusters_online, clamped at zero.
+func (m *Metrics) SetFleetClustersOnline(n int) {
+	if m == nil {
+		return
+	}
+	if n < 0 {
+		n = 0
+	}
+	m.FleetClustersOnline.Set(float64(n))
+}
+
+// IncFleetCommand increments faber_fleet_commands_total for the fleet command action and status.
+func (m *Metrics) IncFleetCommand(action, status string) {
+	if m == nil {
+		return
+	}
+	m.FleetCommandsTotal.WithLabelValues(action, status).Inc()
 }

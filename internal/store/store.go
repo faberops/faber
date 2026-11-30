@@ -14,6 +14,9 @@ var ErrNotFound = errors.New("store: record not found")
 // ErrConflict is returned when an atomic state transition conflicts with existing state.
 var ErrConflict = errors.New("store: conflict")
 
+// ErrAlreadyVoted is returned when an actor attempts to cast a duplicate approval vote.
+var ErrAlreadyVoted = errors.New("store: actor already voted")
+
 // SSE event types emitted across run approval lifecycle transitions.
 const (
 	// EventRunWaitingApproval is emitted when a run pauses for human approval.
@@ -40,22 +43,34 @@ const (
 	ApprovalDecisionExpired ApprovalDecision = "expired"
 )
 
+// ApprovalVote records one actor's approval vote on a multi-approval checkpoint.
+type ApprovalVote struct {
+	Actor     string    `json:"actor"`
+	DecidedAt time.Time `json:"decidedAt"`
+	Comment   string    `json:"comment,omitempty"`
+}
+
 // Checkpoint holds a serialized post-sandbox execution checkpoint awaiting or
 // recording a human-in-the-loop approval decision.
 type Checkpoint struct {
-	RunID           string           `json:"runId"`
-	PolicyNamespace string           `json:"policyNamespace"`
-	PolicyName      string           `json:"policyName"`
-	RepoName        string           `json:"repoName"`
-	CheckpointBlob  []byte           `json:"checkpointBlob,omitempty"`
-	Decision        ApprovalDecision `json:"decision"`
-	DecidedBy       string           `json:"decidedBy,omitempty"`
-	DecidedAt       *time.Time       `json:"decidedAt,omitempty"`
-	Comment         string           `json:"comment,omitempty"`
-	ExpiresAt       time.Time        `json:"expiresAt"`
-	CreatedAt       time.Time        `json:"createdAt"`
-	UpdatedAt       time.Time        `json:"updatedAt"`
+	RunID             string           `json:"runId"`
+	PolicyNamespace   string           `json:"policyNamespace"`
+	PolicyName        string           `json:"policyName"`
+	RepoName          string           `json:"repoName"`
+	CheckpointBlob    []byte           `json:"checkpointBlob,omitempty"`
+	Decision          ApprovalDecision `json:"decision"`
+	DecidedBy         string           `json:"decidedBy,omitempty"`
+	DecidedAt         *time.Time       `json:"decidedAt,omitempty"`
+	Comment           string           `json:"comment,omitempty"`
+	Approvals         []ApprovalVote   `json:"approvals,omitempty"`
+	RequiredApprovals int              `json:"requiredApprovals,omitempty"`
+	ExpiresAt         time.Time        `json:"expiresAt"`
+	CreatedAt         time.Time        `json:"createdAt"`
+	UpdatedAt         time.Time        `json:"updatedAt"`
 }
+
+// RunCheckpoint aliases Checkpoint for multi-approval checkpoint callers.
+type RunCheckpoint = Checkpoint
 
 // StepKind identifies the kind of step recorded in run_steps.
 type StepKind string
@@ -502,6 +517,10 @@ type CheckpointStore interface {
 	// rejected or expired, returning ErrNotFound when missing or ErrConflict when
 	// already decided.
 	DecideCheckpoint(ctx context.Context, runID string, decision ApprovalDecision, actor, comment string, decidedAt time.Time) (*Checkpoint, error)
+	// RecordApprovalVote atomically appends vote for a pending checkpoint, rejecting
+	// duplicate votes from the same actor with ErrAlreadyVoted, and transitions
+	// Decision to approved once len(Approvals) >= required.
+	RecordApprovalVote(ctx context.Context, runID string, vote ApprovalVote, required int) (checkpoint *RunCheckpoint, completed bool, err error)
 	ListPendingApprovals(ctx context.Context, policyName string) ([]Checkpoint, error)
 	// ExpirePendingCheckpoints atomically marks overdue pending checkpoints as
 	// expired and returns the newly expired checkpoints.
@@ -540,6 +559,7 @@ type Store interface {
 	TriggerCursorStore
 	SystemStateStore
 	LearningStore
+	FleetStore
 	MaintenanceStore
 	Ping(ctx context.Context) error
 	Close() error

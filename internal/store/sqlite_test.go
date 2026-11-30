@@ -719,3 +719,150 @@ func TestSQLiteV150LearningSurvivesReopen(t *testing.T) {
 		t.Fatalf("LastLearningProposalTime after reopen = %v, want %v", lastTime, propTime)
 	}
 }
+
+func TestSQLiteV160FleetAndMultiApprovalSurvivesReopen(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "fleet.db")
+
+	st, err := OpenSQLite(ctx, SQLiteOptions{Path: dbPath})
+	if err != nil {
+		t.Fatalf("OpenSQLite initial: %v", err)
+	}
+
+	t0 := time.Date(2026, 11, 30, 20, 0, 0, 250000000, time.UTC)
+	if err := st.CreateRun(ctx, &Run{
+		ID:         "reopen-vote-run",
+		Namespace:  "faber",
+		Name:       "reopen-vote-run",
+		PolicyName: "prod-rollout",
+		RepoName:   "home-ops",
+		Phase:      "WaitingApproval",
+		Tier:       1,
+		StartedAt:  t0,
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := st.SaveCheckpoint(ctx, &RunCheckpoint{
+		RunID:             "reopen-vote-run",
+		PolicyNamespace:   "faber",
+		PolicyName:        "prod-rollout",
+		RepoName:          "home-ops",
+		CheckpointBlob:    []byte(`{"diff":"+replicas: 3"}`),
+		RequiredApprovals: 2,
+		ExpiresAt:         t0.Add(12 * time.Hour),
+		CreatedAt:         t0,
+	}); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+	_, completed, err := st.RecordApprovalVote(ctx, "reopen-vote-run", ApprovalVote{
+		Actor:     "alice@faberops.dev",
+		DecidedAt: t0.Add(1 * time.Minute),
+		Comment:   "first sign-off",
+	}, 2)
+	if err != nil || completed {
+		t.Fatalf("RecordApprovalVote 1: completed=%v err=%v", completed, err)
+	}
+
+	if err := st.UpsertFleetCluster(ctx, &FleetCluster{
+		ClusterID:       "sovereign-de-1",
+		DisplayName:     "Sovereign DE 1",
+		Region:          "eu-central-1",
+		Version:         "v1.6.0",
+		Status:          FleetClusterStatusOnline,
+		SummaryJSON:     `{"activeRuns":1,"pendingApprovals":1}`,
+		LastHeartbeatAt: t0,
+		CreatedAt:       t0,
+		UpdatedAt:       t0,
+	}); err != nil {
+		t.Fatalf("UpsertFleetCluster: %v", err)
+	}
+	if err := st.UpsertFleetRunSummaries(ctx, "sovereign-de-1", []FleetRunSummary{
+		{
+			RunID:         "de-run-1",
+			Namespace:     "core",
+			PolicyName:    "flux-fixer",
+			Phase:         "WaitingApproval",
+			Tier:          1,
+			CostUSD:       0.019,
+			ApprovalState: "pending",
+			SummaryJSON:   `{"files":2}`,
+			StartedAt:     t0,
+			UpdatedAt:     t0.Add(30 * time.Second),
+		},
+	}); err != nil {
+		t.Fatalf("UpsertFleetRunSummaries: %v", err)
+	}
+	if err := st.EnqueueFleetCommand(ctx, &FleetCommand{
+		ID:         "de-cmd-1",
+		ClusterID:  "sovereign-de-1",
+		RunID:      "de-run-1",
+		Action:     FleetCommandActionApprove,
+		Actor:      "jan@faberops.dev",
+		GroupsJSON: `["sre"]`,
+		Comment:    "go ahead",
+		CreatedAt:  t0.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("EnqueueFleetCommand: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close initial store: %v", err)
+	}
+
+	reopened, err := OpenSQLite(ctx, SQLiteOptions{Path: dbPath})
+	if err != nil {
+		t.Fatalf("OpenSQLite reopen: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close reopened store: %v", err)
+		}
+	})
+
+	// Multi-approval vote state and duplicate protection survive reopen.
+	cp, err := reopened.GetCheckpoint(ctx, "reopen-vote-run")
+	if err != nil {
+		t.Fatalf("GetCheckpoint after reopen: %v", err)
+	}
+	if cp.Decision != ApprovalDecisionPending || cp.RequiredApprovals != 2 || len(cp.Approvals) != 1 || cp.Approvals[0].Actor != "alice@faberops.dev" {
+		t.Fatalf("unexpected checkpoint after reopen: %+v", cp)
+	}
+	if _, _, err := reopened.RecordApprovalVote(ctx, "reopen-vote-run", ApprovalVote{
+		Actor:     "alice@faberops.dev",
+		DecidedAt: t0.Add(3 * time.Minute),
+	}, 2); !errors.Is(err, ErrAlreadyVoted) {
+		t.Fatalf("duplicate vote after reopen err = %v, want ErrAlreadyVoted", err)
+	}
+	cpDone, done, err := reopened.RecordApprovalVote(ctx, "reopen-vote-run", ApprovalVote{
+		Actor:     "bob@faberops.dev",
+		DecidedAt: t0.Add(4 * time.Minute),
+		Comment:   "second sign-off",
+	}, 2)
+	if err != nil || !done || cpDone.Decision != ApprovalDecisionApproved || len(cpDone.Approvals) != 2 {
+		t.Fatalf("second vote after reopen: done=%v err=%v cp=%+v", done, err, cpDone)
+	}
+
+	// Fleet cluster, run summaries and pending commands survive reopen.
+	clusters, err := reopened.ListFleetClusters(ctx)
+	if err != nil {
+		t.Fatalf("ListFleetClusters after reopen: %v", err)
+	}
+	if len(clusters) != 1 || clusters[0].ClusterID != "sovereign-de-1" || clusters[0].DisplayName != "Sovereign DE 1" || !clusters[0].LastHeartbeatAt.Equal(t0) {
+		t.Fatalf("unexpected clusters after reopen: %+v", clusters)
+	}
+
+	runs, err := reopened.ListFleetRuns(ctx, FleetRunFilter{ClusterID: "sovereign-de-1", ApprovalState: "pending"})
+	if err != nil {
+		t.Fatalf("ListFleetRuns after reopen: %v", err)
+	}
+	if len(runs) != 1 || runs[0].RunID != "de-run-1" || runs[0].PolicyName != "flux-fixer" || !runs[0].StartedAt.Equal(t0) {
+		t.Fatalf("unexpected fleet runs after reopen: %+v", runs)
+	}
+
+	cmds, err := reopened.ListPendingFleetCommands(ctx, "sovereign-de-1", 10)
+	if err != nil {
+		t.Fatalf("ListPendingFleetCommands after reopen: %v", err)
+	}
+	if len(cmds) != 1 || cmds[0].ID != "de-cmd-1" || cmds[0].Actor != "jan@faberops.dev" || cmds[0].GroupsJSON != `["sre"]` {
+		t.Fatalf("unexpected fleet commands after reopen: %+v", cmds)
+	}
+}

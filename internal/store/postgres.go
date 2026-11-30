@@ -797,6 +797,9 @@ func (s *PostgresStore) SaveCheckpoint(ctx context.Context, cp *Checkpoint) erro
 	if cp.Decision == "" {
 		cp.Decision = ApprovalDecisionPending
 	}
+	if cp.RequiredApprovals <= 0 {
+		cp.RequiredApprovals = 1
+	}
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = now
 	} else {
@@ -812,17 +815,23 @@ func (s *PostgresStore) SaveCheckpoint(ctx context.Context, cp *Checkpoint) erro
 	} else {
 		cp.ExpiresAt = cp.ExpiresAt.UTC()
 	}
+	approvalsJSON, err := marshalApprovalVotes(cp.Approvals)
+	if err != nil {
+		return err
+	}
 	compressed := s.encoder.EncodeAll(cp.CheckpointBlob, nil)
 
 	const q = `
 INSERT INTO run_checkpoints (
 	run_id, policy_namespace, policy_name, repo_name, checkpoint_blob,
-	decision, decided_by, decided_at, comment, expires_at, created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
-	_, err := s.pool.Exec(ctx, q,
+	decision, decided_by, decided_at, comment, approvals_json, required_approvals,
+	expires_at, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`
+	_, err = s.pool.Exec(ctx, q,
 		cp.RunID, cp.PolicyNamespace, cp.PolicyName, cp.RepoName, compressed,
 		string(cp.Decision), cp.DecidedBy, nullTimeUTC(cp.DecidedAt),
-		cp.Comment, cp.ExpiresAt, cp.CreatedAt, cp.UpdatedAt,
+		cp.Comment, approvalsJSON, cp.RequiredApprovals,
+		cp.ExpiresAt, cp.CreatedAt, cp.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("store: save checkpoint %q: %w", cp.RunID, err)
@@ -892,6 +901,112 @@ RETURNING ` + checkpointSelectColumns
 		return nil, fmt.Errorf("store: check checkpoint existence %q: %w", runID, checkErr)
 	}
 	return nil, ErrConflict
+}
+
+// RecordApprovalVote atomically records an approval vote on a pending checkpoint.
+// Duplicate votes from the same actor are rejected with ErrAlreadyVoted. Once the
+// vote count reaches required, Decision transitions atomically to approved.
+func (s *PostgresStore) RecordApprovalVote(
+	ctx context.Context,
+	runID string,
+	vote ApprovalVote,
+	required int,
+) (checkpoint *RunCheckpoint, completed bool, err error) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return nil, false, errors.New("store: checkpoint run_id is required")
+	}
+	actor := strings.TrimSpace(vote.Actor)
+	if actor == "" {
+		return nil, false, errors.New("store: approval vote actor is required")
+	}
+	vote.Actor = actor
+	if vote.DecidedAt.IsZero() {
+		vote.DecidedAt = time.Now().UTC().Truncate(time.Microsecond)
+	} else {
+		vote.DecidedAt = vote.DecidedAt.UTC()
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("store: begin record approval vote %q: %w", runID, err)
+	}
+	defer func() {
+		if rbErr := rollbackPG(ctx, tx); rbErr != nil {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	cp, err := s.scanPGCheckpoint(tx.QueryRow(ctx, `SELECT `+checkpointSelectColumns+` FROM run_checkpoints WHERE run_id = $1 FOR UPDATE`, runID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("store: load checkpoint %q for approval vote: %w", runID, err)
+	}
+	if cp.Decision != ApprovalDecisionPending {
+		return nil, false, ErrConflict
+	}
+	for _, existing := range cp.Approvals {
+		if strings.EqualFold(strings.TrimSpace(existing.Actor), vote.Actor) {
+			return nil, false, ErrAlreadyVoted
+		}
+	}
+
+	effectiveRequired := required
+	if effectiveRequired <= 0 {
+		if cp.RequiredApprovals > 0 {
+			effectiveRequired = cp.RequiredApprovals
+		} else {
+			effectiveRequired = 1
+		}
+	}
+
+	approvals := make([]ApprovalVote, len(cp.Approvals), len(cp.Approvals)+1)
+	copy(approvals, cp.Approvals)
+	approvals = append(approvals, vote)
+
+	approvalsJSON, err := marshalApprovalVotes(approvals)
+	if err != nil {
+		return nil, false, err
+	}
+	completed = len(approvals) >= effectiveRequired
+
+	var updated *Checkpoint
+	if completed {
+		const completeQ = `
+UPDATE run_checkpoints
+SET decision = $1, decided_by = $2, decided_at = $3, comment = $4,
+    approvals_json = $5, required_approvals = $6, updated_at = $7
+WHERE run_id = $8 AND decision = $9
+RETURNING ` + checkpointSelectColumns
+		updated, err = s.scanPGCheckpoint(tx.QueryRow(ctx, completeQ,
+			string(ApprovalDecisionApproved), vote.Actor, vote.DecidedAt, vote.Comment,
+			approvalsJSON, effectiveRequired, vote.DecidedAt,
+			runID, string(ApprovalDecisionPending),
+		))
+	} else {
+		const voteQ = `
+UPDATE run_checkpoints
+SET approvals_json = $1, required_approvals = $2, updated_at = $3
+WHERE run_id = $4 AND decision = $5
+RETURNING ` + checkpointSelectColumns
+		updated, err = s.scanPGCheckpoint(tx.QueryRow(ctx, voteQ,
+			approvalsJSON, effectiveRequired, vote.DecidedAt,
+			runID, string(ApprovalDecisionPending),
+		))
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, ErrConflict
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("store: update approval vote %q: %w", runID, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, fmt.Errorf("store: commit approval vote %q: %w", runID, err)
+	}
+	return updated, completed, nil
 }
 
 // ListPendingApprovals returns all pending checkpoints, optionally filtered by policyName,
@@ -982,17 +1097,19 @@ RETURNING ` + checkpointSelectColumns
 
 func (s *PostgresStore) scanPGCheckpoint(row rowScanner) (*Checkpoint, error) {
 	var (
-		cp         Checkpoint
-		compressed []byte
-		decision   string
-		decidedAt  *time.Time
-		expiresAt  time.Time
-		createdAt  time.Time
-		updatedAt  time.Time
+		cp            Checkpoint
+		compressed    []byte
+		decision      string
+		decidedAt     *time.Time
+		approvalsJSON string
+		expiresAt     time.Time
+		createdAt     time.Time
+		updatedAt     time.Time
 	)
 	err := row.Scan(
 		&cp.RunID, &cp.PolicyNamespace, &cp.PolicyName, &cp.RepoName, &compressed,
-		&decision, &cp.DecidedBy, &decidedAt, &cp.Comment, &expiresAt, &createdAt, &updatedAt,
+		&decision, &cp.DecidedBy, &decidedAt, &cp.Comment, &approvalsJSON, &cp.RequiredApprovals,
+		&expiresAt, &createdAt, &updatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -1003,6 +1120,11 @@ func (s *PostgresStore) scanPGCheckpoint(row rowScanner) (*Checkpoint, error) {
 	}
 	cp.CheckpointBlob = decoded
 	cp.Decision = ApprovalDecision(decision)
+	approvals, err := unmarshalApprovalVotes(approvalsJSON)
+	if err != nil {
+		return nil, err
+	}
+	cp.Approvals = approvals
 	if decidedAt != nil {
 		t := decidedAt.UTC()
 		cp.DecidedAt = &t
@@ -2116,6 +2238,378 @@ LIMIT 1`
 	}
 	u := createdAt.UTC()
 	return &u, nil
+}
+
+// UpsertFleetCluster inserts or updates a federated spoke cluster heartbeat record.
+func (s *PostgresStore) UpsertFleetCluster(ctx context.Context, cluster *FleetCluster) error {
+	if cluster == nil {
+		return errors.New("store: fleet cluster is nil")
+	}
+	clusterID := strings.TrimSpace(cluster.ClusterID)
+	if clusterID == "" {
+		return errors.New("store: fleet cluster_id is required")
+	}
+	cluster.ClusterID = clusterID
+	if strings.TrimSpace(cluster.Status) == "" {
+		cluster.Status = FleetClusterStatusOnline
+	}
+	if !isValidFleetClusterStatus(cluster.Status) {
+		return fmt.Errorf("store: invalid fleet cluster status %q", cluster.Status)
+	}
+	cluster.SummaryJSON = normalizeJSONObject(cluster.SummaryJSON)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if cluster.LastHeartbeatAt.IsZero() {
+		cluster.LastHeartbeatAt = now
+	} else {
+		cluster.LastHeartbeatAt = cluster.LastHeartbeatAt.UTC()
+	}
+	if cluster.CreatedAt.IsZero() {
+		cluster.CreatedAt = now
+	} else {
+		cluster.CreatedAt = cluster.CreatedAt.UTC()
+	}
+	if cluster.UpdatedAt.IsZero() {
+		cluster.UpdatedAt = now
+	} else {
+		cluster.UpdatedAt = cluster.UpdatedAt.UTC()
+	}
+
+	const q = `
+INSERT INTO fleet_clusters (
+	cluster_id, display_name, region, version, status, summary_json,
+	last_heartbeat_at, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (cluster_id) DO UPDATE SET
+	display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE fleet_clusters.display_name END,
+	region = CASE WHEN EXCLUDED.region <> '' THEN EXCLUDED.region ELSE fleet_clusters.region END,
+	version = CASE WHEN EXCLUDED.version <> '' THEN EXCLUDED.version ELSE fleet_clusters.version END,
+	status = EXCLUDED.status,
+	summary_json = EXCLUDED.summary_json,
+	last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+	updated_at = EXCLUDED.updated_at`
+	if _, err := s.pool.Exec(ctx, q,
+		cluster.ClusterID, cluster.DisplayName, cluster.Region, cluster.Version,
+		cluster.Status, cluster.SummaryJSON,
+		cluster.LastHeartbeatAt, cluster.CreatedAt, cluster.UpdatedAt,
+	); err != nil {
+		return fmt.Errorf("store: upsert fleet cluster %q: %w", cluster.ClusterID, err)
+	}
+	return nil
+}
+
+// ListFleetClusters returns all registered federated spoke clusters ordered by cluster_id.
+func (s *PostgresStore) ListFleetClusters(ctx context.Context) ([]FleetCluster, error) {
+	const q = `
+SELECT cluster_id, display_name, region, version, status, summary_json,
+       last_heartbeat_at, created_at, updated_at
+FROM fleet_clusters
+ORDER BY cluster_id ASC`
+	rows, err := s.pool.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("store: list fleet clusters: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]FleetCluster, 0)
+	for rows.Next() {
+		var (
+			c         FleetCluster
+			hb        time.Time
+			createdAt time.Time
+			updatedAt time.Time
+		)
+		if scanErr := rows.Scan(
+			&c.ClusterID, &c.DisplayName, &c.Region, &c.Version, &c.Status,
+			&c.SummaryJSON, &hb, &createdAt, &updatedAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan fleet cluster: %w", scanErr)
+		}
+		c.LastHeartbeatAt = hb.UTC()
+		c.CreatedAt = createdAt.UTC()
+		c.UpdatedAt = updatedAt.UTC()
+		out = append(out, c)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate fleet clusters: %w", iterErr)
+	}
+	return out, nil
+}
+
+// UpsertFleetRunSummaries atomically upserts a batch of rolled-up run summaries for clusterID.
+func (s *PostgresStore) UpsertFleetRunSummaries(ctx context.Context, clusterID string, runs []FleetRunSummary) (err error) {
+	clusterID = strings.TrimSpace(clusterID)
+	if clusterID == "" {
+		return errors.New("store: fleet cluster_id is required")
+	}
+	if len(runs) == 0 {
+		return nil
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin upsert fleet runs for %q: %w", clusterID, err)
+	}
+	defer func() {
+		if rbErr := rollbackPG(ctx, tx); rbErr != nil {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	const q = `
+INSERT INTO fleet_run_summaries (
+	cluster_id, run_id, namespace, policy_name, phase, tier, cost_usd,
+	pr_url, approval_state, summary_json, started_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+ON CONFLICT (cluster_id, run_id) DO UPDATE SET
+	namespace = EXCLUDED.namespace,
+	policy_name = EXCLUDED.policy_name,
+	phase = EXCLUDED.phase,
+	tier = EXCLUDED.tier,
+	cost_usd = EXCLUDED.cost_usd,
+	pr_url = EXCLUDED.pr_url,
+	approval_state = EXCLUDED.approval_state,
+	summary_json = EXCLUDED.summary_json,
+	started_at = EXCLUDED.started_at,
+	updated_at = EXCLUDED.updated_at`
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for i := range runs {
+		r := runs[i]
+		runID := strings.TrimSpace(r.RunID)
+		if runID == "" {
+			return errors.New("store: fleet run summary run_id is required")
+		}
+		if r.ClusterID != "" && strings.TrimSpace(r.ClusterID) != clusterID {
+			return fmt.Errorf("store: fleet run summary %q cluster_id %q does not match %q", runID, r.ClusterID, clusterID)
+		}
+		startedAt := r.StartedAt
+		if startedAt.IsZero() {
+			startedAt = now
+		} else {
+			startedAt = startedAt.UTC()
+		}
+		updatedAt := r.UpdatedAt
+		if updatedAt.IsZero() {
+			updatedAt = now
+		} else {
+			updatedAt = updatedAt.UTC()
+		}
+		if _, execErr := tx.Exec(ctx, q,
+			clusterID, runID, r.Namespace, r.PolicyName, r.Phase, r.Tier, r.CostUSD,
+			r.PRURL, r.ApprovalState, normalizeJSONObject(r.SummaryJSON),
+			startedAt, updatedAt,
+		); execErr != nil {
+			return fmt.Errorf("store: upsert fleet run summary %s/%s: %w", clusterID, runID, execErr)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit upsert fleet runs for %q: %w", clusterID, err)
+	}
+	return nil
+}
+
+// ListFleetRuns returns rolled-up run summaries matching filter, ordered newest first.
+func (s *PostgresStore) ListFleetRuns(ctx context.Context, filter FleetRunFilter) ([]FleetRunSummary, error) {
+	var (
+		clauses []string
+		args    []any
+		argIdx  = 1
+	)
+	if cid := strings.TrimSpace(filter.ClusterID); cid != "" {
+		clauses = append(clauses, fmt.Sprintf("cluster_id = $%d", argIdx))
+		args = append(args, cid)
+		argIdx++
+	}
+	if phase := strings.TrimSpace(filter.Phase); phase != "" {
+		clauses = append(clauses, fmt.Sprintf("phase = $%d", argIdx))
+		args = append(args, phase)
+		argIdx++
+	}
+	if approvalState := strings.TrimSpace(filter.ApprovalState); approvalState != "" {
+		clauses = append(clauses, fmt.Sprintf("approval_state = $%d", argIdx))
+		args = append(args, approvalState)
+		argIdx++
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT cluster_id, run_id, namespace, policy_name, phase, tier, cost_usd, pr_url, approval_state, summary_json, started_at, updated_at FROM fleet_run_summaries`)
+	if len(clauses) > 0 {
+		b.WriteString(` WHERE `)
+		b.WriteString(strings.Join(clauses, ` AND `))
+	}
+	fmt.Fprintf(&b, ` ORDER BY started_at DESC, updated_at DESC, run_id DESC LIMIT $%d`, argIdx)
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultFleetRunLimit
+	}
+	args = append(args, limit)
+
+	rows, err := s.pool.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list fleet runs: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]FleetRunSummary, 0)
+	for rows.Next() {
+		var (
+			r         FleetRunSummary
+			startedAt time.Time
+			updatedAt time.Time
+		)
+		if scanErr := rows.Scan(
+			&r.ClusterID, &r.RunID, &r.Namespace, &r.PolicyName, &r.Phase, &r.Tier,
+			&r.CostUSD, &r.PRURL, &r.ApprovalState, &r.SummaryJSON, &startedAt, &updatedAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan fleet run summary: %w", scanErr)
+		}
+		r.StartedAt = startedAt.UTC()
+		r.UpdatedAt = updatedAt.UTC()
+		out = append(out, r)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate fleet runs: %w", iterErr)
+	}
+	return out, nil
+}
+
+// EnqueueFleetCommand persists a new hub-to-spoke command for outbound pickup.
+func (s *PostgresStore) EnqueueFleetCommand(ctx context.Context, cmd *FleetCommand) error {
+	if cmd == nil {
+		return errors.New("store: fleet command is nil")
+	}
+	clusterID := strings.TrimSpace(cmd.ClusterID)
+	if clusterID == "" {
+		return errors.New("store: fleet command cluster_id is required")
+	}
+	cmd.ClusterID = clusterID
+	if !isValidFleetCommandAction(cmd.Action) {
+		return fmt.Errorf("store: invalid fleet command action %q", cmd.Action)
+	}
+	if strings.TrimSpace(cmd.ID) == "" {
+		cmd.ID = uuid.NewString()
+	}
+	if strings.TrimSpace(cmd.Status) == "" {
+		cmd.Status = FleetCommandStatusPending
+	}
+	if !isValidFleetCommandStatus(cmd.Status) {
+		return fmt.Errorf("store: invalid fleet command status %q", cmd.Status)
+	}
+	cmd.GroupsJSON = normalizeJSONArray(cmd.GroupsJSON)
+	if cmd.CreatedAt.IsZero() {
+		cmd.CreatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	} else {
+		cmd.CreatedAt = cmd.CreatedAt.UTC()
+	}
+	if cmd.AckedAt != nil {
+		t := cmd.AckedAt.UTC()
+		cmd.AckedAt = &t
+	}
+
+	const q = `
+INSERT INTO fleet_commands (
+	id, cluster_id, run_id, action, actor, groups_json, comment, reason,
+	status, result_message, created_at, acked_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
+	if _, err := s.pool.Exec(ctx, q,
+		cmd.ID, cmd.ClusterID, cmd.RunID, cmd.Action, cmd.Actor, cmd.GroupsJSON,
+		cmd.Comment, cmd.Reason, cmd.Status, cmd.ResultMessage,
+		cmd.CreatedAt, nullTimeUTC(cmd.AckedAt),
+	); err != nil {
+		return fmt.Errorf("store: enqueue fleet command %q: %w", cmd.ID, err)
+	}
+	return nil
+}
+
+// ListPendingFleetCommands returns pending commands for clusterID in FIFO order.
+func (s *PostgresStore) ListPendingFleetCommands(ctx context.Context, clusterID string, limit int) ([]FleetCommand, error) {
+	clusterID = strings.TrimSpace(clusterID)
+	if clusterID == "" {
+		return nil, errors.New("store: fleet cluster_id is required")
+	}
+	if limit <= 0 {
+		limit = defaultFleetCommandLimit
+	}
+
+	const q = `
+SELECT id, cluster_id, run_id, action, actor, groups_json, comment, reason,
+       status, result_message, created_at, acked_at
+FROM fleet_commands
+WHERE cluster_id = $1 AND status = $2
+ORDER BY created_at ASC, id ASC
+LIMIT $3`
+	rows, err := s.pool.Query(ctx, q, clusterID, FleetCommandStatusPending, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list pending fleet commands for %q: %w", clusterID, err)
+	}
+	defer rows.Close()
+
+	out := make([]FleetCommand, 0)
+	for rows.Next() {
+		var (
+			c         FleetCommand
+			createdAt time.Time
+			ackedAt   *time.Time
+		)
+		if scanErr := rows.Scan(
+			&c.ID, &c.ClusterID, &c.RunID, &c.Action, &c.Actor, &c.GroupsJSON,
+			&c.Comment, &c.Reason, &c.Status, &c.ResultMessage, &createdAt, &ackedAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("store: scan fleet command: %w", scanErr)
+		}
+		c.CreatedAt = createdAt.UTC()
+		if ackedAt != nil {
+			u := ackedAt.UTC()
+			c.AckedAt = &u
+		}
+		out = append(out, c)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate fleet commands: %w", iterErr)
+	}
+	return out, nil
+}
+
+// AckFleetCommand atomically marks a pending fleet command owned by clusterID as acked or failed.
+// Returns ErrNotFound if missing or owned by another cluster, and ErrConflict if already acknowledged.
+func (s *PostgresStore) AckFleetCommand(ctx context.Context, commandID, clusterID, status, resultMsg string) error {
+	commandID = strings.TrimSpace(commandID)
+	clusterID = strings.TrimSpace(clusterID)
+	status = strings.TrimSpace(status)
+	if commandID == "" {
+		return errors.New("store: fleet command id is required")
+	}
+	if clusterID == "" {
+		return errors.New("store: fleet cluster_id is required")
+	}
+	if !isValidFleetAckStatus(status) {
+		return fmt.Errorf("store: invalid fleet command ack status %q", status)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	const updateQ = `
+UPDATE fleet_commands
+SET status = $1, result_message = $2, acked_at = $3
+WHERE id = $4 AND cluster_id = $5 AND status = $6`
+	tag, err := s.pool.Exec(ctx, updateQ, status, resultMsg, now, commandID, clusterID, FleetCommandStatusPending)
+	if err != nil {
+		return fmt.Errorf("store: ack fleet command %q: %w", commandID, err)
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+
+	var exists int
+	checkErr := s.pool.QueryRow(ctx, `SELECT 1 FROM fleet_commands WHERE id = $1 AND cluster_id = $2`, commandID, clusterID).Scan(&exists)
+	if errors.Is(checkErr, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if checkErr != nil {
+		return fmt.Errorf("store: check fleet command %q: %w", commandID, checkErr)
+	}
+	return ErrConflict
 }
 
 func scanPGRun(row rowScanner) (*Run, error) {

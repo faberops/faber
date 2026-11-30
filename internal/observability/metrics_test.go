@@ -120,3 +120,95 @@ func TestV150MetricsRegisteredWithNewMetricsFor(t *testing.T) {
 		}
 	}
 }
+
+func TestV160AuthzAndFleetMetrics(t *testing.T) {
+	t.Parallel()
+
+	m := NewMetrics()
+
+	m.IncAuthzDenied("approve", "not_owner")
+	m.IncAuthzDenied("approve", "not_owner")
+	m.IncAuthzDenied("pause", "missing_role")
+
+	if got := testutil.ToFloat64(m.AuthzDeniedTotal.WithLabelValues("approve", "not_owner")); got != 2 {
+		t.Fatalf("faber_authz_denied_total{approve,not_owner} = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(m.AuthzDeniedTotal.WithLabelValues("pause", "missing_role")); got != 1 {
+		t.Fatalf("faber_authz_denied_total{pause,missing_role} = %v, want 1", got)
+	}
+
+	m.SetFleetClustersOnline(3)
+	if got := testutil.ToFloat64(m.FleetClustersOnline); got != 3 {
+		t.Fatalf("faber_fleet_clusters_online = %v, want 3", got)
+	}
+	m.SetFleetClustersOnline(-2)
+	if got := testutil.ToFloat64(m.FleetClustersOnline); got != 0 {
+		t.Fatalf("faber_fleet_clusters_online after negative = %v, want 0", got)
+	}
+	m.SetFleetClustersOnline(2)
+
+	m.IncFleetCommand("approve", "queued")
+	m.IncFleetCommand("approve", "acked")
+	m.IncFleetCommand("pause", "failed")
+	if got := testutil.ToFloat64(m.FleetCommandsTotal.WithLabelValues("approve", "acked")); got != 1 {
+		t.Fatalf("faber_fleet_commands_total{approve,acked} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.FleetCommandsTotal.WithLabelValues("pause", "failed")); got != 1 {
+		t.Fatalf("faber_fleet_commands_total{pause,failed} = %v, want 1", got)
+	}
+
+	// Nil receiver safety.
+	var nilMetrics *Metrics
+	nilMetrics.IncAuthzDenied("approve", "not_owner")
+	nilMetrics.SetFleetClustersOnline(1)
+	nilMetrics.IncFleetCommand("approve", "acked")
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, name := range []string{
+		"faber_authz_denied_total",
+		"faber_fleet_clusters_online",
+		"faber_fleet_commands_total",
+	} {
+		if !strings.Contains(body, name) {
+			t.Errorf("GET /metrics output missing %q", name)
+		}
+	}
+}
+
+func TestV160MetricsRegisteredWithNewMetricsFor(t *testing.T) {
+	t.Parallel()
+
+	reg := prometheus.NewRegistry()
+	m, err := NewMetricsFor(reg)
+	if err != nil {
+		t.Fatalf("NewMetricsFor: %v", err)
+	}
+
+	m.IncAuthzDenied("trigger", "distinct_approver")
+	m.SetFleetClustersOnline(4)
+	m.IncFleetCommand("reject", "acked")
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather custom registry: %v", err)
+	}
+	seen := make(map[string]bool, len(families))
+	for _, f := range families {
+		seen[f.GetName()] = true
+	}
+	for _, name := range []string{
+		"faber_authz_denied_total",
+		"faber_fleet_clusters_online",
+		"faber_fleet_commands_total",
+	} {
+		if !seen[name] {
+			t.Errorf("NewMetricsFor registry missing %q", name)
+		}
+	}
+}

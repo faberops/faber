@@ -183,3 +183,30 @@ func TestAuditLoggerStdoutAndNilSafety(t *testing.T) {
 		t.Fatalf("nil Close: %v", err)
 	}
 }
+
+func TestV160AuditEventConstants(t *testing.T) {
+	al, err := NewAuditLogger(AuditLoggerConfig{RingSize: 8})
+	if err != nil {
+		t.Fatalf("NewAuditLogger: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := al.Close(); err != nil {
+			t.Errorf("close audit logger: %v", err)
+		}
+	})
+
+	al.Record(AuditEvent{EventType: AuditEventAuthzDenied, Actor: "bob", Outcome: "denied", Reason: "not_owner"})
+	al.Record(AuditEvent{EventType: AuditEventFleetCommandQueued, Actor: "jan", Outcome: "queued"})
+	al.Record(AuditEvent{EventType: AuditEventFleetCommandExecuted, Actor: "spoke-1", Outcome: "acked"})
+
+	got, err := al.Query(AuditQuery{})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("events len = %d, want 3", len(got))
+	}
+	if got[0].EventType != "authz.denied" || got[1].EventType != "fleet.command.queued" || got[2].EventType != "fleet.command.executed" {
+		t.Fatalf("unexpected v1.6.0 audit event types: %+v", got)
+	}
+}
