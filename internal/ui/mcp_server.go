@@ -238,11 +238,22 @@ func (s *Server) listMCPPolicyTools(ctx context.Context) ([]mcpPolicyTool, error
 	if s.k8sReader == nil {
 		return nil, nil
 	}
-	var list faberv1alpha1.MaintenancePolicyList
-	if err := s.k8sReader.List(ctx, &list); err != nil {
-		return nil, err
+	var items []faberv1alpha1.MaintenancePolicy
+	if len(s.watchNamespaces) > 0 {
+		for _, queryNS := range s.watchNamespaces {
+			var list faberv1alpha1.MaintenancePolicyList
+			if err := s.k8sReader.List(ctx, &list, listOptionsForNamespace(queryNS)...); err != nil {
+				return nil, err
+			}
+			items = append(items, list.Items...)
+		}
+	} else {
+		var list faberv1alpha1.MaintenancePolicyList
+		if err := s.k8sReader.List(ctx, &list); err != nil {
+			return nil, err
+		}
+		items = list.Items
 	}
-	items := list.Items
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Name != items[j].Name {
 			return items[i].Name < items[j].Name

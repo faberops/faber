@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -65,6 +66,7 @@ type config struct {
 	globalMaxCostUSD24h     float64
 	namespaceMaxCostUSD24h  float64
 	allowCrossNamespaceRefs bool
+	watchNamespaces         []string
 	auditLogPath            string
 	authMode                ui.AuthMode
 	oidcIssuerURL           string
@@ -208,16 +210,17 @@ func run(args []string) error {
 		return fmt.Errorf("init webhook handler: %w", err)
 	}
 	k8sWatchMgr, err := trigger.NewK8sWatchManager(trigger.K8sWatchManagerConfig{
-		K8sClient:     mgr.GetClient(),
-		APIReader:     mgr.GetAPIReader(),
-		QueueGate:     queueGate,
-		DynamicClient: dynClient,
-		RESTMapper:    mgr.GetRESTMapper(),
-		Store:         st,
-		Metrics:       metrics,
-		Audit:         auditLogger,
-		CEL:           celEval,
-		Logger:        logger,
+		K8sClient:       mgr.GetClient(),
+		APIReader:       mgr.GetAPIReader(),
+		QueueGate:       queueGate,
+		DynamicClient:   dynClient,
+		RESTMapper:      mgr.GetRESTMapper(),
+		Store:           st,
+		Metrics:         metrics,
+		Audit:           auditLogger,
+		CEL:             celEval,
+		WatchNamespaces: cfg.watchNamespaces,
+		Logger:          logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init k8s watch manager: %w", err)
@@ -247,8 +250,9 @@ func run(args []string) error {
 			K8sAuthenticator:   ui.NewClientsetK8sAuthenticator(clientset),
 			Logger:             logger,
 		},
-		WebhookHandler: webhookHandler,
-		Logger:         logger,
+		WatchNamespaces: cfg.watchNamespaces,
+		WebhookHandler:  webhookHandler,
+		Logger:          logger,
 	})
 	if err != nil {
 		return fmt.Errorf("create API server: %w", err)
@@ -306,6 +310,7 @@ func run(args []string) error {
 		Webhook:                 webhookHandler,
 		K8sWatch:                k8sWatchMgr,
 		RBACChecker:             controller.NewClientsetRBACChecker(clientset),
+		WatchNamespaces:         cfg.watchNamespaces,
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
 		Logger:                  logger,
 	}).SetupWithManager(mgr); err != nil {
@@ -389,10 +394,11 @@ func run(args []string) error {
 	}
 
 	if err := mgr.Add(&trigger.WebhookRouteSyncer{
-		Cache:   mgr.GetCache(),
-		Reader:  mgr.GetClient(),
-		Handler: webhookHandler,
-		Logger:  logger,
+		Cache:           mgr.GetCache(),
+		Reader:          mgr.GetClient(),
+		Handler:         webhookHandler,
+		WatchNamespaces: cfg.watchNamespaces,
+		Logger:          logger,
 	}); err != nil {
 		return fmt.Errorf("register webhook route syncer: %w", err)
 	}
@@ -504,6 +510,9 @@ func run(args []string) error {
 	if cfg.leaderElectionNamespace != "" {
 		startAttrs = append(startAttrs, slog.String("leader_election_namespace", cfg.leaderElectionNamespace))
 	}
+	if len(cfg.watchNamespaces) > 0 {
+		startAttrs = append(startAttrs, slog.Any("watch_namespaces", cfg.watchNamespaces))
+	}
 	if cfg.storeDriver == store.DriverPostgres {
 		startAttrs = append(startAttrs, slog.String("postgres_dsn", store.RedactDSN(cfg.postgresDSN)))
 	} else {
@@ -534,10 +543,12 @@ func parseFlags(args []string) (config, error) {
 		rawAuthMode           string
 		rawOIDCAllowedGroups  string
 		rawOIDCMutationGroups string
+		rawWatchNamespace     string
 	)
 	fs.Float64Var(&cfg.globalMaxCostUSD24h, "global-max-cost-usd-24h", 0, "Rolling 24h global USD spend ceiling across all policies (0 disables cap).")
 	fs.Float64Var(&cfg.namespaceMaxCostUSD24h, "namespace-max-cost-usd-24h", 0, "Rolling 24h per-namespace USD spend ceiling (0 disables cap).")
 	fs.BoolVar(&cfg.allowCrossNamespaceRefs, "allow-cross-namespace-refs", false, "Allow MaintenancePolicy sandbox.templateRef to reference another namespace.")
+	fs.StringVar(&rawWatchNamespace, "watch-namespace", os.Getenv("FABER_WATCH_NAMESPACE"), "Optional namespace or comma-separated list of namespaces to watch (empty watches all namespaces).")
 	fs.StringVar(&cfg.auditLogPath, "audit-log-path", os.Getenv("FABER_AUDIT_LOG_PATH"), "Immutable JSONL audit log sink: empty for memory ring only, stdout, or file path.")
 	fs.StringVar(&rawAuthMode, "auth-mode", envOrDefault("FABER_AUTH_MODE", string(ui.AuthModeNone)), "HTTP API authentication mode (none, oidc, or k8s).")
 	fs.StringVar(&cfg.oidcIssuerURL, "oidc-issuer-url", os.Getenv("FABER_OIDC_ISSUER_URL"), "OIDC issuer URL when --auth-mode=oidc.")
@@ -591,6 +602,7 @@ func parseFlags(args []string) (config, error) {
 	}
 	cfg.oidcAllowedGroups = splitCSVFlag(rawOIDCAllowedGroups)
 	cfg.oidcMutationGroups = splitCSVFlag(rawOIDCMutationGroups)
+	cfg.watchNamespaces = parseWatchNamespaces(rawWatchNamespace)
 	if cfg.authMode == ui.AuthModeOIDC {
 		if parsed, err := url.Parse(cfg.oidcIssuerURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			return config{}, fmt.Errorf("--oidc-issuer-url must be a valid http or https URL when --auth-mode=oidc")
@@ -660,7 +672,7 @@ func parseFlags(args []string) (config, error) {
 }
 
 func newManagerOptions(cfg config) ctrl.Options {
-	return ctrl.Options{
+	opts := ctrl.Options{
 		Scheme:                  scheme,
 		HealthProbeBindAddress:  cfg.healthProbeAddr,
 		Metrics:                 metricsserver.Options{BindAddress: cfg.metricsAddr},
@@ -679,6 +691,20 @@ func newManagerOptions(cfg config) ctrl.Options {
 			},
 		},
 	}
+	if len(cfg.watchNamespaces) > 0 {
+		nsMap := make(map[string]cache.Config, len(cfg.watchNamespaces))
+		for _, ns := range cfg.watchNamespaces {
+			nsMap[ns] = cache.Config{}
+		}
+		opts.Cache = cache.Options{
+			DefaultNamespaces: nsMap,
+		}
+	}
+	return opts
+}
+
+func parseWatchNamespaces(raw string) []string {
+	return trigger.NormalizeWatchNamespaces(splitCSVFlag(raw))
 }
 
 func envOrDefault(key, fallback string) string {

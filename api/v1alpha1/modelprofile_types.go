@@ -7,6 +7,13 @@ import (
 // ModelProfileSpec defines reusable LLM endpoint, model selection and default
 // execution limit settings shared across MaintenancePolicies in the same namespace.
 type ModelProfileSpec struct {
+	// Default marks this ModelProfile as the namespace-scoped default for
+	// MaintenancePolicies that do not set an explicit model profile or inherit
+	// one from a GitOpsRepository. At most one ModelProfile per namespace may
+	// set default to true.
+	// +optional
+	Default bool `json:"default,omitempty"`
+
 	// Endpoint configures the LLM API base URL, wire protocol and API key Secret reference.
 	Endpoint ModelEndpointConfig `json:"endpoint"`
 
@@ -61,6 +68,7 @@ type ModelProfileStatus struct {
 // +kubebuilder:resource:shortName=mprofile;mprof
 // +kubebuilder:printcolumn:name="Primary",type="string",JSONPath=".spec.primary"
 // +kubebuilder:printcolumn:name="Verifier",type="string",JSONPath=".spec.verifier"
+// +kubebuilder:printcolumn:name="Default",type="boolean",JSONPath=".spec.default"
 // +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 

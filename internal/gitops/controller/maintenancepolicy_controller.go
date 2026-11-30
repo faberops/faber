@@ -34,11 +34,25 @@ type MaintenancePolicyReconciler struct {
 	Webhook                 *trigger.WebhookHandler
 	K8sWatch                *trigger.K8sWatchManager
 	RBACChecker             RBACChecker
+	WatchNamespaces         []string
 	AllowCrossNamespaceRefs bool
 	Logger                  *slog.Logger
 }
 
-const reasonCrossNamespaceRefDenied = "CrossNamespaceRefDenied"
+const (
+	reasonCrossNamespaceRefDenied = "CrossNamespaceRefDenied"
+	reasonNamespaceNotWatched     = "NamespaceNotWatched"
+)
+
+func (r *MaintenancePolicyReconciler) effectiveWatchNamespaces() []string {
+	if watched := trigger.NormalizeWatchNamespaces(r.WatchNamespaces); len(watched) > 0 {
+		return watched
+	}
+	if r.K8sWatch != nil {
+		return r.K8sWatch.WatchNamespaces()
+	}
+	return nil
+}
 
 type crossNamespaceRefError struct {
 	msg string
@@ -176,9 +190,15 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		reason := "ValidationFailed"
 		var crossNSErr *crossNamespaceRefError
 		var rbacErr *missingRBACError
+		var ambigErr *ambiguousDefaultProfileError
+		var nsNotWatchedErr *trigger.NamespaceNotWatchedError
 		switch {
 		case errors.As(valErr, &crossNSErr):
 			reason = reasonCrossNamespaceRefDenied
+		case errors.As(valErr, &ambigErr):
+			reason = reasonAmbiguousDefaultProfile
+		case errors.As(valErr, &nsNotWatchedErr):
+			reason = reasonNamespaceNotWatched
 		case errors.As(valErr, &rbacErr):
 			reason = reasonMissingRBAC
 		}
@@ -332,6 +352,13 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, rawPol
 			if err := trigger.ValidateKubernetesTrigger(trig.Kubernetes, mapper, celEval); err != nil {
 				return effective, fmt.Errorf("triggers[%d].kubernetes: %w", i, err)
 			}
+			trigName := strings.TrimSpace(trig.Name)
+			if trigName == "" {
+				trigName = fmt.Sprintf("kubernetes-%d", i)
+			}
+			if err := trigger.ValidateTriggerWatchNamespaces(trigName, trig.Kubernetes.Namespaces, r.effectiveWatchNamespaces()); err != nil {
+				return effective, fmt.Errorf("triggers[%d].kubernetes: %w", i, err)
+			}
 		}
 	}
 
@@ -351,7 +378,7 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, rawPol
 		return effective, err
 	}
 
-	if err := checkEffectiveK8sRBAC(ctx, r.RBACChecker, effective.Tools.Kubernetes); err != nil {
+	if err := checkEffectiveK8sRBAC(ctx, r.RBACChecker, effective.Tools.Kubernetes, r.effectiveWatchNamespaces()); err != nil {
 		return effective, err
 	}
 
@@ -397,169 +424,29 @@ func (r *MaintenancePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-func (r *MaintenancePolicyReconciler) enqueuePoliciesForModelProfile(ctx context.Context, obj client.Object) []reconcile.Request {
-	mpName := obj.GetName()
-	ns := obj.GetNamespace()
-
-	var repos faberv1alpha1.GitOpsRepositoryList
-	if err := r.List(ctx, &repos, client.InNamespace(ns)); err != nil {
-		return nil
-	}
-	matchingRepos := make(map[string]struct{})
-	for i := range repos.Items {
-		repo := &repos.Items[i]
-		if repo.Spec.DefaultModelProfileRef != nil && strings.TrimSpace(repo.Spec.DefaultModelProfileRef.Name) == mpName {
-			matchingRepos[repo.Name] = struct{}{}
-		}
-	}
-
-	matchingTemplates := make(map[string]struct{})
-	var templates faberv1alpha1.PolicyTemplateList
-	if err := r.List(ctx, &templates, client.InNamespace(ns)); err == nil {
-		for i := range templates.Items {
-			tmpl := &templates.Items[i]
-			if tmpl.Spec.Model.ProfileRef != nil && strings.TrimSpace(tmpl.Spec.Model.ProfileRef.Name) == mpName {
-				matchingTemplates[tmpl.Name] = struct{}{}
-			}
-		}
-	}
-
+func (r *MaintenancePolicyReconciler) enqueueAllPoliciesInNamespace(ctx context.Context, ns string) []reconcile.Request {
 	var policies faberv1alpha1.MaintenancePolicyList
 	if err := r.List(ctx, &policies, client.InNamespace(ns)); err != nil {
 		return nil
 	}
-	var reqs []reconcile.Request
+	reqs := make([]reconcile.Request, 0, len(policies.Items))
 	for i := range policies.Items {
 		pol := &policies.Items[i]
-		directMatch := pol.Spec.Model.ProfileRef != nil && strings.TrimSpace(pol.Spec.Model.ProfileRef.Name) == mpName
-		_, repoMatch := matchingRepos[strings.TrimSpace(pol.Spec.RepositoryRef.Name)]
-		tmplMatch := false
-		if pol.Spec.TemplateRef != nil {
-			_, tmplMatch = matchingTemplates[strings.TrimSpace(pol.Spec.TemplateRef.Name)]
-		}
-		if directMatch || repoMatch || tmplMatch {
-			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: pol.Namespace, Name: pol.Name}})
-		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: pol.Namespace, Name: pol.Name}})
 	}
 	return reqs
+}
+
+func (r *MaintenancePolicyReconciler) enqueuePoliciesForModelProfile(ctx context.Context, obj client.Object) []reconcile.Request {
+	return r.enqueueAllPoliciesInNamespace(ctx, obj.GetNamespace())
 }
 
 func (r *MaintenancePolicyReconciler) enqueuePoliciesForToolProfile(ctx context.Context, obj client.Object) []reconcile.Request {
-	tpName := obj.GetName()
-	ns := obj.GetNamespace()
-
-	var repos faberv1alpha1.GitOpsRepositoryList
-	if err := r.List(ctx, &repos, client.InNamespace(ns)); err != nil {
-		return nil
-	}
-	matchingRepos := make(map[string]struct{})
-	for i := range repos.Items {
-		repo := &repos.Items[i]
-		for _, ref := range repo.Spec.DefaultToolProfileRefs {
-			if strings.TrimSpace(ref.Name) == tpName {
-				matchingRepos[repo.Name] = struct{}{}
-				break
-			}
-		}
-	}
-
-	matchingTemplates := make(map[string]struct{})
-	var templates faberv1alpha1.PolicyTemplateList
-	if err := r.List(ctx, &templates, client.InNamespace(ns)); err == nil {
-		for i := range templates.Items {
-			tmpl := &templates.Items[i]
-			for _, ref := range tmpl.Spec.Tools.ProfileRefs {
-				if strings.TrimSpace(ref.Name) == tpName {
-					matchingTemplates[tmpl.Name] = struct{}{}
-					break
-				}
-			}
-		}
-	}
-
-	var policies faberv1alpha1.MaintenancePolicyList
-	if err := r.List(ctx, &policies, client.InNamespace(ns)); err != nil {
-		return nil
-	}
-	var reqs []reconcile.Request
-	for i := range policies.Items {
-		pol := &policies.Items[i]
-		directMatch := false
-		for _, ref := range pol.Spec.Tools.ProfileRefs {
-			if strings.TrimSpace(ref.Name) == tpName {
-				directMatch = true
-				break
-			}
-		}
-		_, repoMatch := matchingRepos[strings.TrimSpace(pol.Spec.RepositoryRef.Name)]
-		tmplMatch := false
-		if pol.Spec.TemplateRef != nil {
-			_, tmplMatch = matchingTemplates[strings.TrimSpace(pol.Spec.TemplateRef.Name)]
-		}
-		if directMatch || repoMatch || tmplMatch {
-			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: pol.Namespace, Name: pol.Name}})
-		}
-	}
-	return reqs
+	return r.enqueueAllPoliciesInNamespace(ctx, obj.GetNamespace())
 }
 
 func (r *MaintenancePolicyReconciler) enqueuePoliciesForNotificationProfile(ctx context.Context, obj client.Object) []reconcile.Request {
-	npName := obj.GetName()
-	ns := obj.GetNamespace()
-
-	var repos faberv1alpha1.GitOpsRepositoryList
-	if err := r.List(ctx, &repos, client.InNamespace(ns)); err != nil {
-		return nil
-	}
-	matchingRepos := make(map[string]struct{})
-	for i := range repos.Items {
-		repo := &repos.Items[i]
-		for _, ref := range repo.Spec.DefaultNotificationProfileRefs {
-			if strings.TrimSpace(ref.Name) == npName {
-				matchingRepos[repo.Name] = struct{}{}
-				break
-			}
-		}
-	}
-
-	matchingTemplates := make(map[string]struct{})
-	var templates faberv1alpha1.PolicyTemplateList
-	if err := r.List(ctx, &templates, client.InNamespace(ns)); err == nil {
-		for i := range templates.Items {
-			tmpl := &templates.Items[i]
-			for _, ref := range tmpl.Spec.NotificationProfileRefs {
-				if strings.TrimSpace(ref.Name) == npName {
-					matchingTemplates[tmpl.Name] = struct{}{}
-					break
-				}
-			}
-		}
-	}
-
-	var policies faberv1alpha1.MaintenancePolicyList
-	if err := r.List(ctx, &policies, client.InNamespace(ns)); err != nil {
-		return nil
-	}
-	var reqs []reconcile.Request
-	for i := range policies.Items {
-		pol := &policies.Items[i]
-		directMatch := false
-		for _, ref := range pol.Spec.NotificationProfileRefs {
-			if strings.TrimSpace(ref.Name) == npName {
-				directMatch = true
-				break
-			}
-		}
-		_, repoMatch := matchingRepos[strings.TrimSpace(pol.Spec.RepositoryRef.Name)]
-		tmplMatch := false
-		if pol.Spec.TemplateRef != nil {
-			_, tmplMatch = matchingTemplates[strings.TrimSpace(pol.Spec.TemplateRef.Name)]
-		}
-		if directMatch || repoMatch || tmplMatch {
-			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: pol.Namespace, Name: pol.Name}})
-		}
-	}
-	return reqs
+	return r.enqueueAllPoliciesInNamespace(ctx, obj.GetNamespace())
 }
 
 func (r *MaintenancePolicyReconciler) enqueuePoliciesForPolicyTemplate(ctx context.Context, obj client.Object) []reconcile.Request {

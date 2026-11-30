@@ -7,6 +7,13 @@ import (
 // ToolProfileSpec defines a reusable set of MCP tool servers and read-only
 // Kubernetes inspection scopes shared across MaintenancePolicies in the same namespace.
 type ToolProfileSpec struct {
+	// Default marks this ToolProfile as the namespace-scoped default for
+	// MaintenancePolicies that do not set explicit tool profiles or inherit
+	// defaults from a GitOpsRepository. At most one ToolProfile per namespace
+	// may set default to true.
+	// +optional
+	Default bool `json:"default,omitempty"`
+
 	// MCP configures external Streamable HTTP MCP tool servers.
 	// +optional
 	MCP []MCPServerConfig `json:"mcp,omitempty"`
@@ -47,6 +54,7 @@ type ToolProfileStatus struct {
 // +kubebuilder:resource:shortName=tprofile;tprof
 // +kubebuilder:printcolumn:name="MCP",type="integer",JSONPath=".status.mcpCount"
 // +kubebuilder:printcolumn:name="K8s",type="integer",JSONPath=".status.k8sCount"
+// +kubebuilder:printcolumn:name="Default",type="boolean",JSONPath=".spec.default"
 // +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 

@@ -959,10 +959,9 @@ func mergeToolsConfig(dst *faberv1alpha1.ToolsConfig, ov faberv1alpha1.ToolsConf
 		}
 	}
 	if len(ov.Kubernetes) > 0 {
-		dst.Kubernetes = make([]faberv1alpha1.K8sToolScope, len(ov.Kubernetes))
-		for i := range ov.Kubernetes {
-			dst.Kubernetes[i] = *ov.Kubernetes[i].DeepCopy()
-		}
+		dst.Kubernetes = faberv1alpha1.DeduplicateK8sToolScopes(ov.Kubernetes)
+	} else if len(dst.Kubernetes) > 0 {
+		dst.Kubernetes = faberv1alpha1.DeduplicateK8sToolScopes(dst.Kubernetes)
 	}
 	if ov.Sandbox != nil {
 		if dst.Sandbox == nil {

@@ -38,21 +38,22 @@ type RunCanceller interface {
 
 // ServerConfig configures the faber HTTP API, webhook and embedded GUI server.
 type ServerConfig struct {
-	BindAddress    string
-	Version        string
-	PublicURL      string
-	Store          store.Store
-	K8sReader      client.Reader
-	K8sClient      client.Client
-	Canceller      RunCanceller
-	CEL            *trigger.CELEvaluator
-	Metrics        *observability.Metrics
-	Audit          *observability.AuditLogger
-	Auth           AuthConfig
-	WebhookHandler http.Handler
-	WebFS          fs.FS
-	Now            func() time.Time
-	Logger         *slog.Logger
+	BindAddress     string
+	Version         string
+	PublicURL       string
+	Store           store.Store
+	K8sReader       client.Reader
+	K8sClient       client.Client
+	Canceller       RunCanceller
+	CEL             *trigger.CELEvaluator
+	Metrics         *observability.Metrics
+	Audit           *observability.AuditLogger
+	Auth            AuthConfig
+	WatchNamespaces []string
+	WebhookHandler  http.Handler
+	WebFS           fs.FS
+	Now             func() time.Time
+	Logger          *slog.Logger
 }
 
 // EffectiveNotificationView is the safe, read-only API representation of a
@@ -87,6 +88,7 @@ type PolicyView struct {
 type ModelProfileView struct {
 	Name              string                           `json:"name"`
 	Namespace         string                           `json:"namespace"`
+	Default           bool                             `json:"default"`
 	CreationTimestamp metav1.Time                      `json:"creationTimestamp"`
 	Spec              faberv1alpha1.ModelProfileSpec   `json:"spec"`
 	Status            faberv1alpha1.ModelProfileStatus `json:"status"`
@@ -96,6 +98,7 @@ type ModelProfileView struct {
 type ToolProfileView struct {
 	Name              string                          `json:"name"`
 	Namespace         string                          `json:"namespace"`
+	Default           bool                            `json:"default"`
 	CreationTimestamp metav1.Time                     `json:"creationTimestamp"`
 	Spec              faberv1alpha1.ToolProfileSpec   `json:"spec"`
 	Status            faberv1alpha1.ToolProfileStatus `json:"status"`
@@ -105,6 +108,7 @@ type ToolProfileView struct {
 type NotificationProfileView struct {
 	Name              string                                  `json:"name"`
 	Namespace         string                                  `json:"namespace"`
+	Default           bool                                    `json:"default"`
 	CreationTimestamp metav1.Time                             `json:"creationTimestamp"`
 	Spec              faberv1alpha1.NotificationProfileSpec   `json:"spec"`
 	Status            faberv1alpha1.NotificationProfileStatus `json:"status"`
@@ -134,23 +138,25 @@ type RepositoryView struct {
 // endpoints, the embedded web SPA and implements controller-runtime's
 // manager.Runnable interface.
 type Server struct {
-	bindAddress    string
-	version        string
-	publicURL      string
-	store          store.Store
-	k8sReader      client.Reader
-	k8sClient      client.Client
-	canceller      RunCanceller
-	cel            *trigger.CELEvaluator
-	metrics        *observability.Metrics
-	audit          *observability.AuditLogger
-	auth           *authController
-	webhookHandler http.Handler
-	webFS          fs.FS
-	now            func() time.Time
-	logger         *slog.Logger
-	mux            *http.ServeMux
-	handler        http.Handler
+	bindAddress       string
+	version           string
+	publicURL         string
+	store             store.Store
+	k8sReader         client.Reader
+	k8sClient         client.Client
+	canceller         RunCanceller
+	cel               *trigger.CELEvaluator
+	metrics           *observability.Metrics
+	audit             *observability.AuditLogger
+	auth              *authController
+	watchNamespaces   []string
+	watchNamespaceSet map[string]struct{}
+	webhookHandler    http.Handler
+	webFS             fs.FS
+	now               func() time.Time
+	logger            *slog.Logger
+	mux               *http.ServeMux
+	handler           http.Handler
 }
 
 // NewServer creates a new HTTP API and embedded GUI server backed by Store.
@@ -203,23 +209,34 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 
+	watched := trigger.NormalizeWatchNamespaces(cfg.WatchNamespaces)
+	var watchedSet map[string]struct{}
+	if len(watched) > 0 {
+		watchedSet = make(map[string]struct{}, len(watched))
+		for _, ns := range watched {
+			watchedSet[ns] = struct{}{}
+		}
+	}
+
 	s := &Server{
-		bindAddress:    addr,
-		version:        cfg.Version,
-		publicURL:      strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		store:          cfg.Store,
-		k8sReader:      reader,
-		k8sClient:      cfg.K8sClient,
-		canceller:      cfg.Canceller,
-		cel:            celEval,
-		metrics:        cfg.Metrics,
-		audit:          cfg.Audit,
-		auth:           authCtrl,
-		webhookHandler: cfg.WebhookHandler,
-		webFS:          webFS,
-		now:            nowFn,
-		logger:         logger,
-		mux:            http.NewServeMux(),
+		bindAddress:       addr,
+		version:           cfg.Version,
+		publicURL:         strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		store:             cfg.Store,
+		k8sReader:         reader,
+		k8sClient:         cfg.K8sClient,
+		canceller:         cfg.Canceller,
+		cel:               celEval,
+		metrics:           cfg.Metrics,
+		audit:             cfg.Audit,
+		auth:              authCtrl,
+		watchNamespaces:   watched,
+		watchNamespaceSet: watchedSet,
+		webhookHandler:    cfg.WebhookHandler,
+		webFS:             webFS,
+		now:               nowFn,
+		logger:            logger,
+		mux:               http.NewServeMux(),
 	}
 	s.registerRoutes()
 	s.handler = s.auth.middleware(s.mux)
@@ -331,31 +348,104 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) watchNamespacesCopy() []string {
+	if len(s.watchNamespaces) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(s.watchNamespaces))
+	copy(out, s.watchNamespaces)
+	return out
+}
+
+func (s *Server) isWatchedNamespace(ns string) bool {
+	if len(s.watchNamespaces) == 0 {
+		return true
+	}
+	_, ok := s.watchNamespaceSet[ns]
+	return ok
+}
+
+// authorizeAndResolveListNamespaces checks read authorization for a list endpoint
+// and returns the concrete namespaces to query. When watchNamespaces is empty
+// (cluster-wide), returns []string{requestedNS} (where "" means cluster-wide).
+// When watchNamespaces is configured, it never returns "" so callers never issue
+// cluster-scoped List calls or cluster-scoped k8s SubjectAccessReviews.
+func (s *Server) authorizeAndResolveListNamespaces(ctx context.Context, resource, requestedNS string) ([]string, int, string) {
+	if len(s.watchNamespaces) == 0 {
+		if code, msg := s.auth.authorizeRead(ctx, "list", resource, requestedNS, ""); code != 0 {
+			return nil, code, msg
+		}
+		return []string{requestedNS}, 0, ""
+	}
+	if requestedNS != "" {
+		if code, msg := s.auth.authorizeRead(ctx, "list", resource, requestedNS, ""); code != 0 {
+			return nil, code, msg
+		}
+		if !s.isWatchedNamespace(requestedNS) {
+			return nil, 0, ""
+		}
+		return []string{requestedNS}, 0, ""
+	}
+	if s.auth == nil || s.auth.mode != AuthModeK8s {
+		if code, msg := s.auth.authorizeRead(ctx, "list", resource, "", ""); code != 0 {
+			return nil, code, msg
+		}
+		return s.watchNamespaces, 0, ""
+	}
+	allowed := make([]string, 0, len(s.watchNamespaces))
+	lastCode := http.StatusForbidden
+	lastMsg := "forbidden"
+	for _, ns := range s.watchNamespaces {
+		code, msg := s.auth.authorizeRead(ctx, "list", resource, ns, "")
+		if code == 0 {
+			allowed = append(allowed, ns)
+		} else {
+			lastCode = code
+			lastMsg = msg
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, lastCode, lastMsg
+	}
+	return allowed, 0, ""
+}
+
+func listOptionsForNamespace(ns string) []client.ListOption {
+	if ns == "" {
+		return nil
+	}
+	return []client.ListOption{client.InNamespace(ns)}
+}
+
 func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 	mode := AuthModeNone
 	if s.auth != nil {
 		mode = s.auth.mode
 	}
+	watchNS := s.watchNamespacesCopy()
 	if mode == AuthModeNone {
 		s.writeJSON(w, http.StatusOK, WhoAmIResponse{
-			AuthMode:      AuthModeNone,
-			Authenticated: false,
+			AuthMode:        AuthModeNone,
+			Authenticated:   false,
+			WatchNamespaces: watchNS,
 		})
 		return
 	}
 	principal, ok := PrincipalFromContext(r.Context())
 	if !ok || principal.Subject == "" {
 		s.writeJSON(w, http.StatusOK, WhoAmIResponse{
-			AuthMode:      mode,
-			Authenticated: false,
+			AuthMode:        mode,
+			Authenticated:   false,
+			WatchNamespaces: watchNS,
 		})
 		return
 	}
 	s.writeJSON(w, http.StatusOK, WhoAmIResponse{
-		AuthMode:      principal.AuthMode,
-		Authenticated: true,
-		Subject:       principal.Subject,
-		Groups:        principal.Groups,
+		AuthMode:        principal.AuthMode,
+		Authenticated:   true,
+		Subject:         principal.Subject,
+		Groups:          principal.Groups,
+		WatchNamespaces: watchNS,
 	})
 }
 
@@ -425,7 +515,8 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "remediationruns", "", ""); code != 0 {
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "remediationruns", "")
+	if code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -437,7 +528,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mergeMetricDenials(stats)
-	s.mergeConfiguredPolicies(r.Context(), stats)
+	s.mergeConfiguredPolicies(r.Context(), stats, targetNS)
 
 	s.writeJSON(w, http.StatusOK, stats)
 }
@@ -522,14 +613,18 @@ func (s *Server) mergeMetricDenials(stats *store.OverviewStats) {
 	})
 }
 
-func (s *Server) mergeConfiguredPolicies(ctx context.Context, stats *store.OverviewStats) {
+func (s *Server) mergeConfiguredPolicies(ctx context.Context, stats *store.OverviewStats, targetNamespaces []string) {
 	if s.k8sReader == nil || stats == nil {
 		return
 	}
-	var list faberv1alpha1.MaintenancePolicyList
-	if err := s.k8sReader.List(ctx, &list); err != nil {
-		s.logger.Warn("list MaintenancePolicies for overview failed", slog.Any("error", err))
-		return
+	var items []faberv1alpha1.MaintenancePolicy
+	for _, ns := range targetNamespaces {
+		var list faberv1alpha1.MaintenancePolicyList
+		if err := s.k8sReader.List(ctx, &list, listOptionsForNamespace(ns)...); err != nil {
+			s.logger.Warn("list MaintenancePolicies for overview failed", slog.String("namespace", ns), slog.Any("error", err))
+			return
+		}
+		items = append(items, list.Items...)
 	}
 	configuredTrue := true
 	configuredFalse := false
@@ -538,8 +633,8 @@ func (s *Server) mergeConfiguredPolicies(ctx context.Context, stats *store.Overv
 		stats.Policies[i].Configured = &configuredFalse
 		known[stats.Policies[i].PolicyName] = i
 	}
-	for i := range list.Items {
-		item := &list.Items[i]
+	for i := range items {
+		item := &items[i]
 		if idx, ok := known[item.Name]; ok {
 			stats.Policies[idx].Configured = &configuredTrue
 			stats.Policies[idx].Suspended = item.Spec.Suspended
@@ -562,7 +657,9 @@ func (s *Server) mergeConfiguredPolicies(ctx context.Context, stats *store.Overv
 
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "remediationruns", strings.TrimSpace(q.Get("namespace")), ""); code != 0 {
+	ns := strings.TrimSpace(q.Get("namespace"))
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "remediationruns", ns)
+	if code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -571,6 +668,18 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		Phase:      q.Get("phase"),
 		DedupeKey:  q.Get("dedupeKey"),
 		PRState:    q.Get("prState"),
+	}
+	if len(s.watchNamespaces) > 0 {
+		if len(targetNS) == 0 {
+			s.writeJSON(w, http.StatusOK, map[string]any{
+				"items": []store.Run{},
+				"count": 0,
+			})
+			return
+		}
+		filter.Namespaces = targetNS
+	} else if ns != "" {
+		filter.Namespaces = []string{ns}
 	}
 	if rawTier := q.Get("tier"); rawTier != "" {
 		tier, err := strconv.Atoi(rawTier)
@@ -743,7 +852,8 @@ func sanitizeArtifactContentType(raw string) string {
 
 func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "maintenancepolicies", ns, ""); code != 0 {
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "maintenancepolicies", ns)
+	if code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -751,63 +861,83 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
 		return
 	}
-	var opts []client.ListOption
-	if ns != "" {
-		opts = append(opts, client.InNamespace(ns))
-	}
 
-	var list faberv1alpha1.MaintenancePolicyList
-	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
-		s.logger.Error("list MaintenancePolicies failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list policies"})
-		return
-	}
-
-	// Best-effort index of repositories and profiles to enrich policies with resolved values.
+	var policyItems []faberv1alpha1.MaintenancePolicy
 	reposByKey := make(map[string]*faberv1alpha1.GitOpsRepository)
-	var repoList faberv1alpha1.GitOpsRepositoryList
-	if err := s.k8sReader.List(r.Context(), &repoList, opts...); err == nil {
-		for i := range repoList.Items {
-			repo := &repoList.Items[i]
-			reposByKey[repo.Namespace+"/"+repo.Name] = repo
-		}
-	}
 	modelProfilesByKey := make(map[string]*faberv1alpha1.ModelProfile)
-	var mpList faberv1alpha1.ModelProfileList
-	if err := s.k8sReader.List(r.Context(), &mpList, opts...); err == nil {
-		for i := range mpList.Items {
-			mp := &mpList.Items[i]
-			modelProfilesByKey[mp.Namespace+"/"+mp.Name] = mp
-		}
-	}
+	defaultModelByNS := make(map[string]*faberv1alpha1.ModelProfile)
+	defaultModelCountByNS := make(map[string]int)
 	toolProfilesByKey := make(map[string]*faberv1alpha1.ToolProfile)
-	var tpList faberv1alpha1.ToolProfileList
-	if err := s.k8sReader.List(r.Context(), &tpList, opts...); err == nil {
-		for i := range tpList.Items {
-			tp := &tpList.Items[i]
-			toolProfilesByKey[tp.Namespace+"/"+tp.Name] = tp
-		}
-	}
+	defaultToolByNS := make(map[string]*faberv1alpha1.ToolProfile)
+	defaultToolCountByNS := make(map[string]int)
 	notificationProfilesByKey := make(map[string]*faberv1alpha1.NotificationProfile)
-	var npList faberv1alpha1.NotificationProfileList
-	if err := s.k8sReader.List(r.Context(), &npList, opts...); err == nil {
-		for i := range npList.Items {
-			np := &npList.Items[i]
-			notificationProfilesByKey[np.Namespace+"/"+np.Name] = np
-		}
-	}
+	defaultNotifByNS := make(map[string]*faberv1alpha1.NotificationProfile)
+	defaultNotifCountByNS := make(map[string]int)
 	policyTemplatesByKey := make(map[string]*faberv1alpha1.PolicyTemplate)
-	var tmplList faberv1alpha1.PolicyTemplateList
-	if err := s.k8sReader.List(r.Context(), &tmplList, opts...); err == nil {
-		for i := range tmplList.Items {
-			tmpl := &tmplList.Items[i]
-			policyTemplatesByKey[tmpl.Namespace+"/"+tmpl.Name] = tmpl
+
+	for _, queryNS := range targetNS {
+		opts := listOptionsForNamespace(queryNS)
+		var list faberv1alpha1.MaintenancePolicyList
+		if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
+			s.logger.Error("list MaintenancePolicies failed", slog.String("namespace", queryNS), slog.Any("error", err))
+			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list policies"})
+			return
+		}
+		policyItems = append(policyItems, list.Items...)
+
+		// Best-effort index of repositories and profiles to enrich policies with resolved values.
+		var repoList faberv1alpha1.GitOpsRepositoryList
+		if err := s.k8sReader.List(r.Context(), &repoList, opts...); err == nil {
+			for i := range repoList.Items {
+				repo := repoList.Items[i].DeepCopy()
+				reposByKey[repo.Namespace+"/"+repo.Name] = repo
+			}
+		}
+		var mpList faberv1alpha1.ModelProfileList
+		if err := s.k8sReader.List(r.Context(), &mpList, opts...); err == nil {
+			for i := range mpList.Items {
+				mp := mpList.Items[i].DeepCopy()
+				modelProfilesByKey[mp.Namespace+"/"+mp.Name] = mp
+				if mp.Spec.Default {
+					defaultModelCountByNS[mp.Namespace]++
+					defaultModelByNS[mp.Namespace] = mp
+				}
+			}
+		}
+		var tpList faberv1alpha1.ToolProfileList
+		if err := s.k8sReader.List(r.Context(), &tpList, opts...); err == nil {
+			for i := range tpList.Items {
+				tp := tpList.Items[i].DeepCopy()
+				toolProfilesByKey[tp.Namespace+"/"+tp.Name] = tp
+				if tp.Spec.Default {
+					defaultToolCountByNS[tp.Namespace]++
+					defaultToolByNS[tp.Namespace] = tp
+				}
+			}
+		}
+		var npList faberv1alpha1.NotificationProfileList
+		if err := s.k8sReader.List(r.Context(), &npList, opts...); err == nil {
+			for i := range npList.Items {
+				np := npList.Items[i].DeepCopy()
+				notificationProfilesByKey[np.Namespace+"/"+np.Name] = np
+				if np.Spec.Default {
+					defaultNotifCountByNS[np.Namespace]++
+					defaultNotifByNS[np.Namespace] = np
+				}
+			}
+		}
+		var tmplList faberv1alpha1.PolicyTemplateList
+		if err := s.k8sReader.List(r.Context(), &tmplList, opts...); err == nil {
+			for i := range tmplList.Items {
+				tmpl := tmplList.Items[i].DeepCopy()
+				policyTemplatesByKey[tmpl.Namespace+"/"+tmpl.Name] = tmpl
+			}
 		}
 	}
 
-	items := make([]PolicyView, 0, len(list.Items))
-	for i := range list.Items {
-		p := list.Items[i]
+	items := make([]PolicyView, 0, len(policyItems))
+	for i := range policyItems {
+		p := policyItems[i]
 		var (
 			expanded     *faberv1alpha1.MaintenancePolicy
 			expandedTmpl *faberv1alpha1.PolicyTemplate
@@ -838,11 +968,22 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 			repo = reposByKey[p.Namespace+"/"+repoName]
 		}
 		var mp *faberv1alpha1.ModelProfile
+		modelAmbiguous := false
 		if mpName := faberv1alpha1.EffectiveModelProfileName(repo, expanded); mpName != "" {
 			mp = modelProfilesByKey[p.Namespace+"/"+mpName]
+		} else if expanded.Spec.Model.EndpointRef == nil {
+			switch defaultModelCountByNS[p.Namespace] {
+			case 1:
+				mp = defaultModelByNS[p.Namespace]
+			case 0:
+			default:
+				modelAmbiguous = true
+			}
 		}
-		if resolvedModel, err := faberv1alpha1.ResolveModel(expanded, mp); err == nil {
-			view.EffectiveModel = &resolvedModel
+		if !modelAmbiguous {
+			if resolvedModel, err := faberv1alpha1.ResolveModel(expanded, mp); err == nil {
+				view.EffectiveModel = &resolvedModel
+			}
 		}
 		resolvedLimits := faberv1alpha1.ResolveLimits(expanded, mp)
 		view.EffectiveLimits = &resolvedLimits
@@ -850,13 +991,23 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 		tpNames := faberv1alpha1.EffectiveToolProfileNames(repo, expanded)
 		tps := make([]*faberv1alpha1.ToolProfile, 0, len(tpNames))
 		allTPFound := true
-		for _, tpName := range tpNames {
-			tp, ok := toolProfilesByKey[p.Namespace+"/"+tpName]
-			if !ok {
-				allTPFound = false
-				break
+		if len(tpNames) > 0 {
+			for _, tpName := range tpNames {
+				tp, ok := toolProfilesByKey[p.Namespace+"/"+tpName]
+				if !ok {
+					allTPFound = false
+					break
+				}
+				tps = append(tps, tp)
 			}
-			tps = append(tps, tp)
+		} else {
+			switch defaultToolCountByNS[p.Namespace] {
+			case 1:
+				tps = append(tps, defaultToolByNS[p.Namespace])
+			case 0:
+			default:
+				allTPFound = false
+			}
 		}
 		if allTPFound {
 			if resolvedTools, err := faberv1alpha1.ResolveTools(tps, expanded.Spec.Tools); err == nil {
@@ -869,7 +1020,16 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 			view.EffectiveTriggers = append([]faberv1alpha1.TriggerSpec(nil), expanded.Spec.Triggers...)
 		}
 
-		if effNotifs := resolveEffectiveNotificationViews(p.Namespace, repo, expandedTmpl, &p, notificationProfilesByKey); len(effNotifs) > 0 {
+		var defaultNP *faberv1alpha1.NotificationProfile
+		defaultNPAmbiguous := false
+		switch defaultNotifCountByNS[p.Namespace] {
+		case 1:
+			defaultNP = defaultNotifByNS[p.Namespace]
+		case 0:
+		default:
+			defaultNPAmbiguous = true
+		}
+		if effNotifs := resolveEffectiveNotificationViews(p.Namespace, repo, expandedTmpl, &p, notificationProfilesByKey, defaultNP, defaultNPAmbiguous); len(effNotifs) > 0 {
 			view.EffectiveNotifications = effNotifs
 		}
 
@@ -890,7 +1050,7 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListPresets(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "maintenancepolicies", ns, ""); code != 0 {
+	if _, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "maintenancepolicies", ns); code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -904,7 +1064,8 @@ func (s *Server) handleListPresets(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListModelProfiles(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "modelprofiles", ns, ""); code != 0 {
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "modelprofiles", ns)
+	if code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -912,28 +1073,26 @@ func (s *Server) handleListModelProfiles(w http.ResponseWriter, r *http.Request)
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
 		return
 	}
-	var opts []client.ListOption
-	if ns != "" {
-		opts = append(opts, client.InNamespace(ns))
-	}
 
-	var list faberv1alpha1.ModelProfileList
-	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
-		s.logger.Error("list ModelProfiles failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list model profiles"})
-		return
-	}
-
-	items := make([]ModelProfileView, 0, len(list.Items))
-	for i := range list.Items {
-		mp := list.Items[i]
-		items = append(items, ModelProfileView{
-			Name:              mp.Name,
-			Namespace:         mp.Namespace,
-			CreationTimestamp: mp.CreationTimestamp,
-			Spec:              mp.Spec,
-			Status:            mp.Status,
-		})
+	items := make([]ModelProfileView, 0)
+	for _, queryNS := range targetNS {
+		var list faberv1alpha1.ModelProfileList
+		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
+			s.logger.Error("list ModelProfiles failed", slog.String("namespace", queryNS), slog.Any("error", err))
+			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list model profiles"})
+			return
+		}
+		for i := range list.Items {
+			mp := list.Items[i]
+			items = append(items, ModelProfileView{
+				Name:              mp.Name,
+				Namespace:         mp.Namespace,
+				Default:           mp.Spec.Default,
+				CreationTimestamp: mp.CreationTimestamp,
+				Spec:              mp.Spec,
+				Status:            mp.Status,
+			})
+		}
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Namespace != items[j].Namespace {
@@ -950,7 +1109,8 @@ func (s *Server) handleListModelProfiles(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleListToolProfiles(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "toolprofiles", ns, ""); code != 0 {
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "toolprofiles", ns)
+	if code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -958,28 +1118,26 @@ func (s *Server) handleListToolProfiles(w http.ResponseWriter, r *http.Request) 
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
 		return
 	}
-	var opts []client.ListOption
-	if ns != "" {
-		opts = append(opts, client.InNamespace(ns))
-	}
 
-	var list faberv1alpha1.ToolProfileList
-	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
-		s.logger.Error("list ToolProfiles failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list tool profiles"})
-		return
-	}
-
-	items := make([]ToolProfileView, 0, len(list.Items))
-	for i := range list.Items {
-		tp := list.Items[i]
-		items = append(items, ToolProfileView{
-			Name:              tp.Name,
-			Namespace:         tp.Namespace,
-			CreationTimestamp: tp.CreationTimestamp,
-			Spec:              tp.Spec,
-			Status:            tp.Status,
-		})
+	items := make([]ToolProfileView, 0)
+	for _, queryNS := range targetNS {
+		var list faberv1alpha1.ToolProfileList
+		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
+			s.logger.Error("list ToolProfiles failed", slog.String("namespace", queryNS), slog.Any("error", err))
+			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list tool profiles"})
+			return
+		}
+		for i := range list.Items {
+			tp := list.Items[i]
+			items = append(items, ToolProfileView{
+				Name:              tp.Name,
+				Namespace:         tp.Namespace,
+				Default:           tp.Spec.Default,
+				CreationTimestamp: tp.CreationTimestamp,
+				Spec:              tp.Spec,
+				Status:            tp.Status,
+			})
+		}
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Namespace != items[j].Namespace {
@@ -996,7 +1154,8 @@ func (s *Server) handleListToolProfiles(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleListNotificationProfiles(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "notificationprofiles", ns, ""); code != 0 {
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "notificationprofiles", ns)
+	if code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -1004,28 +1163,26 @@ func (s *Server) handleListNotificationProfiles(w http.ResponseWriter, r *http.R
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
 		return
 	}
-	var opts []client.ListOption
-	if ns != "" {
-		opts = append(opts, client.InNamespace(ns))
-	}
 
-	var list faberv1alpha1.NotificationProfileList
-	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
-		s.logger.Error("list NotificationProfiles failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list notification profiles"})
-		return
-	}
-
-	items := make([]NotificationProfileView, 0, len(list.Items))
-	for i := range list.Items {
-		np := list.Items[i]
-		items = append(items, NotificationProfileView{
-			Name:              np.Name,
-			Namespace:         np.Namespace,
-			CreationTimestamp: np.CreationTimestamp,
-			Spec:              np.Spec,
-			Status:            np.Status,
-		})
+	items := make([]NotificationProfileView, 0)
+	for _, queryNS := range targetNS {
+		var list faberv1alpha1.NotificationProfileList
+		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
+			s.logger.Error("list NotificationProfiles failed", slog.String("namespace", queryNS), slog.Any("error", err))
+			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list notification profiles"})
+			return
+		}
+		for i := range list.Items {
+			np := list.Items[i]
+			items = append(items, NotificationProfileView{
+				Name:              np.Name,
+				Namespace:         np.Namespace,
+				Default:           np.Spec.Default,
+				CreationTimestamp: np.CreationTimestamp,
+				Spec:              np.Spec,
+				Status:            np.Status,
+			})
+		}
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Namespace != items[j].Namespace {
@@ -1042,7 +1199,8 @@ func (s *Server) handleListNotificationProfiles(w http.ResponseWriter, r *http.R
 
 func (s *Server) handleListPolicyTemplates(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "policytemplates", ns, ""); code != 0 {
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "policytemplates", ns)
+	if code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -1050,28 +1208,25 @@ func (s *Server) handleListPolicyTemplates(w http.ResponseWriter, r *http.Reques
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
 		return
 	}
-	var opts []client.ListOption
-	if ns != "" {
-		opts = append(opts, client.InNamespace(ns))
-	}
 
-	var list faberv1alpha1.PolicyTemplateList
-	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
-		s.logger.Error("list PolicyTemplates failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list policy templates"})
-		return
-	}
-
-	items := make([]PolicyTemplateView, 0, len(list.Items))
-	for i := range list.Items {
-		tmpl := list.Items[i]
-		items = append(items, PolicyTemplateView{
-			Name:              tmpl.Name,
-			Namespace:         tmpl.Namespace,
-			CreationTimestamp: tmpl.CreationTimestamp,
-			Spec:              tmpl.Spec,
-			Status:            tmpl.Status,
-		})
+	items := make([]PolicyTemplateView, 0)
+	for _, queryNS := range targetNS {
+		var list faberv1alpha1.PolicyTemplateList
+		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
+			s.logger.Error("list PolicyTemplates failed", slog.String("namespace", queryNS), slog.Any("error", err))
+			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list policy templates"})
+			return
+		}
+		for i := range list.Items {
+			tmpl := list.Items[i]
+			items = append(items, PolicyTemplateView{
+				Name:              tmpl.Name,
+				Namespace:         tmpl.Namespace,
+				CreationTimestamp: tmpl.CreationTimestamp,
+				Spec:              tmpl.Spec,
+				Status:            tmpl.Status,
+			})
+		}
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Namespace != items[j].Namespace {
@@ -1092,6 +1247,8 @@ func resolveEffectiveNotificationViews(
 	expandedTmpl *faberv1alpha1.PolicyTemplate,
 	rawPolicy *faberv1alpha1.MaintenancePolicy,
 	profilesByKey map[string]*faberv1alpha1.NotificationProfile,
+	defaultNP *faberv1alpha1.NotificationProfile,
+	defaultNPAmbiguous bool,
 ) []EffectiveNotificationView {
 	lookup := func(refs []faberv1alpha1.LocalObjectRef) ([]*faberv1alpha1.NotificationProfile, bool) {
 		if len(refs) == 0 {
@@ -1135,6 +1292,20 @@ func resolveEffectiveNotificationViews(
 	policyProfiles, ok := lookup(rawPolicy.Spec.NotificationProfileRefs)
 	if !ok {
 		return nil
+	}
+
+	hasExplicit := len(repoProfiles) > 0 ||
+		len(tmplProfiles) > 0 ||
+		len(tmplInline) > 0 ||
+		len(policyProfiles) > 0 ||
+		len(rawPolicy.Spec.Notifications) > 0
+	if !hasExplicit {
+		if defaultNPAmbiguous {
+			return nil
+		}
+		if defaultNP != nil {
+			repoProfiles = []*faberv1alpha1.NotificationProfile{defaultNP}
+		}
 	}
 
 	resolved, err := faberv1alpha1.ResolveNotifications(
@@ -1188,7 +1359,8 @@ func sanitizeNotificationURL(targetType faberv1alpha1.NotificationTargetType, ra
 
 func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "gitopsrepositories", ns, ""); code != 0 {
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "gitopsrepositories", ns)
+	if code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -1196,30 +1368,27 @@ func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) 
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
 		return
 	}
-	var opts []client.ListOption
-	if ns != "" {
-		opts = append(opts, client.InNamespace(ns))
-	}
 
-	var list faberv1alpha1.GitOpsRepositoryList
-	if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
-		s.logger.Error("list GitOpsRepositories failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list repositories"})
-		return
-	}
-
-	items := make([]RepositoryView, 0, len(list.Items))
-	for i := range list.Items {
-		repo := list.Items[i]
-		items = append(items, RepositoryView{
-			Name:               repo.Name,
-			Namespace:          repo.Namespace,
-			CreationTimestamp:  repo.CreationTimestamp,
-			EffectiveDenyPaths: repo.Spec.Guardrails.EffectiveDenyPaths(),
-			Forge:              repo.Spec.EffectiveForge(),
-			Spec:               repo.Spec,
-			Status:             repo.Status,
-		})
+	items := make([]RepositoryView, 0)
+	for _, queryNS := range targetNS {
+		var list faberv1alpha1.GitOpsRepositoryList
+		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
+			s.logger.Error("list GitOpsRepositories failed", slog.String("namespace", queryNS), slog.Any("error", err))
+			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list repositories"})
+			return
+		}
+		for i := range list.Items {
+			repo := list.Items[i]
+			items = append(items, RepositoryView{
+				Name:               repo.Name,
+				Namespace:          repo.Namespace,
+				CreationTimestamp:  repo.CreationTimestamp,
+				EffectiveDenyPaths: repo.Spec.Guardrails.EffectiveDenyPaths(),
+				Forge:              repo.Spec.EffectiveForge(),
+				Spec:               repo.Spec,
+				Status:             repo.Status,
+			})
+		}
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Namespace != items[j].Namespace {

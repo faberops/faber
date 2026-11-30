@@ -28,8 +28,11 @@ type stubRBACChecker struct {
 	calls []string
 }
 
-func (s *stubRBACChecker) Check(_ context.Context, group, resource, verb string) (bool, error) {
+func (s *stubRBACChecker) Check(_ context.Context, namespace, group, resource, verb string) (bool, error) {
 	key := group + "/" + resource + "/" + verb
+	if namespace != "" {
+		key = namespace + ":" + key
+	}
 	s.calls = append(s.calls, key)
 	if s.allow == nil {
 		return true, nil
@@ -194,15 +197,26 @@ func TestClientsetRBACCheckerHandlesSubresources(t *testing.T) {
 	})
 
 	checker := NewClientsetRBACChecker(cs)
-	allowed, err := checker.Check(context.Background(), "", "pods/log", "get")
+	allowed, err := checker.Check(context.Background(), "", "", "pods/log", "get")
 	if err != nil {
 		t.Fatalf("Check: %v", err)
 	}
 	if !allowed {
 		t.Fatal("expected allowed=true")
 	}
-	if captured == nil || captured.Group != "" || captured.Resource != "pods" || captured.Subresource != "log" || captured.Verb != "get" {
+	if captured == nil || captured.Namespace != "" || captured.Group != "" || captured.Resource != "pods" || captured.Subresource != "log" || captured.Verb != "get" {
 		t.Fatalf("unexpected ResourceAttributes: %+v", captured)
+	}
+
+	allowedNS, err := checker.Check(context.Background(), "team-a", "", "pods/log", "get")
+	if err != nil {
+		t.Fatalf("Check namespaced: %v", err)
+	}
+	if !allowedNS {
+		t.Fatal("expected namespaced allowed=true")
+	}
+	if captured == nil || captured.Namespace != "team-a" || captured.Group != "" || captured.Resource != "pods" || captured.Subresource != "log" || captured.Verb != "get" {
+		t.Fatalf("unexpected namespaced ResourceAttributes: %+v", captured)
 	}
 }
 

@@ -137,6 +137,7 @@ type Run struct {
 
 // RunFilter restricts ListRuns queries.
 type RunFilter struct {
+	Namespaces []string
 	PolicyName string
 	Phase      string
 	DedupeKey  string

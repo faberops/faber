@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -13,12 +14,128 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/governor"
 	"github.com/faberops/faber/internal/gitops/presets"
 )
+
+const reasonAmbiguousDefaultProfile = "AmbiguousDefaultProfile"
+
+type ambiguousDefaultProfileError struct {
+	kind      string
+	namespace string
+	names     []string
+}
+
+func (e *ambiguousDefaultProfileError) Error() string {
+	return fmt.Sprintf(
+		"multiple %s resources in namespace %q have spec.default=true (%s): at most one default %s per namespace is allowed",
+		e.kind, e.namespace, strings.Join(e.names, ", "), e.kind,
+	)
+}
+
+func resolveNamespaceDefaultModelProfile(ctx context.Context, reader client.Reader, namespace string) (*faberv1alpha1.ModelProfile, error) {
+	if reader == nil || strings.TrimSpace(namespace) == "" {
+		return nil, nil
+	}
+	var list faberv1alpha1.ModelProfileList
+	if err := reader.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("list ModelProfiles in namespace %q: %w", namespace, err)
+	}
+	var (
+		match *faberv1alpha1.ModelProfile
+		names []string
+	)
+	for i := range list.Items {
+		if !list.Items[i].Spec.Default {
+			continue
+		}
+		names = append(names, list.Items[i].Name)
+		if match == nil {
+			match = list.Items[i].DeepCopy()
+		}
+	}
+	if len(names) > 1 {
+		sort.Strings(names)
+		return nil, &ambiguousDefaultProfileError{
+			kind:      "ModelProfile",
+			namespace: namespace,
+			names:     names,
+		}
+	}
+	return match, nil
+}
+
+func resolveNamespaceDefaultToolProfile(ctx context.Context, reader client.Reader, namespace string) (*faberv1alpha1.ToolProfile, error) {
+	if reader == nil || strings.TrimSpace(namespace) == "" {
+		return nil, nil
+	}
+	var list faberv1alpha1.ToolProfileList
+	if err := reader.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("list ToolProfiles in namespace %q: %w", namespace, err)
+	}
+	var (
+		match *faberv1alpha1.ToolProfile
+		names []string
+	)
+	for i := range list.Items {
+		if !list.Items[i].Spec.Default {
+			continue
+		}
+		names = append(names, list.Items[i].Name)
+		if match == nil {
+			match = list.Items[i].DeepCopy()
+		}
+	}
+	if len(names) > 1 {
+		sort.Strings(names)
+		return nil, &ambiguousDefaultProfileError{
+			kind:      "ToolProfile",
+			namespace: namespace,
+			names:     names,
+		}
+	}
+	return match, nil
+}
+
+func resolveNamespaceDefaultNotificationProfile(ctx context.Context, reader client.Reader, namespace string) (*faberv1alpha1.NotificationProfile, error) {
+	if reader == nil || strings.TrimSpace(namespace) == "" {
+		return nil, nil
+	}
+	var list faberv1alpha1.NotificationProfileList
+	if err := reader.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("list NotificationProfiles in namespace %q: %w", namespace, err)
+	}
+	var (
+		match *faberv1alpha1.NotificationProfile
+		names []string
+	)
+	for i := range list.Items {
+		if !list.Items[i].Spec.Default {
+			continue
+		}
+		names = append(names, list.Items[i].Name)
+		if match == nil {
+			match = list.Items[i].DeepCopy()
+		}
+	}
+	if len(names) > 1 {
+		sort.Strings(names)
+		return nil, &ambiguousDefaultProfileError{
+			kind:      "NotificationProfile",
+			namespace: namespace,
+			names:     names,
+		}
+	}
+	return match, nil
+}
 
 // EffectivePolicyConfig holds the fully resolved model, limits, tools,
 // notifications, output JSON Schema and CEL routes for a MaintenancePolicy
@@ -67,6 +184,12 @@ func ResolveEffectivePolicyConfig(
 			return nil, fmt.Errorf("referenced ModelProfile %s/%s: %w", policy.Namespace, profileName, err)
 		}
 		modelProfile = &mp
+	} else if policy.Spec.Model.EndpointRef == nil {
+		defaultMP, err := resolveNamespaceDefaultModelProfile(ctx, reader, policy.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		modelProfile = defaultMP
 	}
 
 	resolvedModel, err := faberv1alpha1.ResolveModel(policy, modelProfile)
@@ -77,15 +200,25 @@ func ResolveEffectivePolicyConfig(
 
 	toolProfileNames := faberv1alpha1.EffectiveToolProfileNames(repo, policy)
 	toolProfiles := make([]*faberv1alpha1.ToolProfile, 0, len(toolProfileNames))
-	for _, name := range toolProfileNames {
-		if reader == nil {
-			return nil, fmt.Errorf("referenced ToolProfile %s/%s cannot be loaded without a Kubernetes reader", policy.Namespace, name)
+	if len(toolProfileNames) > 0 {
+		for _, name := range toolProfileNames {
+			if reader == nil {
+				return nil, fmt.Errorf("referenced ToolProfile %s/%s cannot be loaded without a Kubernetes reader", policy.Namespace, name)
+			}
+			var tp faberv1alpha1.ToolProfile
+			if err := reader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: name}, &tp); err != nil {
+				return nil, fmt.Errorf("referenced ToolProfile %s/%s: %w", policy.Namespace, name, err)
+			}
+			toolProfiles = append(toolProfiles, &tp)
 		}
-		var tp faberv1alpha1.ToolProfile
-		if err := reader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: name}, &tp); err != nil {
-			return nil, fmt.Errorf("referenced ToolProfile %s/%s: %w", policy.Namespace, name, err)
+	} else {
+		defaultTP, err := resolveNamespaceDefaultToolProfile(ctx, reader, policy.Namespace)
+		if err != nil {
+			return nil, err
 		}
-		toolProfiles = append(toolProfiles, &tp)
+		if defaultTP != nil {
+			toolProfiles = append(toolProfiles, defaultTP)
+		}
 	}
 
 	resolvedTools, err := faberv1alpha1.ResolveTools(toolProfiles, policy.Spec.Tools)
@@ -179,6 +312,21 @@ func resolvePolicyNotifications(
 	policyProfiles, err := loadNotificationProfiles(ctx, reader, ns, rawPolicy.Spec.NotificationProfileRefs, "notificationProfileRefs")
 	if err != nil {
 		return faberv1alpha1.ResolvedNotifications{}, err
+	}
+
+	hasExplicit := len(repoProfiles) > 0 ||
+		len(templateProfiles) > 0 ||
+		len(templateInline) > 0 ||
+		len(policyProfiles) > 0 ||
+		len(rawPolicy.Spec.Notifications) > 0
+	if !hasExplicit {
+		defaultNP, err := resolveNamespaceDefaultNotificationProfile(ctx, reader, ns)
+		if err != nil {
+			return faberv1alpha1.ResolvedNotifications{}, err
+		}
+		if defaultNP != nil {
+			repoProfiles = []*faberv1alpha1.NotificationProfile{defaultNP}
+		}
 	}
 
 	return faberv1alpha1.ResolveNotifications(
@@ -322,11 +470,16 @@ func (r *ModelProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	profile.Status.ObservedGeneration = profile.Generation
 	if valErr != nil {
 		profile.Status.Ready = false
+		reason := "ValidationFailed"
+		var ambigErr *ambiguousDefaultProfileError
+		if errors.As(valErr, &ambigErr) {
+			reason = reasonAmbiguousDefaultProfile
+		}
 		meta.SetStatusCondition(&profile.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: profile.Generation,
-			Reason:             "ValidationFailed",
+			Reason:             reason,
 			Message:            valErr.Error(),
 		})
 	} else {
@@ -350,6 +503,11 @@ func (r *ModelProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request
 }
 
 func (r *ModelProfileReconciler) validateModelProfile(ctx context.Context, profile *faberv1alpha1.ModelProfile) error {
+	if profile.Spec.Default {
+		if _, err := resolveNamespaceDefaultModelProfile(ctx, r.Client, profile.Namespace); err != nil {
+			return err
+		}
+	}
 	if err := validateHTTPURL(profile.Spec.Endpoint.BaseURL); err != nil {
 		return fmt.Errorf("endpoint.baseUrl: %w", err)
 	}
@@ -377,7 +535,30 @@ func (r *ModelProfileReconciler) validateModelProfile(ctx context.Context, profi
 func (r *ModelProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&faberv1alpha1.ModelProfile{}).
+		Watches(
+			&faberv1alpha1.ModelProfile{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueSiblingModelProfiles),
+			builder.WithPredicates(defaultTogglePredicate(func(obj client.Object) bool {
+				mp, ok := obj.(*faberv1alpha1.ModelProfile)
+				return ok && mp.Spec.Default
+			})),
+		).
 		Complete(r)
+}
+
+func (r *ModelProfileReconciler) enqueueSiblingModelProfiles(ctx context.Context, obj client.Object) []reconcile.Request {
+	var list faberv1alpha1.ModelProfileList
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		if list.Items[i].Name == obj.GetName() {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}})
+	}
+	return reqs
 }
 
 // ToolProfileReconciler validates ToolProfile CRs, MCP auth Secrets and K8s tool scopes.
@@ -403,11 +584,16 @@ func (r *ToolProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	profile.Status.K8sCount = int32(len(profile.Spec.Kubernetes)) // #nosec G115 -- bounded by CRD object size
 	if valErr != nil {
 		profile.Status.Ready = false
+		reason := "ValidationFailed"
+		var ambigErr *ambiguousDefaultProfileError
+		if errors.As(valErr, &ambigErr) {
+			reason = reasonAmbiguousDefaultProfile
+		}
 		meta.SetStatusCondition(&profile.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: profile.Generation,
-			Reason:             "ValidationFailed",
+			Reason:             reason,
 			Message:            valErr.Error(),
 		})
 	} else {
@@ -431,6 +617,11 @@ func (r *ToolProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 }
 
 func (r *ToolProfileReconciler) validateToolProfile(ctx context.Context, profile *faberv1alpha1.ToolProfile) error {
+	if profile.Spec.Default {
+		if _, err := resolveNamespaceDefaultToolProfile(ctx, r.Client, profile.Namespace); err != nil {
+			return err
+		}
+	}
 	if err := validateMCPServers(ctx, r.Client, profile.Namespace, profile.Spec.MCP); err != nil {
 		return err
 	}
@@ -444,7 +635,30 @@ func (r *ToolProfileReconciler) validateToolProfile(ctx context.Context, profile
 func (r *ToolProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&faberv1alpha1.ToolProfile{}).
+		Watches(
+			&faberv1alpha1.ToolProfile{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueSiblingToolProfiles),
+			builder.WithPredicates(defaultTogglePredicate(func(obj client.Object) bool {
+				tp, ok := obj.(*faberv1alpha1.ToolProfile)
+				return ok && tp.Spec.Default
+			})),
+		).
 		Complete(r)
+}
+
+func (r *ToolProfileReconciler) enqueueSiblingToolProfiles(ctx context.Context, obj client.Object) []reconcile.Request {
+	var list faberv1alpha1.ToolProfileList
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		if list.Items[i].Name == obj.GetName() {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}})
+	}
+	return reqs
 }
 
 // NotificationProfileReconciler validates NotificationProfile CRs and their
@@ -470,11 +684,16 @@ func (r *NotificationProfileReconciler) Reconcile(ctx context.Context, req ctrl.
 	profile.Status.TargetCount = int32(len(profile.Spec.Targets)) // #nosec G115 -- bounded by CRD MaxItems=32
 	if valErr != nil {
 		profile.Status.Ready = false
+		reason := "ValidationFailed"
+		var ambigErr *ambiguousDefaultProfileError
+		if errors.As(valErr, &ambigErr) {
+			reason = reasonAmbiguousDefaultProfile
+		}
 		meta.SetStatusCondition(&profile.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: profile.Generation,
-			Reason:             "ValidationFailed",
+			Reason:             reason,
 			Message:            valErr.Error(),
 		})
 	} else {
@@ -498,6 +717,11 @@ func (r *NotificationProfileReconciler) Reconcile(ctx context.Context, req ctrl.
 }
 
 func (r *NotificationProfileReconciler) validateNotificationProfile(ctx context.Context, profile *faberv1alpha1.NotificationProfile) error {
+	if profile.Spec.Default {
+		if _, err := resolveNamespaceDefaultNotificationProfile(ctx, r.Client, profile.Namespace); err != nil {
+			return err
+		}
+	}
 	if len(profile.Spec.Targets) == 0 {
 		return errors.New("targets must contain at least one notification target")
 	}
@@ -511,5 +735,45 @@ func (r *NotificationProfileReconciler) validateNotificationProfile(ctx context.
 func (r *NotificationProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&faberv1alpha1.NotificationProfile{}).
+		Watches(
+			&faberv1alpha1.NotificationProfile{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueSiblingNotificationProfiles),
+			builder.WithPredicates(defaultTogglePredicate(func(obj client.Object) bool {
+				np, ok := obj.(*faberv1alpha1.NotificationProfile)
+				return ok && np.Spec.Default
+			})),
+		).
 		Complete(r)
+}
+
+func (r *NotificationProfileReconciler) enqueueSiblingNotificationProfiles(ctx context.Context, obj client.Object) []reconcile.Request {
+	var list faberv1alpha1.NotificationProfileList
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		if list.Items[i].Name == obj.GetName() {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}})
+	}
+	return reqs
+}
+
+func defaultTogglePredicate(isDefault func(client.Object) bool) predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return isDefault(e.Object)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return isDefault(e.Object)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return isDefault(e.ObjectOld) != isDefault(e.ObjectNew)
+		},
+		GenericFunc: func(event.GenericEvent) bool {
+			return false
+		},
+	}
 }
