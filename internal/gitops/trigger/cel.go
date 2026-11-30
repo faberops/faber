@@ -15,18 +15,23 @@ import (
 type celKind string
 
 const (
-	celKindMatch     celKind = "match"
-	celKindInput     celKind = "input"
-	celKindDedupeKey celKind = "dedupe_key"
-	celKindRouteWhen celKind = "route_when"
+	celKindMatch      celKind = "match"
+	celKindInput      celKind = "input"
+	celKindDedupeKey  celKind = "dedupe_key"
+	celKindRouteWhen  celKind = "route_when"
+	celKindMetricCond celKind = "metric_condition"
+	celKindHTTPFilter celKind = "http_filter"
 )
 
 // CELEvaluator compiles, caches and evaluates CEL expressions for webhook
-// matching, input transforms, dedupe keys and post-run routes.
+// matching, input transforms, dedupe keys, post-run routes, metric conditions
+// and HTTP poll filters.
 type CELEvaluator struct {
-	eventEnv  *cel.Env
-	dedupeEnv *cel.Env
-	routeEnv  *cel.Env
+	eventEnv      *cel.Env
+	dedupeEnv     *cel.Env
+	routeEnv      *cel.Env
+	metricEnv     *cel.Env
+	httpFilterEnv *cel.Env
 
 	mu    sync.RWMutex
 	cache map[string]cel.Program
@@ -57,11 +62,33 @@ func NewCELEvaluator() (*CELEvaluator, error) {
 		return nil, fmt.Errorf("trigger: init cel route env: %w", err)
 	}
 
+	metricEnv, err := cel.NewEnv(
+		cel.CrossTypeNumericComparisons(true),
+		cel.Variable("value", cel.DoubleType),
+		cel.Variable("series", cel.ListType(cel.DynType)),
+		cel.Variable("count", cel.IntType),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("trigger: init cel metric env: %w", err)
+	}
+
+	httpFilterEnv, err := cel.NewEnv(
+		cel.CrossTypeNumericComparisons(true),
+		cel.Variable("item", cel.DynType),
+		cel.Variable("event", cel.DynType),
+		cel.Variable("payload", cel.DynType),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("trigger: init cel http filter env: %w", err)
+	}
+
 	return &CELEvaluator{
-		eventEnv:  eventEnv,
-		dedupeEnv: dedupeEnv,
-		routeEnv:  routeEnv,
-		cache:     make(map[string]cel.Program),
+		eventEnv:      eventEnv,
+		dedupeEnv:     dedupeEnv,
+		routeEnv:      routeEnv,
+		metricEnv:     metricEnv,
+		httpFilterEnv: httpFilterEnv,
+		cache:         make(map[string]cel.Program),
 	}, nil
 }
 
@@ -98,6 +125,24 @@ func (e *CELEvaluator) ValidateRouteWhen(expr string) error {
 		return errors.New("trigger: route when expression is required")
 	}
 	_, err := e.program(celKindRouteWhen, expr)
+	return err
+}
+
+// ValidateMetricCondition compiles a metricQuery CEL threshold expression.
+func (e *CELEvaluator) ValidateMetricCondition(expr string) error {
+	if strings.TrimSpace(expr) == "" {
+		return errors.New("trigger: metric condition expression is required")
+	}
+	_, err := e.program(celKindMetricCond, expr)
+	return err
+}
+
+// ValidateHTTPFilter compiles an httpPoll CEL filter expression.
+func (e *CELEvaluator) ValidateHTTPFilter(expr string) error {
+	if strings.TrimSpace(expr) == "" {
+		return nil
+	}
+	_, err := e.program(celKindHTTPFilter, expr)
 	return err
 }
 
@@ -243,6 +288,64 @@ func (e *CELEvaluator) EvalRouteWhen(expr string, output map[string]any) (bool, 
 	return b, nil
 }
 
+// EvalMetricCondition evaluates a boolean CEL condition against PromQL results.
+func (e *CELEvaluator) EvalMetricCondition(expr string, value float64, series []map[string]any, count int64) (bool, error) {
+	if strings.TrimSpace(expr) == "" {
+		return false, errors.New("trigger: metric condition expression is empty")
+	}
+	prg, err := e.program(celKindMetricCond, expr)
+	if err != nil {
+		return false, err
+	}
+	rawSeries := make([]any, len(series))
+	for i := range series {
+		rawSeries[i] = series[i]
+	}
+	val, _, err := prg.Eval(map[string]any{
+		"value":  value,
+		"series": rawSeries,
+		"count":  count,
+	})
+	if err != nil {
+		return false, fmt.Errorf("trigger: eval metric condition cel: %w", err)
+	}
+	b, ok := val.Value().(bool)
+	if !ok {
+		return false, fmt.Errorf("trigger: metric condition cel returned %T, want bool", val.Value())
+	}
+	return b, nil
+}
+
+// EvalHTTPFilter evaluates a boolean CEL filter expression against an HTTP poll item.
+func (e *CELEvaluator) EvalHTTPFilter(expr string, item any, payload any) (bool, error) {
+	if strings.TrimSpace(expr) == "" {
+		return true, nil
+	}
+	prg, err := e.program(celKindHTTPFilter, expr)
+	if err != nil {
+		return false, err
+	}
+	if item == nil {
+		item = map[string]any{}
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	val, _, err := prg.Eval(map[string]any{
+		"item":    item,
+		"event":   item,
+		"payload": payload,
+	})
+	if err != nil {
+		return false, fmt.Errorf("trigger: eval http filter cel: %w", err)
+	}
+	b, ok := val.Value().(bool)
+	if !ok {
+		return false, fmt.Errorf("trigger: http filter cel returned %T, want bool", val.Value())
+	}
+	return b, nil
+}
+
 func (e *CELEvaluator) program(kind celKind, expr string) (cel.Program, error) {
 	key := string(kind) + ":" + expr
 	e.mu.RLock()
@@ -260,6 +363,10 @@ func (e *CELEvaluator) program(kind celKind, expr string) (cel.Program, error) {
 		env = e.dedupeEnv
 	case celKindRouteWhen:
 		env = e.routeEnv
+	case celKindMetricCond:
+		env = e.metricEnv
+	case celKindHTTPFilter:
+		env = e.httpFilterEnv
 	default:
 		return nil, fmt.Errorf("trigger: unknown cel kind %q", kind)
 	}

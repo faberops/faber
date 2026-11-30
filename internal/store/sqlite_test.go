@@ -528,3 +528,60 @@ func TestSQLiteStoreConcurrencyRace(t *testing.T) {
 	}
 	recvMu.Unlock()
 }
+
+func TestSQLiteV140StateSurvivesReopen(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+
+	st, err := OpenSQLite(ctx, SQLiteOptions{Path: dbPath})
+	if err != nil {
+		t.Fatalf("OpenSQLite initial: %v", err)
+	}
+	t0 := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC)
+	if err := st.UpsertTriggerCursor(ctx, TriggerCursor{
+		Key:       "httppoll:faber/cve-watch/osv",
+		Cursor:    "GHSA-1234",
+		ETag:      `"etag-1"`,
+		UpdatedAt: t0,
+	}); err != nil {
+		t.Fatalf("UpsertTriggerCursor: %v", err)
+	}
+	if err := st.SetSystemPauseState(ctx, SystemPauseState{
+		Paused:    true,
+		Reason:    "maintenance window",
+		Actor:     "ops@faberops.dev",
+		Origin:    "cli",
+		UpdatedAt: t0,
+	}); err != nil {
+		t.Fatalf("SetSystemPauseState: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close initial store: %v", err)
+	}
+
+	reopened, err := OpenSQLite(ctx, SQLiteOptions{Path: dbPath})
+	if err != nil {
+		t.Fatalf("OpenSQLite reopen: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close reopened store: %v", err)
+		}
+	})
+
+	cur, err := reopened.GetTriggerCursor(ctx, "httppoll:faber/cve-watch/osv")
+	if err != nil {
+		t.Fatalf("GetTriggerCursor after reopen: %v", err)
+	}
+	if cur == nil || cur.Cursor != "GHSA-1234" || cur.ETag != `"etag-1"` || !cur.UpdatedAt.Equal(t0) {
+		t.Fatalf("unexpected cursor after reopen: %+v", cur)
+	}
+
+	pause, err := reopened.GetSystemPauseState(ctx)
+	if err != nil {
+		t.Fatalf("GetSystemPauseState after reopen: %v", err)
+	}
+	if !pause.Paused || pause.Reason != "maintenance window" || pause.Actor != "ops@faberops.dev" || pause.Origin != "cli" || !pause.UpdatedAt.Equal(t0) {
+		t.Fatalf("unexpected pause state after reopen: %+v", pause)
+	}
+}

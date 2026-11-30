@@ -1742,6 +1742,194 @@ func scanRun(row rowScanner) (*Run, error) {
 	return &r, nil
 }
 
+// GetTriggerCursor returns the persisted cursor for key, or (nil, nil) if not found.
+func (s *SQLiteStore) GetTriggerCursor(ctx context.Context, key string) (*TriggerCursor, error) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return nil, errors.New("store: trigger cursor key is required")
+	}
+
+	const q = `SELECT key, cursor, etag, updated_at FROM trigger_cursors WHERE key = ?`
+	var (
+		cur        TriggerCursor
+		updatedRaw string
+	)
+	err := s.db.QueryRowContext(ctx, q, k).Scan(&cur.Key, &cur.Cursor, &cur.ETag, &updatedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get trigger cursor %q: %w", k, err)
+	}
+	parsed, err := parseTime(updatedRaw)
+	if err != nil {
+		return nil, fmt.Errorf("store: parse trigger cursor updated_at: %w", err)
+	}
+	cur.UpdatedAt = parsed.UTC()
+	return &cur, nil
+}
+
+// UpsertTriggerCursor inserts or updates persistent polling cursor and ETag state.
+func (s *SQLiteStore) UpsertTriggerCursor(ctx context.Context, cur TriggerCursor) error {
+	k := strings.TrimSpace(cur.Key)
+	if k == "" {
+		return errors.New("store: trigger cursor key is required")
+	}
+	updatedAt := cur.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+
+	const q = `
+INSERT INTO trigger_cursors (key, cursor, etag, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET
+	cursor = excluded.cursor,
+	etag = excluded.etag,
+	updated_at = excluded.updated_at`
+	if _, err := s.db.ExecContext(ctx, q, k, cur.Cursor, cur.ETag, formatSortableTime(updatedAt)); err != nil {
+		return fmt.Errorf("store: upsert trigger cursor %q: %w", k, err)
+	}
+	return nil
+}
+
+// GetSystemPauseState returns the persisted global kill switch state.
+// When no state has been recorded yet, it returns an unpaused zero state.
+func (s *SQLiteStore) GetSystemPauseState(ctx context.Context) (SystemPauseState, error) {
+	const q = `SELECT paused, reason, actor, origin, updated_at FROM system_pause_state WHERE id = 1`
+	var (
+		state      SystemPauseState
+		pausedInt  int
+		updatedRaw string
+	)
+	err := s.db.QueryRowContext(ctx, q).Scan(&pausedInt, &state.Reason, &state.Actor, &state.Origin, &updatedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SystemPauseState{}, nil
+	}
+	if err != nil {
+		return SystemPauseState{}, fmt.Errorf("store: get system pause state: %w", err)
+	}
+	state.Paused = pausedInt != 0
+	if updatedRaw != "" {
+		parsed, parseErr := parseTime(updatedRaw)
+		if parseErr != nil {
+			return SystemPauseState{}, fmt.Errorf("store: parse system pause updated_at: %w", parseErr)
+		}
+		state.UpdatedAt = parsed.UTC()
+	}
+	return state, nil
+}
+
+// SetSystemPauseState persists the global kill switch state atomically.
+func (s *SQLiteStore) SetSystemPauseState(ctx context.Context, state SystemPauseState) error {
+	updatedAt := state.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+
+	const q = `
+INSERT INTO system_pause_state (id, paused, reason, actor, origin, updated_at)
+VALUES (1, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	paused = excluded.paused,
+	reason = excluded.reason,
+	actor = excluded.actor,
+	origin = excluded.origin,
+	updated_at = excluded.updated_at`
+	if _, err := s.db.ExecContext(ctx, q, boolToInt(state.Paused), state.Reason, state.Actor, state.Origin, formatSortableTime(updatedAt)); err != nil {
+		return fmt.Errorf("store: set system pause state: %w", err)
+	}
+	return nil
+}
+
+// GetShadowScorecard aggregates shadow-mode run counts, proposed actions and USD spend
+// since the given timestamp, optionally restricted to namespaces.
+func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, namespaces []string) (out ShadowScorecard, err error) {
+	nsFilter := normalizeNamespaceFilter(namespaces)
+	var (
+		queryBuilder strings.Builder
+		args         []any
+	)
+	queryBuilder.WriteString(`SELECT id, namespace, policy_name, dry_run, output_json, cost_usd, started_at FROM runs`)
+	if len(nsFilter) > 0 {
+		placeholders := make([]string, len(nsFilter))
+		for i, ns := range nsFilter {
+			placeholders[i] = "?"
+			args = append(args, ns)
+		}
+		queryBuilder.WriteString(` WHERE namespace IN (`)
+		queryBuilder.WriteString(strings.Join(placeholders, ","))
+		queryBuilder.WriteString(`)`)
+	}
+
+	rows, err := s.db.QueryContext(ctx, queryBuilder.String(), args...)
+	if err != nil {
+		return ShadowScorecard{}, fmt.Errorf("store: query shadow scorecard runs: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+
+	cutoff := since.UTC()
+	matchedRows := make([]shadowRunRow, 0)
+	runIDSet := make(map[string]struct{})
+	for rows.Next() {
+		var (
+			r            shadowRunRow
+			dryRunInt    int
+			startedAtRaw string
+		)
+		if scanErr := rows.Scan(&r.ID, &r.Namespace, &r.PolicyName, &dryRunInt, &r.OutputJSON, &r.CostUSD, &startedAtRaw); scanErr != nil {
+			return ShadowScorecard{}, fmt.Errorf("store: scan shadow scorecard run: %w", scanErr)
+		}
+		startedAt, parseErr := parseTime(startedAtRaw)
+		if parseErr != nil {
+			return ShadowScorecard{}, fmt.Errorf("store: parse shadow scorecard started_at: %w", parseErr)
+		}
+		if !since.IsZero() && startedAt.Before(cutoff) {
+			continue
+		}
+		r.DryRun = dryRunInt != 0
+		matchedRows = append(matchedRows, r)
+		runIDSet[r.ID] = struct{}{}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return ShadowScorecard{}, fmt.Errorf("store: iterate shadow scorecard runs: %w", iterErr)
+	}
+
+	stepShadowCounts := make(map[string]int)
+	if len(runIDSet) > 0 {
+		stepRows, stepErr := s.db.QueryContext(ctx, `SELECT run_id, payload_json FROM run_steps WHERE kind = ?`, string(StepKindAction))
+		if stepErr != nil {
+			return ShadowScorecard{}, fmt.Errorf("store: query shadow action steps: %w", stepErr)
+		}
+		defer func() {
+			err = errors.Join(err, stepRows.Close())
+		}()
+		for stepRows.Next() {
+			var runID, payloadJSON string
+			if scanErr := stepRows.Scan(&runID, &payloadJSON); scanErr != nil {
+				return ShadowScorecard{}, fmt.Errorf("store: scan shadow action step: %w", scanErr)
+			}
+			if _, ok := runIDSet[runID]; !ok {
+				continue
+			}
+			if isShadowActionStep(payloadJSON) {
+				stepShadowCounts[runID]++
+			}
+		}
+		if iterErr := stepRows.Err(); iterErr != nil {
+			return ShadowScorecard{}, fmt.Errorf("store: iterate shadow action steps: %w", iterErr)
+		}
+	}
+
+	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts), nil
+}
+
 func boolToInt(b bool) int {
 	if b {
 		return 1

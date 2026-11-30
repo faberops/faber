@@ -42,6 +42,8 @@ const (
 	AnnotationTriggerDepth = "faberops.dev/trigger-depth"
 	// MaxTriggerDepth caps direct and indirect policy fan-out depth at 1 hop.
 	MaxTriggerDepth = 1
+	// AppIncidentCloudEventType is the CloudEvents v1.0 type emitted by pkg/trigger.
+	AppIncidentCloudEventType = "dev.faberops.app.incident"
 )
 
 type webhookRoute struct {
@@ -310,7 +312,12 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if dedupeKey == "" {
-		dedupeKey = DefaultDedupeKey(policy.Name, inputMap)
+		dedupeKey = firstNonEmpty(
+			inputStringField(inputMap, "dedupeKey"),
+			mapStringField(eventMap, "dedupeKey"),
+			mapStringField(eventMap, "faberdedupekey"),
+			DefaultDedupeKey(policy.Name, inputMap),
+		)
 	}
 
 	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent
@@ -417,6 +424,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Spec: faberv1alpha1.RemediationRunSpec{
 			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
 			TriggerSource: triggerSource,
+			TriggerOrigin: faberv1alpha1.TriggerOriginTrigger,
 			DedupeKey:     dedupeKey,
 			Input:         &apiextensionsv1.JSON{Raw: inputJSON},
 		},
@@ -619,6 +627,7 @@ func parseIncomingEvent(headers http.Header, body []byte, requireCloudEvent bool
 				event["data"] = string(body)
 			}
 		}
+		enrichAppIncidentCloudEvent(event)
 		return event, "cloudevent", nil
 	}
 
@@ -634,6 +643,7 @@ func parseIncomingEvent(headers http.Header, body []byte, requireCloudEvent bool
 		if specVer != "1.0" || ceID == "" || ceSource == "" || ceType == "" {
 			return nil, "", errors.New("structured CloudEvent requires specversion 1.0, id, source and type")
 		}
+		enrichAppIncidentCloudEvent(event)
 		return event, "cloudevent", nil
 	}
 
@@ -648,11 +658,89 @@ func parseIncomingEvent(headers http.Header, body []byte, requireCloudEvent bool
 }
 
 func mapStringField(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
 	v, ok := m[key].(string)
 	if !ok {
 		return ""
 	}
-	return v
+	return strings.TrimSpace(v)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// enrichAppIncidentCloudEvent normalizes dev.faberops.app.incident CloudEvents
+// emitted by pkg/trigger so Subject, DedupeKey, Severity, Summary, Component,
+// Error and Metadata are propagated cleanly into the trigger payload while
+// preserving the original CloudEvent envelope and data object.
+func enrichAppIncidentCloudEvent(event map[string]any) {
+	if event == nil || mapStringField(event, "type") != AppIncidentCloudEventType {
+		return
+	}
+
+	var dataMap map[string]any
+	if rawData, ok := event["data"].(map[string]any); ok {
+		dataMap = rawData
+	}
+
+	subject := firstNonEmpty(mapStringField(dataMap, "subject"), mapStringField(event, "subject"))
+	dedupeKey := firstNonEmpty(
+		mapStringField(dataMap, "dedupeKey"),
+		mapStringField(event, "faberdedupekey"),
+		mapStringField(event, "dedupeKey"),
+	)
+	severity := firstNonEmpty(mapStringField(dataMap, "severity"), mapStringField(event, "severity"))
+	summary := firstNonEmpty(mapStringField(dataMap, "summary"), mapStringField(event, "summary"))
+	component := firstNonEmpty(mapStringField(dataMap, "component"), mapStringField(event, "component"))
+	errMsg := firstNonEmpty(mapStringField(dataMap, "error"), mapStringField(event, "error"))
+
+	var metadata any
+	if dataMap != nil {
+		if md, exists := dataMap["metadata"]; exists && md != nil {
+			metadata = md
+		}
+	}
+	if metadata == nil {
+		if md, exists := event["metadata"]; exists && md != nil {
+			metadata = md
+		}
+	}
+
+	if subject != "" {
+		event["subject"] = subject
+		if dataMap != nil && mapStringField(dataMap, "subject") == "" {
+			dataMap["subject"] = subject
+		}
+	}
+	if dedupeKey != "" {
+		event["dedupeKey"] = dedupeKey
+		if dataMap != nil && mapStringField(dataMap, "dedupeKey") == "" {
+			dataMap["dedupeKey"] = dedupeKey
+		}
+	}
+	if severity != "" {
+		event["severity"] = severity
+	}
+	if summary != "" {
+		event["summary"] = summary
+	}
+	if component != "" {
+		event["component"] = component
+	}
+	if errMsg != "" {
+		event["error"] = errMsg
+	}
+	if metadata != nil {
+		event["metadata"] = metadata
+	}
 }
 
 func flattenHeaders(h http.Header) map[string]string {
