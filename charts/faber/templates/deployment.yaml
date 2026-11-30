@@ -6,8 +6,23 @@
 {{- end }}
 {{- $authMode := (default "none" ((.Values.auth | default dict).mode)) }}
 {{- $oidc := ((.Values.auth | default dict).oidc | default dict) }}
+{{- $trustedProxy := ((.Values.auth | default dict).trustedProxy | default dict) }}
 {{- if and (eq $authMode "oidc") (or (empty $oidc.issuerUrl) (empty $oidc.audience)) }}
 {{- fail "auth.oidc.issuerUrl and auth.oidc.audience are required when auth.mode is oidc" }}
+{{- end }}
+{{- $fleet := (.Values.fleet | default dict) }}
+{{- $fleetRole := (default "standalone" $fleet.role) }}
+{{- if and (ne $fleetRole "standalone") (ne $fleetRole "hub") (ne $fleetRole "spoke") }}
+{{- fail "fleet.role must be one of standalone, hub, or spoke" }}
+{{- end }}
+{{- if and (ne $fleetRole "standalone") (empty $fleet.tokenExistingSecret) }}
+{{- fail "fleet.tokenExistingSecret is required when fleet.role is hub or spoke" }}
+{{- end }}
+{{- if and (eq $fleetRole "spoke") (empty $fleet.hubUrl) }}
+{{- fail "fleet.hubUrl is required when fleet.role is spoke" }}
+{{- end }}
+{{- if and (eq $fleetRole "spoke") (empty $fleet.clusterId) }}
+{{- fail "fleet.clusterId is required when fleet.role is spoke" }}
 {{- end }}
 {{- $ui := (.Values.ui | default dict) }}
 {{- $uiEnabled := true }}
@@ -138,6 +153,32 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- if $trustedProxy.userHeader }}
+            - --trusted-proxy-user-header={{ $trustedProxy.userHeader }}
+            {{- end }}
+            {{- if $trustedProxy.groupsHeader }}
+            - --trusted-proxy-groups-header={{ $trustedProxy.groupsHeader }}
+            {{- end }}
+            {{- if ne $fleetRole "standalone" }}
+            - --fleet-role={{ $fleetRole }}
+            {{- if eq $fleetRole "spoke" }}
+            {{- if $fleet.hubUrl }}
+            - --fleet-hub-url={{ $fleet.hubUrl }}
+            {{- end }}
+            {{- if $fleet.clusterId }}
+            - --fleet-cluster-id={{ $fleet.clusterId }}
+            {{- end }}
+            {{- if $fleet.displayName }}
+            - {{ printf "--fleet-display-name=%s" $fleet.displayName | quote }}
+            {{- end }}
+            {{- if $fleet.region }}
+            - {{ printf "--fleet-region=%s" $fleet.region | quote }}
+            {{- end }}
+            {{- if $fleet.syncInterval }}
+            - --fleet-sync-interval={{ $fleet.syncInterval }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- if hasKey .Values.controller "retentionDays" }}
             - --retention-days={{ .Values.controller.retentionDays }}
             {{- end }}
@@ -174,7 +215,7 @@ spec:
             {{- range .Values.controller.extraArgs }}
             - {{ . | quote }}
             {{- end }}
-          {{- if or (eq .Values.store.driver "postgres") .Values.controller.extraEnv }}
+          {{- if or (eq .Values.store.driver "postgres") (ne $fleetRole "standalone") .Values.controller.extraEnv }}
           env:
             {{- if eq .Values.store.driver "postgres" }}
             - name: FABER_POSTGRES_DSN
@@ -182,6 +223,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.store.postgres.existingSecret }}
                   key: {{ .Values.store.postgres.secretKey }}
+            {{- end }}
+            {{- if ne $fleetRole "standalone" }}
+            - name: FABER_FLEET_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $fleet.tokenExistingSecret }}
+                  key: {{ default "token" $fleet.tokenSecretKey }}
             {{- end }}
             {{- with .Values.controller.extraEnv }}
             {{- toYaml . | nindent 12 }}

@@ -1,0 +1,52 @@
+{{- $acl := (.Values.acl | default dict) }}
+{{- $vap := ($acl.validatingAdmissionPolicy | default dict) }}
+{{- if $vap.enabled }}
+{{- $controllerSA := $vap.controllerServiceAccount | default (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "faber.serviceAccountName" .)) }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "faber.fullname" . }}-approval-ownership
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - faberops.dev
+        apiVersions:
+          - v1alpha1
+        operations:
+          - UPDATE
+        resources:
+          - remediationruns
+        scope: Namespaced
+  matchConditions:
+    - name: exclude-controller-serviceaccount
+      expression: |-
+        request.userInfo.username != {{ $controllerSA | quote }}
+  variables:
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnnotations
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: decisionChanged
+      expression: "('faberops.dev/approval-decision' in variables.newAnnotations) && (!('faberops.dev/approval-decision' in variables.oldAnnotations) || variables.newAnnotations['faberops.dev/approval-decision'] != variables.oldAnnotations['faberops.dev/approval-decision'])"
+    - name: actorChanged
+      expression: "(('faberops.dev/approval-actor' in variables.newAnnotations) && (!('faberops.dev/approval-actor' in variables.oldAnnotations) || variables.newAnnotations['faberops.dev/approval-actor'] != variables.oldAnnotations['faberops.dev/approval-actor'])) || (('faberops.dev/approval-decision' in variables.newAnnotations) && ('faberops.dev/approval-actor' in variables.oldAnnotations) && !('faberops.dev/approval-actor' in variables.newAnnotations))"
+  validations:
+    - expression: "!(variables.decisionChanged || variables.actorChanged) || (size(request.userInfo.username) > 0 && 'faberops.dev/approval-actor' in variables.newAnnotations && variables.newAnnotations['faberops.dev/approval-actor'] == request.userInfo.username)"
+      message: "When adding or modifying faberops.dev/approval-decision or faberops.dev/approval-actor on a RemediationRun, faberops.dev/approval-actor must be set to the authenticated Kubernetes username."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "faber.fullname" . }}-approval-ownership-binding
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "faber.fullname" . }}-approval-ownership
+  validationActions:
+    - Deny
+{{- end }}

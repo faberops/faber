@@ -146,7 +146,43 @@
             "jwksUrl": { "type": "string" },
             "usernameClaim": { "type": "string" }
           }
+        },
+        "trustedProxy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "userHeader": { "type": "string" },
+            "groupsHeader": { "type": "string" }
+          }
         }
+      }
+    },
+    "acl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "validatingAdmissionPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "controllerServiceAccount": { "type": "string" }
+          }
+        }
+      }
+    },
+    "fleet": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "role": { "type": "string", "enum": ["standalone", "hub", "spoke"] },
+        "hubUrl": { "type": "string" },
+        "clusterId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "region": { "type": "string" },
+        "syncInterval": { "type": "string" },
+        "tokenExistingSecret": { "type": "string" },
+        "tokenSecretKey": { "type": "string", "minLength": 1 }
       }
     },
     "store": {

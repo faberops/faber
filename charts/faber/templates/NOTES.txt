@@ -49,6 +49,29 @@ faber {{ .Chart.AppVersion }} has been installed into namespace {{ .Release.Name
    External URL: https://{{ index .Values.webhook.httpRoute.hostnames 0 }}/webhooks/<route>
 {{- end }}
 {{- end }}
+{{- $fleet := (.Values.fleet | default dict) }}
+{{- $fleetRole := (default "standalone" $fleet.role) }}
+{{- if ne $fleetRole "standalone" }}
+{{- $step = add $step 1 }}
+
+{{ $step }}. Federated Fleet mode:
+   Role: {{ $fleetRole }}
+   Token secret: {{ $fleet.tokenExistingSecret }} (key: {{ default "token" $fleet.tokenSecretKey }})
+{{- if eq $fleetRole "spoke" }}
+   Hub URL: {{ $fleet.hubUrl }}
+   Cluster ID: {{ $fleet.clusterId }}{{ if $fleet.displayName }} ({{ $fleet.displayName }}){{ end }}{{ if $fleet.region }} [region: {{ $fleet.region }}]{{ end }}
+   Sync interval: {{ default "15s" $fleet.syncInterval }}
+{{- end }}
+{{- end }}
+{{- $acl := (.Values.acl | default dict) }}
+{{- $vap := ($acl.validatingAdmissionPolicy | default dict) }}
+{{- if $vap.enabled }}
+{{- $step = add $step 1 }}
+
+{{ $step }}. Approval ownership ValidatingAdmissionPolicy:
+   Policy: {{ include "faber.fullname" . }}-approval-ownership (Action: Deny)
+   Exempt controller ServiceAccount: {{ $vap.controllerServiceAccount | default (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "faber.serviceAccountName" .)) }}
+{{- end }}
 {{- if and .Values.agentSandbox .Values.agentSandbox.enabled }}
 {{- $step = add $step 1 }}
 

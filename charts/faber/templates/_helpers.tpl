@@ -135,6 +135,7 @@ Rendered in ClusterRole by default, or folded into the namespace-scoped Role whe
     - modelprofiles
     - notificationprofiles
     - policytemplates
+    - targetclusters
     - toolprofiles
   verbs:
     - get
@@ -150,6 +151,7 @@ Rendered in ClusterRole by default, or folded into the namespace-scoped Role whe
     - notificationprofiles/status
     - policytemplates/status
     - remediationruns/status
+    - targetclusters/status
     - toolprofiles/status
   verbs:
     - get

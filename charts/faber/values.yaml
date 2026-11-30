@@ -86,6 +86,41 @@ auth:
     audience: ""
     jwksUrl: ""
     usernameClaim: email
+  # Optional trusted reverse-proxy identity headers (for example Authelia, Authentik, or Tailscale).
+  # Only set when the controller HTTP port is reachable exclusively through your trusted ingress proxy.
+  trustedProxy:
+    userHeader: ""
+    groupsHeader: ""
+
+acl:
+  validatingAdmissionPolicy:
+    # Render a cluster-scoped admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy and
+    # ValidatingAdmissionPolicyBinding (Action: Deny) preventing users from forging
+    # faberops.dev/approval-actor via kubectl annotate on RemediationRun updates.
+    # Requires Kubernetes 1.30+ with admissionregistration.k8s.io/v1 enabled.
+    enabled: false
+    # Optional controller ServiceAccount username exempted from the policy.
+    # Defaults to "system:serviceaccount:<release-namespace>:<serviceAccountName>".
+    controllerServiceAccount: ""
+
+fleet:
+  # Federated Fleet topology role: "standalone" (default, single-cluster), "hub", or "spoke".
+  role: standalone
+  # Hub base URL for spoke telemetry and approval sync (required when fleet.role is "spoke").
+  hubUrl: ""
+  # Stable unique cluster identifier reported to the Fleet Hub (required when fleet.role is "spoke").
+  clusterId: ""
+  # Optional human-friendly cluster display name shown in the Fleet Hub UI (used when fleet.role is "spoke").
+  displayName: ""
+  # Optional cluster region label shown in the Fleet Hub UI (used when fleet.role is "spoke").
+  region: ""
+  # Interval between spoke heartbeat and summary sync pushes (used when fleet.role is "spoke").
+  syncInterval: "15s"
+  # Name of an existing Secret in the release namespace holding the shared Fleet bearer token.
+  # Plaintext tokens are intentionally disallowed in values.yaml. Required when fleet.role is "hub" or "spoke".
+  tokenExistingSecret: ""
+  # Secret key inside fleet.tokenExistingSecret injected as FABER_FLEET_TOKEN.
+  tokenSecretKey: "token"
 
 store:
   # Persistence backend: "sqlite" (single-replica RWO PVC) or "postgres" (multi-replica HA).

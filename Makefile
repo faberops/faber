@@ -74,6 +74,10 @@ helm-check: check-dashboards
 	$(HELM) lint charts/faber --strict --set agentSandbox.enabled=true --set sandbox.enabled=true
 	$(HELM) lint charts/faber --strict --set sandbox.enabled=true --set sandbox.variants.security.enabled=true --set sandbox.variants.iac.enabled=true
 	$(HELM) lint charts/faber --strict --set webhook.separatePort=true --set webhook.httpRoute.enabled=true
+	$(HELM) lint charts/faber --strict --set acl.validatingAdmissionPolicy.enabled=true
+	$(HELM) lint charts/faber --strict --set auth.trustedProxy.userHeader=Remote-User --set auth.trustedProxy.groupsHeader=Remote-Groups
+	$(HELM) lint charts/faber --strict --set fleet.role=hub --set fleet.tokenExistingSecret=faber-fleet
+	$(HELM) lint charts/faber --strict --set fleet.role=spoke --set fleet.tokenExistingSecret=faber-fleet --set fleet.hubUrl=https://hub.faber.example.com --set fleet.clusterId=eu-west-1
 	@out="$$($(HELM) template faber charts/faber --namespace faber --include-crds)"; \
 	! grep -Fq 'name: sandboxes.agents.x-k8s.io' <<< "$$out"; \
 	! grep -Fq 'name: sandboxclaims.extensions.agents.x-k8s.io' <<< "$$out"; \
@@ -83,6 +87,17 @@ helm-check: check-dashboards
 	! grep -Fq -- '--ui-enabled' <<< "$$out"; \
 	! grep -Fq -- '--ui-read-only' <<< "$$out"; \
 	! grep -Fq -- '--learning' <<< "$$out"; \
+	! grep -Fq -- '--trusted-proxy-user-header' <<< "$$out"; \
+	! grep -Fq -- '--trusted-proxy-groups-header' <<< "$$out"; \
+	! grep -Fq -- '--fleet-role' <<< "$$out"; \
+	! grep -Fq -- '--fleet-hub-url' <<< "$$out"; \
+	! grep -Fq -- '--fleet-cluster-id' <<< "$$out"; \
+	! grep -Fq -- '--fleet-display-name' <<< "$$out"; \
+	! grep -Fq -- '--fleet-region' <<< "$$out"; \
+	! grep -Fq -- '--fleet-sync-interval' <<< "$$out"; \
+	! grep -Fq 'FABER_FLEET_TOKEN' <<< "$$out"; \
+	! grep -Fq 'kind: ValidatingAdmissionPolicy' <<< "$$out"; \
+	! grep -Fq 'kind: ValidatingAdmissionPolicyBinding' <<< "$$out"; \
 	! grep -Fq 'name: faber-validator-security' <<< "$$out"; \
 	! grep -Fq 'name: faber-validator-iac' <<< "$$out"; \
 	! grep -Fq 'name: faber-webhooks' <<< "$$out"; \
@@ -253,6 +268,109 @@ helm-check: check-dashboards
 	! grep -Fq 'kind: ClusterRole' <<< "$$out"; \
 	grep -Fq 'kind: Role' <<< "$$out"; \
 	grep -Fq 'deployments' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		-s templates/rbac.yaml)"; \
+	cluster_role_out="$$(awk 'BEGIN{RS="---"} /kind: ClusterRole\n/' <<< "$$out")"; \
+	grep -Fq -- '- targetclusters' <<< "$$cluster_role_out"; \
+	grep -Fq -- '- targetclusters/status' <<< "$$cluster_role_out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set rbac.namespaced=true \
+		-s templates/rbac.yaml)"; \
+	role_out="$$(awk 'BEGIN{RS="---"} /kind: Role\n/' <<< "$$out")"; \
+	! grep -Fq 'kind: ClusterRole' <<< "$$out"; \
+	grep -Fq -- '- targetclusters' <<< "$$role_out"; \
+	grep -Fq -- '- targetclusters/status' <<< "$$role_out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set acl.validatingAdmissionPolicy.enabled=true \
+		-s templates/validatingadmissionpolicy.yaml)"; \
+	vap_out="$$(awk 'BEGIN{RS="---"} /kind: ValidatingAdmissionPolicy\n/' <<< "$$out")"; \
+	vapb_out="$$(awk 'BEGIN{RS="---"} /kind: ValidatingAdmissionPolicyBinding\n/' <<< "$$out")"; \
+	grep -Fq 'apiVersion: admissionregistration.k8s.io/v1' <<< "$$vap_out"; \
+	grep -Fq 'kind: ValidatingAdmissionPolicy' <<< "$$vap_out"; \
+	grep -Fq 'remediationruns' <<< "$$vap_out"; \
+	grep -Fq 'UPDATE' <<< "$$vap_out"; \
+	grep -Fq 'request.userInfo.username' <<< "$$vap_out"; \
+	grep -Fq 'system:serviceaccount:faber:faber' <<< "$$vap_out"; \
+	grep -Fq 'faberops.dev/approval-decision' <<< "$$vap_out"; \
+	grep -Fq 'faberops.dev/approval-actor' <<< "$$vap_out"; \
+	grep -Fq 'apiVersion: admissionregistration.k8s.io/v1' <<< "$$vapb_out"; \
+	grep -Fq 'kind: ValidatingAdmissionPolicyBinding' <<< "$$vapb_out"; \
+	grep -Fq -- '- Deny' <<< "$$vapb_out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set acl.validatingAdmissionPolicy.enabled=true \
+		--set acl.validatingAdmissionPolicy.controllerServiceAccount=system:serviceaccount:ops:custom-faber \
+		-s templates/validatingadmissionpolicy.yaml)"; \
+	grep -Fq 'system:serviceaccount:ops:custom-faber' <<< "$$out"; \
+	! grep -Fq 'system:serviceaccount:faber:faber' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set auth.trustedProxy.userHeader=Remote-User \
+		-s templates/deployment.yaml)"; \
+	grep -Fq -- '--trusted-proxy-user-header=Remote-User' <<< "$$out"; \
+	! grep -Fq -- '--trusted-proxy-groups-header' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set auth.trustedProxy.userHeader=Remote-User \
+		--set auth.trustedProxy.groupsHeader=Remote-Groups \
+		-s templates/deployment.yaml)"; \
+	grep -Fq -- '--trusted-proxy-user-header=Remote-User' <<< "$$out"; \
+	grep -Fq -- '--trusted-proxy-groups-header=Remote-Groups' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set fleet.role=hub \
+		--set fleet.tokenExistingSecret=faber-fleet \
+		-s templates/deployment.yaml)"; \
+	grep -Fq -- '--fleet-role=hub' <<< "$$out"; \
+	grep -Fq 'name: FABER_FLEET_TOKEN' <<< "$$out"; \
+	grep -Fq 'name: faber-fleet' <<< "$$out"; \
+	grep -Fq 'key: token' <<< "$$out"; \
+	! grep -Fq -- '--fleet-hub-url' <<< "$$out"; \
+	! grep -Fq -- '--fleet-cluster-id' <<< "$$out"; \
+	! grep -Fq -- '--fleet-display-name' <<< "$$out"; \
+	! grep -Fq -- '--fleet-region' <<< "$$out"; \
+	! grep -Fq -- '--fleet-sync-interval' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set fleet.role=spoke \
+		--set fleet.tokenExistingSecret=faber-fleet \
+		--set fleet.tokenSecretKey=fleet-token \
+		--set fleet.hubUrl=https://hub.faber.example.com \
+		--set fleet.clusterId=eu-west-1 \
+		--set 'fleet.displayName=EU West' \
+		--set fleet.region=eu-west \
+		--set fleet.syncInterval=30s \
+		-s templates/deployment.yaml)"; \
+	grep -Fq -- '--fleet-role=spoke' <<< "$$out"; \
+	grep -Fq -- '--fleet-hub-url=https://hub.faber.example.com' <<< "$$out"; \
+	grep -Fq -- '--fleet-cluster-id=eu-west-1' <<< "$$out"; \
+	grep -Fq -- '--fleet-display-name=EU West' <<< "$$out"; \
+	grep -Fq -- '--fleet-region=eu-west' <<< "$$out"; \
+	grep -Fq -- '--fleet-sync-interval=30s' <<< "$$out"; \
+	grep -Fq 'name: FABER_FLEET_TOKEN' <<< "$$out"; \
+	grep -Fq 'name: faber-fleet' <<< "$$out"; \
+	grep -Fq 'key: fleet-token' <<< "$$out"
+	@if $(HELM) template faber charts/faber --namespace faber \
+		--set fleet.role=hub >/dev/null 2>&1; then \
+		echo "FAIL: fleet.role=hub without fleet.tokenExistingSecret must fail rendering" >&2; \
+		exit 1; \
+	fi
+	@if $(HELM) template faber charts/faber --namespace faber \
+		--set fleet.role=spoke \
+		--set fleet.hubUrl=https://hub.faber.example.com \
+		--set fleet.clusterId=eu-west-1 >/dev/null 2>&1; then \
+		echo "FAIL: fleet.role=spoke without fleet.tokenExistingSecret must fail rendering" >&2; \
+		exit 1; \
+	fi
+	@if $(HELM) template faber charts/faber --namespace faber \
+		--set fleet.role=spoke \
+		--set fleet.tokenExistingSecret=faber-fleet \
+		--set fleet.clusterId=eu-west-1 >/dev/null 2>&1; then \
+		echo "FAIL: fleet.role=spoke without fleet.hubUrl must fail rendering" >&2; \
+		exit 1; \
+	fi
+	@if $(HELM) template faber charts/faber --namespace faber \
+		--set fleet.role=spoke \
+		--set fleet.tokenExistingSecret=faber-fleet \
+		--set fleet.hubUrl=https://hub.faber.example.com >/dev/null 2>&1; then \
+		echo "FAIL: fleet.role=spoke without fleet.clusterId must fail rendering" >&2; \
+		exit 1; \
+	fi
 
 eval:
 	$(GO) run ./cmd/faber-eval --fixtures test/eval/fixtures
