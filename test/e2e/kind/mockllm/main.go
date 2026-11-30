@@ -291,6 +291,14 @@ func BuildCompletionResponse(req ChatCompletionRequest) (ChatCompletionResponse,
 		return buildScenario5CorrelatedBurstResponse(model, req)
 	}
 
+	if isScenario6ACLQuorumRequest(req) {
+		return buildScenario6ACLQuorumResponse(model, req)
+	}
+
+	if isScenario6SpokeHITLRequest(req) {
+		return buildScenario6SpokeHITLResponse(model, req)
+	}
+
 	if isCertAndSecretWatchRequest(req) {
 		return buildCertAndSecretWatchResponse(model, req)
 	}
@@ -535,6 +543,54 @@ func buildScenario5CorrelatedBurstResponse(model string, req ChatCompletionReque
 		return toolCallResponse(model, "chatcmpl-mock-s5-corr-submit", "call_s5_corr_submit", "submit_result", string(payload)), "scenario5_correlated_burst_submit", nil
 	}
 	return contentResponse(model, "chatcmpl-mock-s5-corr-final", string(payload)), "scenario5_correlated_burst_final", nil
+}
+
+func isScenario6ACLQuorumRequest(req ChatCompletionRequest) bool {
+	return strings.Contains(combinedPromptText(req.Messages), "E2E_SCENARIO_6_ACL_QUORUM")
+}
+
+func isScenario6SpokeHITLRequest(req ChatCompletionRequest) bool {
+	return strings.Contains(combinedPromptText(req.Messages), "E2E_SCENARIO_6_SPOKE_HITL")
+}
+
+func buildScenario6ACLQuorumResponse(model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {
+	finalObj := map[string]any{
+		"action":  "k8s_action",
+		"summary": "Proposing HITL rollout-restart on Deployment e2e-v140/e2e-healthy-app requiring 2-of-2 distinct owner approvals.",
+		"k8sAction": map[string]any{
+			"operation": "rollout-restart",
+			"targets": []map[string]any{
+				{
+					"kind":      "Deployment",
+					"namespace": "e2e-v140",
+					"name":      "e2e-healthy-app",
+				},
+			},
+		},
+	}
+	payload, err := json.Marshal(finalObj)
+	if err != nil {
+		return ChatCompletionResponse{}, "", err
+	}
+	if hasTool(req.Tools, "submit_result") {
+		return toolCallResponse(model, "chatcmpl-mock-s6-acl-submit", "call_s6_acl_submit", "submit_result", string(payload)), "scenario6_acl_quorum_submit", nil
+	}
+	return contentResponse(model, "chatcmpl-mock-s6-acl-final", string(payload)), "scenario6_acl_quorum_final", nil
+}
+
+func buildScenario6SpokeHITLResponse(model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {
+	finalObj := map[string]any{
+		"action":  "notify",
+		"summary": "Spoke incident ready for remote Fleet Hub approval verification.",
+	}
+	payload, err := json.Marshal(finalObj)
+	if err != nil {
+		return ChatCompletionResponse{}, "", err
+	}
+	if hasTool(req.Tools, "submit_result") {
+		return toolCallResponse(model, "chatcmpl-mock-s6-spoke-submit", "call_s6_spoke_submit", "submit_result", string(payload)), "scenario6_spoke_hitl_submit", nil
+	}
+	return contentResponse(model, "chatcmpl-mock-s6-spoke-final", string(payload)), "scenario6_spoke_hitl_final", nil
 }
 
 func buildDefaultTier0Response(model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {

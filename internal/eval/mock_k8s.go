@@ -210,6 +210,7 @@ func convertK8sScopes(in []faberv1alpha1.K8sToolScope) []k8stool.Scope {
 			verbs = append(verbs, k8stool.ReadVerb(v))
 		}
 		out = append(out, k8stool.Scope{
+			Cluster:    s.Cluster,
 			APIGroups:  append([]string(nil), s.APIGroups...),
 			Resources:  append([]string(nil), s.Resources...),
 			Namespaces: append([]string(nil), s.Namespaces...),

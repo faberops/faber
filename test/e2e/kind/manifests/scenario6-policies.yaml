@@ -1,0 +1,80 @@
+apiVersion: faberops.dev/v1alpha1
+kind: ActionProfile
+metadata:
+  name: e2e-v160-acl-profile
+  namespace: faber
+spec:
+  trustMode: HITL
+  k8sAction:
+    enabled: true
+    allowedOperations:
+      - rollout-restart
+    allowedNamespaces:
+      - e2e-v140
+    allowedKinds:
+      - Deployment
+    maxTargets: 1
+---
+apiVersion: faberops.dev/v1alpha1
+kind: MaintenancePolicy
+metadata:
+  name: e2e-v160-acl-quorum
+  namespace: faber
+spec:
+  trustMode: HITL
+  actionProfileRefs:
+    - name: e2e-v160-acl-profile
+  owners:
+    users:
+      - alice@example.com
+    groups:
+      - payments-team
+    requireDistinctApprover: true
+    minApprovals: 2
+  systemPrompt: |
+    E2E_SCENARIO_6_ACL_QUORUM
+    Propose a HITL rollout-restart K8sAction for Deployment e2e-v140/e2e-healthy-app requiring 2-of-2 distinct owner approvals.
+  outputSchema:
+    type: object
+    required:
+      - action
+      - summary
+      - k8sAction
+    properties:
+      action:
+        type: string
+        enum:
+          - k8s_action
+          - noop
+      summary:
+        type: string
+      k8sAction:
+        type: object
+        required:
+          - operation
+          - targets
+        properties:
+          operation:
+            type: string
+            enum:
+              - rollout-restart
+          targets:
+            type: array
+            items:
+              type: object
+              required:
+                - kind
+                - namespace
+                - name
+              properties:
+                kind:
+                  type: string
+                namespace:
+                  type: string
+                name:
+                  type: string
+  routes:
+    - name: hitl-quorum-restart
+      when: 'output.action == "k8s_action"'
+      action: k8s_action
+      requireApproval: true

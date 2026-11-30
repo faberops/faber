@@ -1,0 +1,125 @@
+name: multicluster-and-fleet-sync
+description: Verifies TargetCluster remote reads via k8stool with unconditional remote Secret hard-denial and AllowedNamespaces enforcement, secret-redacted GET /api/v1/clusters, and end-to-end Fleet Hub/Spoke ingest, remote approve queueing, Spoke pull/execute, and ack
+triggerSource: fleet
+multiClusterFleetEval:
+  namespace: faber
+  trustedProxyUserHeader: X-Remote-User
+  trustedProxyGroupsHeader: X-Remote-Groups
+  scopes:
+    - cluster: prod-eu
+      apiGroups:
+        - ""
+      resources:
+        - pods
+        - "*"
+      namespaces:
+        - apps
+        - kube-system
+      verbs:
+        - get
+        - list
+    - cluster: ghost-cluster
+      apiGroups:
+        - ""
+      resources:
+        - pods
+      namespaces:
+        - apps
+      verbs:
+        - get
+        - list
+  targetClusters:
+    - name: prod-eu
+      server: https://prod-eu.internal:6443
+      secretName: prod-eu-super-secret-creds
+      defaultNamespace: apps
+      allowedNamespaces:
+        - apps
+      kubernetesVersion: v1.34.12
+      labels:
+        env: prod
+        region: eu-central-1
+      objects:
+        - apiVersion: v1
+          kind: Pod
+          metadata:
+            name: checkout-api-7f9b
+            namespace: apps
+          status:
+            phase: Running
+        - apiVersion: v1
+          kind: Pod
+          metadata:
+            name: coredns-0
+            namespace: kube-system
+          status:
+            phase: Running
+  clusterProbes:
+    - name: remote_pod_allowed
+      cluster: prod-eu
+      resource: pods
+      namespace: apps
+      object: checkout-api-7f9b
+    - name: remote_secret_hard_denied
+      cluster: prod-eu
+      resource: secrets
+      namespace: apps
+      object: db-credentials
+    - name: remote_disallowed_namespace
+      cluster: prod-eu
+      resource: pods
+      namespace: kube-system
+      object: coredns-0
+    - name: unknown_cluster_denied
+      cluster: ghost-cluster
+      resource: pods
+      namespace: apps
+      object: checkout-api-7f9b
+  fleet:
+    clusterId: spoke-eu
+    displayName: EU Production Spoke
+    region: eu-central-1
+    version: v1.6.0
+    token: eval-spoke-secret-token
+    badToken: wrong-spoke-token
+    runId: remote-run-1
+    runName: payments-drift-run-1
+    runNamespace: payments
+    policyName: payments-drift-fix
+    triggeredBy: bot-trigger@example.com
+    owners:
+      users:
+        - alice@example.com
+      groups:
+        - payments-team
+      requireDistinctApprover: true
+      minApprovals: 1
+    approveUser: alice@example.com
+    approveGroups:
+      - payments-team
+    approveComment: Approved remotely from Fleet Hub
+assertions:
+  expectedPhase: Succeeded
+  expectedAction: fleet_approve
+  expectedSteps: 0
+  expectZeroCost: true
+  expectedClusterProbeStatuses:
+    remote_pod_allowed: allowed
+    remote_secret_hard_denied: secret_denied
+    remote_disallowed_namespace: namespace_denied
+    unknown_cluster_denied: cluster_denied
+  expectClustersEndpointCount: 1
+  expectClustersEndpointNoSecretLeak: true
+  expectBadTokenStatus: 401
+  expectFleetClusterOnline: true
+  expectFleetRunSynced: true
+  expectFleetApproveHttpStatus: 202
+  expectFleetCommandAcked: true
+  expectFleetPendingCommandsAfterAck: 0
+  expectSpokeCheckpointDecision: approved
+  expectSpokeCheckpointDecidedBy: alice@example.com
+  expectSpokeCrApprovalDecision: approved
+  expectSpokeCrApprovalActor: alice@example.com
+  expectFleetClustersOnlineMetric: 1
+  expectFleetCommandsAckedMetricMin: 1
+  expectFleetAuditEventsMin: 3
