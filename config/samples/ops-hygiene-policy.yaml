@@ -43,8 +43,8 @@ spec:
     Audit janpuc/home-ops for operational hygiene:
     1. Inspect kubernetes/apps/observability/silence-operator/silences/silences.yaml and remove Alertmanager Silence entries whose expiry timestamp has passed (never remove permanent silences). If no silence has a past expiry, call submit_result with action noop immediately.
     2. Optionally review 7-day non-GPU container memory working-set usage via prometheus-mcp (never propose shrinking GPU workloads: bge-embedding, bge-reranker, llmkube, plex).
-    3. Check git log -n 10 -- <path> inside the sandbox before editing a manifest.
-    4. Keep diffs focused and call submit_result with structured output.
+    3. Check git log -n 10 -- <path> inside the sandbox before editing a manifest. Remember /workspace/.git is a synthetic baseline snapshot plus optional injected recent commits rather than full git history, so never claim the repository has only one commit.
+    4. When reporting grep or file-scan findings in summary, state the exact directory or file scope searched. Keep diffs focused and call submit_result with structured output.
   tools:
     mcp:
       - name: prometheus

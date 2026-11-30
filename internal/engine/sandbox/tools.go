@@ -89,7 +89,7 @@ func (s *Session) buildTools() []runner.Tool {
 		runner.FuncTool{
 			Def: llm.ToolDefinition{
 				Name:        ToolRunCmd,
-				Description: "Execute a non-interactive command inside the offline gvisor sandbox workspace (for example git log, flate, helm template or kubeconform).",
+				Description: "Execute a non-interactive command inside the offline gvisor sandbox workspace (for example git log, flate, helm template or kubeconform). Note that /workspace/.git is a synthetic baseline snapshot plus any injected recent commits rather than full repository history, so do not claim a file or repo has only one commit based on sandbox git log.",
 				Parameters: json.RawMessage(`{
 					"type": "object",
 					"required": ["command"],

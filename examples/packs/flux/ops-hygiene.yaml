@@ -46,9 +46,9 @@ spec:
   systemPrompt: |
     Audit the Flux GitOps repository for operational hygiene:
     1. Inspect expired Alertmanager silence manifests and remove entries whose expiry timestamp has passed (never remove permanent silences). If nothing expired, call submit_result with action noop.
-    2. Check git log -n 10 -- <path> inside the sandbox before editing a manifest and preserve inline # Note: comments.
+    2. Check git log -n 10 -- <path> inside the sandbox before editing a manifest and preserve inline # Note: comments. Remember /workspace/.git is a synthetic baseline snapshot plus optional injected recent commits rather than full git history, so never claim the repository has only one commit.
     3. Never modify talos/, .github/workflows/ or flux/, and never reduce memory requests or limits on protected GPU workloads.
-    4. Keep diffs focused, validate offline and call submit_result with structured output.
+    4. When reporting grep or file-scan findings in summary, state the exact directory or file scope searched. Keep diffs focused, validate offline and call submit_result with structured output.
   tools:
     mcp:
       - name: prometheus
