@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,14 @@ import (
 const (
 	maxWebhookBodyBytes = 1 << 20 // 1 MiB
 	webhookPrefix       = "/webhooks"
+
+	// HeaderTriggerDepth propagates follow-up fan-out depth across HTTP webhooks
+	// and CloudEvents to prevent indirect policy trigger loops.
+	HeaderTriggerDepth = "X-Faber-Trigger-Depth"
+	// AnnotationTriggerDepth tracks follow-up TriggerPolicy fan-out depth on RemediationRun CRs.
+	AnnotationTriggerDepth = "faber.janpuc.com/trigger-depth"
+	// MaxTriggerDepth caps direct and indirect policy fan-out depth at 1 hop.
+	MaxTriggerDepth = 1
 )
 
 type webhookRoute struct {
@@ -39,9 +48,15 @@ type webhookRoute struct {
 	spec        faberv1alpha1.WebhookTrigger
 }
 
+func (r webhookRoute) ownerKey() string {
+	return r.namespace + "/" + r.policyName
+}
+
 // WebhookHandlerConfig configures the HTTP webhook and CloudEvents v1.0 handler.
 type WebhookHandlerConfig struct {
 	K8sClient client.Client
+	APIReader client.Reader
+	QueueGate *PolicyQueueGate
 	Store     store.RunStore
 	Metrics   *observability.Metrics
 	Audit     *observability.AuditLogger
@@ -56,6 +71,7 @@ type WebhookHandlerConfig struct {
 // creates RemediationRun CRs.
 type WebhookHandler struct {
 	k8sClient client.Client
+	queueGate *PolicyQueueGate
 	store     store.RunStore
 	metrics   *observability.Metrics
 	audit     *observability.AuditLogger
@@ -63,7 +79,6 @@ type WebhookHandler struct {
 	logger    *slog.Logger
 	now       func() time.Time
 
-	createMu     sync.Mutex
 	mu           sync.RWMutex
 	routesByPath map[string]webhookRoute
 	policyPaths  map[string][]string
@@ -90,9 +105,14 @@ func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	gate := cfg.QueueGate
+	if gate == nil {
+		gate = NewPolicyQueueGate(cfg.APIReader, nowFn)
+	}
 
 	return &WebhookHandler{
 		k8sClient:    cfg.K8sClient,
+		queueGate:    gate,
 		store:        cfg.Store,
 		metrics:      cfg.Metrics,
 		audit:        cfg.Audit,
@@ -105,6 +125,7 @@ func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
 }
 
 // SyncPolicy updates the registered webhook routes for a MaintenancePolicy.
+// Paths already owned by a different policy are preserved without overwrite.
 func (h *WebhookHandler) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) {
 	if policy == nil {
 		return
@@ -122,6 +143,14 @@ func (h *WebhookHandler) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) {
 		}
 		norm := normalizeWebhookPath(trig.Webhook.Path)
 		if norm == "" {
+			continue
+		}
+		if existing, occupied := h.routesByPath[norm]; occupied && existing.ownerKey() != key {
+			h.logger.Warn("refusing to overwrite webhook route owned by another policy",
+				slog.String("path", norm),
+				slog.String("existing_owner", existing.ownerKey()),
+				slog.String("conflicting_policy", key),
+			)
 			continue
 		}
 		trigName := trig.Name
@@ -150,7 +179,9 @@ func (h *WebhookHandler) RemovePolicy(namespace, name string) {
 
 func (h *WebhookHandler) removePolicyLocked(key string) {
 	for _, p := range h.policyPaths[key] {
-		delete(h.routesByPath, p)
+		if existing, ok := h.routesByPath[p]; ok && existing.ownerKey() == key {
+			delete(h.routesByPath, p)
+		}
 	}
 	delete(h.policyPaths, key)
 }
@@ -195,6 +226,24 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	incomingDepth, hasDepthHeader := parseTriggerDepthHeader(r.Header.Get(HeaderTriggerDepth))
+	if hasDepthHeader && incomingDepth >= MaxTriggerDepth {
+		h.logger.Warn("dropped webhook trigger because loop depth exceeded",
+			slog.String("policy", policy.Name),
+			slog.String("trigger", route.triggerName),
+			slog.Int("trigger_depth", incomingDepth),
+			slog.Int("max_trigger_depth", MaxTriggerDepth),
+		)
+		h.writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"status":        "dropped",
+			"reason":        "loop_depth_exceeded",
+			"policy":        policy.Name,
+			"triggerDepth":  incomingDepth,
+			"maxDepth":      MaxTriggerDepth,
+		})
+		return
+	}
+
 	eventMap, triggerSource, err := parseIncomingEvent(r.Header, body, route.spec.CloudEvent)
 	if err != nil {
 		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -231,19 +280,19 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent
 	// webhook bursts cannot race past maxQueuedRuns.
-	h.createMu.Lock()
+	h.queueGate.Lock()
 
 	// Enforce settleWindow coalescing and cooldown/maxRunsPerKey suppression.
 	if dedupeKey != "" {
 		coalescedName, err := h.findSettlingRun(r.Context(), &policy, dedupeKey)
 		if err != nil {
-			h.createMu.Unlock()
+			h.queueGate.Unlock()
 			h.logger.Error("check settling runs failed", slog.Any("error", err))
 			h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check active runs"})
 			return
 		}
 		if coalescedName != "" {
-			h.createMu.Unlock()
+			h.queueGate.Unlock()
 			h.writeJSON(w, http.StatusAccepted, map[string]string{
 				"status":    "coalesced",
 				"runName":   coalescedName,
@@ -254,13 +303,13 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		cooledDown, err := h.isCooledDown(r.Context(), &policy, dedupeKey)
 		if err != nil {
-			h.createMu.Unlock()
+			h.queueGate.Unlock()
 			h.logger.Error("check cooldown failed", slog.Any("error", err))
 			h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check cooldown"})
 			return
 		}
 		if cooledDown {
-			h.createMu.Unlock()
+			h.queueGate.Unlock()
 			h.writeJSON(w, http.StatusAccepted, map[string]string{
 				"status":    "cooldown",
 				"dedupeKey": dedupeKey,
@@ -270,15 +319,15 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	maxQueued := effectiveMaxQueuedRuns(&policy)
-	queuedCount, err := countQueuedOrActiveRuns(r.Context(), h.k8sClient, policy.Namespace, policy.Name)
+	queuedCount, err := h.queueGate.CountQueuedOrActive(r.Context(), h.k8sClient, policy.Namespace, policy.Name)
 	if err != nil {
-		h.createMu.Unlock()
+		h.queueGate.Unlock()
 		h.logger.Error("count queued runs failed", slog.Any("error", err))
 		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check queued runs"})
 		return
 	}
 	if queuedCount >= maxQueued {
-		h.createMu.Unlock()
+		h.queueGate.Unlock()
 		h.logger.Warn("dropped webhook trigger because policy queue is full",
 			slog.String("policy", policy.Name),
 			slog.String("trigger", route.triggerName),
@@ -313,6 +362,13 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var annotations map[string]string
+	if hasDepthHeader {
+		annotations = map[string]string{
+			AnnotationTriggerDepth: strconv.Itoa(incomingDepth),
+		}
+	}
+
 	run := &faberv1alpha1.RemediationRun{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      generateRunName(policy.Name),
@@ -321,6 +377,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				LabelPolicy:        policy.Name,
 				LabelTriggerSource: triggerSource,
 			},
+			Annotations: annotations,
 		},
 		Spec: faberv1alpha1.RemediationRunSpec{
 			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
@@ -330,12 +387,13 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	if err := h.k8sClient.Create(r.Context(), run); err != nil {
-		h.createMu.Unlock()
+		h.queueGate.Unlock()
 		h.logger.Error("create remediation run from webhook failed", slog.Any("error", err))
 		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create remediation run"})
 		return
 	}
-	h.createMu.Unlock()
+	h.queueGate.RecordCreated(run.Namespace, policy.Name, run.Name)
+	h.queueGate.Unlock()
 
 	h.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventTriggerAccepted,
@@ -581,6 +639,19 @@ func normalizeWebhookPath(p string) string {
 		trimmed = "/" + trimmed
 	}
 	return strings.TrimRight(trimmed, "/")
+}
+
+func parseTriggerDepthHeader(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	parsed, err := strconv.Atoi(trimmed)
+	if err != nil || parsed < 0 {
+		// Fail closed on malformed trigger depth header values.
+		return MaxTriggerDepth, true
+	}
+	return parsed, true
 }
 
 func (h *WebhookHandler) writeJSON(w http.ResponseWriter, status int, payload any) {

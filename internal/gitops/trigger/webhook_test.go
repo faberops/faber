@@ -492,3 +492,179 @@ func TestWebhookCooldownIgnoresSkippedAndCancelledRuns(t *testing.T) {
 		t.Fatalf("expected webhook to create run despite recent Skipped/Cancelled runs, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+// laggingListClient wraps a controller-runtime client so List returns a stale
+// empty RemediationRunList (simulating informer cache lag behind Create).
+type laggingListClient struct {
+	client.Client
+}
+
+func (c *laggingListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if rrList, ok := list.(*faberv1alpha1.RemediationRunList); ok {
+		rrList.Items = nil
+		return nil
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func TestPolicyQueueGatePreventsOvershootUnderInformerLag(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTriggerTestScheme(t)
+
+	policy := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "burst-policy", Namespace: "faber"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Policy: faberv1alpha1.ExecutionPolicy{
+				MaxQueuedRuns: 3,
+			},
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{
+					Name: "hook",
+					Webhook: &faberv1alpha1.WebhookTrigger{
+						Path: "/webhooks/lag-burst",
+					},
+				},
+			},
+		},
+	}
+
+	baseClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+		WithObjects(policy).
+		Build()
+	staleClient := &laggingListClient{Client: baseClient}
+
+	gate := NewPolicyQueueGate(nil, nil)
+	wh, err := NewWebhookHandler(WebhookHandlerConfig{
+		K8sClient: staleClient,
+		QueueGate: gate,
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookHandler: %v", err)
+	}
+	wh.SyncPolicy(policy)
+
+	created := 0
+	dropped := 0
+	for i := 0; i < 8; i++ {
+		body := []byte(fmt.Sprintf(`{"id":"item-%d"}`, i))
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/lag-burst", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		wh.ServeHTTP(rec, req)
+		switch rec.Code {
+		case http.StatusCreated:
+			created++
+		case http.StatusTooManyRequests:
+			dropped++
+		default:
+			t.Fatalf("req %d unexpected status %d: %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if created != 3 || dropped != 5 {
+		t.Fatalf("lagging burst created=%d dropped=%d, want 3 and 5", created, dropped)
+	}
+
+	var list faberv1alpha1.RemediationRunList
+	if err := baseClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
+		t.Fatalf("list runs on base client: %v", err)
+	}
+	if len(list.Items) != 3 {
+		t.Fatalf("expected exactly 3 RemediationRuns created despite stale List, got %d", len(list.Items))
+	}
+}
+
+func TestWebhookRouteOwnershipIsolatesCollidingPolicies(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTriggerTestScheme(t)
+
+	polA := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy-a", Namespace: "team-a"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{Name: "hook-a", Webhook: &faberv1alpha1.WebhookTrigger{Path: "/webhooks/shared-deploy"}},
+			},
+		},
+	}
+	polB := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy-b", Namespace: "team-b"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{Name: "hook-b", Webhook: &faberv1alpha1.WebhookTrigger{Path: "/webhooks/shared-deploy"}},
+			},
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+		WithObjects(polA, polB).
+		Build()
+
+	wh, err := NewWebhookHandler(WebhookHandlerConfig{K8sClient: k8sClient})
+	if err != nil {
+		t.Fatalf("NewWebhookHandler: %v", err)
+	}
+	wh.SyncPolicy(polA)
+	wh.SyncPolicy(polB) // Must not hijack polA's path.
+
+	req1 := httptest.NewRequest(http.MethodPost, "/webhooks/shared-deploy", bytes.NewReader([]byte(`{"seq":1}`)))
+	rec1 := httptest.NewRecorder()
+	wh.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for polA route, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	var listA faberv1alpha1.RemediationRunList
+	if err := k8sClient.List(ctx, &listA, client.InNamespace("team-a")); err != nil {
+		t.Fatalf("list team-a: %v", err)
+	}
+	if len(listA.Items) != 1 || listA.Items[0].Spec.PolicyRef.Name != "policy-a" {
+		t.Fatalf("expected run in team-a/policy-a, got %+v", listA.Items)
+	}
+
+	// Deleting polB must NOT tear down polA's route.
+	wh.RemovePolicy(polB.Namespace, polB.Name)
+
+	req2 := httptest.NewRequest(http.MethodPost, "/webhooks/shared-deploy", bytes.NewReader([]byte(`{"seq":2}`)))
+	rec2 := httptest.NewRecorder()
+	wh.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("expected polA route to remain active after removing polB, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestWebhookDropsIndirectLoopDepthHeader(t *testing.T) {
+	scheme := newTriggerTestScheme(t)
+	pol := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "loop-target", Namespace: "faber"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			Triggers: []faberv1alpha1.TriggerSpec{
+				{Name: "hook", Webhook: &faberv1alpha1.WebhookTrigger{Path: "/webhooks/loop-check"}},
+			},
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+		WithObjects(pol).
+		Build()
+
+	wh, err := NewWebhookHandler(WebhookHandlerConfig{K8sClient: k8sClient})
+	if err != nil {
+		t.Fatalf("NewWebhookHandler: %v", err)
+	}
+	wh.SyncPolicy(pol)
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/loop-check", bytes.NewReader([]byte(`{"msg":"loop"}`)))
+	req.Header.Set(HeaderTriggerDepth, "1")
+	rec := httptest.NewRecorder()
+	wh.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on X-Faber-Trigger-Depth: 1, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"loop_depth_exceeded"`)) {
+		t.Fatalf("expected loop_depth_exceeded reason, got %s", rec.Body.String())
+	}
+}

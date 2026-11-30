@@ -188,8 +188,11 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("init cron scheduler: %w", err)
 	}
+	queueGate := trigger.NewPolicyQueueGate(mgr.GetAPIReader(), nil)
 	webhookHandler, err := trigger.NewWebhookHandler(trigger.WebhookHandlerConfig{
 		K8sClient: mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		QueueGate: queueGate,
 		Store:     st,
 		Metrics:   metrics,
 		Audit:     auditLogger,
@@ -201,6 +204,8 @@ func run(args []string) error {
 	}
 	k8sWatchMgr, err := trigger.NewK8sWatchManager(trigger.K8sWatchManagerConfig{
 		K8sClient:     mgr.GetClient(),
+		APIReader:     mgr.GetAPIReader(),
+		QueueGate:     queueGate,
 		DynamicClient: dynClient,
 		RESTMapper:    mgr.GetRESTMapper(),
 		Store:         st,

@@ -25,21 +25,22 @@ import (
 
 const (
 	// AnnotationTriggerDepth tracks follow-up TriggerPolicy fan-out depth to prevent cycles.
-	AnnotationTriggerDepth = "faber.janpuc.com/trigger-depth"
+	AnnotationTriggerDepth = trigger.AnnotationTriggerDepth
 	// MaxTriggerPolicyDepth caps follow-up policy fan-out at 1 hop.
-	MaxTriggerPolicyDepth = 1
+	MaxTriggerPolicyDepth = trigger.MaxTriggerDepth
 )
 
 // NotifyRequest carries structured notification payload for a Notify route.
 type NotifyRequest struct {
-	RuleName  string                             `json:"ruleName"`
-	Target    string                             `json:"target"`
-	Policy    string                             `json:"policy"`
-	Namespace string                             `json:"namespace,omitempty"`
-	RunName   string                             `json:"runName"`
-	RunID     string                             `json:"runId"`
-	Output    json.RawMessage                    `json:"output"`
-	Targets   []faberv1alpha1.NotificationTarget `json:"-"`
+	RuleName     string                             `json:"ruleName"`
+	Target       string                             `json:"target"`
+	Policy       string                             `json:"policy"`
+	Namespace    string                             `json:"namespace,omitempty"`
+	RunName      string                             `json:"runName"`
+	RunID        string                             `json:"runId"`
+	Output       json.RawMessage                    `json:"output"`
+	Targets      []faberv1alpha1.NotificationTarget `json:"-"`
+	TriggerDepth int                                `json:"-"`
 }
 
 // Notifier dispatches structured notifications for Notify routes.
@@ -49,12 +50,13 @@ type Notifier interface {
 
 // EmitCloudEventRequest carries CloudEvents v1.0 emission details.
 type EmitCloudEventRequest struct {
-	RuleName string
-	Target   string
-	Policy   string
-	RunName  string
-	RunID    string
-	Output   json.RawMessage
+	RuleName     string
+	Target       string
+	Policy       string
+	RunName      string
+	RunID        string
+	Output       json.RawMessage
+	TriggerDepth int
 }
 
 // CloudEventEmitter emits CloudEvents v1.0 payloads for EmitCloudEvent routes.
@@ -197,14 +199,15 @@ func (e *RouteExecutor) ExecuteRulesWithTier1(
 		switch rule.Action {
 		case faberv1alpha1.RouteActionNotify:
 			req := NotifyRequest{
-				RuleName:  rule.Name,
-				Target:    rule.Target,
-				Policy:    policy.Name,
-				Namespace: policy.Namespace,
-				RunName:   run.Name,
-				RunID:     run.Status.TranscriptRef,
-				Output:    json.RawMessage(outputJSON),
-				Targets:   policy.Spec.Notifications,
+				RuleName:     rule.Name,
+				Target:       rule.Target,
+				Policy:       policy.Name,
+				Namespace:    policy.Namespace,
+				RunName:      run.Name,
+				RunID:        run.Status.TranscriptRef,
+				Output:       json.RawMessage(outputJSON),
+				Targets:      policy.Spec.Notifications,
+				TriggerDepth: parseRunTriggerDepth(run),
 			}
 			if err := e.dispatchNotify(ctx, req, logger); err != nil {
 				return fmt.Errorf("route %q notify: %w", rule.Name, err)
@@ -212,12 +215,13 @@ func (e *RouteExecutor) ExecuteRulesWithTier1(
 
 		case faberv1alpha1.RouteActionEmitCloudEvent:
 			req := EmitCloudEventRequest{
-				RuleName: rule.Name,
-				Target:   rule.Target,
-				Policy:   policy.Name,
-				RunName:  run.Name,
-				RunID:    run.Status.TranscriptRef,
-				Output:   json.RawMessage(outputJSON),
+				RuleName:     rule.Name,
+				Target:       rule.Target,
+				Policy:       policy.Name,
+				RunName:      run.Name,
+				RunID:        run.Status.TranscriptRef,
+				Output:       json.RawMessage(outputJSON),
+				TriggerDepth: parseRunTriggerDepth(run),
 			}
 			if err := e.dispatchCloudEvent(ctx, req, logger); err != nil {
 				return fmt.Errorf("route %q emit cloudevent: %w", rule.Name, err)
@@ -242,7 +246,10 @@ func (e *RouteExecutor) dispatchNotify(ctx context.Context, req NotifyRequest, l
 		return e.Notifier.Notify(ctx, req)
 	}
 	if strings.HasPrefix(req.Target, "http://") || strings.HasPrefix(req.Target, "https://") {
-		if err := e.postJSON(ctx, req.Target, "application/json", req); err != nil {
+		headers := map[string]string{
+			trigger.HeaderTriggerDepth: strconv.Itoa(req.TriggerDepth + 1),
+		}
+		if err := e.postJSON(ctx, req.Target, "application/json", req, headers); err != nil {
 			return err
 		}
 	}
@@ -275,7 +282,10 @@ func (e *RouteExecutor) dispatchCloudEvent(ctx context.Context, req EmitCloudEve
 		"data":            data,
 	}
 	if strings.HasPrefix(req.Target, "http://") || strings.HasPrefix(req.Target, "https://") {
-		if err := e.postJSON(ctx, req.Target, "application/cloudevents+json", ce); err != nil {
+		headers := map[string]string{
+			trigger.HeaderTriggerDepth: strconv.Itoa(req.TriggerDepth + 1),
+		}
+		if err := e.postJSON(ctx, req.Target, "application/cloudevents+json", ce, headers); err != nil {
 			return err
 		}
 	}
@@ -492,7 +502,7 @@ func (e *RouteExecutor) recordPRSyncStep(
 	})
 }
 
-func (e *RouteExecutor) postJSON(ctx context.Context, url, contentType string, payload any) (err error) {
+func (e *RouteExecutor) postJSON(ctx context.Context, url, contentType string, payload any, extraHeaders map[string]string) (err error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -506,6 +516,9 @@ func (e *RouteExecutor) postJSON(ctx context.Context, url, contentType string, p
 		return err
 	}
 	req.Header.Set("Content-Type", contentType)
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return err
@@ -537,6 +550,21 @@ func (e *RouteExecutor) publishRouteEvent(ctx context.Context, runID, policyName
 	}); pubErr != nil && e.Logger != nil {
 		e.Logger.Warn("publish route event failed", slog.String("type", eventType), slog.Any("error", pubErr))
 	}
+}
+
+func parseRunTriggerDepth(run *faberv1alpha1.RemediationRun) int {
+	if run == nil || run.Annotations == nil {
+		return 0
+	}
+	raw, ok := run.Annotations[AnnotationTriggerDepth]
+	if !ok {
+		return 0
+	}
+	parsed, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || parsed < 0 {
+		return 0
+	}
+	return parsed
 }
 
 func makeFollowUpRunName(policyName string) string {

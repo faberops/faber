@@ -38,6 +38,8 @@ const (
 // K8sWatchManagerConfig configures K8sWatchManager.
 type K8sWatchManagerConfig struct {
 	K8sClient     client.Client
+	APIReader     client.Reader
+	QueueGate     *PolicyQueueGate
 	DynamicClient dynamic.Interface
 	RESTMapper    meta.RESTMapper
 	Store         store.RunStore
@@ -83,6 +85,7 @@ type activePolicyWatches struct {
 // manager.Runnable interface.
 type K8sWatchManager struct {
 	k8sClient    client.Client
+	queueGate    *PolicyQueueGate
 	dynClient    dynamic.Interface
 	restMapper   meta.RESTMapper
 	store        store.RunStore
@@ -93,7 +96,6 @@ type K8sWatchManager struct {
 	logger       *slog.Logger
 	now          func() time.Time
 
-	createMu     sync.Mutex
 	mu           sync.Mutex
 	runCtx       context.Context
 	startedCh    chan struct{}
@@ -129,9 +131,14 @@ func NewK8sWatchManager(cfg K8sWatchManagerConfig) (*K8sWatchManager, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	gate := cfg.QueueGate
+	if gate == nil {
+		gate = NewPolicyQueueGate(cfg.APIReader, nowFn)
+	}
 
 	return &K8sWatchManager{
 		k8sClient:    cfg.K8sClient,
+		queueGate:    gate,
 		dynClient:    cfg.DynamicClient,
 		restMapper:   cfg.RESTMapper,
 		store:        cfg.Store,
@@ -631,8 +638,8 @@ func (m *K8sWatchManager) createRunForEvent(
 
 	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent
 	// watch bursts cannot race past maxQueuedRuns.
-	m.createMu.Lock()
-	defer m.createMu.Unlock()
+	m.queueGate.Lock()
+	defer m.queueGate.Unlock()
 
 	// Deduplicate against any in-flight or settling run and enforce cooldown/maxRunsPerKey.
 	if existing, err := m.findActiveOrSettlingRun(ctx, &policy, dedupeKey); err != nil {
@@ -657,7 +664,7 @@ func (m *K8sWatchManager) createRunForEvent(
 	}
 
 	maxQueued := effectiveMaxQueuedRuns(&policy)
-	queuedCount, err := countQueuedOrActiveRuns(ctx, m.k8sClient, policy.Namespace, policy.Name)
+	queuedCount, err := m.queueGate.CountQueuedOrActive(ctx, m.k8sClient, policy.Namespace, policy.Name)
 	if err != nil {
 		return fmt.Errorf("count queued runs: %w", err)
 	}
@@ -724,6 +731,7 @@ func (m *K8sWatchManager) createRunForEvent(
 	if err := m.k8sClient.Create(ctx, run); err != nil {
 		return fmt.Errorf("create remediation run: %w", err)
 	}
+	m.queueGate.RecordCreated(run.Namespace, policy.Name, run.Name)
 	m.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventTriggerAccepted,
 		Namespace: run.Namespace,
