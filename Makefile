@@ -14,7 +14,7 @@ PNPM ?= pnpm
 HELM ?= helm
 UI_WEB_DIR := internal/ui/web
 
-.PHONY: all ui-typecheck ui-build build build-faberctl build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-sandbox-schemas helm-check eval vet fmt test test-race lint tidy clean
+.PHONY: all ui-typecheck ui-build build build-faberctl build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas helm-check eval vet fmt test test-race lint tidy clean
 
 all: generate manifests sync-crds ui-build check-sandbox-schemas vet test-race eval lint helm-check build build-faberctl
 
@@ -54,10 +54,14 @@ check-crds:
 	diff -ru config/crd/bases deploy/home-ops/faber/crds
 	diff -ru config/crd/bases charts/faber/crds
 
+check-dashboards:
+	diff -u deploy/dashboards/faber.json charts/faber/dashboards/faber.json
+	jq empty deploy/dashboards/faber.json charts/faber/dashboards/faber.json
+
 check-sandbox-schemas:
 	./scripts/check-sandbox-schemas.sh
 
-helm-check:
+helm-check: check-dashboards
 	$(HELM) lint charts/faber --strict
 	$(HELM) template faber charts/faber --namespace faber > /dev/null
 	$(HELM) template faber charts/faber --namespace faber \
@@ -70,6 +74,20 @@ helm-check:
 		--set prometheusRule.additionalLabels.release=kube-prometheus-stack \
 		--set httpRoute.enabled=true \
 		--set sandbox.enabled=true > /dev/null
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set grafanaDashboard.enabled=true)"; \
+	grep -Fq 'kind: ConfigMap' <<< "$$out"; \
+	grep -Fq 'name: faber-dashboard' <<< "$$out"; \
+	grep -Fq 'grafana_dashboard: "1"' <<< "$$out"; \
+	! grep -Fq 'kind: GrafanaDashboard' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set grafanaDashboard.enabled=true \
+		--set grafanaDashboard.sidecar.enabled=false \
+		--set grafanaDashboard.grafanaOperator.enabled=true)"; \
+	grep -Fq 'kind: ConfigMap' <<< "$$out"; \
+	grep -Fq 'name: faber-dashboard' <<< "$$out"; \
+	grep -Fq 'kind: GrafanaDashboard' <<< "$$out"; \
+	! grep -Fq 'grafana_dashboard: "1"' <<< "$$out"
 
 eval:
 	$(GO) run ./cmd/faber-eval --fixtures test/eval/fixtures

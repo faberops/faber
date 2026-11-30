@@ -163,6 +163,29 @@ prometheusRule:
   additionalLabels: {}
   annotations: {}
 
+grafanaDashboard:
+  enabled: false
+  # Optional ConfigMap name override (defaults to "<fullname>-dashboard").
+  configMapName: ""
+  labels: {}
+  annotations: {}
+  sidecar:
+    # Add the kube-prometheus-stack Grafana sidecar discovery label to the ConfigMap.
+    enabled: true
+    label: grafana_dashboard
+    labelValue: "1"
+    # Optional Grafana folder annotation value.
+    folder: ""
+    folderAnnotation: grafana_folder
+  grafanaOperator:
+    # Render a grafana.integreatly.org/v1beta1 GrafanaDashboard CR referencing the ConfigMap.
+    enabled: false
+    allowCrossNamespaceImport: true
+    folder: ""
+    instanceSelector:
+      matchLabels:
+        dashboards: grafana
+
 httpRoute:
   enabled: false
   annotations: {}

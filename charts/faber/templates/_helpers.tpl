@@ -90,3 +90,14 @@ SQLite data directory derived from store.sqlite.path.
 {{- define "faber.sqliteDir" -}}
 {{- dir .Values.store.sqlite.path }}
 {{- end }}
+
+{{/*
+Grafana dashboard ConfigMap name.
+*/}}
+{{- define "faber.dashboardConfigMapName" -}}
+{{- if .Values.grafanaDashboard.configMapName }}
+{{- .Values.grafanaDashboard.configMapName }}
+{{- else }}
+{{- printf "%s-dashboard" (include "faber.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+{{- end }}

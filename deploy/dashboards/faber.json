@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Operational telemetry for faber GitOps remediation operator: active runs, phase volume, duration, steps, LLM spend, prompt cache-hit ratio, tool calls, diff policy denials, gVisor sandbox latency and verified PRs.",
+  "description": "Operational telemetry for faber GitOps remediation operator: active runs, phase volume, duration, steps, LLM spend, prompt cache-hit ratio, tool calls, diff policy denials, gVisor sandbox latency, diff extraction, verifier verdicts and verified PRs.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -560,6 +560,64 @@
         }
       ],
       "title": "Pull Requests by Action and Verified Status",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "line", "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 29 },
+      "id": 17,
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "histogram_quantile(0.95, sum by (le, policy) (rate(faber_extract_diff_duration_seconds_bucket{policy=~\"$policy\"}[$__rate_interval])))",
+          "legendFormat": "p95 {{policy}}",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "histogram_quantile(0.50, sum by (le, policy) (rate(faber_extract_diff_duration_seconds_bucket{policy=~\"$policy\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{policy}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Sandbox Diff Extraction Duration (p50 / p95)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "bars", "fillOpacity": 75, "stacking": { "group": "A", "mode": "normal" } },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 29 },
+      "id": 18,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum by (policy, verdict) (increase(faber_verifier_verdicts_total{policy=~\"$policy\"}[$__rate_interval]))",
+          "legendFormat": "{{policy}} ({{verdict}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Verifier Verdicts by Policy and Verdict",
       "type": "timeseries"
     }
   ],

@@ -244,6 +244,44 @@
         "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
       }
     },
+    "grafanaDashboard": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "configMapName": { "type": "string" },
+        "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+        "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
+        "sidecar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "label": { "type": "string", "minLength": 1 },
+            "labelValue": { "type": "string" },
+            "folder": { "type": "string" },
+            "folderAnnotation": { "type": "string", "minLength": 1 }
+          }
+        },
+        "grafanaOperator": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "allowCrossNamespaceImport": { "type": "boolean" },
+            "folder": { "type": "string" },
+            "instanceSelector": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "matchLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+                "matchExpressions": { "type": "array", "items": { "type": "object" } }
+              }
+            }
+          }
+        }
+      }
+    },
     "httpRoute": {
       "type": "object",
       "additionalProperties": false,

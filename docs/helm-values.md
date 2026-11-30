@@ -87,7 +87,26 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | `networkPolicy.extraEgress` | `[]` | Additional egress rules (for example PostgreSQL TCP `5432`). |
 | `serviceMonitor.enabled` | `false` | Deploy a Prometheus `ServiceMonitor`. |
 | `prometheusRule.enabled` | `false` | Deploy `PrometheusRule` alerts for failures, spend spikes, and circuit breakers. |
+| `grafanaDashboard.enabled` | `false` | Deploy the bundled Grafana dashboard ConfigMap (and optional `GrafanaDashboard` CR). |
 | `httpRoute.enabled` | `false` | Deploy a Gateway API `HTTPRoute` (default hostname `faber.example.com`). |
+
+## Grafana Dashboard (`grafanaDashboard.*`)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `grafanaDashboard.enabled` | `false` | Render a `ConfigMap` containing the bundled `faber.json` Grafana dashboard. |
+| `grafanaDashboard.configMapName` | `""` | Optional `ConfigMap` name override (defaults to `<fullname>-dashboard`). |
+| `grafanaDashboard.labels` | `{}` | Additional labels added to the dashboard `ConfigMap`. |
+| `grafanaDashboard.annotations` | `{}` | Additional annotations added to the dashboard `ConfigMap`. |
+| `grafanaDashboard.sidecar.enabled` | `true` | Add the Grafana sidecar discovery label (and optional folder annotation) to the `ConfigMap`. |
+| `grafanaDashboard.sidecar.label` | `grafana_dashboard` | Sidecar discovery label key on the `ConfigMap`. |
+| `grafanaDashboard.sidecar.labelValue` | `"1"` | Sidecar discovery label value on the `ConfigMap`. |
+| `grafanaDashboard.sidecar.folder` | `""` | Optional Grafana folder annotation value when `sidecar.enabled` is `true`. |
+| `grafanaDashboard.sidecar.folderAnnotation` | `grafana_folder` | Annotation key used for `grafanaDashboard.sidecar.folder`. |
+| `grafanaDashboard.grafanaOperator.enabled` | `false` | Also render a `grafana.integreatly.org/v1beta1` `GrafanaDashboard` CR referencing the `ConfigMap`. |
+| `grafanaDashboard.grafanaOperator.allowCrossNamespaceImport` | `true` | Value for `spec.allowCrossNamespaceImport` on the `GrafanaDashboard` CR. |
+| `grafanaDashboard.grafanaOperator.folder` | `""` | Optional `spec.folder` on the `GrafanaDashboard` CR. |
+| `grafanaDashboard.grafanaOperator.instanceSelector` | `{matchLabels: {dashboards: grafana}}` | `spec.instanceSelector` matching the target Grafana instance. |
 
 ## Tier 1 Sandbox (`sandbox.*`)
 

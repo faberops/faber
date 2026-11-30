@@ -1,0 +1,54 @@
+{{- if .Values.grafanaDashboard.enabled }}
+{{- $cmName := include "faber.dashboardConfigMapName" . }}
+{{- $cmLabels := dict }}
+{{- if .Values.grafanaDashboard.sidecar.enabled }}
+{{- $_ := set $cmLabels .Values.grafanaDashboard.sidecar.label (toString .Values.grafanaDashboard.sidecar.labelValue) }}
+{{- end }}
+{{- range $k, $v := .Values.grafanaDashboard.labels }}
+{{- $_ := set $cmLabels $k $v }}
+{{- end }}
+{{- $cmAnnotations := dict }}
+{{- if and .Values.grafanaDashboard.sidecar.enabled .Values.grafanaDashboard.sidecar.folder }}
+{{- $_ := set $cmAnnotations .Values.grafanaDashboard.sidecar.folderAnnotation .Values.grafanaDashboard.sidecar.folder }}
+{{- end }}
+{{- range $k, $v := .Values.grafanaDashboard.annotations }}
+{{- $_ := set $cmAnnotations $k $v }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $cmName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+    {{- with $cmLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $cmAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  faber.json: |
+{{- .Files.Get "dashboards/faber.json" | trimSuffix "\n" | nindent 4 }}
+{{- if .Values.grafanaDashboard.grafanaOperator.enabled }}
+---
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDashboard
+metadata:
+  name: {{ include "faber.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+spec:
+  allowCrossNamespaceImport: {{ .Values.grafanaDashboard.grafanaOperator.allowCrossNamespaceImport }}
+  {{- with .Values.grafanaDashboard.grafanaOperator.folder }}
+  folder: {{ . | quote }}
+  {{- end }}
+  instanceSelector:
+    {{- toYaml .Values.grafanaDashboard.grafanaOperator.instanceSelector | nindent 4 }}
+  configMapRef:
+    name: {{ $cmName }}
+    key: faber.json
+{{- end }}
+{{- end }}
