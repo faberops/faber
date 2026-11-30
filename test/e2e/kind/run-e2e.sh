@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # End-to-end release verification suite for Faber running against a kind cluster.
-# Executes three sequential scenarios with zero external LLM spend:
+# Executes four sequential scenarios with zero external LLM spend:
 #   1. Zero-Git Tier 0 quickstart, namespace default ModelProfile, and RBAC pre-flight
 #   2. Multi-tenant isolation with rbac.namespaced=true and --watch-namespace
 #   3. One-command Tier 1 agent-sandbox subchart and real Forgejo pull request
+#   4. v1.4.0 Full Loop: dedicated webhook listener, $0 preCheck short-circuit,
+#      podLog + RW K8sAction HITL + postCheck rollback/demotion, Global Kill Switch,
+#      and Observe Shadow Mode Scorecard
 
 set -euo pipefail
 
@@ -79,11 +82,11 @@ dump_diagnostics() {
   kubectl get nodes -o wide || true
   kubectl get pods -A -o wide || true
   kubectl get events -A --sort-by=.lastTimestamp | tail -n 40 || true
-  kubectl get maintenancepolicies,modelprofiles,gitopsrepositories,remediationruns -A -o yaml || true
+  kubectl get maintenancepolicies,modelprofiles,actionprofiles,gitopsrepositories,remediationruns -A -o yaml || true
   kubectl get sandboxtemplates,sandboxwarmpools,sandboxclaims,sandboxes -A -o yaml 2>/dev/null || true
 
   local ns
-  for ns in faber team-b faber-e2e-infra agent-sandbox-system forgejo; do
+  for ns in faber team-b faber-e2e-infra agent-sandbox-system forgejo e2e-v140; do
     if kubectl get namespace "${ns}" >/dev/null 2>&1; then
       log "--- Pod logs in namespace ${ns} ---"
       local pod
@@ -749,6 +752,386 @@ EOF
   log "Scenario 3 PASSED"
 }
 
+run_scenario_4() {
+  log "=== Scenario 4: v1.4.0 Full Loop (Dedicated Webhook, PreCheck, PodLog/K8sAction Rollback, Kill Switch, Scorecard) ==="
+
+  # Clean up Scenario 3 policy and runs so Scenario 4 starts with a clean policy set.
+  kubectl -n faber delete maintenancepolicy e2e-manifest-fix --ignore-not-found >/dev/null
+  kubectl -n faber delete remediationrun -l faberops.dev/policy=e2e-manifest-fix --ignore-not-found >/dev/null
+
+  log "Upgrading Faber release with dedicated ingest-only webhook listener on :8082"
+  helm upgrade --install faber "${REPO_ROOT}/charts/faber" \
+    --namespace faber \
+    --create-namespace \
+    --set image.repository="${FABER_IMAGE_REPO}" \
+    --set image.tag="${FABER_IMAGE_TAG}" \
+    --set image.pullPolicy=IfNotPresent \
+    --set networkPolicy.enabled=true \
+    --set-json 'networkPolicy.llmNamespaces=["faber-e2e-infra"]' \
+    --set webhook.separatePort=true \
+    --set webhook.port=8082 \
+    --set webhook.service.port=8082 \
+    --wait --timeout 180s
+
+  create_mockllm_secret_and_profile faber default-mockllm
+
+  # Verify dedicated webhook Service and --webhook-bind-address=:8082 arg.
+  kubectl -n faber get service faber-webhooks >/dev/null
+  local deploy_json
+  deploy_json="$(kubectl -n faber get deployment faber -o json)"
+  if ! printf '%s' "${deploy_json}" | jq -e '.spec.template.spec.containers[0].args | index("--webhook-bind-address=:8082") != null' >/dev/null 2>&1; then
+    fail "Expected Deployment faber args to include --webhook-bind-address=:8082"
+  fi
+  log "Verified Deployment faber includes --webhook-bind-address=:8082 and Service faber-webhooks exists"
+
+  # Apply test namespace e2e-v140 and narrowly scoped apps/deployments Role/RoleBinding.
+  kubectl apply -f "${SCRIPT_DIR}/manifests/scenario4-rbac.yaml" >/dev/null
+
+  log "Deploying healthy and erroring test workloads in namespace e2e-v140"
+  cat <<EOF | kubectl apply -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: e2e-healthy-app
+  namespace: e2e-v140
+  labels:
+    app.kubernetes.io/name: e2e-healthy-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: e2e-healthy-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: e2e-healthy-app
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: "${MOCKLLM_IMAGE}"
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 1
+            periodSeconds: 2
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: e2e-error-app
+  namespace: e2e-v140
+  labels:
+    app.kubernetes.io/name: e2e-error-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: e2e-error-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: e2e-error-app
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: "${SANDBOX_IMAGE_REPO}:${SANDBOX_IMAGE_TAG}"
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - "while true; do echo 'ERROR connection pool exhausted: SQLSTATE 53300'; sleep 5; done"
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "exit 1"
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+EOF
+
+  kubectl -n e2e-v140 rollout status deployment/e2e-healthy-app --timeout=120s
+
+  # e2e-error-app intentionally fails readinessProbe so preCheck and postCheck stay unhealthy.
+  # Wait until its pod is Running and emitting the db-pool-exhausted log signature.
+  local wait_start now_ts err_pod err_logs
+  wait_start="$(date +%s)"
+  while true; do
+    err_pod="$(kubectl -n e2e-v140 get pods -l app.kubernetes.io/name=e2e-error-app -o json | jq -r '.items[] | select((.status.phase // "") == "Running") | .metadata.name' | head -n 1)"
+    if [ -n "${err_pod}" ]; then
+      err_logs="$(kubectl -n e2e-v140 logs "${err_pod}" --tail=20 2>/dev/null || true)"
+      if printf '%s' "${err_logs}" | grep -Fq 'SQLSTATE 53300'; then
+        log "Verified error pod e2e-v140/${err_pod} is Running and emitting db-pool-exhausted logs"
+        break
+      fi
+    fi
+    now_ts="$(date +%s)"
+    if [ $((now_ts - wait_start)) -ge 120 ]; then
+      fail "Timed out waiting for e2e-v140/e2e-error-app pod to emit SQLSTATE 53300 logs"
+    fi
+    sleep 2
+  done
+
+  kubectl apply -f "${SCRIPT_DIR}/manifests/scenario4-policies.yaml" >/dev/null
+
+  wait_for_json_condition "ActionProfile faber/e2e-v140-k8s-profile ready" 60 faber "actionprofile/e2e-v140-k8s-profile" '(.status.ready // false) == true'
+  wait_for_json_condition "ActionProfile faber/e2e-v140-observe-profile ready" 60 faber "actionprofile/e2e-v140-observe-profile" '(.status.ready // false) == true'
+  wait_for_json_condition "MaintenancePolicy faber/e2e-v140-webhook ready" 60 faber "maintenancepolicy/e2e-v140-webhook" '(.status.ready // false) == true'
+  wait_for_json_condition "MaintenancePolicy faber/e2e-v140-precheck-healthy ready" 60 faber "maintenancepolicy/e2e-v140-precheck-healthy" '(.status.ready // false) == true'
+  wait_for_json_condition "MaintenancePolicy faber/e2e-v140-shadow-observe ready" 60 faber "maintenancepolicy/e2e-v140-shadow-observe" '(.status.ready // false) == true'
+
+  # --- 4(a) Dedicated ingest-only webhook listener (:8082) ---
+  log "Scenario 4(a): Verifying dedicated ingest-only webhook listener on :8082"
+  start_port_forward faber svc/faber-webhooks 18082 8082 "http://127.0.0.1:18082/healthz"
+
+  local wh_health_code wh_api_code wh_root_code wh_post_resp wh_run_name
+  wh_health_code="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18082/healthz")"
+  if [ "${wh_health_code}" != "200" ]; then
+    fail "Expected GET :8082/healthz to return 200, got ${wh_health_code}"
+  fi
+
+  wh_api_code="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18082/api/v1/runs")"
+  if [ "${wh_api_code}" != "404" ]; then
+    fail "Expected GET :8082/api/v1/runs to return 404 (zero admin API exposure), got ${wh_api_code}"
+  fi
+
+  wh_root_code="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18082/")"
+  if [ "${wh_root_code}" != "404" ]; then
+    fail "Expected GET :8082/ to return 404 (zero UI exposure), got ${wh_root_code}"
+  fi
+
+  wh_post_resp="$(curl -fsS -X POST "http://127.0.0.1:18082/webhooks/e2e-v140-hook" \
+    -H "Content-Type: application/cloudevents+json" \
+    -d '{"specversion":"1.0","type":"dev.faberops.app.incident","source":"e2e/v140","id":"e2e-ce-001","datacontenttype":"application/json","data":{"service":"checkout","severity":"warning"}}')"
+  stop_port_forward
+
+  wh_run_name="$(printf '%s' "${wh_post_resp}" | jq -r '.runName // ""')"
+  if [ -z "${wh_run_name}" ] || ! printf '%s' "${wh_post_resp}" | jq -e '.status == "accepted"' >/dev/null 2>&1; then
+    fail "Dedicated webhook ingest did not accept CloudEvent cleanly: ${wh_post_resp}"
+  fi
+  log "Verified :8082/healthz=200, :8082/api/v1/runs=404, :8082/=404, POST :8082/webhooks/e2e-v140-hook accepted run ${wh_run_name}"
+  wait_for_run_succeeded faber "${wh_run_name}" 120
+
+  # Verify admin listener reports webhookDedicated=true and rejects /webhooks/*.
+  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/api/v1/whoami"
+  local whoami_s4 admin_wh_code
+  whoami_s4="$(curl -fsS "http://127.0.0.1:18080/api/v1/whoami")"
+  if ! printf '%s' "${whoami_s4}" | jq -e '(.webhookDedicated // false) == true' >/dev/null 2>&1; then
+    fail "Expected admin /api/v1/whoami webhookDedicated=true, got: ${whoami_s4}"
+  fi
+  admin_wh_code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:18080/webhooks/e2e-v140-hook" -H "Content-Type: application/json" -d '{}')"
+  if [ "${admin_wh_code}" != "404" ]; then
+    fail "Expected POST :8080/webhooks/e2e-v140-hook to return 404 when dedicated webhook listener is active, got ${admin_wh_code}"
+  fi
+  log "Scenario 4(a) PASSED: dedicated webhook port isolated from admin API/UI"
+
+  # --- 4(b) $0.00 preCheck healthy short-circuit ---
+  log "Scenario 4(b): Verifying \$0.00 preCheck healthy short-circuit"
+  local pc_resp pc_run_name pc_run_json
+  pc_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/policies/e2e-v140-precheck-healthy/runs" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d '{"namespace":"faber"}')"
+  pc_run_name="$(printf '%s' "${pc_resp}" | jq -r '.name // ""')"
+  if [ -z "${pc_run_name}" ]; then
+    fail "Scenario 4(b) trigger did not return a RemediationRun name: ${pc_resp}"
+  fi
+
+  wait_for_run_succeeded faber "${pc_run_name}" 120
+  pc_run_json="$(kubectl -n faber get remediationrun "${pc_run_name}" -o json)"
+  if ! printf '%s' "${pc_run_json}" | jq -e '
+    (.status.preCheckResult.passed // false) == true and
+    (.status.preCheckResult.shortCircuited // false) == true and
+    (.status.steps // 0) == 0 and
+    (.status.usage.costUsd // "") == "0"
+  ' >/dev/null 2>&1; then
+    printf '%s\n' "${pc_run_json}" | jq '.status'
+    fail "Scenario 4(b) preCheck healthy short-circuit assertions failed"
+  fi
+  log "Scenario 4(b) PASSED: preCheck short-circuited faber/${pc_run_name} with 0 steps and \$0.00 cost"
+
+  # --- 4(c) podLog trigger -> failing preCheck -> K8sAction HITL -> approve -> postCheck rollback + demotion ---
+  log "Scenario 4(c): Verifying podLog trigger, HITL approval, K8sAction rollout-restart, postCheck rollback and AITL->HITL demotion"
+  kubectl apply -f "${SCRIPT_DIR}/manifests/scenario4-podlog-policy.yaml" >/dev/null
+  wait_for_json_condition "MaintenancePolicy faber/e2e-v140-k8s-action-rollback ready" 60 faber "maintenancepolicy/e2e-v140-k8s-action-rollback" '(.status.ready // false) == true'
+
+  local podlog_run_name="" podlog_run_json="" podlog_run_id=""
+  wait_start="$(date +%s)"
+  while true; do
+    podlog_run_name="$(kubectl -n faber get remediationruns -l faberops.dev/policy=e2e-v140-k8s-action-rollback,faberops.dev/trigger-source=pod_log -o json | jq -r '.items[0].metadata.name // ""')"
+    if [ -n "${podlog_run_name}" ]; then
+      podlog_run_json="$(kubectl -n faber get remediationrun "${podlog_run_name}" -o json 2>/dev/null || true)"
+      if [ -n "${podlog_run_json}" ] && printf '%s' "${podlog_run_json}" | jq -e '(.status.phase // "") == "WaitingApproval"' >/dev/null 2>&1; then
+        log "Verified podLog-triggered RemediationRun faber/${podlog_run_name} paused in WaitingApproval"
+        break
+      fi
+    fi
+    now_ts="$(date +%s)"
+    if [ $((now_ts - wait_start)) -ge 120 ]; then
+      kubectl -n faber get remediationruns -l faberops.dev/policy=e2e-v140-k8s-action-rollback -o yaml || true
+      fail "Timed out waiting for podLog-triggered RemediationRun to reach WaitingApproval"
+    fi
+    sleep 3
+  done
+
+  if ! printf '%s' "${podlog_run_json}" | jq -e '
+    (.status.preCheckResult.passed // false) == false and
+    (.status.preCheckResult.shortCircuited // false) == false and
+    (.status.approval.state // "") == "Pending"
+  ' >/dev/null 2>&1; then
+    printf '%s\n' "${podlog_run_json}" | jq '.status'
+    fail "Scenario 4(c) paused run missing expected failing preCheck or Pending approval state"
+  fi
+
+  podlog_run_id="$(printf '%s' "${podlog_run_json}" | jq -r '.status.transcriptRef // ""')"
+  if [ -z "${podlog_run_id}" ]; then
+    fail "Scenario 4(c) WaitingApproval run missing status.transcriptRef run ID"
+  fi
+
+  local approve_resp
+  approve_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/runs/${podlog_run_id}/approve" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d '{"actor":"e2e-cli","comment":"approve rollout-restart for postCheck rollback verification"}')"
+  if ! printf '%s' "${approve_resp}" | jq -e '.decision == "approved"' >/dev/null 2>&1; then
+    fail "Scenario 4(c) approve endpoint returned unexpected payload: ${approve_resp}"
+  fi
+  log "Approved RemediationRun faber/${podlog_run_name} (runId=${podlog_run_id}) with X-Faber-Origin: cli"
+
+  wait_for_json_condition \
+    "RemediationRun faber/${podlog_run_name} fails postCheck, rolls back, and demotes AITL to HITL" \
+    90 faber "remediationrun/${podlog_run_name}" \
+    '(.status.phase // "") == "Failed" and (.status.approval.state // "") == "Approved" and (.status.postCheckResult.passed // false) == false and (.status.postCheckResult.rolledBack // false) == true and (.status.postCheckResult.demoted // false) == true'
+
+  wait_for_json_condition \
+    "ActionProfile faber/e2e-v140-k8s-profile records demotedAt and trustStreak=0" \
+    60 faber "actionprofile/e2e-v140-k8s-profile" \
+    '(.status.demotedAt // "") != "" and (.status.trustStreak // 0) == 0'
+
+  local error_deploy_json
+  error_deploy_json="$(kubectl -n e2e-v140 get deployment e2e-error-app -o json)"
+  if ! printf '%s' "${error_deploy_json}" | jq -e '(.spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"] // "") == ""' >/dev/null 2>&1; then
+    printf '%s\n' "${error_deploy_json}" | jq '.spec.template.metadata.annotations'
+    fail "Expected rollout-restart annotation to be rolled back on e2e-v140/e2e-error-app"
+  fi
+  log "Scenario 4(c) PASSED: podLog -> failing preCheck -> HITL approve -> rollout-restart -> postCheck rollback and AITL->HITL demotion"
+
+  # --- 4(d) Global Kill Switch ---
+  log "Scenario 4(d): Verifying Global Kill Switch pause and resume"
+  local pause_resp paused_trigger_resp paused_run_name resume_resp
+  pause_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/system/pause" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d '{"paused":true,"reason":"e2e-v140-kill-switch"}')"
+  if ! printf '%s' "${pause_resp}" | jq -e '(.paused // false) == true' >/dev/null 2>&1; then
+    fail "Expected POST /api/v1/system/pause to set paused=true, got: ${pause_resp}"
+  fi
+
+  paused_trigger_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/policies/e2e-v140-webhook/runs" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d '{"namespace":"faber"}')"
+  paused_run_name="$(printf '%s' "${paused_trigger_resp}" | jq -r '.name // ""')"
+  if [ -z "${paused_run_name}" ]; then
+    fail "Scenario 4(d) trigger while paused did not return a RemediationRun name: ${paused_trigger_resp}"
+  fi
+
+  wait_for_json_condition \
+    "RemediationRun faber/${paused_run_name} is Skipped with Reason=SystemPaused" \
+    60 faber "remediationrun/${paused_run_name}" \
+    '(.status.phase // "") == "Skipped" and ([.status.conditions[]? | select(.type == "Ready" and .reason == "SystemPaused")] | length > 0)'
+
+  resume_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/system/pause" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d '{"paused":false,"reason":"e2e-v140-resumed"}')"
+  if ! printf '%s' "${resume_resp}" | jq -e '(.paused // false) == false' >/dev/null 2>&1; then
+    fail "Expected POST /api/v1/system/pause resume to set paused=false, got: ${resume_resp}"
+  fi
+  log "Scenario 4(d) PASSED: Global Kill Switch skipped run with SystemPaused and resumed cleanly"
+
+  # --- 4(e) Shadow Mode Scorecard (Observe trustMode) ---
+  log "Scenario 4(e): Verifying Observe trustMode shadowPlan and GET /api/v1/scorecard?days=7"
+  local obs_trigger_resp obs_run_name obs_run_json healthy_deploy_json scorecard_json
+  obs_trigger_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/policies/e2e-v140-shadow-observe/runs" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d '{"namespace":"faber"}')"
+  obs_run_name="$(printf '%s' "${obs_trigger_resp}" | jq -r '.name // ""')"
+  if [ -z "${obs_run_name}" ]; then
+    fail "Scenario 4(e) trigger did not return a RemediationRun name: ${obs_trigger_resp}"
+  fi
+
+  wait_for_run_succeeded faber "${obs_run_name}" 120
+  obs_run_json="$(kubectl -n faber get remediationrun "${obs_run_name}" -o json)"
+  if ! printf '%s' "${obs_run_json}" | jq -e '
+    (.status.trustVerdict.effectiveMode // "") == "Observe" and
+    ((.status.shadowPlan.wouldExecute // []) | index("k8s_action")) != null and
+    ((.status.shadowPlan.targets // []) | length) >= 1 and
+    ([.status.actionResults[]? | select(.status == "shadow")] | length) >= 1
+  ' >/dev/null 2>&1; then
+    printf '%s\n' "${obs_run_json}" | jq '.status'
+    fail "Scenario 4(e) Observe run missing expected trustVerdict, shadowPlan, or shadow actionResult"
+  fi
+
+  healthy_deploy_json="$(kubectl -n e2e-v140 get deployment e2e-healthy-app -o json)"
+  if ! printf '%s' "${healthy_deploy_json}" | jq -e '(.spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"] // "") == ""' >/dev/null 2>&1; then
+    fail "Scenario 4(e) Observe mode unexpectedly mutated e2e-v140/e2e-healthy-app"
+  fi
+
+  scorecard_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/scorecard?days=7")"
+  stop_port_forward
+
+  if ! printf '%s' "${scorecard_json}" | jq -e '
+    (.windowDays // 0) == 7 and
+    (.shadowRuns // 0) >= 1 and
+    (.proposedActions // 0) >= 1 and
+    ([.byPolicy[]? | select(.policyName == "e2e-v140-shadow-observe" and .namespace == "faber" and (.runs // 0) >= 1 and (.proposedActions // 0) >= 1)] | length) == 1
+  ' >/dev/null 2>&1; then
+    log "Observed scorecard payload: ${scorecard_json}"
+    fail "Scenario 4(e) GET /api/v1/scorecard?days=7 missing expected shadow run metrics"
+  fi
+  log "Scenario 4(e) PASSED: Observe trustMode recorded shadowPlan with zero mutations and appeared in /api/v1/scorecard?days=7"
+
+  log "Scenario 4 PASSED"
+}
+
 main() {
   require_cmd kubectl
   require_cmd helm
@@ -760,8 +1143,9 @@ main() {
   run_scenario_1
   run_scenario_2
   run_scenario_3
+  run_scenario_4
 
-  log "All 3 v1.3.1 kind release E2E scenarios PASSED"
+  log "All 4 v1.4.0 kind release E2E scenarios PASSED"
 }
 
 main "$@"

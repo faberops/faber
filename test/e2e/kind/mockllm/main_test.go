@@ -1,17 +1,28 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	sigsyaml "sigs.k8s.io/yaml"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/schema"
+	"github.com/faberops/faber/internal/gitops/action"
+	"github.com/faberops/faber/internal/gitops/precheck"
 	"github.com/faberops/faber/internal/gitops/presets"
+	"github.com/faberops/faber/internal/gitops/trigger"
 )
 
 func TestHealthz(t *testing.T) {
@@ -307,5 +318,208 @@ func TestDefaultTier0Fallback(t *testing.T) {
 	}
 	if err := validator.Validate([]byte(resp.Content)); err != nil {
 		t.Fatalf("default tier0 output failed schema validation: %v\npayload=%s", err, resp.Content)
+	}
+}
+
+func TestScenario4ManifestsAndMockLLMFlows(t *testing.T) {
+	t.Parallel()
+
+	manifestDir := filepath.Join("..", "manifests")
+	files, err := filepath.Glob(filepath.Join(manifestDir, "*.yaml"))
+	if err != nil {
+		t.Fatalf("glob manifests: %v", err)
+	}
+	if len(files) < 3 {
+		t.Fatalf("expected at least 3 Scenario 4 manifest files in %s, got %d", manifestDir, len(files))
+	}
+
+	pcEval, err := precheck.NewEvaluator(precheck.EvaluatorConfig{})
+	if err != nil {
+		t.Fatalf("NewEvaluator: %v", err)
+	}
+	celEval, err := trigger.NewCELEvaluator()
+	if err != nil {
+		t.Fatalf("NewCELEvaluator: %v", err)
+	}
+
+	policies := make(map[string]*faberv1alpha1.MaintenancePolicy)
+	profiles := make(map[string]*faberv1alpha1.ActionProfile)
+	var sawRole, sawRoleBinding, sawNamespace bool
+
+	for _, file := range files {
+		raw, readErr := os.ReadFile(file)
+		if readErr != nil {
+			t.Fatalf("read %s: %v", file, readErr)
+		}
+		docs := bytes.Split(raw, []byte("\n---"))
+		for idx, doc := range docs {
+			trimmed := bytes.TrimSpace(doc)
+			if len(trimmed) == 0 {
+				continue
+			}
+			var meta struct {
+				Kind string `json:"kind"`
+			}
+			if uErr := sigsyaml.Unmarshal(trimmed, &meta); uErr != nil {
+				t.Fatalf("%s doc[%d] decode kind: %v", file, idx, uErr)
+			}
+			switch meta.Kind {
+			case "Namespace":
+				var ns corev1.Namespace
+				if uErr := sigsyaml.UnmarshalStrict(trimmed, &ns); uErr != nil {
+					t.Fatalf("%s doc[%d] unmarshal Namespace: %v", file, idx, uErr)
+				}
+				sawNamespace = true
+			case "Role":
+				var role rbacv1.Role
+				if uErr := sigsyaml.UnmarshalStrict(trimmed, &role); uErr != nil {
+					t.Fatalf("%s doc[%d] unmarshal Role: %v", file, idx, uErr)
+				}
+				if role.Namespace != "e2e-v140" || len(role.Rules) != 1 {
+					t.Fatalf("expected narrow Role in e2e-v140 with 1 rule, got ns=%q rules=%+v", role.Namespace, role.Rules)
+				}
+				rule := role.Rules[0]
+				if !slices.Equal(rule.APIGroups, []string{"apps"}) || !slices.Equal(rule.Resources, []string{"deployments"}) {
+					t.Fatalf("expected narrow apps/deployments RBAC rule, got %+v", rule)
+				}
+				sawRole = true
+			case "RoleBinding":
+				var rb rbacv1.RoleBinding
+				if uErr := sigsyaml.UnmarshalStrict(trimmed, &rb); uErr != nil {
+					t.Fatalf("%s doc[%d] unmarshal RoleBinding: %v", file, idx, uErr)
+				}
+				sawRoleBinding = true
+			case "ActionProfile":
+				var ap faberv1alpha1.ActionProfile
+				if uErr := sigsyaml.UnmarshalStrict(trimmed, &ap); uErr != nil {
+					t.Fatalf("%s doc[%d] unmarshal ActionProfile: %v", file, idx, uErr)
+				}
+				if valErr := faberv1alpha1.ValidateK8sActionConfig(ap.Spec.K8sAction, ap.Spec.TrustMode); valErr != nil {
+					t.Fatalf("ActionProfile %s invalid k8sAction: %v", ap.Name, valErr)
+				}
+				profiles[ap.Name] = &ap
+			case "MaintenancePolicy":
+				var pol faberv1alpha1.MaintenancePolicy
+				if uErr := sigsyaml.UnmarshalStrict(trimmed, &pol); uErr != nil {
+					t.Fatalf("%s doc[%d] unmarshal MaintenancePolicy: %v", file, idx, uErr)
+				}
+				if len(pol.Spec.PreChecks) > 0 {
+					if valErr := pcEval.ValidatePreChecks(pol.Spec.PreChecks); valErr != nil {
+						t.Fatalf("policy %s invalid preChecks: %v", pol.Name, valErr)
+					}
+				}
+				for _, trig := range pol.Spec.Triggers {
+					if trig.PodLog != nil {
+						if _, patErr := trigger.CompileSignaturePatterns(trig.PodLog.SignaturePack, trig.PodLog.Patterns); patErr != nil {
+							t.Fatalf("policy %s invalid podLog signaturePack: %v", pol.Name, patErr)
+						}
+					}
+				}
+				if pol.Spec.OutputSchema != nil {
+					if _, scErr := schema.Compile(pol.Spec.OutputSchema.Raw); scErr != nil {
+						t.Fatalf("policy %s invalid outputSchema: %v", pol.Name, scErr)
+					}
+				}
+				for _, r := range pol.Spec.Routes {
+					if _, celErr := celEval.EvalRouteWhen(r.When, map[string]any{"action": "k8s_action"}); celErr != nil {
+						t.Fatalf("policy %s route %s invalid CEL: %v", pol.Name, r.Name, celErr)
+					}
+				}
+				policies[pol.Name] = &pol
+			default:
+				t.Fatalf("%s doc[%d] unexpected kind %q", file, idx, meta.Kind)
+			}
+		}
+	}
+
+	if !sawNamespace || !sawRole || !sawRoleBinding {
+		t.Fatalf("missing RBAC manifests: ns=%t role=%t rb=%t", sawNamespace, sawRole, sawRoleBinding)
+	}
+
+	srv := httptest.NewServer(NewHandler(nil))
+	defer srv.Close()
+	client := llm.NewOpenAIClient(llm.ClientConfig{BaseURL: srv.URL, APIKey: "test-key"})
+
+	// Validate Scenario 4(c) K8sAction rollback response against manifest schema and ActionProfile.
+	rollbackPol := policies["e2e-v140-k8s-action-rollback"]
+	rollbackAP := profiles["e2e-v140-k8s-profile"]
+	if rollbackPol == nil || rollbackAP == nil {
+		t.Fatalf("missing Scenario 4(c) manifests: pol=%v ap=%v", rollbackPol, rollbackAP)
+	}
+	rbValidator, err := schema.Compile(rollbackPol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("compile rollback outputSchema: %v", err)
+	}
+	rbRF, err := schema.BuildResponseFormat("s4_rollback", rollbackPol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("BuildResponseFormat rollback: %v", err)
+	}
+	rbResp, err := client.Generate(context.Background(), llm.Request{
+		Model:          "mock-primary",
+		SystemPrompt:   rollbackPol.Spec.SystemPrompt,
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"triggerSource":"pod_log","name":"e2e-error-app"}`}},
+		ResponseFormat: rbRF,
+	})
+	if err != nil {
+		t.Fatalf("Scenario 4(c) Generate: %v", err)
+	}
+	if rbResp.Usage.CostUSD != 0 {
+		t.Fatalf("Scenario 4(c) cost = %v, want 0", rbResp.Usage.CostUSD)
+	}
+	if err := rbValidator.Validate([]byte(rbResp.Content)); err != nil {
+		t.Fatalf("Scenario 4(c) response failed schema validation: %v\npayload=%s", err, rbResp.Content)
+	}
+	var rbOut struct {
+		Action    string                  `json:"action"`
+		K8sAction action.K8sActionRequest `json:"k8sAction"`
+	}
+	if err := json.Unmarshal([]byte(rbResp.Content), &rbOut); err != nil {
+		t.Fatalf("decode Scenario 4(c) response: %v", err)
+	}
+	if rbOut.Action != "k8s_action" {
+		t.Fatalf("Scenario 4(c) action = %q, want k8s_action", rbOut.Action)
+	}
+	if err := action.ValidateK8sActionRequest(rollbackAP.Spec.K8sAction, rbOut.K8sAction); err != nil {
+		t.Fatalf("Scenario 4(c) k8sAction rejected by ActionProfile: %v", err)
+	}
+
+	// Validate Scenario 4(e) Shadow Observe response against manifest schema and ActionProfile.
+	obsPol := policies["e2e-v140-shadow-observe"]
+	obsAP := profiles["e2e-v140-observe-profile"]
+	if obsPol == nil || obsAP == nil {
+		t.Fatalf("missing Scenario 4(e) manifests: pol=%v ap=%v", obsPol, obsAP)
+	}
+	obsValidator, err := schema.Compile(obsPol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("compile observe outputSchema: %v", err)
+	}
+	obsRF, err := schema.BuildResponseFormat("s4_observe", obsPol.Spec.OutputSchema.Raw)
+	if err != nil {
+		t.Fatalf("BuildResponseFormat observe: %v", err)
+	}
+	obsResp, err := client.Generate(context.Background(), llm.Request{
+		Model:          "mock-primary",
+		SystemPrompt:   obsPol.Spec.SystemPrompt,
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"triggerSource":"manual"}`}},
+		ResponseFormat: obsRF,
+	})
+	if err != nil {
+		t.Fatalf("Scenario 4(e) Generate: %v", err)
+	}
+	if obsResp.Usage.CostUSD != 0 {
+		t.Fatalf("Scenario 4(e) cost = %v, want 0", obsResp.Usage.CostUSD)
+	}
+	if err := obsValidator.Validate([]byte(obsResp.Content)); err != nil {
+		t.Fatalf("Scenario 4(e) response failed schema validation: %v\npayload=%s", err, obsResp.Content)
+	}
+	var obsOut struct {
+		Action    string                  `json:"action"`
+		K8sAction action.K8sActionRequest `json:"k8sAction"`
+	}
+	if err := json.Unmarshal([]byte(obsResp.Content), &obsOut); err != nil {
+		t.Fatalf("decode Scenario 4(e) response: %v", err)
+	}
+	if err := action.ValidateK8sActionRequest(obsAP.Spec.K8sAction, obsOut.K8sAction); err != nil {
+		t.Fatalf("Scenario 4(e) k8sAction rejected by ActionProfile: %v", err)
 	}
 }

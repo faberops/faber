@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,9 +40,18 @@ func (f *staticLogFetcher) GetPodLogs(_ context.Context, namespace, podName stri
 	return "", fmt.Errorf("mock k8s: logs not found for %s/%s", namespace, podName)
 }
 
+type allowAllEvalRBACChecker struct{}
+
+func (allowAllEvalRBACChecker) Check(context.Context, string, string, string, string) (bool, error) {
+	return true, nil
+}
+
 type mockK8sEnv struct {
 	toolkit   *k8stool.Toolkit
 	k8sReader client.Reader
+	k8sClient client.Client
+	dynClient dynamic.Interface
+	clientset kubernetes.Interface
 }
 
 func buildMockK8sEnv(scopes []faberv1alpha1.K8sToolScope, spec *MockK8sSpec) (*mockK8sEnv, error) {
@@ -106,12 +118,55 @@ func buildMockK8sEnv(scopes []faberv1alpha1.K8sToolScope, spec *MockK8sSpec) (*m
 				if err := json.Unmarshal(rawJSON, &cm); err != nil {
 					return nil, fmt.Errorf("eval: decode mock ConfigMap object[%d]: %w", idx, err)
 				}
+				coreObjects = append(coreObjects, &cm)
 				ctrlObjects = append(ctrlObjects, &cm)
+			}
+			if gvk.Group == "" && gvk.Version == "v1" && gvk.Kind == "Pod" {
+				var pod corev1.Pod
+				if err := json.Unmarshal(rawJSON, &pod); err != nil {
+					return nil, fmt.Errorf("eval: decode mock Pod object[%d]: %w", idx, err)
+				}
+				coreObjects = append(coreObjects, &pod)
+			}
+			if gvk.Group == "" && gvk.Version == "v1" && gvk.Kind == "Service" {
+				var svc corev1.Service
+				if err := json.Unmarshal(rawJSON, &svc); err != nil {
+					return nil, fmt.Errorf("eval: decode mock Service object[%d]: %w", idx, err)
+				}
+				coreObjects = append(coreObjects, &svc)
+			}
+			if gvk.Group == "" && gvk.Version == "v1" && gvk.Kind == "Node" {
+				var node corev1.Node
+				if err := json.Unmarshal(rawJSON, &node); err != nil {
+					return nil, fmt.Errorf("eval: decode mock Node object[%d]: %w", idx, err)
+				}
+				coreObjects = append(coreObjects, &node)
+			}
+			if gvk.Group == "apps" && gvk.Version == "v1" && gvk.Kind == "Deployment" {
+				var dep appsv1.Deployment
+				if err := json.Unmarshal(rawJSON, &dep); err != nil {
+					return nil, fmt.Errorf("eval: decode mock Deployment object[%d]: %w", idx, err)
+				}
+				coreObjects = append(coreObjects, &dep)
+			}
+			if gvk.Group == "apps" && gvk.Version == "v1" && gvk.Kind == "StatefulSet" {
+				var sts appsv1.StatefulSet
+				if err := json.Unmarshal(rawJSON, &sts); err != nil {
+					return nil, fmt.Errorf("eval: decode mock StatefulSet object[%d]: %w", idx, err)
+				}
+				coreObjects = append(coreObjects, &sts)
+			}
+			if gvk.Group == "apps" && gvk.Version == "v1" && gvk.Kind == "DaemonSet" {
+				var ds appsv1.DaemonSet
+				if err := json.Unmarshal(rawJSON, &ds); err != nil {
+					return nil, fmt.Errorf("eval: decode mock DaemonSet object[%d]: %w", idx, err)
+				}
+				coreObjects = append(coreObjects, &ds)
 			}
 		}
 	}
 
-	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(dynScheme, gvrToListKind, dynObjects...)
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), gvrToListKind, dynObjects...)
 	clientset := k8sfake.NewClientset(coreObjects...)
 	ctrlClient := ctrlfake.NewClientBuilder().WithScheme(dynScheme).WithObjects(ctrlObjects...).Build()
 
@@ -141,6 +196,9 @@ func buildMockK8sEnv(scopes []faberv1alpha1.K8sToolScope, spec *MockK8sSpec) (*m
 	return &mockK8sEnv{
 		toolkit:   tk,
 		k8sReader: ctrlClient,
+		k8sClient: ctrlClient,
+		dynClient: dynClient,
+		clientset: clientset,
 	}, nil
 }
 

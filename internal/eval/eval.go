@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -20,9 +22,11 @@ import (
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/runner"
 	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/gitops/action"
 	gitopscontext "github.com/faberops/faber/internal/gitops/context"
 	"github.com/faberops/faber/internal/gitops/controller"
 	gitopspolicy "github.com/faberops/faber/internal/gitops/policy"
+	"github.com/faberops/faber/internal/gitops/precheck"
 	"github.com/faberops/faber/internal/gitops/trigger"
 )
 
@@ -85,12 +89,22 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	if err != nil {
 		return nil, err
 	}
+	if len(c.PreChecks) > 0 {
+		pol.Spec.PreChecks = append([]faberv1alpha1.PreCheckSpec(nil), c.PreChecks...)
+	}
+	if c.CodeMode != nil {
+		pol.Spec.Tools.CodeMode = c.CodeMode.DeepCopy()
+	}
 	repo, err := resolveCaseRepository(c, opts)
 	if err != nil {
 		return nil, err
 	}
 
 	resolvedModel, resolvedLimits, resolvedTools, err := resolveCaseProfiles(c, opts, repo, pol)
+	if err != nil {
+		return nil, err
+	}
+	actionProfiles, err := resolveCaseActionProfiles(c, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +149,68 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		return nil, err
 	}
 
+	liveMode := strings.TrimSpace(opts.LiveEndpoint) != ""
+	model := strings.TrimSpace(opts.Model)
+	if model == "" {
+		model = resolvedModel.Primary
+	}
+	if model == "" && !liveMode && (len(c.ScriptedTurns) > 0 || len(pol.Spec.PreChecks) > 0) {
+		model = "scripted-eval"
+	}
+
+	// Evaluate deterministic $0.00 preChecks before waking the LLM loop.
+	var (
+		preCheckPassed  *bool
+		preCheckSummary string
+		preCheckSuffix  string
+	)
+	if len(pol.Spec.PreChecks) > 0 {
+		pcEval, pcInitErr := precheck.NewEvaluator(precheck.EvaluatorConfig{
+			K8sClient:     k8sEnv.k8sClient,
+			APIReader:     k8sEnv.k8sReader,
+			DynamicClient: k8sEnv.dynClient,
+			Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if pcInitErr != nil {
+			return nil, fmt.Errorf("eval: init preCheck evaluator: %w", pcInitErr)
+		}
+		pcRes, pcErr := pcEval.EvaluatePolicy(ctx, pol)
+		if pcErr != nil {
+			return nil, fmt.Errorf("eval: evaluate preChecks: %w", pcErr)
+		}
+		passed := pcRes.Passed
+		preCheckPassed = &passed
+		preCheckSummary = pcRes.Summary
+		if pcRes.Passed {
+			outBytes, marshalErr := json.Marshal(map[string]any{
+				"action":         "noop",
+				"preCheckPassed": true,
+				"summary":        pcRes.Summary,
+			})
+			if marshalErr != nil {
+				outBytes = []byte(`{"action":"noop","preCheckPassed":true}`)
+			}
+			rep := &CaseReport{
+				Name:                   c.Name,
+				Description:            c.Description,
+				PolicyName:             pol.Name,
+				Model:                  model,
+				LiveMode:               liveMode,
+				Phase:                  faberv1alpha1.RunPhaseSucceeded,
+				Action:                 "noop",
+				Steps:                  0,
+				CostUSD:                0,
+				PreCheckPassed:         preCheckPassed,
+				PreCheckShortCircuited: true,
+				Output:                 outBytes,
+				DurationMs:             nowFn().Sub(start).Milliseconds(),
+			}
+			evaluateAssertions(c.Assertions, rep, nil)
+			return rep, nil
+		}
+		preCheckSuffix = formatEvalPreCheckEvidence(pcRes)
+	}
+
 	assembler := &gitopscontext.Assembler{
 		K8sReader: k8sEnv.k8sReader,
 	}
@@ -145,6 +221,9 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	})
 	if err != nil {
 		return nil, fmt.Errorf("eval: assemble context: %w", err)
+	}
+	if preCheckSuffix != "" {
+		assembled.UserMessage += preCheckSuffix
 	}
 
 	var tools []runner.Tool
@@ -165,15 +244,10 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 
 	llmClient, liveMode, err := resolveLLMClient(c, resolvedModel, opts)
 	if err != nil {
+		if preCheckSummary != "" {
+			return nil, fmt.Errorf("%w (preCheck did not short-circuit: %s)", err, preCheckSummary)
+		}
 		return nil, err
-	}
-
-	model := strings.TrimSpace(opts.Model)
-	if model == "" {
-		model = resolvedModel.Primary
-	}
-	if model == "" && !liveMode && len(c.ScriptedTurns) > 0 {
-		model = "scripted-eval"
 	}
 	if model == "" {
 		return nil, errors.New("eval: model is required on policy or --model flag")
@@ -190,11 +264,47 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	var (
 		capturedDiff       *sandbox.DiffResult
 		capturedValidation *sandbox.ValidationResult
+		codeModeMu         sync.Mutex
+		codeModeUsed       bool
+		codeModeNested     int
+		codeModeTools      []string
 	)
 
+	eventSink := runner.EventSinkFunc(func(_ context.Context, ev runner.Event) {
+		codeModeMu.Lock()
+		defer codeModeMu.Unlock()
+		if ev.Type == "run.started" {
+			if cm, ok := ev.Payload["codeMode"].(bool); ok && cm {
+				codeModeUsed = true
+			}
+		}
+		if ev.Type == "run.step" && ev.Payload["name"] == runner.ToolNameRunScript {
+			codeModeUsed = true
+			if metaMap, ok := ev.Payload["metadata"].(map[string]any); ok {
+				switch n := metaMap["nestedToolCalls"].(type) {
+				case int:
+					codeModeNested += n
+				case float64:
+					codeModeNested += int(n)
+				}
+				switch inv := metaMap["toolsInvoked"].(type) {
+				case []string:
+					codeModeTools = append(codeModeTools, inv...)
+				case []any:
+					for _, item := range inv {
+						if s, ok := item.(string); ok {
+							codeModeTools = append(codeModeTools, s)
+						}
+					}
+				}
+			}
+		}
+	})
+
 	engRunner := &runner.Runner{
-		LLM:    llmClient,
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		LLM:       llmClient,
+		EventSink: eventSink,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 
 	runRes, runErr := engRunner.Run(ctx, runner.RunRequest{
@@ -212,6 +322,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		InputSchema:     inputSchema,
 		OutputSchema:    outputSchema,
 		Limits:          limitsFromPolicy(resolvedLimits),
+		CodeMode:        evalCodeModeConfig(pol.Spec.Tools.CodeMode),
 		Tools:           tools,
 		Sandbox:         sandboxProvider,
 		BeforeSandboxClose: func(sbCtx context.Context, session runner.SandboxSession, _ *runner.RunResult) error {
@@ -235,13 +346,23 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		},
 	})
 
+	codeModeMu.Lock()
+	capturedCMUsed := codeModeUsed
+	capturedCMNested := codeModeNested
+	capturedCMTools := append([]string(nil), codeModeTools...)
+	codeModeMu.Unlock()
+
 	rep := &CaseReport{
-		Name:        c.Name,
-		Description: c.Description,
-		PolicyName:  pol.Name,
-		Model:       model,
-		LiveMode:    liveMode,
-		Phase:       faberv1alpha1.RunPhaseSucceeded,
+		Name:                c.Name,
+		Description:         c.Description,
+		PolicyName:          pol.Name,
+		Model:               model,
+		LiveMode:            liveMode,
+		Phase:               faberv1alpha1.RunPhaseSucceeded,
+		PreCheckPassed:      preCheckPassed,
+		CodeModeUsed:        capturedCMUsed,
+		CodeModeNestedCalls: capturedCMNested,
+		CodeModeNestedTools: capturedCMTools,
 	}
 
 	if runRes != nil {
@@ -295,6 +416,13 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 				rep.Error = diffEval.Err().Error()
 			}
 		}
+
+		if rep.Phase != faberv1alpha1.RunPhaseFailed && len(actionProfiles) > 0 && len(matchedRules) > 0 {
+			if actErr := executeEvalActionRoutes(ctx, pol, actionProfiles, matchedRules, rep, k8sEnv, c.ActionSimulation, nowFn); actErr != nil {
+				rep.Phase = faberv1alpha1.RunPhaseFailed
+				rep.Error = actErr.Error()
+			}
+		}
 	}
 
 	rep.DurationMs = nowFn().Sub(start).Milliseconds()
@@ -306,11 +434,239 @@ func resolveCasePolicy(c Case, opts RunOptions) (*faberv1alpha1.MaintenancePolic
 	if opts.Policy != nil {
 		return opts.Policy.DeepCopy(), nil
 	}
+	if c.Policy != nil {
+		pol := c.Policy.DeepCopy()
+		if strings.TrimSpace(pol.Name) == "" {
+			pol.Name = c.Name
+		}
+		return pol, nil
+	}
 	if strings.TrimSpace(c.PolicyPath) == "" {
-		return nil, fmt.Errorf("eval: case %q has no policyPath and no --policy override was provided", c.Name)
+		return nil, fmt.Errorf("eval: case %q has no policyPath, inline policy, or --policy override", c.Name)
 	}
 	resolved := ResolveRelativePath(c.SourceFile, c.PolicyPath)
 	return LoadPolicy(resolved)
+}
+
+func resolveCaseActionProfiles(c Case, opts RunOptions) ([]*faberv1alpha1.ActionProfile, error) {
+	var out []*faberv1alpha1.ActionProfile
+	for _, ap := range opts.ActionProfiles {
+		if ap != nil {
+			out = append(out, ap.DeepCopy())
+		}
+	}
+	if strings.TrimSpace(c.ActionProfilePath) != "" {
+		resolved := ResolveRelativePath(c.SourceFile, c.ActionProfilePath)
+		ap, err := LoadActionProfile(resolved)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ap)
+	}
+	if c.ActionProfile != nil {
+		out = append(out, &faberv1alpha1.ActionProfile{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "inline-action-profile",
+			},
+			Spec: *c.ActionProfile.DeepCopy(),
+		})
+	}
+	return out, nil
+}
+
+func evalCodeModeConfig(cfg *faberv1alpha1.CodeModeToolConfig) *runner.CodeModeConfig {
+	if cfg == nil || !cfg.Enabled {
+		return nil
+	}
+	out := runner.DefaultCodeModeConfig()
+	out.Enabled = true
+	if cfg.HideWrappedTools != nil {
+		out.HideWrappedTools = *cfg.HideWrappedTools
+	}
+	if cfg.MaxSteps > 0 {
+		out.MaxSteps = uint64(cfg.MaxSteps)
+	}
+	if cfg.Timeout != nil && cfg.Timeout.Duration > 0 {
+		out.Timeout = cfg.Timeout.Duration
+	}
+	if cfg.MaxToolCalls > 0 {
+		out.MaxToolCalls = int(cfg.MaxToolCalls)
+	}
+	if cfg.MaxOutputBytes > 0 {
+		out.MaxOutputBytes = int(cfg.MaxOutputBytes)
+	}
+	if cfg.MaxBatchConcurrency > 0 {
+		out.MaxBatchConcurrency = int(cfg.MaxBatchConcurrency)
+	}
+	return &out
+}
+
+func formatEvalPreCheckEvidence(res precheck.Result) string {
+	raw, err := json.Marshal(map[string]any{
+		"summary":  res.Summary,
+		"evidence": res.Evidence,
+	})
+	if err != nil {
+		return ""
+	}
+	return "\n\nDeterministic pre-check anomaly evidence (cost $0.00):\n```json\n" + string(raw) + "\n```"
+}
+
+func executeEvalActionRoutes(
+	ctx context.Context,
+	pol *faberv1alpha1.MaintenancePolicy,
+	profiles []*faberv1alpha1.ActionProfile,
+	matchedRules []faberv1alpha1.RouteRule,
+	rep *CaseReport,
+	k8sEnv *mockK8sEnv,
+	sim *ActionSimulationSpec,
+	nowFn func() time.Time,
+) error {
+	var outputMap map[string]any
+	if len(rep.Output) > 0 {
+		if err := json.Unmarshal(rep.Output, &outputMap); err != nil {
+			return fmt.Errorf("eval: decode run output for action routing: %w", err)
+		}
+	}
+	if outputMap == nil {
+		outputMap = map[string]any{}
+	}
+
+	k8sExec, err := action.NewK8sActionExecutor(action.K8sActionExecutorConfig{
+		Clientset:   k8sEnv.clientset,
+		RBACChecker: allowAllEvalRBACChecker{},
+		Now:         nowFn,
+	})
+	if err != nil {
+		return fmt.Errorf("eval: init k8s action executor: %w", err)
+	}
+
+	pollInterval := 10 * time.Millisecond
+	if sim != nil && sim.PostCheckPollIntervalMs > 0 {
+		pollInterval = time.Duration(sim.PostCheckPollIntervalMs) * time.Millisecond
+	}
+	pcRunner, err := action.NewPostCheckRunner(action.PostCheckRunnerConfig{
+		Clientset:                      k8sEnv.clientset,
+		AllowPrivateNetworksForTesting: true,
+		PollInterval:                   pollInterval,
+		Now:                            nowFn,
+	})
+	if err != nil {
+		return fmt.Errorf("eval: init postCheck runner: %w", err)
+	}
+
+	for _, rule := range matchedRules {
+		if !strings.EqualFold(string(rule.Action), string(faberv1alpha1.RouteActionK8sAction)) {
+			continue
+		}
+
+		resolvedProfile, err := faberv1alpha1.ResolveActionProfile(profiles, pol, &rule)
+		if err != nil {
+			return fmt.Errorf("eval: resolve action profile for route %q: %w", rule.Name, err)
+		}
+		k8sReq, err := extractEvalK8sActionRequest(outputMap, pol.Namespace)
+		if err != nil {
+			return fmt.Errorf("eval: decode k8sAction for route %q: %w", rule.Name, err)
+		}
+
+		var summary string
+		if s, ok := outputMap["summary"].(string); ok {
+			summary = strings.TrimSpace(s)
+		}
+
+		var demoted bool
+		router := action.NewRouter(action.RouterConfig{
+			K8sExecutor: k8sExec,
+			PostCheck:   pcRunner,
+			OnDemote: func(_ context.Context, _ *action.PostCheckOutcome) error {
+				demoted = true
+				return nil
+			},
+			Now: nowFn,
+		})
+
+		dispReq := action.DispatchRequest{
+			RouteName:       rule.Name,
+			Action:          rule.Action,
+			Target:          strings.TrimSpace(rule.Target),
+			Summary:         summary,
+			PolicyTrust:     pol.Spec.TrustMode,
+			RouteTrust:      rule.TrustMode,
+			Profile:         &resolvedProfile,
+			ShadowMode:      pol.Spec.ShadowMode || resolvedProfile.ShadowMode,
+			RequireApproval: rule.RequireApproval,
+			K8sAction:       k8sReq,
+		}
+
+		dispRes, dispErr := router.Dispatch(ctx, dispReq)
+		if dispRes != nil && dispRes.NeedsApproval {
+			rep.HITLPaused = true
+			verdictCopy := dispRes.TrustDecision.Verdict
+			rep.TrustVerdict = &verdictCopy
+			rep.ActionResults = append(rep.ActionResults, dispRes.Status)
+
+			if sim != nil && sim.ApproveAfterWait {
+				dispReq.HumanApproved = true
+				dispRes, dispErr = router.Dispatch(ctx, dispReq)
+			} else {
+				rep.Phase = faberv1alpha1.RunPhaseWaitingApproval
+				return nil
+			}
+		}
+
+		if dispRes != nil {
+			verdictCopy := dispRes.TrustDecision.Verdict
+			rep.TrustVerdict = &verdictCopy
+			rep.ActionResults = append(rep.ActionResults, dispRes.Status)
+			if dispRes.PostCheckStatus != nil {
+				rep.PostCheckResult = dispRes.PostCheckStatus
+			}
+			if demoted {
+				var baseProfileTrust faberv1alpha1.TrustMode
+				for _, p := range profiles {
+					if p != nil && p.Spec.TrustMode.IsValid() {
+						baseProfileTrust = p.Spec.TrustMode
+					}
+				}
+				afterDemote := action.EvaluateTrustDecision(action.TrustInput{
+					Now:            nowFn().UTC(),
+					ProfileTrust:   baseProfileTrust,
+					ProfileDemoted: true,
+					Action:         rule.Action,
+					K8sOperation:   k8sReq.Operation,
+				})
+				rep.PostDemotionTrustMode = afterDemote.EffectiveMode
+			}
+			if dispRes.PostCheck != nil && !dispRes.PostCheck.Passed && dispErr == nil {
+				dispErr = fmt.Errorf("postCheck failed: %s", dispRes.PostCheck.Message)
+			}
+		}
+		if dispErr != nil {
+			return fmt.Errorf("route %q (%s): %w", rule.Name, rule.Action, dispErr)
+		}
+	}
+	return nil
+}
+
+func extractEvalK8sActionRequest(outputMap map[string]any, defaultNamespace string) (*action.K8sActionRequest, error) {
+	source := outputMap
+	if nested, ok := outputMap["k8sAction"].(map[string]any); ok && nested != nil {
+		source = nested
+	}
+	encoded, err := json.Marshal(source)
+	if err != nil {
+		return nil, err
+	}
+	var req action.K8sActionRequest
+	if err := json.Unmarshal(encoded, &req); err != nil {
+		return nil, err
+	}
+	for i := range req.Targets {
+		if strings.TrimSpace(req.Targets[i].Namespace) == "" && !strings.EqualFold(strings.TrimSpace(req.Targets[i].Kind), "Node") {
+			req.Targets[i].Namespace = defaultNamespace
+		}
+	}
+	return &req, nil
 }
 
 func resolveCaseRepository(c Case, opts RunOptions) (*faberv1alpha1.GitOpsRepository, error) {
@@ -624,6 +980,15 @@ func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspo
 		add("maxSteps", ok, msg)
 	}
 
+	if want.ExpectedSteps != nil {
+		ok := rep.Steps == *want.ExpectedSteps
+		msg := fmt.Sprintf("steps=%d", rep.Steps)
+		if !ok {
+			msg = fmt.Sprintf("got steps=%d, want %d", rep.Steps, *want.ExpectedSteps)
+		}
+		add("expectedSteps", ok, msg)
+	}
+
 	if want.MaxCostUSD > 0 {
 		ok := rep.CostUSD <= want.MaxCostUSD
 		msg := fmt.Sprintf("cost=$%.6f/$%.4f", rep.CostUSD, want.MaxCostUSD)
@@ -631,6 +996,135 @@ func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspo
 			msg = fmt.Sprintf("cost $%.6f exceeded maxCostUsd $%.4f", rep.CostUSD, want.MaxCostUSD)
 		}
 		add("maxCostUsd", ok, msg)
+	}
+
+	if want.ExpectZeroCost != nil && *want.ExpectZeroCost {
+		ok := rep.CostUSD == 0
+		msg := fmt.Sprintf("cost=$%.6f", rep.CostUSD)
+		if !ok {
+			msg = fmt.Sprintf("got cost=$%.6f, want $0.000000", rep.CostUSD)
+		}
+		add("expectZeroCost", ok, msg)
+	}
+
+	if want.ExpectPreCheckPassed != nil {
+		wantPassed := *want.ExpectPreCheckPassed
+		if rep.PreCheckPassed == nil {
+			add("expectPreCheckPassed", false, fmt.Sprintf("preCheck did not run, want passed=%t", wantPassed))
+		} else {
+			ok := *rep.PreCheckPassed == wantPassed
+			msg := fmt.Sprintf("preCheckPassed=%t", *rep.PreCheckPassed)
+			if !ok {
+				msg = fmt.Sprintf("got preCheckPassed=%t, want %t", *rep.PreCheckPassed, wantPassed)
+			}
+			add("expectPreCheckPassed", ok, msg)
+		}
+	}
+
+	if want.ExpectPreCheckShortCircuited != nil {
+		wantSC := *want.ExpectPreCheckShortCircuited
+		ok := rep.PreCheckShortCircuited == wantSC
+		msg := fmt.Sprintf("preCheckShortCircuited=%t", rep.PreCheckShortCircuited)
+		if !ok {
+			msg = fmt.Sprintf("got preCheckShortCircuited=%t, want %t", rep.PreCheckShortCircuited, wantSC)
+		}
+		add("expectPreCheckShortCircuited", ok, msg)
+	}
+
+	if want.ExpectCodeModeUsed != nil {
+		wantCM := *want.ExpectCodeModeUsed
+		ok := rep.CodeModeUsed == wantCM
+		msg := fmt.Sprintf("codeModeUsed=%t", rep.CodeModeUsed)
+		if !ok {
+			msg = fmt.Sprintf("got codeModeUsed=%t, want %t", rep.CodeModeUsed, wantCM)
+		}
+		add("expectCodeModeUsed", ok, msg)
+	}
+
+	if want.MinCodeModeNestedCalls > 0 {
+		ok := rep.CodeModeNestedCalls >= want.MinCodeModeNestedCalls
+		msg := fmt.Sprintf("codeModeNestedCalls=%d (>= %d)", rep.CodeModeNestedCalls, want.MinCodeModeNestedCalls)
+		if !ok {
+			msg = fmt.Sprintf("got codeModeNestedCalls=%d, want >= %d", rep.CodeModeNestedCalls, want.MinCodeModeNestedCalls)
+		}
+		add("minCodeModeNestedCalls", ok, msg)
+	}
+
+	if len(want.ExpectedCodeModeTools) > 0 {
+		for _, wantTool := range want.ExpectedCodeModeTools {
+			found := slices.Contains(rep.CodeModeNestedTools, wantTool)
+			msg := fmt.Sprintf("codeModeTool=%s invoked", wantTool)
+			if !found {
+				msg = fmt.Sprintf("expected Code Mode nested tool %q not in %v", wantTool, rep.CodeModeNestedTools)
+			}
+			add("codeModeTool."+wantTool, found, msg)
+		}
+	}
+
+	if want.ExpectHITLPaused != nil {
+		wantPaused := *want.ExpectHITLPaused
+		ok := rep.HITLPaused == wantPaused
+		msg := fmt.Sprintf("hitlPaused=%t", rep.HITLPaused)
+		if !ok {
+			msg = fmt.Sprintf("got hitlPaused=%t, want %t", rep.HITLPaused, wantPaused)
+		}
+		add("expectHitlPaused", ok, msg)
+	}
+
+	if strings.TrimSpace(want.ExpectTrustEffectiveMode) != "" {
+		wantMode := strings.TrimSpace(want.ExpectTrustEffectiveMode)
+		gotMode := ""
+		if rep.TrustVerdict != nil {
+			gotMode = string(rep.TrustVerdict.EffectiveMode)
+		}
+		ok := strings.EqualFold(gotMode, wantMode)
+		msg := fmt.Sprintf("trustEffectiveMode=%s", gotMode)
+		if !ok {
+			msg = fmt.Sprintf("got trustEffectiveMode=%q, want %q", gotMode, wantMode)
+		}
+		add("expectTrustEffectiveMode", ok, msg)
+	}
+
+	if want.ExpectPostCheckPassed != nil {
+		wantPassed := *want.ExpectPostCheckPassed
+		if rep.PostCheckResult == nil {
+			add("expectPostCheckPassed", false, fmt.Sprintf("postCheck did not run, want passed=%t", wantPassed))
+		} else {
+			ok := rep.PostCheckResult.Passed == wantPassed
+			msg := fmt.Sprintf("postCheckPassed=%t", rep.PostCheckResult.Passed)
+			if !ok {
+				msg = fmt.Sprintf("got postCheckPassed=%t, want %t", rep.PostCheckResult.Passed, wantPassed)
+			}
+			add("expectPostCheckPassed", ok, msg)
+		}
+	}
+
+	if want.ExpectPostCheckRolledBack != nil {
+		wantRB := *want.ExpectPostCheckRolledBack
+		if rep.PostCheckResult == nil {
+			add("expectPostCheckRolledBack", false, fmt.Sprintf("postCheck did not run, want rolledBack=%t", wantRB))
+		} else {
+			ok := rep.PostCheckResult.RolledBack == wantRB
+			msg := fmt.Sprintf("postCheckRolledBack=%t", rep.PostCheckResult.RolledBack)
+			if !ok {
+				msg = fmt.Sprintf("got postCheckRolledBack=%t, want %t", rep.PostCheckResult.RolledBack, wantRB)
+			}
+			add("expectPostCheckRolledBack", ok, msg)
+		}
+	}
+
+	if want.ExpectPostCheckDemoted != nil {
+		wantDemoted := *want.ExpectPostCheckDemoted
+		if rep.PostCheckResult == nil {
+			add("expectPostCheckDemoted", false, fmt.Sprintf("postCheck did not run, want demoted=%t", wantDemoted))
+		} else {
+			ok := rep.PostCheckResult.Demoted == wantDemoted
+			msg := fmt.Sprintf("postCheckDemoted=%t", rep.PostCheckResult.Demoted)
+			if !ok {
+				msg = fmt.Sprintf("got postCheckDemoted=%t, want %t", rep.PostCheckResult.Demoted, wantDemoted)
+			}
+			add("expectPostCheckDemoted", ok, msg)
+		}
 	}
 
 	rep.Passed = rep.AssertionsFail == 0

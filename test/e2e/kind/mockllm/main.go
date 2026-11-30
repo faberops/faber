@@ -275,6 +275,14 @@ func BuildCompletionResponse(req ChatCompletionRequest) (ChatCompletionResponse,
 		return buildTier1ManifestFixResponse(model, req)
 	}
 
+	if isScenario4K8sActionRollbackRequest(req) {
+		return buildScenario4K8sActionRollbackResponse(model, req)
+	}
+
+	if isScenario4ShadowObserveRequest(req) {
+		return buildScenario4ShadowObserveResponse(model, req)
+	}
+
 	if isCertAndSecretWatchRequest(req) {
 		return buildCertAndSecretWatchResponse(model, req)
 	}
@@ -404,6 +412,66 @@ func buildCertAndSecretWatchResponse(model string, req ChatCompletionRequest) (C
 		return toolCallResponse(model, "chatcmpl-mock-t0-submit", "call_t0_submit", "submit_result", string(payload)), "tier0_cert_secret_submit", nil
 	}
 	return contentResponse(model, "chatcmpl-mock-t0-final", string(payload)), "tier0_cert_secret_final", nil
+}
+
+func isScenario4K8sActionRollbackRequest(req ChatCompletionRequest) bool {
+	prompt := combinedPromptText(req.Messages)
+	return strings.Contains(prompt, "E2E_SCENARIO_4_K8S_ACTION_ROLLBACK")
+}
+
+func isScenario4ShadowObserveRequest(req ChatCompletionRequest) bool {
+	prompt := combinedPromptText(req.Messages)
+	return strings.Contains(prompt, "E2E_SCENARIO_4_SHADOW_OBSERVE")
+}
+
+func buildScenario4K8sActionRollbackResponse(model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {
+	finalObj := map[string]any{
+		"action":  "k8s_action",
+		"summary": "Proposing rollout-restart on Deployment e2e-v140/e2e-error-app after db-pool-exhausted pod log signature matches.",
+		"k8sAction": map[string]any{
+			"operation": "rollout-restart",
+			"targets": []map[string]any{
+				{
+					"kind":      "Deployment",
+					"namespace": "e2e-v140",
+					"name":      "e2e-error-app",
+				},
+			},
+		},
+	}
+	payload, err := json.Marshal(finalObj)
+	if err != nil {
+		return ChatCompletionResponse{}, "", err
+	}
+	if hasTool(req.Tools, "submit_result") {
+		return toolCallResponse(model, "chatcmpl-mock-s4-k8s-submit", "call_s4_k8s_submit", "submit_result", string(payload)), "scenario4_k8s_action_submit", nil
+	}
+	return contentResponse(model, "chatcmpl-mock-s4-k8s-final", string(payload)), "scenario4_k8s_action_final", nil
+}
+
+func buildScenario4ShadowObserveResponse(model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {
+	finalObj := map[string]any{
+		"action":  "k8s_action",
+		"summary": "Shadow Observe plan: would execute rollout-restart on Deployment e2e-v140/e2e-healthy-app.",
+		"k8sAction": map[string]any{
+			"operation": "rollout-restart",
+			"targets": []map[string]any{
+				{
+					"kind":      "Deployment",
+					"namespace": "e2e-v140",
+					"name":      "e2e-healthy-app",
+				},
+			},
+		},
+	}
+	payload, err := json.Marshal(finalObj)
+	if err != nil {
+		return ChatCompletionResponse{}, "", err
+	}
+	if hasTool(req.Tools, "submit_result") {
+		return toolCallResponse(model, "chatcmpl-mock-s4-obs-submit", "call_s4_obs_submit", "submit_result", string(payload)), "scenario4_shadow_observe_submit", nil
+	}
+	return contentResponse(model, "chatcmpl-mock-s4-obs-final", string(payload)), "scenario4_shadow_observe_final", nil
 }
 
 func buildDefaultTier0Response(model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {

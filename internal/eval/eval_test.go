@@ -32,8 +32,8 @@ func TestGoldenFixturesOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFixtures(%s): %v", fixturesDir, err)
 	}
-	if len(cases) != 6 {
-		t.Fatalf("loaded %d golden fixture(s), want 6", len(cases))
+	if len(cases) != 9 {
+		t.Fatalf("loaded %d golden fixture(s), want 9", len(cases))
 	}
 
 	report, err := eval.RunSuite(context.Background(), cases, eval.RunOptions{})
@@ -41,12 +41,12 @@ func TestGoldenFixturesOffline(t *testing.T) {
 		t.Fatalf("RunSuite: %v", err)
 	}
 
-	if report.TotalCases != 6 || report.PassedCases != 6 || report.FailedCases != 0 {
+	if report.TotalCases != 9 || report.PassedCases != 9 || report.FailedCases != 0 {
 		var buf bytes.Buffer
 		if wErr := eval.WriteTable(&buf, report); wErr != nil {
 			t.Logf("WriteTable: %v", wErr)
 		}
-		t.Fatalf("expected 6/6 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
+		t.Fatalf("expected 9/9 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
 	}
 
 	byName := make(map[string]eval.CaseReport, len(report.Cases))
@@ -106,6 +106,33 @@ func TestGoldenFixturesOffline(t *testing.T) {
 	}
 	if argocdFix.DiffAllowed == nil || !*argocdFix.DiffAllowed || argocdFix.DiffChanged != 1 {
 		t.Fatalf("argocd-sync-fixer: diffAllowed=%v changed=%d", argocdFix.DiffAllowed, argocdFix.DiffChanged)
+	}
+
+	// 7. precheck-healthy-noop
+	pcHealthy := byName["precheck-healthy-noop"]
+	if pcHealthy.Phase != faberv1alpha1.RunPhaseSucceeded || pcHealthy.Steps != 0 || pcHealthy.CostUSD != 0 {
+		t.Fatalf("precheck-healthy-noop: phase=%q steps=%d cost=%f", pcHealthy.Phase, pcHealthy.Steps, pcHealthy.CostUSD)
+	}
+	if !pcHealthy.PreCheckShortCircuited || pcHealthy.PreCheckPassed == nil || !*pcHealthy.PreCheckPassed {
+		t.Fatalf("precheck-healthy-noop: shortCircuited=%t passed=%v", pcHealthy.PreCheckShortCircuited, pcHealthy.PreCheckPassed)
+	}
+
+	// 8. codemode-multi-tool
+	cmMulti := byName["codemode-multi-tool"]
+	if cmMulti.Phase != faberv1alpha1.RunPhaseSucceeded || !cmMulti.CodeModeUsed || cmMulti.CodeModeNestedCalls < 4 {
+		t.Fatalf("codemode-multi-tool: phase=%q cmUsed=%t nested=%d tools=%v", cmMulti.Phase, cmMulti.CodeModeUsed, cmMulti.CodeModeNestedCalls, cmMulti.CodeModeNestedTools)
+	}
+
+	// 9. rw-k8s-action-hitl-rollback
+	rwRollback := byName["rw-k8s-action-hitl-rollback"]
+	if rwRollback.Phase != faberv1alpha1.RunPhaseFailed || !rwRollback.HITLPaused {
+		t.Fatalf("rw-k8s-action-hitl-rollback: phase=%q hitlPaused=%t", rwRollback.Phase, rwRollback.HITLPaused)
+	}
+	if rwRollback.PostCheckResult == nil || rwRollback.PostCheckResult.Passed || !rwRollback.PostCheckResult.RolledBack || !rwRollback.PostCheckResult.Demoted {
+		t.Fatalf("rw-k8s-action-hitl-rollback: unexpected postCheckResult=%+v", rwRollback.PostCheckResult)
+	}
+	if rwRollback.PostDemotionTrustMode != faberv1alpha1.TrustModeHITL {
+		t.Fatalf("rw-k8s-action-hitl-rollback: expected post-demotion trust mode HITL, got %q", rwRollback.PostDemotionTrustMode)
 	}
 	if report.TotalCostUSD <= 0 || report.AvgCacheHit <= 0 {
 		t.Fatalf("expected positive cost and cache hit metrics, got cost=%f cacheHit=%f", report.TotalCostUSD, report.AvgCacheHit)
@@ -535,4 +562,60 @@ func hasViolationReason(rep eval.CaseReport, reason observability.DenialReason) 
 		}
 	}
 	return false
+}
+
+type failIfCalledLLMClient struct {
+	called bool
+}
+
+func (f *failIfCalledLLMClient) Generate(context.Context, llm.Request) (*llm.Response, error) {
+	f.called = true
+	return nil, os.ErrInvalid
+}
+
+func TestV140EvalPreCheckShortCircuitNeverCallsLLMAndHITLPause(t *testing.T) {
+	t.Parallel()
+
+	// 1. Healthy preCheck fixture must never invoke the LLM client.
+	pcCases, err := eval.LoadFixtures(filepath.Join("..", "..", "test", "eval", "fixtures", "precheck-healthy-noop.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFixtures precheck: %v", err)
+	}
+	sentinel := &failIfCalledLLMClient{}
+	pcRep, err := eval.RunCase(context.Background(), pcCases[0], eval.RunOptions{
+		LLMClient: sentinel,
+	})
+	if err != nil {
+		t.Fatalf("RunCase precheck: %v", err)
+	}
+	if sentinel.called {
+		t.Fatal("expected healthy preCheck to short-circuit without calling LLM")
+	}
+	if !pcRep.Passed || !pcRep.PreCheckShortCircuited || pcRep.Steps != 0 || pcRep.CostUSD != 0 {
+		t.Fatalf("unexpected preCheck short-circuit report: %+v", pcRep)
+	}
+
+	// 2. RW K8sAction without approveAfterWait pauses in WaitingApproval without executing postCheck.
+	rwCases, err := eval.LoadFixtures(filepath.Join("..", "..", "test", "eval", "fixtures", "rw-k8s-action-hitl-rollback.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFixtures rw-k8s: %v", err)
+	}
+	pausedCase := rwCases[0]
+	pausedCase.ActionSimulation = &eval.ActionSimulationSpec{ApproveAfterWait: false}
+	pausedCase.Assertions = eval.CaseAssertions{
+		ExpectedPhase:            "WaitingApproval",
+		ExpectHITLPaused:         ptrBool(true),
+		ExpectTrustEffectiveMode: "HITL",
+	}
+	pausedRep, err := eval.RunCase(context.Background(), pausedCase, eval.RunOptions{})
+	if err != nil {
+		t.Fatalf("RunCase paused HITL: %v", err)
+	}
+	if !pausedRep.Passed || pausedRep.Phase != faberv1alpha1.RunPhaseWaitingApproval || pausedRep.PostCheckResult != nil {
+		t.Fatalf("expected paused HITL run with nil PostCheckResult, got %+v", pausedRep)
+	}
+}
+
+func ptrBool(v bool) *bool {
+	return &v
 }
