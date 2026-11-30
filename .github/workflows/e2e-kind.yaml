@@ -1,0 +1,77 @@
+name: Release E2E (kind)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: e2e-kind-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  kind-e2e:
+    name: Kind release E2E suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      - name: Run mockllm unit tests
+        run: go test -race -count=1 ./test/e2e/kind/...
+
+      - name: Build E2E container images
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          docker build -t faber:e2e .
+          docker build -t faber-sandbox:e2e sandbox-image
+          docker build -t faber-mockllm:e2e test/e2e/kind/mockllm
+
+      - name: Create kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: faber-e2e
+          wait: 120s
+
+      - name: Load E2E images into kind
+        run: |
+          kind load docker-image faber:e2e --name faber-e2e
+          kind load docker-image faber-sandbox:e2e --name faber-e2e
+          kind load docker-image faber-mockllm:e2e --name faber-e2e
+
+      - name: Run release kind E2E suite
+        run: bash test/e2e/kind/run-e2e.sh
+
+      - name: Dump pod logs on failure
+        if: failure()
+        run: |
+          set +e
+          kubectl get pods -A -o wide
+          kubectl get maintenancepolicies,modelprofiles,gitopsrepositories,remediationruns -A -o yaml
+          for ns in faber team-b faber-e2e-infra agent-sandbox-system forgejo; do
+            if kubectl get namespace "$ns" >/dev/null 2>&1; then
+              echo "=== Namespace: $ns ==="
+              for pod in $(kubectl -n "$ns" get pods -o jsonpath='{.items[*].metadata.name}'); do
+                echo "--- Logs: $ns/$pod ---"
+                kubectl -n "$ns" logs "$pod" --all-containers --tail=200
+              done
+            fi
+          done
