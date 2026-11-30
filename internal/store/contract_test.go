@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -1845,6 +1846,414 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 		if lastTeamA == nil || !lastTeamA.Equal(pOther.CreatedAt) {
 			t.Fatalf("LastLearningProposalTime team-a = %v, want %v", lastTeamA, pOther.CreatedAt)
+		}
+	})
+
+	t.Run("MultiApprovalCheckpointVotes", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		base := time.Date(2026, 11, 30, 15, 0, 0, 0, time.UTC)
+		createWaitingRun := func(id string) {
+			t.Helper()
+			if err := st.CreateRun(ctx, &Run{
+				ID:         id,
+				Namespace:  "faber",
+				Name:       id,
+				PolicyName: "prod-rollout",
+				RepoName:   "home-ops",
+				Phase:      "WaitingApproval",
+				Tier:       1,
+				StartedAt:  base,
+			}); err != nil {
+				t.Fatalf("CreateRun(%s): %v", id, err)
+			}
+		}
+
+		createWaitingRun("vote-run-1")
+		createWaitingRun("vote-run-race")
+
+		if err := st.SaveCheckpoint(ctx, &RunCheckpoint{
+			RunID:             "vote-run-1",
+			PolicyNamespace:   "faber",
+			PolicyName:        "prod-rollout",
+			RepoName:          "home-ops",
+			CheckpointBlob:    []byte(`{"step":"ready"}`),
+			RequiredApprovals: 2,
+			ExpiresAt:         base.Add(6 * time.Hour),
+			CreatedAt:         base,
+		}); err != nil {
+			t.Fatalf("SaveCheckpoint vote-run-1: %v", err)
+		}
+
+		// Missing run returns ErrNotFound.
+		if _, _, err := st.RecordApprovalVote(ctx, "missing-run", ApprovalVote{Actor: "alice", DecidedAt: base}, 2); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("RecordApprovalVote(missing) err = %v, want ErrNotFound", err)
+		}
+
+		// First vote succeeds but does not reach quorum=2.
+		t1 := base.Add(1 * time.Minute)
+		cp1, completed1, err := st.RecordApprovalVote(ctx, "vote-run-1", ApprovalVote{
+			Actor:     "alice@faberops.dev",
+			DecidedAt: t1,
+			Comment:   "checked diff",
+		}, 2)
+		if err != nil {
+			t.Fatalf("first RecordApprovalVote: %v", err)
+		}
+		if completed1 {
+			t.Fatalf("expected completed=false after 1/2 votes")
+		}
+		if cp1.Decision != ApprovalDecisionPending {
+			t.Fatalf("decision after 1/2 votes = %q, want pending", cp1.Decision)
+		}
+		if cp1.RequiredApprovals != 2 || len(cp1.Approvals) != 1 || cp1.Approvals[0].Actor != "alice@faberops.dev" {
+			t.Fatalf("unexpected checkpoint after vote 1: %+v", cp1)
+		}
+
+		// JSON compatibility check: RunCheckpoint round-trips cleanly.
+		rawJSON, err := json.Marshal(cp1)
+		if err != nil {
+			t.Fatalf("marshal checkpoint: %v", err)
+		}
+		var decoded RunCheckpoint
+		if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+			t.Fatalf("unmarshal checkpoint: %v", err)
+		}
+		if decoded.RequiredApprovals != 2 || len(decoded.Approvals) != 1 || decoded.Approvals[0].Comment != "checked diff" {
+			t.Fatalf("JSON round-trip mismatch: %+v", decoded)
+		}
+
+		// Duplicate vote from same actor (case-insensitive) is rejected with ErrAlreadyVoted.
+		if _, _, err := st.RecordApprovalVote(ctx, "vote-run-1", ApprovalVote{
+			Actor:     "ALICE@faberops.dev",
+			DecidedAt: base.Add(2 * time.Minute),
+			Comment:   "second attempt",
+		}, 2); !errors.Is(err, ErrAlreadyVoted) {
+			t.Fatalf("duplicate vote err = %v, want ErrAlreadyVoted", err)
+		}
+
+		// Second distinct actor completes quorum and atomically transitions Decision to approved.
+		t2 := base.Add(3 * time.Minute)
+		cp2, completed2, err := st.RecordApprovalVote(ctx, "vote-run-1", ApprovalVote{
+			Actor:     "bob@faberops.dev",
+			DecidedAt: t2,
+			Comment:   "lgtm",
+		}, 2)
+		if err != nil {
+			t.Fatalf("second RecordApprovalVote: %v", err)
+		}
+		if !completed2 {
+			t.Fatalf("expected completed=true after 2/2 votes")
+		}
+		if cp2.Decision != ApprovalDecisionApproved || cp2.DecidedBy != "bob@faberops.dev" || cp2.DecidedAt == nil || !cp2.DecidedAt.Equal(t2) {
+			t.Fatalf("unexpected approved checkpoint: %+v", cp2)
+		}
+		if len(cp2.Approvals) != 2 || cp2.Approvals[1].Actor != "bob@faberops.dev" {
+			t.Fatalf("unexpected approvals list after quorum: %+v", cp2.Approvals)
+		}
+
+		// Any further vote after approval returns ErrConflict.
+		if _, _, err := st.RecordApprovalVote(ctx, "vote-run-1", ApprovalVote{
+			Actor:     "carol@faberops.dev",
+			DecidedAt: base.Add(4 * time.Minute),
+		}, 2); !errors.Is(err, ErrConflict) {
+			t.Fatalf("vote after approval err = %v, want ErrConflict", err)
+		}
+
+		// Concurrent multi-approval CAS test: 8 distinct actors racing for quorum=2.
+		if err := st.SaveCheckpoint(ctx, &RunCheckpoint{
+			RunID:             "vote-run-race",
+			PolicyNamespace:   "faber",
+			PolicyName:        "prod-rollout",
+			RepoName:          "home-ops",
+			CheckpointBlob:    []byte(`{"step":"race"}`),
+			RequiredApprovals: 2,
+			ExpiresAt:         base.Add(6 * time.Hour),
+			CreatedAt:         base,
+		}); err != nil {
+			t.Fatalf("SaveCheckpoint vote-run-race: %v", err)
+		}
+
+		const voters = 8
+		var (
+			wg             sync.WaitGroup
+			mu             sync.Mutex
+			partialWins    int
+			completedWins  int
+			conflictErrors int
+		)
+		for i := 0; i < voters; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, done, voteErr := st.RecordApprovalVote(ctx, "vote-run-race", ApprovalVote{
+					Actor:     fmt.Sprintf("approver-%d@faberops.dev", idx),
+					DecidedAt: base.Add(time.Duration(idx+1) * time.Second),
+					Comment:   "concurrent vote",
+				}, 2)
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case voteErr == nil && done:
+					completedWins++
+				case voteErr == nil && !done:
+					partialWins++
+				case errors.Is(voteErr, ErrConflict):
+					conflictErrors++
+				default:
+					t.Errorf("unexpected concurrent vote error: %v", voteErr)
+				}
+			}(i)
+		}
+		wg.Wait()
+		if partialWins != 1 || completedWins != 1 || conflictErrors != voters-2 {
+			t.Fatalf("concurrent 2-of-%d votes: partial=%d completed=%d conflicts=%d, want 1/1/%d",
+				voters, partialWins, completedWins, conflictErrors, voters-2)
+		}
+		finalRace, err := st.GetCheckpoint(ctx, "vote-run-race")
+		if err != nil {
+			t.Fatalf("GetCheckpoint vote-run-race: %v", err)
+		}
+		if finalRace.Decision != ApprovalDecisionApproved || len(finalRace.Approvals) != 2 {
+			t.Fatalf("unexpected final race checkpoint: decision=%s votes=%d", finalRace.Decision, len(finalRace.Approvals))
+		}
+	})
+
+	t.Run("FleetStore", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		t0 := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
+
+		// Empty lists return non-nil empty slices.
+		emptyClusters, err := st.ListFleetClusters(ctx)
+		if err != nil || len(emptyClusters) != 0 {
+			t.Fatalf("ListFleetClusters empty = (%v, %v), want empty", emptyClusters, err)
+		}
+		emptyRuns, err := st.ListFleetRuns(ctx, FleetRunFilter{})
+		if err != nil || len(emptyRuns) != 0 {
+			t.Fatalf("ListFleetRuns empty = (%v, %v), want empty", emptyRuns, err)
+		}
+
+		// Upsert two clusters and update the first while preserving CreatedAt.
+		if err := st.UpsertFleetCluster(ctx, &FleetCluster{
+			ClusterID:       "eu-west-prod",
+			DisplayName:     "EU West Prod",
+			Region:          "eu-west-1",
+			Version:         "v1.6.0",
+			Status:          FleetClusterStatusOnline,
+			SummaryJSON:     `{"activeRuns":1}`,
+			LastHeartbeatAt: t0,
+			CreatedAt:       t0,
+			UpdatedAt:       t0,
+		}); err != nil {
+			t.Fatalf("UpsertFleetCluster eu-west-prod: %v", err)
+		}
+		if err := st.UpsertFleetCluster(ctx, &FleetCluster{
+			ClusterID:       "us-east-edge",
+			DisplayName:     "US East Edge",
+			Region:          "us-east-1",
+			Version:         "v1.6.0",
+			Status:          FleetClusterStatusOnline,
+			SummaryJSON:     `{"activeRuns":0}`,
+			LastHeartbeatAt: t0.Add(30 * time.Second),
+			CreatedAt:       t0.Add(30 * time.Second),
+			UpdatedAt:       t0.Add(30 * time.Second),
+		}); err != nil {
+			t.Fatalf("UpsertFleetCluster us-east-edge: %v", err)
+		}
+		// Heartbeat update preserves CreatedAt and metadata when omitted.
+		if err := st.UpsertFleetCluster(ctx, &FleetCluster{
+			ClusterID:       "eu-west-prod",
+			Status:          FleetClusterStatusOnline,
+			SummaryJSON:     `{"activeRuns":2,"pendingApprovals":1}`,
+			LastHeartbeatAt: t0.Add(2 * time.Minute),
+			CreatedAt:       t0.Add(2 * time.Minute),
+			UpdatedAt:       t0.Add(2 * time.Minute),
+		}); err != nil {
+			t.Fatalf("UpsertFleetCluster update: %v", err)
+		}
+
+		clusters, err := st.ListFleetClusters(ctx)
+		if err != nil {
+			t.Fatalf("ListFleetClusters: %v", err)
+		}
+		if len(clusters) != 2 || clusters[0].ClusterID != "eu-west-prod" || clusters[1].ClusterID != "us-east-edge" {
+			t.Fatalf("unexpected clusters: %+v", clusters)
+		}
+		if clusters[0].DisplayName != "EU West Prod" || clusters[0].Region != "eu-west-1" || !clusters[0].CreatedAt.Equal(t0) || !clusters[0].LastHeartbeatAt.Equal(t0.Add(2*time.Minute)) {
+			t.Fatalf("unexpected updated cluster metadata: %+v", clusters[0])
+		}
+
+		// Upsert run summaries across clusters and verify mismatch protection.
+		if err := st.UpsertFleetRunSummaries(ctx, "eu-west-prod", []FleetRunSummary{
+			{ClusterID: "us-east-edge", RunID: "bad-run"},
+		}); err == nil {
+			t.Fatalf("expected error on mismatched cluster_id in UpsertFleetRunSummaries")
+		}
+
+		if err := st.UpsertFleetRunSummaries(ctx, "eu-west-prod", []FleetRunSummary{
+			{
+				RunID:         "run-eu-1",
+				Namespace:     "payments",
+				PolicyName:    "db-healer",
+				Phase:         "WaitingApproval",
+				Tier:          1,
+				CostUSD:       0.025,
+				ApprovalState: "pending",
+				SummaryJSON:   `{"diffLines":12}`,
+				StartedAt:     t0,
+				UpdatedAt:     t0.Add(1 * time.Minute),
+			},
+			{
+				RunID:      "run-eu-2",
+				Namespace:  "payments",
+				PolicyName: "ops-hygiene",
+				Phase:      "Succeeded",
+				Tier:       0,
+				CostUSD:    0.004,
+				PRURL:      "https://github.com/faberops/home-ops/pull/77",
+				StartedAt:  t0.Add(5 * time.Minute),
+				UpdatedAt:  t0.Add(6 * time.Minute),
+			},
+		}); err != nil {
+			t.Fatalf("UpsertFleetRunSummaries eu-west-prod: %v", err)
+		}
+		if err := st.UpsertFleetRunSummaries(ctx, "us-east-edge", []FleetRunSummary{
+			{
+				RunID:         "run-us-1",
+				Namespace:     "edge",
+				PolicyName:    "cert-watch",
+				Phase:         "WaitingApproval",
+				Tier:          1,
+				CostUSD:       0.011,
+				ApprovalState: "pending",
+				StartedAt:     t0.Add(3 * time.Minute),
+				UpdatedAt:     t0.Add(4 * time.Minute),
+			},
+		}); err != nil {
+			t.Fatalf("UpsertFleetRunSummaries us-east-edge: %v", err)
+		}
+
+		// Update run-eu-1 approval state via upsert.
+		if err := st.UpsertFleetRunSummaries(ctx, "eu-west-prod", []FleetRunSummary{
+			{
+				RunID:         "run-eu-1",
+				Namespace:     "payments",
+				PolicyName:    "db-healer",
+				Phase:         "Succeeded",
+				Tier:          1,
+				CostUSD:       0.025,
+				PRURL:         "https://github.com/faberops/home-ops/pull/78",
+				ApprovalState: "approved",
+				StartedAt:     t0,
+				UpdatedAt:     t0.Add(7 * time.Minute),
+			},
+		}); err != nil {
+			t.Fatalf("UpsertFleetRunSummaries update run-eu-1: %v", err)
+		}
+
+		allRuns, err := st.ListFleetRuns(ctx, FleetRunFilter{})
+		if err != nil {
+			t.Fatalf("ListFleetRuns all: %v", err)
+		}
+		if len(allRuns) != 3 || allRuns[0].RunID != "run-eu-2" || allRuns[1].RunID != "run-us-1" || allRuns[2].RunID != "run-eu-1" {
+			t.Fatalf("unexpected fleet runs order: %+v", allRuns)
+		}
+		if allRuns[2].ApprovalState != "approved" || allRuns[2].PRURL != "https://github.com/faberops/home-ops/pull/78" {
+			t.Fatalf("unexpected updated run-eu-1: %+v", allRuns[2])
+		}
+
+		pendingRuns, err := st.ListFleetRuns(ctx, FleetRunFilter{ApprovalState: "pending"})
+		if err != nil {
+			t.Fatalf("ListFleetRuns pending: %v", err)
+		}
+		if len(pendingRuns) != 1 || pendingRuns[0].RunID != "run-us-1" || pendingRuns[0].ClusterID != "us-east-edge" {
+			t.Fatalf("unexpected pending fleet runs: %+v", pendingRuns)
+		}
+
+		limitedEU, err := st.ListFleetRuns(ctx, FleetRunFilter{ClusterID: "eu-west-prod", Phase: "Succeeded", Limit: 1})
+		if err != nil {
+			t.Fatalf("ListFleetRuns filtered+limit: %v", err)
+		}
+		if len(limitedEU) != 1 || limitedEU[0].RunID != "run-eu-2" {
+			t.Fatalf("unexpected filtered+limit EU runs: %+v", limitedEU)
+		}
+
+		// Enqueue commands and verify FIFO ordering, cluster isolation and atomic Ack.
+		cmd1 := &FleetCommand{
+			ID:         "cmd-1",
+			ClusterID:  "us-east-edge",
+			RunID:      "run-us-1",
+			Action:     FleetCommandActionApprove,
+			Actor:      "jan@faberops.dev",
+			GroupsJSON: `["platform-admins"]`,
+			Comment:    "approved from hub",
+			CreatedAt:  t0.Add(10 * time.Minute),
+		}
+		cmd2 := &FleetCommand{
+			ClusterID: "us-east-edge",
+			Action:    FleetCommandActionPause,
+			Actor:     "jan@faberops.dev",
+			Reason:    "upgrade window",
+			CreatedAt: t0.Add(11 * time.Minute),
+		}
+		cmdOther := &FleetCommand{
+			ID:        "cmd-eu",
+			ClusterID: "eu-west-prod",
+			Action:    FleetCommandActionResume,
+			Actor:     "jan@faberops.dev",
+			CreatedAt: t0.Add(12 * time.Minute),
+		}
+		for _, c := range []*FleetCommand{cmd1, cmd2, cmdOther} {
+			if err := st.EnqueueFleetCommand(ctx, c); err != nil {
+				t.Fatalf("EnqueueFleetCommand(%s): %v", c.Action, err)
+			}
+			if c.ID == "" {
+				t.Fatalf("expected non-empty command ID after EnqueueFleetCommand")
+			}
+		}
+
+		pendingUS, err := st.ListPendingFleetCommands(ctx, "us-east-edge", 10)
+		if err != nil {
+			t.Fatalf("ListPendingFleetCommands: %v", err)
+		}
+		if len(pendingUS) != 2 || pendingUS[0].ID != "cmd-1" || pendingUS[1].ID != cmd2.ID {
+			t.Fatalf("unexpected pending US commands FIFO: %+v", pendingUS)
+		}
+
+		// Cross-cluster ack attempt MUST fail with ErrNotFound.
+		if err := st.AckFleetCommand(ctx, "cmd-1", "eu-west-prod", FleetCommandStatusAcked, "hijack"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("cross-cluster AckFleetCommand err = %v, want ErrNotFound", err)
+		}
+
+		// Legitimate ack succeeds; duplicate ack fails with ErrConflict.
+		if err := st.AckFleetCommand(ctx, "cmd-1", "us-east-edge", FleetCommandStatusAcked, "approved run-us-1"); err != nil {
+			t.Fatalf("AckFleetCommand cmd-1: %v", err)
+		}
+		if err := st.AckFleetCommand(ctx, "cmd-1", "us-east-edge", FleetCommandStatusAcked, "dup"); !errors.Is(err, ErrConflict) {
+			t.Fatalf("duplicate AckFleetCommand err = %v, want ErrConflict", err)
+		}
+
+		// Failed ack on cmd2 also transitions out of pending.
+		if err := st.AckFleetCommand(ctx, cmd2.ID, "us-east-edge", FleetCommandStatusFailed, "already paused"); err != nil {
+			t.Fatalf("AckFleetCommand cmd2 failed: %v", err)
+		}
+
+		remainingUS, err := st.ListPendingFleetCommands(ctx, "us-east-edge", 10)
+		if err != nil {
+			t.Fatalf("ListPendingFleetCommands after ack: %v", err)
+		}
+		if len(remainingUS) != 0 {
+			t.Fatalf("expected 0 remaining US commands, got %+v", remainingUS)
+		}
+		remainingEU, err := st.ListPendingFleetCommands(ctx, "eu-west-prod", 10)
+		if err != nil {
+			t.Fatalf("ListPendingFleetCommands EU: %v", err)
+		}
+		if len(remainingEU) != 1 || remainingEU[0].ID != "cmd-eu" {
+			t.Fatalf("expected cmd-eu untouched, got %+v", remainingEU)
 		}
 	})
 }
