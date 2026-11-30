@@ -140,6 +140,30 @@ Run an isolated ingest-only listener when you want external alert or CI webhooks
 | `auth.oidc.audience` | `""` | Expected JWT `aud` claim (required when `auth.mode=oidc`). |
 | `auth.oidc.jwksUrl` | `""` | Optional JWKS endpoint overriding OIDC discovery. |
 | `auth.oidc.usernameClaim` | `email` | JWT claim used as principal subject (falls back to `sub`). |
+| `auth.trustedProxy.userHeader` | `""` | Optional trusted reverse-proxy header carrying the authenticated username or email (for example `Remote-User` from Authelia, Authentik, or Tailscale). Omitted from controller args when empty for chart-first upgrade compatibility. Only set when `controller.apiPort` is reachable exclusively through your trusted ingress proxy. See [Ownership ACLs and Verified Identity](../guides/acls-and-ownership.md). |
+| `auth.trustedProxy.groupsHeader` | `""` | Optional trusted reverse-proxy header carrying comma-separated user groups (for example `Remote-Groups`). Omitted from controller args when empty. |
+
+## Approval Ownership Admission Policy (`acl.*`)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `acl.validatingAdmissionPolicy.enabled` | `false` | Render a cluster-scoped `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` (`Action: Deny`) preventing cluster users from forging `faberops.dev/approval-actor` via `kubectl annotate` on `RemediationRun` updates. Requires Kubernetes 1.30+ with `admissionregistration.k8s.io/v1` enabled. See [Ownership ACLs and Verified Identity](../guides/acls-and-ownership.md). |
+| `acl.validatingAdmissionPolicy.controllerServiceAccount` | `""` | Optional controller ServiceAccount username exempted from the admission policy via `matchConditions`. Defaults to `system:serviceaccount:<release-namespace>:<serviceAccountName>`. |
+
+## Federated Fleet (`fleet.*`)
+
+To preserve chart-first upgrade compatibility, `--fleet-role` and spoke sync flags are omitted from controller container args whenever `fleet.role` remains `standalone`. See [Multi-Cluster Inspection and Federated Fleet](../guides/multicluster-and-fleet.md).
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `fleet.role` | `standalone` | Federated Fleet topology role: `standalone` (single-cluster default), `hub`, or `spoke`. |
+| `fleet.hubUrl` | `""` | Fleet Hub base URL for outbound spoke heartbeats, summary pushes, and command polling (required when `fleet.role=spoke`). |
+| `fleet.clusterId` | `""` | Stable unique cluster identifier reported to the Fleet Hub (required when `fleet.role=spoke`). |
+| `fleet.displayName` | `""` | Optional human-friendly cluster display name shown in the Fleet Hub UI (used when `fleet.role=spoke`). |
+| `fleet.region` | `""` | Optional cluster region label shown in the Fleet Hub UI (used when `fleet.role=spoke`). |
+| `fleet.syncInterval` | `"15s"` | Interval between outbound spoke heartbeat and summary sync pushes (used when `fleet.role=spoke`). |
+| `fleet.tokenExistingSecret` | `""` | Name of an existing Secret in the release namespace holding the shared Fleet bearer token (required when `fleet.role` is `hub` or `spoke`). Plaintext tokens are intentionally disallowed in `values.yaml`. |
+| `fleet.tokenSecretKey` | `"token"` | Secret key inside `fleet.tokenExistingSecret` injected into the controller pod as `FABER_FLEET_TOKEN`. |
 
 ## Persistence and Leader Election (`store.*`, `persistence.*`, `leaderElection.*`)
 

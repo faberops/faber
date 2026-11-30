@@ -1,0 +1,61 @@
+apiVersion: faberops.dev/v1alpha1
+kind: TargetCluster
+metadata:
+  name: eu-west-prod
+  namespace: faber
+spec:
+  kubeconfigSecretRef:
+    name: eu-west-prod-kubeconfig
+    key: kubeconfig
+  defaultNamespace: production
+  allowedNamespaces:
+    - production
+    - ingress-system
+  readOnly: true
+  labels:
+    region: eu-west-1
+    env: production
+    tier: workload
+---
+apiVersion: faberops.dev/v1alpha1
+kind: ToolProfile
+metadata:
+  name: multicluster-readonly
+  namespace: faber
+spec:
+  targetClusterRefs:
+    - name: eu-west-prod
+  kubernetes:
+    - apiGroups:
+        - ""
+      resources:
+        - pods
+        - events
+      namespaces:
+        - production
+      verbs:
+        - get
+        - list
+    - cluster: eu-west-prod
+      apiGroups:
+        - ""
+      resources:
+        - pods
+        - events
+      namespaces:
+        - production
+        - ingress-system
+      verbs:
+        - get
+        - list
+    - cluster: eu-west-prod
+      apiGroups:
+        - apps
+      resources:
+        - deployments
+        - statefulsets
+      namespaces:
+        - production
+      verbs:
+        - get
+        - list

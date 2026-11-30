@@ -72,7 +72,9 @@ kubectl -n faber annotate remediationrun <name> \
 
 ## Verified `decidedBy` Identity
 
-When native authentication is enabled (`--auth-mode=oidc` or `--auth-mode=k8s`), the HTTP API ignores any caller-supplied `actor` field in the JSON body and stamps `decidedBy` unconditionally from the verified JWT or Kubernetes `TokenReview` principal subject. Every decision is written to the immutable audit log (`approval.decided`) with the verified actor, timestamp, outcome, and comment.
+When native authentication is enabled (`--auth-mode=oidc` or `--auth-mode=k8s`) or trusted reverse-proxy headers are configured (`auth.trustedProxy.*`), the HTTP API ignores any caller-supplied `actor` field in the JSON body and stamps `decidedBy` unconditionally from the verified principal subject. Every decision is written to the immutable audit log (`approval.decided`) with the verified actor, timestamp, outcome, and comment.
+
+For per-policy ownership ACLs (`OwnerACLConfig`), separation of duties (`requireDistinctApprover`), multi-approver quorums (`minApprovals`), and opt-in `ValidatingAdmissionPolicy` enforcement on `kubectl annotate`, see [Ownership ACLs, Multi-Approval Quorums, and Verified Identity](acls-and-ownership.md).
 
 ## Resume, Rejection, and Expiry Behavior
 
