@@ -74,13 +74,45 @@ type Principal struct {
 	AuthMode AuthMode `json:"authMode"`
 }
 
+// HeaderFaberOrigin carries the request channel origin (cli, ui, api, or crd).
+const HeaderFaberOrigin = "X-Faber-Origin"
+
 // WhoAmIResponse is returned by GET /api/v1/whoami.
 type WhoAmIResponse struct {
-	AuthMode        AuthMode `json:"authMode"`
-	Authenticated   bool     `json:"authenticated"`
-	Subject         string   `json:"subject,omitempty"`
-	Groups          []string `json:"groups,omitempty"`
-	WatchNamespaces []string `json:"watchNamespaces"`
+	AuthMode         AuthMode `json:"authMode"`
+	Authenticated    bool     `json:"authenticated"`
+	Subject          string   `json:"subject,omitempty"`
+	Groups           []string `json:"groups,omitempty"`
+	WatchNamespaces  []string `json:"watchNamespaces"`
+	UIEnabled        bool     `json:"uiEnabled"`
+	UIReadOnly       bool     `json:"uiReadOnly"`
+	WebhookDedicated bool     `json:"webhookDedicated"`
+}
+
+func parseRequestOrigin(r *http.Request) faberv1alpha1.TriggerOrigin {
+	if r != nil {
+		raw := strings.ToLower(strings.TrimSpace(r.Header.Get(HeaderFaberOrigin)))
+		switch faberv1alpha1.TriggerOrigin(raw) {
+		case faberv1alpha1.TriggerOriginCLI:
+			return faberv1alpha1.TriggerOriginCLI
+		case faberv1alpha1.TriggerOriginUI:
+			return faberv1alpha1.TriggerOriginUI
+		case faberv1alpha1.TriggerOriginAPI:
+			return faberv1alpha1.TriggerOriginAPI
+		case faberv1alpha1.TriggerOriginCRD:
+			return faberv1alpha1.TriggerOriginCRD
+		}
+	}
+	return faberv1alpha1.TriggerOriginAPI
+}
+
+func isMutatingHTTPMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
 }
 
 type principalContextKey struct{}

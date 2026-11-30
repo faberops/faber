@@ -623,6 +623,52 @@ func (c *Client) doRaw(ctx context.Context, method, path string, query url.Value
 	return data, resp.StatusCode, nil
 }
 
+// GetSystemPause calls GET /api/v1/system/pause.
+func (c *Client) GetSystemPause(ctx context.Context) (*SystemPauseState, json.RawMessage, error) {
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/system/pause", nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out SystemPauseState
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode system pause response: %w", err)
+	}
+	return &out, json.RawMessage(raw), nil
+}
+
+// SetSystemPause calls POST /api/v1/system/pause to pause or resume all runs.
+func (c *Client) SetSystemPause(ctx context.Context, req SystemPauseRequest) (*SystemPauseState, json.RawMessage, error) {
+	raw, err := c.doJSON(ctx, http.MethodPost, "/api/v1/system/pause", nil, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out SystemPauseState
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode system pause response: %w", err)
+	}
+	return &out, json.RawMessage(raw), nil
+}
+
+// GetScorecard calls GET /api/v1/scorecard with an optional day window and namespace filter.
+func (c *Client) GetScorecard(ctx context.Context, days int, namespace string) (*ShadowScorecard, json.RawMessage, error) {
+	q := url.Values{}
+	if days > 0 {
+		q.Set("days", strconv.Itoa(days))
+	}
+	if ns := strings.TrimSpace(namespace); ns != "" {
+		q.Set("namespace", ns)
+	}
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/scorecard", q, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out ShadowScorecard
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode scorecard response: %w", err)
+	}
+	return &out, json.RawMessage(raw), nil
+}
+
 func (c *Client) newRequest(ctx context.Context, method, path string, query url.Values, body io.Reader) (*http.Request, error) {
 	fullURL := c.baseURL + path
 	if len(query) > 0 {
@@ -633,6 +679,7 @@ func (c *Client) newRequest(ctx context.Context, method, path string, query url.
 		return nil, c.sanitizeError(err)
 	}
 	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("X-Faber-Origin", "cli")
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}

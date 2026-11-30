@@ -38,22 +38,25 @@ type RunCanceller interface {
 
 // ServerConfig configures the faber HTTP API, webhook and embedded GUI server.
 type ServerConfig struct {
-	BindAddress     string
-	Version         string
-	PublicURL       string
-	Store           store.Store
-	K8sReader       client.Reader
-	K8sClient       client.Client
-	Canceller       RunCanceller
-	CEL             *trigger.CELEvaluator
-	Metrics         *observability.Metrics
-	Audit           *observability.AuditLogger
-	Auth            AuthConfig
-	WatchNamespaces []string
-	WebhookHandler  http.Handler
-	WebFS           fs.FS
-	Now             func() time.Time
-	Logger          *slog.Logger
+	BindAddress      string
+	Version          string
+	PublicURL        string
+	Store            store.Store
+	K8sReader        client.Reader
+	K8sClient        client.Client
+	Canceller        RunCanceller
+	CEL              *trigger.CELEvaluator
+	Metrics          *observability.Metrics
+	Audit            *observability.AuditLogger
+	Auth             AuthConfig
+	WatchNamespaces  []string
+	WebhookHandler   http.Handler
+	WebhookDedicated bool
+	UIDisabled       bool
+	UIReadOnly       bool
+	WebFS            fs.FS
+	Now              func() time.Time
+	Logger           *slog.Logger
 }
 
 // EffectiveNotificationView is the safe, read-only API representation of a
@@ -123,6 +126,26 @@ type PolicyTemplateView struct {
 	Status            faberv1alpha1.PolicyTemplateStatus `json:"status"`
 }
 
+// ActionProfileView is the read-only API representation of an ActionProfile CR.
+type ActionProfileView struct {
+	Name              string                            `json:"name"`
+	Namespace         string                            `json:"namespace"`
+	Default           bool                              `json:"default"`
+	TrustMode         faberv1alpha1.TrustMode           `json:"trustMode"`
+	TrustStreak       int32                             `json:"trustStreak"`
+	DemotedAt         *metav1.Time                      `json:"demotedAt,omitempty"`
+	Ready             bool                              `json:"ready"`
+	CreationTimestamp metav1.Time                       `json:"creationTimestamp"`
+	Spec              faberv1alpha1.ActionProfileSpec   `json:"spec"`
+	Status            faberv1alpha1.ActionProfileStatus `json:"status"`
+}
+
+// SystemPauseRequest is the JSON payload accepted by POST /api/v1/system/pause.
+type SystemPauseRequest struct {
+	Paused bool   `json:"paused"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // RepositoryView is the read-only API representation of a GitOpsRepository CR.
 type RepositoryView struct {
 	Name               string                               `json:"name"`
@@ -152,6 +175,9 @@ type Server struct {
 	watchNamespaces   []string
 	watchNamespaceSet map[string]struct{}
 	webhookHandler    http.Handler
+	webhookDedicated  bool
+	uiDisabled        bool
+	uiReadOnly        bool
 	webFS             fs.FS
 	now               func() time.Time
 	logger            *slog.Logger
@@ -177,7 +203,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		nowFn = time.Now
 	}
 	webFS := cfg.WebFS
-	if webFS == nil {
+	if !cfg.UIDisabled && webFS == nil {
 		var err error
 		webFS, err = defaultWebFS()
 		if err != nil {
@@ -233,14 +259,32 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		watchNamespaces:   watched,
 		watchNamespaceSet: watchedSet,
 		webhookHandler:    cfg.WebhookHandler,
+		webhookDedicated:  cfg.WebhookDedicated,
+		uiDisabled:        cfg.UIDisabled,
+		uiReadOnly:        cfg.UIReadOnly,
 		webFS:             webFS,
 		now:               nowFn,
 		logger:            logger,
 		mux:               http.NewServeMux(),
 	}
 	s.registerRoutes()
-	s.handler = s.auth.middleware(s.mux)
+	s.handler = s.uiReadOnlyMiddleware(s.auth.middleware(s.mux))
 	return s, nil
+}
+
+func (s *Server) uiReadOnlyMiddleware(next http.Handler) http.Handler {
+	if !s.uiReadOnly {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isMutatingHTTPMethod(r.Method) && strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderFaberOrigin)), string(faberv1alpha1.TriggerOriginUI)) {
+			s.writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "UI is running in read-only mode, use faberctl or CRDs for mutations",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 var _ manager.LeaderElectionRunnable = (*Server)(nil)
@@ -306,7 +350,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/modelprofiles", s.handleListModelProfiles)
 	s.mux.HandleFunc("GET /api/v1/toolprofiles", s.handleListToolProfiles)
 	s.mux.HandleFunc("GET /api/v1/notificationprofiles", s.handleListNotificationProfiles)
+	s.mux.HandleFunc("GET /api/v1/actionprofiles", s.handleListActionProfiles)
 	s.mux.HandleFunc("GET /api/v1/policytemplates", s.handleListPolicyTemplates)
+	s.mux.HandleFunc("GET /api/v1/scorecard", s.handleScorecard)
+	s.mux.HandleFunc("GET /api/v1/system/pause", s.handleGetSystemPause)
+	s.mux.HandleFunc("POST /api/v1/system/pause", s.handleSetSystemPause)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEventsSSE)
 	s.mux.HandleFunc("/api/", s.handleAPINotFound)
 
@@ -318,14 +366,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /mcp", s.handleMCP)
 	s.mux.HandleFunc("/mcp", s.handleMCPMethodNotAllowed)
 
-	if s.webhookHandler != nil {
+	if !s.webhookDedicated && s.webhookHandler != nil {
 		s.mux.Handle("/webhooks/", s.webhookHandler)
 	} else {
 		s.mux.HandleFunc("/webhooks/", s.handleAPINotFound)
 	}
 
-	if s.webFS != nil {
+	if !s.uiDisabled && s.webFS != nil {
 		s.mux.Handle("/", newSPAHandler(s.webFS))
+	} else {
+		s.mux.HandleFunc("/", s.handleAPINotFound)
 	}
 }
 
@@ -425,27 +475,36 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 	watchNS := s.watchNamespacesCopy()
 	if mode == AuthModeNone {
 		s.writeJSON(w, http.StatusOK, WhoAmIResponse{
-			AuthMode:        AuthModeNone,
-			Authenticated:   false,
-			WatchNamespaces: watchNS,
+			AuthMode:         AuthModeNone,
+			Authenticated:    false,
+			WatchNamespaces:  watchNS,
+			UIEnabled:        !s.uiDisabled,
+			UIReadOnly:       s.uiReadOnly,
+			WebhookDedicated: s.webhookDedicated,
 		})
 		return
 	}
 	principal, ok := PrincipalFromContext(r.Context())
 	if !ok || principal.Subject == "" {
 		s.writeJSON(w, http.StatusOK, WhoAmIResponse{
-			AuthMode:        mode,
-			Authenticated:   false,
-			WatchNamespaces: watchNS,
+			AuthMode:         mode,
+			Authenticated:    false,
+			WatchNamespaces:  watchNS,
+			UIEnabled:        !s.uiDisabled,
+			UIReadOnly:       s.uiReadOnly,
+			WebhookDedicated: s.webhookDedicated,
 		})
 		return
 	}
 	s.writeJSON(w, http.StatusOK, WhoAmIResponse{
-		AuthMode:        principal.AuthMode,
-		Authenticated:   true,
-		Subject:         principal.Subject,
-		Groups:          principal.Groups,
-		WatchNamespaces: watchNS,
+		AuthMode:         principal.AuthMode,
+		Authenticated:    true,
+		Subject:          principal.Subject,
+		Groups:           principal.Groups,
+		WatchNamespaces:  watchNS,
+		UIEnabled:        !s.uiDisabled,
+		UIReadOnly:       s.uiReadOnly,
+		WebhookDedicated: s.webhookDedicated,
 	})
 }
 
@@ -1540,6 +1599,178 @@ func writeSSEEvent(w http.ResponseWriter, ev store.RunEvent) error {
 	}
 	_, err = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, payload)
 	return err
+}
+
+func (s *Server) handleListActionProfiles(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "actionprofiles", ns)
+	if code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	if s.k8sReader == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		return
+	}
+
+	items := make([]ActionProfileView, 0)
+	for _, queryNS := range targetNS {
+		var list faberv1alpha1.ActionProfileList
+		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
+			s.logger.Error("list ActionProfiles failed", slog.String("namespace", queryNS), slog.Any("error", err))
+			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list action profiles"})
+			return
+		}
+		for i := range list.Items {
+			ap := list.Items[i]
+			trustMode := ap.Spec.TrustMode
+			if trustMode == "" {
+				trustMode = faberv1alpha1.TrustModeHITL
+			}
+			items = append(items, ActionProfileView{
+				Name:              ap.Name,
+				Namespace:         ap.Namespace,
+				Default:           ap.Spec.Default,
+				TrustMode:         trustMode,
+				TrustStreak:       ap.Status.TrustStreak,
+				DemotedAt:         ap.Status.DemotedAt,
+				Ready:             ap.Status.Ready,
+				CreationTimestamp: ap.CreationTimestamp,
+				Spec:              ap.Spec,
+				Status:            ap.Status,
+			})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Namespace != items[j].Namespace {
+			return items[i].Namespace < items[j].Namespace
+		}
+		return items[i].Name < items[j].Name
+	})
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"count": len(items),
+	})
+}
+
+func (s *Server) handleScorecard(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "remediationruns", ns)
+	if code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
+	days := 7
+	if rawDays := strings.TrimSpace(r.URL.Query().Get("days")); rawDays != "" {
+		parsed, err := strconv.Atoi(rawDays)
+		if err != nil || parsed < 1 || parsed > 365 {
+			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "days must be an integer between 1 and 365"})
+			return
+		}
+		days = parsed
+	}
+
+	since := s.now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
+	var filterNS []string
+	if len(s.watchNamespaces) > 0 || ns != "" {
+		for _, n := range targetNS {
+			if n != "" {
+				filterNS = append(filterNS, n)
+			}
+		}
+		if len(filterNS) == 0 && (len(s.watchNamespaces) > 0 || ns != "") {
+			s.writeJSON(w, http.StatusOK, store.ShadowScorecard{
+				WindowDays: days,
+				ByPolicy:   []store.PolicyShadowSummary{},
+			})
+			return
+		}
+	}
+
+	card, err := s.store.GetShadowScorecard(r.Context(), since, filterNS)
+	if err != nil {
+		s.logger.Error("get shadow scorecard failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load shadow scorecard"})
+		return
+	}
+	card.WindowDays = days
+	s.writeJSON(w, http.StatusOK, card)
+}
+
+func (s *Server) handleGetSystemPause(w http.ResponseWriter, r *http.Request) {
+	if _, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "maintenancepolicies", ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	state, err := s.store.GetSystemPauseState(r.Context())
+	if err != nil {
+		s.logger.Error("get system pause state failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read system pause state"})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, state)
+}
+
+func (s *Server) handleSetSystemPause(w http.ResponseWriter, r *http.Request) {
+	targetNS := ""
+	if len(s.watchNamespaces) > 0 {
+		targetNS = s.watchNamespaces[0]
+	}
+	if code, msg := s.auth.authorizeMutation(r.Context(), "update", targetNS, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
+	var req SystemPauseRequest
+	if err := decodeOptionalJSONBody(r.Body, &req); err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	origin := parseRequestOrigin(r)
+	actor := s.resolveRequestActor(r.Context())
+	now := s.now().UTC()
+	state := store.SystemPauseState{
+		Paused:    req.Paused,
+		Reason:    strings.TrimSpace(req.Reason),
+		Actor:     actor,
+		UpdatedAt: now,
+	}
+	if err := s.store.SetSystemPauseState(r.Context(), state); err != nil {
+		s.logger.Error("set system pause state failed", slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist system pause state"})
+		return
+	}
+
+	eventType := observability.AuditEventSystemResumed
+	outcome := "resumed"
+	if state.Paused {
+		eventType = observability.AuditEventSystemPaused
+		outcome = "paused"
+	}
+	s.audit.Record(observability.AuditEvent{
+		EventType: eventType,
+		Actor:     actor,
+		Outcome:   outcome,
+		Reason:    state.Reason,
+		Details: map[string]any{
+			"paused": state.Paused,
+			"origin": string(origin),
+		},
+	})
+
+	s.writeJSON(w, http.StatusOK, state)
+}
+
+func (s *Server) resolveRequestActor(ctx context.Context) string {
+	if s.auth != nil && s.auth.mode != AuthModeNone {
+		if principal, ok := PrincipalFromContext(ctx); ok && strings.TrimSpace(principal.Subject) != "" {
+			return strings.TrimSpace(principal.Subject)
+		}
+	}
+	return "operator"
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {

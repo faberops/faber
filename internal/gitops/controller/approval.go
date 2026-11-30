@@ -524,6 +524,17 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 		policy.Spec.Notifications = resolvedNotifs.Targets
 	}
 
+	// Re-check Global Kill Switch before executing any approved mutating action.
+	if paused, pauseMsg, pauseErr := r.checkSystemPaused(ctx); pauseErr != nil {
+		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, pauseErr)
+	} else if paused {
+		if r.Metrics != nil {
+			r.Metrics.DecWaitingApprovals(policy.Name)
+		}
+		run.Status.Approval = buildApprovalStatus(cp)
+		return r.skipRun(ctx, run, &policy, cp.RunID, now, reasonSystemPaused, pauseMsg)
+	}
+
 	appendStepAndPublish(ctx, r.Store, logger, policy.Name, &store.RunStep{
 		RunID: cp.RunID,
 		Kind:  store.StepKindApproval,
@@ -617,7 +628,31 @@ func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
 		nowFn = time.Now
 	}
 
-	routeErr := routeExec.ExecuteRulesWithTier1(ctx, repo, &policy, run, payload.Output, tier1Res, pendingRules)
+	effectiveCfg := &EffectivePolicyConfig{
+		Policy:   &policy,
+		Template: expandedTmpl,
+	}
+	if actionProfiles, resolvedAction, apErr := resolvePolicyActionProfiles(ctx, r.Client, expandedTmpl, &policy, nil); apErr == nil {
+		effectiveCfg.ActionProfiles = actionProfiles
+		effectiveCfg.ActionProfile = resolvedAction
+	}
+
+	routeErr := r.executeMatchedRoutes(ctx, routeDispatchOptions{
+		Effective:        effectiveCfg,
+		Repo:             repo,
+		Policy:           &policy,
+		Run:              run,
+		RunID:            cp.RunID,
+		Output:           payload.Output,
+		Tier1:            tier1Res,
+		MatchedRoutes:    pendingRules,
+		RouteExec:        routeExec,
+		HumanApproved:    true,
+		VerifierRan:      strings.TrimSpace(payload.VerifierModel) != "",
+		VerifierApproved: strings.TrimSpace(payload.VerifierModel) != "",
+		VerifierReason:   payload.VerifierSummary,
+		Logger:           logger,
+	})
 	finishedAt := nowFn().UTC()
 	finishedMeta := metav1.NewTime(finishedAt)
 	run.Status.FinishedAt = &finishedMeta

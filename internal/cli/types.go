@@ -440,6 +440,39 @@ type AuditFilter struct {
 	Limit     int
 }
 
+// SystemPauseState represents the global kill switch state returned by /api/v1/system/pause.
+type SystemPauseState struct {
+	Paused    bool      `json:"paused"`
+	Reason    string    `json:"reason,omitempty"`
+	Actor     string    `json:"actor,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt,omitempty"`
+}
+
+// SystemPauseRequest is the payload sent to POST /api/v1/system/pause.
+type SystemPauseRequest struct {
+	Paused bool   `json:"paused"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// PolicyShadowSummary aggregates Shadow Mode runs, proposed actions and cost for one policy.
+type PolicyShadowSummary struct {
+	PolicyName      string  `json:"policyName"`
+	Namespace       string  `json:"namespace"`
+	Runs            int     `json:"runs"`
+	ProposedActions int     `json:"proposedActions"`
+	CostUSD         float64 `json:"costUsd"`
+}
+
+// ShadowScorecard summarizes Shadow Mode execution metrics returned by GET /api/v1/scorecard.
+type ShadowScorecard struct {
+	WindowDays      int                   `json:"windowDays"`
+	TotalRuns       int                   `json:"totalRuns"`
+	ShadowRuns      int                   `json:"shadowRuns"`
+	ProposedActions int                   `json:"proposedActions"`
+	TotalCostUSD    float64               `json:"totalCostUsd"`
+	ByPolicy        []PolicyShadowSummary `json:"byPolicy"`
+}
+
 // APIError represents an HTTP error response returned by the faber API.
 type APIError struct {
 	StatusCode int
