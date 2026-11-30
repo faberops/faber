@@ -280,6 +280,52 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              correlation:
+                description: |-
+                  Correlation holds compact cross-service incident correlation metadata when multiple
+                  related trigger events were grouped into this run.
+                properties:
+                  absorbedCount:
+                    description: AbsorbedCount is the number of additional correlated
+                      trigger events merged into this run.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  affectedWorkloads:
+                    description: AffectedWorkloads lists distinct workloads impacted
+                      within the correlation window.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 50
+                    type: array
+                  groupBy:
+                    description: GroupBy records the correlation grouping dimension
+                      used for this group.
+                    maxLength: 32
+                    type: string
+                  groupId:
+                    description: GroupID identifies the correlation group that produced
+                      this run.
+                    maxLength: 128
+                    type: string
+                  summary:
+                    description: Summary holds a concise description of the correlated
+                      incident burst.
+                    maxLength: 1024
+                    type: string
+                  windowClosedAt:
+                    description: WindowClosedAt records when the correlation collection
+                      window closed and dispatched this run.
+                    format: date-time
+                    type: string
+                  windowStartedAt:
+                    description: WindowStartedAt records when the correlation collection
+                      window opened.
+                    format: date-time
+                    type: string
+                type: object
               error:
                 description: Error holds a short summary when the run failed.
                 maxLength: 2048

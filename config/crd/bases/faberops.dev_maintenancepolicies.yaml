@@ -79,6 +79,44 @@ spec:
                   type: object
                 maxItems: 16
                 type: array
+              correlation:
+                description: |-
+                  Correlation configures short-window cross-service incident correlation grouping burst
+                  failures across related workloads into a single root-cause run.
+                properties:
+                  enabled:
+                    description: Enabled activates cross-service incident correlation
+                      when true.
+                    type: boolean
+                  groupBy:
+                    description: |-
+                      GroupBy selects the correlation grouping key (signature, namespace, owner, or policy).
+                      Defaults to signature at runtime.
+                    enum:
+                    - signature
+                    - namespace
+                    - owner
+                    - policy
+                    type: string
+                  maxGroupSize:
+                    description: |-
+                      MaxGroupSize caps the maximum number of correlated trigger events absorbed into one run.
+                      Defaults to 20 at runtime.
+                    format: int32
+                    maximum: 100
+                    minimum: 2
+                    type: integer
+                  window:
+                    description: |-
+                      Window bounds the collection window before flushing a correlated burst into one run.
+                      Defaults to 30s at runtime and must not exceed 5m.
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: correlation window must be greater than 0s and at most
+                    5m
+                  rule: '!has(self.window) || size(self.window) == 0 || (duration(self.window)
+                    > duration(''0s'') && duration(self.window) <= duration(''5m''))'
               diffPolicy:
                 description: DiffPolicy configures allowed and denied paths and validation
                   requirements for proposed changes.

@@ -353,6 +353,44 @@ type ShadowPlanStatus struct {
 	Summary string `json:"summary,omitempty"`
 }
 
+// CorrelationStatus records compact metadata about correlated trigger events absorbed into this run.
+type CorrelationStatus struct {
+	// GroupID identifies the correlation group that produced this run.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	GroupID string `json:"groupId,omitempty"`
+
+	// GroupBy records the correlation grouping dimension used for this group.
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	GroupBy string `json:"groupBy,omitempty"`
+
+	// AbsorbedCount is the number of additional correlated trigger events merged into this run.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	AbsorbedCount int32 `json:"absorbedCount,omitempty"`
+
+	// AffectedWorkloads lists distinct workloads impacted within the correlation window.
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +optional
+	AffectedWorkloads []string `json:"affectedWorkloads,omitempty"`
+
+	// Summary holds a concise description of the correlated incident burst.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Summary string `json:"summary,omitempty"`
+
+	// WindowStartedAt records when the correlation collection window opened.
+	// +optional
+	WindowStartedAt *metav1.Time `json:"windowStartedAt,omitempty"`
+
+	// WindowClosedAt records when the correlation collection window closed and dispatched this run.
+	// +optional
+	WindowClosedAt *metav1.Time `json:"windowClosedAt,omitempty"`
+}
+
 // RemediationRunSpec defines the immutable execution inputs of one RemediationRun.
 type RemediationRunSpec struct {
 	// PolicyRef references the MaintenancePolicy in the same namespace.
@@ -457,6 +495,11 @@ type RemediationRunStatus struct {
 	// ShadowPlan holds the proposed non-mutating action plan captured in Observe or ShadowMode.
 	// +optional
 	ShadowPlan *ShadowPlanStatus `json:"shadowPlan,omitempty"`
+
+	// Correlation holds compact cross-service incident correlation metadata when multiple
+	// related trigger events were grouped into this run.
+	// +optional
+	Correlation *CorrelationStatus `json:"correlation,omitempty"`
 
 	// SuggestedRule holds an optional human-reviewed repository rule proposed by the run.
 	// +optional
