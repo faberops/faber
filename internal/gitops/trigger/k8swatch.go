@@ -47,6 +47,7 @@ type K8sWatchManagerConfig struct {
 	Metrics         *observability.Metrics
 	Audit           *observability.AuditLogger
 	CEL             *CELEvaluator
+	Correlator      EventCorrelator
 	WatchNamespaces []string
 	ResyncPeriod    time.Duration
 	Logger          *slog.Logger
@@ -188,6 +189,7 @@ type K8sWatchManager struct {
 	metrics         *observability.Metrics
 	audit           *observability.AuditLogger
 	cel             *CELEvaluator
+	correlator      EventCorrelator
 	watchNamespaces []string
 	resyncPeriod    time.Duration
 	logger          *slog.Logger
@@ -242,6 +244,7 @@ func NewK8sWatchManager(cfg K8sWatchManagerConfig) (*K8sWatchManager, error) {
 		metrics:         cfg.Metrics,
 		audit:           cfg.Audit,
 		cel:             celEval,
+		correlator:      cfg.Correlator,
 		watchNamespaces: NormalizeWatchNamespaces(cfg.WatchNamespaces),
 		resyncPeriod:    cfg.ResyncPeriod,
 		logger:          logger,
@@ -730,7 +733,7 @@ func (m *K8sWatchManager) createRunForEvent(
 	if err := m.k8sClient.Get(ctx, types.NamespacedName{Namespace: policyNamespace, Name: policyName}, &rawPolicy); err != nil {
 		return fmt.Errorf("load policy %s/%s: %w", policyNamespace, policyName, err)
 	}
-	expanded, _, err := presets.ResolvePolicy(ctx, m.k8sClient, &rawPolicy)
+	expanded, tmpl, err := presets.ResolvePolicy(ctx, m.k8sClient, &rawPolicy)
 	if err != nil {
 		return fmt.Errorf("resolve policy %s/%s: %w", policyNamespace, policyName, err)
 	}
@@ -755,6 +758,33 @@ func (m *K8sWatchManager) createRunForEvent(
 	}
 	if dedupeKey == "" {
 		dedupeKey = defaultK8sWatchDedupeKey(policy.Name, watchSpec.kind, obj, inputMap)
+	}
+
+	corrSpec, corrErr := resolveCorrelationSpec(tmpl, &rawPolicy)
+	if corrErr != nil {
+		return fmt.Errorf("resolve correlation for %s/%s: %w", policyNamespace, policyName, corrErr)
+	}
+	if corrSpec.Enabled && m.correlator != nil {
+		sourceAPIVersion := strings.TrimSpace(obj.GetAPIVersion())
+		if sourceAPIVersion == "" {
+			sourceAPIVersion = watchSpec.apiVersion
+		}
+		sourceKind := strings.TrimSpace(obj.GetKind())
+		if sourceKind == "" {
+			sourceKind = watchSpec.kind
+		}
+		annotations := map[string]string{
+			faberv1alpha1.AnnotationSourceAPIVersion: sourceAPIVersion,
+			faberv1alpha1.AnnotationSourceKind:       sourceKind,
+			faberv1alpha1.AnnotationSourceNamespace:  obj.GetNamespace(),
+			faberv1alpha1.AnnotationSourceName:       obj.GetName(),
+			faberv1alpha1.AnnotationTriggerName:      watchSpec.triggerName,
+		}
+		ev := buildK8sCorrelatedEvent(&policy, watchSpec.triggerName, dedupeKey, obj, sourceKind, inputMap, annotations, m.now())
+		if submitErr := m.correlator.Submit(ctx, corrSpec, ev); submitErr != nil {
+			return fmt.Errorf("submit correlated k8s event: %w", submitErr)
+		}
+		return nil
 	}
 
 	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent

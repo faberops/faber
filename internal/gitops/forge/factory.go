@@ -24,9 +24,12 @@ import (
 type Factory func(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) (Forge, error)
 
 var (
-	_ Client = (*forgegithub.Driver)(nil)
-	_ Client = (*forgegitlab.Driver)(nil)
-	_ Client = (*forgegitea.Driver)(nil)
+	_ Client     = (*forgegithub.Driver)(nil)
+	_ Client     = (*forgegitlab.Driver)(nil)
+	_ Client     = (*forgegitea.Driver)(nil)
+	_ FileReader = (*forgegithub.Driver)(nil)
+	_ FileReader = (*forgegitlab.Driver)(nil)
+	_ FileReader = (*forgegitea.Driver)(nil)
 )
 
 // HasCredentials reports whether repo declares a secret reference for its

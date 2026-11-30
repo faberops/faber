@@ -207,14 +207,15 @@ func SelectActionableFeedback(reviews, comments []PRReviewFeedback, headCommitSH
 
 // PRFeedbackSyncerConfig configures the forge-agnostic PRFeedbackSyncer.
 type PRFeedbackSyncerConfig struct {
-	Store        store.Store
-	K8sClient    client.Client
-	ForgeFactory Factory
-	HTTPClient   *http.Client
-	Metrics      *observability.Metrics
-	Interval     time.Duration
-	Logger       *slog.Logger
-	Now          func() time.Time
+	Store           store.Store
+	K8sClient       client.Client
+	ForgeFactory    Factory
+	HTTPClient      *http.Client
+	Metrics         *observability.Metrics
+	Interval        time.Duration
+	LearningEnabled bool
+	Logger          *slog.Logger
+	Now             func() time.Time
 }
 
 // PRFeedbackSyncer polls GitHub, GitLab, Forgejo and Gitea for stored runs whose
@@ -222,14 +223,15 @@ type PRFeedbackSyncerConfig struct {
 // and RemediationRun CR status, and triggers bounded pr_feedback follow-up runs
 // for policies with spec.policy.respondToPRFeedback enabled.
 type PRFeedbackSyncer struct {
-	store        store.Store
-	k8sClient    client.Client
-	forgeFactory Factory
-	httpClient   *http.Client
-	metrics      *observability.Metrics
-	interval     time.Duration
-	logger       *slog.Logger
-	now          func() time.Time
+	store           store.Store
+	k8sClient       client.Client
+	forgeFactory    Factory
+	httpClient      *http.Client
+	metrics         *observability.Metrics
+	interval        time.Duration
+	learningEnabled bool
+	logger          *slog.Logger
+	now             func() time.Time
 }
 
 // NewPRFeedbackSyncer constructs a forge-agnostic PRFeedbackSyncer.
@@ -245,14 +247,15 @@ func NewPRFeedbackSyncer(cfg PRFeedbackSyncerConfig) (*PRFeedbackSyncer, error) 
 		logger = slog.Default()
 	}
 	return &PRFeedbackSyncer{
-		store:        cfg.Store,
-		k8sClient:    cfg.K8sClient,
-		forgeFactory: cfg.ForgeFactory,
-		httpClient:   cfg.HTTPClient,
-		metrics:      cfg.Metrics,
-		interval:     cfg.Interval,
-		logger:       logger,
-		now:          cfg.Now,
+		store:           cfg.Store,
+		k8sClient:       cfg.K8sClient,
+		forgeFactory:    cfg.ForgeFactory,
+		httpClient:      cfg.HTTPClient,
+		metrics:         cfg.Metrics,
+		interval:        cfg.Interval,
+		learningEnabled: cfg.LearningEnabled,
+		logger:          logger,
+		now:             cfg.Now,
 	}, nil
 }
 
@@ -379,9 +382,26 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 	}
 
 	ef := repo.Spec.EffectiveForge()
+	learningActive := s.isLearningActive(&repo)
 	infoCache := make(map[int]PRInfo)
 	stillOpen := make(map[openPRGroupKey]*openPRGroup)
 	stillOpenKeys := make([]openPRGroupKey, 0)
+	prFaberSHAs := make(map[int]map[string]struct{})
+	prLatestRun := make(map[int]store.Run)
+	for i := range runs {
+		run := runs[i]
+		if sha := strings.ToLower(strings.TrimSpace(run.PRCommitSHA)); sha != "" {
+			if prFaberSHAs[run.PRNumber] == nil {
+				prFaberSHAs[run.PRNumber] = make(map[string]struct{})
+			}
+			prFaberSHAs[run.PRNumber][sha] = struct{}{}
+		}
+		if cur, ok := prLatestRun[run.PRNumber]; !ok || isNewerRun(run, cur) {
+			prLatestRun[run.PRNumber] = run
+		}
+	}
+	recordedClosed := make(map[int]bool)
+	recordedHumanEdit := make(map[int]bool)
 	var errs []error
 
 	for i := range runs {
@@ -407,6 +427,22 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 
 			s.patchRunCRStatusBestEffort(ctx, run.Namespace, run.Name, prInfo.State)
 			s.publishPRStateChanged(ctx, &run, prevState, prInfo.State)
+
+			if learningActive {
+				latest := prLatestRun[run.PRNumber]
+				switch prInfo.State {
+				case faberv1alpha1.PullRequestStateClosed:
+					if !recordedClosed[run.PRNumber] {
+						recordedClosed[run.PRNumber] = true
+						s.recordClosedPRSignal(ctx, drv, &repo, latest, prInfo)
+					}
+				case faberv1alpha1.PullRequestStateMerged:
+					if !recordedHumanEdit[run.PRNumber] {
+						recordedHumanEdit[run.PRNumber] = true
+						s.recordHumanEditPRSignal(ctx, drv, &repo, latest, prInfo, prFaberSHAs[run.PRNumber])
+					}
+				}
+			}
 			continue
 		}
 
@@ -461,7 +497,10 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 			pol = &fetched
 			policyCache[gk.policyName] = pol
 		}
-		if pol == nil || pol.Spec.Suspended || !pol.Spec.Policy.RespondToPRFeedback {
+		if pol == nil || pol.Spec.Suspended {
+			continue
+		}
+		if !pol.Spec.Policy.RespondToPRFeedback && !learningActive {
 			continue
 		}
 
@@ -534,6 +573,13 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 
 	actionable := SelectActionableFeedback(reviews, comments, headSHA)
 	if len(actionable) == 0 {
+		return nil, nil
+	}
+
+	if s.isLearningActive(repo) {
+		s.recordReviewLearningSignals(ctx, repo, policy.Name, latestRun, prNumber, headSHA, actionable)
+	}
+	if !policy.Spec.Policy.RespondToPRFeedback {
 		return nil, nil
 	}
 
@@ -1053,4 +1099,232 @@ func makePRFeedbackRunName(policyName string, prNumber int) string {
 		prefix = "run"
 	}
 	return prefix + suffix
+}
+
+func (s *PRFeedbackSyncer) isLearningActive(repo *faberv1alpha1.GitOpsRepository) bool {
+	return s.learningEnabled && repo != nil && repo.Spec.EffectiveLearning().Enabled
+}
+
+func (s *PRFeedbackSyncer) recordReviewLearningSignals(
+	ctx context.Context,
+	repo *faberv1alpha1.GitOpsRepository,
+	policyName string,
+	latestRun store.Run,
+	prNumber int,
+	headSHA string,
+	items []PRReviewFeedback,
+) {
+	for _, item := range items {
+		body := collapseSingleLine(item.Body, 400)
+		if body == "" {
+			continue
+		}
+		summary := fmt.Sprintf("PR #%d review feedback", prNumber)
+		if item.Path != "" {
+			if item.Line > 0 {
+				summary = fmt.Sprintf("PR #%d inline review at %s:%d", prNumber, item.Path, item.Line)
+			} else {
+				summary = fmt.Sprintf("PR #%d inline review at %s", prNumber, item.Path)
+			}
+		}
+		candidate := body
+		if item.Path != "" && !strings.Contains(strings.ToLower(candidate), strings.ToLower(item.Path)) {
+			candidate = fmt.Sprintf("For %s: %s", item.Path, body)
+		}
+		fp := learningFingerprint(
+			store.LearningSignalSourcePRReview,
+			repo.Namespace,
+			repo.Name,
+			strconv.Itoa(prNumber),
+			strconv.FormatInt(item.ReviewID, 10),
+			strconv.FormatInt(item.CommentID, 10),
+			strings.ToLower(strings.TrimSpace(headSHA)),
+		)
+		s.recordLearningSignal(ctx, &store.LearningSignal{
+			RepoNamespace: repo.Namespace,
+			RepoName:      repo.Name,
+			PolicyName:    policyName,
+			RunID:         latestRun.ID,
+			Source:        store.LearningSignalSourcePRReview,
+			PRNumber:      prNumber,
+			Actor:         strings.TrimSpace(item.Author),
+			Summary:       summary,
+			RuleCandidate: candidate,
+			Fingerprint:   fp,
+		})
+	}
+}
+
+func (s *PRFeedbackSyncer) recordClosedPRSignal(
+	ctx context.Context,
+	drv Forge,
+	repo *faberv1alpha1.GitOpsRepository,
+	run store.Run,
+	prInfo PRInfo,
+) {
+	var note, actor string
+	if reviews, err := drv.ListPullRequestReviews(ctx, run.PRNumber); err == nil {
+		for i := len(reviews) - 1; i >= 0; i-- {
+			if body := collapseSingleLine(reviews[i].Body, 400); body != "" {
+				note = body
+				actor = strings.TrimSpace(reviews[i].Author)
+				break
+			}
+		}
+	}
+	if note == "" {
+		if comments, err := drv.ListPullRequestReviewComments(ctx, run.PRNumber); err == nil {
+			for i := len(comments) - 1; i >= 0; i-- {
+				if body := collapseSingleLine(comments[i].Body, 400); body != "" {
+					note = body
+					actor = strings.TrimSpace(comments[i].Author)
+					break
+				}
+			}
+		}
+	}
+
+	summary := fmt.Sprintf("PR #%d closed without merge", run.PRNumber)
+	var candidate string
+	switch {
+	case note != "":
+		candidate = fmt.Sprintf("Do not repeat closed PR #%d approach: %s", run.PRNumber, note)
+	case strings.TrimSpace(run.TargetPath) != "":
+		candidate = fmt.Sprintf("Avoid unmerged changes to %s from closed PR #%d (%s)", strings.TrimSpace(run.TargetPath), run.PRNumber, run.PolicyName)
+	case strings.TrimSpace(run.RootCause) != "":
+		candidate = fmt.Sprintf("Avoid repeating closed PR #%d approach for %s", run.PRNumber, collapseSingleLine(run.RootCause, 200))
+	default:
+		branch := strings.TrimSpace(prInfo.HeadRef)
+		if branch == "" {
+			branch = strings.TrimSpace(run.PRBranch)
+		}
+		candidate = fmt.Sprintf("Avoid repeating unmerged change from closed PR #%d (%s)", run.PRNumber, branch)
+	}
+
+	fp := learningFingerprint(
+		store.LearningSignalSourcePRClosed,
+		repo.Namespace,
+		repo.Name,
+		strconv.Itoa(run.PRNumber),
+		strings.ToLower(strings.TrimSpace(prInfo.HeadSHA)),
+	)
+	s.recordLearningSignal(ctx, &store.LearningSignal{
+		RepoNamespace: repo.Namespace,
+		RepoName:      repo.Name,
+		PolicyName:    run.PolicyName,
+		RunID:         run.ID,
+		Source:        store.LearningSignalSourcePRClosed,
+		PRNumber:      run.PRNumber,
+		Actor:         actor,
+		Summary:       summary,
+		RuleCandidate: candidate,
+		Fingerprint:   fp,
+	})
+}
+
+func (s *PRFeedbackSyncer) recordHumanEditPRSignal(
+	ctx context.Context,
+	drv Forge,
+	repo *faberv1alpha1.GitOpsRepository,
+	run store.Run,
+	prInfo PRInfo,
+	faberSHAs map[string]struct{},
+) {
+	headSHA := strings.TrimSpace(prInfo.HeadSHA)
+	if headSHA == "" || len(faberSHAs) == 0 {
+		return
+	}
+	if _, matchedFaber := faberSHAs[strings.ToLower(headSHA)]; matchedFaber {
+		return
+	}
+
+	var note, actor string
+	if reviews, err := drv.ListPullRequestReviews(ctx, run.PRNumber); err == nil {
+		for i := len(reviews) - 1; i >= 0; i-- {
+			if body := collapseSingleLine(reviews[i].Body, 300); body != "" {
+				note = body
+				actor = strings.TrimSpace(reviews[i].Author)
+				break
+			}
+		}
+	}
+
+	shortHead := headSHA
+	if len(shortHead) > 12 {
+		shortHead = shortHead[:12]
+	}
+	summary := fmt.Sprintf("PR #%d merged after human edits on branch (head %s)", run.PRNumber, shortHead)
+	candidate := fmt.Sprintf("Follow human follow-up edits applied before merging PR #%d for policy %s", run.PRNumber, run.PolicyName)
+	if strings.TrimSpace(run.TargetPath) != "" {
+		candidate = fmt.Sprintf("Follow human follow-up edits on %s from merged PR #%d", strings.TrimSpace(run.TargetPath), run.PRNumber)
+	}
+	if note != "" {
+		candidate = fmt.Sprintf("%s: %s", candidate, note)
+	}
+
+	fp := learningFingerprint(
+		store.LearningSignalSourcePRHumanEdit,
+		repo.Namespace,
+		repo.Name,
+		strconv.Itoa(run.PRNumber),
+		strings.ToLower(headSHA),
+	)
+	s.recordLearningSignal(ctx, &store.LearningSignal{
+		RepoNamespace: repo.Namespace,
+		RepoName:      repo.Name,
+		PolicyName:    run.PolicyName,
+		RunID:         run.ID,
+		Source:        store.LearningSignalSourcePRHumanEdit,
+		PRNumber:      run.PRNumber,
+		Actor:         actor,
+		Summary:       summary,
+		RuleCandidate: candidate,
+		Fingerprint:   fp,
+	})
+}
+
+func (s *PRFeedbackSyncer) recordLearningSignal(ctx context.Context, sig *store.LearningSignal) {
+	if s.store == nil || sig == nil {
+		return
+	}
+	if strings.TrimSpace(sig.ID) == "" {
+		sig.ID = uuid.NewString()
+	}
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if sig.CreatedAt.IsZero() {
+		sig.CreatedAt = nowFn().UTC()
+	}
+	created, err := s.store.RecordLearningSignal(ctx, sig)
+	if err != nil {
+		s.logger.Warn("record learning signal failed",
+			slog.String("source", sig.Source),
+			slog.String("repo", sig.RepoNamespace+"/"+sig.RepoName),
+			slog.Int("pr_number", sig.PRNumber),
+			slog.Any("error", err),
+		)
+		return
+	}
+	if created && s.metrics != nil {
+		s.metrics.IncLearningSignal(sig.Source)
+	}
+}
+
+func learningFingerprint(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
+	return hex.EncodeToString(sum[:16])
+}
+
+func collapseSingleLine(raw string, maxBytes int) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	joined := strings.Join(fields, " ")
+	if maxBytes > 0 && len(joined) > maxBytes {
+		joined = strings.TrimSpace(joined[:maxBytes])
+	}
+	return joined
 }

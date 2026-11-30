@@ -10,6 +10,7 @@ import (
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/gitops/controller"
 	"github.com/faberops/faber/internal/gitops/forge"
+	"github.com/faberops/faber/internal/gitops/learning"
 	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/store"
 	"github.com/faberops/faber/internal/ui"
@@ -439,5 +440,41 @@ func TestParseFlagsUIAndWebhookToggles(t *testing.T) {
 	}
 	if envCfg.uiEnabled || !envCfg.uiReadOnly || envCfg.webhookBindAddr != ":8083" {
 		t.Fatalf("unexpected env values: uiEnabled=%v uiReadOnly=%v webhookBindAddr=%q", envCfg.uiEnabled, envCfg.uiReadOnly, envCfg.webhookBindAddr)
+	}
+}
+
+func TestParseFlagsLearningToggles(t *testing.T) {
+	t.Setenv("FABER_LEARNING_ENABLED", "")
+
+	defCfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(default): %v", err)
+	}
+	if !defCfg.learningEnabled {
+		t.Fatal("expected learningEnabled default true")
+	}
+	if defCfg.learningInterval != learning.DefaultSweepInterval {
+		t.Fatalf("learningInterval = %s, want %s", defCfg.learningInterval, learning.DefaultSweepInterval)
+	}
+
+	flagCfg, err := parseFlags([]string{"--learning=false", "--learning-interval=30m"})
+	if err != nil {
+		t.Fatalf("parseFlags(flags): %v", err)
+	}
+	if flagCfg.learningEnabled || flagCfg.learningInterval != 30*time.Minute {
+		t.Fatalf("unexpected learning flags: enabled=%v interval=%s", flagCfg.learningEnabled, flagCfg.learningInterval)
+	}
+
+	t.Setenv("FABER_LEARNING_ENABLED", "false")
+	envCfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(env): %v", err)
+	}
+	if envCfg.learningEnabled {
+		t.Fatal("expected FABER_LEARNING_ENABLED=false to disable learning")
+	}
+
+	if _, err := parseFlags([]string{"--learning-interval=-5m"}); err == nil {
+		t.Fatal("expected negative --learning-interval to fail")
 	}
 }

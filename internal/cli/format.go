@@ -562,6 +562,105 @@ func formatScorecard(w io.Writer, card *ShadowScorecard) error {
 	return errors.Join(err, tw.Flush())
 }
 
+func formatLearning(w io.Writer, resp *LearningResponse) error {
+	if resp == nil {
+		return nil
+	}
+	var err error
+	status := "disabled"
+	if resp.Enabled {
+		status = "enabled"
+	}
+	err = errors.Join(err, fprintf(w, "Active Learning: %s  Signals: %d  Proposals: %d\n",
+		status, len(resp.Signals), len(resp.Proposals)))
+
+	if len(resp.Signals) > 0 {
+		err = errors.Join(err, fprintf(w, "\nSignals:\n"))
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		err = errors.Join(err, fprintf(tw, "ID\tREPO\tSOURCE\tPOLICY\tACTOR\tSTATUS\tRULE CANDIDATE\n"))
+		for i := range resp.Signals {
+			sig := &resp.Signals[i]
+			repoRef := sig.RepoNamespace + "/" + sig.RepoName
+			sigStatus := "unconsumed"
+			if sig.ConsumedByProposalID != "" {
+				sigStatus = "consumed"
+			}
+			candidate := sig.RuleCandidate
+			if len(candidate) > 72 {
+				candidate = candidate[:72]
+			}
+			err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				shortLearningID(sig.ID),
+				repoRef,
+				emptyDash(sig.Source),
+				emptyDash(sig.PolicyName),
+				emptyDash(sig.Actor),
+				sigStatus,
+				emptyDash(candidate),
+			))
+		}
+		err = errors.Join(err, tw.Flush())
+	} else {
+		err = errors.Join(err, fprintf(w, "\nNo learning signals found.\n"))
+	}
+
+	if len(resp.Proposals) > 0 {
+		err = errors.Join(err, fprintf(w, "\nProposals:\n"))
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		err = errors.Join(err, fprintf(tw, "ID\tREPO\tRULES FILE\tSTATUS\tSIGNALS\tPR\tCREATED\n"))
+		for i := range resp.Proposals {
+			prop := &resp.Proposals[i]
+			repoRef := prop.RepoNamespace + "/" + prop.RepoName
+			prRef := "-"
+			if prop.PRURL != "" {
+				prRef = prop.PRURL
+			} else if prop.PRNumber > 0 {
+				prRef = fmt.Sprintf("#%d", prop.PRNumber)
+			}
+			err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+				shortLearningID(prop.ID),
+				repoRef,
+				emptyDash(prop.RulesFile),
+				emptyDash(prop.Status),
+				len(prop.SignalIDs),
+				prRef,
+				formatTime(prop.CreatedAt),
+			))
+		}
+		err = errors.Join(err, tw.Flush())
+	}
+	return err
+}
+
+func formatLearningProposal(w io.Writer, resp *LearningProposeResponse) error {
+	if resp == nil {
+		return nil
+	}
+	if resp.Status == "noop" {
+		return fprintf(w, "No learning proposal opened: %s\n", emptyDash(resp.Reason))
+	}
+	var err error
+	err = errors.Join(err, fprintf(w, "Learning Proposal: %s\n", emptyDash(resp.ID)))
+	err = errors.Join(err, fprintf(w, "Repository: %s/%s\n", emptyDash(resp.RepoNamespace), emptyDash(resp.RepoName)))
+	err = errors.Join(err, fprintf(w, "Rules File: %s\n", emptyDash(resp.RulesFile)))
+	err = errors.Join(err, fprintf(w, "Status: %s\n", emptyDash(resp.Status)))
+	err = errors.Join(err, fprintf(w, "Signals Consumed: %d\n", len(resp.SignalIDs)))
+	if resp.PRURL != "" {
+		err = errors.Join(err, fprintf(w, "Pull Request: %s\n", resp.PRURL))
+	} else if resp.PRNumber > 0 {
+		err = errors.Join(err, fprintf(w, "Pull Request: #%d\n", resp.PRNumber))
+	}
+	return err
+}
+
+func shortLearningID(id string) string {
+	trimmed := strings.TrimSpace(id)
+	if len(trimmed) > 12 {
+		return trimmed[:12]
+	}
+	return emptyDash(trimmed)
+}
+
 func formatTime(t time.Time) string {
 	if t.IsZero() {
 		return "-"

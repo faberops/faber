@@ -28,6 +28,7 @@ type MetricQueryManagerConfig struct {
 	Metrics    *observability.Metrics
 	Audit      *observability.AuditLogger
 	CEL        *CELEvaluator
+	Correlator EventCorrelator
 	HTTPClient *http.Client
 	Logger     *slog.Logger
 	Now        func() time.Time
@@ -72,7 +73,7 @@ type MetricQueryManager struct {
 func NewMetricQueryManager(cfg MetricQueryManagerConfig) (*MetricQueryManager, error) {
 	emitter, err := newTriggerRunEmitter(
 		cfg.K8sClient, cfg.APIReader, cfg.QueueGate, cfg.Store,
-		cfg.Metrics, cfg.Audit, cfg.CEL, cfg.Logger, cfg.Now,
+		cfg.Metrics, cfg.Audit, cfg.CEL, cfg.Logger, cfg.Now, cfg.Correlator,
 	)
 	if err != nil {
 		return nil, err

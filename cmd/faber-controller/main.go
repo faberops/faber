@@ -32,6 +32,7 @@ import (
 	gitopscontext "github.com/faberops/faber/internal/gitops/context"
 	"github.com/faberops/faber/internal/gitops/controller"
 	"github.com/faberops/faber/internal/gitops/forge"
+	"github.com/faberops/faber/internal/gitops/learning"
 	"github.com/faberops/faber/internal/gitops/notify"
 	"github.com/faberops/faber/internal/gitops/policy"
 	"github.com/faberops/faber/internal/gitops/trigger"
@@ -93,6 +94,8 @@ type config struct {
 	attribution             bool
 	attributionName         string
 	attributionEmail        string
+	learningEnabled         bool
+	learningInterval        time.Duration
 }
 
 func main() {
@@ -200,7 +203,7 @@ func run(args []string) error {
 		return fmt.Errorf("init cron scheduler: %w", err)
 	}
 	queueGate := trigger.NewPolicyQueueGate(mgr.GetAPIReader(), nil)
-	webhookHandler, err := trigger.NewWebhookHandler(trigger.WebhookHandlerConfig{
+	correlator, err := trigger.NewCorrelatedDispatcher(trigger.CorrelatedDispatcherConfig{
 		K8sClient: mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
 		QueueGate: queueGate,
@@ -209,6 +212,20 @@ func run(args []string) error {
 		Audit:     auditLogger,
 		CEL:       celEval,
 		Logger:    logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init incident correlator: %w", err)
+	}
+	webhookHandler, err := trigger.NewWebhookHandler(trigger.WebhookHandlerConfig{
+		K8sClient:  mgr.GetClient(),
+		APIReader:  mgr.GetAPIReader(),
+		QueueGate:  queueGate,
+		Store:      st,
+		Metrics:    metrics,
+		Audit:      auditLogger,
+		CEL:        celEval,
+		Correlator: correlator,
+		Logger:     logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init webhook handler: %w", err)
@@ -223,6 +240,7 @@ func run(args []string) error {
 		Metrics:         metrics,
 		Audit:           auditLogger,
 		CEL:             celEval,
+		Correlator:      correlator,
 		WatchNamespaces: cfg.watchNamespaces,
 		Logger:          logger,
 	})
@@ -230,14 +248,15 @@ func run(args []string) error {
 		return fmt.Errorf("init k8s watch manager: %w", err)
 	}
 	logQueryMgr, err := trigger.NewLogQueryManager(trigger.LogQueryManagerConfig{
-		K8sClient: mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		QueueGate: queueGate,
-		Store:     st,
-		Metrics:   metrics,
-		Audit:     auditLogger,
-		CEL:       celEval,
-		Logger:    logger,
+		K8sClient:  mgr.GetClient(),
+		APIReader:  mgr.GetAPIReader(),
+		QueueGate:  queueGate,
+		Store:      st,
+		Metrics:    metrics,
+		Audit:      auditLogger,
+		CEL:        celEval,
+		Correlator: correlator,
+		Logger:     logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init log query manager: %w", err)
@@ -252,6 +271,7 @@ func run(args []string) error {
 		Metrics:         metrics,
 		Audit:           auditLogger,
 		CEL:             celEval,
+		Correlator:      correlator,
 		WatchNamespaces: cfg.watchNamespaces,
 		Logger:          logger,
 	})
@@ -259,30 +279,62 @@ func run(args []string) error {
 		return fmt.Errorf("init pod log manager: %w", err)
 	}
 	metricQueryMgr, err := trigger.NewMetricQueryManager(trigger.MetricQueryManagerConfig{
-		K8sClient: mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		QueueGate: queueGate,
-		Store:     st,
-		Metrics:   metrics,
-		Audit:     auditLogger,
-		CEL:       celEval,
-		Logger:    logger,
+		K8sClient:  mgr.GetClient(),
+		APIReader:  mgr.GetAPIReader(),
+		QueueGate:  queueGate,
+		Store:      st,
+		Metrics:    metrics,
+		Audit:      auditLogger,
+		CEL:        celEval,
+		Correlator: correlator,
+		Logger:     logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init metric query manager: %w", err)
 	}
 	httpPollMgr, err := trigger.NewHTTPPollManager(trigger.HTTPPollManagerConfig{
-		K8sClient: mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		QueueGate: queueGate,
-		Store:     st,
-		Metrics:   metrics,
-		Audit:     auditLogger,
-		CEL:       celEval,
-		Logger:    logger,
+		K8sClient:  mgr.GetClient(),
+		APIReader:  mgr.GetAPIReader(),
+		QueueGate:  queueGate,
+		Store:      st,
+		Metrics:    metrics,
+		Audit:      auditLogger,
+		CEL:        celEval,
+		Correlator: correlator,
+		Logger:     logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init http poll manager: %w", err)
+	}
+
+	defaultAttribution := &forge.Attribution{
+		Enabled: cfg.attribution,
+		Name:    cfg.attributionName,
+		Email:   cfg.attributionEmail,
+	}
+
+	learningSvc, err := learning.NewService(learning.ServiceConfig{
+		Store:           st,
+		K8sReader:       mgr.GetClient(),
+		Metrics:         metrics,
+		Attribution:     defaultAttribution,
+		LearningEnabled: cfg.learningEnabled,
+		Logger:          logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init active learning service: %w", err)
+	}
+	learningSweeper, err := learning.NewSweeper(learning.SweeperConfig{
+		Service:         learningSvc,
+		K8sReader:       mgr.GetClient(),
+		WatchNamespaces: cfg.watchNamespaces,
+		Interval:        cfg.learningInterval,
+		Enabled:         cfg.learningEnabled,
+		Audit:           auditLogger,
+		Logger:          logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init active learning sweeper: %w", err)
 	}
 
 	cancelRegistry := controller.NewCancelRegistry()
@@ -330,6 +382,8 @@ func run(args []string) error {
 		WebhookDedicated: webhookDedicated,
 		UIDisabled:       !cfg.uiEnabled,
 		UIReadOnly:       cfg.uiReadOnly,
+		LearningEnabled:  cfg.learningEnabled,
+		LearningProposer: learningSvc,
 		Logger:           logger,
 	})
 	if err != nil {
@@ -345,9 +399,10 @@ func run(args []string) error {
 	}
 
 	if err := (&controller.ToolProfileReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Logger: logger,
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
+		Logger:                  logger,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup ToolProfile controller: %w", err)
 	}
@@ -407,12 +462,6 @@ func run(args []string) error {
 		return fmt.Errorf("setup MaintenancePolicy controller: %w", err)
 	}
 
-	defaultAttribution := &forge.Attribution{
-		Enabled: cfg.attribution,
-		Name:    cfg.attributionName,
-		Email:   cfg.attributionEmail,
-	}
-
 	prSink := &controller.ForgePRSink{
 		K8sReader:   mgr.GetClient(),
 		Metrics:     metrics,
@@ -450,14 +499,18 @@ func run(args []string) error {
 		CancelRegistry:          cancelRegistry,
 		WatchNamespaces:         cfg.watchNamespaces,
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
+		LearningEnabled:         cfg.learningEnabled,
 		GlobalMaxCostUSD24h:     cfg.globalMaxCostUSD24h,
 		NamespaceMaxCostUSD24h:  cfg.namespaceMaxCostUSD24h,
 		Attribution:             defaultAttribution,
 		DiffEvaluator:           policy.NewEvaluator(metrics),
 		Notifier:                notifierRouter,
 		Assembler: &gitopscontext.Assembler{
-			K8sReader: mgr.GetClient(),
-			Store:     st,
+			K8sReader:       mgr.GetClient(),
+			Store:           st,
+			LearningEnabled: cfg.learningEnabled,
+			RulesFetcher:    gitopscontext.NewForgeRulesFetcher(mgr.GetClient(), nil, metrics),
+			Logger:          logger,
 		},
 		RouteExecutor: &controller.RouteExecutor{
 			K8sClient: mgr.GetClient(),
@@ -504,6 +557,9 @@ func run(args []string) error {
 	} else {
 		logger.Warn("seed waiting approvals metric from store failed", slog.Any("error", err))
 	}
+	if err := mgr.Add(correlator); err != nil {
+		return fmt.Errorf("register incident correlator: %w", err)
+	}
 	if err := mgr.Add(cronSched); err != nil {
 		return fmt.Errorf("register cron scheduler: %w", err)
 	}
@@ -522,13 +578,17 @@ func run(args []string) error {
 	if err := mgr.Add(httpPollMgr); err != nil {
 		return fmt.Errorf("register http poll manager: %w", err)
 	}
+	if err := mgr.Add(learningSweeper); err != nil {
+		return fmt.Errorf("register active learning sweeper: %w", err)
+	}
 	if cfg.prSyncInterval > 0 {
 		prFeedbackSyncer, err := forge.NewPRFeedbackSyncer(forge.PRFeedbackSyncerConfig{
-			Store:     st,
-			K8sClient: mgr.GetClient(),
-			Metrics:   metrics,
-			Interval:  cfg.prSyncInterval,
-			Logger:    logger,
+			Store:           st,
+			K8sClient:       mgr.GetClient(),
+			Metrics:         metrics,
+			Interval:        cfg.prSyncInterval,
+			LearningEnabled: cfg.learningEnabled,
+			Logger:          logger,
 		})
 		if err != nil {
 			return fmt.Errorf("init PR feedback syncer: %w", err)
@@ -617,6 +677,8 @@ func run(args []string) error {
 		slog.Bool("notify_webhook_configured", cfg.notifyWebhookURL != ""),
 		slog.Bool("notify_matrix_configured", cfg.notifyMatrixHomeserver != ""),
 		slog.Bool("attribution_enabled", cfg.attribution),
+		slog.Bool("learning_enabled", cfg.learningEnabled),
+		slog.Duration("learning_interval", cfg.learningInterval),
 	}
 	if cfg.leaderElectionNamespace != "" {
 		startAttrs = append(startAttrs, slog.String("leader_election_namespace", cfg.leaderElectionNamespace))
@@ -683,6 +745,8 @@ func parseFlags(args []string) (config, error) {
 	fs.BoolVar(&cfg.attribution, "attribution", true, "Enable Co-authored-by commit trailers and PR footer attribution by default.")
 	fs.StringVar(&cfg.attributionName, "attribution-name", forge.DefaultAttributionName, "Default Co-authored-by author name for automated commits.")
 	fs.StringVar(&cfg.attributionEmail, "attribution-email", forge.DefaultAttributionEmail, "Default Co-authored-by email address for automated commits.")
+	fs.BoolVar(&cfg.learningEnabled, "learning", envBoolOrDefault("FABER_LEARNING_ENABLED", true), "Enable closed-loop active learning signal capture and rules PR proposals (env FABER_LEARNING_ENABLED).")
+	fs.DurationVar(&cfg.learningInterval, "learning-interval", learning.DefaultSweepInterval, "Interval for periodic active learning rules sweeps (0 disables background sweeps).")
 	cfg.notifyMatrixAccessToken = strings.TrimSpace(os.Getenv("FABER_MATRIX_ACCESS_TOKEN"))
 	cfg.notifyWebhookSecret = strings.TrimSpace(os.Getenv("FABER_NOTIFY_WEBHOOK_SECRET"))
 	if err := fs.Parse(args); err != nil {
@@ -737,6 +801,9 @@ func parseFlags(args []string) (config, error) {
 	}
 	if cfg.retentionInterval < 0 {
 		return config{}, fmt.Errorf("--retention-interval must be non-negative")
+	}
+	if cfg.learningInterval < 0 {
+		return config{}, fmt.Errorf("--learning-interval must be non-negative")
 	}
 	cfg.publicURL = strings.TrimRight(strings.TrimSpace(cfg.publicURL), "/")
 	if cfg.publicURL == "" {

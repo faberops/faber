@@ -912,6 +912,7 @@ func (r *RemediationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1alpha1.RunPhaseCancelled), tier, triggerSource, dur, steps)
 	}
 	if cp.Decision == store.ApprovalDecisionRejected {
+		r.recordHITLRejectionSignal(ctx, storeRun, cp, logger)
 		logger.Info("remediation run approval rejected",
 			slog.String("run_id", cp.RunID),
 			slog.String("policy", cp.PolicyName),

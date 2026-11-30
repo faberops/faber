@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,6 +95,7 @@ type RemediationRunReconciler struct {
 	WatchNamespaces             []string
 	AllowCrossNamespaceRefs     bool
 	AllowPrivateToolsForTesting bool
+	LearningEnabled             bool
 	GlobalMaxCostUSD24h         float64
 	NamespaceMaxCostUSD24h      float64
 	GlobalCircuitAlertCooldown  time.Duration
@@ -294,6 +297,9 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, fmt.Errorf("resolve effective policy configuration: %w", err))
 	}
 	policy = *effective.Policy
+	if err := validateSandboxTemplateNamespace(run.Namespace, r.AllowCrossNamespaceRefs, repo, &policy, effective.ToolProfiles...); err != nil {
+		return ctrl.Result{}, r.failRun(ctx, &run, &policy, preRunID, now, err)
+	}
 	if repo == nil {
 		sandboxEnabled := policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.Enabled
 		if sandboxEnabled || hasOpenPRRoute(effective.Routes) {
@@ -345,7 +351,7 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 
 	// 4. Transition to Running and create store record using the planned tier
 	//    consistently for status, store and faber_active_runs.
-	tier1Cfg := resolveTier1Config(repo, &policy)
+	tier1Cfg := resolveTier1Config(repo, &policy, effective.ToolProfiles...)
 	plannedTier := 0
 	if tier1Cfg.enabled || r.SandboxProvider != nil {
 		plannedTier = 1
@@ -376,6 +382,7 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 	run.Status.Tier = int32(plannedTier) // #nosec G115 -- tier is 0 or 1
 	run.Status.StartedAt = &startedAt
 	run.Status.TranscriptRef = runID
+	hydrateCorrelationStatus(&run)
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               conditionTypeReady,
 		Status:             metav1.ConditionFalse,
@@ -467,8 +474,11 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 	asm := r.Assembler
 	if asm == nil {
 		asm = &gitopscontext.Assembler{
-			K8sReader: r.Client,
-			Store:     r.Store,
+			K8sReader:       r.Client,
+			Store:           r.Store,
+			LearningEnabled: r.LearningEnabled,
+			RulesFetcher:    gitopscontext.NewForgeRulesFetcher(r.Client, r.HTTPClient, r.Metrics),
+			Logger:          logger,
 		}
 	}
 	assembled, err := asm.Assemble(execCtx, gitopscontext.AssembleRequest{
@@ -695,6 +705,9 @@ func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Reque
 		run.Status.Output = &apiextensionsv1.JSON{Raw: append([]byte(nil), res.Output...)}
 		storeRun.OutputJSON = string(res.Output)
 		extractOutputMetadata(res.Output, &run, storeRun)
+		if storeRun.SuggestedRule != "" {
+			r.recordSuggestedRuleSignal(ctx, repo, policy.Name, storeRun.ID, storeRun.SuggestedRule, logger)
+		}
 	}
 
 	if tier1Res.HasChanges() {
@@ -2133,4 +2146,175 @@ func truncateStatusText(s string) string {
 		return s
 	}
 	return s[:maxStatusTextBytes]
+}
+
+func hydrateCorrelationStatus(run *faberv1alpha1.RemediationRun) {
+	if run == nil || run.Status.Correlation != nil || run.Spec.Input == nil || len(run.Spec.Input.Raw) == 0 {
+		return
+	}
+	var wrapper struct {
+		Correlation *struct {
+			GroupID           string   `json:"groupId"`
+			GroupBy           string   `json:"groupBy"`
+			AbsorbedCount     int32    `json:"absorbedCount"`
+			AffectedWorkloads []string `json:"affectedWorkloads"`
+			Summary           string   `json:"summary"`
+			WindowStartedAt   string   `json:"windowStartedAt"`
+			WindowClosedAt    string   `json:"windowClosedAt"`
+		} `json:"correlation"`
+	}
+	if err := json.Unmarshal(run.Spec.Input.Raw, &wrapper); err != nil || wrapper.Correlation == nil {
+		return
+	}
+	c := wrapper.Correlation
+	if strings.TrimSpace(c.GroupID) == "" && c.AbsorbedCount == 0 && len(c.AffectedWorkloads) == 0 && strings.TrimSpace(c.Summary) == "" {
+		return
+	}
+	status := &faberv1alpha1.CorrelationStatus{
+		GroupID:       strings.TrimSpace(c.GroupID),
+		GroupBy:       strings.TrimSpace(c.GroupBy),
+		AbsorbedCount: max(int32(0), c.AbsorbedCount),
+		Summary:       strings.TrimSpace(c.Summary),
+	}
+	if len(status.GroupID) > 128 {
+		status.GroupID = status.GroupID[:128]
+	}
+	if len(status.Summary) > 1024 {
+		status.Summary = status.Summary[:1024]
+	}
+	for _, wl := range c.AffectedWorkloads {
+		if trimmed := strings.TrimSpace(wl); trimmed != "" {
+			if len(trimmed) > 256 {
+				trimmed = trimmed[:256]
+			}
+			status.AffectedWorkloads = append(status.AffectedWorkloads, trimmed)
+		}
+		if len(status.AffectedWorkloads) >= 50 {
+			break
+		}
+	}
+	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(c.WindowStartedAt)); err == nil {
+		mt := metav1.NewTime(ts.UTC())
+		status.WindowStartedAt = &mt
+	}
+	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(c.WindowClosedAt)); err == nil {
+		mt := metav1.NewTime(ts.UTC())
+		status.WindowClosedAt = &mt
+	}
+	run.Status.Correlation = status
+}
+
+func (r *RemediationRunReconciler) recordSuggestedRuleSignal(
+	ctx context.Context,
+	repo *faberv1alpha1.GitOpsRepository,
+	policyName, runID, suggestedRule string,
+	logger *slog.Logger,
+) {
+	if !r.LearningEnabled || r.Store == nil || repo == nil || !repo.Spec.EffectiveLearning().Enabled {
+		return
+	}
+	candidate := strings.TrimSpace(suggestedRule)
+	if candidate == "" {
+		return
+	}
+	r.recordLearningSignal(ctx, &store.LearningSignal{
+		RepoNamespace: repo.Namespace,
+		RepoName:      repo.Name,
+		PolicyName:    policyName,
+		RunID:         runID,
+		Source:        store.LearningSignalSourceSuggestedRule,
+		Actor:         "faber",
+		Summary:       fmt.Sprintf("Agent suggested rule during %s run", policyName),
+		RuleCandidate: candidate,
+		Fingerprint:   controllerLearningFingerprint(store.LearningSignalSourceSuggestedRule, repo.Namespace, repo.Name, runID, candidate),
+	}, logger)
+}
+
+func (r *RemediationRunReconciler) recordHITLRejectionSignal(
+	ctx context.Context,
+	storeRun *store.Run,
+	cp *store.Checkpoint,
+	logger *slog.Logger,
+) {
+	if !r.LearningEnabled || r.Store == nil || cp == nil || cp.Decision != store.ApprovalDecisionRejected {
+		return
+	}
+	comment := strings.TrimSpace(cp.Comment)
+	if comment == "" {
+		return
+	}
+
+	var repo *faberv1alpha1.GitOpsRepository
+	repoNS := ""
+	repoName := ""
+	if storeRun != nil {
+		repoNS = strings.TrimSpace(storeRun.Namespace)
+		repoName = strings.TrimSpace(storeRun.RepoName)
+	}
+	if repoName == "" && repoNS != "" && strings.TrimSpace(cp.PolicyName) != "" && r.Client != nil {
+		var pol faberv1alpha1.MaintenancePolicy
+		if err := r.Get(ctx, types.NamespacedName{Namespace: repoNS, Name: cp.PolicyName}, &pol); err == nil {
+			repoName = strings.TrimSpace(pol.Spec.RepositoryRef.Name)
+		}
+	}
+	if repoNS == "" || repoName == "" {
+		return
+	}
+	if r.Client != nil {
+		var fetched faberv1alpha1.GitOpsRepository
+		if err := r.Get(ctx, types.NamespacedName{Namespace: repoNS, Name: repoName}, &fetched); err == nil {
+			repo = &fetched
+		}
+	}
+	if repo != nil && !repo.Spec.EffectiveLearning().Enabled {
+		return
+	}
+
+	r.recordLearningSignal(ctx, &store.LearningSignal{
+		RepoNamespace: repoNS,
+		RepoName:      repoName,
+		PolicyName:    cp.PolicyName,
+		RunID:         cp.RunID,
+		Source:        store.LearningSignalSourceHITLRejection,
+		Actor:         strings.TrimSpace(cp.DecidedBy),
+		Summary:       fmt.Sprintf("HITL approval rejected for policy %s", cp.PolicyName),
+		RuleCandidate: comment,
+		Fingerprint:   controllerLearningFingerprint(store.LearningSignalSourceHITLRejection, repoNS, repoName, cp.RunID, comment),
+	}, logger)
+}
+
+func (r *RemediationRunReconciler) recordLearningSignal(ctx context.Context, sig *store.LearningSignal, logger *slog.Logger) {
+	if r.Store == nil || sig == nil {
+		return
+	}
+	if sig.ID == "" {
+		sig.ID = uuid.NewString()
+	}
+	nowFn := r.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if sig.CreatedAt.IsZero() {
+		sig.CreatedAt = nowFn().UTC()
+	}
+	created, err := r.Store.RecordLearningSignal(ctx, sig)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("record learning signal failed",
+				slog.String("source", sig.Source),
+				slog.String("repo", sig.RepoNamespace+"/"+sig.RepoName),
+				slog.String("run_id", sig.RunID),
+				slog.Any("error", err),
+			)
+		}
+		return
+	}
+	if created && r.Metrics != nil {
+		r.Metrics.IncLearningSignal(sig.Source)
+	}
+}
+
+func controllerLearningFingerprint(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
+	return hex.EncodeToString(sum[:16])
 }

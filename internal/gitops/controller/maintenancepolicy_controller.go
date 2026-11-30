@@ -72,6 +72,7 @@ func validateSandboxTemplateNamespace(
 	allowCrossNamespace bool,
 	repo *faberv1alpha1.GitOpsRepository,
 	policy *faberv1alpha1.MaintenancePolicy,
+	toolProfiles ...*faberv1alpha1.ToolProfile,
 ) error {
 	if allowCrossNamespace || policy == nil {
 		return nil
@@ -84,11 +85,11 @@ func validateSandboxTemplateNamespace(
 		}
 	}
 	if policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.Enabled {
-		hasPolicyTemplate := policy.Spec.Tools.Sandbox.TemplateRef != nil && strings.TrimSpace(policy.Spec.Tools.Sandbox.TemplateRef.Name) != ""
-		if !hasPolicyTemplate && repo != nil && repo.Spec.Validation != nil && repo.Spec.Validation.SandboxTemplateRef != nil {
-			if refNS := strings.TrimSpace(repo.Spec.Validation.SandboxTemplateRef.Namespace); refNS != "" && refNS != policyNamespace {
+		resolved := faberv1alpha1.EffectiveSandbox(policy, toolProfiles, repo)
+		if resolved.TemplateRef != nil {
+			if refNS := strings.TrimSpace(resolved.TemplateRef.Namespace); refNS != "" && refNS != policyNamespace {
 				return &crossNamespaceRefError{
-					msg: fmt.Sprintf("cross-namespace validation.sandboxTemplateRef namespace %q denied for namespace %q", refNS, policyNamespace),
+					msg: fmt.Sprintf("cross-namespace sandbox templateRef namespace %q denied for namespace %q", refNS, policyNamespace),
 				}
 			}
 		}
@@ -348,7 +349,7 @@ func (r *MaintenancePolicyReconciler) validatePolicy(ctx context.Context, rawPol
 		return effective, fmt.Errorf("policy.circuitOpenCooldown must be non-negative")
 	}
 	if policy.Spec.Tools.Sandbox != nil {
-		if err := validateSandboxTemplateNamespace(policy.Namespace, r.AllowCrossNamespaceRefs, repo, policy); err != nil {
+		if err := validateSandboxTemplateNamespace(policy.Namespace, r.AllowCrossNamespaceRefs, repo, policy, effective.ToolProfiles...); err != nil {
 			return effective, err
 		}
 		for i, profile := range policy.Spec.Tools.Sandbox.ValidationProfiles {

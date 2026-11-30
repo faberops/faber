@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -13,6 +15,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/gitops/forge"
+	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -20,22 +24,54 @@ import (
 // injected into layer 3 of the three-layer context model.
 const DefaultHistoryLimit = 5
 
+// MaxLearnedRulesBytes caps the learned rules file injected into Layer 1 so the
+// cached prompt prefix stays compact.
+const MaxLearnedRulesBytes = 2048
+
+// RulesFetcherFunc reads a repository rules file (for example .faber/rules.md)
+// from the repository default branch. Missing files return ("", nil).
+type RulesFetcherFunc func(ctx context.Context, repo *faberv1alpha1.GitOpsRepository, rulesFile string) (string, error)
+
+// NewForgeRulesFetcher returns a RulesFetcherFunc backed by forge.NewFromRepository
+// and forge.ReadRepoFile. Repositories without forge credentials return ("", nil).
+func NewForgeRulesFetcher(k8sReader client.Reader, httpClient *http.Client, metrics *observability.Metrics) RulesFetcherFunc {
+	return func(ctx context.Context, repo *faberv1alpha1.GitOpsRepository, rulesFile string) (string, error) {
+		if repo == nil || k8sReader == nil || !forge.HasCredentials(repo) {
+			return "", nil
+		}
+		drv, err := forge.NewFromRepository(ctx, k8sReader, repo, httpClient, metrics, nil)
+		if err != nil {
+			return "", err
+		}
+		ef := repo.Spec.EffectiveForge()
+		raw, found, err := forge.ReadRepoFile(ctx, drv, ef.DefaultBranch, rulesFile)
+		if err != nil || !found {
+			return "", err
+		}
+		return string(raw), nil
+	}
+}
+
 // Assembler builds the three-layer prompt context:
 // Layer 1: curated repository standards pinned into the cached prefix.
 // Layer 2: optional inline manifest notes and git log snippets (Tier 1).
 // Layer 3: deterministic target-scoped past run records from internal/store.
 type Assembler struct {
-	K8sReader    client.Reader
-	Store        store.RunStore
-	HistoryLimit int
+	K8sReader       client.Reader
+	Store           store.RunStore
+	HistoryLimit    int
+	LearningEnabled bool
+	RulesFetcher    RulesFetcherFunc
+	Logger          *slog.Logger
 }
 
 // AssembleRequest specifies the CRs and optional Tier 1 snippets for context assembly.
 type AssembleRequest struct {
-	Repository   *faberv1alpha1.GitOpsRepository
-	Policy       *faberv1alpha1.MaintenancePolicy
-	Run          *faberv1alpha1.RemediationRun
-	RepoSnippets []string
+	Repository       *faberv1alpha1.GitOpsRepository
+	Policy           *faberv1alpha1.MaintenancePolicy
+	Run              *faberv1alpha1.RemediationRun
+	RepoSnippets     []string
+	RepoRulesContent string
 }
 
 // AssembledContext separates the stable cached prefix from dynamic per-run user input.
@@ -56,7 +92,7 @@ func (a *Assembler) Assemble(ctx context.Context, req AssembleRequest) (*Assembl
 		return nil, errors.New("context: remediation run is required")
 	}
 
-	standards, err := a.loadRepoStandards(ctx, req.Repository)
+	standards, err := a.loadRepoStandards(ctx, req.Repository, req.RepoRulesContent)
 	if err != nil {
 		return nil, err
 	}
@@ -88,35 +124,81 @@ func (a *Assembler) Assemble(ctx context.Context, req AssembleRequest) (*Assembl
 	}, nil
 }
 
-func (a *Assembler) loadRepoStandards(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) (string, error) {
-	if repo == nil || repo.Spec.Context == nil {
+func (a *Assembler) loadRepoStandards(ctx context.Context, repo *faberv1alpha1.GitOpsRepository, providedRules string) (string, error) {
+	if repo == nil {
 		return "", nil
 	}
 
 	var parts []string
-	if inline := strings.TrimSpace(repo.Spec.Context.Inline); inline != "" {
-		parts = append(parts, inline)
+	if repo.Spec.Context != nil {
+		if inline := strings.TrimSpace(repo.Spec.Context.Inline); inline != "" {
+			parts = append(parts, inline)
+		}
+
+		if cmRef := repo.Spec.Context.ConfigMapRef; cmRef != nil {
+			if a.K8sReader == nil {
+				return "", errors.New("context: kubernetes reader is required to load repo context ConfigMap")
+			}
+			var cm corev1.ConfigMap
+			key := types.NamespacedName{Namespace: repo.Namespace, Name: cmRef.Name}
+			if err := a.K8sReader.Get(ctx, key, &cm); err != nil {
+				return "", fmt.Errorf("context: load repo context ConfigMap %s/%s: %w", repo.Namespace, cmRef.Name, err)
+			}
+			val, ok := cm.Data[cmRef.Key]
+			if !ok {
+				return "", fmt.Errorf("context: key %q not found in ConfigMap %s/%s", cmRef.Key, repo.Namespace, cmRef.Name)
+			}
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
 	}
 
-	if cmRef := repo.Spec.Context.ConfigMapRef; cmRef != nil {
-		if a.K8sReader == nil {
-			return "", errors.New("context: kubernetes reader is required to load repo context ConfigMap")
+	learnedRules := strings.TrimSpace(providedRules)
+	if learnedRules == "" && a.LearningEnabled && repo.Spec.EffectiveLearning().Enabled && a.RulesFetcher != nil {
+		eff := repo.Spec.EffectiveLearning()
+		fetched, fetchErr := a.RulesFetcher(ctx, repo, eff.RulesFile)
+		if fetchErr != nil {
+			logger := a.Logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Warn("auto-load learned repository rules failed",
+				slog.String("repository", repo.Namespace+"/"+repo.Name),
+				slog.String("rules_file", eff.RulesFile),
+				slog.Any("error", fetchErr),
+			)
+		} else {
+			learnedRules = strings.TrimSpace(fetched)
 		}
-		var cm corev1.ConfigMap
-		key := types.NamespacedName{Namespace: repo.Namespace, Name: cmRef.Name}
-		if err := a.K8sReader.Get(ctx, key, &cm); err != nil {
-			return "", fmt.Errorf("context: load repo context ConfigMap %s/%s: %w", repo.Namespace, cmRef.Name, err)
-		}
-		val, ok := cm.Data[cmRef.Key]
-		if !ok {
-			return "", fmt.Errorf("context: key %q not found in ConfigMap %s/%s", cmRef.Key, repo.Namespace, cmRef.Name)
-		}
-		if trimmed := strings.TrimSpace(val); trimmed != "" {
-			parts = append(parts, trimmed)
+	}
+	if learnedRules != "" {
+		if bounded := boundLearnedRules(learnedRules, MaxLearnedRulesBytes); bounded != "" {
+			parts = append(parts, bounded)
 		}
 	}
 
 	return strings.Join(parts, "\n\n"), nil
+}
+
+func boundLearnedRules(raw string, maxBytes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || maxBytes <= 0 {
+		return ""
+	}
+	if len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	// Truncate cleanly on a line boundary when possible while staying UTF-8 valid.
+	cut := maxBytes
+	for cut > 0 && (trimmed[cut]&0xc0) == 0x80 {
+		cut--
+	}
+	candidate := trimmed[:cut]
+	if nl := strings.LastIndexByte(candidate, '\n'); nl > 0 {
+		candidate = candidate[:nl]
+	}
+	return strings.TrimSpace(candidate)
 }
 
 type prFeedbackItem struct {
@@ -220,6 +302,10 @@ func buildUserMessage(req AssembleRequest, history []store.RunHistoryRecord, prF
 		b.WriteString("{}")
 	}
 	b.WriteString("\n")
+
+	if corr := extractCorrelationContext(req.Run); corr != nil {
+		writeCorrelationSection(&b, corr)
+	}
 
 	if prFeedback != nil {
 		writePRFeedbackSection(&b, prFeedback)
@@ -333,4 +419,59 @@ func defaultBranch(branch string) string {
 		return "main"
 	}
 	return branch
+}
+
+type correlationPromptContext struct {
+	GroupID           string   `json:"groupId"`
+	GroupBy           string   `json:"groupBy"`
+	AbsorbedCount     int      `json:"absorbedCount"`
+	AffectedWorkloads []string `json:"affectedWorkloads"`
+	Summary           string   `json:"summary"`
+}
+
+func extractCorrelationContext(run *faberv1alpha1.RemediationRun) *correlationPromptContext {
+	if run == nil {
+		return nil
+	}
+	if c := run.Status.Correlation; c != nil && (c.GroupID != "" || c.AbsorbedCount > 0 || len(c.AffectedWorkloads) > 0 || c.Summary != "") {
+		return &correlationPromptContext{
+			GroupID:           strings.TrimSpace(c.GroupID),
+			GroupBy:           strings.TrimSpace(c.GroupBy),
+			AbsorbedCount:     int(c.AbsorbedCount),
+			AffectedWorkloads: append([]string(nil), c.AffectedWorkloads...),
+			Summary:           strings.TrimSpace(c.Summary),
+		}
+	}
+	if run.Spec.Input == nil || len(run.Spec.Input.Raw) == 0 {
+		return nil
+	}
+	var wrapper struct {
+		Correlation *correlationPromptContext `json:"correlation"`
+	}
+	if err := json.Unmarshal(run.Spec.Input.Raw, &wrapper); err != nil || wrapper.Correlation == nil {
+		return nil
+	}
+	c := wrapper.Correlation
+	if c.GroupID == "" && c.AbsorbedCount == 0 && len(c.AffectedWorkloads) == 0 && c.Summary == "" {
+		return nil
+	}
+	return c
+}
+
+func writeCorrelationSection(b *strings.Builder, corr *correlationPromptContext) {
+	b.WriteString("\n## Correlated Incident Context\n")
+	b.WriteString("Multiple related trigger events were correlated into this single incident. Investigate the shared upstream root cause across all affected workloads rather than restarting or patching individual victim workloads.\n")
+	if corr.GroupID != "" {
+		fmt.Fprintf(b, "- GroupID: %s\n", corr.GroupID)
+	}
+	if corr.GroupBy != "" {
+		fmt.Fprintf(b, "- GroupBy: %s\n", corr.GroupBy)
+	}
+	fmt.Fprintf(b, "- AbsorbedEvents: %d\n", corr.AbsorbedCount)
+	if len(corr.AffectedWorkloads) > 0 {
+		fmt.Fprintf(b, "- AffectedWorkloads: %s\n", strings.Join(corr.AffectedWorkloads, ", "))
+	}
+	if corr.Summary != "" {
+		fmt.Fprintf(b, "- Summary: %s\n", corr.Summary)
+	}
 }

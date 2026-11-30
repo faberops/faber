@@ -473,6 +473,76 @@ type ShadowScorecard struct {
 	ByPolicy        []PolicyShadowSummary `json:"byPolicy"`
 }
 
+// LearningSignal represents one active learning feedback signal returned by GET /api/v1/learning.
+type LearningSignal struct {
+	ID                   string    `json:"id"`
+	RepoNamespace        string    `json:"repoNamespace"`
+	RepoName             string    `json:"repoName"`
+	PolicyName           string    `json:"policyName,omitempty"`
+	RunID                string    `json:"runId,omitempty"`
+	Source               string    `json:"source"`
+	PRNumber             int       `json:"prNumber,omitempty"`
+	Actor                string    `json:"actor,omitempty"`
+	Summary              string    `json:"summary"`
+	RuleCandidate        string    `json:"ruleCandidate,omitempty"`
+	Fingerprint          string    `json:"fingerprint"`
+	CreatedAt            time.Time `json:"createdAt"`
+	ConsumedByProposalID string    `json:"consumedByProposalId,omitempty"`
+}
+
+// LearningProposal represents a synthesized rules update proposal returned by learning endpoints.
+type LearningProposal struct {
+	ID            string    `json:"id"`
+	RepoNamespace string    `json:"repoNamespace"`
+	RepoName      string    `json:"repoName"`
+	RulesFile     string    `json:"rulesFile"`
+	RulesMarkdown string    `json:"rulesMarkdown"`
+	SignalIDs     []string  `json:"signalIds"`
+	PRNumber      int       `json:"prNumber,omitempty"`
+	PRURL         string    `json:"prUrl,omitempty"`
+	Status        string    `json:"status"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+// LearningResponse is returned by GET /api/v1/learning.
+type LearningResponse struct {
+	Enabled   bool               `json:"enabled"`
+	Signals   []LearningSignal   `json:"signals"`
+	Proposals []LearningProposal `json:"proposals"`
+}
+
+// LearningListOptions filters GET /api/v1/learning.
+type LearningListOptions struct {
+	Namespace  string
+	Repo       string
+	Unconsumed bool
+	Limit      int
+}
+
+// LearningProposeRequest is sent to POST /api/v1/learning/propose.
+type LearningProposeRequest struct {
+	Namespace string `json:"namespace,omitempty"`
+	Repo      string `json:"repo"`
+	Force     bool   `json:"force,omitempty"`
+}
+
+// LearningProposeResponse represents either an opened LearningProposal or a noop response.
+type LearningProposeResponse struct {
+	ID            string    `json:"id,omitempty"`
+	RepoNamespace string    `json:"repoNamespace,omitempty"`
+	RepoName      string    `json:"repoName,omitempty"`
+	RulesFile     string    `json:"rulesFile,omitempty"`
+	RulesMarkdown string    `json:"rulesMarkdown,omitempty"`
+	SignalIDs     []string  `json:"signalIds,omitempty"`
+	PRNumber      int       `json:"prNumber,omitempty"`
+	PRURL         string    `json:"prUrl,omitempty"`
+	Status        string    `json:"status"`
+	Reason        string    `json:"reason,omitempty"`
+	CreatedAt     time.Time `json:"createdAt,omitempty"`
+	UpdatedAt     time.Time `json:"updatedAt,omitempty"`
+}
+
 // APIError represents an HTTP error response returned by the faber API.
 type APIError struct {
 	StatusCode int

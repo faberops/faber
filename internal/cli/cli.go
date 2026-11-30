@@ -101,6 +101,8 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runPauseOrResume(ctx, subArgs, &gcfg, opts, false)
 	case "scorecard":
 		return runScorecard(ctx, subArgs, &gcfg, opts)
+	case "learning":
+		return runLearning(ctx, subArgs, &gcfg, opts)
 	case "pack":
 		return runPack(ctx, subArgs, &gcfg, opts)
 	case "init":
@@ -943,6 +945,117 @@ func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts O
 	return formatScorecard(opts.Stdout, card)
 }
 
+func runLearning(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	if len(args) == 0 {
+		printLearningUsage(opts.Stderr)
+		return errors.New("learning subcommand is required (list or propose)")
+	}
+	action := args[0]
+	rest := args[1:]
+
+	switch action {
+	case "-h", "--help", "help":
+		printLearningUsage(opts.Stdout)
+		return nil
+	case "list":
+		fs := flag.NewFlagSet("faberctl learning list", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		var (
+			repo       string
+			namespace  string
+			unconsumed bool
+			limit      int
+		)
+		fs.StringVar(&repo, "repo", "", "Filter by GitOpsRepository name")
+		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
+		fs.BoolVar(&unconsumed, "unconsumed", false, "Show only unconsumed learning signals")
+		fs.IntVar(&limit, "limit", 0, "Maximum number of signals and proposals to return")
+
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+		if fs.NArg() > 0 {
+			return fmt.Errorf("learning list accepts no positional arguments, got %q", fs.Arg(0))
+		}
+		if limit < 0 || limit > 500 {
+			return fmt.Errorf("--limit must be between 0 and 500")
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		resp, raw, err := client.GetLearning(ctx, LearningListOptions{
+			Namespace:  namespace,
+			Repo:       repo,
+			Unconsumed: unconsumed,
+			Limit:      limit,
+		})
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatLearning(opts.Stdout, resp)
+
+	case "propose":
+		fs := flag.NewFlagSet("faberctl learning propose", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		var (
+			repo      string
+			namespace string
+			force     bool
+		)
+		fs.StringVar(&repo, "repo", "", "Target GitOpsRepository name (required)")
+		fs.StringVar(&namespace, "namespace", "", "Target Kubernetes namespace")
+		fs.BoolVar(&force, "force", false, "Bypass repository cooldown and minSignals threshold")
+
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+		if fs.NArg() > 0 {
+			return fmt.Errorf("learning propose accepts no positional arguments, got %q", fs.Arg(0))
+		}
+		if strings.TrimSpace(repo) == "" {
+			return errors.New("learning propose requires --repo <name>")
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		resp, raw, err := client.ProposeLearning(ctx, LearningProposeRequest{
+			Namespace: strings.TrimSpace(namespace),
+			Repo:      strings.TrimSpace(repo),
+			Force:     force,
+		})
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatLearningProposal(opts.Stdout, resp)
+
+	default:
+		printLearningUsage(opts.Stderr)
+		return fmt.Errorf("unknown learning subcommand %q", action)
+	}
+}
+
 func printRootUsage(w io.Writer) {
 	writeUsage(w, `Usage: faberctl [global flags] <command> [subcommand] [flags]
 
@@ -962,6 +1075,7 @@ Commands:
   pause                 Pause all runs via the global kill switch (--all)
   resume                Resume runs via the global kill switch (--all)
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
+  learning              Inspect active learning signals and propose rules pull requests
   pack                  List, inspect, and render built-in policy presets
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
   help                  Show this usage summary
@@ -995,5 +1109,14 @@ func printReposUsage(w io.Writer) {
 
 func printAuditUsage(w io.Writer) {
 	writeUsage(w, `Usage: faberctl audit export [--policy <name>] [--namespace <ns>] [--type <eventType>] [--since <RFC3339|duration>] [--limit <n>] [--format jsonl|table]
+`)
+}
+
+func printLearningUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl learning <subcommand> [flags]
+
+Subcommands:
+  list [--repo <name>] [--namespace <ns>] [--unconsumed] [--limit <n>]
+  propose --repo <name> [--namespace <ns>] [--force]
 `)
 }

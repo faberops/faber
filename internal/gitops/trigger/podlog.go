@@ -74,6 +74,7 @@ type PodLogManagerConfig struct {
 	Metrics           *observability.Metrics
 	Audit             *observability.AuditLogger
 	CEL               *CELEvaluator
+	Correlator        EventCorrelator
 	WatchNamespaces   []string
 	PollInterval      time.Duration
 	MaxLogBytesPerPod int64
@@ -115,7 +116,7 @@ type PodLogManager struct {
 func NewPodLogManager(cfg PodLogManagerConfig) (*PodLogManager, error) {
 	emitter, err := newTriggerRunEmitter(
 		cfg.K8sClient, cfg.APIReader, cfg.QueueGate, cfg.Store,
-		cfg.Metrics, cfg.Audit, cfg.CEL, cfg.Logger, cfg.Now,
+		cfg.Metrics, cfg.Audit, cfg.CEL, cfg.Logger, cfg.Now, cfg.Correlator,
 	)
 	if err != nil {
 		return nil, err

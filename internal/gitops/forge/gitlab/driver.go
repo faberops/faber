@@ -103,6 +103,60 @@ func (d *Driver) Provider() faberv1alpha1.ForgeProvider {
 	return faberv1alpha1.ForgeProviderGitLab
 }
 
+// FetchFile reads a single raw file from the GitLab repository at ref.
+// Missing files return (nil, false, nil).
+func (d *Driver) FetchFile(ctx context.Context, ref, filePath string) (content []byte, found bool, err error) {
+	cleaned, err := forgetypes.CleanRepoPath(filePath)
+	if err != nil {
+		return nil, false, err
+	}
+	targetRef := strings.TrimSpace(ref)
+	if targetRef == "" {
+		targetRef = d.defaultBranch
+	}
+	endpoint := fmt.Sprintf("%s/projects/%s/repository/files/%s/raw?ref=%s",
+		d.apiBaseURL,
+		d.projectID,
+		url.PathEscape(cleaned),
+		url.QueryEscape(targetRef),
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, false, forgetypes.SanitizeError(err, d.token)
+	}
+	req.Header.Set("PRIVATE-TOKEN", d.token)
+	req.Header.Set("User-Agent", "faberops-faber")
+
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return nil, false, forgetypes.SanitizeError(err, d.token)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil && err == nil {
+			err = forgetypes.SanitizeError(closeErr, d.token)
+		}
+	}()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if readErr != nil {
+			return nil, false, forgetypes.SanitizeError(fmt.Errorf("gitlab: fetch file %q returned HTTP %d: %w", cleaned, resp.StatusCode, readErr), d.token)
+		}
+		return nil, false, forgetypes.SanitizeError(fmt.Errorf("gitlab: fetch file %q returned HTTP %d: %s", cleaned, resp.StatusCode, strings.TrimSpace(string(msg))), d.token)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, forgetypes.MaxSingleFileBytes+1))
+	if err != nil {
+		return nil, false, forgetypes.SanitizeError(err, d.token)
+	}
+	if len(data) > forgetypes.MaxSingleFileBytes {
+		data = data[:forgetypes.MaxSingleFileBytes]
+	}
+	return data, true, nil
+}
+
 // FetchRepoBundle downloads a repository tar.gz archive at ref and enriches it
 // with recent commit history for commitPaths.
 func (d *Driver) FetchRepoBundle(ctx context.Context, ref string, commitPaths []string) (*sandbox.RepoBundle, error) {

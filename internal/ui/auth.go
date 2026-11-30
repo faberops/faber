@@ -87,6 +87,7 @@ type WhoAmIResponse struct {
 	UIEnabled        bool     `json:"uiEnabled"`
 	UIReadOnly       bool     `json:"uiReadOnly"`
 	WebhookDedicated bool     `json:"webhookDedicated"`
+	LearningEnabled  bool     `json:"learningEnabled"`
 }
 
 func parseRequestOrigin(r *http.Request) faberv1alpha1.TriggerOrigin {

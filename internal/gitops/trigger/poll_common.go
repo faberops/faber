@@ -325,15 +325,16 @@ func truncateSample(s string, maxBytes int) string {
 // PolicyQueueGate queue-cap enforcement and RemediationRun CR creation across
 // polling trigger managers.
 type triggerRunEmitter struct {
-	k8sClient client.Client
-	apiReader client.Reader
-	queueGate *PolicyQueueGate
-	store     store.RunStore
-	metrics   *observability.Metrics
-	audit     *observability.AuditLogger
-	cel       *CELEvaluator
-	logger    *slog.Logger
-	now       func() time.Time
+	k8sClient  client.Client
+	apiReader  client.Reader
+	queueGate  *PolicyQueueGate
+	store      store.RunStore
+	metrics    *observability.Metrics
+	audit      *observability.AuditLogger
+	cel        *CELEvaluator
+	logger     *slog.Logger
+	now        func() time.Time
+	correlator EventCorrelator
 }
 
 func newTriggerRunEmitter(
@@ -346,6 +347,7 @@ func newTriggerRunEmitter(
 	celEval *CELEvaluator,
 	logger *slog.Logger,
 	nowFn func() time.Time,
+	correlator EventCorrelator,
 ) (*triggerRunEmitter, error) {
 	if k8sClient == nil {
 		return nil, errors.New("trigger: k8s client is required")
@@ -367,15 +369,16 @@ func newTriggerRunEmitter(
 		queueGate = NewPolicyQueueGate(apiReader, nowFn)
 	}
 	return &triggerRunEmitter{
-		k8sClient: k8sClient,
-		apiReader: apiReader,
-		queueGate: queueGate,
-		store:     st,
-		metrics:   metrics,
-		audit:     audit,
-		cel:       celEval,
-		logger:    logger,
-		now:       nowFn,
+		k8sClient:  k8sClient,
+		apiReader:  apiReader,
+		queueGate:  queueGate,
+		store:      st,
+		metrics:    metrics,
+		audit:      audit,
+		cel:        celEval,
+		logger:     logger,
+		now:        nowFn,
+		correlator: correlator,
 	}, nil
 }
 
@@ -409,7 +412,7 @@ func (e *triggerRunEmitter) emitRun(
 	if err := e.k8sClient.Get(ctx, types.NamespacedName{Namespace: policyNamespace, Name: policyName}, &rawPolicy); err != nil {
 		return nil, false, fmt.Errorf("trigger: load policy %s/%s: %w", policyNamespace, policyName, err)
 	}
-	expanded, _, err := presets.ResolvePolicy(ctx, e.k8sClient, &rawPolicy)
+	expanded, tmpl, err := presets.ResolvePolicy(ctx, e.k8sClient, &rawPolicy)
 	if err != nil {
 		return nil, false, fmt.Errorf("trigger: resolve policy %s/%s: %w", policyNamespace, policyName, err)
 	}
@@ -420,10 +423,6 @@ func (e *triggerRunEmitter) emitRun(
 
 	if inputMap == nil {
 		inputMap = map[string]any{}
-	}
-	rawInput, err := json.Marshal(inputMap)
-	if err != nil {
-		return nil, false, fmt.Errorf("trigger: marshal run input: %w", err)
 	}
 
 	dedupeKey, err := e.cel.EvalDedupeKey(policy.Spec.Policy.DedupeKey, inputMap)
@@ -436,6 +435,23 @@ func (e *triggerRunEmitter) emitRun(
 		} else {
 			dedupeKey = DefaultDedupeKey(policy.Name, inputMap)
 		}
+	}
+
+	corrSpec, corrErr := resolveCorrelationSpec(tmpl, &rawPolicy)
+	if corrErr != nil {
+		return nil, false, fmt.Errorf("trigger: resolve correlation for %s/%s: %w", policyNamespace, policyName, corrErr)
+	}
+	if corrSpec.Enabled && e.correlator != nil {
+		ev := buildCorrelatedEvent(&policy, triggerSource, triggerName, dedupeKey, inputMap, nil, e.now())
+		if submitErr := e.correlator.Submit(ctx, corrSpec, ev); submitErr != nil {
+			return nil, false, fmt.Errorf("trigger: submit correlated event: %w", submitErr)
+		}
+		return nil, true, nil
+	}
+
+	rawInput, err := json.Marshal(inputMap)
+	if err != nil {
+		return nil, false, fmt.Errorf("trigger: marshal run input: %w", err)
 	}
 
 	e.queueGate.Lock()

@@ -59,15 +59,16 @@ func (r webhookRoute) ownerKey() string {
 
 // WebhookHandlerConfig configures the HTTP webhook and CloudEvents v1.0 handler.
 type WebhookHandlerConfig struct {
-	K8sClient client.Client
-	APIReader client.Reader
-	QueueGate *PolicyQueueGate
-	Store     store.RunStore
-	Metrics   *observability.Metrics
-	Audit     *observability.AuditLogger
-	CEL       *CELEvaluator
-	Logger    *slog.Logger
-	Now       func() time.Time
+	K8sClient  client.Client
+	APIReader  client.Reader
+	QueueGate  *PolicyQueueGate
+	Store      store.RunStore
+	Metrics    *observability.Metrics
+	Audit      *observability.AuditLogger
+	CEL        *CELEvaluator
+	Correlator EventCorrelator
+	Logger     *slog.Logger
+	Now        func() time.Time
 }
 
 // WebhookHandler accepts HTTP webhooks and CloudEvents v1.0 (structured JSON
@@ -75,14 +76,15 @@ type WebhookHandlerConfig struct {
 // input and dedupeKey rules, handles settleWindow coalescing and cooldown, and
 // creates RemediationRun CRs.
 type WebhookHandler struct {
-	k8sClient client.Client
-	queueGate *PolicyQueueGate
-	store     store.RunStore
-	metrics   *observability.Metrics
-	audit     *observability.AuditLogger
-	cel       *CELEvaluator
-	logger    *slog.Logger
-	now       func() time.Time
+	k8sClient  client.Client
+	queueGate  *PolicyQueueGate
+	store      store.RunStore
+	metrics    *observability.Metrics
+	audit      *observability.AuditLogger
+	cel        *CELEvaluator
+	correlator EventCorrelator
+	logger     *slog.Logger
+	now        func() time.Time
 
 	mu           sync.RWMutex
 	routesByPath map[string]webhookRoute
@@ -122,6 +124,7 @@ func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
 		metrics:      cfg.Metrics,
 		audit:        cfg.Audit,
 		cel:          celEval,
+		correlator:   cfg.Correlator,
 		logger:       logger,
 		now:          nowFn,
 		routesByPath: make(map[string]webhookRoute),
@@ -232,7 +235,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "policy not found"})
 		return
 	}
-	expanded, _, err := presets.ResolvePolicy(r.Context(), h.k8sClient, &rawPolicy)
+	expanded, tmpl, err := presets.ResolvePolicy(r.Context(), h.k8sClient, &rawPolicy)
 	if err != nil {
 		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
@@ -318,6 +321,34 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			mapStringField(eventMap, "faberdedupekey"),
 			DefaultDedupeKey(policy.Name, inputMap),
 		)
+	}
+
+	corrSpec, corrErr := resolveCorrelationSpec(tmpl, &rawPolicy)
+	if corrErr != nil {
+		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": corrErr.Error()})
+		return
+	}
+	if corrSpec.Enabled && h.correlator != nil {
+		var annotations map[string]string
+		if hasDepthHeader {
+			annotations = map[string]string{
+				AnnotationTriggerDepth: strconv.Itoa(incomingDepth),
+			}
+		}
+		ev := buildCorrelatedEvent(&policy, triggerSource, route.triggerName, dedupeKey, inputMap, annotations, h.now())
+		if submitErr := h.correlator.Submit(context.WithoutCancel(r.Context()), corrSpec, ev); submitErr != nil {
+			h.logger.Error("submit correlated webhook event failed", slog.Any("error", submitErr))
+			h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to correlate webhook event"})
+			return
+		}
+		h.writeJSON(w, http.StatusAccepted, map[string]string{
+			"status":        "correlated",
+			"policy":        policy.Name,
+			"groupBy":       corrSpec.GroupBy,
+			"dedupeKey":     dedupeKey,
+			"triggerSource": triggerSource,
+		})
+		return
 	}
 
 	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent

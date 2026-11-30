@@ -33,6 +33,7 @@ const (
 	AuditEventPRClosed              = "pr.closed"
 	AuditEventSystemPaused          = "system.paused"
 	AuditEventSystemResumed         = "system.resumed"
+	AuditEventLearningProposed      = "learning.proposed"
 )
 
 // AuditEvent is one immutable structured governance and lifecycle audit record.

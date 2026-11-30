@@ -68,8 +68,9 @@ type resolvedTier1Config struct {
 	timeout            time.Duration
 }
 
-func resolveTier1Config(repo *faberv1alpha1.GitOpsRepository, policy *faberv1alpha1.MaintenancePolicy) resolvedTier1Config {
-	if policy == nil || policy.Spec.Tools.Sandbox == nil || !policy.Spec.Tools.Sandbox.Enabled {
+func resolveTier1Config(repo *faberv1alpha1.GitOpsRepository, policy *faberv1alpha1.MaintenancePolicy, toolProfiles ...*faberv1alpha1.ToolProfile) resolvedTier1Config {
+	resolved := faberv1alpha1.EffectiveSandbox(policy, toolProfiles, repo)
+	if !resolved.Enabled {
 		return resolvedTier1Config{}
 	}
 	cfg := resolvedTier1Config{
@@ -77,21 +78,15 @@ func resolveTier1Config(repo *faberv1alpha1.GitOpsRepository, policy *faberv1alp
 		templateNamespace: policy.Namespace,
 		timeout:           5 * time.Minute,
 	}
+	if resolved.TemplateRef != nil {
+		cfg.templateName = strings.TrimSpace(resolved.TemplateRef.Name)
+		if ns := strings.TrimSpace(resolved.TemplateRef.Namespace); ns != "" {
+			cfg.templateNamespace = ns
+		}
+	}
 	sbCfg := policy.Spec.Tools.Sandbox
-	if sbCfg.TemplateRef != nil {
-		cfg.templateName = strings.TrimSpace(sbCfg.TemplateRef.Name)
-		if strings.TrimSpace(sbCfg.TemplateRef.Namespace) != "" {
-			cfg.templateNamespace = strings.TrimSpace(sbCfg.TemplateRef.Namespace)
-		}
-	}
-	if cfg.templateName == "" && repo != nil && repo.Spec.Validation != nil && repo.Spec.Validation.SandboxTemplateRef != nil {
-		cfg.templateName = strings.TrimSpace(repo.Spec.Validation.SandboxTemplateRef.Name)
-		if strings.TrimSpace(repo.Spec.Validation.SandboxTemplateRef.Namespace) != "" {
-			cfg.templateNamespace = strings.TrimSpace(repo.Spec.Validation.SandboxTemplateRef.Namespace)
-		}
-	}
 	cfg.validationCommands = ResolveValidationCommands(repo, policy)
-	if sbCfg.Timeout != nil && sbCfg.Timeout.Duration > 0 {
+	if sbCfg != nil && sbCfg.Timeout != nil && sbCfg.Timeout.Duration > 0 {
 		cfg.timeout = sbCfg.Timeout.Duration
 	} else if repo != nil && repo.Spec.Validation != nil && repo.Spec.Validation.Timeout != nil && repo.Spec.Validation.Timeout.Duration > 0 {
 		cfg.timeout = repo.Spec.Validation.Timeout.Duration

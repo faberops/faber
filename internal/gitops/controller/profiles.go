@@ -245,6 +245,9 @@ type EffectivePolicyConfig struct {
 	ModelProfile   *faberv1alpha1.ModelProfile
 	Limits         faberv1alpha1.RunLimits
 	Tools          faberv1alpha1.ResolvedTools
+	ToolProfiles   []*faberv1alpha1.ToolProfile
+	Sandbox        faberv1alpha1.ResolvedSandbox
+	Correlation    faberv1alpha1.ResolvedCorrelation
 	Notifications  faberv1alpha1.ResolvedNotifications
 	ActionProfile  faberv1alpha1.ResolvedActionProfile
 	ActionProfiles []*faberv1alpha1.ActionProfile
@@ -324,6 +327,12 @@ func ResolveEffectivePolicyConfig(
 		return nil, err
 	}
 
+	resolvedSandbox := faberv1alpha1.EffectiveSandbox(policy, toolProfiles, repo)
+	resolvedCorrelation, err := faberv1alpha1.ResolveCorrelation(expandedTmpl, rawPolicy)
+	if err != nil {
+		return nil, err
+	}
+
 	resolvedNotifications, err := resolvePolicyNotifications(ctx, reader, repo, expandedTmpl, rawPolicy)
 	if err != nil {
 		return nil, err
@@ -344,6 +353,9 @@ func ResolveEffectivePolicyConfig(
 		ModelProfile:   modelProfile,
 		Limits:         resolvedLimits,
 		Tools:          resolvedTools,
+		ToolProfiles:   toolProfiles,
+		Sandbox:        resolvedSandbox,
+		Correlation:    resolvedCorrelation,
 		Notifications:  resolvedNotifications,
 		ActionProfile:  resolvedAction,
 		ActionProfiles: actionProfiles,
@@ -669,8 +681,9 @@ func (r *ModelProfileReconciler) enqueueSiblingModelProfiles(ctx context.Context
 // ToolProfileReconciler validates ToolProfile CRs, MCP auth Secrets and K8s tool scopes.
 type ToolProfileReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
-	Logger *slog.Logger
+	Scheme                  *runtime.Scheme
+	AllowCrossNamespaceRefs bool
+	Logger                  *slog.Logger
 }
 
 // Reconcile validates one ToolProfile and updates its Ready status condition.
@@ -691,7 +704,11 @@ func (r *ToolProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		profile.Status.Ready = false
 		reason := "ValidationFailed"
 		var ambigErr *ambiguousDefaultProfileError
-		if errors.As(valErr, &ambigErr) {
+		var crossNSErr *crossNamespaceRefError
+		switch {
+		case errors.As(valErr, &crossNSErr):
+			reason = reasonCrossNamespaceRefDenied
+		case errors.As(valErr, &ambigErr):
 			reason = reasonAmbiguousDefaultProfile
 		}
 		meta.SetStatusCondition(&profile.Status.Conditions, metav1.Condition{
@@ -732,6 +749,16 @@ func (r *ToolProfileReconciler) validateToolProfile(ctx context.Context, profile
 	}
 	if err := faberv1alpha1.ValidateK8sToolScopes(profile.Spec.Kubernetes); err != nil {
 		return err
+	}
+	if err := faberv1alpha1.ValidateSandboxVariantConfig(profile.Spec.Sandbox); err != nil {
+		return err
+	}
+	if !r.AllowCrossNamespaceRefs && profile.Spec.Sandbox != nil && profile.Spec.Sandbox.TemplateRef != nil {
+		if refNS := strings.TrimSpace(profile.Spec.Sandbox.TemplateRef.Namespace); refNS != "" && refNS != profile.Namespace {
+			return &crossNamespaceRefError{
+				msg: fmt.Sprintf("cross-namespace sandbox.templateRef namespace %q denied for namespace %q", refNS, profile.Namespace),
+			}
+		}
 	}
 	return nil
 }

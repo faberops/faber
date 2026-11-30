@@ -6,7 +6,10 @@ package github
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +47,8 @@ type Driver struct {
 	repo          string
 	defaultBranch string
 	branchPrefix  string
+	apiBaseURL    string
+	httpClient    *http.Client
 	now           func() time.Time
 
 	mu             sync.Mutex
@@ -53,20 +58,31 @@ type Driver struct {
 
 // New constructs a GitHub forge Driver from App or static token credentials.
 func New(cfg Config) (*Driver, error) {
+	hc := forgetypes.EnsureHTTPClient(cfg.HTTPClient)
 	c, err := ghclient.NewClient(ghclient.ClientConfig{
 		AppID:          cfg.AppID,
 		InstallationID: cfg.InstallationID,
 		PrivateKeyPEM:  cfg.PrivateKeyPEM,
 		StaticToken:    cfg.Token,
 		APIBaseURL:     cfg.APIBaseURL,
-		HTTPClient:     forgetypes.EnsureHTTPClient(cfg.HTTPClient),
+		HTTPClient:     hc,
 		Metrics:        cfg.Metrics,
 		Now:            cfg.Now,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return NewWithClient(c, cfg.Owner, cfg.Repo, cfg.DefaultBranch, cfg.BranchPrefix, cfg.Now)
+	drv, err := NewWithClient(c, cfg.Owner, cfg.Repo, cfg.DefaultBranch, cfg.BranchPrefix, cfg.Now)
+	if err != nil {
+		return nil, err
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.APIBaseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://api.github.com"
+	}
+	drv.apiBaseURL = baseURL
+	drv.httpClient = hc
+	return drv, nil
 }
 
 // NewWithClient adapts an existing internal/gitops/github.Client onto the Forge interface.
@@ -100,6 +116,77 @@ func NewWithClient(c *ghclient.Client, owner, repo, defaultBranch, branchPrefix 
 // Provider returns faberv1alpha1.ForgeProviderGitHub.
 func (d *Driver) Provider() faberv1alpha1.ForgeProvider {
 	return faberv1alpha1.ForgeProviderGitHub
+}
+
+// FetchFile reads a single file from the repository at ref (defaulting to the
+// configured default branch). Missing files return (nil, false, nil).
+func (d *Driver) FetchFile(ctx context.Context, ref, filePath string) (content []byte, found bool, err error) {
+	cleaned, err := forgetypes.CleanRepoPath(filePath)
+	if err != nil {
+		return nil, false, err
+	}
+	targetRef := strings.TrimSpace(ref)
+	if targetRef == "" {
+		targetRef = d.defaultBranch
+	}
+
+	if d.httpClient == nil || d.apiBaseURL == "" {
+		bundle, bundleErr := d.FetchRepoBundle(ctx, targetRef, nil)
+		if bundleErr != nil {
+			return nil, false, bundleErr
+		}
+		return forgetypes.ExtractFileFromBundle(bundle, cleaned)
+	}
+
+	token, err := d.getToken(ctx)
+	if err != nil {
+		return nil, false, forgetypes.SanitizeError(err)
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s",
+		d.apiBaseURL,
+		url.PathEscape(d.owner),
+		url.PathEscape(d.repo),
+		forgetypes.EscapeRepoPath(cleaned),
+		url.QueryEscape(targetRef),
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, false, forgetypes.SanitizeError(err, token)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github.raw+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "faberops-faber")
+
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return nil, false, forgetypes.SanitizeError(err, token)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil && err == nil {
+			err = forgetypes.SanitizeError(closeErr, token)
+		}
+	}()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if readErr != nil {
+			return nil, false, forgetypes.SanitizeError(fmt.Errorf("forge/github: fetch file %q returned HTTP %d: %w", cleaned, resp.StatusCode, readErr), token)
+		}
+		return nil, false, forgetypes.SanitizeError(fmt.Errorf("forge/github: fetch file %q returned HTTP %d: %s", cleaned, resp.StatusCode, strings.TrimSpace(string(msg))), token)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, forgetypes.MaxSingleFileBytes+1))
+	if err != nil {
+		return nil, false, forgetypes.SanitizeError(err, token)
+	}
+	if len(data) > forgetypes.MaxSingleFileBytes {
+		data = data[:forgetypes.MaxSingleFileBytes]
+	}
+	return data, true, nil
 }
 
 // FetchRepoBundle downloads a repository tarball at ref (defaulting to the

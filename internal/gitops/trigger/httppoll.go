@@ -33,6 +33,7 @@ type HTTPPollManagerConfig struct {
 	Metrics                        *observability.Metrics
 	Audit                          *observability.AuditLogger
 	CEL                            *CELEvaluator
+	Correlator                     EventCorrelator
 	HTTPClient                     *http.Client
 	AllowPrivateNetworksForTesting bool
 	Logger                         *slog.Logger
@@ -82,7 +83,7 @@ func NewHTTPPollManager(cfg HTTPPollManagerConfig) (*HTTPPollManager, error) {
 
 	emitter, err := newTriggerRunEmitter(
 		cfg.K8sClient, cfg.APIReader, cfg.QueueGate, runStore,
-		cfg.Metrics, cfg.Audit, cfg.CEL, cfg.Logger, cfg.Now,
+		cfg.Metrics, cfg.Audit, cfg.CEL, cfg.Logger, cfg.Now, cfg.Correlator,
 	)
 	if err != nil {
 		return nil, err

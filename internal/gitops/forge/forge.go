@@ -93,6 +93,12 @@ type Client interface {
 	MergePR(ctx context.Context, req AutoMergeRequest) (*AutoMergeResult, error)
 }
 
+// FileReader is an optional capability implemented by forge drivers that can fetch
+// a single repository file at a ref without downloading a full repository archive.
+type FileReader interface {
+	FetchFile(ctx context.Context, ref, path string) ([]byte, bool, error)
+}
+
 // AsClient narrows a Forge to Client when supported by the underlying driver.
 func AsClient(f Forge) (Client, bool) {
 	if f == nil {
