@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // DefaultMaxOutputTokens is the fallback per-turn output token ceiling when
@@ -25,15 +26,33 @@ type ResolvedModel struct {
 }
 
 // ResolvedTools holds the effective composed MCP servers, Kubernetes scopes,
-// CodeMode, OCI, and HTTPFetch configurations after merging repository defaults,
-// policy profileRefs and inline tools.
+// Sandbox variant, CodeMode, OCI, and HTTPFetch configurations after merging
+// repository defaults, policy profileRefs and inline tools.
 type ResolvedTools struct {
-	ProfileNames []string             `json:"profileNames,omitempty"`
-	MCP          []MCPServerConfig    `json:"mcp,omitempty"`
-	Kubernetes   []K8sToolScope       `json:"kubernetes,omitempty"`
-	CodeMode     *CodeModeToolConfig  `json:"codeMode,omitempty"`
-	OCI          *OCIToolConfig       `json:"oci,omitempty"`
-	HTTPFetch    *HTTPFetchToolConfig `json:"httpFetch,omitempty"`
+	ProfileNames []string              `json:"profileNames,omitempty"`
+	MCP          []MCPServerConfig     `json:"mcp,omitempty"`
+	Kubernetes   []K8sToolScope        `json:"kubernetes,omitempty"`
+	Sandbox      *SandboxVariantConfig `json:"sandbox,omitempty"`
+	CodeMode     *CodeModeToolConfig   `json:"codeMode,omitempty"`
+	OCI          *OCIToolConfig        `json:"oci,omitempty"`
+	HTTPFetch    *HTTPFetchToolConfig  `json:"httpFetch,omitempty"`
+}
+
+// ResolvedSandbox holds the effective sandbox template reference and variant resolved
+// across MaintenancePolicy, ToolProfiles, and optional GitOpsRepository defaults.
+type ResolvedSandbox struct {
+	Enabled     bool       `json:"enabled"`
+	Variant     string     `json:"variant,omitempty"`
+	TemplateRef *ObjectRef `json:"templateRef,omitempty"`
+}
+
+// ResolvedCorrelation holds the effective cross-service incident correlation configuration
+// after merging PolicyTemplate defaults beneath MaintenancePolicy overrides and applying defaults.
+type ResolvedCorrelation struct {
+	Enabled      bool          `json:"enabled"`
+	Window       time.Duration `json:"window"`
+	GroupBy      string        `json:"groupBy"`
+	MaxGroupSize int32         `json:"maxGroupSize"`
 }
 
 // ResolvedActionProfile holds the effective merged action configuration and trust policy
@@ -536,6 +555,10 @@ func ResolveTools(profiles []*ToolProfile, inline ToolsConfig) (ResolvedTools, e
 			return ResolvedTools{}, err
 		}
 		mergeCodeModeConfig(&res.CodeMode, prof.Spec.CodeMode)
+		if err := ValidateSandboxVariantConfig(prof.Spec.Sandbox); err != nil {
+			return ResolvedTools{}, fmt.Errorf("%s: %w", source, err)
+		}
+		mergeSandboxVariantConfig(&res.Sandbox, prof.Spec.Sandbox)
 		if err := mergeOCIToolConfig(&res.OCI, source, prof.Spec.OCI); err != nil {
 			return ResolvedTools{}, err
 		}
@@ -1088,5 +1111,205 @@ func ResolveActionProfile(profiles []*ActionProfile, policy *MaintenancePolicy, 
 		return ResolvedActionProfile{}, err
 	}
 
+	return res, nil
+}
+
+// DefaultSandboxTemplateForVariant maps a ToolProfile sandbox variant name to its
+// default agent-sandbox SandboxTemplate name. Unknown or empty variants return "".
+func DefaultSandboxTemplateForVariant(variant string) string {
+	switch strings.ToLower(strings.TrimSpace(variant)) {
+	case SandboxVariantBase:
+		return "faber-validator"
+	case SandboxVariantSecurity:
+		return "faber-validator-security"
+	case SandboxVariantIaC:
+		return "faber-validator-iac"
+	default:
+		return ""
+	}
+}
+
+// ValidateSandboxVariantConfig verifies that a SandboxVariantConfig uses a known variant when set.
+func ValidateSandboxVariantConfig(cfg *SandboxVariantConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	if v := strings.TrimSpace(cfg.Variant); v != "" && DefaultSandboxTemplateForVariant(v) == "" {
+		return fmt.Errorf("sandbox.variant %q must be one of base, security, or iac", cfg.Variant)
+	}
+	return nil
+}
+
+func mergeSandboxVariantConfig(dst **SandboxVariantConfig, src *SandboxVariantConfig) {
+	if src == nil {
+		return
+	}
+	v := strings.ToLower(strings.TrimSpace(src.Variant))
+	hasRef := src.TemplateRef != nil && strings.TrimSpace(src.TemplateRef.Name) != ""
+	if v == "" && !hasRef {
+		return
+	}
+	if *dst == nil {
+		*dst = &SandboxVariantConfig{}
+	}
+	cur := *dst
+	if v != "" {
+		cur.Variant = v
+		if !hasRef {
+			cur.TemplateRef = nil
+		}
+	}
+	if hasRef {
+		cur.TemplateRef = &ObjectRef{
+			Name:      strings.TrimSpace(src.TemplateRef.Name),
+			Namespace: strings.TrimSpace(src.TemplateRef.Namespace),
+		}
+	}
+}
+
+// EffectiveSandbox resolves the effective sandbox template reference and variant across:
+//  1. Explicit MaintenancePolicy.spec.tools.sandbox.templateRef (highest precedence)
+//  2. ToolProfile.spec.sandbox.templateRef (last profile with sandbox config wins)
+//  3. DefaultSandboxTemplateForVariant(ToolProfile.spec.sandbox.variant) when variant is set
+//  4. Optional GitOpsRepository.spec.validation.sandboxTemplateRef fallback
+func EffectiveSandbox(policy *MaintenancePolicy, profiles []*ToolProfile, repo *GitOpsRepository) ResolvedSandbox {
+	var res ResolvedSandbox
+	if policy != nil && policy.Spec.Tools.Sandbox != nil {
+		res.Enabled = policy.Spec.Tools.Sandbox.Enabled
+	}
+
+	var profileSandbox *SandboxVariantConfig
+	for _, prof := range profiles {
+		if prof == nil {
+			continue
+		}
+		mergeSandboxVariantConfig(&profileSandbox, prof.Spec.Sandbox)
+	}
+	if profileSandbox != nil {
+		res.Variant = profileSandbox.Variant
+	}
+
+	if policy != nil && policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.TemplateRef != nil {
+		if name := strings.TrimSpace(policy.Spec.Tools.Sandbox.TemplateRef.Name); name != "" {
+			res.TemplateRef = &ObjectRef{
+				Name:      name,
+				Namespace: strings.TrimSpace(policy.Spec.Tools.Sandbox.TemplateRef.Namespace),
+			}
+			return res
+		}
+	}
+
+	if profileSandbox != nil && profileSandbox.TemplateRef != nil {
+		if name := strings.TrimSpace(profileSandbox.TemplateRef.Name); name != "" {
+			res.TemplateRef = &ObjectRef{
+				Name:      name,
+				Namespace: strings.TrimSpace(profileSandbox.TemplateRef.Namespace),
+			}
+			return res
+		}
+	}
+
+	if profileSandbox != nil && profileSandbox.Variant != "" {
+		if tmplName := DefaultSandboxTemplateForVariant(profileSandbox.Variant); tmplName != "" {
+			res.TemplateRef = &ObjectRef{Name: tmplName}
+			return res
+		}
+	}
+
+	if repo != nil && repo.Spec.Validation != nil && repo.Spec.Validation.SandboxTemplateRef != nil {
+		if name := strings.TrimSpace(repo.Spec.Validation.SandboxTemplateRef.Name); name != "" {
+			res.TemplateRef = &ObjectRef{
+				Name:      name,
+				Namespace: strings.TrimSpace(repo.Spec.Validation.SandboxTemplateRef.Namespace),
+			}
+			return res
+		}
+	}
+
+	return res
+}
+
+// ValidateCorrelationConfig verifies CorrelationConfig bounds in Go as defense in depth
+// alongside CRD CEL and OpenAPI validation.
+func ValidateCorrelationConfig(cfg *CorrelationConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.Window != nil {
+		if cfg.Window.Duration <= 0 || cfg.Window.Duration > MaxCorrelationWindow {
+			return fmt.Errorf("correlation.window %s must be greater than 0s and at most %s", cfg.Window.Duration, MaxCorrelationWindow)
+		}
+	}
+	if gb := strings.TrimSpace(cfg.GroupBy); gb != "" {
+		switch gb {
+		case CorrelationGroupBySignature, CorrelationGroupByNamespace, CorrelationGroupByOwner, CorrelationGroupByPolicy:
+		default:
+			return fmt.Errorf("correlation.groupBy %q must be one of signature, namespace, owner, or policy", cfg.GroupBy)
+		}
+	}
+	if cfg.MaxGroupSize != 0 && (cfg.MaxGroupSize < 2 || cfg.MaxGroupSize > 100) {
+		return fmt.Errorf("correlation.maxGroupSize %d must be between 2 and 100", cfg.MaxGroupSize)
+	}
+	return nil
+}
+
+// ResolveCorrelation merges PolicyTemplate.spec.correlation beneath MaintenancePolicy.spec.correlation
+// and applies runtime defaults (window=30s, groupBy=signature, maxGroupSize=20).
+func ResolveCorrelation(tmpl *PolicyTemplate, policy *MaintenancePolicy) (ResolvedCorrelation, error) {
+	var merged *CorrelationConfig
+	merge := func(source string, src *CorrelationConfig) error {
+		if src == nil {
+			return nil
+		}
+		if err := ValidateCorrelationConfig(src); err != nil {
+			return fmt.Errorf("%s: %w", source, err)
+		}
+		if merged == nil {
+			merged = src.DeepCopy()
+			return nil
+		}
+		merged.Enabled = src.Enabled
+		if src.Window != nil && src.Window.Duration > 0 {
+			cp := *src.Window
+			merged.Window = &cp
+		}
+		if gb := strings.TrimSpace(src.GroupBy); gb != "" {
+			merged.GroupBy = gb
+		}
+		if src.MaxGroupSize > 0 {
+			merged.MaxGroupSize = src.MaxGroupSize
+		}
+		return nil
+	}
+
+	if tmpl != nil {
+		if err := merge(fmt.Sprintf("policyTemplate %q", tmpl.Name), tmpl.Spec.Correlation); err != nil {
+			return ResolvedCorrelation{}, err
+		}
+	}
+	if policy != nil {
+		if err := merge("policy", policy.Spec.Correlation); err != nil {
+			return ResolvedCorrelation{}, err
+		}
+	}
+
+	res := ResolvedCorrelation{
+		Window:       DefaultCorrelationWindow,
+		GroupBy:      DefaultCorrelationGroupBy,
+		MaxGroupSize: DefaultCorrelationMaxGroupSize,
+	}
+	if merged == nil {
+		return res, nil
+	}
+	res.Enabled = merged.Enabled
+	if merged.Window != nil && merged.Window.Duration > 0 {
+		res.Window = merged.Window.Duration
+	}
+	if gb := strings.TrimSpace(merged.GroupBy); gb != "" {
+		res.GroupBy = gb
+	}
+	if merged.MaxGroupSize > 0 {
+		res.MaxGroupSize = merged.MaxGroupSize
+	}
 	return res, nil
 }

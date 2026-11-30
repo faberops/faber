@@ -632,6 +632,50 @@ func TestCRDCELValidationRules(t *testing.T) {
 	}) {
 		t.Errorf("expected trustMode Auto with non-destructive operations to pass CEL validation")
 	}
+
+	// v1.5.0 LearningConfig rulesFile CEL validation: reject leading slash and path traversal.
+	learningRules := repoCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["learning"].XValidations
+	if len(learningRules) < 1 {
+		t.Fatalf("expected x-kubernetes-validations on GitOpsRepository.spec.learning")
+	}
+	for _, validPath := range []string{"", ".faber/rules.md", "docs/faber-rules.md", "rules.md"} {
+		obj := map[string]any{}
+		if validPath != "" {
+			obj["rulesFile"] = validPath
+		}
+		if !evalRules(learningRules, obj) {
+			t.Errorf("expected learning.rulesFile %q to pass CEL validation", validPath)
+		}
+	}
+	for _, badPath := range []string{"/etc/passwd", "/.faber/rules.md", "..", "../rules.md", ".faber/../secret.md", "a/b/..", `..\secret.md`, `\etc\passwd`} {
+		if evalRules(learningRules, map[string]any{"rulesFile": badPath}) {
+			t.Errorf("expected learning.rulesFile %q to fail CEL validation", badPath)
+		}
+	}
+
+	// v1.5.0 CorrelationConfig window CEL validation on both MaintenancePolicy and PolicyTemplate.
+	for name, corrRules := range map[string][]apiextensionsv1.ValidationRule{
+		"MaintenancePolicy": policySpecSchema.Properties["correlation"].XValidations,
+		"PolicyTemplate":    tmplSpecSchema.Properties["correlation"].XValidations,
+	} {
+		if len(corrRules) < 1 {
+			t.Fatalf("expected x-kubernetes-validations on %s.spec.correlation", name)
+		}
+		for _, validWin := range []string{"", "1s", "30s", "2m30s", "5m"} {
+			obj := map[string]any{"enabled": true}
+			if validWin != "" {
+				obj["window"] = validWin
+			}
+			if !evalRules(corrRules, obj) {
+				t.Errorf("%s: expected correlation.window %q to pass CEL validation", name, validWin)
+			}
+		}
+		for _, badWin := range []string{"0s", "-10s", "5m1s", "10m"} {
+			if evalRules(corrRules, map[string]any{"enabled": true, "window": badWin}) {
+				t.Errorf("%s: expected correlation.window %q to fail CEL validation", name, badWin)
+			}
+		}
+	}
 }
 
 func TestCRDServerAdmissionAndCELCostBudget(t *testing.T) {
@@ -1646,5 +1690,314 @@ func TestResolveActionProfileAndSafetyInvariants(t *testing.T) {
 	}
 	if _, err := ResolveActionProfile([]*ActionProfile{secretAP}, nil, nil); err == nil {
 		t.Error("expected forbidden kind Secrets to fail ResolveActionProfile")
+	}
+}
+
+func TestLearningConfigDefaultsAndValidation(t *testing.T) {
+	t.Parallel()
+
+	// Omitted spec.learning defaults to active learning enabled with baseline defaults.
+	var emptyRepo GitOpsRepositorySpec
+	got := emptyRepo.EffectiveLearning()
+	if !got.Enabled || !got.Draft || got.RulesFile != DefaultLearningRulesFile || got.Cooldown != DefaultLearningCooldown || got.MinSignals != DefaultLearningMinSignals || got.MaxRules != DefaultLearningMaxRules {
+		t.Fatalf("unexpected default EffectiveLearning for nil Learning: %+v", got)
+	}
+
+	// Empty LearningConfig struct still defaults nil Enabled and nil Draft to true.
+	nilBools := GitOpsRepositorySpec{Learning: &LearningConfig{}}
+	gotNilBools := nilBools.EffectiveLearning()
+	if !gotNilBools.Enabled || !gotNilBools.Draft {
+		t.Fatalf("expected nil Enabled and Draft to default to true, got %+v", gotNilBools)
+	}
+
+	// Explicit opt-out and overrides.
+	f := false
+	custom := GitOpsRepositorySpec{
+		Learning: &LearningConfig{
+			Enabled:    &f,
+			RulesFile:  "docs/agent-rules.md",
+			Cooldown:   &metav1.Duration{Duration: 12 * time.Hour},
+			MinSignals: 5,
+			MaxRules:   250,
+			Draft:      &f,
+			PRLabels:   []string{" faber-learning ", "ops", "ops"},
+		},
+	}
+	gotCustom := custom.EffectiveLearning()
+	if gotCustom.Enabled || gotCustom.Draft {
+		t.Fatalf("expected explicit enabled=false and draft=false, got %+v", gotCustom)
+	}
+	if gotCustom.RulesFile != "docs/agent-rules.md" || gotCustom.Cooldown != 12*time.Hour || gotCustom.MinSignals != 5 || gotCustom.MaxRules != 250 {
+		t.Fatalf("unexpected custom EffectiveLearning: %+v", gotCustom)
+	}
+	if !slices.Equal(gotCustom.PRLabels, []string{"faber-learning", "ops"}) {
+		t.Fatalf("unexpected PRLabels: %v", gotCustom.PRLabels)
+	}
+
+	// Defense-in-depth validation in Go.
+	if err := ValidateLearningConfig(custom.Learning); err != nil {
+		t.Fatalf("expected valid LearningConfig, got %v", err)
+	}
+	for _, bad := range []*LearningConfig{
+		{RulesFile: "/etc/passwd"},
+		{RulesFile: "../rules.md"},
+		{RulesFile: ".faber/../secret.md"},
+		{RulesFile: `..\rules.md`},
+		{Cooldown: &metav1.Duration{Duration: -time.Second}},
+		{MinSignals: 101},
+		{MaxRules: 501},
+		{PRLabels: []string{"ok", ""}},
+	} {
+		if err := ValidateLearningConfig(bad); err == nil {
+			t.Errorf("expected ValidateLearningConfig(%+v) to fail", bad)
+		}
+	}
+
+	// DeepCopy independence.
+	cp := custom.DeepCopy()
+	cp.Learning.PRLabels[0] = "mutated"
+	if custom.Learning.PRLabels[0] == "mutated" {
+		t.Fatal("DeepCopy did not isolate LearningConfig.PRLabels")
+	}
+}
+
+func TestResolveCorrelationTemplateAndPolicyPrecedence(t *testing.T) {
+	t.Parallel()
+
+	// Both nil -> disabled with defaults populated.
+	res, err := ResolveCorrelation(nil, nil)
+	if err != nil {
+		t.Fatalf("ResolveCorrelation(nil, nil): %v", err)
+	}
+	if res.Enabled || res.Window != DefaultCorrelationWindow || res.GroupBy != DefaultCorrelationGroupBy || res.MaxGroupSize != DefaultCorrelationMaxGroupSize {
+		t.Fatalf("unexpected default ResolvedCorrelation: %+v", res)
+	}
+
+	// Template enables correlation, policy omits it -> inherits template.
+	tmpl := &PolicyTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "db-burst", Namespace: "faber"},
+		Spec: PolicyTemplateSpec{
+			Correlation: &CorrelationConfig{
+				Enabled:      true,
+				Window:       &metav1.Duration{Duration: 2 * time.Minute},
+				GroupBy:      CorrelationGroupByOwner,
+				MaxGroupSize: 15,
+			},
+		},
+	}
+	polInherit := &MaintenancePolicy{ObjectMeta: metav1.ObjectMeta{Name: "app-watch", Namespace: "faber"}}
+	res, err = ResolveCorrelation(tmpl, polInherit)
+	if err != nil {
+		t.Fatalf("ResolveCorrelation inherit: %v", err)
+	}
+	if !res.Enabled || res.Window != 2*time.Minute || res.GroupBy != CorrelationGroupByOwner || res.MaxGroupSize != 15 {
+		t.Fatalf("expected inherited template correlation, got %+v", res)
+	}
+
+	// Policy overrides partial fields while keeping inherited window and groupBy.
+	polPartial := &MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-watch", Namespace: "faber"},
+		Spec: MaintenancePolicySpec{
+			Correlation: &CorrelationConfig{
+				Enabled:      true,
+				MaxGroupSize: 40,
+			},
+		},
+	}
+	res, err = ResolveCorrelation(tmpl, polPartial)
+	if err != nil {
+		t.Fatalf("ResolveCorrelation partial override: %v", err)
+	}
+	if !res.Enabled || res.Window != 2*time.Minute || res.GroupBy != CorrelationGroupByOwner || res.MaxGroupSize != 40 {
+		t.Fatalf("unexpected merged correlation: %+v", res)
+	}
+
+	// Policy explicitly disables correlation inherited from template.
+	polDisable := &MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-watch", Namespace: "faber"},
+		Spec: MaintenancePolicySpec{
+			Correlation: &CorrelationConfig{Enabled: false},
+		},
+	}
+	res, err = ResolveCorrelation(tmpl, polDisable)
+	if err != nil {
+		t.Fatalf("ResolveCorrelation disable override: %v", err)
+	}
+	if res.Enabled {
+		t.Fatalf("expected policy enabled=false to disable inherited template correlation, got %+v", res)
+	}
+
+	// Standalone policy with enabled=true gets runtime defaults (30s, signature, 20).
+	polDefaults := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			Correlation: &CorrelationConfig{Enabled: true},
+		},
+	}
+	res, err = ResolveCorrelation(nil, polDefaults)
+	if err != nil {
+		t.Fatalf("ResolveCorrelation standalone defaults: %v", err)
+	}
+	if !res.Enabled || res.Window != 30*time.Second || res.GroupBy != CorrelationGroupBySignature || res.MaxGroupSize != 20 {
+		t.Fatalf("unexpected standalone defaults: %+v", res)
+	}
+
+	// Validation errors for out-of-range window, groupBy, and maxGroupSize.
+	for _, bad := range []*CorrelationConfig{
+		{Enabled: true, Window: &metav1.Duration{Duration: 6 * time.Minute}},
+		{Enabled: true, Window: &metav1.Duration{Duration: 0}},
+		{Enabled: true, Window: &metav1.Duration{Duration: -5 * time.Second}},
+		{Enabled: true, GroupBy: "cluster"},
+		{Enabled: true, MaxGroupSize: 1},
+		{Enabled: true, MaxGroupSize: 101},
+	} {
+		if _, err := ResolveCorrelation(nil, &MaintenancePolicy{Spec: MaintenancePolicySpec{Correlation: bad}}); err == nil {
+			t.Errorf("expected ResolveCorrelation to reject %+v", bad)
+		}
+	}
+
+	// Compact RemediationRunStatus.Correlation fits cleanly within etcd 64 KiB budget.
+	now := metav1.Now()
+	later := metav1.NewTime(now.Add(30 * time.Second))
+	runStatus := &RemediationRunStatus{
+		Phase: RunPhaseSucceeded,
+		Correlation: &CorrelationStatus{
+			GroupID:           "sig-sqlstate-08006-abc123",
+			GroupBy:           CorrelationGroupBySignature,
+			AbsorbedCount:     11,
+			AffectedWorkloads: []string{"apps/api-1", "apps/api-2", "apps/worker"},
+			Summary:           "12 workloads reported Postgres connection failure within 30s window",
+			WindowStartedAt:   &now,
+			WindowClosedAt:    &later,
+		},
+	}
+	if err := ValidateStatusSize(runStatus); err != nil {
+		t.Fatalf("expected CorrelationStatus within 64 KiB etcd budget, got %v", err)
+	}
+	statusCopy := runStatus.DeepCopy()
+	statusCopy.Correlation.AffectedWorkloads[0] = "mutated"
+	if runStatus.Correlation.AffectedWorkloads[0] == "mutated" {
+		t.Fatal("DeepCopy did not isolate CorrelationStatus.AffectedWorkloads")
+	}
+}
+
+func TestToolProfileSandboxVariantAndEffectiveSandbox(t *testing.T) {
+	t.Parallel()
+
+	variantCases := []struct {
+		input string
+		want  string
+	}{
+		{input: "base", want: "faber-validator"},
+		{input: "security", want: "faber-validator-security"},
+		{input: "iac", want: "faber-validator-iac"},
+		{input: " Security ", want: "faber-validator-security"},
+		{input: "", want: ""},
+		{input: "custom", want: ""},
+	}
+	for _, tc := range variantCases {
+		if got := DefaultSandboxTemplateForVariant(tc.input); got != tc.want {
+			t.Errorf("DefaultSandboxTemplateForVariant(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+
+	repo := &GitOpsRepository{
+		Spec: GitOpsRepositorySpec{
+			Validation: &ValidationConfig{
+				SandboxTemplateRef: &ObjectRef{Name: "repo-default-sandbox", Namespace: "faber"},
+			},
+		},
+	}
+	profVariant := &ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "sec-tools", Namespace: "faber"},
+		Spec: ToolProfileSpec{
+			Sandbox: &SandboxVariantConfig{Variant: SandboxVariantSecurity},
+		},
+	}
+	profExplicitRef := &ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "custom-tools", Namespace: "faber"},
+		Spec: ToolProfileSpec{
+			Sandbox: &SandboxVariantConfig{
+				Variant:     SandboxVariantIaC,
+				TemplateRef: &ObjectRef{Name: "custom-iac-template", Namespace: "platform"},
+			},
+		},
+	}
+	polExplicit := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			Tools: ToolsConfig{
+				Sandbox: &SandboxToolConfig{
+					Enabled:     true,
+					TemplateRef: &ObjectRef{Name: "policy-override-template", Namespace: "team-a"},
+				},
+			},
+		},
+	}
+	polImplicit := &MaintenancePolicy{
+		Spec: MaintenancePolicySpec{
+			Tools: ToolsConfig{
+				Sandbox: &SandboxToolConfig{Enabled: true},
+			},
+		},
+	}
+
+	// 1. Explicit MaintenancePolicy.spec.tools.sandbox.templateRef wins over everything.
+	got := EffectiveSandbox(polExplicit, []*ToolProfile{profVariant, profExplicitRef}, repo)
+	if !got.Enabled || got.TemplateRef == nil || got.TemplateRef.Name != "policy-override-template" || got.TemplateRef.Namespace != "team-a" {
+		t.Fatalf("expected policy templateRef to win, got %+v", got)
+	}
+	if got.Variant != SandboxVariantIaC {
+		t.Fatalf("expected resolved variant %q from latest ToolProfile, got %q", SandboxVariantIaC, got.Variant)
+	}
+
+	// 2. ToolProfile.spec.sandbox.templateRef wins over variant and repo default.
+	got = EffectiveSandbox(polImplicit, []*ToolProfile{profVariant, profExplicitRef}, repo)
+	if !got.Enabled || got.TemplateRef == nil || got.TemplateRef.Name != "custom-iac-template" || got.TemplateRef.Namespace != "platform" {
+		t.Fatalf("expected ToolProfile templateRef to win, got %+v", got)
+	}
+
+	// 3. ToolProfile.spec.sandbox.variant maps to DefaultSandboxTemplateForVariant and wins over repo default.
+	got = EffectiveSandbox(polImplicit, []*ToolProfile{profVariant}, repo)
+	if !got.Enabled || got.Variant != SandboxVariantSecurity || got.TemplateRef == nil || got.TemplateRef.Name != "faber-validator-security" || got.TemplateRef.Namespace != "" {
+		t.Fatalf("expected variant template faber-validator-security, got %+v", got)
+	}
+
+	// Later ToolProfile with variant-only overrides earlier ToolProfile's explicit templateRef.
+	profBase := &ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "base-tools", Namespace: "faber"},
+		Spec: ToolProfileSpec{
+			Sandbox: &SandboxVariantConfig{Variant: SandboxVariantBase},
+		},
+	}
+	got = EffectiveSandbox(polImplicit, []*ToolProfile{profExplicitRef, profBase}, repo)
+	if got.TemplateRef == nil || got.TemplateRef.Name != "faber-validator" || got.Variant != SandboxVariantBase {
+		t.Fatalf("expected later variant-only profile to select faber-validator, got %+v", got)
+	}
+
+	// 4. Repo fallback when neither policy nor ToolProfile sets sandbox template or variant.
+	got = EffectiveSandbox(polImplicit, []*ToolProfile{{ObjectMeta: metav1.ObjectMeta{Name: "empty"}}}, repo)
+	if got.TemplateRef == nil || got.TemplateRef.Name != "repo-default-sandbox" || got.TemplateRef.Namespace != "faber" {
+		t.Fatalf("expected repo validation sandboxTemplateRef fallback, got %+v", got)
+	}
+
+	// 5. Nothing configured -> nil TemplateRef.
+	got = EffectiveSandbox(polImplicit, nil, nil)
+	if got.TemplateRef != nil || got.Variant != "" {
+		t.Fatalf("expected nil TemplateRef when unconfigured, got %+v", got)
+	}
+
+	// ResolveTools carries ToolProfile.Spec.Sandbox and validates unknown variants.
+	resolvedTools, err := ResolveTools([]*ToolProfile{profVariant}, ToolsConfig{})
+	if err != nil {
+		t.Fatalf("ResolveTools with security variant: %v", err)
+	}
+	if resolvedTools.Sandbox == nil || resolvedTools.Sandbox.Variant != SandboxVariantSecurity {
+		t.Fatalf("expected ResolvedTools.Sandbox variant security, got %+v", resolvedTools.Sandbox)
+	}
+	badProf := &ToolProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad-variant"},
+		Spec:       ToolProfileSpec{Sandbox: &SandboxVariantConfig{Variant: "unknown"}},
+	}
+	if _, err := ResolveTools([]*ToolProfile{badProf}, ToolsConfig{}); err == nil {
+		t.Fatal("expected ResolveTools to reject unknown sandbox.variant")
 	}
 }

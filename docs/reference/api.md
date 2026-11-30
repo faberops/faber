@@ -167,6 +167,7 @@ GitOpsRepository declares a managed GitOps repository, its curated standards and
 | Schema Path | Rule | Message |
 | --- | --- | --- |
 | `spec` | `has(self.github) \|\| has(self.forge)` | either github or forge must be configured |
+| `spec.learning` | `!has(self.rulesFile) \|\| size(self.rulesFile) == 0 \|\| (!self.rulesFile.startsWith('/') && !self.rulesFile.contains('..') && !self.rulesFile.contains('\\'))` | rulesFile must be a relative path without leading slash or path traversal |
 
 ### GitOpsRepository Spec
 
@@ -228,6 +229,14 @@ GitOpsRepositorySpec defines the desired state of a GitOpsRepository.
 | `spec.guardrails.protectedPodSelectors[].reason` | `string` | no | - | maxLength: `512` | Reason explains why these workloads are protected. |
 | `spec.guardrails.protectedPodSelectors[].workloadNames` | `[]string` | no | - | - | WorkloadNames matches deployment, statefulset, daemonset, helmrelease or pod names. |
 | `spec.guardrails.secretScan` | `boolean` | no | `true` | - | SecretScan requires scanning proposed diffs for secrets before opening a PR. |
+| `spec.learning` | `object` | no | - | - | Learning configures closed-loop active learning from PR reviews and HITL approvals. Active learning is enabled by default when omitted and can be opted out with enabled: false. |
+| `spec.learning.cooldown` | `string` | no | `"24h"` | - | Cooldown enforces a minimum interval between automated learning rule pull requests. Defaults to 24h. |
+| `spec.learning.draft` | `boolean` | no | - | - | Draft opens automated learning pull requests as drafts when true. Defaults to true when omitted or nil. |
+| `spec.learning.enabled` | `boolean` | no | - | - | Enabled toggles active learning for this repository. Defaults to true when omitted or nil. |
+| `spec.learning.maxRules` | `integer (int32)` | no | - | min: `1`, max: `500` | MaxRules caps the maximum number of active rules maintained in rulesFile. |
+| `spec.learning.minSignals` | `integer (int32)` | no | - | min: `1`, max: `100` | MinSignals sets the minimum number of qualifying feedback signals required before opening a learning rule pull request. |
+| `spec.learning.prLabels` | `[]string` | no | - | maxItems: `10` | PRLabels attaches optional forge labels to automated learning pull requests. |
+| `spec.learning.rulesFile` | `string` | no | `".faber/rules.md"` | maxLength: `256` | RulesFile is the repository-relative path where learned rules are proposed and loaded. Defaults to .faber/rules.md. Leading slashes and path traversal are rejected. |
 | `spec.validation` | `object` | no | - | - | Validation configures default sandbox validation commands and template. |
 | `spec.validation.commands` | `[]string` | no | - | - | Commands lists default validation shell commands run inside the sandbox (for example flate, helm template, kubeconform). |
 | `spec.validation.sandboxTemplateRef` | `object` | no | - | - | SandboxTemplateRef references the default agent-sandbox SandboxTemplate. |
@@ -280,6 +289,7 @@ MaintenancePolicy declares one bounded GitOps maintenance job bound to a GitOpsR
 | `spec` | `!has(self.diffPolicy) \|\| ((!has(self.diffPolicy.maxChangedFiles) \|\| self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines) \|\| self.diffPolicy.maxChangedLines <= 50000))` | diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines must be <= 50000 |
 | `spec` | `(has(self.systemPrompt) && size(self.systemPrompt) > 0) \|\| (has(self.preset) && size(self.preset) > 0) \|\| has(self.templateRef)` | at least one of systemPrompt, preset, or templateRef must be configured |
 | `spec` | `!(has(self.preset) && size(self.preset) > 0 && has(self.templateRef))` | preset and templateRef cannot both be set on the same MaintenancePolicy |
+| `spec.correlation` | `!has(self.window) \|\| size(self.window) == 0 \|\| (duration(self.window) > duration('0s') && duration(self.window) <= duration('5m'))` | correlation window must be greater than 0s and at most 5m |
 | `spec.preChecks[]` | `(has(self.kubernetes) ? 1 : 0) + (has(self.http) ? 1 : 0) + (has(self.prometheus) ? 1 : 0) == 1` | exactly one of kubernetes, http, or prometheus must be configured on a preCheck |
 | `spec.preChecks[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes preChecks must not inspect core v1 Secret resources |
 | `spec.tools.httpFetch` | `!has(self.allowedHosts) \|\| self.allowedHosts.all(h, !h.contains('*'))` | allowedHosts must not contain wildcard entries |
@@ -297,6 +307,11 @@ MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
 | --- | --- | --- | --- | --- | --- |
 | `spec.actionProfileRefs` | `[]object` | no | - | maxItems: `16` | ActionProfileRefs references same-namespace ActionProfiles supplying output action destinations, trust mode, change freeze windows and post-action verification. |
 | `spec.actionProfileRefs[].name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
+| `spec.correlation` | `object` | no | - | - | Correlation configures short-window cross-service incident correlation grouping burst failures across related workloads into a single root-cause run. |
+| `spec.correlation.enabled` | `boolean` | no | - | - | Enabled activates cross-service incident correlation when true. |
+| `spec.correlation.groupBy` | `string` | no | - | enum: `"signature"`, `"namespace"`, `"owner"`, `"policy"` | GroupBy selects the correlation grouping key (signature, namespace, owner, or policy). Defaults to signature at runtime. |
+| `spec.correlation.maxGroupSize` | `integer (int32)` | no | - | min: `2`, max: `100` | MaxGroupSize caps the maximum number of correlated trigger events absorbed into one run. Defaults to 20 at runtime. |
+| `spec.correlation.window` | `string` | no | - | - | Window bounds the collection window before flushing a correlated burst into one run. Defaults to 30s at runtime and must not exceed 5m. |
 | `spec.diffPolicy` | `object` | no | - | - | DiffPolicy configures allowed and denied paths and validation requirements for proposed changes. |
 | `spec.diffPolicy.allowPaths` | `[]string` | no | - | - | AllowPaths restricts modified files to matching globs (for example kubernetes/apps/**). |
 | `spec.diffPolicy.denyPaths` | `[]string` | no | - | - | DenyPaths adds policy-specific forbidden path globs on top of GitOpsRepository guardrails. |
@@ -674,6 +689,7 @@ PolicyTemplate declares a reusable organizational MaintenancePolicy template wit
 | --- | --- | --- |
 | `spec` | `!has(self.diffPolicy) \|\| ((!has(self.diffPolicy.maxChangedFiles) \|\| self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines) \|\| self.diffPolicy.maxChangedLines <= 50000))` | diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines must be <= 50000 |
 | `spec` | `(has(self.systemPrompt) && size(self.systemPrompt) > 0) \|\| (has(self.preset) && size(self.preset) > 0)` | either systemPrompt or preset must be configured |
+| `spec.correlation` | `!has(self.window) \|\| size(self.window) == 0 \|\| (duration(self.window) > duration('0s') && duration(self.window) <= duration('5m'))` | correlation window must be greater than 0s and at most 5m |
 | `spec.preChecks[]` | `(has(self.kubernetes) ? 1 : 0) + (has(self.http) ? 1 : 0) + (has(self.prometheus) ? 1 : 0) == 1` | exactly one of kubernetes, http, or prometheus must be configured on a preCheck |
 | `spec.preChecks[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes preChecks must not inspect core v1 Secret resources |
 | `spec.tools.httpFetch` | `!has(self.allowedHosts) \|\| self.allowedHosts.all(h, !h.contains('*'))` | allowedHosts must not contain wildcard entries |
@@ -691,6 +707,11 @@ PolicyTemplateSpec defines a reusable organizational MaintenancePolicy template 
 | --- | --- | --- | --- | --- | --- |
 | `spec.actionProfileRefs` | `[]object` | no | - | maxItems: `16` | ActionProfileRefs references same-namespace ActionProfiles applied before MaintenancePolicy actionProfileRefs. |
 | `spec.actionProfileRefs[].name` | `string` | yes | - | minLength: `1` | Name of the referenced object in the same namespace. |
+| `spec.correlation` | `object` | no | - | - | Correlation configures default short-window cross-service incident correlation for policies using this template. |
+| `spec.correlation.enabled` | `boolean` | no | - | - | Enabled activates cross-service incident correlation when true. |
+| `spec.correlation.groupBy` | `string` | no | - | enum: `"signature"`, `"namespace"`, `"owner"`, `"policy"` | GroupBy selects the correlation grouping key (signature, namespace, owner, or policy). Defaults to signature at runtime. |
+| `spec.correlation.maxGroupSize` | `integer (int32)` | no | - | min: `2`, max: `100` | MaxGroupSize caps the maximum number of correlated trigger events absorbed into one run. Defaults to 20 at runtime. |
+| `spec.correlation.window` | `string` | no | - | - | Window bounds the collection window before flushing a correlated burst into one run. Defaults to 30s at runtime and must not exceed 5m. |
 | `spec.description` | `string` | no | - | maxLength: `1024` | Description summarizes the purpose of this reusable policy template. |
 | `spec.diffPolicy` | `object` | no | - | - | DiffPolicy configures default allowed and denied paths and validation requirements. |
 | `spec.diffPolicy.allowPaths` | `[]string` | no | - | - | AllowPaths restricts modified files to matching globs (for example kubernetes/apps/**). |
@@ -981,6 +1002,14 @@ RemediationRunStatus holds compact execution metadata kept strictly under 64 KiB
 | `status.conditions[].reason` | `string` | yes | - | pattern: `^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`, minLength: `1`, maxLength: `1024` | reason contains a programmatic identifier indicating the reason for the condition's last transition. Producers of specific condition types may define expected values and meanings for this field, and whether the values are considered a guaranteed API. The value should be a CamelCase string. This field may not be empty. |
 | `status.conditions[].status` | `string` | yes | - | enum: `"True"`, `"False"`, `"Unknown"` | status of the condition, one of True, False, Unknown. |
 | `status.conditions[].type` | `string` | yes | - | pattern: `^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$`, maxLength: `316` | type of condition in CamelCase or in foo.example.com/CamelCase. |
+| `status.correlation` | `object` | no | - | - | Correlation holds compact cross-service incident correlation metadata when multiple related trigger events were grouped into this run. |
+| `status.correlation.absorbedCount` | `integer (int32)` | no | - | min: `0` | AbsorbedCount is the number of additional correlated trigger events merged into this run. |
+| `status.correlation.affectedWorkloads` | `[]string` | no | - | maxItems: `50` | AffectedWorkloads lists distinct workloads impacted within the correlation window. |
+| `status.correlation.groupBy` | `string` | no | - | maxLength: `32` | GroupBy records the correlation grouping dimension used for this group. |
+| `status.correlation.groupId` | `string` | no | - | maxLength: `128` | GroupID identifies the correlation group that produced this run. |
+| `status.correlation.summary` | `string` | no | - | maxLength: `1024` | Summary holds a concise description of the correlated incident burst. |
+| `status.correlation.windowClosedAt` | `string (date-time)` | no | - | - | WindowClosedAt records when the correlation collection window closed and dispatched this run. |
+| `status.correlation.windowStartedAt` | `string (date-time)` | no | - | - | WindowStartedAt records when the correlation collection window opened. |
 | `status.error` | `string` | no | - | maxLength: `2048` | Error holds a short summary when the run failed. |
 | `status.finishedAt` | `string (date-time)` | no | - | - | FinishedAt records when execution reached a terminal phase. |
 | `status.observedGeneration` | `integer (int64)` | no | - | - | ObservedGeneration is the most recent generation observed by the controller. |
@@ -1094,6 +1123,11 @@ ToolProfileSpec defines a reusable set of MCP tool servers and read-only Kuberne
 | `spec.oci.authSecretRef.key` | `string` | yes | - | minLength: `1` | Key within the Secret data map. |
 | `spec.oci.authSecretRef.name` | `string` | yes | - | minLength: `1` | Name of the Secret in the same namespace. |
 | `spec.oci.enabled` | `boolean` | yes | - | - | Enabled activates read-only OCI registry tools when true. |
+| `spec.sandbox` | `object` | no | - | - | Sandbox configures an optional specialized zero-egress sandbox variant or SandboxTemplate inherited by Tier 1 policies referencing this ToolProfile. |
+| `spec.sandbox.templateRef` | `object` | no | - | - | TemplateRef explicitly references an agent-sandbox SandboxTemplate overriding the default template name derived from Variant. |
+| `spec.sandbox.templateRef.name` | `string` | yes | - | minLength: `1` | Name of the referenced object. |
+| `spec.sandbox.templateRef.namespace` | `string` | no | - | - | Namespace of the referenced object. Defaults to the referrer's namespace when omitted. |
+| `spec.sandbox.variant` | `string` | no | - | enum: `"base"`, `"security"`, `"iac"` | Variant selects a built-in zero-egress sandbox image variant (base, security, or iac). |
 
 ### ToolProfile Status
 

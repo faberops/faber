@@ -4,6 +4,29 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+const (
+	// SandboxVariantBase selects the lean base sandbox image (kubeconform, helm, kustomize).
+	SandboxVariantBase = "base"
+	// SandboxVariantSecurity selects the zero-egress security scanner sandbox variant (trivy, kyverno, pluto).
+	SandboxVariantSecurity = "security"
+	// SandboxVariantIaC selects the zero-egress infrastructure-as-code sandbox variant (opentofu, tflint).
+	SandboxVariantIaC = "iac"
+)
+
+// SandboxVariantConfig selects a specialized zero-egress sandbox variant or explicit
+// SandboxTemplate reference supplied by a ToolProfile.
+type SandboxVariantConfig struct {
+	// Variant selects a built-in zero-egress sandbox image variant (base, security, or iac).
+	// +kubebuilder:validation:Enum=base;security;iac
+	// +optional
+	Variant string `json:"variant,omitempty"`
+
+	// TemplateRef explicitly references an agent-sandbox SandboxTemplate overriding the
+	// default template name derived from Variant.
+	// +optional
+	TemplateRef *ObjectRef `json:"templateRef,omitempty"`
+}
+
 // ToolProfileSpec defines a reusable set of MCP tool servers and read-only
 // Kubernetes inspection scopes shared across MaintenancePolicies in the same namespace.
 type ToolProfileSpec struct {
@@ -34,6 +57,11 @@ type ToolProfileSpec struct {
 	// HTTPFetch configures SSRF-guarded read-only HTTP fetch tools.
 	// +optional
 	HTTPFetch *HTTPFetchToolConfig `json:"httpFetch,omitempty"`
+
+	// Sandbox configures an optional specialized zero-egress sandbox variant or SandboxTemplate
+	// inherited by Tier 1 policies referencing this ToolProfile.
+	// +optional
+	Sandbox *SandboxVariantConfig `json:"sandbox,omitempty"`
 }
 
 // ToolProfileStatus defines the observed state of a ToolProfile.

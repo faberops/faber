@@ -1,10 +1,23 @@
 package v1alpha1
 
 import (
+	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+const (
+	// DefaultLearningRulesFile is the default repository-relative path for active learning rules.
+	DefaultLearningRulesFile = ".faber/rules.md"
+	// DefaultLearningCooldown is the default minimum interval between automated learning rule pull requests.
+	DefaultLearningCooldown = 24 * time.Hour
+	// DefaultLearningMinSignals is the default minimum qualifying feedback signals before opening a learning PR.
+	DefaultLearningMinSignals int32 = 2
+	// DefaultLearningMaxRules is the default maximum number of learned rules retained in rulesFile.
+	DefaultLearningMaxRules int32 = 100
 )
 
 // ForgeProvider selects the Git hosting forge API driver for a GitOpsRepository.
@@ -228,6 +241,101 @@ func (g RepoGuardrails) EffectiveDenyPaths() []string {
 	return out
 }
 
+// LearningConfig configures the closed-loop active learning pipeline for a GitOpsRepository.
+// Active learning is enabled by default when omitted or when enabled is nil, and can be
+// disabled explicitly by setting enabled to false.
+// +kubebuilder:validation:XValidation:rule="!has(self.rulesFile) || size(self.rulesFile) == 0 || (!self.rulesFile.startsWith('/') && !self.rulesFile.contains('..') && !self.rulesFile.contains('\\\\'))",message="rulesFile must be a relative path without leading slash or path traversal"
+type LearningConfig struct {
+	// Enabled toggles active learning for this repository. Defaults to true when omitted or nil.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// RulesFile is the repository-relative path where learned rules are proposed and loaded.
+	// Defaults to .faber/rules.md. Leading slashes and path traversal are rejected.
+	// +kubebuilder:default=".faber/rules.md"
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	RulesFile string `json:"rulesFile,omitempty"`
+
+	// Cooldown enforces a minimum interval between automated learning rule pull requests.
+	// Defaults to 24h.
+	// +kubebuilder:default="24h"
+	// +optional
+	Cooldown *metav1.Duration `json:"cooldown,omitempty"`
+
+	// MinSignals sets the minimum number of qualifying feedback signals required before
+	// opening a learning rule pull request.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MinSignals int32 `json:"minSignals,omitempty"`
+
+	// MaxRules caps the maximum number of active rules maintained in rulesFile.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=500
+	// +optional
+	MaxRules int32 `json:"maxRules,omitempty"`
+
+	// Draft opens automated learning pull requests as drafts when true. Defaults to true when omitted or nil.
+	// +optional
+	Draft *bool `json:"draft,omitempty"`
+
+	// PRLabels attaches optional forge labels to automated learning pull requests.
+	// +kubebuilder:validation:MaxItems=10
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=64
+	// +optional
+	PRLabels []string `json:"prLabels,omitempty"`
+}
+
+// ResolvedLearning holds normalized active learning settings with runtime defaults applied.
+type ResolvedLearning struct {
+	Enabled    bool          `json:"enabled"`
+	RulesFile  string        `json:"rulesFile"`
+	Cooldown   time.Duration `json:"cooldown"`
+	MinSignals int32         `json:"minSignals"`
+	MaxRules   int32         `json:"maxRules"`
+	Draft      bool          `json:"draft"`
+	PRLabels   []string      `json:"prLabels,omitempty"`
+}
+
+// ValidateLearningConfig checks active learning path safety and numeric bounds in Go
+// as defense in depth alongside CRD CEL and OpenAPI validation.
+func ValidateLearningConfig(cfg *LearningConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	if rf := strings.TrimSpace(cfg.RulesFile); rf != "" {
+		if len(rf) > 256 {
+			return fmt.Errorf("learning.rulesFile exceeds 256 characters")
+		}
+		if strings.HasPrefix(rf, "/") || strings.Contains(rf, "..") || strings.Contains(rf, `\`) {
+			return fmt.Errorf("learning.rulesFile %q must be a relative path without leading slash or path traversal", cfg.RulesFile)
+		}
+	}
+	if cfg.Cooldown != nil && cfg.Cooldown.Duration < 0 {
+		return fmt.Errorf("learning.cooldown must not be negative")
+	}
+	if cfg.MinSignals != 0 && (cfg.MinSignals < 1 || cfg.MinSignals > 100) {
+		return fmt.Errorf("learning.minSignals %d must be between 1 and 100", cfg.MinSignals)
+	}
+	if cfg.MaxRules != 0 && (cfg.MaxRules < 1 || cfg.MaxRules > 500) {
+		return fmt.Errorf("learning.maxRules %d must be between 1 and 500", cfg.MaxRules)
+	}
+	if len(cfg.PRLabels) > 10 {
+		return fmt.Errorf("learning.prLabels exceeds maximum of 10 items")
+	}
+	for i, lbl := range cfg.PRLabels {
+		if strings.TrimSpace(lbl) == "" {
+			return fmt.Errorf("learning.prLabels[%d]: label must not be empty", i)
+		}
+		if len(lbl) > 64 {
+			return fmt.Errorf("learning.prLabels[%d]: label exceeds 64 characters", i)
+		}
+	}
+	return nil
+}
+
 // AttributionConfig controls Co-authored-by commit trailers and PR footer attribution
 // for automated commits and pull or merge requests opened for this repository.
 type AttributionConfig struct {
@@ -289,6 +397,50 @@ type GitOpsRepositorySpec struct {
 	// Attribution overrides controller-level Co-authored-by commit trailer and PR footer settings.
 	// +optional
 	Attribution *AttributionConfig `json:"attribution,omitempty"`
+
+	// Learning configures closed-loop active learning from PR reviews and HITL approvals.
+	// Active learning is enabled by default when omitted and can be opted out with enabled: false.
+	// +optional
+	Learning *LearningConfig `json:"learning,omitempty"`
+}
+
+// EffectiveLearning resolves normalized active learning settings from spec.learning
+// with runtime defaults applied (enabled=true, rulesFile=.faber/rules.md, cooldown=24h,
+// minSignals=2, maxRules=100, draft=true).
+func (s GitOpsRepositorySpec) EffectiveLearning() ResolvedLearning {
+	res := ResolvedLearning{
+		Enabled:    true,
+		RulesFile:  DefaultLearningRulesFile,
+		Cooldown:   DefaultLearningCooldown,
+		MinSignals: DefaultLearningMinSignals,
+		MaxRules:   DefaultLearningMaxRules,
+		Draft:      true,
+	}
+	if s.Learning == nil {
+		return res
+	}
+	if s.Learning.Enabled != nil {
+		res.Enabled = *s.Learning.Enabled
+	}
+	if rf := strings.TrimSpace(s.Learning.RulesFile); rf != "" {
+		res.RulesFile = rf
+	}
+	if s.Learning.Cooldown != nil && s.Learning.Cooldown.Duration > 0 {
+		res.Cooldown = s.Learning.Cooldown.Duration
+	}
+	if s.Learning.MinSignals > 0 {
+		res.MinSignals = s.Learning.MinSignals
+	}
+	if s.Learning.MaxRules > 0 {
+		res.MaxRules = s.Learning.MaxRules
+	}
+	if s.Learning.Draft != nil {
+		res.Draft = *s.Learning.Draft
+	}
+	if len(s.Learning.PRLabels) > 0 {
+		res.PRLabels = appendUniqueTrimmedStrings(nil, s.Learning.PRLabels)
+	}
+	return res
 }
 
 // EffectiveForge resolves normalized forge settings from spec.forge or legacy

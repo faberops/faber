@@ -20,6 +20,53 @@ const DefaultCircuitOpenCooldown = 6 * time.Hour
 // incoming watch or webhook triggers are dropped.
 const DefaultMaxQueuedRuns int32 = 10
 
+const (
+	// CorrelationGroupBySignature groups correlated trigger bursts by incident signature.
+	CorrelationGroupBySignature = "signature"
+	// CorrelationGroupByNamespace groups correlated trigger bursts within the same namespace.
+	CorrelationGroupByNamespace = "namespace"
+	// CorrelationGroupByOwner groups correlated trigger bursts sharing an owning controller or team.
+	CorrelationGroupByOwner = "owner"
+	// CorrelationGroupByPolicy groups correlated trigger bursts across one MaintenancePolicy.
+	CorrelationGroupByPolicy = "policy"
+
+	// DefaultCorrelationWindow is the default short-window duration for cross-service correlation.
+	DefaultCorrelationWindow = 30 * time.Second
+	// MaxCorrelationWindow is the maximum allowed correlation window duration.
+	MaxCorrelationWindow = 5 * time.Minute
+	// DefaultCorrelationGroupBy is the default correlation grouping key.
+	DefaultCorrelationGroupBy = CorrelationGroupBySignature
+	// DefaultCorrelationMaxGroupSize is the default maximum number of events grouped into one run.
+	DefaultCorrelationMaxGroupSize int32 = 20
+)
+
+// CorrelationConfig configures short-window cross-service incident correlation that
+// groups burst failures across related workloads into a single root-cause run.
+// +kubebuilder:validation:XValidation:rule="!has(self.window) || size(self.window) == 0 || (duration(self.window) > duration('0s') && duration(self.window) <= duration('5m'))",message="correlation window must be greater than 0s and at most 5m"
+type CorrelationConfig struct {
+	// Enabled activates cross-service incident correlation when true.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// Window bounds the collection window before flushing a correlated burst into one run.
+	// Defaults to 30s at runtime and must not exceed 5m.
+	// +optional
+	Window *metav1.Duration `json:"window,omitempty"`
+
+	// GroupBy selects the correlation grouping key (signature, namespace, owner, or policy).
+	// Defaults to signature at runtime.
+	// +kubebuilder:validation:Enum=signature;namespace;owner;policy
+	// +optional
+	GroupBy string `json:"groupBy,omitempty"`
+
+	// MaxGroupSize caps the maximum number of correlated trigger events absorbed into one run.
+	// Defaults to 20 at runtime.
+	// +kubebuilder:validation:Minimum=2
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MaxGroupSize int32 `json:"maxGroupSize,omitempty"`
+}
+
 // ModelProtocol selects the LLM HTTP API wire protocol.
 // +kubebuilder:validation:Enum=openai;anthropic
 type ModelProtocol string
@@ -994,6 +1041,11 @@ type MaintenancePolicySpec struct {
 	// Policy configures deduplication, settle window, cooldown and concurrency limits.
 	// +optional
 	Policy ExecutionPolicy `json:"policy,omitempty"`
+
+	// Correlation configures short-window cross-service incident correlation grouping burst
+	// failures across related workloads into a single root-cause run.
+	// +optional
+	Correlation *CorrelationConfig `json:"correlation,omitempty"`
 
 	// Limits configures hard execution caps enforced by the engine governor.
 	// +optional

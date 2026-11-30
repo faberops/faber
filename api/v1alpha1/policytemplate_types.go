@@ -37,6 +37,11 @@ type PolicyTemplateSpec struct {
 	// +optional
 	Policy ExecutionPolicy `json:"policy,omitempty"`
 
+	// Correlation configures default short-window cross-service incident correlation
+	// for policies using this template.
+	// +optional
+	Correlation *CorrelationConfig `json:"correlation,omitempty"`
+
 	// Limits configures default hard execution caps enforced by the engine governor.
 	// +optional
 	Limits RunLimits `json:"limits,omitempty"`

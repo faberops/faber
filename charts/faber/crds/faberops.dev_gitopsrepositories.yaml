@@ -406,6 +406,62 @@ spec:
                       before opening a PR.
                     type: boolean
                 type: object
+              learning:
+                description: |-
+                  Learning configures closed-loop active learning from PR reviews and HITL approvals.
+                  Active learning is enabled by default when omitted and can be opted out with enabled: false.
+                properties:
+                  cooldown:
+                    default: 24h
+                    description: |-
+                      Cooldown enforces a minimum interval between automated learning rule pull requests.
+                      Defaults to 24h.
+                    type: string
+                  draft:
+                    description: Draft opens automated learning pull requests as drafts
+                      when true. Defaults to true when omitted or nil.
+                    type: boolean
+                  enabled:
+                    description: Enabled toggles active learning for this repository.
+                      Defaults to true when omitted or nil.
+                    type: boolean
+                  maxRules:
+                    description: MaxRules caps the maximum number of active rules
+                      maintained in rulesFile.
+                    format: int32
+                    maximum: 500
+                    minimum: 1
+                    type: integer
+                  minSignals:
+                    description: |-
+                      MinSignals sets the minimum number of qualifying feedback signals required before
+                      opening a learning rule pull request.
+                    format: int32
+                    maximum: 100
+                    minimum: 1
+                    type: integer
+                  prLabels:
+                    description: PRLabels attaches optional forge labels to automated
+                      learning pull requests.
+                    items:
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                    maxItems: 10
+                    type: array
+                  rulesFile:
+                    default: .faber/rules.md
+                    description: |-
+                      RulesFile is the repository-relative path where learned rules are proposed and loaded.
+                      Defaults to .faber/rules.md. Leading slashes and path traversal are rejected.
+                    maxLength: 256
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: rulesFile must be a relative path without leading slash
+                    or path traversal
+                  rule: '!has(self.rulesFile) || size(self.rulesFile) == 0 || (!self.rulesFile.startsWith(''/'')
+                    && !self.rulesFile.contains(''..'') && !self.rulesFile.contains(''\\''))'
               validation:
                 description: Validation configures default sandbox validation commands
                   and template.
