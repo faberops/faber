@@ -17,6 +17,8 @@ var (
 	ErrWallTimeoutExceeded = governor.ErrWallTimeoutExceeded
 	// ErrLoopDetected is returned when identical tool calls repeat consecutively.
 	ErrLoopDetected = governor.ErrLoopDetected
+	// ErrMaxToolCallsExceeded is returned when cumulative tool calls exceed the cap.
+	ErrMaxToolCallsExceeded = governor.ErrMaxToolCallsExceeded
 )
 
 // Governor enforces external hard caps before every LLM turn and tool call.

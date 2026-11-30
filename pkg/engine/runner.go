@@ -12,6 +12,18 @@ import (
 // before staged head/tail truncation applies.
 const DefaultToolOutputBytes = runner.DefaultToolOutputBytes
 
+// ToolNameRunScript is the standard runner tool name for Starlark Code Mode.
+const ToolNameRunScript = runner.ToolNameRunScript
+
+// CodeModeConfig configures embedded hermetic Starlark Code Mode.
+type CodeModeConfig = runner.CodeModeConfig
+
+// DefaultCodeModeConfig returns the recommended enabled Code Mode configuration
+// with default safety budgets and HideWrappedTools enabled.
+func DefaultCodeModeConfig() CodeModeConfig {
+	return runner.DefaultCodeModeConfig()
+}
+
 // Tool is a single callable capability exposed to the Runner ReAct loop.
 type Tool = runner.Tool
 
@@ -50,6 +62,9 @@ type RunnerConfig struct {
 	EventSink EventSink
 	// Logger optionally overrides the structured logger used for warnings.
 	Logger *slog.Logger
+	// CodeMode optionally enables embedded hermetic Starlark Code Mode as the
+	// default for runs executed by this Runner.
+	CodeMode CodeModeConfig
 }
 
 // Runner executes bounded ReAct tool loops, toolless strict-schema turns, and
@@ -68,6 +83,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 			LLM:       cfg.LLM,
 			EventSink: cfg.EventSink,
 			Logger:    cfg.Logger,
+			CodeMode:  cfg.CodeMode,
 		},
 	}, nil
 }
@@ -92,6 +108,7 @@ type RunRequest struct {
 	Limits             LimitsSpec
 	GovernorConfig     *GovernorConfig
 	Governor           *Governor
+	CodeMode           *CodeModeConfig
 	Tools              []Tool
 	Sandbox            SandboxProvider
 	BeforeSandboxClose func(ctx context.Context, session SandboxSession, res *RunResult) error
@@ -128,6 +145,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		Limits:             req.Limits,
 		GovernorConfig:     req.GovernorConfig,
 		Governor:           req.Governor,
+		CodeMode:           req.CodeMode,
 		Tools:              req.Tools,
 		Sandbox:            req.Sandbox,
 		BeforeSandboxClose: req.BeforeSandboxClose,

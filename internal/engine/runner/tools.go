@@ -6,16 +6,29 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/faberops/faber/internal/engine/codemode"
 	"github.com/faberops/faber/internal/engine/k8stool"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/mcp"
 )
+
+// ToolNameRunScript is the standard runner tool name for Starlark Code Mode.
+const ToolNameRunScript = codemode.ToolNameRunScript
+
+// CodeModeConfig configures embedded hermetic Starlark Code Mode.
+type CodeModeConfig = codemode.Config
+
+// DefaultCodeModeConfig returns the recommended enabled Code Mode configuration.
+func DefaultCodeModeConfig() CodeModeConfig {
+	return codemode.DefaultConfig()
+}
 
 // ToolOutput carries the raw result returned by a Tool execution.
 type ToolOutput struct {
 	Content     string
 	ContentType string
 	IsError     bool
+	Metadata    map[string]any
 }
 
 // Tool is a single callable capability exposed to the ReAct loop.
@@ -88,19 +101,23 @@ func ToolsFromMCP(ctx context.Context, client *mcp.Client) ([]Tool, error) {
 			Description: desc,
 			Parameters:  mt.InputSchema,
 		}
-		out = append(out, FuncTool{
-			Def: def,
-			Fn: func(callCtx context.Context, args json.RawMessage) (ToolOutput, error) {
-				res, callErr := client.CallTool(callCtx, rawName, args)
-				if callErr != nil {
-					return ToolOutput{Content: callErr.Error(), IsError: true}, callErr
-				}
-				return ToolOutput{
-					Content:     res.Content,
-					ContentType: "text/plain",
-					IsError:     res.IsError,
-				}, nil
+		out = append(out, mcpFuncTool{
+			FuncTool: FuncTool{
+				Def: def,
+				Fn: func(callCtx context.Context, args json.RawMessage) (ToolOutput, error) {
+					res, callErr := client.CallTool(callCtx, rawName, args)
+					if callErr != nil {
+						return ToolOutput{Content: callErr.Error(), IsError: true}, callErr
+					}
+					return ToolOutput{
+						Content:     res.Content,
+						ContentType: "text/plain",
+						IsError:     res.IsError,
+					}, nil
+				},
 			},
+			serverName: serverName,
+			toolName:   rawName,
 		})
 	}
 	return out, nil
@@ -146,4 +163,67 @@ func sanitizeToolSegment(s string) string {
 		return "tool"
 	}
 	return b.String()
+}
+
+type mcpToolMetadata interface {
+	MCPCoordinates() (serverName, toolName string)
+}
+
+type mcpFuncTool struct {
+	FuncTool
+	serverName string
+	toolName   string
+}
+
+func (m mcpFuncTool) MCPCoordinates() (string, string) {
+	return m.serverName, m.toolName
+}
+
+// NewRunScriptTool wraps a Starlark Code Mode Runtime as a standard runner Tool
+// named "run_script".
+func NewRunScriptTool(rt *codemode.Runtime) Tool {
+	return FuncTool{
+		Def: rt.ToolDefinition(),
+		Fn: func(ctx context.Context, rawArgs json.RawMessage) (ToolOutput, error) {
+			var args struct {
+				Script      string `json:"script"`
+				Description string `json:"description"`
+			}
+			if err := json.Unmarshal(rawArgs, &args); err != nil {
+				msg := fmt.Sprintf("run_script: invalid arguments: %v", err)
+				return ToolOutput{Content: msg, ContentType: "text/plain", IsError: true}, fmt.Errorf("run_script: invalid arguments: %w", err)
+			}
+
+			execRes, execErr := rt.Execute(ctx, args.Script)
+			if execRes == nil {
+				execRes = &codemode.ExecResult{}
+			}
+			meta := map[string]any{
+				"codeMode":        true,
+				"durationMs":      execRes.Duration.Milliseconds(),
+				"executionSteps":  execRes.ExecutionSteps,
+				"nestedToolCalls": len(execRes.ToolCalls),
+				"toolsInvoked":    execRes.ToolsInvoked(),
+				"nestedCalls":     execRes.ToolCalls,
+				"resultBytes":     len(execRes.ResultJSON),
+			}
+			if desc := strings.TrimSpace(args.Description); desc != "" {
+				meta["description"] = desc
+			}
+
+			if execErr != nil {
+				return ToolOutput{
+					Content:     execErr.Error(),
+					ContentType: "text/plain",
+					IsError:     true,
+					Metadata:    meta,
+				}, execErr
+			}
+			return ToolOutput{
+				Content:     string(execRes.ResultJSON),
+				ContentType: "application/json",
+				Metadata:    meta,
+			}, nil
+		},
+	}
 }
