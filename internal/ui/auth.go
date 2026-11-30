@@ -47,6 +47,7 @@ const (
 	defaultJWKSRefreshMinWait = 10 * time.Second
 	defaultJWKSCacheTTL       = 15 * time.Minute
 	maxOIDCResponseBytes      = 1 << 20 // 1 MiB
+	minRSAModulusBits         = 2048
 )
 
 // AuthConfig configures optional native AuthN and RBAC middleware on ui.Server.
@@ -56,6 +57,8 @@ type AuthConfig struct {
 	OIDCAudience       string
 	OIDCJWKSURL        string
 	OIDCUsernameClaim  string
+	OIDCAllowedGroups  []string
+	OIDCMutationGroups []string
 	K8sAuthenticator   K8sAuthenticator
 	HTTPClient         *http.Client
 	Now                func() time.Time
@@ -458,6 +461,11 @@ func (v *oidcVerifier) discoverJWKSURL(ctx context.Context) (string, error) {
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return "", fmt.Errorf("decode oidc discovery json: %w", err)
 	}
+	docIssuer := strings.TrimRight(strings.TrimSpace(doc.Issuer), "/")
+	expectedIssuer := strings.TrimRight(strings.TrimSpace(v.issuerURL), "/")
+	if docIssuer == "" || docIssuer != expectedIssuer {
+		return "", fmt.Errorf("oidc discovery issuer %q does not match configured issuer %q", doc.Issuer, v.issuerURL)
+	}
 	jwksURI := strings.TrimSpace(doc.JWKSURI)
 	if err := validateAuthHTTPURL(jwksURI); err != nil {
 		return "", fmt.Errorf("oidc discovery jwks_uri: %w", err)
@@ -494,6 +502,9 @@ func parseJWKPublicKey(raw jwkRaw) (crypto.PublicKey, error) {
 		eBig := new(big.Int).SetBytes(eBytes)
 		if n.Sign() <= 0 || !eBig.IsInt64() {
 			return nil, errors.New("invalid RSA key parameters")
+		}
+		if n.BitLen() < minRSAModulusBits {
+			return nil, fmt.Errorf("RSA key modulus %d bits is below minimum %d bits", n.BitLen(), minRSAModulusBits)
 		}
 		eVal := eBig.Int64()
 		if eVal < 3 || eVal > math.MaxInt32 {
@@ -703,10 +714,12 @@ func validateAuthHTTPURL(raw string) error {
 }
 
 type authController struct {
-	mode   AuthMode
-	oidc   *oidcVerifier
-	k8s    K8sAuthenticator
-	logger *slog.Logger
+	mode               AuthMode
+	oidc               *oidcVerifier
+	oidcAllowedGroups  map[string]struct{}
+	oidcMutationGroups map[string]struct{}
+	k8s                K8sAuthenticator
+	logger             *slog.Logger
 }
 
 func newAuthController(cfg AuthConfig) (*authController, error) {
@@ -719,8 +732,10 @@ func newAuthController(cfg AuthConfig) (*authController, error) {
 		logger = slog.Default()
 	}
 	ac := &authController{
-		mode:   mode,
-		logger: logger,
+		mode:               mode,
+		oidcAllowedGroups:  normalizeGroupSet(cfg.OIDCAllowedGroups),
+		oidcMutationGroups: normalizeGroupSet(cfg.OIDCMutationGroups),
+		logger:             logger,
 	}
 	switch mode {
 	case AuthModeNone:
@@ -741,6 +756,30 @@ func newAuthController(cfg AuthConfig) (*authController, error) {
 	default:
 		return nil, fmt.Errorf("unsupported auth mode %q", mode)
 	}
+}
+
+func normalizeGroupSet(groups []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(groups))
+	for _, raw := range groups {
+		for _, part := range strings.Split(raw, ",") {
+			if g := strings.TrimSpace(part); g != "" {
+				out[g] = struct{}{}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func hasMatchingGroup(userGroups []string, allowed map[string]struct{}) bool {
+	for _, g := range userGroups {
+		if _, ok := allowed[strings.TrimSpace(g)]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *authController) middleware(next http.Handler) http.Handler {
@@ -807,16 +846,77 @@ func (a *authController) verifyK8sToken(ctx context.Context, token string) (Prin
 	}, nil
 }
 
-// authorizeMutation checks Kubernetes SubjectAccessReview when auth mode is k8s.
+// authorizeRead enforces Kubernetes SubjectAccessReview in k8s mode and
+// optional OIDCAllowedGroups/OIDCMutationGroups RBAC in oidc mode for read endpoints.
 // Returns (statusCode, errMsg) where statusCode == 0 means authorized.
-func (a *authController) authorizeMutation(ctx context.Context, verb, namespace, resourceName string) (int, string) {
-	if a == nil || a.mode != AuthModeK8s {
+func (a *authController) authorizeRead(ctx context.Context, verb, resource, namespace, resourceName string) (int, string) {
+	if a == nil || a.mode == AuthModeNone {
 		return 0, ""
 	}
 	principal, ok := PrincipalFromContext(ctx)
 	if !ok || principal.Subject == "" {
 		return http.StatusUnauthorized, "unauthorized"
 	}
+	switch a.mode {
+	case AuthModeOIDC:
+		if len(a.oidcAllowedGroups) == 0 {
+			return 0, ""
+		}
+		if hasMatchingGroup(principal.Groups, a.oidcAllowedGroups) || hasMatchingGroup(principal.Groups, a.oidcMutationGroups) {
+			return 0, ""
+		}
+		a.logger.Warn("oidc group RBAC denied read",
+			slog.String("subject", principal.Subject),
+			slog.String("resource", resource),
+			slog.String("verb", verb),
+		)
+		return http.StatusForbidden, "forbidden"
+	case AuthModeK8s:
+		return a.checkK8sSAR(ctx, principal, verb, resource, namespace, resourceName)
+	default:
+		return http.StatusUnauthorized, "unauthorized"
+	}
+}
+
+// authorizeMutation enforces Kubernetes SubjectAccessReview in k8s mode and
+// optional OIDCMutationGroups/OIDCAllowedGroups RBAC in oidc mode for mutations.
+// Returns (statusCode, errMsg) where statusCode == 0 means authorized.
+func (a *authController) authorizeMutation(ctx context.Context, verb, namespace, resourceName string) (int, string) {
+	if a == nil || a.mode == AuthModeNone {
+		return 0, ""
+	}
+	principal, ok := PrincipalFromContext(ctx)
+	if !ok || principal.Subject == "" {
+		return http.StatusUnauthorized, "unauthorized"
+	}
+	switch a.mode {
+	case AuthModeOIDC:
+		if len(a.oidcMutationGroups) > 0 {
+			if !hasMatchingGroup(principal.Groups, a.oidcMutationGroups) {
+				a.logger.Warn("oidc group RBAC denied mutation",
+					slog.String("subject", principal.Subject),
+					slog.String("verb", verb),
+				)
+				return http.StatusForbidden, "forbidden"
+			}
+			return 0, ""
+		}
+		if len(a.oidcAllowedGroups) > 0 && !hasMatchingGroup(principal.Groups, a.oidcAllowedGroups) {
+			a.logger.Warn("oidc group RBAC denied mutation",
+				slog.String("subject", principal.Subject),
+				slog.String("verb", verb),
+			)
+			return http.StatusForbidden, "forbidden"
+		}
+		return 0, ""
+	case AuthModeK8s:
+		return a.checkK8sSAR(ctx, principal, verb, "remediationruns", namespace, resourceName)
+	default:
+		return http.StatusUnauthorized, "unauthorized"
+	}
+}
+
+func (a *authController) checkK8sSAR(ctx context.Context, principal Principal, verb, resource, namespace, resourceName string) (int, string) {
 	allowed, reason, err := a.k8s.CheckAccess(ctx, authorizationv1.SubjectAccessReviewSpec{
 		User:   principal.Subject,
 		Groups: principal.Groups,
@@ -825,7 +925,7 @@ func (a *authController) authorizeMutation(ctx context.Context, verb, namespace,
 			Verb:      verb,
 			Group:     faberv1alpha1.GroupVersion.Group,
 			Version:   faberv1alpha1.GroupVersion.Version,
-			Resource:  "remediationruns",
+			Resource:  resource,
 			Name:      resourceName,
 		},
 	})
@@ -833,15 +933,17 @@ func (a *authController) authorizeMutation(ctx context.Context, verb, namespace,
 		a.logger.Error("kubernetes SubjectAccessReview failed",
 			slog.String("subject", principal.Subject),
 			slog.String("namespace", namespace),
+			slog.String("resource", resource),
 			slog.String("verb", verb),
 			slog.Any("error", err),
 		)
 		return http.StatusInternalServerError, "authorization check failed"
 	}
 	if !allowed {
-		a.logger.Warn("kubernetes SubjectAccessReview denied mutation",
+		a.logger.Warn("kubernetes SubjectAccessReview denied access",
 			slog.String("subject", principal.Subject),
 			slog.String("namespace", namespace),
+			slog.String("resource", resource),
 			slog.String("verb", verb),
 			slog.String("reason", reason),
 		)

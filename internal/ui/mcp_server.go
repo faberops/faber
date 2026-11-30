@@ -127,6 +127,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		s.writeMCPResult(w, req.ID, map[string]any{})
 
 	case "tools/list":
+		if code, msg := s.auth.authorizeRead(r.Context(), "list", "maintenancepolicies", "", ""); code != 0 {
+			s.writeJSON(w, code, map[string]string{"error": msg})
+			return
+		}
 		tools, err := s.listMCPPolicyTools(r.Context())
 		if err != nil {
 			s.logger.Error("mcp tools/list failed", slog.Any("error", err))

@@ -686,3 +686,306 @@ func TestAuditEndpointAndWhoAmIAuthModeNoneAndOpenAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestK8sAuthEnforcesSubjectAccessReviewOnReadEndpoints(t *testing.T) {
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	st := newAuthTestStore(t)
+	auditLog, err := observability.NewAuditLogger(observability.AuditLoggerConfig{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewAuditLogger: %v", err)
+	}
+
+	scheme := runtime.NewScheme()
+	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+	pol := &faberv1alpha1.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "team-a"},
+		Spec: faberv1alpha1.MaintenancePolicySpec{
+			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "repo"},
+			SystemPrompt:  "Inspect manifests.",
+		},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pol).Build()
+
+	if err := st.CreateRun(context.Background(), &store.Run{
+		ID:         "run-read-1",
+		Namespace:  "team-a",
+		Name:       "ops-hygiene-1",
+		PolicyName: "ops-hygiene",
+		RepoName:   "repo",
+		Phase:      string(faberv1alpha1.RunPhaseSucceeded),
+		StartedAt:  now,
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	art := &store.Artifact{
+		RunID:       "run-read-1",
+		Kind:        store.ArtifactKindGitDiff,
+		ContentType: "text/plain",
+		Body:        []byte("+secret-diff\n"),
+	}
+	if err := st.PutArtifact(context.Background(), art); err != nil {
+		t.Fatalf("PutArtifact: %v", err)
+	}
+
+	fakeAuth := &fakeK8sAuthenticator{
+		tokens: map[string]authenticationv1.TokenReviewStatus{
+			"zero-priv-tok": {
+				Authenticated: true,
+				User:          authenticationv1.UserInfo{Username: "system:serviceaccount:default:default", Groups: []string{"system:authenticated"}},
+			},
+			"reader-tok": {
+				Authenticated: true,
+				User:          authenticationv1.UserInfo{Username: "system:serviceaccount:team-a:reader", Groups: []string{"readers"}},
+			},
+		},
+		allowCheck: func(spec authorizationv1.SubjectAccessReviewSpec) (bool, string) {
+			if spec.ResourceAttributes == nil {
+				return false, "missing attributes"
+			}
+			for _, g := range spec.Groups {
+				if g == "readers" && (spec.ResourceAttributes.Verb == "get" || spec.ResourceAttributes.Verb == "list") {
+					return true, ""
+				}
+			}
+			return false, "no read permission"
+		},
+	}
+
+	srv, err := NewServer(ServerConfig{
+		Store:     st,
+		Audit:     auditLog,
+		K8sReader: k8sClient,
+		K8sClient: k8sClient,
+		WebFS:     newAuthTestWebFS(),
+		Now:       func() time.Time { return now },
+		Auth: AuthConfig{
+			Mode:             AuthModeK8s,
+			K8sAuthenticator: fakeAuth,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	readEndpoints := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{method: http.MethodGet, path: "/api/v1/overview"},
+		{method: http.MethodGet, path: "/api/v1/runs"},
+		{method: http.MethodGet, path: "/api/v1/runs/run-read-1"},
+		{method: http.MethodGet, path: "/api/v1/artifacts/" + art.ID},
+		{method: http.MethodGet, path: "/api/v1/audit"},
+		{method: http.MethodGet, path: "/api/v1/policies"},
+		{method: http.MethodGet, path: "/api/v1/repositories"},
+		{method: http.MethodGet, path: "/api/v1/events"},
+		{method: http.MethodGet, path: "/openapi.json"},
+		{method: http.MethodPost, path: "/mcp", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`},
+	}
+
+	// Zero-privilege ServiceAccount must receive 403 on every read endpoint.
+	for _, ep := range readEndpoints {
+		req := httptest.NewRequest(ep.method, ep.path, strings.NewReader(ep.body))
+		req.Header.Set("Authorization", "Bearer zero-priv-tok")
+		if ep.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("zero-priv %s %s = %d, want 403 (body=%s)", ep.method, ep.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Authorized reader ServiceAccount receives 200 on read endpoints.
+	for _, path := range []string{"/api/v1/runs", "/api/v1/runs/run-read-1", "/api/v1/artifacts/" + art.ID, "/api/v1/audit"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer reader-tok")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("reader GET %s = %d, want 200 (body=%s)", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestOIDCGroupRBACDiscoveryIssuerAndRSAKeySize(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate 2048-bit RSA key: %v", err)
+	}
+	weakRSAKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("generate 1024-bit RSA key: %v", err)
+	}
+
+	// 1. parseJWKPublicKey rejects RSA modulus < 2048 bits.
+	weakRaw := rsaPublicJWK("weak-rsa", &weakRSAKey.PublicKey)
+	if _, err := parseJWKPublicKey(jwkRaw{
+		Kty: "RSA",
+		Kid: "weak-rsa",
+		N:   weakRaw["n"].(string),
+		E:   weakRaw["e"].(string),
+	}); err == nil || !strings.Contains(err.Error(), "below minimum 2048") {
+		t.Fatalf("expected weak 1024-bit RSA key rejection, got err=%v", err)
+	}
+
+	// 2. discoverJWKSURL rejects mismatched discovery issuer.
+	var mismatchSrv *httptest.Server
+	mismatchSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":   "https://spoofed-issuer.example",
+				"jwks_uri": mismatchSrv.URL + "/jwks.json",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mismatchSrv.Close()
+
+	badVer, err := newOIDCVerifier(AuthConfig{
+		Mode:          AuthModeOIDC,
+		OIDCIssuerURL: mismatchSrv.URL,
+		OIDCAudience:  "faber-api",
+		HTTPClient:    mismatchSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("newOIDCVerifier: %v", err)
+	}
+	if _, err := badVer.discoverJWKSURL(context.Background()); err == nil || !strings.Contains(err.Error(), "does not match configured issuer") {
+		t.Fatalf("expected discovery issuer mismatch error, got %v", err)
+	}
+
+	// 3. OIDC group-based RBAC enforces OIDCAllowedGroups and OIDCMutationGroups.
+	now := time.Date(2026, 11, 30, 9, 30, 0, 0, time.UTC)
+	var idpSrv *httptest.Server
+	idpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":   idpSrv.URL,
+				"jwks_uri": idpSrv.URL + "/jwks.json",
+			})
+		case "/jwks.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{rsaPublicJWK("rsa-1", &rsaKey.PublicKey)},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idpSrv.Close()
+
+	st := newAuthTestStore(t)
+	if err := st.CreateRun(context.Background(), &store.Run{
+		ID:         "run-oidc-rbac",
+		Namespace:  "faber",
+		Name:       "run-oidc-rbac",
+		PolicyName: "ops-hygiene",
+		Phase:      string(faberv1alpha1.RunPhaseWaitingApproval),
+		StartedAt:  now,
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := st.SaveCheckpoint(context.Background(), &store.Checkpoint{
+		RunID:           "run-oidc-rbac",
+		PolicyNamespace: "faber",
+		PolicyName:      "ops-hygiene",
+		RepoName:        "home-ops",
+		CheckpointBlob:  []byte(`{}`),
+		Decision:        store.ApprovalDecisionPending,
+		ExpiresAt:       now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+
+	srv, err := NewServer(ServerConfig{
+		Store: st,
+		WebFS: newAuthTestWebFS(),
+		Now:   func() time.Time { return now },
+		Auth: AuthConfig{
+			Mode:               AuthModeOIDC,
+			OIDCIssuerURL:      idpSrv.URL,
+			OIDCAudience:       "faber-api",
+			OIDCAllowedGroups:  []string{"faber-viewers"},
+			OIDCMutationGroups: []string{"faber-admins"},
+			HTTPClient:         idpSrv.Client(),
+			Now:                func() time.Time { return now },
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer oidc rbac: %v", err)
+	}
+
+	makeTok := func(sub string, groups []string) string {
+		return signRS256JWT(t, rsaKey,
+			map[string]any{"alg": "RS256", "kid": "rsa-1", "typ": "JWT"},
+			map[string]any{
+				"iss":    idpSrv.URL,
+				"aud":    "faber-api",
+				"sub":    sub,
+				"email":  sub + "@example.com",
+				"groups": groups,
+				"exp":    now.Add(10 * time.Minute).Unix(),
+			},
+		)
+	}
+
+	outsiderTok := makeTok("outsider", []string{"marketing"})
+	viewerTok := makeTok("viewer", []string{"faber-viewers"})
+	adminTok := makeTok("admin", []string{"faber-admins"})
+
+	// Outsider: denied on both read and mutation.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/v1/runs", ""},
+		{http.MethodPost, "/api/v1/runs/run-oidc-rbac/reject", `{"comment":"nope"}`},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+outsiderTok)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("outsider %s %s = %d, want 403 (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Viewer: allowed on read (200), denied on mutation (403).
+	readReq := httptest.NewRequest(http.MethodGet, "/api/v1/runs", nil)
+	readReq.Header.Set("Authorization", "Bearer "+viewerTok)
+	readRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(readRec, readReq)
+	if readRec.Code != http.StatusOK {
+		t.Fatalf("viewer GET /api/v1/runs = %d, want 200", readRec.Code)
+	}
+	mutReq := httptest.NewRequest(http.MethodPost, "/api/v1/runs/run-oidc-rbac/reject", strings.NewReader(`{"comment":"nope"}`))
+	mutReq.Header.Set("Authorization", "Bearer "+viewerTok)
+	mutRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(mutRec, mutReq)
+	if mutRec.Code != http.StatusForbidden {
+		t.Fatalf("viewer POST reject = %d, want 403", mutRec.Code)
+	}
+
+	// Admin: allowed on both read (200) and mutation (200).
+	admRead := httptest.NewRequest(http.MethodGet, "/api/v1/runs", nil)
+	admRead.Header.Set("Authorization", "Bearer "+adminTok)
+	admReadRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(admReadRec, admRead)
+	if admReadRec.Code != http.StatusOK {
+		t.Fatalf("admin GET /api/v1/runs = %d, want 200", admReadRec.Code)
+	}
+	admMut := httptest.NewRequest(http.MethodPost, "/api/v1/runs/run-oidc-rbac/reject", strings.NewReader(`{"comment":"ok"}`))
+	admMut.Header.Set("Authorization", "Bearer "+adminTok)
+	admMutRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(admMutRec, admMut)
+	if admMutRec.Code != http.StatusOK {
+		t.Fatalf("admin POST reject = %d, want 200 (body=%s)", admMutRec.Code, admMutRec.Body.String())
+	}
+}

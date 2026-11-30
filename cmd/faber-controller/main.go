@@ -71,6 +71,8 @@ type config struct {
 	oidcAudience            string
 	oidcJWKSURL             string
 	oidcUsernameClaim       string
+	oidcAllowedGroups       []string
+	oidcMutationGroups      []string
 	retentionDays           int
 	retentionInterval       time.Duration
 	leaderElect             bool
@@ -231,13 +233,15 @@ func run(args []string) error {
 		Metrics:     metrics,
 		Audit:       auditLogger,
 		Auth: ui.AuthConfig{
-			Mode:              cfg.authMode,
-			OIDCIssuerURL:     cfg.oidcIssuerURL,
-			OIDCAudience:      cfg.oidcAudience,
-			OIDCJWKSURL:       cfg.oidcJWKSURL,
-			OIDCUsernameClaim: cfg.oidcUsernameClaim,
-			K8sAuthenticator:  ui.NewClientsetK8sAuthenticator(clientset),
-			Logger:            logger,
+			Mode:               cfg.authMode,
+			OIDCIssuerURL:      cfg.oidcIssuerURL,
+			OIDCAudience:       cfg.oidcAudience,
+			OIDCJWKSURL:        cfg.oidcJWKSURL,
+			OIDCUsernameClaim:  cfg.oidcUsernameClaim,
+			OIDCAllowedGroups:  cfg.oidcAllowedGroups,
+			OIDCMutationGroups: cfg.oidcMutationGroups,
+			K8sAuthenticator:   ui.NewClientsetK8sAuthenticator(clientset),
+			Logger:             logger,
 		},
 		WebhookHandler: webhookHandler,
 		Logger:         logger,
@@ -477,7 +481,11 @@ func parseFlags(args []string) (config, error) {
 	fs.DurationVar(&cfg.prSyncInterval, "pr-sync-interval", forge.DefaultPRSyncInterval, "Interval for syncing open PR/MR states from the configured forge (0 disables syncing).")
 	fs.DurationVar(&cfg.approvalSweepInterval, "approval-sweep-interval", controller.DefaultApprovalSweepInterval, "Interval for expiring overdue WaitingApproval checkpoints (0 disables sweeping).")
 	fs.DurationVar(&cfg.orphanSweepInterval, "orphan-sweep-interval", controller.DefaultOrphanSweepInterval, "Interval for reconciling orphaned non-terminal store runs (0 disables sweeping).")
-	var rawAuthMode string
+	var (
+		rawAuthMode           string
+		rawOIDCAllowedGroups  string
+		rawOIDCMutationGroups string
+	)
 	fs.Float64Var(&cfg.globalMaxCostUSD24h, "global-max-cost-usd-24h", 0, "Rolling 24h global USD spend ceiling across all policies (0 disables cap).")
 	fs.Float64Var(&cfg.namespaceMaxCostUSD24h, "namespace-max-cost-usd-24h", 0, "Rolling 24h per-namespace USD spend ceiling (0 disables cap).")
 	fs.BoolVar(&cfg.allowCrossNamespaceRefs, "allow-cross-namespace-refs", false, "Allow MaintenancePolicy sandbox.templateRef to reference another namespace.")
@@ -487,6 +495,8 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.oidcAudience, "oidc-audience", os.Getenv("FABER_OIDC_AUDIENCE"), "Expected JWT audience (aud) when --auth-mode=oidc.")
 	fs.StringVar(&cfg.oidcJWKSURL, "oidc-jwks-url", os.Getenv("FABER_OIDC_JWKS_URL"), "Optional JWKS URL override when --auth-mode=oidc (defaults to OIDC discovery).")
 	fs.StringVar(&cfg.oidcUsernameClaim, "oidc-username-claim", envOrDefault("FABER_OIDC_USERNAME_CLAIM", "email"), "JWT claim used for principal subject when --auth-mode=oidc (falls back to sub).")
+	fs.StringVar(&rawOIDCAllowedGroups, "oidc-allowed-groups", os.Getenv("FABER_OIDC_ALLOWED_GROUPS"), "Optional comma-separated OIDC groups allowed to access read and API endpoints when --auth-mode=oidc.")
+	fs.StringVar(&rawOIDCMutationGroups, "oidc-mutation-groups", os.Getenv("FABER_OIDC_MUTATION_GROUPS"), "Optional comma-separated OIDC groups allowed to invoke mutations (trigger, cancel, approve, reject) when --auth-mode=oidc.")
 	fs.IntVar(&cfg.retentionDays, "retention-days", controller.DefaultRetentionDays, "Retention period in days for terminal run data (0 disables pruning).")
 	fs.DurationVar(&cfg.retentionInterval, "retention-interval", controller.DefaultRetentionInterval, "Interval for running background store retention pruning and compaction.")
 	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager (defaults to false for sqlite, true for postgres).")
@@ -519,6 +529,8 @@ func parseFlags(args []string) (config, error) {
 	if cfg.oidcUsernameClaim == "" {
 		cfg.oidcUsernameClaim = "email"
 	}
+	cfg.oidcAllowedGroups = splitCSVFlag(rawOIDCAllowedGroups)
+	cfg.oidcMutationGroups = splitCSVFlag(rawOIDCMutationGroups)
 	if cfg.authMode == ui.AuthModeOIDC {
 		if parsed, err := url.Parse(cfg.oidcIssuerURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			return config{}, fmt.Errorf("--oidc-issuer-url must be a valid http or https URL when --auth-mode=oidc")
@@ -614,4 +626,17 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func splitCSVFlag(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

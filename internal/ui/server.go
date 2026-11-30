@@ -296,9 +296,14 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	ns := strings.TrimSpace(q.Get("namespace"))
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "remediationruns", ns, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
 	query := observability.AuditQuery{
 		Policy:    strings.TrimSpace(q.Get("policy")),
-		Namespace: strings.TrimSpace(q.Get("namespace")),
+		Namespace: ns,
 		EventType: strings.TrimSpace(q.Get("eventType")),
 	}
 	if rawSince := strings.TrimSpace(q.Get("since")); rawSince != "" {
@@ -355,6 +360,10 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "remediationruns", "", ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
 	stats, err := s.store.GetOverviewStats(r.Context(), s.now().UTC())
 	if err != nil {
 		s.logger.Error("compute overview stats failed", slog.Any("error", err))
@@ -488,6 +497,10 @@ func (s *Server) mergeConfiguredPolicies(ctx context.Context, stats *store.Overv
 
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "remediationruns", strings.TrimSpace(q.Get("namespace")), ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
 	filter := store.RunFilter{
 		PolicyName: q.Get("policy"),
 		Phase:      q.Get("phase"),
@@ -546,12 +559,20 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	run, err := s.store.GetRun(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
+		if code, msg := s.auth.authorizeRead(r.Context(), "get", "remediationruns", "", ""); code != 0 {
+			s.writeJSON(w, code, map[string]string{"error": msg})
+			return
+		}
 		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
 		return
 	}
 	if err != nil {
 		s.logger.Error("get run failed", slog.String("run_id", id), slog.Any("error", err))
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch run"})
+		return
+	}
+	if code, msg := s.auth.authorizeRead(r.Context(), "get", "remediationruns", run.Namespace, run.Name); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
 	steps, err := s.store.ListSteps(r.Context(), id)
@@ -593,12 +614,27 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	art, err := s.store.GetArtifact(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
+		if code, msg := s.auth.authorizeRead(r.Context(), "get", "remediationruns", "", ""); code != 0 {
+			s.writeJSON(w, code, map[string]string{"error": msg})
+			return
+		}
 		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "artifact not found"})
 		return
 	}
 	if err != nil {
 		s.logger.Error("get artifact failed", slog.String("artifact_id", id), slog.Any("error", err))
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch artifact"})
+		return
+	}
+	var artNS, artRunName string
+	if art.RunID != "" {
+		if artRun, runErr := s.store.GetRun(r.Context(), art.RunID); runErr == nil && artRun != nil {
+			artNS = artRun.Namespace
+			artRunName = artRun.Name
+		}
+	}
+	if code, msg := s.auth.authorizeRead(r.Context(), "get", "remediationruns", artNS, artRunName); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
 
@@ -641,12 +677,17 @@ func sanitizeArtifactContentType(raw string) string {
 }
 
 func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "maintenancepolicies", ns, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
 	if s.k8sReader == nil {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
 		return
 	}
 	var opts []client.ListOption
-	if ns := strings.TrimSpace(r.URL.Query().Get("namespace")); ns != "" {
+	if ns != "" {
 		opts = append(opts, client.InNamespace(ns))
 	}
 
@@ -682,12 +723,17 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "gitopsrepositories", ns, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
 	if s.k8sReader == nil {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
 		return
 	}
 	var opts []client.ListOption
-	if ns := strings.TrimSpace(r.URL.Query().Get("namespace")); ns != "" {
+	if ns != "" {
 		opts = append(opts, client.InNamespace(ns))
 	}
 
@@ -725,13 +771,24 @@ func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	evNS := strings.TrimSpace(q.Get("namespace"))
+	if runID := strings.TrimSpace(q.Get("runId")); runID != "" && evNS == "" {
+		if run, runErr := s.store.GetRun(r.Context(), runID); runErr == nil && run != nil {
+			evNS = run.Namespace
+		}
+	}
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "remediationruns", evNS, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
 		return
 	}
 
-	q := r.URL.Query()
 	filter := store.EventFilter{
 		RunID:      q.Get("runId"),
 		PolicyName: q.Get("policy"),

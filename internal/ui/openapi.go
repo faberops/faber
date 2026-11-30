@@ -14,6 +14,10 @@ import (
 const openAPIDefaultServerURL = "https://faber.janpuc.com"
 
 func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "maintenancepolicies", "", ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
 	var policies []faberv1alpha1.MaintenancePolicy
 	if s.k8sReader != nil {
 		var list faberv1alpha1.MaintenancePolicyList
