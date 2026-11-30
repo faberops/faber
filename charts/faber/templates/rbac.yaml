@@ -71,6 +71,9 @@ rules:
       - delete
 {{- if .Values.rbac.namespaced }}
 {{- include "faber.rbacWorkloadRules" . | nindent 2 }}
+{{- with .Values.rbac.writeRules }}
+{{- toYaml . | nindent 2 }}
+{{- end }}
 {{- end }}
 {{- with .Values.rbac.extraNamespaceRules }}
 {{- toYaml . | nindent 2 }}
@@ -116,6 +119,9 @@ rules:
       - create
 {{- end }}
 {{- with .Values.rbac.extraClusterRules }}
+{{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.rbac.writeRules }}
 {{- toYaml . | nindent 2 }}
 {{- end }}
 ---

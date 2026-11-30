@@ -43,6 +43,36 @@ controller:
   extraArgs: []
   extraEnv: []
 
+ui:
+  # Enable the embedded Hubble-style Web UI on the main HTTP port.
+  # Set to false to run headless (CRDs, faberctl and API only, zero browser UI surface).
+  enabled: true
+  # Restrict the Web UI to read-only observability (hides mutating UI controls while keeping traces, scorecards and metrics visible).
+  readOnly: false
+
+webhook:
+  # Run a dedicated ingest-only HTTP listener serving only POST /webhooks/* (zero Web UI or /api/v1/* surface).
+  # When false, webhooks stay on controller.apiPort and zero extra webhook resources are rendered.
+  separatePort: false
+  # Container listen port when webhook.separatePort is true.
+  port: 8082
+  # Optional NetworkPolicy ingress `from` peers allowed to reach webhook.port when webhook.separatePort is true.
+  # Leave empty to allow same-cluster or gateway access to webhook.port.
+  ingressFrom: []
+  service:
+    type: ClusterIP
+    port: 8082
+    annotations: {}
+  httpRoute:
+    # Render a dedicated Gateway API HTTPRoute targeting <fullname>-webhooks when webhook.separatePort is true.
+    enabled: false
+    annotations: {}
+    labels: {}
+    parentRefs: []
+    hostnames:
+      - hooks.faber.example.com
+    rules: []
+
 auth:
   # Optional native HTTP API authentication: "none" (default, for upstream proxy auth), "oidc", or "k8s".
   mode: none
@@ -98,6 +128,11 @@ rbac:
   extraClusterRules: []
   # Optional extra Role PolicyRules scoped strictly to the release namespace.
   extraNamespaceRules: []
+  # Strictly opt-in PolicyRules for read-write K8sAction policies (for example rollout-restart, scale, delete-pod, cordon, or annotate).
+  # Never needed for Tier 0 triage or Tier 1 GitOps PR remediation, where default Faber RBAC stays strictly read-only for target workloads.
+  # Appended to the ClusterRole by default, or to the namespace-scoped Role when rbac.namespaced is true.
+  # For namespace-scoped writes in cluster mode, use rbac.extraNamespaceRules instead.
+  writeRules: []
 
 deploymentAnnotations: {}
 podAnnotations: {}

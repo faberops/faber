@@ -1,0 +1,39 @@
+{{- if and .Values.webhook .Values.webhook.separatePort .Values.webhook.httpRoute .Values.webhook.httpRoute.enabled }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "faber.webhookServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+    app.kubernetes.io/component: webhooks
+    {{- with .Values.webhook.httpRoute.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.webhook.httpRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.webhook.httpRoute.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.webhook.httpRoute.parentRefs }}
+  parentRefs:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- if .Values.webhook.httpRoute.rules }}
+    {{- toYaml .Values.webhook.httpRoute.rules | nindent 4 }}
+    {{- else }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /webhooks
+      backendRefs:
+        - name: {{ include "faber.webhookServiceName" . }}
+          namespace: {{ .Release.Namespace }}
+          port: {{ .Values.webhook.service.port }}
+    {{- end }}
+{{- end }}

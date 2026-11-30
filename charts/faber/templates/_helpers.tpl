@@ -103,6 +103,13 @@ Grafana dashboard ConfigMap name.
 {{- end }}
 
 {{/*
+Dedicated ingest-only webhook Service name (used when webhook.separatePort is true).
+*/}}
+{{- define "faber.webhookServiceName" -}}
+{{- printf "%s-webhooks" (include "faber.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
 Shared RBAC rules for Faber CRDs and narrow read-only workload inspection.
 Rendered in ClusterRole by default, or folded into the namespace-scoped Role when rbac.namespaced is true.
 */}}

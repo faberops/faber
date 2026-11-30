@@ -21,6 +21,15 @@ spec:
           port: {{ .Values.controller.healthProbePort }}
         - protocol: TCP
           port: {{ .Values.controller.metricsPort }}
+    {{- if and .Values.webhook .Values.webhook.separatePort }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.webhook.port }}
+      {{- with .Values.webhook.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
   egress:
     # Cluster DNS
     - to:

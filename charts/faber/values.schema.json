@@ -84,6 +84,47 @@
         }
       }
     },
+    "ui": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "readOnly": { "type": "boolean" }
+      }
+    },
+    "webhook": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "separatePort": { "type": "boolean" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "ingressFrom": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        },
+        "httpRoute": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
+            "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+            "parentRefs": { "type": "array", "items": { "type": "object" } },
+            "hostnames": { "type": "array", "items": { "type": "string" } },
+            "rules": { "type": "array", "items": { "type": "object" } }
+          }
+        }
+      }
+    },
     "auth": {
       "type": "object",
       "additionalProperties": false,
@@ -181,6 +222,19 @@
           }
         },
         "extraNamespaceRules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["apiGroups", "resources", "verbs"],
+            "properties": {
+              "apiGroups": { "type": "array", "items": { "type": "string" } },
+              "resources": { "type": "array", "items": { "type": "string" } },
+              "resourceNames": { "type": "array", "items": { "type": "string" } },
+              "verbs": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "writeRules": {
           "type": "array",
           "items": {
             "type": "object",

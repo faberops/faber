@@ -1,0 +1,23 @@
+{{- if and .Values.webhook .Values.webhook.separatePort }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "faber.webhookServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.labels" . | nindent 4 }}
+    app.kubernetes.io/component: webhooks
+  {{- with .Values.webhook.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.webhook.service.type }}
+  selector:
+    {{- include "faber.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: webhook
+      port: {{ .Values.webhook.service.port }}
+      targetPort: webhook
+      protocol: TCP
+{{- end }}

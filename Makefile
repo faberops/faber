@@ -72,12 +72,17 @@ check-docs:
 helm-check: check-dashboards
 	$(HELM) lint charts/faber --strict
 	$(HELM) lint charts/faber --strict --set agentSandbox.enabled=true --set sandbox.enabled=true
+	$(HELM) lint charts/faber --strict --set webhook.separatePort=true --set webhook.httpRoute.enabled=true
 	@out="$$($(HELM) template faber charts/faber --namespace faber --include-crds)"; \
 	! grep -Fq 'name: sandboxes.agents.x-k8s.io' <<< "$$out"; \
 	! grep -Fq 'name: sandboxclaims.extensions.agents.x-k8s.io' <<< "$$out"; \
 	! grep -Fq 'name: sandboxtemplates.extensions.agents.x-k8s.io' <<< "$$out"; \
 	! grep -Fq 'name: sandboxwarmpools.extensions.agents.x-k8s.io' <<< "$$out"; \
-	! grep -Fq 'name: agent-sandbox-controller' <<< "$$out"
+	! grep -Fq 'name: agent-sandbox-controller' <<< "$$out"; \
+	grep -Fq -- '--ui-enabled=true' <<< "$$out"; \
+	grep -Fq -- '--ui-read-only=false' <<< "$$out"; \
+	! grep -Fq 'name: faber-webhooks' <<< "$$out"; \
+	! grep -Fq -- '--webhook-bind-address=' <<< "$$out"
 	@out="$$($(HELM) template faber charts/faber --namespace faber --include-crds \
 		--set agentSandbox.enabled=true \
 		--set sandbox.enabled=true)"; \
@@ -140,6 +145,72 @@ helm-check: check-dashboards
 	grep -Fq 'name: faber-dashboard' <<< "$$out"; \
 	grep -Fq 'kind: GrafanaDashboard' <<< "$$out"; \
 	! grep -Fq 'grafana_dashboard: "1"' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set ui.enabled=false \
+		--set ui.readOnly=true \
+		-s templates/deployment.yaml)"; \
+	grep -Fq -- '--ui-enabled=false' <<< "$$out"; \
+	grep -Fq -- '--ui-read-only=true' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set webhook.separatePort=true \
+		--set webhook.httpRoute.enabled=true \
+		--set 'webhook.ingressFrom[0].namespaceSelector.matchLabels.role=gateway')"; \
+	grep -Fq -- '--webhook-bind-address=:8082' <<< "$$out"; \
+	grep -Fq 'name: webhook' <<< "$$out"; \
+	grep -Fq 'containerPort: 8082' <<< "$$out"; \
+	grep -Fq 'name: faber-webhooks' <<< "$$out"; \
+	grep -Fq 'kind: HTTPRoute' <<< "$$out"; \
+	grep -Fq 'role: gateway' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set webhook.separatePort=true \
+		-s templates/webhook-service.yaml)"; \
+	grep -Fq 'kind: Service' <<< "$$out"; \
+	grep -Fq 'name: faber-webhooks' <<< "$$out"; \
+	grep -Fq 'port: 8082' <<< "$$out"; \
+	grep -Fq 'targetPort: webhook' <<< "$$out"; \
+	! grep -Fq 'targetPort: http' <<< "$$out"; \
+	! grep -Fq 'targetPort: metrics' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set webhook.separatePort=true \
+		--set webhook.httpRoute.enabled=true \
+		-s templates/webhook-httproute.yaml)"; \
+	grep -Fq 'kind: HTTPRoute' <<< "$$out"; \
+	grep -Fq 'name: faber-webhooks' <<< "$$out"; \
+	grep -Fq 'hooks.faber.example.com' <<< "$$out"; \
+	grep -Fq 'value: /webhooks' <<< "$$out"; \
+	grep -Fq 'port: 8082' <<< "$$out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set webhook.separatePort=false \
+		--set webhook.httpRoute.enabled=true)"; \
+	! grep -Fq 'name: faber-webhooks' <<< "$$out"; \
+	! grep -Fq 'kind: HTTPRoute' <<< "$$out"; \
+	! grep -Fq -- '--webhook-bind-address=' <<< "$$out"
+	@if $(HELM) template faber charts/faber --namespace faber \
+		--set webhook.separatePort=true \
+		--set webhook.port=8080 >/dev/null 2>&1; then \
+		echo "FAIL: webhook.separatePort=true with colliding webhook.port must fail rendering" >&2; \
+		exit 1; \
+	fi
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set 'rbac.writeRules[0].apiGroups[0]=apps' \
+		--set 'rbac.writeRules[0].resources[0]=deployments' \
+		--set 'rbac.writeRules[0].verbs[0]=patch' \
+		-s templates/rbac.yaml)"; \
+	role_out="$$(awk 'BEGIN{RS="---"} /kind: Role\n/' <<< "$$out")"; \
+	cluster_role_out="$$(awk 'BEGIN{RS="---"} /kind: ClusterRole\n/' <<< "$$out")"; \
+	grep -Fq 'kind: Role' <<< "$$role_out"; \
+	! grep -Fq 'deployments' <<< "$$role_out"; \
+	grep -Fq 'kind: ClusterRole' <<< "$$cluster_role_out"; \
+	grep -Fq 'deployments' <<< "$$cluster_role_out"
+	@out="$$($(HELM) template faber charts/faber --namespace faber \
+		--set rbac.namespaced=true \
+		--set 'rbac.writeRules[0].apiGroups[0]=apps' \
+		--set 'rbac.writeRules[0].resources[0]=deployments' \
+		--set 'rbac.writeRules[0].verbs[0]=patch' \
+		-s templates/rbac.yaml)"; \
+	! grep -Fq 'kind: ClusterRole' <<< "$$out"; \
+	grep -Fq 'kind: Role' <<< "$$out"; \
+	grep -Fq 'deployments' <<< "$$out"
 
 eval:
 	$(GO) run ./cmd/faber-eval --fixtures test/eval/fixtures

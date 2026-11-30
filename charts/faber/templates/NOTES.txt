@@ -3,12 +3,16 @@ faber {{ .Chart.AppVersion }} has been installed into namespace {{ .Release.Name
 1. Check controller readiness:
    kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "faber.fullname" . }}
 
-2. Access the embedded Web GUI and HTTP/SSE API:
+2. Access the HTTP/SSE API{{ if and .Values.ui .Values.ui.enabled }} and embedded Web UI{{ if .Values.ui.readOnly }} (read-only mode){{ end }}{{ else }} (Web UI disabled){{ end }}:
 {{- if and .Values.httpRoute.enabled .Values.httpRoute.hostnames }}
    https://{{ index .Values.httpRoute.hostnames 0 }}
 {{- else }}
    kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "faber.fullname" . }} 8080:{{ .Values.service.httpPort }}
+{{- if and .Values.ui .Values.ui.enabled }}
    Open http://127.0.0.1:8080
+{{- else }}
+   API endpoint: http://127.0.0.1:8080/api/v1/
+{{- end }}
 {{- end }}
 
 3. Store mode:
@@ -32,9 +36,23 @@ faber {{ .Chart.AppVersion }} has been installed into namespace {{ .Release.Name
 {{- else }}
    Watched namespaces: all namespaces
 {{- end }}
-{{- if and .Values.agentSandbox .Values.agentSandbox.enabled }}
+{{- if .Values.rbac.writeRules }}
+   Opt-in RW K8sAction writeRules configured: {{ len .Values.rbac.writeRules }} rule(s)
+{{- end }}
+{{- $step := 4 }}
+{{- if and .Values.webhook .Values.webhook.separatePort }}
+{{- $step = add $step 1 }}
 
-5. Agent sandbox subchart:
+{{ $step }}. Dedicated ingest-only webhook listener:
+   Service: {{ include "faber.webhookServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.webhook.service.port }} (serves only POST /webhooks/*)
+{{- if and .Values.webhook.httpRoute .Values.webhook.httpRoute.enabled .Values.webhook.httpRoute.hostnames }}
+   External URL: https://{{ index .Values.webhook.httpRoute.hostnames 0 }}/webhooks/<route>
+{{- end }}
+{{- end }}
+{{- if and .Values.agentSandbox .Values.agentSandbox.enabled }}
+{{- $step = add $step 1 }}
+
+{{ $step }}. Agent sandbox subchart:
    Bundled kubernetes-sigs/agent-sandbox controller enabled (image tag: {{ .Values.agentSandbox.image.tag }}).
 {{- if .Values.sandbox.enabled }}
    SandboxTemplate {{ .Values.sandbox.name }} deployed in {{ .Release.Namespace }}{{ if .Values.sandbox.runtimeClassName }} (runtimeClassName: {{ .Values.sandbox.runtimeClassName }}){{ else }} (default container runtime, set sandbox.runtimeClassName=gvisor for production kernel hardening){{ end }}.

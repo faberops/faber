@@ -9,6 +9,26 @@
 {{- if and (eq $authMode "oidc") (or (empty $oidc.issuerUrl) (empty $oidc.audience)) }}
 {{- fail "auth.oidc.issuerUrl and auth.oidc.audience are required when auth.mode is oidc" }}
 {{- end }}
+{{- $ui := (.Values.ui | default dict) }}
+{{- $uiEnabled := true }}
+{{- if hasKey $ui "enabled" }}
+{{- $uiEnabled = $ui.enabled }}
+{{- end }}
+{{- $uiReadOnly := false }}
+{{- if hasKey $ui "readOnly" }}
+{{- $uiReadOnly = $ui.readOnly }}
+{{- end }}
+{{- $webhook := (.Values.webhook | default dict) }}
+{{- $webhookSeparatePort := false }}
+{{- if hasKey $webhook "separatePort" }}
+{{- $webhookSeparatePort = $webhook.separatePort }}
+{{- end }}
+{{- $webhookPort := (default 8082 $webhook.port) }}
+{{- if $webhookSeparatePort }}
+{{- if or (eq (int $webhookPort) (int .Values.controller.apiPort)) (eq (int $webhookPort) (int .Values.controller.healthProbePort)) (eq (int $webhookPort) (int .Values.controller.metricsPort)) }}
+{{- fail "webhook.port must differ from controller.apiPort, controller.healthProbePort, and controller.metricsPort when webhook.separatePort is true" }}
+{{- end }}
+{{- end }}
 {{- $leaderElect := include "faber.leaderElectionEnabled" . }}
 apiVersion: apps/v1
 kind: Deployment
@@ -59,6 +79,11 @@ spec:
             - --api-bind-address=:{{ .Values.controller.apiPort }}
             - --health-probe-bind-address=:{{ .Values.controller.healthProbePort }}
             - --metrics-bind-address=:{{ .Values.controller.metricsPort }}
+            - --ui-enabled={{ $uiEnabled }}
+            - --ui-read-only={{ $uiReadOnly }}
+            {{- if $webhookSeparatePort }}
+            - --webhook-bind-address=:{{ $webhookPort }}
+            {{- end }}
             - --store-driver={{ .Values.store.driver }}
             {{- if eq .Values.store.driver "sqlite" }}
             - --store-path={{ .Values.store.sqlite.path }}
@@ -160,6 +185,11 @@ spec:
             - name: metrics
               containerPort: {{ .Values.controller.metricsPort }}
               protocol: TCP
+            {{- if $webhookSeparatePort }}
+            - name: webhook
+              containerPort: {{ $webhookPort }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
