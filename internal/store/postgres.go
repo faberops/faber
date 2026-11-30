@@ -1671,6 +1671,171 @@ func (s *PostgresStore) Compact(_ context.Context) error {
 	return nil
 }
 
+// GetTriggerCursor returns the persisted cursor for key, or (nil, nil) if not found.
+func (s *PostgresStore) GetTriggerCursor(ctx context.Context, key string) (*TriggerCursor, error) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return nil, errors.New("store: trigger cursor key is required")
+	}
+
+	const q = `SELECT key, cursor, etag, updated_at FROM trigger_cursors WHERE key = $1`
+	var (
+		cur       TriggerCursor
+		updatedAt time.Time
+	)
+	err := s.pool.QueryRow(ctx, q, k).Scan(&cur.Key, &cur.Cursor, &cur.ETag, &updatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get trigger cursor %q: %w", k, err)
+	}
+	cur.UpdatedAt = updatedAt.UTC()
+	return &cur, nil
+}
+
+// UpsertTriggerCursor inserts or updates persistent polling cursor and ETag state.
+func (s *PostgresStore) UpsertTriggerCursor(ctx context.Context, cur TriggerCursor) error {
+	k := strings.TrimSpace(cur.Key)
+	if k == "" {
+		return errors.New("store: trigger cursor key is required")
+	}
+	updatedAt := cur.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+
+	const q = `
+INSERT INTO trigger_cursors (key, cursor, etag, updated_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (key) DO UPDATE SET
+	cursor = EXCLUDED.cursor,
+	etag = EXCLUDED.etag,
+	updated_at = EXCLUDED.updated_at`
+	if _, err := s.pool.Exec(ctx, q, k, cur.Cursor, cur.ETag, updatedAt); err != nil {
+		return fmt.Errorf("store: upsert trigger cursor %q: %w", k, err)
+	}
+	return nil
+}
+
+// GetSystemPauseState returns the persisted global kill switch state.
+// When no state has been recorded yet, it returns an unpaused zero state.
+func (s *PostgresStore) GetSystemPauseState(ctx context.Context) (SystemPauseState, error) {
+	const q = `SELECT paused, reason, actor, origin, updated_at FROM system_pause_state WHERE id = 1`
+	var (
+		state     SystemPauseState
+		updatedAt time.Time
+	)
+	err := s.pool.QueryRow(ctx, q).Scan(&state.Paused, &state.Reason, &state.Actor, &state.Origin, &updatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SystemPauseState{}, nil
+	}
+	if err != nil {
+		return SystemPauseState{}, fmt.Errorf("store: get system pause state: %w", err)
+	}
+	state.UpdatedAt = updatedAt.UTC()
+	return state, nil
+}
+
+// SetSystemPauseState persists the global kill switch state atomically.
+func (s *PostgresStore) SetSystemPauseState(ctx context.Context, state SystemPauseState) error {
+	updatedAt := state.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+
+	const q = `
+INSERT INTO system_pause_state (id, paused, reason, actor, origin, updated_at)
+VALUES (1, $1, $2, $3, $4, $5)
+ON CONFLICT (id) DO UPDATE SET
+	paused = EXCLUDED.paused,
+	reason = EXCLUDED.reason,
+	actor = EXCLUDED.actor,
+	origin = EXCLUDED.origin,
+	updated_at = EXCLUDED.updated_at`
+	if _, err := s.pool.Exec(ctx, q, state.Paused, state.Reason, state.Actor, state.Origin, updatedAt); err != nil {
+		return fmt.Errorf("store: set system pause state: %w", err)
+	}
+	return nil
+}
+
+// GetShadowScorecard aggregates shadow-mode run counts, proposed actions and USD spend
+// since the given timestamp, optionally restricted to namespaces.
+func (s *PostgresStore) GetShadowScorecard(ctx context.Context, since time.Time, namespaces []string) (ShadowScorecard, error) {
+	nsFilter := normalizeNamespaceFilter(namespaces)
+	var (
+		clauses []string
+		args    []any
+		argIdx  = 1
+	)
+	if !since.IsZero() {
+		clauses = append(clauses, fmt.Sprintf("started_at >= $%d", argIdx))
+		args = append(args, since.UTC())
+		argIdx++
+	}
+	if len(nsFilter) > 0 {
+		clauses = append(clauses, fmt.Sprintf("namespace = ANY($%d)", argIdx))
+		args = append(args, nsFilter)
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT id, namespace, policy_name, dry_run, output_json, cost_usd FROM runs`)
+	if len(clauses) > 0 {
+		b.WriteString(` WHERE `)
+		b.WriteString(strings.Join(clauses, " AND "))
+	}
+
+	rows, err := s.pool.Query(ctx, b.String(), args...)
+	if err != nil {
+		return ShadowScorecard{}, fmt.Errorf("store: query shadow scorecard runs: %w", err)
+	}
+	defer rows.Close()
+
+	matchedRows := make([]shadowRunRow, 0)
+	runIDs := make([]string, 0)
+	for rows.Next() {
+		var r shadowRunRow
+		if scanErr := rows.Scan(&r.ID, &r.Namespace, &r.PolicyName, &r.DryRun, &r.OutputJSON, &r.CostUSD); scanErr != nil {
+			return ShadowScorecard{}, fmt.Errorf("store: scan shadow scorecard run: %w", scanErr)
+		}
+		matchedRows = append(matchedRows, r)
+		runIDs = append(runIDs, r.ID)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return ShadowScorecard{}, fmt.Errorf("store: iterate shadow scorecard runs: %w", iterErr)
+	}
+
+	stepShadowCounts := make(map[string]int)
+	if len(runIDs) > 0 {
+		stepRows, stepErr := s.pool.Query(ctx,
+			`SELECT run_id, payload_json FROM run_steps WHERE kind = $1 AND run_id = ANY($2)`,
+			string(StepKindAction), runIDs,
+		)
+		if stepErr != nil {
+			return ShadowScorecard{}, fmt.Errorf("store: query shadow action steps: %w", stepErr)
+		}
+		defer stepRows.Close()
+		for stepRows.Next() {
+			var runID, payloadJSON string
+			if scanErr := stepRows.Scan(&runID, &payloadJSON); scanErr != nil {
+				return ShadowScorecard{}, fmt.Errorf("store: scan shadow action step: %w", scanErr)
+			}
+			if isShadowActionStep(payloadJSON) {
+				stepShadowCounts[runID]++
+			}
+		}
+		if iterErr := stepRows.Err(); iterErr != nil {
+			return ShadowScorecard{}, fmt.Errorf("store: iterate shadow action steps: %w", iterErr)
+		}
+	}
+
+	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts), nil
+}
+
 func scanPGRun(row rowScanner) (*Run, error) {
 	var (
 		r          Run

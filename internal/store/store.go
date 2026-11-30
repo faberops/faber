@@ -81,6 +81,10 @@ const (
 	StepKindApproval StepKind = "approval"
 	// StepKindPRFeedback represents GitHub PR review feedback ingested for a run (v0.4).
 	StepKindPRFeedback StepKind = "pr_feedback"
+	// StepKindPreCheck represents a deterministic zero-cost pre-check evaluation (v1.4).
+	StepKindPreCheck StepKind = "pre_check"
+	// StepKindAction represents a routed or shadow-mode action execution step (v1.4).
+	StepKindAction StepKind = "action"
 )
 
 // ArtifactKind identifies the kind of compressed blob recorded in artifacts.
@@ -301,6 +305,42 @@ type PruneStats struct {
 	CheckpointsDeleted int64 `json:"checkpointsDeleted"`
 }
 
+// TriggerCursor stores persistent polling cursor and HTTP ETag state for a trigger.
+type TriggerCursor struct {
+	Key       string    `json:"key"`
+	Cursor    string    `json:"cursor,omitempty"`
+	ETag      string    `json:"etag,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// SystemPauseState records the global kill switch state persisted across restarts and HA replicas.
+type SystemPauseState struct {
+	Paused    bool      `json:"paused"`
+	Reason    string    `json:"reason,omitempty"`
+	Actor     string    `json:"actor,omitempty"`
+	Origin    string    `json:"origin,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// PolicyShadowSummary aggregates shadow-mode run volume, proposed actions and cost for one policy.
+type PolicyShadowSummary struct {
+	PolicyName      string  `json:"policyName"`
+	Namespace       string  `json:"namespace"`
+	Runs            int     `json:"runs"`
+	ProposedActions int     `json:"proposedActions"`
+	CostUSD         float64 `json:"costUsd"`
+}
+
+// ShadowScorecard summarizes shadow-mode evaluation across policies over a lookback window.
+type ShadowScorecard struct {
+	WindowDays      int                   `json:"windowDays"`
+	TotalRuns       int                   `json:"totalRuns"`
+	ShadowRuns      int                   `json:"shadowRuns"`
+	ProposedActions int                   `json:"proposedActions"`
+	TotalCostUSD    float64               `json:"totalCostUsd"`
+	ByPolicy        []PolicyShadowSummary `json:"byPolicy"`
+}
+
 // RunStore persists and queries RemediationRun records.
 type RunStore interface {
 	CreateRun(ctx context.Context, run *Run) error
@@ -347,6 +387,25 @@ type StatsStore interface {
 	// (bounded to runs at or after since when non-zero), returning the count and
 	// the timestamp of the most recent failure.
 	CountConsecutiveFailures(ctx context.Context, policyName string, since time.Time) (int, *time.Time, error)
+	// GetShadowScorecard aggregates shadow-mode runs, proposed actions and USD cost
+	// since the given timestamp, optionally restricted to namespaces.
+	GetShadowScorecard(ctx context.Context, since time.Time, namespaces []string) (ShadowScorecard, error)
+}
+
+// TriggerCursorStore persists polling cursor and ETag state across restarts and HA replicas.
+type TriggerCursorStore interface {
+	// GetTriggerCursor returns the persisted cursor for key, or (nil, nil) when not found.
+	GetTriggerCursor(ctx context.Context, key string) (*TriggerCursor, error)
+	// UpsertTriggerCursor inserts or updates the cursor state for cur.Key.
+	UpsertTriggerCursor(ctx context.Context, cur TriggerCursor) error
+}
+
+// SystemStateStore persists operator-wide control state such as the global kill switch.
+type SystemStateStore interface {
+	// GetSystemPauseState returns the persisted global pause state (default unpaused when absent).
+	GetSystemPauseState(ctx context.Context) (SystemPauseState, error)
+	// SetSystemPauseState persists the global pause state atomically.
+	SetSystemPauseState(ctx context.Context, state SystemPauseState) error
 }
 
 // MaintenanceStore provides background retention pruning and storage compaction.
@@ -382,6 +441,8 @@ type Store interface {
 	CheckpointStore
 	EventHub
 	StatsStore
+	TriggerCursorStore
+	SystemStateStore
 	MaintenanceStore
 	Ping(ctx context.Context) error
 	Close() error

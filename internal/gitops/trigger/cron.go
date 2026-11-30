@@ -311,6 +311,7 @@ func (s *CronScheduler) Fire(ctx context.Context, namespace, policyName, trigger
 		Spec: faberv1alpha1.RemediationRunSpec{
 			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policyName},
 			TriggerSource: "cron",
+			TriggerOrigin: faberv1alpha1.TriggerOriginTrigger,
 			DedupeKey:     dedupeKey,
 			Input:         &apiextensionsv1.JSON{Raw: rawInput},
 		},

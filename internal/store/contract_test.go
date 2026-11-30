@@ -1273,6 +1273,258 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("Compact: %v", err)
 		}
 	})
+
+	t.Run("TriggerCursors", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		// Empty key must fail validation.
+		if _, err := st.GetTriggerCursor(ctx, "   "); err == nil {
+			t.Fatal("expected error for empty trigger cursor key on Get")
+		}
+		if err := st.UpsertTriggerCursor(ctx, TriggerCursor{Key: ""}); err == nil {
+			t.Fatal("expected error for empty trigger cursor key on Upsert")
+		}
+
+		// Missing key returns (nil, nil).
+		missing, err := st.GetTriggerCursor(ctx, "httppoll:faber/cve-watch/feed")
+		if err != nil {
+			t.Fatalf("GetTriggerCursor missing: %v", err)
+		}
+		if missing != nil {
+			t.Fatalf("expected nil cursor for missing key, got %+v", missing)
+		}
+
+		t1 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+		if err := st.UpsertTriggerCursor(ctx, TriggerCursor{
+			Key:       "httppoll:faber/cve-watch/feed",
+			Cursor:    "CVE-2026-1001",
+			ETag:      `W/"abc123"`,
+			UpdatedAt: t1,
+		}); err != nil {
+			t.Fatalf("UpsertTriggerCursor insert: %v", err)
+		}
+
+		got, err := st.GetTriggerCursor(ctx, "httppoll:faber/cve-watch/feed")
+		if err != nil {
+			t.Fatalf("GetTriggerCursor after insert: %v", err)
+		}
+		if got == nil {
+			t.Fatal("expected non-nil cursor after insert")
+		}
+		if got.Key != "httppoll:faber/cve-watch/feed" || got.Cursor != "CVE-2026-1001" || got.ETag != `W/"abc123"` {
+			t.Fatalf("unexpected cursor after insert: %+v", got)
+		}
+		if !got.UpdatedAt.Equal(t1) {
+			t.Fatalf("UpdatedAt = %v, want %v", got.UpdatedAt, t1)
+		}
+
+		// Update existing cursor.
+		t2 := t1.Add(5 * time.Minute)
+		if err := st.UpsertTriggerCursor(ctx, TriggerCursor{
+			Key:       "httppoll:faber/cve-watch/feed",
+			Cursor:    "CVE-2026-1002",
+			ETag:      `"def456"`,
+			UpdatedAt: t2,
+		}); err != nil {
+			t.Fatalf("UpsertTriggerCursor update: %v", err)
+		}
+		updated, err := st.GetTriggerCursor(ctx, "httppoll:faber/cve-watch/feed")
+		if err != nil {
+			t.Fatalf("GetTriggerCursor after update: %v", err)
+		}
+		if updated == nil || updated.Cursor != "CVE-2026-1002" || updated.ETag != `"def456"` || !updated.UpdatedAt.Equal(t2) {
+			t.Fatalf("unexpected cursor after update: %+v", updated)
+		}
+	})
+
+	t.Run("SystemPauseState", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		// Default state when unset is unpaused.
+		initial, err := st.GetSystemPauseState(ctx)
+		if err != nil {
+			t.Fatalf("GetSystemPauseState initial: %v", err)
+		}
+		if initial.Paused || initial.Reason != "" || initial.Actor != "" || initial.Origin != "" {
+			t.Fatalf("expected zero unpaused initial state, got %+v", initial)
+		}
+
+		t1 := time.Date(2026, 11, 30, 14, 30, 0, 0, time.UTC)
+		wantPaused := SystemPauseState{
+			Paused:    true,
+			Reason:    "incident bridge active",
+			Actor:     "jan@faberops.dev",
+			Origin:    "cli",
+			UpdatedAt: t1,
+		}
+		if err := st.SetSystemPauseState(ctx, wantPaused); err != nil {
+			t.Fatalf("SetSystemPauseState pause: %v", err)
+		}
+
+		got, err := st.GetSystemPauseState(ctx)
+		if err != nil {
+			t.Fatalf("GetSystemPauseState after pause: %v", err)
+		}
+		if !got.Paused || got.Reason != wantPaused.Reason || got.Actor != wantPaused.Actor || got.Origin != wantPaused.Origin || !got.UpdatedAt.Equal(t1) {
+			t.Fatalf("got pause state %+v, want %+v", got, wantPaused)
+		}
+
+		// Resume overwrites the singleton row cleanly.
+		t2 := t1.Add(15 * time.Minute)
+		wantResumed := SystemPauseState{
+			Paused:    false,
+			Reason:    "incident resolved",
+			Actor:     "jan@faberops.dev",
+			Origin:    "ui",
+			UpdatedAt: t2,
+		}
+		if err := st.SetSystemPauseState(ctx, wantResumed); err != nil {
+			t.Fatalf("SetSystemPauseState resume: %v", err)
+		}
+		got2, err := st.GetSystemPauseState(ctx)
+		if err != nil {
+			t.Fatalf("GetSystemPauseState after resume: %v", err)
+		}
+		if got2.Paused || got2.Reason != wantResumed.Reason || got2.Origin != wantResumed.Origin || !got2.UpdatedAt.Equal(t2) {
+			t.Fatalf("got resumed state %+v, want %+v", got2, wantResumed)
+		}
+	})
+
+	t.Run("ShadowScorecard", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+
+		now := time.Now().UTC().Truncate(time.Second)
+		since7d := now.Add(-7 * 24 * time.Hour)
+		oldTime := now.Add(-14 * 24 * time.Hour)
+
+		// Empty store returns empty ByPolicy slice (not nil).
+		emptyCard, err := st.GetShadowScorecard(ctx, since7d, nil)
+		if err != nil {
+			t.Fatalf("GetShadowScorecard empty: %v", err)
+		}
+		if emptyCard.WindowDays != 7 || emptyCard.TotalRuns != 0 || emptyCard.ShadowRuns != 0 || emptyCard.ByPolicy == nil || len(emptyCard.ByPolicy) != 0 {
+			t.Fatalf("unexpected empty scorecard: %+v", emptyCard)
+		}
+
+		runs := []*Run{
+			{
+				ID:         "sc-old-shadow",
+				Namespace:  "faber",
+				Name:       "old-shadow",
+				PolicyName: "db-healer",
+				RepoName:   "home-ops",
+				Phase:      "Succeeded",
+				DryRun:     true,
+				OutputJSON: `{"shadowPlan":{"wouldExecute":["k8sAction"],"summary":"would restart"}}`,
+				CostUSD:    0.50,
+				StartedAt:  oldTime,
+			},
+			{
+				ID:         "sc-live-1",
+				Namespace:  "faber",
+				Name:       "live-1",
+				PolicyName: "db-healer",
+				RepoName:   "home-ops",
+				Phase:      "Succeeded",
+				DryRun:     false,
+				OutputJSON: `{"summary":"ok"}`,
+				CostUSD:    0.20,
+				StartedAt:  now.Add(-2 * time.Hour),
+			},
+			{
+				ID:         "sc-shadow-1",
+				Namespace:  "faber",
+				Name:       "shadow-1",
+				PolicyName: "db-healer",
+				RepoName:   "home-ops",
+				Phase:      "Succeeded",
+				DryRun:     true,
+				OutputJSON: `{"shadowPlan":{"wouldExecute":["k8sAction","openPR"],"targets":["deploy/api"]}}`,
+				CostUSD:    0.12,
+				StartedAt:  now.Add(-90 * time.Minute),
+			},
+			{
+				ID:         "sc-shadow-2",
+				Namespace:  "faber",
+				Name:       "shadow-2",
+				PolicyName: "db-healer",
+				RepoName:   "home-ops",
+				Phase:      "Succeeded",
+				DryRun:     true,
+				OutputJSON: `{"summary":"healthy"}`,
+				CostUSD:    0.05,
+				StartedAt:  now.Add(-60 * time.Minute),
+			},
+			{
+				ID:         "sc-shadow-step",
+				Namespace:  "team-a",
+				Name:       "shadow-step",
+				PolicyName: "cert-watch",
+				RepoName:   "home-ops",
+				Phase:      "Succeeded",
+				DryRun:     false,
+				OutputJSON: `{"shadowMode":true}`,
+				CostUSD:    0.08,
+				StartedAt:  now.Add(-30 * time.Minute),
+			},
+		}
+		for _, r := range runs {
+			if err := st.CreateRun(ctx, r); err != nil {
+				t.Fatalf("CreateRun %s: %v", r.ID, err)
+			}
+		}
+		if err := st.AppendStep(ctx, &RunStep{
+			RunID:       "sc-shadow-step",
+			Seq:         1,
+			Kind:        StepKindAction,
+			Name:        "restart-deployment",
+			PayloadJSON: `{"status":"shadow","action":"k8sAction"}`,
+		}); err != nil {
+			t.Fatalf("AppendStep shadow action: %v", err)
+		}
+
+		// All namespaces within 7d window.
+		card, err := st.GetShadowScorecard(ctx, since7d, nil)
+		if err != nil {
+			t.Fatalf("GetShadowScorecard all: %v", err)
+		}
+		if card.WindowDays != 7 {
+			t.Fatalf("WindowDays = %d, want 7", card.WindowDays)
+		}
+		if card.TotalRuns != 4 {
+			t.Fatalf("TotalRuns = %d, want 4", card.TotalRuns)
+		}
+		if card.ShadowRuns != 3 {
+			t.Fatalf("ShadowRuns = %d, want 3", card.ShadowRuns)
+		}
+		if card.ProposedActions != 3 {
+			t.Fatalf("ProposedActions = %d, want 3", card.ProposedActions)
+		}
+		if math.Abs(card.TotalCostUSD-0.25) > 1e-6 {
+			t.Fatalf("TotalCostUSD = %f, want 0.25", card.TotalCostUSD)
+		}
+		if len(card.ByPolicy) != 2 {
+			t.Fatalf("ByPolicy len = %d, want 2: %+v", len(card.ByPolicy), card.ByPolicy)
+		}
+		if card.ByPolicy[0].Namespace != "faber" || card.ByPolicy[0].PolicyName != "db-healer" || card.ByPolicy[0].Runs != 2 || card.ByPolicy[0].ProposedActions != 2 || math.Abs(card.ByPolicy[0].CostUSD-0.17) > 1e-6 {
+			t.Fatalf("unexpected ByPolicy[0]: %+v", card.ByPolicy[0])
+		}
+		if card.ByPolicy[1].Namespace != "team-a" || card.ByPolicy[1].PolicyName != "cert-watch" || card.ByPolicy[1].Runs != 1 || card.ByPolicy[1].ProposedActions != 1 || math.Abs(card.ByPolicy[1].CostUSD-0.08) > 1e-6 {
+			t.Fatalf("unexpected ByPolicy[1]: %+v", card.ByPolicy[1])
+		}
+
+		// Namespace-filtered scorecard.
+		nsCard, err := st.GetShadowScorecard(ctx, since7d, []string{"team-a"})
+		if err != nil {
+			t.Fatalf("GetShadowScorecard team-a: %v", err)
+		}
+		if nsCard.TotalRuns != 1 || nsCard.ShadowRuns != 1 || nsCard.ProposedActions != 1 || len(nsCard.ByPolicy) != 1 {
+			t.Fatalf("unexpected namespace scorecard: %+v", nsCard)
+		}
+	})
 }
 
 func TestPostgresIdempotentMigrationsAndZstdStorage(t *testing.T) {

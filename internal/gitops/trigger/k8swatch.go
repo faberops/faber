@@ -845,6 +845,7 @@ func (m *K8sWatchManager) createRunForEvent(
 		Spec: faberv1alpha1.RemediationRunSpec{
 			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
 			TriggerSource: "kubernetes",
+			TriggerOrigin: faberv1alpha1.TriggerOriginTrigger,
 			DedupeKey:     dedupeKey,
 			Input:         &apiextensionsv1.JSON{Raw: inputJSON},
 		},
