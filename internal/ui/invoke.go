@@ -72,24 +72,29 @@ type ApprovalDecisionRequest struct {
 
 // ApprovalDecisionResponse is returned by POST /api/v1/runs/{id}/approve and /reject.
 type ApprovalDecisionResponse struct {
-	RunID     string     `json:"runId"`
-	Decision  string     `json:"decision"`
-	State     string     `json:"state"`
-	DecidedBy string     `json:"decidedBy"`
-	DecidedAt *time.Time `json:"decidedAt,omitempty"`
-	Comment   string     `json:"comment,omitempty"`
-	ExpiresAt time.Time  `json:"expiresAt"`
+	RunID             string               `json:"runId"`
+	Decision          string               `json:"decision"`
+	State             string               `json:"state"`
+	DecidedBy         string               `json:"decidedBy"`
+	DecidedAt         *time.Time           `json:"decidedAt,omitempty"`
+	Comment           string               `json:"comment,omitempty"`
+	ExpiresAt         time.Time            `json:"expiresAt"`
+	PendingQuorum     bool                 `json:"pendingQuorum,omitempty"`
+	Approvals         []store.ApprovalVote `json:"approvals,omitempty"`
+	RequiredApprovals int                  `json:"requiredApprovals,omitempty"`
 }
 
 // RunApprovalView represents the optional approval object returned by GET /api/v1/runs/{id}.
 type RunApprovalView struct {
-	Required  bool       `json:"required"`
-	State     string     `json:"state"`
-	Decision  string     `json:"decision"`
-	DecidedBy string     `json:"decidedBy,omitempty"`
-	DecidedAt *time.Time `json:"decidedAt,omitempty"`
-	Comment   string     `json:"comment,omitempty"`
-	ExpiresAt time.Time  `json:"expiresAt"`
+	Required          bool                 `json:"required"`
+	State             string               `json:"state"`
+	Decision          string               `json:"decision"`
+	DecidedBy         string               `json:"decidedBy,omitempty"`
+	DecidedAt         *time.Time           `json:"decidedAt,omitempty"`
+	Comment           string               `json:"comment,omitempty"`
+	ExpiresAt         time.Time            `json:"expiresAt"`
+	Approvals         []store.ApprovalVote `json:"approvals,omitempty"`
+	RequiredApprovals int                  `json:"requiredApprovals,omitempty"`
 }
 
 // InvokeApprovalResponse carries pending or completed approval details on POST /v1/invoke/{policy}.
@@ -184,6 +189,9 @@ func (s *Server) handleTriggerPolicyRun(w http.ResponseWriter, r *http.Request) 
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if pathNS := strings.TrimSpace(r.PathValue("namespace")); pathNS != "" && strings.TrimSpace(req.Namespace) == "" {
+		req.Namespace = pathNS
+	}
 
 	policy, status, errPayload := s.resolvePolicy(r.Context(), policyName, req.Namespace)
 	if errPayload != nil {
@@ -192,6 +200,12 @@ func (s *Server) handleTriggerPolicyRun(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if code, msg := s.auth.authorizeMutation(r.Context(), "create", policy.Namespace, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
+	principal, verified := PrincipalFromContext(r.Context())
+	if code, msg := s.authorizePolicyOwner(r.Context(), policy, "", "trigger", principal, verified, s.resolveRequestActor(r.Context())); code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -225,6 +239,22 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if code, msg := s.auth.authorizeMutation(r.Context(), "update", run.Namespace, run.Name); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
+	principal, verified := PrincipalFromContext(r.Context())
+	acl := s.authorizer.ResolvePolicyACL(r.Context(), run.Namespace, run.PolicyName)
+	if code, msg := s.authorizer.AuthorizeAction(r.Context(), ACLCheckRequest{
+		Namespace:  run.Namespace,
+		PolicyName: run.PolicyName,
+		RunID:      run.ID,
+		Action:     "cancel",
+		ACL:        acl,
+		Principal:  principal,
+		Verified:   verified,
+		Actor:      s.resolveRequestActor(r.Context()),
+	}); code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -339,28 +369,221 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	principal, verified := PrincipalFromContext(r.Context())
 	actor := strings.TrimSpace(req.Actor)
-	if s.auth != nil && s.auth.mode != AuthModeNone {
-		if principal, ok := PrincipalFromContext(r.Context()); ok && strings.TrimSpace(principal.Subject) != "" {
-			actor = strings.TrimSpace(principal.Subject)
+	if s.auth != nil && s.auth.enforcesVerifiedIdentity() {
+		if !verified || strings.TrimSpace(principal.Subject) == "" {
+			s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
 		}
+		// Never trust caller-supplied actor when native auth or trusted proxy is active.
+		actor = strings.TrimSpace(principal.Subject)
 	}
 	if actor == "" {
 		actor = "operator"
 	}
-	comment := strings.TrimSpace(req.Comment)
 
-	cp, err := s.store.DecideCheckpoint(r.Context(), id, decision, actor, comment, s.now().UTC())
+	resp, status, errPayload := s.processApprovalDecision(
+		r.Context(),
+		run,
+		decision,
+		actor,
+		principal,
+		verified,
+		strings.TrimSpace(req.Comment),
+		parseRequestOrigin(r),
+	)
+	if errPayload != nil {
+		s.writeJSON(w, status, errPayload)
+		return
+	}
+	s.writeJSON(w, status, resp)
+}
+
+func (s *Server) processApprovalDecision(
+	ctx context.Context,
+	run *store.Run,
+	decision store.ApprovalDecision,
+	actor string,
+	principal Principal,
+	verified bool,
+	comment string,
+	origin faberv1alpha1.TriggerOrigin,
+) (*ApprovalDecisionResponse, int, map[string]any) {
+	actionName := "approve"
+	if decision == store.ApprovalDecisionRejected {
+		actionName = "reject"
+	}
+
+	acl := s.authorizer.ResolvePolicyACL(ctx, run.Namespace, run.PolicyName)
+	aclReq := ACLCheckRequest{
+		Namespace:  run.Namespace,
+		PolicyName: run.PolicyName,
+		RunID:      run.ID,
+		Action:     actionName,
+		ACL:        acl,
+		Principal:  principal,
+		Verified:   verified,
+		Actor:      actor,
+	}
+	if code, msg := s.authorizer.AuthorizeAction(ctx, aclReq); code != 0 {
+		return nil, code, map[string]any{"error": msg}
+	}
+
+	if decision == store.ApprovalDecisionApproved {
+		existingCP, cpErr := s.store.GetCheckpoint(ctx, run.ID)
+		if errors.Is(cpErr, store.ErrNotFound) {
+			return nil, http.StatusConflict, map[string]any{
+				"error": "run is not awaiting approval",
+				"runId": run.ID,
+				"phase": run.Phase,
+			}
+		}
+		if cpErr != nil {
+			s.logger.Error("load checkpoint for approval failed", slog.String("run_id", run.ID), slog.Any("error", cpErr))
+			return nil, http.StatusInternalServerError, map[string]any{"error": "failed to load approval checkpoint"}
+		}
+
+		triggeredBy := s.resolveRunTriggeredBy(ctx, run, existingCP)
+		if code, msg := s.authorizer.AuthorizeDistinctApprover(ctx, aclReq, triggeredBy); code != 0 {
+			return nil, code, map[string]any{"error": msg}
+		}
+
+		required := int(acl.MinApprovals)
+		if existingCP.RequiredApprovals > required {
+			required = existingCP.RequiredApprovals
+		}
+		if required <= 0 {
+			required = 1
+		}
+
+		vote := store.ApprovalVote{
+			Actor:     actor,
+			DecidedAt: s.now().UTC(),
+			Comment:   comment,
+		}
+		cp, completed, err := s.store.RecordApprovalVote(ctx, run.ID, vote, required)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, http.StatusConflict, map[string]any{
+				"error": "run is not awaiting approval",
+				"runId": run.ID,
+				"phase": run.Phase,
+			}
+		}
+		if errors.Is(err, store.ErrAlreadyVoted) {
+			return nil, http.StatusConflict, map[string]any{
+				"error":             "actor has already voted to approve this run",
+				"alreadyVoted":      true,
+				"runId":             run.ID,
+				"phase":             run.Phase,
+				"approvals":         existingCP.Approvals,
+				"requiredApprovals": required,
+			}
+		}
+		if errors.Is(err, store.ErrConflict) {
+			latest, getErr := s.store.GetCheckpoint(ctx, run.ID)
+			resp := map[string]any{
+				"error": "approval decision has already been recorded",
+				"runId": run.ID,
+				"phase": run.Phase,
+			}
+			if getErr == nil {
+				resp["decision"] = string(latest.Decision)
+				resp["state"] = approvalStateString(latest.Decision)
+				resp["decidedBy"] = latest.DecidedBy
+			}
+			return nil, http.StatusConflict, resp
+		}
+		if err != nil {
+			s.logger.Error("record approval vote failed", slog.String("run_id", run.ID), slog.Any("error", err))
+			return nil, http.StatusInternalServerError, map[string]any{"error": "failed to record approval vote"}
+		}
+
+		if !completed {
+			s.syncCRApprovalStatus(ctx, run, cp)
+			if _, pubErr := s.store.Publish(ctx, store.RunEvent{
+				RunID:      cp.RunID,
+				PolicyName: run.PolicyName,
+				Type:       store.EventRunWaitingApproval,
+				PayloadJSON: marshalJSONOrEmpty(map[string]any{
+					"phase":             run.Phase,
+					"pendingQuorum":     true,
+					"actor":             actor,
+					"approvalsCount":    len(cp.Approvals),
+					"requiredApprovals": cp.RequiredApprovals,
+					"approvals":         cp.Approvals,
+				}),
+			}); pubErr != nil {
+				s.logger.Warn("publish approval vote SSE event failed", slog.String("run_id", cp.RunID), slog.Any("error", pubErr))
+			}
+			s.audit.Record(observability.AuditEvent{
+				EventType: observability.AuditEventApprovalDecided,
+				Namespace: run.Namespace,
+				Policy:    run.PolicyName,
+				RunID:     cp.RunID,
+				Actor:     actor,
+				Outcome:   "pending_quorum",
+				Reason:    comment,
+				Details: map[string]any{
+					"origin":            string(origin),
+					"votes":             len(cp.Approvals),
+					"requiredApprovals": cp.RequiredApprovals,
+				},
+			})
+			return &ApprovalDecisionResponse{
+				RunID:             cp.RunID,
+				Decision:          string(cp.Decision),
+				State:             approvalStateString(cp.Decision),
+				DecidedBy:         actor,
+				Comment:           comment,
+				ExpiresAt:         cp.ExpiresAt,
+				PendingQuorum:     true,
+				Approvals:         cp.Approvals,
+				RequiredApprovals: cp.RequiredApprovals,
+			}, http.StatusOK, nil
+		}
+
+		s.audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventApprovalDecided,
+			Namespace: run.Namespace,
+			Policy:    run.PolicyName,
+			RunID:     cp.RunID,
+			Actor:     cp.DecidedBy,
+			Outcome:   string(cp.Decision),
+			Reason:    cp.Comment,
+			Details: map[string]any{
+				"origin":            string(origin),
+				"votes":             len(cp.Approvals),
+				"requiredApprovals": cp.RequiredApprovals,
+			},
+		})
+		s.syncCRApprovalStatus(ctx, run, cp)
+		s.patchCRApprovalAnnotations(ctx, run, decision, actor, comment)
+
+		return &ApprovalDecisionResponse{
+			RunID:             cp.RunID,
+			Decision:          string(cp.Decision),
+			State:             approvalStateString(cp.Decision),
+			DecidedBy:         cp.DecidedBy,
+			DecidedAt:         cp.DecidedAt,
+			Comment:           cp.Comment,
+			ExpiresAt:         cp.ExpiresAt,
+			PendingQuorum:     false,
+			Approvals:         cp.Approvals,
+			RequiredApprovals: cp.RequiredApprovals,
+		}, http.StatusOK, nil
+	}
+
+	cp, err := s.store.DecideCheckpoint(ctx, run.ID, decision, actor, comment, s.now().UTC())
 	if errors.Is(err, store.ErrNotFound) {
-		s.writeJSON(w, http.StatusConflict, map[string]any{
+		return nil, http.StatusConflict, map[string]any{
 			"error": "run is not awaiting approval",
 			"runId": run.ID,
 			"phase": run.Phase,
-		})
-		return
+		}
 	}
 	if errors.Is(err, store.ErrConflict) {
-		existing, getErr := s.store.GetCheckpoint(r.Context(), id)
+		existing, getErr := s.store.GetCheckpoint(ctx, run.ID)
 		resp := map[string]any{
 			"error": "approval decision has already been recorded",
 			"runId": run.ID,
@@ -371,16 +594,13 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, 
 			resp["state"] = approvalStateString(existing.Decision)
 			resp["decidedBy"] = existing.DecidedBy
 		}
-		s.writeJSON(w, http.StatusConflict, resp)
-		return
+		return nil, http.StatusConflict, resp
 	}
 	if err != nil {
-		s.logger.Error("decide approval checkpoint failed", slog.String("run_id", id), slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to record approval decision"})
-		return
+		s.logger.Error("decide approval checkpoint failed", slog.String("run_id", run.ID), slog.Any("error", err))
+		return nil, http.StatusInternalServerError, map[string]any{"error": "failed to record approval decision"}
 	}
 
-	origin := parseRequestOrigin(r)
 	s.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventApprovalDecided,
 		Namespace: run.Namespace,
@@ -393,48 +613,166 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, 
 			"origin": string(origin),
 		},
 	})
+	s.patchCRApprovalAnnotations(ctx, run, decision, actor, comment)
 
-	if s.k8sClient != nil && run.Namespace != "" && run.Name != "" {
+	return &ApprovalDecisionResponse{
+		RunID:             cp.RunID,
+		Decision:          string(cp.Decision),
+		State:             approvalStateString(cp.Decision),
+		DecidedBy:         cp.DecidedBy,
+		DecidedAt:         cp.DecidedAt,
+		Comment:           cp.Comment,
+		ExpiresAt:         cp.ExpiresAt,
+		Approvals:         cp.Approvals,
+		RequiredApprovals: cp.RequiredApprovals,
+	}, http.StatusOK, nil
+}
+
+func (s *Server) authorizePolicyOwner(
+	ctx context.Context,
+	policy *faberv1alpha1.MaintenancePolicy,
+	runID, action string,
+	principal Principal,
+	verified bool,
+	actor string,
+) (int, string) {
+	if s.authorizer == nil || policy == nil {
+		return 0, ""
+	}
+	acl := s.authorizer.ResolveACLForPolicy(ctx, policy)
+	return s.authorizer.AuthorizeAction(ctx, ACLCheckRequest{
+		Namespace:  policy.Namespace,
+		PolicyName: policy.Name,
+		RunID:      runID,
+		Action:     action,
+		ACL:        acl,
+		Principal:  principal,
+		Verified:   verified,
+		Actor:      actor,
+	})
+}
+
+func (s *Server) resolveRunTriggeredBy(ctx context.Context, run *store.Run, cp *store.Checkpoint) string {
+	if s.k8sReader != nil && run != nil && run.Namespace != "" && run.Name != "" {
 		var cr faberv1alpha1.RemediationRun
-		if getErr := s.k8sClient.Get(r.Context(), types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr); getErr != nil {
-			if !apierrors.IsNotFound(getErr) {
-				s.logger.Warn("fetch RemediationRun CR for approval annotation patch failed",
-					slog.String("run_id", id),
-					slog.String("namespace", run.Namespace),
-					slog.String("name", run.Name),
-					slog.Any("error", getErr),
-				)
-			}
-		} else {
-			orig := cr.DeepCopy()
-			if cr.Annotations == nil {
-				cr.Annotations = map[string]string{}
-			}
-			cr.Annotations[faberv1alpha1.AnnotationApprovalDecision] = string(decision)
-			cr.Annotations[faberv1alpha1.AnnotationApprovalActor] = actor
-			if comment != "" {
-				cr.Annotations[faberv1alpha1.AnnotationApprovalComment] = comment
-			}
-			if patchErr := s.k8sClient.Patch(r.Context(), &cr, client.MergeFrom(orig)); patchErr != nil {
-				s.logger.Warn("patch approval annotations failed",
-					slog.String("run_id", id),
-					slog.String("namespace", run.Namespace),
-					slog.String("name", run.Name),
-					slog.Any("error", patchErr),
-				)
+		if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr); err == nil {
+			if actor := strings.TrimSpace(cr.Spec.Actor); actor != "" {
+				return actor
 			}
 		}
 	}
+	if cp != nil {
+		return extractTriggeredByFromCheckpointBlob(cp.CheckpointBlob)
+	}
+	return ""
+}
 
-	s.writeJSON(w, http.StatusOK, ApprovalDecisionResponse{
-		RunID:     cp.RunID,
-		Decision:  string(cp.Decision),
-		State:     approvalStateString(cp.Decision),
-		DecidedBy: cp.DecidedBy,
-		DecidedAt: cp.DecidedAt,
-		Comment:   cp.Comment,
-		ExpiresAt: cp.ExpiresAt,
-	})
+func (s *Server) syncCRApprovalStatus(ctx context.Context, run *store.Run, cp *store.Checkpoint) {
+	if s.k8sClient == nil || run == nil || cp == nil || run.Namespace == "" || run.Name == "" {
+		return
+	}
+	var cr faberv1alpha1.RemediationRun
+	if err := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr); err != nil {
+		if !apierrors.IsNotFound(err) {
+			s.logger.Warn("fetch RemediationRun CR for approval status sync failed",
+				slog.String("run_id", run.ID),
+				slog.Any("error", err),
+			)
+		}
+		return
+	}
+	reqApprovals := cp.RequiredApprovals
+	if reqApprovals <= 0 {
+		reqApprovals = 1
+	}
+	if reqApprovals > 5 {
+		reqApprovals = 5
+	}
+	st := &faberv1alpha1.ApprovalStatus{
+		Required:          true,
+		State:             faberv1alpha1.ApprovalState(approvalStateString(cp.Decision)),
+		DecidedBy:         cp.DecidedBy,
+		Comment:           truncateComment(cp.Comment, 512),
+		RequiredApprovals: int32(reqApprovals), // #nosec G115 -- clamped to [1,5]
+	}
+	if cp.DecidedAt != nil && !cp.DecidedAt.IsZero() {
+		t := metav1.NewTime(cp.DecidedAt.UTC())
+		st.DecidedAt = &t
+	}
+	if !cp.ExpiresAt.IsZero() {
+		t := metav1.NewTime(cp.ExpiresAt.UTC())
+		st.ExpiresAt = &t
+	}
+	if len(cp.Approvals) > 0 {
+		limit := min(len(cp.Approvals), 10)
+		records := make([]faberv1alpha1.ApprovalRecord, 0, limit)
+		for _, v := range cp.Approvals[:limit] {
+			actor := truncateComment(v.Actor, 256)
+			if actor == "" {
+				continue
+			}
+			rec := faberv1alpha1.ApprovalRecord{
+				Actor:   actor,
+				Comment: truncateComment(v.Comment, 512),
+			}
+			if !v.DecidedAt.IsZero() {
+				t := metav1.NewTime(v.DecidedAt.UTC())
+				rec.DecidedAt = &t
+			}
+			records = append(records, rec)
+		}
+		st.Approvals = records
+	}
+	cr.Status.Approval = st
+	if err := s.k8sClient.Status().Update(ctx, &cr); err != nil && !apierrors.IsNotFound(err) {
+		s.logger.Warn("update RemediationRun status.approval failed",
+			slog.String("run_id", run.ID),
+			slog.Any("error", err),
+		)
+	}
+}
+
+func (s *Server) patchCRApprovalAnnotations(ctx context.Context, run *store.Run, decision store.ApprovalDecision, actor, comment string) {
+	if s.k8sClient == nil || run == nil || run.Namespace == "" || run.Name == "" {
+		return
+	}
+	var cr faberv1alpha1.RemediationRun
+	if getErr := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr); getErr != nil {
+		if !apierrors.IsNotFound(getErr) {
+			s.logger.Warn("fetch RemediationRun CR for approval annotation patch failed",
+				slog.String("run_id", run.ID),
+				slog.String("namespace", run.Namespace),
+				slog.String("name", run.Name),
+				slog.Any("error", getErr),
+			)
+		}
+		return
+	}
+	orig := cr.DeepCopy()
+	if cr.Annotations == nil {
+		cr.Annotations = map[string]string{}
+	}
+	cr.Annotations[faberv1alpha1.AnnotationApprovalDecision] = string(decision)
+	cr.Annotations[faberv1alpha1.AnnotationApprovalActor] = actor
+	if comment != "" {
+		cr.Annotations[faberv1alpha1.AnnotationApprovalComment] = comment
+	}
+	if patchErr := s.k8sClient.Patch(ctx, &cr, client.MergeFrom(orig)); patchErr != nil {
+		s.logger.Warn("patch approval annotations failed",
+			slog.String("run_id", run.ID),
+			slog.String("namespace", run.Namespace),
+			slog.String("name", run.Name),
+			slog.Any("error", patchErr),
+		)
+	}
+}
+
+func truncateComment(raw string, maxLen int) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) <= maxLen {
+		return trimmed
+	}
+	return trimmed[:maxLen]
 }
 
 func (s *Server) handleInvokePolicy(w http.ResponseWriter, r *http.Request) {
@@ -483,6 +821,10 @@ func (s *Server) invokePolicySync(
 	policy, status, errPayload := s.resolvePolicy(ctx, policyName, req.Namespace)
 	if errPayload != nil {
 		return nil, status, errPayload
+	}
+	principal, verified := PrincipalFromContext(ctx)
+	if code, msg := s.authorizePolicyOwner(ctx, policy, "", "trigger", principal, verified, actor); code != 0 {
+		return nil, code, map[string]any{"error": msg}
 	}
 	if code, msg := s.auth.authorizeMutation(ctx, "create", policy.Namespace, ""); code != 0 {
 		return nil, code, map[string]any{"error": msg}
@@ -1043,14 +1385,20 @@ func buildRunApprovalView(cp *store.Checkpoint) *RunApprovalView {
 	if cp == nil {
 		return nil
 	}
+	reqApprovals := cp.RequiredApprovals
+	if reqApprovals <= 0 {
+		reqApprovals = 1
+	}
 	return &RunApprovalView{
-		Required:  true,
-		State:     approvalStateString(cp.Decision),
-		Decision:  string(cp.Decision),
-		DecidedBy: cp.DecidedBy,
-		DecidedAt: cp.DecidedAt,
-		Comment:   cp.Comment,
-		ExpiresAt: cp.ExpiresAt,
+		Required:          true,
+		State:             approvalStateString(cp.Decision),
+		Decision:          string(cp.Decision),
+		DecidedBy:         cp.DecidedBy,
+		DecidedAt:         cp.DecidedAt,
+		Comment:           cp.Comment,
+		ExpiresAt:         cp.ExpiresAt,
+		Approvals:         cp.Approvals,
+		RequiredApprovals: reqApprovals,
 	}
 }
 

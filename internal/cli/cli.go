@@ -93,6 +93,10 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runPolicies(ctx, subArgs, &gcfg, opts)
 	case "repos":
 		return runRepos(ctx, subArgs, &gcfg, opts)
+	case "clusters":
+		return runClusters(ctx, subArgs, &gcfg, opts)
+	case "fleet":
+		return runFleet(ctx, subArgs, &gcfg, opts)
 	case "audit":
 		return runAudit(ctx, subArgs, &gcfg, opts)
 	case "pause":
@@ -1056,6 +1060,240 @@ func runLearning(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 	}
 }
 
+func parseOutputFormat(raw string, globalJSON bool) (bool, error) {
+	if globalJSON {
+		return true, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "table":
+		return false, nil
+	case "json":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid output format %q (expected table or json)", raw)
+	}
+}
+
+func runClusters(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	if len(args) == 0 {
+		printClustersUsage(opts.Stderr)
+		return errors.New("clusters subcommand is required (list)")
+	}
+	action := args[0]
+	rest := args[1:]
+
+	switch action {
+	case "-h", "--help", "help":
+		printClustersUsage(opts.Stdout)
+		return nil
+	case "list":
+		fs := flag.NewFlagSet("faberctl clusters list", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		var (
+			namespace string
+			outputFmt string
+		)
+		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
+		fs.StringVar(&outputFmt, "o", "table", "Output format: table or json")
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+		if fs.NArg() > 0 {
+			return fmt.Errorf("clusters list accepts no positional arguments, got %q", fs.Arg(0))
+		}
+		asJSON, err := parseOutputFormat(outputFmt, gcfg.jsonOutput)
+		if err != nil {
+			return err
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		items, raw, err := client.ListClusters(ctx, namespace)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatClustersList(opts.Stdout, items)
+	default:
+		printClustersUsage(opts.Stderr)
+		return fmt.Errorf("unknown clusters subcommand %q", action)
+	}
+}
+
+func runFleet(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	if len(args) == 0 {
+		printFleetUsage(opts.Stderr)
+		return errors.New("fleet subcommand is required (clusters, runs, approve, reject)")
+	}
+	action := args[0]
+	rest := args[1:]
+
+	switch action {
+	case "-h", "--help", "help":
+		printFleetUsage(opts.Stdout)
+		return nil
+	case "clusters":
+		fs := flag.NewFlagSet("faberctl fleet clusters", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		var outputFmt string
+		fs.StringVar(&outputFmt, "o", "table", "Output format: table or json")
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+		if fs.NArg() > 0 {
+			return fmt.Errorf("fleet clusters accepts no positional arguments, got %q", fs.Arg(0))
+		}
+		asJSON, err := parseOutputFormat(outputFmt, gcfg.jsonOutput)
+		if err != nil {
+			return err
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		items, raw, err := client.ListFleetClusters(ctx)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatFleetClustersList(opts.Stdout, items)
+	case "runs":
+		fs := flag.NewFlagSet("faberctl fleet runs", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		var (
+			clusterID string
+			status    string
+			policy    string
+			namespace string
+			limit     int
+			outputFmt string
+		)
+		fs.StringVar(&clusterID, "cluster", "", "Filter by spoke cluster ID")
+		fs.StringVar(&status, "status", "", "Filter by run phase")
+		fs.StringVar(&policy, "policy", "", "Filter by MaintenancePolicy name")
+		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
+		fs.IntVar(&limit, "limit", 0, "Maximum number of fleet runs to return")
+		fs.StringVar(&outputFmt, "o", "table", "Output format: table or json")
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+		if fs.NArg() > 0 {
+			return fmt.Errorf("fleet runs accepts no positional arguments, got %q", fs.Arg(0))
+		}
+		if limit < 0 {
+			return errors.New("--limit must be non-negative")
+		}
+		asJSON, err := parseOutputFormat(outputFmt, gcfg.jsonOutput)
+		if err != nil {
+			return err
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		items, raw, err := client.ListFleetRuns(ctx, FleetRunsFilter{
+			Cluster:   clusterID,
+			Status:    status,
+			Policy:    policy,
+			Namespace: namespace,
+			Limit:     limit,
+		})
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatFleetRunsList(opts.Stdout, items)
+	case "approve":
+		return runFleetDecision(ctx, rest, gcfg, opts, true)
+	case "reject":
+		return runFleetDecision(ctx, rest, gcfg, opts, false)
+	default:
+		printFleetUsage(opts.Stderr)
+		return fmt.Errorf("unknown fleet subcommand %q", action)
+	}
+}
+
+func runFleetDecision(ctx context.Context, args []string, gcfg *globalConfig, opts Options, approve bool) error {
+	verb := "reject"
+	if approve {
+		verb = "approve"
+	}
+
+	var leading []string
+	rem := args
+	for len(leading) < 2 && len(rem) > 0 && !strings.HasPrefix(rem[0], "-") {
+		leading = append(leading, rem[0])
+		rem = rem[1:]
+	}
+
+	fs := flag.NewFlagSet("faberctl fleet "+verb, flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	var reason string
+	fs.StringVar(&reason, "reason", "", "Optional review reason or comment")
+	if err := fs.Parse(rem); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+
+	positionals := make([]string, 0, len(leading)+fs.NArg())
+	positionals = append(positionals, leading...)
+	positionals = append(positionals, fs.Args()...)
+	if len(positionals) != 2 {
+		return fmt.Errorf("fleet %s requires <cluster-id> <run-id>", verb)
+	}
+	clusterID := strings.TrimSpace(positionals[0])
+	runID := strings.TrimSpace(positionals[1])
+	if clusterID == "" || runID == "" {
+		return fmt.Errorf("fleet %s requires non-empty <cluster-id> <run-id>", verb)
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+	cmd, raw, err := client.DecideFleetRun(ctx, clusterID, runID, approve, reason)
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeRawJSON(opts.Stdout, raw)
+	}
+	return formatFleetCommand(opts.Stdout, cmd)
+}
+
 func printRootUsage(w io.Writer) {
 	writeUsage(w, `Usage: faberctl [global flags] <command> [subcommand] [flags]
 
@@ -1071,6 +1309,8 @@ Commands:
   runs                  Inspect, stream, trigger, cancel, approve or reject runs
   policies              List MaintenancePolicy resources
   repos                 List GitOpsRepository resources
+  clusters              List TargetCluster resources
+  fleet                 Inspect federated spoke clusters and queue remote decisions
   audit                 Export immutable governance audit logs
   pause                 Pause all runs via the global kill switch (--all)
   resume                Resume runs via the global kill switch (--all)
@@ -1104,6 +1344,22 @@ func printPoliciesUsage(w io.Writer) {
 
 func printReposUsage(w io.Writer) {
 	writeUsage(w, `Usage: faberctl repos list [--namespace <ns>]
+`)
+}
+
+func printClustersUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl clusters list [--namespace <ns>] [-o table|json]
+`)
+}
+
+func printFleetUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl fleet <subcommand> [args] [flags]
+
+Subcommands:
+  clusters [-o table|json]
+  runs [--cluster <id>] [--status <status>] [--policy <name>] [--namespace <ns>] [--limit <n>] [-o table|json]
+  approve <cluster-id> <run-id> [--reason <text>]
+  reject <cluster-id> <run-id> [--reason <text>]
 `)
 }
 

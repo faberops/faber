@@ -34,8 +34,9 @@ const (
 )
 
 // Scope restricts read-only Kubernetes tool inspection to explicit groups,
-// resources, namespaces and verbs.
+// resources, namespaces, verbs, and an optional target cluster.
 type Scope struct {
+	Cluster    string
 	APIGroups  []string
 	Resources  []string
 	Namespaces []string
@@ -65,6 +66,8 @@ var (
 	ErrSecretAccessDenied = errors.New("k8stool: reading Kubernetes Secrets is unconditionally forbidden")
 	// ErrScopeDenied is returned when an operation falls outside MaintenancePolicy.spec.tools.kubernetes.
 	ErrScopeDenied = errors.New("k8stool: operation denied by kubernetes tool scope")
+	// ErrUnknownCluster is returned when a tool call targets an unconfigured remote cluster.
+	ErrUnknownCluster = errors.New("k8stool: unknown target cluster")
 )
 
 // LogFetcher abstracts fetching pod logs for real clusters and unit tests.
@@ -98,21 +101,32 @@ func (f *clientsetLogFetcher) GetPodLogs(ctx context.Context, namespace, podName
 	return string(raw), nil
 }
 
+// ClusterClient holds read-only Kubernetes clients and namespace bounds for a remote cluster.
+type ClusterClient struct {
+	DynamicClient     dynamic.Interface
+	Clientset         kubernetes.Interface
+	LogFetcher        LogFetcher
+	AllowedNamespaces []string
+	DefaultNamespace  string
+}
+
 // Config configures the scoped read-only Kubernetes toolkit.
 type Config struct {
-	Scopes        []Scope
-	DynamicClient dynamic.Interface
-	Clientset     kubernetes.Interface
-	LogFetcher    LogFetcher
+	Scopes         []Scope
+	DynamicClient  dynamic.Interface
+	Clientset      kubernetes.Interface
+	LogFetcher     LogFetcher
+	ClusterClients map[string]ClusterClient
 }
 
 // Toolkit enforces configured Kubernetes scopes and executes
 // read-only Kubernetes inspection tools while unconditionally blocking Secrets.
 type Toolkit struct {
-	scopes        []Scope
-	dynamicClient dynamic.Interface
-	clientset     kubernetes.Interface
-	logFetcher    LogFetcher
+	scopes         []Scope
+	dynamicClient  dynamic.Interface
+	clientset      kubernetes.Interface
+	logFetcher     LogFetcher
+	clusterClients map[string]ClusterClient
 }
 
 // NewToolkit constructs a scoped read-only Kubernetes toolkit.
@@ -123,11 +137,42 @@ func NewToolkit(cfg Config) (*Toolkit, error) {
 	}
 	scopes := make([]Scope, len(cfg.Scopes))
 	copy(scopes, cfg.Scopes)
+
+	var remoteClients map[string]ClusterClient
+	if len(cfg.ClusterClients) > 0 {
+		remoteClients = make(map[string]ClusterClient, len(cfg.ClusterClients))
+		for rawName, cc := range cfg.ClusterClients {
+			name := normalizeClusterName(rawName)
+			if name == "" {
+				continue
+			}
+			copied := ClusterClient{
+				DynamicClient:    cc.DynamicClient,
+				Clientset:        cc.Clientset,
+				LogFetcher:       cc.LogFetcher,
+				DefaultNamespace: strings.TrimSpace(cc.DefaultNamespace),
+			}
+			if copied.LogFetcher == nil && copied.Clientset != nil {
+				copied.LogFetcher = NewClientsetLogFetcher(copied.Clientset)
+			}
+			if len(cc.AllowedNamespaces) > 0 {
+				copied.AllowedNamespaces = make([]string, 0, len(cc.AllowedNamespaces))
+				for _, ns := range cc.AllowedNamespaces {
+					if trimmed := strings.TrimSpace(ns); trimmed != "" {
+						copied.AllowedNamespaces = append(copied.AllowedNamespaces, trimmed)
+					}
+				}
+			}
+			remoteClients[name] = copied
+		}
+	}
+
 	return &Toolkit{
-		scopes:        scopes,
-		dynamicClient: cfg.DynamicClient,
-		clientset:     cfg.Clientset,
-		logFetcher:    fetcher,
+		scopes:         scopes,
+		dynamicClient:  cfg.DynamicClient,
+		clientset:      cfg.Clientset,
+		logFetcher:     fetcher,
+		clusterClients: remoteClients,
 	}, nil
 }
 
@@ -149,6 +194,7 @@ func (t *Toolkit) Bindings() []ToolBinding {
 					"type": "object",
 					"required": ["resource", "name"],
 					"properties": {
+						"cluster": {"type": "string", "description": "Optional TargetCluster name to inspect. Omit or use 'local' for the local cluster."},
 						"apiGroup": {"type": "string", "description": "API group, empty string for core v1."},
 						"version": {"type": "string", "description": "API version, defaults to v1."},
 						"resource": {"type": "string", "description": "Plural resource name such as pods, deployments, kustomizations."},
@@ -173,6 +219,7 @@ func (t *Toolkit) Bindings() []ToolBinding {
 					"type": "object",
 					"required": ["resource"],
 					"properties": {
+						"cluster": {"type": "string", "description": "Optional TargetCluster name to inspect. Omit or use 'local' for the local cluster."},
 						"apiGroup": {"type": "string", "description": "API group, empty string for core v1."},
 						"version": {"type": "string", "description": "API version, defaults to v1."},
 						"resource": {"type": "string", "description": "Plural resource name."},
@@ -200,6 +247,7 @@ func (t *Toolkit) Bindings() []ToolBinding {
 					"type": "object",
 					"required": ["namespace", "name"],
 					"properties": {
+						"cluster": {"type": "string", "description": "Optional TargetCluster name to inspect. Omit or use 'local' for the local cluster."},
 						"namespace": {"type": "string"},
 						"name": {"type": "string"},
 						"container": {"type": "string"},
@@ -224,6 +272,7 @@ func (t *Toolkit) Bindings() []ToolBinding {
 				Parameters: json.RawMessage(`{
 					"type": "object",
 					"properties": {
+						"cluster": {"type": "string", "description": "Optional TargetCluster name to inspect. Omit or use 'local' for the local cluster."},
 						"namespace": {"type": "string"},
 						"involvedObjectName": {"type": "string"},
 						"involvedObjectKind": {"type": "string"},
@@ -242,9 +291,15 @@ func (t *Toolkit) Bindings() []ToolBinding {
 	}
 }
 
-// CheckScope verifies that (apiGroup, resource, namespace, verb) is allowed by
-// configured scopes and unconditionally blocks Secrets.
+// CheckScope verifies that (apiGroup, resource, namespace, verb) is allowed on
+// the local cluster by configured scopes and unconditionally blocks Secrets.
 func (t *Toolkit) CheckScope(apiGroup, resource, namespace string, verb ReadVerb) error {
+	return t.CheckClusterScope("", apiGroup, resource, namespace, verb)
+}
+
+// CheckClusterScope verifies that (cluster, apiGroup, resource, namespace, verb)
+// is allowed by configured scopes and unconditionally blocks Secrets on all clusters.
+func (t *Toolkit) CheckClusterScope(cluster, apiGroup, resource, namespace string, verb ReadVerb) error {
 	normResource := strings.ToLower(strings.TrimSpace(resource))
 	if normResource == "" {
 		return fmt.Errorf("%w: resource is required", ErrScopeDenied)
@@ -256,10 +311,14 @@ func (t *Toolkit) CheckScope(apiGroup, resource, namespace string, verb ReadVerb
 		return fmt.Errorf("%w: verb %q is not read-only", ErrScopeDenied, verb)
 	}
 
+	normCluster := normalizeClusterName(cluster)
 	normGroup := strings.ToLower(strings.TrimSpace(apiGroup))
 	normNS := strings.TrimSpace(namespace)
 
 	for _, scope := range t.scopes {
+		if normalizeClusterName(scope.Cluster) != normCluster {
+			continue
+		}
 		if !matchesAPIGroup(scope.APIGroups, normGroup) {
 			continue
 		}
@@ -274,11 +333,42 @@ func (t *Toolkit) CheckScope(apiGroup, resource, namespace string, verb ReadVerb
 		}
 		return nil
 	}
+	if normCluster != "" {
+		return fmt.Errorf("%w: cluster=%q group=%q resource=%q namespace=%q verb=%q", ErrScopeDenied, normCluster, normGroup, normResource, normNS, verb)
+	}
 	return fmt.Errorf("%w: group=%q resource=%q namespace=%q verb=%q", ErrScopeDenied, normGroup, normResource, normNS, verb)
+}
+
+func (t *Toolkit) resolveCluster(cluster, namespace string) (string, string, dynamic.Interface, kubernetes.Interface, LogFetcher, error) {
+	normCluster := normalizeClusterName(cluster)
+	effNS := strings.TrimSpace(namespace)
+	if normCluster == "" {
+		return "", effNS, t.dynamicClient, t.clientset, t.logFetcher, nil
+	}
+	cc, ok := t.clusterClients[normCluster]
+	if !ok {
+		return "", "", nil, nil, nil, fmt.Errorf("%w: %q", ErrUnknownCluster, normCluster)
+	}
+	if effNS == "" && cc.DefaultNamespace != "" {
+		effNS = cc.DefaultNamespace
+	}
+	if len(cc.AllowedNamespaces) > 0 && !matchesNamespace(cc.AllowedNamespaces, effNS) {
+		return "", "", nil, nil, nil, fmt.Errorf("%w: cluster=%q namespace=%q is outside allowedNamespaces", ErrScopeDenied, normCluster, effNS)
+	}
+	return normCluster, effNS, cc.DynamicClient, cc.Clientset, cc.LogFetcher, nil
+}
+
+func normalizeClusterName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "local") {
+		return ""
+	}
+	return trimmed
 }
 
 // GetArgs configures a k8s_get invocation.
 type GetArgs struct {
+	Cluster   string `json:"cluster,omitempty"`
 	APIGroup  string `json:"apiGroup"`
 	Version   string `json:"version"`
 	Resource  string `json:"resource"`
@@ -291,10 +381,17 @@ func (t *Toolkit) Get(ctx context.Context, args GetArgs) (string, error) {
 	if strings.TrimSpace(args.Name) == "" {
 		return "", errors.New("k8s_get: name is required")
 	}
-	if err := t.CheckScope(args.APIGroup, args.Resource, args.Namespace, ReadVerbGet); err != nil {
+	if isSecretResource(strings.ToLower(strings.TrimSpace(args.Resource))) {
+		return "", ErrSecretAccessDenied
+	}
+	cluster, ns, dynClient, _, _, err := t.resolveCluster(args.Cluster, args.Namespace)
+	if err != nil {
 		return "", err
 	}
-	if t.dynamicClient == nil {
+	if err := t.CheckClusterScope(cluster, args.APIGroup, args.Resource, ns, ReadVerbGet); err != nil {
+		return "", err
+	}
+	if dynClient == nil {
 		return "", errors.New("k8s_get: dynamic kubernetes client is not configured")
 	}
 
@@ -309,10 +406,10 @@ func (t *Toolkit) Get(ctx context.Context, args GetArgs) (string, error) {
 		Resource: strings.ToLower(strings.TrimSpace(args.Resource)),
 	}
 	var obj *unstructured.Unstructured
-	if args.Namespace != "" {
-		obj, err = t.dynamicClient.Resource(gvr).Namespace(args.Namespace).Get(ctx, args.Name, metav1.GetOptions{})
+	if ns != "" {
+		obj, err = dynClient.Resource(gvr).Namespace(ns).Get(ctx, args.Name, metav1.GetOptions{})
 	} else {
-		obj, err = t.dynamicClient.Resource(gvr).Get(ctx, args.Name, metav1.GetOptions{})
+		obj, err = dynClient.Resource(gvr).Get(ctx, args.Name, metav1.GetOptions{})
 	}
 	if err != nil {
 		return "", fmt.Errorf("k8s_get %s/%s: %w", args.Resource, args.Name, err)
@@ -328,6 +425,7 @@ func (t *Toolkit) Get(ctx context.Context, args GetArgs) (string, error) {
 
 // ListArgs configures a k8s_list invocation.
 type ListArgs struct {
+	Cluster       string `json:"cluster,omitempty"`
 	APIGroup      string `json:"apiGroup"`
 	Version       string `json:"version"`
 	Resource      string `json:"resource"`
@@ -340,10 +438,17 @@ type ListArgs struct {
 
 // List enumerates Kubernetes objects subject to policy scope and secret blocking.
 func (t *Toolkit) List(ctx context.Context, args ListArgs) (string, error) {
-	if err := t.CheckScope(args.APIGroup, args.Resource, args.Namespace, ReadVerbList); err != nil {
+	if isSecretResource(strings.ToLower(strings.TrimSpace(args.Resource))) {
+		return "", ErrSecretAccessDenied
+	}
+	cluster, ns, dynClient, _, _, err := t.resolveCluster(args.Cluster, args.Namespace)
+	if err != nil {
 		return "", err
 	}
-	if t.dynamicClient == nil {
+	if err := t.CheckClusterScope(cluster, args.APIGroup, args.Resource, ns, ReadVerbList); err != nil {
+		return "", err
+	}
+	if dynClient == nil {
 		return "", errors.New("k8s_list: dynamic kubernetes client is not configured")
 	}
 
@@ -371,10 +476,10 @@ func (t *Toolkit) List(ctx context.Context, args ListArgs) (string, error) {
 		Continue:      strings.TrimSpace(args.Continue),
 	}
 	var list *unstructured.UnstructuredList
-	if args.Namespace != "" {
-		list, err = t.dynamicClient.Resource(gvr).Namespace(args.Namespace).List(ctx, opts)
+	if ns != "" {
+		list, err = dynClient.Resource(gvr).Namespace(ns).List(ctx, opts)
 	} else {
-		list, err = t.dynamicClient.Resource(gvr).List(ctx, opts)
+		list, err = dynClient.Resource(gvr).List(ctx, opts)
 	}
 	if err != nil {
 		return "", fmt.Errorf("k8s_list %s: %w", args.Resource, err)
@@ -543,6 +648,7 @@ func truncateSummary(s string, maxLen int) string {
 
 // PodLogsArgs configures a k8s_pod_logs invocation.
 type PodLogsArgs struct {
+	Cluster      string `json:"cluster,omitempty"`
 	Namespace    string `json:"namespace"`
 	Name         string `json:"name"`
 	Container    string `json:"container"`
@@ -553,13 +659,20 @@ type PodLogsArgs struct {
 
 // PodLogs fetches read-only pod container logs subject to policy scope.
 func (t *Toolkit) PodLogs(ctx context.Context, args PodLogsArgs) (string, error) {
-	if strings.TrimSpace(args.Namespace) == "" || strings.TrimSpace(args.Name) == "" {
+	if strings.TrimSpace(args.Name) == "" {
 		return "", errors.New("k8s_pod_logs: namespace and name are required")
 	}
-	if err := t.CheckScope("", "pods/log", args.Namespace, ReadVerbGet); err != nil {
+	cluster, ns, _, _, logFetcher, err := t.resolveCluster(args.Cluster, args.Namespace)
+	if err != nil {
 		return "", err
 	}
-	if t.logFetcher == nil {
+	if ns == "" {
+		return "", errors.New("k8s_pod_logs: namespace and name are required")
+	}
+	if err := t.CheckClusterScope(cluster, "", "pods/log", ns, ReadVerbGet); err != nil {
+		return "", err
+	}
+	if logFetcher == nil {
 		return "", errors.New("k8s_pod_logs: log fetcher is not configured")
 	}
 
@@ -579,11 +692,12 @@ func (t *Toolkit) PodLogs(ctx context.Context, args PodLogsArgs) (string, error)
 		s := args.SinceSeconds
 		opts.SinceSeconds = &s
 	}
-	return t.logFetcher.GetPodLogs(ctx, args.Namespace, args.Name, opts)
+	return logFetcher.GetPodLogs(ctx, ns, args.Name, opts)
 }
 
 // EventsArgs configures a k8s_events invocation.
 type EventsArgs struct {
+	Cluster            string `json:"cluster,omitempty"`
 	Namespace          string `json:"namespace"`
 	InvolvedObjectName string `json:"involvedObjectName"`
 	InvolvedObjectKind string `json:"involvedObjectKind"`
@@ -605,10 +719,14 @@ type eventSummary struct {
 
 // Events lists Kubernetes Events subject to policy scope.
 func (t *Toolkit) Events(ctx context.Context, args EventsArgs) (string, error) {
-	if err := t.CheckScope("", "events", args.Namespace, ReadVerbList); err != nil {
+	cluster, ns, _, cs, _, err := t.resolveCluster(args.Cluster, args.Namespace)
+	if err != nil {
 		return "", err
 	}
-	if t.clientset == nil {
+	if err := t.CheckClusterScope(cluster, "", "events", ns, ReadVerbList); err != nil {
+		return "", err
+	}
+	if cs == nil {
 		return "", errors.New("k8s_events: kubernetes clientset is not configured")
 	}
 
@@ -620,7 +738,7 @@ func (t *Toolkit) Events(ctx context.Context, args EventsArgs) (string, error) {
 		limit = maxListLimit
 	}
 
-	evList, err := t.clientset.CoreV1().Events(args.Namespace).List(ctx, metav1.ListOptions{})
+	evList, err := cs.CoreV1().Events(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return "", fmt.Errorf("k8s_events: list events: %w", err)
 	}

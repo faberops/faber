@@ -40,6 +40,9 @@ const (
 	// AuthModeK8s validates Bearer tokens via Kubernetes TokenReview and authorizes
 	// mutations via SubjectAccessReview.
 	AuthModeK8s AuthMode = "k8s"
+	// AuthModeTrustedProxy extracts verified caller identity from reverse-proxy headers
+	// when AuthMode is none and --trusted-proxy-user-header is configured.
+	AuthModeTrustedProxy AuthMode = "trusted-proxy"
 )
 
 const (
@@ -52,18 +55,20 @@ const (
 
 // AuthConfig configures optional native AuthN and RBAC middleware on ui.Server.
 type AuthConfig struct {
-	Mode               AuthMode
-	OIDCIssuerURL      string
-	OIDCAudience       string
-	OIDCJWKSURL        string
-	OIDCUsernameClaim  string
-	OIDCAllowedGroups  []string
-	OIDCMutationGroups []string
-	K8sAuthenticator   K8sAuthenticator
-	HTTPClient         *http.Client
-	Now                func() time.Time
-	JWKSRefreshMinWait time.Duration
-	Logger             *slog.Logger
+	Mode                     AuthMode
+	OIDCIssuerURL            string
+	OIDCAudience             string
+	OIDCJWKSURL              string
+	OIDCUsernameClaim        string
+	OIDCAllowedGroups        []string
+	OIDCMutationGroups       []string
+	TrustedProxyUserHeader   string
+	TrustedProxyGroupsHeader string
+	K8sAuthenticator         K8sAuthenticator
+	HTTPClient               *http.Client
+	Now                      func() time.Time
+	JWKSRefreshMinWait       time.Duration
+	Logger                   *slog.Logger
 }
 
 // Principal describes a verified caller authenticated by the HTTP middleware.
@@ -81,6 +86,8 @@ const HeaderFaberOrigin = "X-Faber-Origin"
 type WhoAmIResponse struct {
 	AuthMode         AuthMode `json:"authMode"`
 	Authenticated    bool     `json:"authenticated"`
+	TrustedProxy     bool     `json:"trustedProxy"`
+	FleetRole        string   `json:"fleetRole"`
 	Subject          string   `json:"subject,omitempty"`
 	Groups           []string `json:"groups,omitempty"`
 	WatchNamespaces  []string `json:"watchNamespaces"`
@@ -748,12 +755,14 @@ func validateAuthHTTPURL(raw string) error {
 }
 
 type authController struct {
-	mode               AuthMode
-	oidc               *oidcVerifier
-	oidcAllowedGroups  map[string]struct{}
-	oidcMutationGroups map[string]struct{}
-	k8s                K8sAuthenticator
-	logger             *slog.Logger
+	mode                     AuthMode
+	oidc                     *oidcVerifier
+	oidcAllowedGroups        map[string]struct{}
+	oidcMutationGroups       map[string]struct{}
+	trustedProxyUserHeader   string
+	trustedProxyGroupsHeader string
+	k8s                      K8sAuthenticator
+	logger                   *slog.Logger
 }
 
 func newAuthController(cfg AuthConfig) (*authController, error) {
@@ -765,11 +774,21 @@ func newAuthController(cfg AuthConfig) (*authController, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	userHeader := strings.TrimSpace(cfg.TrustedProxyUserHeader)
+	if userHeader != "" {
+		userHeader = http.CanonicalHeaderKey(userHeader)
+	}
+	groupsHeader := strings.TrimSpace(cfg.TrustedProxyGroupsHeader)
+	if groupsHeader != "" {
+		groupsHeader = http.CanonicalHeaderKey(groupsHeader)
+	}
 	ac := &authController{
-		mode:               mode,
-		oidcAllowedGroups:  normalizeGroupSet(cfg.OIDCAllowedGroups),
-		oidcMutationGroups: normalizeGroupSet(cfg.OIDCMutationGroups),
-		logger:             logger,
+		mode:                     mode,
+		oidcAllowedGroups:        normalizeGroupSet(cfg.OIDCAllowedGroups),
+		oidcMutationGroups:       normalizeGroupSet(cfg.OIDCMutationGroups),
+		trustedProxyUserHeader:   userHeader,
+		trustedProxyGroupsHeader: groupsHeader,
+		logger:                   logger,
 	}
 	switch mode {
 	case AuthModeNone:
@@ -790,6 +809,44 @@ func newAuthController(cfg AuthConfig) (*authController, error) {
 	default:
 		return nil, fmt.Errorf("unsupported auth mode %q", mode)
 	}
+}
+
+func (a *authController) hasTrustedProxy() bool {
+	return a != nil && a.mode == AuthModeNone && a.trustedProxyUserHeader != ""
+}
+
+func (a *authController) enforcesVerifiedIdentity() bool {
+	return a != nil && (a.mode != AuthModeNone || a.trustedProxyUserHeader != "")
+}
+
+func (a *authController) extractTrustedProxyPrincipal(r *http.Request) (Principal, bool) {
+	if !a.hasTrustedProxy() || r == nil {
+		return Principal{}, false
+	}
+	subject := strings.TrimSpace(r.Header.Get(a.trustedProxyUserHeader))
+	if subject == "" {
+		return Principal{}, false
+	}
+	var groups []string
+	if a.trustedProxyGroupsHeader != "" {
+		for _, hdrVal := range r.Header.Values(a.trustedProxyGroupsHeader) {
+			for _, part := range strings.Split(hdrVal, ",") {
+				if g := strings.TrimSpace(part); g != "" {
+					groups = append(groups, g)
+				}
+			}
+		}
+	}
+	email := ""
+	if strings.Contains(subject, "@") {
+		email = subject
+	}
+	return Principal{
+		Subject:  subject,
+		Email:    email,
+		Groups:   groups,
+		AuthMode: AuthModeTrustedProxy,
+	}, true
 }
 
 func normalizeGroupSet(groups []string) map[string]struct{} {
@@ -817,8 +874,24 @@ func hasMatchingGroup(userGroups []string, allowed map[string]struct{}) bool {
 }
 
 func (a *authController) middleware(next http.Handler) http.Handler {
-	if a == nil || a.mode == AuthModeNone {
+	if a == nil {
 		return next
+	}
+	if a.mode == AuthModeNone {
+		if a.trustedProxyUserHeader == "" {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if principal, ok := a.extractTrustedProxyPrincipal(r); ok {
+				next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), principal)))
+				return
+			}
+			if !isUnauthenticatedRequest(r) && isMutatingHTTPMethod(r.Method) {
+				a.writeAuthError(w, http.StatusUnauthorized, "missing trusted proxy user header")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isUnauthenticatedRequest(r) {
@@ -916,7 +989,16 @@ func (a *authController) authorizeRead(ctx context.Context, verb, resource, name
 // optional OIDCMutationGroups/OIDCAllowedGroups RBAC in oidc mode for mutations.
 // Returns (statusCode, errMsg) where statusCode == 0 means authorized.
 func (a *authController) authorizeMutation(ctx context.Context, verb, namespace, resourceName string) (int, string) {
-	if a == nil || a.mode == AuthModeNone {
+	if a == nil {
+		return 0, ""
+	}
+	if a.mode == AuthModeNone {
+		if a.trustedProxyUserHeader != "" {
+			principal, ok := PrincipalFromContext(ctx)
+			if !ok || strings.TrimSpace(principal.Subject) == "" {
+				return http.StatusUnauthorized, "missing trusted proxy user header"
+			}
+		}
 		return 0, ""
 	}
 	principal, ok := PrincipalFromContext(ctx)
@@ -1000,6 +1082,10 @@ func isUnauthenticatedRequest(r *http.Request) bool {
 	}
 	// Webhooks carry their own per-policy HMAC/Bearer authentication.
 	if strings.HasPrefix(p, "/webhooks/") {
+		return true
+	}
+	// Federated Fleet spoke endpoints authenticate exclusively via spoke Bearer tokens.
+	if p == "/api/v1/fleet/ingest" || (strings.HasPrefix(p, "/api/v1/fleet/commands/") && strings.HasSuffix(p, "/ack")) {
 		return true
 	}
 	// Protected API / MCP / OpenAPI prefixes always require auth.

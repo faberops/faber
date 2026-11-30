@@ -128,6 +128,45 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
+		Name:        "clusters",
+		Description: "Inspect TargetCluster resources configured for multi-cluster inspection.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"clusters", "list"},
+				Synopsis:    "faberctl clusters list [flags]",
+				Description: "List TargetCluster resources with connectivity status and Kubernetes version.",
+			},
+		},
+	},
+	{
+		Name:        "fleet",
+		Description: "Inspect federated spoke clusters and queue remote approval or rejection commands on a Hub.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"fleet", "clusters"},
+				Synopsis:    "faberctl fleet clusters [flags]",
+				Description: "List federated spoke clusters registered with the Fleet Hub.",
+			},
+			{
+				Path:        []string{"fleet", "runs"},
+				Synopsis:    "faberctl fleet runs [flags]",
+				Description: "List aggregated remediation runs across federated spoke clusters.",
+			},
+			{
+				Path:        []string{"fleet", "approve"},
+				Synopsis:    "faberctl fleet approve <cluster-id> <run-id> [flags]",
+				Description: "Queue a remote approval command for a WaitingApproval run on a spoke cluster.",
+			},
+			{
+				Path:        []string{"fleet", "reject"},
+				Synopsis:    "faberctl fleet reject <cluster-id> <run-id> [flags]",
+				Description: "Queue a remote rejection command for a WaitingApproval run on a spoke cluster.",
+			},
+		},
+	},
+	{
 		Name:        "audit",
 		Description: "Export immutable governance audit events.",
 		HasSubcmds:  true,

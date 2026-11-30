@@ -543,6 +543,75 @@ type LearningProposeResponse struct {
 	UpdatedAt     time.Time `json:"updatedAt,omitempty"`
 }
 
+// ClusterView represents one TargetCluster entry returned by GET /api/v1/clusters.
+type ClusterView struct {
+	Name              string            `json:"name"`
+	Namespace         string            `json:"namespace"`
+	Mode              string            `json:"mode"`
+	Endpoint          string            `json:"endpoint,omitempty"`
+	ReadOnly          bool              `json:"readOnly"`
+	DefaultNamespace  string            `json:"defaultNamespace,omitempty"`
+	AllowedNamespaces []string          `json:"allowedNamespaces,omitempty"`
+	Ready             bool              `json:"ready"`
+	KubernetesVersion string            `json:"kubernetesVersion,omitempty"`
+	LastCheckedAt     *time.Time        `json:"lastCheckedAt,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
+}
+
+// FleetCluster represents one federated spoke cluster returned by GET /api/v1/fleet/clusters.
+type FleetCluster struct {
+	ClusterID       string    `json:"clusterId"`
+	DisplayName     string    `json:"displayName,omitempty"`
+	Region          string    `json:"region,omitempty"`
+	Version         string    `json:"version,omitempty"`
+	Status          string    `json:"status"`
+	SummaryJSON     string    `json:"summaryJson,omitempty"`
+	LastHeartbeatAt time.Time `json:"lastHeartbeatAt"`
+}
+
+// FleetRunSummary represents one aggregated spoke run returned by GET /api/v1/fleet/runs.
+type FleetRunSummary struct {
+	ClusterID     string    `json:"clusterId"`
+	RunID         string    `json:"runId"`
+	Namespace     string    `json:"namespace"`
+	PolicyName    string    `json:"policyName"`
+	Phase         string    `json:"phase"`
+	Tier          int       `json:"tier"`
+	CostUSD       float64   `json:"costUsd"`
+	PRURL         string    `json:"prUrl,omitempty"`
+	ApprovalState string    `json:"approvalState,omitempty"`
+	StartedAt     time.Time `json:"startedAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+// FleetRunsFilter configures query parameters for GET /api/v1/fleet/runs.
+type FleetRunsFilter struct {
+	Cluster   string
+	Status    string
+	Policy    string
+	Namespace string
+	Limit     int
+}
+
+// FleetDecisionRequest is sent to POST /api/v1/fleet/clusters/{clusterId}/runs/{runId}/approve or /reject.
+type FleetDecisionRequest struct {
+	Reason  string `json:"reason,omitempty"`
+	Comment string `json:"comment,omitempty"`
+}
+
+// FleetCommand represents a queued Hub-to-Spoke control command.
+type FleetCommand struct {
+	ID        string    `json:"id"`
+	ClusterID string    `json:"clusterId"`
+	RunID     string    `json:"runId,omitempty"`
+	Action    string    `json:"action"`
+	Actor     string    `json:"actor"`
+	Reason    string    `json:"reason,omitempty"`
+	Comment   string    `json:"comment,omitempty"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
 // APIError represents an HTTP error response returned by the faber API.
 type APIError struct {
 	StatusCode int

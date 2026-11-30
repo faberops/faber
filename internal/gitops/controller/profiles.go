@@ -239,20 +239,22 @@ func resolvePolicyActionProfiles(
 // expansion, ModelProfile, ToolProfile, NotificationProfile, ActionProfile,
 // GitOpsRepository defaults and built-in Tier 0/Tier 1 defaults.
 type EffectivePolicyConfig struct {
-	Policy         *faberv1alpha1.MaintenancePolicy
-	Template       *faberv1alpha1.PolicyTemplate
-	Model          faberv1alpha1.ResolvedModel
-	ModelProfile   *faberv1alpha1.ModelProfile
-	Limits         faberv1alpha1.RunLimits
-	Tools          faberv1alpha1.ResolvedTools
-	ToolProfiles   []*faberv1alpha1.ToolProfile
-	Sandbox        faberv1alpha1.ResolvedSandbox
-	Correlation    faberv1alpha1.ResolvedCorrelation
-	Notifications  faberv1alpha1.ResolvedNotifications
-	ActionProfile  faberv1alpha1.ResolvedActionProfile
-	ActionProfiles []*faberv1alpha1.ActionProfile
-	OutputSchema   []byte
-	Routes         []faberv1alpha1.RouteRule
+	Policy            *faberv1alpha1.MaintenancePolicy
+	Template          *faberv1alpha1.PolicyTemplate
+	Model             faberv1alpha1.ResolvedModel
+	ModelProfile      *faberv1alpha1.ModelProfile
+	Limits            faberv1alpha1.RunLimits
+	Tools             faberv1alpha1.ResolvedTools
+	ToolProfiles      []*faberv1alpha1.ToolProfile
+	TargetClusterRefs []faberv1alpha1.ObjectRef
+	Sandbox           faberv1alpha1.ResolvedSandbox
+	Correlation       faberv1alpha1.ResolvedCorrelation
+	Notifications     faberv1alpha1.ResolvedNotifications
+	ActionProfile     faberv1alpha1.ResolvedActionProfile
+	ActionProfiles    []*faberv1alpha1.ActionProfile
+	OwnerACL          faberv1alpha1.ResolvedOwnerACL
+	OutputSchema      []byte
+	Routes            []faberv1alpha1.RouteRule
 }
 
 // ResolveEffectivePolicyConfig resolves PolicyTemplate and preset expansion,
@@ -344,24 +346,101 @@ func ResolveEffectivePolicyConfig(
 		return nil, err
 	}
 
+	targetClusterRefs := faberv1alpha1.EffectiveTargetClusters(policy, toolProfiles)
+	ownerACL := ResolveEffectiveOwnerACL(policy, expandedTmpl, actionProfiles)
+
 	outputSchema, routes := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(policy)
 
 	return &EffectivePolicyConfig{
-		Policy:         policy,
-		Template:       expandedTmpl,
-		Model:          resolvedModel,
-		ModelProfile:   modelProfile,
-		Limits:         resolvedLimits,
-		Tools:          resolvedTools,
-		ToolProfiles:   toolProfiles,
-		Sandbox:        resolvedSandbox,
-		Correlation:    resolvedCorrelation,
-		Notifications:  resolvedNotifications,
-		ActionProfile:  resolvedAction,
-		ActionProfiles: actionProfiles,
-		OutputSchema:   outputSchema,
-		Routes:         routes,
+		Policy:            policy,
+		Template:          expandedTmpl,
+		Model:             resolvedModel,
+		ModelProfile:      modelProfile,
+		Limits:            resolvedLimits,
+		Tools:             resolvedTools,
+		ToolProfiles:      toolProfiles,
+		TargetClusterRefs: targetClusterRefs,
+		Sandbox:           resolvedSandbox,
+		Correlation:       resolvedCorrelation,
+		Notifications:     resolvedNotifications,
+		ActionProfile:     resolvedAction,
+		ActionProfiles:    actionProfiles,
+		OwnerACL:          ownerACL,
+		OutputSchema:      outputSchema,
+		Routes:            routes,
 	}, nil
+}
+
+// ResolveEffectiveOwnerACL resolves the merged ownership-scoped ACL across
+// PolicyTemplate, MaintenancePolicy, and ordered ActionProfiles.
+func ResolveEffectiveOwnerACL(
+	policy *faberv1alpha1.MaintenancePolicy,
+	tmpl *faberv1alpha1.PolicyTemplate,
+	actionProfiles []*faberv1alpha1.ActionProfile,
+) faberv1alpha1.ResolvedOwnerACL {
+	var withApprovers []*faberv1alpha1.ActionProfile
+	for _, ap := range actionProfiles {
+		if ap != nil && ap.Spec.Approvers != nil {
+			withApprovers = append(withApprovers, ap)
+		}
+	}
+	if len(withApprovers) == 0 {
+		return faberv1alpha1.ResolveOwnerACL(policy, tmpl, nil)
+	}
+	if len(withApprovers) == 1 {
+		return faberv1alpha1.ResolveOwnerACL(policy, tmpl, withApprovers[0])
+	}
+	// Fold multiple ActionProfiles with Approvers monotonically: explicit approvers
+	// narrow subjects in order, RequireDistinctApprover is OR'd, MinApprovals is max.
+	merged := faberv1alpha1.ResolveOwnerACL(policy, tmpl, withApprovers[0])
+	for _, ap := range withApprovers[1:] {
+		step := faberv1alpha1.ResolveOwnerACL(policy, tmpl, ap)
+		if len(ap.Spec.Approvers.Users) > 0 || len(ap.Spec.Approvers.Groups) > 0 {
+			merged.Users = step.Users
+			merged.Groups = step.Groups
+		}
+		if step.RequireDistinctApprover {
+			merged.RequireDistinctApprover = true
+		}
+		if step.MinApprovals > merged.MinApprovals {
+			merged.MinApprovals = step.MinApprovals
+		}
+		if step.Configured {
+			merged.Configured = true
+		}
+	}
+	return merged
+}
+
+func collectTargetClusterRefs(policyNS string, refs []faberv1alpha1.ObjectRef, scopes []faberv1alpha1.K8sToolScope) []faberv1alpha1.ObjectRef {
+	seenNames := make(map[string]struct{}, len(refs))
+	out := make([]faberv1alpha1.ObjectRef, 0, len(refs))
+	for _, ref := range refs {
+		name := strings.TrimSpace(ref.Name)
+		if name == "" {
+			continue
+		}
+		seenNames[name] = struct{}{}
+		out = append(out, faberv1alpha1.ObjectRef{
+			Name:      name,
+			Namespace: strings.TrimSpace(ref.Namespace),
+		})
+	}
+	for _, sc := range scopes {
+		cluster := strings.TrimSpace(sc.Cluster)
+		if cluster == "" || strings.EqualFold(cluster, "local") {
+			continue
+		}
+		if _, ok := seenNames[cluster]; ok {
+			continue
+		}
+		seenNames[cluster] = struct{}{}
+		out = append(out, faberv1alpha1.ObjectRef{
+			Name:      cluster,
+			Namespace: policyNS,
+		})
+	}
+	return out
 }
 
 func loadNotificationProfiles(
@@ -757,6 +836,15 @@ func (r *ToolProfileReconciler) validateToolProfile(ctx context.Context, profile
 		if refNS := strings.TrimSpace(profile.Spec.Sandbox.TemplateRef.Namespace); refNS != "" && refNS != profile.Namespace {
 			return &crossNamespaceRefError{
 				msg: fmt.Sprintf("cross-namespace sandbox.templateRef namespace %q denied for namespace %q", refNS, profile.Namespace),
+			}
+		}
+	}
+	if !r.AllowCrossNamespaceRefs {
+		for _, ref := range profile.Spec.TargetClusterRefs {
+			if refNS := strings.TrimSpace(ref.Namespace); refNS != "" && refNS != profile.Namespace {
+				return &crossNamespaceRefError{
+					msg: fmt.Sprintf("cross-namespace targetClusterRefs %s/%s denied for namespace %q", refNS, ref.Name, profile.Namespace),
+				}
 			}
 		}
 	}

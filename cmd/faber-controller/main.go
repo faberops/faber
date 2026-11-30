@@ -31,8 +31,10 @@ import (
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	gitopscontext "github.com/faberops/faber/internal/gitops/context"
 	"github.com/faberops/faber/internal/gitops/controller"
+	"github.com/faberops/faber/internal/gitops/fleet"
 	"github.com/faberops/faber/internal/gitops/forge"
 	"github.com/faberops/faber/internal/gitops/learning"
+	"github.com/faberops/faber/internal/gitops/multicluster"
 	"github.com/faberops/faber/internal/gitops/notify"
 	"github.com/faberops/faber/internal/gitops/policy"
 	"github.com/faberops/faber/internal/gitops/trigger"
@@ -54,48 +56,59 @@ func init() {
 const defaultLeaderElectionID = "faber-controller.faberops.dev"
 
 type config struct {
-	healthProbeAddr         string
-	metricsAddr             string
-	apiAddr                 string
-	webhookBindAddr         string
-	uiEnabled               bool
-	uiReadOnly              bool
-	storeDriver             string
-	storePath               string
-	postgresDSN             string
-	logLevel                string
-	otelEndpoint            string
-	prSyncInterval          time.Duration
-	approvalSweepInterval   time.Duration
-	orphanSweepInterval     time.Duration
-	globalMaxCostUSD24h     float64
-	namespaceMaxCostUSD24h  float64
-	allowCrossNamespaceRefs bool
-	watchNamespaces         []string
-	auditLogPath            string
-	authMode                ui.AuthMode
-	oidcIssuerURL           string
-	oidcAudience            string
-	oidcJWKSURL             string
-	oidcUsernameClaim       string
-	oidcAllowedGroups       []string
-	oidcMutationGroups      []string
-	retentionDays           int
-	retentionInterval       time.Duration
-	leaderElect             bool
-	leaderElectionID        string
-	leaderElectionNamespace string
-	publicURL               string
-	notifyWebhookURL        string
-	notifyWebhookSecret     string
-	notifyMatrixHomeserver  string
-	notifyMatrixRoom        string
-	notifyMatrixAccessToken string
-	attribution             bool
-	attributionName         string
-	attributionEmail        string
-	learningEnabled         bool
-	learningInterval        time.Duration
+	healthProbeAddr          string
+	metricsAddr              string
+	apiAddr                  string
+	webhookBindAddr          string
+	uiEnabled                bool
+	uiReadOnly               bool
+	storeDriver              string
+	storePath                string
+	postgresDSN              string
+	logLevel                 string
+	otelEndpoint             string
+	prSyncInterval           time.Duration
+	approvalSweepInterval    time.Duration
+	orphanSweepInterval      time.Duration
+	globalMaxCostUSD24h      float64
+	namespaceMaxCostUSD24h   float64
+	allowCrossNamespaceRefs  bool
+	watchNamespaces          []string
+	auditLogPath             string
+	authMode                 ui.AuthMode
+	oidcIssuerURL            string
+	oidcAudience             string
+	oidcJWKSURL              string
+	oidcUsernameClaim        string
+	oidcAllowedGroups        []string
+	oidcMutationGroups       []string
+	trustedProxyUserHeader   string
+	trustedProxyGroupsHeader string
+	fleetRole                fleet.Role
+	fleetHubURL              string
+	fleetClusterID           string
+	fleetDisplayName         string
+	fleetRegion              string
+	fleetSyncInterval        time.Duration
+	fleetSpokeToken          string
+	fleetSharedTokens        []string
+	fleetClusterTokens       map[string]string
+	retentionDays            int
+	retentionInterval        time.Duration
+	leaderElect              bool
+	leaderElectionID         string
+	leaderElectionNamespace  string
+	publicURL                string
+	notifyWebhookURL         string
+	notifyWebhookSecret      string
+	notifyMatrixHomeserver   string
+	notifyMatrixRoom         string
+	notifyMatrixAccessToken  string
+	attribution              bool
+	attributionName          string
+	attributionEmail         string
+	learningEnabled          bool
+	learningInterval         time.Duration
 }
 
 func main() {
@@ -355,6 +368,29 @@ func run(args []string) error {
 		adminWebhookHandler = webhookHandler
 	}
 
+	var fleetHub *fleet.HubService
+	if cfg.fleetRole == fleet.RoleHub {
+		fleetHub, err = fleet.NewHubService(fleet.HubConfig{
+			Store:         st,
+			Tokens:        cfg.fleetSharedTokens,
+			ClusterTokens: cfg.fleetClusterTokens,
+			Metrics:       metrics,
+			Audit:         auditLogger,
+			Logger:        logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init fleet hub service: %w", err)
+		}
+	}
+
+	clusterPool, err := multicluster.NewPool(multicluster.PoolConfig{
+		Reader: mgr.GetClient(),
+		Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init multi-cluster client pool: %w", err)
+	}
+
 	apiSrv, err := ui.NewServer(ui.ServerConfig{
 		BindAddress: cfg.apiAddr,
 		Version:     version,
@@ -367,15 +403,17 @@ func run(args []string) error {
 		Metrics:     metrics,
 		Audit:       auditLogger,
 		Auth: ui.AuthConfig{
-			Mode:               cfg.authMode,
-			OIDCIssuerURL:      cfg.oidcIssuerURL,
-			OIDCAudience:       cfg.oidcAudience,
-			OIDCJWKSURL:        cfg.oidcJWKSURL,
-			OIDCUsernameClaim:  cfg.oidcUsernameClaim,
-			OIDCAllowedGroups:  cfg.oidcAllowedGroups,
-			OIDCMutationGroups: cfg.oidcMutationGroups,
-			K8sAuthenticator:   ui.NewClientsetK8sAuthenticator(clientset),
-			Logger:             logger,
+			Mode:                     cfg.authMode,
+			OIDCIssuerURL:            cfg.oidcIssuerURL,
+			OIDCAudience:             cfg.oidcAudience,
+			OIDCJWKSURL:              cfg.oidcJWKSURL,
+			OIDCUsernameClaim:        cfg.oidcUsernameClaim,
+			OIDCAllowedGroups:        cfg.oidcAllowedGroups,
+			OIDCMutationGroups:       cfg.oidcMutationGroups,
+			TrustedProxyUserHeader:   cfg.trustedProxyUserHeader,
+			TrustedProxyGroupsHeader: cfg.trustedProxyGroupsHeader,
+			K8sAuthenticator:         ui.NewClientsetK8sAuthenticator(clientset),
+			Logger:                   logger,
 		},
 		WatchNamespaces:  cfg.watchNamespaces,
 		WebhookHandler:   adminWebhookHandler,
@@ -384,10 +422,22 @@ func run(args []string) error {
 		UIReadOnly:       cfg.uiReadOnly,
 		LearningEnabled:  cfg.learningEnabled,
 		LearningProposer: learningSvc,
+		FleetRole:        cfg.fleetRole,
+		FleetHub:         fleetHub,
 		Logger:           logger,
 	})
 	if err != nil {
 		return fmt.Errorf("create API server: %w", err)
+	}
+
+	if err := (&controller.TargetClusterReconciler{
+		Client:          mgr.GetClient(),
+		Scheme:          mgr.GetScheme(),
+		Pool:            clusterPool,
+		WatchNamespaces: cfg.watchNamespaces,
+		Logger:          logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup TargetCluster controller: %w", err)
 	}
 
 	if err := (&controller.ModelProfileReconciler{
@@ -492,6 +542,7 @@ func run(args []string) error {
 		RESTMapper:              mgr.GetRESTMapper(),
 		DynamicClient:           dynClient,
 		Clientset:               clientset,
+		ClusterPool:             clusterPool,
 		Store:                   st,
 		Metrics:                 metrics,
 		Audit:                   auditLogger,
@@ -653,6 +704,28 @@ func run(args []string) error {
 			return fmt.Errorf("register dedicated webhook server: %w", err)
 		}
 	}
+	if cfg.fleetRole == fleet.RoleSpoke {
+		spokeSyncer, err := fleet.NewSpokeSyncer(fleet.SpokeSyncerConfig{
+			ClusterID:   cfg.fleetClusterID,
+			DisplayName: cfg.fleetDisplayName,
+			Region:      cfg.fleetRegion,
+			Version:     version,
+			HubURL:      cfg.fleetHubURL,
+			Token:       cfg.fleetSpokeToken,
+			Store:       st,
+			Executor:    apiSrv.FleetCommandExecutor(),
+			Interval:    cfg.fleetSyncInterval,
+			Metrics:     metrics,
+			Audit:       auditLogger,
+			Logger:      logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init fleet spoke syncer: %w", err)
+		}
+		if err := mgr.Add(spokeSyncer); err != nil {
+			return fmt.Errorf("register fleet spoke syncer: %w", err)
+		}
+	}
 
 	startAttrs := []any{
 		slog.String("version", version),
@@ -670,6 +743,8 @@ func run(args []string) error {
 		slog.Float64("namespace_max_cost_usd_24h", cfg.namespaceMaxCostUSD24h),
 		slog.Bool("allow_cross_namespace_refs", cfg.allowCrossNamespaceRefs),
 		slog.String("auth_mode", string(cfg.authMode)),
+		slog.Bool("trusted_proxy_enabled", cfg.trustedProxyUserHeader != ""),
+		slog.String("fleet_role", string(cfg.fleetRole)),
 		slog.String("audit_log_path", cfg.auditLogPath),
 		slog.Int("retention_days", cfg.retentionDays),
 		slog.Duration("retention_interval", cfg.retentionInterval),
@@ -720,10 +795,11 @@ func parseFlags(args []string) (config, error) {
 		rawOIDCAllowedGroups  string
 		rawOIDCMutationGroups string
 		rawWatchNamespace     string
+		rawFleetRole          string
 	)
 	fs.Float64Var(&cfg.globalMaxCostUSD24h, "global-max-cost-usd-24h", 0, "Rolling 24h global USD spend ceiling across all policies (0 disables cap).")
 	fs.Float64Var(&cfg.namespaceMaxCostUSD24h, "namespace-max-cost-usd-24h", 0, "Rolling 24h per-namespace USD spend ceiling (0 disables cap).")
-	fs.BoolVar(&cfg.allowCrossNamespaceRefs, "allow-cross-namespace-refs", false, "Allow MaintenancePolicy sandbox.templateRef to reference another namespace.")
+	fs.BoolVar(&cfg.allowCrossNamespaceRefs, "allow-cross-namespace-refs", false, "Allow MaintenancePolicy sandbox.templateRef and targetClusterRefs to reference another namespace.")
 	fs.StringVar(&rawWatchNamespace, "watch-namespace", os.Getenv("FABER_WATCH_NAMESPACE"), "Optional namespace or comma-separated list of namespaces to watch (empty watches all namespaces).")
 	fs.StringVar(&cfg.auditLogPath, "audit-log-path", os.Getenv("FABER_AUDIT_LOG_PATH"), "Immutable JSONL audit log sink: empty for memory ring only, stdout, or file path.")
 	fs.StringVar(&rawAuthMode, "auth-mode", envOrDefault("FABER_AUTH_MODE", string(ui.AuthModeNone)), "HTTP API authentication mode (none, oidc, or k8s).")
@@ -733,6 +809,14 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.oidcUsernameClaim, "oidc-username-claim", envOrDefault("FABER_OIDC_USERNAME_CLAIM", "email"), "JWT claim used for principal subject when --auth-mode=oidc (falls back to sub).")
 	fs.StringVar(&rawOIDCAllowedGroups, "oidc-allowed-groups", os.Getenv("FABER_OIDC_ALLOWED_GROUPS"), "Optional comma-separated OIDC groups allowed to access read and API endpoints when --auth-mode=oidc.")
 	fs.StringVar(&rawOIDCMutationGroups, "oidc-mutation-groups", os.Getenv("FABER_OIDC_MUTATION_GROUPS"), "Optional comma-separated OIDC groups allowed to invoke mutations (trigger, cancel, approve, reject) when --auth-mode=oidc.")
+	fs.StringVar(&cfg.trustedProxyUserHeader, "trusted-proxy-user-header", os.Getenv("FABER_TRUSTED_PROXY_USER_HEADER"), "Optional reverse-proxy header carrying verified username when --auth-mode=none (for example X-Remote-User or X-Auth-Request-Email).")
+	fs.StringVar(&cfg.trustedProxyGroupsHeader, "trusted-proxy-groups-header", os.Getenv("FABER_TRUSTED_PROXY_GROUPS_HEADER"), "Optional reverse-proxy header carrying comma-separated verified groups when --trusted-proxy-user-header is set.")
+	fs.StringVar(&rawFleetRole, "fleet-role", envOrDefault("FABER_FLEET_ROLE", string(fleet.RoleStandalone)), "Federated fleet topology role (standalone, hub, or spoke).")
+	fs.StringVar(&cfg.fleetHubURL, "fleet-hub-url", os.Getenv("FABER_FLEET_HUB_URL"), "Remote Fleet Hub base URL when --fleet-role=spoke.")
+	fs.StringVar(&cfg.fleetClusterID, "fleet-cluster-id", os.Getenv("FABER_FLEET_CLUSTER_ID"), "Unique spoke cluster identifier when --fleet-role=spoke.")
+	fs.StringVar(&cfg.fleetDisplayName, "fleet-display-name", os.Getenv("FABER_FLEET_DISPLAY_NAME"), "Optional human-friendly display name for this spoke cluster.")
+	fs.StringVar(&cfg.fleetRegion, "fleet-region", os.Getenv("FABER_FLEET_REGION"), "Optional region label for this spoke cluster.")
+	fs.DurationVar(&cfg.fleetSyncInterval, "fleet-sync-interval", 30*time.Second, "Spoke-to-Hub outbound sync interval when --fleet-role=spoke.")
 	fs.IntVar(&cfg.retentionDays, "retention-days", controller.DefaultRetentionDays, "Retention period in days for terminal run data (0 disables pruning).")
 	fs.DurationVar(&cfg.retentionInterval, "retention-interval", controller.DefaultRetentionInterval, "Interval for running background store retention pruning and compaction.")
 	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager (defaults to false for sqlite, true for postgres).")
@@ -781,7 +865,45 @@ func parseFlags(args []string) (config, error) {
 	}
 	cfg.oidcAllowedGroups = splitCSVFlag(rawOIDCAllowedGroups)
 	cfg.oidcMutationGroups = splitCSVFlag(rawOIDCMutationGroups)
+	cfg.trustedProxyUserHeader = strings.TrimSpace(cfg.trustedProxyUserHeader)
+	cfg.trustedProxyGroupsHeader = strings.TrimSpace(cfg.trustedProxyGroupsHeader)
 	cfg.watchNamespaces = parseWatchNamespaces(rawWatchNamespace)
+	fleetRole, err := fleet.ParseRole(rawFleetRole)
+	if err != nil {
+		return config{}, fmt.Errorf("--fleet-role: %w", err)
+	}
+	cfg.fleetRole = fleetRole
+	cfg.fleetHubURL = strings.TrimRight(strings.TrimSpace(cfg.fleetHubURL), "/")
+	cfg.fleetClusterID = strings.TrimSpace(cfg.fleetClusterID)
+	cfg.fleetDisplayName = strings.TrimSpace(cfg.fleetDisplayName)
+	cfg.fleetRegion = strings.TrimSpace(cfg.fleetRegion)
+	if cfg.fleetSyncInterval < 0 {
+		return config{}, fmt.Errorf("--fleet-sync-interval must be non-negative")
+	}
+	rawFleetToken := strings.TrimSpace(os.Getenv("FABER_FLEET_TOKEN"))
+	switch cfg.fleetRole {
+	case fleet.RoleHub:
+		shared, perCluster := parseFleetHubTokens(rawFleetToken)
+		if len(shared) == 0 && len(perCluster) == 0 {
+			return config{}, fmt.Errorf("FABER_FLEET_TOKEN is required when --fleet-role=hub")
+		}
+		cfg.fleetSharedTokens = shared
+		cfg.fleetClusterTokens = perCluster
+	case fleet.RoleSpoke:
+		if parsed, err := url.Parse(cfg.fleetHubURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return config{}, fmt.Errorf("--fleet-hub-url must be a valid http or https URL when --fleet-role=spoke")
+		}
+		if cfg.fleetClusterID == "" {
+			return config{}, fmt.Errorf("--fleet-cluster-id is required when --fleet-role=spoke")
+		}
+		if rawFleetToken == "" {
+			return config{}, fmt.Errorf("FABER_FLEET_TOKEN is required when --fleet-role=spoke")
+		}
+		if cfg.fleetSyncInterval == 0 {
+			cfg.fleetSyncInterval = 30 * time.Second
+		}
+		cfg.fleetSpokeToken = rawFleetToken
+	}
 	if cfg.authMode == ui.AuthModeOIDC {
 		if parsed, err := url.Parse(cfg.oidcIssuerURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			return config{}, fmt.Errorf("--oidc-issuer-url must be a valid http or https URL when --auth-mode=oidc")
@@ -919,4 +1041,34 @@ func splitCSVFlag(raw string) []string {
 		}
 	}
 	return out
+}
+
+func parseFleetHubTokens(raw string) ([]string, map[string]string) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var shared []string
+	var perCluster map[string]string
+	entries := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	})
+	for _, entry := range entries {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		if cid, tok, ok := strings.Cut(trimmed, "="); ok {
+			cid = strings.TrimSpace(cid)
+			tok = strings.TrimSpace(tok)
+			if cid != "" && tok != "" {
+				if perCluster == nil {
+					perCluster = make(map[string]string)
+				}
+				perCluster[cid] = tok
+			}
+			continue
+		}
+		shared = append(shared, trimmed)
+	}
+	return shared, perCluster
 }

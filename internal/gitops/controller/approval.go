@@ -62,6 +62,39 @@ type RunCheckpoint struct {
 	StartedAt            time.Time                 `json:"startedAt"`
 	SandboxClaimName     string                    `json:"sandboxClaimName,omitempty"`
 	ModelPrimary         string                    `json:"modelPrimary,omitempty"`
+	TriggeredBy          string                    `json:"triggeredBy,omitempty"`
+}
+
+const annotationApprovedByLegacy = "faberops.dev/approved-by"
+
+func (r *RemediationRunReconciler) resolvePolicyOwnerACL(
+	ctx context.Context,
+	namespace, policyName string,
+	matchedRoutes []faberv1alpha1.RouteRule,
+) faberv1alpha1.ResolvedOwnerACL {
+	if r.Client == nil || strings.TrimSpace(namespace) == "" || strings.TrimSpace(policyName) == "" {
+		return faberv1alpha1.ResolvedOwnerACL{MinApprovals: 1}
+	}
+	var rawPolicy faberv1alpha1.MaintenancePolicy
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: policyName}, &rawPolicy); err != nil {
+		return faberv1alpha1.ResolvedOwnerACL{MinApprovals: 1}
+	}
+	expanded, tmpl, err := presets.ResolvePolicy(ctx, r.Client, &rawPolicy)
+	if err != nil {
+		return faberv1alpha1.ResolveOwnerACL(&rawPolicy, nil, nil)
+	}
+	actionProfiles, _, apErr := resolvePolicyActionProfiles(ctx, r.Client, tmpl, expanded, nil)
+	if apErr != nil {
+		actionProfiles = nil
+	}
+	for i := range matchedRoutes {
+		if matchedRoutes[i].ActionProfileRef != nil {
+			if routeProfiles, _, rErr := resolvePolicyActionProfiles(ctx, r.Client, tmpl, expanded, &matchedRoutes[i]); rErr == nil {
+				actionProfiles = append(actionProfiles, routeProfiles...)
+			}
+		}
+	}
+	return ResolveEffectiveOwnerACL(expanded, tmpl, actionProfiles)
 }
 
 func (r *RemediationRunReconciler) resolveCheckpointRunID(ctx context.Context, run *faberv1alpha1.RemediationRun, preRunID string) (string, bool) {
@@ -139,6 +172,7 @@ func (r *RemediationRunReconciler) pauseForApproval(
 		StartedAt:        startedAt,
 		SandboxClaimName: run.Status.SandboxClaimName,
 		ModelPrimary:     storeRun.ModelPrimary,
+		TriggeredBy:      strings.TrimSpace(run.Spec.Actor),
 	}
 	if tier1Res != nil {
 		payload.Diff = tier1Res.Diff
@@ -158,16 +192,22 @@ func (r *RemediationRunReconciler) pauseForApproval(
 	if repo != nil {
 		repoName = repo.Name
 	}
+	acl := r.resolvePolicyOwnerACL(ctx, policy.Namespace, policy.Name, matchedRoutes)
+	requiredApprovals := int(acl.MinApprovals)
+	if requiredApprovals <= 0 {
+		requiredApprovals = 1
+	}
 	cp := &store.Checkpoint{
-		RunID:           runID,
-		PolicyNamespace: policy.Namespace,
-		PolicyName:      policy.Name,
-		RepoName:        repoName,
-		CheckpointBlob:  blob,
-		Decision:        store.ApprovalDecisionPending,
-		ExpiresAt:       expiresAt,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		RunID:             runID,
+		PolicyNamespace:   policy.Namespace,
+		PolicyName:        policy.Name,
+		RepoName:          repoName,
+		CheckpointBlob:    blob,
+		Decision:          store.ApprovalDecisionPending,
+		RequiredApprovals: requiredApprovals,
+		ExpiresAt:         expiresAt,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	if err := r.Store.SaveCheckpoint(ctx, cp); err != nil {
 		return ctrl.Result{}, r.failRun(ctx, run, policy, runID, startedAt, fmt.Errorf("save approval checkpoint: %w", err))
@@ -194,9 +234,10 @@ func (r *RemediationRunReconciler) pauseForApproval(
 	run.Status.Phase = faberv1alpha1.RunPhaseWaitingApproval
 	run.Status.FinishedAt = nil
 	run.Status.Approval = &faberv1alpha1.ApprovalStatus{
-		Required:  true,
-		State:     faberv1alpha1.ApprovalStatePending,
-		ExpiresAt: &expiresMeta,
+		Required:          true,
+		State:             faberv1alpha1.ApprovalStatePending,
+		ExpiresAt:         &expiresMeta,
+		RequiredApprovals: int32(requiredApprovals), // #nosec G115 -- bounded to [1,5]
 	}
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               conditionTypeReady,
@@ -307,31 +348,128 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 
 	if cp.Decision == store.ApprovalDecisionPending {
 		if annDec, ok := parseApprovalDecisionAnnotation(run); ok {
-			actor := strings.TrimSpace(run.Annotations[faberv1alpha1.AnnotationApprovalActor])
+			rawActor := strings.TrimSpace(run.Annotations[faberv1alpha1.AnnotationApprovalActor])
+			if rawActor == "" {
+				rawActor = strings.TrimSpace(run.Annotations[annotationApprovedByLegacy])
+			}
+			actor := rawActor
 			if actor == "" {
 				actor = "annotation"
 			}
 			comment := strings.TrimSpace(run.Annotations[faberv1alpha1.AnnotationApprovalComment])
-			decided, decErr := r.Store.DecideCheckpoint(ctx, runID, annDec, actor, comment, now)
-			switch {
-			case errors.Is(decErr, store.ErrConflict):
-				cp, err = r.Store.GetCheckpoint(ctx, runID)
-				if err != nil {
-					return ctrl.Result{}, fmt.Errorf("controller: reload conflicted checkpoint %q: %w", runID, err)
-				}
-			case decErr != nil:
-				return ctrl.Result{}, decErr
-			default:
-				cp = decided
+
+			acl := r.resolvePolicyOwnerACL(ctx, cp.PolicyNamespace, cp.PolicyName, nil)
+			actionName := "approve"
+			if annDec == store.ApprovalDecisionRejected {
+				actionName = "reject"
+			}
+			if acl.HasSubjects() && (rawActor == "" || !acl.Allows(rawActor, nil)) {
 				r.Audit.Record(observability.AuditEvent{
-					EventType: observability.AuditEventApprovalDecided,
+					EventType: observability.AuditEventAuthzDenied,
 					Namespace: cp.PolicyNamespace,
 					Policy:    cp.PolicyName,
 					RunID:     cp.RunID,
-					Actor:     cp.DecidedBy,
-					Outcome:   string(cp.Decision),
-					Reason:    cp.Comment,
+					Actor:     actor,
+					Outcome:   "denied",
+					Reason:    "not_owner",
+					Details:   map[string]any{"action": actionName, "source": "annotation"},
 				})
+				if r.Metrics != nil {
+					r.Metrics.IncAuthzDenied(actionName, "not_owner")
+				}
+				r.logger().Warn("CRD annotation approval denied by OwnerACL",
+					slog.String("run_id", runID),
+					slog.String("actor", actor),
+					slog.String("action", actionName),
+				)
+				return ctrl.Result{RequeueAfter: requeueDelayUntil(cp.ExpiresAt, now)}, nil
+			}
+			if annDec == store.ApprovalDecisionApproved && acl.RequireDistinctApprover {
+				triggeredBy := strings.TrimSpace(run.Spec.Actor)
+				if triggeredBy != "" && rawActor != "" && strings.EqualFold(triggeredBy, rawActor) {
+					r.Audit.Record(observability.AuditEvent{
+						EventType: observability.AuditEventAuthzDenied,
+						Namespace: cp.PolicyNamespace,
+						Policy:    cp.PolicyName,
+						RunID:     cp.RunID,
+						Actor:     actor,
+						Outcome:   "denied",
+						Reason:    "distinct_approver_required",
+						Details:   map[string]any{"action": actionName, "source": "annotation"},
+					})
+					if r.Metrics != nil {
+						r.Metrics.IncAuthzDenied("approve", "distinct_approver_required")
+					}
+					r.logger().Warn("CRD annotation approval denied: distinct approver required",
+						slog.String("run_id", runID),
+						slog.String("actor", actor),
+					)
+					return ctrl.Result{RequeueAfter: requeueDelayUntil(cp.ExpiresAt, now)}, nil
+				}
+			}
+
+			required := int(acl.MinApprovals)
+			if cp.RequiredApprovals > required {
+				required = cp.RequiredApprovals
+			}
+			if required <= 0 {
+				required = 1
+			}
+
+			if annDec == store.ApprovalDecisionApproved && required > 1 {
+				voted, completed, voteErr := r.Store.RecordApprovalVote(ctx, runID, store.ApprovalVote{
+					Actor:     actor,
+					DecidedAt: now,
+					Comment:   comment,
+				}, required)
+				switch {
+				case errors.Is(voteErr, store.ErrAlreadyVoted):
+					r.syncPendingApprovalStatus(ctx, run, cp)
+					return ctrl.Result{RequeueAfter: requeueDelayUntil(cp.ExpiresAt, now)}, nil
+				case errors.Is(voteErr, store.ErrConflict):
+					cp, err = r.Store.GetCheckpoint(ctx, runID)
+					if err != nil {
+						return ctrl.Result{}, fmt.Errorf("controller: reload conflicted checkpoint %q: %w", runID, err)
+					}
+				case voteErr != nil:
+					return ctrl.Result{}, voteErr
+				case !completed:
+					r.syncPendingApprovalStatus(ctx, run, voted)
+					return ctrl.Result{RequeueAfter: requeueDelayUntil(voted.ExpiresAt, now)}, nil
+				default:
+					cp = voted
+					r.Audit.Record(observability.AuditEvent{
+						EventType: observability.AuditEventApprovalDecided,
+						Namespace: cp.PolicyNamespace,
+						Policy:    cp.PolicyName,
+						RunID:     cp.RunID,
+						Actor:     cp.DecidedBy,
+						Outcome:   string(cp.Decision),
+						Reason:    cp.Comment,
+					})
+				}
+			} else {
+				decided, decErr := r.Store.DecideCheckpoint(ctx, runID, annDec, actor, comment, now)
+				switch {
+				case errors.Is(decErr, store.ErrConflict):
+					cp, err = r.Store.GetCheckpoint(ctx, runID)
+					if err != nil {
+						return ctrl.Result{}, fmt.Errorf("controller: reload conflicted checkpoint %q: %w", runID, err)
+					}
+				case decErr != nil:
+					return ctrl.Result{}, decErr
+				default:
+					cp = decided
+					r.Audit.Record(observability.AuditEvent{
+						EventType: observability.AuditEventApprovalDecided,
+						Namespace: cp.PolicyNamespace,
+						Policy:    cp.PolicyName,
+						RunID:     cp.RunID,
+						Actor:     cp.DecidedBy,
+						Outcome:   string(cp.Decision),
+						Reason:    cp.Comment,
+					})
+				}
 			}
 		} else if !now.Before(cp.ExpiresAt) {
 			decided, decErr := r.Store.DecideCheckpoint(
@@ -363,6 +501,7 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 				})
 			}
 		} else {
+			r.syncPendingApprovalStatus(ctx, run, cp)
 			return ctrl.Result{RequeueAfter: requeueDelayUntil(cp.ExpiresAt, now)}, nil
 		}
 	}
@@ -1043,15 +1182,51 @@ func hydrateStatusFromCheckpoint(run *faberv1alpha1.RemediationRun, payload *Run
 	}
 }
 
+func (r *RemediationRunReconciler) syncPendingApprovalStatus(ctx context.Context, run *faberv1alpha1.RemediationRun, cp *store.Checkpoint) {
+	if run == nil || cp == nil {
+		return
+	}
+	desired := buildApprovalStatus(cp)
+	if run.Status.Approval != nil &&
+		run.Status.Approval.State == desired.State &&
+		run.Status.Approval.RequiredApprovals == desired.RequiredApprovals &&
+		len(run.Status.Approval.Approvals) == len(desired.Approvals) {
+		return
+	}
+	run.Status.Approval = desired
+	if err := r.updateRunStatus(ctx, run); err != nil && !apierrors.IsNotFound(err) {
+		r.logger().Warn("sync pending multi-approval CR status failed",
+			slog.String("run_id", cp.RunID),
+			slog.Any("error", err),
+		)
+	}
+}
+
+func truncateApprovalField(s string, maxLen int) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) <= maxLen {
+		return trimmed
+	}
+	return trimmed[:maxLen]
+}
+
 func buildApprovalStatus(cp *store.Checkpoint) *faberv1alpha1.ApprovalStatus {
 	if cp == nil {
 		return nil
 	}
+	reqApprovals := cp.RequiredApprovals
+	if reqApprovals <= 0 {
+		reqApprovals = 1
+	}
+	if reqApprovals > 5 {
+		reqApprovals = 5
+	}
 	st := &faberv1alpha1.ApprovalStatus{
-		Required:  true,
-		State:     approvalStateFromDecision(cp.Decision),
-		DecidedBy: cp.DecidedBy,
-		Comment:   truncateStatusText(cp.Comment),
+		Required:          true,
+		State:             approvalStateFromDecision(cp.Decision),
+		DecidedBy:         cp.DecidedBy,
+		Comment:           truncateStatusText(cp.Comment),
+		RequiredApprovals: int32(reqApprovals), // #nosec G115 -- clamped to [1,5]
 	}
 	if cp.DecidedAt != nil && !cp.DecidedAt.IsZero() {
 		t := metav1.NewTime(cp.DecidedAt.UTC())
@@ -1060,6 +1235,28 @@ func buildApprovalStatus(cp *store.Checkpoint) *faberv1alpha1.ApprovalStatus {
 	if !cp.ExpiresAt.IsZero() {
 		t := metav1.NewTime(cp.ExpiresAt.UTC())
 		st.ExpiresAt = &t
+	}
+	if len(cp.Approvals) > 0 {
+		limit := min(len(cp.Approvals), 10)
+		records := make([]faberv1alpha1.ApprovalRecord, 0, limit)
+		for _, v := range cp.Approvals[:limit] {
+			actor := truncateApprovalField(v.Actor, 256)
+			if actor == "" {
+				continue
+			}
+			rec := faberv1alpha1.ApprovalRecord{
+				Actor:   actor,
+				Comment: truncateApprovalField(v.Comment, 512),
+			}
+			if !v.DecidedAt.IsZero() {
+				t := metav1.NewTime(v.DecidedAt.UTC())
+				rec.DecidedAt = &t
+			}
+			records = append(records, rec)
+		}
+		if len(records) > 0 {
+			st.Approvals = records
+		}
 	}
 	return st
 }
