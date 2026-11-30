@@ -52,6 +52,7 @@ JWKS keys are cached in memory for 15 minutes and refreshed automatically (rate-
 
 - When `authenticated` is `true`, the embedded Web GUI quietly displays the authenticated subject badge in the top bar. When `authMode` is `none`, the top bar stays unchanged.
 - On `POST /api/v1/runs/{id}/approve` and `/reject`, the server records the verified principal subject as `decidedBy`, ignoring any self-reported `actor` field in the request body.
+- For trusted reverse-proxy identity headers (`auth.trustedProxy.*`), per-policy `OwnerACLConfig`, multi-approval quorums (`minApprovals`), `requireDistinctApprover`, and opt-in `ValidatingAdmissionPolicy` protection for `kubectl annotate`, see [Ownership ACLs, Multi-Approval Quorums, and Verified Identity](acls-and-ownership.md).
 
 ## Multi-Tenant Namespaced Mode (`--watch-namespace` and `rbac.namespaced=true`)
 
@@ -123,7 +124,7 @@ Configure `--audit-log-path` (`FABER_AUDIT_LOG_PATH` or Helm `controller.auditLo
 - `stdout`: writes JSONL audit lines to stdout plus the in-memory ring buffer.
 - `/data/audit.jsonl`: appends to a `0600` append-only JSONL file (read back directly on query).
 
-Recorded event types: `trigger.accepted`, `trigger.dropped`, `diff_gate.evaluated`, `verifier.completed`, `approval.requested`, `approval.decided`, `circuit_breaker.tripped`, `pr.synced`, and `pr.closed`.
+Recorded event types: `trigger.accepted`, `trigger.dropped`, `diff_gate.evaluated`, `verifier.completed`, `approval.requested`, `approval.decided`, `circuit_breaker.tripped`, `pr.synced`, `pr.closed`, `system.paused`, `system.resumed`, `learning.proposed`, `authz.denied`, `fleet.command.queued`, and `fleet.command.executed`.
 
 Query or export audit events via HTTP or `faberctl`:
 

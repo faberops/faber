@@ -97,12 +97,13 @@ faberctl init \
   --out-dir ./faber-gitops
 ```
 
-## Core Building Blocks (8 CRDs and Built-In Presets)
+## Core Building Blocks (9 CRDs and Built-In Presets)
 
-Faber separates reusable profiles from per-job policies across 8 namespaced CRDs (see the [CRD API Reference](docs/reference/api.md)):
+Faber separates reusable profiles from per-job policies across 9 namespaced CRDs (see the [CRD API Reference](docs/reference/api.md)):
 
-- **`ModelProfile`** (`mprofile`), **`ToolProfile`** (`tprofile`), **`NotificationProfile`** (`fnp`), and **`ActionProfile`** (`fap`): Shared per-namespace defaults (`spec.default: true`) for LLM endpoints, read-only tools and Code Mode, outbound alerts, and trust/action rules.
+- **`ModelProfile`** (`mprofile`), **`ToolProfile`** (`tprofile`), **`NotificationProfile`** (`fnp`), and **`ActionProfile`** (`fap`): Shared per-namespace defaults (`spec.default: true`) for LLM endpoints, read-only tools and Code Mode, outbound alerts, and trust/action rules (including `OwnerACLConfig` approver quorums).
 - **`PolicyTemplate`** (`fpt`): Reusable organizational policy templates that can extend built-in presets.
+- **`TargetCluster`** (`ftc`, `tcluster`): Remote Kubernetes clusters registered via kubeconfig or bearer token Secret for scoped multi-cluster read-only inspection.
 - **`GitOpsRepository`** (`grepo`): Target repository, Git forge credentials, repository standards, and hard diff guardrails.
 - **`MaintenancePolicy`** (`mp`): Triggers, `$0` pre-checks, budgets, optional `spec.preset` or `spec.templateRef`, and post-run routes.
 - **`RemediationRun`** (`rr`): Immutable run record kept strictly under 64 KiB in etcd.
@@ -118,7 +119,7 @@ Browse the full [Documentation Index](docs/README.md) or jump straight to a guid
 | **Getting Started** | [Tier 0 Quickstart](docs/getting-started/quickstart-tier0.md) | 2-minute read-only setup, namespace defaults, RBAC pre-flight |
 | **Getting Started** | [Tier 1 Quickstart](docs/getting-started/quickstart-tier1.md) | 1-command sandboxed PRs, `agentSandbox.enabled=true`, gVisor hardening |
 | **Getting Started** | [Upgrading](docs/getting-started/upgrading.md) | Two-step zero-downtime upgrades |
-| **Concepts** | [Architecture](docs/concepts/architecture.md) | Split control/execution planes, 8 CRDs, three-layer context, Go SDKs |
+| **Concepts** | [Architecture](docs/concepts/architecture.md) | Split control/execution planes, 9 CRDs, three-layer context, Go SDKs |
 | **Concepts** | [Threat Model](docs/concepts/threat-model.md) | Sandbox isolation, Secret/RBAC boundaries, diff gates, signing |
 | **Guides** | [Triggers & Pre-Checks](docs/guides/triggers-and-prechecks.md) | `LogQuery`, `PodLog` signature packs, `MetricQuery`, `HTTPPoll`, `pkg/trigger`, `$0` `preChecks` |
 | **Guides** | [Active Learning & Correlation](docs/guides/active-learning-and-correlation.md) | Closed-loop `.faber/rules.md` learning PRs, `faberctl learning`, cross-service `spec.correlation` |
@@ -130,6 +131,8 @@ Browse the full [Documentation Index](docs/README.md) or jump straight to a guid
 | **Guides** | [HITL Approvals](docs/guides/hitl-approvals.md) | `WaitingApproval` checkpoints, pre-pause sandbox teardown, verified sign-off |
 | **Guides** | [SQLite & PostgreSQL HA](docs/guides/ha-postgres.md) | SQLite WAL vs multi-replica PostgreSQL HA and leader election |
 | **Guides** | [AuthN, RBAC & Multi-Tenancy](docs/guides/authn-rbac.md) | `--auth-mode=none|oidc|k8s`, `--watch-namespace`, `rbac.namespaced=true`, audit export |
+| **Guides** | [Ownership ACLs & Quorums](docs/guides/acls-and-ownership.md) | `OwnerACLConfig`, trusted proxy headers, `requireDistinctApprover`, `minApprovals`, `ValidatingAdmissionPolicy`, `authz.denied` |
+| **Guides** | [Multi-Cluster & Federated Fleet](docs/guides/multicluster-and-fleet.md) | `TargetCluster` CRD, remote K8s tool scopes, outbound-only Fleet Hub/Spoke sync with `FABER_FLEET_TOKEN` |
 | **Guides** | [Observability](docs/guides/observability.md) | Prometheus `/metrics`, `PrometheusRule`, OTel tracing, Grafana dashboard |
 | **Reference** | [CRD API](docs/reference/api.md), [`faberctl` CLI](docs/reference/cli.md), [Helm Values](docs/reference/helm-values.md) | Complete auto-generated CRD and CLI docs plus 100% Helm chart values parity |
 

@@ -10,7 +10,7 @@ Faber (`faberops.dev/v1alpha1`, maintained by FaberOps) is a single-binary Kuber
 
 ## Concepts
 
-- [Architecture](concepts/architecture.md): Split control and execution planes, 8 CRDs, namespace defaults, three-layer context, and public Go SDKs.
+- [Architecture](concepts/architecture.md): Split control and execution planes, 9 CRDs, namespace defaults, three-layer context, and public Go SDKs.
 - [Threat Model](concepts/threat-model.md): Zero-egress sandbox isolation, RBAC and Secret boundaries, hard diff gates, and supply-chain signing.
 
 ## Guides
@@ -25,10 +25,12 @@ Faber (`faberops.dev/v1alpha1`, maintained by FaberOps) is a single-binary Kuber
 - [Human-in-the-Loop Approvals](guides/hitl-approvals.md): `WaitingApproval` checkpoints, pre-pause sandbox teardown, GUI/API/CLI sign-off, and verified `decidedBy`.
 - [SQLite & PostgreSQL HA](guides/ha-postgres.md): Single-replica SQLite WAL vs multi-replica PostgreSQL HA with advisory locks, `SKIP LOCKED`, `LISTEN`/`NOTIFY` SSE, and leader election.
 - [AuthN, RBAC & Multi-Tenancy](guides/authn-rbac.md): `--auth-mode=none|oidc|k8s`, `--watch-namespace`, `rbac.namespaced=true`, `whoami`, and JSONL audit export.
+- [Ownership ACLs, Multi-Approval Quorums, and Verified Identity](guides/acls-and-ownership.md): Verified OIDC, Kubernetes, and trusted proxy identity, `OwnerACLConfig` users/groups, `requireDistinctApprover`, `minApprovals` quorums, opt-in `ValidatingAdmissionPolicy`, and `authz.denied` audit logs.
+- [Multi-Cluster Inspection (`TargetCluster`) and Federated Fleet](guides/multicluster-and-fleet.md): `TargetCluster` CRD (`kubeconfigSecretRef` or `endpoint`), multi-cluster read-only K8s scopes, and outbound-only Federated Fleet Hub/Spoke sync with `FABER_FLEET_TOKEN`.
 - [Observability](guides/observability.md): Prometheus `/metrics`, `PrometheusRule` alerts, OTel tracing, and bundled Grafana dashboard.
 
 ## Reference
 
-- [CRD API Reference](reference/api.md): Auto-generated OpenAPI schema, printer columns, and CEL validation rules for all 8 CRDs.
+- [CRD API Reference](reference/api.md): Auto-generated OpenAPI schema, printer columns, and CEL validation rules for all 9 CRDs.
 - [`faberctl` CLI Reference](reference/cli.md): Auto-generated command, subcommand, and flag reference for `faberctl`.
 - [Helm Chart Values Reference](reference/helm-values.md): Complete values reference for `oci://ghcr.io/faberops/charts/faber`.

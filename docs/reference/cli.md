@@ -21,6 +21,8 @@ Commands:
   runs                  Inspect, stream, trigger, cancel, approve or reject runs
   policies              List MaintenancePolicy resources
   repos                 List GitOpsRepository resources
+  clusters              List TargetCluster resources
+  fleet                 Inspect federated spoke clusters and queue remote decisions
   audit                 Export immutable governance audit logs
   pause                 Pause all runs via the global kill switch (--all)
   resume                Resume runs via the global kill switch (--all)
@@ -58,6 +60,8 @@ Global flags are accepted before or after any subcommand.
 | [`faberctl runs`](#faberctl-runs) | Inspect, stream, trigger, cancel, approve, or reject remediation runs. |
 | [`faberctl policies`](#faberctl-policies) | Inspect MaintenancePolicy resources managed by Faber. |
 | [`faberctl repos`](#faberctl-repos) | Inspect GitOpsRepository resources managed by Faber. |
+| [`faberctl clusters`](#faberctl-clusters) | Inspect TargetCluster resources configured for multi-cluster inspection. |
+| [`faberctl fleet`](#faberctl-fleet) | Inspect federated spoke clusters and queue remote approval or rejection commands on a Hub. |
 | [`faberctl audit`](#faberctl-audit) | Export immutable governance audit events. |
 | [`faberctl pause`](#faberctl-pause) | Pause all remediation runs via the global operator kill switch. |
 | [`faberctl resume`](#faberctl-resume) | Resume remediation runs after pausing the global operator kill switch. |
@@ -221,6 +225,84 @@ List GitOpsRepository resources across all watched namespaces or one namespace.
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--namespace` | `string` | - | Filter by Kubernetes namespace |
+
+## `faberctl clusters`
+
+Inspect TargetCluster resources configured for multi-cluster inspection.
+
+```text
+Usage: faberctl clusters list [--namespace <ns>] [-o table|json]
+```
+
+### `faberctl clusters list`
+
+List TargetCluster resources with connectivity status and Kubernetes version.
+
+**Synopsis**: `faberctl clusters list [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--namespace` | `string` | - | Filter by Kubernetes namespace |
+| `--o` | `string` | `"table"` | Output format: table or json |
+
+## `faberctl fleet`
+
+Inspect federated spoke clusters and queue remote approval or rejection commands on a Hub.
+
+```text
+Usage: faberctl fleet <subcommand> [args] [flags]
+
+Subcommands:
+  clusters [-o table|json]
+  runs [--cluster <id>] [--status <status>] [--policy <name>] [--namespace <ns>] [--limit <n>] [-o table|json]
+  approve <cluster-id> <run-id> [--reason <text>]
+  reject <cluster-id> <run-id> [--reason <text>]
+```
+
+### `faberctl fleet clusters`
+
+List federated spoke clusters registered with the Fleet Hub.
+
+**Synopsis**: `faberctl fleet clusters [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--o` | `string` | `"table"` | Output format: table or json |
+
+### `faberctl fleet runs`
+
+List aggregated remediation runs across federated spoke clusters.
+
+**Synopsis**: `faberctl fleet runs [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--cluster` | `string` | - | Filter by spoke cluster ID |
+| `--limit` | `int` | - | Maximum number of fleet runs to return |
+| `--namespace` | `string` | - | Filter by Kubernetes namespace |
+| `--o` | `string` | `"table"` | Output format: table or json |
+| `--policy` | `string` | - | Filter by MaintenancePolicy name |
+| `--status` | `string` | - | Filter by run phase |
+
+### `faberctl fleet approve`
+
+Queue a remote approval command for a WaitingApproval run on a spoke cluster.
+
+**Synopsis**: `faberctl fleet approve <cluster-id> <run-id> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--reason` | `string` | - | Optional review reason or comment |
+
+### `faberctl fleet reject`
+
+Queue a remote rejection command for a WaitingApproval run on a spoke cluster.
+
+**Synopsis**: `faberctl fleet reject <cluster-id> <run-id> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--reason` | `string` | - | Optional review reason or comment |
 
 ## `faberctl audit`
 

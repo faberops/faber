@@ -27,6 +27,9 @@ The controller serves a dedicated Prometheus metrics endpoint on `controller.met
 | `faber_notifications_total` | Counter | `policy`, `sink`, `event`, `status` | Outbound notification delivery attempts. |
 | `faber_pr_feedback_runs_total` | Counter | `policy`, `outcome` | PR review feedback sync evaluations. |
 | `faber_triggers_dropped_total` | Counter | `policy`, `reason` | Triggers dropped by watch and webhook storm guards. |
+| `faber_authz_denied_total` | Counter | `action`, `reason` | Ownership ACL authorization denials by action and reason. |
+| `faber_fleet_clusters_online` | Gauge | none | Federated spoke clusters currently reporting online on a Fleet Hub. |
+| `faber_fleet_commands_total` | Counter | `action`, `status` | Federated fleet commands by action (`approve`, `reject`, `pause`, `resume`) and status. |
 
 ### Enable Prometheus Scraping (`ServiceMonitor`)
 
