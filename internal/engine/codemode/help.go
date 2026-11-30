@@ -182,8 +182,8 @@ func (rt *Runtime) formatHelp(topic string) string {
 		}
 	}
 
-	// Namespace match (exact namespace such as "k8s" or "mcp.prometheus",
-	// or parent prefix such as "mcp").
+	// Namespace match (exact namespace such as "k8s", "oci", "http", or
+	// "mcp.prometheus", or parent prefix such as "mcp").
 	matches := make([]*boundTool, 0)
 	for _, bt := range rt.bound {
 		if bt.namespace == topic || bt.topModule == topic {

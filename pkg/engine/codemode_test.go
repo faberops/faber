@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -209,5 +212,60 @@ result({
 	}
 	if !sawNestedMeta {
 		t.Fatalf("expected EventSink run.step metadata with nestedToolCalls=3, got events: %+v", events)
+	}
+}
+
+func TestSDKOCIAndHTTPFetchToolkits(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/faberops/demo/tags/list":
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(`{"name":"faberops/demo","tags":["v1.4.0"]}`)); err != nil {
+				t.Errorf("write tags: %v", err)
+			}
+		case "/releases/latest":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"sdk-1"`)
+			if _, err := w.Write([]byte(`{"tag_name":"v1.4.0"}`)); err != nil {
+				t.Errorf("write release: %v", err)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse mock url: %v", err)
+	}
+
+	ociTk, err := engine.NewOCIToolkit(engine.OCIConfig{
+		AllowedRegistries:              []string{u.Host},
+		AllowPrivateNetworksForTesting: true,
+		UsePlainHTTPForTesting:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewOCIToolkit: %v", err)
+	}
+	httpTk, err := engine.NewHTTPFetchToolkit(engine.HTTPFetchConfig{
+		AllowedHosts:                   []string{u.Host},
+		AllowPrivateNetworksForTesting: true,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPFetchToolkit: %v", err)
+	}
+
+	ociTools := engine.ToolsFromOCI(ociTk)
+	httpTools := engine.ToolsFromHTTPFetch(httpTk)
+	if len(ociTools) != 2 || len(httpTools) != 1 {
+		t.Fatalf("unexpected SDK tool counts: oci=%d http=%d", len(ociTools), len(httpTools))
+	}
+
+	out, err := httpTools[0].Execute(context.Background(), json.RawMessage(`{"url":"`+srv.URL+`/releases/latest"}`))
+	if err != nil || out.IsError || !strings.Contains(out.Content, `"statusCode":200`) {
+		t.Fatalf("SDK http_fetch unexpected result: out=%+v err=%v", out, err)
 	}
 }

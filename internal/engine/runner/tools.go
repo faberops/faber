@@ -7,9 +7,11 @@ import (
 	"strings"
 
 	"github.com/faberops/faber/internal/engine/codemode"
+	"github.com/faberops/faber/internal/engine/httptool"
 	"github.com/faberops/faber/internal/engine/k8stool"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/mcp"
+	"github.com/faberops/faber/internal/engine/ocitool"
 )
 
 // ToolNameRunScript is the standard runner tool name for Starlark Code Mode.
@@ -125,6 +127,60 @@ func ToolsFromMCP(ctx context.Context, client *mcp.Client) ([]Tool, error) {
 
 // ToolsFromK8s wraps all 4 scoped read-only Kubernetes tools from a Toolkit.
 func ToolsFromK8s(tk *k8stool.Toolkit) []Tool {
+	if tk == nil {
+		return nil
+	}
+	bindings := tk.Bindings()
+	out := make([]Tool, 0, len(bindings))
+	for _, b := range bindings {
+		binding := b
+		out = append(out, FuncTool{
+			Def: binding.Definition,
+			Fn: func(ctx context.Context, args json.RawMessage) (ToolOutput, error) {
+				res, err := binding.Execute(ctx, args)
+				if err != nil {
+					return ToolOutput{Content: err.Error(), IsError: true}, err
+				}
+				return ToolOutput{
+					Content:     res,
+					ContentType: "application/json",
+				}, nil
+			},
+		})
+	}
+	return out
+}
+
+// ToolsFromOCI wraps the read-only OCI Distribution Spec v2 registry tools
+// (oci_list_tags and oci_resolve_digest) from an ocitool.Toolkit.
+func ToolsFromOCI(tk *ocitool.Toolkit) []Tool {
+	if tk == nil {
+		return nil
+	}
+	bindings := tk.Bindings()
+	out := make([]Tool, 0, len(bindings))
+	for _, b := range bindings {
+		binding := b
+		out = append(out, FuncTool{
+			Def: binding.Definition,
+			Fn: func(ctx context.Context, args json.RawMessage) (ToolOutput, error) {
+				res, err := binding.Execute(ctx, args)
+				if err != nil {
+					return ToolOutput{Content: err.Error(), IsError: true}, err
+				}
+				return ToolOutput{
+					Content:     res,
+					ContentType: "application/json",
+				}, nil
+			},
+		})
+	}
+	return out
+}
+
+// ToolsFromHTTPFetch wraps the allowlisted read-only HTTP GET fetch tool
+// (http_fetch) from an httptool.Toolkit.
+func ToolsFromHTTPFetch(tk *httptool.Toolkit) []Tool {
 	if tk == nil {
 		return nil
 	}

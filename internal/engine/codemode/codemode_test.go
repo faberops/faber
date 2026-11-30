@@ -597,3 +597,106 @@ result(p1["items"] + p2["items"])
 		t.Fatalf("unexpected pagination result: %s", string(res.ResultJSON))
 	}
 }
+
+func TestHTTPAndOCINamespaceMappingAndHelp(t *testing.T) {
+	t.Parallel()
+
+	bindings := []codemode.ToolBinding{
+		makeJSONTool(
+			"http_fetch",
+			"Perform an allowlisted HTTP GET fetch.",
+			`{"type":"object","required":["url"],"properties":{"url":{"type":"string","description":"Target HTTPS URL."},"accept":{"type":"string","description":"Optional Accept header."}}}`,
+			func(_ context.Context, args map[string]any) (any, error) {
+				return map[string]any{"statusCode": 200, "body": args["url"], "etag": `"e1"`, "truncated": false}, nil
+			},
+		),
+		makeJSONTool(
+			"oci_list_tags",
+			"List OCI repository tags.",
+			`{"type":"object","required":["repository"],"properties":{"repository":{"type":"string","description":"Full OCI repository."}}}`,
+			func(_ context.Context, _ map[string]any) (any, error) {
+				return map[string]any{"tags": []string{"v1.4.0"}}, nil
+			},
+		),
+		makeJSONTool(
+			"oci_resolve_digest",
+			"Resolve an OCI image reference to its content digest.",
+			`{"type":"object","required":["reference"],"properties":{"reference":{"type":"string","description":"Full OCI image reference."}}}`,
+			func(_ context.Context, _ map[string]any) (any, error) {
+				return map[string]any{"digest": "sha256:abc123"}, nil
+			},
+		),
+		// Mutating HTTP tools must remain hard-denied in read-only Code Mode.
+		makeJSONTool("http_post", "Mutating HTTP POST.", `{"type":"object"}`, func(_ context.Context, _ map[string]any) (any, error) {
+			return map[string]any{"ok": true}, nil
+		}),
+		makeJSONTool("http_delete", "Mutating HTTP DELETE.", `{"type":"object"}`, func(_ context.Context, _ map[string]any) (any, error) {
+			return map[string]any{"ok": true}, nil
+		}),
+	}
+
+	rt := codemode.NewRuntime(codemode.DefaultConfig(), bindings, codemode.Hooks{})
+	if rt.IsWrapped("http_post") || rt.IsWrapped("http_delete") {
+		t.Fatalf("mutating HTTP tools must never be wrapped in Code Mode: %v", rt.WrappedToolNames())
+	}
+	if !rt.IsWrapped("http_fetch") || !rt.IsWrapped("oci_list_tags") || !rt.IsWrapped("oci_resolve_digest") {
+		t.Fatalf("expected http_fetch and oci tools wrapped, got %v", rt.WrappedToolNames())
+	}
+
+	def := rt.ToolDefinition()
+	if !strings.Contains(def.Description, "- http: http.fetch") ||
+		!strings.Contains(def.Description, "- oci: oci.list_tags, oci.resolve_digest") {
+		t.Fatalf("ToolDefinition missing http/oci namespace summaries: %s", def.Description)
+	}
+
+	res, err := rt.Execute(context.Background(), `
+f, tags, dig = batch([
+    call(http.fetch, url="https://api.github.com/repos/faberops/faber/releases/latest", accept="application/vnd.github+json"),
+    call(oci.list_tags, repository="ghcr.io/faberops/faber"),
+    call(oci.resolve_digest, reference="ghcr.io/faberops/faber:v1.4.0"),
+])
+result({
+    "fetchStatus": f["statusCode"],
+    "tags": tags["tags"],
+    "digest": dig["digest"],
+    "overview": help(),
+    "httpHelp": help("http"),
+    "httpToolHelp": help(http.fetch),
+    "ociHelp": help("oci"),
+    "ociToolHelp": help(oci.resolve_digest),
+})
+`)
+	if err != nil {
+		t.Fatalf("http/oci script failed: %v", err)
+	}
+
+	var got struct {
+		Digest       string `json:"digest"`
+		Overview     string `json:"overview"`
+		HTTPHelp     string `json:"httpHelp"`
+		HTTPToolHelp string `json:"httpToolHelp"`
+		OCIHelp      string `json:"ociHelp"`
+		OCIToolHelp  string `json:"ociToolHelp"`
+	}
+	if err := json.Unmarshal(res.ResultJSON, &got); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if got.Digest != "sha256:abc123" {
+		t.Fatalf("unexpected digest: %q", got.Digest)
+	}
+	if !strings.Contains(got.Overview, "http.fetch") || !strings.Contains(got.Overview, "oci.list_tags") || !strings.Contains(got.Overview, "oci.resolve_digest") {
+		t.Fatalf("help overview missing http/oci tools: %s", got.Overview)
+	}
+	if !strings.Contains(got.HTTPHelp, "http.fetch(url: string") || !strings.Contains(got.HTTPHelp, "Target HTTPS URL.") {
+		t.Fatalf("help(\"http\") unexpected: %s", got.HTTPHelp)
+	}
+	if !strings.Contains(got.HTTPToolHelp, "http.fetch(url: string") {
+		t.Fatalf("help(http.fetch) unexpected: %s", got.HTTPToolHelp)
+	}
+	if !strings.Contains(got.OCIHelp, "oci.list_tags") || !strings.Contains(got.OCIHelp, "oci.resolve_digest") {
+		t.Fatalf("help(\"oci\") unexpected: %s", got.OCIHelp)
+	}
+	if !strings.Contains(got.OCIToolHelp, "oci.resolve_digest(reference: string)") {
+		t.Fatalf("help(oci.resolve_digest) unexpected: %s", got.OCIToolHelp)
+	}
+}

@@ -18,6 +18,10 @@ var hardDeniedTools = map[string]bool{
 	"k8s_exec":            true,
 	"k8s_scale":           true,
 	"k8s_rollout_restart": true,
+	"http_post":           true,
+	"http_put":            true,
+	"http_patch":          true,
+	"http_delete":         true,
 }
 
 var defaultDeniedPrefixes = []string{
@@ -60,11 +64,11 @@ var starlarkKeywords = map[string]bool{
 
 type boundTool struct {
 	binding      ToolBinding
-	namespace    string // e.g. "k8s", "mcp.prometheus", "oci", "tools"
-	topModule    string // e.g. "k8s", "mcp", "oci", "tools"
+	namespace    string // e.g. "k8s", "mcp.prometheus", "oci", "http", "tools"
+	topModule    string // e.g. "k8s", "mcp", "oci", "http", "tools"
 	subModule    string // e.g. "prometheus" for mcp.prometheus, else ""
-	attrName     string // e.g. "list", "query"
-	starlarkName string // e.g. "k8s.list", "mcp.prometheus.query"
+	attrName     string // e.g. "list", "query", "fetch"
+	starlarkName string // e.g. "k8s.list", "mcp.prometheus.query", "http.fetch"
 }
 
 func isToolAllowed(name string, allowSet, denySet map[string]bool) bool {
@@ -170,6 +174,10 @@ func mapToolNamespace(b ToolBinding) (top, sub, attr string) {
 
 	if rest, ok := strings.CutPrefix(name, "oci_"); ok && rest != "" {
 		return "oci", "", toStarlarkIdent(rest)
+	}
+
+	if rest, ok := strings.CutPrefix(name, "http_"); ok && rest != "" {
+		return "http", "", toStarlarkIdent(rest)
 	}
 
 	return "tools", "", toStarlarkIdent(name)

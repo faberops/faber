@@ -17,6 +17,8 @@
 //     input and output validation with single-turn automatic repair.
 //   - MCPClient connects to Streamable HTTP Model Context Protocol servers
 //     with per-tool allowlists and wraps discovered tools for Runner.
+//   - OCIToolkit and HTTPFetchToolkit provide allowlisted, SSRF-guarded
+//     read-only OCI registry and HTTP GET tools for Runner and Code Mode.
 //   - Sandbox, SandboxdClient, and AgentSandboxProvider integrate isolated
 //     ephemeral gVisor sandboxes via sandboxd HTTP and gRPC endpoints.
 package engine
