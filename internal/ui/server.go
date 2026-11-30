@@ -38,6 +38,7 @@ type RunCanceller interface {
 type ServerConfig struct {
 	BindAddress    string
 	Version        string
+	PublicURL      string
 	Store          store.Store
 	K8sReader      client.Reader
 	K8sClient      client.Client
@@ -100,6 +101,7 @@ type RepositoryView struct {
 type Server struct {
 	bindAddress    string
 	version        string
+	publicURL      string
 	store          store.Store
 	k8sReader      client.Reader
 	k8sClient      client.Client
@@ -169,6 +171,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	s := &Server{
 		bindAddress:    addr,
 		version:        cfg.Version,
+		publicURL:      strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		store:          cfg.Store,
 		k8sReader:      reader,
 		k8sClient:      cfg.K8sClient,

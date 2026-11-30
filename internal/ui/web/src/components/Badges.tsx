@@ -146,6 +146,8 @@ export function stepKindLabel(kind: string): string {
       return 'Tool result';
     case 'sandbox_exec':
       return 'Sandbox';
+    case 'extract_diff':
+      return 'Extract diff';
     case 'diff_gate':
       return 'Diff gate';
     case 'pr_sync':

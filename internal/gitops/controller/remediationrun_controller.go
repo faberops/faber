@@ -106,6 +106,14 @@ type RemediationRunReconciler struct {
 
 // Reconcile drives one RemediationRun toward its terminal phase.
 func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	res, err := r.reconcile(ctx, req)
+	if conflictRes, ok := handleStatusConflict(err, r.logger(), "RemediationRun", req); ok {
+		return conflictRes, nil
+	}
+	return res, err
+}
+
+func (r *RemediationRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var run faberv1alpha1.RemediationRun
 	if err := r.Get(ctx, req.NamespacedName, &run); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -420,7 +428,41 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if !ok {
 			return nil
 		}
+		extractStart := time.Now()
 		diff, diffErr := t1Sess.ExtractDiff(hookCtx)
+		extractDur := time.Since(extractStart)
+		if r.Metrics != nil {
+			r.Metrics.ObserveExtractDiffDuration(policy.Name, extractDur)
+		}
+		filesChanged := 0
+		linesChanged := 0
+		if diff != nil {
+			filesChanged = diff.ChangedFiles
+			linesChanged = diff.ChangedLines
+		}
+		logger.Info("extracted sandbox diff",
+			slog.String("runId", runID),
+			slog.String("policy", policy.Name),
+			slog.Int64("durationMs", extractDur.Milliseconds()),
+			slog.Int("filesChanged", filesChanged),
+			slog.Int("linesChanged", linesChanged),
+		)
+		extractPayload := map[string]any{
+			"filesChanged": filesChanged,
+			"linesChanged": linesChanged,
+			"durationMs":   extractDur.Milliseconds(),
+		}
+		if diffErr != nil {
+			extractPayload["error"] = diffErr.Error()
+		}
+		appendStepAndPublish(hookCtx, r.Store, logger, policy.Name, &store.RunStep{
+			RunID:       runID,
+			Seq:         nextSeq(),
+			Kind:        store.StepKindExtractDiff,
+			Name:        "extract_diff",
+			PayloadJSON: marshalJSONOrEmpty(extractPayload),
+			DurationMs:  extractDur.Milliseconds(),
+		})
 		if diffErr != nil {
 			t1Sess.SetOutcome("diff_failed")
 			return fmt.Errorf("extract sandbox diff: %w", diffErr)
@@ -679,6 +721,7 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				valLog = tier1Res.Validation.Log
 			}
 
+			verStart := time.Now()
 			verRes, verErr := eng.Verify(execCtx, runner.VerifyRequest{
 				RunID:            runID,
 				PolicyName:       policy.Name,
@@ -696,6 +739,31 @@ func (r *RemediationRunReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				Governor:         runGov,
 				NextSeq:          nextSeq,
 			})
+			verDur := time.Since(verStart)
+			verdictLog := observability.VerifierVerdictError
+			verLogModel := verifierModel
+			if verRes != nil {
+				if strings.TrimSpace(verRes.Model) != "" {
+					verLogModel = verRes.Model
+				}
+				if verRes.Duration > 0 {
+					verDur = verRes.Duration
+				}
+			}
+			if verErr == nil && verRes != nil {
+				if verRes.Approved {
+					verdictLog = observability.VerifierVerdictApproved
+				} else {
+					verdictLog = observability.VerifierVerdictRejected
+				}
+			}
+			logger.Info("verifier completed",
+				slog.String("runId", runID),
+				slog.String("policy", policy.Name),
+				slog.String("verifierModel", verLogModel),
+				slog.String("verdict", verdictLog),
+				slog.Int64("durationMs", verDur.Milliseconds()),
+			)
 			if verRes != nil {
 				if verRes.Model != "" {
 					storeRun.ModelVerifier = verRes.Model

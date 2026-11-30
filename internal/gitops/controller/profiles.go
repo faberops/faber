@@ -164,6 +164,9 @@ func (r *ModelProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if err := r.Status().Update(ctx, &profile); err != nil {
+		if res, ok := handleStatusConflict(err, r.Logger, "ModelProfile", req); ok {
+			return res, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("controller: update ModelProfile status: %w", err)
 	}
 	return ctrl.Result{}, nil
@@ -242,6 +245,9 @@ func (r *ToolProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	if err := r.Status().Update(ctx, &profile); err != nil {
+		if res, ok := handleStatusConflict(err, r.Logger, "ToolProfile", req); ok {
+			return res, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("controller: update ToolProfile status: %w", err)
 	}
 	return ctrl.Result{}, nil

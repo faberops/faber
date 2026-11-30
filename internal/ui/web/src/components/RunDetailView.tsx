@@ -34,6 +34,7 @@ interface LoadedArtifact {
 
 interface ParsedVerifierPayload {
   approved: boolean;
+  verdict: 'approved' | 'rejected' | 'error';
   summary: string;
   issues: string[];
 }
@@ -43,16 +44,34 @@ function parseVerifierPayload(raw?: string): ParsedVerifierPayload | null {
   try {
     const parsed = JSON.parse(raw) as {
       approved?: unknown;
+      verdict?: unknown;
       summary?: unknown;
+      reason?: unknown;
       issues?: unknown;
     };
-    if (typeof parsed.approved !== 'boolean') return null;
+    const rawVerdict = typeof parsed.verdict === 'string' ? parsed.verdict.toLowerCase() : '';
+    let verdict: 'approved' | 'rejected' | 'error';
+    if (rawVerdict === 'approved' || rawVerdict === 'rejected' || rawVerdict === 'error') {
+      verdict = rawVerdict;
+    } else if (typeof parsed.approved === 'boolean') {
+      verdict = parsed.approved ? 'approved' : 'rejected';
+    } else {
+      return null;
+    }
+    const approved = verdict === 'approved';
     const issues = Array.isArray(parsed.issues)
       ? parsed.issues.filter((i): i is string => typeof i === 'string' && i.trim().length > 0)
       : [];
+    const summary =
+      typeof parsed.summary === 'string' && parsed.summary.trim().length > 0
+        ? parsed.summary
+        : typeof parsed.reason === 'string'
+          ? parsed.reason
+          : '';
     return {
-      approved: parsed.approved,
-      summary: typeof parsed.summary === 'string' ? parsed.summary : '',
+      approved,
+      verdict,
+      summary,
       issues,
     };
   } catch {
@@ -1047,8 +1066,12 @@ function StepDisclosure({
         <span className="tool-title">{stepKindLabel(step.kind)}</span>
         <span className="tool-summary truncate">{step.name || step.model || ''}</span>
         {verifier && (
-          <span className={`status ${verifier.approved ? 'status-pass' : 'status-block'}`}>
-            {verifier.approved ? 'Approved' : 'Rejected'}
+          <span className={`status ${verifier.verdict === 'approved' ? 'status-pass' : 'status-block'}`}>
+            {verifier.verdict === 'approved'
+              ? 'Approved'
+              : verifier.verdict === 'error'
+                ? 'Error'
+                : 'Rejected'}
           </span>
         )}
         <span className="tool-end">
@@ -1074,8 +1097,12 @@ function StepDisclosure({
         {verifier ? (
           <div className="verifier-block stack-xs">
             <div className="spread">
-              <span className={`status ${verifier.approved ? 'status-pass' : 'status-block'}`}>
-                {verifier.approved ? 'Verifier approved' : 'Verifier rejected'}
+              <span className={`status ${verifier.verdict === 'approved' ? 'status-pass' : 'status-block'}`}>
+                {verifier.verdict === 'approved'
+                  ? 'Verifier approved'
+                  : verifier.verdict === 'error'
+                    ? 'Verifier error'
+                    : 'Verifier rejected'}
               </span>
               {(step.model || modelVerifier) && (
                 <span className="meta mono">{step.model || modelVerifier}</span>

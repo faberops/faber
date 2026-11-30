@@ -401,6 +401,8 @@ func TestOpenAPI31Endpoint(t *testing.T) {
 	for _, wantPath := range []string{
 		"/api/v1/health",
 		"/api/v1/policies/{name}/runs",
+		"/api/v1/modelprofiles",
+		"/api/v1/toolprofiles",
 		"/api/v1/runs/{id}/cancel",
 		"/v1/invoke/{policy}",
 		"/v1/invoke/ops-hygiene",
@@ -421,6 +423,69 @@ func TestOpenAPI31Endpoint(t *testing.T) {
 	}
 	if !strings.Contains(string(policyPathRaw), `["string","null"]`) {
 		t.Fatalf("per-policy OpenAPI 3.1 outputSchema missing normalized nullable union: %s", string(policyPathRaw))
+	}
+}
+
+func TestOpenAPIProfilesAndPublicURL(t *testing.T) {
+	srv, _ := newTestServerWithConfig(t, func(cfg *ServerConfig) {
+		cfg.Version = "1.2.2-test"
+		cfg.PublicURL = "https://faber.janpuc.com/"
+	})
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /openapi.json status = %d, want 200", rec.Code)
+	}
+
+	var doc struct {
+		Servers []struct {
+			URL string `json:"url"`
+		} `json:"servers"`
+		Paths      map[string]map[string]any `json:"paths"`
+		Components struct {
+			Schemas map[string]any `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("decode openapi.json: %v", err)
+	}
+	if len(doc.Servers) == 0 || doc.Servers[0].URL != "https://faber.janpuc.com" {
+		t.Fatalf("servers[0].url = %+v, want https://faber.janpuc.com", doc.Servers)
+	}
+	if strings.Contains(rec.Body.String(), openAPIDefaultServerURL) {
+		t.Fatalf("openapi.json should not contain default server URL when PublicURL is configured")
+	}
+
+	for _, tc := range []struct {
+		path   string
+		opID   string
+		schema string
+	}{
+		{path: "/api/v1/modelprofiles", opID: "listModelProfiles", schema: "ModelProfileListResponse"},
+		{path: "/api/v1/toolprofiles", opID: "listToolProfiles", schema: "ToolProfileListResponse"},
+	} {
+		pathObj, ok := doc.Paths[tc.path]
+		if !ok {
+			t.Fatalf("openapi.json missing path %q", tc.path)
+		}
+		getOp, ok := pathObj["get"].(map[string]any)
+		if !ok {
+			t.Fatalf("openapi.json path %q missing get operation", tc.path)
+		}
+		if getOp["operationId"] != tc.opID {
+			t.Fatalf("path %q operationId = %v, want %q", tc.path, getOp["operationId"], tc.opID)
+		}
+		rawOp, err := json.Marshal(getOp)
+		if err != nil {
+			t.Fatalf("marshal operation for %q: %v", tc.path, err)
+		}
+		if !strings.Contains(string(rawOp), "#/components/schemas/"+tc.schema) {
+			t.Fatalf("path %q response does not reference %s: %s", tc.path, tc.schema, string(rawOp))
+		}
+		if _, ok := doc.Components.Schemas[tc.schema]; !ok {
+			t.Fatalf("openapi.json missing component schema %q", tc.schema)
+		}
 	}
 }
 

@@ -187,6 +187,9 @@ func (r *MaintenancePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 
 	if err := r.Status().Update(ctx, &policy); err != nil {
+		if res, ok := handleStatusConflict(err, r.Logger, "MaintenancePolicy", req); ok {
+			return res, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("controller: update MaintenancePolicy status: %w", err)
 	}
 	return ctrl.Result{}, nil

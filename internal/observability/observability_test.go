@@ -39,6 +39,10 @@ func TestMetricsAllTenFamiliesRegistered(t *testing.T) {
 	m.IncNotification("ops-hygiene", "matrix", "waiting_approval", NotificationStatusSent)
 	m.IncTriggerDropped("ops-hygiene", TriggerDropReasonQueueFull)
 	m.IncTriggerDropped("ops-hygiene", TriggerDropReasonConditionCleared)
+	m.ObserveExtractDiffDuration("ops-hygiene", 250*time.Millisecond)
+	m.IncVerifierVerdict("ops-hygiene", VerifierVerdictApproved)
+	m.IncVerifierVerdict("ops-hygiene", VerifierVerdictRejected)
+	m.IncVerifierVerdict("ops-hygiene", VerifierVerdictError)
 	m.DecActiveRuns("ops-hygiene", 1)
 
 	families, err := m.Registry().Gather()
@@ -69,6 +73,8 @@ func TestMetricsAllTenFamiliesRegistered(t *testing.T) {
 		"faber_notifications_total",
 		"faber_pr_feedback_runs_total",
 		"faber_triggers_dropped_total",
+		"faber_extract_diff_duration_seconds",
+		"faber_verifier_verdicts_total",
 	}
 	for _, name := range want {
 		if !got[name] {

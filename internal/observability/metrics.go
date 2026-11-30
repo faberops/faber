@@ -92,27 +92,36 @@ const (
 	TriggerDropReasonOpenPRExists     = "open_pr_exists"
 )
 
+// Verifier verdict label values for faber_verifier_verdicts_total.
+const (
+	VerifierVerdictApproved = "approved"
+	VerifierVerdictRejected = "rejected"
+	VerifierVerdictError    = "error"
+)
+
 // Metrics holds the dedicated Prometheus registry and all faber metrics.
 type Metrics struct {
 	registry *prometheus.Registry
 
-	RunsTotal                *prometheus.CounterVec
-	RunDurationSeconds       *prometheus.HistogramVec
-	RunSteps                 *prometheus.HistogramVec
-	TokensTotal              *prometheus.CounterVec
-	CostUSDTotal             *prometheus.CounterVec
-	ToolCallsTotal           *prometheus.CounterVec
-	PolicyDenialsTotal       *prometheus.CounterVec
-	SandboxDurationSeconds   *prometheus.HistogramVec
-	PRsTotal                 *prometheus.CounterVec
-	ActiveRuns               *prometheus.GaugeVec
-	ApprovalsTotal           *prometheus.CounterVec
-	WaitingApprovals         *prometheus.GaugeVec
-	CircuitBreakerTripsTotal *prometheus.CounterVec
-	StorePrunedRunsTotal     prometheus.Counter
-	NotificationsTotal       *prometheus.CounterVec
-	PRFeedbackRunsTotal      *prometheus.CounterVec
-	TriggersDroppedTotal     *prometheus.CounterVec
+	RunsTotal                  *prometheus.CounterVec
+	RunDurationSeconds         *prometheus.HistogramVec
+	RunSteps                   *prometheus.HistogramVec
+	TokensTotal                *prometheus.CounterVec
+	CostUSDTotal               *prometheus.CounterVec
+	ToolCallsTotal             *prometheus.CounterVec
+	PolicyDenialsTotal         *prometheus.CounterVec
+	SandboxDurationSeconds     *prometheus.HistogramVec
+	PRsTotal                   *prometheus.CounterVec
+	ActiveRuns                 *prometheus.GaugeVec
+	ApprovalsTotal             *prometheus.CounterVec
+	WaitingApprovals           *prometheus.GaugeVec
+	CircuitBreakerTripsTotal   *prometheus.CounterVec
+	StorePrunedRunsTotal       prometheus.Counter
+	NotificationsTotal         *prometheus.CounterVec
+	PRFeedbackRunsTotal        *prometheus.CounterVec
+	TriggersDroppedTotal       *prometheus.CounterVec
+	ExtractDiffDurationSeconds *prometheus.HistogramVec
+	VerifierVerdictsTotal      *prometheus.CounterVec
 
 	waitingMu     sync.Mutex
 	waitingCounts map[string]int64
@@ -217,6 +226,15 @@ func newMetricVectors(reg *prometheus.Registry) *Metrics {
 			Name: "faber_triggers_dropped_total",
 			Help: "Total triggers dropped by watch and webhook storm guards by policy and reason.",
 		}, []string{"policy", "reason"}),
+		ExtractDiffDurationSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "faber_extract_diff_duration_seconds",
+			Help:    "Sandbox diff extraction duration in seconds by policy.",
+			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60},
+		}, []string{"policy"}),
+		VerifierVerdictsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_verifier_verdicts_total",
+			Help: "Total independent verifier verdicts by policy and verdict.",
+		}, []string{"policy", "verdict"}),
 		waitingCounts: make(map[string]int64),
 	}
 }
@@ -240,6 +258,8 @@ func (m *Metrics) collectors() []prometheus.Collector {
 		m.NotificationsTotal,
 		m.PRFeedbackRunsTotal,
 		m.TriggersDroppedTotal,
+		m.ExtractDiffDurationSeconds,
+		m.VerifierVerdictsTotal,
 	}
 }
 
@@ -385,4 +405,14 @@ func (m *Metrics) IncPRFeedbackRun(policy, outcome string) {
 // IncTriggerDropped increments faber_triggers_dropped_total.
 func (m *Metrics) IncTriggerDropped(policy, reason string) {
 	m.TriggersDroppedTotal.WithLabelValues(policy, reason).Inc()
+}
+
+// ObserveExtractDiffDuration records sandbox diff extraction latency in seconds.
+func (m *Metrics) ObserveExtractDiffDuration(policy string, d time.Duration) {
+	m.ExtractDiffDurationSeconds.WithLabelValues(policy).Observe(d.Seconds())
+}
+
+// IncVerifierVerdict increments faber_verifier_verdicts_total for the policy and verdict.
+func (m *Metrics) IncVerifierVerdict(policy, verdict string) {
+	m.VerifierVerdictsTotal.WithLabelValues(policy, verdict).Inc()
 }

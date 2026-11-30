@@ -69,6 +69,8 @@ const (
 	StepKindToolResult StepKind = "tool_result"
 	// StepKindSandboxExec represents a command executed inside an ephemeral sandbox.
 	StepKindSandboxExec StepKind = "sandbox_exec"
+	// StepKindExtractDiff represents operator-side sandbox diff extraction.
+	StepKindExtractDiff StepKind = "extract_diff"
 	// StepKindDiffGate represents evaluation of hard diff policy gates.
 	StepKindDiffGate StepKind = "diff_gate"
 	// StepKindPRSync represents creating or updating a GitHub pull request.

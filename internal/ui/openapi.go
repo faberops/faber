@@ -268,6 +268,30 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 				},
 			},
 		},
+		"/api/v1/modelprofiles": map[string]any{
+			"get": map[string]any{
+				"operationId": "listModelProfiles",
+				"summary":     "List ModelProfile resources",
+				"tags":        []string{"Profiles"},
+				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
+				"responses": map[string]any{
+					"200": jsonResponse("ModelProfile list", map[string]any{"$ref": "#/components/schemas/ModelProfileListResponse"}),
+					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/toolprofiles": map[string]any{
+			"get": map[string]any{
+				"operationId": "listToolProfiles",
+				"summary":     "List ToolProfile resources",
+				"tags":        []string{"Profiles"},
+				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
+				"responses": map[string]any{
+					"200": jsonResponse("ToolProfile list", map[string]any{"$ref": "#/components/schemas/ToolProfileListResponse"}),
+					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
 		"/api/v1/events": map[string]any{
 			"get": map[string]any{
 				"operationId": "streamEvents",
@@ -356,6 +380,11 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 		}
 	}
 
+	serverURL := strings.TrimRight(strings.TrimSpace(s.publicURL), "/")
+	if serverURL == "" {
+		serverURL = openAPIDefaultServerURL
+	}
+
 	return map[string]any{
 		"openapi": "3.1.0",
 		"info": map[string]any{
@@ -364,7 +393,7 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 			"description": "GitOps maintenance operator REST, SSE, synchronous invoke and Streamable HTTP MCP API.",
 		},
 		"servers": []map[string]any{
-			{"url": openAPIDefaultServerURL, "description": "Default faber control plane"},
+			{"url": serverURL, "description": "Default faber control plane"},
 			{"url": "/", "description": "Current server"},
 		},
 		"paths": paths,
@@ -492,6 +521,44 @@ func openAPIComponentSchemas() map[string]any {
 			"type": "object",
 			"properties": map[string]any{
 				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/AuditEvent"}},
+				"count": map[string]any{"type": "integer"},
+			},
+			"required": []string{"items", "count"},
+		},
+		"ModelProfileView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":              map[string]any{"type": "string"},
+				"namespace":         map[string]any{"type": "string"},
+				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
+				"spec":              map[string]any{"type": "object"},
+				"status":            map[string]any{"type": "object"},
+			},
+			"required": []string{"name", "namespace", "spec", "status"},
+		},
+		"ModelProfileListResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ModelProfileView"}},
+				"count": map[string]any{"type": "integer"},
+			},
+			"required": []string{"items", "count"},
+		},
+		"ToolProfileView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":              map[string]any{"type": "string"},
+				"namespace":         map[string]any{"type": "string"},
+				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
+				"spec":              map[string]any{"type": "object"},
+				"status":            map[string]any{"type": "object"},
+			},
+			"required": []string{"name", "namespace", "spec", "status"},
+		},
+		"ToolProfileListResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ToolProfileView"}},
 				"count": map[string]any{"type": "integer"},
 			},
 			"required": []string{"items", "count"},

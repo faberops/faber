@@ -24,6 +24,22 @@ import (
 
 const conditionTypeReady = "Ready"
 
+func handleStatusConflict(err error, logger *slog.Logger, kind string, req ctrl.Request) (ctrl.Result, bool) {
+	if !apierrors.IsConflict(err) {
+		return ctrl.Result{}, false
+	}
+	if logger != nil {
+		logger.Debug("requeueing status update after conflict",
+			slog.String("kind", kind),
+			slog.String("namespace", req.Namespace),
+			slog.String("name", req.Name),
+			slog.Any("error", err),
+		)
+	}
+	//nolint:staticcheck // controller-runtime rate-limited immediate requeue on optimistic concurrency 409 conflict
+	return ctrl.Result{Requeue: true}, true
+}
+
 // GitOpsRepositoryReconciler validates GitOpsRepository CRs, their forge
 // credential references and optional repository standards ConfigMaps.
 type GitOpsRepositoryReconciler struct {
@@ -65,6 +81,9 @@ func (r *GitOpsRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if err := r.Status().Update(ctx, &repo); err != nil {
+		if res, ok := handleStatusConflict(err, r.Logger, "GitOpsRepository", req); ok {
+			return res, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("controller: update GitOpsRepository status: %w", err)
 	}
 	return ctrl.Result{}, nil

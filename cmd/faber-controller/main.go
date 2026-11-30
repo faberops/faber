@@ -228,6 +228,7 @@ func run(args []string) error {
 	apiSrv, err := ui.NewServer(ui.ServerConfig{
 		BindAddress: cfg.apiAddr,
 		Version:     version,
+		PublicURL:   cfg.publicURL,
 		Store:       st,
 		K8sReader:   mgr.GetClient(),
 		K8sClient:   mgr.GetClient(),

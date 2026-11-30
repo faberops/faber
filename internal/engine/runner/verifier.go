@@ -114,20 +114,54 @@ func (r *Runner) Verify(ctx context.Context, req VerifyRequest) (res *VerifyResu
 		span.End()
 	}()
 
-	rf, err := schema.BuildResponseFormat("verifier_verdict", verifierOutputSchema)
-	if err != nil {
-		return nil, fmt.Errorf("runner: build verifier response format: %w", err)
-	}
-
-	r.publishVerifyEvent(ctx, req, "run.verifying", map[string]any{
-		"model": model,
-	})
-
 	start := time.Now()
 	out := &VerifyResult{
 		Model:  model,
 		Issues: []string{},
 	}
+
+	recordVerifierError := func(verErr error) {
+		out.Duration = time.Since(start)
+		if r.Metrics != nil {
+			r.Metrics.IncVerifierVerdict(req.PolicyName, observability.VerifierVerdictError)
+		}
+		seq := 0
+		if req.NextSeq != nil {
+			seq = req.NextSeq()
+		}
+		r.recordStep(ctx, RunRequest{RunID: req.RunID, PolicyName: req.PolicyName}, &store.RunStep{
+			RunID: req.RunID,
+			Seq:   seq,
+			Kind:  store.StepKindVerifier,
+			Model: out.Model,
+			Name:  "independent_verifier",
+			PayloadJSON: mustJSON(map[string]any{
+				"approved": false,
+				"verdict":  observability.VerifierVerdictError,
+				"model":    out.Model,
+				"summary":  verErr.Error(),
+				"reason":   verErr.Error(),
+				"issues":   []string{},
+				"costUsd":  out.Usage.CostUSD,
+			}),
+			DurationMs:   out.Duration.Milliseconds(),
+			InputTokens:  out.Usage.InputTokens,
+			CachedTokens: out.Usage.CachedTokens,
+			OutputTokens: out.Usage.OutputTokens,
+			CostUSD:      out.Usage.CostUSD,
+		})
+	}
+
+	rf, err := schema.BuildResponseFormat("verifier_verdict", verifierOutputSchema)
+	if err != nil {
+		verErr := fmt.Errorf("runner: build verifier response format: %w", err)
+		recordVerifierError(verErr)
+		return nil, verErr
+	}
+
+	r.publishVerifyEvent(ctx, req, "run.verifying", map[string]any{
+		"model": model,
+	})
 
 	maxDiff := req.MaxDiffBytes
 	if maxDiff <= 0 {
@@ -145,22 +179,34 @@ func (r *Runner) Verify(ctx context.Context, req VerifyRequest) (res *VerifyResu
 			attribute.Bool("faber.verifier.approved", false),
 			attribute.Int("faber.verifier.issues", len(out.Issues)),
 		)
+		if r.Metrics != nil {
+			r.Metrics.IncVerifierVerdict(req.PolicyName, observability.VerifierVerdictRejected)
+		}
 		seq := 0
 		if req.NextSeq != nil {
 			seq = req.NextSeq()
 		}
 		r.recordStep(ctx, RunRequest{RunID: req.RunID, PolicyName: req.PolicyName}, &store.RunStep{
-			RunID:       req.RunID,
-			Seq:         seq,
-			Kind:        store.StepKindVerifier,
-			Model:       out.Model,
-			Name:        "independent_verifier",
-			PayloadJSON: mustJSON(map[string]any{"approved": out.Approved, "summary": out.Summary, "issues": out.Issues}),
-			DurationMs:  out.Duration.Milliseconds(),
+			RunID: req.RunID,
+			Seq:   seq,
+			Kind:  store.StepKindVerifier,
+			Model: out.Model,
+			Name:  "independent_verifier",
+			PayloadJSON: mustJSON(map[string]any{
+				"approved": out.Approved,
+				"verdict":  observability.VerifierVerdictRejected,
+				"model":    out.Model,
+				"summary":  out.Summary,
+				"reason":   out.Summary,
+				"issues":   out.Issues,
+				"costUsd":  0.0,
+			}),
+			DurationMs: out.Duration.Milliseconds(),
 		})
 		r.publishVerifyEvent(ctx, req, "verifier.completed", map[string]any{
 			"model":    out.Model,
 			"approved": out.Approved,
+			"verdict":  observability.VerifierVerdictRejected,
 			"summary":  out.Summary,
 			"issues":   out.Issues,
 			"costUsd":  0.0,
@@ -216,7 +262,9 @@ func (r *Runner) Verify(ctx context.Context, req VerifyRequest) (res *VerifyResu
 
 	resp, callErr := callVerifier(ctx, messages)
 	if callErr != nil {
-		return out, fmt.Errorf("runner: verifier llm call: %w", callErr)
+		verErr := fmt.Errorf("runner: verifier llm call: %w", callErr)
+		recordVerifierError(verErr)
+		return out, verErr
 	}
 	messages = append(messages, llm.Message{
 		Role:             llm.RoleAssistant,
@@ -236,7 +284,9 @@ func (r *Runner) Verify(ctx context.Context, req VerifyRequest) (res *VerifyResu
 		return []byte(strings.TrimSpace(repairResp.Content)), nil
 	})
 	if valErr != nil {
-		return out, fmt.Errorf("runner: verifier output invalid: %w", valErr)
+		verErr := fmt.Errorf("runner: verifier output invalid: %w", valErr)
+		recordVerifierError(verErr)
+		return out, verErr
 	}
 	out.Repaired = repaired
 
@@ -246,7 +296,9 @@ func (r *Runner) Verify(ctx context.Context, req VerifyRequest) (res *VerifyResu
 		Issues   []string `json:"issues"`
 	}
 	if err := json.Unmarshal(validated, &verdict); err != nil {
-		return out, fmt.Errorf("runner: decode verifier verdict: %w", err)
+		verErr := fmt.Errorf("runner: decode verifier verdict: %w", err)
+		recordVerifierError(verErr)
+		return out, verErr
 	}
 
 	out.Approved = verdict.Approved
@@ -255,6 +307,14 @@ func (r *Runner) Verify(ctx context.Context, req VerifyRequest) (res *VerifyResu
 		out.Issues = verdict.Issues
 	}
 	out.Duration = time.Since(start)
+
+	verdictLabel := observability.VerifierVerdictRejected
+	if out.Approved {
+		verdictLabel = observability.VerifierVerdictApproved
+	}
+	if r.Metrics != nil {
+		r.Metrics.IncVerifierVerdict(req.PolicyName, verdictLabel)
+	}
 
 	span.SetAttributes(
 		attribute.String("faber.effective_model", out.Model),
@@ -270,12 +330,20 @@ func (r *Runner) Verify(ctx context.Context, req VerifyRequest) (res *VerifyResu
 		seq = req.NextSeq()
 	}
 	r.recordStep(ctx, RunRequest{RunID: req.RunID, PolicyName: req.PolicyName}, &store.RunStep{
-		RunID:        req.RunID,
-		Seq:          seq,
-		Kind:         store.StepKindVerifier,
-		Model:        out.Model,
-		Name:         "independent_verifier",
-		PayloadJSON:  mustJSON(map[string]any{"approved": out.Approved, "summary": out.Summary, "issues": out.Issues}),
+		RunID: req.RunID,
+		Seq:   seq,
+		Kind:  store.StepKindVerifier,
+		Model: out.Model,
+		Name:  "independent_verifier",
+		PayloadJSON: mustJSON(map[string]any{
+			"approved": out.Approved,
+			"verdict":  verdictLabel,
+			"model":    out.Model,
+			"summary":  out.Summary,
+			"reason":   out.Summary,
+			"issues":   out.Issues,
+			"costUsd":  out.Usage.CostUSD,
+		}),
 		DurationMs:   out.Duration.Milliseconds(),
 		InputTokens:  out.Usage.InputTokens,
 		CachedTokens: out.Usage.CachedTokens,
@@ -286,6 +354,7 @@ func (r *Runner) Verify(ctx context.Context, req VerifyRequest) (res *VerifyResu
 	r.publishVerifyEvent(ctx, req, "verifier.completed", map[string]any{
 		"model":    out.Model,
 		"approved": out.Approved,
+		"verdict":  verdictLabel,
 		"summary":  out.Summary,
 		"issues":   out.Issues,
 		"costUsd":  out.Usage.CostUSD,
