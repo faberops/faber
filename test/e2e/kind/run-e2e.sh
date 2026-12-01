@@ -1507,7 +1507,7 @@ EOF
     60 faber "targetcluster/e2e-remote-cluster" \
     '(.status.ready // false) == true and (.status.kubernetesVersion // "") != ""'
 
-  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/healthz"
+  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/api/v1/whoami"
   local clusters_json
   clusters_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/clusters")"
   stop_port_forward
@@ -1555,7 +1555,7 @@ EOF
   wait_for_json_condition "TrustPolicy faber/e2e-v160-acl-trust ready" 60 faber "trustpolicy/e2e-v160-acl-trust" '(.status.ready // false) == true'
   wait_for_json_condition "Automation faber/e2e-v160-acl-quorum ready" 60 faber "automation/e2e-v160-acl-quorum" '(.status.ready // false) == true'
 
-  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/healthz"
+  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/api/v1/whoami"
 
   local whoami_s6
   whoami_s6="$(curl -fsS "http://127.0.0.1:18080/api/v1/whoami" \
@@ -1865,7 +1865,7 @@ run_scenario_7() {
   local test_ns="faber"
   create_mockllm_secret_and_profile "${test_ns}" default-mockllm
 
-  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/healthz"
+  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/api/v1/whoami"
 
   # --- 7(a) GET /api/v1/catalog returns all 4 Catalog v2 categories ---
   log "Scenario 7(a): Verifying GET /api/v1/catalog returns all 4 Catalog v2 categories"
