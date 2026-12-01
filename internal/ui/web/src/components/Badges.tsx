@@ -1,6 +1,6 @@
 import React from 'react';
 import { copyToClipboard } from '../api';
-import type { CorrelationStatus } from '../types';
+import type { CatalogCategory, CatalogSourceKind, CatalogTier, CorrelationStatus } from '../types';
 import { IconCheck, IconCopy, IconCorrelate, IconExternal } from './Icons';
 
 export type StatusTone = 'pass' | 'wait' | 'block' | 'accent' | 'neutral';
@@ -406,6 +406,109 @@ export function stepKindLabel(kind: string): string {
     default:
       return kind.replace(/_/g, ' ');
   }
+}
+
+export function catalogCategoryLabel(category?: CatalogCategory | string): string {
+  switch ((category ?? '').trim().toLowerCase()) {
+    case 'recipes':
+      return 'Recipe';
+    case 'inputs':
+      return 'Input';
+    case 'tools':
+      return 'Tool';
+    case 'outputs':
+      return 'Output';
+    default:
+      return category || 'Pack';
+  }
+}
+
+export function catalogCategoryPluralLabel(category: CatalogCategory): string {
+  switch (category) {
+    case 'recipes':
+      return 'Recipes';
+    case 'inputs':
+      return 'Inputs';
+    case 'tools':
+      return 'Tools';
+    case 'outputs':
+      return 'Outputs';
+  }
+}
+
+export function catalogTierLabel(tier?: CatalogTier | string): string {
+  switch ((tier ?? '').trim().toLowerCase()) {
+    case 'readonly':
+      return 'Read-only';
+    case 'gitops-pr':
+      return 'GitOps PR';
+    case 'rw':
+      return 'RW';
+    default:
+      return tier || 'Unknown';
+  }
+}
+
+export function catalogTierTone(tier?: CatalogTier | string): StatusTone {
+  switch ((tier ?? '').trim().toLowerCase()) {
+    case 'readonly':
+      return 'pass';
+    case 'gitops-pr':
+      return 'accent';
+    case 'rw':
+      return 'wait';
+    default:
+      return 'neutral';
+  }
+}
+
+export function CatalogCategoryBadge({ category }: { category: CatalogCategory | string }) {
+  return <span className="subtle-tag">{catalogCategoryLabel(category)}</span>;
+}
+
+export function CatalogTierBadge({
+  tier,
+  defaultTrustMode,
+}: {
+  tier: CatalogTier | string;
+  defaultTrustMode?: string;
+}) {
+  const normTier = (tier ?? '').trim().toLowerCase();
+  const isRW = normTier === 'rw';
+  const effectiveTrust = (defaultTrustMode ?? '').trim() || (isRW ? 'HITL' : 'Observe');
+
+  return (
+    <span className="row row-tight">
+      <span
+        className={`catalog-tier-badge catalog-tier-${normTier === 'gitops-pr' ? 'gitops' : normTier || 'readonly'}`}
+        title={
+          isRW
+            ? `Read-write live cluster action pack, defaults to ${effectiveTrust}`
+            : normTier === 'gitops-pr'
+              ? 'Read-only cluster inspection with GitOps pull request output'
+              : 'Read-only observation pack with zero cluster mutations'
+        }
+      >
+        {catalogTierLabel(tier)}
+      </span>
+      <span
+        className={`status status-${trustModeTone(effectiveTrust)}`}
+        title={`Default trust mode: ${effectiveTrust}`}
+      >
+        Default {effectiveTrust}
+      </span>
+    </span>
+  );
+}
+
+export function CatalogSourceKindBadge({ kind }: { kind: CatalogSourceKind }) {
+  const norm = (kind ?? '').trim().toLowerCase();
+  const label = norm === 'oci' ? 'OCI' : norm === 'local' ? 'Local' : norm === 'embedded' ? 'Embedded' : kind;
+  return (
+    <span className={`subtle-tag mono ${norm === 'oci' ? 'subtle-tag-accent' : ''}`}>
+      {label}
+    </span>
+  );
 }
 
 export function CopyButton({

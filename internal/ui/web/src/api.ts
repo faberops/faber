@@ -4,6 +4,13 @@ import type {
   ApprovalDecisionRequest,
   ApprovalDecisionResponse,
   CancelRunResponse,
+  CatalogCategory,
+  CatalogListResponse,
+  CatalogPackDetailResponse,
+  CatalogRenderRequest,
+  CatalogRenderResponse,
+  CatalogTier,
+  CatalogTierFilter,
   ClusterView,
   CorrelationStatus,
   FleetCluster,
@@ -171,6 +178,88 @@ export function fetchPolicies(namespace?: string, signal?: AbortSignal): Promise
 
 export function fetchPresets(signal?: AbortSignal): Promise<ListResponse<PresetView>> {
   return fetchJSON<ListResponse<PresetView>>('/api/v1/presets', signal);
+}
+
+export interface CatalogQuery {
+  category?: CatalogCategory;
+  q?: string;
+  tag?: string;
+  tier?: CatalogTier;
+  source?: string;
+  refresh?: boolean;
+}
+
+export interface CatalogFilterState {
+  tab?: CatalogCategory;
+  q?: string;
+  tier?: CatalogTierFilter;
+  source?: string;
+  pack?: string;
+}
+
+export function buildCatalogPath(state: CatalogFilterState): string {
+  const params = new URLSearchParams();
+  if (state.tab && state.tab !== 'recipes') params.set('tab', state.tab);
+  if (state.q && state.q.trim()) params.set('q', state.q.trim());
+  if (state.tier && state.tier !== 'all') params.set('tier', state.tier);
+  if (state.source && state.source.trim()) params.set('source', state.source.trim());
+  if (state.pack && state.pack.trim()) params.set('pack', state.pack.trim());
+  const qs = params.toString();
+  return qs ? `/catalog?${qs}` : '/catalog';
+}
+
+export function fetchCatalog(
+  query: CatalogQuery = {},
+  signal?: AbortSignal,
+): Promise<CatalogListResponse> {
+  const params = new URLSearchParams();
+  if (query.category) params.set('category', query.category);
+  if (query.q && query.q.trim()) params.set('q', query.q.trim());
+  if (query.tag && query.tag.trim()) params.set('tag', query.tag.trim());
+  if (query.tier) params.set('tier', query.tier);
+  if (query.source && query.source.trim()) params.set('source', query.source.trim());
+  if (query.refresh) params.set('refresh', 'true');
+  const qs = params.toString();
+  return fetchJSON<CatalogListResponse>(qs ? `/api/v1/catalog?${qs}` : '/api/v1/catalog', signal);
+}
+
+export function fetchCatalogPack(
+  category: CatalogCategory,
+  name: string,
+  source?: string,
+  signal?: AbortSignal,
+): Promise<CatalogPackDetailResponse> {
+  const qs = source && source.trim() ? `?source=${encodeURIComponent(source.trim())}` : '';
+  return fetchJSON<CatalogPackDetailResponse>(
+    `/api/v1/catalog/${encodeURIComponent(category)}/${encodeURIComponent(name)}${qs}`,
+    signal,
+  );
+}
+
+export function renderCatalogPack(
+  req: CatalogRenderRequest,
+  signal?: AbortSignal,
+): Promise<CatalogRenderResponse> {
+  return postJSON<CatalogRenderResponse>('/api/v1/catalog/render', req, signal);
+}
+
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mimeType = 'text/yaml;charset=utf-8',
+): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 1000);
 }
 
 export function fetchRepositories(
