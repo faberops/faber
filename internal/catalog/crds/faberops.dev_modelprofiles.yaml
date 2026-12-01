@@ -1,0 +1,256 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: modelprofiles.faberops.dev
+spec:
+  group: faberops.dev
+  names:
+    kind: ModelProfile
+    listKind: ModelProfileList
+    plural: modelprofiles
+    shortNames:
+    - mprofile
+    - mprof
+    singular: modelprofile
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.primary
+      name: Primary
+      type: string
+    - jsonPath: .spec.verifier
+      name: Verifier
+      type: string
+    - jsonPath: .spec.default
+      name: Default
+      type: boolean
+    - jsonPath: .status.ready
+      name: Ready
+      type: boolean
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ModelProfile declares reusable LLM endpoint, model and default limit settings
+          within one namespace.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ModelProfileSpec defines reusable LLM endpoint, model selection and default
+              execution limit settings shared across MaintenancePolicies in the same namespace.
+            properties:
+              default:
+                description: |-
+                  Default marks this ModelProfile as the namespace-scoped default for
+                  MaintenancePolicies that do not set an explicit model profile or inherit
+                  one from a GitOpsRepository. At most one ModelProfile per namespace may
+                  set default to true.
+                type: boolean
+              defaultLimits:
+                description: |-
+                  DefaultLimits sets default governor limits inherited by policies using this profile.
+                  Non-zero fields on MaintenancePolicy.spec.limits override these defaults.
+                properties:
+                  maxCostUsd:
+                    description: MaxCostUSD caps cumulative estimated spend in USD
+                      as a decimal string (for example "0.10").
+                    pattern: ^[0-9]+(\.[0-9]+)?$
+                    type: string
+                  maxInputTokens:
+                    description: MaxInputTokens caps cumulative input tokens per run.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxOutputTokens:
+                    description: MaxOutputTokens caps cumulative output tokens per
+                      run.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxSteps:
+                    description: MaxSteps caps the number of ReAct loop steps per
+                      run.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  timeout:
+                    description: Timeout bounds total wall-clock execution duration
+                      for one run.
+                    type: string
+                  toolOutputBytes:
+                    description: ToolOutputBytes caps inline tool stdout/stderr before
+                      spilling full output to the store.
+                    format: int32
+                    minimum: 1024
+                    type: integer
+                type: object
+              endpoint:
+                description: Endpoint configures the LLM API base URL, wire protocol
+                  and API key Secret reference.
+                properties:
+                  apiKeySecretRef:
+                    description: APIKeySecretRef points to the Secret key holding
+                      the API key.
+                    properties:
+                      key:
+                        description: Key within the Secret data map.
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name of the Secret in the same namespace.
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                  baseUrl:
+                    description: BaseURL is the base HTTP URL for the model API endpoint.
+                    minLength: 1
+                    type: string
+                  protocol:
+                    default: openai
+                    description: Protocol selects the wire protocol (openai or anthropic).
+                    enum:
+                    - openai
+                    - anthropic
+                    type: string
+                required:
+                - apiKeySecretRef
+                - baseUrl
+                type: object
+              fallback:
+                description: Fallback is an optional backup model identifier used
+                  when Primary is unavailable.
+                type: string
+              maxOutputTokens:
+                default: 4096
+                description: MaxOutputTokens sets the per-turn output token ceiling.
+                format: int32
+                minimum: 256
+                type: integer
+              primary:
+                description: Primary is the main model identifier used for the remediation
+                  loop.
+                minLength: 1
+                type: string
+              reasoningEffort:
+                description: ReasoningEffort hints reasoning token effort for reasoning-capable
+                  models.
+                enum:
+                - none
+                - low
+                - medium
+                - high
+                - xhigh
+                type: string
+              verifier:
+                description: Verifier is an optional second model identifier used
+                  for independent diff verification.
+                type: string
+            required:
+            - endpoint
+            - primary
+            type: object
+          status:
+            description: ModelProfileStatus defines the observed state of a ModelProfile.
+            properties:
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the profile state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: ObservedGeneration is the most recent generation observed
+                  by the controller.
+                format: int64
+                type: integer
+              ready:
+                description: Ready indicates whether the endpoint configuration and
+                  API key Secret reference are valid.
+                type: boolean
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

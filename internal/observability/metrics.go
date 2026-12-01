@@ -128,6 +128,8 @@ type Metrics struct {
 	AuthzDeniedTotal           *prometheus.CounterVec
 	FleetClustersOnline        prometheus.Gauge
 	FleetCommandsTotal         *prometheus.CounterVec
+	CatalogSyncTotal           *prometheus.CounterVec
+	CatalogPacksLoaded         *prometheus.GaugeVec
 
 	waitingMu     sync.Mutex
 	waitingCounts map[string]int64
@@ -265,6 +267,14 @@ func newMetricVectors(reg *prometheus.Registry) *Metrics {
 			Name: "faber_fleet_commands_total",
 			Help: "Total federated fleet commands by action and status.",
 		}, []string{"action", "status"}),
+		CatalogSyncTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "faber_catalog_sync_total",
+			Help: "Total catalog source synchronization attempts by source and result.",
+		}, []string{"source", "result"}),
+		CatalogPacksLoaded: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "faber_catalog_packs_loaded",
+			Help: "Current number of catalog packs loaded by category.",
+		}, []string{"category"}),
 		waitingCounts: make(map[string]int64),
 	}
 }
@@ -296,6 +306,8 @@ func (m *Metrics) collectors() []prometheus.Collector {
 		m.AuthzDeniedTotal,
 		m.FleetClustersOnline,
 		m.FleetCommandsTotal,
+		m.CatalogSyncTotal,
+		m.CatalogPacksLoaded,
 	}
 }
 
@@ -496,4 +508,23 @@ func (m *Metrics) IncFleetCommand(action, status string) {
 		return
 	}
 	m.FleetCommandsTotal.WithLabelValues(action, status).Inc()
+}
+
+// IncCatalogSync increments faber_catalog_sync_total for the catalog source and sync result.
+func (m *Metrics) IncCatalogSync(source, result string) {
+	if m == nil {
+		return
+	}
+	m.CatalogSyncTotal.WithLabelValues(source, result).Inc()
+}
+
+// SetCatalogPacksLoaded sets faber_catalog_packs_loaded for the category, clamped at zero.
+func (m *Metrics) SetCatalogPacksLoaded(category string, count int) {
+	if m == nil {
+		return
+	}
+	if count < 0 {
+		count = 0
+	}
+	m.CatalogPacksLoaded.WithLabelValues(category).Set(float64(count))
 }
