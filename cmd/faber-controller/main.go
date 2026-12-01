@@ -30,7 +30,9 @@ import (
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/catalog"
+	"github.com/faberops/faber/internal/connector/slack"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/action"
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
 	"github.com/faberops/faber/internal/operator/controller"
 	"github.com/faberops/faber/internal/operator/fleet"
@@ -38,6 +40,7 @@ import (
 	"github.com/faberops/faber/internal/operator/learning"
 	"github.com/faberops/faber/internal/operator/multicluster"
 	"github.com/faberops/faber/internal/operator/notify"
+	"github.com/faberops/faber/internal/operator/ownership"
 	"github.com/faberops/faber/internal/operator/policy"
 	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
@@ -60,62 +63,71 @@ const (
 )
 
 type config struct {
-	healthProbeAddr          string
-	metricsAddr              string
-	apiAddr                  string
-	webhookBindAddr          string
-	uiEnabled                bool
-	uiReadOnly               bool
-	storeDriver              string
-	storePath                string
-	postgresDSN              string
-	logLevel                 string
-	otelEndpoint             string
-	prSyncInterval           time.Duration
-	approvalSweepInterval    time.Duration
-	orphanSweepInterval      time.Duration
-	globalMaxCostUSD24h      float64
-	namespaceMaxCostUSD24h   float64
-	allowCrossNamespaceRefs  bool
-	watchNamespaces          []string
-	auditLogPath             string
-	authMode                 ui.AuthMode
-	oidcIssuerURL            string
-	oidcAudience             string
-	oidcJWKSURL              string
-	oidcUsernameClaim        string
-	oidcAllowedGroups        []string
-	oidcMutationGroups       []string
-	trustedProxyUserHeader   string
-	trustedProxyGroupsHeader string
-	fleetRole                fleet.Role
-	fleetHubURL              string
-	fleetClusterID           string
-	fleetDisplayName         string
-	fleetRegion              string
-	fleetSyncInterval        time.Duration
-	fleetSpokeToken          string
-	fleetSharedTokens        []string
-	fleetClusterTokens       map[string]string
-	retentionDays            int
-	retentionInterval        time.Duration
-	leaderElect              bool
-	leaderElectionID         string
-	leaderElectionNamespace  string
-	publicURL                string
-	notifyWebhookURL         string
-	notifyWebhookSecret      string
-	notifyMatrixHomeserver   string
-	notifyMatrixRoom         string
-	notifyMatrixAccessToken  string
-	attribution              bool
-	attributionName          string
-	attributionEmail         string
-	learningEnabled          bool
-	learningInterval         time.Duration
-	catalogSources           []string
-	catalogRefreshInterval   time.Duration
-	catalogToken             string
+	healthProbeAddr                string
+	metricsAddr                    string
+	apiAddr                        string
+	webhookBindAddr                string
+	uiEnabled                      bool
+	uiReadOnly                     bool
+	storeDriver                    string
+	storePath                      string
+	postgresDSN                    string
+	logLevel                       string
+	otelEndpoint                   string
+	prSyncInterval                 time.Duration
+	approvalSweepInterval          time.Duration
+	orphanSweepInterval            time.Duration
+	verificationInterval           time.Duration
+	verificationWindow             time.Duration
+	k8sActorImpersonation          bool
+	k8sActorImpersonationNamespace bool
+	slackSigningSecret             string
+	slackBotToken                  string
+	slackEmailSubjectMap           string
+	slackAllowedEmailDomain        string
+	slackAllowEmailSubject         bool
+	globalMaxCostUSD24h            float64
+	namespaceMaxCostUSD24h         float64
+	allowCrossNamespaceRefs        bool
+	watchNamespaces                []string
+	auditLogPath                   string
+	authMode                       ui.AuthMode
+	oidcIssuerURL                  string
+	oidcAudience                   string
+	oidcJWKSURL                    string
+	oidcUsernameClaim              string
+	oidcAllowedGroups              []string
+	oidcMutationGroups             []string
+	trustedProxyUserHeader         string
+	trustedProxyGroupsHeader       string
+	fleetRole                      fleet.Role
+	fleetHubURL                    string
+	fleetClusterID                 string
+	fleetDisplayName               string
+	fleetRegion                    string
+	fleetSyncInterval              time.Duration
+	fleetSpokeToken                string
+	fleetSharedTokens              []string
+	fleetClusterTokens             map[string]string
+	retentionDays                  int
+	retentionInterval              time.Duration
+	leaderElect                    bool
+	leaderElectionID               string
+	leaderElectionNamespace        string
+	publicURL                      string
+	notifyWebhookURL               string
+	notifyWebhookSecret            string
+	notifyMatrixHomeserver         string
+	notifyMatrixRoom               string
+	notifyMatrixAccessToken        string
+	attribution                    bool
+	attributionName                string
+	attributionEmail               string
+	learningEnabled                bool
+	learningInterval               time.Duration
+	catalogSources                 []string
+	catalogRefreshInterval         time.Duration
+	catalogToken                   string
 }
 
 func main() {
@@ -236,16 +248,47 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("init incident correlator: %w", err)
 	}
+	var slackSubjectResolver slack.SubjectResolver
+	staticSlackResolver := &slack.StaticSubjectResolver{
+		ByEmail:       slack.ParseEmailSubjectMap(cfg.slackEmailSubjectMap),
+		AllowedDomain: cfg.slackAllowedEmailDomain,
+		AllowEmailSub: cfg.slackAllowEmailSubject,
+	}
+	if cfg.slackBotToken != "" {
+		slackSubjectResolver = &slack.APISubjectResolver{
+			BotToken:   cfg.slackBotToken,
+			Downstream: staticSlackResolver,
+		}
+	} else {
+		slackSubjectResolver = staticSlackResolver
+	}
+
+	slackInteractiveHandler, err := slack.NewInteractiveHandler(slack.InteractiveHandlerConfig{
+		K8sClient:       mgr.GetClient(),
+		APIReader:       mgr.GetAPIReader(),
+		Store:           st,
+		Audit:           auditLogger,
+		Metrics:         metrics,
+		SigningSecret:   []byte(cfg.slackSigningSecret),
+		SubjectResolver: slackSubjectResolver,
+		WatchNamespaces: cfg.watchNamespaces,
+		Logger:          logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init slack interactive approval handler: %w", err)
+	}
+
 	webhookHandler, err := trigger.NewWebhookHandler(trigger.WebhookHandlerConfig{
-		K8sClient:  mgr.GetClient(),
-		APIReader:  mgr.GetAPIReader(),
-		QueueGate:  queueGate,
-		Store:      st,
-		Metrics:    metrics,
-		Audit:      auditLogger,
-		CEL:        celEval,
-		Correlator: correlator,
-		Logger:     logger,
+		K8sClient:               mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		QueueGate:               queueGate,
+		Store:                   st,
+		Metrics:                 metrics,
+		Audit:                   auditLogger,
+		CEL:                     celEval,
+		Correlator:              correlator,
+		SlackInteractiveHandler: slackInteractiveHandler,
+		Logger:                  logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init webhook handler: %w", err)
@@ -538,13 +581,26 @@ func run(args []string) error {
 		return fmt.Errorf("init notification router: %w", err)
 	}
 
+	ownershipResolver := ownership.NewResolver(ownership.ResolverConfig{
+		K8sReader:     mgr.GetClient(),
+		DynamicClient: dynClient,
+		Clientset:     clientset,
+		Logger:        logger,
+	})
+
 	reconciler := &controller.AutomationRunReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		Scheme:                  mgr.GetScheme(),
-		RESTMapper:              mgr.GetRESTMapper(),
-		DynamicClient:           dynClient,
-		Clientset:               clientset,
+		Client:        mgr.GetClient(),
+		APIReader:     mgr.GetAPIReader(),
+		Scheme:        mgr.GetScheme(),
+		RESTMapper:    mgr.GetRESTMapper(),
+		DynamicClient: dynClient,
+		Clientset:     clientset,
+		RESTConfig:    restCfg,
+		K8sImpersonation: action.ImpersonationConfig{
+			Enabled:          cfg.k8sActorImpersonation,
+			IncludeNamespace: cfg.k8sActorImpersonationNamespace,
+		},
+		OwnershipResolver:       ownershipResolver,
 		ClusterPool:             clusterPool,
 		Store:                   st,
 		Metrics:                 metrics,
@@ -685,6 +741,28 @@ func run(args []string) error {
 			return fmt.Errorf("register orphan run sweeper: %w", err)
 		}
 	}
+	if cfg.verificationInterval > 0 {
+		postMergeVerifier, err := controller.NewPostMergeVerifier(controller.PostMergeVerifierConfig{
+			K8sClient:          mgr.GetClient(),
+			APIReader:          mgr.GetAPIReader(),
+			Clientset:          clientset,
+			DynamicClient:      dynClient,
+			RESTMapper:         mgr.GetRESTMapper(),
+			Store:              st,
+			WatchNamespaces:    cfg.watchNamespaces,
+			Interval:           cfg.verificationInterval,
+			VerificationWindow: cfg.verificationWindow,
+			Metrics:            metrics,
+			Audit:              auditLogger,
+			Logger:             logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init post-merge verifier: %w", err)
+		}
+		if err := mgr.Add(postMergeVerifier); err != nil {
+			return fmt.Errorf("register post-merge verifier: %w", err)
+		}
+	}
 	if cfg.retentionDays > 0 && cfg.retentionInterval > 0 {
 		retentionRunner, err := controller.NewStoreRetentionRunner(controller.StoreRetentionRunnerConfig{
 			Store:         st,
@@ -796,6 +874,13 @@ func parseFlags(args []string) (config, error) {
 	fs.DurationVar(&cfg.prSyncInterval, "pr-sync-interval", forge.DefaultPRSyncInterval, "Interval for syncing open PR/MR states from the configured forge (0 disables syncing).")
 	fs.DurationVar(&cfg.approvalSweepInterval, "approval-sweep-interval", controller.DefaultApprovalSweepInterval, "Interval for expiring overdue WaitingApproval checkpoints (0 disables sweeping).")
 	fs.DurationVar(&cfg.orphanSweepInterval, "orphan-sweep-interval", controller.DefaultOrphanSweepInterval, "Interval for reconciling orphaned non-terminal store runs (0 disables sweeping).")
+	fs.DurationVar(&cfg.verificationInterval, "verification-interval", controller.DefaultVerificationInterval, "Interval for post-merge workload and Hubble flow verification sweeps (0 disables verification).")
+	fs.DurationVar(&cfg.verificationWindow, "verification-window", controller.DefaultVerificationWindow, "Observation window before transitioning post-merge verification from Pending to Verified.")
+	fs.BoolVar(&cfg.k8sActorImpersonation, "k8s-actor-impersonation", envBoolOrDefault("FABER_K8S_ACTOR_IMPERSONATION", false), "Impersonate faber-actor-<automation> on Kubernetes write actions (env FABER_K8S_ACTOR_IMPERSONATION).")
+	fs.BoolVar(&cfg.k8sActorImpersonationNamespace, "k8s-actor-impersonation-namespace", envBoolOrDefault("FABER_K8S_ACTOR_IMPERSONATION_NAMESPACE", false), "Include Automation namespace in impersonated Kubernetes actor username (env FABER_K8S_ACTOR_IMPERSONATION_NAMESPACE).")
+	fs.StringVar(&cfg.slackEmailSubjectMap, "slack-email-subject-map", os.Getenv("FABER_SLACK_EMAIL_SUBJECT_MAP"), "Optional comma-separated email=oidcSubject mapping for Slack interactive approvals (env FABER_SLACK_EMAIL_SUBJECT_MAP).")
+	fs.StringVar(&cfg.slackAllowedEmailDomain, "slack-allowed-email-domain", os.Getenv("FABER_SLACK_ALLOWED_EMAIL_DOMAIN"), "Optional allowed email domain when mapping Slack user emails directly to OIDC subjects.")
+	fs.BoolVar(&cfg.slackAllowEmailSubject, "slack-allow-email-subject", envBoolOrDefault("FABER_SLACK_ALLOW_EMAIL_SUBJECT", false), "Allow verified Slack emails to resolve directly as OIDC subjects when not listed in --slack-email-subject-map.")
 	var (
 		rawAuthMode           string
 		rawOIDCAllowedGroups  string
@@ -843,6 +928,8 @@ func parseFlags(args []string) (config, error) {
 	cfg.notifyMatrixAccessToken = strings.TrimSpace(os.Getenv("FABER_MATRIX_ACCESS_TOKEN"))
 	cfg.notifyWebhookSecret = strings.TrimSpace(os.Getenv("FABER_NOTIFY_WEBHOOK_SECRET"))
 	cfg.catalogToken = strings.TrimSpace(os.Getenv("FABER_CATALOG_TOKEN"))
+	cfg.slackSigningSecret = strings.TrimSpace(os.Getenv("FABER_SLACK_SIGNING_SECRET"))
+	cfg.slackBotToken = strings.TrimSpace(os.Getenv("FABER_SLACK_BOT_TOKEN"))
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}

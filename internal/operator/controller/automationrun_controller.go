@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
@@ -41,6 +42,7 @@ import (
 	"github.com/faberops/faber/internal/operator/effective"
 	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/operator/multicluster"
+	"github.com/faberops/faber/internal/operator/ownership"
 	gitopspolicy "github.com/faberops/faber/internal/operator/policy"
 	"github.com/faberops/faber/internal/operator/precheck"
 	"github.com/faberops/faber/internal/operator/trigger"
@@ -74,6 +76,8 @@ type AutomationRunReconciler struct {
 	RESTMapper                  meta.RESTMapper
 	DynamicClient               dynamic.Interface
 	Clientset                   kubernetes.Interface
+	RESTConfig                  *rest.Config
+	K8sImpersonation            action.ImpersonationConfig
 	LogFetcher                  k8stool.LogFetcher
 	ClusterPool                 *multicluster.Pool
 	Store                       store.Store
@@ -91,6 +95,7 @@ type AutomationRunReconciler struct {
 	Attribution                 *forge.Attribution
 	RouteExecutor               *RouteExecutor
 	PreCheckEvaluator           *precheck.Evaluator
+	OwnershipResolver           *ownership.Resolver
 	K8sActionExecutor           *action.K8sActionExecutor
 	WebhookExecutor             *action.WebhookExecutor
 	PostCheckRunner             *action.PostCheckRunner
@@ -299,6 +304,30 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, r.skipRun(ctx, &run, &auto, preRunID, now, "Cooldown", "skipped due to automation cooldown window")
 	}
 
+	// 2a. Deterministic $0.00 Ownership resolution BEFORE repo validation or any LLM call.
+	var (
+		ownershipResult ownership.Resolution
+		ownershipDur    time.Duration
+	)
+	if wl, ok := ownership.ExtractWorkloadFromRun(&run); ok {
+		ownStart := time.Now()
+		ownRes, ownErr := r.resolveWorkloadOwnership(ctx, auto.Namespace, wl, resolved.Repositories, logger)
+		ownershipDur = time.Since(ownStart)
+		if ownErr != nil {
+			logger.Warn("deterministic ownership resolution failed",
+				slog.String("automation", auto.Name),
+				slog.String("workload", wl.Name),
+				slog.Any("error", ownErr),
+			)
+		} else if ownRes.Resolved {
+			ownershipResult = ownRes
+			if repo == nil && ownRes.Repository != nil {
+				repo = ownRes.Repository
+				resolved.PrimaryRepo = ownRes.Repository
+			}
+		}
+	}
+
 	// Validate cross-namespace sandbox template reference and repo requirements.
 	if err := validateRepositorySandboxNamespace(run.Namespace, r.AllowCrossNamespaceRefs, repo); err != nil {
 		return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, preRunID, now, err)
@@ -457,6 +486,32 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	// 4c. Record deterministic $0.00 ownership resolution step and prompt context before calling the LLM.
+	var ownershipPrompt string
+	if ownershipResult.Resolved {
+		ownershipPrompt = ownership.FormatPromptContext(ownershipResult)
+		appendStepAndPublish(execCtx, r.Store, logger, auto.Name, &store.RunStep{
+			RunID: runID,
+			Seq:   nextSeq(),
+			Kind:  store.StepKindPreCheck,
+			Name:  "ownership_resolve",
+			PayloadJSON: marshalJSONOrEmpty(map[string]any{
+				"workload":         ownershipResult.Workload,
+				"repositoryName":   ownershipResult.RepositoryName,
+				"deployRepoUrl":    ownershipResult.DeployRepoURL,
+				"deployPath":       ownershipResult.DeployPath,
+				"sourceRepoUrl":    ownershipResult.SourceRepoURL,
+				"sourcePath":       ownershipResult.SourcePath,
+				"commitSha":        ownershipResult.CommitSHA,
+				"resolutionSource": ownershipResult.ResolutionSource,
+				"gitopsTool":       ownershipResult.GitOpsTool,
+				"gitopsResource":   ownershipResult.GitOpsResource,
+				"durationMs":       ownershipDur.Milliseconds(),
+			}),
+			DurationMs: ownershipDur.Milliseconds(),
+		})
+	}
+
 	// 5. Build LLM client, three-layer context, and scoped tools.
 	llmClient, err := r.buildLLMClient(execCtx, auto.Namespace, resolved.LLMConnector)
 	if err != nil {
@@ -490,6 +545,9 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	}
 	if preCheckEvidence != "" {
 		assembled.UserMessage += preCheckEvidence
+	}
+	if ownershipPrompt != "" {
+		assembled.UserMessage += ownershipPrompt
 	}
 
 	tools, err := r.buildTools(execCtx, &auto, pb, resolved.Connectors, resolved.TargetClusters)
@@ -2426,6 +2484,25 @@ func controllerLearningFingerprint(parts ...string) string {
 		_, _ = h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (r *AutomationRunReconciler) resolveWorkloadOwnership(
+	ctx context.Context,
+	ownerNamespace string,
+	wl ownership.WorkloadRef,
+	candidateRepos []faberv1beta1.Repository,
+	logger *slog.Logger,
+) (ownership.Resolution, error) {
+	resolver := r.OwnershipResolver
+	if resolver == nil {
+		resolver = ownership.NewResolver(ownership.ResolverConfig{
+			K8sReader:     r.Client,
+			DynamicClient: r.DynamicClient,
+			Clientset:     r.Clientset,
+			Logger:        logger,
+		})
+	}
+	return resolver.Resolve(ctx, ownerNamespace, wl, candidateRepos)
 }
 
 var _ = trust.Evaluate

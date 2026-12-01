@@ -306,7 +306,8 @@ func (r *Router) Dispatch(ctx context.Context, req DispatchRequest) (*DispatchRe
 		}
 		dryRunErr := r.k8sExec.DryRun(ctx, k8sPolicy, *req.K8sAction)
 		dryRunPassed := dryRunErr == nil
-		res.Evidence = stampDryRunEvidence(res.Evidence, req.EvidenceInput, dryRunPassed, r.now().UTC())
+		actor := r.k8sExec.ActorForRequest(*req.K8sAction)
+		res.Evidence = stampDryRunEvidence(res.Evidence, req.EvidenceInput, dryRunPassed, actor, r.now().UTC())
 		if dryRunErr != nil {
 			res.Status.Status = "blocked"
 			res.Status.Message = truncateActionMessage(dryRunErr.Error())
@@ -357,6 +358,7 @@ func stampDryRunEvidence(
 	ev *faberv1beta1.EvidenceStatus,
 	evIn *effective.EvidenceInput,
 	passed bool,
+	impersonatedActor string,
 	now time.Time,
 ) *faberv1beta1.EvidenceStatus {
 	if ev == nil {
@@ -366,10 +368,21 @@ func stampDryRunEvidence(
 	ev.DryRunPassed = &p
 	ts := metav1.NewTime(now.UTC())
 	ev.RecordedAt = &ts
+	actor := strings.TrimSpace(impersonatedActor)
+	if actor != "" && !strings.Contains(ev.ValidatorCommand, actor) {
+		if strings.TrimSpace(ev.ValidatorCommand) == "" {
+			ev.ValidatorCommand = "k8s_action dryRun=All impersonate=" + actor
+		} else {
+			ev.ValidatorCommand = strings.TrimSpace(ev.ValidatorCommand) + " impersonate=" + actor
+		}
+	}
 	if evIn != nil {
 		cp := *evIn
 		cp.DryRunRequired = true
 		cp.DryRunPassed = passed
+		if actor != "" {
+			cp.ImpersonatedActor = actor
+		}
 		ev.VerdictDigest = effective.ComputeVerdictDigest(cp)
 	}
 	return ev

@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -609,26 +611,71 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 				opts.Run.Status.Verification = dispRes.Verification.DeepCopy()
 			}
 
+			var impersonatedActor string
+			if dispRes.K8sResult != nil && strings.TrimSpace(dispRes.K8sResult.ImpersonatedActor) != "" {
+				impersonatedActor = strings.TrimSpace(dispRes.K8sResult.ImpersonatedActor)
+				if opts.Run != nil && opts.Run.Status.Evidence != nil {
+					bundleRaw := marshalJSONOrEmpty(map[string]any{
+						"automation":        auto.Name,
+						"namespace":         auto.Namespace,
+						"runId":             opts.RunID,
+						"actionName":        dispRes.Status.ActionName,
+						"operation":         dispRes.K8sResult.Operation,
+						"targets":           dispRes.K8sResult.Targets,
+						"impersonatedActor": impersonatedActor,
+						"verdictDigest":     opts.Run.Status.Evidence.VerdictDigest,
+					})
+					sum := sha256.Sum256([]byte(bundleRaw))
+					opts.Run.Status.Evidence.BundleDigest = "sha256:" + hex.EncodeToString(sum[:])
+				}
+				if r.Audit != nil {
+					verdict := ""
+					if opts.Run != nil && opts.Run.Status.Evidence != nil {
+						verdict = opts.Run.Status.Evidence.VerdictDigest
+					}
+					r.Audit.Record(observability.AuditEvent{
+						EventType: "k8s_action.executed",
+						Namespace: auto.Namespace,
+						Policy:    auto.Name,
+						RunID:     opts.RunID,
+						Actor:     impersonatedActor,
+						Outcome:   dispRes.Status.Status,
+						Reason:    dispRes.Status.Message,
+						Details: map[string]any{
+							"actionName":        dispRes.Status.ActionName,
+							"operation":         dispRes.K8sResult.Operation,
+							"targets":           dispRes.K8sResult.Targets,
+							"impersonatedActor": impersonatedActor,
+							"verdictDigest":     verdict,
+						},
+					})
+				}
+			}
+
 			seq := 0
 			if opts.NextSeq != nil {
 				seq = opts.NextSeq()
 			}
+			stepPayload := map[string]any{
+				"routeName":      m.Route.Name,
+				"actionName":     dispRes.Status.ActionName,
+				"kind":           dispRes.Status.Kind,
+				"status":         dispRes.Status.Status,
+				"observe":        dispRes.Status.Status == "observe",
+				"target":         dispRes.Status.Target,
+				"message":        dispRes.Status.Message,
+				"effectiveTrust": dispRes.TrustDecision.Formula.Effective,
+			}
+			if impersonatedActor != "" {
+				stepPayload["impersonatedActor"] = impersonatedActor
+			}
 			appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
-				RunID: opts.RunID,
-				Seq:   seq,
-				Kind:  store.StepKindAction,
-				Name:  m.Route.Name,
-				PayloadJSON: marshalJSONOrEmpty(map[string]any{
-					"routeName":      m.Route.Name,
-					"actionName":     dispRes.Status.ActionName,
-					"kind":           dispRes.Status.Kind,
-					"status":         dispRes.Status.Status,
-					"observe":        dispRes.Status.Status == "observe",
-					"target":         dispRes.Status.Target,
-					"message":        dispRes.Status.Message,
-					"effectiveTrust": dispRes.TrustDecision.Formula.Effective,
-				}),
-				DurationMs: stepDur.Milliseconds(),
+				RunID:       opts.RunID,
+				Seq:         seq,
+				Kind:        store.StepKindAction,
+				Name:        m.Route.Name,
+				PayloadJSON: marshalJSONOrEmpty(stepPayload),
+				DurationMs:  stepDur.Milliseconds(),
 			})
 
 			if dispRes.PostCheck != nil && !dispRes.PostCheck.Passed {
@@ -671,12 +718,14 @@ func (r *AutomationRunReconciler) resolveK8sActionExecutor() (*action.K8sActionE
 	if r.K8sActionExecutor != nil {
 		return r.K8sActionExecutor, nil
 	}
-	if r.Clientset == nil {
+	if r.Clientset == nil && r.RESTConfig == nil {
 		return nil, nil
 	}
 	return action.NewK8sActionExecutor(action.K8sActionExecutorConfig{
-		Clientset: r.Clientset,
-		Now:       r.Now,
+		Clientset:     r.Clientset,
+		RESTConfig:    r.RESTConfig,
+		Impersonation: r.K8sImpersonation,
+		Now:           r.Now,
 	})
 }
 
@@ -853,6 +902,15 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 		k8sReq, err := extractK8sActionRequest(outputMap, auto.Namespace)
 		if err != nil {
 			return action.DispatchRequest{}, err
+		}
+		k8sReq.AutomationName = auto.Name
+		k8sReq.AutomationNamespace = auto.Namespace
+		if auto.Spec.Parameters != nil {
+			if rawImp, ok := auto.Spec.Parameters["impersonateActor"]; ok {
+				if parsed, pErr := strconv.ParseBool(strings.TrimSpace(rawImp)); pErr == nil {
+					k8sReq.Impersonate = &parsed
+				}
+			}
 		}
 		req.K8sAction = k8sReq
 		req.K8sPolicy = action.K8sActionPolicyFromPlaybookAction(&actCopy)

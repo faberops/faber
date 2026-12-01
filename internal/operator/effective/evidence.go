@@ -36,6 +36,7 @@ type EvidenceInput struct {
 	DiffLines         int32
 	SecretScanPassed  bool
 	DiffDigest        string
+	ImpersonatedActor string
 }
 
 type canonicalEvidencePayload struct {
@@ -53,6 +54,7 @@ type canonicalEvidencePayload struct {
 	DiffLines         int32    `json:"diffLines"`
 	SecretScanPassed  bool     `json:"secretScanPassed"`
 	DiffDigest        string   `json:"diffDigest"`
+	ImpersonatedActor string   `json:"impersonatedActor,omitempty"`
 }
 
 // ComputeVerdictDigest computes the deterministic canonical SHA-256 verdict digest
@@ -75,6 +77,7 @@ func ComputeVerdictDigest(in EvidenceInput) string {
 		DiffLines:         in.DiffLines,
 		SecretScanPassed:  in.SecretScanPassed,
 		DiffDigest:        strings.TrimSpace(in.DiffDigest),
+		ImpersonatedActor: strings.TrimSpace(in.ImpersonatedActor),
 	}
 
 	raw, err := json.Marshal(payload)

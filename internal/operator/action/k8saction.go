@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
@@ -25,7 +26,84 @@ const (
 	HardCapK8sActionMaxTargets = 10
 	// RestartedAtAnnotation is the standard Kubernetes pod template annotation used for rollout restarts.
 	RestartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
+	// ActorImpersonationPrefix is prepended to Automation names when building per-automation Kubernetes impersonated users.
+	ActorImpersonationPrefix = "faber-actor-"
 )
+
+// ImpersonationConfig controls opt-in per-automation Kubernetes actor impersonation
+// so Kubernetes API audit logs identify the exact Automation executing writes.
+type ImpersonationConfig struct {
+	Enabled          bool
+	IncludeNamespace bool
+	Groups           []string
+	Extra            map[string][]string
+}
+
+// ImpersonatedClientsetFactory builds a Kubernetes clientset from an impersonated rest.Config.
+type ImpersonatedClientsetFactory func(cfg *rest.Config) (kubernetes.Interface, error)
+
+// ImpersonatedActorName builds the canonical Kubernetes impersonation username
+// ("faber-actor-<automation>" or "faber-actor-<namespace>-<automation>" when includeNamespace is true).
+func ImpersonatedActorName(namespace, automationName string, includeNamespace bool) string {
+	name := sanitizeActorSegment(automationName)
+	if name == "" {
+		return ""
+	}
+	if includeNamespace {
+		if ns := sanitizeActorSegment(namespace); ns != "" {
+			return ActorImpersonationPrefix + ns + "-" + name
+		}
+	}
+	return ActorImpersonationPrefix + name
+}
+
+func sanitizeActorSegment(raw string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := range len(trimmed) {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// BuildImpersonatedRESTConfig copies baseCfg and configures rest.ImpersonationConfig
+// with UserName "faber-actor-<automation>" (or namespace-qualified when cfg.IncludeNamespace is true).
+func BuildImpersonatedRESTConfig(
+	baseCfg *rest.Config,
+	cfg ImpersonationConfig,
+	namespace, automationName string,
+) (*rest.Config, string, error) {
+	if baseCfg == nil {
+		return nil, "", errors.New("action: base kubernetes rest.Config is required for actor impersonation")
+	}
+	actor := ImpersonatedActorName(namespace, automationName, cfg.IncludeNamespace)
+	if actor == "" {
+		return nil, "", errors.New("action: automation name is required for actor impersonation")
+	}
+	copied := rest.CopyConfig(baseCfg)
+	var extra map[string][]string
+	if len(cfg.Extra) > 0 {
+		extra = make(map[string][]string, len(cfg.Extra))
+		for k, vals := range cfg.Extra {
+			extra[k] = append([]string(nil), vals...)
+		}
+	}
+	copied.Impersonate = rest.ImpersonationConfig{
+		UserName: actor,
+		Groups:   append([]string(nil), cfg.Groups...),
+		Extra:    extra,
+	}
+	return copied, actor, nil
+}
 
 // K8sActionPolicy defines the machine-enforced blast-radius policy for k8s_action execution.
 type K8sActionPolicy struct {
@@ -118,10 +196,13 @@ func (t K8sActionTarget) String() string {
 
 // K8sActionRequest specifies a scoped read-write Kubernetes action to execute.
 type K8sActionRequest struct {
-	Operation   faberv1beta1.K8sActionOperation `json:"operation"`
-	Targets     []K8sActionTarget               `json:"targets"`
-	Replicas    *int32                          `json:"replicas,omitempty"`
-	Annotations map[string]string               `json:"annotations,omitempty"`
+	Operation           faberv1beta1.K8sActionOperation `json:"operation"`
+	Targets             []K8sActionTarget               `json:"targets"`
+	Replicas            *int32                          `json:"replicas,omitempty"`
+	Annotations         map[string]string               `json:"annotations,omitempty"`
+	AutomationName      string                          `json:"automationName,omitempty"`
+	AutomationNamespace string                          `json:"automationNamespace,omitempty"`
+	Impersonate         *bool                           `json:"impersonate,omitempty"`
 }
 
 // TargetRollbackSnapshot captures pre-mutation state for a single Kubernetes object.
@@ -138,17 +219,21 @@ type TargetRollbackSnapshot struct {
 
 // RollbackSnapshot captures pre-action state for every mutated target in a run.
 type RollbackSnapshot struct {
-	CapturedAt time.Time                `json:"capturedAt"`
-	Targets    []TargetRollbackSnapshot `json:"targets"`
+	CapturedAt          time.Time                `json:"capturedAt"`
+	ImpersonatedActor   string                   `json:"impersonatedActor,omitempty"`
+	AutomationNamespace string                   `json:"automationNamespace,omitempty"`
+	AutomationName      string                   `json:"automationName,omitempty"`
+	Targets             []TargetRollbackSnapshot `json:"targets"`
 }
 
 // K8sActionResult summarizes a completed scoped Kubernetes write execution.
 type K8sActionResult struct {
-	Operation    faberv1beta1.K8sActionOperation `json:"operation"`
-	Targets      []string                        `json:"targets"`
-	DryRunPassed bool                            `json:"dryRunPassed"`
-	Snapshot     *RollbackSnapshot               `json:"snapshot,omitempty"`
-	Message      string                          `json:"message"`
+	Operation         faberv1beta1.K8sActionOperation `json:"operation"`
+	Targets           []string                        `json:"targets"`
+	DryRunPassed      bool                            `json:"dryRunPassed"`
+	ImpersonatedActor string                          `json:"impersonatedActor,omitempty"`
+	Snapshot          *RollbackSnapshot               `json:"snapshot,omitempty"`
+	Message           string                          `json:"message"`
 }
 
 // RBACChecker verifies Kubernetes API authorization via SelfSubjectAccessReview.
@@ -180,19 +265,26 @@ func (c *clientsetRBACChecker) Check(ctx context.Context, namespace, group, reso
 
 // K8sActionExecutorConfig configures a K8sActionExecutor.
 type K8sActionExecutorConfig struct {
-	Clientset   kubernetes.Interface
-	RBACChecker RBACChecker
-	Now         func() time.Time
+	Clientset                  kubernetes.Interface
+	RESTConfig                 *rest.Config
+	Impersonation              ImpersonationConfig
+	ImpersonatedClientsetBuild ImpersonatedClientsetFactory
+	RBACChecker                RBACChecker
+	Now                        func() time.Time
 }
 
 // K8sActionExecutor performs allowlisted, blast-radius-bounded Kubernetes write
 // operations with runtime kind denylists, SelfSubjectAccessReview pre-flight,
-// mandatory server-side dryRun=All verification, per-target cooldowns and
-// pre-action RollbackSnapshot capture.
+// mandatory server-side dryRun=All verification, per-automation actor impersonation,
+// per-target cooldowns and pre-action RollbackSnapshot capture.
 type K8sActionExecutor struct {
-	cs          kubernetes.Interface
-	rbacChecker RBACChecker
-	now         func() time.Time
+	cs                  kubernetes.Interface
+	restConfig          *rest.Config
+	impersonation       ImpersonationConfig
+	impersonatedFactory ImpersonatedClientsetFactory
+	rbacChecker         RBACChecker
+	customRBACChecker   bool
+	now                 func() time.Time
 
 	mu        sync.Mutex
 	cooldowns map[string]time.Time
@@ -200,23 +292,77 @@ type K8sActionExecutor struct {
 
 // NewK8sActionExecutor constructs a validated K8sActionExecutor.
 func NewK8sActionExecutor(cfg K8sActionExecutorConfig) (*K8sActionExecutor, error) {
-	if cfg.Clientset == nil {
-		return nil, errors.New("action: kubernetes clientset is required for K8sActionExecutor")
+	if cfg.Clientset == nil && cfg.RESTConfig == nil {
+		return nil, errors.New("action: kubernetes clientset or rest.Config is required for K8sActionExecutor")
+	}
+	cs := cfg.Clientset
+	if cs == nil && cfg.RESTConfig != nil {
+		var err error
+		cs, err = kubernetes.NewForConfig(cfg.RESTConfig)
+		if err != nil {
+			return nil, fmt.Errorf("action: build kubernetes clientset: %w", err)
+		}
 	}
 	checker := cfg.RBACChecker
+	customChecker := checker != nil
 	if checker == nil {
-		checker = &clientsetRBACChecker{cs: cfg.Clientset}
+		checker = &clientsetRBACChecker{cs: cs}
+	}
+	impFactory := cfg.ImpersonatedClientsetBuild
+	if impFactory == nil {
+		impFactory = func(c *rest.Config) (kubernetes.Interface, error) {
+			return kubernetes.NewForConfig(c)
+		}
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &K8sActionExecutor{
-		cs:          cfg.Clientset,
-		rbacChecker: checker,
-		now:         nowFn,
-		cooldowns:   make(map[string]time.Time),
+		cs:                  cs,
+		restConfig:          cfg.RESTConfig,
+		impersonation:       cfg.Impersonation,
+		impersonatedFactory: impFactory,
+		rbacChecker:         checker,
+		customRBACChecker:   customChecker,
+		now:                 nowFn,
+		cooldowns:           make(map[string]time.Time),
 	}, nil
+}
+
+// ActorForRequest returns the impersonated Kubernetes username that will be used
+// when executing req, or empty string when actor impersonation is disabled.
+func (e *K8sActionExecutor) ActorForRequest(req K8sActionRequest) string {
+	if e == nil || !e.shouldImpersonate(req) {
+		return ""
+	}
+	return ImpersonatedActorName(req.AutomationNamespace, req.AutomationName, e.impersonation.IncludeNamespace)
+}
+
+func (e *K8sActionExecutor) shouldImpersonate(req K8sActionRequest) bool {
+	if req.Impersonate != nil {
+		return *req.Impersonate
+	}
+	return e.impersonation.Enabled
+}
+
+func (e *K8sActionExecutor) resolveClientForRequest(req K8sActionRequest) (kubernetes.Interface, RBACChecker, string, error) {
+	if !e.shouldImpersonate(req) {
+		return e.cs, e.rbacChecker, "", nil
+	}
+	impCfg, actor, err := BuildImpersonatedRESTConfig(e.restConfig, e.impersonation, req.AutomationNamespace, req.AutomationName)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	impCS, err := e.impersonatedFactory(impCfg)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("action: build impersonated kubernetes client for %q: %w", actor, err)
+	}
+	checker := e.rbacChecker
+	if !e.customRBACChecker {
+		checker = &clientsetRBACChecker{cs: impCS}
+	}
+	return impCS, checker, actor, nil
 }
 
 // ValidateK8sActionRequest enforces static blast-radius, kind denylist,
@@ -318,26 +464,35 @@ func (e *K8sActionExecutor) DryRun(ctx context.Context, cfg *K8sActionPolicy, re
 	if err := ValidateK8sActionRequest(cfg, req); err != nil {
 		return err
 	}
+	cs, checker, _, err := e.resolveClientForRequest(req)
+	if err != nil {
+		return err
+	}
 	now := e.now().UTC()
 	if err := e.checkCooldowns(cfg, req, now); err != nil {
 		return err
 	}
-	if err := e.preflightRBAC(ctx, req); err != nil {
+	if err := e.preflightRBACWithChecker(ctx, checker, req); err != nil {
 		return err
 	}
-	prepared, err := e.prepareTargets(ctx, cfg, req, now)
+	prepared, err := e.prepareTargetsWithClient(ctx, cs, cfg, req, now)
 	if err != nil {
 		return err
 	}
-	return e.runServerSideDryRun(ctx, req.Operation, prepared)
+	return e.runServerSideDryRunWithClient(ctx, cs, req.Operation, prepared)
 }
 
 // Execute validates cfg and req, enforces per-target cooldowns, runs live
 // SelfSubjectAccessReview pre-flight checks, captures pre-action RollbackSnapshot
 // state, runs mandatory server-side dryRun=All for every target, and only then
-// applies the live Kubernetes write operation.
+// applies the live Kubernetes write operation using an impersonated client when enabled.
 func (e *K8sActionExecutor) Execute(ctx context.Context, cfg *K8sActionPolicy, req K8sActionRequest) (*K8sActionResult, error) {
 	if err := ValidateK8sActionRequest(cfg, req); err != nil {
+		return nil, err
+	}
+
+	cs, checker, actor, err := e.resolveClientForRequest(req)
+	if err != nil {
 		return nil, err
 	}
 
@@ -345,28 +500,31 @@ func (e *K8sActionExecutor) Execute(ctx context.Context, cfg *K8sActionPolicy, r
 	if err := e.checkCooldowns(cfg, req, now); err != nil {
 		return nil, err
 	}
-	if err := e.preflightRBAC(ctx, req); err != nil {
+	if err := e.preflightRBACWithChecker(ctx, checker, req); err != nil {
 		return nil, err
 	}
 
-	prepared, err := e.prepareTargets(ctx, cfg, req, now)
+	prepared, err := e.prepareTargetsWithClient(ctx, cs, cfg, req, now)
 	if err != nil {
 		return nil, err
 	}
 
 	// Mandatory server-side dryRun=All before any live mutation.
-	if err := e.runServerSideDryRun(ctx, req.Operation, prepared); err != nil {
+	if err := e.runServerSideDryRunWithClient(ctx, cs, req.Operation, prepared); err != nil {
 		return nil, err
 	}
 
 	snapshot := &RollbackSnapshot{
-		CapturedAt: now,
-		Targets:    make([]TargetRollbackSnapshot, 0, len(prepared)),
+		CapturedAt:          now,
+		ImpersonatedActor:   actor,
+		AutomationNamespace: strings.TrimSpace(req.AutomationNamespace),
+		AutomationName:      strings.TrimSpace(req.AutomationName),
+		Targets:             make([]TargetRollbackSnapshot, 0, len(prepared)),
 	}
 	executedTargets := make([]string, 0, len(prepared))
 
 	for _, item := range prepared {
-		if err := e.applyPreparedTarget(ctx, req.Operation, item, false); err != nil {
+		if err := e.applyPreparedTargetWithClient(ctx, cs, req.Operation, item, false); err != nil {
 			return nil, err
 		}
 		snapshot.Targets = append(snapshot.Targets, item.snapshot)
@@ -374,12 +532,18 @@ func (e *K8sActionExecutor) Execute(ctx context.Context, cfg *K8sActionPolicy, r
 		e.recordCooldown(req.Operation, item.target, now)
 	}
 
+	msg := fmt.Sprintf("executed %s on %s", req.Operation, strings.Join(executedTargets, ", "))
+	if actor != "" {
+		msg = fmt.Sprintf("%s as %s", msg, actor)
+	}
+
 	return &K8sActionResult{
-		Operation:    req.Operation,
-		Targets:      executedTargets,
-		DryRunPassed: true,
-		Snapshot:     snapshot,
-		Message:      fmt.Sprintf("executed %s on %s", req.Operation, strings.Join(executedTargets, ", ")),
+		Operation:         req.Operation,
+		Targets:           executedTargets,
+		DryRunPassed:      true,
+		ImpersonatedActor: actor,
+		Snapshot:          snapshot,
+		Message:           msg,
 	}, nil
 }
 
@@ -389,6 +553,17 @@ func (e *K8sActionExecutor) Execute(ctx context.Context, cfg *K8sActionPolicy, r
 func (e *K8sActionExecutor) Rollback(ctx context.Context, snapshot *RollbackSnapshot) error {
 	if snapshot == nil || len(snapshot.Targets) == 0 {
 		return nil
+	}
+	cs := e.cs
+	if strings.TrimSpace(snapshot.ImpersonatedActor) != "" && e.restConfig != nil {
+		copied := rest.CopyConfig(e.restConfig)
+		copied.Impersonate = rest.ImpersonationConfig{
+			UserName: strings.TrimSpace(snapshot.ImpersonatedActor),
+			Groups:   append([]string(nil), e.impersonation.Groups...),
+		}
+		if impCS, err := e.impersonatedFactory(copied); err == nil {
+			cs = impCS
+		}
 	}
 	var errs []error
 	for i := len(snapshot.Targets) - 1; i >= 0; i-- {
@@ -400,15 +575,16 @@ func (e *K8sActionExecutor) Rollback(ctx context.Context, snapshot *RollbackSnap
 			errs = append(errs, fmt.Errorf("action: rollback refused for forbidden kind %q", snap.Target.Kind))
 			continue
 		}
-		if err := e.rollbackTarget(ctx, snap); err != nil {
+		if err := e.rollbackTargetWithClient(ctx, cs, snap); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (e *K8sActionExecutor) prepareTargets(
+func (e *K8sActionExecutor) prepareTargetsWithClient(
 	ctx context.Context,
+	cs kubernetes.Interface,
 	cfg *K8sActionPolicy,
 	req K8sActionRequest,
 	now time.Time,
@@ -424,7 +600,7 @@ func (e *K8sActionExecutor) prepareTargets(
 			Namespace: strings.TrimSpace(rawTarget.Namespace),
 			Name:      strings.TrimSpace(rawTarget.Name),
 		}
-		item, err := e.prepareTarget(ctx, cfg, req, target, now)
+		item, err := e.prepareTargetWithClient(ctx, cs, cfg, req, target, now)
 		if err != nil {
 			return nil, err
 		}
@@ -433,21 +609,23 @@ func (e *K8sActionExecutor) prepareTargets(
 	return prepared, nil
 }
 
-func (e *K8sActionExecutor) runServerSideDryRun(
+func (e *K8sActionExecutor) runServerSideDryRunWithClient(
 	ctx context.Context,
+	cs kubernetes.Interface,
 	op faberv1beta1.K8sActionOperation,
 	prepared []preparedK8sTarget,
 ) error {
 	for _, item := range prepared {
-		if err := e.applyPreparedTarget(ctx, op, item, true); err != nil {
+		if err := e.applyPreparedTargetWithClient(ctx, cs, op, item, true); err != nil {
 			return fmt.Errorf("action: server-side dryRun=All failed for %s on %s: %w", op, item.target.String(), err)
 		}
 	}
 	return nil
 }
 
-func (e *K8sActionExecutor) prepareTarget(
+func (e *K8sActionExecutor) prepareTargetWithClient(
 	ctx context.Context,
+	cs kubernetes.Interface,
 	cfg *K8sActionPolicy,
 	req K8sActionRequest,
 	target K8sActionTarget,
@@ -455,22 +633,23 @@ func (e *K8sActionExecutor) prepareTarget(
 ) (preparedK8sTarget, error) {
 	switch req.Operation {
 	case faberv1beta1.K8sActionOperationRolloutRestart:
-		return e.prepareRolloutRestart(ctx, target, now)
+		return e.prepareRolloutRestartWithClient(ctx, cs, target, now)
 	case faberv1beta1.K8sActionOperationScale:
-		return e.prepareScale(ctx, cfg, target, *req.Replicas)
+		return e.prepareScaleWithClient(ctx, cs, cfg, target, *req.Replicas)
 	case faberv1beta1.K8sActionOperationDeletePod:
-		return e.prepareDeletePod(ctx, target)
+		return e.prepareDeletePodWithClient(ctx, cs, target)
 	case faberv1beta1.K8sActionOperationCordon:
-		return e.prepareCordon(ctx, target)
+		return e.prepareCordonWithClient(ctx, cs, target)
 	case faberv1beta1.K8sActionOperationAnnotate:
-		return e.prepareAnnotate(ctx, target, req.Annotations)
+		return e.prepareAnnotateWithClient(ctx, cs, target, req.Annotations)
 	default:
 		return preparedK8sTarget{}, fmt.Errorf("action: unsupported k8s_action operation %q", req.Operation)
 	}
 }
 
-func (e *K8sActionExecutor) applyPreparedTarget(
+func (e *K8sActionExecutor) applyPreparedTargetWithClient(
 	ctx context.Context,
+	cs kubernetes.Interface,
 	op faberv1beta1.K8sActionOperation,
 	item preparedK8sTarget,
 	dryRun bool,
@@ -481,19 +660,19 @@ func (e *K8sActionExecutor) applyPreparedTarget(
 	}
 	switch op {
 	case faberv1beta1.K8sActionOperationRolloutRestart, faberv1beta1.K8sActionOperationScale:
-		return e.patchWorkload(ctx, item.target, item.patchBytes, metav1.PatchOptions{DryRun: dryRunSlice})
+		return e.patchWorkloadWithClient(ctx, cs, item.target, item.patchBytes, metav1.PatchOptions{DryRun: dryRunSlice})
 	case faberv1beta1.K8sActionOperationDeletePod:
-		if err := e.cs.CoreV1().Pods(item.target.Namespace).Delete(ctx, item.target.Name, metav1.DeleteOptions{DryRun: dryRunSlice}); err != nil {
+		if err := cs.CoreV1().Pods(item.target.Namespace).Delete(ctx, item.target.Name, metav1.DeleteOptions{DryRun: dryRunSlice}); err != nil {
 			return fmt.Errorf("action: delete %s: %w", item.target.String(), err)
 		}
 		return nil
 	case faberv1beta1.K8sActionOperationCordon:
-		if _, err := e.cs.CoreV1().Nodes().Patch(ctx, item.target.Name, types.MergePatchType, item.patchBytes, metav1.PatchOptions{DryRun: dryRunSlice}); err != nil {
+		if _, err := cs.CoreV1().Nodes().Patch(ctx, item.target.Name, types.MergePatchType, item.patchBytes, metav1.PatchOptions{DryRun: dryRunSlice}); err != nil {
 			return fmt.Errorf("action: cordon %s: %w", item.target.String(), err)
 		}
 		return nil
 	case faberv1beta1.K8sActionOperationAnnotate:
-		return e.patchAnyObject(ctx, item.target, item.patchBytes, metav1.PatchOptions{DryRun: dryRunSlice})
+		return e.patchAnyObjectWithClient(ctx, cs, item.target, item.patchBytes, metav1.PatchOptions{DryRun: dryRunSlice})
 	default:
 		return fmt.Errorf("action: unsupported k8s_action operation %q", op)
 	}
@@ -538,7 +717,7 @@ func cooldownKey(op faberv1beta1.K8sActionOperation, target K8sActionTarget) str
 	return fmt.Sprintf("%s:%s", op, strings.ToLower(target.String()))
 }
 
-func (e *K8sActionExecutor) preflightRBAC(ctx context.Context, req K8sActionRequest) error {
+func (e *K8sActionExecutor) preflightRBACWithChecker(ctx context.Context, checker RBACChecker, req K8sActionRequest) error {
 	verbs := requiredVerbsForOperation(req.Operation)
 	var missing []string
 
@@ -552,7 +731,7 @@ func (e *K8sActionExecutor) preflightRBAC(ctx context.Context, req K8sActionRequ
 			ns = ""
 		}
 		for _, verb := range verbs {
-			allowed, err := e.rbacChecker.Check(ctx, ns, meta.apiGroup, meta.resource, verb)
+			allowed, err := checker.Check(ctx, ns, meta.apiGroup, meta.resource, verb)
 			if err != nil {
 				return fmt.Errorf("action: rbac pre-flight failed for %s/%s (%s): %w", formatAPIGroup(meta.apiGroup), meta.resource, verb, err)
 			}
@@ -571,7 +750,7 @@ func (e *K8sActionExecutor) preflightRBAC(ctx context.Context, req K8sActionRequ
 	return nil
 }
 
-func (e *K8sActionExecutor) prepareRolloutRestart(ctx context.Context, target K8sActionTarget, now time.Time) (preparedK8sTarget, error) {
+func (e *K8sActionExecutor) prepareRolloutRestartWithClient(ctx context.Context, cs kubernetes.Interface, target K8sActionTarget, now time.Time) (preparedK8sTarget, error) {
 	snap := TargetRollbackSnapshot{
 		Operation:  faberv1beta1.K8sActionOperationRolloutRestart,
 		Target:     target,
@@ -581,19 +760,19 @@ func (e *K8sActionExecutor) prepareRolloutRestart(ctx context.Context, target K8
 	var prevAnnotations map[string]string
 	switch target.Kind {
 	case "Deployment":
-		obj, err := e.cs.AppsV1().Deployments(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.AppsV1().Deployments(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		prevAnnotations = obj.Spec.Template.Annotations
 	case "StatefulSet":
-		obj, err := e.cs.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		prevAnnotations = obj.Spec.Template.Annotations
 	case "DaemonSet":
-		obj, err := e.cs.AppsV1().DaemonSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.AppsV1().DaemonSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
@@ -632,11 +811,11 @@ func (e *K8sActionExecutor) prepareRolloutRestart(ctx context.Context, target K8
 	}, nil
 }
 
-func (e *K8sActionExecutor) prepareScale(ctx context.Context, cfg *K8sActionPolicy, target K8sActionTarget, replicas int32) (preparedK8sTarget, error) {
+func (e *K8sActionExecutor) prepareScaleWithClient(ctx context.Context, cs kubernetes.Interface, cfg *K8sActionPolicy, target K8sActionTarget, replicas int32) (preparedK8sTarget, error) {
 	var prevReplicas int32 = 1
 	switch target.Kind {
 	case "Deployment":
-		obj, err := e.cs.AppsV1().Deployments(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.AppsV1().Deployments(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
@@ -644,7 +823,7 @@ func (e *K8sActionExecutor) prepareScale(ctx context.Context, cfg *K8sActionPoli
 			prevReplicas = *obj.Spec.Replicas
 		}
 	case "StatefulSet":
-		obj, err := e.cs.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
@@ -687,8 +866,8 @@ func (e *K8sActionExecutor) prepareScale(ctx context.Context, cfg *K8sActionPoli
 	}, nil
 }
 
-func (e *K8sActionExecutor) prepareDeletePod(ctx context.Context, target K8sActionTarget) (preparedK8sTarget, error) {
-	if _, err := e.cs.CoreV1().Pods(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{}); err != nil {
+func (e *K8sActionExecutor) prepareDeletePodWithClient(ctx context.Context, cs kubernetes.Interface, target K8sActionTarget) (preparedK8sTarget, error) {
+	if _, err := cs.CoreV1().Pods(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{}); err != nil {
 		return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 	}
 	return preparedK8sTarget{
@@ -701,8 +880,8 @@ func (e *K8sActionExecutor) prepareDeletePod(ctx context.Context, target K8sActi
 	}, nil
 }
 
-func (e *K8sActionExecutor) prepareCordon(ctx context.Context, target K8sActionTarget) (preparedK8sTarget, error) {
-	node, err := e.cs.CoreV1().Nodes().Get(ctx, target.Name, metav1.GetOptions{})
+func (e *K8sActionExecutor) prepareCordonWithClient(ctx context.Context, cs kubernetes.Interface, target K8sActionTarget) (preparedK8sTarget, error) {
+	node, err := cs.CoreV1().Nodes().Get(ctx, target.Name, metav1.GetOptions{})
 	if err != nil {
 		return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 	}
@@ -727,8 +906,8 @@ func (e *K8sActionExecutor) prepareCordon(ctx context.Context, target K8sActionT
 	}, nil
 }
 
-func (e *K8sActionExecutor) prepareAnnotate(ctx context.Context, target K8sActionTarget, annotations map[string]string) (preparedK8sTarget, error) {
-	existing, err := e.getObjectAnnotations(ctx, target)
+func (e *K8sActionExecutor) prepareAnnotateWithClient(ctx context.Context, cs kubernetes.Interface, target K8sActionTarget, annotations map[string]string) (preparedK8sTarget, error) {
+	existing, err := e.getObjectAnnotationsWithClient(ctx, cs, target)
 	if err != nil {
 		return preparedK8sTarget{}, err
 	}
@@ -773,7 +952,7 @@ func (e *K8sActionExecutor) prepareAnnotate(ctx context.Context, target K8sActio
 	}, nil
 }
 
-func (e *K8sActionExecutor) rollbackTarget(ctx context.Context, snap TargetRollbackSnapshot) error {
+func (e *K8sActionExecutor) rollbackTargetWithClient(ctx context.Context, cs kubernetes.Interface, snap TargetRollbackSnapshot) error {
 	switch snap.Operation {
 	case faberv1beta1.K8sActionOperationScale:
 		if snap.PreviousReplicas == nil {
@@ -787,7 +966,7 @@ func (e *K8sActionExecutor) rollbackTarget(ctx context.Context, snap TargetRollb
 		if err != nil {
 			return fmt.Errorf("action: marshal scale rollback patch: %w", err)
 		}
-		return e.patchWorkload(ctx, snap.Target, patchBytes, metav1.PatchOptions{})
+		return e.patchWorkloadWithClient(ctx, cs, snap.Target, patchBytes, metav1.PatchOptions{})
 
 	case faberv1beta1.K8sActionOperationCordon:
 		prev := false
@@ -802,7 +981,7 @@ func (e *K8sActionExecutor) rollbackTarget(ctx context.Context, snap TargetRollb
 		if err != nil {
 			return fmt.Errorf("action: marshal cordon rollback patch: %w", err)
 		}
-		if _, err := e.cs.CoreV1().Nodes().Patch(ctx, snap.Target.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		if _, err := cs.CoreV1().Nodes().Patch(ctx, snap.Target.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
 			return fmt.Errorf("action: rollback cordon %s: %w", snap.Target.String(), err)
 		}
 		return nil
@@ -826,7 +1005,7 @@ func (e *K8sActionExecutor) rollbackTarget(ctx context.Context, snap TargetRollb
 		if err != nil {
 			return fmt.Errorf("action: marshal annotate rollback patch: %w", err)
 		}
-		return e.patchAnyObject(ctx, snap.Target, patchBytes, metav1.PatchOptions{})
+		return e.patchAnyObjectWithClient(ctx, cs, snap.Target, patchBytes, metav1.PatchOptions{})
 
 	case faberv1beta1.K8sActionOperationRolloutRestart:
 		var val any
@@ -847,27 +1026,27 @@ func (e *K8sActionExecutor) rollbackTarget(ctx context.Context, snap TargetRollb
 		if err != nil {
 			return fmt.Errorf("action: marshal rollout-restart rollback patch: %w", err)
 		}
-		return e.patchWorkload(ctx, snap.Target, patchBytes, metav1.PatchOptions{})
+		return e.patchWorkloadWithClient(ctx, cs, snap.Target, patchBytes, metav1.PatchOptions{})
 
 	default:
 		return nil
 	}
 }
 
-func (e *K8sActionExecutor) patchWorkload(ctx context.Context, target K8sActionTarget, patchBytes []byte, opts metav1.PatchOptions) error {
+func (e *K8sActionExecutor) patchWorkloadWithClient(ctx context.Context, cs kubernetes.Interface, target K8sActionTarget, patchBytes []byte, opts metav1.PatchOptions) error {
 	switch target.Kind {
 	case "Deployment":
-		if _, err := e.cs.AppsV1().Deployments(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
+		if _, err := cs.AppsV1().Deployments(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
 	case "StatefulSet":
-		if _, err := e.cs.AppsV1().StatefulSets(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
+		if _, err := cs.AppsV1().StatefulSets(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
 	case "DaemonSet":
-		if _, err := e.cs.AppsV1().DaemonSets(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
+		if _, err := cs.AppsV1().DaemonSets(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
@@ -876,46 +1055,46 @@ func (e *K8sActionExecutor) patchWorkload(ctx context.Context, target K8sActionT
 	}
 }
 
-func (e *K8sActionExecutor) getObjectAnnotations(ctx context.Context, target K8sActionTarget) (map[string]string, error) {
+func (e *K8sActionExecutor) getObjectAnnotationsWithClient(ctx context.Context, cs kubernetes.Interface, target K8sActionTarget) (map[string]string, error) {
 	switch target.Kind {
 	case "Deployment":
-		obj, err := e.cs.AppsV1().Deployments(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.AppsV1().Deployments(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		return obj.Annotations, nil
 	case "StatefulSet":
-		obj, err := e.cs.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		return obj.Annotations, nil
 	case "DaemonSet":
-		obj, err := e.cs.AppsV1().DaemonSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.AppsV1().DaemonSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		return obj.Annotations, nil
 	case "Pod":
-		obj, err := e.cs.CoreV1().Pods(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.CoreV1().Pods(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		return obj.Annotations, nil
 	case "Node":
-		obj, err := e.cs.CoreV1().Nodes().Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.CoreV1().Nodes().Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		return obj.Annotations, nil
 	case "Service":
-		obj, err := e.cs.CoreV1().Services(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.CoreV1().Services(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		return obj.Annotations, nil
 	case "ConfigMap":
-		obj, err := e.cs.CoreV1().ConfigMaps(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+		obj, err := cs.CoreV1().ConfigMaps(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
@@ -925,27 +1104,27 @@ func (e *K8sActionExecutor) getObjectAnnotations(ctx context.Context, target K8s
 	}
 }
 
-func (e *K8sActionExecutor) patchAnyObject(ctx context.Context, target K8sActionTarget, patchBytes []byte, opts metav1.PatchOptions) error {
+func (e *K8sActionExecutor) patchAnyObjectWithClient(ctx context.Context, cs kubernetes.Interface, target K8sActionTarget, patchBytes []byte, opts metav1.PatchOptions) error {
 	switch target.Kind {
 	case "Deployment", "StatefulSet", "DaemonSet":
-		return e.patchWorkload(ctx, target, patchBytes, opts)
+		return e.patchWorkloadWithClient(ctx, cs, target, patchBytes, opts)
 	case "Pod":
-		if _, err := e.cs.CoreV1().Pods(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
+		if _, err := cs.CoreV1().Pods(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
 	case "Node":
-		if _, err := e.cs.CoreV1().Nodes().Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
+		if _, err := cs.CoreV1().Nodes().Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
 	case "Service":
-		if _, err := e.cs.CoreV1().Services(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
+		if _, err := cs.CoreV1().Services(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
 	case "ConfigMap":
-		if _, err := e.cs.CoreV1().ConfigMaps(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
+		if _, err := cs.CoreV1().ConfigMaps(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil

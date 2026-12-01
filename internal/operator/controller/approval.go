@@ -679,6 +679,13 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 	}
 	pb := resolved.Playbook
 	repo := resolved.PrimaryRepo
+	if repo == nil && stRun != nil && strings.TrimSpace(stRun.RepoName) != "" {
+		var ownedRepo faberv1beta1.Repository
+		if getErr := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: strings.TrimSpace(stRun.RepoName)}, &ownedRepo); getErr == nil {
+			repo = &ownedRepo
+			resolved.PrimaryRepo = repo
+		}
+	}
 
 	var tier1Res *Tier1ExecutionResult
 	if payload.Diff != nil || payload.Validation != nil || payload.VerifierSummary != "" {

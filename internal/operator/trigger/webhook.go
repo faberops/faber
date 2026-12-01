@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	"github.com/faberops/faber/internal/connector"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -33,6 +34,8 @@ import (
 const (
 	maxWebhookBodyBytes = 1 << 20 // 1 MiB
 	webhookPrefix       = "/webhooks"
+	// SlackInteractiveWebhookPath is the fixed ingress path for Slack interactive approval callbacks.
+	SlackInteractiveWebhookPath = "/webhooks/slack/interactive"
 
 	// HeaderTriggerDepth propagates follow-up fan-out depth across HTTP webhooks
 	// and CloudEvents to prevent indirect trigger loops.
@@ -58,33 +61,37 @@ func (r webhookRoute) ownerKey() string {
 
 // WebhookHandlerConfig configures the HTTP webhook and CloudEvents v1.0 handler.
 type WebhookHandlerConfig struct {
-	K8sClient  client.Client
-	APIReader  client.Reader
-	QueueGate  *PolicyQueueGate
-	Store      store.RunStore
-	Metrics    *observability.Metrics
-	Audit      *observability.AuditLogger
-	CEL        *CELEvaluator
-	Correlator EventCorrelator
-	Logger     *slog.Logger
-	Now        func() time.Time
+	K8sClient               client.Client
+	APIReader               client.Reader
+	QueueGate               *PolicyQueueGate
+	Store                   store.RunStore
+	Metrics                 *observability.Metrics
+	Audit                   *observability.AuditLogger
+	CEL                     *CELEvaluator
+	Correlator              EventCorrelator
+	SlackInteractiveHandler http.Handler
+	Logger                  *slog.Logger
+	Now                     func() time.Time
 }
 
 // WebhookHandler accepts HTTP webhooks and CloudEvents v1.0 (structured JSON
-// and binary ce-* headers), enforces HMAC or Bearer auth via Connector authSecretRef,
-// evaluates CEL match, input and dedupeKey rules, handles settleWindow coalescing
-// and cooldown, and creates AutomationRun CRs.
+// and binary ce-* headers), normalizes Alertmanager, Grafana, PagerDuty, and
+// Tetragon webhooks into AlertEnvelope payloads, dispatches Slack interactive
+// approvals on POST /webhooks/slack/interactive, enforces HMAC or Bearer auth
+// via Connector secretRef, evaluates CEL match, input and dedupeKey rules,
+// handles settleWindow coalescing and cooldown, and creates AutomationRun CRs.
 type WebhookHandler struct {
-	k8sClient  client.Client
-	apiReader  client.Reader
-	queueGate  *PolicyQueueGate
-	store      store.RunStore
-	metrics    *observability.Metrics
-	audit      *observability.AuditLogger
-	cel        *CELEvaluator
-	correlator EventCorrelator
-	logger     *slog.Logger
-	now        func() time.Time
+	k8sClient               client.Client
+	apiReader               client.Reader
+	queueGate               *PolicyQueueGate
+	store                   store.RunStore
+	metrics                 *observability.Metrics
+	audit                   *observability.AuditLogger
+	cel                     *CELEvaluator
+	correlator              EventCorrelator
+	slackInteractiveHandler http.Handler
+	logger                  *slog.Logger
+	now                     func() time.Time
 
 	mu              sync.RWMutex
 	routesByPath    map[string]webhookRoute
@@ -118,18 +125,19 @@ func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
 	}
 
 	return &WebhookHandler{
-		k8sClient:       cfg.K8sClient,
-		apiReader:       cfg.APIReader,
-		queueGate:       gate,
-		store:           cfg.Store,
-		metrics:         cfg.Metrics,
-		audit:           cfg.Audit,
-		cel:             celEval,
-		correlator:      cfg.Correlator,
-		logger:          logger,
-		now:             nowFn,
-		routesByPath:    make(map[string]webhookRoute),
-		automationPaths: make(map[string][]string),
+		k8sClient:               cfg.K8sClient,
+		apiReader:               cfg.APIReader,
+		queueGate:               gate,
+		store:                   cfg.Store,
+		metrics:                 cfg.Metrics,
+		audit:                   cfg.Audit,
+		cel:                     celEval,
+		correlator:              cfg.Correlator,
+		slackInteractiveHandler: cfg.SlackInteractiveHandler,
+		logger:                  logger,
+		now:                     nowFn,
+		routesByPath:            make(map[string]webhookRoute),
+		automationPaths:         make(map[string][]string),
 	}, nil
 }
 
@@ -206,6 +214,10 @@ func (h *WebhookHandler) removeAutomationLocked(key string) {
 
 // ServeHTTP handles incoming HTTP webhook and CloudEvents v1.0 POST requests.
 func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if normalizeWebhookPath(r.URL.Path) == SlackInteractiveWebhookPath && h.slackInteractiveHandler != nil {
+		h.slackInteractiveHandler.ServeHTTP(w, r)
+		return
+	}
 	if r.Method != http.MethodPost {
 		h.writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
@@ -238,14 +250,16 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var connectorType faberv1beta1.ConnectorType
 	if route.spec.ConnectorRef != nil {
 		conn, connErr := ResolveConnector(r.Context(), h.secretReader(), route.namespace, "", route.spec.ConnectorRef, auto.Spec.ConnectorRefs)
 		if connErr != nil {
 			h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "webhook auth connector unavailable"})
 			return
 		}
+		connectorType = conn.Spec.Type
 		if conn.Spec.SecretRef != nil {
-			if authErr := h.verifyAuth(r.Context(), route.namespace, *conn.Spec.SecretRef, r.Header, body); authErr != nil {
+			if authErr := h.verifyAuth(r.Context(), route.namespace, connectorType, *conn.Spec.SecretRef, r.Header, body); authErr != nil {
 				h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": authErr.Error()})
 				return
 			}
@@ -270,7 +284,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	eventMap, triggerSource, err := parseIncomingEvent(r.Header, body, route.spec.CloudEvent)
+	eventMap, triggerSource, err := parseIncomingEventForConnector(connectorType, r.Header, body, route.spec.CloudEvent)
 	if err != nil {
 		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -498,7 +512,14 @@ func (h *WebhookHandler) lookupRoute(rawPath string) (webhookRoute, bool) {
 	return webhookRoute{}, false
 }
 
-func (h *WebhookHandler) verifyAuth(ctx context.Context, namespace string, ref faberv1beta1.SecretKeyRef, headers http.Header, body []byte) error {
+func (h *WebhookHandler) verifyAuth(
+	ctx context.Context,
+	namespace string,
+	connectorType faberv1beta1.ConnectorType,
+	ref faberv1beta1.SecretKeyRef,
+	headers http.Header,
+	body []byte,
+) error {
 	var sec corev1.Secret
 	if err := h.secretReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &sec); err != nil {
 		return errors.New("webhook auth secret unavailable")
@@ -506,6 +527,13 @@ func (h *WebhookHandler) verifyAuth(ctx context.Context, namespace string, ref f
 	secretVal, ok := sec.Data[ref.Key]
 	if !ok || len(secretVal) == 0 {
 		return errors.New("webhook auth secret key empty")
+	}
+
+	if connectorType == faberv1beta1.ConnectorTypePagerDuty || strings.TrimSpace(headers.Get(connector.HeaderPagerDutySignature)) != "" {
+		if err := connector.VerifyPagerDutySignature(secretVal, headers.Get(connector.HeaderPagerDutySignature), body); err != nil {
+			return err
+		}
+		return nil
 	}
 
 	if authHeader := strings.TrimSpace(headers.Get("Authorization")); strings.HasPrefix(authHeader, "Bearer ") {
@@ -601,6 +629,46 @@ func (h *WebhookHandler) isCooledDown(ctx context.Context, resolved *ResolvedAut
 		}
 	}
 	return k8sCount >= maxPerKey, nil
+}
+
+func parseIncomingEventForConnector(
+	connectorType faberv1beta1.ConnectorType,
+	headers http.Header,
+	body []byte,
+	requireCloudEvent bool,
+) (map[string]any, string, error) {
+	if !requireCloudEvent {
+		envelopes, matched, err := connector.ParseWebhookPayload(connectorType, headers, body)
+		if err != nil {
+			return nil, "", err
+		}
+		if matched && len(envelopes) > 0 {
+			return buildNormalizedAlertEventMap(envelopes), envelopes[0].Source, nil
+		}
+	}
+	return parseIncomingEvent(headers, body, requireCloudEvent)
+}
+
+func buildNormalizedAlertEventMap(envelopes []connector.AlertEnvelope) map[string]any {
+	primary := envelopes[0]
+	for _, env := range envelopes {
+		if env.Status == connector.AlertStatusFiring {
+			primary = env
+			break
+		}
+	}
+	allAlerts := make([]any, 0, len(envelopes))
+	for _, env := range envelopes {
+		allAlerts = append(allAlerts, env.ToMap())
+	}
+	primaryMap := primary.ToMap()
+	eventMap := make(map[string]any, len(primaryMap)+2)
+	for k, v := range primaryMap {
+		eventMap[k] = v
+	}
+	eventMap["alert"] = primaryMap
+	eventMap["alerts"] = allAlerts
+	return eventMap
 }
 
 func parseIncomingEvent(headers http.Header, body []byte, requireCloudEvent bool) (map[string]any, string, error) {
