@@ -100,7 +100,7 @@ Guardrails:
 - Supports `If-None-Match` (`etag`) conditional requests and returns compact JSON (`statusCode`, `contentType`, `etag`, `truncated`, `body`).
 - Environment HTTP proxies are ignored, private/loopback/link-local IPs are blocked at dial time, redirect hops (max 5) are re-validated against `allowedHosts`, and auth headers are never forwarded across host boundaries.
 
-See [`config/samples/codemode-tool-profile.yaml`](../../config/samples/codemode-tool-profile.yaml) for a complete `ToolProfile` manifest enabling `codeMode`, `oci`, and `httpFetch`.
+See [`config/samples/connector-observability.yaml`](../../config/samples/connector-observability.yaml) and the [CRD API Reference](../reference/api.md#connector) for configuring `Connector` resources.
 
 ## Embedding the Apache-2.0 Go SDKs
 

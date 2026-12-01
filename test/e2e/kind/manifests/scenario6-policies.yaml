@@ -1,39 +1,28 @@
-apiVersion: faberops.dev/v1alpha1
-kind: ActionProfile
+apiVersion: faberops.dev/v1beta1
+kind: TrustPolicy
 metadata:
-  name: e2e-v160-acl-profile
+  name: e2e-v160-acl-trust
   namespace: faber
 spec:
-  trustMode: HITL
-  k8sAction:
-    enabled: true
-    allowedOperations:
-      - rollout-restart
-    allowedNamespaces:
-      - e2e-v140
-    allowedKinds:
-      - Deployment
-    maxTargets: 1
+  defaultCeiling: HITL
+  approvers:
+    allowedActors:
+      - alice@example.com
+    allowedGroups:
+      - payments-team
+    requireDistinctApprover: true
+    minVotes: 2
 ---
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: e2e-v160-acl-quorum
   namespace: faber
 spec:
-  trustMode: HITL
-  actionProfileRefs:
-    - name: e2e-v160-acl-profile
-  owners:
-    users:
-      - alice@example.com
-    groups:
-      - payments-team
-    requireDistinctApprover: true
-    minApprovals: 2
-  systemPrompt: |
+  version: 2.0.0
+  prompt: |
     E2E_SCENARIO_6_ACL_QUORUM
-    Propose a HITL rollout-restart K8sAction for Deployment e2e-v140/e2e-healthy-app requiring 2-of-2 distinct owner approvals.
+    Propose a HITL rollout-restart k8s_action for Deployment e2e-v140/e2e-healthy-app requiring 2-of-2 distinct owner approvals.
   outputSchema:
     type: object
     required:
@@ -73,8 +62,32 @@ spec:
                   type: string
                 name:
                   type: string
+  actions:
+    - name: hitl-quorum-restart
+      kind: k8s_action
+      ceiling: HITL
+      k8sOperations:
+        - rollout-restart
+      blastRadius:
+        namespaces:
+          - e2e-v140
+        kinds:
+          - Deployment
+        maxObjects: 1
+      rollback:
+        snapshot: true
+        onFailure: rollback_and_demote
   routes:
     - name: hitl-quorum-restart
       when: 'output.action == "k8s_action"'
-      action: k8s_action
-      requireApproval: true
+      action: hitl-quorum-restart
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: e2e-v160-acl-quorum
+  namespace: faber
+spec:
+  playbookRef:
+    name: e2e-v160-acl-quorum
+  trust: HITL

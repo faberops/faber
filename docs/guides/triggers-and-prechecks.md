@@ -14,7 +14,7 @@ To keep LLM spend at zero when systems are healthy, attach deterministic `spec.p
 | HTTP feed poll | `spec.triggers[].httpPoll` | Watch JSON feeds or release APIs with ETag `304` and persistent cursors |
 | App CloudEvents SDK | `spec.triggers[].webhook` (`cloudEvent: true`) | Push `dev.faberops.app.incident` events from Go services via `pkg/trigger` |
 
-For Kubernetes watch triggers and watch storm guards, see [GitOps Engines & Storm Guards](gitops-engines.md). For full field schemas and limits, see the [CRD API Reference](../reference/api.md#maintenancepolicy).
+For Kubernetes watch triggers and watch storm guards, see [GitOps Engines & Storm Guards](gitops-engines.md). For full field schemas and limits, see the [CRD API Reference](../reference/api.md#playbook).
 
 ## Built-In Failure-Signature Packs
 

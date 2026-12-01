@@ -96,7 +96,7 @@ acl:
   validatingAdmissionPolicy:
     # Render a cluster-scoped admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy and
     # ValidatingAdmissionPolicyBinding (Action: Deny) preventing users from forging
-    # faberops.dev/approval-actor via kubectl annotate on RemediationRun updates.
+    # faberops.dev/approval-actor via kubectl annotate on AutomationRun updates.
     # Requires Kubernetes 1.30+ with admissionregistration.k8s.io/v1 enabled.
     enabled: false
     # Optional controller ServiceAccount username exempted from the policy.

@@ -300,7 +300,8 @@ helm-check: check-dashboards
 	vapb_out="$$(awk 'BEGIN{RS="---"} /kind: ValidatingAdmissionPolicyBinding\n/' <<< "$$out")"; \
 	grep -Fq 'apiVersion: admissionregistration.k8s.io/v1' <<< "$$vap_out"; \
 	grep -Fq 'kind: ValidatingAdmissionPolicy' <<< "$$vap_out"; \
-	grep -Fq 'remediationruns' <<< "$$vap_out"; \
+	grep -Fq 'v1beta1' <<< "$$vap_out"; \
+	grep -Fq 'automationruns' <<< "$$vap_out"; \
 	grep -Fq 'UPDATE' <<< "$$vap_out"; \
 	grep -Fq 'request.userInfo.username' <<< "$$vap_out"; \
 	grep -Fq 'system:serviceaccount:faber:faber' <<< "$$vap_out"; \

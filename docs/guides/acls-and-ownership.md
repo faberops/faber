@@ -60,7 +60,7 @@ spec:
     minApprovals: 2
 ```
 
-See the runnable sample manifest at [config/samples/acl-action-profile.yaml](../../config/samples/acl-action-profile.yaml).
+See the runnable sample manifest at [config/samples/trustpolicy-default.yaml](../../config/samples/trustpolicy-default.yaml).
 
 ### Fields
 

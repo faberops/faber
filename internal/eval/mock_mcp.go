@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/mcp"
 	"github.com/faberops/faber/internal/engine/runner"
 )
@@ -192,32 +192,58 @@ func rpcErrorHTTPResponse(id json.RawMessage, code int, msg, sessionID string) *
 	return jsonHTTPResponse(http.StatusOK, string(payload), sessionID)
 }
 
-func buildMockMCPTools(ctx context.Context, servers []faberv1alpha1.MCPServerConfig, mocks map[string]MockMCPServerSpec) ([]runner.Tool, error) {
-	if len(servers) == 0 {
+func buildMockMCPTools(ctx context.Context, connectors []*faberv1beta1.Connector, mocks map[string]MockMCPServerSpec) ([]runner.Tool, error) {
+	type srvEntry struct {
+		name       string
+		allowTools []string
+	}
+	seen := make(map[string]bool)
+	var entries []srvEntry
+	for _, conn := range connectors {
+		if conn == nil || conn.Spec.Type != faberv1beta1.ConnectorTypeMCP {
+			continue
+		}
+		if seen[conn.Name] {
+			continue
+		}
+		seen[conn.Name] = true
+		entries = append(entries, srvEntry{name: conn.Name, allowTools: conn.Spec.AllowedTools})
+	}
+	mockNames := make([]string, 0, len(mocks))
+	for name := range mocks {
+		if !seen[name] {
+			mockNames = append(mockNames, name)
+		}
+	}
+	sort.Strings(mockNames)
+	for _, name := range mockNames {
+		entries = append(entries, srvEntry{name: name})
+	}
+	if len(entries) == 0 {
 		return nil, nil
 	}
 	var tools []runner.Tool
-	for _, srv := range servers {
+	for _, srv := range entries {
 		spec := MockMCPServerSpec{}
 		if mocks != nil {
-			if found, ok := mocks[srv.Name]; ok {
+			if found, ok := mocks[srv.name]; ok {
 				spec = found
 			}
 		}
 		client, err := mcp.NewClient(mcp.Config{
-			Name:       srv.Name,
-			URL:        "http://eval-mcp.local/" + srv.Name,
-			AllowTools: srv.AllowTools,
+			Name:       srv.name,
+			URL:        "http://eval-mcp.local/" + srv.name,
+			AllowTools: srv.allowTools,
 			HTTPClient: &http.Client{
-				Transport: newMockMCPTransport(srv.Name, spec),
+				Transport: newMockMCPTransport(srv.name, spec),
 			},
 		})
 		if err != nil {
-			return nil, fmt.Errorf("eval: init mock mcp client %q: %w", srv.Name, err)
+			return nil, fmt.Errorf("eval: init mock mcp client %q: %w", srv.name, err)
 		}
 		wrapped, err := runner.ToolsFromMCP(ctx, client)
 		if err != nil {
-			return nil, fmt.Errorf("eval: discover mock mcp tools %q: %w", srv.Name, err)
+			return nil, fmt.Errorf("eval: discover mock mcp tools %q: %w", srv.name, err)
 		}
 		tools = append(tools, wrapped...)
 	}

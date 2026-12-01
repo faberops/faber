@@ -15,7 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -23,7 +23,7 @@ import (
 func newV140UIScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	sc := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(sc); err != nil {
+	if err := faberv1beta1.AddToScheme(sc); err != nil {
 		t.Fatalf("add faber scheme: %v", err)
 	}
 	return sc
@@ -153,14 +153,17 @@ func TestV140UIReadOnlyRejectsUIMutationsAllowsCLIAndPropagatesOrigin(t *testing
 		t.Fatalf("new audit logger: %v", err)
 	}
 
-	pol := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "cert-watch", Namespace: "ops"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			SystemPrompt: "check certs",
-			Model:        faberv1alpha1.ModelConfig{Primary: "test-model"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "cert-watch-pb"},
+			Trust:       faberv1beta1.TrustLevelObserve,
+			Overrides: &faberv1beta1.AutomationOverrides{
+				Model: "test-model",
+			},
 		},
 	}
-	k8sClient := fake.NewClientBuilder().WithScheme(sc).WithObjects(pol).Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(sc).WithObjects(auto).Build()
 
 	srv, err := NewServer(ServerConfig{
 		Store:      st,
@@ -214,18 +217,18 @@ func TestV140UIReadOnlyRejectsUIMutationsAllowsCLIAndPropagatesOrigin(t *testing
 	if recCLI.Code != http.StatusCreated {
 		t.Fatalf("expected 201 for CLI mutation in read-only UI mode, got %d body=%s", recCLI.Code, recCLI.Body.String())
 	}
-	var runList faberv1alpha1.RemediationRunList
+	var runList faberv1beta1.AutomationRunList
 	if err := k8sClient.List(context.Background(), &runList); err != nil {
 		t.Fatalf("list runs: %v", err)
 	}
 	if len(runList.Items) != 1 {
-		t.Fatalf("expected 1 created RemediationRun, got %d", len(runList.Items))
+		t.Fatalf("expected 1 created AutomationRun, got %d", len(runList.Items))
 	}
-	if runList.Items[0].Spec.TriggerOrigin != faberv1alpha1.TriggerOriginCLI {
+	if runList.Items[0].Spec.TriggerOrigin != faberv1beta1.TriggerOriginCLI {
 		t.Fatalf("expected TriggerOrigin=cli, got %q", runList.Items[0].Spec.TriggerOrigin)
 	}
 	if runList.Items[0].Spec.Actor == "" {
-		t.Fatalf("expected non-empty Actor on created RemediationRun")
+		t.Fatalf("expected non-empty Actor on created AutomationRun")
 	}
 
 	// Mutating POST /api/v1/system/pause with X-Faber-Origin: cli succeeds and records audit event.
@@ -278,30 +281,26 @@ func TestV140UIReadOnlyRejectsUIMutationsAllowsCLIAndPropagatesOrigin(t *testing
 	}
 }
 
-func TestV140ActionProfilesScorecardAndOpenAPI(t *testing.T) {
+func TestV140TrustPoliciesScorecardAndOpenAPI(t *testing.T) {
 	sc := newV140UIScheme(t)
 	st := newV140UIStore(t)
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	demoted := metav1.NewTime(now.Add(-1 * time.Hour))
 
-	apWatched := &faberv1alpha1.ActionProfile{
+	tpWatched := &faberv1beta1.TrustPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "prod-default", Namespace: "team-a"},
-		Spec: faberv1alpha1.ActionProfileSpec{
-			Default:   true,
-			TrustMode: faberv1alpha1.TrustModeAITL,
+		Spec: faberv1beta1.TrustPolicySpec{
+			DefaultCeiling: faberv1beta1.TrustLevelAITL,
 		},
-		Status: faberv1alpha1.ActionProfileStatus{
-			Ready:       true,
-			TrustStreak: 4,
-			DemotedAt:   &demoted,
+		Status: faberv1beta1.TrustPolicyStatus{
+			MatchedAutomations: 2,
 		},
 	}
-	apOther := &faberv1alpha1.ActionProfile{
-		ObjectMeta: metav1.ObjectMeta{Name: "other-ns-ap", Namespace: "team-b"},
-		Spec:       faberv1alpha1.ActionProfileSpec{TrustMode: faberv1alpha1.TrustModeObserve},
-		Status:     faberv1alpha1.ActionProfileStatus{Ready: true},
+	tpOther := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "other-ns-tp", Namespace: "team-b"},
+		Spec:       faberv1beta1.TrustPolicySpec{DefaultCeiling: faberv1beta1.TrustLevelObserve},
+		Status:     faberv1beta1.TrustPolicyStatus{MatchedAutomations: 1},
 	}
-	k8sClient := fake.NewClientBuilder().WithScheme(sc).WithObjects(apWatched, apOther).Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(sc).WithObjects(tpWatched, tpOther).Build()
 
 	// Seed one shadow run in team-a and one in team-b.
 	for _, r := range []*store.Run{
@@ -310,7 +309,7 @@ func TestV140ActionProfilesScorecardAndOpenAPI(t *testing.T) {
 			Namespace:  "team-a",
 			Name:       "rr-a-1",
 			PolicyName: "pol-a",
-			Phase:      string(faberv1alpha1.RunPhaseSucceeded),
+			Phase:      string(faberv1beta1.RunPhaseSucceeded),
 			DryRun:     true,
 			OutputJSON: `{"shadowPlan":{"wouldExecute":["webhook","open_pr"],"summary":"plan"}}`,
 			CostUSD:    0.12,
@@ -321,7 +320,7 @@ func TestV140ActionProfilesScorecardAndOpenAPI(t *testing.T) {
 			Namespace:  "team-b",
 			Name:       "rr-b-1",
 			PolicyName: "pol-b",
-			Phase:      string(faberv1alpha1.RunPhaseSucceeded),
+			Phase:      string(faberv1beta1.RunPhaseSucceeded),
 			DryRun:     true,
 			OutputJSON: `{"shadowPlan":{"wouldExecute":["k8s_action"]}}`,
 			CostUSD:    0.50,
@@ -344,23 +343,22 @@ func TestV140ActionProfilesScorecardAndOpenAPI(t *testing.T) {
 		t.Fatalf("new server: %v", err)
 	}
 
-	// GET /api/v1/actionprofiles must only return team-a when WatchNamespaces=[team-a].
-	recAP := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recAP, httptest.NewRequest(http.MethodGet, "/api/v1/actionprofiles", nil))
-	if recAP.Code != http.StatusOK {
-		t.Fatalf("expected 200 for /api/v1/actionprofiles, got %d body=%s", recAP.Code, recAP.Body.String())
+	// GET /api/v1/trustpolicies must only return team-a when WatchNamespaces=[team-a].
+	recTP := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recTP, httptest.NewRequest(http.MethodGet, "/api/v1/trustpolicies", nil))
+	if recTP.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /api/v1/trustpolicies, got %d body=%s", recTP.Code, recTP.Body.String())
 	}
-	var apResp struct {
-		Items []ActionProfileView `json:"items"`
-		Count int                 `json:"count"`
+	var tpResp struct {
+		Items []TrustPolicyView `json:"items"`
+		Count int               `json:"count"`
 	}
-	if err := json.Unmarshal(recAP.Body.Bytes(), &apResp); err != nil {
-		t.Fatalf("decode actionprofiles: %v", err)
+	if err := json.Unmarshal(recTP.Body.Bytes(), &tpResp); err != nil {
+		t.Fatalf("decode trustpolicies: %v", err)
 	}
-	if apResp.Count != 1 || apResp.Items[0].Name != "prod-default" || !apResp.Items[0].Default ||
-		apResp.Items[0].TrustMode != faberv1alpha1.TrustModeAITL || apResp.Items[0].TrustStreak != 4 ||
-		apResp.Items[0].DemotedAt == nil || !apResp.Items[0].Ready {
-		t.Fatalf("unexpected actionprofiles payload: %+v", apResp)
+	if tpResp.Count != 1 || tpResp.Items[0].Name != "prod-default" ||
+		tpResp.Items[0].Spec.DefaultCeiling != faberv1beta1.TrustLevelAITL || tpResp.Items[0].Status.MatchedAutomations != 2 {
+		t.Fatalf("unexpected trustpolicies payload: %+v", tpResp)
 	}
 
 	// GET /api/v1/scorecard?days=7 must only aggregate team-a runs.
@@ -384,11 +382,11 @@ func TestV140ActionProfilesScorecardAndOpenAPI(t *testing.T) {
 		t.Fatalf("expected 400 for days=0, got %d", recBadDays.Code)
 	}
 
-	// GET /openapi.json includes the new v1.4.0 endpoints.
+	// GET /openapi.json includes the v1beta1 endpoints.
 	recOAPI := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recOAPI, httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
 	body := recOAPI.Body.String()
-	for _, want := range []string{"/api/v1/actionprofiles", "/api/v1/scorecard", "/api/v1/system/pause", "uiReadOnly", "webhookDedicated"} {
+	for _, want := range []string{"/api/v1/trustpolicies", "/api/v1/connectors", "/api/v1/playbooks", "/api/v1/scorecard", "/api/v1/system/pause", "uiReadOnly", "webhookDedicated"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected OpenAPI spec to contain %q", want)
 		}

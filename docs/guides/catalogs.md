@@ -85,7 +85,7 @@ metadata:
     faberops.dev/catalog-version: "1.0.0"
 ```
 
-See [config/samples/v170-catalog-installed-policy.yaml](../../config/samples/v170-catalog-installed-policy.yaml) for a complete runnable `PolicyTemplate` and `MaintenancePolicy` sample stamped with catalog provenance.
+See [config/samples/flux-failure-fixer-policy.yaml](../../config/samples/flux-failure-fixer-policy.yaml) for a complete runnable `Playbook` and `Automation` sample.
 
 ### 3. Diff and Upgrade Installed Packs
 

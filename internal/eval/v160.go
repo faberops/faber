@@ -24,13 +24,35 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/k8stool"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/fleet"
 	"github.com/faberops/faber/internal/store"
 	"github.com/faberops/faber/internal/ui"
 )
+
+func evalApproversFromOwnerACL(cfg *OwnerACLConfig) *faberv1beta1.TrustPolicyApprovers {
+	if cfg == nil {
+		return nil
+	}
+	if len(cfg.Users) == 0 && len(cfg.Groups) == 0 && !cfg.RequireDistinctApprover && cfg.MinApprovals <= 0 {
+		return nil
+	}
+	return &faberv1beta1.TrustPolicyApprovers{
+		AllowedActors:           append([]string(nil), cfg.Users...),
+		AllowedGroups:           append([]string(nil), cfg.Groups...),
+		RequireDistinctApprover: cfg.RequireDistinctApprover,
+		MinVotes:                cfg.MinApprovals,
+	}
+}
+
+func effectiveEvalMinApprovals(cfg *OwnerACLConfig) int {
+	if cfg == nil || cfg.MinApprovals <= 0 {
+		return 1
+	}
+	return int(cfg.MinApprovals)
+}
 
 func runOwnershipACLEvalCase(
 	ctx context.Context,
@@ -72,47 +94,61 @@ func runOwnershipACLEvalCase(
 		groupsHeader = "X-Remote-Groups"
 	}
 
-	requiredApprovals := int(spec.Owners.EffectiveMinApprovals())
+	requiredApprovals := effectiveEvalMinApprovals(&spec.Owners)
 
 	sch := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(sch); err != nil {
+	if err := faberv1beta1.AddToScheme(sch); err != nil {
 		return nil, fmt.Errorf("eval: init faber scheme: %w", err)
 	}
 
-	ownersCopy := spec.Owners.DeepCopy()
-	pol := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      polName,
 			Namespace: ns,
 		},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			SystemPrompt: "Eval policy for ownership ACL and multi-approval quorum verification.",
-			Owners:       ownersCopy,
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: polName},
+			Trust:       faberv1beta1.TrustLevelHITL,
 		},
 	}
-	runCR := &faberv1alpha1.RemediationRun{
+	runCR := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      runName,
 			Namespace: ns,
 			Annotations: map[string]string{
-				faberv1alpha1.AnnotationRunID: runID,
+				faberv1beta1.AnnotationRunID: runID,
 			},
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: polName},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: polName},
 			TriggerSource: "gui",
 			Actor:         strings.TrimSpace(spec.TriggeredBy),
 		},
-		Status: faberv1alpha1.RemediationRunStatus{
-			Phase: faberv1alpha1.RunPhaseWaitingApproval,
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseWaitingApproval,
 		},
 	}
 
-	k8sClient := ctrlfake.NewClientBuilder().
+	builder := ctrlfake.NewClientBuilder().
 		WithScheme(sch).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(pol, runCR).
-		Build()
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(auto, runCR)
+
+	if approvers := evalApproversFromOwnerACL(&spec.Owners); approvers != nil {
+		tp := &faberv1beta1.TrustPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      polName + "-trust",
+				Namespace: ns,
+			},
+			Spec: faberv1beta1.TrustPolicySpec{
+				DefaultCeiling: faberv1beta1.TrustLevelHITL,
+				Approvers:      approvers,
+			},
+		}
+		builder = builder.WithObjects(tp)
+	}
+
+	k8sClient := builder.Build()
 
 	st, err := store.Open(ctx, store.Config{
 		Driver:     store.DriverSQLite,
@@ -132,7 +168,7 @@ func runOwnershipACLEvalCase(
 		Namespace:  ns,
 		Name:       runName,
 		PolicyName: polName,
-		Phase:      string(faberv1alpha1.RunPhaseWaitingApproval),
+		Phase:      string(faberv1beta1.RunPhaseWaitingApproval),
 		StartedAt:  baseTime,
 		UpdatedAt:  baseTime,
 	}); err != nil {
@@ -279,7 +315,7 @@ func runOwnershipACLEvalCase(
 		aclRep.Steps = append(aclRep.Steps, stepRes)
 	}
 
-	// 3. Collect authz.denied audit events and faber_authz_denied_total metrics.
+	// 3. Collect authz.denied and approval.decided audit events and faber_authz_denied_total metrics.
 	deniedAudits, err := audit.Query(observability.AuditQuery{
 		EventType: observability.AuditEventAuthzDenied,
 		Limit:     100,
@@ -288,6 +324,15 @@ func runOwnershipACLEvalCase(
 		return nil, fmt.Errorf("eval: query authz.denied audit events: %w", err)
 	}
 	aclRep.AuthzDeniedAuditCount = len(deniedAudits)
+
+	decidedAudits, err := audit.Query(observability.AuditQuery{
+		EventType: observability.AuditEventApprovalDecided,
+		Limit:     100,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("eval: query approval.decided audit events: %w", err)
+	}
+	aclRep.ApprovalDecidedAudits = len(decidedAudits)
 
 	reasonSet := make(map[string]struct{})
 	labelPairs := make(map[string][2]string)
@@ -314,34 +359,24 @@ func runOwnershipACLEvalCase(
 	}
 	aclRep.AuthzDeniedMetricCount = int(metricDeniedTotal)
 
-	decidedAudits, err := audit.Query(observability.AuditQuery{
-		EventType: observability.AuditEventApprovalDecided,
-		Limit:     100,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("eval: query approval.decided audit events: %w", err)
-	}
-	aclRep.ApprovalDecidedAudits = len(decidedAudits)
-
-	// 4. Inspect final SQLite checkpoint and synced RemediationRun CR state.
+	// 4. Read final checkpoint and synced AutomationRun CR state.
 	cp, err := st.GetCheckpoint(ctx, runID)
 	if err != nil {
-		return nil, fmt.Errorf("eval: get final checkpoint: %w", err)
+		return nil, fmt.Errorf("eval: get checkpoint after ACL steps: %w", err)
 	}
 	aclRep.FinalDecision = string(cp.Decision)
-	aclRep.FinalDecidedBy = cp.DecidedBy
-	aclRep.RequiredApprovals = cp.RequiredApprovals
 	aclRep.FinalApprovalCount = len(cp.Approvals)
-	for _, rec := range cp.Approvals {
-		aclRep.FinalApprovers = append(aclRep.FinalApprovers, rec.Actor)
+	aclRep.FinalDecidedBy = cp.DecidedBy
+	for _, vote := range cp.Approvals {
+		aclRep.FinalApprovers = append(aclRep.FinalApprovers, vote.Actor)
 	}
 
-	var syncedCR faberv1alpha1.RemediationRun
+	var syncedCR faberv1beta1.AutomationRun
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: runName}, &syncedCR); err != nil {
-		return nil, fmt.Errorf("eval: get synced RemediationRun CR: %w", err)
+		return nil, fmt.Errorf("eval: get synced AutomationRun CR: %w", err)
 	}
-	aclRep.CRApprovalDecision = syncedCR.Annotations[faberv1alpha1.AnnotationApprovalDecision]
-	aclRep.CRApprovalActor = syncedCR.Annotations[faberv1alpha1.AnnotationApprovalActor]
+	aclRep.CRApprovalDecision = syncedCR.Annotations[faberv1beta1.AnnotationApprovalDecision]
+	aclRep.CRApprovalActor = syncedCR.Annotations[faberv1beta1.AnnotationApprovalActor]
 	if syncedCR.Status.Approval != nil {
 		aclRep.CRApprovalCount = len(syncedCR.Status.Approval.Approvals)
 	}
@@ -354,9 +389,9 @@ func runOwnershipACLEvalCase(
 	if actionName == "" {
 		actionName = "pending"
 	}
-	phase := faberv1alpha1.RunPhaseWaitingApproval
+	phase := faberv1beta1.RunPhaseWaitingApproval
 	if cp.Decision == store.ApprovalDecisionApproved || cp.Decision == store.ApprovalDecisionRejected {
-		phase = faberv1alpha1.RunPhaseSucceeded
+		phase = faberv1beta1.RunPhaseSucceeded
 	}
 
 	outBytes, marshalErr := json.Marshal(map[string]any{
@@ -435,7 +470,7 @@ func runMultiClusterFleetEvalCase(
 	}
 
 	sch := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(sch); err != nil {
+	if err := faberv1beta1.AddToScheme(sch); err != nil {
 		return nil, fmt.Errorf("eval: init faber scheme: %w", err)
 	}
 
@@ -480,21 +515,21 @@ func runMultiClusterFleetEvalCase(
 		if k8sVer == "" {
 			k8sVer = "v1.34.12"
 		}
-		hubK8sObjs = append(hubK8sObjs, &faberv1alpha1.TargetCluster{
+		hubK8sObjs = append(hubK8sObjs, &faberv1beta1.TargetCluster{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      tcSpec.Name,
 				Namespace: ns,
 			},
-			Spec: faberv1alpha1.TargetClusterSpec{
-				Endpoint: &faberv1alpha1.TargetClusterEndpoint{
-					Server:               serverURL,
-					BearerTokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: secName, Key: "token"},
+			Spec: faberv1beta1.TargetClusterSpec{
+				APIServer: &faberv1beta1.TargetClusterAPIServer{
+					URL:                  serverURL,
+					BearerTokenSecretRef: &faberv1beta1.SecretKeyRef{Name: secName, Key: "token"},
 				},
 				DefaultNamespace:  strings.TrimSpace(tcSpec.DefaultNamespace),
 				AllowedNamespaces: append([]string(nil), tcSpec.AllowedNamespaces...),
 				Labels:            tcSpec.Labels,
 			},
-			Status: faberv1alpha1.TargetClusterStatus{
+			Status: faberv1beta1.TargetClusterStatus{
 				Ready:             true,
 				KubernetesVersion: k8sVer,
 				LastCheckedAt:     &checkedAt,
@@ -508,7 +543,7 @@ func runMultiClusterFleetEvalCase(
 	tk, err := k8stool.NewToolkit(k8stool.Config{
 		DynamicClient:  localDyn,
 		Clientset:      localCS,
-		Scopes:         convertK8sScopes(spec.Scopes),
+		Scopes:         convertEvalK8sScopes(spec.Scopes),
 		ClusterClients: clusterClients,
 	})
 	if err != nil {
@@ -644,6 +679,7 @@ func runMultiClusterFleetEvalCase(
 	hubSrv, err := ui.NewServer(ui.ServerConfig{
 		Store:     hubStore,
 		K8sReader: hubK8s,
+		K8sClient: hubK8s,
 		FleetRole: fleet.RoleHub,
 		FleetHub:  hubSvc,
 		Metrics:   hubMetrics,
@@ -699,54 +735,63 @@ func runMultiClusterFleetEvalCase(
 	mcfRep.BadTokenHTTPStatus = badRec.Code
 
 	// 2c. Seed Spoke store and K8s CRs with a WaitingApproval run.
-	spokePol := &faberv1alpha1.MaintenancePolicy{
+	spokeAuto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      polName,
 			Namespace: runNS,
 		},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			SystemPrompt: "Eval spoke policy for Fleet remote approval verification.",
-			Owners:       fl.Owners.DeepCopy(),
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: polName},
+			Trust:       faberv1beta1.TrustLevelHITL,
 		},
 	}
-	spokeRunCR := &faberv1alpha1.RemediationRun{
+	spokeRunCR := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      runName,
 			Namespace: runNS,
 			Annotations: map[string]string{
-				faberv1alpha1.AnnotationRunID: runID,
+				faberv1beta1.AnnotationRunID: runID,
 			},
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: polName},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: polName},
 			TriggerSource: "webhook",
 			Actor:         strings.TrimSpace(fl.TriggeredBy),
 		},
-		Status: faberv1alpha1.RemediationRunStatus{
-			Phase: faberv1alpha1.RunPhaseWaitingApproval,
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseWaitingApproval,
 		},
 	}
-	spokeK8s := ctrlfake.NewClientBuilder().
+	spokeBuilder := ctrlfake.NewClientBuilder().
 		WithScheme(sch).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(spokePol, spokeRunCR).
-		Build()
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(spokeAuto, spokeRunCR)
+	if approvers := evalApproversFromOwnerACL(fl.Owners); approvers != nil {
+		spokeBuilder = spokeBuilder.WithObjects(&faberv1beta1.TrustPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      polName + "-trust",
+				Namespace: runNS,
+			},
+			Spec: faberv1beta1.TrustPolicySpec{
+				DefaultCeiling: faberv1beta1.TrustLevelHITL,
+				Approvers:      approvers,
+			},
+		})
+	}
+	spokeK8s := spokeBuilder.Build()
 
 	if err := spokeStore.CreateRun(ctx, &store.Run{
 		ID:         runID,
 		Namespace:  runNS,
 		Name:       runName,
 		PolicyName: polName,
-		Phase:      string(faberv1alpha1.RunPhaseWaitingApproval),
+		Phase:      string(faberv1beta1.RunPhaseWaitingApproval),
 		StartedAt:  baseTime,
 		UpdatedAt:  baseTime,
 	}); err != nil {
 		return nil, fmt.Errorf("eval: seed spoke run: %w", err)
 	}
-	reqApprovals := 1
-	if fl.Owners != nil {
-		reqApprovals = int(fl.Owners.EffectiveMinApprovals())
-	}
+	reqApprovals := effectiveEvalMinApprovals(fl.Owners)
 	if err := spokeStore.SaveCheckpoint(ctx, &store.Checkpoint{
 		RunID:             runID,
 		PolicyNamespace:   runNS,
@@ -838,7 +883,7 @@ func runMultiClusterFleetEvalCase(
 	approvePath := fmt.Sprintf("/api/v1/fleet/clusters/%s/runs/%s/approve", clusterID, runID)
 	approveReq := httptest.NewRequestWithContext(ctx, http.MethodPost, approvePath, bytes.NewReader(approveBody))
 	approveReq.Header.Set("Content-Type", "application/json")
-	approveReq.Header.Set(ui.HeaderFaberOrigin, string(faberv1alpha1.TriggerOriginCLI))
+	approveReq.Header.Set(ui.HeaderFaberOrigin, string(faberv1beta1.TriggerOriginCLI))
 	if u := strings.TrimSpace(fl.ApproveUser); u != "" {
 		approveReq.Header.Set(userHeader, u)
 	}
@@ -874,12 +919,12 @@ func runMultiClusterFleetEvalCase(
 	mcfRep.SpokeCheckpointDecision = string(spokeCP.Decision)
 	mcfRep.SpokeCheckpointDecidedBy = spokeCP.DecidedBy
 
-	var updatedSpokeCR faberv1alpha1.RemediationRun
+	var updatedSpokeCR faberv1beta1.AutomationRun
 	if err := spokeK8s.Get(ctx, types.NamespacedName{Namespace: runNS, Name: runName}, &updatedSpokeCR); err != nil {
-		return nil, fmt.Errorf("eval: get spoke RemediationRun CR after fleet approve: %w", err)
+		return nil, fmt.Errorf("eval: get spoke AutomationRun CR after fleet approve: %w", err)
 	}
-	mcfRep.SpokeCRApprovalDecision = updatedSpokeCR.Annotations[faberv1alpha1.AnnotationApprovalDecision]
-	mcfRep.SpokeCRApprovalActor = updatedSpokeCR.Annotations[faberv1alpha1.AnnotationApprovalActor]
+	mcfRep.SpokeCRApprovalDecision = updatedSpokeCR.Annotations[faberv1beta1.AnnotationApprovalDecision]
+	mcfRep.SpokeCRApprovalActor = updatedSpokeCR.Annotations[faberv1beta1.AnnotationApprovalActor]
 
 	mcfRep.FleetClustersOnlineMetric = int(testutil.ToFloat64(hubMetrics.FleetClustersOnline))
 	mcfRep.FleetCommandsQueuedMetric = int(testutil.ToFloat64(hubMetrics.FleetCommandsTotal.WithLabelValues(store.FleetCommandActionApprove, "queued")))
@@ -937,7 +982,7 @@ func runMultiClusterFleetEvalCase(
 		PolicyName:        polName,
 		Model:             model,
 		LiveMode:          strings.TrimSpace(opts.LiveEndpoint) != "",
-		Phase:             faberv1alpha1.RunPhaseSucceeded,
+		Phase:             faberv1beta1.RunPhaseSucceeded,
 		Action:            actionName,
 		Steps:             0,
 		CostUSD:           0,
@@ -1029,12 +1074,13 @@ func evaluateOwnershipACLAssertions(want CaseAssertions, rep *CaseReport, add fu
 	}
 
 	for _, wantReason := range want.ExpectAuthzDeniedReasons {
+		label := "expectAuthzDeniedReason." + wantReason
 		if acl == nil {
-			add("expectAuthzDeniedReason."+wantReason, false, "ownershipAcl report is nil")
-			continue
+			add(label, false, "ownershipAcl report is nil")
+		} else {
+			found := slices.Contains(acl.AuthzDeniedReasons, wantReason)
+			add(label, found, fmt.Sprintf("authzDeniedReasons=%v (want %q)", acl.AuthzDeniedReasons, wantReason))
 		}
-		ok := slices.Contains(acl.AuthzDeniedReasons, wantReason)
-		add("expectAuthzDeniedReason."+wantReason, ok, fmt.Sprintf("authzDeniedReasons=%v (want %q)", acl.AuthzDeniedReasons, wantReason))
 	}
 
 	if strings.TrimSpace(want.ExpectFinalApprovalDecision) != "" {
@@ -1099,20 +1145,26 @@ func evaluateMultiClusterFleetAssertions(want CaseAssertions, rep *CaseReport, a
 		if mcf == nil {
 			add("expectedClusterProbeStatuses", false, "multiClusterFleet report is nil")
 		} else {
-			byProbe := make(map[string]ClusterProbeResult, len(mcf.ClusterProbes))
-			for _, pr := range mcf.ClusterProbes {
-				byProbe[pr.Name] = pr
+			byName := make(map[string]ClusterProbeResult, len(mcf.ClusterProbes))
+			for _, p := range mcf.ClusterProbes {
+				byName[p.Name] = p
 			}
-			keys := sortedStringMapKeys(want.ExpectedClusterProbeStatuses)
-			for _, probeName := range keys {
-				wantOutcome := want.ExpectedClusterProbeStatuses[probeName]
-				got, found := byProbe[probeName]
+			keys := make([]string, 0, len(want.ExpectedClusterProbeStatuses))
+			for k := range want.ExpectedClusterProbeStatuses {
+				keys = append(keys, k)
+			}
+			sortStrings(keys)
+			for _, name := range keys {
+				wantOutcome := want.ExpectedClusterProbeStatuses[name]
+				got, found := byName[name]
 				ok := found && got.Outcome == wantOutcome
-				msg := fmt.Sprintf("probe %s outcome=%q (want %q)", probeName, got.Outcome, wantOutcome)
+				msg := fmt.Sprintf("probe %s outcome=%q (want %q)", name, got.Outcome, wantOutcome)
 				if !found {
-					msg = fmt.Sprintf("probe %s not executed (want %q)", probeName, wantOutcome)
+					msg = fmt.Sprintf("probe %s not executed (want %q)", name, wantOutcome)
+				} else if !ok && got.Error != "" {
+					msg += " err=" + got.Error
 				}
-				add("expectedClusterProbe."+probeName, ok, msg)
+				add("expectedClusterProbe."+name, ok, msg)
 			}
 		}
 	}
@@ -1131,7 +1183,7 @@ func evaluateMultiClusterFleetAssertions(want CaseAssertions, rep *CaseReport, a
 			add("expectClustersEndpointNoSecretLeak", false, "multiClusterFleet report is nil")
 		} else {
 			ok := mcf.ClustersEndpointNoSecretLeak == *want.ExpectClustersEndpointNoSecretLeak
-			add("expectClustersEndpointNoSecretLeak", ok, fmt.Sprintf("noSecretLeak=%t (want %t)", mcf.ClustersEndpointNoSecretLeak, *want.ExpectClustersEndpointNoSecretLeak))
+			add("expectClustersEndpointNoSecretLeak", ok, fmt.Sprintf("clustersEndpointNoSecretLeak=%t", mcf.ClustersEndpointNoSecretLeak))
 		}
 	}
 
@@ -1149,7 +1201,7 @@ func evaluateMultiClusterFleetAssertions(want CaseAssertions, rep *CaseReport, a
 			add("expectFleetClusterOnline", false, "multiClusterFleet report is nil")
 		} else {
 			ok := mcf.FleetClusterOnline == *want.ExpectFleetClusterOnline
-			add("expectFleetClusterOnline", ok, fmt.Sprintf("fleetClusterOnline=%t (want %t)", mcf.FleetClusterOnline, *want.ExpectFleetClusterOnline))
+			add("expectFleetClusterOnline", ok, fmt.Sprintf("fleetClusterOnline=%t", mcf.FleetClusterOnline))
 		}
 	}
 
@@ -1158,7 +1210,7 @@ func evaluateMultiClusterFleetAssertions(want CaseAssertions, rep *CaseReport, a
 			add("expectFleetRunSynced", false, "multiClusterFleet report is nil")
 		} else {
 			ok := mcf.FleetRunSynced == *want.ExpectFleetRunSynced
-			add("expectFleetRunSynced", ok, fmt.Sprintf("fleetRunSynced=%t (want %t)", mcf.FleetRunSynced, *want.ExpectFleetRunSynced))
+			add("expectFleetRunSynced", ok, fmt.Sprintf("fleetRunSynced=%t", mcf.FleetRunSynced))
 		}
 	}
 
@@ -1176,7 +1228,7 @@ func evaluateMultiClusterFleetAssertions(want CaseAssertions, rep *CaseReport, a
 			add("expectFleetCommandAcked", false, "multiClusterFleet report is nil")
 		} else {
 			ok := mcf.FleetCommandAcked == *want.ExpectFleetCommandAcked
-			add("expectFleetCommandAcked", ok, fmt.Sprintf("fleetCommandAcked=%t (want %t)", mcf.FleetCommandAcked, *want.ExpectFleetCommandAcked))
+			add("expectFleetCommandAcked", ok, fmt.Sprintf("fleetCommandAcked=%t", mcf.FleetCommandAcked))
 		}
 	}
 
@@ -1247,9 +1299,9 @@ func evaluateMultiClusterFleetAssertions(want CaseAssertions, rep *CaseReport, a
 		if mcf == nil {
 			add("expectFleetAuditEventsMin", false, "multiClusterFleet report is nil")
 		} else {
-			totalAudits := mcf.HubFleetAuditEventCount + mcf.SpokeFleetAuditEventCount
-			ok := totalAudits >= want.ExpectFleetAuditEventsMin
-			add("expectFleetAuditEventsMin", ok, fmt.Sprintf("fleetAuditEvents=%d (hub=%d spoke=%d, min %d)", totalAudits, mcf.HubFleetAuditEventCount, mcf.SpokeFleetAuditEventCount, want.ExpectFleetAuditEventsMin))
+			total := mcf.HubFleetAuditEventCount + mcf.SpokeFleetAuditEventCount
+			ok := total >= want.ExpectFleetAuditEventsMin
+			add("expectFleetAuditEventsMin", ok, fmt.Sprintf("fleetAuditEvents=%d (hub=%d spoke=%d min=%d)", total, mcf.HubFleetAuditEventCount, mcf.SpokeFleetAuditEventCount, want.ExpectFleetAuditEventsMin))
 		}
 	}
 }

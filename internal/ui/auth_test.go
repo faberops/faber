@@ -28,7 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -187,7 +187,7 @@ func TestOIDCAuthMiddlewareRS256ES256RotationAndClaims(t *testing.T) {
 		Name:       "run-oidc-approve",
 		PolicyName: "ops-hygiene",
 		RepoName:   "home-ops",
-		Phase:      string(faberv1alpha1.RunPhaseWaitingApproval),
+		Phase:      string(faberv1beta1.RunPhaseWaitingApproval),
 		StartedAt:  now.Add(-5 * time.Minute),
 	}); err != nil {
 		t.Fatalf("CreateRun: %v", err)
@@ -420,17 +420,17 @@ func TestK8sAuthTokenReviewAndSubjectAccessReview(t *testing.T) {
 	st := newAuthTestStore(t)
 
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
-	pol := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "team-a"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "repo"},
-			SystemPrompt:  "Inspect manifests.",
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "ops-hygiene-pb"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "repo"}},
 		},
 	}
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pol).Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(auto).Build()
 
 	if err := st.CreateRun(context.Background(), &store.Run{
 		ID:         "run-k8s-cancel",
@@ -438,7 +438,7 @@ func TestK8sAuthTokenReviewAndSubjectAccessReview(t *testing.T) {
 		Name:       "ops-hygiene-1",
 		PolicyName: "ops-hygiene",
 		RepoName:   "repo",
-		Phase:      string(faberv1alpha1.RunPhasePending),
+		Phase:      string(faberv1beta1.RunPhasePending),
 		StartedAt:  now,
 	}); err != nil {
 		t.Fatalf("CreateRun cancel: %v", err)
@@ -449,7 +449,7 @@ func TestK8sAuthTokenReviewAndSubjectAccessReview(t *testing.T) {
 		Name:       "ops-hygiene-2",
 		PolicyName: "ops-hygiene",
 		RepoName:   "repo",
-		Phase:      string(faberv1alpha1.RunPhaseWaitingApproval),
+		Phase:      string(faberv1beta1.RunPhaseWaitingApproval),
 		StartedAt:  now,
 	}); err != nil {
 		t.Fatalf("CreateRun reject: %v", err)
@@ -480,7 +480,7 @@ func TestK8sAuthTokenReviewAndSubjectAccessReview(t *testing.T) {
 		allowCheck: func(spec authorizationv1.SubjectAccessReviewSpec) (bool, string) {
 			if spec.ResourceAttributes == nil ||
 				spec.ResourceAttributes.Group != "faberops.dev" ||
-				spec.ResourceAttributes.Resource != "remediationruns" ||
+				spec.ResourceAttributes.Resource != "automationruns" ||
 				spec.ResourceAttributes.Namespace != "team-a" {
 				return false, "wrong scope"
 			}
@@ -489,7 +489,7 @@ func TestK8sAuthTokenReviewAndSubjectAccessReview(t *testing.T) {
 					return true, ""
 				}
 			}
-			return false, "viewer cannot mutate remediationruns"
+			return false, "viewer cannot mutate automationruns"
 		},
 	}
 
@@ -696,17 +696,17 @@ func TestK8sAuthEnforcesSubjectAccessReviewOnReadEndpoints(t *testing.T) {
 	}
 
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
-	pol := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "team-a"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "repo"},
-			SystemPrompt:  "Inspect manifests.",
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "ops-hygiene-pb"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "repo"}},
 		},
 	}
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pol).Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(auto).Build()
 
 	if err := st.CreateRun(context.Background(), &store.Run{
 		ID:         "run-read-1",
@@ -714,7 +714,7 @@ func TestK8sAuthEnforcesSubjectAccessReviewOnReadEndpoints(t *testing.T) {
 		Name:       "ops-hygiene-1",
 		PolicyName: "ops-hygiene",
 		RepoName:   "repo",
-		Phase:      string(faberv1alpha1.RunPhaseSucceeded),
+		Phase:      string(faberv1beta1.RunPhaseSucceeded),
 		StartedAt:  now,
 	}); err != nil {
 		t.Fatalf("CreateRun: %v", err)
@@ -897,7 +897,7 @@ func TestOIDCGroupRBACDiscoveryIssuerAndRSAKeySize(t *testing.T) {
 		Namespace:  "faber",
 		Name:       "run-oidc-rbac",
 		PolicyName: "ops-hygiene",
-		Phase:      string(faberv1alpha1.RunPhaseWaitingApproval),
+		Phase:      string(faberv1beta1.RunPhaseWaitingApproval),
 		StartedAt:  now,
 	}); err != nil {
 		t.Fatalf("CreateRun: %v", err)

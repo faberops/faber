@@ -26,7 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 // AuthMode selects HTTP API authentication and authorization mode.
@@ -98,21 +98,21 @@ type WhoAmIResponse struct {
 	LearningEnabled  bool     `json:"learningEnabled"`
 }
 
-func parseRequestOrigin(r *http.Request) faberv1alpha1.TriggerOrigin {
+func parseRequestOrigin(r *http.Request) faberv1beta1.TriggerOrigin {
 	if r != nil {
 		raw := strings.ToLower(strings.TrimSpace(r.Header.Get(HeaderFaberOrigin)))
-		switch faberv1alpha1.TriggerOrigin(raw) {
-		case faberv1alpha1.TriggerOriginCLI:
-			return faberv1alpha1.TriggerOriginCLI
-		case faberv1alpha1.TriggerOriginUI:
-			return faberv1alpha1.TriggerOriginUI
-		case faberv1alpha1.TriggerOriginAPI:
-			return faberv1alpha1.TriggerOriginAPI
-		case faberv1alpha1.TriggerOriginCRD:
-			return faberv1alpha1.TriggerOriginCRD
+		switch faberv1beta1.TriggerOrigin(raw) {
+		case faberv1beta1.TriggerOriginCLI:
+			return faberv1beta1.TriggerOriginCLI
+		case faberv1beta1.TriggerOriginUI:
+			return faberv1beta1.TriggerOriginUI
+		case faberv1beta1.TriggerOriginAPI:
+			return faberv1beta1.TriggerOriginAPI
+		case faberv1beta1.TriggerOriginCRD:
+			return faberv1beta1.TriggerOriginCRD
 		}
 	}
-	return faberv1alpha1.TriggerOriginAPI
+	return faberv1beta1.TriggerOriginAPI
 }
 
 func isMutatingHTTPMethod(method string) bool {
@@ -1036,7 +1036,7 @@ func (a *authController) authorizeMutation(ctx context.Context, verb, namespace,
 		}
 		return 0, ""
 	case AuthModeK8s:
-		return a.checkK8sSAR(ctx, principal, verb, "remediationruns", namespace, resourceName)
+		return a.checkK8sSAR(ctx, principal, verb, "automationruns", namespace, resourceName)
 	default:
 		return http.StatusUnauthorized, "unauthorized"
 	}
@@ -1049,8 +1049,8 @@ func (a *authController) checkK8sSAR(ctx context.Context, principal Principal, v
 		ResourceAttributes: &authorizationv1.ResourceAttributes{
 			Namespace: namespace,
 			Verb:      verb,
-			Group:     faberv1alpha1.GroupVersion.Group,
-			Version:   faberv1alpha1.GroupVersion.Version,
+			Group:     faberv1beta1.GroupVersion.Group,
+			Version:   faberv1beta1.GroupVersion.Version,
 			Resource:  resource,
 			Name:      resourceName,
 		},

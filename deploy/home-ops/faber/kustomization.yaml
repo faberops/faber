@@ -4,14 +4,13 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ./namespace.yaml
-  - ./crds/faberops.dev_actionprofiles.yaml
-  - ./crds/faberops.dev_gitopsrepositories.yaml
-  - ./crds/faberops.dev_maintenancepolicies.yaml
-  - ./crds/faberops.dev_modelprofiles.yaml
-  - ./crds/faberops.dev_notificationprofiles.yaml
-  - ./crds/faberops.dev_policytemplates.yaml
-  - ./crds/faberops.dev_remediationruns.yaml
-  - ./crds/faberops.dev_toolprofiles.yaml
+  - ./crds/faberops.dev_automationruns.yaml
+  - ./crds/faberops.dev_automations.yaml
+  - ./crds/faberops.dev_connectors.yaml
+  - ./crds/faberops.dev_playbooks.yaml
+  - ./crds/faberops.dev_repositories.yaml
+  - ./crds/faberops.dev_targetclusters.yaml
+  - ./crds/faberops.dev_trustpolicies.yaml
   - ./rbac.yaml
   - ../../../config/networkpolicy/sandbox-namespace-default-deny.yaml
   - ../../../config/networkpolicy/operator-networkpolicy.yaml
@@ -24,9 +23,10 @@ resources:
   - ./servicemonitor.yaml
   - ./alerts.yaml
   - ./httproute.yaml
-  - ../../../config/samples/default-model-profile.yaml
-  - ../../../config/samples/observability-tool-profile.yaml
+  - ../../../config/samples/connector-llm.yaml
+  - ../../../config/samples/connector-observability.yaml
   - ../../../config/samples/home-ops-repository.yaml
+  - ../../../config/samples/trustpolicy-default.yaml
   - ../../../config/samples/ops-hygiene-policy.yaml
   - ./policies/flux-failure-fixer.yaml
   - ./policies/renovate-cochange-fixer.yaml

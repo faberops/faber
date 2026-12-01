@@ -11,8 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/operator/presets"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 const (
@@ -53,7 +52,8 @@ type mcpToolDescriptor struct {
 
 type mcpPolicyTool struct {
 	toolName    string
-	policy      faberv1alpha1.MaintenancePolicy
+	auto        faberv1beta1.Automation
+	playbook    *faberv1beta1.Playbook
 	ambiguousNS bool
 }
 
@@ -128,21 +128,18 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		s.writeMCPResult(w, req.ID, map[string]any{})
 
 	case "tools/list":
-		if code, msg := s.auth.authorizeRead(r.Context(), "list", "maintenancepolicies", "", ""); code != 0 {
+		if code, msg := s.auth.authorizeRead(r.Context(), "list", "automations", "", ""); code != 0 {
 			s.writeJSON(w, code, map[string]string{"error": msg})
 			return
 		}
 		tools, err := s.listMCPPolicyTools(r.Context())
 		if err != nil {
 			s.logger.Error("mcp tools/list failed", slog.Any("error", err))
-			s.writeMCPError(w, req.ID, rpcErrInternal, "failed to list MaintenancePolicies")
+			s.writeMCPError(w, req.ID, rpcErrInternal, "failed to list Automations")
 			return
 		}
 		descriptors := make([]mcpToolDescriptor, 0, len(tools))
 		for _, pt := range tools {
-			if expanded, _, err := presets.ResolvePolicy(r.Context(), s.k8sReader, &pt.policy); err == nil && expanded != nil {
-				pt.policy = *expanded
-			}
 			descriptors = append(descriptors, buildMCPToolDescriptor(pt))
 		}
 		s.writeMCPResult(w, req.ID, map[string]any{
@@ -182,8 +179,8 @@ func (s *Server) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req 
 
 	tools, err := s.listMCPPolicyTools(r.Context())
 	if err != nil {
-		s.logger.Error("mcp tools/call policy lookup failed", slog.Any("error", err))
-		s.writeMCPError(w, req.ID, rpcErrInternal, "failed to list MaintenancePolicies")
+		s.logger.Error("mcp tools/call automation lookup failed", slog.Any("error", err))
+		s.writeMCPError(w, req.ID, rpcErrInternal, "failed to list Automations")
 		return
 	}
 
@@ -199,30 +196,30 @@ func (s *Server) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req 
 		return
 	}
 
-	invokeReq, err := buildInvokeRequestFromMCPArgs(&matched.policy, params.Arguments)
+	invokeReq, err := buildInvokeRequestFromMCPArgs(matched.playbook, params.Arguments)
 	if err != nil {
 		s.writeMCPResult(w, req.ID, buildMCPErrorToolResult(map[string]any{"error": err.Error()}))
 		return
 	}
 	if invokeReq.Namespace == "" {
-		invokeReq.Namespace = matched.policy.Namespace
+		invokeReq.Namespace = matched.auto.Namespace
 	}
 
-	if code, msg := s.auth.authorizeMutation(r.Context(), "create", matched.policy.Namespace, ""); code != 0 {
+	if code, msg := s.auth.authorizeMutation(r.Context(), "create", matched.auto.Namespace, ""); code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
 
 	origin := parseRequestOrigin(r)
 	actor := s.resolveRequestActor(r.Context())
-	resp, status, errPayload := s.invokeResolvedPolicySync(r.Context(), &matched.policy, invokeReq, "mcp", origin, actor)
+	resp, status, errPayload := s.invokeResolvedPolicySync(r.Context(), &matched.auto, invokeReq, "mcp", origin, actor)
 	if errPayload != nil {
 		errPayload["httpStatus"] = status
 		s.writeMCPResult(w, req.ID, buildMCPErrorToolResult(errPayload))
 		return
 	}
 
-	isErr := resp.Phase == string(faberv1alpha1.RunPhaseFailed) || resp.Phase == string(faberv1alpha1.RunPhaseCancelled)
+	isErr := resp.Phase == string(faberv1beta1.RunPhaseFailed) || resp.Phase == string(faberv1beta1.RunPhaseCancelled)
 	text := marshalJSONOrEmpty(resp)
 	s.writeMCPResult(w, req.ID, map[string]any{
 		"content": []map[string]any{
@@ -240,17 +237,17 @@ func (s *Server) listMCPPolicyTools(ctx context.Context) ([]mcpPolicyTool, error
 	if s.k8sReader == nil {
 		return nil, nil
 	}
-	var items []faberv1alpha1.MaintenancePolicy
+	var items []faberv1beta1.Automation
 	if len(s.watchNamespaces) > 0 {
 		for _, queryNS := range s.watchNamespaces {
-			var list faberv1alpha1.MaintenancePolicyList
+			var list faberv1beta1.AutomationList
 			if err := s.k8sReader.List(ctx, &list, listOptionsForNamespace(queryNS)...); err != nil {
 				return nil, err
 			}
 			items = append(items, list.Items...)
 		}
 	} else {
-		var list faberv1alpha1.MaintenancePolicyList
+		var list faberv1beta1.AutomationList
 		if err := s.k8sReader.List(ctx, &list); err != nil {
 			return nil, err
 		}
@@ -270,16 +267,18 @@ func (s *Server) listMCPPolicyTools(ctx context.Context) ([]mcpPolicyTool, error
 
 	out := make([]mcpPolicyTool, 0, len(items))
 	for i := range items {
-		pol := items[i]
-		base := sanitizeIdentifier(pol.Name)
+		auto := items[i]
+		base := sanitizeIdentifier(auto.Name)
 		toolName := mcpToolPrefix + base
 		ambiguous := sanitizedCounts[base] > 1
 		if ambiguous {
-			toolName = mcpToolPrefix + sanitizeIdentifier(pol.Namespace) + "_" + base
+			toolName = mcpToolPrefix + sanitizeIdentifier(auto.Namespace) + "_" + base
 		}
+		pb := s.resolvePlaybookForAutomation(ctx, &auto)
 		out = append(out, mcpPolicyTool{
 			toolName:    toolName,
-			policy:      pol,
+			auto:        auto,
+			playbook:    pb,
 			ambiguousNS: ambiguous,
 		})
 	}
@@ -287,37 +286,38 @@ func (s *Server) listMCPPolicyTools(ctx context.Context) ([]mcpPolicyTool, error
 }
 
 func buildMCPToolDescriptor(pt mcpPolicyTool) mcpToolDescriptor {
-	pol := &pt.policy
-	if expanded, err := presets.ExpandPolicy(pol); err == nil && expanded != nil {
-		pol = expanded
-	}
+	auto := &pt.auto
+	pb := pt.playbook
 	tier := "Tier 0 read-only"
-	if pol.Spec.Tools.Sandbox != nil && pol.Spec.Tools.Sandbox.Enabled {
+	repoName := primaryAutomationRepoName(auto)
+	if repoName != "" || (pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil && (pb.Spec.Requires.Validator.Required == nil || *pb.Spec.Requires.Validator.Required)) {
 		tier = "Tier 1 sandbox"
 	}
 	repoLabel := "cluster-only"
-	if repoName := strings.TrimSpace(pol.Spec.RepositoryRef.Name); repoName != "" {
+	if repoName != "" {
 		repoLabel = "repo " + repoName
 	}
-	desc := fmt.Sprintf("Invoke faber MaintenancePolicy %s/%s (%s, %s).", pol.Namespace, pol.Name, tier, repoLabel)
-	if prompt := firstSentence(pol.Spec.SystemPrompt, 160); prompt != "" {
-		desc += " " + prompt
+	desc := fmt.Sprintf("Invoke faber Automation %s/%s (%s, %s).", auto.Namespace, auto.Name, tier, repoLabel)
+	if pb != nil {
+		if prompt := firstSentence(pb.Spec.Prompt, 160); prompt != "" {
+			desc += " " + prompt
+		}
 	}
 
 	return mcpToolDescriptor{
 		Name:        pt.toolName,
 		Description: desc,
-		InputSchema: buildMCPToolInputSchema(pol),
+		InputSchema: buildMCPToolInputSchema(pb),
 	}
 }
 
-func buildMCPToolInputSchema(pol *faberv1alpha1.MaintenancePolicy) map[string]any {
+func buildMCPToolInputSchema(pb *faberv1beta1.Playbook) map[string]any {
 	base := map[string]any{
 		"type":       "object",
 		"properties": map[string]any{},
 	}
-	if pol.Spec.InputSchema != nil && len(bytes.TrimSpace(pol.Spec.InputSchema.Raw)) > 0 {
-		if parsed := parseOpenAPI31Schema(pol.Spec.InputSchema.Raw); parsed != nil {
+	if pb != nil && pb.Spec.InputSchema != nil && len(bytes.TrimSpace(pb.Spec.InputSchema.Raw)) > 0 {
+		if parsed := parseOpenAPI31Schema(pb.Spec.InputSchema.Raw); parsed != nil {
 			base = parsed
 		}
 	}
@@ -352,8 +352,8 @@ func buildMCPToolInputSchema(pol *faberv1alpha1.MaintenancePolicy) map[string]an
 	return base
 }
 
-func buildInvokeRequestFromMCPArgs(pol *faberv1alpha1.MaintenancePolicy, args map[string]any) (InvokeRequest, error) {
-	schemaProps := extractSchemaPropertySet(pol)
+func buildInvokeRequestFromMCPArgs(pb *faberv1beta1.Playbook, args map[string]any) (InvokeRequest, error) {
+	schemaProps := extractSchemaPropertySet(pb)
 	req := InvokeRequest{}
 	inputMap := make(map[string]any, len(args))
 
@@ -414,13 +414,13 @@ func buildInvokeRequestFromMCPArgs(pol *faberv1alpha1.MaintenancePolicy, args ma
 	return req, nil
 }
 
-func extractSchemaPropertySet(pol *faberv1alpha1.MaintenancePolicy) map[string]bool {
+func extractSchemaPropertySet(pb *faberv1beta1.Playbook) map[string]bool {
 	out := map[string]bool{}
-	if pol == nil || pol.Spec.InputSchema == nil || len(bytes.TrimSpace(pol.Spec.InputSchema.Raw)) == 0 {
+	if pb == nil || pb.Spec.InputSchema == nil || len(bytes.TrimSpace(pb.Spec.InputSchema.Raw)) == 0 {
 		return out
 	}
 	var parsed map[string]any
-	if err := json.Unmarshal(pol.Spec.InputSchema.Raw, &parsed); err != nil {
+	if err := json.Unmarshal(pb.Spec.InputSchema.Raw, &parsed); err != nil {
 		return out
 	}
 	if props, ok := parsed["properties"].(map[string]any); ok {

@@ -14,7 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/learning"
 	"github.com/faberops/faber/internal/store"
@@ -99,10 +99,10 @@ func TestLearningEndpointsWhoAmIAuditReadOnlyAndOpenAPI(t *testing.T) {
 	}
 
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(repo).Build()

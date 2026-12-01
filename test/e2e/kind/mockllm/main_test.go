@@ -17,12 +17,12 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/schema"
+	"github.com/faberops/faber/internal/eval"
 	"github.com/faberops/faber/internal/operator/action"
 	"github.com/faberops/faber/internal/operator/precheck"
-	"github.com/faberops/faber/internal/operator/presets"
 	"github.com/faberops/faber/internal/operator/trigger"
 )
 
@@ -53,15 +53,15 @@ func TestScenario1CertAndSecretWatchFlow(t *testing.T) {
 	srv := httptest.NewServer(NewHandler(nil))
 	defer srv.Close()
 
-	preset, ok := presets.Get(faberv1alpha1.PolicyPresetCertAndSecretWatch)
-	if !ok {
-		t.Fatal("preset cert-and-secret-watch not found")
+	pb, err := eval.LoadPlaybook(filepath.Join("..", "..", "..", "..", "config", "samples", "cert-and-secret-watch-policy.yaml"))
+	if err != nil {
+		t.Fatalf("load cert-and-secret-watch playbook: %v", err)
 	}
-	submitTool, err := schema.BuildSubmitResultTool(preset.DefaultSpec.OutputSchema.Raw)
+	submitTool, err := schema.BuildSubmitResultTool(pb.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("BuildSubmitResultTool: %v", err)
 	}
-	validator, err := schema.Compile(preset.DefaultSpec.OutputSchema.Raw)
+	validator, err := schema.Compile(pb.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("compile cert-and-secret-watch schema: %v", err)
 	}
@@ -82,7 +82,7 @@ func TestScenario1CertAndSecretWatchFlow(t *testing.T) {
 	ctx := context.Background()
 	resp1, err := client.Generate(ctx, llm.Request{
 		Model:        "mock-primary",
-		SystemPrompt: preset.DefaultSpec.SystemPrompt,
+		SystemPrompt: pb.Spec.Prompt,
 		Messages:     []llm.Message{{Role: llm.RoleUser, Content: `{"trigger":"manual"}`}},
 		Tools:        tools,
 	})
@@ -98,7 +98,7 @@ func TestScenario1CertAndSecretWatchFlow(t *testing.T) {
 
 	resp2, err := client.Generate(ctx, llm.Request{
 		Model:        "mock-primary",
-		SystemPrompt: preset.DefaultSpec.SystemPrompt,
+		SystemPrompt: pb.Spec.Prompt,
 		Messages: []llm.Message{
 			{Role: llm.RoleUser, Content: `{"trigger":"manual"}`},
 			{Role: llm.RoleAssistant, ToolCalls: resp1.ToolCalls},
@@ -133,7 +133,7 @@ func TestScenario3Tier1ManifestFixAndVerifierFlow(t *testing.T) {
 	srv := httptest.NewServer(NewHandler(nil))
 	defer srv.Close()
 
-	tier1Schema := faberv1alpha1.DefaultTier1OutputSchema()
+	tier1Schema := []byte(`{"type":"object","required":["action","summary"],"properties":{"action":{"type":"string","enum":["noop","notify","open_pr"]},"prTitle":{"type":"string"},"summary":{"type":"string"},"rootCause":{"type":"string"},"targetPath":{"type":"string"},"lesson":{"type":"string"},"suggestedRule":{"type":"string"}}}`)
 	submitTool, err := schema.BuildSubmitResultTool(tier1Schema)
 	if err != nil {
 		t.Fatalf("BuildSubmitResultTool: %v", err)
@@ -294,7 +294,7 @@ func TestDefaultTier0Fallback(t *testing.T) {
 	srv := httptest.NewServer(NewHandler(nil))
 	defer srv.Close()
 
-	tier0Schema := faberv1alpha1.DefaultTier0OutputSchema()
+	tier0Schema := []byte(`{"type":"object","required":["action","summary"],"properties":{"action":{"type":"string","enum":["noop","notify"]},"summary":{"type":"string"},"rootCause":{"type":"string"},"lesson":{"type":"string"},"suggestedRule":{"type":"string"}}}`)
 	validator, err := schema.Compile(tier0Schema)
 	if err != nil {
 		t.Fatalf("compile tier0 schema: %v", err)
@@ -343,8 +343,8 @@ func TestScenario4ManifestsAndMockLLMFlows(t *testing.T) {
 		t.Fatalf("NewCELEvaluator: %v", err)
 	}
 
-	policies := make(map[string]*faberv1alpha1.MaintenancePolicy)
-	profiles := make(map[string]*faberv1alpha1.ActionProfile)
+	playbooks := make(map[string]*faberv1beta1.Playbook)
+	automations := make(map[string]*faberv1beta1.Automation)
 	var sawRole, sawRoleBinding, sawNamespace bool
 
 	for _, file := range files {
@@ -390,43 +390,45 @@ func TestScenario4ManifestsAndMockLLMFlows(t *testing.T) {
 					t.Fatalf("%s doc[%d] unmarshal RoleBinding: %v", file, idx, uErr)
 				}
 				sawRoleBinding = true
-			case "ActionProfile":
-				var ap faberv1alpha1.ActionProfile
-				if uErr := sigsyaml.UnmarshalStrict(trimmed, &ap); uErr != nil {
-					t.Fatalf("%s doc[%d] unmarshal ActionProfile: %v", file, idx, uErr)
+			case "TrustPolicy":
+				var tp faberv1beta1.TrustPolicy
+				if uErr := sigsyaml.UnmarshalStrict(trimmed, &tp); uErr != nil {
+					t.Fatalf("%s doc[%d] unmarshal TrustPolicy: %v", file, idx, uErr)
 				}
-				if valErr := faberv1alpha1.ValidateK8sActionConfig(ap.Spec.K8sAction, ap.Spec.TrustMode); valErr != nil {
-					t.Fatalf("ActionProfile %s invalid k8sAction: %v", ap.Name, valErr)
+			case "Automation":
+				var auto faberv1beta1.Automation
+				if uErr := sigsyaml.UnmarshalStrict(trimmed, &auto); uErr != nil {
+					t.Fatalf("%s doc[%d] unmarshal Automation: %v", file, idx, uErr)
 				}
-				profiles[ap.Name] = &ap
-			case "MaintenancePolicy":
-				var pol faberv1alpha1.MaintenancePolicy
-				if uErr := sigsyaml.UnmarshalStrict(trimmed, &pol); uErr != nil {
-					t.Fatalf("%s doc[%d] unmarshal MaintenancePolicy: %v", file, idx, uErr)
+				automations[auto.Name] = &auto
+			case "Playbook":
+				var pb faberv1beta1.Playbook
+				if uErr := sigsyaml.UnmarshalStrict(trimmed, &pb); uErr != nil {
+					t.Fatalf("%s doc[%d] unmarshal Playbook: %v", file, idx, uErr)
 				}
-				if len(pol.Spec.PreChecks) > 0 {
-					if valErr := pcEval.ValidatePreChecks(pol.Spec.PreChecks); valErr != nil {
-						t.Fatalf("policy %s invalid preChecks: %v", pol.Name, valErr)
+				if len(pb.Spec.PreChecks) > 0 {
+					if valErr := pcEval.ValidatePreChecks(pb.Spec.PreChecks); valErr != nil {
+						t.Fatalf("playbook %s invalid preChecks: %v", pb.Name, valErr)
 					}
 				}
-				for _, trig := range pol.Spec.Triggers {
-					if trig.PodLog != nil {
-						if _, patErr := trigger.CompileSignaturePatterns(trig.PodLog.SignaturePack, trig.PodLog.Patterns); patErr != nil {
-							t.Fatalf("policy %s invalid podLog signaturePack: %v", pol.Name, patErr)
+				for _, trig := range pb.Spec.Triggers {
+					if trig.Connector != nil && trig.Connector.SignaturePack != "" {
+						if _, patErr := trigger.CompileSignaturePatterns(trig.Connector.SignaturePack, nil); patErr != nil {
+							t.Fatalf("playbook %s invalid connector signaturePack: %v", pb.Name, patErr)
 						}
 					}
 				}
-				if pol.Spec.OutputSchema != nil {
-					if _, scErr := schema.Compile(pol.Spec.OutputSchema.Raw); scErr != nil {
-						t.Fatalf("policy %s invalid outputSchema: %v", pol.Name, scErr)
+				if pb.Spec.OutputSchema != nil {
+					if _, scErr := schema.Compile(pb.Spec.OutputSchema.Raw); scErr != nil {
+						t.Fatalf("playbook %s invalid outputSchema: %v", pb.Name, scErr)
 					}
 				}
-				for _, r := range pol.Spec.Routes {
+				for _, r := range pb.Spec.Routes {
 					if _, celErr := celEval.EvalRouteWhen(r.When, map[string]any{"action": "k8s_action"}); celErr != nil {
-						t.Fatalf("policy %s route %s invalid CEL: %v", pol.Name, r.Name, celErr)
+						t.Fatalf("playbook %s route %s invalid CEL: %v", pb.Name, r.Name, celErr)
 					}
 				}
-				policies[pol.Name] = &pol
+				playbooks[pb.Name] = &pb
 			default:
 				t.Fatalf("%s doc[%d] unexpected kind %q", file, idx, meta.Kind)
 			}
@@ -436,28 +438,29 @@ func TestScenario4ManifestsAndMockLLMFlows(t *testing.T) {
 	if !sawNamespace || !sawRole || !sawRoleBinding {
 		t.Fatalf("missing RBAC manifests: ns=%t role=%t rb=%t", sawNamespace, sawRole, sawRoleBinding)
 	}
+	if len(automations) == 0 {
+		t.Fatal("expected Scenario 4 Automations")
+	}
 
 	srv := httptest.NewServer(NewHandler(nil))
 	defer srv.Close()
 	client := llm.NewOpenAIClient(llm.ClientConfig{BaseURL: srv.URL, APIKey: "test-key"})
 
-	// Validate Scenario 4(c) K8sAction rollback response against manifest schema and ActionProfile.
-	rollbackPol := policies["e2e-v140-k8s-action-rollback"]
-	rollbackAP := profiles["e2e-v140-k8s-profile"]
-	if rollbackPol == nil || rollbackAP == nil {
-		t.Fatalf("missing Scenario 4(c) manifests: pol=%v ap=%v", rollbackPol, rollbackAP)
+	rollbackPB := playbooks["e2e-v140-k8s-action-rollback"]
+	if rollbackPB == nil || len(rollbackPB.Spec.Actions) == 0 {
+		t.Fatalf("missing Scenario 4(c) playbook: %v", rollbackPB)
 	}
-	rbValidator, err := schema.Compile(rollbackPol.Spec.OutputSchema.Raw)
+	rbValidator, err := schema.Compile(rollbackPB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("compile rollback outputSchema: %v", err)
 	}
-	rbRF, err := schema.BuildResponseFormat("s4_rollback", rollbackPol.Spec.OutputSchema.Raw)
+	rbRF, err := schema.BuildResponseFormat("s4_rollback", rollbackPB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("BuildResponseFormat rollback: %v", err)
 	}
 	rbResp, err := client.Generate(context.Background(), llm.Request{
 		Model:          "mock-primary",
-		SystemPrompt:   rollbackPol.Spec.SystemPrompt,
+		SystemPrompt:   rollbackPB.Spec.Prompt,
 		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"triggerSource":"pod_log","name":"e2e-error-app"}`}},
 		ResponseFormat: rbRF,
 	})
@@ -480,27 +483,25 @@ func TestScenario4ManifestsAndMockLLMFlows(t *testing.T) {
 	if rbOut.Action != "k8s_action" {
 		t.Fatalf("Scenario 4(c) action = %q, want k8s_action", rbOut.Action)
 	}
-	if err := action.ValidateK8sActionRequest(rollbackAP.Spec.K8sAction, rbOut.K8sAction); err != nil {
-		t.Fatalf("Scenario 4(c) k8sAction rejected by ActionProfile: %v", err)
+	if err := action.ValidateK8sActionRequest(action.K8sActionPolicyFromPlaybookAction(&rollbackPB.Spec.Actions[0]), rbOut.K8sAction); err != nil {
+		t.Fatalf("Scenario 4(c) k8sAction rejected by PlaybookAction: %v", err)
 	}
 
-	// Validate Scenario 4(e) Shadow Observe response against manifest schema and ActionProfile.
-	obsPol := policies["e2e-v140-shadow-observe"]
-	obsAP := profiles["e2e-v140-observe-profile"]
-	if obsPol == nil || obsAP == nil {
-		t.Fatalf("missing Scenario 4(e) manifests: pol=%v ap=%v", obsPol, obsAP)
+	obsPB := playbooks["e2e-v140-shadow-observe"]
+	if obsPB == nil || len(obsPB.Spec.Actions) == 0 {
+		t.Fatalf("missing Scenario 4(e) playbook: %v", obsPB)
 	}
-	obsValidator, err := schema.Compile(obsPol.Spec.OutputSchema.Raw)
+	obsValidator, err := schema.Compile(obsPB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("compile observe outputSchema: %v", err)
 	}
-	obsRF, err := schema.BuildResponseFormat("s4_observe", obsPol.Spec.OutputSchema.Raw)
+	obsRF, err := schema.BuildResponseFormat("s4_observe", obsPB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("BuildResponseFormat observe: %v", err)
 	}
 	obsResp, err := client.Generate(context.Background(), llm.Request{
 		Model:          "mock-primary",
-		SystemPrompt:   obsPol.Spec.SystemPrompt,
+		SystemPrompt:   obsPB.Spec.Prompt,
 		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"triggerSource":"manual"}`}},
 		ResponseFormat: obsRF,
 	})
@@ -520,8 +521,8 @@ func TestScenario4ManifestsAndMockLLMFlows(t *testing.T) {
 	if err := json.Unmarshal([]byte(obsResp.Content), &obsOut); err != nil {
 		t.Fatalf("decode Scenario 4(e) response: %v", err)
 	}
-	if err := action.ValidateK8sActionRequest(obsAP.Spec.K8sAction, obsOut.K8sAction); err != nil {
-		t.Fatalf("Scenario 4(e) k8sAction rejected by ActionProfile: %v", err)
+	if err := action.ValidateK8sActionRequest(action.K8sActionPolicyFromPlaybookAction(&obsPB.Spec.Actions[0]), obsOut.K8sAction); err != nil {
+		t.Fatalf("Scenario 4(e) k8sAction rejected by PlaybookAction: %v", err)
 	}
 }
 
@@ -538,8 +539,8 @@ func TestScenario5ManifestsAndMockLLMRoutes(t *testing.T) {
 		t.Fatalf("NewCELEvaluator: %v", err)
 	}
 
-	policies := make(map[string]*faberv1alpha1.MaintenancePolicy)
-	profiles := make(map[string]*faberv1alpha1.ActionProfile)
+	playbooks := make(map[string]*faberv1beta1.Playbook)
+	automations := make(map[string]*faberv1beta1.Automation)
 
 	for idx, doc := range strings.Split(string(raw), "\n---") {
 		trimmed := strings.TrimSpace(doc)
@@ -553,56 +554,53 @@ func TestScenario5ManifestsAndMockLLMRoutes(t *testing.T) {
 			t.Fatalf("scenario5-policies.yaml doc[%d] decode kind: %v", idx, unmarshalErr)
 		}
 		switch meta.Kind {
-		case "ActionProfile":
-			var ap faberv1alpha1.ActionProfile
-			if unmarshalErr := sigsyaml.UnmarshalStrict([]byte(trimmed), &ap); unmarshalErr != nil {
-				t.Fatalf("scenario5-policies.yaml doc[%d] strict ActionProfile: %v", idx, unmarshalErr)
+		case "Automation":
+			var auto faberv1beta1.Automation
+			if unmarshalErr := sigsyaml.UnmarshalStrict([]byte(trimmed), &auto); unmarshalErr != nil {
+				t.Fatalf("scenario5-policies.yaml doc[%d] strict Automation: %v", idx, unmarshalErr)
 			}
-			if valErr := faberv1alpha1.ValidateK8sActionConfig(ap.Spec.K8sAction, ap.Spec.TrustMode); valErr != nil {
-				t.Fatalf("ActionProfile %s invalid k8sAction: %v", ap.Name, valErr)
+			automations[auto.Name] = &auto
+		case "Playbook":
+			var pb faberv1beta1.Playbook
+			if unmarshalErr := sigsyaml.UnmarshalStrict([]byte(trimmed), &pb); unmarshalErr != nil {
+				t.Fatalf("scenario5-policies.yaml doc[%d] strict Playbook: %v", idx, unmarshalErr)
 			}
-			profiles[ap.Name] = &ap
-		case "MaintenancePolicy":
-			var pol faberv1alpha1.MaintenancePolicy
-			if unmarshalErr := sigsyaml.UnmarshalStrict([]byte(trimmed), &pol); unmarshalErr != nil {
-				t.Fatalf("scenario5-policies.yaml doc[%d] strict MaintenancePolicy: %v", idx, unmarshalErr)
-			}
-			if pol.Spec.OutputSchema != nil {
-				if _, scErr := schema.Compile(pol.Spec.OutputSchema.Raw); scErr != nil {
-					t.Fatalf("policy %s invalid outputSchema: %v", pol.Name, scErr)
+			if pb.Spec.OutputSchema != nil {
+				if _, scErr := schema.Compile(pb.Spec.OutputSchema.Raw); scErr != nil {
+					t.Fatalf("playbook %s invalid outputSchema: %v", pb.Name, scErr)
 				}
 			}
-			for _, r := range pol.Spec.Routes {
+			for _, r := range pb.Spec.Routes {
 				if _, celErr := celEval.EvalRouteWhen(r.When, map[string]any{"action": "k8s_action"}); celErr != nil {
-					t.Fatalf("policy %s route %s invalid CEL: %v", pol.Name, r.Name, celErr)
+					t.Fatalf("playbook %s route %s invalid CEL: %v", pb.Name, r.Name, celErr)
 				}
 			}
-			policies[pol.Name] = &pol
+			playbooks[pb.Name] = &pb
 		default:
 			t.Fatalf("scenario5-policies.yaml doc[%d] unexpected kind %q", idx, meta.Kind)
 		}
 	}
 
-	hitlPol := policies["e2e-v150-learning-hitl"]
-	hitlAP := profiles["e2e-v150-hitl-profile"]
-	corrPol := policies["e2e-v150-correlated-burst"]
-	if hitlPol == nil || hitlAP == nil || corrPol == nil {
-		t.Fatalf("missing Scenario 5 manifests: hitlPol=%v hitlAP=%v corrPol=%v", hitlPol, hitlAP, corrPol)
+	hitlPB := playbooks["e2e-v150-learning-hitl"]
+	hitlAuto := automations["e2e-v150-learning-hitl"]
+	corrPB := playbooks["e2e-v150-correlated-burst"]
+	corrAuto := automations["e2e-v150-correlated-burst"]
+	if hitlPB == nil || hitlAuto == nil || corrPB == nil || corrAuto == nil {
+		t.Fatalf("missing Scenario 5 manifests: hitlPB=%v hitlAuto=%v corrPB=%v corrAuto=%v", hitlPB, hitlAuto, corrPB, corrAuto)
 	}
-	if hitlPol.Spec.RepositoryRef.Name != "e2e-forgejo-repo" {
-		t.Fatalf("e2e-v150-learning-hitl repositoryRef = %q, want e2e-forgejo-repo", hitlPol.Spec.RepositoryRef.Name)
+	if len(hitlAuto.Spec.RepositoryRefs) == 0 || hitlAuto.Spec.RepositoryRefs[0].Name != "e2e-forgejo-repo" {
+		t.Fatalf("e2e-v150-learning-hitl repositoryRefs = %+v, want e2e-forgejo-repo", hitlAuto.Spec.RepositoryRefs)
 	}
 
-	// Verify Scenario 5(b) correlation config and webhook CloudEvent CEL input mapping.
-	resolvedCorr, err := faberv1alpha1.ResolveCorrelation(nil, corrPol)
-	if err != nil {
-		t.Fatalf("ResolveCorrelation: %v", err)
+	if corrAuto.Spec.Overrides == nil || corrAuto.Spec.Overrides.Correlation == nil {
+		t.Fatal("missing correlation override on e2e-v150-correlated-burst")
 	}
-	if !resolvedCorr.Enabled || resolvedCorr.Window != 5*time.Second || resolvedCorr.GroupBy != "signature" || resolvedCorr.MaxGroupSize != 10 {
-		t.Fatalf("unexpected resolved correlation: %+v", resolvedCorr)
+	corrCfg := corrAuto.Spec.Overrides.Correlation
+	if !corrCfg.Enabled || corrCfg.Window == nil || corrCfg.Window.Duration != 5*time.Second || corrCfg.GroupBy != "signature" || corrCfg.MaxGroupSize != 10 {
+		t.Fatalf("unexpected correlation config: %+v", corrCfg)
 	}
-	if len(corrPol.Spec.Triggers) != 1 || corrPol.Spec.Triggers[0].Webhook == nil {
-		t.Fatalf("expected 1 webhook trigger on e2e-v150-correlated-burst, got %+v", corrPol.Spec.Triggers)
+	if len(corrPB.Spec.Triggers) != 1 || corrPB.Spec.Triggers[0].Webhook == nil {
+		t.Fatalf("expected 1 webhook trigger on e2e-v150-correlated-burst, got %+v", corrPB.Spec.Triggers)
 	}
 	sampleCE := map[string]any{
 		"specversion": "1.0",
@@ -616,7 +614,7 @@ func TestScenario5ManifestsAndMockLLMRoutes(t *testing.T) {
 			"summary":   "billing-api hit db-pool-exhausted",
 		},
 	}
-	mappedRaw, err := celEval.EvalInput(corrPol.Spec.Triggers[0].Webhook.Input, sampleCE, map[string]string{})
+	mappedRaw, err := celEval.EvalInput(corrPB.Spec.Triggers[0].Webhook.Input, sampleCE, map[string]string{})
 	if err != nil {
 		t.Fatalf("EvalInput on Scenario 5(b) webhook CEL: %v", err)
 	}
@@ -632,18 +630,17 @@ func TestScenario5ManifestsAndMockLLMRoutes(t *testing.T) {
 	defer srv.Close()
 	client := llm.NewOpenAIClient(llm.ClientConfig{BaseURL: srv.URL, APIKey: "test-key"})
 
-	// Validate Scenario 5(a) HITL learning route against schema and ActionProfile.
-	hitlValidator, err := schema.Compile(hitlPol.Spec.OutputSchema.Raw)
+	hitlValidator, err := schema.Compile(hitlPB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("compile hitl outputSchema: %v", err)
 	}
-	hitlRF, err := schema.BuildResponseFormat("s5_hitl", hitlPol.Spec.OutputSchema.Raw)
+	hitlRF, err := schema.BuildResponseFormat("s5_hitl", hitlPB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("BuildResponseFormat s5_hitl: %v", err)
 	}
 	hitlResp, err := client.Generate(context.Background(), llm.Request{
 		Model:          "mock-primary",
-		SystemPrompt:   hitlPol.Spec.SystemPrompt,
+		SystemPrompt:   hitlPB.Spec.Prompt,
 		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"triggerSource":"manual"}`}},
 		ResponseFormat: hitlRF,
 	})
@@ -663,22 +660,21 @@ func TestScenario5ManifestsAndMockLLMRoutes(t *testing.T) {
 	if err := json.Unmarshal([]byte(hitlResp.Content), &hitlOut); err != nil {
 		t.Fatalf("decode Scenario 5(a) response: %v", err)
 	}
-	if err := action.ValidateK8sActionRequest(hitlAP.Spec.K8sAction, hitlOut.K8sAction); err != nil {
-		t.Fatalf("Scenario 5(a) k8sAction rejected by ActionProfile: %v", err)
+	if err := action.ValidateK8sActionRequest(action.K8sActionPolicyFromPlaybookAction(&hitlPB.Spec.Actions[0]), hitlOut.K8sAction); err != nil {
+		t.Fatalf("Scenario 5(a) k8sAction rejected by PlaybookAction: %v", err)
 	}
 
-	// Validate Scenario 5(b) correlated burst route against schema.
-	corrValidator, err := schema.Compile(corrPol.Spec.OutputSchema.Raw)
+	corrValidator, err := schema.Compile(corrPB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("compile corr outputSchema: %v", err)
 	}
-	corrRF, err := schema.BuildResponseFormat("s5_corr", corrPol.Spec.OutputSchema.Raw)
+	corrRF, err := schema.BuildResponseFormat("s5_corr", corrPB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("BuildResponseFormat s5_corr: %v", err)
 	}
 	corrResp, err := client.Generate(context.Background(), llm.Request{
 		Model:          "mock-primary",
-		SystemPrompt:   corrPol.Spec.SystemPrompt,
+		SystemPrompt:   corrPB.Spec.Prompt,
 		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"signature":"db-pool-exhausted","correlation":{"absorbedCount":3}}`}},
 		ResponseFormat: corrRF,
 	})
@@ -700,8 +696,9 @@ func TestMockLLMScenario6Policies(t *testing.T) {
 	}
 
 	var (
-		aclAP  *faberv1alpha1.ActionProfile
-		aclPol *faberv1alpha1.MaintenancePolicy
+		aclTP   *faberv1beta1.TrustPolicy
+		aclPB   *faberv1beta1.Playbook
+		aclAuto *faberv1beta1.Automation
 	)
 	for _, doc := range strings.Split(string(hubRaw), "\n---\n") {
 		trimmed := strings.TrimSpace(doc)
@@ -715,55 +712,86 @@ func TestMockLLMScenario6Policies(t *testing.T) {
 			t.Fatalf("unmarshal kind: %v", err)
 		}
 		switch meta.Kind {
-		case "ActionProfile":
-			var ap faberv1alpha1.ActionProfile
-			if err := sigsyaml.UnmarshalStrict([]byte(trimmed), &ap); err != nil {
-				t.Fatalf("unmarshal ActionProfile: %v", err)
+		case "TrustPolicy":
+			var tp faberv1beta1.TrustPolicy
+			if err := sigsyaml.UnmarshalStrict([]byte(trimmed), &tp); err != nil {
+				t.Fatalf("unmarshal TrustPolicy: %v", err)
 			}
-			aclAP = &ap
-		case "MaintenancePolicy":
-			var pol faberv1alpha1.MaintenancePolicy
-			if err := sigsyaml.UnmarshalStrict([]byte(trimmed), &pol); err != nil {
-				t.Fatalf("unmarshal MaintenancePolicy: %v", err)
+			aclTP = &tp
+		case "Playbook":
+			var pb faberv1beta1.Playbook
+			if err := sigsyaml.UnmarshalStrict([]byte(trimmed), &pb); err != nil {
+				t.Fatalf("unmarshal Playbook: %v", err)
 			}
-			aclPol = &pol
+			aclPB = &pb
+		case "Automation":
+			var auto faberv1beta1.Automation
+			if err := sigsyaml.UnmarshalStrict([]byte(trimmed), &auto); err != nil {
+				t.Fatalf("unmarshal Automation: %v", err)
+			}
+			aclAuto = &auto
 		}
 	}
-	if aclAP == nil || aclPol == nil {
-		t.Fatalf("missing Scenario 6 Hub manifests: aclAP=%v aclPol=%v", aclAP != nil, aclPol != nil)
+	if aclTP == nil || aclPB == nil || aclAuto == nil {
+		t.Fatalf("missing Scenario 6 Hub manifests: tp=%v pb=%v auto=%v", aclTP != nil, aclPB != nil, aclAuto != nil)
 	}
-	if aclPol.Spec.Owners == nil || !aclPol.Spec.Owners.RequireDistinctApprover || aclPol.Spec.Owners.MinApprovals != 2 {
-		t.Fatalf("unexpected Scenario 6 Hub Owners ACL: %+v", aclPol.Spec.Owners)
+	if aclTP.Spec.Approvers == nil || !aclTP.Spec.Approvers.RequireDistinctApprover || aclTP.Spec.Approvers.MinVotes != 2 {
+		t.Fatalf("unexpected Scenario 6 Hub TrustPolicy Approvers: %+v", aclTP.Spec.Approvers)
 	}
 
 	spokeRaw, err := os.ReadFile(filepath.Join("..", "manifests", "scenario6-spoke-policies.yaml"))
 	if err != nil {
 		t.Fatalf("read scenario6-spoke-policies.yaml: %v", err)
 	}
-	var spokePol faberv1alpha1.MaintenancePolicy
-	if err := sigsyaml.UnmarshalStrict(spokeRaw, &spokePol); err != nil {
-		t.Fatalf("unmarshal spoke MaintenancePolicy: %v", err)
+	var (
+		spokeTP *faberv1beta1.TrustPolicy
+		spokePB *faberv1beta1.Playbook
+	)
+	for _, doc := range strings.Split(string(spokeRaw), "\n---\n") {
+		trimmed := strings.TrimSpace(doc)
+		if trimmed == "" {
+			continue
+		}
+		var meta struct {
+			Kind string `json:"kind"`
+		}
+		if err := sigsyaml.Unmarshal([]byte(trimmed), &meta); err != nil {
+			t.Fatalf("unmarshal spoke kind: %v", err)
+		}
+		switch meta.Kind {
+		case "TrustPolicy":
+			var tp faberv1beta1.TrustPolicy
+			if err := sigsyaml.UnmarshalStrict([]byte(trimmed), &tp); err != nil {
+				t.Fatalf("unmarshal spoke TrustPolicy: %v", err)
+			}
+			spokeTP = &tp
+		case "Playbook":
+			var pb faberv1beta1.Playbook
+			if err := sigsyaml.UnmarshalStrict([]byte(trimmed), &pb); err != nil {
+				t.Fatalf("unmarshal spoke Playbook: %v", err)
+			}
+			spokePB = &pb
+		}
 	}
-	if spokePol.Spec.Owners == nil || spokePol.Spec.Owners.MinApprovals != 1 {
-		t.Fatalf("unexpected Scenario 6 Spoke Owners ACL: %+v", spokePol.Spec.Owners)
+	if spokeTP == nil || spokePB == nil || spokeTP.Spec.Approvers == nil || spokeTP.Spec.Approvers.MinVotes != 1 {
+		t.Fatalf("unexpected Scenario 6 Spoke manifests: tp=%+v pb=%v", spokeTP, spokePB != nil)
 	}
 
 	srv := httptest.NewServer(NewHandler(nil))
 	defer srv.Close()
 	client := llm.NewOpenAIClient(llm.ClientConfig{BaseURL: srv.URL, APIKey: "test-key"})
 
-	// Validate Scenario 6(b) Hub ACL quorum response against schema and ActionProfile.
-	aclValidator, err := schema.Compile(aclPol.Spec.OutputSchema.Raw)
+	aclValidator, err := schema.Compile(aclPB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("compile acl outputSchema: %v", err)
 	}
-	aclRF, err := schema.BuildResponseFormat("s6_acl", aclPol.Spec.OutputSchema.Raw)
+	aclRF, err := schema.BuildResponseFormat("s6_acl", aclPB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("BuildResponseFormat s6_acl: %v", err)
 	}
 	aclResp, err := client.Generate(context.Background(), llm.Request{
 		Model:          "mock-primary",
-		SystemPrompt:   aclPol.Spec.SystemPrompt,
+		SystemPrompt:   aclPB.Spec.Prompt,
 		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"triggerSource":"api"}`}},
 		ResponseFormat: aclRF,
 	})
@@ -783,22 +811,21 @@ func TestMockLLMScenario6Policies(t *testing.T) {
 	if err := json.Unmarshal([]byte(aclResp.Content), &aclOut); err != nil {
 		t.Fatalf("decode Scenario 6(b) response: %v", err)
 	}
-	if err := action.ValidateK8sActionRequest(aclAP.Spec.K8sAction, aclOut.K8sAction); err != nil {
-		t.Fatalf("Scenario 6(b) k8sAction rejected by ActionProfile: %v", err)
+	if err := action.ValidateK8sActionRequest(action.K8sActionPolicyFromPlaybookAction(&aclPB.Spec.Actions[0]), aclOut.K8sAction); err != nil {
+		t.Fatalf("Scenario 6(b) k8sAction rejected by PlaybookAction: %v", err)
 	}
 
-	// Validate Scenario 6(c) Spoke HITL response against schema.
-	spokeValidator, err := schema.Compile(spokePol.Spec.OutputSchema.Raw)
+	spokeValidator, err := schema.Compile(spokePB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("compile spoke outputSchema: %v", err)
 	}
-	spokeRF, err := schema.BuildResponseFormat("s6_spoke", spokePol.Spec.OutputSchema.Raw)
+	spokeRF, err := schema.BuildResponseFormat("s6_spoke", spokePB.Spec.OutputSchema.Raw)
 	if err != nil {
 		t.Fatalf("BuildResponseFormat s6_spoke: %v", err)
 	}
 	spokeResp, err := client.Generate(context.Background(), llm.Request{
 		Model:          "mock-primary",
-		SystemPrompt:   spokePol.Spec.SystemPrompt,
+		SystemPrompt:   spokePB.Spec.Prompt,
 		Messages:       []llm.Message{{Role: llm.RoleUser, Content: `{"triggerSource":"manual"}`}},
 		ResponseFormat: spokeRF,
 	})

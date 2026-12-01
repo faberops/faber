@@ -111,7 +111,7 @@ func TestDiffAndUpgradeInstalledDir(t *testing.T) {
 
 	v2 := validRWRecipeBundle()
 	v2.Pack.Metadata.Version = "1.1.0"
-	v2.TemplateYAML = strings.Replace(v2.TemplateYAML, "cooldown: 15m", "cooldown: 20m", 1)
+	v2.TemplateYAML = strings.Replace(v2.TemplateYAML, "postCheckTimeout: 3m", "postCheckTimeout: 5m", 1)
 	v2.SourceRef = "oci://ghcr.io/faberops/catalog/recipes/silent-db-pool-healer:1.1.0"
 	v2.Digest = ComputePackDigest(v2)
 
@@ -158,8 +158,8 @@ func TestDiffAndUpgradeInstalledDir(t *testing.T) {
 		t.Fatalf("unexpected versions in diff: %+v", diffsV2[0])
 	}
 	if !strings.Contains(diffsV2[0].UnifiedDiff, "--- a/silent-db-pool-healer.yaml") ||
-		!strings.Contains(diffsV2[0].UnifiedDiff, "-    cooldown: 15m") ||
-		!strings.Contains(diffsV2[0].UnifiedDiff, "+    cooldown: 20m") {
+		!strings.Contains(diffsV2[0].UnifiedDiff, "-        postCheckTimeout: 3m") ||
+		!strings.Contains(diffsV2[0].UnifiedDiff, "+        postCheckTimeout: 5m") {
 		t.Fatalf("unexpected unified diff:\n%s", diffsV2[0].UnifiedDiff)
 	}
 
@@ -191,7 +191,7 @@ func TestDiffAndUpgradeInstalledDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read upgraded file: %v", err)
 	}
-	if !strings.Contains(string(afterApply), "cooldown: 20m") || !strings.Contains(string(afterApply), "app: checkout") {
+	if !strings.Contains(string(afterApply), "postCheckTimeout: 5m") || !strings.Contains(string(afterApply), "app:checkout") {
 		t.Fatalf("upgraded file lost new template or custom params:\n%s", string(afterApply))
 	}
 	unrelatedAfter, err := os.ReadFile(unrelatedPath)

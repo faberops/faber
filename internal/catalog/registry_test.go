@@ -41,15 +41,14 @@ spec:
 `), 0o600); err != nil {
 		t.Fatalf("write custom-loki pack.yaml: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(customToolDir, "template.yaml"), []byte(`apiVersion: faberops.dev/v1alpha1
-kind: ToolProfile
+	if err := os.WriteFile(filepath.Join(customToolDir, "template.yaml"), []byte(`apiVersion: faberops.dev/v1beta1
+kind: Connector
 metadata:
   name: custom-loki
   namespace: {{ .namespace }}
 spec:
-  mcp:
-    - name: loki
-      url: http://loki-mcp.monitoring.svc.cluster.local:8080/mcp
+  type: mcp
+  url: http://loki-mcp.monitoring.svc.cluster.local:8080/mcp
 `), 0o600); err != nil {
 		t.Fatalf("write custom-loki template.yaml: %v", err)
 	}
@@ -79,16 +78,17 @@ spec:
 `), 0o600); err != nil {
 		t.Fatalf("write override pack.yaml: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(overrideDir, "template.yaml"), []byte(`apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+	if err := os.WriteFile(filepath.Join(overrideDir, "template.yaml"), []byte(`apiVersion: faberops.dev/v1beta1
+kind: Automation
 metadata:
   name: flux-failure-fixer
   namespace: {{ .namespace }}
 spec:
-  preset: flux-failure-fixer
-  trustMode: HITL
-  repositoryRef:
-    name: {{ .repositoryRef }}
+  playbook:
+    oci: ghcr.io/faberops/catalog/playbooks/flux-failure-fixer:2
+  trust: HITL
+  repositoryRefs:
+    - name: {{ .repositoryRef }}
 `), 0o600); err != nil {
 		t.Fatalf("write override template.yaml: %v", err)
 	}

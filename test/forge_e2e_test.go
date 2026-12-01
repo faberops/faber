@@ -18,7 +18,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/engine/sandbox/sandboxtest"
 	"github.com/faberops/faber/internal/observability"
@@ -164,37 +164,40 @@ func TestTier1EndToEndGitLabAndForgejoWithoutGitHub(t *testing.T) {
 		if err := corev1.AddToScheme(scheme); err != nil {
 			t.Fatalf("add corev1: %v", err)
 		}
-		if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-			t.Fatalf("add faberv1alpha1: %v", err)
+		if err := faberv1beta1.AddToScheme(scheme); err != nil {
+			t.Fatalf("add faberv1beta1: %v", err)
 		}
 
-		_, pol := buildTier1PolicyAndRepo(llmSrv.URL, glSrv.URL)
-		pol.Spec.RepositoryRef.Name = "gitlab-home-ops"
-		pol.Spec.Routes[0].Draft = true
-		pol.Spec.Routes[0].Labels = []string{"type/automation", "faber"}
+		llmConn, _, pb, auto, tp := buildTier1Fixtures(llmSrv.URL, glSrv.URL)
+		auto.Spec.RepositoryRefs = []faberv1beta1.LocalObjectRef{{Name: "gitlab-home-ops"}}
+		pb.Spec.Actions[0].Draft = true
+		pb.Spec.Actions[0].Labels = []string{"type/automation", "faber"}
 
-		repo := &faberv1alpha1.GitOpsRepository{
+		repo := &faberv1beta1.Repository{
 			ObjectMeta: metav1.ObjectMeta{Name: "gitlab-home-ops", Namespace: "faber", Generation: 1},
-			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				Forge: &faberv1alpha1.ForgeConfig{
-					Provider:       faberv1alpha1.ForgeProviderGitLab,
+			Spec: faberv1beta1.RepositorySpec{
+				Kind: faberv1beta1.RepositoryKindGitOps,
+				URL:  "https://gitlab.example.com/platform/home-ops",
+				Forge: faberv1beta1.ForgeConfig{
+					Provider:       faberv1beta1.ForgeProviderGitLab,
 					BaseURL:        glSrv.URL,
 					Owner:          "platform",
 					Repo:           "home-ops",
 					DefaultBranch:  "main",
 					BranchPrefix:   "agent/",
-					TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "gitlab-pat", Key: "token"},
+					TokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "gitlab-pat", Key: "token"},
 				},
-				Validation: &faberv1alpha1.ValidationConfig{
-					SandboxTemplateRef: &faberv1alpha1.ObjectRef{Name: "faber-validator"},
-					Commands:           []string{"test -f " + fixtureSilencesPath},
+				Validator: &faberv1beta1.RepositoryValidator{
+					Mode:               faberv1beta1.ValidatorModeImage,
+					SandboxTemplateRef: &faberv1beta1.ObjectRef{Name: "faber-validator"},
+					Command:            []string{"test -f " + fixtureSilencesPath},
 				},
 			},
 		}
-		run := &faberv1alpha1.RemediationRun{
+		run := &faberv1beta1.AutomationRun{
 			ObjectMeta: metav1.ObjectMeta{Name: "gitlab-run-1", Namespace: "faber"},
-			Spec: faberv1alpha1.RemediationRunSpec{
-				PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+			Spec: faberv1beta1.AutomationRunSpec{
+				AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
 				TriggerSource: "cron",
 				DedupeKey:     "observability/silences",
 				Input:         &apiextensionsv1.JSON{Raw: []byte(`{"path":"` + fixtureSilencesPath + `"}`)},
@@ -203,7 +206,7 @@ func TestTier1EndToEndGitLabAndForgejoWithoutGitHub(t *testing.T) {
 
 		k8sClient := fake.NewClientBuilder().
 			WithScheme(scheme).
-			WithStatusSubresource(&faberv1alpha1.GitOpsRepository{}, &faberv1alpha1.MaintenancePolicy{}, &faberv1alpha1.RemediationRun{}).
+			WithStatusSubresource(&faberv1beta1.Repository{}, &faberv1beta1.Playbook{}, &faberv1beta1.Automation{}, &faberv1beta1.AutomationRun{}).
 			WithObjects(
 				&corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{Name: "gitlab-pat", Namespace: "faber"},
@@ -213,35 +216,36 @@ func TestTier1EndToEndGitLabAndForgejoWithoutGitHub(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Name: "faber-litellm", Namespace: "faber"},
 					Data:       map[string][]byte{"apiKey": []byte("litellm-virtual-key")},
 				},
-				repo, pol, run,
+				llmConn, repo, pb, auto, tp, run,
 			).
 			Build()
 
-		repoRec := &controller.GitOpsRepositoryReconciler{Client: k8sClient, Scheme: scheme}
+		repoRec := &controller.RepositoryReconciler{Client: k8sClient, Scheme: scheme}
 		if _, err := repoRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: "gitlab-home-ops"}}); err != nil {
-			t.Fatalf("GitOpsRepositoryReconciler: %v", err)
+			t.Fatalf("RepositoryReconciler: %v", err)
 		}
-		var gotRepo faberv1alpha1.GitOpsRepository
+		var gotRepo faberv1beta1.Repository
 		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "gitlab-home-ops"}, &gotRepo); err != nil {
 			t.Fatalf("get repo: %v", err)
 		}
 		if !gotRepo.Status.Ready {
-			t.Fatalf("expected GitLab GitOpsRepository Ready=true, got %+v", gotRepo.Status)
+			t.Fatalf("expected GitLab Repository Ready=true, got %+v", gotRepo.Status)
 		}
 
 		celEval, err := trigger.NewCELEvaluator()
 		if err != nil {
 			t.Fatalf("NewCELEvaluator: %v", err)
 		}
-		rec := &controller.RemediationRunReconciler{
-			Client:                  k8sClient,
-			Scheme:                  scheme,
-			DynamicClient:           newDynamicWithSandboxReady("faber"),
-			Store:                   st,
-			Metrics:                 metrics,
-			CEL:                     celEval,
-			DiffEvaluator:           policy.NewEvaluator(metrics),
-			SandboxEndpointResolver: mockSB.EndpointResolver(),
+		rec := &controller.AutomationRunReconciler{
+			Client:                      k8sClient,
+			Scheme:                      scheme,
+			DynamicClient:               newDynamicWithSandboxReady("faber"),
+			Store:                       st,
+			Metrics:                     metrics,
+			CEL:                         celEval,
+			DiffEvaluator:               policy.NewEvaluator(metrics),
+			SandboxEndpointResolver:     mockSB.EndpointResolver(),
+			AllowPrivateToolsForTesting: true,
 			Assembler: &gitopscontext.Assembler{
 				K8sReader: k8sClient,
 				Store:     st,
@@ -251,14 +255,14 @@ func TestTier1EndToEndGitLabAndForgejoWithoutGitHub(t *testing.T) {
 			t.Fatalf("reconcile gitlab run: %v", err)
 		}
 
-		var gotRun faberv1alpha1.RemediationRun
+		var gotRun faberv1beta1.AutomationRun
 		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "gitlab-run-1"}, &gotRun); err != nil {
 			t.Fatalf("get run: %v", err)
 		}
-		if gotRun.Status.Phase != faberv1alpha1.RunPhaseSucceeded || gotRun.Status.Tier != 1 {
-			t.Fatalf("run phase=%q tier=%d err=%q", gotRun.Status.Phase, gotRun.Status.Tier, gotRun.Status.Error)
+		if gotRun.Status.Phase != faberv1beta1.RunPhaseSucceeded {
+			t.Fatalf("run phase=%q err=%q", gotRun.Status.Phase, gotRun.Status.Error)
 		}
-		if gotRun.Status.PR == nil || gotRun.Status.PR.Number != 9 || gotRun.Status.PR.State != faberv1alpha1.PullRequestStateOpen {
+		if gotRun.Status.PR == nil || gotRun.Status.PR.Number != 9 || gotRun.Status.PR.State != faberv1beta1.PullRequestStateOpen {
 			t.Fatalf("unexpected GitLab MR status: %+v", gotRun.Status.PR)
 		}
 		if gotRun.Status.PR.Branch != "agent/ops-hygiene/observability-silences" {
@@ -376,35 +380,38 @@ func TestTier1EndToEndGitLabAndForgejoWithoutGitHub(t *testing.T) {
 		if err := corev1.AddToScheme(scheme); err != nil {
 			t.Fatalf("add corev1: %v", err)
 		}
-		if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-			t.Fatalf("add faberv1alpha1: %v", err)
+		if err := faberv1beta1.AddToScheme(scheme); err != nil {
+			t.Fatalf("add faberv1beta1: %v", err)
 		}
 
-		_, pol := buildTier1PolicyAndRepo(llmSrv.URL, fjSrv.URL)
-		pol.Spec.RepositoryRef.Name = "forgejo-home-ops"
+		llmConn, _, pb, auto, tp := buildTier1Fixtures(llmSrv.URL, fjSrv.URL)
+		auto.Spec.RepositoryRefs = []faberv1beta1.LocalObjectRef{{Name: "forgejo-home-ops"}}
 
-		repo := &faberv1alpha1.GitOpsRepository{
+		repo := &faberv1beta1.Repository{
 			ObjectMeta: metav1.ObjectMeta{Name: "forgejo-home-ops", Namespace: "faber", Generation: 1},
-			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				Forge: &faberv1alpha1.ForgeConfig{
-					Provider:       faberv1alpha1.ForgeProviderForgejo,
+			Spec: faberv1beta1.RepositorySpec{
+				Kind: faberv1beta1.RepositoryKindGitOps,
+				URL:  "https://git.internal.example/homelab/home-ops",
+				Forge: faberv1beta1.ForgeConfig{
+					Provider:       faberv1beta1.ForgeProviderForgejo,
 					BaseURL:        fjSrv.URL,
 					Owner:          "homelab",
 					Repo:           "home-ops",
 					DefaultBranch:  "main",
 					BranchPrefix:   "agent/",
-					TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "forgejo-pat", Key: "token"},
+					TokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "forgejo-pat", Key: "token"},
 				},
-				Validation: &faberv1alpha1.ValidationConfig{
-					SandboxTemplateRef: &faberv1alpha1.ObjectRef{Name: "faber-validator"},
-					Commands:           []string{"test -f " + fixtureSilencesPath},
+				Validator: &faberv1beta1.RepositoryValidator{
+					Mode:               faberv1beta1.ValidatorModeImage,
+					SandboxTemplateRef: &faberv1beta1.ObjectRef{Name: "faber-validator"},
+					Command:            []string{"test -f " + fixtureSilencesPath},
 				},
 			},
 		}
-		run := &faberv1alpha1.RemediationRun{
+		run := &faberv1beta1.AutomationRun{
 			ObjectMeta: metav1.ObjectMeta{Name: "forgejo-run-1", Namespace: "faber"},
-			Spec: faberv1alpha1.RemediationRunSpec{
-				PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+			Spec: faberv1beta1.AutomationRunSpec{
+				AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
 				TriggerSource: "cron",
 				DedupeKey:     "observability/silences",
 				Input:         &apiextensionsv1.JSON{Raw: []byte(`{"path":"` + fixtureSilencesPath + `"}`)},
@@ -413,7 +420,7 @@ func TestTier1EndToEndGitLabAndForgejoWithoutGitHub(t *testing.T) {
 
 		k8sClient := fake.NewClientBuilder().
 			WithScheme(scheme).
-			WithStatusSubresource(&faberv1alpha1.GitOpsRepository{}, &faberv1alpha1.MaintenancePolicy{}, &faberv1alpha1.RemediationRun{}).
+			WithStatusSubresource(&faberv1beta1.Repository{}, &faberv1beta1.Playbook{}, &faberv1beta1.Automation{}, &faberv1beta1.AutomationRun{}).
 			WithObjects(
 				&corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{Name: "forgejo-pat", Namespace: "faber"},
@@ -423,35 +430,36 @@ func TestTier1EndToEndGitLabAndForgejoWithoutGitHub(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Name: "faber-litellm", Namespace: "faber"},
 					Data:       map[string][]byte{"apiKey": []byte("litellm-virtual-key")},
 				},
-				repo, pol, run,
+				llmConn, repo, pb, auto, tp, run,
 			).
 			Build()
 
-		repoRec := &controller.GitOpsRepositoryReconciler{Client: k8sClient, Scheme: scheme}
+		repoRec := &controller.RepositoryReconciler{Client: k8sClient, Scheme: scheme}
 		if _, err := repoRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: "forgejo-home-ops"}}); err != nil {
-			t.Fatalf("GitOpsRepositoryReconciler: %v", err)
+			t.Fatalf("RepositoryReconciler: %v", err)
 		}
-		var gotRepo faberv1alpha1.GitOpsRepository
+		var gotRepo faberv1beta1.Repository
 		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "forgejo-home-ops"}, &gotRepo); err != nil {
 			t.Fatalf("get repo: %v", err)
 		}
 		if !gotRepo.Status.Ready {
-			t.Fatalf("expected Forgejo GitOpsRepository Ready=true, got %+v", gotRepo.Status)
+			t.Fatalf("expected Forgejo Repository Ready=true, got %+v", gotRepo.Status)
 		}
 
 		celEval, err := trigger.NewCELEvaluator()
 		if err != nil {
 			t.Fatalf("NewCELEvaluator: %v", err)
 		}
-		rec := &controller.RemediationRunReconciler{
-			Client:                  k8sClient,
-			Scheme:                  scheme,
-			DynamicClient:           newDynamicWithSandboxReady("faber"),
-			Store:                   st,
-			Metrics:                 metrics,
-			CEL:                     celEval,
-			DiffEvaluator:           policy.NewEvaluator(metrics),
-			SandboxEndpointResolver: mockSB.EndpointResolver(),
+		rec := &controller.AutomationRunReconciler{
+			Client:                      k8sClient,
+			Scheme:                      scheme,
+			DynamicClient:               newDynamicWithSandboxReady("faber"),
+			Store:                       st,
+			Metrics:                     metrics,
+			CEL:                         celEval,
+			DiffEvaluator:               policy.NewEvaluator(metrics),
+			SandboxEndpointResolver:     mockSB.EndpointResolver(),
+			AllowPrivateToolsForTesting: true,
 			Assembler: &gitopscontext.Assembler{
 				K8sReader: k8sClient,
 				Store:     st,
@@ -461,14 +469,14 @@ func TestTier1EndToEndGitLabAndForgejoWithoutGitHub(t *testing.T) {
 			t.Fatalf("reconcile forgejo run: %v", err)
 		}
 
-		var gotRun faberv1alpha1.RemediationRun
+		var gotRun faberv1beta1.AutomationRun
 		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "forgejo-run-1"}, &gotRun); err != nil {
 			t.Fatalf("get run: %v", err)
 		}
-		if gotRun.Status.Phase != faberv1alpha1.RunPhaseSucceeded || gotRun.Status.Tier != 1 {
-			t.Fatalf("run phase=%q tier=%d err=%q", gotRun.Status.Phase, gotRun.Status.Tier, gotRun.Status.Error)
+		if gotRun.Status.Phase != faberv1beta1.RunPhaseSucceeded {
+			t.Fatalf("run phase=%q err=%q", gotRun.Status.Phase, gotRun.Status.Error)
 		}
-		if gotRun.Status.PR == nil || gotRun.Status.PR.Number != 14 || gotRun.Status.PR.State != faberv1alpha1.PullRequestStateOpen {
+		if gotRun.Status.PR == nil || gotRun.Status.PR.Number != 14 || gotRun.Status.PR.State != faberv1beta1.PullRequestStateOpen {
 			t.Fatalf("unexpected Forgejo PR status: %+v", gotRun.Status.PR)
 		}
 		mu.Lock()

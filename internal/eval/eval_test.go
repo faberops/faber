@@ -13,9 +13,8 @@ import (
 	"time"
 
 	"github.com/robfig/cron/v3"
-	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/schema"
 	"github.com/faberops/faber/internal/eval"
@@ -56,7 +55,7 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 1. ops-hygiene-expired-silence
 	expired := byName["ops-hygiene-expired-silence"]
-	if expired.Phase != faberv1alpha1.RunPhaseSucceeded || expired.Action != "open_pr" {
+	if expired.Phase != faberv1beta1.RunPhaseSucceeded || expired.Action != "open_pr" {
 		t.Fatalf("ops-hygiene-expired-silence: phase=%q action=%q", expired.Phase, expired.Action)
 	}
 	if expired.DiffAllowed == nil || !*expired.DiffAllowed || expired.DiffChanged != 1 {
@@ -65,7 +64,7 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 2. ops-hygiene-gpu-guard-denial
 	gpu := byName["ops-hygiene-gpu-guard-denial"]
-	if gpu.Phase != faberv1alpha1.RunPhaseFailed || gpu.DiffAllowed == nil || *gpu.DiffAllowed {
+	if gpu.Phase != faberv1beta1.RunPhaseFailed || gpu.DiffAllowed == nil || *gpu.DiffAllowed {
 		t.Fatalf("ops-hygiene-gpu-guard-denial: expected Failed with diff denied, got phase=%q allowed=%v", gpu.Phase, gpu.DiffAllowed)
 	}
 	if !hasViolationReason(gpu, observability.DenialReasonGPUPodProtected) {
@@ -74,7 +73,7 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 3. ops-hygiene-talos-denial
 	talos := byName["ops-hygiene-talos-denial"]
-	if talos.Phase != faberv1alpha1.RunPhaseFailed || talos.DiffAllowed == nil || *talos.DiffAllowed {
+	if talos.Phase != faberv1beta1.RunPhaseFailed || talos.DiffAllowed == nil || *talos.DiffAllowed {
 		t.Fatalf("ops-hygiene-talos-denial: expected Failed with diff denied, got phase=%q allowed=%v", talos.Phase, talos.DiffAllowed)
 	}
 	if !hasViolationReason(talos, observability.DenialReasonDeniedPath) {
@@ -83,7 +82,7 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 4. flux-failure-fixer-manifest-fix
 	fluxFix := byName["flux-failure-fixer-manifest-fix"]
-	if fluxFix.Phase != faberv1alpha1.RunPhaseSucceeded || fluxFix.Action != "open_pr" {
+	if fluxFix.Phase != faberv1beta1.RunPhaseSucceeded || fluxFix.Action != "open_pr" {
 		t.Fatalf("flux-failure-fixer-manifest-fix: phase=%q action=%q", fluxFix.Phase, fluxFix.Action)
 	}
 	if fluxFix.DiffAllowed == nil || !*fluxFix.DiffAllowed || fluxFix.DiffChanged != 1 {
@@ -92,7 +91,7 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 5. alert-triage-readonly-noop
 	triage := byName["alert-triage-readonly-noop"]
-	if triage.Phase != faberv1alpha1.RunPhaseSucceeded || triage.Action != "noop" || triage.DiffChanged != 0 {
+	if triage.Phase != faberv1beta1.RunPhaseSucceeded || triage.Action != "noop" || triage.DiffChanged != 0 {
 		t.Fatalf("alert-triage-readonly-noop: phase=%q action=%q diffChanged=%d", triage.Phase, triage.Action, triage.DiffChanged)
 	}
 	if len(triage.MatchedRoutes) != 0 {
@@ -101,7 +100,7 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 6. argocd-sync-fixer
 	argocdFix := byName["argocd-sync-fixer"]
-	if argocdFix.Phase != faberv1alpha1.RunPhaseSucceeded || argocdFix.Action != "open_pr" {
+	if argocdFix.Phase != faberv1beta1.RunPhaseSucceeded || argocdFix.Action != "open_pr" {
 		t.Fatalf("argocd-sync-fixer: phase=%q action=%q", argocdFix.Phase, argocdFix.Action)
 	}
 	if argocdFix.DiffAllowed == nil || !*argocdFix.DiffAllowed || argocdFix.DiffChanged != 1 {
@@ -110,7 +109,7 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 7. precheck-healthy-noop
 	pcHealthy := byName["precheck-healthy-noop"]
-	if pcHealthy.Phase != faberv1alpha1.RunPhaseSucceeded || pcHealthy.Steps != 0 || pcHealthy.CostUSD != 0 {
+	if pcHealthy.Phase != faberv1beta1.RunPhaseSucceeded || pcHealthy.Steps != 0 || pcHealthy.CostUSD != 0 {
 		t.Fatalf("precheck-healthy-noop: phase=%q steps=%d cost=%f", pcHealthy.Phase, pcHealthy.Steps, pcHealthy.CostUSD)
 	}
 	if !pcHealthy.PreCheckShortCircuited || pcHealthy.PreCheckPassed == nil || !*pcHealthy.PreCheckPassed {
@@ -119,25 +118,25 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 8. codemode-multi-tool
 	cmMulti := byName["codemode-multi-tool"]
-	if cmMulti.Phase != faberv1alpha1.RunPhaseSucceeded || !cmMulti.CodeModeUsed || cmMulti.CodeModeNestedCalls < 4 {
+	if cmMulti.Phase != faberv1beta1.RunPhaseSucceeded || !cmMulti.CodeModeUsed || cmMulti.CodeModeNestedCalls < 4 {
 		t.Fatalf("codemode-multi-tool: phase=%q cmUsed=%t nested=%d tools=%v", cmMulti.Phase, cmMulti.CodeModeUsed, cmMulti.CodeModeNestedCalls, cmMulti.CodeModeNestedTools)
 	}
 
 	// 9. rw-k8s-action-hitl-rollback
 	rwRollback := byName["rw-k8s-action-hitl-rollback"]
-	if rwRollback.Phase != faberv1alpha1.RunPhaseFailed || !rwRollback.HITLPaused {
+	if rwRollback.Phase != faberv1beta1.RunPhaseFailed || !rwRollback.HITLPaused {
 		t.Fatalf("rw-k8s-action-hitl-rollback: phase=%q hitlPaused=%t", rwRollback.Phase, rwRollback.HITLPaused)
 	}
-	if rwRollback.PostCheckResult == nil || rwRollback.PostCheckResult.Passed || !rwRollback.PostCheckResult.RolledBack || !rwRollback.PostCheckResult.Demoted {
-		t.Fatalf("rw-k8s-action-hitl-rollback: unexpected postCheckResult=%+v", rwRollback.PostCheckResult)
+	if rwRollback.Verification == nil || rwRollback.Verification.State == faberv1beta1.VerificationStateVerified || !rwRollback.PostCheckRolledBack || !rwRollback.PostCheckDemoted {
+		t.Fatalf("rw-k8s-action-hitl-rollback: unexpected verification=%+v rolledBack=%t demoted=%t", rwRollback.Verification, rwRollback.PostCheckRolledBack, rwRollback.PostCheckDemoted)
 	}
-	if rwRollback.PostDemotionTrustMode != faberv1alpha1.TrustModeHITL {
-		t.Fatalf("rw-k8s-action-hitl-rollback: expected post-demotion trust mode HITL, got %q", rwRollback.PostDemotionTrustMode)
+	if rwRollback.PostDemotionTrustMode != faberv1beta1.TrustLevelHITL {
+		t.Fatalf("rw-k8s-action-hitl-rollback: expected post-demotion trust level HITL, got %q", rwRollback.PostDemotionTrustMode)
 	}
 
 	// 10. active-learning-rules-pr
 	learnRep := byName["active-learning-rules-pr"]
-	if learnRep.Phase != faberv1alpha1.RunPhaseSucceeded || learnRep.Steps != 0 || learnRep.CostUSD != 0 {
+	if learnRep.Phase != faberv1beta1.RunPhaseSucceeded || learnRep.Steps != 0 || learnRep.CostUSD != 0 {
 		t.Fatalf("active-learning-rules-pr: phase=%q steps=%d cost=%f", learnRep.Phase, learnRep.Steps, learnRep.CostUSD)
 	}
 	if learnRep.Learning == nil || !learnRep.Learning.PROpened || learnRep.Learning.Branch != "agent/learning/rules-update" || learnRep.Learning.AddedRules != 2 || learnRep.Learning.ConsumedSignals != 4 || learnRep.Learning.RemainingUnconsumed != 0 || !learnRep.Learning.CooldownBlocked || learnRep.Learning.SyncPRCalls != 1 {
@@ -146,7 +145,7 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 11. cross-service-correlation-burst
 	corrRep := byName["cross-service-correlation-burst"]
-	if corrRep.Phase != faberv1alpha1.RunPhaseSucceeded || corrRep.Steps != 1 {
+	if corrRep.Phase != faberv1beta1.RunPhaseSucceeded || corrRep.Steps != 1 {
 		t.Fatalf("cross-service-correlation-burst: phase=%q steps=%d", corrRep.Phase, corrRep.Steps)
 	}
 	if corrRep.Correlation == nil || corrRep.Correlation.EmittedIncidents != 1 || corrRep.Correlation.AbsorbedCount != 11 || len(corrRep.Correlation.AffectedWorkloads) != 12 || !corrRep.Correlation.ContextInPrompt {
@@ -155,7 +154,7 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 12. ownership-acl-multi-approval
 	aclRep := byName["ownership-acl-multi-approval"]
-	if aclRep.Phase != faberv1alpha1.RunPhaseSucceeded || aclRep.Steps != 0 || aclRep.CostUSD != 0 {
+	if aclRep.Phase != faberv1beta1.RunPhaseSucceeded || aclRep.Steps != 0 || aclRep.CostUSD != 0 {
 		t.Fatalf("ownership-acl-multi-approval: phase=%q steps=%d cost=%f", aclRep.Phase, aclRep.Steps, aclRep.CostUSD)
 	}
 	if aclRep.OwnershipACL == nil || !aclRep.OwnershipACL.WhoAmITrustedProxy || aclRep.OwnershipACL.FinalDecision != "approved" || aclRep.OwnershipACL.FinalApprovalCount != 2 || aclRep.OwnershipACL.AuthzDeniedAuditCount < 3 || aclRep.OwnershipACL.AuthzDeniedMetricCount < 3 {
@@ -164,7 +163,7 @@ func TestGoldenFixturesOffline(t *testing.T) {
 
 	// 13. multicluster-and-fleet-sync
 	mcfRep := byName["multicluster-and-fleet-sync"]
-	if mcfRep.Phase != faberv1alpha1.RunPhaseSucceeded || mcfRep.Steps != 0 || mcfRep.CostUSD != 0 {
+	if mcfRep.Phase != faberv1beta1.RunPhaseSucceeded || mcfRep.Steps != 0 || mcfRep.CostUSD != 0 {
 		t.Fatalf("multicluster-and-fleet-sync: phase=%q steps=%d cost=%f", mcfRep.Phase, mcfRep.Steps, mcfRep.CostUSD)
 	}
 	if mcfRep.MultiClusterFleet == nil || !mcfRep.MultiClusterFleet.ClustersEndpointNoSecretLeak || !mcfRep.MultiClusterFleet.FleetCommandAcked || mcfRep.MultiClusterFleet.SpokeCheckpointDecision != "approved" || mcfRep.MultiClusterFleet.SpokeCRApprovalActor != "alice@example.com" {
@@ -200,16 +199,19 @@ func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
 		},
 	}
 
-	defaultModelProfile, err := eval.LoadModelProfile(filepath.Join("..", "..", "config", "samples", "default-model-profile.yaml"))
+	defaultLLMConn, err := eval.LoadConnector(filepath.Join("..", "..", "config", "samples", "connector-llm.yaml"))
 	if err != nil {
-		t.Fatalf("LoadModelProfile: %v", err)
+		t.Fatalf("LoadConnector default-llm: %v", err)
 	}
-	obsToolProfile, err := eval.LoadToolProfile(filepath.Join("..", "..", "config", "samples", "observability-tool-profile.yaml"))
-	if err != nil {
-		t.Fatalf("LoadToolProfile: %v", err)
+	if !allowedModels[defaultLLMConn.Spec.Config["model"]] {
+		t.Fatalf("default-llm model %q not in allowed set", defaultLLMConn.Spec.Config["model"])
+	}
+	if fb := defaultLLMConn.Spec.Config["fallbackModel"]; fb != "" && !allowedModels[fb] {
+		t.Fatalf("default-llm fallbackModel %q not in allowed set", fb)
 	}
 
-	policiesByName := make(map[string]*faberv1alpha1.MaintenancePolicy, len(pairs))
+	playbooksByName := make(map[string]*faberv1beta1.Playbook, len(pairs))
+	automationsByName := make(map[string]*faberv1beta1.Automation, len(pairs))
 	for _, pair := range pairs {
 		deployBytes, err := os.ReadFile(pair[0])
 		if err != nil {
@@ -220,60 +222,43 @@ func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
 			t.Fatalf("read %s: %v", pair[1], err)
 		}
 		if !bytes.Equal(deployBytes, sampleBytes) {
-			t.Fatalf("policy mismatch between %s and %s", pair[0], pair[1])
+			t.Fatalf("manifest mismatch between %s and %s", pair[0], pair[1])
 		}
 		if strings.Contains(string(deployBytes), "faber.home-operations.com") {
 			t.Fatalf("%s references forbidden domain faber.home-operations.com", pair[0])
 		}
 
-		var pol faberv1alpha1.MaintenancePolicy
-		if err := sigsyaml.UnmarshalStrict(deployBytes, &pol); err != nil {
-			t.Fatalf("UnmarshalStrict %s: %v", pair[0], err)
-		}
-		if !pol.Spec.Suspended {
-			t.Fatalf("%s must default to suspended: true", pair[0])
-		}
-		if pol.Spec.Tools.Sandbox != nil && pol.Spec.Tools.Sandbox.Enabled {
-			t.Fatalf("%s must keep sandbox disabled (Tier 0 read-only)", pair[0])
-		}
-		resolvedModel, err := faberv1alpha1.ResolveModel(&pol, defaultModelProfile)
+		pb, auto, err := eval.LoadPlaybookAndAutomation(pair[0])
 		if err != nil {
-			t.Fatalf("%s ResolveModel: %v", pair[0], err)
+			t.Fatalf("LoadPlaybookAndAutomation %s: %v", pair[0], err)
 		}
-		if !allowedModels[resolvedModel.Primary] {
-			t.Fatalf("%s primary model %q not in allowed set", pair[0], resolvedModel.Primary)
+		if pb == nil || auto == nil {
+			t.Fatalf("%s must contain both Playbook and Automation", pair[0])
 		}
-		if resolvedModel.Fallback != "" && !allowedModels[resolvedModel.Fallback] {
-			t.Fatalf("%s fallback model %q not in allowed set", pair[0], resolvedModel.Fallback)
+		if !auto.Spec.Suspended {
+			t.Fatalf("%s Automation must default to suspended: true", pair[0])
 		}
-		if resolvedModel.Verifier != "" {
-			t.Fatalf("%s expected verifier disabled on Tier 0 policy, got %q", pair[0], resolvedModel.Verifier)
+		if pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil {
+			t.Fatalf("%s must omit validator requirement (Tier 0 read-only)", pair[0])
 		}
-		resolvedLimits := faberv1alpha1.ResolveLimits(&pol, defaultModelProfile)
-		if resolvedLimits.MaxSteps != 15 || resolvedLimits.MaxCostUSD != "0.08" {
-			t.Fatalf("%s limits = (steps=%d, cost=%q), want (15, \"0.08\")", pair[0], resolvedLimits.MaxSteps, resolvedLimits.MaxCostUSD)
+		if pb.Spec.Limits == nil || pb.Spec.Limits.MaxSteps != 15 || pb.Spec.Limits.MaxCostUSD != "0.08" {
+			t.Fatalf("%s limits = %+v, want (steps=15, cost=\"0.08\")", pair[0], pb.Spec.Limits)
 		}
-		var tps []*faberv1alpha1.ToolProfile
-		for _, ref := range pol.Spec.Tools.ProfileRefs {
-			if ref.Name == obsToolProfile.Name {
-				tps = append(tps, obsToolProfile)
-			}
-		}
-		resolvedTools, err := faberv1alpha1.ResolveTools(tps, pol.Spec.Tools)
-		if err != nil {
-			t.Fatalf("%s ResolveTools: %v", pair[0], err)
-		}
-		for _, kScope := range resolvedTools.Kubernetes {
-			for _, res := range kScope.Resources {
-				if strings.EqualFold(res, "secrets") || strings.EqualFold(res, "secret") {
-					t.Fatalf("%s must never grant Kubernetes secrets access", pair[0])
+		if pb.Spec.Requires != nil {
+			for _, kScope := range pb.Spec.Requires.K8sReadScopes {
+				for _, res := range kScope.Resources {
+					if strings.EqualFold(res, "secrets") || strings.EqualFold(res, "secret") {
+						t.Fatalf("%s must never grant Kubernetes secrets access", pair[0])
+					}
 				}
 			}
 		}
-		if err := celEval.ValidateDedupeKey(pol.Spec.Policy.DedupeKey); err != nil {
-			t.Fatalf("%s invalid dedupeKey CEL: %v", pair[0], err)
+		if auto.Spec.Overrides != nil && auto.Spec.Overrides.DedupeKey != "" {
+			if err := celEval.ValidateDedupeKey(auto.Spec.Overrides.DedupeKey); err != nil {
+				t.Fatalf("%s invalid dedupeKey CEL: %v", pair[0], err)
+			}
 		}
-		for i, trig := range pol.Spec.Triggers {
+		for i, trig := range pb.Spec.Triggers {
 			if trig.Webhook != nil {
 				if err := celEval.ValidateMatch(trig.Webhook.Match); err != nil {
 					t.Fatalf("%s webhook[%d] match invalid: %v", pair[0], i, err)
@@ -293,20 +278,18 @@ func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
 				}
 			}
 		}
-		for i, route := range pol.Spec.Routes {
+		for i, route := range pb.Spec.Routes {
 			if err := celEval.ValidateRouteWhen(route.When); err != nil {
 				t.Fatalf("%s route[%d] when invalid: %v", pair[0], i, err)
 			}
-			if len(route.Labels) > 0 {
-				t.Fatalf("%s route[%d] must not set unregistered labels: %v", pair[0], i, route.Labels)
-			}
 		}
-		policiesByName[pol.Name] = &pol
+		playbooksByName[pb.Name] = pb
+		automationsByName[auto.Name] = auto
 	}
 
 	// Verify alert-triage webhook CEL evaluation, outputSchema and Notify route.
-	alertPol := policiesByName["alert-triage"]
-	alertTrig := alertPol.Spec.Triggers[0].Webhook
+	alertPB := playbooksByName["alert-triage"]
+	alertTrig := alertPB.Spec.Triggers[0].Webhook
 	if alertTrig == nil || alertTrig.Path != "/alert-triage" {
 		t.Fatalf("alert-triage webhook trigger path = %+v, want /alert-triage", alertTrig)
 	}
@@ -333,17 +316,18 @@ func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
 		t.Fatalf("alert-triage input CEL failed: %v (%s)", err, string(transformed))
 	}
 	notifyOut := []byte(`{"severity":"critical","rootCause":"OOMKilled","affectedWorkloads":["default/app"],"recommendedAction":"Increase memory limit","summary":"App OOMKilled","action":"notify"}`)
-	if err := schema.ValidateOutput(alertPol.Spec.OutputSchema.Raw, notifyOut); err != nil {
+	if err := schema.ValidateOutput(alertPB.Spec.OutputSchema.Raw, notifyOut); err != nil {
 		t.Fatalf("alert-triage valid output rejected: %v", err)
 	}
-	routes, err := controller.EvaluateMatchingRoutes(celEval, alertPol, notifyOut)
-	if err != nil || len(routes) != 1 || routes[0].Action != faberv1alpha1.RouteActionNotify {
-		t.Fatalf("alert-triage notify routes = (%+v, %v), want 1 Notify route", routes, err)
+	routes, err := controller.EvaluateMatchingRoutes(celEval, alertPB, notifyOut)
+	if err != nil || len(routes) != 1 || routes[0].Action.Kind != faberv1beta1.ActionKindNotify {
+		t.Fatalf("alert-triage notify routes = (%+v, %v), want 1 notify route", routes, err)
 	}
 
 	// Verify cert-and-secret-watch end-to-end execution through eval.RunCase with
 	// mock ExternalSecret (Ready=False) and expiring Certificate (<14d).
-	certPol := policiesByName["cert-and-secret-watch"]
+	certPB := playbooksByName["cert-and-secret-watch"]
+	certAuto := automationsByName["cert-and-secret-watch"]
 	repo, err := eval.LoadRepository(filepath.Join("..", "..", "config", "samples", "home-ops-repository.yaml"))
 	if err != nil {
 		t.Fatalf("LoadRepository: %v", err)
@@ -420,28 +404,23 @@ func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
 	}
 
 	certReport, err := eval.RunCase(context.Background(), certCase, eval.RunOptions{
-		Policy:        certPol,
-		Repository:    repo,
-		ModelProfiles: []*faberv1alpha1.ModelProfile{defaultModelProfile},
-		ToolProfiles:  []*faberv1alpha1.ToolProfile{obsToolProfile},
+		Playbook:   certPB,
+		Automation: certAuto,
+		Repository: repo,
+		Connectors: []*faberv1beta1.Connector{defaultLLMConn},
 	})
 	if err != nil {
 		t.Fatalf("RunCase cert-and-secret-watch: %v", err)
 	}
 	if !certReport.Passed {
-		t.Fatalf("cert-and-secret-watch case failed: error=%q assertions=%+v", certReport.Error, certReport.Assertions)
+		t.Fatalf("cert-and-secret-watch case failed: err=%q assertions=%+v", certReport.Error, certReport.Assertions)
 	}
 }
 
 func TestEvalLiveEndpointAndReportFormatting(t *testing.T) {
 	t.Parallel()
 
-	// Local OpenAI-compatible mock server exercising --live-endpoint without external network access.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer test-live-key" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
 		var reqBody struct {
 			Model string `json:"model"`
 		}
@@ -485,13 +464,9 @@ func TestEvalLiveEndpointAndReportFormatting(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	alertPol, err := eval.LoadPolicy(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
+	alertPB, alertAuto, err := eval.LoadPlaybookAndAutomation(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
 	if err != nil {
-		t.Fatalf("LoadPolicy: %v", err)
-	}
-	obsProfile, err := eval.LoadToolProfile(filepath.Join("..", "..", "config", "samples", "observability-tool-profile.yaml"))
-	if err != nil {
-		t.Fatalf("LoadToolProfile: %v", err)
+		t.Fatalf("LoadPlaybookAndAutomation: %v", err)
 	}
 
 	c := eval.Case{
@@ -506,8 +481,8 @@ func TestEvalLiveEndpointAndReportFormatting(t *testing.T) {
 	}
 
 	suiteRep, err := eval.RunSuite(context.Background(), []eval.Case{c}, eval.RunOptions{
-		Policy:       alertPol,
-		ToolProfiles: []*faberv1alpha1.ToolProfile{obsProfile},
+		Playbook:     alertPB,
+		Automation:   alertAuto,
 		LiveEndpoint: srv.URL,
 		Protocol:     llm.ProtocolOpenAI,
 		Model:        "minimax/MiniMax-M3.1-Flash",
@@ -550,17 +525,15 @@ func TestEvalLiveEndpointAndReportFormatting(t *testing.T) {
 func TestEvalEnforcesGovernorAndSecretDenial(t *testing.T) {
 	t.Parallel()
 
-	alertPol, err := eval.LoadPolicy(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
+	alertPB, alertAuto, err := eval.LoadPlaybookAndAutomation(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
 	if err != nil {
-		t.Fatalf("LoadPolicy: %v", err)
+		t.Fatalf("LoadPlaybookAndAutomation: %v", err)
 	}
-	obsProfile, err := eval.LoadToolProfile(filepath.Join("..", "..", "config", "samples", "observability-tool-profile.yaml"))
-	if err != nil {
-		t.Fatalf("LoadToolProfile: %v", err)
+	alertPB.Spec.Limits.MaxSteps = 1
+	if alertAuto.Spec.Overrides != nil && alertAuto.Spec.Overrides.Limits != nil {
+		alertAuto.Spec.Overrides.Limits.MaxSteps = 1
 	}
-	alertPol.Spec.Limits.MaxSteps = 1
 
-	// Case 1: Governor maxSteps=1 blocks a 2-step scripted run.
 	overSteps := eval.Case{
 		Name: "governor-max-steps",
 		ScriptedTurns: []eval.ScriptedLLMTurn{
@@ -581,8 +554,8 @@ func TestEvalEnforcesGovernorAndSecretDenial(t *testing.T) {
 	}
 
 	rep, err := eval.RunCase(context.Background(), overSteps, eval.RunOptions{
-		Policy:       alertPol,
-		ToolProfiles: []*faberv1alpha1.ToolProfile{obsProfile},
+		Playbook:   alertPB,
+		Automation: alertAuto,
 	})
 	if err != nil {
 		t.Fatalf("RunCase: %v", err)
@@ -632,7 +605,7 @@ func TestV140EvalPreCheckShortCircuitNeverCallsLLMAndHITLPause(t *testing.T) {
 		t.Fatalf("unexpected preCheck short-circuit report: %+v", pcRep)
 	}
 
-	// 2. RW K8sAction without approveAfterWait pauses in WaitingApproval without executing postCheck.
+	// 2. RW k8s_action without approveAfterWait pauses in WaitingApproval without executing postCheck.
 	rwCases, err := eval.LoadFixtures(filepath.Join("..", "..", "test", "eval", "fixtures", "rw-k8s-action-hitl-rollback.yaml"))
 	if err != nil {
 		t.Fatalf("LoadFixtures rw-k8s: %v", err)
@@ -648,8 +621,8 @@ func TestV140EvalPreCheckShortCircuitNeverCallsLLMAndHITLPause(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunCase paused HITL: %v", err)
 	}
-	if !pausedRep.Passed || pausedRep.Phase != faberv1alpha1.RunPhaseWaitingApproval || pausedRep.PostCheckResult != nil {
-		t.Fatalf("expected paused HITL run with nil PostCheckResult, got %+v", pausedRep)
+	if !pausedRep.Passed || pausedRep.Phase != faberv1beta1.RunPhaseWaitingApproval || pausedRep.Verification != nil {
+		t.Fatalf("expected paused HITL run with nil Verification, got %+v", pausedRep)
 	}
 }
 
@@ -754,7 +727,7 @@ func TestV160EvalOwnershipACLAndMultiClusterFleetInvariants(t *testing.T) {
 
 	// 1. Ownership ACL + multi-approval fixture must run at $0.00 without invoking any LLM,
 	//    reject spoofed JSON actors, emit authz.denied audit/metrics, enforce 409 on duplicate
-	//    vote, and sync 2-of-2 quorum onto the RemediationRun CR.
+	//    vote, and sync 2-of-2 quorum onto the AutomationRun CR.
 	aclCases, err := eval.LoadFixtures(filepath.Join("..", "..", "test", "eval", "fixtures", "ownership-acl-multi-approval.yaml"))
 	if err != nil {
 		t.Fatalf("LoadFixtures ownership-acl: %v", err)

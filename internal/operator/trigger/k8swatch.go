@@ -381,6 +381,7 @@ func (m *K8sWatchManager) SyncAutomation(ctx context.Context, auto *faberv1beta1
 
 	if existing, ok := m.automations[key]; ok && existing.fingerprint == fp {
 		if m.runCtx != nil && !existing.running {
+			//nolint:contextcheck // informers outlive reconcile ctx and are bound to manager runCtx
 			m.startAutomationWatchesLocked(m.runCtx, key, existing)
 		}
 		return nil
@@ -395,6 +396,7 @@ func (m *K8sWatchManager) SyncAutomation(ctx context.Context, auto *faberv1beta1
 	}
 	m.automations[key] = pw
 	if m.runCtx != nil {
+		//nolint:contextcheck // informers outlive reconcile ctx and are bound to manager runCtx
 		m.startAutomationWatchesLocked(m.runCtx, key, pw)
 	}
 	return nil

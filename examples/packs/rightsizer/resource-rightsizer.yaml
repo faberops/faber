@@ -1,26 +1,14 @@
 # Resource rightsizer pack: inspects 7-day Prometheus p95 container memory
 # working set and CPU usage, then proposes human-approved rightsizing PRs while
 # respecting protected GPU-pod guardrails.
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: resource-rightsizer
   namespace: faber
 spec:
-  suspended: true
-  repositoryRef:
-    name: cluster-gitops
-  model:
-    endpointRef:
-      baseUrl: http://litellm.ai.svc.cluster.local:4000/v1
-      protocol: openai
-      apiKeySecretRef:
-        name: faber-litellm
-        key: apiKey
-    primary: opencode-go/deepseek-v4.1-flash
-    verifier: minimax/MiniMax-M3.1-Flash
-    reasoningEffort: medium
-    maxOutputTokens: 4096
+  version: 2.0.0
+  description: Rightsize workload CPU and memory requests from 7-day Prometheus p95 telemetry under HITL approval.
   triggers:
     - name: weekly-resource-rightsizing
       cron:
@@ -33,34 +21,22 @@ spec:
         cloudEvent: true
         match: 'event.type == "gitops.rightsizer.requested"'
         input: '{"namespace": has(event.data.namespace) ? event.data.namespace : "", "workload": has(event.data.workload) ? event.data.workload : ""}'
-  policy:
-    dedupeKey: 'has(input.namespace) && input.namespace != "" && has(input.workload) && input.workload != "" ? (input.namespace + "/" + input.workload) : "weekly-resource-rightsizer"'
-    settleWindow: 30s
-    cooldown: 24h
-    maxConcurrent: 1
-    maxRunsPerKey: 1
-    maxQueuedRuns: 5
-    approvalTimeout: 24h
   limits:
     maxSteps: 30
     maxCostUsd: "0.20"
     timeout: 6m
     toolOutputBytes: 16384
-  systemPrompt: |
+  prompt: |
     Rightsize over-provisioned or under-provisioned Kubernetes workloads using Prometheus 7-day p95 telemetry:
     1. Query prometheus-mcp for 7-day p95 container_memory_working_set_bytes (quantile_over_time(0.95, container_memory_working_set_bytes{container!=""}[7d])) and 7-day p95 CPU usage (quantile_over_time(0.95, rate(container_cpu_usage_seconds_total{container!=""}[5m])[7d:5m])).
     2. Compare observed p95 working set against current requests and limits on Deployments and StatefulSets via read-only Kubernetes tools. Propose changes only when requests differ from p95 + 30% headroom by more than 25%.
     3. GPU-pod guardrails: NEVER reduce memory requests or limits on GPU or iGPU workloads (for example bge-embedding, bge-reranker, llmkube, plex, or any workload requesting nvidia.com/gpu, amd.com/gpu, or gpu.intel.com resources) because GTT/VRAM allocations are invisible to cgroup working-set metrics.
     4. Check git log -n 10 -- <path> inside the sandbox before editing and preserve inline # Note: comments.
     5. Keep changes bounded to at most 3 manifests per run, validate offline and call submit_result with action open_pr (human approval is required before PR creation) or action noop if no safe adjustment is needed.
-  tools:
-    mcp:
-      - name: prometheus
-        url: http://prometheus-mcp.ai.svc.cluster.local:8080/mcp
-        allowTools:
-          - execute_query
-          - execute_range_query
-    kubernetes:
+  requires:
+    connectors:
+      - mcp
+    k8sReadScopes:
       - apiGroups:
           - ""
         resources:
@@ -76,21 +52,9 @@ spec:
         verbs:
           - get
           - list
-    sandbox:
-      enabled: true
-      templateRef:
-        name: faber-validator
-        namespace: faber
-      timeout: 4m
-      validationProfiles:
+    validator:
+      profiles:
         - kubeconform
-  diffPolicy:
-    allowPaths:
-      - "apps/**"
-      - "kubernetes/apps/**"
-    maxChangedFiles: 3
-    maxChangedLines: 120
-    requireValidation: true
   outputSchema:
     type: object
     required:
@@ -115,9 +79,35 @@ spec:
         type: string
       suggestedRule:
         type: string
+  actions:
+    - name: open-rightsizer-pr
+      kind: open_pr
+      ceiling: HITL
+      blastRadius:
+        maxFiles: 3
+        maxLines: 120
   routes:
     - name: open-rightsizer-pr
       when: 'output.action == "open_pr"'
-      action: OpenPR
-      draft: true
-      requireApproval: true
+      action: open-rightsizer-pr
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: resource-rightsizer
+  namespace: faber
+spec:
+  suspended: true
+  playbookRef:
+    name: resource-rightsizer
+  repositoryRefs:
+    - name: cluster-gitops
+  connectorRefs:
+    - name: prometheus-mcp
+  trust: HITL
+  overrides:
+    dedupeKey: 'has(input.namespace) && input.namespace != "" && has(input.workload) && input.workload != "" ? (input.namespace + "/" + input.workload) : "weekly-resource-rightsizer"'
+    model: opencode-go/deepseek-v4.1-flash
+    verifierModel: minimax/MiniMax-M3.1-Flash
+    reasoningEffort: medium
+    maxOutputTokens: 4096

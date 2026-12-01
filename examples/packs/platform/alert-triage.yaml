@@ -1,26 +1,11 @@
-# Platform read-only Tier 0 Alertmanager triage pack: investigates firing
-# alerts with read-only K8s, Prometheus and VictoriaLogs tools and emits a
-# structured Notify route without touching Git manifests or Kubernetes Secrets.
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: alert-triage
   namespace: faber
 spec:
-  suspended: true
-  repositoryRef:
-    name: cluster-gitops
-  model:
-    endpointRef:
-      baseUrl: http://litellm.ai.svc.cluster.local:4000/v1
-      protocol: openai
-      apiKeySecretRef:
-        name: faber-litellm
-        key: apiKey
-    primary: opencode-go/deepseek-v4.1-flash
-    fallback: minimax/MiniMax-M3.1-Flash
-    reasoningEffort: medium
-    maxOutputTokens: 4096
+  version: 2.0.0
+  description: Read-only Tier 0 triage for firing Alertmanager alerts.
   triggers:
     - name: alertmanager-firing
       webhook:
@@ -28,35 +13,21 @@ spec:
         cloudEvent: false
         match: 'has(event.status) && event.status == "firing"'
         input: '{"status": event.status, "groupKey": has(event.groupKey) ? event.groupKey : "", "commonLabels": has(event.commonLabels) ? event.commonLabels : {}, "commonAnnotations": has(event.commonAnnotations) ? event.commonAnnotations : {}, "alerts": has(event.alerts) ? event.alerts : []}'
-  policy:
-    dedupeKey: 'has(input.groupKey) && input.groupKey != "" ? input.groupKey : (has(input.commonLabels) && has(input.commonLabels.alertname) ? input.commonLabels.alertname : "alert-triage")'
-    settleWindow: 30s
-    cooldown: 1h
-    maxConcurrent: 2
-    maxRunsPerKey: 2
-    maxQueuedRuns: 10
   limits:
     maxSteps: 15
     maxCostUsd: "0.08"
     timeout: 3m
-    toolOutputBytes: 16384
-  systemPrompt: |
-    Perform read-only Tier 0 triage for a firing Alertmanager webhook alert:
+  prompt: |
+    Perform read-only Tier 0 triage for a firing Alertmanager webhook alert in janpuc/home-ops:
     1. Inspect the firing alert labels, annotations and affected namespace or workload from the structured input.
     2. Gather concrete evidence using read-only Kubernetes tools (pods, pod logs, events), prometheus-mcp and victoria-logs-mcp.
-    3. Never propose or attempt repository edits or secret reads. This policy is strictly read-only.
-    4. Determine whether the alert indicates an actionable incident (action notify) or a transient condition that needs no paging (action noop).
+    3. Never propose or attempt repository edits or secret reads. This playbook is strictly read-only.
+    4. Determine whether the alert indicates an actionable incident (action notify) or a transient or self-resolved condition that needs no paging (action noop).
     5. Call submit_result with severity, rootCause, affectedWorkloads, recommendedAction, summary and action.
-  tools:
-    mcp:
-      - name: prometheus
-        url: http://prometheus-mcp.ai.svc.cluster.local:8080/mcp
-        allowTools:
-          - execute_query
-          - execute_range_query
-      - name: victoria-logs
-        url: http://victoria-logs-mcp.ai.svc.cluster.local:8081/mcp
-    kubernetes:
+  requires:
+    connectors:
+      - mcp
+    k8sReadScopes:
       - apiGroups:
           - ""
         resources:
@@ -66,8 +37,6 @@ spec:
         verbs:
           - get
           - list
-    sandbox:
-      enabled: false
   outputSchema:
     type: object
     additionalProperties: false
@@ -100,7 +69,33 @@ spec:
         enum:
           - notify
           - noop
+  actions:
+    - name: notify-ops
+      kind: notify
+      ceiling: Auto
   routes:
     - name: notify-alert-triage
       when: 'output.action == "notify"'
-      action: Notify
+      action: notify-ops
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: alert-triage
+  namespace: faber
+spec:
+  suspended: true
+  playbookRef:
+    name: alert-triage
+  repositoryRefs:
+    - name: home-ops
+  connectorRefs:
+    - name: prometheus-mcp
+    - name: victoria-logs-mcp
+  trust: Observe
+  overrides:
+    dedupeKey: 'has(input.groupKey) && input.groupKey != "" ? input.groupKey : (has(input.commonLabels) && has(input.commonLabels.alertname) ? input.commonLabels.alertname : "alert-triage")'
+    limits:
+      maxSteps: 15
+      maxCostUsd: "0.08"
+      timeout: 3m

@@ -310,6 +310,12 @@ func setMappingScalar(parent *yaml.Node, key, value string) {
 	)
 }
 
+// BuildRBACDelta deduplicates required read and write RBAC rules and renders
+// a ready-to-paste Helm values RBAC snippet.
+func BuildRBACDelta(req PackRequiredRBAC) RBACDelta {
+	return buildRBACDelta(req)
+}
+
 func buildRBACDelta(req PackRequiredRBAC) RBACDelta {
 	read := dedupeRBACRules(req.Read)
 	write := dedupeRBACRules(req.Write)

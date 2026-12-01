@@ -2,27 +2,15 @@
 # Degraded, SyncFailed (Failed/Error) and ComparisonError states while excluding
 # transient Progressing health and Running sync operations.
 # Enable rbac.argocdReadOnly=true in the Helm chart or apply rbac-argocd-readonly.yaml
-# before unsuspending this policy.
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+# before unsuspending this automation.
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: argocd-sync-fixer
   namespace: faber
 spec:
-  suspended: true
-  repositoryRef:
-    name: cluster-gitops
-  model:
-    endpointRef:
-      baseUrl: http://litellm.ai.svc.cluster.local:4000/v1
-      protocol: openai
-      apiKeySecretRef:
-        name: faber-litellm
-        key: apiKey
-    primary: opencode-go/deepseek-v4.1-flash
-    verifier: minimax/MiniMax-M3.1-Flash
-    reasoningEffort: medium
-    maxOutputTokens: 4096
+  version: 2.0.0
+  description: Diagnose and fix Argo CD Application Degraded, SyncFailed, or ComparisonError failures.
   triggers:
     - name: argocd-application-unhealthy
       kubernetes:
@@ -30,27 +18,20 @@ spec:
         kind: Application
         match: 'event.type in ["Added", "Modified"] && has(event.object.status) && !(has(event.object.status.operationState) && has(event.object.status.operationState.phase) && event.object.status.operationState.phase == "Running") && !(has(event.object.status.health) && has(event.object.status.health.status) && event.object.status.health.status == "Progressing") && ((has(event.object.status.health) && has(event.object.status.health.status) && event.object.status.health.status == "Degraded") || (has(event.object.status.operationState) && has(event.object.status.operationState.phase) && event.object.status.operationState.phase in ["Failed", "Error"]) || (has(event.object.status.conditions) && event.object.status.conditions.exists(c, has(c.type) && c.type in ["ComparisonError", "InvalidSpecError", "SyncError"])))'
         input: '{"kind": "Application", "namespace": event.object.metadata.namespace, "name": event.object.metadata.name, "project": has(event.object.spec) && has(event.object.spec.project) ? event.object.spec.project : "default", "path": has(event.object.spec) && has(event.object.spec.source) && has(event.object.spec.source.path) ? event.object.spec.source.path : "", "healthStatus": has(event.object.status.health) && has(event.object.status.health.status) ? event.object.status.health.status : "", "syncStatus": has(event.object.status.sync) && has(event.object.status.sync.status) ? event.object.status.sync.status : "", "operationPhase": has(event.object.status.operationState) && has(event.object.status.operationState.phase) ? event.object.status.operationState.phase : "", "operationMessage": has(event.object.status.operationState) && has(event.object.status.operationState.message) ? event.object.status.operationState.message : "", "conditions": has(event.object.status.conditions) ? event.object.status.conditions : []}'
-  policy:
-    dedupeKey: 'input.kind + "/" + input.namespace + "/" + input.name'
-    settleWindow: 2m
-    cooldown: 2h
-    maxConcurrent: 1
-    maxRunsPerKey: 2
-    maxQueuedRuns: 5
   limits:
     maxSteps: 30
     maxCostUsd: "0.20"
     timeout: 6m
     toolOutputBytes: 16384
-  systemPrompt: |
+  prompt: |
     Diagnose and fix Argo CD Application Degraded, SyncFailed or ComparisonError failures:
     1. Inspect the failing Argo CD Application status, operationState message, sync conditions, Kubernetes events and pod logs using read-only Kubernetes tools.
     2. Identify whether the failure is a transient upstream or cluster issue (if so, call submit_result with action noop or notify without editing files) or a concrete manifest error in the Application source path.
     3. Before editing any manifest inside the sandbox, check git log -n 10 -- <path> and preserve inline # Note: comments.
     4. Never touch talos/, .github/workflows/ or flux/, and never reduce memory requests or limits on protected GPU workloads.
     5. Apply the minimal manifest fix inside the sandbox, validate offline with kubeconform and kustomize build, and call submit_result with structured evidence.
-  tools:
-    kubernetes:
+  requires:
+    k8sReadScopes:
       - apiGroups:
           - ""
         resources:
@@ -68,22 +49,10 @@ spec:
         verbs:
           - get
           - list
-    sandbox:
-      enabled: true
-      templateRef:
-        name: faber-validator
-        namespace: faber
-      timeout: 4m
-      validationProfiles:
+    validator:
+      profiles:
         - kubeconform
         - kustomize-build
-  diffPolicy:
-    allowPaths:
-      - "apps/**"
-      - "kubernetes/apps/**"
-    maxChangedFiles: 5
-    maxChangedLines: 150
-    requireValidation: true
   outputSchema:
     type: object
     required:
@@ -108,7 +77,33 @@ spec:
         type: string
       suggestedRule:
         type: string
+  actions:
+    - name: open-argocd-fix-pr
+      kind: open_pr
+      ceiling: HITL
+      blastRadius:
+        maxFiles: 5
+        maxLines: 150
   routes:
     - name: open-argocd-fix-pr
       when: 'output.action == "open_pr"'
-      action: OpenPR
+      action: open-argocd-fix-pr
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: argocd-sync-fixer
+  namespace: faber
+spec:
+  suspended: true
+  playbookRef:
+    name: argocd-sync-fixer
+  repositoryRefs:
+    - name: cluster-gitops
+  trust: HITL
+  overrides:
+    dedupeKey: 'input.kind + "/" + input.namespace + "/" + input.name'
+    model: opencode-go/deepseek-v4.1-flash
+    verifierModel: minimax/MiniMax-M3.1-Flash
+    reasoningEffort: medium
+    maxOutputTokens: 4096

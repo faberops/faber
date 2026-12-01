@@ -21,7 +21,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/runner"
 	"github.com/faberops/faber/internal/engine/sandbox"
@@ -121,8 +121,8 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 	if err := corev1.AddToScheme(sc); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(sc); err != nil {
-		t.Fatalf("add faber v1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(sc); err != nil {
+		t.Fatalf("add faber v1beta1: %v", err)
 	}
 
 	archive := makeFixtureRepoTarGz(t)
@@ -152,59 +152,85 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "faber-github", Namespace: "faber"},
 		Data:       map[string][]byte{"privateKey": generateTestGitHubAppPEM(t)},
 	}
-	repo := &faberv1alpha1.GitOpsRepository{
-		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "janpuc",
-				Repo:                "home-ops",
-				DefaultBranch:       "main",
-				BranchPrefix:        "agent/",
-				AppID:               12345,
-				InstallationID:      67890,
-				APIBaseURL:          ghSrv.URL,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-github", Key: "privateKey"},
+	llmConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "default-llm", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:         faberv1beta1.ConnectorTypeLLM,
+			URL:          "http://litellm.local/v1",
+			Default:      true,
+			Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityRead},
+			SecretRef:    &faberv1beta1.SecretKeyRef{Name: llmSecret.Name, Key: "apiKey"},
+			Config: map[string]string{
+				"protocol": "openai",
+				"model":    "opencode-go/deepseek-v4.1-flash",
 			},
 		},
 	}
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "flux-hitl-fixer", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: repo.Name},
-			Model: faberv1alpha1.ModelConfig{
-				Primary: "opencode-go/deepseek-v4.1-flash",
-				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
-					BaseURL:         "http://litellm.local/v1",
-					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: llmSecret.Name, Key: "apiKey"},
+	repo := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+		Spec: faberv1beta1.RepositorySpec{
+			Kind: faberv1beta1.RepositoryKindGitOps,
+			URL:  "https://github.com/janpuc/home-ops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				BaseURL:       ghSrv.URL,
+				Owner:         "janpuc",
+				Repo:          "home-ops",
+				DefaultBranch: "main",
+				BranchPrefix:  "agent/",
+				GitHubApp: &faberv1beta1.GitHubAppAuth{
+					AppID:          12345,
+					InstallationID: 67890,
+					SecretRef:      faberv1beta1.SecretKeyRef{Name: "faber-github", Key: "privateKey"},
 				},
 			},
-			Policy: faberv1alpha1.ExecutionPolicy{
-				DedupeKey:       `"silence:" + input.target`,
-				MaxConcurrent:   4,
-				ApprovalTimeout: &metav1.Duration{Duration: 2 * time.Hour},
-			},
-			Tools: faberv1alpha1.ToolsConfig{
-				Sandbox: &faberv1alpha1.SandboxToolConfig{Enabled: true},
-			},
-			DiffPolicy: &faberv1alpha1.DiffPolicyConfig{
+			Guardrails: faberv1beta1.RepositoryGuardrails{
 				AllowPaths: []string{"kubernetes/apps/**"},
 			},
-			SystemPrompt: "Remove expired silences and request approval before opening PR.",
-			Routes: []faberv1alpha1.RouteRule{
-				{
-					Name:            "open-pr",
-					When:            `output.action == "open_pr"`,
-					Action:          faberv1alpha1.RouteActionOpenPR,
-					RequireApproval: true,
+		},
+	}
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "flux-hitl-fixer", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Version: "2.0.0",
+			Prompt:  "Remove expired silences and request approval before opening PR.",
+			Requires: &faberv1beta1.PlaybookRequirements{
+				Validator: &faberv1beta1.PlaybookValidatorRequirement{
+					Profiles: []faberv1beta1.ValidatorProfile{faberv1beta1.ValidatorProfileKubeconform},
 				},
+			},
+			Actions: []faberv1beta1.PlaybookAction{
+				{
+					Name:    "open-pr",
+					Kind:    faberv1beta1.ActionKindOpenPR,
+					Ceiling: faberv1beta1.TrustLevelHITL,
+				},
+			},
+			Routes: []faberv1beta1.PlaybookRoute{
+				{
+					Name:   "open-pr",
+					When:   `output.action == "open_pr"`,
+					Action: "open-pr",
+				},
+			},
+		},
+	}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "flux-hitl-fixer", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: pb.Name},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: repo.Name}},
+			Trust:          faberv1beta1.TrustLevelHITL,
+			Overrides: &faberv1beta1.AutomationOverrides{
+				DedupeKey: `"silence:" + input.target`,
 			},
 		},
 	}
 
 	k8sCl := fake.NewClientBuilder().
 		WithScheme(sc).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(llmSecret, ghSecret, repo, pol).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}, &faberv1beta1.Automation{}).
+		WithObjects(llmSecret, ghSecret, llmConn, repo, pb, auto).
 		Build()
 
 	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "stage5a.db")})
@@ -225,7 +251,7 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 	llmStub := &stage5aLLMStub{}
 	sbProv := &stage5aSandboxProvider{}
 
-	reconciler := &controller.RemediationRunReconciler{
+	reconciler := &controller.AutomationRunReconciler{
 		Client:          k8sCl,
 		Scheme:          sc,
 		Store:           st,
@@ -267,7 +293,6 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 	ts := httptest.NewServer(apiSrv.Handler())
 	defer ts.Close()
 
-	// Drive controller reconcile automatically on run.created events.
 	createdCh, unsubCreated := st.Subscribe(ctx, store.EventFilter{})
 	defer unsubCreated()
 
@@ -334,7 +359,6 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 		t.Fatalf("counts before approval: llm=%d sb=%d, want 1 and 1", llmStub.calls.Load(), sbProv.acquires.Load())
 	}
 
-	// GET /api/v1/runs/{id} returns approval state Pending.
 	det1, err := http.Get(ts.URL + "/api/v1/runs/" + inv1Resp.RunID)
 	if err != nil {
 		t.Fatalf("GET run1 detail: %v", err)
@@ -353,7 +377,6 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 		t.Fatalf("expected Pending approval on GET /api/v1/runs/{id}, got %+v", det1Body.Approval)
 	}
 
-	// Approve via HTTP API -> 200 OK; duplicate approve -> 409 Conflict.
 	app1, err := http.Post(ts.URL+inv1Resp.Approval.ApproveURL, "application/json",
 		bytes.NewBufferString(`{"actor":"jan","comment":"verified diff"}`))
 	if err != nil {
@@ -386,14 +409,14 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 		t.Fatalf("resume must not call LLM or create sandbox (llm=%d sb=%d)", llmStub.calls.Load(), sbProv.acquires.Load())
 	}
 
-	var run1CR faberv1alpha1.RemediationRun
+	var run1CR faberv1beta1.AutomationRun
 	if err := k8sCl.Get(ctx, types.NamespacedName{Namespace: inv1Resp.Namespace, Name: inv1Resp.RunName}, &run1CR); err != nil {
 		t.Fatalf("Get resumed run1 CR: %v", err)
 	}
-	if run1CR.Status.Phase != faberv1alpha1.RunPhaseSucceeded || run1CR.Status.PR == nil || !run1CR.Status.PR.Verified || run1CR.Status.PR.Number == 0 {
-		t.Fatalf("unexpected resumed run1 CR status: phase=%q pr=%+v", run1CR.Status.Phase, run1CR.Status.PR)
+	if run1CR.Status.Phase != faberv1beta1.RunPhaseSucceeded || run1CR.Status.PR == nil || !run1CR.Status.PR.Verified || run1CR.Status.PR.Number == 0 {
+		t.Fatalf("unexpected resumed run1 CR status: phase=%q pr=%+v err=%q", run1CR.Status.Phase, run1CR.Status.PR, run1CR.Status.Error)
 	}
-	if run1CR.Status.Approval == nil || run1CR.Status.Approval.State != faberv1alpha1.ApprovalStateApproved || run1CR.Status.Approval.DecidedBy != "jan" {
+	if run1CR.Status.Approval == nil || run1CR.Status.Approval.State != faberv1beta1.ApprovalStateApproved || run1CR.Status.Approval.DecidedBy != "jan" {
 		t.Fatalf("unexpected run1 approval status: %+v", run1CR.Status.Approval)
 	}
 
@@ -431,13 +454,13 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 		t.Fatalf("reject Reconcile run2: %v", err)
 	}
 
-	// Confirm Layer 3 context assembler surfaces the human rejection lesson on the same dedupe key.
 	assembled, err := reconciler.Assembler.Assemble(ctx, gitopscontext.AssembleRequest{
 		Repository: repo,
-		Policy:     pol,
-		Run: &faberv1alpha1.RemediationRun{
-			Spec: faberv1alpha1.RemediationRunSpec{
-				PolicyRef:     faberv1alpha1.LocalObjectRef{Name: pol.Name},
+		Automation: auto,
+		Playbook:   pb,
+		Run: &faberv1beta1.AutomationRun{
+			Spec: faberv1beta1.AutomationRunSpec{
+				AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
 				TriggerSource: "gui",
 				DedupeKey:     "silence:reject-target.yaml",
 			},
@@ -446,11 +469,11 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Assembler.Assemble: %v", err)
 	}
-	if !strings.Contains(assembled.UserMessage, "Human rejected proposed change: Keep silence until maintenance window ends") {
+	if !strings.Contains(assembled.UserMessage, "rejected proposed changes: Keep silence until maintenance window ends") {
 		t.Fatalf("Layer 3 context missing rejection lesson:\n%s", assembled.UserMessage)
 	}
 
-	// Scenario 3: Third run expires via ApprovalExpirySweeper after 2h -> Cancelled + Expired lesson.
+	// Scenario 3: Third run expires via ApprovalExpirySweeper after 24h -> Cancelled + Expired lesson.
 	inv3, err := http.Post(ts.URL+"/v1/invoke/flux-hitl-fixer", "application/json",
 		bytes.NewBufferString(`{"input":{"target":"expire-target.yaml"},"dryRun":false,"timeoutSeconds":5}`))
 	if err != nil {
@@ -467,21 +490,20 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 		t.Fatalf("invoke3 status = %d, want 202", inv3.StatusCode)
 	}
 
-	advanceClock(2*time.Hour + time.Minute)
+	advanceClock(controller.DefaultApprovalTimeout + time.Minute)
 	expiredCount, err := sweeper.SweepOnce(ctx)
 	if err != nil || expiredCount != 1 {
 		t.Fatalf("SweepOnce = (%d, %v), want (1, nil)", expiredCount, err)
 	}
 
-	var run3CR faberv1alpha1.RemediationRun
+	var run3CR faberv1beta1.AutomationRun
 	if err := k8sCl.Get(ctx, types.NamespacedName{Namespace: inv3Resp.Namespace, Name: inv3Resp.RunName}, &run3CR); err != nil {
 		t.Fatalf("Get expired run3 CR: %v", err)
 	}
-	if run3CR.Status.Phase != faberv1alpha1.RunPhaseCancelled || run3CR.Status.Approval == nil || run3CR.Status.Approval.State != faberv1alpha1.ApprovalStateExpired {
+	if run3CR.Status.Phase != faberv1beta1.RunPhaseCancelled || run3CR.Status.Approval == nil || run3CR.Status.Approval.State != faberv1beta1.ApprovalStateExpired {
 		t.Fatalf("unexpected expired run3 CR: phase=%q approval=%+v", run3CR.Status.Phase, run3CR.Status.Approval)
 	}
 
-	// Final metric & GitHub mutation assertions: exactly 1 PR opened across all 3 runs!
 	ghState.mu.Lock()
 	prCreates := ghState.prCreates
 	ghState.mu.Unlock()

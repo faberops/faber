@@ -1,0 +1,20 @@
+apiVersion: faberops.dev/v1beta1
+kind: Connector
+metadata:
+  name: default-llm
+  namespace: faber
+spec:
+  type: llm
+  url: http://litellm.ai.svc.cluster.local:4000/v1
+  default: true
+  capabilities:
+    - read
+  secretRef:
+    name: faber-litellm
+    key: apiKey
+  config:
+    protocol: openai
+    model: opencode-go/deepseek-v4.1-flash
+    fallbackModel: minimax/MiniMax-M3.1-Flash
+    verifierModel: minimax/MiniMax-M3.1-Flash
+    reasoningEffort: medium

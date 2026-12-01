@@ -117,9 +117,13 @@ Rendered in ClusterRole by default, or folded into the namespace-scoped Role whe
 - apiGroups:
     - faberops.dev
   resources:
-    - gitopsrepositories
-    - maintenancepolicies
-    - remediationruns
+    - automations
+    - automationruns
+    - connectors
+    - playbooks
+    - repositories
+    - targetclusters
+    - trustpolicies
   verbs:
     - get
     - list
@@ -131,28 +135,13 @@ Rendered in ClusterRole by default, or folded into the namespace-scoped Role whe
 - apiGroups:
     - faberops.dev
   resources:
-    - actionprofiles
-    - modelprofiles
-    - notificationprofiles
-    - policytemplates
-    - targetclusters
-    - toolprofiles
-  verbs:
-    - get
-    - list
-    - watch
-- apiGroups:
-    - faberops.dev
-  resources:
-    - actionprofiles/status
-    - gitopsrepositories/status
-    - maintenancepolicies/status
-    - modelprofiles/status
-    - notificationprofiles/status
-    - policytemplates/status
-    - remediationruns/status
+    - automations/status
+    - automationruns/status
+    - connectors/status
+    - playbooks/status
+    - repositories/status
     - targetclusters/status
-    - toolprofiles/status
+    - trustpolicies/status
   verbs:
     - get
     - update
@@ -160,9 +149,13 @@ Rendered in ClusterRole by default, or folded into the namespace-scoped Role whe
 - apiGroups:
     - faberops.dev
   resources:
-    - gitopsrepositories/finalizers
-    - maintenancepolicies/finalizers
-    - remediationruns/finalizers
+    - automations/finalizers
+    - automationruns/finalizers
+    - connectors/finalizers
+    - playbooks/finalizers
+    - repositories/finalizers
+    - targetclusters/finalizers
+    - trustpolicies/finalizers
   verbs:
     - update
 # Narrow read-only inspection and K8s watch triggers (never secrets or configmaps)

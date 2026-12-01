@@ -26,7 +26,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/mcp"
 	"github.com/faberops/faber/internal/engine/schema"
 	"github.com/faberops/faber/internal/observability"
@@ -37,16 +37,15 @@ import (
 	"github.com/faberops/faber/internal/ui"
 )
 
-// TestTier0OfflineEndToEnd proves the complete Stage 1 Tier 0 pipeline offline:
-// CloudEvent webhook -> CEL match/input/dedupeKey -> RemediationRun -> Settling ->
-// Running -> Streamable HTTP MCP tool call (SSE + session ID) -> staged output
-// truncation to SQLite artifact -> forced submit_result strict schema validation ->
-// compact status (<64 KiB) + SQLite steps + live SSE events + Prometheus metrics +
-// deterministic post-run CEL route.
+// TestTier0OfflineEndToEnd proves the complete Tier 0 pipeline offline:
+// CloudEvent webhook -> CEL match/input/dedupeKey -> AutomationRun -> Running ->
+// Streamable HTTP MCP tool call (SSE + session ID) -> staged output truncation
+// to SQLite artifact -> forced submit_result strict schema validation -> compact
+// status (<64 KiB) + SQLite steps + live SSE events + Prometheus metrics +
+// deterministic post-run notify CEL route.
 func TestTier0OfflineEndToEnd(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Real SQLite WAL store + isolated Prometheus registry.
 	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{
 		Path: filepath.Join(t.TempDir(), "tier0-e2e.db"),
 	})
@@ -78,9 +77,9 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 		t.Fatalf("seed prior run: %v", err)
 	}
 
-	// 2. Mock Streamable HTTP MCP server returning an oversized payload (> toolOutputBytes)
-	//    via text/event-stream with Mcp-Session-Id.
-	oversizedMetrics := strings.Repeat("container_memory_working_set_bytes{namespace=\"observability\",pod=\"prom-0\"} 536870912\n", 120) // ~10 KiB > 2048 cap
+	// Mock Streamable HTTP MCP server returning an oversized payload (> toolOutputBytes)
+	// via text/event-stream with Mcp-Session-Id.
+	oversizedMetrics := strings.Repeat("container_memory_working_set_bytes{namespace=\"observability\",pod=\"prom-0\"} 536870912\n", 120)
 	var (
 		mcpMu           sync.Mutex
 		mcpSeenSessions []string
@@ -141,9 +140,6 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 	}))
 	defer mcpSrv.Close()
 
-	// 3. Mock LiteLLM OpenAI-compatible server driving 2 turns:
-	//    Turn 1: calls mcp_prometheus_prom_query after checking prefix cache key, repo standards and layer 3 history.
-	//    Turn 2: verifies truncated inline tool stub and submits schema-valid result via submit_result.
 	var (
 		llmMu   sync.Mutex
 		llmTurn int
@@ -229,22 +225,23 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 	}))
 	defer llmSrv.Close()
 
-	// 4. Fake Kubernetes cluster with GitOpsRepository, MaintenancePolicy, Secrets and ConfigMap.
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add faber v1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add faber v1beta1: %v", err)
 	}
 
 	now := time.Date(2026, 11, 28, 13, 0, 0, 0, time.UTC)
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(
-			&faberv1alpha1.GitOpsRepository{},
-			&faberv1alpha1.MaintenancePolicy{},
-			&faberv1alpha1.RemediationRun{},
+			&faberv1beta1.Repository{},
+			&faberv1beta1.Playbook{},
+			&faberv1beta1.Automation{},
+			&faberv1beta1.AutomationRun{},
+			&faberv1beta1.Connector{},
 		).
 		WithObjects(
 			&corev1.Secret{
@@ -267,69 +264,86 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "home-ops-standards", Namespace: "faber"},
 				Data:       map[string]string{"standards.md": "Never reduce memory on GPU pods (bge-embedding, llmkube, plex)."},
 			},
-			&faberv1alpha1.GitOpsRepository{
-				ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber", Generation: 1},
-				Spec: faberv1alpha1.GitOpsRepositorySpec{
-					GitHub: &faberv1alpha1.GitHubConfig{
-						Owner:               "janpuc",
-						Repo:                "home-ops",
-						DefaultBranch:       "main",
-						AppID:               12345,
-						InstallationID:      67890,
-						PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-gh-app", Key: "privateKey"},
-					},
-					Context: &faberv1alpha1.RepoContextConfig{
-						Inline:       "Repository uses Flux v2 under kubernetes/apps.",
-						ConfigMapRef: &faberv1alpha1.ConfigMapKeyRef{Name: "home-ops-standards", Key: "standards.md"},
+			&faberv1beta1.Connector{
+				ObjectMeta: metav1.ObjectMeta{Name: "default-llm", Namespace: "faber"},
+				Spec: faberv1beta1.ConnectorSpec{
+					Type:         faberv1beta1.ConnectorTypeLLM,
+					URL:          llmSrv.URL,
+					Default:      true,
+					Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityRead},
+					SecretRef:    &faberv1beta1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
+					Config: map[string]string{
+						"protocol":        "openai",
+						"model":           "opencode-go/deepseek-v4.1-flash",
+						"reasoningEffort": "medium",
 					},
 				},
 			},
-			&faberv1alpha1.MaintenancePolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber", Generation: 1},
-				Spec: faberv1alpha1.MaintenancePolicySpec{
-					RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-					Model: faberv1alpha1.ModelConfig{
-						EndpointRef: &faberv1alpha1.ModelEndpointConfig{
-							BaseURL:         llmSrv.URL,
-							Protocol:        faberv1alpha1.ModelProtocolOpenAI,
-							APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
+			&faberv1beta1.Connector{
+				ObjectMeta: metav1.ObjectMeta{Name: "prometheus", Namespace: "faber"},
+				Spec: faberv1beta1.ConnectorSpec{
+					Type:         faberv1beta1.ConnectorTypeMCP,
+					URL:          mcpSrv.URL,
+					Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityRead},
+					SecretRef:    &faberv1beta1.SecretKeyRef{Name: "faber-mcp-auth", Key: "token"},
+					AllowedTools: []string{"prom_query"},
+				},
+			},
+			&faberv1beta1.Connector{
+				ObjectMeta: metav1.ObjectMeta{Name: "hygiene-webhook", Namespace: "faber"},
+				Spec: faberv1beta1.ConnectorSpec{
+					Type:         faberv1beta1.ConnectorTypeWebhook,
+					URL:          "https://webhook.internal.example/inbound",
+					Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityTrigger},
+					SecretRef:    &faberv1beta1.SecretKeyRef{Name: "faber-webhook-auth", Key: "secret"},
+				},
+			},
+			&faberv1beta1.Repository{
+				ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber", Generation: 1},
+				Spec: faberv1beta1.RepositorySpec{
+					Kind: faberv1beta1.RepositoryKindGitOps,
+					URL:  "https://github.com/janpuc/home-ops",
+					Forge: faberv1beta1.ForgeConfig{
+						Provider:      faberv1beta1.ForgeProviderGitHub,
+						Owner:         "janpuc",
+						Repo:          "home-ops",
+						DefaultBranch: "main",
+						GitHubApp: &faberv1beta1.GitHubAppAuth{
+							AppID:          12345,
+							InstallationID: 67890,
+							SecretRef:      faberv1beta1.SecretKeyRef{Name: "faber-gh-app", Key: "privateKey"},
 						},
-						Primary:         "opencode-go/deepseek-v4.1-flash",
-						ReasoningEffort: "medium",
-						MaxOutputTokens: 4096,
 					},
-					Triggers: []faberv1alpha1.TriggerSpec{
+					Context: &faberv1beta1.RepoContextConfig{
+						Inline:       "Repository uses Flux v2 under kubernetes/apps.",
+						ConfigMapRef: &faberv1beta1.ConfigMapKeyRef{Name: "home-ops-standards", Key: "standards.md"},
+					},
+				},
+			},
+			&faberv1beta1.Playbook{
+				ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber", Generation: 1},
+				Spec: faberv1beta1.PlaybookSpec{
+					Version: "2.0.0",
+					Prompt:  "Investigate Alertmanager silences and memory usage, then call submit_result.",
+					Triggers: []faberv1beta1.PlaybookTrigger{
 						{
 							Name: "cloudevent-audit",
-							Webhook: &faberv1alpha1.WebhookTrigger{
-								Path:          "/ops-hygiene",
-								CloudEvent:    true,
-								AuthSecretRef: &faberv1alpha1.SecretKeyRef{Name: "faber-webhook-auth", Key: "secret"},
-								Match:         `event.type == "homelab.hygiene.requested"`,
-								Input:         `{"namespace": event.data.namespace, "target": event.data.target}`,
+							Webhook: &faberv1beta1.WebhookTrigger{
+								Path:         "/ops-hygiene",
+								CloudEvent:   true,
+								ConnectorRef: &faberv1beta1.LocalObjectRef{Name: "hygiene-webhook"},
+								Match:        `event.type == "homelab.hygiene.requested"`,
+								Input:        `{"namespace": event.data.namespace, "target": event.data.target}`,
 							},
 						},
 					},
-					Policy: faberv1alpha1.ExecutionPolicy{
-						DedupeKey:     `input.namespace + "/" + input.target`,
-						SettleWindow:  &metav1.Duration{Duration: 15 * time.Second},
-						MaxConcurrent: 1,
-					},
-					Limits: faberv1alpha1.RunLimits{
+					Limits: &faberv1beta1.RunLimits{
 						MaxSteps:        6,
 						MaxCostUSD:      "0.10",
 						ToolOutputBytes: 2048,
 					},
-					SystemPrompt: "Investigate Alertmanager silences and memory usage, then call submit_result.",
-					Tools: faberv1alpha1.ToolsConfig{
-						MCP: []faberv1alpha1.MCPServerConfig{
-							{
-								Name:          "prometheus",
-								URL:           mcpSrv.URL,
-								AuthSecretRef: &faberv1alpha1.SecretKeyRef{Name: "faber-mcp-auth", Key: "token"},
-								AllowTools:    []string{"prom_query"},
-							},
-						},
+					Requires: &faberv1beta1.PlaybookRequirements{
+						Connectors: []faberv1beta1.ConnectorType{faberv1beta1.ConnectorTypeMCP},
 					},
 					InputSchema: &apiextensionsv1.JSON{Raw: []byte(`{
 						"type": "object",
@@ -350,20 +364,36 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 							"suggestedRule": {"type": "string"}
 						}
 					}`)},
-					Routes: []faberv1alpha1.RouteRule{
+					Actions: []faberv1beta1.PlaybookAction{
+						{
+							Name:    "notify-ops",
+							Kind:    faberv1beta1.ActionKindNotify,
+							Ceiling: faberv1beta1.TrustLevelAuto,
+						},
+					},
+					Routes: []faberv1beta1.PlaybookRoute{
 						{
 							Name:   "notify-on-finding",
 							When:   `output.action == "notify"`,
-							Action: faberv1alpha1.RouteActionNotify,
+							Action: "notify-ops",
 							Target: "ops-channel",
 						},
-						{
-							Name:     "trigger-followup",
-							When:     `output.action == "notify"`,
-							Action:   faberv1alpha1.RouteActionTriggerPolicy,
-							Target:   "ops-followup",
-							MaxDepth: 1,
-						},
+					},
+				},
+			},
+			&faberv1beta1.Automation{
+				ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber", Generation: 1},
+				Spec: faberv1beta1.AutomationSpec{
+					PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
+					RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+					ConnectorRefs: []faberv1beta1.LocalObjectRef{
+						{Name: "prometheus"},
+						{Name: "hygiene-webhook"},
+					},
+					Trust: faberv1beta1.TrustLevelObserve,
+					Overrides: &faberv1beta1.AutomationOverrides{
+						DedupeKey:       `input.namespace + "/" + input.target`,
+						MaxOutputTokens: 4096,
 					},
 				},
 			},
@@ -384,23 +414,20 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 		t.Fatalf("NewWebhookHandler: %v", err)
 	}
 
-	// Reconcile GitOpsRepository and MaintenancePolicy so webhook routes register cleanly.
-	repoRec := &controller.GitOpsRepositoryReconciler{Client: k8sClient, Scheme: scheme}
+	repoRec := &controller.RepositoryReconciler{Client: k8sClient, Scheme: scheme}
 	if _, err := repoRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: "home-ops"}}); err != nil {
 		t.Fatalf("reconcile repo: %v", err)
 	}
-	polRec := &controller.MaintenancePolicyReconciler{
+	autoRec := &controller.AutomationReconciler{
 		Client:  k8sClient,
 		Scheme:  scheme,
 		CEL:     celEval,
 		Webhook: whHandler,
 	}
-	if _, err := polRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: "ops-hygiene"}}); err != nil {
-		t.Fatalf("reconcile policy: %v", err)
+	if _, err := autoRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: "ops-hygiene"}}); err != nil {
+		t.Fatalf("reconcile automation: %v", err)
 	}
 
-	// 5. Mount WebhookHandler onto real ui.Server and start an HTTP server for both
-	//    POST /webhooks/ops-hygiene and live GET /api/v1/events SSE streaming.
 	uiSrv, err := ui.NewServer(ui.ServerConfig{
 		Version:        "e2e-test",
 		Store:          st,
@@ -451,7 +478,7 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 		}
 	}()
 
-	// 6. Send signed CloudEvent v1.0 POST to /webhooks/ops-hygiene.
+	// Send signed CloudEvent v1.0 POST to /webhooks/ops-hygiene.
 	ceBody := []byte(`{
 		"specversion": "1.0",
 		"id": "ce-hygiene-1",
@@ -493,9 +520,8 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected webhook ack: %+v", whAck)
 	}
 
-	// Ensure CreationTimestamp is set on the fake CR for deterministic settleWindow testing.
 	runKey := types.NamespacedName{Namespace: "faber", Name: whAck.RunName}
-	var createdRun faberv1alpha1.RemediationRun
+	var createdRun faberv1beta1.AutomationRun
 	if err := k8sClient.Get(ctx, runKey, &createdRun); err != nil {
 		t.Fatalf("get created run: %v", err)
 	}
@@ -504,13 +530,29 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 		t.Fatalf("stamp creationTimestamp: %v", err)
 	}
 
-	// 7. Reconcile RemediationRun: Settling -> advance clock -> Running -> Succeeded.
-	runRec := &controller.RemediationRunReconciler{
-		Client:  k8sClient,
-		Scheme:  scheme,
-		Store:   st,
-		Metrics: metrics,
-		CEL:     celEval,
+	var (
+		notifyMu   sync.Mutex
+		notifyReqs []controller.NotifyRequest
+	)
+	runRec := &controller.AutomationRunReconciler{
+		Client:                      k8sClient,
+		Scheme:                      scheme,
+		Store:                       st,
+		Metrics:                     metrics,
+		CEL:                         celEval,
+		AllowPrivateToolsForTesting: true,
+		RouteExecutor: &controller.RouteExecutor{
+			K8sClient: k8sClient,
+			CEL:       celEval,
+			Store:     st,
+			Metrics:   metrics,
+			Notifier: notifierFunc(func(_ context.Context, req controller.NotifyRequest) error {
+				notifyMu.Lock()
+				notifyReqs = append(notifyReqs, req)
+				notifyMu.Unlock()
+				return nil
+			}),
+		},
 		Assembler: &gitopscontext.Assembler{
 			K8sReader: k8sClient,
 			Store:     st,
@@ -518,38 +560,28 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 		Now: func() time.Time { return now },
 	}
 
-	settleRes, err := runRec.Reconcile(ctx, ctrl.Request{NamespacedName: runKey})
-	if err != nil {
-		t.Fatalf("reconcile settle: %v", err)
-	}
-	if settleRes.RequeueAfter <= 0 {
-		t.Fatalf("expected settle requeue, got %+v", settleRes)
-	}
-
-	now = now.Add(20 * time.Second)
 	if _, err := runRec.Reconcile(ctx, ctrl.Request{NamespacedName: runKey}); err != nil {
 		t.Fatalf("reconcile run execution: %v", err)
 	}
 
-	// 8. Verify RemediationRun compact status (<64 KiB etcd cap) and structured output.
-	var finalRun faberv1alpha1.RemediationRun
+	var finalRun faberv1beta1.AutomationRun
 	if err := k8sClient.Get(ctx, runKey, &finalRun); err != nil {
 		t.Fatalf("get final run: %v", err)
 	}
-	if finalRun.Status.Phase != faberv1alpha1.RunPhaseSucceeded {
+	if finalRun.Status.Phase != faberv1beta1.RunPhaseSucceeded {
 		t.Fatalf("final phase = %q (error=%q), want Succeeded", finalRun.Status.Phase, finalRun.Status.Error)
 	}
-	if err := faberv1alpha1.ValidateStatusSize(&finalRun.Status); err != nil {
+	if err := faberv1beta1.ValidateAutomationRunStatusSize(&finalRun.Status); err != nil {
 		t.Fatalf("status violates 64 KiB etcd cap: %v", err)
 	}
-	if finalRun.Status.Steps != 2 || finalRun.Status.Tier != 0 || finalRun.Status.TranscriptRef == "" {
-		t.Fatalf("unexpected run metadata: steps=%d tier=%d transcriptRef=%q", finalRun.Status.Steps, finalRun.Status.Tier, finalRun.Status.TranscriptRef)
+	if finalRun.Status.Steps != 2 || finalRun.Status.TranscriptRef == "" {
+		t.Fatalf("unexpected run metadata: steps=%d transcriptRef=%q", finalRun.Status.Steps, finalRun.Status.TranscriptRef)
 	}
-	if finalRun.Status.Usage == nil || finalRun.Status.Usage.CachedTokens != 2400 || finalRun.Status.Usage.CostUSD != "0.010000" {
+	if finalRun.Status.Usage == nil || finalRun.Status.Usage.CachedTokens != 2400 || finalRun.Status.Usage.CostUSD != "0.0100" {
 		t.Fatalf("unexpected usage: %+v", finalRun.Status.Usage)
 	}
-	if finalRun.Status.SuggestedRule != "Require explicit expiry labels on silences." {
-		t.Errorf("unexpected suggestedRule: %q", finalRun.Status.SuggestedRule)
+	if storedRun, sErr := st.GetRun(ctx, finalRun.Status.TranscriptRef); sErr != nil || storedRun.SuggestedRule != "Require explicit expiry labels on silences." {
+		t.Errorf("unexpected stored suggestedRule: run=%+v err=%v", storedRun, sErr)
 	}
 	if err := schema.ValidateOutput(
 		[]byte(`{"type":"object","required":["action","summary"],"properties":{"action":{"type":"string","enum":["noop","notify","open_pr"]},"summary":{"type":"string"}}}`),
@@ -558,7 +590,6 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 		t.Fatalf("final status output failed schema validation: %v", err)
 	}
 
-	// 9. Verify MCP allowlist + session propagation + oversized output truncation to SQLite artifact.
 	mcpMu.Lock()
 	if len(mcpCalledTools) != 1 || mcpCalledTools[0] != "prom_query" {
 		t.Errorf("unexpected mcp called tools: %v", mcpCalledTools)
@@ -576,7 +607,6 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal llm req 1: %v", err)
 	}
-	// Verify curated repo standards + layer 3 prior run history + prompt_cache_key + allowlisted tool only.
 	if !strings.Contains(string(req1JSON), "Never reduce memory on GPU pods") ||
 		!strings.Contains(string(req1JSON), "pr=#108(closed)") ||
 		!strings.Contains(string(req1JSON), "prompt_cache_key") ||
@@ -609,7 +639,6 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 		t.Fatalf("stored artifact mismatch: kind=%s len=%d want=%d", art.Kind, len(art.Body), len(oversizedMetrics))
 	}
 
-	// 10. Verify live SSE subscriber received run.started, run.step and run.completed.
 	select {
 	case <-sseDone:
 	case <-time.After(3 * time.Second):
@@ -622,7 +651,6 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 		t.Errorf("SSE stream missing expected lifecycle events: %s", joinedSSE)
 	}
 
-	// 11. Verify Prometheus metrics updated accurately.
 	mfs, err := metrics.Registry().Gather()
 	if err != nil {
 		t.Fatalf("gather metrics: %v", err)
@@ -640,21 +668,18 @@ func TestTier0OfflineEndToEnd(t *testing.T) {
 		t.Errorf("faber_active_runs = %v, want 0", v)
 	}
 
-	// 12. Verify deterministic post-run TriggerPolicy route spawned ops-followup at depth 1.
-	var allRuns faberv1alpha1.RemediationRunList
-	if err := k8sClient.List(ctx, &allRuns); err != nil {
-		t.Fatalf("list runs: %v", err)
+	notifyMu.Lock()
+	gotNotifies := len(notifyReqs)
+	notifyMu.Unlock()
+	if gotNotifies != 1 {
+		t.Errorf("expected 1 post-run notify dispatch, got %d", gotNotifies)
 	}
-	foundFollowUp := false
-	for i := range allRuns.Items {
-		r := &allRuns.Items[i]
-		if r.Spec.PolicyRef.Name == "ops-followup" && r.Annotations[controller.AnnotationTriggerDepth] == "1" {
-			foundFollowUp = true
-		}
-	}
-	if !foundFollowUp {
-		t.Error("expected post-run TriggerPolicy route to create ops-followup RemediationRun at depth 1")
-	}
+}
+
+type notifierFunc func(ctx context.Context, req controller.NotifyRequest) error
+
+func (f notifierFunc) Notify(ctx context.Context, req controller.NotifyRequest) error {
+	return f(ctx, req)
 }
 
 func counterValue(mfs []*dto.MetricFamily, name string, wantLabels map[string]string) float64 {

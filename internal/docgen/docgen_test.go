@@ -24,24 +24,23 @@ func TestGenerateAPIDeterministic(t *testing.T) {
 	}
 
 	for _, kind := range []string{
-		"ActionProfile",
-		"GitOpsRepository",
-		"MaintenancePolicy",
-		"ModelProfile",
-		"NotificationProfile",
-		"PolicyTemplate",
-		"RemediationRun",
-		"ToolProfile",
+		"Automation",
+		"AutomationRun",
+		"Connector",
+		"Playbook",
+		"Repository",
+		"TargetCluster",
+		"TrustPolicy",
 	} {
 		if !strings.Contains(first, "## "+kind+"\n") {
 			t.Errorf("expected generated API reference to contain section for %s", kind)
 		}
 	}
-	if !strings.Contains(first, "### ActionProfile CEL Validation Rules") {
-		t.Error("expected ActionProfile CEL Validation Rules section")
+	if !strings.Contains(first, "### AutomationRun CEL Validation Rules") {
+		t.Error("expected AutomationRun CEL Validation Rules section")
 	}
-	if !strings.Contains(first, "### MaintenancePolicy CEL Validation Rules") {
-		t.Error("expected MaintenancePolicy CEL Validation Rules section")
+	if !strings.Contains(first, "### Connector CEL Validation Rules") {
+		t.Error("expected Connector CEL Validation Rules section")
 	}
 	if !strings.Contains(first, "`spec.default`") {
 		t.Error("expected spec.default field documented in API reference")

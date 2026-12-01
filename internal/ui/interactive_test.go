@@ -18,7 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	engineMCP "github.com/faberops/faber/internal/engine/mcp"
 	"github.com/faberops/faber/internal/store"
 )
@@ -39,42 +39,24 @@ func (s *stubCanceller) Cancel(runID string) bool {
 func newFakeK8sClient(t *testing.T, objs ...client.Object) client.Client {
 	t.Helper()
 	sc := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(sc); err != nil {
+	if err := faberv1beta1.AddToScheme(sc); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
 	return fake.NewClientBuilder().
 		WithScheme(sc).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
 		WithObjects(objs...).
 		Build()
 }
 
-func samplePolicyWithSchemas(namespace, name string) *faberv1alpha1.MaintenancePolicy {
-	return &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-			Model: faberv1alpha1.ModelConfig{
-				Primary:  "opencode-go/deepseek-v4.1-flash",
-				Verifier: "minimax/MiniMax-M3.1-Flash",
-				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
-					BaseURL: "http://litellm.ai.svc.cluster.local:4000/v1",
-					APIKeySecretRef: faberv1alpha1.SecretKeyRef{
-						Name: "faber-litellm",
-						Key:  "apiKey",
-					},
-				},
-			},
-			Policy: faberv1alpha1.ExecutionPolicy{
-				DedupeKey: `"target:" + input.target`,
-			},
-			Limits: faberv1alpha1.RunLimits{
+func samplePolicyWithSchemas(namespace, name string) []client.Object {
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: name + "-pb", Namespace: namespace},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Inspect and remediate expired alert silences in home-ops.",
+			Limits: &faberv1beta1.RunLimits{
 				Timeout: &metav1.Duration{Duration: 2 * time.Minute},
 			},
-			Tools: faberv1alpha1.ToolsConfig{
-				Sandbox: &faberv1alpha1.SandboxToolConfig{Enabled: true},
-			},
-			SystemPrompt: "Inspect and remediate expired alert silences in home-ops.",
 			InputSchema: &apiextensionsv1.JSON{Raw: []byte(`{
 				"type": "object",
 				"required": ["target"],
@@ -95,15 +77,32 @@ func samplePolicyWithSchemas(namespace, name string) *faberv1alpha1.MaintenanceP
 			}`)},
 		},
 	}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: pb.Name},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+			Trust:          faberv1beta1.TrustLevelHITL,
+			Overrides: &faberv1beta1.AutomationOverrides{
+				Model:         "opencode-go/deepseek-v4.1-flash",
+				VerifierModel: "minimax/MiniMax-M3.1-Flash",
+				DedupeKey:     `"target:" + input.target`,
+				Limits: &faberv1beta1.RunLimits{
+					Timeout: &metav1.Duration{Duration: 2 * time.Minute},
+				},
+			},
+		},
+	}
+	return []client.Object{pb, auto}
 }
 
 func TestTriggerPolicyRunAPI(t *testing.T) {
 	now := time.Date(2026, 11, 28, 19, 30, 0, 0, time.UTC)
-	k8sCl := newFakeK8sClient(t,
-		samplePolicyWithSchemas("faber", "ops-hygiene"),
-		samplePolicyWithSchemas("faber", "shared-policy"),
-		samplePolicyWithSchemas("staging", "shared-policy"),
-	)
+	var objs []client.Object
+	objs = append(objs, samplePolicyWithSchemas("faber", "ops-hygiene")...)
+	objs = append(objs, samplePolicyWithSchemas("faber", "shared-policy")...)
+	objs = append(objs, samplePolicyWithSchemas("staging", "shared-policy")...)
+	k8sCl := newFakeK8sClient(t, objs...)
 
 	srv, st := newTestServerWithConfig(t, func(cfg *ServerConfig) {
 		cfg.K8sClient = k8sCl
@@ -142,12 +141,12 @@ func TestTriggerPolicyRunAPI(t *testing.T) {
 	}
 
 	// CR exists with pre-assigned run-id annotation and triggerSource=gui.
-	var cr faberv1alpha1.RemediationRun
+	var cr faberv1beta1.AutomationRun
 	if err := k8sCl.Get(context.Background(), types.NamespacedName{Namespace: trigResp.Namespace, Name: trigResp.Name}, &cr); err != nil {
 		t.Fatalf("Get created CR: %v", err)
 	}
-	if cr.Annotations[faberv1alpha1.AnnotationRunID] != trigResp.RunID {
-		t.Fatalf("CR annotation run-id = %q, want %q", cr.Annotations[faberv1alpha1.AnnotationRunID], trigResp.RunID)
+	if cr.Annotations[faberv1beta1.AnnotationRunID] != trigResp.RunID {
+		t.Fatalf("CR annotation run-id = %q, want %q", cr.Annotations[faberv1beta1.AnnotationRunID], trigResp.RunID)
 	}
 	if cr.Spec.TriggerSource != "gui" || !cr.Spec.DryRun {
 		t.Fatalf("CR spec mismatch: triggerSource=%q dryRun=%v", cr.Spec.TriggerSource, cr.Spec.DryRun)
@@ -197,13 +196,13 @@ func TestTriggerPolicyRunAPI(t *testing.T) {
 
 func TestCancelRunAPI(t *testing.T) {
 	now := time.Date(2026, 11, 28, 19, 45, 0, 0, time.UTC)
-	pendingCR := &faberv1alpha1.RemediationRun{
+	pendingCR := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-pending", Namespace: "faber"},
-		Spec:       faberv1alpha1.RemediationRunSpec{PolicyRef: faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"}, TriggerSource: "gui"},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"}, TriggerSource: "gui"},
 	}
-	runningCR := &faberv1alpha1.RemediationRun{
+	runningCR := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-running", Namespace: "faber"},
-		Spec:       faberv1alpha1.RemediationRunSpec{PolicyRef: faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"}, TriggerSource: "gui"},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"}, TriggerSource: "gui"},
 	}
 
 	k8sCl := newFakeK8sClient(t, pendingCR, runningCR)
@@ -239,11 +238,11 @@ func TestCancelRunAPI(t *testing.T) {
 	if !pendingResp.CancelRequested || pendingResp.Phase != "Cancelled" {
 		t.Fatalf("unexpected pending cancel response: %+v", pendingResp)
 	}
-	var patchedPending faberv1alpha1.RemediationRun
+	var patchedPending faberv1beta1.AutomationRun
 	if err := k8sCl.Get(context.Background(), types.NamespacedName{Namespace: "faber", Name: "run-pending"}, &patchedPending); err != nil {
 		t.Fatalf("Get patched Pending CR: %v", err)
 	}
-	if patchedPending.Annotations[faberv1alpha1.AnnotationCancelRequested] != "true" {
+	if patchedPending.Annotations[faberv1beta1.AnnotationCancelRequested] != "true" {
 		t.Fatalf("expected cancel-requested annotation on Pending CR, got %v", patchedPending.Annotations)
 	}
 
@@ -273,7 +272,7 @@ func TestCancelRunAPI(t *testing.T) {
 }
 
 func TestSyncInvokeEndpoint(t *testing.T) {
-	k8sCl := newFakeK8sClient(t, samplePolicyWithSchemas("faber", "ops-hygiene"))
+	k8sCl := newFakeK8sClient(t, samplePolicyWithSchemas("faber", "ops-hygiene")...)
 	srv, st := newTestServerWithConfig(t, func(cfg *ServerConfig) {
 		cfg.K8sClient = k8sCl
 	})
@@ -367,7 +366,7 @@ func TestSyncInvokeEndpoint(t *testing.T) {
 }
 
 func TestOpenAPI31Endpoint(t *testing.T) {
-	k8sCl := newFakeK8sClient(t, samplePolicyWithSchemas("faber", "ops-hygiene"))
+	k8sCl := newFakeK8sClient(t, samplePolicyWithSchemas("faber", "ops-hygiene")...)
 	srv, _ := newTestServerWithConfig(t, func(cfg *ServerConfig) {
 		cfg.Version = "0.2.0-test"
 		cfg.K8sClient = k8sCl
@@ -401,10 +400,9 @@ func TestOpenAPI31Endpoint(t *testing.T) {
 	for _, wantPath := range []string{
 		"/api/v1/health",
 		"/api/v1/policies/{name}/runs",
-		"/api/v1/modelprofiles",
-		"/api/v1/toolprofiles",
-		"/api/v1/notificationprofiles",
-		"/api/v1/policytemplates",
+		"/api/v1/connectors",
+		"/api/v1/playbooks",
+		"/api/v1/trustpolicies",
 		"/api/v1/runs/{id}/cancel",
 		"/v1/invoke/{policy}",
 		"/v1/invoke/ops-hygiene",
@@ -464,10 +462,9 @@ func TestOpenAPIProfilesAndPublicURL(t *testing.T) {
 		opID   string
 		schema string
 	}{
-		{path: "/api/v1/modelprofiles", opID: "listModelProfiles", schema: "ModelProfileListResponse"},
-		{path: "/api/v1/toolprofiles", opID: "listToolProfiles", schema: "ToolProfileListResponse"},
-		{path: "/api/v1/notificationprofiles", opID: "listNotificationProfiles", schema: "NotificationProfileListResponse"},
-		{path: "/api/v1/policytemplates", opID: "listPolicyTemplates", schema: "PolicyTemplateListResponse"},
+		{path: "/api/v1/connectors", opID: "listConnectors", schema: "ConnectorListResponse"},
+		{path: "/api/v1/playbooks", opID: "listPlaybooks", schema: "PlaybookListResponse"},
+		{path: "/api/v1/trustpolicies", opID: "listTrustPolicies", schema: "TrustPolicyListResponse"},
 	} {
 		pathObj, ok := doc.Paths[tc.path]
 		if !ok {
@@ -494,7 +491,7 @@ func TestOpenAPIProfilesAndPublicURL(t *testing.T) {
 }
 
 func TestStreamableHTTPMCPServer(t *testing.T) {
-	k8sCl := newFakeK8sClient(t, samplePolicyWithSchemas("faber", "ops-hygiene"))
+	k8sCl := newFakeK8sClient(t, samplePolicyWithSchemas("faber", "ops-hygiene")...)
 	srv, st := newTestServerWithConfig(t, func(cfg *ServerConfig) {
 		cfg.Version = "0.2.0"
 		cfg.K8sClient = k8sCl

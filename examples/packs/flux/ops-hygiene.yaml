@@ -1,75 +1,47 @@
-# Weekly Flux GitOps operational hygiene pack: prunes expired Alertmanager
-# silences and audits manifest hygiene on a cron cadence or on-demand CloudEvent.
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: ops-hygiene
   namespace: faber
 spec:
-  suspended: true
-  repositoryRef:
-    name: cluster-gitops
-  model:
-    endpointRef:
-      baseUrl: http://litellm.ai.svc.cluster.local:4000/v1
-      protocol: openai
-      apiKeySecretRef:
-        name: faber-litellm
-        key: apiKey
-    primary: opencode-go/deepseek-v4.1-flash
-    reasoningEffort: medium
-    maxOutputTokens: 4096
+  version: 2.0.0
+  description: Weekly operational hygiene audit removing expired Alertmanager silences via validated PRs.
   triggers:
     - name: weekly-ops-hygiene
       cron:
         schedule: "0 6 * * 1"
-        timeZone: UTC
+        timeZone: Europe/Warsaw
         concurrencyPolicy: Forbid
     - name: on-demand-cloudevent
       webhook:
         path: /ops-hygiene
         cloudEvent: true
-        match: 'event.type == "gitops.hygiene.requested"'
-        input: '{"scope": has(event.data.scope) ? event.data.scope : "weekly-hygiene", "path": has(event.data.path) ? event.data.path : ""}'
-  policy:
-    dedupeKey: 'has(input.scope) && input.scope != "" ? input.scope : "weekly-hygiene"'
-    settleWindow: 15s
-    cooldown: 1h
-    maxConcurrent: 1
-    maxRunsPerKey: 2
-    maxQueuedRuns: 5
+        match: 'event.type == "homelab.hygiene.requested"'
+        input: '{"scope": event.data.scope, "path": event.data.path}'
   limits:
-    maxSteps: 30
     maxCostUsd: "0.10"
     timeout: 5m
-    toolOutputBytes: 16384
-  systemPrompt: |
-    Audit the Flux GitOps repository for operational hygiene:
-    1. Inspect expired Alertmanager silence manifests and remove entries whose expiry timestamp has passed (never remove permanent silences). If nothing expired, call submit_result with action noop.
-    2. Check git log -n 10 -- <path> inside the sandbox before editing a manifest and preserve inline # Note: comments. Remember /workspace/.git is a synthetic baseline snapshot plus optional injected recent commits rather than full git history, so never claim the repository has only one commit.
-    3. Never modify talos/, .github/workflows/ or flux/, and never reduce memory requests or limits on protected GPU workloads.
-    4. When reporting grep or file-scan findings in summary, state the exact directory or file scope searched. Keep diffs focused, validate offline and call submit_result with structured output.
-  tools:
-    mcp:
-      - name: prometheus
-        url: http://prometheus-mcp.ai.svc.cluster.local:8080/mcp
-        allowTools:
-          - execute_query
-          - execute_range_query
-    sandbox:
-      enabled: true
-      templateRef:
-        name: faber-validator
-        namespace: faber
-      timeout: 4m
-      validationProfiles:
+  prompt: |
+    Audit janpuc/home-ops for operational hygiene:
+    1. Inspect kubernetes/apps/observability/silence-operator/silences/silences.yaml and remove Alertmanager Silence entries whose expiry timestamp has passed (never remove permanent silences). If no silence has a past expiry, call submit_result with action noop immediately.
+    2. Optionally review 7-day non-GPU container memory working-set usage via prometheus-mcp (never propose shrinking GPU workloads: bge-embedding, bge-reranker, llmkube, plex).
+    3. Check git log -n 10 -- <path> inside the sandbox before editing a manifest. Remember /workspace/.git is a synthetic baseline snapshot plus optional injected recent commits rather than full git history, so never claim the repository has only one commit.
+    4. When reporting grep or file-scan findings in summary, state the exact directory or file scope searched. Keep diffs focused and call submit_result with structured output.
+  requires:
+    connectors:
+      - mcp
+    k8sReadScopes:
+      - apiGroups:
+          - ""
+        resources:
+          - pods
+          - events
+        verbs:
+          - get
+          - list
+    validator:
+      profiles:
         - kubeconform
-  diffPolicy:
-    allowPaths:
-      - "kubernetes/apps/**"
-    maxChangedFiles: 5
-    maxChangedLines: 150
-    requireValidation: true
   outputSchema:
     type: object
     required:
@@ -94,7 +66,34 @@ spec:
         type: string
       suggestedRule:
         type: string
-  routes:
+  actions:
     - name: open-hygiene-pr
+      kind: open_pr
+      ceiling: HITL
+      blastRadius:
+        maxFiles: 5
+        maxLines: 150
+  routes:
+    - name: open-ops-hygiene-pr
       when: 'output.action == "open_pr"'
-      action: OpenPR
+      action: open-hygiene-pr
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: ops-hygiene
+  namespace: faber
+spec:
+  playbookRef:
+    name: ops-hygiene
+  repositoryRefs:
+    - name: home-ops
+  connectorRefs:
+    - name: prometheus-mcp
+    - name: victoria-logs-mcp
+  trust: HITL
+  overrides:
+    dedupeKey: 'has(input.scope) ? input.scope : "weekly-hygiene"'
+    limits:
+      maxCostUsd: "0.10"
+      timeout: 5m

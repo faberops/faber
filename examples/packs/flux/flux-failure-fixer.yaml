@@ -1,26 +1,11 @@
-# Flux v2 failure remediation pack: watches Kustomization and HelmRelease
-# Ready=False failures while excluding transient cascade reasons
-# (DependencyNotReady, Progressing, ProgressingWithRetry, WaitingForRevision).
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: flux-failure-fixer
   namespace: faber
 spec:
-  suspended: true
-  repositoryRef:
-    name: cluster-gitops
-  model:
-    endpointRef:
-      baseUrl: http://litellm.ai.svc.cluster.local:4000/v1
-      protocol: openai
-      apiKeySecretRef:
-        name: faber-litellm
-        key: apiKey
-    primary: opencode-go/deepseek-v4.1-flash
-    verifier: minimax/MiniMax-M3.1-Flash
-    reasoningEffort: medium
-    maxOutputTokens: 4096
+  version: 2.0.0
+  description: Diagnose and fix Flux Kustomization or HelmRelease Ready=False failures via validated draft PRs.
   triggers:
     - name: flux-kustomization-not-ready
       kubernetes:
@@ -34,27 +19,21 @@ spec:
         kind: HelmRelease
         match: 'event.type in ["Added", "Modified"] && has(event.object.status) && has(event.object.status.conditions) && event.object.status.conditions.exists(c, c.type == "Ready" && c.status == "False" && !(has(c.reason) && c.reason in ["DependencyNotReady", "Progressing", "ProgressingWithRetry", "SourceNotReady", "WaitingForRevision"]))'
         input: '{"kind": "HelmRelease", "namespace": event.object.metadata.namespace, "name": event.object.metadata.name, "conditions": event.object.status.conditions}'
-  policy:
-    dedupeKey: 'input.kind + "/" + input.namespace + "/" + input.name'
-    settleWindow: 2m
-    cooldown: 2h
-    maxConcurrent: 1
-    maxRunsPerKey: 2
-    maxQueuedRuns: 5
   limits:
     maxSteps: 30
     maxCostUsd: "0.20"
     timeout: 6m
-    toolOutputBytes: 16384
-  systemPrompt: |
-    Diagnose and fix Flux Kustomization or HelmRelease Ready=False reconciliation failures:
-    1. Inspect the failing Flux object status, related Kubernetes events and pod logs using read-only K8s tools plus any configured observability MCP servers.
+  prompt: |
+    Diagnose and fix Flux Kustomization or HelmRelease Ready=False reconciliation failures in janpuc/home-ops:
+    1. Inspect the failing Flux object status, related Kubernetes events and pod logs using read-only K8s tools plus victoria-logs-mcp and prometheus-mcp.
     2. Identify whether the failure is a transient cluster or upstream issue (if so, call submit_result with action noop or notify without editing files) or a clear manifest error under kubernetes/apps/.
-    3. Before editing any manifest inside the sandbox, check git log -n 10 -- <path> and preserve inline # Note: comments.
-    4. Never touch talos/, .github/workflows/ or flux/, and never reduce memory requests or limits on protected GPU workloads.
-    5. Apply the minimal manifest fix inside the sandbox, validate offline and call submit_result with structured evidence.
-  tools:
-    kubernetes:
+    3. Before editing any manifest inside the sandbox, check git log -n 10 -- <path> and review inline # Note: comments.
+    4. Never touch talos/, .github/workflows/ or flux/, and never reduce memory requests or limits on AMD iGPU workloads (bge-embedding, bge-reranker, llmkube, plex).
+    5. Apply the minimal manifest fix inside the sandbox, validate offline with kubeconform and call submit_result with structured evidence.
+  requires:
+    connectors:
+      - mcp
+    k8sReadScopes:
       - apiGroups:
           - ""
         resources:
@@ -78,20 +57,9 @@ spec:
         verbs:
           - get
           - list
-    sandbox:
-      enabled: true
-      templateRef:
-        name: faber-validator
-        namespace: faber
-      timeout: 4m
-      validationProfiles:
+    validator:
+      profiles:
         - kubeconform
-  diffPolicy:
-    allowPaths:
-      - "kubernetes/apps/**"
-    maxChangedFiles: 5
-    maxChangedLines: 150
-    requireValidation: true
   outputSchema:
     type: object
     required:
@@ -116,7 +84,38 @@ spec:
         type: string
       suggestedRule:
         type: string
+  actions:
+    - name: open-flux-fix-pr
+      kind: open_pr
+      ceiling: HITL
+      blastRadius:
+        maxFiles: 5
+        maxLines: 150
+    - name: notify-ops
+      kind: notify
+      ceiling: Auto
   routes:
     - name: open-flux-fix-pr
       when: 'output.action == "open_pr"'
-      action: OpenPR
+      action: open-flux-fix-pr
+    - name: notify-flux-failure
+      when: 'output.action == "notify"'
+      action: notify-ops
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: flux-failure-fixer
+  namespace: faber
+spec:
+  suspended: true
+  playbookRef:
+    name: flux-failure-fixer
+  repositoryRefs:
+    - name: home-ops
+  connectorRefs:
+    - name: prometheus-mcp
+    - name: victoria-logs-mcp
+  trust: HITL
+  overrides:
+    dedupeKey: 'input.kind + "/" + input.namespace + "/" + input.name'

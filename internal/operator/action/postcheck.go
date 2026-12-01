@@ -96,7 +96,7 @@ func (o *PostCheckOutcome) ToVerificationStatus() *faberv1beta1.VerificationStat
 		msg = msg[:1024]
 	}
 	ts := metav1.NewTime(o.EvaluatedAt.UTC())
-	state := faberv1beta1.VerificationStateFailed
+	var state faberv1beta1.VerificationState
 	switch {
 	case o.Status == PostCheckStatusSkipped:
 		state = faberv1beta1.VerificationStateSkipped

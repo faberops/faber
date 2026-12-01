@@ -1,0 +1,28 @@
+apiVersion: faberops.dev/v1beta1
+kind: Connector
+metadata:
+  name: prometheus-mcp
+  namespace: faber
+spec:
+  type: mcp
+  url: http://prometheus-mcp.ai.svc.cluster.local:8080/mcp
+  capabilities:
+    - read
+  allowedTools:
+    - execute_query
+    - execute_range_query
+    - list_metrics
+---
+apiVersion: faberops.dev/v1beta1
+kind: Connector
+metadata:
+  name: victoria-logs-mcp
+  namespace: faber
+spec:
+  type: mcp
+  url: http://victoria-logs-mcp.ai.svc.cluster.local:8080/mcp
+  capabilities:
+    - read
+  allowedTools:
+    - query_logs
+    - hits

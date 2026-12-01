@@ -12,19 +12,19 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/store"
 )
 
 func TestApproveAndRejectRunEndpoints(t *testing.T) {
 	now := time.Date(2026, 11, 28, 21, 30, 0, 0, time.UTC)
-	cr1 := &faberv1alpha1.RemediationRun{
+	cr1 := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-wait-1", Namespace: "faber"},
-		Spec:       faberv1alpha1.RemediationRunSpec{PolicyRef: faberv1alpha1.LocalObjectRef{Name: "flux-fixer"}, TriggerSource: "gui"},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: "flux-fixer"}, TriggerSource: "gui"},
 	}
-	cr2 := &faberv1alpha1.RemediationRun{
+	cr2 := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-wait-2", Namespace: "faber"},
-		Spec:       faberv1alpha1.RemediationRunSpec{PolicyRef: faberv1alpha1.LocalObjectRef{Name: "flux-fixer"}, TriggerSource: "gui"},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: "flux-fixer"}, TriggerSource: "gui"},
 	}
 	k8sCl := newFakeK8sClient(t, cr1, cr2)
 
@@ -97,13 +97,13 @@ func TestApproveAndRejectRunEndpoints(t *testing.T) {
 		t.Fatalf("unexpected approve response: %+v", appResp)
 	}
 
-	var patched faberv1alpha1.RemediationRun
+	var patched faberv1beta1.AutomationRun
 	if err := k8sCl.Get(context.Background(), types.NamespacedName{Namespace: "faber", Name: "run-wait-1"}, &patched); err != nil {
 		t.Fatalf("Get patched CR: %v", err)
 	}
-	if patched.Annotations[faberv1alpha1.AnnotationApprovalDecision] != "approved" ||
-		patched.Annotations[faberv1alpha1.AnnotationApprovalActor] != "jan" ||
-		patched.Annotations[faberv1alpha1.AnnotationApprovalComment] != "ship it" {
+	if patched.Annotations[faberv1beta1.AnnotationApprovalDecision] != "approved" ||
+		patched.Annotations[faberv1beta1.AnnotationApprovalActor] != "jan" ||
+		patched.Annotations[faberv1beta1.AnnotationApprovalComment] != "ship it" {
 		t.Fatalf("unexpected patched annotations: %v", patched.Annotations)
 	}
 
@@ -171,7 +171,7 @@ func TestApproveAndRejectRunEndpoints(t *testing.T) {
 
 func TestSyncInvokeReturns202OnWaitingApprovalAndOpenAPIDocumentsApprovals(t *testing.T) {
 	now := time.Date(2026, 11, 28, 21, 45, 0, 0, time.UTC)
-	k8sCl := newFakeK8sClient(t, samplePolicyWithSchemas("faber", "ops-hygiene"))
+	k8sCl := newFakeK8sClient(t, samplePolicyWithSchemas("faber", "ops-hygiene")...)
 	srv, st := newTestServerWithConfig(t, func(cfg *ServerConfig) {
 		cfg.K8sClient = k8sCl
 		cfg.Now = func() time.Time { return now }
@@ -190,7 +190,7 @@ func TestSyncInvokeReturns202OnWaitingApprovalAndOpenAPIDocumentsApprovals(t *te
 		if err != nil {
 			return
 		}
-		run.Phase = string(faberv1alpha1.RunPhaseWaitingApproval)
+		run.Phase = string(faberv1beta1.RunPhaseWaitingApproval)
 		run.Steps = 2
 		run.OutputJSON = `{"action":"open_pr","summary":"Propose silence removal"}`
 		if err := st.UpdateRun(context.Background(), run); err != nil {

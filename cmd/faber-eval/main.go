@@ -12,7 +12,7 @@ import (
 	"os"
 	"strings"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/eval"
 )
@@ -61,11 +61,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 
 	var (
-		polOverride  *faberv1alpha1.MaintenancePolicy
-		repoOverride *faberv1alpha1.GitOpsRepository
+		pbOverride   *faberv1beta1.Playbook
+		autoOverride *faberv1beta1.Automation
+		repoOverride *faberv1beta1.Repository
 	)
 	if strings.TrimSpace(cfg.policyPath) != "" {
-		polOverride, err = eval.LoadPolicy(cfg.policyPath)
+		pbOverride, autoOverride, err = eval.LoadPlaybookAndAutomation(cfg.policyPath)
 		if err != nil {
 			return err
 		}
@@ -91,7 +92,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 
 	report, err := eval.RunSuite(ctx, cases, eval.RunOptions{
-		Policy:       polOverride,
+		Playbook:     pbOverride,
+		Automation:   autoOverride,
 		Repository:   repoOverride,
 		Model:        cfg.model,
 		LiveEndpoint: cfg.liveEndpoint,
@@ -124,8 +126,8 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.SetOutput(stderr)
 
 	fs.StringVar(&cfg.fixtures, "fixtures", "", "Path to eval fixture YAML/JSON file or directory")
-	fs.StringVar(&cfg.policyPath, "policy", "", "Optional MaintenancePolicy YAML override applied to all cases")
-	fs.StringVar(&cfg.repoPath, "repository", "", "Optional GitOpsRepository YAML override applied to all cases")
+	fs.StringVar(&cfg.policyPath, "policy", "", "Optional Playbook/Automation YAML override applied to all cases")
+	fs.StringVar(&cfg.repoPath, "repository", "", "Optional Repository YAML override applied to all cases")
 	fs.StringVar(&cfg.liveEndpoint, "live-endpoint", "", "Optional live LLM API base URL (for example LiteLLM) for real model A/B runs")
 	fs.StringVar(&cfg.protocol, "protocol", "openai", "LLM API wire protocol for --live-endpoint (openai or anthropic)")
 	fs.StringVar(&cfg.model, "model", "", "Optional model identifier override (for example opencode-go/deepseek-v4.1-flash)")

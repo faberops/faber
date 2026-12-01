@@ -4,30 +4,36 @@ triggerSource: webhook
 input:
   namespace: prod
   alertname: WorkerRestarting
-policy:
-  apiVersion: faberops.dev/v1alpha1
-  kind: MaintenancePolicy
+codeMode:
+  enabled: true
+  maxToolCalls: 12
+  maxBatchConcurrency: 4
+connectors:
+  - apiVersion: faberops.dev/v1beta1
+    kind: Connector
+    metadata:
+      name: prometheus
+      namespace: prod
+    spec:
+      type: mcp
+      url: http://prometheus-mcp.monitoring.svc.cluster.local:8080/mcp
+      capabilities: ["read"]
+      allowedTools: ["execute_query"]
+playbook:
+  apiVersion: faberops.dev/v1beta1
+  kind: Playbook
   metadata:
     name: codemode-triage
     namespace: prod
   spec:
-    systemPrompt: Use run_script in Starlark Code Mode to correlate Kubernetes pods, logs, events, and Prometheus metrics in one batch turn.
-    model:
-      primary: opencode-go/deepseek-v4.1-flash
-    tools:
-      codeMode:
-        enabled: true
-        maxToolCalls: 12
-        maxBatchConcurrency: 4
-      kubernetes:
+    version: 2.0.0
+    prompt: Use run_script in Starlark Code Mode to correlate Kubernetes pods, logs, events, and Prometheus metrics in one batch turn.
+    requires:
+      connectors: ["mcp"]
+      k8sReadScopes:
         - apiGroups: [""]
           resources: ["pods", "pods/log", "events"]
-          namespaces: ["prod"]
           verbs: ["get", "list"]
-      mcp:
-        - name: prometheus
-          url: http://prometheus-mcp.monitoring.svc.cluster.local:8080/mcp
-          allowTools: ["execute_query"]
     outputSchema:
       type: object
       required:
@@ -52,6 +58,21 @@ policy:
           type: integer
         summary:
           type: string
+automation:
+  apiVersion: faberops.dev/v1beta1
+  kind: Automation
+  metadata:
+    name: codemode-triage
+    namespace: prod
+  spec:
+    playbookRef:
+      name: codemode-triage
+    connectorRefs:
+      - name: prometheus
+    trust: Observe
+    overrides:
+      model: opencode-go/deepseek-v4.1-flash
+      namespaces: ["prod"]
 mockK8s:
   objects:
     - apiVersion: v1

@@ -16,7 +16,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/schema"
 	"github.com/faberops/faber/internal/operator/trigger"
 )
@@ -71,7 +71,8 @@ func TestAllExamplePacksValidCRDAndCEL(t *testing.T) {
 		t.Fatalf("expected at least 8 pack YAML files under %s, got %d: %v", packsDir, len(yamlFiles), yamlFiles)
 	}
 
-	policiesValidated := 0
+	playbooksValidated := 0
+	automationsValidated := 0
 	rbacDocsValidated := 0
 
 	for _, filePath := range yamlFiles {
@@ -101,13 +102,21 @@ func TestAllExamplePacksValidCRDAndCEL(t *testing.T) {
 			}
 
 			switch {
-			case header.APIVersion == faberv1alpha1.GroupVersion.String() && header.Kind == "MaintenancePolicy":
-				var pol faberv1alpha1.MaintenancePolicy
-				if err := sigsyaml.UnmarshalStrict(docBytes, &pol); err != nil {
-					t.Fatalf("%s doc[%d] strict decode MaintenancePolicy: %v", filePath, docIdx, err)
+			case header.APIVersion == faberv1beta1.GroupVersion.String() && header.Kind == "Playbook":
+				var pb faberv1beta1.Playbook
+				if err := sigsyaml.UnmarshalStrict(docBytes, &pb); err != nil {
+					t.Fatalf("%s doc[%d] strict decode Playbook: %v", filePath, docIdx, err)
 				}
-				validateMaintenancePolicyPack(t, filePath, &pol, celEval)
-				policiesValidated++
+				validatePlaybookPack(t, filePath, &pb, celEval)
+				playbooksValidated++
+
+			case header.APIVersion == faberv1beta1.GroupVersion.String() && header.Kind == "Automation":
+				var auto faberv1beta1.Automation
+				if err := sigsyaml.UnmarshalStrict(docBytes, &auto); err != nil {
+					t.Fatalf("%s doc[%d] strict decode Automation: %v", filePath, docIdx, err)
+				}
+				validateAutomationPack(t, filePath, &auto, celEval)
+				automationsValidated++
 
 			case header.APIVersion == "rbac.authorization.k8s.io/v1" && header.Kind == "ClusterRole":
 				var role rbacv1.ClusterRole
@@ -144,53 +153,41 @@ func TestAllExamplePacksValidCRDAndCEL(t *testing.T) {
 		}
 	}
 
-	if policiesValidated < 7 {
-		t.Fatalf("expected at least 7 MaintenancePolicy packs validated, got %d", policiesValidated)
+	if playbooksValidated < 7 {
+		t.Fatalf("expected at least 7 Playbook packs validated, got %d", playbooksValidated)
+	}
+	if automationsValidated < 7 {
+		t.Fatalf("expected at least 7 Automation packs validated, got %d", automationsValidated)
 	}
 	if rbacDocsValidated < 2 {
 		t.Fatalf("expected at least 2 Argo CD RBAC docs validated, got %d", rbacDocsValidated)
 	}
 }
 
-func validateMaintenancePolicyPack(t *testing.T, path string, pol *faberv1alpha1.MaintenancePolicy, celEval *trigger.CELEvaluator) {
+func validatePlaybookPack(t *testing.T, path string, pb *faberv1beta1.Playbook, celEval *trigger.CELEvaluator) {
 	t.Helper()
 
-	if strings.TrimSpace(pol.Name) == "" {
+	if strings.TrimSpace(pb.Name) == "" {
 		t.Fatalf("%s missing metadata.name", path)
 	}
-	if !pol.Spec.Suspended {
-		t.Fatalf("%s must default to spec.suspended: true", path)
+	if strings.TrimSpace(pb.Spec.Prompt) == "" {
+		t.Fatalf("%s missing spec.prompt", path)
 	}
-	if strings.TrimSpace(pol.Spec.RepositoryRef.Name) == "" {
-		t.Fatalf("%s missing spec.repositoryRef.name", path)
-	}
-	if strings.TrimSpace(pol.Spec.Model.Primary) == "" {
-		t.Fatalf("%s missing spec.model.primary", path)
-	}
-	if strings.TrimSpace(pol.Spec.SystemPrompt) == "" {
-		t.Fatalf("%s missing spec.systemPrompt", path)
-	}
-	if pol.Spec.Policy.MaxQueuedRuns < 0 {
-		t.Fatalf("%s policy.maxQueuedRuns must be non-negative", path)
-	}
-	if err := celEval.ValidateDedupeKey(pol.Spec.Policy.DedupeKey); err != nil {
-		t.Fatalf("%s invalid policy.dedupeKey CEL: %v", path, err)
-	}
-	if pol.Spec.InputSchema != nil && len(pol.Spec.InputSchema.Raw) > 0 {
-		if _, err := schema.Compile(pol.Spec.InputSchema.Raw); err != nil {
+	if pb.Spec.InputSchema != nil && len(pb.Spec.InputSchema.Raw) > 0 {
+		if _, err := schema.Compile(pb.Spec.InputSchema.Raw); err != nil {
 			t.Fatalf("%s invalid inputSchema: %v", path, err)
 		}
 	}
-	if pol.Spec.OutputSchema != nil && len(pol.Spec.OutputSchema.Raw) > 0 {
-		if _, err := schema.Compile(pol.Spec.OutputSchema.Raw); err != nil {
+	if pb.Spec.OutputSchema != nil && len(pb.Spec.OutputSchema.Raw) > 0 {
+		if _, err := schema.Compile(pb.Spec.OutputSchema.Raw); err != nil {
 			t.Fatalf("%s invalid outputSchema: %v", path, err)
 		}
 	}
-	if len(pol.Spec.Triggers) == 0 {
+	if len(pb.Spec.Triggers) == 0 {
 		t.Fatalf("%s must declare at least one trigger", path)
 	}
 
-	for i, trig := range pol.Spec.Triggers {
+	for i, trig := range pb.Spec.Triggers {
 		if trig.Cron != nil {
 			if _, err := cron.ParseStandard(trig.Cron.Schedule); err != nil {
 				t.Fatalf("%s triggers[%d].cron invalid schedule: %v", path, i, err)
@@ -219,26 +216,75 @@ func validateMaintenancePolicyPack(t *testing.T, path string, pol *faberv1alpha1
 		}
 	}
 
-	for i, scope := range pol.Spec.Tools.Kubernetes {
-		for _, res := range scope.Resources {
-			if strings.EqualFold(res, "secrets") || strings.EqualFold(res, "secret") {
-				t.Fatalf("%s tools.kubernetes[%d] must never grant access to secrets", path, i)
+	if pb.Spec.Requires != nil {
+		for i, scope := range pb.Spec.Requires.K8sReadScopes {
+			for _, res := range scope.Resources {
+				if strings.EqualFold(res, "secrets") || strings.EqualFold(res, "secret") {
+					t.Fatalf("%s requires.k8sReadScopes[%d] must never grant access to secrets", path, i)
+				}
 			}
 		}
-	}
-	if pol.Spec.Tools.Sandbox != nil {
-		for i, profile := range pol.Spec.Tools.Sandbox.ValidationProfiles {
-			if !profile.IsValid() {
-				t.Fatalf("%s tools.sandbox.validationProfiles[%d] %q is invalid", path, i, profile)
+		if pb.Spec.Requires.Validator != nil {
+			for i, profile := range pb.Spec.Requires.Validator.Profiles {
+				switch profile {
+				case faberv1beta1.ValidatorProfileKubeconform,
+					faberv1beta1.ValidatorProfileHelmTemplate,
+					faberv1beta1.ValidatorProfileKustomizeBuild,
+					faberv1beta1.ValidatorProfileKyverno,
+					faberv1beta1.ValidatorProfileConftest:
+				default:
+					t.Fatalf("%s requires.validator.profiles[%d] %q is invalid", path, i, profile)
+				}
 			}
 		}
 	}
 
-	for i, route := range pol.Spec.Routes {
+	for i, route := range pb.Spec.Routes {
 		if err := celEval.ValidateRouteWhen(route.When); err != nil {
 			t.Fatalf("%s routes[%d].when invalid CEL: %v", path, i, err)
 		}
 	}
+}
+
+func validateAutomationPack(t *testing.T, path string, auto *faberv1beta1.Automation, celEval *trigger.CELEvaluator) {
+	t.Helper()
+
+	if strings.TrimSpace(auto.Name) == "" {
+		t.Fatalf("%s Automation missing metadata.name", path)
+	}
+	if auto.Spec.PlaybookRef == nil && (auto.Spec.Playbook == nil || auto.Spec.Playbook.OCI == "") {
+		t.Fatalf("%s Automation missing playbookRef or playbook.oci", path)
+	}
+	if auto.Spec.Overrides != nil && auto.Spec.Overrides.DedupeKey != "" {
+		if err := celEval.ValidateDedupeKey(auto.Spec.Overrides.DedupeKey); err != nil {
+			t.Fatalf("%s invalid overrides.dedupeKey CEL: %v", path, err)
+		}
+	}
+}
+
+func loadPlaybookFromMultiDoc(t *testing.T, raw []byte) *faberv1beta1.Playbook {
+	t.Helper()
+	docs, err := splitYAMLDocuments(raw)
+	if err != nil {
+		t.Fatalf("splitYAMLDocuments: %v", err)
+	}
+	for _, doc := range docs {
+		var hdr struct {
+			Kind string `json:"kind"`
+		}
+		if err := sigsyaml.Unmarshal(doc, &hdr); err != nil {
+			t.Fatalf("unmarshal header: %v", err)
+		}
+		if hdr.Kind == "Playbook" {
+			var pb faberv1beta1.Playbook
+			if err := sigsyaml.UnmarshalStrict(doc, &pb); err != nil {
+				t.Fatalf("unmarshal Playbook: %v", err)
+			}
+			return &pb
+		}
+	}
+	t.Fatal("no Playbook document found")
+	return nil
 }
 
 func TestFluxFailureFixerCELRejectsTransientCascadeReasons(t *testing.T) {
@@ -270,18 +316,12 @@ func TestFluxFailureFixerCELRejectsTransientCascadeReasons(t *testing.T) {
 		"deploy": deployBytes,
 		"pack":   packBytes,
 	} {
-		var pol faberv1alpha1.MaintenancePolicy
-		if err := sigsyaml.UnmarshalStrict(raw, &pol); err != nil {
-			t.Fatalf("%s unmarshal flux-failure-fixer: %v", name, err)
-		}
-		if pol.Spec.Policy.MaxQueuedRuns != 5 {
-			t.Fatalf("%s spec.policy.maxQueuedRuns = %d, want 5", name, pol.Spec.Policy.MaxQueuedRuns)
-		}
-		if len(pol.Spec.Triggers) != 2 {
-			t.Fatalf("%s expected 2 triggers (Kustomization, HelmRelease), got %d", name, len(pol.Spec.Triggers))
+		pb := loadPlaybookFromMultiDoc(t, raw)
+		if len(pb.Spec.Triggers) != 2 {
+			t.Fatalf("%s expected 2 triggers (Kustomization, HelmRelease), got %d", name, len(pb.Spec.Triggers))
 		}
 
-		for _, trig := range pol.Spec.Triggers {
+		for _, trig := range pb.Spec.Triggers {
 			matchExpr := trig.Kubernetes.Match
 
 			rejectedReasons := []string{
@@ -360,11 +400,8 @@ func TestArgoCDSyncFixerCELMatchesFailuresAndExcludesProgressing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read argocd-sync-fixer.yaml: %v", err)
 	}
-	var pol faberv1alpha1.MaintenancePolicy
-	if err := sigsyaml.UnmarshalStrict(raw, &pol); err != nil {
-		t.Fatalf("unmarshal argocd-sync-fixer.yaml: %v", err)
-	}
-	matchExpr := pol.Spec.Triggers[0].Kubernetes.Match
+	pb := loadPlaybookFromMultiDoc(t, raw)
+	matchExpr := pb.Spec.Triggers[0].Kubernetes.Match
 
 	cases := []struct {
 		name   string

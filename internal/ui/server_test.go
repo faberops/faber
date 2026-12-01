@@ -18,7 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -60,7 +60,7 @@ func newTestServer(t *testing.T) (*Server, *store.SQLiteStore) {
 func newFakeK8sReader(t *testing.T, objs ...client.Object) client.Reader {
 	t.Helper()
 	sc := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(sc); err != nil {
+	if err := faberv1beta1.AddToScheme(sc); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
 	return fake.NewClientBuilder().WithScheme(sc).WithObjects(objs...).Build()
@@ -166,18 +166,20 @@ func TestAPIOverviewEndpoint(t *testing.T) {
 	metrics.IncPolicyDenial("ops-hygiene", observability.DenialReasonSecretDetected)
 
 	k8sReader := newFakeK8sReader(t,
-		&faberv1alpha1.MaintenancePolicy{
+		&faberv1beta1.Automation{
 			ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-			Spec: faberv1alpha1.MaintenancePolicySpec{
-				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-				SystemPrompt:  "Check expired silences.",
+			Spec: faberv1beta1.AutomationSpec{
+				PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "ops-hygiene-pb"},
+				RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+				Trust:          faberv1beta1.TrustLevelHITL,
 			},
 		},
-		&faberv1alpha1.MaintenancePolicy{
+		&faberv1beta1.Automation{
 			ObjectMeta: metav1.ObjectMeta{Name: "idle-policy", Namespace: "faber"},
-			Spec: faberv1alpha1.MaintenancePolicySpec{
-				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-				SystemPrompt:  "Idle policy with zero runs.",
+			Spec: faberv1beta1.AutomationSpec{
+				PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "idle-pb"},
+				RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+				Trust:          faberv1beta1.TrustLevelObserve,
 			},
 		},
 	)
@@ -268,19 +270,19 @@ func TestAPIOverviewEndpoint(t *testing.T) {
 func TestAPIOverviewMarksRetiredAndSuspendedPolicies(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	k8sReader := newFakeK8sClient(t,
-		&faberv1alpha1.MaintenancePolicy{
+		&faberv1beta1.Automation{
 			ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-			Spec: faberv1alpha1.MaintenancePolicySpec{
-				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-				SystemPrompt:  "Hygiene audit.",
+			Spec: faberv1beta1.AutomationSpec{
+				PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "ops-hygiene-pb"},
+				RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
 			},
 		},
-		&faberv1alpha1.MaintenancePolicy{
+		&faberv1beta1.Automation{
 			ObjectMeta: metav1.ObjectMeta{Name: "paused-policy", Namespace: "faber"},
-			Spec: faberv1alpha1.MaintenancePolicySpec{
-				Suspended:     true,
-				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-				SystemPrompt:  "Suspended policy.",
+			Spec: faberv1beta1.AutomationSpec{
+				Suspended:      true,
+				PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "paused-pb"},
+				RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
 			},
 		},
 	)
@@ -457,63 +459,59 @@ func TestAPIPoliciesAndRepositories(t *testing.T) {
 
 	// With fake K8sReader populated across two namespaces.
 	reader := newFakeK8sReader(t,
-		&faberv1alpha1.GitOpsRepository{
+		&faberv1beta1.Repository{
 			ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				GitHub: &faberv1alpha1.GitHubConfig{
-					Owner:          "janpuc",
-					Repo:           "home-ops",
-					DefaultBranch:  "main",
-					AppID:          100,
-					InstallationID: 200,
-					PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{
-						Name: "faber-github-app",
-						Key:  "privateKey",
+			Spec: faberv1beta1.RepositorySpec{
+				Forge: faberv1beta1.ForgeConfig{
+					Provider:      faberv1beta1.ForgeProviderGitHub,
+					Owner:         "janpuc",
+					Repo:          "home-ops",
+					DefaultBranch: "main",
+					GitHubApp: &faberv1beta1.GitHubAppAuth{
+						AppID:          100,
+						InstallationID: 200,
+						SecretRef: faberv1beta1.SecretKeyRef{
+							Name: "faber-github-app",
+							Key:  "privateKey",
+						},
 					},
 				},
-				Guardrails: faberv1alpha1.RepoGuardrails{
+				Guardrails: faberv1beta1.RepositoryGuardrails{
 					DenyPaths: []string{"secrets/**"},
 				},
 			},
-			Status: faberv1alpha1.GitOpsRepositoryStatus{Ready: true},
+			Status: faberv1beta1.RepositoryStatus{Ready: true},
 		},
-		&faberv1alpha1.GitOpsRepository{
+		&faberv1beta1.Repository{
 			ObjectMeta: metav1.ObjectMeta{Name: "staging", Namespace: "other"},
-			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				Forge: &faberv1alpha1.ForgeConfig{
-					Provider:       faberv1alpha1.ForgeProviderGitLab,
+			Spec: faberv1beta1.RepositorySpec{
+				Forge: faberv1beta1.ForgeConfig{
+					Provider:       faberv1beta1.ForgeProviderGitLab,
 					BaseURL:        "https://gitlab.example.com",
 					Owner:          "platform/ops",
 					Repo:           "staging",
 					DefaultBranch:  "main",
 					BranchPrefix:   "agent/",
-					TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "staging-gitlab", Key: "token"},
+					TokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "staging-gitlab", Key: "token"},
 				},
 			},
 		},
-		&faberv1alpha1.MaintenancePolicy{
+		&faberv1beta1.Automation{
 			ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-			Spec: faberv1alpha1.MaintenancePolicySpec{
-				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-				Model: faberv1alpha1.ModelConfig{
-					Primary: "opencode-go/deepseek-v4.1-flash",
-					EndpointRef: &faberv1alpha1.ModelEndpointConfig{
-						BaseURL: "http://litellm.ai.svc.cluster.local:4000/v1",
-						APIKeySecretRef: faberv1alpha1.SecretKeyRef{
-							Name: "faber-litellm",
-							Key:  "apiKey",
-						},
-					},
+			Spec: faberv1beta1.AutomationSpec{
+				PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "ops-hygiene-pb"},
+				RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+				Overrides: &faberv1beta1.AutomationOverrides{
+					Model: "opencode-go/deepseek-v4.1-flash",
 				},
-				SystemPrompt: "Audit silences.",
 			},
-			Status: faberv1alpha1.MaintenancePolicyStatus{Ready: true},
+			Status: faberv1beta1.AutomationStatus{Ready: true},
 		},
-		&faberv1alpha1.MaintenancePolicy{
+		&faberv1beta1.Automation{
 			ObjectMeta: metav1.ObjectMeta{Name: "other-pol", Namespace: "other"},
-			Spec: faberv1alpha1.MaintenancePolicySpec{
-				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "staging"},
-				SystemPrompt:  "Other.",
+			Spec: faberv1beta1.AutomationSpec{
+				PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "other-pb"},
+				RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "staging"}},
 			},
 		},
 	)
@@ -571,7 +569,7 @@ func TestAPIPoliciesAndRepositories(t *testing.T) {
 	if repoResp.Count != 1 || repoResp.Items[0].Name != "home-ops" {
 		t.Fatalf("unexpected repositories: %+v", repoResp)
 	}
-	if repoResp.Items[0].Forge.Provider != faberv1alpha1.ForgeProviderGitHub || repoResp.Items[0].Forge.WebURL != "https://github.com/janpuc/home-ops" {
+	if repoResp.Items[0].Forge.Provider != faberv1beta1.ForgeProviderGitHub || repoResp.Items[0].Forge.WebURL != "https://github.com/janpuc/home-ops" {
 		t.Fatalf("unexpected legacy github resolved forge: %+v", repoResp.Items[0].Forge)
 	}
 	denyJoined := strings.Join(repoResp.Items[0].EffectiveDenyPaths, ",")
@@ -592,7 +590,7 @@ func TestAPIPoliciesAndRepositories(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &repoResp); err != nil {
 		t.Fatalf("decode other repositories: %v", err)
 	}
-	if repoResp.Count != 1 || repoResp.Items[0].Forge.Provider != faberv1alpha1.ForgeProviderGitLab || repoResp.Items[0].Forge.WebURL != "https://gitlab.example.com/platform/ops/staging" {
+	if repoResp.Count != 1 || repoResp.Items[0].Forge.Provider != faberv1beta1.ForgeProviderGitLab || repoResp.Items[0].Forge.WebURL != "https://gitlab.example.com/platform/ops/staging" {
 		t.Fatalf("unexpected gitlab resolved forge: %+v", repoResp.Items)
 	}
 }
@@ -795,68 +793,73 @@ func TestProfileEndpointsAndResolvedPolicyView(t *testing.T) {
 	}()
 
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
 
-	mp := &faberv1alpha1.ModelProfile{
+	llmConn := &faberv1beta1.Connector{
 		ObjectMeta: metav1.ObjectMeta{Name: "default-flash", Namespace: "faber"},
-		Spec: faberv1alpha1.ModelProfileSpec{
-			Endpoint: faberv1alpha1.ModelEndpointConfig{
-				BaseURL:         "http://litellm.ai:4000/v1",
-				Protocol:        faberv1alpha1.ModelProtocolOpenAI,
-				APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:      faberv1beta1.ConnectorTypeLLM,
+			URL:       "http://litellm.ai:4000/v1",
+			Default:   true,
+			SecretRef: &faberv1beta1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
+			Config: map[string]string{
+				"protocol":     "openai",
+				"defaultModel": "opencode-go/deepseek-v4.1-flash",
 			},
-			Primary:  "opencode-go/deepseek-v4.1-flash",
-			Verifier: "minimax/MiniMax-M3.1-Flash",
-			DefaultLimits: &faberv1alpha1.RunLimits{
+		},
+		Status: faberv1beta1.ConnectorStatus{Ready: true},
+	}
+	mcpConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "obs-readonly", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type: faberv1beta1.ConnectorTypeMCP,
+			URL:  "http://prometheus-mcp.ai:8080/mcp",
+		},
+		Status: faberv1beta1.ConnectorStatus{Ready: true},
+	}
+	repo := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+		Spec: faberv1beta1.RepositorySpec{
+			Forge: faberv1beta1.ForgeConfig{
+				Provider: faberv1beta1.ForgeProviderGitHub,
+				Owner:    "janpuc",
+				Repo:     "home-ops",
+			},
+		},
+	}
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "minimal-pb", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Fix Flux errors.",
+			Limits: &faberv1beta1.RunLimits{
 				MaxSteps:   30,
 				MaxCostUSD: "0.20",
 			},
-		},
-		Status: faberv1alpha1.ModelProfileStatus{Ready: true},
-	}
-	tp := &faberv1alpha1.ToolProfile{
-		ObjectMeta: metav1.ObjectMeta{Name: "obs-readonly", Namespace: "faber"},
-		Spec: faberv1alpha1.ToolProfileSpec{
-			MCP: []faberv1alpha1.MCPServerConfig{
-				{Name: "prometheus", URL: "http://prometheus-mcp.ai:8080/mcp"},
+			Routes: []faberv1beta1.PlaybookRoute{
+				{Name: "default-open-pr", When: `output.action == "open_pr"`, Action: "open-pr"},
 			},
 		},
-		Status: faberv1alpha1.ToolProfileStatus{Ready: true, MCPCount: 1},
 	}
-	repo := &faberv1alpha1.GitOpsRepository{
-		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub:                 &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops"},
-			DefaultModelProfileRef: &faberv1alpha1.LocalObjectRef{Name: "default-flash"},
-			DefaultToolProfileRefs: []faberv1alpha1.LocalObjectRef{{Name: "obs-readonly"}},
-		},
-	}
-	pol := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "minimal-policy", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-			SystemPrompt:  "Fix Flux errors.",
-			Tools: faberv1alpha1.ToolsConfig{
-				Sandbox: &faberv1alpha1.SandboxToolConfig{Enabled: true},
-			},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: pb.Name},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
 		},
-		Status: faberv1alpha1.MaintenancePolicyStatus{
-			Ready:             true,
-			EffectiveModel:    "opencode-go/deepseek-v4.1-flash",
-			EffectiveVerifier: "minimax/MiniMax-M3.1-Flash",
-			ModelProfile:      "default-flash",
+		Status: faberv1beta1.AutomationStatus{
+			Ready: true,
 		},
 	}
 
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mp, tp, repo, pol).Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(llmConn, mcpConn, repo, pb, auto).Build()
 	srv, err := NewServer(ServerConfig{Store: st, K8sReader: k8sClient})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	// 1. /api/v1/policies returns resolved effectiveModel, effectiveLimits, effectiveTools, effectiveRoutes.
+	// 1. /api/v1/policies returns resolved effectiveModel, effectiveLimits, effectiveRoutes.
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/policies?namespace=faber", nil))
 	if rec.Code != http.StatusOK {
@@ -869,31 +872,31 @@ func TestProfileEndpointsAndResolvedPolicyView(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &polResp); err != nil {
 		t.Fatalf("unmarshal policies: %v", err)
 	}
-	if polResp.Count != 1 || polResp.Items[0].EffectiveModel == nil || polResp.Items[0].EffectiveModel.Primary != "opencode-go/deepseek-v4.1-flash" {
+	if polResp.Count != 1 || polResp.Items[0].EffectiveModel != "opencode-go/deepseek-v4.1-flash" {
 		t.Fatalf("unexpected policies response: %+v", polResp)
 	}
-	if polResp.Items[0].EffectiveTools == nil || len(polResp.Items[0].EffectiveTools.MCP) != 1 {
-		t.Fatalf("expected resolved MCP tools on PolicyView: %+v", polResp.Items[0].EffectiveTools)
+	if polResp.Items[0].EffectiveLimits == nil || polResp.Items[0].EffectiveLimits.MaxSteps != 30 {
+		t.Fatalf("expected resolved limits on PolicyView: %+v", polResp.Items[0].EffectiveLimits)
 	}
 	if len(polResp.Items[0].EffectiveRoutes) != 1 || polResp.Items[0].EffectiveRoutes[0].Name != "default-open-pr" {
 		t.Fatalf("expected default-open-pr effectiveRoute on PolicyView: %+v", polResp.Items[0].EffectiveRoutes)
 	}
 
-	// 2. /api/v1/modelprofiles and /api/v1/toolprofiles list profiles cleanly.
-	recMP := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recMP, httptest.NewRequest(http.MethodGet, "/api/v1/modelprofiles?namespace=faber", nil))
-	if recMP.Code != http.StatusOK || !strings.Contains(recMP.Body.String(), `"default-flash"`) {
-		t.Fatalf("GET /api/v1/modelprofiles = %d: %s", recMP.Code, recMP.Body.String())
+	// 2. /api/v1/connectors and /api/v1/playbooks list v1beta1 resources cleanly.
+	recConn := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recConn, httptest.NewRequest(http.MethodGet, "/api/v1/connectors?namespace=faber", nil))
+	if recConn.Code != http.StatusOK || !strings.Contains(recConn.Body.String(), `"default-flash"`) || !strings.Contains(recConn.Body.String(), `"obs-readonly"`) {
+		t.Fatalf("GET /api/v1/connectors = %d: %s", recConn.Code, recConn.Body.String())
 	}
 
-	recTP := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recTP, httptest.NewRequest(http.MethodGet, "/api/v1/toolprofiles?namespace=faber", nil))
-	if recTP.Code != http.StatusOK || !strings.Contains(recTP.Body.String(), `"obs-readonly"`) {
-		t.Fatalf("GET /api/v1/toolprofiles = %d: %s", recTP.Code, recTP.Body.String())
+	recPB := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPB, httptest.NewRequest(http.MethodGet, "/api/v1/playbooks?namespace=faber", nil))
+	if recPB.Code != http.StatusOK || !strings.Contains(recPB.Body.String(), `"minimal-pb"`) {
+		t.Fatalf("GET /api/v1/playbooks = %d: %s", recPB.Code, recPB.Body.String())
 	}
 }
 
-func TestNotificationProfilesPolicyTemplatesAndEffectiveNotificationsAPI(t *testing.T) {
+func TestConnectorsPlaybooksAndEffectiveNotificationsAPI(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "faber.db")})
 	if err != nil {
@@ -906,131 +909,118 @@ func TestNotificationProfilesPolicyTemplatesAndEffectiveNotificationsAPI(t *test
 	}()
 
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
 
-	repoNP := &faberv1alpha1.NotificationProfile{
-		ObjectMeta: metav1.ObjectMeta{Name: "repo-notifs", Namespace: "faber"},
-		Spec: faberv1alpha1.NotificationProfileSpec{
-			Targets: []faberv1alpha1.NotificationTarget{
-				{
-					Name:      "ops",
-					Type:      faberv1alpha1.NotificationTargetWebhook,
-					URL:       "https://user:pass@repo.example/ops?token=leaked",
-					SecretRef: &faberv1alpha1.SecretKeyRef{Name: "super-secret-repo-name", Key: "hmac"},
-					Events:    []faberv1alpha1.NotificationEvent{faberv1alpha1.NotificationEventFailed},
-				},
-				{
-					Name: "chat",
-					Type: faberv1alpha1.NotificationTargetSlack,
-					URL:  "https://hooks.slack.com/services/T000/B000/SECRETTOKEN",
-				},
-			},
+	chatConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "chat", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:         faberv1beta1.ConnectorTypeSlack,
+			URL:          "https://hooks.slack.com/services/T000/B000/SECRETTOKEN",
+			Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityNotify},
 		},
-		Status: faberv1alpha1.NotificationProfileStatus{Ready: true, TargetCount: 2},
+		Status: faberv1beta1.ConnectorStatus{Ready: true},
 	}
-	policyNP := &faberv1alpha1.NotificationProfile{
-		ObjectMeta: metav1.ObjectMeta{Name: "policy-notifs", Namespace: "faber"},
-		Spec: faberv1alpha1.NotificationProfileSpec{
-			Targets: []faberv1alpha1.NotificationTarget{
-				{
-					Name:      "ops",
-					Type:      faberv1alpha1.NotificationTargetMatrix,
-					URL:       "https://matrix.example.com",
-					RoomID:    "!ops:example.com",
-					SecretRef: &faberv1alpha1.SecretKeyRef{Name: "super-secret-matrix-name", Key: "accessToken"},
-					Events:    []faberv1alpha1.NotificationEvent{faberv1alpha1.NotificationEventWaitingApproval},
-				},
-			},
+	opsConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:         faberv1beta1.ConnectorTypeMatrix,
+			URL:          "https://matrix.example.com",
+			Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityNotify},
+			SecretRef:    &faberv1beta1.SecretKeyRef{Name: "super-secret-matrix-name", Key: "accessToken"},
+			Config:       map[string]string{"roomId": "!ops:example.com"},
 		},
-		Status: faberv1alpha1.NotificationProfileStatus{Ready: true, TargetCount: 1},
+		Status: faberv1beta1.ConnectorStatus{Ready: true},
 	}
-	tmpl := &faberv1alpha1.PolicyTemplate{
+	pb := &faberv1beta1.Playbook{
 		ObjectMeta: metav1.ObjectMeta{Name: "org-audit", Namespace: "faber"},
-		Spec: faberv1alpha1.PolicyTemplateSpec{
-			Description:  "Org audit template",
-			SystemPrompt: "Audit cluster state.",
-			Triggers: []faberv1alpha1.TriggerSpec{
-				{Name: "daily", Cron: &faberv1alpha1.CronTrigger{Schedule: "0 8 * * *"}},
+		Spec: faberv1beta1.PlaybookSpec{
+			Description: "Org audit playbook",
+			Prompt:      "Audit cluster state.",
+			Triggers: []faberv1beta1.PlaybookTrigger{
+				{Name: "daily", Cron: &faberv1beta1.CronTrigger{Schedule: "0 8 * * *"}},
 			},
 		},
-		Status: faberv1alpha1.PolicyTemplateStatus{Ready: true},
 	}
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "faberops",
-				Repo:                "home-ops",
-				AppID:               1,
-				InstallationID:      2,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "gh-key", Key: "pem"},
+		Spec: faberv1beta1.RepositorySpec{
+			Forge: faberv1beta1.ForgeConfig{
+				Provider: faberv1beta1.ForgeProviderGitHub,
+				Owner:    "faberops",
+				Repo:     "home-ops",
+				GitHubApp: &faberv1beta1.GitHubAppAuth{
+					AppID:          1,
+					InstallationID: 2,
+					SecretRef:      faberv1beta1.SecretKeyRef{Name: "gh-key", Key: "pem"},
+				},
 			},
-			DefaultNotificationProfileRefs: []faberv1alpha1.LocalObjectRef{{Name: "repo-notifs"}},
 		},
 	}
-	pol := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "audit-policy", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			TemplateRef:             &faberv1alpha1.LocalObjectRef{Name: "org-audit"},
-			RepositoryRef:           faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-			NotificationProfileRefs: []faberv1alpha1.LocalObjectRef{{Name: "policy-notifs"}},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "org-audit"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+			Notify: []faberv1beta1.LocalObjectRef{
+				{Name: "ops"},
+				{Name: "chat"},
+			},
 		},
-		Status: faberv1alpha1.MaintenancePolicyStatus{
-			Ready:          true,
-			ActiveTemplate: "org-audit",
+		Status: faberv1beta1.AutomationStatus{
+			Ready: true,
 		},
 	}
 
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(repoNP, policyNP, tmpl, repo, pol).Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(chatConn, opsConn, pb, repo, auto).Build()
 	srv, err := NewServer(ServerConfig{Store: st, K8sReader: k8sClient})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	// 1. GET /api/v1/notificationprofiles
-	recNP := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recNP, httptest.NewRequest(http.MethodGet, "/api/v1/notificationprofiles?namespace=faber", nil))
-	if recNP.Code != http.StatusOK {
-		t.Fatalf("GET /api/v1/notificationprofiles = %d: %s", recNP.Code, recNP.Body.String())
+	// 1. GET /api/v1/connectors
+	recConn := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recConn, httptest.NewRequest(http.MethodGet, "/api/v1/connectors?namespace=faber", nil))
+	if recConn.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/connectors = %d: %s", recConn.Code, recConn.Body.String())
 	}
-	var npResp struct {
-		Items []NotificationProfileView `json:"items"`
-		Count int                       `json:"count"`
+	var connResp struct {
+		Items []ConnectorView `json:"items"`
+		Count int             `json:"count"`
 	}
-	if err := json.Unmarshal(recNP.Body.Bytes(), &npResp); err != nil {
-		t.Fatalf("unmarshal notificationprofiles: %v", err)
+	if err := json.Unmarshal(recConn.Body.Bytes(), &connResp); err != nil {
+		t.Fatalf("unmarshal connectors: %v", err)
 	}
-	if npResp.Count != 2 || npResp.Items[0].Name != "policy-notifs" || npResp.Items[1].Name != "repo-notifs" {
-		t.Fatalf("unexpected notificationprofiles response: %+v", npResp)
-	}
-
-	// 2. GET /api/v1/policytemplates
-	recPT := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPT, httptest.NewRequest(http.MethodGet, "/api/v1/policytemplates?namespace=faber", nil))
-	if recPT.Code != http.StatusOK {
-		t.Fatalf("GET /api/v1/policytemplates = %d: %s", recPT.Code, recPT.Body.String())
-	}
-	var ptResp struct {
-		Items []PolicyTemplateView `json:"items"`
-		Count int                  `json:"count"`
-	}
-	if err := json.Unmarshal(recPT.Body.Bytes(), &ptResp); err != nil {
-		t.Fatalf("unmarshal policytemplates: %v", err)
-	}
-	if ptResp.Count != 1 || ptResp.Items[0].Name != "org-audit" {
-		t.Fatalf("unexpected policytemplates response: %+v", ptResp)
+	if connResp.Count != 2 || connResp.Items[0].Name != "chat" || connResp.Items[1].Name != "ops" {
+		t.Fatalf("unexpected connectors response: %+v", connResp)
 	}
 
-	// 3. GET /api/v1/policies returns template triggers + effectiveNotifications with redacted secret refs and URLs.
+	// 2. GET /api/v1/playbooks
+	recPB := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPB, httptest.NewRequest(http.MethodGet, "/api/v1/playbooks?namespace=faber", nil))
+	if recPB.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/playbooks = %d: %s", recPB.Code, recPB.Body.String())
+	}
+	var pbResp struct {
+		Items []PlaybookView `json:"items"`
+		Count int            `json:"count"`
+	}
+	if err := json.Unmarshal(recPB.Body.Bytes(), &pbResp); err != nil {
+		t.Fatalf("unmarshal playbooks: %v", err)
+	}
+	if pbResp.Count != 1 || pbResp.Items[0].Name != "org-audit" {
+		t.Fatalf("unexpected playbooks response: %+v", pbResp)
+	}
+
+	// 3. GET /api/v1/policies returns playbook triggers + effectiveNotifications with redacted secret refs and URLs.
 	recPol := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recPol, httptest.NewRequest(http.MethodGet, "/api/v1/policies?namespace=faber", nil))
 	if recPol.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/policies = %d: %s", recPol.Code, recPol.Body.String())
 	}
 	body := recPol.Body.String()
-	if strings.Contains(body, "super-secret-matrix-name") || strings.Contains(body, "super-secret-repo-name") || strings.Contains(body, "SECRETTOKEN") {
+	if strings.Contains(body, "super-secret-matrix-name") || strings.Contains(body, "SECRETTOKEN") {
 		t.Fatalf("effectiveNotifications leaked secret name or webhook token in /api/v1/policies: %s", body)
 	}
 	var polResp struct {
@@ -1045,7 +1035,7 @@ func TestNotificationProfilesPolicyTemplatesAndEffectiveNotificationsAPI(t *test
 	}
 	pv := polResp.Items[0]
 	if len(pv.EffectiveTriggers) != 1 || pv.EffectiveTriggers[0].Name != "daily" {
-		t.Fatalf("expected PolicyTemplate trigger on PolicyView, got %+v", pv.EffectiveTriggers)
+		t.Fatalf("expected Playbook trigger on PolicyView, got %+v", pv.EffectiveTriggers)
 	}
 	if len(pv.EffectiveNotifications) != 2 {
 		t.Fatalf("expected 2 effectiveNotifications, got %+v", pv.EffectiveNotifications)
@@ -1054,8 +1044,8 @@ func TestNotificationProfilesPolicyTemplatesAndEffectiveNotificationsAPI(t *test
 	for _, n := range pv.EffectiveNotifications {
 		byName[n.Name] = n
 	}
-	if byName["ops"].Type != faberv1alpha1.NotificationTargetMatrix || !byName["ops"].HasSecretRef || byName["ops"].RoomID != "!ops:example.com" {
-		t.Fatalf("expected policy-notifs to override ops target safely, got %+v", byName["ops"])
+	if byName["ops"].Type != faberv1beta1.ConnectorTypeMatrix || !byName["ops"].HasSecretRef || byName["ops"].RoomID != "!ops:example.com" {
+		t.Fatalf("expected ops Matrix notification view, got %+v", byName["ops"])
 	}
 	if byName["chat"].URL != "https://hooks.slack.com/[REDACTED]" {
 		t.Fatalf("expected redacted Slack webhook URL, got %q", byName["chat"].URL)

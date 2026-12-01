@@ -1,0 +1,35 @@
+apiVersion: faberops.dev/v1beta1
+kind: TrustPolicy
+metadata:
+  name: default-trust
+  namespace: faber
+spec:
+  defaultCeiling: HITL
+  actionCeilings:
+    - actionKind: open_pr
+      ceiling: AITL
+    - actionKind: k8s_action
+      ceiling: HITL
+  changeFreezeWindows:
+    - name: weekend-freeze
+      daysOfWeek:
+        - Sat
+        - Sun
+      startHour: 0
+      endHour: 23
+  approvers:
+    minVotes: 1
+    requireDistinctApprover: true
+    allowedGroups:
+      - platform-oncall
+      - sre
+  protectedWorkloads:
+    - name: amd-igpu-workloads
+      workloadNames:
+        - bge-embedding
+        - bge-reranker
+        - llmkube
+        - plex
+      forbidMemoryReduction: true
+      ceiling: HITL
+      reason: "AMD iGPU GTT memory is invisible to cgroup working-set metrics."

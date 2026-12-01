@@ -31,6 +31,6 @@ echo "Checking Helm values parity, chart version parity, relative links, and pro
 go run ./cmd/faber-docgen check --repo-root "${REPO_ROOT}"
 
 echo "Validating config/samples/ against CRD OpenAPI schemas and CEL rules..."
-go test -count=1 ./api/v1alpha1 -run '^TestConfigSamplesValidAgainstCRDSchemas$'
+go test -count=1 ./api/v1beta1 -run '^TestConfigSamplesValidAgainstCRDSchemas$'
 
 echo "Documentation gate passed."

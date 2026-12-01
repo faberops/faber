@@ -1,12 +1,11 @@
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: renovate-cochange-fixer
   namespace: faber
 spec:
-  suspended: true
-  repositoryRef:
-    name: home-ops
+  version: 2.0.0
+  description: Assist failing Renovate dependency update PRs with validated manifest co-changes.
   triggers:
     - name: renovate-pr-check-failed
       webhook:
@@ -14,37 +13,68 @@ spec:
         cloudEvent: true
         match: 'event.type == "homelab.renovate.check_failed"'
         input: '{"prNumber": event.data.prNumber, "branch": event.data.branch, "path": has(event.data.path) ? event.data.path : "", "failureSummary": has(event.data.failureSummary) ? event.data.failureSummary : ""}'
-  policy:
-    dedupeKey: 'has(input.branch) && input.branch != "" ? input.branch : ("pr-" + string(input.prNumber))'
-    settleWindow: 1m
-    cooldown: 4h
-    maxConcurrent: 1
-    maxRunsPerKey: 2
-  systemPrompt: |
+  limits:
+    maxSteps: 30
+    maxCostUsd: "0.20"
+    timeout: 6m
+  prompt: |
     Assist with failing Renovate dependency update PRs in janpuc/home-ops (strictly additional to Renovate, never replacing Renovate):
     1. Inspect the failing Renovate PR metadata and target manifest path under kubernetes/apps/.
     2. Identify required manifest co-changes such as renamed Helm chart values, updated CRD schema fields or template updates caused by the bumped version.
     3. Check git log -n 10 -- <path> inside the sandbox before modifying files and preserve inline # Note: comments.
     4. Never touch talos/, .github/workflows/ or flux/, never disable Renovate rules and never reduce memory requests or limits on AMD iGPU workloads (bge-embedding, bge-reranker, llmkube, plex).
     5. Validate all proposed co-changes offline with kubeconform inside the sandbox. If no safe co-change is clear, call submit_result with action noop.
-  tools:
-    sandbox:
-      enabled: true
-      templateRef:
-        name: faber-validator
-        namespace: faber
-      timeout: 4m
-      validationCommands:
-        - "kubeconform -strict -ignore-missing-schemas -ignore-filename-pattern '[.]json$' -ignore-filename-pattern 'gatus-sidecar/app/resources/config[.]yaml$' -ignore-filename-pattern 'searxng/app/resources/settings[.]yaml$' kubernetes/apps"
-  diffPolicy:
-    allowPaths:
-      - "kubernetes/apps/**"
-    maxChangedFiles: 6
-    maxChangedLines: 200
-    requireValidation: true
+  requires:
+    validator:
+      profiles:
+        - kubeconform
+  outputSchema:
+    type: object
+    required:
+      - action
+      - summary
+    properties:
+      action:
+        type: string
+        enum:
+          - noop
+          - notify
+          - open_pr
+      prTitle:
+        type: string
+      summary:
+        type: string
+      rootCause:
+        type: string
+      targetPath:
+        type: string
+      lesson:
+        type: string
+      suggestedRule:
+        type: string
+  actions:
+    - name: open-renovate-cochange-pr
+      kind: open_pr
+      ceiling: HITL
+      blastRadius:
+        maxFiles: 6
+        maxLines: 200
   routes:
     - name: open-renovate-cochange-pr
       when: 'output.action == "open_pr"'
-      action: OpenPR
-      draft: true
-      # Use labels: [skip-kritika] only for opt-out or throwaway smoke policies.
+      action: open-renovate-cochange-pr
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: renovate-cochange-fixer
+  namespace: faber
+spec:
+  suspended: true
+  playbookRef:
+    name: renovate-cochange-fixer
+  repositoryRefs:
+    - name: home-ops
+  trust: HITL
+  overrides:
+    dedupeKey: 'has(input.branch) && input.branch != "" ? input.branch : ("pr-" + string(input.prNumber))'

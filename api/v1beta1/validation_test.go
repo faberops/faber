@@ -1,13 +1,17 @@
 package v1beta1
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"go.yaml.in/yaml/v3"
 	apiextensionsinternal "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	crdvalidation "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/validation"
@@ -906,5 +910,90 @@ func TestTrustPolicyAndTargetClusterCRDValidation(t *testing.T) {
 	}
 	if got := (TargetClusterSpec{}).EffectiveKubeconfigKey(); got != DefaultKubeconfigSecretKey {
 		t.Fatalf("EffectiveKubeconfigKey() = %q, want %q", got, DefaultKubeconfigSecretKey)
+	}
+}
+
+func TestConfigSamplesValidAgainstCRDSchemas(t *testing.T) {
+	t.Parallel()
+
+	validators := loadV1Beta1CRDValidators(t)
+	if len(validators) != 7 {
+		t.Fatalf("expected 7 v1beta1 CRD validators, got %d", len(validators))
+	}
+
+	samplesDir := filepath.Join("..", "..", "config", "samples")
+	entries, err := os.ReadDir(samplesDir)
+	if err != nil {
+		t.Fatalf("read config/samples: %v", err)
+	}
+
+	ctx := context.Background()
+	validatedDocs := 0
+	seenKinds := make(map[string]bool, 7)
+
+	for _, entry := range entries {
+		if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".yaml") && !strings.HasSuffix(entry.Name(), ".yml")) {
+			continue
+		}
+		path := filepath.Join(samplesDir, entry.Name())
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatalf("read %s: %v", path, readErr)
+		}
+
+		dec := yaml.NewDecoder(bytes.NewReader(raw))
+		docIdx := 0
+		for {
+			var node yaml.Node
+			decErr := dec.Decode(&node)
+			if errors.Is(decErr, io.EOF) {
+				break
+			}
+			if decErr != nil {
+				t.Fatalf("decode %s doc[%d]: %v", entry.Name(), docIdx, decErr)
+			}
+			if node.Kind == 0 {
+				continue
+			}
+			docBytes, mErr := yaml.Marshal(&node)
+			if mErr != nil {
+				t.Fatalf("marshal %s doc[%d]: %v", entry.Name(), docIdx, mErr)
+			}
+			var obj map[string]any
+			if uErr := sigsyaml.Unmarshal(docBytes, &obj); uErr != nil {
+				t.Fatalf("unmarshal %s doc[%d]: %v", entry.Name(), docIdx, uErr)
+			}
+			if len(obj) == 0 {
+				continue
+			}
+
+			apiVersion, ok := obj["apiVersion"].(string)
+			if !ok || apiVersion != GroupVersion.String() {
+				t.Fatalf("%s doc[%d]: apiVersion = %q, want %q", entry.Name(), docIdx, apiVersion, GroupVersion.String())
+			}
+			kind, ok := obj["kind"].(string)
+			if !ok {
+				t.Fatalf("%s doc[%d]: missing string kind", entry.Name(), docIdx)
+			}
+			validator, ok := validators[kind]
+			if !ok {
+				t.Fatalf("%s doc[%d]: unknown CRD kind %q", entry.Name(), docIdx, kind)
+			}
+			if errs := validator.validate(ctx, obj, nil); len(errs) > 0 {
+				t.Fatalf("%s doc[%d] (%s) failed CRD OpenAPI/CEL validation:\n  %s", entry.Name(), docIdx, kind, strings.Join(errs, "\n  "))
+			}
+			seenKinds[kind] = true
+			validatedDocs++
+			docIdx++
+		}
+	}
+
+	if validatedDocs == 0 {
+		t.Fatal("no YAML documents found in config/samples/")
+	}
+	for kind := range validators {
+		if !seenKinds[kind] {
+			t.Fatalf("config/samples/ is missing a sample manifest for v1beta1 CRD kind %q", kind)
+		}
 	}
 }

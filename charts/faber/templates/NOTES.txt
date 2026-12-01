@@ -106,4 +106,4 @@ faber {{ .Chart.AppVersion }} has been installed into namespace {{ .Release.Name
 {{- end }}
 
 Next steps:
-   Create a GitOpsRepository and one or more MaintenancePolicy resources in namespace {{ .Release.Namespace }}.
+   Create a Repository, Playbook, and Automation in namespace {{ .Release.Namespace }}.

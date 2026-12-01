@@ -1,6 +1,6 @@
 # faber Starter Policy Packs
 
-Ready-to-apply `faberops.dev/v1alpha1` `MaintenancePolicy` packs for Flux v2, Argo CD, Prometheus workload rightsizing and read-only platform operations.
+Ready-to-apply `faberops.dev/v1beta1` `Playbook` and `Automation` packs for Flux v2, Argo CD, Prometheus workload rightsizing and read-only platform operations.
 
 For the 5 core packs (`cert-and-secret-watch`, `flux-failure-fixer`, `argocd-sync-fixer`, `ops-hygiene`, and `renovate-cochange-fixer`), you can also use built-in versioned presets (`spec.preset`) directly or render minimal manifests with `faberctl pack render <name> --repo <repo>` (pass `--expanded` for standalone YAML).
 
@@ -21,7 +21,7 @@ Every standalone pack file ships with `spec.suspended: true` by default so you c
 
 ## Applying Packs on a Flux Cluster
 
-1. Create a `GitOpsRepository` in namespace `faber` (for example `cluster-gitops`) pointing to your GitHub, GitLab, Forgejo or Gitea repository.
+1. Create a `Repository` in namespace `faber` (for example `cluster-gitops`) pointing to your GitHub, GitLab, Forgejo or Gitea repository.
 2. Apply the Flux and platform packs:
 
 ```bash

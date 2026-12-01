@@ -1,23 +1,17 @@
 name: cross-service-correlation-burst
 description: Collapses a simultaneous burst of 12 victim app SQLSTATE 08006 failure events into one correlated incident (absorbedCount=11, 12 affected workloads) and feeds the correlated summary into a single mock LLM turn producing one shared root-cause diagnosis
 triggerSource: cloudevent
-policy:
-  apiVersion: faberops.dev/v1alpha1
-  kind: MaintenancePolicy
+playbook:
+  apiVersion: faberops.dev/v1beta1
+  kind: Playbook
   metadata:
     name: cross-service-incident-triage
     namespace: prod
   spec:
-    systemPrompt: |
+    version: 2.0.0
+    prompt: |
       Investigate correlated cross-service application failures.
       When multiple services fail with the same database connection signature, identify the shared upstream root cause in one run rather than restarting individual victim apps.
-    model:
-      primary: opencode-go/deepseek-v4.1-flash
-    correlation:
-      enabled: true
-      window: 30s
-      groupBy: signature
-      maxGroupSize: 20
     outputSchema:
       type: object
       required:
@@ -49,10 +43,31 @@ policy:
           enum:
             - notify
             - noop
+    actions:
+      - name: notify-root-cause
+        kind: notify
+        ceiling: Auto
     routes:
       - name: notify-root-cause
         when: 'output.action == "notify"'
-        action: notify
+        action: notify-root-cause
+automation:
+  apiVersion: faberops.dev/v1beta1
+  kind: Automation
+  metadata:
+    name: cross-service-incident-triage
+    namespace: prod
+  spec:
+    playbookRef:
+      name: cross-service-incident-triage
+    trust: Observe
+    overrides:
+      model: opencode-go/deepseek-v4.1-flash
+      correlation:
+        enabled: true
+        window: 30s
+        groupBy: signature
+        maxGroupSize: 20
 correlationEval:
   window: 30s
   groupBy: signature

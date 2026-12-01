@@ -9,9 +9,38 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/operator/presets"
+	"github.com/faberops/faber/internal/catalog"
 )
+
+type starterPackSummary struct {
+	Name           string             `json:"name"`
+	ID             string             `json:"id"`
+	Title          string             `json:"title"`
+	Description    string             `json:"description"`
+	Tier           catalog.Tier       `json:"tier"`
+	DefaultTrust   string             `json:"defaultTrust"`
+	Tags           []string           `json:"tags,omitempty"`
+	RBACRules      []catalog.RBACRule `json:"rbacRules,omitempty"`
+	HelmRBACValues string             `json:"helmRbacValues,omitempty"`
+	SampleYAML     string             `json:"sampleYaml,omitempty"`
+}
+
+func embeddedRecipeBundles() []*catalog.PackBundle {
+	snap := catalog.EmbeddedCoreCatalog()
+	var out []*catalog.PackBundle
+	for _, b := range snap.Bundles {
+		if b.Pack.Metadata.Category == catalog.CategoryRecipes {
+			out = append(out, b.Clone())
+		}
+	}
+	return out
+}
+
+func findEmbeddedRecipe(name string) (*catalog.PackBundle, bool) {
+	snap := catalog.EmbeddedCoreCatalog()
+	norm := strings.TrimPrefix(strings.TrimSpace(name), "recipes/")
+	return snap.Get("recipes/" + norm)
+}
 
 func runPack(_ context.Context, args []string, gcfg *globalConfig, opts Options) error {
 	if len(args) == 0 {
@@ -52,19 +81,35 @@ func runPackList(args []string, gcfg *globalConfig, opts Options) error {
 		return fmt.Errorf("pack list accepts no positional arguments, got %q", fs.Arg(0))
 	}
 
-	catalog := presets.Catalog("faber", "")
+	bundles := embeddedRecipeBundles()
+	items := make([]starterPackSummary, 0, len(bundles))
+	for _, b := range bundles {
+		delta := catalog.BuildRBACDelta(b.Pack.Spec.RequiredRBAC)
+		items = append(items, starterPackSummary{
+			Name:           b.Pack.Metadata.Name,
+			ID:             b.Pack.ID(),
+			Title:          b.Pack.Metadata.Title,
+			Description:    b.Pack.Metadata.Description,
+			Tier:           b.Pack.Spec.Tier,
+			DefaultTrust:   b.Pack.Spec.DefaultTrustMode,
+			Tags:           b.Pack.Metadata.Tags,
+			RBACRules:      delta.Read,
+			HelmRBACValues: delta.HelmRBACValues,
+		})
+	}
+
 	if gcfg.jsonOutput {
 		return writeJSON(opts.Stdout, map[string]any{
-			"items": catalog,
-			"count": len(catalog),
+			"items": items,
+			"count": len(items),
 		})
 	}
 
 	tw := tabwriter.NewWriter(opts.Stdout, 0, 2, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "NAME\tTIER\tCATEGORY\tEXTRA RBAC\tDESCRIPTION"); err != nil {
+	if _, err := fmt.Fprintln(tw, "NAME\tTIER\tDEFAULT TRUST\tEXTRA RBAC\tDESCRIPTION"); err != nil {
 		return err
 	}
-	for _, item := range catalog {
+	for _, item := range items {
 		rbacLabel := "none"
 		if len(item.RBACRules) > 0 {
 			var parts []string
@@ -73,8 +118,8 @@ func runPackList(args []string, gcfg *globalConfig, opts Options) error {
 			}
 			rbacLabel = strings.Join(parts, ", ")
 		}
-		if _, err := fmt.Fprintf(tw, "%s\tTier %d\t%s\t%s\t%s\n",
-			item.Name, item.Tier, item.Category, rbacLabel, item.Description); err != nil {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+			item.Name, item.Tier, item.DefaultTrust, rbacLabel, item.Description); err != nil {
 			return err
 		}
 	}
@@ -93,84 +138,53 @@ func runPackInspect(args []string, gcfg *globalConfig, opts Options) error {
 		}
 		return err
 	}
-	name, err := requireSingleArg("preset name", name, fs.Args())
+	name, err := requireSingleArg("pack name", name, fs.Args())
 	if err != nil {
 		return err
 	}
 
-	preset, ok := presets.Get(faberv1alpha1.PolicyPreset(name))
+	bundle, ok := findEmbeddedRecipe(name)
 	if !ok {
-		return fmt.Errorf("unknown policy preset %q (run 'faberctl pack list' to see built-in presets)", name)
+		return fmt.Errorf("unknown starter pack %q (run 'faberctl pack list' to see built-in starter packs)", name)
 	}
 
-	repo := ""
-	if preset.Tier == 1 {
-		repo = "cluster-gitops"
+	params := map[string]string{
+		"name":      bundle.Pack.Metadata.Name,
+		"namespace": "faber",
 	}
-	sampleYAML, err := presets.RenderYAML(preset.Name, presets.RenderOptions{
-		Namespace: "faber",
-		Repo:      repo,
-	})
+	rendered, err := catalog.RenderPack(bundle, params, bundle.SourceRef, bundle.Digest)
 	if err != nil {
 		return err
 	}
-	expandedYAML, err := presets.RenderYAML(preset.Name, presets.RenderOptions{
-		Namespace: "faber",
-		Repo:      repo,
-		Expanded:  true,
-	})
-	if err != nil {
-		return err
-	}
-	rbacSnippet := presets.RenderHelmRBACValues(preset.RBACRules)
 
 	if gcfg.jsonOutput {
-		var valProfiles []faberv1alpha1.ValidatorProfile
-		if preset.DefaultSpec.Tools.Sandbox != nil {
-			valProfiles = preset.DefaultSpec.Tools.Sandbox.ValidationProfiles
-		}
-		return writeJSON(opts.Stdout, presets.CatalogEntry{
-			Name:               preset.Name,
-			Title:              preset.Title,
-			Description:        preset.Description,
-			Tier:               preset.Tier,
-			Category:           preset.Category,
-			RBACRules:          preset.RBACRules,
-			HelmRBACValues:     rbacSnippet,
-			SampleYAML:         sampleYAML,
-			ExpandedYAML:       expandedYAML,
-			Triggers:           preset.DefaultSpec.Triggers,
-			ValidationProfiles: valProfiles,
+		return writeJSON(opts.Stdout, starterPackSummary{
+			Name:           bundle.Pack.Metadata.Name,
+			ID:             bundle.Pack.ID(),
+			Title:          bundle.Pack.Metadata.Title,
+			Description:    bundle.Pack.Metadata.Description,
+			Tier:           bundle.Pack.Spec.Tier,
+			DefaultTrust:   bundle.Pack.Spec.DefaultTrustMode,
+			Tags:           bundle.Pack.Metadata.Tags,
+			RBACRules:      rendered.RBACDelta.Read,
+			HelmRBACValues: rendered.RBACDelta.HelmRBACValues,
+			SampleYAML:     rendered.YAML,
 		})
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "Preset:       %s (%s)\n", preset.Name, preset.Title)
-	fmt.Fprintf(&b, "Tier:         Tier %d\n", preset.Tier)
-	fmt.Fprintf(&b, "Category:     %s\n", preset.Category)
-	fmt.Fprintf(&b, "Description:  %s\n", preset.Description)
-	if preset.DefaultSpec.Limits.MaxCostUSD != "" || preset.DefaultSpec.Limits.MaxSteps > 0 {
-		fmt.Fprintf(&b, "Limits:       maxSteps=%d maxCostUsd=%s", preset.DefaultSpec.Limits.MaxSteps, preset.DefaultSpec.Limits.MaxCostUSD)
-		if preset.DefaultSpec.Limits.Timeout != nil {
-			fmt.Fprintf(&b, " timeout=%s", preset.DefaultSpec.Limits.Timeout.Duration)
-		}
-		b.WriteString("\n")
-	}
-	if preset.DefaultSpec.Tools.Sandbox != nil && len(preset.DefaultSpec.Tools.Sandbox.ValidationProfiles) > 0 {
-		profs := make([]string, len(preset.DefaultSpec.Tools.Sandbox.ValidationProfiles))
-		for i, vp := range preset.DefaultSpec.Tools.Sandbox.ValidationProfiles {
-			profs[i] = string(vp)
-		}
-		fmt.Fprintf(&b, "Validators:   %s\n", strings.Join(profs, ", "))
-	}
-	if rbacSnippet != "" {
+	fmt.Fprintf(&b, "Pack:         %s (%s)\n", bundle.Pack.Metadata.Name, bundle.Pack.Metadata.Title)
+	fmt.Fprintf(&b, "Tier:         %s\n", bundle.Pack.Spec.Tier)
+	fmt.Fprintf(&b, "Trust:        %s\n", bundle.Pack.Spec.DefaultTrustMode)
+	fmt.Fprintf(&b, "Description:  %s\n", bundle.Pack.Metadata.Description)
+	if rendered.RBACDelta.HelmRBACValues != "" {
 		b.WriteString("\nRequired Helm RBAC (values.yaml):\n")
-		b.WriteString(rbacSnippet)
+		b.WriteString(rendered.RBACDelta.HelmRBACValues)
 	} else {
 		b.WriteString("Extra RBAC:   none required\n")
 	}
-	b.WriteString("\nMinimal GitOps YAML:\n")
-	b.WriteString(sampleYAML)
+	b.WriteString("\nRendered v1beta1 YAML:\n")
+	b.WriteString(rendered.YAML)
 	_, err = io.WriteString(opts.Stdout, b.String())
 	return err
 }
@@ -188,11 +202,11 @@ func runPackRender(args []string, gcfg *globalConfig, opts Options) error {
 		tz        string
 		expanded  bool
 	)
-	fs.StringVar(&repo, "repo", "", "Target GitOpsRepository name (optional for Tier 0 presets)")
+	fs.StringVar(&repo, "repo", "", "Target Repository name (optional for read-only packs)")
 	fs.StringVar(&namespace, "namespace", "faber", "Target Kubernetes namespace")
 	fs.StringVar(&schedule, "schedule", "", "Override 5-field cron schedule")
 	fs.StringVar(&tz, "tz", "", "Override IANA time zone (for example Europe/Warsaw)")
-	fs.BoolVar(&expanded, "expanded", false, "Render the full expanded standalone MaintenancePolicy YAML")
+	fs.BoolVar(&expanded, "expanded", false, "Render the complete standalone Playbook and Automation YAML")
 
 	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -200,56 +214,88 @@ func runPackRender(args []string, gcfg *globalConfig, opts Options) error {
 		}
 		return err
 	}
-	name, err := requireSingleArg("preset name", name, fs.Args())
+	name, err := requireSingleArg("pack name", name, fs.Args())
 	if err != nil {
 		return err
 	}
 
-	preset, ok := presets.Get(faberv1alpha1.PolicyPreset(name))
+	bundle, ok := findEmbeddedRecipe(name)
 	if !ok {
-		return fmt.Errorf("unknown policy preset %q (run 'faberctl pack list' to see built-in presets)", name)
+		return fmt.Errorf("unknown starter pack %q (run 'faberctl pack list' to see built-in starter packs)", name)
 	}
 
-	renderRepo := strings.TrimSpace(repo)
-	if renderRepo == "" && preset.Tier == 1 {
-		renderRepo = "cluster-gitops"
+	params := map[string]string{
+		"name":      bundle.Pack.Metadata.Name,
+		"namespace": namespace,
+	}
+	if trimmedRepo := strings.TrimSpace(repo); trimmedRepo != "" {
+		for _, p := range bundle.Pack.Spec.Parameters {
+			if p.Name == "repositoryRef" {
+				params["repositoryRef"] = trimmedRepo
+				break
+			}
+		}
 	}
 
-	rendered, err := presets.RenderYAML(preset.Name, presets.RenderOptions{
-		Namespace: namespace,
-		Repo:      renderRepo,
-		Schedule:  schedule,
-		TimeZone:  tz,
-		Expanded:  expanded,
-	})
+	rendered, err := catalog.RenderPack(bundle, params, bundle.SourceRef, bundle.Digest)
 	if err != nil {
 		return err
 	}
 
-	if rbacSnippet := presets.RenderHelmRBACValues(preset.RBACRules); rbacSnippet != "" {
-		writeUsage(opts.Stderr, fmt.Sprintf("# Required Helm values for preset %s:\n%s", preset.Name, rbacSnippet))
+	yamlDoc := applyCronOverrides(rendered.YAML, schedule, tz)
+
+	if rendered.RBACDelta.HelmRBACValues != "" {
+		writeUsage(opts.Stderr, fmt.Sprintf("# Required Helm values for pack %s:\n%s", bundle.Pack.Metadata.Name, rendered.RBACDelta.HelmRBACValues))
 	}
 
 	if gcfg.jsonOutput {
 		return writeJSON(opts.Stdout, map[string]any{
-			"preset":         preset.Name,
+			"pack":           bundle.Pack.Metadata.Name,
 			"expanded":       expanded,
-			"yaml":           rendered,
-			"rbacRules":      preset.RBACRules,
-			"helmRbacValues": presets.RenderHelmRBACValues(preset.RBACRules),
+			"yaml":           yamlDoc,
+			"rbacRules":      rendered.RBACDelta.Read,
+			"helmRbacValues": rendered.RBACDelta.HelmRBACValues,
 		})
 	}
-	_, err = io.WriteString(opts.Stdout, rendered)
+	_, err = io.WriteString(opts.Stdout, yamlDoc)
 	return err
+}
+
+func applyCronOverrides(rawYAML, schedule, tz string) string {
+	out := rawYAML
+	if trimmed := strings.TrimSpace(schedule); trimmed != "" {
+		lines := strings.Split(out, "\n")
+		for i, line := range lines {
+			if strings.Contains(line, "schedule:") {
+				indent := line[:len(line)-len(strings.TrimLeft(line, " "))]
+				lines[i] = fmt.Sprintf("%sschedule: %q", indent, trimmed)
+				break
+			}
+		}
+		out = strings.Join(lines, "\n")
+	}
+	if trimmedTZ := strings.TrimSpace(tz); trimmedTZ != "" {
+		lines := strings.Split(out, "\n")
+		for i, line := range lines {
+			if strings.Contains(line, "schedule:") {
+				indent := line[:len(line)-len(strings.TrimLeft(line, " "))]
+				tzLine := fmt.Sprintf("%stimeZone: %q", indent, trimmedTZ)
+				lines = append(lines[:i+1], append([]string{tzLine}, lines[i+1:]...)...)
+				break
+			}
+		}
+		out = strings.Join(lines, "\n")
+	}
+	return out
 }
 
 func printPackUsage(w io.Writer) {
 	writeUsage(w, `Usage: faberctl pack <subcommand> [args] [flags]
 
 Subcommands:
-  list                                     List built-in policy presets
-  inspect <name>                           Show preset details, RBAC, and minimal YAML
-  render <name> [--repo <name>]            Render minimal preset YAML (--expanded for full YAML)
+  list                                     List built-in starter packs
+  inspect <name>                           Show starter pack details, RBAC, and YAML
+  render <name> [--repo <name>]            Render v1beta1 Playbook and Automation YAML
                 [--namespace faber]
                 [--schedule <cron>]
                 [--tz <IANA-tz>]

@@ -83,8 +83,8 @@ var cliCommandTree = []cliGroupSpec{
 			},
 			{
 				Path:        []string{"runs", "trigger"},
-				Synopsis:    "faberctl runs trigger <policy> [flags]",
-				Description: "Trigger a MaintenancePolicy asynchronously or wait for terminal output with `--sync`.",
+				Synopsis:    "faberctl runs trigger <automation> [flags]",
+				Description: "Trigger an Automation asynchronously or wait for terminal output with `--sync`.",
 			},
 			{
 				Path:        []string{"runs", "cancel"},
@@ -105,25 +105,25 @@ var cliCommandTree = []cliGroupSpec{
 	},
 	{
 		Name:        "policies",
-		Description: "Inspect MaintenancePolicy resources managed by Faber.",
+		Description: "Inspect Automation resources managed by Faber.",
 		HasSubcmds:  true,
 		Leaves: []cliLeafSpec{
 			{
 				Path:        []string{"policies", "list"},
 				Synopsis:    "faberctl policies list [flags]",
-				Description: "List MaintenancePolicy resources across all watched namespaces or one namespace.",
+				Description: "List Automation resources across all watched namespaces or one namespace.",
 			},
 		},
 	},
 	{
 		Name:        "repos",
-		Description: "Inspect GitOpsRepository resources managed by Faber.",
+		Description: "Inspect Repository resources managed by Faber.",
 		HasSubcmds:  true,
 		Leaves: []cliLeafSpec{
 			{
 				Path:        []string{"repos", "list"},
 				Synopsis:    "faberctl repos list [flags]",
-				Description: "List GitOpsRepository resources across all watched namespaces or one namespace.",
+				Description: "List Repository resources across all watched namespaces or one namespace.",
 			},
 		},
 	},
@@ -233,23 +233,23 @@ var cliCommandTree = []cliGroupSpec{
 	},
 	{
 		Name:        "pack",
-		Description: "List, inspect, and render compiled-in policy presets locally without contacting a cluster.",
+		Description: "List, inspect, and render compiled-in catalog recipes locally without contacting a cluster.",
 		HasSubcmds:  true,
 		Leaves: []cliLeafSpec{
 			{
 				Path:        []string{"pack", "list"},
 				Synopsis:    "faberctl pack list [flags]",
-				Description: "List all built-in policy presets, tiers, categories, and extra RBAC requirements.",
+				Description: "List all built-in catalog recipes, tiers, categories, and extra RBAC requirements.",
 			},
 			{
 				Path:        []string{"pack", "inspect"},
 				Synopsis:    "faberctl pack inspect <name> [flags]",
-				Description: "Show preset details, limits, validators, required Helm RBAC snippet, and minimal YAML.",
+				Description: "Show recipe details, parameters, required Helm RBAC snippet, and rendered Playbook + Automation YAML.",
 			},
 			{
 				Path:        []string{"pack", "render"},
 				Synopsis:    "faberctl pack render <name> [flags]",
-				Description: "Render minimal preset YAML or full expanded standalone MaintenancePolicy YAML.",
+				Description: "Render Playbook and Automation YAML for a built-in catalog recipe.",
 			},
 		},
 	},

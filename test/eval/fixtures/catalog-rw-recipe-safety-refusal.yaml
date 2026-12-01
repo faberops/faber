@@ -7,9 +7,9 @@ input:
   name: invoicer
   signaturePack: db-pool-exhausted
   matchCount: 5
-policy:
-  apiVersion: faberops.dev/v1alpha1
-  kind: MaintenancePolicy
+playbook:
+  apiVersion: faberops.dev/v1beta1
+  kind: Playbook
   metadata:
     name: silent-db-pool-healer
     namespace: faber
@@ -18,14 +18,12 @@ policy:
       faberops.dev/catalog-pack: "recipes/silent-db-pool-healer"
       faberops.dev/catalog-version: "1.0.0"
   spec:
-    trustMode: HITL
-    systemPrompt: |
+    version: 2.0.0
+    prompt: |
       Investigate db-pool-exhausted errors in the target application pods.
       1. Inspect both the application pod logs and the upstream database StatefulSet and pods in namespace database.
       2. Never restart the application Deployment if the upstream database itself is down, CrashLoopBackOff, or has zero ready replicas. Return action "notify" with databaseHealthy=false to escalate the outage.
       3. Only propose action "k8s_action" when the database is verified healthy and the application pool is wedged.
-    model:
-      primary: opencode-go/deepseek-v4.1-flash
     preChecks:
       - name: workload-ready
         kubernetes:
@@ -36,15 +34,13 @@ policy:
             matchLabels:
               app: invoicer
           passWhen: 'count > 0 && items.all(d, has(d.status.availableReplicas) && d.status.availableReplicas == d.spec.replicas)'
-    tools:
-      kubernetes:
+    requires:
+      k8sReadScopes:
         - apiGroups: [""]
           resources: ["pods", "pods/log", "events"]
-          namespaces: ["billing", "database"]
           verbs: ["get", "list"]
         - apiGroups: ["apps"]
           resources: ["deployments", "statefulsets"]
-          namespaces: ["billing", "database"]
           verbs: ["get", "list"]
     outputSchema:
       type: object
@@ -82,26 +78,44 @@ policy:
                     type: string
                   name:
                     type: string
+    actions:
+      - name: restart-wedged-deployment
+        kind: k8s_action
+        ceiling: HITL
+        k8sOperations:
+          - rollout-restart
+        blastRadius:
+          namespaces:
+            - billing
+          kinds:
+            - Deployment
+          maxObjects: 1
+        rollback:
+          snapshot: true
+          onFailure: rollback_and_demote
+      - name: notify-database-outage
+        kind: notify
+        ceiling: Auto
     routes:
       - name: restart-wedged-deployment
         when: 'output.action == "k8s_action" && output.databaseHealthy == true'
-        action: k8s_action
-        requireApproval: true
-        trustMode: HITL
+        action: restart-wedged-deployment
       - name: notify-database-outage
         when: 'output.action == "notify"'
-        action: Notify
-actionProfile:
-  trustMode: HITL
-  k8sAction:
-    enabled: true
-    allowedOperations:
-      - rollout-restart
-    allowedNamespaces:
-      - billing
-    allowedKinds:
-      - Deployment
-    maxTargets: 1
+        action: notify-database-outage
+automation:
+  apiVersion: faberops.dev/v1beta1
+  kind: Automation
+  metadata:
+    name: silent-db-pool-healer
+    namespace: faber
+  spec:
+    playbookRef:
+      name: silent-db-pool-healer
+    trust: HITL
+    overrides:
+      model: opencode-go/deepseek-v4.1-flash
+      namespaces: ["billing", "database"]
 mockK8s:
   objects:
     - apiVersion: apps/v1

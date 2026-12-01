@@ -29,7 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/engine/sandbox/sandboxtest"
 	"github.com/faberops/faber/internal/observability"
@@ -329,18 +329,16 @@ func TestStage4aEndToEndK8sWatchVerifierSignedPRLabelsAndFeedback(t *testing.T) 
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add faber v1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add faber v1beta1: %v", err)
 	}
 
-	repo, pol := buildTier1PolicyAndRepo(llmSrv.URL, ghSrv.URL)
-	pol.Name = "flux-failure-fixer"
-	pol.Spec.Model.Verifier = "opencode-go/deepseek-v4-pro"
-	pol.Spec.Policy.DedupeKey = `input.kind + "/" + input.namespace + "/" + input.name`
-	pol.Spec.Triggers = []faberv1alpha1.TriggerSpec{
+	llmConn, repo, pb, auto, tp := buildTier1Fixtures(llmSrv.URL, ghSrv.URL)
+	pb.Name = "flux-failure-fixer"
+	pb.Spec.Triggers = []faberv1beta1.PlaybookTrigger{
 		{
 			Name: "flux-ks-ready-false",
-			Kubernetes: &faberv1alpha1.KubernetesTrigger{
+			Kubernetes: &faberv1beta1.KubernetesTrigger{
 				APIVersion: "kustomize.toolkit.fluxcd.io/v1",
 				Kind:       "Kustomization",
 				Namespaces: []string{"flux-system"},
@@ -349,19 +347,35 @@ func TestStage4aEndToEndK8sWatchVerifierSignedPRLabelsAndFeedback(t *testing.T) 
 			},
 		},
 	}
-	pol.Spec.Routes = []faberv1alpha1.RouteRule{
+	pb.Spec.Actions = []faberv1beta1.PlaybookAction{
+		{
+			Name:    "open-verified-labeled-pr",
+			Kind:    faberv1beta1.ActionKindOpenPR,
+			Ceiling: faberv1beta1.TrustLevelAITL,
+			Draft:   true,
+			Labels:  []string{"faber", "flux-fix"},
+		},
+	}
+	pb.Spec.Routes = []faberv1beta1.PlaybookRoute{
 		{
 			Name:   "open-verified-labeled-pr",
 			When:   `output.action == "open_pr"`,
-			Action: faberv1alpha1.RouteActionOpenPR,
-			Draft:  true,
-			Labels: []string{"faber", "flux-fix"},
+			Action: "open-verified-labeled-pr",
 		},
 	}
+	auto.Name = "flux-failure-fixer"
+	auto.Spec.PlaybookRef = &faberv1beta1.LocalObjectRef{Name: "flux-failure-fixer"}
+	auto.Spec.Trust = faberv1beta1.TrustLevelAITL
+	auto.Spec.Overrides.VerifierModel = "opencode-go/deepseek-v4-pro"
+	auto.Spec.Overrides.DedupeKey = `input.kind + "/" + input.namespace + "/" + input.name`
+	auto.Status.Trust = []faberv1beta1.ActionTrustStatus{
+		{Action: "open-verified-labeled-pr", Earned: faberv1beta1.TrustLevelAITL},
+	}
+	tp.Spec.DefaultCeiling = faberv1beta1.TrustLevelAITL
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.GitOpsRepository{}, &faberv1alpha1.MaintenancePolicy{}, &faberv1alpha1.RemediationRun{}).
+		WithStatusSubresource(&faberv1beta1.Repository{}, &faberv1beta1.Playbook{}, &faberv1beta1.Automation{}, &faberv1beta1.AutomationRun{}).
 		WithObjects(
 			&corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: "faber-gh-app", Namespace: "faber"},
@@ -371,7 +385,7 @@ func TestStage4aEndToEndK8sWatchVerifierSignedPRLabelsAndFeedback(t *testing.T) 
 				ObjectMeta: metav1.ObjectMeta{Name: "faber-litellm", Namespace: "faber"},
 				Data:       map[string][]byte{"apiKey": []byte("litellm-virtual-key")},
 			},
-			repo, pol,
+			llmConn, repo, pb, auto, tp,
 		).
 		Build()
 
@@ -395,15 +409,15 @@ func TestStage4aEndToEndK8sWatchVerifierSignedPRLabelsAndFeedback(t *testing.T) 
 		t.Fatalf("NewK8sWatchManager: %v", err)
 	}
 
-	polRec := &controller.MaintenancePolicyReconciler{
+	autoRec := &controller.AutomationReconciler{
 		Client:     k8sClient,
 		Scheme:     scheme,
 		RESTMapper: mapper,
 		CEL:        celEval,
 		K8sWatch:   watchMgr,
 	}
-	if _, err := polRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: "flux-failure-fixer"}}); err != nil {
-		t.Fatalf("reconcile MaintenancePolicy: %v", err)
+	if _, err := autoRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: "flux-failure-fixer"}}); err != nil {
+		t.Fatalf("reconcile Automation: %v", err)
 	}
 
 	watchDone := make(chan error, 1)
@@ -446,10 +460,10 @@ func TestStage4aEndToEndK8sWatchVerifierSignedPRLabelsAndFeedback(t *testing.T) 
 		t.Fatalf("update ks Ready=False: %v", err)
 	}
 
-	var triggeredRun *faberv1alpha1.RemediationRun
+	var triggeredRun *faberv1beta1.AutomationRun
 	waitDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(waitDeadline) {
-		var list faberv1alpha1.RemediationRunList
+		var list faberv1beta1.AutomationRunList
 		if err := k8sClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
 			t.Fatalf("list runs: %v", err)
 		}
@@ -460,39 +474,40 @@ func TestStage4aEndToEndK8sWatchVerifierSignedPRLabelsAndFeedback(t *testing.T) 
 		time.Sleep(20 * time.Millisecond)
 	}
 	if triggeredRun == nil {
-		t.Fatal("timed out waiting for K8sWatchManager to create RemediationRun")
+		t.Fatal("timed out waiting for K8sWatchManager to create AutomationRun")
 	}
 	if triggeredRun.Spec.TriggerSource != "kubernetes" || triggeredRun.Spec.DedupeKey != "Kustomization/flux-system/observability-silences" {
 		t.Fatalf("unexpected triggered run spec: %+v", triggeredRun.Spec)
 	}
 
 	// 2. Reconcile triggered run through Tier 1 sandbox -> diff gate -> verifier -> signed draft PR with labels.
-	runRec := &controller.RemediationRunReconciler{
-		Client:                  k8sClient,
-		Scheme:                  scheme,
-		DynamicClient:           dynClient,
-		Store:                   st,
-		Metrics:                 metrics,
-		CEL:                     celEval,
-		DiffEvaluator:           policy.NewEvaluator(metrics),
-		SandboxEndpointResolver: mockSB.EndpointResolver(),
+	runRec := &controller.AutomationRunReconciler{
+		Client:                      k8sClient,
+		Scheme:                      scheme,
+		DynamicClient:               dynClient,
+		Store:                       st,
+		Metrics:                     metrics,
+		CEL:                         celEval,
+		DiffEvaluator:               policy.NewEvaluator(metrics),
+		SandboxEndpointResolver:     mockSB.EndpointResolver(),
+		AllowPrivateToolsForTesting: true,
 		Assembler: &gitopscontext.Assembler{
 			K8sReader: k8sClient,
 			Store:     st,
 		},
 	}
 	if _, err := runRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: triggeredRun.Name}}); err != nil {
-		t.Fatalf("reconcile RemediationRun: %v", err)
+		t.Fatalf("reconcile AutomationRun: %v", err)
 	}
 
-	var completed faberv1alpha1.RemediationRun
+	var completed faberv1beta1.AutomationRun
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: triggeredRun.Name}, &completed); err != nil {
 		t.Fatalf("get completed run: %v", err)
 	}
-	if completed.Status.Phase != faberv1alpha1.RunPhaseSucceeded || completed.Status.PR == nil {
+	if completed.Status.Phase != faberv1beta1.RunPhaseSucceeded || completed.Status.PR == nil {
 		t.Fatalf("expected Succeeded run with PR, got phase=%q err=%q pr=%+v", completed.Status.Phase, completed.Status.Error, completed.Status.PR)
 	}
-	if completed.Status.PR.Number != 101 || !completed.Status.PR.Verified || completed.Status.PR.State != faberv1alpha1.PullRequestStateOpen {
+	if completed.Status.PR.Number != 101 || !completed.Status.PR.Verified || completed.Status.PR.State != faberv1beta1.PullRequestStateOpen {
 		t.Fatalf("unexpected PR status: %+v", completed.Status.PR)
 	}
 
@@ -541,7 +556,7 @@ func TestStage4aEndToEndK8sWatchVerifierSignedPRLabelsAndFeedback(t *testing.T) 
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: triggeredRun.Name}, &completed); err != nil {
 		t.Fatalf("get synced run CR: %v", err)
 	}
-	if completed.Status.PR.State != faberv1alpha1.PullRequestStateClosed {
+	if completed.Status.PR.State != faberv1beta1.PullRequestStateClosed {
 		t.Fatalf("expected CR status.pr.state=closed after feedback sync, got %q", completed.Status.PR.State)
 	}
 
@@ -556,11 +571,12 @@ func TestStage4aEndToEndK8sWatchVerifierSignedPRLabelsAndFeedback(t *testing.T) 
 	asm := &gitopscontext.Assembler{K8sReader: k8sClient, Store: st}
 	assembled, err := asm.Assemble(ctx, gitopscontext.AssembleRequest{
 		Repository: repo,
-		Policy:     pol,
-		Run: &faberv1alpha1.RemediationRun{
+		Automation: auto,
+		Playbook:   pb,
+		Run: &faberv1beta1.AutomationRun{
 			ObjectMeta: metav1.ObjectMeta{Name: "next-run", Namespace: "faber"},
-			Spec: faberv1alpha1.RemediationRunSpec{
-				PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "flux-failure-fixer"},
+			Spec: faberv1beta1.AutomationRunSpec{
+				AutomationRef: faberv1beta1.LocalObjectRef{Name: "flux-failure-fixer"},
 				TriggerSource: "kubernetes",
 				DedupeKey:     triggeredRun.Spec.DedupeKey,
 			},
@@ -637,16 +653,23 @@ func TestStage4aVerifierRejectionBlocksPRMutation(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add faber v1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add faber v1beta1: %v", err)
 	}
 
-	repo, pol := buildTier1PolicyAndRepo(llmSrv.URL, ghSrv.URL)
-	pol.Spec.Model.Verifier = "opencode-go/deepseek-v4-pro"
-	run := &faberv1alpha1.RemediationRun{
+	llmConn, repo, pb, auto, tp := buildTier1Fixtures(llmSrv.URL, ghSrv.URL)
+	pb.Spec.Actions[0].Ceiling = faberv1beta1.TrustLevelAITL
+	auto.Spec.Trust = faberv1beta1.TrustLevelAITL
+	auto.Spec.Overrides.VerifierModel = "opencode-go/deepseek-v4-pro"
+	auto.Status.Trust = []faberv1beta1.ActionTrustStatus{
+		{Action: "open-pr", Earned: faberv1beta1.TrustLevelAITL},
+	}
+	tp.Spec.DefaultCeiling = faberv1beta1.TrustLevelAITL
+
+	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "rej-run", Namespace: "faber"},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
 			TriggerSource: "manual",
 			DedupeKey:     "observability/silences",
 			Input:         &apiextensionsv1.JSON{Raw: []byte(`{"path":"` + fixtureSilencesPath + `"}`)},
@@ -655,7 +678,7 @@ func TestStage4aVerifierRejectionBlocksPRMutation(t *testing.T) {
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}, &faberv1beta1.Automation{}).
 		WithObjects(
 			&corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: "faber-gh-app", Namespace: "faber"},
@@ -665,30 +688,31 @@ func TestStage4aVerifierRejectionBlocksPRMutation(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "faber-litellm", Namespace: "faber"},
 				Data:       map[string][]byte{"apiKey": []byte("litellm-virtual-key")},
 			},
-			repo, pol, run,
+			llmConn, repo, pb, auto, tp, run,
 		).
 		Build()
 
-	rec := &controller.RemediationRunReconciler{
-		Client:                  k8sClient,
-		Scheme:                  scheme,
-		DynamicClient:           newStage4aDynamicClient("faber"),
-		Store:                   st,
-		Metrics:                 metrics,
-		DiffEvaluator:           policy.NewEvaluator(metrics),
-		SandboxEndpointResolver: mockSB.EndpointResolver(),
-		Assembler:               &gitopscontext.Assembler{K8sReader: k8sClient, Store: st},
+	rec := &controller.AutomationRunReconciler{
+		Client:                      k8sClient,
+		Scheme:                      scheme,
+		DynamicClient:               newStage4aDynamicClient("faber"),
+		Store:                       st,
+		Metrics:                     metrics,
+		DiffEvaluator:               policy.NewEvaluator(metrics),
+		SandboxEndpointResolver:     mockSB.EndpointResolver(),
+		AllowPrivateToolsForTesting: true,
+		Assembler:                   &gitopscontext.Assembler{K8sReader: k8sClient, Store: st},
 	}
 
 	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: "rej-run"}}); err != nil {
 		t.Fatalf("reconcile rejected run: %v", err)
 	}
 
-	var got faberv1alpha1.RemediationRun
+	var got faberv1beta1.AutomationRun
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "rej-run"}, &got); err != nil {
 		t.Fatalf("get run: %v", err)
 	}
-	if got.Status.Phase != faberv1alpha1.RunPhaseFailed || got.Status.PR != nil {
+	if got.Status.Phase != faberv1beta1.RunPhaseFailed || got.Status.PR != nil {
 		t.Fatalf("expected Failed run with nil PR, got phase=%q pr=%+v", got.Status.Phase, got.Status.PR)
 	}
 	if !strings.Contains(got.Status.Error, "missing inline Note comment") {
@@ -702,25 +726,30 @@ func TestStage4aVerifierRejectionBlocksPRMutation(t *testing.T) {
 		t.Fatalf("expected 0 GitHub mutations when verifier rejects, got %d", mutations)
 	}
 
+	if cond := meta.FindStatusCondition(got.Status.Conditions, "Ready"); cond == nil || cond.Reason != "VerifierRejected" {
+		t.Fatalf("expected Ready condition Reason=VerifierRejected, got %+v", cond)
+	}
 	mfs, err := metrics.Registry().Gather()
 	if err != nil {
 		t.Fatalf("gather metrics: %v", err)
 	}
-	if v := counterValue(mfs, "faber_policy_denials_total", map[string]string{
-		"policy": "ops-hygiene", "reason": string(observability.DenialVerifierRejected),
+	if v := counterValue(mfs, "faber_runs_total", map[string]string{
+		"policy": "ops-hygiene", "phase": "Failed",
 	}); v != 1 {
-		t.Fatalf("faber_policy_denials_total{reason=verifier_rejected} = %v, want 1", v)
+		t.Fatalf("faber_runs_total{phase=Failed} = %v, want 1", v)
 	}
 }
 
 func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 	// 1. Verify config/crd/bases/, deploy/home-ops/faber/crds/, and charts/faber/crds/ are identical and strictly faberops.dev.
 	crdFiles := []string{
-		"faberops.dev_gitopsrepositories.yaml",
-		"faberops.dev_maintenancepolicies.yaml",
-		"faberops.dev_modelprofiles.yaml",
-		"faberops.dev_remediationruns.yaml",
-		"faberops.dev_toolprofiles.yaml",
+		"faberops.dev_automationruns.yaml",
+		"faberops.dev_automations.yaml",
+		"faberops.dev_connectors.yaml",
+		"faberops.dev_playbooks.yaml",
+		"faberops.dev_repositories.yaml",
+		"faberops.dev_targetclusters.yaml",
+		"faberops.dev_trustpolicies.yaml",
 	}
 	for _, f := range crdFiles {
 		src, err := os.ReadFile(filepath.Join("..", "config", "crd", "bases", f))
@@ -746,16 +775,19 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 		}
 	}
 
-	mpRaw, err := os.ReadFile(filepath.Join("..", "config", "samples", "default-model-profile.yaml"))
+	llmRaw, err := os.ReadFile(filepath.Join("..", "config", "samples", "connector-llm.yaml"))
 	if err != nil {
-		t.Fatalf("read default-model-profile.yaml: %v", err)
+		t.Fatalf("read connector-llm.yaml: %v", err)
 	}
-	var defaultMP faberv1alpha1.ModelProfile
-	if err := sigsyaml.UnmarshalStrict(mpRaw, &defaultMP); err != nil {
-		t.Fatalf("unmarshal default-model-profile.yaml: %v", err)
+	var defaultLLM faberv1beta1.Connector
+	if err := sigsyaml.UnmarshalStrict(llmRaw, &defaultLLM); err != nil {
+		t.Fatalf("unmarshal connector-llm.yaml: %v", err)
+	}
+	if defaultLLM.Spec.Config["verifierModel"] != "minimax/MiniMax-M3.1-Flash" {
+		t.Fatalf("default-llm verifierModel = %q, want minimax/MiniMax-M3.1-Flash", defaultLLM.Spec.Config["verifierModel"])
 	}
 
-	// 2. Verify new policies match samples, are suspended: true, and all CEL expressions compile.
+	// 2. Verify policies match samples, are suspended: true, and all CEL expressions compile.
 	celEval, err := trigger.NewCELEvaluator()
 	if err != nil {
 		t.Fatalf("NewCELEvaluator: %v", err)
@@ -780,31 +812,48 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 			t.Fatalf("%s references forbidden domain faber.home-operations.com", pair[0])
 		}
 
-		var pol faberv1alpha1.MaintenancePolicy
-		if err := sigsyaml.UnmarshalStrict(deployBytes, &pol); err != nil {
-			t.Fatalf("unmarshal %s: %v", pair[0], err)
-		}
-		if !pol.Spec.Suspended {
-			t.Fatalf("%s must default to suspended: true", pair[0])
-		}
-		resolvedModel, err := faberv1alpha1.ResolveModel(&pol, &defaultMP)
+		docs, err := splitYAMLDocuments(deployBytes)
 		if err != nil {
-			t.Fatalf("%s ResolveModel: %v", pair[0], err)
+			t.Fatalf("split YAML %s: %v", pair[0], err)
 		}
-		if resolvedModel.Verifier != "minimax/MiniMax-M3.1-Flash" {
-			t.Fatalf("%s verifier = %q, want minimax/MiniMax-M3.1-Flash", pair[0], resolvedModel.Verifier)
-		}
-		if pol.Spec.Tools.Sandbox != nil {
-			for _, cmd := range pol.Spec.Tools.Sandbox.ValidationCommands {
-				if strings.Contains(cmd, "flate") {
-					t.Fatalf("%s validationCommands must stay offline (no flate): %q", pair[0], cmd)
+		var (
+			pb   *faberv1beta1.Playbook
+			auto *faberv1beta1.Automation
+		)
+		for _, doc := range docs {
+			var hdr struct {
+				Kind string `json:"kind"`
+			}
+			if err := sigsyaml.Unmarshal(doc, &hdr); err != nil {
+				t.Fatalf("unmarshal hdr %s: %v", pair[0], err)
+			}
+			switch hdr.Kind {
+			case "Playbook":
+				var p faberv1beta1.Playbook
+				if err := sigsyaml.UnmarshalStrict(doc, &p); err != nil {
+					t.Fatalf("unmarshal Playbook %s: %v", pair[0], err)
 				}
+				pb = &p
+			case "Automation":
+				var a faberv1beta1.Automation
+				if err := sigsyaml.UnmarshalStrict(doc, &a); err != nil {
+					t.Fatalf("unmarshal Automation %s: %v", pair[0], err)
+				}
+				auto = &a
 			}
 		}
-		if err := celEval.ValidateDedupeKey(pol.Spec.Policy.DedupeKey); err != nil {
-			t.Fatalf("%s invalid dedupeKey CEL: %v", pair[0], err)
+		if pb == nil || auto == nil {
+			t.Fatalf("%s must contain both Playbook and Automation", pair[0])
 		}
-		for i, trig := range pol.Spec.Triggers {
+		if !auto.Spec.Suspended {
+			t.Fatalf("%s Automation must default to suspended: true", pair[0])
+		}
+		if auto.Spec.Overrides != nil && auto.Spec.Overrides.DedupeKey != "" {
+			if err := celEval.ValidateDedupeKey(auto.Spec.Overrides.DedupeKey); err != nil {
+				t.Fatalf("%s invalid dedupeKey CEL: %v", pair[0], err)
+			}
+		}
+		for i, trig := range pb.Spec.Triggers {
 			if trig.Kubernetes != nil {
 				if err := trigger.ValidateKubernetesTrigger(trig.Kubernetes, nil, celEval); err != nil {
 					t.Fatalf("%s trigger[%d] invalid: %v", pair[0], i, err)
@@ -819,12 +868,9 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 				}
 			}
 		}
-		for i, route := range pol.Spec.Routes {
+		for i, route := range pb.Spec.Routes {
 			if err := celEval.ValidateRouteWhen(route.When); err != nil {
 				t.Fatalf("%s route[%d] when invalid: %v", pair[0], i, err)
-			}
-			if len(route.Labels) > 0 {
-				t.Fatalf("%s route[%d] must not set unregistered labels: %v", pair[0], i, route.Labels)
 			}
 		}
 	}

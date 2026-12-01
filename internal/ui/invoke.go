@@ -20,10 +20,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/schema"
 	"github.com/faberops/faber/internal/observability"
-	"github.com/faberops/faber/internal/operator/presets"
 	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
 )
@@ -259,7 +258,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if faberv1alpha1.RunPhase(run.Phase).IsTerminal() {
+	if faberv1beta1.RunPhase(run.Phase).IsTerminal() {
 		s.writeJSON(w, http.StatusConflict, map[string]any{
 			"error": "run is already in a terminal phase",
 			"runId": run.ID,
@@ -269,10 +268,10 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.k8sClient != nil && run.Namespace != "" && run.Name != "" {
-		var cr faberv1alpha1.RemediationRun
+		var cr faberv1beta1.AutomationRun
 		if getErr := s.k8sClient.Get(r.Context(), types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr); getErr != nil {
 			if !apierrors.IsNotFound(getErr) {
-				s.logger.Warn("fetch RemediationRun CR for cancel patch failed",
+				s.logger.Warn("fetch AutomationRun CR for cancel patch failed",
 					slog.String("run_id", id),
 					slog.String("namespace", run.Namespace),
 					slog.String("name", run.Name),
@@ -284,7 +283,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 			if cr.Annotations == nil {
 				cr.Annotations = map[string]string{}
 			}
-			cr.Annotations[faberv1alpha1.AnnotationCancelRequested] = "true"
+			cr.Annotations[faberv1beta1.AnnotationCancelRequested] = "true"
 			if patchErr := s.k8sClient.Patch(r.Context(), &cr, client.MergeFrom(orig)); patchErr != nil {
 				s.logger.Warn("patch cancel-requested annotation failed",
 					slog.String("run_id", id),
@@ -302,9 +301,9 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	phase := run.Phase
-	if !cancelledActive && (run.Phase == string(faberv1alpha1.RunPhasePending) || run.Phase == string(faberv1alpha1.RunPhaseSettling)) {
+	if !cancelledActive && (run.Phase == string(faberv1beta1.RunPhasePending) || run.Phase == string(faberv1beta1.RunPhaseSettling)) {
 		now := s.now().UTC()
-		run.Phase = string(faberv1alpha1.RunPhaseCancelled)
+		run.Phase = string(faberv1beta1.RunPhaseCancelled)
 		run.Error = "remediation run cancelled"
 		run.FinishedAt = &now
 		if updateErr := s.store.UpdateRun(r.Context(), run); updateErr != nil {
@@ -408,7 +407,7 @@ func (s *Server) processApprovalDecision(
 	principal Principal,
 	verified bool,
 	comment string,
-	origin faberv1alpha1.TriggerOrigin,
+	origin faberv1beta1.TriggerOrigin,
 ) (*ApprovalDecisionResponse, int, map[string]any) {
 	actionName := "approve"
 	if decision == store.ApprovalDecisionRejected {
@@ -630,19 +629,19 @@ func (s *Server) processApprovalDecision(
 
 func (s *Server) authorizePolicyOwner(
 	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
+	auto *faberv1beta1.Automation,
 	runID, action string,
 	principal Principal,
 	verified bool,
 	actor string,
 ) (int, string) {
-	if s.authorizer == nil || policy == nil {
+	if s.authorizer == nil || auto == nil {
 		return 0, ""
 	}
-	acl := s.authorizer.ResolveACLForPolicy(ctx, policy)
+	acl := s.authorizer.ResolveACLForAutomation(ctx, auto)
 	return s.authorizer.AuthorizeAction(ctx, ACLCheckRequest{
-		Namespace:  policy.Namespace,
-		PolicyName: policy.Name,
+		Namespace:  auto.Namespace,
+		PolicyName: auto.Name,
 		RunID:      runID,
 		Action:     action,
 		ACL:        acl,
@@ -654,7 +653,7 @@ func (s *Server) authorizePolicyOwner(
 
 func (s *Server) resolveRunTriggeredBy(ctx context.Context, run *store.Run, cp *store.Checkpoint) string {
 	if s.k8sReader != nil && run != nil && run.Namespace != "" && run.Name != "" {
-		var cr faberv1alpha1.RemediationRun
+		var cr faberv1beta1.AutomationRun
 		if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr); err == nil {
 			if actor := strings.TrimSpace(cr.Spec.Actor); actor != "" {
 				return actor
@@ -671,10 +670,10 @@ func (s *Server) syncCRApprovalStatus(ctx context.Context, run *store.Run, cp *s
 	if s.k8sClient == nil || run == nil || cp == nil || run.Namespace == "" || run.Name == "" {
 		return
 	}
-	var cr faberv1alpha1.RemediationRun
+	var cr faberv1beta1.AutomationRun
 	if err := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr); err != nil {
 		if !apierrors.IsNotFound(err) {
-			s.logger.Warn("fetch RemediationRun CR for approval status sync failed",
+			s.logger.Warn("fetch AutomationRun CR for approval status sync failed",
 				slog.String("run_id", run.ID),
 				slog.Any("error", err),
 			)
@@ -688,9 +687,9 @@ func (s *Server) syncCRApprovalStatus(ctx context.Context, run *store.Run, cp *s
 	if reqApprovals > 5 {
 		reqApprovals = 5
 	}
-	st := &faberv1alpha1.ApprovalStatus{
+	st := &faberv1beta1.ApprovalStatus{
 		Required:          true,
-		State:             faberv1alpha1.ApprovalState(approvalStateString(cp.Decision)),
+		State:             faberv1beta1.ApprovalState(approvalStateString(cp.Decision)),
 		DecidedBy:         cp.DecidedBy,
 		Comment:           truncateComment(cp.Comment, 512),
 		RequiredApprovals: int32(reqApprovals), // #nosec G115 -- clamped to [1,5]
@@ -705,13 +704,13 @@ func (s *Server) syncCRApprovalStatus(ctx context.Context, run *store.Run, cp *s
 	}
 	if len(cp.Approvals) > 0 {
 		limit := min(len(cp.Approvals), 10)
-		records := make([]faberv1alpha1.ApprovalRecord, 0, limit)
+		records := make([]faberv1beta1.ApprovalRecord, 0, limit)
 		for _, v := range cp.Approvals[:limit] {
 			actor := truncateComment(v.Actor, 256)
 			if actor == "" {
 				continue
 			}
-			rec := faberv1alpha1.ApprovalRecord{
+			rec := faberv1beta1.ApprovalRecord{
 				Actor:   actor,
 				Comment: truncateComment(v.Comment, 512),
 			}
@@ -725,7 +724,7 @@ func (s *Server) syncCRApprovalStatus(ctx context.Context, run *store.Run, cp *s
 	}
 	cr.Status.Approval = st
 	if err := s.k8sClient.Status().Update(ctx, &cr); err != nil && !apierrors.IsNotFound(err) {
-		s.logger.Warn("update RemediationRun status.approval failed",
+		s.logger.Warn("update AutomationRun status.approval failed",
 			slog.String("run_id", run.ID),
 			slog.Any("error", err),
 		)
@@ -736,10 +735,10 @@ func (s *Server) patchCRApprovalAnnotations(ctx context.Context, run *store.Run,
 	if s.k8sClient == nil || run == nil || run.Namespace == "" || run.Name == "" {
 		return
 	}
-	var cr faberv1alpha1.RemediationRun
+	var cr faberv1beta1.AutomationRun
 	if getErr := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr); getErr != nil {
 		if !apierrors.IsNotFound(getErr) {
-			s.logger.Warn("fetch RemediationRun CR for approval annotation patch failed",
+			s.logger.Warn("fetch AutomationRun CR for approval annotation patch failed",
 				slog.String("run_id", run.ID),
 				slog.String("namespace", run.Namespace),
 				slog.String("name", run.Name),
@@ -752,10 +751,10 @@ func (s *Server) patchCRApprovalAnnotations(ctx context.Context, run *store.Run,
 	if cr.Annotations == nil {
 		cr.Annotations = map[string]string{}
 	}
-	cr.Annotations[faberv1alpha1.AnnotationApprovalDecision] = string(decision)
-	cr.Annotations[faberv1alpha1.AnnotationApprovalActor] = actor
+	cr.Annotations[faberv1beta1.AnnotationApprovalDecision] = string(decision)
+	cr.Annotations[faberv1beta1.AnnotationApprovalActor] = actor
 	if comment != "" {
-		cr.Annotations[faberv1alpha1.AnnotationApprovalComment] = comment
+		cr.Annotations[faberv1beta1.AnnotationApprovalComment] = comment
 	}
 	if patchErr := s.k8sClient.Patch(ctx, &cr, client.MergeFrom(orig)); patchErr != nil {
 		s.logger.Warn("patch approval annotations failed",
@@ -808,7 +807,7 @@ func (s *Server) invokePolicySync(
 	policyName string,
 	req InvokeRequest,
 	triggerSource string,
-	triggerOrigin faberv1alpha1.TriggerOrigin,
+	triggerOrigin faberv1beta1.TriggerOrigin,
 	actor string,
 ) (*InvokeResponse, int, map[string]any) {
 	if s.k8sClient == nil {
@@ -835,10 +834,10 @@ func (s *Server) invokePolicySync(
 
 func (s *Server) invokeResolvedPolicySync(
 	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
+	policy *faberv1beta1.Automation,
 	req InvokeRequest,
 	triggerSource string,
-	triggerOrigin faberv1alpha1.TriggerOrigin,
+	triggerOrigin faberv1beta1.TriggerOrigin,
 	actor string,
 ) (*InvokeResponse, int, map[string]any) {
 	timeout := s.resolveEffectiveInvokeTimeout(ctx, policy, req.TimeoutSeconds)
@@ -861,7 +860,7 @@ func (s *Server) invokeResolvedPolicySync(
 		if err != nil {
 			return nil, 0, created.Phase, false
 		}
-		phase := faberv1alpha1.RunPhase(cur.Phase)
+		phase := faberv1beta1.RunPhase(cur.Phase)
 		if phase.IsTerminal() {
 			resp := buildInvokeResponse(cur)
 			if cp, cpErr := s.store.GetCheckpoint(ctx, runID); cpErr == nil {
@@ -869,14 +868,14 @@ func (s *Server) invokeResolvedPolicySync(
 			}
 			return resp, http.StatusOK, cur.Phase, true
 		}
-		if phase == faberv1alpha1.RunPhaseWaitingApproval {
+		if phase == faberv1beta1.RunPhaseWaitingApproval {
 			resp := buildInvokeResponse(cur)
 			if cp, cpErr := s.store.GetCheckpoint(ctx, runID); cpErr == nil {
 				resp.Approval = buildInvokeApprovalResponse(cur.ID, cp)
 			} else {
 				resp.Approval = &InvokeApprovalResponse{
 					Required:   true,
-					State:      string(faberv1alpha1.ApprovalStatePending),
+					State:      string(faberv1beta1.ApprovalStatePending),
 					Decision:   string(store.ApprovalDecisionPending),
 					ApproveURL: "/api/v1/runs/" + cur.ID + "/approve",
 					RejectURL:  "/api/v1/runs/" + cur.ID + "/reject",
@@ -942,26 +941,24 @@ func (s *Server) invokeResolvedPolicySync(
 
 func (s *Server) startPolicyRun(
 	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
+	auto *faberv1beta1.Automation,
 	preassignedRunID string,
 	rawInput json.RawMessage,
 	dryRun bool,
 	dedupeOverride string,
 	triggerSource string,
-	triggerOrigin faberv1alpha1.TriggerOrigin,
+	triggerOrigin faberv1beta1.TriggerOrigin,
 	actor string,
 ) (*TriggerRunResponse, int, string) {
-	if expanded, _, err := presets.ResolvePolicy(ctx, s.k8sReader, policy); err == nil && expanded != nil {
-		policy = expanded
-	}
+	pb := s.resolvePlaybookForAutomation(ctx, auto)
 	inputBytes, err := normalizeInputJSON(rawInput)
 	if err != nil {
 		return nil, http.StatusBadRequest, err.Error()
 	}
 
 	var inputSchema []byte
-	if policy.Spec.InputSchema != nil {
-		inputSchema = policy.Spec.InputSchema.Raw
+	if pb != nil && pb.Spec.InputSchema != nil {
+		inputSchema = pb.Spec.InputSchema.Raw
 	}
 	if err := schema.ValidateInput(inputSchema, inputBytes); err != nil {
 		return nil, http.StatusBadRequest, err.Error()
@@ -978,39 +975,40 @@ func (s *Server) startPolicyRun(
 	}
 
 	dedupeKey := strings.TrimSpace(dedupeOverride)
-	if dedupeKey == "" && strings.TrimSpace(policy.Spec.Policy.DedupeKey) != "" {
-		evaluated, celErr := s.cel.EvalDedupeKey(policy.Spec.Policy.DedupeKey, inputMap)
+	if dedupeKey == "" && auto.Spec.Overrides != nil && strings.TrimSpace(auto.Spec.Overrides.DedupeKey) != "" {
+		evaluated, celErr := s.cel.EvalDedupeKey(auto.Spec.Overrides.DedupeKey, inputMap)
 		if celErr != nil {
 			return nil, http.StatusBadRequest, fmt.Sprintf("evaluate dedupeKey CEL: %v", celErr)
 		}
 		dedupeKey = evaluated
 	}
 	if dedupeKey == "" {
-		dedupeKey = trigger.DefaultDedupeKey(policy.Name, inputMap)
+		dedupeKey = trigger.DefaultDedupeKey(auto.Name, inputMap)
 	}
 
 	runID := strings.TrimSpace(preassignedRunID)
 	if runID == "" {
 		runID = uuid.NewString()
 	}
-	runName := generateInteractiveRunName(policy.Name, runID)
+	runName := generateInteractiveRunName(auto.Name, runID)
 	plannedTier := 0
-	if policy.Spec.Tools.Sandbox != nil && policy.Spec.Tools.Sandbox.Enabled {
+	repoName := primaryAutomationRepoName(auto)
+	if repoName != "" || (pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil && (pb.Spec.Requires.Validator.Required == nil || *pb.Spec.Requires.Validator.Required)) {
 		plannedTier = 1
 	}
 
-	modelPrimary := s.resolveEffectiveModelPrimary(ctx, policy)
+	modelPrimary := s.resolveEffectiveModelPrimary(ctx, auto)
 
 	now := s.now().UTC()
 	storeRun := &store.Run{
 		ID:            runID,
-		Namespace:     policy.Namespace,
+		Namespace:     auto.Namespace,
 		Name:          runName,
-		PolicyName:    policy.Name,
-		RepoName:      policy.Spec.RepositoryRef.Name,
+		PolicyName:    auto.Name,
+		RepoName:      repoName,
 		DedupeKey:     dedupeKey,
 		TriggerSource: triggerSource,
-		Phase:         string(faberv1alpha1.RunPhasePending),
+		Phase:         string(faberv1beta1.RunPhasePending),
 		Tier:          plannedTier,
 		DryRun:        dryRun,
 		InputJSON:     string(inputBytes),
@@ -1026,20 +1024,20 @@ func (s *Server) startPolicyRun(
 	if len(inputBytes) > 0 {
 		specInput = &apiextensionsv1.JSON{Raw: append([]byte(nil), inputBytes...)}
 	}
-	cr := &faberv1alpha1.RemediationRun{
+	cr := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      runName,
-			Namespace: policy.Namespace,
+			Namespace: auto.Namespace,
 			Labels: map[string]string{
-				trigger.LabelPolicy:        policy.Name,
+				trigger.LabelAutomation:    auto.Name,
 				trigger.LabelTriggerSource: triggerSource,
 			},
 			Annotations: map[string]string{
-				faberv1alpha1.AnnotationRunID: runID,
+				faberv1beta1.AnnotationRunID: runID,
 			},
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
 			TriggerSource: triggerSource,
 			TriggerOrigin: triggerOrigin,
 			Actor:         strings.TrimSpace(actor),
@@ -1049,29 +1047,29 @@ func (s *Server) startPolicyRun(
 		},
 	}
 	if err := s.k8sClient.Create(ctx, cr); err != nil {
-		s.logger.Error("create RemediationRun CR failed",
+		s.logger.Error("create AutomationRun CR failed",
 			slog.String("run_id", runID),
-			slog.String("policy", policy.Name),
+			slog.String("automation", auto.Name),
 			slog.Any("error", err),
 		)
 		failedAt := s.now().UTC()
-		storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
-		storeRun.Error = fmt.Sprintf("create RemediationRun CR: %v", err)
+		storeRun.Phase = string(faberv1beta1.RunPhaseFailed)
+		storeRun.Error = fmt.Sprintf("create AutomationRun CR: %v", err)
 		storeRun.FinishedAt = &failedAt
 		if updateErr := s.store.UpdateRun(ctx, storeRun); updateErr != nil {
 			s.logger.Warn("mark failed store run after CR create error failed", slog.String("run_id", runID), slog.Any("error", updateErr))
 		}
-		return nil, http.StatusInternalServerError, "failed to create RemediationRun CR"
+		return nil, http.StatusInternalServerError, "failed to create AutomationRun CR"
 	}
 
 	if _, err := s.store.Publish(ctx, store.RunEvent{
 		RunID:      runID,
-		PolicyName: policy.Name,
+		PolicyName: auto.Name,
 		Type:       "run.created",
 		PayloadJSON: marshalJSONOrEmpty(map[string]any{
 			"name":          runName,
-			"namespace":     policy.Namespace,
-			"phase":         string(faberv1alpha1.RunPhasePending),
+			"namespace":     auto.Namespace,
+			"phase":         string(faberv1beta1.RunPhasePending),
 			"dryRun":        dryRun,
 			"triggerSource": triggerSource,
 		}),
@@ -1085,8 +1083,8 @@ func (s *Server) startPolicyRun(
 	}
 	s.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventTriggerAccepted,
-		Namespace: policy.Namespace,
-		Policy:    policy.Name,
+		Namespace: auto.Namespace,
+		Policy:    auto.Name,
 		RunID:     runID,
 		Actor:     triggerActor,
 		Outcome:   "accepted",
@@ -1101,51 +1099,73 @@ func (s *Server) startPolicyRun(
 	return &TriggerRunResponse{
 		RunID:      runID,
 		Name:       runName,
-		Namespace:  policy.Namespace,
-		PolicyName: policy.Name,
+		Namespace:  auto.Namespace,
+		PolicyName: auto.Name,
 		DedupeKey:  dedupeKey,
 		DryRun:     dryRun,
-		Phase:      string(faberv1alpha1.RunPhasePending),
+		Phase:      string(faberv1beta1.RunPhasePending),
 	}, http.StatusCreated, ""
 }
 
-func (s *Server) resolvePolicy(ctx context.Context, name, namespace string) (*faberv1alpha1.MaintenancePolicy, int, map[string]any) {
+func primaryAutomationRepoName(auto *faberv1beta1.Automation) string {
+	if auto == nil || len(auto.Spec.RepositoryRefs) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(auto.Spec.RepositoryRefs[0].Name)
+}
+
+func (s *Server) resolvePlaybookForAutomation(ctx context.Context, auto *faberv1beta1.Automation) *faberv1beta1.Playbook {
+	if s.k8sReader == nil || auto == nil || auto.Spec.PlaybookRef == nil {
+		return nil
+	}
+	name := strings.TrimSpace(auto.Spec.PlaybookRef.Name)
+	if name == "" {
+		return nil
+	}
+	var pb faberv1beta1.Playbook
+	if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: name}, &pb); err != nil {
+		return nil
+	}
+	return &pb
+}
+
+func (s *Server) resolvePolicy(ctx context.Context, name, namespace string) (*faberv1beta1.Automation, int, map[string]any) {
 	if s.k8sReader == nil {
 		return nil, http.StatusServiceUnavailable, map[string]any{"error": "kubernetes reader is not configured"}
 	}
 	ns := strings.TrimSpace(namespace)
 	if ns != "" {
-		var pol faberv1alpha1.MaintenancePolicy
-		if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &pol); err != nil {
+		var auto faberv1beta1.Automation
+		if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &auto); err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("maintenance policy %s/%s not found", ns, name)}
+				return nil, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("automation %s/%s not found", ns, name)}
 			}
-			s.logger.Error("get MaintenancePolicy failed", slog.String("policy", name), slog.String("namespace", ns), slog.Any("error", err))
-			return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up maintenance policy"}
+			s.logger.Error("get Automation failed", slog.String("automation", name), slog.String("namespace", ns), slog.Any("error", err))
+			return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up automation"}
 		}
-		return &pol, http.StatusOK, nil
+		return &auto, http.StatusOK, nil
 	}
 
-	var items []faberv1alpha1.MaintenancePolicy
+	var items []faberv1beta1.Automation
 	if len(s.watchNamespaces) > 0 {
 		for _, queryNS := range s.watchNamespaces {
-			var list faberv1alpha1.MaintenancePolicyList
+			var list faberv1beta1.AutomationList
 			if err := s.k8sReader.List(ctx, &list, listOptionsForNamespace(queryNS)...); err != nil {
-				s.logger.Error("list MaintenancePolicies failed", slog.String("policy", name), slog.String("namespace", queryNS), slog.Any("error", err))
-				return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up maintenance policy"}
+				s.logger.Error("list Automations failed", slog.String("automation", name), slog.String("namespace", queryNS), slog.Any("error", err))
+				return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up automation"}
 			}
 			items = append(items, list.Items...)
 		}
 	} else {
-		var list faberv1alpha1.MaintenancePolicyList
+		var list faberv1beta1.AutomationList
 		if err := s.k8sReader.List(ctx, &list); err != nil {
-			s.logger.Error("list MaintenancePolicies failed", slog.String("policy", name), slog.Any("error", err))
-			return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up maintenance policy"}
+			s.logger.Error("list Automations failed", slog.String("automation", name), slog.Any("error", err))
+			return nil, http.StatusInternalServerError, map[string]any{"error": "failed to look up automation"}
 		}
 		items = list.Items
 	}
 
-	var matches []faberv1alpha1.MaintenancePolicy
+	var matches []faberv1beta1.Automation
 	for i := range items {
 		if items[i].Name == name {
 			matches = append(matches, items[i])
@@ -1153,7 +1173,7 @@ func (s *Server) resolvePolicy(ctx context.Context, name, namespace string) (*fa
 	}
 	switch len(matches) {
 	case 0:
-		return nil, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("maintenance policy %q not found", name)}
+		return nil, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("automation %q not found", name)}
 	case 1:
 		return &matches[0], http.StatusOK, nil
 	default:
@@ -1163,92 +1183,50 @@ func (s *Server) resolvePolicy(ctx context.Context, name, namespace string) (*fa
 		}
 		sort.Strings(namespaces)
 		return nil, http.StatusConflict, map[string]any{
-			"error":      fmt.Sprintf("maintenance policy %q exists in multiple namespaces, specify namespace", name),
+			"error":      fmt.Sprintf("automation %q exists in multiple namespaces, specify namespace", name),
 			"namespaces": namespaces,
 		}
 	}
 }
 
-func (s *Server) resolveEffectiveModelPrimary(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) string {
-	if policy == nil {
+func (s *Server) resolveEffectiveModelPrimary(ctx context.Context, auto *faberv1beta1.Automation) string {
+	if auto == nil {
 		return ""
 	}
-	if expanded, _, err := presets.ResolvePolicy(ctx, s.k8sReader, policy); err == nil && expanded != nil {
-		policy = expanded
-	}
-	if p := strings.TrimSpace(policy.Spec.Model.Primary); p != "" {
-		return p
-	}
-	if s.k8sReader != nil {
-		var repoPtr *faberv1alpha1.GitOpsRepository
-		if repoName := strings.TrimSpace(policy.Spec.RepositoryRef.Name); repoName != "" {
-			var repo faberv1alpha1.GitOpsRepository
-			if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: repoName}, &repo); err == nil {
-				repoPtr = &repo
-			}
-		}
-		if mp := s.resolveModelProfileForPolicy(ctx, repoPtr, policy); mp != nil {
-			if resolved, err := faberv1alpha1.ResolveModel(policy, mp); err == nil && resolved.Primary != "" {
-				return resolved.Primary
-			}
+	if auto.Spec.Overrides != nil {
+		if m := strings.TrimSpace(auto.Spec.Overrides.Model); m != "" {
+			return m
 		}
 	}
-	return strings.TrimSpace(policy.Status.EffectiveModel)
+	if conn := s.resolveLLMConnectorForAutomation(ctx, auto); conn != nil && conn.Spec.Config != nil {
+		if m := strings.TrimSpace(conn.Spec.Config["defaultModel"]); m != "" {
+			return m
+		}
+	}
+	return ""
 }
 
-func (s *Server) resolveEffectiveInvokeTimeout(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, requestedSeconds int) time.Duration {
-	if expanded, _, err := presets.ResolvePolicy(ctx, s.k8sReader, policy); err == nil && expanded != nil {
-		policy = expanded
-	}
-	if requestedSeconds > 0 {
-		return resolveInvokeTimeout(policy, requestedSeconds)
-	}
-	if policy != nil && (policy.Spec.Limits.Timeout == nil || policy.Spec.Limits.Timeout.Duration <= 0) && s.k8sReader != nil {
-		var repoPtr *faberv1alpha1.GitOpsRepository
-		if repoName := strings.TrimSpace(policy.Spec.RepositoryRef.Name); repoName != "" {
-			var repo faberv1alpha1.GitOpsRepository
-			if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: repoName}, &repo); err == nil {
-				repoPtr = &repo
-			}
-		}
-		if mp := s.resolveModelProfileForPolicy(ctx, repoPtr, policy); mp != nil {
-			limits := faberv1alpha1.ResolveLimits(policy, mp)
-			if limits.Timeout != nil && limits.Timeout.Duration > 0 {
-				d := limits.Timeout.Duration + invokeTimeoutBuffer
-				if d > defaultInvokeMaxWait {
-					return defaultInvokeMaxWait
-				}
-				return d
-			}
-		}
-	}
-	return resolveInvokeTimeout(policy, requestedSeconds)
-}
-
-func (s *Server) resolveModelProfileForPolicy(ctx context.Context, repo *faberv1alpha1.GitOpsRepository, policy *faberv1alpha1.MaintenancePolicy) *faberv1alpha1.ModelProfile {
-	if s.k8sReader == nil || policy == nil {
+func (s *Server) resolveLLMConnectorForAutomation(ctx context.Context, auto *faberv1beta1.Automation) *faberv1beta1.Connector {
+	if s.k8sReader == nil || auto == nil {
 		return nil
 	}
-	if mpName := faberv1alpha1.EffectiveModelProfileName(repo, policy); mpName != "" {
-		var mp faberv1alpha1.ModelProfile
-		if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: mpName}, &mp); err == nil {
-			return &mp
+	if auto.Spec.Overrides != nil && auto.Spec.Overrides.ModelConnectorRef != nil && strings.TrimSpace(auto.Spec.Overrides.ModelConnectorRef.Name) != "" {
+		var conn faberv1beta1.Connector
+		if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: strings.TrimSpace(auto.Spec.Overrides.ModelConnectorRef.Name)}, &conn); err == nil {
+			return &conn
 		}
 		return nil
 	}
-	if policy.Spec.Model.EndpointRef != nil {
+	var list faberv1beta1.ConnectorList
+	if err := s.k8sReader.List(ctx, &list, listOptionsForNamespace(auto.Namespace)...); err != nil {
 		return nil
 	}
-	var mpList faberv1alpha1.ModelProfileList
-	if err := s.k8sReader.List(ctx, &mpList, listOptionsForNamespace(policy.Namespace)...); err != nil {
-		return nil
-	}
-	var match *faberv1alpha1.ModelProfile
+	var match *faberv1beta1.Connector
 	count := 0
-	for i := range mpList.Items {
-		if mpList.Items[i].Spec.Default {
+	for i := range list.Items {
+		if list.Items[i].Spec.Type == faberv1beta1.ConnectorTypeLLM && list.Items[i].Spec.Default {
 			count++
-			match = mpList.Items[i].DeepCopy()
+			match = list.Items[i].DeepCopy()
 		}
 	}
 	if count == 1 {
@@ -1257,7 +1235,7 @@ func (s *Server) resolveModelProfileForPolicy(ctx context.Context, repo *faberv1
 	return nil
 }
 
-func resolveInvokeTimeout(policy *faberv1alpha1.MaintenancePolicy, requestedSeconds int) time.Duration {
+func (s *Server) resolveEffectiveInvokeTimeout(ctx context.Context, auto *faberv1beta1.Automation, requestedSeconds int) time.Duration {
 	if requestedSeconds > 0 {
 		d := time.Duration(requestedSeconds) * time.Second
 		if d > maxInvokeTimeout {
@@ -1265,8 +1243,15 @@ func resolveInvokeTimeout(policy *faberv1alpha1.MaintenancePolicy, requestedSeco
 		}
 		return d
 	}
-	if policy != nil && policy.Spec.Limits.Timeout != nil && policy.Spec.Limits.Timeout.Duration > 0 {
-		d := policy.Spec.Limits.Timeout.Duration + invokeTimeoutBuffer
+	if auto != nil && auto.Spec.Overrides != nil && auto.Spec.Overrides.Limits != nil && auto.Spec.Overrides.Limits.Timeout != nil && auto.Spec.Overrides.Limits.Timeout.Duration > 0 {
+		d := auto.Spec.Overrides.Limits.Timeout.Duration + invokeTimeoutBuffer
+		if d > defaultInvokeMaxWait {
+			return defaultInvokeMaxWait
+		}
+		return d
+	}
+	if pb := s.resolvePlaybookForAutomation(ctx, auto); pb != nil && pb.Spec.Limits != nil && pb.Spec.Limits.Timeout != nil && pb.Spec.Limits.Timeout.Duration > 0 {
+		d := pb.Spec.Limits.Timeout.Duration + invokeTimeoutBuffer
 		if d > defaultInvokeMaxWait {
 			return defaultInvokeMaxWait
 		}
@@ -1426,13 +1411,13 @@ func buildInvokeApprovalResponse(runID string, cp *store.Checkpoint) *InvokeAppr
 func approvalStateString(dec store.ApprovalDecision) string {
 	switch dec {
 	case store.ApprovalDecisionApproved:
-		return string(faberv1alpha1.ApprovalStateApproved)
+		return string(faberv1beta1.ApprovalStateApproved)
 	case store.ApprovalDecisionRejected:
-		return string(faberv1alpha1.ApprovalStateRejected)
+		return string(faberv1beta1.ApprovalStateRejected)
 	case store.ApprovalDecisionExpired:
-		return string(faberv1alpha1.ApprovalStateExpired)
+		return string(faberv1beta1.ApprovalStateExpired)
 	default:
-		return string(faberv1alpha1.ApprovalStatePending)
+		return string(faberv1beta1.ApprovalStatePending)
 	}
 }
 

@@ -1,17 +1,20 @@
 package eval
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"go.yaml.in/yaml/v3"
 	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 // LoadFixtures loads one or more eval cases from a single YAML/JSON file or
@@ -115,92 +118,115 @@ func loadFixtureFile(path string) ([]Case, error) {
 	return []Case{single}, nil
 }
 
-// LoadPolicy reads and strictly unmarshals a MaintenancePolicy YAML or JSON file.
-func LoadPolicy(path string) (*faberv1alpha1.MaintenancePolicy, error) {
-	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied policy file path
+// LoadPlaybookAndAutomation reads a single or multi-document v1beta1 YAML/JSON file
+// containing a Playbook, an Automation, or both.
+func LoadPlaybookAndAutomation(path string) (*faberv1beta1.Playbook, *faberv1beta1.Automation, error) {
+	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied manifest path
 	if err != nil {
-		return nil, fmt.Errorf("eval: read policy %q: %w", path, err)
+		return nil, nil, fmt.Errorf("eval: read manifest %q: %w", path, err)
 	}
-	var pol faberv1alpha1.MaintenancePolicy
-	if err := sigsyaml.UnmarshalStrict(raw, &pol); err != nil {
-		return nil, fmt.Errorf("eval: unmarshal MaintenancePolicy %q: %w", path, err)
+	docs, err := splitYAMLDocuments(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("eval: split YAML %q: %w", path, err)
 	}
-	if pol.Kind != "" && pol.Kind != "MaintenancePolicy" {
-		return nil, fmt.Errorf("eval: %q has kind %q, want MaintenancePolicy", path, pol.Kind)
+	var (
+		pb   *faberv1beta1.Playbook
+		auto *faberv1beta1.Automation
+	)
+	for _, doc := range docs {
+		var meta struct {
+			Kind string `json:"kind"`
+		}
+		if err := sigsyaml.Unmarshal(doc, &meta); err != nil {
+			return nil, nil, fmt.Errorf("eval: inspect kind in %q: %w", path, err)
+		}
+		switch meta.Kind {
+		case "Playbook":
+			var p faberv1beta1.Playbook
+			if err := sigsyaml.UnmarshalStrict(doc, &p); err != nil {
+				return nil, nil, fmt.Errorf("eval: unmarshal Playbook %q: %w", path, err)
+			}
+			pb = &p
+		case "Automation":
+			var a faberv1beta1.Automation
+			if err := sigsyaml.UnmarshalStrict(doc, &a); err != nil {
+				return nil, nil, fmt.Errorf("eval: unmarshal Automation %q: %w", path, err)
+			}
+			auto = &a
+		}
 	}
-	if strings.TrimSpace(pol.Name) == "" {
-		return nil, fmt.Errorf("eval: policy %q is missing metadata.name", path)
+	if pb == nil && auto == nil {
+		return nil, nil, fmt.Errorf("eval: %q contains neither Playbook nor Automation", path)
 	}
-	return &pol, nil
+	return pb, auto, nil
 }
 
-// LoadRepository reads and strictly unmarshals a GitOpsRepository YAML or JSON file.
-func LoadRepository(path string) (*faberv1alpha1.GitOpsRepository, error) {
+// LoadPlaybook reads and strictly unmarshals a Playbook YAML or JSON file.
+func LoadPlaybook(path string) (*faberv1beta1.Playbook, error) {
+	pb, _, err := LoadPlaybookAndAutomation(path)
+	if err != nil {
+		return nil, err
+	}
+	if pb == nil {
+		return nil, fmt.Errorf("eval: %q does not contain a Playbook", path)
+	}
+	if strings.TrimSpace(pb.Name) == "" {
+		return nil, fmt.Errorf("eval: playbook %q is missing metadata.name", path)
+	}
+	return pb, nil
+}
+
+// LoadRepository reads and strictly unmarshals a Repository YAML or JSON file.
+func LoadRepository(path string) (*faberv1beta1.Repository, error) {
 	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied repository file path
 	if err != nil {
 		return nil, fmt.Errorf("eval: read repository %q: %w", path, err)
 	}
-	var repo faberv1alpha1.GitOpsRepository
+	var repo faberv1beta1.Repository
 	if err := sigsyaml.UnmarshalStrict(raw, &repo); err != nil {
-		return nil, fmt.Errorf("eval: unmarshal GitOpsRepository %q: %w", path, err)
+		return nil, fmt.Errorf("eval: unmarshal Repository %q: %w", path, err)
 	}
-	if repo.Kind != "" && repo.Kind != "GitOpsRepository" {
-		return nil, fmt.Errorf("eval: %q has kind %q, want GitOpsRepository", path, repo.Kind)
+	if repo.Kind != "" && repo.Kind != "Repository" {
+		return nil, fmt.Errorf("eval: %q has kind %q, want Repository", path, repo.Kind)
 	}
 	return &repo, nil
 }
 
-// LoadModelProfile reads and strictly unmarshals a ModelProfile YAML or JSON file.
-func LoadModelProfile(path string) (*faberv1alpha1.ModelProfile, error) {
-	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied profile file path
+// LoadConnector reads and strictly unmarshals a Connector YAML or JSON file.
+func LoadConnector(path string) (*faberv1beta1.Connector, error) {
+	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied connector file path
 	if err != nil {
-		return nil, fmt.Errorf("eval: read model profile %q: %w", path, err)
+		return nil, fmt.Errorf("eval: read connector %q: %w", path, err)
 	}
-	var mp faberv1alpha1.ModelProfile
-	if err := sigsyaml.UnmarshalStrict(raw, &mp); err != nil {
-		return nil, fmt.Errorf("eval: unmarshal ModelProfile %q: %w", path, err)
+	var conn faberv1beta1.Connector
+	if err := sigsyaml.UnmarshalStrict(raw, &conn); err != nil {
+		return nil, fmt.Errorf("eval: unmarshal Connector %q: %w", path, err)
 	}
-	if mp.Kind != "" && mp.Kind != "ModelProfile" {
-		return nil, fmt.Errorf("eval: %q has kind %q, want ModelProfile", path, mp.Kind)
+	if conn.Kind != "" && conn.Kind != "Connector" {
+		return nil, fmt.Errorf("eval: %q has kind %q, want Connector", path, conn.Kind)
 	}
-	return &mp, nil
+	return &conn, nil
 }
 
-// LoadToolProfile reads and strictly unmarshals a ToolProfile YAML or JSON file.
-func LoadToolProfile(path string) (*faberv1alpha1.ToolProfile, error) {
-	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied profile file path
+// LoadTrustPolicy reads and strictly unmarshals a TrustPolicy YAML or JSON file.
+func LoadTrustPolicy(path string) (*faberv1beta1.TrustPolicy, error) {
+	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied trust policy file path
 	if err != nil {
-		return nil, fmt.Errorf("eval: read tool profile %q: %w", path, err)
+		return nil, fmt.Errorf("eval: read trust policy %q: %w", path, err)
 	}
-	var tp faberv1alpha1.ToolProfile
+	var tp faberv1beta1.TrustPolicy
 	if err := sigsyaml.UnmarshalStrict(raw, &tp); err != nil {
-		return nil, fmt.Errorf("eval: unmarshal ToolProfile %q: %w", path, err)
+		return nil, fmt.Errorf("eval: unmarshal TrustPolicy %q: %w", path, err)
 	}
-	if tp.Kind != "" && tp.Kind != "ToolProfile" {
-		return nil, fmt.Errorf("eval: %q has kind %q, want ToolProfile", path, tp.Kind)
+	if tp.Kind != "" && tp.Kind != "TrustPolicy" {
+		return nil, fmt.Errorf("eval: %q has kind %q, want TrustPolicy", path, tp.Kind)
 	}
 	return &tp, nil
 }
 
-// LoadActionProfile reads and strictly unmarshals an ActionProfile YAML or JSON file.
-func LoadActionProfile(path string) (*faberv1alpha1.ActionProfile, error) {
-	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied profile file path
-	if err != nil {
-		return nil, fmt.Errorf("eval: read action profile %q: %w", path, err)
-	}
-	var ap faberv1alpha1.ActionProfile
-	if err := sigsyaml.UnmarshalStrict(raw, &ap); err != nil {
-		return nil, fmt.Errorf("eval: unmarshal ActionProfile %q: %w", path, err)
-	}
-	if ap.Kind != "" && ap.Kind != "ActionProfile" {
-		return nil, fmt.Errorf("eval: %q has kind %q, want ActionProfile", path, ap.Kind)
-	}
-	return &ap, nil
-}
-
-func discoverSiblingProfiles(dirs ...string) (map[string]*faberv1alpha1.ModelProfile, map[string]*faberv1alpha1.ToolProfile) {
-	models := make(map[string]*faberv1alpha1.ModelProfile)
-	tools := make(map[string]*faberv1alpha1.ToolProfile)
+func discoverSiblingResources(dirs ...string) (map[string]*faberv1beta1.Connector, map[string]*faberv1beta1.Playbook) {
+	connectors := make(map[string]*faberv1beta1.Connector)
+	playbooks := make(map[string]*faberv1beta1.Playbook)
 	visited := make(map[string]struct{})
 	for _, dir := range dirs {
 		clean := filepath.Clean(strings.TrimSpace(dir))
@@ -224,25 +250,59 @@ func discoverSiblingProfiles(dirs ...string) (map[string]*faberv1alpha1.ModelPro
 			if readErr != nil {
 				continue
 			}
-			var metaProbe struct {
-				Kind string `json:"kind"`
-			}
-			if unmarshalErr := sigsyaml.Unmarshal(raw, &metaProbe); unmarshalErr != nil {
+			docs, splitErr := splitYAMLDocuments(raw)
+			if splitErr != nil {
 				continue
 			}
-			switch metaProbe.Kind {
-			case "ModelProfile":
-				if mp, loadErr := LoadModelProfile(fullPath); loadErr == nil && mp.Name != "" {
-					models[mp.Name] = mp
+			for _, doc := range docs {
+				var metaProbe struct {
+					Kind string `json:"kind"`
 				}
-			case "ToolProfile":
-				if tp, loadErr := LoadToolProfile(fullPath); loadErr == nil && tp.Name != "" {
-					tools[tp.Name] = tp
+				if unmarshalErr := sigsyaml.Unmarshal(doc, &metaProbe); unmarshalErr != nil {
+					continue
+				}
+				switch metaProbe.Kind {
+				case "Connector":
+					var conn faberv1beta1.Connector
+					if err := sigsyaml.UnmarshalStrict(doc, &conn); err == nil && conn.Name != "" {
+						connectors[conn.Name] = &conn
+					}
+				case "Playbook":
+					var pb faberv1beta1.Playbook
+					if err := sigsyaml.UnmarshalStrict(doc, &pb); err == nil && pb.Name != "" {
+						playbooks[pb.Name] = &pb
+					}
 				}
 			}
 		}
 	}
-	return models, tools
+	return connectors, playbooks
+}
+
+func splitYAMLDocuments(raw []byte) ([][]byte, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var docs [][]byte
+	for {
+		var node yaml.Node
+		err := dec.Decode(&node)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if node.Kind == 0 {
+			continue
+		}
+		b, err := yaml.Marshal(&node)
+		if err != nil {
+			return nil, err
+		}
+		if len(bytes.TrimSpace(b)) > 0 {
+			docs = append(docs, b)
+		}
+	}
+	return docs, nil
 }
 
 // ResolveRelativePath resolves a path referenced inside a fixture file against
@@ -253,12 +313,12 @@ func ResolveRelativePath(sourceFile, target string) string {
 		return trimmed
 	}
 	if sourceFile != "" {
-		candidate := filepath.Clean(filepath.Join(filepath.Dir(sourceFile), trimmed))
-		if _, err := os.Stat(candidate); err == nil {
-			return candidate
+		cand := filepath.Join(filepath.Dir(sourceFile), trimmed)
+		if _, err := os.Stat(cand); err == nil {
+			return cand
 		}
 	}
-	return filepath.Clean(trimmed)
+	return trimmed
 }
 
 func isFixtureFile(path string) bool {

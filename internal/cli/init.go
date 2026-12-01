@@ -15,8 +15,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/operator/presets"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	"github.com/faberops/faber/internal/catalog"
 )
 
 // ClusterCapabilities records CRDs and observability services detected in the
@@ -33,15 +33,15 @@ type ClusterCapabilities struct {
 
 // InitResult summarizes generated GitOps onboarding manifests and Helm install hints.
 type InitResult struct {
-	OutDir             string                       `json:"outDir"`
-	Namespace          string                       `json:"namespace"`
-	Tier0Only          bool                         `json:"tier0Only"`
-	Offline            bool                         `json:"offline"`
-	Capabilities       *ClusterCapabilities         `json:"capabilities,omitempty"`
-	RecommendedPresets []faberv1alpha1.PolicyPreset `json:"recommendedPresets"`
-	Files              []string                     `json:"files"`
-	HelmCommand        string                       `json:"helmCommand"`
-	HelmRBACValues     string                       `json:"helmRbacValues,omitempty"`
+	OutDir             string               `json:"outDir"`
+	Namespace          string               `json:"namespace"`
+	Tier0Only          bool                 `json:"tier0Only"`
+	Offline            bool                 `json:"offline"`
+	Capabilities       *ClusterCapabilities `json:"capabilities,omitempty"`
+	RecommendedRecipes []string             `json:"recommendedRecipes"`
+	Files              []string             `json:"files"`
+	HelmCommand        string               `json:"helmCommand"`
+	HelmRBACValues     string               `json:"helmRbacValues,omitempty"`
 }
 
 func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -85,7 +85,7 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 		dir = "./faber-gitops"
 	}
 
-	forgeProv := faberv1alpha1.ForgeProvider(strings.ToLower(strings.TrimSpace(forgeProvider)))
+	forgeProv := faberv1beta1.ForgeProvider(strings.ToLower(strings.TrimSpace(forgeProvider)))
 	if !forgeProv.IsValid() {
 		return fmt.Errorf("unsupported --forge %q (expected github, gitlab, gitea, or forgejo)", forgeProvider)
 	}
@@ -122,7 +122,7 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 		}
 	}
 
-	recommended := selectRecommendedPresets(caps, tier0Only, repoResourceName != "")
+	recommended := selectRecommendedRecipes(caps, tier0Only, repoResourceName != "")
 	hasRepo := !tier0Only && repoResourceName != ""
 
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -139,49 +139,52 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 		return nil
 	}
 
-	if err := writeManifest("modelprofile.yaml", renderModelProfileYAML(ns, modelProv)); err != nil {
+	if err := writeManifest("connector-llm.yaml", renderLLMConnectorYAML(ns, modelProv)); err != nil {
 		return err
 	}
 
-	toolProfileName := ""
 	if caps != nil && (caps.PrometheusMCPURL != "" || caps.VictoriaLogsMCPURL != "") {
-		toolProfileName = "observability-readonly"
-		if err := writeManifest("toolprofile.yaml", renderToolProfileYAML(ns, toolProfileName, caps)); err != nil {
+		if err := writeManifest("connector-observability.yaml", renderObservabilityConnectorsYAML(ns, caps)); err != nil {
 			return err
 		}
 	}
 
 	if hasRepo {
-		if err := writeManifest("gitopsrepository.yaml", renderGitOpsRepositoryYAML(ns, repoResourceName, forgeProv, repoOwner, repoName, toolProfileName)); err != nil {
+		if err := writeManifest("repository.yaml", renderRepositoryYAML(ns, repoResourceName, forgeProv, repoOwner, repoName)); err != nil {
 			return err
 		}
 	}
 
-	var selectedPresetObjs []presets.Preset
-	for _, pname := range recommended {
-		p, ok := presets.Get(pname)
+	snap := catalog.EmbeddedCoreCatalog()
+	var mergedRBAC catalog.PackRequiredRBAC
+	for _, recipeName := range recommended {
+		bundle, ok := snap.Get("recipes/" + recipeName)
 		if !ok {
 			continue
 		}
-		selectedPresetObjs = append(selectedPresetObjs, p)
+		mergedRBAC.Read = append(mergedRBAC.Read, bundle.Pack.Spec.RequiredRBAC.Read...)
+		mergedRBAC.Write = append(mergedRBAC.Write, bundle.Pack.Spec.RequiredRBAC.Write...)
 
-		renderOpts := presets.RenderOptions{
-			Namespace: ns,
+		params := map[string]string{
+			"name":      recipeName,
+			"namespace": ns,
 		}
-		if hasRepo {
-			renderOpts.Repo = repoResourceName
-		} else {
-			renderOpts.ModelProfile = "default-model"
+		if hasRepo && bundle.Pack.Spec.Tier != catalog.TierReadOnly {
+			params["repositoryRef"] = repoResourceName
 		}
-		if p.Tier == 1 {
-			suspended := true
-			renderOpts.Suspended = &suspended
+		if bundle.Pack.Spec.Tier == catalog.TierReadOnly {
+			params["modelConnector"] = "default-llm"
 		}
-		rendered, err := presets.RenderYAML(p.Name, renderOpts)
+
+		rendered, err := catalog.RenderPack(bundle, params, bundle.SourceRef, bundle.Digest)
 		if err != nil {
 			return err
 		}
-		if err := writeManifest(string(p.Name)+".yaml", rendered); err != nil {
+		yamlDoc := rendered.YAML
+		if bundle.Pack.Spec.Tier != catalog.TierReadOnly {
+			yamlDoc = injectAutomationSuspended(yamlDoc)
+		}
+		if err := writeManifest(recipeName+".yaml", yamlDoc); err != nil {
 			return err
 		}
 	}
@@ -190,8 +193,7 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 		return err
 	}
 
-	mergedRBAC := presets.MergeRBACRules(selectedPresetObjs)
-	rbacSnippet := presets.RenderHelmRBACValues(mergedRBAC)
+	rbacDelta := catalog.BuildRBACDelta(mergedRBAC)
 	helmCmd := buildHelmInstallCommand(ns, tier0Only, caps, recommended)
 
 	result := InitResult{
@@ -200,10 +202,10 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 		Tier0Only:          tier0Only,
 		Offline:            offline,
 		Capabilities:       caps,
-		RecommendedPresets: recommended,
+		RecommendedRecipes: recommended,
 		Files:              writtenFiles,
 		HelmCommand:        helmCmd,
-		HelmRBACValues:     rbacSnippet,
+		HelmRBACValues:     rbacDelta.HelmRBACValues,
 	}
 
 	if gcfg.jsonOutput {
@@ -211,6 +213,19 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 	}
 
 	return formatInitResult(opts.Stdout, result, modelProv, forgeProv, hasRepo)
+}
+
+func injectAutomationSuspended(raw string) string {
+	idx := strings.Index(raw, "kind: Automation")
+	if idx < 0 {
+		return raw
+	}
+	specIdx := strings.Index(raw[idx:], "\nspec:\n")
+	if specIdx < 0 {
+		return raw
+	}
+	insertAt := idx + specIdx + len("\nspec:\n")
+	return raw[:insertAt] + "  suspended: true\n" + raw[insertAt:]
 }
 
 func probeClusterCapabilities(ctx context.Context) (*ClusterCapabilities, error) {
@@ -270,114 +285,122 @@ func probeClusterCapabilities(ctx context.Context) (*ClusterCapabilities, error)
 	return caps, nil
 }
 
-func selectRecommendedPresets(caps *ClusterCapabilities, tier0Only, hasRepo bool) []faberv1alpha1.PolicyPreset {
+func selectRecommendedRecipes(caps *ClusterCapabilities, tier0Only, hasRepo bool) []string {
 	if tier0Only || !hasRepo {
-		return []faberv1alpha1.PolicyPreset{faberv1alpha1.PolicyPresetCertAndSecretWatch}
+		return []string{"cert-and-secret-watch"}
 	}
 
-	var out []faberv1alpha1.PolicyPreset
+	var out []string
 	if caps != nil && caps.Reachable {
 		if caps.HasCertManager || caps.HasExternalSecrets {
-			out = append(out, faberv1alpha1.PolicyPresetCertAndSecretWatch)
+			out = append(out, "cert-and-secret-watch")
 		}
 		if caps.HasFlux {
-			out = append(out, faberv1alpha1.PolicyPresetFluxFailureFixer)
+			out = append(out, "flux-failure-fixer")
 		}
 		if caps.HasArgoCD {
-			out = append(out, faberv1alpha1.PolicyPresetArgoCDSyncFixer)
+			out = append(out, "argocd-sync-fixer")
 		}
-		out = append(out, faberv1alpha1.PolicyPresetOpsHygiene)
+		out = append(out, "ops-hygiene")
 		if len(out) == 0 {
-			out = append(out, faberv1alpha1.PolicyPresetCertAndSecretWatch, faberv1alpha1.PolicyPresetOpsHygiene)
+			out = append(out, "cert-and-secret-watch", "ops-hygiene")
 		}
 		return out
 	}
 
-	return []faberv1alpha1.PolicyPreset{
-		faberv1alpha1.PolicyPresetCertAndSecretWatch,
-		faberv1alpha1.PolicyPresetFluxFailureFixer,
-		faberv1alpha1.PolicyPresetOpsHygiene,
+	return []string{
+		"cert-and-secret-watch",
+		"flux-failure-fixer",
+		"ops-hygiene",
 	}
 }
 
-func renderModelProfileYAML(namespace, provider string) string {
-	var baseURL, protocol, primary string
+func renderLLMConnectorYAML(namespace, provider string) string {
+	var baseURL, protocol, defaultModel string
 	switch provider {
 	case "anthropic":
 		baseURL = "https://api.anthropic.com/v1"
 		protocol = "anthropic"
-		primary = "claude-sonnet-4-5"
+		defaultModel = "claude-sonnet-4-5"
 	case "custom":
 		baseURL = "http://litellm.ai.svc.cluster.local:4000/v1"
 		protocol = "openai"
-		primary = "deepseek-chat"
+		defaultModel = "deepseek-chat"
 	default:
 		baseURL = "https://api.openai.com/v1"
 		protocol = "openai"
-		primary = "gpt-5-mini"
+		defaultModel = "gpt-5-mini"
 	}
 
-	return fmt.Sprintf(`apiVersion: faberops.dev/v1alpha1
-kind: ModelProfile
+	return fmt.Sprintf(`apiVersion: faberops.dev/v1beta1
+kind: Connector
 metadata:
-  name: default-model
+  name: default-llm
   namespace: %s
 spec:
-  endpoint:
-    baseUrl: %s
+  type: llm
+  url: %s
+  default: true
+  capabilities:
+    - read
+  secretRef:
+    name: faber-llm
+    key: apiKey
+  config:
     protocol: %s
-    apiKeySecretRef:
-      name: faber-llm
-      key: apiKey
-  primary: %s
-  defaultLimits:
-    maxSteps: 20
-    maxCostUsd: "0.20"
-    timeout: 5m
-    toolOutputBytes: 16384
-`, namespace, baseURL, protocol, primary)
+    defaultModel: %s
+`, namespace, baseURL, protocol, defaultModel)
 }
 
-func renderToolProfileYAML(namespace, name string, caps *ClusterCapabilities) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, `apiVersion: faberops.dev/v1alpha1
-kind: ToolProfile
+func renderObservabilityConnectorsYAML(namespace string, caps *ClusterCapabilities) string {
+	var docs []string
+	if caps.PrometheusMCPURL != "" {
+		docs = append(docs, fmt.Sprintf(`apiVersion: faberops.dev/v1beta1
+kind: Connector
 metadata:
-  name: %s
+  name: prometheus-mcp
   namespace: %s
 spec:
-  mcp:
-`, name, namespace)
-	if caps.PrometheusMCPURL != "" {
-		fmt.Fprintf(&b, "    - name: prometheus\n      url: %s\n", caps.PrometheusMCPURL)
+  type: mcp
+  url: %s
+  capabilities:
+    - read
+`, namespace, caps.PrometheusMCPURL))
 	}
 	if caps.VictoriaLogsMCPURL != "" {
-		fmt.Fprintf(&b, "    - name: victoria-logs\n      url: %s\n", caps.VictoriaLogsMCPURL)
+		docs = append(docs, fmt.Sprintf(`apiVersion: faberops.dev/v1beta1
+kind: Connector
+metadata:
+  name: victoria-logs-mcp
+  namespace: %s
+spec:
+  type: mcp
+  url: %s
+  capabilities:
+    - read
+`, namespace, caps.VictoriaLogsMCPURL))
 	}
-	return b.String()
+	return strings.Join(docs, "---\n")
 }
 
-func renderGitOpsRepositoryYAML(namespace, name string, provider faberv1alpha1.ForgeProvider, owner, repo, toolProfileName string) string {
+func renderRepositoryYAML(namespace, name string, provider faberv1beta1.ForgeProvider, owner, repo string) string {
 	secretName := fmt.Sprintf("faber-%s-token", provider)
 	var b strings.Builder
-	if provider == faberv1alpha1.ForgeProviderGitHub {
+	if provider == faberv1beta1.ForgeProviderGitHub {
 		b.WriteString("# Quickstart mode uses a fine-grained PAT in spec.forge.tokenSecretRef.\n")
-		b.WriteString("# For production Verified GraphQL commits, upgrade to a GitHub App under spec.github.\n")
+		b.WriteString("# For production Verified GraphQL commits, upgrade to a GitHub App under spec.forge.githubApp.\n")
 	}
-	fmt.Fprintf(&b, `apiVersion: faberops.dev/v1alpha1
-kind: GitOpsRepository
+	fmt.Fprintf(&b, `apiVersion: faberops.dev/v1beta1
+kind: Repository
 metadata:
   name: %s
   namespace: %s
 spec:
-  defaultModelProfileRef:
-    name: default-model
-`, name, namespace)
-	if toolProfileName != "" {
-		fmt.Fprintf(&b, "  defaultToolProfileRefs:\n    - name: %s\n", toolProfileName)
-	}
-	fmt.Fprintf(&b, "  forge:\n    provider: %s\n", provider)
-	if provider == faberv1alpha1.ForgeProviderGitea || provider == faberv1alpha1.ForgeProviderForgejo {
+  kind: gitops
+  forge:
+    provider: %s
+`, name, namespace, provider)
+	if provider == faberv1beta1.ForgeProviderGitea || provider == faberv1beta1.ForgeProviderForgejo {
 		b.WriteString("    baseUrl: https://git.example.com\n")
 	}
 	fmt.Fprintf(&b, `    owner: %s
@@ -387,11 +410,12 @@ spec:
     tokenSecretRef:
       name: %s
       key: token
-  validation:
+  validator:
+    mode: image
     sandboxTemplateRef:
       name: faber-validator
       namespace: %s
-    validationProfiles:
+    profiles:
       - kubeconform
   guardrails:
     maxChangedFiles: 10
@@ -411,7 +435,7 @@ func renderKustomizationYAML(resources []string) string {
 	return b.String()
 }
 
-func buildHelmInstallCommand(namespace string, tier0Only bool, caps *ClusterCapabilities, recommended []faberv1alpha1.PolicyPreset) string {
+func buildHelmInstallCommand(namespace string, tier0Only bool, caps *ClusterCapabilities, recommended []string) string {
 	lines := []string{
 		"helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \\",
 		fmt.Sprintf("  --namespace %s \\", namespace),
@@ -419,7 +443,7 @@ func buildHelmInstallCommand(namespace string, tier0Only bool, caps *ClusterCapa
 	}
 	hasArgo := (caps != nil && caps.HasArgoCD)
 	for _, p := range recommended {
-		if p == faberv1alpha1.PolicyPresetArgoCDSyncFixer {
+		if p == "argocd-sync-fixer" {
 			hasArgo = true
 		}
 	}
@@ -434,7 +458,7 @@ func buildHelmInstallCommand(namespace string, tier0Only bool, caps *ClusterCapa
 	return strings.Join(lines, "\n")
 }
 
-func formatInitResult(w io.Writer, res InitResult, modelProv string, forgeProv faberv1alpha1.ForgeProvider, hasRepo bool) error {
+func formatInitResult(w io.Writer, res InitResult, modelProv string, forgeProv faberv1beta1.ForgeProvider, hasRepo bool) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Generated faber GitOps manifests in %s (namespace %s)\n", res.OutDir, res.Namespace)
 	if res.Capabilities != nil && res.Capabilities.Reachable {
@@ -480,7 +504,7 @@ func formatInitResult(w io.Writer, res InitResult, modelProv string, forgeProv f
 	b.WriteString(res.HelmCommand)
 	b.WriteString("\n")
 	if res.HelmRBACValues != "" {
-		b.WriteString("\nExtra Helm values for recommended presets (pass with -f values-rbac.yaml):\n")
+		b.WriteString("\nExtra Helm values for recommended recipes (pass with -f values-rbac.yaml):\n")
 		b.WriteString(res.HelmRBACValues)
 	}
 	fmt.Fprintf(&b, "\nApply generated manifests:\n   kubectl apply -k %s\n", res.OutDir)
@@ -498,12 +522,12 @@ func sanitizeK8sName(raw string) string {
 			b.WriteByte('-')
 		}
 	}
-	s := strings.Trim(b.String(), "-")
-	if s == "" {
+	cleaned := strings.Trim(b.String(), "-")
+	if cleaned == "" {
 		return "cluster-gitops"
 	}
-	if len(s) > 63 {
-		s = strings.TrimRight(s[:63], "-")
+	if len(cleaned) > 63 {
+		cleaned = strings.TrimRight(cleaned[:63], "-")
 	}
-	return s
+	return cleaned
 }

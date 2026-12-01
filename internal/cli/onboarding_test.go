@@ -12,8 +12,19 @@ import (
 
 	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
+
+func splitYAMLDocs(raw string) []string {
+	parts := strings.Split(raw, "\n---\n")
+	var out []string
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
 
 func TestPackListInspectAndRender(t *testing.T) {
 	ctx := context.Background()
@@ -49,17 +60,28 @@ func TestPackListInspectAndRender(t *testing.T) {
 	if err := Run(ctx, []string{"pack", "render", "cert-and-secret-watch", "--namespace", "ops", "--schedule", "0 8 * * *", "--tz", "Europe/Warsaw"}, Options{Stdout: &out, Stderr: &errBuf}); err != nil {
 		t.Fatalf("pack render minimal: %v", err)
 	}
-	var pol faberv1alpha1.MaintenancePolicy
-	if err := sigsyaml.UnmarshalStrict(out.Bytes(), &pol); err != nil {
-		t.Fatalf("UnmarshalStrict minimal render: %v\n%s", err, out.String())
+	docs := splitYAMLDocs(out.String())
+	if len(docs) != 2 {
+		t.Fatalf("expected 2 YAML docs (Playbook + Automation), got %d:\n%s", len(docs), out.String())
 	}
-	if pol.Namespace != "ops" || pol.Spec.Preset != faberv1alpha1.PolicyPresetCertAndSecretWatch {
-		t.Fatalf("unexpected minimal policy: ns=%q preset=%q", pol.Namespace, pol.Spec.Preset)
+	var pb faberv1beta1.Playbook
+	if err := sigsyaml.UnmarshalStrict([]byte(docs[0]), &pb); err != nil {
+		t.Fatalf("UnmarshalStrict Playbook: %v\n%s", err, docs[0])
 	}
-	if len(pol.Spec.Triggers) != 1 || pol.Spec.Triggers[0].Cron == nil || pol.Spec.Triggers[0].Cron.Schedule != "0 8 * * *" || pol.Spec.Triggers[0].Cron.TimeZone != "Europe/Warsaw" {
-		t.Fatalf("unexpected cron override: %+v", pol.Spec.Triggers)
+	if pb.Namespace != "ops" || pb.Name != "cert-and-secret-watch" {
+		t.Fatalf("unexpected Playbook: ns=%q name=%q", pb.Namespace, pb.Name)
 	}
-	if !strings.Contains(errBuf.String(), "extraClusterRules:") {
+	if len(pb.Spec.Triggers) != 1 || pb.Spec.Triggers[0].Cron == nil || pb.Spec.Triggers[0].Cron.Schedule != "0 8 * * *" || pb.Spec.Triggers[0].Cron.TimeZone != "Europe/Warsaw" {
+		t.Fatalf("unexpected cron override: %+v", pb.Spec.Triggers)
+	}
+	var auto faberv1beta1.Automation
+	if err := sigsyaml.UnmarshalStrict([]byte(docs[1]), &auto); err != nil {
+		t.Fatalf("UnmarshalStrict Automation: %v\n%s", err, docs[1])
+	}
+	if auto.Namespace != "ops" || auto.Spec.PlaybookRef == nil || auto.Spec.PlaybookRef.Name != "cert-and-secret-watch" {
+		t.Fatalf("unexpected Automation: %+v", auto)
+	}
+	if !strings.Contains(errBuf.String(), "extraRules:") {
 		t.Fatalf("expected required Helm RBAC on stderr, got:\n%s", errBuf.String())
 	}
 
@@ -69,12 +91,20 @@ func TestPackListInspectAndRender(t *testing.T) {
 	if err := Run(ctx, []string{"pack", "render", "flux-failure-fixer", "--repo", "home-ops", "--expanded"}, Options{Stdout: &out, Stderr: &errBuf}); err != nil {
 		t.Fatalf("pack render expanded: %v", err)
 	}
-	var expanded faberv1alpha1.MaintenancePolicy
-	if err := sigsyaml.UnmarshalStrict(out.Bytes(), &expanded); err != nil {
-		t.Fatalf("UnmarshalStrict expanded render: %v\n%s", err, out.String())
+	docs = splitYAMLDocs(out.String())
+	if len(docs) != 2 {
+		t.Fatalf("expected 2 YAML docs, got %d:\n%s", len(docs), out.String())
 	}
-	if expanded.Spec.Preset != "" || expanded.Spec.SystemPrompt == "" || expanded.Spec.RepositoryRef.Name != "home-ops" {
-		t.Fatalf("unexpected expanded policy: preset=%q repo=%q promptLen=%d", expanded.Spec.Preset, expanded.Spec.RepositoryRef.Name, len(expanded.Spec.SystemPrompt))
+	var fluxPB faberv1beta1.Playbook
+	if err := sigsyaml.UnmarshalStrict([]byte(docs[0]), &fluxPB); err != nil {
+		t.Fatalf("UnmarshalStrict flux Playbook: %v\n%s", err, docs[0])
+	}
+	var fluxAuto faberv1beta1.Automation
+	if err := sigsyaml.UnmarshalStrict([]byte(docs[1]), &fluxAuto); err != nil {
+		t.Fatalf("UnmarshalStrict flux Automation: %v\n%s", err, docs[1])
+	}
+	if fluxPB.Spec.Prompt == "" || len(fluxAuto.Spec.RepositoryRefs) != 1 || fluxAuto.Spec.RepositoryRefs[0].Name != "home-ops" {
+		t.Fatalf("unexpected flux render: promptLen=%d repos=%+v", len(fluxPB.Spec.Prompt), fluxAuto.Spec.RepositoryRefs)
 	}
 }
 
@@ -94,19 +124,30 @@ func TestInitTier0OfflineAndClusterProbe(t *testing.T) {
 	}, Options{Stdout: &out, Stderr: &errBuf}); err != nil {
 		t.Fatalf("init --tier0-only: %v", err)
 	}
-	for _, f := range []string{"modelprofile.yaml", "cert-and-secret-watch.yaml", "kustomization.yaml"} {
+	for _, f := range []string{"connector-llm.yaml", "cert-and-secret-watch.yaml", "kustomization.yaml"} {
 		if _, err := os.Stat(filepath.Join(tier0Dir, f)); err != nil {
 			t.Fatalf("expected generated file %s: %v", f, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(tier0Dir, "gitopsrepository.yaml")); !os.IsNotExist(err) {
-		t.Fatal("tier0-only init must not generate gitopsrepository.yaml")
+	if _, err := os.Stat(filepath.Join(tier0Dir, "repository.yaml")); !os.IsNotExist(err) {
+		t.Fatal("tier0-only init must not generate repository.yaml")
 	}
-	if !strings.Contains(out.String(), "extraClusterRules:") {
+	connBytes, err := os.ReadFile(filepath.Join(tier0Dir, "connector-llm.yaml"))
+	if err != nil {
+		t.Fatalf("read connector-llm.yaml: %v", err)
+	}
+	var llmConn faberv1beta1.Connector
+	if err := sigsyaml.UnmarshalStrict(connBytes, &llmConn); err != nil {
+		t.Fatalf("UnmarshalStrict connector-llm.yaml: %v\n%s", err, string(connBytes))
+	}
+	if llmConn.Spec.Type != faberv1beta1.ConnectorTypeLLM || !llmConn.Spec.Default {
+		t.Fatalf("unexpected llm connector: %+v", llmConn.Spec)
+	}
+	if !strings.Contains(out.String(), "extraRules:") {
 		t.Fatalf("expected RBAC snippet in output:\n%s", out.String())
 	}
 
-	// 2. Live cluster probe recommending Argo CD + cert-manager + ToolProfile.
+	// 2. Live cluster probe recommending Argo CD + cert-manager + observability Connectors.
 	argoDir := filepath.Join(t.TempDir(), "argo")
 	out.Reset()
 	errBuf.Reset()
@@ -128,20 +169,20 @@ func TestInitTier0OfflineAndClusterProbe(t *testing.T) {
 	}, Options{Stdout: &out, Stderr: &errBuf, ClusterProbe: probe}); err != nil {
 		t.Fatalf("init with cluster probe: %v", err)
 	}
-	for _, f := range []string{"modelprofile.yaml", "toolprofile.yaml", "gitopsrepository.yaml", "cert-and-secret-watch.yaml", "argocd-sync-fixer.yaml", "ops-hygiene.yaml", "kustomization.yaml"} {
+	for _, f := range []string{"connector-llm.yaml", "connector-observability.yaml", "repository.yaml", "cert-and-secret-watch.yaml", "argocd-sync-fixer.yaml", "ops-hygiene.yaml", "kustomization.yaml"} {
 		if _, err := os.Stat(filepath.Join(argoDir, f)); err != nil {
 			t.Fatalf("expected generated file %s: %v", f, err)
 		}
 	}
-	repoBytes, err := os.ReadFile(filepath.Join(argoDir, "gitopsrepository.yaml"))
+	repoBytes, err := os.ReadFile(filepath.Join(argoDir, "repository.yaml"))
 	if err != nil {
-		t.Fatalf("read gitopsrepository.yaml: %v", err)
+		t.Fatalf("read repository.yaml: %v", err)
 	}
-	var repoObj faberv1alpha1.GitOpsRepository
+	var repoObj faberv1beta1.Repository
 	if err := sigsyaml.UnmarshalStrict(repoBytes, &repoObj); err != nil {
-		t.Fatalf("UnmarshalStrict gitopsrepository.yaml: %v\n%s", err, string(repoBytes))
+		t.Fatalf("UnmarshalStrict repository.yaml: %v\n%s", err, string(repoBytes))
 	}
-	if repoObj.Spec.Forge == nil || repoObj.Spec.Forge.Provider != faberv1alpha1.ForgeProviderGitHub || repoObj.Spec.Forge.TokenSecretRef == nil {
+	if repoObj.Spec.Forge.Provider != faberv1beta1.ForgeProviderGitHub || repoObj.Spec.Forge.TokenSecretRef == nil {
 		t.Fatalf("expected GitHub tokenSecretRef quickstart config, got %+v", repoObj.Spec.Forge)
 	}
 	if !strings.Contains(out.String(), "--set rbac.argocdReadOnly=true") {

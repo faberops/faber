@@ -181,4 +181,4 @@ If you rename a variant template via `sandbox.variants.security.templateName` in
 - [Tier 1 Quickstart](../getting-started/quickstart-tier1.md): Enabling `agent-sandbox` and running your first sandboxed PR
 - [Threat Model](../concepts/threat-model.md): Sandbox isolation, zero-egress NetworkPolicy, and gVisor hardening
 - [Helm Chart Values Reference](../reference/helm-values.md#tier-1-sandbox-sandbox): Complete `sandbox.*` and `sandbox.variants.*` reference
-- [CRD API Reference](../reference/api.md#toolprofile): Full `ToolProfile.spec.sandbox` schema
+- [CRD API Reference](../reference/api.md#repository): Full `Repository.spec.validator` schema

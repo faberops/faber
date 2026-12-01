@@ -1,34 +1,13 @@
-apiVersion: faberops.dev/v1alpha1
-kind: ActionProfile
-metadata:
-  name: e2e-v150-hitl-profile
-  namespace: faber
-spec:
-  trustMode: HITL
-  k8sAction:
-    enabled: true
-    allowedOperations:
-      - rollout-restart
-    allowedNamespaces:
-      - e2e-v140
-    allowedKinds:
-      - Deployment
-    maxTargets: 1
----
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: e2e-v150-learning-hitl
   namespace: faber
 spec:
-  repositoryRef:
-    name: e2e-forgejo-repo
-  trustMode: HITL
-  actionProfileRefs:
-    - name: e2e-v150-hitl-profile
-  systemPrompt: |
+  version: 2.0.0
+  prompt: |
     E2E_SCENARIO_5_LEARNING_HITL
-    Propose a rollout-restart K8sAction for Deployment e2e-v140/e2e-healthy-app requiring HITL approval.
+    Propose a rollout-restart k8s_action for Deployment e2e-v140/e2e-healthy-app requiring HITL approval.
   outputSchema:
     type: object
     required:
@@ -68,26 +47,48 @@ spec:
                   type: string
                 name:
                   type: string
+  actions:
+    - name: hitl-restart
+      kind: k8s_action
+      ceiling: HITL
+      k8sOperations:
+        - rollout-restart
+      blastRadius:
+        namespaces:
+          - e2e-v140
+        kinds:
+          - Deployment
+        maxObjects: 1
+      rollback:
+        snapshot: true
+        onFailure: rollback_and_demote
   routes:
     - name: hitl-restart
       when: 'output.action == "k8s_action"'
-      action: k8s_action
-      requireApproval: true
+      action: hitl-restart
 ---
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: e2e-v150-learning-hitl
+  namespace: faber
+spec:
+  playbookRef:
+    name: e2e-v150-learning-hitl
+  repositoryRefs:
+    - name: e2e-forgejo-repo
+  trust: HITL
+---
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: e2e-v150-correlated-burst
   namespace: faber
 spec:
-  systemPrompt: |
+  version: 2.0.0
+  prompt: |
     E2E_SCENARIO_5_CORRELATED_BURST
     Correlate simultaneous cross-service db-pool-exhausted CloudEvents into one shared root-cause diagnosis without restarting individual victim workloads.
-  correlation:
-    enabled: true
-    window: 5s
-    groupBy: signature
-    maxGroupSize: 10
   triggers:
     - name: ingest-correlated-cloudevent
       webhook:
@@ -115,3 +116,19 @@ spec:
         type: array
         items:
           type: string
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: e2e-v150-correlated-burst
+  namespace: faber
+spec:
+  playbookRef:
+    name: e2e-v150-correlated-burst
+  trust: Observe
+  overrides:
+    correlation:
+      enabled: true
+      window: 5s
+      groupBy: signature
+      maxGroupSize: 10

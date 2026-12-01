@@ -23,8 +23,8 @@ func TestEmbeddedCRDParityWithConfigBases(t *testing.T) {
 		t.Fatalf("read embedded crds: %v", err)
 	}
 
-	if len(baseEntries) < 9 {
-		t.Fatalf("expected at least 9 CRDs in config/crd/bases, got %d", len(baseEntries))
+	if len(baseEntries) != 7 {
+		t.Fatalf("expected exactly 7 v1beta1 CRDs in config/crd/bases, got %d", len(baseEntries))
 	}
 	if len(embeddedEntries) != len(baseEntries) {
 		t.Fatalf("embedded CRD count %d != config/crd/bases count %d", len(embeddedEntries), len(baseEntries))
@@ -91,55 +91,54 @@ func validRWRecipeBundle() *PackBundle {
 				},
 			},
 		},
-		TemplateYAML: `apiVersion: faberops.dev/v1alpha1
-kind: ActionProfile
-metadata:
-  name: silent-db-pool-restart
-  namespace: {{ .namespace }}
-spec:
-  trustMode: HITL
-  k8sAction:
-    enabled: true
-    allowedOperations:
-      - rollout-restart
-    allowedNamespaces:
-      - {{ .targetNamespace }}
-    allowedKinds:
-      - Deployment
-    maxTargets: 1
-    cooldown: 15m
----
-apiVersion: faberops.dev/v1alpha1
-kind: PolicyTemplate
+		TemplateYAML: `apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: silent-db-pool-healer
   namespace: {{ .namespace }}
 spec:
+  version: "1.0.0"
   description: Heals wedged DB connection pools under HITL after checking database health.
-  trustMode: HITL
-  actionProfileRefs:
-    - name: silent-db-pool-restart
   triggers:
     - name: pool-exhausted
-      podLog:
-        namespaces:
-          - {{ .targetNamespace }}
-        labelSelector:
-          matchLabels:
-            app: {{ .appLabel }}
+      connector:
+        connectorType: victorialogs
+        query: 'namespace:{{ .targetNamespace }} app:{{ .appLabel }}'
         signaturePack: db-pool-exhausted
-        patterns:
-          - "(?i)connection pool exhausted"
         window: 5m
         minMatches: 3
-  systemPrompt: Verify upstream Postgres health before proposing a rollout-restart K8sAction.
+  prompt: Verify upstream Postgres health before proposing a rollout-restart k8s_action.
+  actions:
+    - name: restart-hitl
+      kind: k8s_action
+      ceiling: HITL
+      k8sOperations:
+        - rollout-restart
+      blastRadius:
+        namespaces:
+          - {{ .targetNamespace }}
+        kinds:
+          - Deployment
+        maxObjects: 1
+      rollback:
+        snapshot: true
+        postCheckDelay: 1m
+        postCheckTimeout: 3m
+        onFailure: rollback_and_demote
   routes:
     - name: restart-hitl
       when: 'output.action == "k8s_action"'
-      action: k8s_action
-      trustMode: HITL
-      actionProfileRef:
-        name: silent-db-pool-restart
+      action: restart-hitl
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: silent-db-pool-healer
+  namespace: {{ .namespace }}
+spec:
+  playbookRef:
+    name: silent-db-pool-healer
+  trust: HITL
 `,
 		Evals: map[string]string{
 			"healthy-noop.yaml": `name: healthy-noop
@@ -194,18 +193,18 @@ func TestValidateRWTrustModeInvariants(t *testing.T) {
 		}
 	}
 
-	// RW pack whose template CR sneaks trustMode: Auto must be rejected.
+	// RW pack whose template CR sneaks trust: Auto must be rejected.
 	bAutoTemplate := validRWRecipeBundle()
-	bAutoTemplate.TemplateYAML = strings.Replace(bAutoTemplate.TemplateYAML, "trustMode: HITL", "trustMode: Auto", 1)
+	bAutoTemplate.TemplateYAML = strings.Replace(bAutoTemplate.TemplateYAML, "trust: HITL", "trust: Auto", 1)
 	if res := ValidatePackBundle(context.Background(), bAutoTemplate); !hasIssueCode(res, "RW_UNSAFE_TRUST_MODE") {
-		t.Errorf("expected template trustMode: Auto to fail with RW_UNSAFE_TRUST_MODE, got %v", res.Errors)
+		t.Errorf("expected template trust: Auto to fail with RW_UNSAFE_TRUST_MODE, got %v", res.Errors)
 	}
 
-	// RW pack whose route sneaks trustMode: AITL must be rejected.
-	bAITLRoute := validRWRecipeBundle()
-	bAITLRoute.TemplateYAML = strings.Replace(bAITLRoute.TemplateYAML, "action: k8s_action\n      trustMode: HITL", "action: k8s_action\n      trustMode: AITL", 1)
-	if res := ValidatePackBundle(context.Background(), bAITLRoute); !hasIssueCode(res, "RW_UNSAFE_TRUST_MODE") {
-		t.Errorf("expected route trustMode: AITL to fail with RW_UNSAFE_TRUST_MODE, got %v", res.Errors)
+	// RW pack whose Playbook action sneaks ceiling: AITL must be rejected.
+	bAITLAction := validRWRecipeBundle()
+	bAITLAction.TemplateYAML = strings.Replace(bAITLAction.TemplateYAML, "ceiling: HITL", "ceiling: AITL", 1)
+	if res := ValidatePackBundle(context.Background(), bAITLAction); !hasIssueCode(res, "RW_UNSAFE_TRUST_MODE") {
+		t.Errorf("expected action ceiling: AITL to fail with RW_UNSAFE_TRUST_MODE, got %v", res.Errors)
 	}
 }
 
@@ -278,12 +277,14 @@ func TestValidateBadCRDManifestsAndRE2Regex(t *testing.T) {
 
 	// 1. Unknown CRD field rejected by OpenAPI strict pruning.
 	badField := validRWRecipeBundle()
-	badField.TemplateYAML = `apiVersion: faberops.dev/v1alpha1
-kind: ToolProfile
+	badField.TemplateYAML = `apiVersion: faberops.dev/v1beta1
+kind: Connector
 metadata:
   name: bad-tool
   namespace: {{ .namespace }}
 spec:
+  type: mcp
+  url: https://mcp.example.com/mcp
   bogusFieldThatDoesNotExist: true
 `
 	badField.Pack.Metadata.Category = CategoryTools
@@ -295,7 +296,7 @@ spec:
 		t.Errorf("expected CRD_SCHEMA_ERROR for unknown field, got %v", res.Errors)
 	}
 
-	// 2. CRD CEL rule violation: ActionProfile targeting forbidden Secret kind.
+	// 2. CRD CEL rule violation: Playbook action blastRadius targeting forbidden Secret kind.
 	badCEL := validRWRecipeBundle()
 	badCEL.TemplateYAML = strings.Replace(badCEL.TemplateYAML, "- Deployment", "- Secret", 1)
 	if res := ValidatePackBundle(context.Background(), badCEL); !hasIssueCode(res, "CRD_SCHEMA_ERROR") {
@@ -319,9 +320,14 @@ metadata:
 		t.Errorf("expected UNSUPPORTED_API_VERSION, got %v", res.Errors)
 	}
 
-	// 4. Non-RE2 lookahead regex rejected.
+	// 4. Non-RE2 lookahead regex rejected in template.
 	badRegex := validRWRecipeBundle()
-	badRegex.TemplateYAML = strings.Replace(badRegex.TemplateYAML, `"(?i)connection pool exhausted"`, `"(?=lookahead)bad"`, 1)
+	badRegex.TemplateYAML = strings.Replace(
+		badRegex.TemplateYAML,
+		"  prompt: Verify upstream Postgres health before proposing a rollout-restart k8s_action.",
+		"  prompt: Verify upstream Postgres health before proposing a rollout-restart k8s_action.\n  outputSchema:\n    type: object\n    properties:\n      summary:\n        type: string\n        pattern: \"(?=lookahead)bad\"",
+		1,
+	)
 	if res := ValidatePackBundle(context.Background(), badRegex); !hasIssueCode(res, "INVALID_RE2_REGEX") {
 		t.Errorf("expected INVALID_RE2_REGEX for lookahead regex, got %v", res.Errors)
 	}

@@ -1,23 +1,35 @@
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: e2e-v140-webhook
   namespace: faber
 spec:
-  systemPrompt: Triage incoming CloudEvent webhooks for v1.4.0 kind E2E verification.
+  version: 2.0.0
+  prompt: Triage incoming CloudEvent webhooks for kind E2E verification.
   triggers:
     - name: ingest-cloudevent
       webhook:
         path: /e2e-v140-hook
         cloudEvent: true
 ---
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: e2e-v140-webhook
+  namespace: faber
+spec:
+  playbookRef:
+    name: e2e-v140-webhook
+  trust: Observe
+---
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: e2e-v140-precheck-healthy
   namespace: faber
 spec:
-  systemPrompt: Investigate e2e-healthy-app in namespace e2e-v140 only if deterministic preCheck fails.
+  version: 2.0.0
+  prompt: Investigate e2e-healthy-app in namespace e2e-v140 only if deterministic preCheck fails.
   preChecks:
     - name: healthy-deployment-ready
       kubernetes:
@@ -29,65 +41,26 @@ spec:
             app.kubernetes.io/name: e2e-healthy-app
         passWhen: 'count == 1 && items.all(d, has(d.status.readyReplicas) && d.status.readyReplicas == d.spec.replicas)'
 ---
-apiVersion: faberops.dev/v1alpha1
-kind: ActionProfile
+apiVersion: faberops.dev/v1beta1
+kind: Automation
 metadata:
-  name: e2e-v140-k8s-profile
+  name: e2e-v140-precheck-healthy
   namespace: faber
 spec:
-  trustMode: AITL
-  k8sAction:
-    enabled: true
-    allowedOperations:
-      - rollout-restart
-    allowedNamespaces:
-      - e2e-v140
-    allowedKinds:
-      - Deployment
-    maxTargets: 1
-  postCheck:
-    enabled: true
-    delay: 1s
-    timeout: 12s
-    onFailure: rollback_and_demote
-    kubernetes:
-      apiVersion: apps/v1
-      kind: Deployment
-      namespace: e2e-v140
-      labelSelector:
-        matchLabels:
-          app.kubernetes.io/name: e2e-error-app
-      passWhen: 'count == 1 && items.all(d, has(d.status.readyReplicas) && d.status.readyReplicas == d.spec.replicas)'
+  playbookRef:
+    name: e2e-v140-precheck-healthy
+  trust: Observe
 ---
-apiVersion: faberops.dev/v1alpha1
-kind: ActionProfile
-metadata:
-  name: e2e-v140-observe-profile
-  namespace: faber
-spec:
-  trustMode: Observe
-  k8sAction:
-    enabled: true
-    allowedOperations:
-      - rollout-restart
-    allowedNamespaces:
-      - e2e-v140
-    allowedKinds:
-      - Deployment
-    maxTargets: 1
----
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: e2e-v140-shadow-observe
   namespace: faber
 spec:
-  trustMode: Observe
-  actionProfileRefs:
-    - name: e2e-v140-observe-profile
-  systemPrompt: |
+  version: 2.0.0
+  prompt: |
     E2E_SCENARIO_4_SHADOW_OBSERVE
-    Propose a rollout-restart K8sAction for Deployment e2e-v140/e2e-healthy-app in Observe mode.
+    Propose a rollout-restart k8s_action for Deployment e2e-v140/e2e-healthy-app in Observe mode.
   outputSchema:
     type: object
     required:
@@ -127,7 +100,32 @@ spec:
                   type: string
                 name:
                   type: string
+  actions:
+    - name: shadow-restart
+      kind: k8s_action
+      ceiling: Observe
+      k8sOperations:
+        - rollout-restart
+      blastRadius:
+        namespaces:
+          - e2e-v140
+        kinds:
+          - Deployment
+        maxObjects: 1
+      rollback:
+        snapshot: true
+        onFailure: rollback_and_demote
   routes:
     - name: shadow-restart
       when: 'output.action == "k8s_action"'
-      action: k8s_action
+      action: shadow-restart
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: e2e-v140-shadow-observe
+  namespace: faber
+spec:
+  playbookRef:
+    name: e2e-v140-shadow-observe
+  trust: Observe

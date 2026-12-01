@@ -23,7 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
 	engineMCP "github.com/faberops/faber/internal/engine/mcp"
 	"github.com/faberops/faber/internal/engine/runner"
@@ -113,47 +113,54 @@ func TestStage4bOfflineEndToEndInteractiveSyncMCPAndCancel(t *testing.T) {
 	if err := corev1.AddToScheme(sc); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(sc); err != nil {
-		t.Fatalf("add faber v1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(sc); err != nil {
+		t.Fatalf("add faber v1beta1: %v", err)
 	}
 
 	llmSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "faber-litellm", Namespace: "faber"},
 		Data:       map[string][]byte{"apiKey": []byte("sk-stage4b-offline")},
 	}
-	repo := &faberv1alpha1.GitOpsRepository{
-		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "janpuc",
-				Repo:                "home-ops",
-				DefaultBranch:       "main",
-				AppID:               1,
-				InstallationID:      2,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "gh", Key: "pem"},
+	llmConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "default-llm", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:         faberv1beta1.ConnectorTypeLLM,
+			URL:          "http://litellm.local/v1",
+			Default:      true,
+			Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityRead},
+			SecretRef:    &faberv1beta1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
+			Config: map[string]string{
+				"protocol": "openai",
+				"model":    "opencode-go/deepseek-v4.1-flash",
 			},
-			Context: &faberv1alpha1.RepoContextConfig{
+		},
+	}
+	repo := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+		Spec: faberv1beta1.RepositorySpec{
+			Kind: faberv1beta1.RepositoryKindGitOps,
+			URL:  "https://github.com/janpuc/home-ops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "janpuc",
+				Repo:          "home-ops",
+				DefaultBranch: "main",
+				GitHubApp: &faberv1beta1.GitHubAppAuth{
+					AppID:          1,
+					InstallationID: 2,
+					SecretRef:      faberv1beta1.SecretKeyRef{Name: "gh", Key: "pem"},
+				},
+			},
+			Context: &faberv1beta1.RepoContextConfig{
 				Inline: "Keep manifests Flux-compatible and never touch talos/.",
 			},
 		},
 	}
-	pol := &faberv1alpha1.MaintenancePolicy{
+	pb := &faberv1beta1.Playbook{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-			Model: faberv1alpha1.ModelConfig{
-				Primary: "opencode-go/deepseek-v4.1-flash",
-				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
-					BaseURL:         "http://litellm.local/v1",
-					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
-				},
-			},
-			Policy: faberv1alpha1.ExecutionPolicy{
-				DedupeKey:     `"ops:" + input.target`,
-				SettleWindow:  &metav1.Duration{Duration: 10 * time.Minute},
-				MaxConcurrent: 4,
-			},
-			SystemPrompt: "Audit alert silences and report hygiene summary.",
+		Spec: faberv1beta1.PlaybookSpec{
+			Version: "2.0.0",
+			Prompt:  "Audit alert silences and report hygiene summary.",
 			InputSchema: &apiextensionsv1.JSON{Raw: []byte(`{
 				"type": "object",
 				"required": ["target"],
@@ -172,11 +179,22 @@ func TestStage4bOfflineEndToEndInteractiveSyncMCPAndCancel(t *testing.T) {
 			}`)},
 		},
 	}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+			Trust:          faberv1beta1.TrustLevelObserve,
+			Overrides: &faberv1beta1.AutomationOverrides{
+				DedupeKey: `"ops:" + input.target`,
+			},
+		},
+	}
 
 	k8sCl := fake.NewClientBuilder().
 		WithScheme(sc).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(llmSecret, repo, pol).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(llmSecret, llmConn, repo, pb, auto).
 		Build()
 
 	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "stage4b.db")})
@@ -201,7 +219,7 @@ func TestStage4bOfflineEndToEndInteractiveSyncMCPAndCancel(t *testing.T) {
 	}
 	sbProvider := &stage4bSandboxProvider{}
 
-	reconciler := &controller.RemediationRunReconciler{
+	reconciler := &controller.AutomationRunReconciler{
 		Client:          k8sCl,
 		Scheme:          sc,
 		Store:           st,
@@ -232,8 +250,6 @@ func TestStage4bOfflineEndToEndInteractiveSyncMCPAndCancel(t *testing.T) {
 	ts := httptest.NewServer(apiSrv.Handler())
 	defer ts.Close()
 
-	// Lightweight background controller loop watching run.created events and
-	// reconciling the corresponding RemediationRun CRs concurrently.
 	createdCh, unsubCreated := st.Subscribe(ctx, store.EventFilter{})
 	defer unsubCreated()
 
@@ -260,10 +276,20 @@ func TestStage4bOfflineEndToEndInteractiveSyncMCPAndCancel(t *testing.T) {
 				recWG.Add(1)
 				go func(ns, name string) {
 					defer recWG.Done()
-					if _, err := reconciler.Reconcile(ctx, ctrl.Request{
-						NamespacedName: types.NamespacedName{Namespace: ns, Name: name},
-					}); err != nil && ctx.Err() == nil {
-						t.Errorf("Reconcile %s/%s: %v", ns, name, err)
+					for range 5 {
+						res, err := reconciler.Reconcile(ctx, ctrl.Request{
+							NamespacedName: types.NamespacedName{Namespace: ns, Name: name},
+						})
+						if err != nil {
+							if ctx.Err() == nil {
+								t.Errorf("Reconcile %s/%s: %v", ns, name, err)
+							}
+							return
+						}
+						if res.RequeueAfter == 0 {
+							return
+						}
+						time.Sleep(10 * time.Millisecond)
 					}
 				}(payload.Namespace, payload.Name)
 			}
@@ -274,7 +300,7 @@ func TestStage4bOfflineEndToEndInteractiveSyncMCPAndCancel(t *testing.T) {
 		recWG.Wait()
 	}()
 
-	// Scenario 1: Interactive GUI dry-run trigger skips 10m settleWindow and completes.
+	// Scenario 1: Interactive GUI dry-run trigger completes.
 	trigResp, err := http.Post(ts.URL+"/api/v1/policies/ops-hygiene/runs", "application/json",
 		bytes.NewBufferString(`{"input":{"target":"silences.yaml"},"dryRun":true}`))
 	if err != nil {
@@ -291,7 +317,6 @@ func TestStage4bOfflineEndToEndInteractiveSyncMCPAndCancel(t *testing.T) {
 		t.Fatalf("trigger status = %d, want 201", trigResp.StatusCode)
 	}
 
-	// Wait for run to complete via GET /api/v1/runs/{runId}.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		detResp, err := http.Get(ts.URL + "/api/v1/runs/" + triggered.RunID)
@@ -370,16 +395,15 @@ func TestStage4bOfflineEndToEndInteractiveSyncMCPAndCancel(t *testing.T) {
 		t.Fatalf("cancel status = %d, want 200", cancelHTTP.StatusCode)
 	}
 
-	// Wait for run.cancelled event for blockTrig.RunID.
 	cancelDeadline := time.After(4 * time.Second)
 	for {
 		select {
 		case ev := <-cancelEvCh:
-			if ev.RunID == blockTrig.RunID && ev.Type == "run.cancelled" {
+			if ev.RunID == blockTrig.RunID && (ev.Type == "run.cancelled" || (ev.Type == "run.updated" && strings.Contains(ev.PayloadJSON, `"Cancelled"`))) {
 				goto cancelObserved
 			}
 		case <-cancelDeadline:
-			t.Fatal("timed out waiting for run.cancelled SSE event")
+			t.Fatal("timed out waiting for Cancelled SSE event")
 		}
 	}
 cancelObserved:
@@ -387,15 +411,24 @@ cancelObserved:
 	if sess := sbProvider.latestSession(); sess == nil || !sess.closed.Load() {
 		t.Fatal("expected sandbox session to be closed on mid-run cancellation")
 	}
-	var cancelledCR faberv1alpha1.RemediationRun
-	if err := k8sCl.Get(ctx, types.NamespacedName{Namespace: blockTrig.Namespace, Name: blockTrig.Name}, &cancelledCR); err != nil {
-		t.Fatalf("Get cancelled CR: %v", err)
+	var cancelledCR faberv1beta1.AutomationRun
+	crDeadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := k8sCl.Get(ctx, types.NamespacedName{Namespace: blockTrig.Namespace, Name: blockTrig.Name}, &cancelledCR); err != nil {
+			t.Fatalf("Get cancelled CR: %v", err)
+		}
+		if cancelledCR.Status.Phase == faberv1beta1.RunPhaseCancelled {
+			break
+		}
+		if time.Now().After(crDeadline) {
+			t.Fatalf("cancelled CR phase = %q, want Cancelled", cancelledCR.Status.Phase)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-	if cancelledCR.Status.Phase != faberv1alpha1.RunPhaseCancelled {
-		t.Fatalf("cancelled CR phase = %q, want Cancelled", cancelledCR.Status.Phase)
-	}
-	if got := testutil.ToFloat64(metrics.RunsTotal.WithLabelValues("ops-hygiene", "Cancelled", "1", "gui")); got != 1 {
-		t.Fatalf("cancelled metric = %v, want 1", got)
+	cancelledMetric := testutil.ToFloat64(metrics.RunsTotal.WithLabelValues("ops-hygiene", "Cancelled", "1", "gui")) +
+		testutil.ToFloat64(metrics.RunsTotal.WithLabelValues("ops-hygiene", "Cancelled", "0", "gui"))
+	if cancelledMetric != 1 {
+		t.Fatalf("cancelled metric = %v, want 1", cancelledMetric)
 	}
 
 	// Scenario 4: OpenAPI 3.1 + Streamable HTTP MCP tools/call end-to-end.
@@ -436,12 +469,11 @@ cancelObserved:
 		t.Fatalf("unexpected MCP CallTool result: %+v", callRes)
 	}
 
-	// Confirm total CRs created equals 4 (GUI + sync_api + cancel + mcp).
-	var runList faberv1alpha1.RemediationRunList
+	var runList faberv1beta1.AutomationRunList
 	if err := k8sCl.List(ctx, &runList, client.InNamespace("faber")); err != nil {
-		t.Fatalf("List RemediationRuns: %v", err)
+		t.Fatalf("List AutomationRuns: %v", err)
 	}
 	if len(runList.Items) != 4 {
-		t.Fatalf("created RemediationRuns = %d, want 4", len(runList.Items))
+		t.Fatalf("created AutomationRuns = %d, want 4", len(runList.Items))
 	}
 }

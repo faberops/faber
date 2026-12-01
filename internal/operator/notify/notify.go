@@ -34,6 +34,7 @@ const (
 // SinkType classifies the concrete notification delivery protocol.
 type SinkType string
 
+// Supported notification sink protocol types.
 const (
 	SinkTypeWebhook SinkType = "webhook"
 	SinkTypeMatrix  SinkType = "matrix"

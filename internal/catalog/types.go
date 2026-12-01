@@ -38,11 +38,11 @@ type Category string
 const (
 	// CategoryInputs holds reusable trigger, preCheck, and signature fragments.
 	CategoryInputs Category = "inputs"
-	// CategoryTools holds reusable ToolProfile bundles (MCP, K8s scopes, sandbox profiles).
+	// CategoryTools holds reusable Connector and Playbook read-scope or validator bundles.
 	CategoryTools Category = "tools"
-	// CategoryOutputs holds reusable ActionProfile and NotificationProfile bundles.
+	// CategoryOutputs holds reusable Playbook action and notification Connector bundles.
 	CategoryOutputs Category = "outputs"
-	// CategoryRecipes holds end-to-end PolicyTemplate and MaintenancePolicy blueprints.
+	// CategoryRecipes holds end-to-end Playbook and Automation blueprints.
 	CategoryRecipes Category = "recipes"
 )
 
@@ -69,7 +69,7 @@ const (
 	TierReadOnly Tier = "readonly"
 	// TierGitOpsPR packs open or update GitOps pull requests after offline validation.
 	TierGitOpsPR Tier = "gitops-pr"
-	// TierRW packs execute live cluster mutations (such as rollout-restart or scale) via ActionProfile.
+	// TierRW packs execute live cluster mutations (such as rollout-restart or scale) via Playbook k8s_action.
 	TierRW Tier = "rw"
 )
 
@@ -83,7 +83,7 @@ func IsValidTier(t Tier) bool {
 	}
 }
 
-// Trust mode constants matching api/v1alpha1.TrustMode values.
+// Trust mode constants matching api/v1beta1.TrustLevel values.
 const (
 	TrustModeObserve = "Observe"
 	TrustModeHITL    = "HITL"

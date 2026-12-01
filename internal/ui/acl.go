@@ -5,18 +5,59 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
-	"github.com/faberops/faber/internal/operator/presets"
 )
 
-// Authorizer evaluates ownership-scoped ACLs (OwnerACLConfig) across
-// PolicyTemplate, MaintenancePolicy, and ActionProfile resources.
+// ResolvedOwnerACL represents the effective approver and owner access control list
+// derived from matching TrustPolicy resources for an Automation.
+type ResolvedOwnerACL struct {
+	Configured              bool
+	Users                   []string
+	Groups                  []string
+	RequireDistinctApprover bool
+	MinApprovals            int32
+}
+
+// HasSubjects reports whether any explicit allowed actors or groups are configured.
+func (a ResolvedOwnerACL) HasSubjects() bool {
+	return len(a.Users) > 0 || len(a.Groups) > 0
+}
+
+// Allows reports whether subject or any group in groups is authorized by this ACL.
+func (a ResolvedOwnerACL) Allows(subject string, groups []string) bool {
+	if !a.HasSubjects() {
+		return true
+	}
+	normSub := strings.TrimSpace(subject)
+	if normSub != "" {
+		for _, u := range a.Users {
+			if strings.EqualFold(strings.TrimSpace(u), normSub) {
+				return true
+			}
+		}
+	}
+	for _, g := range groups {
+		normG := strings.TrimSpace(g)
+		if normG == "" {
+			continue
+		}
+		for _, allowed := range a.Groups {
+			if strings.EqualFold(strings.TrimSpace(allowed), normG) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Authorizer evaluates ownership-scoped ACLs across TrustPolicy and Automation resources.
 type Authorizer struct {
 	k8sReader client.Reader
 	metrics   *observability.Metrics
@@ -43,135 +84,121 @@ type ACLCheckRequest struct {
 	PolicyName string
 	RunID      string
 	Action     string
-	ACL        faberv1alpha1.ResolvedOwnerACL
+	ACL        ResolvedOwnerACL
 	Principal  Principal
 	Verified   bool
 	Actor      string
 }
 
-// ResolvePolicyACL loads MaintenancePolicy namespace/policyName and resolves its
-// effective OwnerACL across PolicyTemplate, MaintenancePolicy, and ActionProfiles.
-func (a *Authorizer) ResolvePolicyACL(ctx context.Context, namespace, policyName string) faberv1alpha1.ResolvedOwnerACL {
+// ResolvePolicyACL loads Automation namespace/policyName and resolves its
+// effective approver ACL from matching TrustPolicy resources.
+func (a *Authorizer) ResolvePolicyACL(ctx context.Context, namespace, policyName string) ResolvedOwnerACL {
 	if a == nil || a.k8sReader == nil || strings.TrimSpace(namespace) == "" || strings.TrimSpace(policyName) == "" {
-		return faberv1alpha1.ResolvedOwnerACL{MinApprovals: 1}
+		return ResolvedOwnerACL{MinApprovals: 1}
 	}
-	var rawPolicy faberv1alpha1.MaintenancePolicy
-	if err := a.k8sReader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: policyName}, &rawPolicy); err != nil {
-		return faberv1alpha1.ResolvedOwnerACL{MinApprovals: 1}
+	var auto faberv1beta1.Automation
+	if err := a.k8sReader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: policyName}, &auto); err != nil {
+		return ResolvedOwnerACL{MinApprovals: 1}
 	}
-	return a.ResolveACLForPolicy(ctx, &rawPolicy)
+	return a.ResolveACLForAutomation(ctx, &auto)
 }
 
-// ResolveACLForPolicy resolves the effective OwnerACL for an already-loaded MaintenancePolicy.
-func (a *Authorizer) ResolveACLForPolicy(ctx context.Context, rawPolicy *faberv1alpha1.MaintenancePolicy) faberv1alpha1.ResolvedOwnerACL {
-	if rawPolicy == nil {
-		return faberv1alpha1.ResolvedOwnerACL{MinApprovals: 1}
+// ResolveACLForAutomation resolves the effective approver ACL for an already-loaded Automation.
+func (a *Authorizer) ResolveACLForAutomation(ctx context.Context, auto *faberv1beta1.Automation) ResolvedOwnerACL {
+	acl := ResolvedOwnerACL{MinApprovals: 1}
+	if auto == nil || a == nil || a.k8sReader == nil {
+		return acl
 	}
-	if a == nil || a.k8sReader == nil {
-		return faberv1alpha1.ResolveOwnerACL(rawPolicy, nil, nil)
+	tp := selectMatchingTrustPolicy(ctx, a.k8sReader, auto)
+	if tp == nil || tp.Spec.Approvers == nil {
+		return acl
 	}
-	expanded, tmpl, err := presets.ResolvePolicy(ctx, a.k8sReader, rawPolicy)
-	if err != nil {
-		return faberv1alpha1.ResolveOwnerACL(rawPolicy, nil, nil)
-	}
-
-	actionProfiles := a.loadPolicyActionProfiles(ctx, tmpl, expanded)
-	return resolveOwnerACLWithProfiles(expanded, tmpl, actionProfiles)
+	ap := tp.Spec.Approvers
+	acl.Users = append([]string(nil), ap.AllowedActors...)
+	acl.Groups = append([]string(nil), ap.AllowedGroups...)
+	acl.RequireDistinctApprover = ap.RequireDistinctApprover
+	acl.MinApprovals = ap.EffectiveMinVotes()
+	acl.Configured = len(acl.Users) > 0 || len(acl.Groups) > 0 || acl.RequireDistinctApprover || acl.MinApprovals > 1
+	return acl
 }
 
-func (a *Authorizer) loadPolicyActionProfiles(
-	ctx context.Context,
-	tmpl *faberv1alpha1.PolicyTemplate,
-	policy *faberv1alpha1.MaintenancePolicy,
-) []*faberv1alpha1.ActionProfile {
-	if policy == nil || a.k8sReader == nil {
+func selectMatchingTrustPolicy(ctx context.Context, reader client.Reader, auto *faberv1beta1.Automation) *faberv1beta1.TrustPolicy {
+	if reader == nil || auto == nil {
 		return nil
 	}
-	seen := make(map[string]struct{})
-	var names []string
-	addNames := func(list []string) {
-		for _, n := range list {
-			trimmed := strings.TrimSpace(n)
-			if trimmed == "" {
-				continue
-			}
-			if _, ok := seen[trimmed]; ok {
-				continue
-			}
-			seen[trimmed] = struct{}{}
-			names = append(names, trimmed)
+	var list faberv1beta1.TrustPolicyList
+	if err := reader.List(ctx, &list, client.InNamespace(auto.Namespace)); err != nil {
+		return nil
+	}
+	var matched []*faberv1beta1.TrustPolicy
+	for i := range list.Items {
+		tp := &list.Items[i]
+		if trustPolicyMatchesAutomation(tp, auto) {
+			matched = append(matched, tp.DeepCopy())
 		}
 	}
-
-	addNames(faberv1alpha1.EffectiveActionProfileNames(tmpl, policy, nil))
-	for i := range policy.Spec.Routes {
-		if policy.Spec.Routes[i].ActionProfileRef != nil {
-			addNames(faberv1alpha1.EffectiveActionProfileNames(tmpl, policy, &policy.Spec.Routes[i]))
-		}
+	if len(matched) == 0 {
+		return nil
 	}
-
-	var profiles []*faberv1alpha1.ActionProfile
-	if len(names) > 0 {
-		for _, name := range names {
-			var ap faberv1alpha1.ActionProfile
-			if err := a.k8sReader.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: name}, &ap); err == nil {
-				profiles = append(profiles, &ap)
+	slices.SortFunc(matched, func(a, b *faberv1beta1.TrustPolicy) int {
+		if a.Spec.KillSwitch != b.Spec.KillSwitch {
+			if a.Spec.KillSwitch {
+				return -1
 			}
+			return 1
 		}
-		return profiles
-	}
-
-	var list faberv1alpha1.ActionProfileList
-	if err := a.k8sReader.List(ctx, &list, client.InNamespace(policy.Namespace)); err == nil {
-		var defaults []*faberv1alpha1.ActionProfile
-		for i := range list.Items {
-			if list.Items[i].Spec.Default {
-				ap := list.Items[i]
-				defaults = append(defaults, &ap)
-			}
+		ra := trustPolicyCeilingRank(a)
+		rb := trustPolicyCeilingRank(b)
+		if ra != rb {
+			return ra - rb
 		}
-		if len(defaults) == 1 {
-			return defaults
-		}
-	}
-	return nil
+		return strings.Compare(a.Name, b.Name)
+	})
+	return matched[0]
 }
 
-func resolveOwnerACLWithProfiles(
-	policy *faberv1alpha1.MaintenancePolicy,
-	tmpl *faberv1alpha1.PolicyTemplate,
-	actionProfiles []*faberv1alpha1.ActionProfile,
-) faberv1alpha1.ResolvedOwnerACL {
-	var withApprovers []*faberv1alpha1.ActionProfile
-	for _, ap := range actionProfiles {
-		if ap != nil && ap.Spec.Approvers != nil {
-			withApprovers = append(withApprovers, ap)
+func trustPolicyCeilingRank(tp *faberv1beta1.TrustPolicy) int {
+	if tp == nil || !tp.Spec.DefaultCeiling.IsValid() {
+		return faberv1beta1.TrustLevelHITL.Rank()
+	}
+	return tp.Spec.DefaultCeiling.Rank()
+}
+
+func trustPolicyMatchesAutomation(tp *faberv1beta1.TrustPolicy, auto *faberv1beta1.Automation) bool {
+	if tp == nil || auto == nil || tp.Namespace != auto.Namespace {
+		return false
+	}
+	sel := tp.Spec.Selector
+	if sel == nil {
+		return true
+	}
+	if len(sel.MatchAutomations) > 0 && !slices.Contains(sel.MatchAutomations, auto.Name) {
+		return false
+	}
+	for k, v := range sel.MatchLabels {
+		if auto.Labels == nil || auto.Labels[k] != v {
+			return false
 		}
 	}
-	if len(withApprovers) == 0 {
-		return faberv1alpha1.ResolveOwnerACL(policy, tmpl, nil)
-	}
-	if len(withApprovers) == 1 {
-		return faberv1alpha1.ResolveOwnerACL(policy, tmpl, withApprovers[0])
-	}
-	merged := faberv1alpha1.ResolveOwnerACL(policy, tmpl, withApprovers[0])
-	for _, ap := range withApprovers[1:] {
-		step := faberv1alpha1.ResolveOwnerACL(policy, tmpl, ap)
-		if len(ap.Spec.Approvers.Users) > 0 || len(ap.Spec.Approvers.Groups) > 0 {
-			merged.Users = step.Users
-			merged.Groups = step.Groups
+	if len(sel.MatchNamespaces) > 0 {
+		var autoNamespaces []string
+		if auto.Spec.Overrides != nil && len(auto.Spec.Overrides.Namespaces) > 0 {
+			autoNamespaces = auto.Spec.Overrides.Namespaces
+		} else {
+			autoNamespaces = []string{auto.Namespace}
 		}
-		if step.RequireDistinctApprover {
-			merged.RequireDistinctApprover = true
+		matchedNS := false
+		for _, ns := range autoNamespaces {
+			if slices.Contains(sel.MatchNamespaces, ns) {
+				matchedNS = true
+				break
+			}
 		}
-		if step.MinApprovals > merged.MinApprovals {
-			merged.MinApprovals = step.MinApprovals
-		}
-		if step.Configured {
-			merged.Configured = true
+		if !matchedNS {
+			return false
 		}
 	}
-	return merged
+	return true
 }
 
 // AuthorizeAction verifies subject membership against req.ACL.
@@ -186,7 +213,7 @@ func (a *Authorizer) AuthorizeAction(_ context.Context, req ACLCheckRequest) (in
 	}
 	if !aclAllowsPrincipal(req.ACL, req.Principal) {
 		a.recordDenial(req, "not_owner")
-		return http.StatusForbidden, "forbidden: caller is not an authorized owner or approver for this policy"
+		return http.StatusForbidden, "forbidden: caller is not an authorized owner or approver for this automation"
 	}
 	return 0, ""
 }
@@ -252,7 +279,7 @@ func (a *Authorizer) recordDenial(req ACLCheckRequest, reason string) {
 	}
 }
 
-func aclAllowsPrincipal(acl faberv1alpha1.ResolvedOwnerACL, p Principal) bool {
+func aclAllowsPrincipal(acl ResolvedOwnerACL, p Principal) bool {
 	if !acl.HasSubjects() {
 		return true
 	}

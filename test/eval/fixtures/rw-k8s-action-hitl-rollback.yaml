@@ -1,5 +1,5 @@
 name: rw-k8s-action-hitl-rollback
-description: ActionProfile RW K8sAction policy fails preCheck, pauses at HITL trust gate, executes rollout-restart on approval, and rolls back plus demotes AITL to HITL when postCheck fails
+description: Playbook RW k8s_action fails preCheck, pauses at HITL trust gate, executes rollout-restart on approval, and rolls back plus demotes trust to HITL when postCheck fails
 triggerSource: pod_log
 input:
   kind: Deployment
@@ -7,16 +7,15 @@ input:
   name: checkout-api
   signaturePack: db-pool-exhausted
   matchCount: 3
-policy:
-  apiVersion: faberops.dev/v1alpha1
-  kind: MaintenancePolicy
+playbook:
+  apiVersion: faberops.dev/v1beta1
+  kind: Playbook
   metadata:
     name: db-pool-self-heal
     namespace: prod
   spec:
-    systemPrompt: Diagnose db-pool-exhausted errors and propose a scoped rollout-restart K8sAction for the affected Deployment.
-    model:
-      primary: opencode-go/deepseek-v4.1-flash
+    version: 2.0.0
+    prompt: Diagnose db-pool-exhausted errors and propose a scoped rollout-restart k8s_action for the affected Deployment.
     preChecks:
       - name: checkout-api-ready
         kubernetes:
@@ -27,11 +26,10 @@ policy:
             matchLabels:
               app: checkout-api
           passWhen: 'count == 1 && items.all(d, has(d.status.readyReplicas) && d.status.readyReplicas == d.spec.replicas)'
-    tools:
-      kubernetes:
+    requires:
+      k8sReadScopes:
         - apiGroups: [""]
           resources: ["pods", "pods/log"]
-          namespaces: ["prod"]
           verbs: ["get", "list"]
     outputSchema:
       type: object
@@ -66,35 +64,58 @@ policy:
                     type: string
                   name:
                     type: string
+    actions:
+      - name: restart-checkout-api
+        kind: k8s_action
+        ceiling: AITL
+        k8sOperations:
+          - rollout-restart
+        blastRadius:
+          namespaces:
+            - prod
+          kinds:
+            - Deployment
+          maxObjects: 1
+        rollback:
+          snapshot: true
+          postCheckDelay: 0s
+          postCheckTimeout: 40ms
+          onFailure: rollback_and_demote
+          postCheck:
+            name: checkout-api-recovered
+            kubernetes:
+              apiVersion: apps/v1
+              kind: Deployment
+              namespace: prod
+              labelSelector:
+                matchLabels:
+                  app: checkout-api
+              passWhen: 'count == 1 && items.all(d, has(d.status.readyReplicas) && d.status.readyReplicas == d.spec.replicas)'
     routes:
       - name: restart-checkout-api
         when: 'output.action == "k8s_action"'
-        action: k8s_action
-        requireApproval: true
-actionProfile:
-  trustMode: AITL
-  k8sAction:
-    enabled: true
-    allowedOperations:
-      - rollout-restart
-    allowedNamespaces:
-      - prod
-    allowedKinds:
-      - Deployment
-    maxTargets: 1
-  postCheck:
-    enabled: true
-    delay: 0s
-    timeout: 40ms
-    onFailure: rollback_and_demote
-    kubernetes:
-      apiVersion: apps/v1
-      kind: Deployment
-      namespace: prod
-      labelSelector:
-        matchLabels:
-          app: checkout-api
-      passWhen: 'count == 1 && items.all(d, has(d.status.readyReplicas) && d.status.readyReplicas == d.spec.replicas)'
+        action: restart-checkout-api
+automation:
+  apiVersion: faberops.dev/v1beta1
+  kind: Automation
+  metadata:
+    name: db-pool-self-heal
+    namespace: prod
+  spec:
+    playbookRef:
+      name: db-pool-self-heal
+    trust: HITL
+    overrides:
+      model: opencode-go/deepseek-v4.1-flash
+      namespaces: ["prod"]
+trustPolicy:
+  apiVersion: faberops.dev/v1beta1
+  kind: TrustPolicy
+  metadata:
+    name: prod-trust
+    namespace: prod
+  spec:
+    defaultCeiling: HITL
 actionSimulation:
   approveAfterWait: true
   postCheckPollIntervalMs: 10

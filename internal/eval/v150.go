@@ -20,7 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/correlate"
@@ -44,8 +44,8 @@ var (
 	_ forge.FileReader = (*evalLearningForge)(nil)
 )
 
-func (f *evalLearningForge) Provider() faberv1alpha1.ForgeProvider {
-	return faberv1alpha1.ForgeProviderGitHub
+func (f *evalLearningForge) Provider() faberv1beta1.ForgeProvider {
+	return faberv1beta1.ForgeProviderGitHub
 }
 
 func (f *evalLearningForge) FetchFile(_ context.Context, _ string, path string) ([]byte, bool, error) {
@@ -85,11 +85,11 @@ func (f *evalLearningForge) SyncPullRequest(_ context.Context, req forge.SyncPRR
 	}
 	branch := req.BranchPrefix + req.PolicyName + "/" + req.DedupeKey
 	return &forge.SyncPRResult{
-		Status: &faberv1alpha1.PullRequestStatus{
+		Status: &faberv1beta1.PullRequestStatus{
 			Number: prNum,
 			URL:    fmt.Sprintf("https://github.com/%s/%s/pull/%d", req.Owner, req.Repo, prNum),
 			Branch: branch,
-			State:  faberv1alpha1.PullRequestStateOpen,
+			State:  faberv1beta1.PullRequestStateOpen,
 		},
 		Action: observability.PRActionOpened,
 	}, nil
@@ -100,7 +100,7 @@ func (f *evalLearningForge) GetPullRequestInfo(_ context.Context, prNumber int) 
 	defer f.mu.Unlock()
 	info, ok := f.prInfo[prNumber]
 	if !ok {
-		return &forge.PRInfo{State: faberv1alpha1.PullRequestStateOpen}, nil
+		return &forge.PRInfo{State: faberv1beta1.PullRequestStateOpen}, nil
 	}
 	return &info, nil
 }
@@ -137,14 +137,16 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 		if name == "" {
 			name = "home-ops"
 		}
-		repo = &faberv1alpha1.GitOpsRepository{
+		repo = &faberv1beta1.Repository{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: ns,
 			},
-			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				Forge: &faberv1alpha1.ForgeConfig{
-					Provider:      faberv1alpha1.ForgeProviderGitHub,
+			Spec: faberv1beta1.RepositorySpec{
+				Kind: faberv1beta1.RepositoryKindGitOps,
+				URL:  fmt.Sprintf("https://github.com/faberops/%s.git", name),
+				Forge: faberv1beta1.ForgeConfig{
+					Provider:      faberv1beta1.ForgeProviderGitHub,
 					Owner:         "faberops",
 					Repo:          name,
 					DefaultBranch: "main",
@@ -166,9 +168,9 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 	learningEnabled := true
 	rulesFile := strings.TrimSpace(spec.RulesFile)
 	if rulesFile == "" {
-		rulesFile = faberv1alpha1.DefaultLearningRulesFile
+		rulesFile = faberv1beta1.DefaultLearningRulesFile
 	}
-	cooldownDur := faberv1alpha1.DefaultLearningCooldown
+	cooldownDur := faberv1beta1.DefaultLearningCooldown
 	if rawCooldown := strings.TrimSpace(spec.Cooldown); rawCooldown != "" {
 		parsed, parseErr := time.ParseDuration(rawCooldown)
 		if parseErr != nil {
@@ -180,7 +182,7 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 	if spec.Draft != nil {
 		draftVal = *spec.Draft
 	}
-	repo.Spec.Learning = &faberv1alpha1.LearningConfig{
+	repo.Spec.Learning = &faberv1beta1.RepositoryLearning{
 		Enabled:    &learningEnabled,
 		RulesFile:  rulesFile,
 		Cooldown:   &metav1.Duration{Duration: cooldownDur},
@@ -228,11 +230,11 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 	}
 
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		return nil, fmt.Errorf("eval: register faber scheme: %w", err)
 	}
 	objs := []client.Object{repo}
-	seenPolicies := make(map[string]struct{})
+	seenAutomations := make(map[string]struct{})
 	seenPRRuns := make(map[int]struct{})
 
 	for idx, rev := range spec.PRReviews {
@@ -244,16 +246,16 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 		if polName == "" {
 			polName = "ops-hygiene"
 		}
-		if _, exists := seenPolicies[polName]; !exists {
-			seenPolicies[polName] = struct{}{}
-			objs = append(objs, &faberv1alpha1.MaintenancePolicy{
+		if _, exists := seenAutomations[polName]; !exists {
+			seenAutomations[polName] = struct{}{}
+			objs = append(objs, &faberv1beta1.Automation{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      polName,
 					Namespace: repo.Namespace,
 				},
-				Spec: faberv1alpha1.MaintenancePolicySpec{
-					RepositoryRef: faberv1alpha1.LocalObjectRef{Name: repo.Name},
-					SystemPrompt:  "Eval policy for active learning PR review replay.",
+				Spec: faberv1beta1.AutomationSpec{
+					PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: polName},
+					RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: repo.Name}},
 				},
 			})
 		}
@@ -278,9 +280,9 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 				Name:        runID,
 				PolicyName:  polName,
 				RepoName:    repo.Name,
-				Phase:       string(faberv1alpha1.RunPhaseSucceeded),
+				Phase:       string(faberv1beta1.RunPhaseSucceeded),
 				PRNumber:    prNum,
-				PRState:     string(faberv1alpha1.PullRequestStateOpen),
+				PRState:     string(faberv1beta1.PullRequestStateOpen),
 				PRBranch:    branch,
 				PRCommitSHA: headSHA,
 				StartedAt:   baseTime.Add(-time.Hour),
@@ -288,7 +290,7 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 				return nil, fmt.Errorf("eval: seed PR #%d run: %w", prNum, createErr)
 			}
 			mockForge.prInfo[prNum] = forge.PRInfo{
-				State:   faberv1alpha1.PullRequestStateOpen,
+				State:   faberv1beta1.PullRequestStateOpen,
 				HeadRef: branch,
 				HeadSHA: headSHA,
 			}
@@ -320,7 +322,7 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	forgeFactory := func(context.Context, *faberv1alpha1.GitOpsRepository) (forge.Forge, error) {
+	forgeFactory := func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) {
 		return mockForge, nil
 	}
 
@@ -363,7 +365,7 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 			RunID:         runID,
 			Source:        store.LearningSignalSourceHITLRejection,
 			Actor:         actor,
-			Summary:       fmt.Sprintf("HITL approval rejected for policy %s", polName),
+			Summary:       fmt.Sprintf("HITL approval rejected for automation %s", polName),
 			RuleCandidate: comment,
 			Fingerprint:   evalLearningFingerprint(store.LearningSignalSourceHITLRejection, repo.Namespace, repo.Name, runID, comment, strconv.Itoa(idx)),
 			CreatedAt:     baseTime.Add(time.Duration(idx+1) * time.Second),
@@ -520,8 +522,10 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 	}
 
 	policyName := "active-learning"
-	if c.Policy != nil && strings.TrimSpace(c.Policy.Name) != "" {
-		policyName = c.Policy.Name
+	if c.Automation != nil && strings.TrimSpace(c.Automation.Name) != "" {
+		policyName = c.Automation.Name
+	} else if c.Playbook != nil && strings.TrimSpace(c.Playbook.Name) != "" {
+		policyName = c.Playbook.Name
 	}
 
 	rep = &CaseReport{
@@ -530,7 +534,7 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 		PolicyName:  policyName,
 		Model:       model,
 		LiveMode:    strings.TrimSpace(opts.LiveEndpoint) != "",
-		Phase:       faberv1alpha1.RunPhaseSucceeded,
+		Phase:       faberv1beta1.RunPhaseSucceeded,
 		Action:      actionName,
 		Steps:       0,
 		CostUSD:     0,
@@ -544,7 +548,7 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 
 func runCorrelationBurst(
 	ctx context.Context,
-	pol *faberv1alpha1.MaintenancePolicy,
+	auto *faberv1beta1.Automation,
 	spec *CorrelationEvalSpec,
 	nowFn func() time.Time,
 ) (*CorrelationReport, *correlate.CorrelatedIncident, error) {
@@ -584,8 +588,8 @@ func runCorrelationBurst(
 			src = "cloudevent"
 		}
 		if err := corr.Submit(ctx, corrSpec, correlate.Event{
-			PolicyNamespace:   pol.Namespace,
-			PolicyName:        pol.Name,
+			PolicyNamespace:   auto.Namespace,
+			PolicyName:        auto.Name,
 			TriggerSource:     src,
 			Signature:         ev.Signature,
 			ResourceNamespace: ev.ResourceNamespace,
@@ -626,26 +630,10 @@ func runCorrelationBurst(
 	return rep, &inc, nil
 }
 
-func attachCorrelationToRun(runObj *faberv1alpha1.RemediationRun, inc *correlate.CorrelatedIncident) error {
+func attachCorrelationToRun(runObj *faberv1beta1.AutomationRun, inc *correlate.CorrelatedIncident) error {
 	if runObj == nil || inc == nil {
 		return nil
 	}
-	status := &faberv1alpha1.CorrelationStatus{
-		GroupID:           inc.GroupID,
-		GroupBy:           inc.GroupBy,
-		AbsorbedCount:     int32(max(0, inc.AbsorbedCount)), // #nosec G115 -- bounded by correlation eval burst size
-		AffectedWorkloads: append([]string(nil), inc.AffectedWorkloads...),
-		Summary:           inc.Summary,
-	}
-	if !inc.WindowStartedAt.IsZero() {
-		started := metav1.NewTime(inc.WindowStartedAt.UTC())
-		status.WindowStartedAt = &started
-	}
-	if !inc.WindowClosedAt.IsZero() {
-		closed := metav1.NewTime(inc.WindowClosedAt.UTC())
-		status.WindowClosedAt = &closed
-	}
-	runObj.Status.Correlation = status
 
 	inputMap := map[string]any{}
 	if runObj.Spec.Input != nil && len(runObj.Spec.Input.Raw) > 0 {
@@ -812,13 +800,13 @@ func evaluateV150Assertions(want CaseAssertions, rep *CaseReport, add func(name 
 	if want.ExpectedCorrelatedWorkloads != nil {
 		wantWL := *want.ExpectedCorrelatedWorkloads
 		if rep.Correlation == nil {
-			add("expectedCorrelatedWorkloads", false, fmt.Sprintf("correlation eval did not run, want workloads=%d", wantWL))
+			add("expectedCorrelatedWorkloads", false, fmt.Sprintf("correlation eval did not run, want affectedWorkloads=%d", wantWL))
 		} else {
 			gotWL := len(rep.Correlation.AffectedWorkloads)
 			ok := gotWL == wantWL
 			msg := fmt.Sprintf("correlatedWorkloads=%d", gotWL)
 			if !ok {
-				msg = fmt.Sprintf("got correlatedWorkloads=%d, want %d", gotWL, wantWL)
+				msg = fmt.Sprintf("got correlatedWorkloads=%d (%v), want %d", gotWL, rep.Correlation.AffectedWorkloads, wantWL)
 			}
 			add("expectedCorrelatedWorkloads", ok, msg)
 		}
@@ -840,6 +828,10 @@ func evaluateV150Assertions(want CaseAssertions, rep *CaseReport, add func(name 
 }
 
 func evalLearningFingerprint(parts ...string) string {
-	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
-	return hex.EncodeToString(sum[:16])
+	h := sha256.New()
+	for _, p := range parts {
+		_, _ = h.Write([]byte(strings.TrimSpace(p)))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

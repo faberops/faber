@@ -15,7 +15,7 @@ import (
 	"github.com/google/uuid"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/fleet"
 	"github.com/faberops/faber/internal/store"
 )
@@ -60,7 +60,7 @@ func (s *Server) handleListClusters(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]ClusterView, 0)
 	for _, ns := range targetNamespaces {
-		var list faberv1alpha1.TargetClusterList
+		var list faberv1beta1.TargetClusterList
 		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(ns)...); err != nil {
 			s.logger.Error("list TargetClusters failed", slog.String("namespace", ns), slog.Any("error", err))
 			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list target clusters"})
@@ -80,12 +80,12 @@ func (s *Server) handleListClusters(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, items)
 }
 
-func buildClusterView(tc *faberv1alpha1.TargetCluster) ClusterView {
+func buildClusterView(tc *faberv1beta1.TargetCluster) ClusterView {
 	mode := "kubeconfig"
 	endpoint := ""
-	if tc.Spec.Endpoint != nil {
-		mode = "endpoint"
-		endpoint = sanitizeClusterEndpoint(tc.Spec.Endpoint.Server)
+	if tc.Spec.APIServer != nil {
+		mode = "apiServer"
+		endpoint = sanitizeClusterEndpoint(tc.Spec.APIServer.URL)
 	}
 	var allowedNS []string
 	if len(tc.Spec.AllowedNamespaces) > 0 {
@@ -163,7 +163,7 @@ func (s *Server) handleFleetCommandAck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFleetListClusters(w http.ResponseWriter, r *http.Request) {
-	if _, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "remediationruns", ""); code != 0 {
+	if _, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automationruns", ""); code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -184,7 +184,7 @@ func (s *Server) handleFleetListClusters(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleFleetListRuns(w http.ResponseWriter, r *http.Request) {
-	if _, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "remediationruns", ""); code != 0 {
+	if _, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automationruns", ""); code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -356,14 +356,14 @@ func (s *Server) FleetCommandExecutor() fleet.CommandExecutor {
 			return s.executeFleetApprovalCommand(ctx, cmd, store.ApprovalDecisionRejected)
 		},
 		PauseFunc: func(ctx context.Context, cmd store.FleetCommand) (string, error) {
-			st, err := s.setSystemPauseInternal(ctx, true, cmd.Reason, cmd.Actor, faberv1alpha1.TriggerOriginAPI)
+			st, err := s.setSystemPauseInternal(ctx, true, cmd.Reason, cmd.Actor, faberv1beta1.TriggerOriginAPI)
 			if err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("system paused by %s", st.Actor), nil
 		},
 		ResumeFunc: func(ctx context.Context, cmd store.FleetCommand) (string, error) {
-			st, err := s.setSystemPauseInternal(ctx, false, cmd.Reason, cmd.Actor, faberv1alpha1.TriggerOriginAPI)
+			st, err := s.setSystemPauseInternal(ctx, false, cmd.Reason, cmd.Actor, faberv1beta1.TriggerOriginAPI)
 			if err != nil {
 				return "", err
 			}
@@ -420,7 +420,7 @@ func (s *Server) executeFleetApprovalCommand(ctx context.Context, cmd store.Flee
 		principal,
 		verified,
 		comment,
-		faberv1alpha1.TriggerOriginAPI,
+		faberv1beta1.TriggerOriginAPI,
 	)
 	if errPayload != nil {
 		return "", fmt.Errorf("fleet %s denied/failed (http %d): %v", decision, status, errPayload["error"])

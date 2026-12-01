@@ -69,12 +69,12 @@ type TrustInput struct {
 
 // TrustDecision is the deterministic outcome of EvaluateTrustDecision.
 type TrustDecision struct {
-	Outcome        TrustOutcome
-	Formula        trust.Decision
-	Allowed        bool
-	Reason         string
-	ObservePlan    *ObservePlan
-	Status         faberv1beta1.TrustDecisionStatus
+	Outcome     TrustOutcome
+	Formula     trust.Decision
+	Allowed     bool
+	Reason      string
+	ObservePlan *ObservePlan
+	Status      faberv1beta1.TrustDecisionStatus
 }
 
 // IsDestructiveK8sOperation reports whether op is classified as a destructive

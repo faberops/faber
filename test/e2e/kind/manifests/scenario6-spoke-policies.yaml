@@ -1,17 +1,26 @@
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: TrustPolicy
+metadata:
+  name: e2e-v160-spoke-trust
+  namespace: faber-spoke
+spec:
+  defaultCeiling: HITL
+  approvers:
+    allowedActors:
+      - alice@example.com
+    allowedGroups:
+      - sre
+    requireDistinctApprover: true
+    minVotes: 1
+---
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: e2e-v160-spoke-hitl
   namespace: faber-spoke
 spec:
-  owners:
-    users:
-      - alice@example.com
-    groups:
-      - sre
-    requireDistinctApprover: true
-    minApprovals: 1
-  systemPrompt: |
+  version: 2.0.0
+  prompt: |
     E2E_SCENARIO_6_SPOKE_HITL
     Report a spoke incident requiring remote Fleet Hub approval before completion.
   outputSchema:
@@ -27,8 +36,21 @@ spec:
           - noop
       summary:
         type: string
+  actions:
+    - name: spoke-hitl-notify
+      kind: notify
+      ceiling: HITL
   routes:
     - name: spoke-hitl-notify
       when: 'output.action == "notify"'
-      action: Notify
-      requireApproval: true
+      action: spoke-hitl-notify
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: e2e-v160-spoke-hitl
+  namespace: faber-spoke
+spec:
+  playbookRef:
+    name: e2e-v160-spoke-hitl
+  trust: HITL

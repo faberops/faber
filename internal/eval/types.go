@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"time"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/operator/policy"
 )
@@ -28,34 +30,64 @@ type ActionSimulationSpec struct {
 	PostCheckPollIntervalMs int `json:"postCheckPollIntervalMs,omitempty"`
 }
 
+// CodeModeConfig configures Starlark Code Mode for offline eval cases.
+type CodeModeConfig struct {
+	Enabled             bool             `json:"enabled,omitempty"`
+	HideWrappedTools    *bool            `json:"hideWrappedTools,omitempty"`
+	MaxSteps            int32            `json:"maxSteps,omitempty"`
+	Timeout             *metav1.Duration `json:"timeout,omitempty"`
+	MaxToolCalls        int32            `json:"maxToolCalls,omitempty"`
+	MaxOutputBytes      int32            `json:"maxOutputBytes,omitempty"`
+	MaxBatchConcurrency int32            `json:"maxBatchConcurrency,omitempty"`
+}
+
+// OwnerACLConfig configures approver actors, groups, and quorum rules in eval fixtures.
+type OwnerACLConfig struct {
+	Users                   []string `json:"users,omitempty"`
+	Groups                  []string `json:"groups,omitempty"`
+	RequireDistinctApprover bool     `json:"requireDistinctApprover,omitempty"`
+	MinApprovals            int32    `json:"minApprovals,omitempty"`
+}
+
+// K8sScope configures Kubernetes read scopes for multi-cluster eval fixtures.
+type K8sScope struct {
+	Cluster    string   `json:"cluster,omitempty"`
+	APIGroups  []string `json:"apiGroups,omitempty"`
+	Resources  []string `json:"resources,omitempty"`
+	Namespaces []string `json:"namespaces,omitempty"`
+	Verbs      []string `json:"verbs,omitempty"`
+}
+
 // Case defines one self-contained incident evaluation case with mock cluster
 // state, mock MCP responses, optional mock repository snapshot, scripted LLM
 // turns and expected assertions.
 type Case struct {
-	Name                  string                            `json:"name"`
-	Description           string                            `json:"description,omitempty"`
-	SourceFile            string                            `json:"-"`
-	PolicyPath            string                            `json:"policyPath,omitempty"`
-	RepositoryPath        string                            `json:"repositoryPath,omitempty"`
-	ActionProfilePath     string                            `json:"actionProfilePath,omitempty"`
-	Policy                *faberv1alpha1.MaintenancePolicy  `json:"policy,omitempty"`
-	PreChecks             []faberv1alpha1.PreCheckSpec      `json:"preChecks,omitempty"`
-	CodeMode              *faberv1alpha1.CodeModeToolConfig `json:"codeMode,omitempty"`
-	ActionProfile         *faberv1alpha1.ActionProfileSpec  `json:"actionProfile,omitempty"`
-	ActionSimulation      *ActionSimulationSpec             `json:"actionSimulation,omitempty"`
-	LearningEval          *LearningEvalSpec                 `json:"learningEval,omitempty"`
-	CorrelationEval       *CorrelationEvalSpec              `json:"correlationEval,omitempty"`
-	OwnershipACLEval      *OwnershipACLEvalSpec             `json:"ownershipAclEval,omitempty"`
-	MultiClusterFleetEval *MultiClusterFleetEvalSpec        `json:"multiClusterFleetEval,omitempty"`
-	TriggerSource         string                            `json:"triggerSource,omitempty"`
-	DedupeKey             string                            `json:"dedupeKey,omitempty"`
-	DryRun                bool                              `json:"dryRun,omitempty"`
-	Input                 json.RawMessage                   `json:"input,omitempty"`
-	MockK8s               *MockK8sSpec                      `json:"mockK8s,omitempty"`
-	MockMCP               map[string]MockMCPServerSpec      `json:"mockMcp,omitempty"`
-	MockRepo              *MockRepoSpec                     `json:"mockRepo,omitempty"`
-	ScriptedTurns         []ScriptedLLMTurn                 `json:"scriptedTurns,omitempty"`
-	Assertions            CaseAssertions                    `json:"assertions"`
+	Name                  string                          `json:"name"`
+	Description           string                          `json:"description,omitempty"`
+	SourceFile            string                          `json:"-"`
+	PolicyPath            string                          `json:"policyPath,omitempty"`
+	PlaybookPath          string                          `json:"playbookPath,omitempty"`
+	RepositoryPath        string                          `json:"repositoryPath,omitempty"`
+	Playbook              *faberv1beta1.Playbook          `json:"playbook,omitempty"`
+	Automation            *faberv1beta1.Automation        `json:"automation,omitempty"`
+	TrustPolicy           *faberv1beta1.TrustPolicy       `json:"trustPolicy,omitempty"`
+	Connectors            []faberv1beta1.Connector        `json:"connectors,omitempty"`
+	PreChecks             []faberv1beta1.PlaybookPreCheck `json:"preChecks,omitempty"`
+	CodeMode              *CodeModeConfig                 `json:"codeMode,omitempty"`
+	ActionSimulation      *ActionSimulationSpec           `json:"actionSimulation,omitempty"`
+	LearningEval          *LearningEvalSpec               `json:"learningEval,omitempty"`
+	CorrelationEval       *CorrelationEvalSpec            `json:"correlationEval,omitempty"`
+	OwnershipACLEval      *OwnershipACLEvalSpec           `json:"ownershipAclEval,omitempty"`
+	MultiClusterFleetEval *MultiClusterFleetEvalSpec      `json:"multiClusterFleetEval,omitempty"`
+	TriggerSource         string                          `json:"triggerSource,omitempty"`
+	DedupeKey             string                          `json:"dedupeKey,omitempty"`
+	DryRun                bool                            `json:"dryRun,omitempty"`
+	Input                 json.RawMessage                 `json:"input,omitempty"`
+	MockK8s               *MockK8sSpec                    `json:"mockK8s,omitempty"`
+	MockMCP               map[string]MockMCPServerSpec    `json:"mockMcp,omitempty"`
+	MockRepo              *MockRepoSpec                   `json:"mockRepo,omitempty"`
+	ScriptedTurns         []ScriptedLLMTurn               `json:"scriptedTurns,omitempty"`
+	Assertions            CaseAssertions                  `json:"assertions"`
 }
 
 // MockK8sSpec declares fake Kubernetes objects and pod log fixtures served
@@ -297,17 +329,17 @@ type CorrelationReport struct {
 // duplicate vote HTTP 409, and multi-owner quorum approval against the real
 // ui.Server, SQLite store, and fake Kubernetes API objects.
 type OwnershipACLEvalSpec struct {
-	Namespace                string                       `json:"namespace,omitempty"`
-	PolicyName               string                       `json:"policyName,omitempty"`
-	RunID                    string                       `json:"runId,omitempty"`
-	RunName                  string                       `json:"runName,omitempty"`
-	TriggeredBy              string                       `json:"triggeredBy,omitempty"`
-	TrustedProxyUserHeader   string                       `json:"trustedProxyUserHeader,omitempty"`
-	TrustedProxyGroupsHeader string                       `json:"trustedProxyGroupsHeader,omitempty"`
-	Owners                   faberv1alpha1.OwnerACLConfig `json:"owners"`
-	WhoAmIUser               string                       `json:"whoAmIUser,omitempty"`
-	WhoAmIGroups             []string                     `json:"whoAmIGroups,omitempty"`
-	Steps                    []ACLStepSpec                `json:"steps,omitempty"`
+	Namespace                string         `json:"namespace,omitempty"`
+	PolicyName               string         `json:"policyName,omitempty"`
+	RunID                    string         `json:"runId,omitempty"`
+	RunName                  string         `json:"runName,omitempty"`
+	TriggeredBy              string         `json:"triggeredBy,omitempty"`
+	TrustedProxyUserHeader   string         `json:"trustedProxyUserHeader,omitempty"`
+	TrustedProxyGroupsHeader string         `json:"trustedProxyGroupsHeader,omitempty"`
+	Owners                   OwnerACLConfig `json:"owners"`
+	WhoAmIUser               string         `json:"whoAmIUser,omitempty"`
+	WhoAmIGroups             []string       `json:"whoAmIGroups,omitempty"`
+	Steps                    []ACLStepSpec  `json:"steps,omitempty"`
 }
 
 // ACLStepSpec defines one HTTP action executed against ui.Server during an
@@ -363,13 +395,13 @@ type OwnershipACLReport struct {
 // redaction, and full Fleet Hub/Spoke ingest, remote approve command queueing,
 // Spoke pull/execute, and acknowledgement.
 type MultiClusterFleetEvalSpec struct {
-	Namespace                string                       `json:"namespace,omitempty"`
-	TrustedProxyUserHeader   string                       `json:"trustedProxyUserHeader,omitempty"`
-	TrustedProxyGroupsHeader string                       `json:"trustedProxyGroupsHeader,omitempty"`
-	Scopes                   []faberv1alpha1.K8sToolScope `json:"scopes,omitempty"`
-	TargetClusters           []MockTargetClusterSpec      `json:"targetClusters,omitempty"`
-	ClusterProbes            []ClusterProbeSpec           `json:"clusterProbes,omitempty"`
-	Fleet                    FleetSyncSpec                `json:"fleet"`
+	Namespace                string                  `json:"namespace,omitempty"`
+	TrustedProxyUserHeader   string                  `json:"trustedProxyUserHeader,omitempty"`
+	TrustedProxyGroupsHeader string                  `json:"trustedProxyGroupsHeader,omitempty"`
+	Scopes                   []K8sScope              `json:"scopes,omitempty"`
+	TargetClusters           []MockTargetClusterSpec `json:"targetClusters,omitempty"`
+	ClusterProbes            []ClusterProbeSpec      `json:"clusterProbes,omitempty"`
+	Fleet                    FleetSyncSpec           `json:"fleet"`
 }
 
 // MockTargetClusterSpec declares one TargetCluster CR and its fake remote objects
@@ -409,21 +441,21 @@ type ClusterProbeResult struct {
 // FleetSyncSpec configures the Hub and Spoke stores, tokens, waiting run, and
 // remote approval action for offline Fleet synchronization evaluation.
 type FleetSyncSpec struct {
-	ClusterID      string                        `json:"clusterId"`
-	DisplayName    string                        `json:"displayName,omitempty"`
-	Region         string                        `json:"region,omitempty"`
-	Version        string                        `json:"version,omitempty"`
-	Token          string                        `json:"token"`
-	BadToken       string                        `json:"badToken,omitempty"`
-	RunID          string                        `json:"runId"`
-	RunName        string                        `json:"runName,omitempty"`
-	RunNamespace   string                        `json:"runNamespace,omitempty"`
-	PolicyName     string                        `json:"policyName,omitempty"`
-	TriggeredBy    string                        `json:"triggeredBy,omitempty"`
-	Owners         *faberv1alpha1.OwnerACLConfig `json:"owners,omitempty"`
-	ApproveUser    string                        `json:"approveUser"`
-	ApproveGroups  []string                      `json:"approveGroups,omitempty"`
-	ApproveComment string                        `json:"approveComment,omitempty"`
+	ClusterID      string          `json:"clusterId"`
+	DisplayName    string          `json:"displayName,omitempty"`
+	Region         string          `json:"region,omitempty"`
+	Version        string          `json:"version,omitempty"`
+	Token          string          `json:"token"`
+	BadToken       string          `json:"badToken,omitempty"`
+	RunID          string          `json:"runId"`
+	RunName        string          `json:"runName,omitempty"`
+	RunNamespace   string          `json:"runNamespace,omitempty"`
+	PolicyName     string          `json:"policyName,omitempty"`
+	TriggeredBy    string          `json:"triggeredBy,omitempty"`
+	Owners         *OwnerACLConfig `json:"owners,omitempty"`
+	ApproveUser    string          `json:"approveUser"`
+	ApproveGroups  []string        `json:"approveGroups,omitempty"`
+	ApproveComment string          `json:"approveComment,omitempty"`
 }
 
 // MultiClusterFleetReport captures multi-cluster k8stool and Fleet Hub/Spoke outcomes.
@@ -449,20 +481,20 @@ type MultiClusterFleetReport struct {
 	SpokeFleetAuditEventCount    int                  `json:"spokeFleetAuditEventCount"`
 }
 
-// RunOptions controls policy/repository overrides and optional live LLM benchmarking.
+// RunOptions controls playbook/automation/repository overrides and optional live LLM benchmarking.
 type RunOptions struct {
-	Policy         *faberv1alpha1.MaintenancePolicy
-	Repository     *faberv1alpha1.GitOpsRepository
-	ModelProfiles  []*faberv1alpha1.ModelProfile
-	ToolProfiles   []*faberv1alpha1.ToolProfile
-	ActionProfiles []*faberv1alpha1.ActionProfile
-	Model          string
-	LiveEndpoint   string
-	Protocol       llm.Protocol
-	APIKey         string
-	LLMClient      llm.Client
-	Pricing        *llm.PriceTable
-	Now            func() time.Time
+	Playbook     *faberv1beta1.Playbook
+	Automation   *faberv1beta1.Automation
+	Repository   *faberv1beta1.Repository
+	TrustPolicy  *faberv1beta1.TrustPolicy
+	Connectors   []*faberv1beta1.Connector
+	Model        string
+	LiveEndpoint string
+	Protocol     llm.Protocol
+	APIKey       string
+	LLMClient    llm.Client
+	Pricing      *llm.PriceTable
+	Now          func() time.Time
 }
 
 // AssertionResult records one evaluated assertion check.
@@ -475,43 +507,45 @@ type AssertionResult struct {
 // CaseReport captures metrics, outputs, diff gate outcomes and assertion
 // results for one evaluated fixture case.
 type CaseReport struct {
-	Name                   string                               `json:"name"`
-	Description            string                               `json:"description,omitempty"`
-	PolicyName             string                               `json:"policyName"`
-	Model                  string                               `json:"model"`
-	LiveMode               bool                                 `json:"liveMode"`
-	Passed                 bool                                 `json:"passed"`
-	Phase                  faberv1alpha1.RunPhase               `json:"phase"`
-	Action                 string                               `json:"action,omitempty"`
-	Steps                  int                                  `json:"steps"`
-	Usage                  llm.Usage                            `json:"usage"`
-	CacheHitPct            float64                              `json:"cacheHitPct"`
-	CostUSD                float64                              `json:"costUsd"`
-	DurationMs             int64                                `json:"durationMs"`
-	MatchedRoutes          []string                             `json:"matchedRoutes,omitempty"`
-	DiffChanged            int                                  `json:"diffChangedFiles,omitempty"`
-	DiffLines              int                                  `json:"diffChangedLines,omitempty"`
-	DiffAllowed            *bool                                `json:"diffAllowed,omitempty"`
-	Violations             []policy.Violation                   `json:"violations,omitempty"`
-	PreCheckPassed         *bool                                `json:"preCheckPassed,omitempty"`
-	PreCheckShortCircuited bool                                 `json:"preCheckShortCircuited,omitempty"`
-	CodeModeUsed           bool                                 `json:"codeModeUsed,omitempty"`
-	CodeModeNestedCalls    int                                  `json:"codeModeNestedCalls,omitempty"`
-	CodeModeNestedTools    []string                             `json:"codeModeNestedTools,omitempty"`
-	HITLPaused             bool                                 `json:"hitlPaused,omitempty"`
-	TrustVerdict           *faberv1alpha1.TrustVerdictStatus    `json:"trustVerdict,omitempty"`
-	ActionResults          []faberv1alpha1.ActionResultStatus   `json:"actionResults,omitempty"`
-	PostCheckResult        *faberv1alpha1.PostCheckResultStatus `json:"postCheckResult,omitempty"`
-	PostDemotionTrustMode  faberv1alpha1.TrustMode              `json:"postDemotionTrustMode,omitempty"`
-	Learning               *LearningReport                      `json:"learning,omitempty"`
-	Correlation            *CorrelationReport                   `json:"correlation,omitempty"`
-	OwnershipACL           *OwnershipACLReport                  `json:"ownershipAcl,omitempty"`
-	MultiClusterFleet      *MultiClusterFleetReport             `json:"multiClusterFleet,omitempty"`
-	Output                 json.RawMessage                      `json:"output,omitempty"`
-	Error                  string                               `json:"error,omitempty"`
-	Assertions             []AssertionResult                    `json:"assertions"`
-	AssertionsPass         int                                  `json:"assertionsPassed"`
-	AssertionsFail         int                                  `json:"assertionsFailed"`
+	Name                   string                            `json:"name"`
+	Description            string                            `json:"description,omitempty"`
+	PolicyName             string                            `json:"policyName"`
+	Model                  string                            `json:"model"`
+	LiveMode               bool                              `json:"liveMode"`
+	Passed                 bool                              `json:"passed"`
+	Phase                  faberv1beta1.RunPhase             `json:"phase"`
+	Action                 string                            `json:"action,omitempty"`
+	Steps                  int                               `json:"steps"`
+	Usage                  llm.Usage                         `json:"usage"`
+	CacheHitPct            float64                           `json:"cacheHitPct"`
+	CostUSD                float64                           `json:"costUsd"`
+	DurationMs             int64                             `json:"durationMs"`
+	MatchedRoutes          []string                          `json:"matchedRoutes,omitempty"`
+	DiffChanged            int                               `json:"diffChangedFiles,omitempty"`
+	DiffLines              int                               `json:"diffChangedLines,omitempty"`
+	DiffAllowed            *bool                             `json:"diffAllowed,omitempty"`
+	Violations             []policy.Violation                `json:"violations,omitempty"`
+	PreCheckPassed         *bool                             `json:"preCheckPassed,omitempty"`
+	PreCheckShortCircuited bool                              `json:"preCheckShortCircuited,omitempty"`
+	CodeModeUsed           bool                              `json:"codeModeUsed,omitempty"`
+	CodeModeNestedCalls    int                               `json:"codeModeNestedCalls,omitempty"`
+	CodeModeNestedTools    []string                          `json:"codeModeNestedTools,omitempty"`
+	HITLPaused             bool                              `json:"hitlPaused,omitempty"`
+	TrustVerdict           *faberv1beta1.TrustDecisionStatus `json:"trustVerdict,omitempty"`
+	ActionResults          []faberv1beta1.ActionResultStatus `json:"actionResults,omitempty"`
+	Verification           *faberv1beta1.VerificationStatus  `json:"verification,omitempty"`
+	PostCheckRolledBack    bool                              `json:"postCheckRolledBack,omitempty"`
+	PostCheckDemoted       bool                              `json:"postCheckDemoted,omitempty"`
+	PostDemotionTrustMode  faberv1beta1.TrustLevel           `json:"postDemotionTrustMode,omitempty"`
+	Learning               *LearningReport                   `json:"learning,omitempty"`
+	Correlation            *CorrelationReport                `json:"correlation,omitempty"`
+	OwnershipACL           *OwnershipACLReport               `json:"ownershipAcl,omitempty"`
+	MultiClusterFleet      *MultiClusterFleetReport          `json:"multiClusterFleet,omitempty"`
+	Output                 json.RawMessage                   `json:"output,omitempty"`
+	Error                  string                            `json:"error,omitempty"`
+	Assertions             []AssertionResult                 `json:"assertions"`
+	AssertionsPass         int                               `json:"assertionsPassed"`
+	AssertionsFail         int                               `json:"assertionsFailed"`
 }
 
 // SuiteReport aggregates results across all evaluated fixture cases.

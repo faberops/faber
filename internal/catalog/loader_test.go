@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/faberops/faber/internal/operator/presets"
 )
 
 func TestEmbeddedCoreCatalog(t *testing.T) {
@@ -23,15 +21,22 @@ func TestEmbeddedCoreCatalog(t *testing.T) {
 		t.Fatalf("bundles len %d != index packs len %d", len(snap.Bundles), len(snap.Index.Packs))
 	}
 
-	// Verify all 5 built-in presets are present as recipes.
-	for _, p := range presets.List() {
-		id := "recipes/" + string(p.Name)
+	// Verify all 5 built-in starter recipes are present.
+	starterRecipes := []string{
+		"cert-and-secret-watch",
+		"flux-failure-fixer",
+		"argocd-sync-fixer",
+		"ops-hygiene",
+		"renovate-cochange-fixer",
+	}
+	for _, name := range starterRecipes {
+		id := "recipes/" + name
 		b, ok := snap.Get(id)
 		if !ok {
-			t.Fatalf("embedded catalog missing starter preset recipe %q", id)
+			t.Fatalf("embedded catalog missing starter recipe %q", id)
 		}
-		if b.Pack.Metadata.Title != p.Title {
-			t.Errorf("%s title = %q, want %q", id, b.Pack.Metadata.Title, p.Title)
+		if strings.TrimSpace(b.Pack.Metadata.Title) == "" {
+			t.Errorf("%s has empty title", id)
 		}
 		if !strings.HasPrefix(b.Digest, "sha256:") {
 			t.Errorf("%s digest = %q, want sha256: prefix", id, b.Digest)

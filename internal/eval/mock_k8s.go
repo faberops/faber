@@ -20,7 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/k8stool"
 )
 
@@ -54,12 +54,12 @@ type mockK8sEnv struct {
 	clientset kubernetes.Interface
 }
 
-func buildMockK8sEnv(scopes []faberv1alpha1.K8sToolScope, spec *MockK8sSpec) (*mockK8sEnv, error) {
+func buildMockK8sEnv(scopes []k8stool.Scope, spec *MockK8sSpec) (*mockK8sEnv, error) {
 	dynScheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(dynScheme); err != nil {
 		return nil, fmt.Errorf("eval: init k8s scheme: %w", err)
 	}
-	if err := faberv1alpha1.AddToScheme(dynScheme); err != nil {
+	if err := faberv1beta1.AddToScheme(dynScheme); err != nil {
 		return nil, fmt.Errorf("eval: add faber scheme: %w", err)
 	}
 
@@ -183,7 +183,7 @@ func buildMockK8sEnv(scopes []faberv1alpha1.K8sToolScope, spec *MockK8sSpec) (*m
 	if len(scopes) > 0 {
 		var err error
 		tk, err = k8stool.NewToolkit(k8stool.Config{
-			Scopes:        convertK8sScopes(scopes),
+			Scopes:        scopes,
 			DynamicClient: dynClient,
 			Clientset:     clientset,
 			LogFetcher:    logFetcher,
@@ -202,12 +202,35 @@ func buildMockK8sEnv(scopes []faberv1alpha1.K8sToolScope, spec *MockK8sSpec) (*m
 	}, nil
 }
 
-func convertK8sScopes(in []faberv1alpha1.K8sToolScope) []k8stool.Scope {
+func convertReadScopes(in []faberv1beta1.K8sReadScope, namespaces []string) []k8stool.Scope {
 	out := make([]k8stool.Scope, 0, len(in))
 	for _, s := range in {
 		verbs := make([]k8stool.ReadVerb, 0, len(s.Verbs))
 		for _, v := range s.Verbs {
 			verbs = append(verbs, k8stool.ReadVerb(v))
+		}
+		if len(verbs) == 0 {
+			verbs = []k8stool.ReadVerb{k8stool.ReadVerbGet, k8stool.ReadVerbList}
+		}
+		out = append(out, k8stool.Scope{
+			APIGroups:  append([]string(nil), s.APIGroups...),
+			Resources:  append([]string(nil), s.Resources...),
+			Namespaces: append([]string(nil), namespaces...),
+			Verbs:      verbs,
+		})
+	}
+	return out
+}
+
+func convertEvalK8sScopes(in []K8sScope) []k8stool.Scope {
+	out := make([]k8stool.Scope, 0, len(in))
+	for _, s := range in {
+		verbs := make([]k8stool.ReadVerb, 0, len(s.Verbs))
+		for _, v := range s.Verbs {
+			verbs = append(verbs, k8stool.ReadVerb(v))
+		}
+		if len(verbs) == 0 {
+			verbs = []k8stool.ReadVerb{k8stool.ReadVerbGet, k8stool.ReadVerbList}
 		}
 		out = append(out, k8stool.Scope{
 			Cluster:    s.Cluster,

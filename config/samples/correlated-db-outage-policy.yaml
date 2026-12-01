@@ -1,61 +1,52 @@
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
-  name: correlated-db-outage-triage
+  name: correlated-db-outage
   namespace: faber
 spec:
-  suspended: true
-  trustMode: HITL
-  actionProfileRefs:
-    - name: default-action-profile
+  version: 2.0.0
+  description: Correlates burst failures across multiple services into a single root-cause incident.
   triggers:
-    - name: apps-db-pool-burst
-      podLog:
-        namespaces:
-          - apps
-        signaturePack: db-pool-exhausted
-        window: 5m
-        minMatches: 2
-        maxPods: 25
-    - name: app-incident-cloudevents
+    - name: service-error-cloudevent
       webhook:
-        path: /webhooks/db-incidents
+        path: /correlated-db-outage
         cloudEvent: true
-        authSecretRef:
-          name: faber-webhook-secret
-          key: token
-  correlation:
-    enabled: true
-    groupBy: signature
-    window: 30s
-    maxGroupSize: 20
-  policy:
-    dedupeKey: 'has(input.signature) ? "corr/" + input.signature : "correlated-db-outage-triage"'
-    settleWindow: 15s
-    cooldown: 30m
-    maxConcurrent: 1
-    maxRunsPerKey: 2
+        match: 'event.type == "prod.service.db_error"'
+        input: '{"service": event.data.service, "signature": event.data.signature, "namespace": event.data.namespace}'
   limits:
     maxSteps: 12
     maxCostUsd: "0.08"
     timeout: 3m
-  systemPrompt: |
-    Investigate a correlated burst of database connection failures across multiple services:
-    1. Review the correlated incident summary and affected workload list provided in the trigger payload.
-    2. Inspect shared PostgreSQL pods, recent Kubernetes events, and representative failing workload logs using read-only tools.
-    3. Distinguish a single shared database outage from an isolated service misconfiguration and return strict JSON with severity, rootCause, affectedServices, summary, and recommended action.
-  tools:
-    profileRefs:
-      - name: codemode-readonly
-    sandbox:
-      enabled: false
+  prompt: |
+    Triage a correlated multi-service database outage:
+    1. Review the Correlated Incident Context section to inspect all absorbed workloads and error signatures.
+    2. Identify the single shared upstream dependency failure and call submit_result with action notify or noop.
+  requires:
+    k8sReadScopes:
+      - apiGroups:
+          - ""
+        resources:
+          - pods
+          - events
+        verbs:
+          - get
+          - list
+      - apiGroups:
+          - apps
+        resources:
+          - deployments
+          - statefulsets
+        verbs:
+          - get
+          - list
   outputSchema:
     type: object
     additionalProperties: false
     required:
       - severity
       - rootCause
-      - affectedServices
+      - affectedWorkloads
+      - recommendedAction
       - summary
       - action
     properties:
@@ -67,10 +58,12 @@ spec:
           - info
       rootCause:
         type: string
-      affectedServices:
+      affectedWorkloads:
         type: array
         items:
           type: string
+      recommendedAction:
+        type: string
       summary:
         type: string
       action:
@@ -78,7 +71,28 @@ spec:
         enum:
           - notify
           - noop
+  actions:
+    - name: notify-ops
+      kind: notify
+      ceiling: Auto
   routes:
-    - name: escalate-db-outage
+    - name: notify-correlated-incident
       when: 'output.action == "notify"'
-      action: Notify
+      action: notify-ops
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: correlated-db-outage
+  namespace: faber
+spec:
+  suspended: true
+  playbookRef:
+    name: correlated-db-outage
+  trust: Observe
+  overrides:
+    correlation:
+      enabled: true
+      window: 45s
+      groupBy: signature
+      maxGroupSize: 25

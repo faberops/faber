@@ -13,7 +13,7 @@ A single `ActionProfile` can configure any combination of output actions:
 - **Signed Webhooks (`spec.webhook`)**: Dispatch SSRF-guarded HTTP webhooks or CloudEvents signed with HMAC-SHA256 (`X-Faber-Signature-256`).
 - **Scoped Kubernetes Actions (`spec.k8sAction`)**: Opt-in read-write Kubernetes actions such as `rollout-restart` or `scale`, gated by strict RBAC and blast-radius limits.
 
-Set `spec.default: true` on at most one `ActionProfile` per namespace to supply defaults automatically, or reference specific profiles via `MaintenancePolicy.spec.actionProfileRefs` and `spec.routes[].actionProfileRef`. See [`config/samples/default-action-profile.yaml`](../../config/samples/default-action-profile.yaml) for a full example and the [CRD API Reference](../reference/api.md#actionprofile) for every field.
+Set `spec.default: true` on at most one `TrustPolicy` per namespace to supply approval and promotion defaults automatically, or reference specific policies via `Automation.spec.trustPolicyRef`. See [`config/samples/trustpolicy-default.yaml`](../../config/samples/trustpolicy-default.yaml) for a full example and the [CRD API Reference](../reference/api.md#trustpolicy) for every field.
 
 ## The Trust Gradient
 

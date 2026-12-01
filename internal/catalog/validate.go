@@ -29,7 +29,7 @@ import (
 	celconfig "k8s.io/apiserver/pkg/apis/cel"
 	sigsyaml "sigs.k8s.io/yaml"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/trigger"
 )
 
@@ -222,8 +222,8 @@ func loadCRDValidators() (map[string]*compiledCRDValidator, error) {
 				celValidator:    cv,
 			}
 		}
-		if len(validators) < 9 {
-			crdValidatorsErr = fmt.Errorf("catalog: expected at least 9 embedded CRD validators, got %d", len(validators))
+		if len(validators) != 7 {
+			crdValidatorsErr = fmt.Errorf("catalog: expected exactly 7 embedded v1beta1 CRD validators, got %d", len(validators))
 			return
 		}
 		crdValidatorsMap = validators
@@ -341,7 +341,7 @@ func ValidatePackDir(dir string) (*ValidationResult, error) {
 }
 
 // ValidatePackBundle validates an already-loaded PackBundle against the catalog
-// schema, all 9 faberops.dev/v1alpha1 CRD OpenAPI+CEL schemas, RE2 regexes,
+// schema, all 7 faberops.dev/v1beta1 CRD OpenAPI+CEL schemas, RE2 regexes,
 // hardcoded secret/personal domain checks, RW trust-mode invariants, and
 // mandatory negative eval fixture rules.
 func ValidatePackBundle(ctx context.Context, bundle *PackBundle) *ValidationResult {
@@ -653,9 +653,9 @@ func validateTemplateAndCRDs(ctx context.Context, bundle *PackBundle, res *Valid
 			kind = ""
 		}
 
-		if apiVersion != faberv1alpha1.GroupVersion.String() {
+		if apiVersion != faberv1beta1.GroupVersion.String() {
 			res.addError("UNSUPPORTED_API_VERSION", docPath,
-				fmt.Sprintf("catalog templates may only declare %s CRDs, got apiVersion %q", faberv1alpha1.GroupVersion.String(), apiVersion))
+				fmt.Sprintf("catalog templates may only declare %s CRDs, got apiVersion %q", faberv1beta1.GroupVersion.String(), apiVersion))
 			continue
 		}
 		if kind == "" {
@@ -665,7 +665,7 @@ func validateTemplateAndCRDs(ctx context.Context, bundle *PackBundle, res *Valid
 		validator, ok := validators[kind]
 		if !ok {
 			res.addError("UNKNOWN_CRD_KIND", docPath,
-				fmt.Sprintf("unknown %s CRD kind %q", faberv1alpha1.GroupVersion.String(), kind))
+				fmt.Sprintf("unknown %s CRD kind %q", faberv1beta1.GroupVersion.String(), kind))
 			continue
 		}
 
@@ -707,21 +707,39 @@ func validateRWDocTrustMode(obj map[string]any, docPath string, res *ValidationR
 	if !ok {
 		return
 	}
-	if tm, ok := spec["trustMode"].(string); ok {
+	if tm, ok := spec["trust"].(string); ok {
 		if tm == TrustModeAITL || tm == TrustModeAuto {
-			res.addError("RW_UNSAFE_TRUST_MODE", docPath+".spec.trustMode",
-				fmt.Sprintf("tier: rw pack cannot ship template with trustMode %q (must be Observe or HITL)", tm))
+			res.addError("RW_UNSAFE_TRUST_MODE", docPath+".spec.trust",
+				fmt.Sprintf("tier: rw pack cannot ship template with trust %q (must be Observe or HITL)", tm))
 		}
 	}
-	if routes, ok := spec["routes"].([]any); ok {
-		for i, rawRoute := range routes {
-			route, ok := rawRoute.(map[string]any)
+	if dc, ok := spec["defaultCeiling"].(string); ok {
+		if dc == TrustModeAITL || dc == TrustModeAuto {
+			res.addError("RW_UNSAFE_TRUST_MODE", docPath+".spec.defaultCeiling",
+				fmt.Sprintf("tier: rw pack cannot ship template with defaultCeiling %q (must be Observe or HITL)", dc))
+		}
+	}
+	if actions, ok := spec["actions"].([]any); ok {
+		for i, rawAction := range actions {
+			act, ok := rawAction.(map[string]any)
 			if !ok {
 				continue
 			}
-			if tm, ok := route["trustMode"].(string); ok && (tm == TrustModeAITL || tm == TrustModeAuto) {
-				res.addError("RW_UNSAFE_TRUST_MODE", fmt.Sprintf("%s.spec.routes[%d].trustMode", docPath, i),
-					fmt.Sprintf("tier: rw pack cannot ship route with trustMode %q (must be Observe or HITL)", tm))
+			if c, ok := act["ceiling"].(string); ok && (c == TrustModeAITL || c == TrustModeAuto) {
+				res.addError("RW_UNSAFE_TRUST_MODE", fmt.Sprintf("%s.spec.actions[%d].ceiling", docPath, i),
+					fmt.Sprintf("tier: rw pack cannot ship action with ceiling %q (must be Observe or HITL)", c))
+			}
+		}
+	}
+	if overrides, ok := spec["overrides"].([]any); ok {
+		for i, rawOverride := range overrides {
+			ov, ok := rawOverride.(map[string]any)
+			if !ok {
+				continue
+			}
+			if c, ok := ov["ceiling"].(string); ok && (c == TrustModeAITL || c == TrustModeAuto) {
+				res.addError("RW_UNSAFE_TRUST_MODE", fmt.Sprintf("%s.spec.overrides[%d].ceiling", docPath, i),
+					fmt.Sprintf("tier: rw pack cannot ship override with ceiling %q (must be Observe or HITL)", c))
 			}
 		}
 	}

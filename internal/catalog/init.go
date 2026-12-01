@@ -83,12 +83,12 @@ metadata:
   maintainers:
     - %s
 spec:
-  minFaberVersion: "v1.4.0"
+  minFaberVersion: "v2.0.0"
   tier: readonly
   defaultTrustMode: Observe
   parameters:
     - name: namespace
-      description: Namespace where the PolicyTemplate is installed
+      description: Namespace where the Playbook is installed
       default: faber
     - name: targetNamespace
       description: Namespace of the workload Deployment to watch
@@ -111,12 +111,13 @@ spec:
 }
 
 func scaffoldSampleTemplateYAML() string {
-	return `apiVersion: faberops.dev/v1alpha1
-kind: PolicyTemplate
+	return `apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: sample-health-watch
   namespace: {{ .namespace }}
 spec:
+  version: "0.1.0"
   description: Read-only workload health watch checking Deployment readiness before waking the LLM.
   triggers:
     - name: periodic-health-check
@@ -133,7 +134,7 @@ spec:
           matchLabels:
             app: {{ .appLabel }}
         passWhen: 'count > 0 && items.all(d, has(d.status.availableReplicas) && d.status.availableReplicas == d.spec.replicas)'
-  systemPrompt: |
+  prompt: |
     Investigate degraded Deployment replicas in the target namespace using read-only Kubernetes tools.
     Return a concise root cause summary and choose action "notify" if operator intervention is required or "noop" if healthy.
   outputSchema:
@@ -150,10 +151,14 @@ spec:
           - noop
       summary:
         type: string
+  actions:
+    - name: notify-degraded
+      kind: notify
+      ceiling: Observe
   routes:
     - name: notify-degraded
       when: 'output.action == "notify"'
-      action: Notify
+      action: notify-degraded
 `
 }
 
@@ -164,7 +169,7 @@ Starter read-only recipe pack demonstrating ` + "`pack.yaml`" + `, parameterized
 
 ## Parameters
 
-- ` + "`namespace`" + `: namespace where the ` + "`PolicyTemplate`" + ` is installed (default ` + "`faber`" + `)
+- ` + "`namespace`" + `: namespace where the ` + "`Playbook`" + ` is installed (default ` + "`faber`" + `)
 - ` + "`targetNamespace`" + `: namespace containing the target Deployment (default ` + "`default`" + `)
 - ` + "`appLabel`" + `: ` + "`app`" + ` label value selecting the target Deployment (default ` + "`sample-app`" + `)
 `
@@ -174,16 +179,14 @@ func scaffoldSampleEvalYAML() string {
 	return `name: sample-health-watch-healthy-noop
 description: Deterministic preCheck short-circuits healthy Deployments with zero LLM steps and zero cost.
 triggerSource: cron
-policy:
-  apiVersion: faberops.dev/v1alpha1
-  kind: MaintenancePolicy
+playbook:
+  apiVersion: faberops.dev/v1beta1
+  kind: Playbook
   metadata:
     name: sample-health-watch
     namespace: faber
   spec:
-    systemPrompt: Investigate degraded Deployment replicas.
-    model:
-      primary: opencode-go/deepseek-v4.1-flash
+    prompt: Investigate degraded Deployment replicas.
     preChecks:
       - name: deployment-ready
         kubernetes:
@@ -194,6 +197,18 @@ policy:
             matchLabels:
               app: sample-app
           passWhen: 'count > 0 && items.all(d, has(d.status.availableReplicas) && d.status.availableReplicas == d.spec.replicas)'
+automation:
+  apiVersion: faberops.dev/v1beta1
+  kind: Automation
+  metadata:
+    name: sample-health-watch
+    namespace: faber
+  spec:
+    playbookRef:
+      name: sample-health-watch
+    trust: Observe
+    overrides:
+      model: opencode-go/deepseek-v4.1-flash
 mockK8s:
   objects:
     - apiVersion: apps/v1

@@ -33,7 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/engine/sandbox/sandboxtest"
 	"github.com/faberops/faber/internal/observability"
@@ -367,35 +367,66 @@ func newDynamicWithSandboxReady(namespace string) *dynamicfake.FakeDynamicClient
 	return dyn
 }
 
-func boolPtr(v bool) *bool  { return &v }
-func i32Ptr(v int32) *int32 { return &v }
+func boolPtr(v bool) *bool { return &v }
 
-func buildTier1PolicyAndRepo(llmURL, ghURL string) (*faberv1alpha1.GitOpsRepository, *faberv1alpha1.MaintenancePolicy) {
-	repo := &faberv1alpha1.GitOpsRepository{
-		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber", Generation: 1},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "janpuc",
-				Repo:                "home-ops",
-				DefaultBranch:       "main",
-				AppID:               12345,
-				InstallationID:      67890,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-gh-app", Key: "privateKey"},
-				BranchPrefix:        "agent/",
-				APIBaseURL:          ghURL,
+func buildTier1Fixtures(llmURL, ghURL string) (
+	*faberv1beta1.Connector,
+	*faberv1beta1.Repository,
+	*faberv1beta1.Playbook,
+	*faberv1beta1.Automation,
+	*faberv1beta1.TrustPolicy,
+) {
+	llmConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "default-llm", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:         faberv1beta1.ConnectorTypeLLM,
+			URL:          llmURL,
+			Default:      true,
+			Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityRead},
+			SecretRef:    &faberv1beta1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
+			Config: map[string]string{
+				"protocol": "openai",
+				"model":    "opencode-go/deepseek-v4.1-flash",
 			},
-			Context: &faberv1alpha1.RepoContextConfig{
+		},
+	}
+
+	repo := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber", Generation: 1},
+		Spec: faberv1beta1.RepositorySpec{
+			Kind: faberv1beta1.RepositoryKindGitOps,
+			URL:  "https://github.com/janpuc/home-ops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				BaseURL:       ghURL,
+				Owner:         "janpuc",
+				Repo:          "home-ops",
+				DefaultBranch: "main",
+				BranchPrefix:  "agent/",
+				GitHubApp: &faberv1beta1.GitHubAppAuth{
+					AppID:          12345,
+					InstallationID: 67890,
+					SecretRef:      faberv1beta1.SecretKeyRef{Name: "faber-gh-app", Key: "privateKey"},
+				},
+			},
+			Context: &faberv1beta1.RepoContextConfig{
 				Inline: "Repository uses Flux v2 under kubernetes/apps. Never reduce GPU pod memory.",
 			},
-			Validation: &faberv1alpha1.ValidationConfig{
-				SandboxTemplateRef: &faberv1alpha1.ObjectRef{Name: "faber-validator", Namespace: "faber"},
-				Commands:           []string{"test -f " + fixtureSilencesPath},
+			Validator: &faberv1beta1.RepositoryValidator{
+				Mode:               faberv1beta1.ValidatorModeImage,
+				SandboxTemplateRef: &faberv1beta1.ObjectRef{Name: "faber-validator", Namespace: "faber"},
+				Command: []string{
+					"test -f " + fixtureSilencesPath,
+					"grep -q permanent-watchdog " + fixtureSilencesPath,
+				},
 			},
-			Guardrails: faberv1alpha1.RepoGuardrails{
-				MaxChangedFiles: 10,
-				MaxChangedLines: 250,
-				SecretScan:      boolPtr(true),
-				ProtectedPodSelectors: []faberv1alpha1.ProtectedPodSelector{
+			Guardrails: faberv1beta1.RepositoryGuardrails{
+				AllowPaths:        []string{"kubernetes/apps/**"},
+				MaxChangedFiles:   5,
+				MaxChangedLines:   150,
+				SecretScan:        boolPtr(true),
+				RequireValidation: boolPtr(true),
+				ProtectedWorkloads: []faberv1beta1.ProtectedWorkloadSelector{
 					{
 						Name:                  "amd-igpu-workloads",
 						WorkloadNames:         []string{"bge-embedding", "bge-reranker", "llmkube", "plex"},
@@ -407,42 +438,18 @@ func buildTier1PolicyAndRepo(llmURL, ghURL string) (*faberv1alpha1.GitOpsReposit
 		},
 	}
 
-	pol := &faberv1alpha1.MaintenancePolicy{
+	pb := &faberv1beta1.Playbook{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber", Generation: 1},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
-					BaseURL:         llmURL,
-					Protocol:        faberv1alpha1.ModelProtocolOpenAI,
-					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
-				},
-				Primary:         "opencode-go/deepseek-v4.1-flash",
-				MaxOutputTokens: 4096,
-			},
-			Limits: faberv1alpha1.RunLimits{
+		Spec: faberv1beta1.PlaybookSpec{
+			Version: "2.0.0",
+			Prompt:  "Remove expired Alertmanager silences and validate offline.",
+			Limits: &faberv1beta1.RunLimits{
 				MaxSteps:        10,
 				MaxCostUSD:      "0.10",
 				ToolOutputBytes: 8192,
 			},
-			SystemPrompt: "Remove expired Alertmanager silences and validate offline.",
-			Tools: faberv1alpha1.ToolsConfig{
-				Sandbox: &faberv1alpha1.SandboxToolConfig{
-					Enabled: true,
-					TemplateRef: &faberv1alpha1.ObjectRef{
-						Name:      "faber-validator",
-						Namespace: "faber",
-					},
-					ValidationCommands: []string{
-						"grep -q permanent-watchdog " + fixtureSilencesPath,
-					},
-				},
-			},
-			DiffPolicy: &faberv1alpha1.DiffPolicyConfig{
-				AllowPaths:        []string{"kubernetes/apps/**"},
-				MaxChangedFiles:   i32Ptr(5),
-				MaxChangedLines:   i32Ptr(150),
-				RequireValidation: boolPtr(true),
+			Requires: &faberv1beta1.PlaybookRequirements{
+				Validator: &faberv1beta1.PlaybookValidatorRequirement{},
 			},
 			OutputSchema: &apiextensionsv1.JSON{Raw: []byte(`{
 				"type": "object",
@@ -456,16 +463,51 @@ func buildTier1PolicyAndRepo(llmURL, ghURL string) (*faberv1alpha1.GitOpsReposit
 					"suggestedRule": {"type": "string"}
 				}
 			}`)},
-			Routes: []faberv1alpha1.RouteRule{
+			Actions: []faberv1beta1.PlaybookAction{
+				{
+					Name:    "open-pr",
+					Kind:    faberv1beta1.ActionKindOpenPR,
+					Ceiling: faberv1beta1.TrustLevelAuto,
+				},
+			},
+			Routes: []faberv1beta1.PlaybookRoute{
 				{
 					Name:   "open-pr",
 					When:   `output.action == "open_pr"`,
-					Action: faberv1alpha1.RouteActionOpenPR,
+					Action: "open-pr",
 				},
 			},
 		},
+		Status: faberv1beta1.PlaybookStatus{
+			VerificationState: faberv1beta1.PlaybookVerificationVerifiedLocal,
+		},
 	}
-	return repo, pol
+
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber", Generation: 1},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: pb.Name},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: repo.Name}},
+			Trust:          faberv1beta1.TrustLevelAuto,
+			Overrides: &faberv1beta1.AutomationOverrides{
+				MaxOutputTokens: 4096,
+			},
+		},
+		Status: faberv1beta1.AutomationStatus{
+			Trust: []faberv1beta1.ActionTrustStatus{
+				{Action: "open-pr", Earned: faberv1beta1.TrustLevelAuto},
+			},
+		},
+	}
+
+	tp := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "default-trust", Namespace: "faber"},
+		Spec: faberv1beta1.TrustPolicySpec{
+			DefaultCeiling: faberv1beta1.TrustLevelAuto,
+		},
+	}
+
+	return llmConn, repo, pb, auto, tp
 }
 
 func makeScriptedLLMServer(t *testing.T, turns []string) *httptest.Server {
@@ -593,25 +635,25 @@ func TestTier1OpsHygieneEndToEndAndIdempotentPRUpdate(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add faber v1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add faber v1beta1: %v", err)
 	}
 
-	repo, pol := buildTier1PolicyAndRepo(llmSrv.URL, ghSrv.URL)
-	run1 := &faberv1alpha1.RemediationRun{
+	llmConn, repo, pb, auto, tp := buildTier1Fixtures(llmSrv.URL, ghSrv.URL)
+	run1 := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene-run-1", Namespace: "faber"},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
 			TriggerSource: "cron",
 			DedupeKey:     "observability/silences",
 			Input:         &apiextensionsv1.JSON{Raw: []byte(`{"path":"` + fixtureSilencesPath + `"}`)},
 		},
 	}
-	run2 := &faberv1alpha1.RemediationRun{
+	run2 := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene-run-2", Namespace: "faber"},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
-			TriggerSource: "cron",
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
+			TriggerSource: "manual",
 			DedupeKey:     "observability/silences",
 			Input:         &apiextensionsv1.JSON{Raw: []byte(`{"path":"` + fixtureSilencesPath + `"}`)},
 		},
@@ -619,7 +661,7 @@ func TestTier1OpsHygieneEndToEndAndIdempotentPRUpdate(t *testing.T) {
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.GitOpsRepository{}, &faberv1alpha1.MaintenancePolicy{}, &faberv1alpha1.RemediationRun{}).
+		WithStatusSubresource(&faberv1beta1.Repository{}, &faberv1beta1.Playbook{}, &faberv1beta1.Automation{}, &faberv1beta1.AutomationRun{}).
 		WithObjects(
 			&corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: "faber-gh-app", Namespace: "faber"},
@@ -629,7 +671,7 @@ func TestTier1OpsHygieneEndToEndAndIdempotentPRUpdate(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "faber-litellm", Namespace: "faber"},
 				Data:       map[string][]byte{"apiKey": []byte("litellm-virtual-key")},
 			},
-			repo, pol, run1, run2,
+			llmConn, repo, pb, auto, tp, run1, run2,
 		).
 		Build()
 
@@ -639,15 +681,18 @@ func TestTier1OpsHygieneEndToEndAndIdempotentPRUpdate(t *testing.T) {
 		t.Fatalf("NewCELEvaluator: %v", err)
 	}
 
-	rec := &controller.RemediationRunReconciler{
-		Client:                  k8sClient,
-		Scheme:                  scheme,
-		DynamicClient:           dynClient,
-		Store:                   st,
-		Metrics:                 metrics,
-		CEL:                     celEval,
-		DiffEvaluator:           policy.NewEvaluator(metrics),
-		SandboxEndpointResolver: resolver,
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	rec := &controller.AutomationRunReconciler{
+		Client:                      k8sClient,
+		Scheme:                      scheme,
+		DynamicClient:               dynClient,
+		Store:                       st,
+		Metrics:                     metrics,
+		CEL:                         celEval,
+		DiffEvaluator:               policy.NewEvaluator(metrics),
+		SandboxEndpointResolver:     resolver,
+		AllowPrivateToolsForTesting: true,
+		Now:                         func() time.Time { return now },
 		Assembler: &gitopscontext.Assembler{
 			K8sReader: k8sClient,
 			Store:     st,
@@ -659,12 +704,12 @@ func TestTier1OpsHygieneEndToEndAndIdempotentPRUpdate(t *testing.T) {
 		t.Fatalf("reconcile run 1: %v", err)
 	}
 
-	var got1 faberv1alpha1.RemediationRun
+	var got1 faberv1beta1.AutomationRun
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "ops-hygiene-run-1"}, &got1); err != nil {
 		t.Fatalf("get run 1: %v", err)
 	}
-	if got1.Status.Phase != faberv1alpha1.RunPhaseSucceeded || got1.Status.Tier != 1 {
-		t.Fatalf("run 1 phase=%q tier=%d err=%q", got1.Status.Phase, got1.Status.Tier, got1.Status.Error)
+	if got1.Status.Phase != faberv1beta1.RunPhaseSucceeded {
+		t.Fatalf("run 1 phase=%q err=%q", got1.Status.Phase, got1.Status.Error)
 	}
 	if got1.Status.PR == nil || got1.Status.PR.Number != 1 || !got1.Status.PR.Verified || got1.Status.PR.Branch != "agent/ops-hygiene/observability-silences" {
 		t.Fatalf("unexpected run 1 PR status: %+v", got1.Status.PR)
@@ -696,21 +741,22 @@ func TestTier1OpsHygieneEndToEndAndIdempotentPRUpdate(t *testing.T) {
 	for _, s := range steps {
 		kinds[s.Kind] = true
 	}
-	for _, want := range []store.StepKind{store.StepKindSandboxExec, store.StepKindDiffGate, store.StepKindPRSync} {
+	for _, want := range []store.StepKind{store.StepKindSandboxExec, store.StepKindDiffGate, store.StepKindAction} {
 		if !kinds[want] {
 			t.Fatalf("missing expected step kind %q in steps", want)
 		}
 	}
 
-	// Execute run 2 on the exact same dedupeKey: updates PR #1 in place with zero duplicate PRs.
+	// Advance past cooldown and execute run 2 on the exact same dedupeKey: updates PR #1 in place with zero duplicate PRs.
+	now = now.Add(2 * time.Hour)
 	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: "ops-hygiene-run-2"}}); err != nil {
 		t.Fatalf("reconcile run 2: %v", err)
 	}
-	var got2 faberv1alpha1.RemediationRun
+	var got2 faberv1beta1.AutomationRun
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "ops-hygiene-run-2"}, &got2); err != nil {
 		t.Fatalf("get run 2: %v", err)
 	}
-	if got2.Status.Phase != faberv1alpha1.RunPhaseSucceeded || got2.Status.PR == nil || got2.Status.PR.Number != 1 || got2.Status.PR.Branch != got1.Status.PR.Branch {
+	if got2.Status.Phase != faberv1beta1.RunPhaseSucceeded || got2.Status.PR == nil || got2.Status.PR.Number != 1 || got2.Status.PR.Branch != got1.Status.PR.Branch {
 		t.Fatalf("run 2 should update exact same branch and PR #1, got phase=%q pr=%+v err=%q", got2.Status.Phase, got2.Status.PR, got2.Status.Error)
 	}
 
@@ -806,15 +852,15 @@ func TestTier1NegativeSecurityGatesBlockBeforeGitHubMutation(t *testing.T) {
 			if err := corev1.AddToScheme(scheme); err != nil {
 				t.Fatalf("add corev1: %v", err)
 			}
-			if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-				t.Fatalf("add faber v1alpha1: %v", err)
+			if err := faberv1beta1.AddToScheme(scheme); err != nil {
+				t.Fatalf("add faber v1beta1: %v", err)
 			}
 
-			repo, pol := buildTier1PolicyAndRepo(llmSrv.URL, ghSrv.URL)
-			run := &faberv1alpha1.RemediationRun{
+			llmConn, repo, pb, auto, tp := buildTier1Fixtures(llmSrv.URL, ghSrv.URL)
+			run := &faberv1beta1.AutomationRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "neg-run", Namespace: "faber"},
-				Spec: faberv1alpha1.RemediationRunSpec{
-					PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+				Spec: faberv1beta1.AutomationRunSpec{
+					AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
 					TriggerSource: "manual",
 					DedupeKey:     "neg-test",
 				},
@@ -822,7 +868,7 @@ func TestTier1NegativeSecurityGatesBlockBeforeGitHubMutation(t *testing.T) {
 
 			k8sClient := fake.NewClientBuilder().
 				WithScheme(scheme).
-				WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+				WithStatusSubresource(&faberv1beta1.AutomationRun{}, &faberv1beta1.Automation{}).
 				WithObjects(
 					&corev1.Secret{
 						ObjectMeta: metav1.ObjectMeta{Name: "faber-gh-app", Namespace: "faber"},
@@ -832,19 +878,20 @@ func TestTier1NegativeSecurityGatesBlockBeforeGitHubMutation(t *testing.T) {
 						ObjectMeta: metav1.ObjectMeta{Name: "faber-litellm", Namespace: "faber"},
 						Data:       map[string][]byte{"apiKey": []byte("litellm-virtual-key")},
 					},
-					repo, pol, run,
+					llmConn, repo, pb, auto, tp, run,
 				).
 				Build()
 
 			dynClient := newDynamicWithSandboxReady("faber")
-			rec := &controller.RemediationRunReconciler{
-				Client:                  k8sClient,
-				Scheme:                  scheme,
-				DynamicClient:           dynClient,
-				Store:                   st,
-				Metrics:                 metrics,
-				DiffEvaluator:           policy.NewEvaluator(metrics),
-				SandboxEndpointResolver: mockSB.EndpointResolver(),
+			rec := &controller.AutomationRunReconciler{
+				Client:                      k8sClient,
+				Scheme:                      scheme,
+				DynamicClient:               dynClient,
+				Store:                       st,
+				Metrics:                     metrics,
+				DiffEvaluator:               policy.NewEvaluator(metrics),
+				SandboxEndpointResolver:     mockSB.EndpointResolver(),
+				AllowPrivateToolsForTesting: true,
 				Assembler: &gitopscontext.Assembler{
 					K8sReader: k8sClient,
 					Store:     st,
@@ -855,11 +902,11 @@ func TestTier1NegativeSecurityGatesBlockBeforeGitHubMutation(t *testing.T) {
 				t.Fatalf("reconcile negative run: %v", err)
 			}
 
-			var got faberv1alpha1.RemediationRun
+			var got faberv1beta1.AutomationRun
 			if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "neg-run"}, &got); err != nil {
 				t.Fatalf("get run: %v", err)
 			}
-			if got.Status.Phase != faberv1alpha1.RunPhaseFailed {
+			if got.Status.Phase != faberv1beta1.RunPhaseFailed {
 				t.Fatalf("expected Failed phase on policy denial, got %q", got.Status.Phase)
 			}
 			if got.Status.PR != nil {

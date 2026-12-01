@@ -15,7 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/fleet"
 	"github.com/faberops/faber/internal/store"
@@ -24,8 +24,8 @@ import (
 func newACLTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	sch := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(sch); err != nil {
-		t.Fatalf("add faberv1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(sch); err != nil {
+		t.Fatalf("add faberv1beta1: %v", err)
 	}
 	return sch
 }
@@ -45,7 +45,7 @@ func TestTrustedProxyWhoAmIAndVerifiedIdentityEnforcement(t *testing.T) {
 	ctx := context.Background()
 	if err := st.CreateRun(ctx, &store.Run{
 		ID: "run-tp-1", Namespace: "faber", Name: "run-tp-1", PolicyName: "open-pol",
-		Phase: string(faberv1alpha1.RunPhaseWaitingApproval), StartedAt: now, UpdatedAt: now,
+		Phase: string(faberv1beta1.RunPhaseWaitingApproval), StartedAt: now, UpdatedAt: now,
 	}); err != nil {
 		t.Fatalf("create run: %v", err)
 	}
@@ -120,40 +120,49 @@ func TestOwnerACLAndMultiApprovalQuorum(t *testing.T) {
 	sch := newACLTestScheme(t)
 	now := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)
 
-	pol := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "payments-fix", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			SystemPrompt: "Fix payments deployment",
-			Owners: &faberv1alpha1.OwnerACLConfig{
-				Users:                   []string{"alice@example.com"},
-				Groups:                  []string{"payments-team"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "payments-pb"},
+			Trust:       faberv1beta1.TrustLevelHITL,
+		},
+	}
+	tp := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "payments-trust", Namespace: "faber"},
+		Spec: faberv1beta1.TrustPolicySpec{
+			Selector: &faberv1beta1.TrustPolicySelector{
+				MatchAutomations: []string{"payments-fix"},
+			},
+			Approvers: &faberv1beta1.TrustPolicyApprovers{
+				AllowedActors:           []string{"alice@example.com"},
+				AllowedGroups:           []string{"payments-team"},
 				RequireDistinctApprover: true,
-				MinApprovals:            2,
+				MinVotes:                2,
 			},
 		},
 	}
-	runCR := &faberv1alpha1.RemediationRun{
+	runCR := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "payments-run-1",
 			Namespace: "faber",
 			Annotations: map[string]string{
-				faberv1alpha1.AnnotationRunID: "run-multi-1",
+				faberv1beta1.AnnotationRunID: "run-multi-1",
 			},
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "payments-fix"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "payments-fix"},
 			TriggerSource: "gui",
 			Actor:         "alice@example.com",
 		},
-		Status: faberv1alpha1.RemediationRunStatus{
-			Phase: faberv1alpha1.RunPhaseWaitingApproval,
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseWaitingApproval,
 		},
 	}
 
 	k8sClient := ctrlfake.NewClientBuilder().
 		WithScheme(sch).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(pol, runCR).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(auto, tp, runCR).
 		Build()
 
 	st, err := store.Open(context.Background(), store.Config{Driver: store.DriverSQLite, SQLitePath: ":memory:"})
@@ -169,7 +178,7 @@ func TestOwnerACLAndMultiApprovalQuorum(t *testing.T) {
 	ctx := context.Background()
 	if err := st.CreateRun(ctx, &store.Run{
 		ID: "run-multi-1", Namespace: "faber", Name: "payments-run-1", PolicyName: "payments-fix",
-		Phase: string(faberv1alpha1.RunPhaseWaitingApproval), StartedAt: now, UpdatedAt: now,
+		Phase: string(faberv1beta1.RunPhaseWaitingApproval), StartedAt: now, UpdatedAt: now,
 	}); err != nil {
 		t.Fatalf("create run: %v", err)
 	}
@@ -263,7 +272,7 @@ func TestOwnerACLAndMultiApprovalQuorum(t *testing.T) {
 	}
 
 	// CR status.approval was synced with 1/2 approvals.
-	var syncedCR faberv1alpha1.RemediationRun
+	var syncedCR faberv1beta1.AutomationRun
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "payments-run-1"}, &syncedCR); err != nil {
 		t.Fatalf("get synced CR: %v", err)
 	}
@@ -294,8 +303,8 @@ func TestOwnerACLAndMultiApprovalQuorum(t *testing.T) {
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "payments-run-1"}, &syncedCR); err != nil {
 		t.Fatalf("get synced CR after quorum: %v", err)
 	}
-	if syncedCR.Annotations[faberv1alpha1.AnnotationApprovalDecision] != "approved" ||
-		syncedCR.Annotations[faberv1alpha1.AnnotationApprovalActor] != "carol@example.com" {
+	if syncedCR.Annotations[faberv1beta1.AnnotationApprovalDecision] != "approved" ||
+		syncedCR.Annotations[faberv1beta1.AnnotationApprovalActor] != "carol@example.com" {
 		t.Fatalf("expected CR approval annotations patched, got %+v", syncedCR.Annotations)
 	}
 }
@@ -305,17 +314,17 @@ func TestClustersEndpointAndFleetHubAPI(t *testing.T) {
 	now := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 	checkedAt := metav1.NewTime(now)
 
-	tc := &faberv1alpha1.TargetCluster{
+	tc := &faberv1beta1.TargetCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "prod-eu", Namespace: "faber"},
-		Spec: faberv1alpha1.TargetClusterSpec{
-			Endpoint: &faberv1alpha1.TargetClusterEndpoint{
-				Server:               "https://prod-eu.internal:6443",
-				BearerTokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "super-secret-name", Key: "token"},
+		Spec: faberv1beta1.TargetClusterSpec{
+			APIServer: &faberv1beta1.TargetClusterAPIServer{
+				URL:                  "https://prod-eu.internal:6443",
+				BearerTokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "super-secret-name", Key: "token"},
 			},
 			AllowedNamespaces: []string{"apps"},
 			Labels:            map[string]string{"env": "prod"},
 		},
-		Status: faberv1alpha1.TargetClusterStatus{
+		Status: faberv1beta1.TargetClusterStatus{
 			Ready:             true,
 			KubernetesVersion: "v1.34.12",
 			LastCheckedAt:     &checkedAt,
@@ -447,7 +456,7 @@ func TestClustersEndpointAndFleetHubAPI(t *testing.T) {
 
 	// POST /api/v1/fleet/clusters/{clusterId}/runs/{runId}/approve blocks uiReadOnly on X-Faber-Origin: ui.
 	reqUIBlocked := httptest.NewRequest(http.MethodPost, "/api/v1/fleet/clusters/spoke-eu/runs/remote-run-1/approve", bytes.NewBufferString(`{"reason":"ok"}`))
-	reqUIBlocked.Header.Set(HeaderFaberOrigin, string(faberv1alpha1.TriggerOriginUI))
+	reqUIBlocked.Header.Set(HeaderFaberOrigin, string(faberv1beta1.TriggerOriginUI))
 	reqUIBlocked.Header.Set("X-Remote-User", "alice@example.com")
 	rrUIBlocked := httptest.NewRecorder()
 	hubSrv.Handler().ServeHTTP(rrUIBlocked, reqUIBlocked)
@@ -457,7 +466,7 @@ func TestClustersEndpointAndFleetHubAPI(t *testing.T) {
 
 	// CLI/API fleet approve queues command with 202 Accepted and verified actor.
 	reqQueue := httptest.NewRequest(http.MethodPost, "/api/v1/fleet/clusters/spoke-eu/runs/remote-run-1/approve", bytes.NewBufferString(`{"actor":"spoof","reason":"approved by sre"}`))
-	reqQueue.Header.Set(HeaderFaberOrigin, string(faberv1alpha1.TriggerOriginCLI))
+	reqQueue.Header.Set(HeaderFaberOrigin, string(faberv1beta1.TriggerOriginCLI))
 	reqQueue.Header.Set("X-Remote-User", "alice@example.com")
 	reqQueue.Header.Set("X-Remote-Groups", "sre")
 	rrQueue := httptest.NewRecorder()

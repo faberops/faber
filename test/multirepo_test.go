@@ -31,7 +31,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox/sandboxtest"
 	"github.com/faberops/faber/internal/observability"
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
@@ -635,28 +635,55 @@ spec:
 		},
 	})
 
-	repoAlpha := &faberv1alpha1.GitOpsRepository{
-		ObjectMeta: metav1.ObjectMeta{Name: "repo-alpha", Namespace: "faber", Generation: 1},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "org-alpha",
-				Repo:                "cluster-alpha",
-				DefaultBranch:       "main",
-				AppID:               11111,
-				InstallationID:      22222,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "gh-secret-alpha", Key: "privateKey"},
-				BranchPrefix:        "alpha-bot/",
-				APIBaseURL:          ghSrv.URL,
+	llmConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "default-llm", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:         faberv1beta1.ConnectorTypeLLM,
+			URL:          llmSrv.URL,
+			Default:      true,
+			Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityRead},
+			SecretRef:    &faberv1beta1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
+			Config: map[string]string{
+				"protocol": "openai",
+				"model":    "opencode-go/deepseek-v4.1-flash",
 			},
-			Context: &faberv1alpha1.RepoContextConfig{
+		},
+	}
+
+	repoAlpha := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "repo-alpha", Namespace: "faber", Generation: 1},
+		Spec: faberv1beta1.RepositorySpec{
+			Kind: faberv1beta1.RepositoryKindGitOps,
+			URL:  "https://github.com/org-alpha/cluster-alpha",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				BaseURL:       ghSrv.URL,
+				Owner:         "org-alpha",
+				Repo:          "cluster-alpha",
+				DefaultBranch: "main",
+				BranchPrefix:  "alpha-bot/",
+				GitHubApp: &faberv1beta1.GitHubAppAuth{
+					AppID:          11111,
+					InstallationID: 22222,
+					SecretRef:      faberv1beta1.SecretKeyRef{Name: "gh-secret-alpha", Key: "privateKey"},
+				},
+			},
+			Context: &faberv1beta1.RepoContextConfig{
 				Inline: alphaStandardMarker,
 			},
-			Guardrails: faberv1alpha1.RepoGuardrails{
-				DenyPaths:       []string{"secrets-alpha/**"},
-				MaxChangedFiles: 10,
-				MaxChangedLines: 200,
-				SecretScan:      boolPtr(true),
-				ProtectedPodSelectors: []faberv1alpha1.ProtectedPodSelector{
+			Validator: &faberv1beta1.RepositoryValidator{
+				Mode:               faberv1beta1.ValidatorModeImage,
+				SandboxTemplateRef: &faberv1beta1.ObjectRef{Name: "faber-validator", Namespace: "faber"},
+				Command:            []string{"test -f README.md"},
+			},
+			Guardrails: faberv1beta1.RepositoryGuardrails{
+				AllowPaths:        []string{"apps/alpha/**"},
+				DenyPaths:         []string{"secrets-alpha/**"},
+				MaxChangedFiles:   5,
+				MaxChangedLines:   100,
+				SecretScan:        boolPtr(true),
+				RequireValidation: boolPtr(true),
+				ProtectedWorkloads: []faberv1beta1.ProtectedWorkloadSelector{
 					{
 						Name:                  "alpha-gpu-guard",
 						WorkloadNames:         []string{"alpha-gpu"},
@@ -668,28 +695,40 @@ spec:
 		},
 	}
 
-	repoBeta := &faberv1alpha1.GitOpsRepository{
+	repoBeta := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "repo-beta", Namespace: "faber", Generation: 1},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "org-beta",
-				Repo:                "cluster-beta",
-				DefaultBranch:       "trunk",
-				AppID:               33333,
-				InstallationID:      44444,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "gh-secret-beta", Key: "privateKey"},
-				BranchPrefix:        "beta-bot/",
-				APIBaseURL:          ghSrv.URL,
+		Spec: faberv1beta1.RepositorySpec{
+			Kind: faberv1beta1.RepositoryKindGitOps,
+			URL:  "https://github.com/org-beta/cluster-beta",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				BaseURL:       ghSrv.URL,
+				Owner:         "org-beta",
+				Repo:          "cluster-beta",
+				DefaultBranch: "trunk",
+				BranchPrefix:  "beta-bot/",
+				GitHubApp: &faberv1beta1.GitHubAppAuth{
+					AppID:          33333,
+					InstallationID: 44444,
+					SecretRef:      faberv1beta1.SecretKeyRef{Name: "gh-secret-beta", Key: "privateKey"},
+				},
 			},
-			Context: &faberv1alpha1.RepoContextConfig{
+			Context: &faberv1beta1.RepoContextConfig{
 				Inline: betaStandardMarker,
 			},
-			Guardrails: faberv1alpha1.RepoGuardrails{
-				DenyPaths:       []string{"secrets-beta/**"},
-				MaxChangedFiles: 10,
-				MaxChangedLines: 200,
-				SecretScan:      boolPtr(true),
-				ProtectedPodSelectors: []faberv1alpha1.ProtectedPodSelector{
+			Validator: &faberv1beta1.RepositoryValidator{
+				Mode:               faberv1beta1.ValidatorModeImage,
+				SandboxTemplateRef: &faberv1beta1.ObjectRef{Name: "faber-validator", Namespace: "faber"},
+				Command:            []string{"test -f README.md"},
+			},
+			Guardrails: faberv1beta1.RepositoryGuardrails{
+				AllowPaths:        []string{"fleets/beta/**"},
+				DenyPaths:         []string{"secrets-beta/**"},
+				MaxChangedFiles:   5,
+				MaxChangedLines:   100,
+				SecretScan:        boolPtr(true),
+				RequireValidation: boolPtr(true),
+				ProtectedWorkloads: []faberv1beta1.ProtectedWorkloadSelector{
 					{
 						Name:                  "beta-ml-guard",
 						WorkloadNames:         []string{"beta-ml"},
@@ -714,73 +753,88 @@ spec:
 		}
 	}`)}
 
-	makePolicy := func(name, repoName, allowPath string) *faberv1alpha1.MaintenancePolicy {
-		return &faberv1alpha1.MaintenancePolicy{
+	makePair := func(name, repoName string) (*faberv1beta1.Playbook, *faberv1beta1.Automation) {
+		pb := &faberv1beta1.Playbook{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "faber", Generation: 1},
-			Spec: faberv1alpha1.MaintenancePolicySpec{
-				RepositoryRef: faberv1alpha1.LocalObjectRef{Name: repoName},
-				Model: faberv1alpha1.ModelConfig{
-					EndpointRef: &faberv1alpha1.ModelEndpointConfig{
-						BaseURL:         llmSrv.URL,
-						Protocol:        faberv1alpha1.ModelProtocolOpenAI,
-						APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-litellm", Key: "apiKey"},
-					},
-					Primary:         "opencode-go/deepseek-v4.1-flash",
-					MaxOutputTokens: 2048,
-				},
-				Limits: faberv1alpha1.RunLimits{
+			Spec: faberv1beta1.PlaybookSpec{
+				Version: "2.0.0",
+				Prompt:  "Apply scoped maintenance updates for " + name,
+				Limits: &faberv1beta1.RunLimits{
 					MaxSteps:        8,
 					MaxCostUSD:      "0.10",
 					ToolOutputBytes: 8192,
 				},
-				SystemPrompt: "Apply scoped maintenance updates for " + name,
-				Tools: faberv1alpha1.ToolsConfig{
-					Sandbox: &faberv1alpha1.SandboxToolConfig{
-						Enabled: true,
-						TemplateRef: &faberv1alpha1.ObjectRef{
-							Name:      "faber-validator",
-							Namespace: "faber",
-						},
-						ValidationCommands: []string{"test -f README.md"},
-					},
-				},
-				DiffPolicy: &faberv1alpha1.DiffPolicyConfig{
-					AllowPaths:        []string{allowPath},
-					MaxChangedFiles:   i32Ptr(5),
-					MaxChangedLines:   i32Ptr(100),
-					RequireValidation: boolPtr(true),
+				Requires: &faberv1beta1.PlaybookRequirements{
+					Validator: &faberv1beta1.PlaybookValidatorRequirement{},
 				},
 				OutputSchema: outputSchema,
-				Routes: []faberv1alpha1.RouteRule{
+				Actions: []faberv1beta1.PlaybookAction{
+					{
+						Name:    "open-pr",
+						Kind:    faberv1beta1.ActionKindOpenPR,
+						Ceiling: faberv1beta1.TrustLevelAuto,
+					},
+				},
+				Routes: []faberv1beta1.PlaybookRoute{
 					{
 						Name:   "open-pr",
 						When:   `output.action == "open_pr"`,
-						Action: faberv1alpha1.RouteActionOpenPR,
+						Action: "open-pr",
 					},
 				},
 			},
+			Status: faberv1beta1.PlaybookStatus{
+				VerificationState: faberv1beta1.PlaybookVerificationVerifiedLocal,
+			},
 		}
+		auto := &faberv1beta1.Automation{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "faber", Generation: 1},
+			Spec: faberv1beta1.AutomationSpec{
+				PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: name},
+				RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: repoName}},
+				Trust:          faberv1beta1.TrustLevelAuto,
+				Overrides: &faberv1beta1.AutomationOverrides{
+					MaxOutputTokens: 2048,
+				},
+			},
+			Status: faberv1beta1.AutomationStatus{
+				Trust: []faberv1beta1.ActionTrustStatus{
+					{Action: "open-pr", Earned: faberv1beta1.TrustLevelAuto},
+				},
+			},
+		}
+		return pb, auto
 	}
 
-	policyAlpha := makePolicy("policy-alpha", "repo-alpha", "apps/alpha/**")
-	policyBeta := makePolicy("policy-beta", "repo-beta", "fleets/beta/**")
+	pbAlpha, autoAlpha := makePair("policy-alpha", "repo-alpha")
+	pbBeta, autoBeta := makePair("policy-beta", "repo-beta")
+	tp := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "default-trust", Namespace: "faber"},
+		Spec: faberv1beta1.TrustPolicySpec{
+			DefaultCeiling: faberv1beta1.TrustLevelAuto,
+		},
+	}
 
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1 scheme: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add faberv1alpha1 scheme: %v", err)
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add faberv1beta1 scheme: %v", err)
 	}
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.GitOpsRepository{}, &faberv1alpha1.MaintenancePolicy{}, &faberv1alpha1.RemediationRun{}).
+		WithStatusSubresource(&faberv1beta1.Repository{}, &faberv1beta1.Playbook{}, &faberv1beta1.Automation{}, &faberv1beta1.AutomationRun{}).
 		WithObjects(
+			llmConn,
+			tp,
 			repoAlpha,
 			repoBeta,
-			policyAlpha,
-			policyBeta,
+			pbAlpha,
+			autoAlpha,
+			pbBeta,
+			autoBeta,
 			&corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: "faber-litellm", Namespace: "faber"},
 				Data:       map[string][]byte{"apiKey": []byte("test-litellm-key")},
@@ -803,14 +857,15 @@ spec:
 
 	// Each run gets a fresh mock sandbox directory so repo-alpha and repo-beta files never collide.
 	metrics := observability.NewMetrics()
-	reconciler := &controller.RemediationRunReconciler{
-		Client:        k8sClient,
-		Scheme:        scheme,
-		DynamicClient: newDynamicWithSandboxReady("faber"),
-		Store:         st,
-		Metrics:       metrics,
-		CEL:           celEval,
-		DiffEvaluator: policy.NewEvaluator(metrics),
+	reconciler := &controller.AutomationRunReconciler{
+		Client:                      k8sClient,
+		Scheme:                      scheme,
+		DynamicClient:               newDynamicWithSandboxReady("faber"),
+		Store:                       st,
+		Metrics:                     metrics,
+		CEL:                         celEval,
+		DiffEvaluator:               policy.NewEvaluator(metrics),
+		AllowPrivateToolsForTesting: true,
 		Assembler: &gitopscontext.Assembler{
 			K8sReader: k8sClient,
 			Store:     st,
@@ -826,12 +881,12 @@ spec:
 		},
 	}
 
-	runScenario := func(name, polName, dedupeKey, scenarioID string) *faberv1alpha1.RemediationRun {
+	runScenario := func(name, polName, dedupeKey, scenarioID string) *faberv1beta1.AutomationRun {
 		t.Helper()
-		cr := &faberv1alpha1.RemediationRun{
+		cr := &faberv1beta1.AutomationRun{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "faber"},
-			Spec: faberv1alpha1.RemediationRunSpec{
-				PolicyRef:     faberv1alpha1.LocalObjectRef{Name: polName},
+			Spec: faberv1beta1.AutomationRunSpec{
+				AutomationRef: faberv1beta1.LocalObjectRef{Name: polName},
 				TriggerSource: "manual",
 				DedupeKey:     dedupeKey,
 				Input:         &apiextensionsv1.JSON{Raw: []byte(fmt.Sprintf(`{"scenario":%q}`, scenarioID))},
@@ -845,7 +900,7 @@ spec:
 		}); err != nil {
 			t.Fatalf("reconcile %s: %v", name, err)
 		}
-		var out faberv1alpha1.RemediationRun
+		var out faberv1beta1.AutomationRun
 		if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "faber"}, &out); err != nil {
 			t.Fatalf("get run %s: %v", name, err)
 		}
@@ -856,7 +911,7 @@ spec:
 
 	// 1. Happy-path isolated PRs on both repos using the same dedupeKey.
 	alphaGood := runScenario("run-alpha-good", "policy-alpha", sharedDedupeKey, "SCENARIO_ALPHA_GOOD")
-	if alphaGood.Status.Phase != faberv1alpha1.RunPhaseSucceeded {
+	if alphaGood.Status.Phase != faberv1beta1.RunPhaseSucceeded {
 		t.Fatalf("alphaGood phase = %s, want Succeeded (err=%s)", alphaGood.Status.Phase, alphaGood.Status.Error)
 	}
 	if alphaGood.Status.PR == nil || !strings.HasPrefix(alphaGood.Status.PR.URL, "https://github.com/org-alpha/cluster-alpha/pull/") {
@@ -867,7 +922,7 @@ spec:
 	}
 
 	betaGood := runScenario("run-beta-good", "policy-beta", sharedDedupeKey, "SCENARIO_BETA_GOOD")
-	if betaGood.Status.Phase != faberv1alpha1.RunPhaseSucceeded {
+	if betaGood.Status.Phase != faberv1beta1.RunPhaseSucceeded {
 		t.Fatalf("betaGood phase = %s, want Succeeded (err=%s)", betaGood.Status.Phase, betaGood.Status.Error)
 	}
 	if betaGood.Status.PR == nil || !strings.HasPrefix(betaGood.Status.PR.URL, "https://github.com/org-beta/cluster-beta/pull/") {
@@ -900,30 +955,30 @@ spec:
 		t.Fatalf("policy-beta system prompt leaked repo-alpha standards:\n%s", betaCalls[0].SystemPrompt)
 	}
 
-	// 3. Assert diff policy guardrails (allowPaths, denyPaths, protectedPods) apply strictly per repository.
+	// 3. Assert diff policy guardrails (allowPaths, denyPaths, protectedWorkloads) apply strictly per repository.
 	alphaGPUDeny := runScenario("run-alpha-gpu-deny", "policy-alpha", "alpha-gpu", "SCENARIO_ALPHA_GPU_DENY")
-	if alphaGPUDeny.Status.Phase != faberv1alpha1.RunPhaseFailed || alphaGPUDeny.Status.PR != nil {
+	if alphaGPUDeny.Status.Phase != faberv1beta1.RunPhaseFailed || alphaGPUDeny.Status.PR != nil {
 		t.Fatalf("expected alpha-gpu memory reduction to fail diff gate with no PR, got phase=%s pr=%+v", alphaGPUDeny.Status.Phase, alphaGPUDeny.Status.PR)
 	}
 
 	alphaPathDeny := runScenario("run-alpha-path-deny", "policy-alpha", "alpha-cross", "SCENARIO_ALPHA_PATH_DENY")
-	if alphaPathDeny.Status.Phase != faberv1alpha1.RunPhaseFailed || alphaPathDeny.Status.PR != nil {
+	if alphaPathDeny.Status.Phase != faberv1beta1.RunPhaseFailed || alphaPathDeny.Status.PR != nil {
 		t.Fatalf("expected policy-alpha edit to fleets/beta/** to fail allowPaths with no PR, got phase=%s pr=%+v", alphaPathDeny.Status.Phase, alphaPathDeny.Status.PR)
 	}
 
 	betaSecretDeny := runScenario("run-beta-secret-deny", "policy-beta", "beta-secret", "SCENARIO_BETA_SECRET_DENY")
-	if betaSecretDeny.Status.Phase != faberv1alpha1.RunPhaseFailed || betaSecretDeny.Status.PR != nil {
+	if betaSecretDeny.Status.Phase != faberv1beta1.RunPhaseFailed || betaSecretDeny.Status.PR != nil {
 		t.Fatalf("expected repo-beta edit to secrets-beta/** to fail denyPaths with no PR, got phase=%s pr=%+v", betaSecretDeny.Status.Phase, betaSecretDeny.Status.PR)
 	}
 
 	betaMLDeny := runScenario("run-beta-ml-deny", "policy-beta", "beta-ml", "SCENARIO_BETA_ML_DENY")
-	if betaMLDeny.Status.Phase != faberv1alpha1.RunPhaseFailed || betaMLDeny.Status.PR != nil {
-		t.Fatalf("expected repo-beta edit reducing beta-ml memory to fail protectedPods with no PR, got phase=%s pr=%+v", betaMLDeny.Status.Phase, betaMLDeny.Status.PR)
+	if betaMLDeny.Status.Phase != faberv1beta1.RunPhaseFailed || betaMLDeny.Status.PR != nil {
+		t.Fatalf("expected repo-beta edit reducing beta-ml memory to fail protectedWorkloads with no PR, got phase=%s pr=%+v", betaMLDeny.Status.Phase, betaMLDeny.Status.PR)
 	}
 
 	// Repo-beta editing a path named "alpha-gpu" under fleets/beta/ must SUCCEED because alpha-gpu is only protected on repo-alpha.
 	betaAlphaGPUAllowed := runScenario("run-beta-alpha-gpu-ok", "policy-beta", "beta-alpha-gpu", "SCENARIO_BETA_ALPHA_GPU_OK")
-	if betaAlphaGPUAllowed.Status.Phase != faberv1alpha1.RunPhaseSucceeded || betaAlphaGPUAllowed.Status.PR == nil {
+	if betaAlphaGPUAllowed.Status.Phase != faberv1beta1.RunPhaseSucceeded || betaAlphaGPUAllowed.Status.PR == nil {
 		t.Fatalf("expected repo-beta to be unaffected by repo-alpha protectedPods, got phase=%s err=%s", betaAlphaGPUAllowed.Status.Phase, betaAlphaGPUAllowed.Status.Error)
 	}
 
@@ -988,7 +1043,7 @@ spec:
 
 	// Run a follow-up on policy-alpha with the shared dedupeKey and inspect the prompt injected into the LLM.
 	alphaHistRun := runScenario("run-alpha-history-check", "policy-alpha", sharedDedupeKey, "SCENARIO_ALPHA_HISTORY_CHECK")
-	if alphaHistRun.Status.Phase != faberv1alpha1.RunPhaseSucceeded {
+	if alphaHistRun.Status.Phase != faberv1beta1.RunPhaseSucceeded {
 		t.Fatalf("alphaHistRun phase = %s, want Succeeded (err=%s)", alphaHistRun.Status.Phase, alphaHistRun.Status.Error)
 	}
 	histCalls := getCapturedLLM("SCENARIO_ALPHA_HISTORY_CHECK")

@@ -1,21 +1,23 @@
-apiVersion: faberops.dev/v1alpha1
-kind: GitOpsRepository
+apiVersion: faberops.dev/v1beta1
+kind: Repository
 metadata:
   name: home-ops
   namespace: faber
 spec:
-  github:
+  kind: gitops
+  url: https://github.com/janpuc/home-ops
+  forge:
+    provider: github
     owner: janpuc
     repo: home-ops
     defaultBranch: main
-    appId: 1
-    installationId: 1
-    privateKeySecretRef:
-      name: faber-github-app
-      key: privateKey
     branchPrefix: agent/
-  defaultModelProfileRef:
-    name: default-flash
+    githubApp:
+      appId: 1
+      installationId: 1
+      secretRef:
+        name: faber-github-app
+        key: privateKey
   context:
     inline: |
       Repository: janpuc/home-ops (Talos Linux + Kubernetes + Flux v2 + Cilium).
@@ -33,11 +35,12 @@ spec:
     draft: true
     prLabels:
       - faber-learning
-  validation:
+  validator:
+    mode: image
     sandboxTemplateRef:
       name: faber-validator
       namespace: faber
-    commands:
+    command:
       - "flate build --path kubernetes/apps"
     timeout: 3m
   guardrails:
@@ -48,7 +51,8 @@ spec:
     maxChangedFiles: 10
     maxChangedLines: 250
     secretScan: true
-    protectedPodSelectors:
+    requireValidation: true
+    protectedWorkloads:
       - name: amd-igpu-workloads
         workloadNames:
           - bge-embedding
@@ -61,4 +65,5 @@ spec:
           - "**/llmkube/**"
           - "**/plex/**"
         forbidMemoryReduction: true
+        ceiling: HITL
         reason: "AMD iGPU GTT memory is invisible to cgroup working-set metrics."

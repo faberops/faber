@@ -60,8 +60,8 @@ Global flags are accepted before or after any subcommand.
 | [`faberctl version`](#faberctl-version) | Print the `faberctl` version and query `/api/v1/health` on the configured Faber server. |
 | [`faberctl overview`](#faberctl-overview) | Display a compact fleet summary from `/api/v1/overview`. |
 | [`faberctl runs`](#faberctl-runs) | Inspect, stream, trigger, cancel, approve, or reject remediation runs. |
-| [`faberctl policies`](#faberctl-policies) | Inspect MaintenancePolicy resources managed by Faber. |
-| [`faberctl repos`](#faberctl-repos) | Inspect GitOpsRepository resources managed by Faber. |
+| [`faberctl policies`](#faberctl-policies) | Inspect Automation resources managed by Faber. |
+| [`faberctl repos`](#faberctl-repos) | Inspect Repository resources managed by Faber. |
 | [`faberctl clusters`](#faberctl-clusters) | Inspect TargetCluster resources configured for multi-cluster inspection. |
 | [`faberctl fleet`](#faberctl-fleet) | Inspect federated spoke clusters and queue remote approval or rejection commands on a Hub. |
 | [`faberctl audit`](#faberctl-audit) | Export immutable governance audit events. |
@@ -69,7 +69,7 @@ Global flags are accepted before or after any subcommand.
 | [`faberctl resume`](#faberctl-resume) | Resume remediation runs after pausing the global operator kill switch. |
 | [`faberctl scorecard`](#faberctl-scorecard) | Display the rolling Shadow Mode scorecard of runs, proposed actions, and LLM cost. |
 | [`faberctl learning`](#faberctl-learning) | Inspect active learning feedback signals and trigger rules pull request proposals. |
-| [`faberctl pack`](#faberctl-pack) | List, inspect, and render compiled-in policy presets locally without contacting a cluster. |
+| [`faberctl pack`](#faberctl-pack) | List, inspect, and render compiled-in catalog recipes locally without contacting a cluster. |
 | [`faberctl catalog`](#faberctl-catalog) | Search, inspect, install, diff, upgrade, validate, test, build, and publish FaberOps catalog packs. |
 | [`faberctl init`](#faberctl-init) | Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tier 1 clusters. |
 
@@ -150,9 +150,9 @@ Accepts global flags only.
 
 ### `faberctl runs trigger`
 
-Trigger a MaintenancePolicy asynchronously or wait for terminal output with `--sync`.
+Trigger an Automation asynchronously or wait for terminal output with `--sync`.
 
-**Synopsis**: `faberctl runs trigger <policy> [flags]`
+**Synopsis**: `faberctl runs trigger <automation> [flags]`
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -195,7 +195,7 @@ Reject a `WaitingApproval` checkpoint and record operator feedback.
 
 ## `faberctl policies`
 
-Inspect MaintenancePolicy resources managed by Faber.
+Inspect Automation resources managed by Faber.
 
 ```text
 Usage: faberctl policies list [--namespace <ns>]
@@ -203,7 +203,7 @@ Usage: faberctl policies list [--namespace <ns>]
 
 ### `faberctl policies list`
 
-List MaintenancePolicy resources across all watched namespaces or one namespace.
+List Automation resources across all watched namespaces or one namespace.
 
 **Synopsis**: `faberctl policies list [flags]`
 
@@ -213,7 +213,7 @@ List MaintenancePolicy resources across all watched namespaces or one namespace.
 
 ## `faberctl repos`
 
-Inspect GitOpsRepository resources managed by Faber.
+Inspect Repository resources managed by Faber.
 
 ```text
 Usage: faberctl repos list [--namespace <ns>]
@@ -221,7 +221,7 @@ Usage: faberctl repos list [--namespace <ns>]
 
 ### `faberctl repos list`
 
-List GitOpsRepository resources across all watched namespaces or one namespace.
+List Repository resources across all watched namespaces or one namespace.
 
 **Synopsis**: `faberctl repos list [flags]`
 
@@ -402,15 +402,15 @@ Distill unconsumed feedback signals into a repository rules pull request.
 
 ## `faberctl pack`
 
-List, inspect, and render compiled-in policy presets locally without contacting a cluster.
+List, inspect, and render compiled-in catalog recipes locally without contacting a cluster.
 
 ```text
 Usage: faberctl pack <subcommand> [args] [flags]
 
 Subcommands:
-  list                                     List built-in policy presets
-  inspect <name>                           Show preset details, RBAC, and minimal YAML
-  render <name> [--repo <name>]            Render minimal preset YAML (--expanded for full YAML)
+  list                                     List built-in starter packs
+  inspect <name>                           Show starter pack details, RBAC, and YAML
+  render <name> [--repo <name>]            Render v1beta1 Playbook and Automation YAML
                 [--namespace faber]
                 [--schedule <cron>]
                 [--tz <IANA-tz>]
@@ -419,7 +419,7 @@ Subcommands:
 
 ### `faberctl pack list`
 
-List all built-in policy presets, tiers, categories, and extra RBAC requirements.
+List all built-in catalog recipes, tiers, categories, and extra RBAC requirements.
 
 **Synopsis**: `faberctl pack list [flags]`
 
@@ -427,7 +427,7 @@ Accepts global flags only.
 
 ### `faberctl pack inspect`
 
-Show preset details, limits, validators, required Helm RBAC snippet, and minimal YAML.
+Show recipe details, parameters, required Helm RBAC snippet, and rendered Playbook + Automation YAML.
 
 **Synopsis**: `faberctl pack inspect <name> [flags]`
 
@@ -435,15 +435,15 @@ Accepts global flags only.
 
 ### `faberctl pack render`
 
-Render minimal preset YAML or full expanded standalone MaintenancePolicy YAML.
+Render Playbook and Automation YAML for a built-in catalog recipe.
 
 **Synopsis**: `faberctl pack render <name> [flags]`
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--expanded` | `bool` | `false` | Render the full expanded standalone MaintenancePolicy YAML |
+| `--expanded` | `bool` | `false` | Render the complete standalone Playbook and Automation YAML |
 | `--namespace` | `string` | `"faber"` | Target Kubernetes namespace |
-| `--repo` | `string` | - | Target GitOpsRepository name (optional for Tier 0 presets) |
+| `--repo` | `string` | - | Target Repository name (optional for read-only packs) |
 | `--schedule` | `string` | - | Override 5-field cron schedule |
 | `--tz` | `string` | - | Override IANA time zone (for example Europe/Warsaw) |
 

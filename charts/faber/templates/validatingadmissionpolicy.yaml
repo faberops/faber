@@ -15,11 +15,11 @@ spec:
       - apiGroups:
           - faberops.dev
         apiVersions:
-          - v1alpha1
+          - v1beta1
         operations:
           - UPDATE
         resources:
-          - remediationruns
+          - automationruns
         scope: Namespaced
   matchConditions:
     - name: exclude-controller-serviceaccount
@@ -36,7 +36,7 @@ spec:
       expression: "(('faberops.dev/approval-actor' in variables.newAnnotations) && (!('faberops.dev/approval-actor' in variables.oldAnnotations) || variables.newAnnotations['faberops.dev/approval-actor'] != variables.oldAnnotations['faberops.dev/approval-actor'])) || (('faberops.dev/approval-decision' in variables.newAnnotations) && ('faberops.dev/approval-actor' in variables.oldAnnotations) && !('faberops.dev/approval-actor' in variables.newAnnotations))"
   validations:
     - expression: "!(variables.decisionChanged || variables.actorChanged) || (size(request.userInfo.username) > 0 && 'faberops.dev/approval-actor' in variables.newAnnotations && variables.newAnnotations['faberops.dev/approval-actor'] == request.userInfo.username)"
-      message: "When adding or modifying faberops.dev/approval-decision or faberops.dev/approval-actor on a RemediationRun, faberops.dev/approval-actor must be set to the authenticated Kubernetes username."
+      message: "When adding or modifying faberops.dev/approval-decision or faberops.dev/approval-actor on an AutomationRun, faberops.dev/approval-actor must be set to the authenticated Kubernetes username."
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

@@ -17,7 +17,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/governor"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/runner"
@@ -26,6 +26,7 @@ import (
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
 	"github.com/faberops/faber/internal/operator/controller"
 	"github.com/faberops/faber/internal/operator/correlate"
+	"github.com/faberops/faber/internal/operator/effective"
 	gitopspolicy "github.com/faberops/faber/internal/operator/policy"
 	"github.com/faberops/faber/internal/operator/precheck"
 	"github.com/faberops/faber/internal/operator/trigger"
@@ -96,29 +97,20 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		return runMultiClusterFleetEvalCase(ctx, c, opts, nowFn, start)
 	}
 
-	pol, err := resolveCasePolicy(c, opts)
+	pb, auto, connectors, err := resolveCaseResources(c, opts)
 	if err != nil {
 		return nil, err
 	}
 	if len(c.PreChecks) > 0 {
-		pol.Spec.PreChecks = append([]faberv1alpha1.PreCheckSpec(nil), c.PreChecks...)
+		pb.Spec.PreChecks = append([]faberv1beta1.PlaybookPreCheck(nil), c.PreChecks...)
 	}
-	if c.CodeMode != nil {
-		pol.Spec.Tools.CodeMode = c.CodeMode.DeepCopy()
-	}
+
 	repo, err := resolveCaseRepository(c, opts)
 	if err != nil {
 		return nil, err
 	}
 
-	resolvedModel, resolvedLimits, resolvedTools, err := resolveCaseProfiles(c, opts, repo, pol)
-	if err != nil {
-		return nil, err
-	}
-	actionProfiles, err := resolveCaseActionProfiles(c, opts)
-	if err != nil {
-		return nil, err
-	}
+	tp := resolveCaseTrustPolicy(c, opts)
 
 	celEval, err := trigger.NewCELEvaluator()
 	if err != nil {
@@ -127,10 +119,10 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 
 	inputRaw := normalizeInputJSON(c.Input)
 	dedupeKey := strings.TrimSpace(c.DedupeKey)
-	if dedupeKey == "" && strings.TrimSpace(pol.Spec.Policy.DedupeKey) != "" {
+	if dedupeKey == "" && auto.Spec.Overrides != nil && strings.TrimSpace(auto.Spec.Overrides.DedupeKey) != "" {
 		var inputMap map[string]any
 		if unmarshalErr := json.Unmarshal(inputRaw, &inputMap); unmarshalErr == nil {
-			if computed, celErr := celEval.EvalDedupeKey(pol.Spec.Policy.DedupeKey, inputMap); celErr == nil {
+			if computed, celErr := celEval.EvalDedupeKey(auto.Spec.Overrides.DedupeKey, inputMap); celErr == nil {
 				dedupeKey = computed
 			}
 		}
@@ -141,13 +133,13 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		triggerSource = "eval"
 	}
 
-	runObj := &faberv1alpha1.RemediationRun{
+	runObj := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "eval-" + c.Name,
-			Namespace: pol.Namespace,
+			Namespace: auto.Namespace,
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: pol.Name},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
 			TriggerSource: triggerSource,
 			DedupeKey:     dedupeKey,
 			DryRun:        c.DryRun,
@@ -155,17 +147,28 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		},
 	}
 
-	k8sEnv, err := buildMockK8sEnv(resolvedTools.Kubernetes, c.MockK8s)
+	var overrideNamespaces []string
+	if auto.Spec.Overrides != nil {
+		overrideNamespaces = auto.Spec.Overrides.Namespaces
+	}
+	var readScopes []faberv1beta1.K8sReadScope
+	if pb.Spec.Requires != nil {
+		readScopes = pb.Spec.Requires.K8sReadScopes
+	}
+	k8sScopes := convertReadScopes(readScopes, overrideNamespaces)
+	k8sEnv, err := buildMockK8sEnv(k8sScopes, c.MockK8s)
 	if err != nil {
 		return nil, err
 	}
+
+	resolvedModel, resolvedLimits, modelProtocol := resolveModelAndLimits(pb, auto, connectors)
 
 	liveMode := strings.TrimSpace(opts.LiveEndpoint) != ""
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
 		model = resolvedModel.Primary
 	}
-	if model == "" && !liveMode && (len(c.ScriptedTurns) > 0 || len(pol.Spec.PreChecks) > 0) {
+	if model == "" && !liveMode && (len(c.ScriptedTurns) > 0 || len(pb.Spec.PreChecks) > 0) {
 		model = "scripted-eval"
 	}
 
@@ -175,7 +178,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		preCheckSummary string
 		preCheckSuffix  string
 	)
-	if len(pol.Spec.PreChecks) > 0 {
+	if len(pb.Spec.PreChecks) > 0 {
 		pcEval, pcInitErr := precheck.NewEvaluator(precheck.EvaluatorConfig{
 			K8sClient:     k8sEnv.k8sClient,
 			APIReader:     k8sEnv.k8sReader,
@@ -185,7 +188,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		if pcInitErr != nil {
 			return nil, fmt.Errorf("eval: init preCheck evaluator: %w", pcInitErr)
 		}
-		pcRes, pcErr := pcEval.EvaluatePolicy(ctx, pol)
+		pcRes, pcErr := pcEval.EvaluatePlaybook(ctx, auto.Namespace, pb, auto.Spec.ConnectorRefs)
 		if pcErr != nil {
 			return nil, fmt.Errorf("eval: evaluate preChecks: %w", pcErr)
 		}
@@ -204,10 +207,10 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 			rep := &CaseReport{
 				Name:                   c.Name,
 				Description:            c.Description,
-				PolicyName:             pol.Name,
+				PolicyName:             auto.Name,
 				Model:                  model,
 				LiveMode:               liveMode,
-				Phase:                  faberv1alpha1.RunPhaseSucceeded,
+				Phase:                  faberv1beta1.RunPhaseSucceeded,
 				Action:                 "noop",
 				Steps:                  0,
 				CostUSD:                0,
@@ -225,7 +228,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	var corrReport *CorrelationReport
 	if c.CorrelationEval != nil {
 		var corrIncident *correlate.CorrelatedIncident
-		corrReport, corrIncident, err = runCorrelationBurst(ctx, pol, c.CorrelationEval, nowFn)
+		corrReport, corrIncident, err = runCorrelationBurst(ctx, auto, c.CorrelationEval, nowFn)
 		if err != nil {
 			return nil, err
 		}
@@ -241,7 +244,8 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	}
 	assembled, err := assembler.Assemble(ctx, gitopscontext.AssembleRequest{
 		Repository: repo,
-		Policy:     pol,
+		Automation: auto,
+		Playbook:   pb,
 		Run:        runObj,
 	})
 	if err != nil {
@@ -259,19 +263,20 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	if k8sEnv.toolkit != nil {
 		tools = append(tools, runner.ToolsFromK8s(k8sEnv.toolkit)...)
 	}
-	mcpTools, err := buildMockMCPTools(ctx, resolvedTools.MCP, c.MockMCP)
+	mcpTools, err := buildMockMCPTools(ctx, connectors, c.MockMCP)
 	if err != nil {
 		return nil, err
 	}
 	tools = append(tools, mcpTools...)
 
-	tier1Enabled := pol.Spec.Tools.Sandbox != nil && pol.Spec.Tools.Sandbox.Enabled
+	tier1Enabled := (pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil) || c.MockRepo != nil ||
+		(repo != nil && repo.Spec.Validator != nil)
 	var sandboxProvider runner.SandboxProvider
 	if tier1Enabled {
 		sandboxProvider = newOfflineSandboxProvider(c.MockRepo)
 	}
 
-	llmClient, liveMode, err := resolveLLMClient(c, resolvedModel, opts)
+	llmClient, liveMode, err := resolveLLMClient(c, modelProtocol, opts)
 	if err != nil {
 		if preCheckSummary != "" {
 			return nil, fmt.Errorf("%w (preCheck did not short-circuit: %s)", err, preCheckSummary)
@@ -279,16 +284,19 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		return nil, err
 	}
 	if model == "" {
-		return nil, errors.New("eval: model is required on policy or --model flag")
+		return nil, errors.New("eval: model is required on automation/connector or --model flag")
 	}
 
 	var inputSchema []byte
-	if pol.Spec.InputSchema != nil {
-		inputSchema = pol.Spec.InputSchema.Raw
+	if pb.Spec.InputSchema != nil {
+		inputSchema = pb.Spec.InputSchema.Raw
 	}
-	outputSchema, _ := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(pol)
+	var outputSchema []byte
+	if pb.Spec.OutputSchema != nil {
+		outputSchema = pb.Spec.OutputSchema.Raw
+	}
 
-	validationCommands := resolveValidationCommands(repo, pol)
+	validationCommands := controller.ResolveValidationCommands(repo, pb)
 
 	var (
 		capturedDiff       *sandbox.DiffResult
@@ -338,7 +346,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 
 	runRes, runErr := engRunner.Run(ctx, runner.RunRequest{
 		RunID:           "eval-" + c.Name,
-		PolicyName:      pol.Name,
+		PolicyName:      auto.Name,
 		DedupeKey:       dedupeKey,
 		Model:           model,
 		FallbackModel:   resolvedModel.Fallback,
@@ -351,7 +359,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		InputSchema:     inputSchema,
 		OutputSchema:    outputSchema,
 		Limits:          limitsFromPolicy(resolvedLimits),
-		CodeMode:        evalCodeModeConfig(pol.Spec.Tools.CodeMode),
+		CodeMode:        evalCodeModeConfig(c.CodeMode),
 		Tools:           tools,
 		Sandbox:         sandboxProvider,
 		BeforeSandboxClose: func(sbCtx context.Context, session runner.SandboxSession, _ *runner.RunResult) error {
@@ -384,10 +392,10 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	rep := &CaseReport{
 		Name:                c.Name,
 		Description:         c.Description,
-		PolicyName:          pol.Name,
+		PolicyName:          auto.Name,
 		Model:               model,
 		LiveMode:            liveMode,
-		Phase:               faberv1alpha1.RunPhaseSucceeded,
+		Phase:               faberv1beta1.RunPhaseSucceeded,
 		PreCheckPassed:      preCheckPassed,
 		CodeModeUsed:        capturedCMUsed,
 		CodeModeNestedCalls: capturedCMNested,
@@ -416,25 +424,25 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 
 	var diffEval *gitopspolicy.EvalResult
 	if runErr != nil {
-		rep.Phase = faberv1alpha1.RunPhaseFailed
+		rep.Phase = faberv1beta1.RunPhaseFailed
 		rep.Error = runErr.Error()
 	} else {
-		matchedRules, routeErr := controller.EvaluateMatchingRoutes(celEval, pol, rep.Output)
+		matchedRoutes, routeErr := controller.EvaluateMatchingRoutes(celEval, pb, rep.Output)
 		if routeErr != nil {
-			rep.Phase = faberv1alpha1.RunPhaseFailed
+			rep.Phase = faberv1beta1.RunPhaseFailed
 			rep.Error = routeErr.Error()
 		} else {
-			for _, rule := range matchedRules {
-				rep.MatchedRoutes = append(rep.MatchedRoutes, rule.Name)
+			for _, mr := range matchedRoutes {
+				rep.MatchedRoutes = append(rep.MatchedRoutes, mr.Route.Name)
 			}
 		}
 
-		if rep.Phase != faberv1alpha1.RunPhaseFailed && diffHasChanges(capturedDiff) {
+		if rep.Phase != faberv1beta1.RunPhaseFailed && diffHasChanges(capturedDiff) {
 			evaluator := gitopspolicy.NewEvaluator(nil)
 			diffEval = evaluator.Evaluate(gitopspolicy.EvalRequest{
-				PolicyName: pol.Name,
+				PolicyName: auto.Name,
 				Repository: repo,
-				Policy:     pol,
+				Automation: auto,
 				Diff:       capturedDiff,
 				Validation: capturedValidation,
 			})
@@ -442,14 +450,14 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 			rep.DiffAllowed = &allowed
 			rep.Violations = diffEval.Violations
 			if !diffEval.Allowed {
-				rep.Phase = faberv1alpha1.RunPhaseFailed
+				rep.Phase = faberv1beta1.RunPhaseFailed
 				rep.Error = diffEval.Err().Error()
 			}
 		}
 
-		if rep.Phase != faberv1alpha1.RunPhaseFailed && len(actionProfiles) > 0 && len(matchedRules) > 0 {
-			if actErr := executeEvalActionRoutes(ctx, pol, actionProfiles, matchedRules, rep, k8sEnv, c.ActionSimulation, nowFn); actErr != nil {
-				rep.Phase = faberv1alpha1.RunPhaseFailed
+		if rep.Phase != faberv1beta1.RunPhaseFailed && len(matchedRoutes) > 0 {
+			if actErr := executeEvalActionRoutes(ctx, pb, auto, tp, connectors, matchedRoutes, rep, k8sEnv, c.ActionSimulation, nowFn); actErr != nil {
+				rep.Phase = faberv1beta1.RunPhaseFailed
 				rep.Error = actErr.Error()
 			}
 		}
@@ -460,51 +468,238 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	return rep, nil
 }
 
-func resolveCasePolicy(c Case, opts RunOptions) (*faberv1alpha1.MaintenancePolicy, error) {
-	if opts.Policy != nil {
-		return opts.Policy.DeepCopy(), nil
-	}
-	if c.Policy != nil {
-		pol := c.Policy.DeepCopy()
-		if strings.TrimSpace(pol.Name) == "" {
-			pol.Name = c.Name
-		}
-		return pol, nil
-	}
-	if strings.TrimSpace(c.PolicyPath) == "" {
-		return nil, fmt.Errorf("eval: case %q has no policyPath, inline policy, or --policy override", c.Name)
-	}
-	resolved := ResolveRelativePath(c.SourceFile, c.PolicyPath)
-	return LoadPolicy(resolved)
+type evalResolvedModel struct {
+	Primary         string
+	Fallback        string
+	Verifier        string
+	ReasoningEffort string
+	MaxOutputTokens int32
 }
 
-func resolveCaseActionProfiles(c Case, opts RunOptions) ([]*faberv1alpha1.ActionProfile, error) {
-	var out []*faberv1alpha1.ActionProfile
-	for _, ap := range opts.ActionProfiles {
-		if ap != nil {
-			out = append(out, ap.DeepCopy())
-		}
+func resolveCaseResources(
+	c Case,
+	opts RunOptions,
+) (*faberv1beta1.Playbook, *faberv1beta1.Automation, []*faberv1beta1.Connector, error) {
+	var (
+		pb   *faberv1beta1.Playbook
+		auto *faberv1beta1.Automation
+	)
+
+	var searchDirs []string
+	if strings.TrimSpace(c.RepositoryPath) != "" {
+		searchDirs = append(searchDirs, filepath.Dir(ResolveRelativePath(c.SourceFile, c.RepositoryPath)))
 	}
-	if strings.TrimSpace(c.ActionProfilePath) != "" {
-		resolved := ResolveRelativePath(c.SourceFile, c.ActionProfilePath)
-		ap, err := LoadActionProfile(resolved)
+	if strings.TrimSpace(c.PlaybookPath) != "" {
+		searchDirs = append(searchDirs, filepath.Dir(ResolveRelativePath(c.SourceFile, c.PlaybookPath)))
+	}
+	if strings.TrimSpace(c.PolicyPath) != "" {
+		searchDirs = append(searchDirs, filepath.Dir(ResolveRelativePath(c.SourceFile, c.PolicyPath)))
+	}
+	siblingConnectors, siblingPlaybooks := discoverSiblingResources(searchDirs...)
+
+	manifestPath := strings.TrimSpace(c.PlaybookPath)
+	if manifestPath == "" {
+		manifestPath = strings.TrimSpace(c.PolicyPath)
+	}
+	if manifestPath != "" {
+		resolved := ResolveRelativePath(c.SourceFile, manifestPath)
+		loadedPB, loadedAuto, err := LoadPlaybookAndAutomation(resolved)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
-		out = append(out, ap)
+		pb = loadedPB
+		auto = loadedAuto
 	}
-	if c.ActionProfile != nil {
-		out = append(out, &faberv1alpha1.ActionProfile{
+
+	if c.Playbook != nil {
+		pb = c.Playbook.DeepCopy()
+	}
+	if c.Automation != nil {
+		auto = c.Automation.DeepCopy()
+	}
+	if opts.Playbook != nil {
+		pb = opts.Playbook.DeepCopy()
+	}
+	if opts.Automation != nil {
+		auto = opts.Automation.DeepCopy()
+	}
+
+	if pb == nil && auto != nil && auto.Spec.PlaybookRef != nil {
+		if siblingPB, ok := siblingPlaybooks[strings.TrimSpace(auto.Spec.PlaybookRef.Name)]; ok {
+			pb = siblingPB.DeepCopy()
+		}
+	}
+	if pb == nil {
+		return nil, nil, nil, fmt.Errorf("eval: case %q has no playbookPath, policyPath, inline playbook, or --playbook override", c.Name)
+	}
+	if strings.TrimSpace(pb.Name) == "" {
+		pb.Name = c.Name
+	}
+	if strings.TrimSpace(pb.Namespace) == "" {
+		pb.Namespace = "faber"
+	}
+
+	if auto == nil {
+		auto = &faberv1beta1.Automation{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "inline-action-profile",
+				Name:      pb.Name,
+				Namespace: pb.Namespace,
 			},
-			Spec: *c.ActionProfile.DeepCopy(),
-		})
+			Spec: faberv1beta1.AutomationSpec{
+				PlaybookRef: &faberv1beta1.LocalObjectRef{Name: pb.Name},
+				Trust:       faberv1beta1.TrustLevelHITL,
+			},
+		}
 	}
-	return out, nil
+	if strings.TrimSpace(auto.Name) == "" {
+		auto.Name = pb.Name
+	}
+	if strings.TrimSpace(auto.Namespace) == "" {
+		auto.Namespace = pb.Namespace
+	}
+
+	connMap := make(map[string]*faberv1beta1.Connector, len(siblingConnectors)+len(c.Connectors)+len(opts.Connectors))
+	for name, conn := range siblingConnectors {
+		connMap[name] = conn.DeepCopy()
+	}
+	for i := range c.Connectors {
+		cp := c.Connectors[i].DeepCopy()
+		if cp.Name != "" {
+			connMap[cp.Name] = cp
+		}
+	}
+	for _, conn := range opts.Connectors {
+		if conn != nil && conn.Name != "" {
+			connMap[conn.Name] = conn.DeepCopy()
+		}
+	}
+	connectors := make([]*faberv1beta1.Connector, 0, len(connMap))
+	names := make([]string, 0, len(connMap))
+	for name := range connMap {
+		names = append(names, name)
+	}
+	sortStrings(names)
+	for _, name := range names {
+		connectors = append(connectors, connMap[name])
+	}
+	return pb, auto, connectors, nil
 }
 
-func evalCodeModeConfig(cfg *faberv1alpha1.CodeModeToolConfig) *runner.CodeModeConfig {
+func resolveCaseTrustPolicy(c Case, opts RunOptions) *faberv1beta1.TrustPolicy {
+	if opts.TrustPolicy != nil {
+		return opts.TrustPolicy.DeepCopy()
+	}
+	if c.TrustPolicy != nil {
+		return c.TrustPolicy.DeepCopy()
+	}
+	return nil
+}
+
+func resolveModelAndLimits(
+	pb *faberv1beta1.Playbook,
+	auto *faberv1beta1.Automation,
+	connectors []*faberv1beta1.Connector,
+) (evalResolvedModel, faberv1beta1.RunLimits, llm.Protocol) {
+	var (
+		model evalResolvedModel
+		proto llm.Protocol
+	)
+
+	var llmConn *faberv1beta1.Connector
+	if auto != nil && auto.Spec.Overrides != nil && auto.Spec.Overrides.ModelConnectorRef != nil {
+		refName := strings.TrimSpace(auto.Spec.Overrides.ModelConnectorRef.Name)
+		for _, conn := range connectors {
+			if conn != nil && conn.Name == refName {
+				llmConn = conn
+				break
+			}
+		}
+	}
+	if llmConn == nil {
+		for _, conn := range connectors {
+			if conn != nil && conn.Spec.Type == faberv1beta1.ConnectorTypeLLM && conn.Spec.Default {
+				llmConn = conn
+				break
+			}
+		}
+	}
+	if llmConn == nil {
+		for _, conn := range connectors {
+			if conn != nil && conn.Spec.Type == faberv1beta1.ConnectorTypeLLM {
+				llmConn = conn
+				break
+			}
+		}
+	}
+	if llmConn != nil && llmConn.Spec.Config != nil {
+		if p := strings.TrimSpace(llmConn.Spec.Config["model"]); p != "" {
+			model.Primary = p
+		}
+		if f := strings.TrimSpace(llmConn.Spec.Config["fallbackModel"]); f != "" {
+			model.Fallback = f
+		}
+		if v := strings.TrimSpace(llmConn.Spec.Config["verifierModel"]); v != "" {
+			model.Verifier = v
+		}
+		if r := strings.TrimSpace(llmConn.Spec.Config["reasoningEffort"]); r != "" {
+			model.ReasoningEffort = r
+		}
+		if rawProto := strings.TrimSpace(llmConn.Spec.Config["protocol"]); rawProto != "" {
+			proto = llm.Protocol(rawProto)
+		}
+	}
+	if auto != nil && auto.Spec.Overrides != nil {
+		ov := auto.Spec.Overrides
+		if strings.TrimSpace(ov.Model) != "" {
+			model.Primary = strings.TrimSpace(ov.Model)
+		}
+		if strings.TrimSpace(ov.FallbackModel) != "" {
+			model.Fallback = strings.TrimSpace(ov.FallbackModel)
+		}
+		if strings.TrimSpace(ov.VerifierModel) != "" {
+			model.Verifier = strings.TrimSpace(ov.VerifierModel)
+		}
+		if strings.TrimSpace(ov.ReasoningEffort) != "" {
+			model.ReasoningEffort = strings.TrimSpace(ov.ReasoningEffort)
+		}
+		if ov.MaxOutputTokens > 0 {
+			model.MaxOutputTokens = ov.MaxOutputTokens
+		}
+	}
+	if model.MaxOutputTokens <= 0 {
+		model.MaxOutputTokens = 4096
+	}
+
+	var limits faberv1beta1.RunLimits
+	if pb != nil && pb.Spec.Limits != nil {
+		limits = *pb.Spec.Limits.DeepCopy()
+	}
+	if auto != nil && auto.Spec.Overrides != nil && auto.Spec.Overrides.Limits != nil {
+		ov := auto.Spec.Overrides.Limits
+		if ov.MaxSteps > 0 {
+			limits.MaxSteps = ov.MaxSteps
+		}
+		if ov.MaxInputTokens > 0 {
+			limits.MaxInputTokens = ov.MaxInputTokens
+		}
+		if ov.MaxOutputTokens > 0 {
+			limits.MaxOutputTokens = ov.MaxOutputTokens
+		}
+		if ov.MaxCostUSD != "" {
+			limits.MaxCostUSD = ov.MaxCostUSD
+		}
+		if ov.Timeout != nil && ov.Timeout.Duration > 0 {
+			cp := *ov.Timeout
+			limits.Timeout = &cp
+		}
+		if ov.ToolOutputBytes > 0 {
+			limits.ToolOutputBytes = ov.ToolOutputBytes
+		}
+	}
+	return model, limits, proto
+}
+
+func evalCodeModeConfig(cfg *CodeModeConfig) *runner.CodeModeConfig {
 	if cfg == nil || !cfg.Enabled {
 		return nil
 	}
@@ -544,9 +739,11 @@ func formatEvalPreCheckEvidence(res precheck.Result) string {
 
 func executeEvalActionRoutes(
 	ctx context.Context,
-	pol *faberv1alpha1.MaintenancePolicy,
-	profiles []*faberv1alpha1.ActionProfile,
-	matchedRules []faberv1alpha1.RouteRule,
+	pb *faberv1beta1.Playbook,
+	auto *faberv1beta1.Automation,
+	tp *faberv1beta1.TrustPolicy,
+	connectors []*faberv1beta1.Connector,
+	matchedRoutes []controller.MatchedPlaybookRoute,
 	rep *CaseReport,
 	k8sEnv *mockK8sEnv,
 	sim *ActionSimulationSpec,
@@ -585,18 +782,14 @@ func executeEvalActionRoutes(
 		return fmt.Errorf("eval: init postCheck runner: %w", err)
 	}
 
-	for _, rule := range matchedRules {
-		if !strings.EqualFold(string(rule.Action), string(faberv1alpha1.RouteActionK8sAction)) {
+	for _, mr := range matchedRoutes {
+		if mr.Action.Kind != faberv1beta1.ActionKindK8sAction {
 			continue
 		}
 
-		resolvedProfile, err := faberv1alpha1.ResolveActionProfile(profiles, pol, &rule)
+		k8sReq, err := extractEvalK8sActionRequest(outputMap, auto.Namespace)
 		if err != nil {
-			return fmt.Errorf("eval: resolve action profile for route %q: %w", rule.Name, err)
-		}
-		k8sReq, err := extractEvalK8sActionRequest(outputMap, pol.Namespace)
-		if err != nil {
-			return fmt.Errorf("eval: decode k8sAction for route %q: %w", rule.Name, err)
+			return fmt.Errorf("eval: decode k8sAction for route %q: %w", mr.Route.Name, err)
 		}
 
 		var summary string
@@ -615,23 +808,66 @@ func executeEvalActionRoutes(
 			Now: nowFn,
 		})
 
+		actCopy := mr.Action
+		k8sPolicy := action.K8sActionPolicyFromPlaybookAction(&actCopy)
+		postCfg := buildEvalPostCheckConfig(pb, &actCopy, connectors)
+
+		earnedLevel := resolveEvalEarnedTrust(auto, actCopy.Name)
+
+		zeroExit := int32(0)
+		secretPass := true
+		evIn := effective.EvidenceInput{
+			InputsDigest:      "sha256:eval-inputs",
+			ModelDigest:       "sha256:eval-model",
+			SandboxClass:      "eval-offline",
+			ValidatorCommand:  "eval-offline",
+			ValidatorExitCode: 0,
+			DryRunRequired:    true,
+			DryRunPassed:      false,
+			SecretScanPassed:  true,
+		}
+		ts := metav1.NewTime(nowFn().UTC())
+		evStatus := &faberv1beta1.EvidenceStatus{
+			VerdictDigest:     effective.ComputeVerdictDigest(evIn),
+			InputsDigest:      evIn.InputsDigest,
+			ModelDigest:       evIn.ModelDigest,
+			SandboxClass:      evIn.SandboxClass,
+			ValidatorCommand:  evIn.ValidatorCommand,
+			ValidatorExitCode: &zeroExit,
+			SecretScanPassed:  &secretPass,
+			RecordedAt:        &ts,
+		}
+
+		var workloadName, workloadNS string
+		if len(k8sReq.Targets) > 0 {
+			workloadName = k8sReq.Targets[0].Name
+			workloadNS = k8sReq.Targets[0].Namespace
+		}
+
 		dispReq := action.DispatchRequest{
-			RouteName:       rule.Name,
-			Action:          rule.Action,
-			Target:          strings.TrimSpace(rule.Target),
-			Summary:         summary,
-			PolicyTrust:     pol.Spec.TrustMode,
-			RouteTrust:      rule.TrustMode,
-			Profile:         &resolvedProfile,
-			ShadowMode:      pol.Spec.ShadowMode || resolvedProfile.ShadowMode,
-			RequireApproval: rule.RequireApproval,
-			K8sAction:       k8sReq,
+			ActionName:        actCopy.Name,
+			Action:            &actCopy,
+			ActionKind:        actCopy.Kind,
+			Target:            strings.TrimSpace(mr.Route.Target),
+			Summary:           summary,
+			RequestedTrust:    auto.Spec.Trust,
+			PlaybookVerified:  true,
+			TrustPolicy:       tp,
+			EarnedTrust:       earnedLevel,
+			DryRun:            false,
+			Workload:          workloadName,
+			WorkloadNamespace: workloadNS,
+			Evidence:          evStatus,
+			EvidenceInput:     &evIn,
+			K8sPolicy:         k8sPolicy,
+			PostCheck:         postCfg,
+			K8sAction:         k8sReq,
 		}
 
 		dispRes, dispErr := router.Dispatch(ctx, dispReq)
 		if dispRes != nil && dispRes.NeedsApproval {
 			rep.HITLPaused = true
-			verdictCopy := dispRes.TrustDecision.Verdict
+			verdictCopy := dispRes.TrustDecision.Status
 			rep.TrustVerdict = &verdictCopy
 			rep.ActionResults = append(rep.ActionResults, dispRes.Status)
 
@@ -639,43 +875,122 @@ func executeEvalActionRoutes(
 				dispReq.HumanApproved = true
 				dispRes, dispErr = router.Dispatch(ctx, dispReq)
 			} else {
-				rep.Phase = faberv1alpha1.RunPhaseWaitingApproval
+				rep.Phase = faberv1beta1.RunPhaseWaitingApproval
 				return nil
 			}
 		}
 
 		if dispRes != nil {
-			verdictCopy := dispRes.TrustDecision.Verdict
+			verdictCopy := dispRes.TrustDecision.Status
 			rep.TrustVerdict = &verdictCopy
 			rep.ActionResults = append(rep.ActionResults, dispRes.Status)
-			if dispRes.PostCheckStatus != nil {
-				rep.PostCheckResult = dispRes.PostCheckStatus
+			if dispRes.Verification != nil {
+				rep.Verification = dispRes.Verification
+			}
+			if dispRes.PostCheck != nil {
+				rep.PostCheckRolledBack = dispRes.PostCheck.RolledBack
+				rep.PostCheckDemoted = dispRes.PostCheck.DemotedToHITL || demoted
 			}
 			if demoted {
-				var baseProfileTrust faberv1alpha1.TrustMode
-				for _, p := range profiles {
-					if p != nil && p.Spec.TrustMode.IsValid() {
-						baseProfileTrust = p.Spec.TrustMode
-					}
-				}
+				rep.PostCheckDemoted = true
 				afterDemote := action.EvaluateTrustDecision(action.TrustInput{
-					Now:            nowFn().UTC(),
-					ProfileTrust:   baseProfileTrust,
-					ProfileDemoted: true,
-					Action:         rule.Action,
-					K8sOperation:   k8sReq.Operation,
+					Now:               nowFn().UTC(),
+					Requested:         auto.Spec.Trust,
+					PlaybookCeiling:   actCopy.Ceiling,
+					PlaybookVerified:  true,
+					TrustPolicy:       tp,
+					EarnedLevel:       faberv1beta1.TrustLevelHITL,
+					ActionKind:        actCopy.Kind,
+					K8sOperations:     []faberv1beta1.K8sActionOperation{k8sReq.Operation},
+					Workload:          workloadName,
+					WorkloadNamespace: workloadNS,
 				})
-				rep.PostDemotionTrustMode = afterDemote.EffectiveMode
+				rep.PostDemotionTrustMode = afterDemote.Formula.Effective
 			}
 			if dispRes.PostCheck != nil && !dispRes.PostCheck.Passed && dispErr == nil {
 				dispErr = fmt.Errorf("postCheck failed: %s", dispRes.PostCheck.Message)
 			}
 		}
 		if dispErr != nil {
-			return fmt.Errorf("route %q (%s): %w", rule.Name, rule.Action, dispErr)
+			return fmt.Errorf("route %q (%s): %w", mr.Route.Name, actCopy.Kind, dispErr)
 		}
 	}
 	return nil
+}
+
+func resolveEvalEarnedTrust(auto *faberv1beta1.Automation, actionName string) faberv1beta1.TrustLevel {
+	if auto != nil {
+		for _, ts := range auto.Status.Trust {
+			if strings.EqualFold(strings.TrimSpace(ts.Action), strings.TrimSpace(actionName)) && ts.Earned.IsValid() {
+				return ts.Earned
+			}
+		}
+		if auto.Spec.Trust.IsValid() {
+			return auto.Spec.Trust
+		}
+	}
+	return faberv1beta1.TrustLevelHITL
+}
+
+func buildEvalPostCheckConfig(
+	pb *faberv1beta1.Playbook,
+	act *faberv1beta1.PlaybookAction,
+	connectors []*faberv1beta1.Connector,
+) *action.PostCheckConfig {
+	if act == nil || act.Rollback == nil {
+		return nil
+	}
+	rb := act.Rollback
+	check := rb.PostCheck
+	if check == nil && pb != nil && len(pb.Spec.PreChecks) > 0 {
+		cp := pb.Spec.PreChecks[0]
+		check = &cp
+	}
+	if check == nil {
+		return nil
+	}
+
+	cfg := &action.PostCheckConfig{
+		Enabled:   true,
+		OnFailure: rb.OnFailure,
+	}
+	if rb.PostCheckDelay != nil && rb.PostCheckDelay.Duration > 0 {
+		cfg.Delay = rb.PostCheckDelay.Duration
+	}
+	if rb.PostCheckTimeout != nil && rb.PostCheckTimeout.Duration > 0 {
+		cfg.Timeout = rb.PostCheckTimeout.Duration
+	}
+	if check.Kubernetes != nil {
+		cp := *check.Kubernetes
+		cfg.Kubernetes = &cp
+		return cfg
+	}
+	if check.Connector != nil {
+		var conn *faberv1beta1.Connector
+		for _, c := range connectors {
+			if c != nil && c.Name == strings.TrimSpace(check.Connector.ConnectorRef.Name) {
+				conn = c
+				break
+			}
+		}
+		if conn != nil {
+			switch conn.Spec.Type {
+			case faberv1beta1.ConnectorTypePrometheus:
+				cfg.Prometheus = &action.PostCheckPrometheusProbe{
+					URL:      strings.TrimSpace(conn.Spec.URL),
+					Query:    strings.TrimSpace(check.Connector.Query),
+					PassWhen: strings.TrimSpace(check.Connector.PassWhen),
+				}
+			case faberv1beta1.ConnectorTypeWebhook, faberv1beta1.ConnectorTypeGrafana:
+				cfg.HTTP = &action.PostCheckHTTPProbe{
+					URL:      strings.TrimSpace(conn.Spec.URL),
+					Method:   "GET",
+					PassWhen: strings.TrimSpace(check.Connector.PassWhen),
+				}
+			}
+		}
+	}
+	return cfg
 }
 
 func extractEvalK8sActionRequest(outputMap map[string]any, defaultNamespace string) (*action.K8sActionRequest, error) {
@@ -699,7 +1014,7 @@ func extractEvalK8sActionRequest(outputMap map[string]any, defaultNamespace stri
 	return &req, nil
 }
 
-func resolveCaseRepository(c Case, opts RunOptions) (*faberv1alpha1.GitOpsRepository, error) {
+func resolveCaseRepository(c Case, opts RunOptions) (*faberv1beta1.Repository, error) {
 	if opts.Repository != nil {
 		return opts.Repository.DeepCopy(), nil
 	}
@@ -710,92 +1025,7 @@ func resolveCaseRepository(c Case, opts RunOptions) (*faberv1alpha1.GitOpsReposi
 	return LoadRepository(resolved)
 }
 
-func resolveCaseProfiles(
-	c Case,
-	opts RunOptions,
-	repo *faberv1alpha1.GitOpsRepository,
-	pol *faberv1alpha1.MaintenancePolicy,
-) (faberv1alpha1.ResolvedModel, faberv1alpha1.RunLimits, faberv1alpha1.ResolvedTools, error) {
-	var searchDirs []string
-	if strings.TrimSpace(c.RepositoryPath) != "" {
-		searchDirs = append(searchDirs, filepath.Dir(ResolveRelativePath(c.SourceFile, c.RepositoryPath)))
-	}
-	if strings.TrimSpace(c.PolicyPath) != "" {
-		searchDirs = append(searchDirs, filepath.Dir(ResolveRelativePath(c.SourceFile, c.PolicyPath)))
-	}
-	modelProfiles, toolProfiles := discoverSiblingProfiles(searchDirs...)
-	for _, mp := range opts.ModelProfiles {
-		if mp != nil && mp.Name != "" {
-			modelProfiles[mp.Name] = mp
-		}
-	}
-	for _, tp := range opts.ToolProfiles {
-		if tp != nil && tp.Name != "" {
-			toolProfiles[tp.Name] = tp
-		}
-	}
-
-	var mp *faberv1alpha1.ModelProfile
-	if mpName := faberv1alpha1.EffectiveModelProfileName(repo, pol); mpName != "" {
-		mp = modelProfiles[mpName]
-	}
-
-	var resolvedModel faberv1alpha1.ResolvedModel
-	if rm, err := faberv1alpha1.ResolveModel(pol, mp); err == nil {
-		resolvedModel = rm
-	} else {
-		// Offline scripted evals may omit endpointRef when overriding --model.
-		resolvedModel = faberv1alpha1.ResolvedModel{
-			Primary:         strings.TrimSpace(pol.Spec.Model.Primary),
-			Fallback:        strings.TrimSpace(pol.Spec.Model.Fallback),
-			Verifier:        strings.TrimSpace(pol.Spec.Model.Verifier),
-			ReasoningEffort: strings.TrimSpace(pol.Spec.Model.ReasoningEffort),
-			MaxOutputTokens: pol.Spec.Model.MaxOutputTokens,
-		}
-		if mp != nil {
-			resolvedModel.ProfileName = mp.Name
-			resolvedModel.Endpoint = mp.Spec.Endpoint
-			if resolvedModel.Primary == "" {
-				resolvedModel.Primary = strings.TrimSpace(mp.Spec.Primary)
-			}
-			if resolvedModel.Fallback == "" {
-				resolvedModel.Fallback = strings.TrimSpace(mp.Spec.Fallback)
-			}
-			if resolvedModel.Verifier == "" && !pol.Spec.Model.DisableVerifier {
-				resolvedModel.Verifier = strings.TrimSpace(mp.Spec.Verifier)
-			}
-			if resolvedModel.ReasoningEffort == "" {
-				resolvedModel.ReasoningEffort = strings.TrimSpace(mp.Spec.ReasoningEffort)
-			}
-			if resolvedModel.MaxOutputTokens <= 0 {
-				resolvedModel.MaxOutputTokens = mp.Spec.MaxOutputTokens
-			}
-		}
-		if pol.Spec.Model.EndpointRef != nil {
-			resolvedModel.Endpoint = *pol.Spec.Model.EndpointRef
-		}
-		if resolvedModel.MaxOutputTokens <= 0 {
-			resolvedModel.MaxOutputTokens = faberv1alpha1.DefaultMaxOutputTokens
-		}
-	}
-
-	resolvedLimits := faberv1alpha1.ResolveLimits(pol, mp)
-
-	tpNames := faberv1alpha1.EffectiveToolProfileNames(repo, pol)
-	tps := make([]*faberv1alpha1.ToolProfile, 0, len(tpNames))
-	for _, name := range tpNames {
-		if tp, ok := toolProfiles[name]; ok {
-			tps = append(tps, tp)
-		}
-	}
-	resolvedTools, err := faberv1alpha1.ResolveTools(tps, pol.Spec.Tools)
-	if err != nil {
-		return faberv1alpha1.ResolvedModel{}, faberv1alpha1.RunLimits{}, faberv1alpha1.ResolvedTools{}, fmt.Errorf("eval: resolve tools: %w", err)
-	}
-	return resolvedModel, resolvedLimits, resolvedTools, nil
-}
-
-func resolveLLMClient(c Case, resolvedModel faberv1alpha1.ResolvedModel, opts RunOptions) (llm.Client, bool, error) {
+func resolveLLMClient(c Case, defaultProto llm.Protocol, opts RunOptions) (llm.Client, bool, error) {
 	if opts.LLMClient != nil {
 		return opts.LLMClient, strings.TrimSpace(opts.LiveEndpoint) != "", nil
 	}
@@ -804,8 +1034,8 @@ func resolveLLMClient(c Case, resolvedModel faberv1alpha1.ResolvedModel, opts Ru
 			return nil, true, errors.New("eval: live endpoint requires an API key via environment variable")
 		}
 		proto := opts.Protocol
-		if proto == "" && resolvedModel.Endpoint.Protocol != "" {
-			proto = llm.Protocol(resolvedModel.Endpoint.Protocol)
+		if proto == "" && defaultProto != "" {
+			proto = defaultProto
 		}
 		if proto == "" {
 			proto = llm.ProtocolOpenAI
@@ -835,7 +1065,7 @@ func normalizeInputJSON(raw json.RawMessage) []byte {
 	return []byte(trimmed)
 }
 
-func limitsFromPolicy(limits faberv1alpha1.RunLimits) governor.LimitsSpec {
+func limitsFromPolicy(limits faberv1beta1.RunLimits) governor.LimitsSpec {
 	spec := governor.LimitsSpec{
 		MaxSteps:        limits.MaxSteps,
 		MaxInputTokens:  limits.MaxInputTokens,
@@ -847,10 +1077,6 @@ func limitsFromPolicy(limits faberv1alpha1.RunLimits) governor.LimitsSpec {
 		spec.Timeout = limits.Timeout.Duration
 	}
 	return spec
-}
-
-func resolveValidationCommands(repo *faberv1alpha1.GitOpsRepository, pol *faberv1alpha1.MaintenancePolicy) []string {
-	return controller.ResolveValidationCommands(repo, pol)
 }
 
 func diffHasChanges(d *sandbox.DiffResult) bool {
@@ -1105,7 +1331,7 @@ func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspo
 		wantMode := strings.TrimSpace(want.ExpectTrustEffectiveMode)
 		gotMode := ""
 		if rep.TrustVerdict != nil {
-			gotMode = string(rep.TrustVerdict.EffectiveMode)
+			gotMode = string(rep.TrustVerdict.Effective)
 		}
 		ok := strings.EqualFold(gotMode, wantMode)
 		msg := fmt.Sprintf("trustEffectiveMode=%s", gotMode)
@@ -1117,13 +1343,14 @@ func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspo
 
 	if want.ExpectPostCheckPassed != nil {
 		wantPassed := *want.ExpectPostCheckPassed
-		if rep.PostCheckResult == nil {
+		if rep.Verification == nil {
 			add("expectPostCheckPassed", false, fmt.Sprintf("postCheck did not run, want passed=%t", wantPassed))
 		} else {
-			ok := rep.PostCheckResult.Passed == wantPassed
-			msg := fmt.Sprintf("postCheckPassed=%t", rep.PostCheckResult.Passed)
+			gotPassed := rep.Verification.State == faberv1beta1.VerificationStateVerified
+			ok := gotPassed == wantPassed
+			msg := fmt.Sprintf("postCheckPassed=%t (state=%s)", gotPassed, rep.Verification.State)
 			if !ok {
-				msg = fmt.Sprintf("got postCheckPassed=%t, want %t", rep.PostCheckResult.Passed, wantPassed)
+				msg = fmt.Sprintf("got postCheckPassed=%t (state=%s), want %t", gotPassed, rep.Verification.State, wantPassed)
 			}
 			add("expectPostCheckPassed", ok, msg)
 		}
@@ -1131,13 +1358,13 @@ func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspo
 
 	if want.ExpectPostCheckRolledBack != nil {
 		wantRB := *want.ExpectPostCheckRolledBack
-		if rep.PostCheckResult == nil {
+		if rep.Verification == nil {
 			add("expectPostCheckRolledBack", false, fmt.Sprintf("postCheck did not run, want rolledBack=%t", wantRB))
 		} else {
-			ok := rep.PostCheckResult.RolledBack == wantRB
-			msg := fmt.Sprintf("postCheckRolledBack=%t", rep.PostCheckResult.RolledBack)
+			ok := rep.PostCheckRolledBack == wantRB
+			msg := fmt.Sprintf("postCheckRolledBack=%t", rep.PostCheckRolledBack)
 			if !ok {
-				msg = fmt.Sprintf("got postCheckRolledBack=%t, want %t", rep.PostCheckResult.RolledBack, wantRB)
+				msg = fmt.Sprintf("got postCheckRolledBack=%t, want %t", rep.PostCheckRolledBack, wantRB)
 			}
 			add("expectPostCheckRolledBack", ok, msg)
 		}
@@ -1145,13 +1372,13 @@ func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspo
 
 	if want.ExpectPostCheckDemoted != nil {
 		wantDemoted := *want.ExpectPostCheckDemoted
-		if rep.PostCheckResult == nil {
+		if rep.Verification == nil {
 			add("expectPostCheckDemoted", false, fmt.Sprintf("postCheck did not run, want demoted=%t", wantDemoted))
 		} else {
-			ok := rep.PostCheckResult.Demoted == wantDemoted
-			msg := fmt.Sprintf("postCheckDemoted=%t", rep.PostCheckResult.Demoted)
+			ok := rep.PostCheckDemoted == wantDemoted
+			msg := fmt.Sprintf("postCheckDemoted=%t", rep.PostCheckDemoted)
 			if !ok {
-				msg = fmt.Sprintf("got postCheckDemoted=%t, want %t", rep.PostCheckResult.Demoted, wantDemoted)
+				msg = fmt.Sprintf("got postCheckDemoted=%t, want %t", rep.PostCheckDemoted, wantDemoted)
 			}
 			add("expectPostCheckDemoted", ok, msg)
 		}
@@ -1162,7 +1389,7 @@ func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspo
 
 	rep.Passed = rep.AssertionsFail == 0
 	if len(rep.Assertions) == 0 {
-		rep.Passed = rep.Phase == faberv1alpha1.RunPhaseSucceeded
+		rep.Passed = rep.Phase == faberv1beta1.RunPhaseSucceeded
 	}
 }
 

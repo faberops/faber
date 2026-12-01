@@ -160,6 +160,6 @@ assertions:
     targetPath: kubernetes/apps/default/echo-server/app/helmrelease.yaml
   expectDiffAllowed: true
   expectedRoutes:
-    - default-open-pr
+    - open-flux-fix-pr
   maxSteps: 6
   maxCostUsd: 0.08

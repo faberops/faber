@@ -8,42 +8,44 @@ import (
 	"sort"
 	"strings"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/operator/presets"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 const openAPIDefaultServerURL = "https://faber.example.com"
 
+type openAPIAutomationEntry struct {
+	auto     faberv1beta1.Automation
+	playbook *faberv1beta1.Playbook
+}
+
 func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
-	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "maintenancepolicies", "")
+	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automations", "")
 	if code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
-	var policies []faberv1alpha1.MaintenancePolicy
+	var entries []openAPIAutomationEntry
 	if s.k8sReader != nil {
 		for _, queryNS := range targetNS {
-			var list faberv1alpha1.MaintenancePolicyList
+			var list faberv1beta1.AutomationList
 			if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
-				s.logger.Warn("list MaintenancePolicies for openapi.json failed", slog.String("namespace", queryNS), slog.Any("error", err))
+				s.logger.Warn("list Automations for openapi.json failed", slog.String("namespace", queryNS), slog.Any("error", err))
 				continue
 			}
 			for i := range list.Items {
-				pol := list.Items[i]
-				if expanded, _, err := presets.ResolvePolicy(r.Context(), s.k8sReader, &pol); err == nil && expanded != nil {
-					pol = *expanded
-				}
-				policies = append(policies, pol)
+				auto := list.Items[i]
+				pb := s.resolvePlaybookForAutomation(r.Context(), &auto)
+				entries = append(entries, openAPIAutomationEntry{auto: auto, playbook: pb})
 			}
 		}
 	}
 
-	doc := s.buildOpenAPIDocument(policies)
+	doc := s.buildOpenAPIDocument(entries)
 	w.Header().Set("Cache-Control", "no-cache")
 	s.writeJSON(w, http.StatusOK, doc)
 }
 
-func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy) map[string]any {
+func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[string]any {
 	ver := strings.TrimSpace(s.version)
 	if ver == "" {
 		ver = "0.2.0"
@@ -341,7 +343,7 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 		"/api/v1/repositories": map[string]any{
 			"get": map[string]any{
 				"operationId": "listRepositories",
-				"summary":     "List GitOpsRepository resources with effective guardrails",
+				"summary":     "List Repository resources with effective guardrails",
 				"tags":        []string{"Repositories"},
 				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
 				"responses": map[string]any{
@@ -350,50 +352,38 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 				},
 			},
 		},
-		"/api/v1/modelprofiles": map[string]any{
+		"/api/v1/connectors": map[string]any{
 			"get": map[string]any{
-				"operationId": "listModelProfiles",
-				"summary":     "List ModelProfile resources",
-				"tags":        []string{"Profiles"},
+				"operationId": "listConnectors",
+				"summary":     "List Connector resources",
+				"tags":        []string{"Connectors"},
 				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
 				"responses": map[string]any{
-					"200": jsonResponse("ModelProfile list", map[string]any{"$ref": "#/components/schemas/ModelProfileListResponse"}),
+					"200": jsonResponse("Connector list", map[string]any{"$ref": "#/components/schemas/ConnectorListResponse"}),
 					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 				},
 			},
 		},
-		"/api/v1/toolprofiles": map[string]any{
+		"/api/v1/playbooks": map[string]any{
 			"get": map[string]any{
-				"operationId": "listToolProfiles",
-				"summary":     "List ToolProfile resources",
-				"tags":        []string{"Profiles"},
+				"operationId": "listPlaybooks",
+				"summary":     "List Playbook resources",
+				"tags":        []string{"Playbooks"},
 				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
 				"responses": map[string]any{
-					"200": jsonResponse("ToolProfile list", map[string]any{"$ref": "#/components/schemas/ToolProfileListResponse"}),
+					"200": jsonResponse("Playbook list", map[string]any{"$ref": "#/components/schemas/PlaybookListResponse"}),
 					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 				},
 			},
 		},
-		"/api/v1/notificationprofiles": map[string]any{
+		"/api/v1/trustpolicies": map[string]any{
 			"get": map[string]any{
-				"operationId": "listNotificationProfiles",
-				"summary":     "List NotificationProfile resources",
-				"tags":        []string{"Profiles"},
+				"operationId": "listTrustPolicies",
+				"summary":     "List TrustPolicy resources",
+				"tags":        []string{"TrustPolicies"},
 				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
 				"responses": map[string]any{
-					"200": jsonResponse("NotificationProfile list", map[string]any{"$ref": "#/components/schemas/NotificationProfileListResponse"}),
-					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
-				},
-			},
-		},
-		"/api/v1/actionprofiles": map[string]any{
-			"get": map[string]any{
-				"operationId": "listActionProfiles",
-				"summary":     "List ActionProfile resources",
-				"tags":        []string{"Profiles"},
-				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
-				"responses": map[string]any{
-					"200": jsonResponse("ActionProfile list", map[string]any{"$ref": "#/components/schemas/ActionProfileListResponse"}),
+					"200": jsonResponse("TrustPolicy list", map[string]any{"$ref": "#/components/schemas/TrustPolicyListResponse"}),
 					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 				},
 			},
@@ -477,18 +467,6 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 					"200": jsonResponse("Updated global pause state", map[string]any{"$ref": "#/components/schemas/SystemPauseState"}),
 					"400": jsonResponse("Invalid request payload", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 					"403": jsonResponse("Mutation forbidden", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
-				},
-			},
-		},
-		"/api/v1/policytemplates": map[string]any{
-			"get": map[string]any{
-				"operationId": "listPolicyTemplates",
-				"summary":     "List PolicyTemplate resources",
-				"tags":        []string{"Policies", "Templates"},
-				"parameters":  []map[string]any{queryParam("namespace", "Optional namespace filter", "string")},
-				"responses": map[string]any{
-					"200": jsonResponse("PolicyTemplate list", map[string]any{"$ref": "#/components/schemas/PolicyTemplateListResponse"}),
-					"503": jsonResponse("Kubernetes reader unavailable", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 				},
 			},
 		},
@@ -680,26 +658,26 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 		},
 	}
 
-	// Emit concrete typed per-policy invoke paths embedding each live
-	// MaintenancePolicy's spec.inputSchema and spec.outputSchema.
-	sorted := append([]faberv1alpha1.MaintenancePolicy(nil), policies...)
+	// Emit concrete typed per-automation invoke paths embedding each live
+	// Playbook's spec.inputSchema and spec.outputSchema.
+	sorted := append([]openAPIAutomationEntry(nil), entries...)
 	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i].Name != sorted[j].Name {
-			return sorted[i].Name < sorted[j].Name
+		if sorted[i].auto.Name != sorted[j].auto.Name {
+			return sorted[i].auto.Name < sorted[j].auto.Name
 		}
-		return sorted[i].Namespace < sorted[j].Namespace
+		return sorted[i].auto.Namespace < sorted[j].auto.Namespace
 	})
 
 	seenPolicyPath := map[string]bool{}
 	for i := range sorted {
-		pol := &sorted[i]
-		if seenPolicyPath[pol.Name] {
+		entry := &sorted[i]
+		if seenPolicyPath[entry.auto.Name] {
 			continue
 		}
-		seenPolicyPath[pol.Name] = true
-		pathKey := "/v1/invoke/" + pol.Name
+		seenPolicyPath[entry.auto.Name] = true
+		pathKey := "/v1/invoke/" + entry.auto.Name
 		paths[pathKey] = map[string]any{
-			"post": buildPolicyInvokeOperation(pol),
+			"post": buildPolicyInvokeOperation(&entry.auto, entry.playbook),
 		}
 	}
 
@@ -726,20 +704,16 @@ func (s *Server) buildOpenAPIDocument(policies []faberv1alpha1.MaintenancePolicy
 	}
 }
 
-func buildPolicyInvokeOperation(pol *faberv1alpha1.MaintenancePolicy) map[string]any {
-	if expanded, err := presets.ExpandPolicy(pol); err == nil && expanded != nil {
-		pol = expanded
-	}
+func buildPolicyInvokeOperation(auto *faberv1beta1.Automation, pb *faberv1beta1.Playbook) map[string]any {
 	inputSchema := map[string]any{"type": "object"}
-	if pol.Spec.InputSchema != nil && len(bytes.TrimSpace(pol.Spec.InputSchema.Raw)) > 0 {
-		if parsed := parseOpenAPI31Schema(pol.Spec.InputSchema.Raw); parsed != nil {
+	if pb != nil && pb.Spec.InputSchema != nil && len(bytes.TrimSpace(pb.Spec.InputSchema.Raw)) > 0 {
+		if parsed := parseOpenAPI31Schema(pb.Spec.InputSchema.Raw); parsed != nil {
 			inputSchema = parsed
 		}
 	}
 	outputSchema := map[string]any{"type": "object"}
-	effectiveOutputRaw, _ := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(pol)
-	if len(bytes.TrimSpace(effectiveOutputRaw)) > 0 {
-		if parsed := parseOpenAPI31Schema(effectiveOutputRaw); parsed != nil {
+	if pb != nil && pb.Spec.OutputSchema != nil && len(bytes.TrimSpace(pb.Spec.OutputSchema.Raw)) > 0 {
+		if parsed := parseOpenAPI31Schema(pb.Spec.OutputSchema.Raw); parsed != nil {
 			outputSchema = parsed
 		}
 	}
@@ -747,7 +721,7 @@ func buildPolicyInvokeOperation(pol *faberv1alpha1.MaintenancePolicy) map[string
 	reqSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"namespace":      map[string]any{"type": "string", "default": pol.Namespace},
+			"namespace":      map[string]any{"type": "string", "default": auto.Namespace},
 			"input":          inputSchema,
 			"dryRun":         map[string]any{"type": "boolean", "default": false},
 			"dedupeKey":      map[string]any{"type": "string"},
@@ -761,7 +735,7 @@ func buildPolicyInvokeOperation(pol *faberv1alpha1.MaintenancePolicy) map[string
 			"runId":         map[string]any{"type": "string"},
 			"runName":       map[string]any{"type": "string"},
 			"namespace":     map[string]any{"type": "string"},
-			"policy":        map[string]any{"type": "string", "const": pol.Name},
+			"policy":        map[string]any{"type": "string", "const": auto.Name},
 			"phase":         map[string]any{"type": "string"},
 			"tier":          map[string]any{"type": "integer"},
 			"dryRun":        map[string]any{"type": "boolean"},
@@ -778,19 +752,20 @@ func buildPolicyInvokeOperation(pol *faberv1alpha1.MaintenancePolicy) map[string
 	}
 
 	tierLabel := "Tier 0 read-only"
-	if pol.Spec.Tools.Sandbox != nil && pol.Spec.Tools.Sandbox.Enabled {
+	repoName := primaryAutomationRepoName(auto)
+	if repoName != "" || (pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil && (pb.Spec.Requires.Validator.Required == nil || *pb.Spec.Requires.Validator.Required)) {
 		tierLabel = "Tier 1 sandbox"
 	}
 
-	repoDesc := "Cluster-only (no GitOpsRepository)"
-	if repoName := strings.TrimSpace(pol.Spec.RepositoryRef.Name); repoName != "" {
+	repoDesc := "Cluster-only (no Repository)"
+	if repoName != "" {
 		repoDesc = "Repository " + repoName
 	}
 
 	return map[string]any{
-		"operationId": "invokePolicy_" + sanitizeIdentifier(pol.Name),
-		"summary":     "Invoke MaintenancePolicy " + pol.Name + " synchronously",
-		"description": repoDesc + " in namespace " + pol.Namespace + " (" + tierLabel + ").",
+		"operationId": "invokePolicy_" + sanitizeIdentifier(auto.Name),
+		"summary":     "Invoke Automation " + auto.Name + " synchronously",
+		"description": repoDesc + " in namespace " + auto.Namespace + " (" + tierLabel + ").",
 		"tags":        []string{"Policies", "Invoke"},
 		"requestBody": map[string]any{
 			"required": false,
@@ -864,86 +839,62 @@ func openAPIComponentSchemas() map[string]any {
 			},
 			"required": []string{"items", "count"},
 		},
-		"ModelProfileView": map[string]any{
+		"ConnectorView": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"name":              map[string]any{"type": "string"},
 				"namespace":         map[string]any{"type": "string"},
+				"type":              map[string]any{"type": "string"},
 				"default":           map[string]any{"type": "boolean"},
-				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
-				"spec":              map[string]any{"type": "object"},
-				"status":            map[string]any{"type": "object"},
-			},
-			"required": []string{"name", "namespace", "default", "spec", "status"},
-		},
-		"ModelProfileListResponse": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ModelProfileView"}},
-				"count": map[string]any{"type": "integer"},
-			},
-			"required": []string{"items", "count"},
-		},
-		"ToolProfileView": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"name":              map[string]any{"type": "string"},
-				"namespace":         map[string]any{"type": "string"},
-				"default":           map[string]any{"type": "boolean"},
-				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
-				"spec":              map[string]any{"type": "object"},
-				"status":            map[string]any{"type": "object"},
-			},
-			"required": []string{"name", "namespace", "default", "spec", "status"},
-		},
-		"ToolProfileListResponse": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ToolProfileView"}},
-				"count": map[string]any{"type": "integer"},
-			},
-			"required": []string{"items", "count"},
-		},
-		"NotificationProfileView": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"name":              map[string]any{"type": "string"},
-				"namespace":         map[string]any{"type": "string"},
-				"default":           map[string]any{"type": "boolean"},
-				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
-				"spec":              map[string]any{"type": "object"},
-				"status":            map[string]any{"type": "object"},
-			},
-			"required": []string{"name", "namespace", "default", "spec", "status"},
-		},
-		"NotificationProfileListResponse": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/NotificationProfileView"}},
-				"count": map[string]any{"type": "integer"},
-			},
-			"required": []string{"items", "count"},
-		},
-		"ActionProfileView": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"name":              map[string]any{"type": "string"},
-				"namespace":         map[string]any{"type": "string"},
-				"default":           map[string]any{"type": "boolean"},
-				"trustMode":         map[string]any{"type": "string", "enum": []string{"Observe", "HITL", "AITL", "Auto"}},
-				"trustStreak":       map[string]any{"type": "integer"},
-				"demotedAt":         map[string]any{"type": "string", "format": "date-time"},
 				"ready":             map[string]any{"type": "boolean"},
 				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
 				"spec":              map[string]any{"type": "object"},
 				"status":            map[string]any{"type": "object"},
 			},
-			"required": []string{"name", "namespace", "default", "trustMode", "trustStreak", "ready", "spec", "status"},
+			"required": []string{"name", "namespace", "type", "default", "ready", "spec", "status"},
 		},
-		"ActionProfileListResponse": map[string]any{
+		"ConnectorListResponse": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ActionProfileView"}},
+				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ConnectorView"}},
+				"count": map[string]any{"type": "integer"},
+			},
+			"required": []string{"items", "count"},
+		},
+		"PlaybookView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":              map[string]any{"type": "string"},
+				"namespace":         map[string]any{"type": "string"},
+				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
+				"spec":              map[string]any{"type": "object"},
+				"status":            map[string]any{"type": "object"},
+			},
+			"required": []string{"name", "namespace", "spec", "status"},
+		},
+		"PlaybookListResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PlaybookView"}},
+				"count": map[string]any{"type": "integer"},
+			},
+			"required": []string{"items", "count"},
+		},
+		"TrustPolicyView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":              map[string]any{"type": "string"},
+				"namespace":         map[string]any{"type": "string"},
+				"creationTimestamp": map[string]any{"type": "string", "format": "date-time"},
+				"spec":              map[string]any{"type": "object"},
+				"status":            map[string]any{"type": "object"},
+			},
+			"required": []string{"name", "namespace", "spec", "status"},
+		},
+		"TrustPolicyListResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/TrustPolicyView"}},
 				"count": map[string]any{"type": "integer"},
 			},
 			"required": []string{"items", "count"},

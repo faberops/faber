@@ -262,12 +262,12 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 		KubectlApplyFunc: func(_ context.Context, yamlDoc string, _ string) (string, error) {
 			applyCalled = true
 			appliedDoc = yamlDoc
-			return "policytemplate.faberops.dev/sample-health-watch configured", nil
+			return "playbook.faberops.dev/sample-health-watch configured", nil
 		},
 	}); err != nil {
 		t.Fatalf("catalog install --apply failed: %v", err)
 	}
-	if !applyCalled || !strings.Contains(appliedDoc, "kind: PolicyTemplate") {
+	if !applyCalled || !strings.Contains(appliedDoc, "kind: Playbook") {
 		t.Fatalf("expected KubectlApplyFunc to receive rendered YAML, called=%v", applyCalled)
 	}
 

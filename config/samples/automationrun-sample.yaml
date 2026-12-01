@@ -1,0 +1,14 @@
+apiVersion: faberops.dev/v1beta1
+kind: AutomationRun
+metadata:
+  name: ops-hygiene-manual-sample
+  namespace: faber
+spec:
+  automationRef:
+    name: ops-hygiene
+  triggerSource: manual
+  triggerOrigin: cli
+  dedupeKey: manual-sample-1
+  dryRun: true
+  input:
+    scope: weekly-hygiene

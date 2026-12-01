@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
 # End-to-end release verification suite for Faber running against a kind cluster.
 # Executes seven sequential scenarios with zero external LLM spend:
-#   1. Zero-Git Tier 0 quickstart, namespace default ModelProfile, and RBAC pre-flight
+#   1. Zero-Git Tier 0 quickstart, namespace default LLM Connector, and RBAC pre-flight
 #   2. Multi-tenant isolation with rbac.namespaced=true and --watch-namespace
 #   3. One-command Tier 1 agent-sandbox subchart and real Forgejo pull request
 #   4. v1.4.0 Full Loop: dedicated webhook listener, $0 preCheck short-circuit,
-#      podLog + RW K8sAction HITL + postCheck rollback/demotion, Global Kill Switch,
+#      log trigger + RW K8sAction HITL + postCheck rollback/demotion, Global Kill Switch,
 #      and Observe Shadow Mode Scorecard
 #   5. v1.5.0 Active Learning & Cross-Service Correlation: chart default --learning
 #      omission compatibility, HITL rejection signal -> .faber/rules.md PR on real
 #      Forgejo (agent/learning/rules-update), and 4-service CloudEvent burst collapsing
-#      into one correlated RemediationRun
+#      into one correlated AutomationRun
 #   6. v1.6.0 TargetCluster, Trusted-Proxy Ownership ACL Quorum, and Hub/Spoke Fleet:
-#      9th CRD TargetCluster + GET /api/v1/clusters redaction, trusted-proxy 2-of-2
+#      TargetCluster + GET /api/v1/clusters redaction, trusted-proxy 2-of-2
 #      distinct owner quorum enforcement (401/403/409/200), and real Hub/Spoke Fleet
 #      ingest + remote approve pull/execute/ack flow
 #   7. v1.7.0 Composable Catalog Ecosystem: GET /api/v1/catalog across all 4 categories,
 #      pack detail with rbacDelta, POST /api/v1/catalog/render provenance YAML applied
-#      into kind (PolicyTemplate + MaintenancePolicy admission and reconciliation),
+#      into kind (Playbook + Automation admission and reconciliation),
 #      /metrics faber_catalog_packs_loaded exposure, and SPA /catalog route HTML check
 
 set -euo pipefail
@@ -94,7 +94,7 @@ dump_diagnostics() {
   kubectl get nodes -o wide || true
   kubectl get pods -A -o wide || true
   kubectl get events -A --sort-by=.lastTimestamp | tail -n 40 || true
-  kubectl get maintenancepolicies,policytemplates,modelprofiles,actionprofiles,gitopsrepositories,targetclusters,remediationruns -A -o yaml || true
+  kubectl get connectors,repositories,playbooks,automations,automationruns,trustpolicies,targetclusters -A -o yaml || true
   kubectl get sandboxtemplates,sandboxwarmpools,sandboxclaims,sandboxes -A -o yaml 2>/dev/null || true
 
   local ns
@@ -152,24 +152,24 @@ wait_for_run_succeeded() {
   local start_ts now_ts raw phase
   start_ts="$(date +%s)"
   while true; do
-    raw="$(kubectl -n "${ns}" get remediationrun "${run_name}" -o json 2>/dev/null || true)"
+    raw="$(kubectl -n "${ns}" get automationrun "${run_name}" -o json 2>/dev/null || true)"
     phase="$(printf '%s' "${raw}" | jq -r '.status.phase // ""' 2>/dev/null || true)"
     case "${phase}" in
       Succeeded)
-        log "RemediationRun ${ns}/${run_name} reached phase Succeeded"
+        log "AutomationRun ${ns}/${run_name} reached phase Succeeded"
         return 0
         ;;
       Failed|Cancelled|Skipped)
-        log "RemediationRun ${ns}/${run_name} ended in unexpected phase ${phase}:"
+        log "AutomationRun ${ns}/${run_name} ended in unexpected phase ${phase}:"
         printf '%s\n' "${raw}" | jq '.status' 2>/dev/null || printf '%s\n' "${raw}"
-        fail "RemediationRun ${ns}/${run_name} entered terminal phase ${phase}"
+        fail "AutomationRun ${ns}/${run_name} entered terminal phase ${phase}"
         ;;
     esac
     now_ts="$(date +%s)"
     if [ $((now_ts - start_ts)) -ge "${timeout_sec}" ]; then
-      log "Last RemediationRun status for ${ns}/${run_name} (phase=${phase}):"
+      log "Last AutomationRun status for ${ns}/${run_name} (phase=${phase}):"
       printf '%s\n' "${raw}" | jq '.status' 2>/dev/null || printf '%s\n' "${raw}"
-      fail "Timed out after ${timeout_sec}s waiting for RemediationRun ${ns}/${run_name} to succeed"
+      fail "Timed out after ${timeout_sec}s waiting for AutomationRun ${ns}/${run_name} to succeed"
     fi
     sleep 3
   done
@@ -267,31 +267,34 @@ create_mockllm_secret_and_profile() {
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
   cat <<EOF | kubectl apply -f -
-apiVersion: faberops.dev/v1alpha1
-kind: ModelProfile
+apiVersion: faberops.dev/v1beta1
+kind: Connector
 metadata:
   name: ${profile_name}
   namespace: ${ns}
 spec:
+  type: llm
+  url: http://mockllm.faber-e2e-infra.svc.cluster.local:8080
   default: true
-  endpoint:
-    baseUrl: http://mockllm.faber-e2e-infra.svc.cluster.local:8080
+  capabilities:
+    - read
+  secretRef:
+    name: mockllm-api-key
+    key: api-key
+  config:
     protocol: openai
-    apiKeySecretRef:
-      name: mockllm-api-key
-      key: api-key
-  primary: mock-primary
-  verifier: mock-verifier
+    model: mock-primary
+    verifierModel: mock-verifier
 EOF
 
   wait_for_json_condition \
-    "ModelProfile ${ns}/${profile_name} ready" \
-    60 "${ns}" "modelprofile/${profile_name}" \
+    "Connector ${ns}/${profile_name} ready" \
+    60 "${ns}" "connector/${profile_name}" \
     '.status.ready == true'
 }
 
 run_scenario_1() {
-  log "=== Scenario 1: Zero-Git Tier 0 Quickstart, Default ModelProfile, and RBAC Pre-Flight ==="
+  log "=== Scenario 1: Zero-Git Tier 0 Quickstart, Default LLM Connector, and RBAC Pre-Flight ==="
   ensure_namespace faber
 
   helm upgrade --install faber "${REPO_ROOT}/charts/faber" \
@@ -307,18 +310,40 @@ run_scenario_1() {
   create_mockllm_secret_and_profile faber default-mockllm
 
   cat <<'EOF' | kubectl apply -f -
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: e2e-cert-watch
   namespace: faber
 spec:
-  preset: cert-and-secret-watch
+  version: "2.0.0"
+  description: E2E cert and secret audit playbook
+  prompt: Audit ExternalSecret and Certificate status conditions without reading Secret values.
+  requires:
+    connectors:
+      - llm
+    k8sReadScopes:
+      - apiGroups: ["external-secrets.io"]
+        resources: ["externalsecrets"]
+        verbs: ["get", "list"]
+      - apiGroups: ["cert-manager.io"]
+        resources: ["certificates"]
+        verbs: ["get", "list"]
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: e2e-cert-watch
+  namespace: faber
+spec:
+  playbookRef:
+    name: e2e-cert-watch
+  trust: Observe
 EOF
 
   wait_for_json_condition \
-    "MaintenancePolicy faber/e2e-cert-watch reports Ready=False with Reason=MissingRBAC" \
-    60 faber "maintenancepolicy/e2e-cert-watch" \
+    "Automation faber/e2e-cert-watch reports Ready=False with Reason=MissingRBAC" \
+    60 faber "automation/e2e-cert-watch" \
     '(.status.ready // false) == false and ([.status.conditions[]? | select(.type == "Ready" and .status == "False" and .reason == "MissingRBAC")] | length > 0)'
 
   log "Upgrading Faber release with rbac.extraClusterRules for external-secrets.io and cert-manager.io"
@@ -332,13 +357,13 @@ EOF
     --set-json 'rbac.extraClusterRules=[{"apiGroups":["external-secrets.io"],"resources":["externalsecrets"],"verbs":["get","list"]},{"apiGroups":["cert-manager.io"],"resources":["certificates"],"verbs":["get","list"]}]' \
     --wait --timeout 180s
 
-  # Trigger immediate policy re-reconciliation so SelfSubjectAccessReview runs against the updated ClusterRole.
-  kubectl -n faber annotate maintenancepolicy e2e-cert-watch faberops.dev/rbac-recheck=granted --overwrite >/dev/null
+  # Trigger immediate automation re-reconciliation so SelfSubjectAccessReview runs against the updated ClusterRole.
+  kubectl -n faber annotate automation e2e-cert-watch faberops.dev/rbac-recheck=granted --overwrite >/dev/null
 
   wait_for_json_condition \
-    "MaintenancePolicy faber/e2e-cert-watch transitions to Ready=True with activePreset and default ModelProfile" \
-    60 faber "maintenancepolicy/e2e-cert-watch" \
-    '.status.ready == true and .status.activePreset == "cert-and-secret-watch" and .status.modelProfile == "default-mockllm"'
+    "Automation faber/e2e-cert-watch transitions to Ready=True" \
+    60 faber "automation/e2e-cert-watch" \
+    '.status.ready == true'
 
   start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/api/v1/whoami"
 
@@ -350,16 +375,17 @@ EOF
 
   run_name="$(printf '%s' "${trigger_resp}" | jq -r '.name // ""')"
   if [ -z "${run_name}" ]; then
-    fail "Scenario 1 trigger did not return a RemediationRun name: ${trigger_resp}"
+    fail "Scenario 1 trigger did not return an AutomationRun name: ${trigger_resp}"
   fi
-  log "Triggered Scenario 1 RemediationRun faber/${run_name}"
+  log "Triggered Scenario 1 AutomationRun faber/${run_name}"
 
   wait_for_run_succeeded faber "${run_name}" 120
 
   # Clean up the cluster-wide faber release before Scenario 2 so only faber-team-b reconciles team-b,
   # and so Scenario 3 exercises a clean one-command install with agentSandbox.enabled=true.
-  kubectl -n faber delete maintenancepolicy e2e-cert-watch --ignore-not-found >/dev/null
-  kubectl -n faber delete remediationrun "${run_name}" --ignore-not-found >/dev/null
+  kubectl -n faber delete automation e2e-cert-watch --ignore-not-found >/dev/null
+  kubectl -n faber delete playbook e2e-cert-watch --ignore-not-found >/dev/null
+  kubectl -n faber delete automationrun "${run_name}" --ignore-not-found >/dev/null
   helm uninstall faber --namespace faber >/dev/null
   kubectl -n faber wait --for=delete pod -l app.kubernetes.io/instance=faber --timeout=90s >/dev/null 2>&1 || true
 
@@ -404,13 +430,15 @@ run_scenario_2() {
   create_mockllm_secret_and_profile team-b team-b-default
 
   cat <<'EOF' | kubectl apply -f -
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
   name: team-b-pod-watch
   namespace: team-b
 spec:
-  systemPrompt: Inspect crashing pods in the team-b namespace.
+  version: "2.0.0"
+  description: Inspect crashing pods in team-b
+  prompt: Inspect crashing pods in the team-b namespace.
   triggers:
     - name: watch-pods
       kubernetes:
@@ -418,8 +446,10 @@ spec:
         kind: Pod
         namespaces:
           - default
-  tools:
-    kubernetes:
+  requires:
+    connectors:
+      - llm
+    k8sReadScopes:
       - apiGroups:
           - ""
         resources:
@@ -427,22 +457,32 @@ spec:
         verbs:
           - get
           - list
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: team-b-pod-watch
+  namespace: team-b
+spec:
+  playbookRef:
+    name: team-b-pod-watch
+  trust: Observe
 EOF
 
   wait_for_json_condition \
-    "MaintenancePolicy team-b/team-b-pod-watch fails closed with Reason=NamespaceNotWatched" \
-    60 team-b "maintenancepolicy/team-b-pod-watch" \
+    "Automation team-b/team-b-pod-watch fails closed with Reason=NamespaceNotWatched" \
+    60 team-b "automation/team-b-pod-watch" \
     '(.status.ready // false) == false and ([.status.conditions[]? | select(.type == "Ready" and .status == "False" and .reason == "NamespaceNotWatched")] | length > 0)'
 
   log "Patching trigger namespace on team-b/team-b-pod-watch from default to team-b"
-  kubectl -n team-b patch maintenancepolicy team-b-pod-watch \
+  kubectl -n team-b patch playbook team-b-pod-watch \
     --type=json \
     -p='[{"op":"replace","path":"/spec/triggers/0/kubernetes/namespaces","value":["team-b"]}]' >/dev/null
 
   wait_for_json_condition \
-    "MaintenancePolicy team-b/team-b-pod-watch transitions to Ready=True" \
-    60 team-b "maintenancepolicy/team-b-pod-watch" \
-    '.status.ready == true and .status.modelProfile == "team-b-default"'
+    "Automation team-b/team-b-pod-watch transitions to Ready=True" \
+    60 team-b "automation/team-b-pod-watch" \
+    '.status.ready == true'
 
   helm uninstall faber-team-b --namespace team-b >/dev/null
   kubectl -n team-b wait --for=delete pod -l app.kubernetes.io/instance=faber-team-b --timeout=90s >/dev/null 2>&1 || true
@@ -644,12 +684,14 @@ run_scenario_3() {
   create_mockllm_secret_and_profile faber default-mockllm
 
   cat <<'EOF' | kubectl apply -f -
-apiVersion: faberops.dev/v1alpha1
-kind: GitOpsRepository
+apiVersion: faberops.dev/v1beta1
+kind: Repository
 metadata:
   name: e2e-forgejo-repo
   namespace: faber
 spec:
+  kind: gitops
+  url: http://forgejo.forgejo.svc.cluster.local:3000/faber-e2e/home-ops
   forge:
     provider: forgejo
     baseUrl: http://forgejo.forgejo.svc.cluster.local:3000
@@ -660,46 +702,69 @@ spec:
     tokenSecretRef:
       name: forgejo-token
       key: token
-  validation:
+  validator:
+    mode: image
     sandboxTemplateRef:
       name: faber-validator
-    commands:
+      namespace: faber
+    command:
       - kubeconform -strict kubernetes/apps/demo/deployment.yaml
-EOF
-
-  wait_for_json_condition \
-    "GitOpsRepository faber/e2e-forgejo-repo ready" \
-    60 faber "gitopsrepository/e2e-forgejo-repo" \
-    '.status.ready == true'
-
-  cat <<'EOF' | kubectl apply -f -
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
-metadata:
-  name: e2e-manifest-fix
-  namespace: faber
-spec:
-  repositoryRef:
-    name: e2e-forgejo-repo
-  systemPrompt: |
-    E2E_SCENARIO_3_MANIFEST_FIX
-    Reconcile kubernetes/apps/demo/deployment.yaml so spec.replicas is 2.
-    Read the file in the sandbox, update spec.replicas to 2, validate with offline kubeconform, and open a PR.
-  tools:
-    sandbox:
-      enabled: true
-      validationCommands:
-        - kubeconform -strict kubernetes/apps/demo/deployment.yaml
-  diffPolicy:
+  guardrails:
     allowPaths:
       - kubernetes/apps/**
     requireValidation: true
 EOF
 
   wait_for_json_condition \
-    "MaintenancePolicy faber/e2e-manifest-fix ready with default ModelProfile and verifier" \
-    60 faber "maintenancepolicy/e2e-manifest-fix" \
-    '.status.ready == true and .status.modelProfile == "default-mockllm" and .status.effectiveVerifier == "mock-verifier"'
+    "Repository faber/e2e-forgejo-repo ready" \
+    60 faber "repository/e2e-forgejo-repo" \
+    '.status.ready == true'
+
+  cat <<'EOF' | kubectl apply -f -
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
+metadata:
+  name: e2e-manifest-fix
+  namespace: faber
+spec:
+  version: "2.0.0"
+  description: Reconcile demo deployment replicas in Forgejo
+  prompt: |
+    E2E_SCENARIO_3_MANIFEST_FIX
+    Reconcile kubernetes/apps/demo/deployment.yaml so spec.replicas is 2.
+    Read the file in the sandbox, update spec.replicas to 2, validate with offline kubeconform, and open a PR.
+  actions:
+    - name: open-fix-pr
+      kind: open_pr
+      ceiling: AITL
+  routes:
+    - name: open-fix-pr
+      when: 'output.action == "open_pr"'
+      action: open-fix-pr
+  requires:
+    connectors:
+      - llm
+    repository: true
+    validator:
+      mode: image
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: e2e-manifest-fix
+  namespace: faber
+spec:
+  playbookRef:
+    name: e2e-manifest-fix
+  repositoryRefs:
+    - name: e2e-forgejo-repo
+  trust: AITL
+EOF
+
+  wait_for_json_condition \
+    "Automation faber/e2e-manifest-fix ready" \
+    60 faber "automation/e2e-manifest-fix" \
+    '.status.ready == true'
 
   start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/api/v1/whoami"
   local trigger_resp run_name
@@ -710,23 +775,23 @@ EOF
 
   run_name="$(printf '%s' "${trigger_resp}" | jq -r '.name // ""')"
   if [ -z "${run_name}" ]; then
-    fail "Scenario 3 trigger did not return a RemediationRun name: ${trigger_resp}"
+    fail "Scenario 3 trigger did not return an AutomationRun name: ${trigger_resp}"
   fi
-  log "Triggered Scenario 3 RemediationRun faber/${run_name}"
+  log "Triggered Scenario 3 AutomationRun faber/${run_name}"
 
   wait_for_run_succeeded faber "${run_name}" 240
 
   local run_json pr_number pr_url pr_branch
-  run_json="$(kubectl -n faber get remediationrun "${run_name}" -o json)"
+  run_json="$(kubectl -n faber get automationrun "${run_name}" -o json)"
   pr_number="$(printf '%s' "${run_json}" | jq -r '.status.pr.number // 0')"
   pr_url="$(printf '%s' "${run_json}" | jq -r '.status.pr.url // ""')"
   pr_branch="$(printf '%s' "${run_json}" | jq -r '.status.pr.branch // ""')"
 
   if [ "${pr_number}" -le 0 ] || [ -z "${pr_url}" ]; then
     printf '%s\n' "${run_json}" | jq '.status'
-    fail "Expected RemediationRun ${run_name} to record an opened PR, got number=${pr_number} url=${pr_url}"
+    fail "Expected AutomationRun ${run_name} to record an opened PR, got number=${pr_number} url=${pr_url}"
   fi
-  log "RemediationRun opened Forgejo PR #${pr_number} (${pr_url}) on branch ${pr_branch}"
+  log "AutomationRun opened Forgejo PR #${pr_number} (${pr_url}) on branch ${pr_branch}"
 
   start_port_forward forgejo svc/forgejo 13000 3000 "http://127.0.0.1:13000/api/v1/version"
 
@@ -767,9 +832,10 @@ EOF
 run_scenario_4() {
   log "=== Scenario 4: v1.4.0 Full Loop (Dedicated Webhook, PreCheck, PodLog/K8sAction Rollback, Kill Switch, Scorecard) ==="
 
-  # Clean up Scenario 3 policy and runs so Scenario 4 starts with a clean policy set.
-  kubectl -n faber delete maintenancepolicy e2e-manifest-fix --ignore-not-found >/dev/null
-  kubectl -n faber delete remediationrun -l faberops.dev/policy=e2e-manifest-fix --ignore-not-found >/dev/null
+  # Clean up Scenario 3 automation and runs so Scenario 4 starts with a clean automation set.
+  kubectl -n faber delete automation e2e-manifest-fix --ignore-not-found >/dev/null
+  kubectl -n faber delete playbook e2e-manifest-fix --ignore-not-found >/dev/null
+  kubectl -n faber delete automationrun -l faberops.dev/automation=e2e-manifest-fix --ignore-not-found >/dev/null
 
   log "Upgrading Faber release with dedicated ingest-only webhook listener on :8082"
   helm upgrade --install faber "${REPO_ROOT}/charts/faber" \
@@ -923,11 +989,9 @@ EOF
 
   kubectl apply -f "${SCRIPT_DIR}/manifests/scenario4-policies.yaml" >/dev/null
 
-  wait_for_json_condition "ActionProfile faber/e2e-v140-k8s-profile ready" 60 faber "actionprofile/e2e-v140-k8s-profile" '(.status.ready // false) == true'
-  wait_for_json_condition "ActionProfile faber/e2e-v140-observe-profile ready" 60 faber "actionprofile/e2e-v140-observe-profile" '(.status.ready // false) == true'
-  wait_for_json_condition "MaintenancePolicy faber/e2e-v140-webhook ready" 60 faber "maintenancepolicy/e2e-v140-webhook" '(.status.ready // false) == true'
-  wait_for_json_condition "MaintenancePolicy faber/e2e-v140-precheck-healthy ready" 60 faber "maintenancepolicy/e2e-v140-precheck-healthy" '(.status.ready // false) == true'
-  wait_for_json_condition "MaintenancePolicy faber/e2e-v140-shadow-observe ready" 60 faber "maintenancepolicy/e2e-v140-shadow-observe" '(.status.ready // false) == true'
+  wait_for_json_condition "Automation faber/e2e-v140-webhook ready" 60 faber "automation/e2e-v140-webhook" '(.status.ready // false) == true'
+  wait_for_json_condition "Automation faber/e2e-v140-precheck-healthy ready" 60 faber "automation/e2e-v140-precheck-healthy" '(.status.ready // false) == true'
+  wait_for_json_condition "Automation faber/e2e-v140-shadow-observe ready" 60 faber "automation/e2e-v140-shadow-observe" '(.status.ready // false) == true'
 
   # --- 4(a) Dedicated ingest-only webhook listener (:8082) ---
   log "Scenario 4(a): Verifying dedicated ingest-only webhook listener on :8082"
@@ -983,11 +1047,11 @@ EOF
     -d '{"namespace":"faber"}')"
   pc_run_name="$(printf '%s' "${pc_resp}" | jq -r '.name // ""')"
   if [ -z "${pc_run_name}" ]; then
-    fail "Scenario 4(b) trigger did not return a RemediationRun name: ${pc_resp}"
+    fail "Scenario 4(b) trigger did not return an AutomationRun name: ${pc_resp}"
   fi
 
   wait_for_run_succeeded faber "${pc_run_name}" 120
-  pc_run_json="$(kubectl -n faber get remediationrun "${pc_run_name}" -o json)"
+  pc_run_json="$(kubectl -n faber get automationrun "${pc_run_name}" -o json)"
   if ! printf '%s' "${pc_run_json}" | jq -e '
     (.status.preCheckResult.passed // false) == true and
     (.status.preCheckResult.shortCircuited // false) == true and
@@ -999,26 +1063,26 @@ EOF
   fi
   log "Scenario 4(b) PASSED: preCheck short-circuited faber/${pc_run_name} with 0 steps and \$0.00 cost"
 
-  # --- 4(c) podLog trigger -> failing preCheck -> K8sAction HITL -> approve -> postCheck rollback + demotion ---
-  log "Scenario 4(c): Verifying podLog trigger, HITL approval, K8sAction rollout-restart, postCheck rollback and AITL->HITL demotion"
+  # --- 4(c) log trigger -> failing preCheck -> K8sAction HITL -> approve -> postCheck rollback + demotion ---
+  log "Scenario 4(c): Verifying log trigger, HITL approval, K8sAction rollout-restart, postCheck rollback and AITL->HITL demotion"
   kubectl apply -f "${SCRIPT_DIR}/manifests/scenario4-podlog-policy.yaml" >/dev/null
-  wait_for_json_condition "MaintenancePolicy faber/e2e-v140-k8s-action-rollback ready" 60 faber "maintenancepolicy/e2e-v140-k8s-action-rollback" '(.status.ready // false) == true'
+  wait_for_json_condition "Automation faber/e2e-v140-k8s-action-rollback ready" 60 faber "automation/e2e-v140-k8s-action-rollback" '(.status.ready // false) == true'
 
   local podlog_run_name="" podlog_run_json="" podlog_run_id=""
   wait_start="$(date +%s)"
   while true; do
-    podlog_run_name="$(kubectl -n faber get remediationruns -l faberops.dev/policy=e2e-v140-k8s-action-rollback,faberops.dev/trigger-source=pod_log -o json | jq -r '.items[0].metadata.name // ""')"
+    podlog_run_name="$(kubectl -n faber get automationruns -l faberops.dev/automation=e2e-v140-k8s-action-rollback -o json | jq -r '.items[0].metadata.name // ""')"
     if [ -n "${podlog_run_name}" ]; then
-      podlog_run_json="$(kubectl -n faber get remediationrun "${podlog_run_name}" -o json 2>/dev/null || true)"
+      podlog_run_json="$(kubectl -n faber get automationrun "${podlog_run_name}" -o json 2>/dev/null || true)"
       if [ -n "${podlog_run_json}" ] && printf '%s' "${podlog_run_json}" | jq -e '(.status.phase // "") == "WaitingApproval"' >/dev/null 2>&1; then
-        log "Verified podLog-triggered RemediationRun faber/${podlog_run_name} paused in WaitingApproval"
+        log "Verified log-triggered AutomationRun faber/${podlog_run_name} paused in WaitingApproval"
         break
       fi
     fi
     now_ts="$(date +%s)"
     if [ $((now_ts - wait_start)) -ge 120 ]; then
-      kubectl -n faber get remediationruns -l faberops.dev/policy=e2e-v140-k8s-action-rollback -o yaml || true
-      fail "Timed out waiting for podLog-triggered RemediationRun to reach WaitingApproval"
+      kubectl -n faber get automationruns -l faberops.dev/automation=e2e-v140-k8s-action-rollback -o yaml || true
+      fail "Timed out waiting for log-triggered AutomationRun to reach WaitingApproval"
     fi
     sleep 3
   done
@@ -1045,17 +1109,17 @@ EOF
   if ! printf '%s' "${approve_resp}" | jq -e '.decision == "approved"' >/dev/null 2>&1; then
     fail "Scenario 4(c) approve endpoint returned unexpected payload: ${approve_resp}"
   fi
-  log "Approved RemediationRun faber/${podlog_run_name} (runId=${podlog_run_id}) with X-Faber-Origin: cli"
+  log "Approved AutomationRun faber/${podlog_run_name} (runId=${podlog_run_id}) with X-Faber-Origin: cli"
 
   wait_for_json_condition \
-    "RemediationRun faber/${podlog_run_name} fails postCheck, rolls back, and demotes AITL to HITL" \
-    90 faber "remediationrun/${podlog_run_name}" \
+    "AutomationRun faber/${podlog_run_name} fails postCheck, rolls back, and demotes AITL to HITL" \
+    90 faber "automationrun/${podlog_run_name}" \
     '(.status.phase // "") == "Failed" and (.status.approval.state // "") == "Approved" and (.status.postCheckResult.passed // false) == false and (.status.postCheckResult.rolledBack // false) == true and (.status.postCheckResult.demoted // false) == true'
 
   wait_for_json_condition \
-    "ActionProfile faber/e2e-v140-k8s-profile records demotedAt and trustStreak=0" \
-    60 faber "actionprofile/e2e-v140-k8s-profile" \
-    '(.status.demotedAt // "") != "" and (.status.trustStreak // 0) == 0'
+    "Automation faber/e2e-v140-k8s-action-rollback records demoted earned trust" \
+    60 faber "automation/e2e-v140-k8s-action-rollback" \
+    '([.status.trust[]? | select(.earned == "HITL")] | length) >= 1'
 
   local error_deploy_json
   error_deploy_json="$(kubectl -n e2e-v140 get deployment e2e-error-app -o json)"
@@ -1063,7 +1127,7 @@ EOF
     printf '%s\n' "${error_deploy_json}" | jq '.spec.template.metadata.annotations'
     fail "Expected rollout-restart annotation to be rolled back on e2e-v140/e2e-error-app"
   fi
-  log "Scenario 4(c) PASSED: podLog -> failing preCheck -> HITL approve -> rollout-restart -> postCheck rollback and AITL->HITL demotion"
+  log "Scenario 4(c) PASSED: log trigger -> failing preCheck -> HITL approve -> rollout-restart -> postCheck rollback and AITL->HITL demotion"
 
   # --- 4(d) Global Kill Switch ---
   log "Scenario 4(d): Verifying Global Kill Switch pause and resume"
@@ -1082,12 +1146,12 @@ EOF
     -d '{"namespace":"faber"}')"
   paused_run_name="$(printf '%s' "${paused_trigger_resp}" | jq -r '.name // ""')"
   if [ -z "${paused_run_name}" ]; then
-    fail "Scenario 4(d) trigger while paused did not return a RemediationRun name: ${paused_trigger_resp}"
+    fail "Scenario 4(d) trigger while paused did not return an AutomationRun name: ${paused_trigger_resp}"
   fi
 
   wait_for_json_condition \
-    "RemediationRun faber/${paused_run_name} is Skipped with Reason=SystemPaused" \
-    60 faber "remediationrun/${paused_run_name}" \
+    "AutomationRun faber/${paused_run_name} is Skipped with Reason=SystemPaused" \
+    60 faber "automationrun/${paused_run_name}" \
     '(.status.phase // "") == "Skipped" and ([.status.conditions[]? | select(.type == "Ready" and .reason == "SystemPaused")] | length > 0)'
 
   resume_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/system/pause" \
@@ -1108,11 +1172,11 @@ EOF
     -d '{"namespace":"faber"}')"
   obs_run_name="$(printf '%s' "${obs_trigger_resp}" | jq -r '.name // ""')"
   if [ -z "${obs_run_name}" ]; then
-    fail "Scenario 4(e) trigger did not return a RemediationRun name: ${obs_trigger_resp}"
+    fail "Scenario 4(e) trigger did not return an AutomationRun name: ${obs_trigger_resp}"
   fi
 
   wait_for_run_succeeded faber "${obs_run_name}" 120
-  obs_run_json="$(kubectl -n faber get remediationrun "${obs_run_name}" -o json)"
+  obs_run_json="$(kubectl -n faber get automationrun "${obs_run_name}" -o json)"
   if ! printf '%s' "${obs_run_json}" | jq -e '
     (.status.trustVerdict.effectiveMode // "") == "Observe" and
     ((.status.shadowPlan.wouldExecute // []) | index("k8s_action")) != null and
@@ -1148,8 +1212,9 @@ EOF
 run_scenario_5() {
   log "=== Scenario 5: v1.5.0 Active Learning & Cross-Service Correlation ==="
 
-  # Clean up Scenario 4 policies so Scenario 5 runs cleanly alongside Forgejo and e2e-v140 workloads.
-  kubectl -n faber delete maintenancepolicy e2e-v140-k8s-action-rollback --ignore-not-found >/dev/null
+  # Clean up Scenario 4 automations so Scenario 5 runs cleanly alongside Forgejo and e2e-v140 workloads.
+  kubectl -n faber delete automation e2e-v140-k8s-action-rollback --ignore-not-found >/dev/null
+  kubectl -n faber delete playbook e2e-v140-k8s-action-rollback --ignore-not-found >/dev/null
 
   # --- 5(c) Chart Backwards-Compatibility Check ---
   log "Scenario 5(c): Verifying Deployment omits default --learning flag while GET /api/v1/whoami reports learningEnabled=true"
@@ -1168,14 +1233,13 @@ run_scenario_5() {
   log "Scenario 5(c) PASSED: Deployment omits default --learning flag and /api/v1/whoami reports learningEnabled=true"
 
   kubectl apply -f "${SCRIPT_DIR}/manifests/scenario5-policies.yaml" >/dev/null
-  wait_for_json_condition "GitOpsRepository faber/e2e-forgejo-repo ready" 60 faber "gitopsrepository/e2e-forgejo-repo" '(.status.ready // false) == true'
-  wait_for_json_condition "ActionProfile faber/e2e-v150-hitl-profile ready" 60 faber "actionprofile/e2e-v150-hitl-profile" '(.status.ready // false) == true'
-  wait_for_json_condition "MaintenancePolicy faber/e2e-v150-learning-hitl ready" 60 faber "maintenancepolicy/e2e-v150-learning-hitl" '(.status.ready // false) == true'
-  wait_for_json_condition "MaintenancePolicy faber/e2e-v150-correlated-burst ready" 60 faber "maintenancepolicy/e2e-v150-correlated-burst" '(.status.ready // false) == true'
+  wait_for_json_condition "Repository faber/e2e-forgejo-repo ready" 60 faber "repository/e2e-forgejo-repo" '(.status.ready // false) == true'
+  wait_for_json_condition "Automation faber/e2e-v150-learning-hitl ready" 60 faber "automation/e2e-v150-learning-hitl" '(.status.ready // false) == true'
+  wait_for_json_condition "Automation faber/e2e-v150-correlated-burst ready" 60 faber "automation/e2e-v150-correlated-burst" '(.status.ready // false) == true'
 
   # --- 5(a) Active Learning .faber/rules.md PR on real Forgejo ---
   log "Scenario 5(a): Triggering HITL rejection learning signal and proposing .faber/rules.md PR on real Forgejo"
-  local rule_text="Never restart Deployment e2e-healthy-app during database pool incidents; inspect connection poolers first."
+  local rule_text="Never restart Deployment e2e-healthy-app during database pool incidents, inspect connection poolers first."
   local hitl_trigger_resp hitl_run_name hitl_run_json hitl_run_id reject_resp
   hitl_trigger_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/policies/e2e-v150-learning-hitl/runs" \
     -H "Content-Type: application/json" \
@@ -1183,16 +1247,16 @@ run_scenario_5() {
     -d '{"namespace":"faber"}')"
   hitl_run_name="$(printf '%s' "${hitl_trigger_resp}" | jq -r '.name // ""')"
   if [ -z "${hitl_run_name}" ]; then
-    fail "Scenario 5(a) trigger did not return a RemediationRun name: ${hitl_trigger_resp}"
+    fail "Scenario 5(a) trigger did not return an AutomationRun name: ${hitl_trigger_resp}"
   fi
-  log "Triggered Scenario 5(a) HITL RemediationRun faber/${hitl_run_name}"
+  log "Triggered Scenario 5(a) HITL AutomationRun faber/${hitl_run_name}"
 
   wait_for_json_condition \
-    "RemediationRun faber/${hitl_run_name} pauses in WaitingApproval" \
-    90 faber "remediationrun/${hitl_run_name}" \
+    "AutomationRun faber/${hitl_run_name} pauses in WaitingApproval" \
+    90 faber "automationrun/${hitl_run_name}" \
     '(.status.phase // "") == "WaitingApproval" and (.status.approval.state // "") == "Pending"'
 
-  hitl_run_json="$(kubectl -n faber get remediationrun "${hitl_run_name}" -o json)"
+  hitl_run_json="$(kubectl -n faber get automationrun "${hitl_run_name}" -o json)"
   hitl_run_id="$(printf '%s' "${hitl_run_json}" | jq -r '.status.transcriptRef // ""')"
   if [ -z "${hitl_run_id}" ]; then
     fail "Scenario 5(a) WaitingApproval run missing status.transcriptRef run ID"
@@ -1205,11 +1269,11 @@ run_scenario_5() {
   if ! printf '%s' "${reject_resp}" | jq -e '(.decision // "") == "rejected"' >/dev/null 2>&1; then
     fail "Scenario 5(a) reject endpoint returned unexpected payload: ${reject_resp}"
   fi
-  log "Rejected RemediationRun faber/${hitl_run_name} (runId=${hitl_run_id}) with learning rule comment"
+  log "Rejected AutomationRun faber/${hitl_run_name} (runId=${hitl_run_id}) with learning rule comment"
 
   wait_for_json_condition \
-    "RemediationRun faber/${hitl_run_name} reaches Cancelled after HITL rejection" \
-    60 faber "remediationrun/${hitl_run_name}" \
+    "AutomationRun faber/${hitl_run_name} reaches Cancelled after HITL rejection" \
+    60 faber "automationrun/${hitl_run_name}" \
     '(.status.phase // "") == "Cancelled" and (.status.approval.state // "") == "Rejected"'
 
   local learn_before_json="" wait_start now_ts
@@ -1303,39 +1367,39 @@ run_scenario_5() {
   local corr_runs_json="" corr_run_count=0 corr_run_name="" corr_run_json=""
   wait_start="$(date +%s)"
   while true; do
-    corr_runs_json="$(kubectl -n faber get remediationruns -l faberops.dev/policy=e2e-v150-correlated-burst -o json 2>/dev/null || true)"
+    corr_runs_json="$(kubectl -n faber get automationruns -l faberops.dev/automation=e2e-v150-correlated-burst -o json 2>/dev/null || true)"
     corr_run_count="$(printf '%s' "${corr_runs_json}" | jq -r '.items | length' 2>/dev/null || echo 0)"
     if [ "${corr_run_count}" -ge 1 ]; then
       break
     fi
     now_ts="$(date +%s)"
     if [ $((now_ts - wait_start)) -ge 45 ]; then
-      fail "Timed out waiting for correlated RemediationRun for policy e2e-v150-correlated-burst after 5s window"
+      fail "Timed out waiting for correlated AutomationRun for automation e2e-v150-correlated-burst after 5s window"
     fi
     sleep 2
   done
 
   # Wait briefly after flush to ensure no duplicate runs were emitted for the other 3 services.
   sleep 2
-  corr_runs_json="$(kubectl -n faber get remediationruns -l faberops.dev/policy=e2e-v150-correlated-burst -o json)"
+  corr_runs_json="$(kubectl -n faber get automationruns -l faberops.dev/automation=e2e-v150-correlated-burst -o json)"
   corr_run_count="$(printf '%s' "${corr_runs_json}" | jq -r '.items | length')"
   if [ "${corr_run_count}" -ne 1 ]; then
     printf '%s\n' "${corr_runs_json}" | jq '[.items[] | {name: .metadata.name, status: .status}]'
-    fail "Scenario 5(b) expected EXACTLY 1 correlated RemediationRun, got ${corr_run_count}"
+    fail "Scenario 5(b) expected EXACTLY 1 correlated AutomationRun, got ${corr_run_count}"
   fi
 
   corr_run_name="$(printf '%s' "${corr_runs_json}" | jq -r '.items[0].metadata.name // ""')"
-  log "Verified 4-service CloudEvent burst collapsed into single RemediationRun faber/${corr_run_name}"
+  log "Verified 4-service CloudEvent burst collapsed into single AutomationRun faber/${corr_run_name}"
 
   wait_for_run_succeeded faber "${corr_run_name}" 120
 
-  corr_runs_json="$(kubectl -n faber get remediationruns -l faberops.dev/policy=e2e-v150-correlated-burst -o json)"
+  corr_runs_json="$(kubectl -n faber get automationruns -l faberops.dev/automation=e2e-v150-correlated-burst -o json)"
   corr_run_count="$(printf '%s' "${corr_runs_json}" | jq -r '.items | length')"
   if [ "${corr_run_count}" -ne 1 ]; then
-    fail "Scenario 5(b) expected EXACTLY 1 correlated RemediationRun after completion, got ${corr_run_count}"
+    fail "Scenario 5(b) expected EXACTLY 1 correlated AutomationRun after completion, got ${corr_run_count}"
   fi
 
-  corr_run_json="$(kubectl -n faber get remediationrun "${corr_run_name}" -o json)"
+  corr_run_json="$(kubectl -n faber get automationrun "${corr_run_name}" -o json)"
   if ! printf '%s' "${corr_run_json}" | jq -e '
     (.status.phase // "") == "Succeeded" and
     (.status.correlation.groupBy // "") == "signature" and
@@ -1347,9 +1411,9 @@ run_scenario_5() {
     ([.status.correlation.affectedWorkloads[]? | select(contains("payments-api"))] | length) == 1
   ' >/dev/null 2>&1; then
     printf '%s\n' "${corr_run_json}" | jq '.status'
-    fail "Scenario 5(b) correlated RemediationRun missing expected absorbedCount=3 or 4 affectedWorkloads"
+    fail "Scenario 5(b) correlated AutomationRun missing expected absorbedCount=3 or 4 affectedWorkloads"
   fi
-  log "Scenario 5(b) PASSED: 4 distinct service CloudEvents collapsed into 1 Succeeded RemediationRun (absorbedCount=3, affectedWorkloads=4)"
+  log "Scenario 5(b) PASSED: 4 distinct service CloudEvents collapsed into 1 Succeeded AutomationRun (absorbedCount=3, affectedWorkloads=4)"
 
   log "Scenario 5 PASSED"
 }
@@ -1357,17 +1421,17 @@ run_scenario_5() {
 run_scenario_6() {
   log "=== Scenario 6: v1.6.0 TargetCluster, Trusted-Proxy Ownership ACL Quorum, and Hub/Spoke Fleet ==="
 
-  # Clean up Scenario 5 policies so Scenario 6 starts with a clean policy set.
-  kubectl -n faber delete maintenancepolicy e2e-v150-learning-hitl e2e-v150-correlated-burst --ignore-not-found >/dev/null
-  kubectl -n faber delete actionprofile e2e-v150-hitl-profile --ignore-not-found >/dev/null
+  # Clean up Scenario 5 automations so Scenario 6 starts with a clean automation set.
+  kubectl -n faber delete automation e2e-v150-learning-hitl e2e-v150-correlated-burst --ignore-not-found >/dev/null
+  kubectl -n faber delete playbook e2e-v150-learning-hitl e2e-v150-correlated-burst --ignore-not-found >/dev/null
 
-  # --- 6(a) 9th CRD TargetCluster installation, chart default flag check, and GET /api/v1/clusters ---
-  log "Scenario 6(a): Verifying 9th CRD TargetCluster installation, default flag omission, and GET /api/v1/clusters"
+  # --- 6(a) TargetCluster installation, chart default flag check, and GET /api/v1/clusters ---
+  log "Scenario 6(a): Verifying TargetCluster installation, default flag omission, and GET /api/v1/clusters"
   kubectl get crd targetclusters.faberops.dev >/dev/null
   local crd_count
   crd_count="$(kubectl get crds -o json | jq '[.items[] | select(.metadata.name | endswith(".faberops.dev"))] | length')"
-  if [ "${crd_count}" -lt 9 ]; then
-    fail "Expected at least 9 faberops.dev CRDs installed (including TargetCluster), got ${crd_count}"
+  if [ "${crd_count}" -ne 7 ]; then
+    fail "Expected 7 faberops.dev v1beta1 CRDs installed (including TargetCluster), got ${crd_count}"
   fi
   log "Verified ${crd_count} faberops.dev CRDs installed including targetclusters.faberops.dev"
 
@@ -1390,14 +1454,14 @@ run_scenario_6() {
   rm -f "${remote_ca_file}"
 
   cat <<'EOF' | kubectl apply -f - >/dev/null
-apiVersion: faberops.dev/v1alpha1
+apiVersion: faberops.dev/v1beta1
 kind: TargetCluster
 metadata:
   name: e2e-remote-cluster
   namespace: faber
 spec:
-  endpoint:
-    server: https://kubernetes.default.svc:443
+  apiServer:
+    url: https://kubernetes.default.svc:443
     bearerTokenSecretRef:
       name: e2e-target-cluster-creds
       key: token
@@ -1462,8 +1526,8 @@ EOF
     --wait --timeout 180s
 
   kubectl apply -f "${SCRIPT_DIR}/manifests/scenario6-policies.yaml" >/dev/null
-  wait_for_json_condition "ActionProfile faber/e2e-v160-acl-profile ready" 60 faber "actionprofile/e2e-v160-acl-profile" '(.status.ready // false) == true'
-  wait_for_json_condition "MaintenancePolicy faber/e2e-v160-acl-quorum ready" 60 faber "maintenancepolicy/e2e-v160-acl-quorum" '(.status.ready // false) == true'
+  wait_for_json_condition "TrustPolicy faber/e2e-v160-acl-trust ready" 60 faber "trustpolicy/e2e-v160-acl-trust" '(.status.ready // false) == true'
+  wait_for_json_condition "Automation faber/e2e-v160-acl-quorum ready" 60 faber "automation/e2e-v160-acl-quorum" '(.status.ready // false) == true'
 
   start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/healthz"
 
@@ -1515,16 +1579,16 @@ EOF
     -d '{}')"
   acl_run_name="$(printf '%s' "${acl_trigger_resp}" | jq -r '.name // ""')"
   if [ -z "${acl_run_name}" ]; then
-    fail "Scenario 6(b) authorized owner trigger did not return RemediationRun name: ${acl_trigger_resp}"
+    fail "Scenario 6(b) authorized owner trigger did not return AutomationRun name: ${acl_trigger_resp}"
   fi
   log "Triggered Scenario 6(b) ACL quorum run faber/${acl_run_name} as alice@example.com"
 
   wait_for_json_condition \
-    "RemediationRun faber/${acl_run_name} enters WaitingApproval requiring 2 approvals" \
-    120 faber "remediationrun/${acl_run_name}" \
+    "AutomationRun faber/${acl_run_name} enters WaitingApproval requiring 2 approvals" \
+    120 faber "automationrun/${acl_run_name}" \
     '(.status.phase // "") == "WaitingApproval" and (.status.approval.state // "") == "Pending" and (.status.approval.requiredApprovals // 0) == 2'
 
-  acl_run_json="$(kubectl -n faber get remediationrun "${acl_run_name}" -o json)"
+  acl_run_json="$(kubectl -n faber get automationrun "${acl_run_name}" -o json)"
   acl_run_id="$(printf '%s' "${acl_run_json}" | jq -r '.status.transcriptRef // ""')"
   if [ -z "${acl_run_id}" ]; then
     fail "Scenario 6(b) WaitingApproval run missing status.transcriptRef run ID"
@@ -1633,18 +1697,18 @@ EOF
 
   create_mockllm_secret_and_profile faber-spoke spoke-mockllm
   kubectl apply -f "${SCRIPT_DIR}/manifests/scenario6-spoke-policies.yaml" >/dev/null
-  wait_for_json_condition "MaintenancePolicy faber-spoke/e2e-v160-spoke-hitl ready" 60 faber-spoke "maintenancepolicy/e2e-v160-spoke-hitl" '(.status.ready // false) == true'
+  wait_for_json_condition "Automation faber-spoke/e2e-v160-spoke-hitl ready" 60 faber-spoke "automation/e2e-v160-spoke-hitl" '(.status.ready // false) == true'
 
   local spoke_run_name="e2e-v160-spoke-run-1"
-  kubectl -n faber-spoke delete remediationrun "${spoke_run_name}" --ignore-not-found >/dev/null
+  kubectl -n faber-spoke delete automationrun "${spoke_run_name}" --ignore-not-found >/dev/null
   cat <<EOF | kubectl apply -f - >/dev/null
-apiVersion: faberops.dev/v1alpha1
-kind: RemediationRun
+apiVersion: faberops.dev/v1beta1
+kind: AutomationRun
 metadata:
   name: ${spoke_run_name}
   namespace: faber-spoke
 spec:
-  policyRef:
+  automationRef:
     name: e2e-v160-spoke-hitl
   triggerSource: manual
   triggerOrigin: crd
@@ -1652,12 +1716,12 @@ spec:
 EOF
 
   wait_for_json_condition \
-    "RemediationRun faber-spoke/${spoke_run_name} enters WaitingApproval" \
-    120 faber-spoke "remediationrun/${spoke_run_name}" \
+    "AutomationRun faber-spoke/${spoke_run_name} enters WaitingApproval" \
+    120 faber-spoke "automationrun/${spoke_run_name}" \
     '(.status.phase // "") == "WaitingApproval" and (.status.approval.state // "") == "Pending"'
 
   local spoke_run_json spoke_run_id
-  spoke_run_json="$(kubectl -n faber-spoke get remediationrun "${spoke_run_name}" -o json)"
+  spoke_run_json="$(kubectl -n faber-spoke get automationrun "${spoke_run_name}" -o json)"
   spoke_run_id="$(printf '%s' "${spoke_run_json}" | jq -r '.status.transcriptRef // ""')"
   if [ -z "${spoke_run_id}" ]; then
     fail "Scenario 6(c) spoke WaitingApproval run missing status.transcriptRef run ID"
@@ -1708,15 +1772,15 @@ EOF
   fi
   log "Queued Fleet approve command on Hub for kind-spoke-eu/${spoke_run_id} as alice@example.com"
 
-  # Wait for Spoke to pull, execute, ack, and complete RemediationRun as Succeeded.
+  # Wait for Spoke to pull, execute, ack, and complete AutomationRun as Succeeded.
   wait_for_run_succeeded faber-spoke "${spoke_run_name}" 120
-  spoke_run_json="$(kubectl -n faber-spoke get remediationrun "${spoke_run_name}" -o json)"
+  spoke_run_json="$(kubectl -n faber-spoke get automationrun "${spoke_run_name}" -o json)"
   if ! printf '%s' "${spoke_run_json}" | jq -e '
     (.status.approval.state // "") == "Approved" and
     (.status.approval.decidedBy // "") == "alice@example.com"
   ' >/dev/null 2>&1; then
     printf '%s\n' "${spoke_run_json}" | jq '.status'
-    fail "Scenario 6(c) Spoke RemediationRun missing Approved status or decidedBy=alice@example.com"
+    fail "Scenario 6(c) Spoke AutomationRun missing Approved status or decidedBy=alice@example.com"
   fi
 
   # Verify Hub receives updated Succeeded phase on next spoke sync cycle.
@@ -1746,10 +1810,11 @@ EOF
 run_scenario_7() {
   log "=== Scenario 7: v1.7.0 Composable Catalog API, Declarative Render/Apply, Metrics, and SPA Route ==="
 
-  # Clean up Scenario 6 policies and upgrade Faber to clean default v1.7.0 cluster-wide mode
+  # Clean up Scenario 6 automations and upgrade Faber to clean default cluster-wide mode
   # with extra RBAC rules required by recipes/cert-and-secret-watch.
-  kubectl -n faber delete maintenancepolicy e2e-v160-acl-quorum --ignore-not-found >/dev/null
-  kubectl -n faber delete actionprofile e2e-v160-acl-profile --ignore-not-found >/dev/null
+  kubectl -n faber delete automation e2e-v160-acl-quorum --ignore-not-found >/dev/null
+  kubectl -n faber delete playbook e2e-v160-acl-quorum --ignore-not-found >/dev/null
+  kubectl -n faber delete trustpolicy e2e-v160-acl-trust --ignore-not-found >/dev/null
   kubectl -n faber delete targetcluster e2e-remote-cluster --ignore-not-found >/dev/null
 
   helm upgrade --install faber "${REPO_ROOT}/charts/faber" \
@@ -1808,24 +1873,24 @@ run_scenario_7() {
   fi
   log "Scenario 7(b) PASSED: pack detail includes templateYaml and non-empty rbacDelta"
 
-  # --- 7(c) POST /api/v1/catalog/render -> kubectl apply rendered PolicyTemplate + MaintenancePolicy ---
-  log "Scenario 7(c): Rendering PolicyTemplate and MaintenancePolicy YAML via POST /api/v1/catalog/render and applying into ${test_ns}"
+  # --- 7(c) POST /api/v1/catalog/render -> kubectl apply rendered Playbook + Automation ---
+  log "Scenario 7(c): Rendering Playbook and Automation YAML via POST /api/v1/catalog/render and applying into ${test_ns}"
   local pt_render_json pt_yaml mp_render_json mp_yaml
   pt_render_json="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/catalog/render" \
     -H "Content-Type: application/json" \
     -d "{\"category\":\"inputs\",\"name\":\"db-pool-logs\",\"namespace\":\"${test_ns}\",\"params\":{\"targetNamespace\":\"${test_ns}\",\"appLabel\":\"e2e-catalog-app\"}}")"
   pt_yaml="$(printf '%s' "${pt_render_json}" | jq -r '.yaml // ""')"
   if ! printf '%s' "${pt_yaml}" | grep -Fq '# faber-catalog:' || ! printf '%s' "${pt_yaml}" | grep -Fq 'faberops.dev/catalog-source'; then
-    log "Observed rendered PolicyTemplate YAML: ${pt_yaml}"
+    log "Observed rendered Playbook YAML: ${pt_yaml}"
     fail "Scenario 7(c) rendered inputs/db-pool-logs YAML missing # faber-catalog: or faberops.dev/catalog-source"
   fi
 
   mp_render_json="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/catalog/render" \
     -H "Content-Type: application/json" \
-    -d "{\"category\":\"recipes\",\"name\":\"cert-and-secret-watch\",\"namespace\":\"${test_ns}\",\"params\":{\"name\":\"e2e-v170-cert-watch\",\"modelProfile\":\"default-mockllm\"}}")"
+    -d "{\"category\":\"recipes\",\"name\":\"cert-and-secret-watch\",\"namespace\":\"${test_ns}\",\"params\":{\"name\":\"e2e-v170-cert-watch\",\"modelConnector\":\"default-mockllm\"}}")"
   mp_yaml="$(printf '%s' "${mp_render_json}" | jq -r '.yaml // ""')"
   if ! printf '%s' "${mp_yaml}" | grep -Fq '# faber-catalog:' || ! printf '%s' "${mp_yaml}" | grep -Fq 'faberops.dev/catalog-source'; then
-    log "Observed rendered MaintenancePolicy YAML: ${mp_yaml}"
+    log "Observed rendered Automation YAML: ${mp_yaml}"
     fail "Scenario 7(c) rendered recipes/cert-and-secret-watch YAML missing # faber-catalog: or faberops.dev/catalog-source"
   fi
   if ! printf '%s' "${mp_render_json}" | jq -e '((.rbacDelta.read // []) | length) >= 1' >/dev/null 2>&1; then
@@ -1836,15 +1901,15 @@ run_scenario_7() {
   printf '%s\n' "${mp_yaml}" | kubectl apply -f - >/dev/null
 
   wait_for_json_condition \
-    "PolicyTemplate ${test_ns}/input-db-pool-logs admitted and reconciled Ready=True" \
-    60 "${test_ns}" "policytemplate/input-db-pool-logs" \
+    "Playbook ${test_ns}/input-db-pool-logs admitted and reconciled Ready=True" \
+    60 "${test_ns}" "playbook/input-db-pool-logs" \
     '(.status.ready // false) == true and (.metadata.annotations["faberops.dev/catalog-source"] // "") != ""'
 
   wait_for_json_condition \
-    "MaintenancePolicy ${test_ns}/e2e-v170-cert-watch admitted and reconciled Ready=True" \
-    60 "${test_ns}" "maintenancepolicy/e2e-v170-cert-watch" \
-    '(.status.ready // false) == true and .status.activePreset == "cert-and-secret-watch" and .status.modelProfile == "default-mockllm" and (.metadata.annotations["faberops.dev/catalog-source"] // "") != ""'
-  log "Scenario 7(c) PASSED: rendered PolicyTemplate and MaintenancePolicy admitted and reconciled Ready=True with catalog provenance annotations"
+    "Automation ${test_ns}/e2e-v170-cert-watch admitted and reconciled Ready=True" \
+    60 "${test_ns}" "automation/e2e-v170-cert-watch" \
+    '(.status.ready // false) == true and (.metadata.annotations["faberops.dev/catalog-source"] // "") != ""'
+  log "Scenario 7(c) PASSED: rendered Playbook and Automation admitted and reconciled Ready=True with catalog provenance annotations"
 
   # --- 7(d) SPA /catalog route returns HTTP 200 with HTML ---
   log "Scenario 7(d): Verifying SPA route GET /catalog returns HTTP 200 with HTML"
@@ -1886,8 +1951,8 @@ run_scenario_7() {
   done
   log "Scenario 7(e) PASSED: /metrics exposed faber_catalog_packs_loaded across all 4 categories"
 
-  kubectl -n "${test_ns}" delete maintenancepolicy e2e-v170-cert-watch --ignore-not-found >/dev/null
-  kubectl -n "${test_ns}" delete policytemplate input-db-pool-logs --ignore-not-found >/dev/null
+  kubectl -n "${test_ns}" delete automation e2e-v170-cert-watch --ignore-not-found >/dev/null
+  kubectl -n "${test_ns}" delete playbook e2e-v170-cert-watch input-db-pool-logs --ignore-not-found >/dev/null
 
   log "Scenario 7 PASSED"
 }

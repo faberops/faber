@@ -113,9 +113,13 @@ rules:
   - apiGroups:
       - faberops.dev
     resources:
-      - gitopsrepositories
-      - maintenancepolicies
-      - remediationruns
+      - automations
+      - automationruns
+      - connectors
+      - playbooks
+      - repositories
+      - targetclusters
+      - trustpolicies
     verbs:
       - get
       - list
@@ -127,26 +131,13 @@ rules:
   - apiGroups:
       - faberops.dev
     resources:
-      - actionprofiles
-      - modelprofiles
-      - notificationprofiles
-      - policytemplates
-      - toolprofiles
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - faberops.dev
-    resources:
-      - actionprofiles/status
-      - gitopsrepositories/status
-      - maintenancepolicies/status
-      - modelprofiles/status
-      - notificationprofiles/status
-      - policytemplates/status
-      - remediationruns/status
-      - toolprofiles/status
+      - automations/status
+      - automationruns/status
+      - connectors/status
+      - playbooks/status
+      - repositories/status
+      - targetclusters/status
+      - trustpolicies/status
     verbs:
       - get
       - update
@@ -154,9 +145,13 @@ rules:
   - apiGroups:
       - faberops.dev
     resources:
-      - gitopsrepositories/finalizers
-      - maintenancepolicies/finalizers
-      - remediationruns/finalizers
+      - automations/finalizers
+      - automationruns/finalizers
+      - connectors/finalizers
+      - playbooks/finalizers
+      - repositories/finalizers
+      - targetclusters/finalizers
+      - trustpolicies/finalizers
     verbs:
       - update
   # Narrow cluster-wide read-only inspection and K8s watch triggers (NEVER secrets or configmaps)
