@@ -446,6 +446,55 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 				},
 			},
 		},
+		"/api/v1/memory": map[string]any{
+			"get": map[string]any{
+				"operationId": "listMemoryEntries",
+				"summary":     "List or full-text search tenant-partitioned operational memory entries",
+				"tags":        []string{"Memory"},
+				"parameters": []map[string]any{
+					queryParam("namespace", "Optional owning Automation tenant namespace filter", "string"),
+					queryParam("q", "Optional FTS5/tsvector full-text search query", "string"),
+					queryParam("tier", "Optional tier filter (gold, silver, bronze)", "string"),
+					queryParam("automation", "Optional Automation name filter", "string"),
+					queryParam("includeBronze", "When false, omit quarantined Bronze entries (default true)", "boolean"),
+					queryParam("limit", "Maximum memory entries to return (1 to 500, default 100)", "integer"),
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Operational memory entries", map[string]any{"$ref": "#/components/schemas/MemoryListResponse"}),
+					"400": jsonResponse("Invalid query parameter", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/memory/{id}/promote": map[string]any{
+			"post": map[string]any{
+				"operationId": "promoteMemoryEntry",
+				"summary":     "Pin an existing operational memory entry to Gold tier",
+				"tags":        []string{"Memory"},
+				"parameters": []map[string]any{
+					pathParam("id", "Memory entry identifier"),
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Promoted Gold memory entry", map[string]any{"$ref": "#/components/schemas/MemoryEntry"}),
+					"403": jsonResponse("Mutation forbidden", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Memory entry not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/memory/{id}": map[string]any{
+			"delete": map[string]any{
+				"operationId": "forgetMemoryEntry",
+				"summary":     "Cascading forget of an operational memory entry, reinforcements, derived children, and FTS index",
+				"tags":        []string{"Memory"},
+				"parameters": []map[string]any{
+					pathParam("id", "Memory entry identifier"),
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Memory entry forgotten", map[string]any{"$ref": "#/components/schemas/MemoryDeleteResponse"}),
+					"403": jsonResponse("Mutation forbidden", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Memory entry not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
 		"/api/v1/system/pause": map[string]any{
 			"get": map[string]any{
 				"operationId": "getSystemPauseState",
@@ -970,6 +1019,41 @@ func openAPIComponentSchemas() map[string]any {
 				"proposals": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/LearningProposal"}},
 			},
 			"required": []string{"enabled", "signals", "proposals"},
+		},
+		"MemoryEntry": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":                 map[string]any{"type": "string"},
+				"tenantNamespace":    map[string]any{"type": "string"},
+				"automationName":     map[string]any{"type": "string"},
+				"tier":               map[string]any{"type": "string", "enum": []string{"gold", "silver", "bronze"}},
+				"source":             map[string]any{"type": "string"},
+				"summary":            map[string]any{"type": "string"},
+				"content":            map[string]any{"type": "string"},
+				"reinforcementCount": map[string]any{"type": "integer"},
+				"verifiedRunId":      map[string]any{"type": "string"},
+				"parentId":           map[string]any{"type": "string"},
+				"fingerprint":        map[string]any{"type": "string"},
+				"createdAt":          map[string]any{"type": "string", "format": "date-time"},
+				"updatedAt":          map[string]any{"type": "string", "format": "date-time"},
+			},
+			"required": []string{"id", "tenantNamespace", "tier", "source", "summary", "content", "reinforcementCount", "createdAt", "updatedAt"},
+		},
+		"MemoryListResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"enabled": map[string]any{"type": "boolean"},
+				"entries": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/MemoryEntry"}},
+			},
+			"required": []string{"enabled", "entries"},
+		},
+		"MemoryDeleteResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"status": map[string]any{"type": "string"},
+				"id":     map[string]any{"type": "string"},
+			},
+			"required": []string{"status", "id"},
 		},
 		"LearningProposeRequest": map[string]any{
 			"type": "object",

@@ -147,6 +147,12 @@ Proba is the Faber web console, shipped as `ghcr.io/faberops/proba`. It runs as 
 | --- | --- | --- |
 | `learning.enabled` | `true` | Enable closed-loop active learning from PR reviews, closed PRs, human commits on Faber branches, HITL rejections, and agent-suggested rules. Omitted at default `true` for chart-first upgrade compatibility, and passes `--learning=false` only when set to `false`. See [Active Learning and Incident Correlation](../guides/active-learning-and-correlation.md). |
 
+## Operational Memory (`memory.*`)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `memory.enabled` | `false` | Enable slim SQLite FTS5 and PostgreSQL `tsvector` operational memory with Gold, Silver, and Bronze quarantine, PII and secret redaction, and cascading forget. Omitted at default `false` for chart-first upgrade compatibility, and passes `--memory-enabled=true` only when set to `true`. Individual Automations opt in via `spec.memory: true`. |
+
 ## Dedicated Webhook Listener (`webhook.*`)
 
 Run an isolated ingest-only listener when you want external alert or CI webhooks routed on a separate port with zero Web UI or `/api/v1/*` exposure.

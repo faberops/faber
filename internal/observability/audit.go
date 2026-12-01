@@ -37,6 +37,8 @@ const (
 	AuditEventAuthzDenied           = "authz.denied"
 	AuditEventFleetCommandQueued    = "fleet.command.queued"
 	AuditEventFleetCommandExecuted  = "fleet.command.executed"
+	AuditEventMemoryPromoted        = "memory.promoted"
+	AuditEventMemoryDeleted         = "memory.deleted"
 )
 
 // AuditEvent is one immutable structured governance and lifecycle audit record.

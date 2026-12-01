@@ -41,6 +41,7 @@ import (
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
 	"github.com/faberops/faber/internal/operator/effective"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/memory"
 	"github.com/faberops/faber/internal/operator/multicluster"
 	"github.com/faberops/faber/internal/operator/ownership"
 	gitopspolicy "github.com/faberops/faber/internal/operator/policy"
@@ -107,6 +108,7 @@ type AutomationRunReconciler struct {
 	AllowCrossNamespaceRefs     bool
 	AllowPrivateToolsForTesting bool
 	LearningEnabled             bool
+	MemoryEnabled               bool
 	GlobalMaxCostUSD24h         float64
 	NamespaceMaxCostUSD24h      float64
 	GlobalCircuitAlertCooldown  time.Duration
@@ -527,6 +529,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			K8sReader:       r.Client,
 			Store:           r.Store,
 			LearningEnabled: r.LearningEnabled,
+			MemoryEnabled:   r.MemoryEnabled,
 			RulesFetcher:    gitopscontext.NewForgeRulesFetcher(r.Client, r.HTTPClient, r.Metrics),
 			Logger:          logger,
 		}
@@ -766,6 +769,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		if storeRun.SuggestedRule != "" {
 			r.recordSuggestedRuleSignal(ctx, repo, auto.Name, storeRun.ID, storeRun.SuggestedRule, logger)
 		}
+		r.recordBronzeOutputMemory(ctx, &auto, runID, res.Output, logger)
 	}
 
 	inputsDigest := computeSHA256Digest(inputRaw)
@@ -1749,6 +1753,18 @@ func (r *AutomationRunReconciler) buildTools(
 		tools = append(tools, ociTools...)
 	}
 
+	// 4. On-demand memory_search tool when operational memory is enabled.
+	if r.MemoryEnabled && auto != nil && auto.Spec.Memory && r.Store != nil && strings.TrimSpace(auto.Namespace) != "" {
+		if memSvc, memErr := memory.NewService(memory.ServiceConfig{
+			Store:  r.Store,
+			Audit:  r.Audit,
+			Logger: r.logger(),
+			Now:    r.Now,
+		}); memErr == nil {
+			tools = append(tools, memory.NewSearchTool(memSvc, auto.Namespace))
+		}
+	}
+
 	return tools, nil
 }
 
@@ -2407,6 +2423,133 @@ func formatUSD(v float64) string {
 
 func truncateStatusText(s string) string {
 	return truncateTo(s, maxStatusErrorLen)
+}
+
+func (r *AutomationRunReconciler) recordBronzeOutputMemory(
+	ctx context.Context,
+	auto *faberv1beta1.Automation,
+	runID string,
+	rawOutput []byte,
+	logger *slog.Logger,
+) {
+	if !r.MemoryEnabled || r.Store == nil || auto == nil || !auto.Spec.Memory || len(rawOutput) == 0 {
+		return
+	}
+	facts, episodic, deadEnds := extractBronzeMemoryFromOutput(rawOutput)
+	if len(facts) == 0 && episodic == "" && len(deadEnds) == 0 {
+		return
+	}
+	memSvc, err := memory.NewService(memory.ServiceConfig{
+		Store:  r.Store,
+		Audit:  r.Audit,
+		Logger: logger,
+		Now:    r.Now,
+	})
+	if err != nil {
+		return
+	}
+	if _, err := memSvc.RecordLearnedFacts(ctx, memory.LearnedFactsInput{
+		TenantNamespace: auto.Namespace,
+		AutomationName:  auto.Name,
+		RunID:           runID,
+		LearnedFacts:    facts,
+		EpisodicSummary: episodic,
+		DeadEnds:        deadEnds,
+	}); err != nil && logger != nil {
+		logger.Warn("record Bronze operational memory failed",
+			slog.String("namespace", auto.Namespace),
+			slog.String("automation", auto.Name),
+			slog.String("run_id", runID),
+			slog.Any("error", err),
+		)
+	}
+}
+
+func extractBronzeMemoryFromOutput(raw []byte) (learnedFacts []string, episodic string, deadEnds []string) {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return nil, "", nil
+	}
+	learnedFacts = append(learnedFacts, stringSliceFromMap(m, "learnedFacts")...)
+	learnedFacts = append(learnedFacts, stringSliceFromMap(m, "learned_facts")...)
+	deadEnds = append(deadEnds, stringSliceFromMap(m, "deadEnds")...)
+	deadEnds = append(deadEnds, stringSliceFromMap(m, "dead_ends")...)
+	episodic = firstNonEmptyString(
+		stringFromMap(m, "episodicSummary"),
+		stringFromMap(m, "episodic_summary"),
+		stringFromMap(m, "lesson"),
+	)
+	return learnedFacts, episodic, deadEnds
+}
+
+func stringSliceFromMap(m map[string]any, key string) []string {
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, s := range v {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func (r *AutomationRunReconciler) recordHITLRejectionMemory(
+	ctx context.Context,
+	namespace, automationName, runID, actor, comment string,
+	logger *slog.Logger,
+) {
+	if !r.MemoryEnabled || r.Store == nil || strings.TrimSpace(namespace) == "" || strings.TrimSpace(comment) == "" {
+		return
+	}
+	if r.Client != nil && strings.TrimSpace(automationName) != "" {
+		var auto faberv1beta1.Automation
+		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: automationName}, &auto); err == nil {
+			if !auto.Spec.Memory {
+				return
+			}
+		}
+	}
+	memSvc, err := memory.NewService(memory.ServiceConfig{
+		Store:  r.Store,
+		Audit:  r.Audit,
+		Logger: logger,
+		Now:    r.Now,
+	})
+	if err != nil {
+		return
+	}
+	if _, err := memSvc.RecordFromHITLRejection(ctx, memory.HITLRejectionInput{
+		TenantNamespace: namespace,
+		AutomationName:  automationName,
+		RunID:           runID,
+		Actor:           actor,
+		Reason:          comment,
+	}); err != nil && logger != nil {
+		logger.Warn("record HITL rejection Gold memory failed",
+			slog.String("namespace", namespace),
+			slog.String("automation", automationName),
+			slog.String("run_id", runID),
+			slog.Any("error", err),
+		)
+	}
 }
 
 func (r *AutomationRunReconciler) recordSuggestedRuleSignal(

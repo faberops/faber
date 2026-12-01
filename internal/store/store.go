@@ -547,6 +547,32 @@ type LearningStore interface {
 	LastLearningProposalTime(ctx context.Context, repoNamespace, repoName string) (*time.Time, error)
 }
 
+// MemoryStore persists tenant-partitioned operational memory entries with
+// SQLite FTS5 or PostgreSQL tsvector full-text search and cascading forget.
+type MemoryStore interface {
+	// PutMemoryEntry persists a memory entry partitioned by TenantNamespace.
+	// When Fingerprint is non-empty and already exists in TenantNamespace, it
+	// merges tier upgrades and reinforces once per distinct run ID.
+	PutMemoryEntry(ctx context.Context, entry *MemoryEntry) error
+	// SearchMemory runs full-text search strictly scoped to filter.TenantNamespace.
+	// Quarantined Bronze entries (reinforcement_count < 2) are excluded unless
+	// filter.IncludeQuarantinedBronze is true.
+	SearchMemory(ctx context.Context, filter MemorySearchFilter) ([]MemoryEntry, error)
+	// GetMemoryEntry fetches a single memory entry by ID, returning ErrNotFound when absent.
+	GetMemoryEntry(ctx context.Context, id string) (*MemoryEntry, error)
+	// ReinforceMemoryEntry increments reinforcement_count for id. Duplicate calls
+	// with the same non-empty verifiedRunID are idempotent.
+	ReinforceMemoryEntry(ctx context.Context, id, verifiedRunID string, now time.Time) (*MemoryEntry, error)
+	// PromoteMemoryEntry updates the tier of an existing memory entry (for example
+	// human Gold pinning), returning ErrNotFound when absent.
+	PromoteMemoryEntry(ctx context.Context, id string, tier MemoryTier, now time.Time) (*MemoryEntry, error)
+	// ForgetMemoryEntry performs a cascading delete of id, its reinforcement records,
+	// any derived child entries, and its full-text index postings.
+	ForgetMemoryEntry(ctx context.Context, id string) error
+	// ListMemoryEntries lists memory entries matching filter, ordered newest first.
+	ListMemoryEntries(ctx context.Context, filter MemoryListFilter) ([]MemoryEntry, error)
+}
+
 // Store is the unified persistence interface implemented by SQLite (v0.1)
 // and designed for a drop-in PostgreSQL pgx driver (v0.3).
 type Store interface {
@@ -560,6 +586,7 @@ type Store interface {
 	SystemStateStore
 	LearningStore
 	FleetStore
+	MemoryStore
 	MaintenanceStore
 	Ping(ctx context.Context) error
 	Close() error

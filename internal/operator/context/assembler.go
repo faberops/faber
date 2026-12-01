@@ -17,6 +17,7 @@ import (
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/memory"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -61,6 +62,8 @@ type Assembler struct {
 	Store           store.RunStore
 	HistoryLimit    int
 	LearningEnabled bool
+	MemoryEnabled   bool
+	MemoryService   *memory.Service
 	RulesFetcher    RulesFetcherFunc
 	Logger          *slog.Logger
 }
@@ -78,10 +81,11 @@ type AssembleRequest struct {
 
 // AssembledContext separates the stable cached prefix from dynamic per-run user input.
 type AssembledContext struct {
-	RepoStandards string
-	SystemPrompt  string
-	UserMessage   string
-	History       []store.RunHistoryRecord
+	RepoStandards  string
+	SystemPrompt   string
+	UserMessage    string
+	History        []store.RunHistoryRecord
+	RecalledMemory []store.MemoryEntry
 }
 
 // Assemble loads curated repository standards into the cacheable prefix and
@@ -134,13 +138,80 @@ func (a *Assembler) Assemble(ctx context.Context, req AssembleRequest) (*Assembl
 		sysPrompt = strings.Join(parts, "\n\n")
 	}
 
-	userMsg := buildUserMessage(req, history, prFeedback)
+	var (
+		memoryBrief    string
+		recalledMemory []store.MemoryEntry
+	)
+	if a.MemoryEnabled && req.Automation.Spec.Memory && strings.TrimSpace(req.Automation.Namespace) != "" {
+		memSvc := a.resolveMemoryService()
+		if memSvc != nil {
+			recallRes, recallErr := memSvc.RecallBrief(ctx, memory.RecallRequest{
+				TenantNamespace: req.Automation.Namespace,
+				AutomationName:  req.Automation.Name,
+				Query:           buildMemoryRecallQuery(req),
+			})
+			if recallErr != nil {
+				if a.Logger != nil {
+					a.Logger.Warn("recall operational memory brief failed",
+						slog.String("namespace", req.Automation.Namespace),
+						slog.String("automation", req.Automation.Name),
+						slog.Any("error", recallErr),
+					)
+				}
+			} else if recallRes.Brief != "" {
+				memoryBrief = recallRes.Brief
+				recalledMemory = recallRes.Entries
+			}
+		}
+	}
+
+	userMsg := buildUserMessage(req, history, prFeedback, memoryBrief)
 	return &AssembledContext{
-		RepoStandards: standards,
-		SystemPrompt:  sysPrompt,
-		UserMessage:   userMsg,
-		History:       history,
+		RepoStandards:  standards,
+		SystemPrompt:   sysPrompt,
+		UserMessage:    userMsg,
+		History:        history,
+		RecalledMemory: recalledMemory,
 	}, nil
+}
+
+func (a *Assembler) resolveMemoryService() *memory.Service {
+	if a.MemoryService != nil {
+		return a.MemoryService
+	}
+	memStore, ok := a.Store.(store.MemoryStore)
+	if !ok || memStore == nil {
+		return nil
+	}
+	svc, err := memory.NewService(memory.ServiceConfig{
+		Store:  memStore,
+		Logger: a.Logger,
+	})
+	if err != nil {
+		return nil
+	}
+	return svc
+}
+
+func buildMemoryRecallQuery(req AssembleRequest) string {
+	var parts []string
+	if req.Automation != nil && strings.TrimSpace(req.Automation.Name) != "" {
+		parts = append(parts, strings.TrimSpace(req.Automation.Name))
+	}
+	if req.Run != nil && strings.TrimSpace(req.Run.Spec.DedupeKey) != "" {
+		parts = append(parts, strings.TrimSpace(req.Run.Spec.DedupeKey))
+	}
+	if req.Repository != nil && strings.TrimSpace(req.Repository.Name) != "" {
+		parts = append(parts, strings.TrimSpace(req.Repository.Name))
+	}
+	if req.Run != nil && req.Run.Spec.Input != nil && len(req.Run.Spec.Input.Raw) > 0 {
+		raw := strings.TrimSpace(string(req.Run.Spec.Input.Raw))
+		if len(raw) > 256 {
+			raw = raw[:256]
+		}
+		parts = append(parts, raw)
+	}
+	return strings.Join(parts, " ")
 }
 
 func (a *Assembler) loadRepoStandards(ctx context.Context, repo *faberv1beta1.Repository, providedRules string) (string, error) {
@@ -290,7 +361,7 @@ func (a *Assembler) loadPRFeedbackFromHistory(ctx context.Context, history []sto
 	return nil
 }
 
-func buildUserMessage(req AssembleRequest, history []store.RunHistoryRecord, prFeedback *prFeedbackContext) string {
+func buildUserMessage(req AssembleRequest, history []store.RunHistoryRecord, prFeedback *prFeedbackContext, memoryBrief string) string {
 	var b strings.Builder
 	b.WriteString("## Run Metadata\n")
 	fmt.Fprintf(&b, "- Automation: %s\n", req.Automation.Name)
@@ -365,6 +436,12 @@ func buildUserMessage(req AssembleRequest, history []store.RunHistoryRecord, prF
 			}
 			b.WriteString("\n")
 		}
+	}
+
+	if strings.TrimSpace(memoryBrief) != "" {
+		b.WriteString("\n## Operational Memory\n")
+		b.WriteString(strings.TrimSpace(memoryBrief))
+		b.WriteString("\n")
 	}
 
 	return b.String()

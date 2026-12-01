@@ -80,6 +80,7 @@ type ServerConfig struct {
 	UIReadOnly       bool
 	LearningEnabled  bool
 	LearningProposer LearningProposer
+	MemoryEnabled    bool
 	FleetRole        fleet.Role
 	FleetHub         *fleet.HubService
 	CatalogManager   *catalog.CatalogManager
@@ -199,6 +200,7 @@ type Server struct {
 	uiReadOnly        bool
 	learningEnabled   bool
 	learningProposer  LearningProposer
+	memoryEnabled     bool
 	now               func() time.Time
 	logger            *slog.Logger
 	mux               *http.ServeMux
@@ -300,6 +302,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		uiReadOnly:        cfg.UIReadOnly,
 		learningEnabled:   learningEnabled,
 		learningProposer:  cfg.LearningProposer,
+		memoryEnabled:     cfg.MemoryEnabled,
 		now:               nowFn,
 		logger:            logger,
 		mux:               http.NewServeMux(),
@@ -414,6 +417,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/scorecard", s.handleScorecard)
 	s.mux.HandleFunc("GET /api/v1/learning", s.handleGetLearning)
 	s.mux.HandleFunc("POST /api/v1/learning/propose", s.handleProposeLearning)
+	s.mux.HandleFunc("GET /api/v1/memory", s.handleListMemory)
+	s.mux.HandleFunc("POST /api/v1/memory/{id}/promote", s.handlePromoteMemory)
+	s.mux.HandleFunc("DELETE /api/v1/memory/{id}", s.handleDeleteMemory)
 	s.mux.HandleFunc("GET /api/v1/system/pause", s.handleGetSystemPause)
 	s.mux.HandleFunc("POST /api/v1/system/pause", s.handleSetSystemPause)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEventsSSE)

@@ -22,6 +22,7 @@ import (
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/connector"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/memory"
 	"github.com/faberops/faber/internal/operator/ownership"
 	"github.com/faberops/faber/internal/operator/precheck"
 	"github.com/faberops/faber/internal/operator/trust"
@@ -62,6 +63,7 @@ type PostMergeVerifierConfig struct {
 	WatchNamespaces     []string
 	Interval            time.Duration
 	VerificationWindow  time.Duration
+	MemoryEnabled       bool
 	Metrics             *observability.Metrics
 	Audit               *observability.AuditLogger
 	Now                 func() time.Time
@@ -88,6 +90,7 @@ type PostMergeVerifier struct {
 	watchNamespaces     []string
 	interval            time.Duration
 	window              time.Duration
+	memoryEnabled       bool
 	metrics             *observability.Metrics
 	audit               *observability.AuditLogger
 	now                 func() time.Time
@@ -134,6 +137,7 @@ func NewPostMergeVerifier(cfg PostMergeVerifierConfig) (*PostMergeVerifier, erro
 		watchNamespaces:     append([]string(nil), cfg.WatchNamespaces...),
 		interval:            interval,
 		window:              window,
+		memoryEnabled:       cfg.MemoryEnabled,
 		metrics:             cfg.Metrics,
 		audit:               cfg.Audit,
 		now:                 nowFn,
@@ -608,6 +612,7 @@ func (v *PostMergeVerifier) finalizeVerification(
 			if err := v.recomputeAutomationTrustAfterVerification(ctx, auto.Namespace, auto.Name, now); err != nil {
 				return status, err
 			}
+			v.recordVerifiedRunMemory(ctx, run, auto, status)
 		case faberv1beta1.VerificationStateReverted:
 			if err := applyAutomationTrustDemotion(
 				ctx,
@@ -659,6 +664,76 @@ func (v *PostMergeVerifier) finalizeVerification(
 		})
 	}
 	return status, nil
+}
+
+func (v *PostMergeVerifier) recordVerifiedRunMemory(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+	auto *faberv1beta1.Automation,
+	status *faberv1beta1.VerificationStatus,
+) {
+	if !v.memoryEnabled || v.store == nil || run == nil || auto == nil || !auto.Spec.Memory {
+		return
+	}
+	runID := resolveRunID(run)
+	humanApproved := run.Status.Approval != nil &&
+		(run.Status.Approval.State == faberv1beta1.ApprovalStateApproved || len(run.Status.Approval.Approvals) > 0)
+	if !humanApproved && runID != "" {
+		if cp, err := v.store.GetCheckpoint(ctx, runID); err == nil && cp != nil && cp.Decision == store.ApprovalDecisionApproved {
+			humanApproved = true
+		}
+	}
+
+	var details []string
+	if status != nil && strings.TrimSpace(status.Message) != "" {
+		details = append(details, strings.TrimSpace(status.Message))
+	}
+	if runID != "" {
+		if rec, err := v.store.GetRun(ctx, runID); err == nil && rec != nil {
+			if strings.TrimSpace(rec.RootCause) != "" {
+				details = append(details, "rootCause: "+strings.TrimSpace(rec.RootCause))
+			}
+			if strings.TrimSpace(rec.TargetPath) != "" {
+				details = append(details, "targetPath: "+strings.TrimSpace(rec.TargetPath))
+			}
+		}
+	}
+	if run.Status.PR != nil && run.Status.PR.Number > 0 {
+		details = append(details, fmt.Sprintf("PR #%d", run.Status.PR.Number))
+	}
+	summary := fmt.Sprintf("Verified %s run %s", auto.Name, run.Name)
+	if run.Spec.DedupeKey != "" {
+		summary = fmt.Sprintf("Verified %s for %s", auto.Name, run.Spec.DedupeKey)
+	}
+	content := strings.Join(details, " | ")
+	if content == "" {
+		content = summary
+	}
+
+	memSvc, err := memory.NewService(memory.ServiceConfig{
+		Store:  v.store,
+		Audit:  v.audit,
+		Logger: v.logger,
+		Now:    v.now,
+	})
+	if err != nil {
+		return
+	}
+	if _, err := memSvc.RecordFromVerifiedRun(ctx, memory.VerifiedRunInput{
+		TenantNamespace: auto.Namespace,
+		AutomationName:  auto.Name,
+		RunID:           runID,
+		HumanApproved:   humanApproved,
+		Summary:         summary,
+		Content:         content,
+	}); err != nil {
+		v.logger.Warn("record verified run operational memory failed",
+			slog.String("namespace", auto.Namespace),
+			slog.String("automation", auto.Name),
+			slog.String("run", run.Name),
+			slog.Any("error", err),
+		)
+	}
 }
 
 func (v *PostMergeVerifier) persistRunVerification(

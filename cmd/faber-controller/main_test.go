@@ -674,3 +674,23 @@ func TestParseFlagsCatalogSourcesAndManager(t *testing.T) {
 		t.Fatalf("unexpected catalog sources status: %+v", sources)
 	}
 }
+
+func TestParseFlagsMemoryEnabled(t *testing.T) {
+	t.Setenv("FABER_MEMORY_ENABLED", "")
+
+	defCfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(default): %v", err)
+	}
+	if defCfg.memoryEnabled {
+		t.Fatal("expected --memory-enabled default to be false")
+	}
+
+	onCfg, err := parseFlags([]string{"--memory-enabled=true"})
+	if err != nil {
+		t.Fatalf("parseFlags(--memory-enabled=true): %v", err)
+	}
+	if !onCfg.memoryEnabled {
+		t.Fatal("expected --memory-enabled=true to enable operational memory")
+	}
+}

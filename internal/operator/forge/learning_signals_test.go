@@ -126,6 +126,7 @@ func TestPRFeedbackSyncerCapturesAllLearningSignals(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
 		Spec: faberv1beta1.AutomationSpec{
 			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
+			Memory:      true,
 		},
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(repo, auto).Build()
@@ -138,12 +139,18 @@ func TestPRFeedbackSyncerCapturesAllLearningSignals(t *testing.T) {
 			104: {State: faberv1beta1.PullRequestStateMerged, HeadSHA: "ddd444", HeadRef: "agent/ops-hygiene/k4"},
 		},
 		reviews: map[int][]forge.PRReviewFeedback{
-			101: {{ReviewID: 10, Author: "alice", State: "CHANGES_REQUESTED", Body: "Always keep PodDisruptionBudget intact", HeadCommitSHA: "aaa111", SubmittedAt: now}},
+			101: {
+				{ReviewID: 10, Author: "alice", State: "CHANGES_REQUESTED", Body: "/faber remember: Always keep PodDisruptionBudget intact", HeadCommitSHA: "aaa111", SubmittedAt: now},
+				{ReviewID: 11, Author: "dave", State: "CHANGES_REQUESTED", Body: "Offhand nit: rename variable foo to bar", HeadCommitSHA: "aaa111", SubmittedAt: now},
+			},
 			102: {{ReviewID: 20, Author: "bob", State: "COMMENTED", Body: "This namespace is managed by Terraform", SubmittedAt: now}},
 			103: {{ReviewID: 30, Author: "carol", State: "APPROVED", Body: "Bumped memory limit to 512Mi before merge", SubmittedAt: now}},
 		},
 		comments: map[int][]forge.PRReviewFeedback{
-			101: {{ReviewID: 10, CommentID: 1001, Author: "alice", Path: "kubernetes/apps/api/pdb.yaml", Line: 12, Body: "Do not delete minAvailable", HeadCommitSHA: "aaa111", SubmittedAt: now}},
+			101: {
+				{ReviewID: 10, CommentID: 1001, Author: "alice", Path: "kubernetes/apps/api/pdb.yaml", Line: 12, Body: "/faber remember: Do not delete minAvailable", HeadCommitSHA: "aaa111", SubmittedAt: now},
+				{ReviewID: 11, CommentID: 1002, Author: "dave", Path: "kubernetes/apps/api/pdb.yaml", Line: 15, Body: "Offhand remark without explicit marker", HeadCommitSHA: "aaa111", SubmittedAt: now},
+			},
 		},
 	}
 
@@ -159,6 +166,7 @@ func TestPRFeedbackSyncerCapturesAllLearningSignals(t *testing.T) {
 		ForgeFactory:    func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) { return drv, nil },
 		Metrics:         metrics,
 		LearningEnabled: true,
+		MemoryEnabled:   true,
 		Now:             func() time.Time { return now },
 	})
 	if err != nil {
@@ -183,7 +191,25 @@ func TestPRFeedbackSyncerCapturesAllLearningSignals(t *testing.T) {
 	}
 
 	if len(bySource[store.LearningSignalSourcePRReview]) != 2 {
-		t.Fatalf("pr_review count = %d, want 2 (%+v)", len(bySource[store.LearningSignalSourcePRReview]), bySource[store.LearningSignalSourcePRReview])
+		t.Fatalf("pr_review count = %d, want 2 (only /faber remember comments) (%+v)", len(bySource[store.LearningSignalSourcePRReview]), bySource[store.LearningSignalSourcePRReview])
+	}
+	for _, sig := range bySource[store.LearningSignalSourcePRReview] {
+		if strings.Contains(sig.RuleCandidate, "Offhand") {
+			t.Fatalf("offhand PR comment leaked into sticky constraint: %+v", sig)
+		}
+	}
+
+	memEntries, err := st.ListMemoryEntries(ctx, store.MemoryListFilter{TenantNamespace: "faber"})
+	if err != nil {
+		t.Fatalf("ListMemoryEntries: %v", err)
+	}
+	if len(memEntries) != 2 {
+		t.Fatalf("expected 2 Gold memory entries from /faber remember comments, got %d (%+v)", len(memEntries), memEntries)
+	}
+	for _, me := range memEntries {
+		if me.Tier != store.MemoryTierGold || strings.Contains(me.Content, "Offhand") {
+			t.Fatalf("unexpected PR memory entry: %+v", me)
+		}
 	}
 	if len(bySource[store.LearningSignalSourcePRClosed]) != 1 {
 		t.Fatalf("pr_closed count = %d, want 1", len(bySource[store.LearningSignalSourcePRClosed]))

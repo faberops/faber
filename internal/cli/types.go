@@ -512,6 +512,44 @@ type LearningResponse struct {
 	Proposals []LearningProposal `json:"proposals"`
 }
 
+// MemoryEntry represents one operational memory record returned by /api/v1/memory.
+type MemoryEntry struct {
+	ID                 string    `json:"id"`
+	TenantNamespace    string    `json:"tenantNamespace"`
+	AutomationName     string    `json:"automationName,omitempty"`
+	Tier               string    `json:"tier"`
+	Source             string    `json:"source"`
+	Summary            string    `json:"summary"`
+	Content            string    `json:"content"`
+	ReinforcementCount int       `json:"reinforcementCount"`
+	VerifiedRunID      string    `json:"verifiedRunId,omitempty"`
+	ParentID           string    `json:"parentId,omitempty"`
+	CreatedAt          time.Time `json:"createdAt"`
+	UpdatedAt          time.Time `json:"updatedAt"`
+}
+
+// MemoryListResponse is returned by GET /api/v1/memory.
+type MemoryListResponse struct {
+	Enabled bool          `json:"enabled"`
+	Entries []MemoryEntry `json:"entries"`
+}
+
+// MemoryDeleteResponse is returned by DELETE /api/v1/memory/{id}.
+type MemoryDeleteResponse struct {
+	Status string `json:"status"`
+	ID     string `json:"id"`
+}
+
+// MemoryQueryOptions filters GET /api/v1/memory list and search requests.
+type MemoryQueryOptions struct {
+	Namespace     string
+	Query         string
+	Tier          string
+	Automation    string
+	IncludeBronze *bool
+	Limit         int
+}
+
 // LearningListOptions filters GET /api/v1/learning.
 type LearningListOptions struct {
 	Namespace  string

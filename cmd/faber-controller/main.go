@@ -125,6 +125,7 @@ type config struct {
 	attributionEmail               string
 	learningEnabled                bool
 	learningInterval               time.Duration
+	memoryEnabled                  bool
 	catalogSources                 []string
 	catalogRefreshInterval         time.Duration
 	catalogToken                   string
@@ -482,6 +483,7 @@ func run(args []string) error {
 		UIReadOnly:       cfg.uiReadOnly,
 		LearningEnabled:  cfg.learningEnabled,
 		LearningProposer: learningSvc,
+		MemoryEnabled:    cfg.memoryEnabled,
 		FleetRole:        cfg.fleetRole,
 		FleetHub:         fleetHub,
 		CatalogManager:   catalogMgr,
@@ -610,6 +612,7 @@ func run(args []string) error {
 		WatchNamespaces:         cfg.watchNamespaces,
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
 		LearningEnabled:         cfg.learningEnabled,
+		MemoryEnabled:           cfg.memoryEnabled,
 		GlobalMaxCostUSD24h:     cfg.globalMaxCostUSD24h,
 		NamespaceMaxCostUSD24h:  cfg.namespaceMaxCostUSD24h,
 		Attribution:             defaultAttribution,
@@ -619,6 +622,7 @@ func run(args []string) error {
 			K8sReader:       mgr.GetClient(),
 			Store:           st,
 			LearningEnabled: cfg.learningEnabled,
+			MemoryEnabled:   cfg.memoryEnabled,
 			RulesFetcher:    gitopscontext.NewForgeRulesFetcher(mgr.GetClient(), nil, metrics),
 			Logger:          logger,
 		},
@@ -698,6 +702,7 @@ func run(args []string) error {
 			Metrics:         metrics,
 			Interval:        cfg.prSyncInterval,
 			LearningEnabled: cfg.learningEnabled,
+			MemoryEnabled:   cfg.memoryEnabled,
 			OnPRRevert:      reconciler.DemoteAutomationTrustOnPRRevert,
 			Logger:          logger,
 		})
@@ -752,6 +757,7 @@ func run(args []string) error {
 			WatchNamespaces:    cfg.watchNamespaces,
 			Interval:           cfg.verificationInterval,
 			VerificationWindow: cfg.verificationWindow,
+			MemoryEnabled:      cfg.memoryEnabled,
 			Metrics:            metrics,
 			Audit:              auditLogger,
 			Logger:             logger,
@@ -836,6 +842,7 @@ func run(args []string) error {
 		slog.Bool("attribution_enabled", cfg.attribution),
 		slog.Bool("learning_enabled", cfg.learningEnabled),
 		slog.Duration("learning_interval", cfg.learningInterval),
+		slog.Bool("memory_enabled", cfg.memoryEnabled),
 		slog.Duration("catalog_refresh_interval", cfg.catalogRefreshInterval),
 		slog.Int("catalog_source_count", len(cfg.catalogSources)),
 	}
@@ -922,6 +929,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.attributionEmail, "attribution-email", forge.DefaultAttributionEmail, "Default Co-authored-by email address for automated commits.")
 	fs.BoolVar(&cfg.learningEnabled, "learning", envBoolOrDefault("FABER_LEARNING_ENABLED", true), "Enable closed-loop active learning signal capture and rules PR proposals (env FABER_LEARNING_ENABLED).")
 	fs.DurationVar(&cfg.learningInterval, "learning-interval", learning.DefaultSweepInterval, "Interval for periodic active learning rules sweeps (0 disables background sweeps).")
+	fs.BoolVar(&cfg.memoryEnabled, "memory-enabled", envBoolOrDefault("FABER_MEMORY_ENABLED", false), "Enable slim FTS5/tsvector operational memory with Gold/Silver/Bronze quarantine (env FABER_MEMORY_ENABLED).")
 	var catalogSourceFlags stringSliceFlag
 	fs.Var(&catalogSourceFlags, "catalog-source", "Repeatable external catalog source URL (oci://..., dir://..., or local directory path).")
 	fs.DurationVar(&cfg.catalogRefreshInterval, "catalog-refresh-interval", envDurationOrDefault("FABER_CATALOG_REFRESH_INTERVAL", defaultCatalogRefreshInterval), "Cache TTL / refresh interval for configured catalog sources (env FABER_CATALOG_REFRESH_INTERVAL).")

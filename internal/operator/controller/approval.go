@@ -975,6 +975,7 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 				r.recordHITLRejectionSignal(ctx, &repo, cp.PolicyName, cp.RunID, cp.DecidedBy, cp.Comment, r.logger())
 			}
 		}
+		r.recordHITLRejectionMemory(ctx, cp.PolicyNamespace, cp.PolicyName, cp.RunID, cp.DecidedBy, cp.Comment, r.logger())
 	}
 	r.persistStoreRun(ctx, stRun)
 

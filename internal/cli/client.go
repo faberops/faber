@@ -745,6 +745,56 @@ func (c *Client) ProposeLearning(ctx context.Context, req LearningProposeRequest
 	return &out, json.RawMessage(raw), nil
 }
 
+// ListMemory calls GET /api/v1/memory with optional namespace, tier, automation, query and limit filters.
+func (c *Client) ListMemory(ctx context.Context, opts MemoryQueryOptions) (*MemoryListResponse, json.RawMessage, error) {
+	q := url.Values{}
+	if ns := strings.TrimSpace(opts.Namespace); ns != "" {
+		q.Set("namespace", ns)
+	}
+	if query := strings.TrimSpace(opts.Query); query != "" {
+		q.Set("q", query)
+	}
+	if tier := strings.TrimSpace(opts.Tier); tier != "" {
+		q.Set("tier", tier)
+	}
+	if auto := strings.TrimSpace(opts.Automation); auto != "" {
+		q.Set("automation", auto)
+	}
+	if opts.IncludeBronze != nil {
+		q.Set("includeBronze", strconv.FormatBool(*opts.IncludeBronze))
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/memory", q, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out MemoryListResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode memory response: %w", err)
+	}
+	return &out, json.RawMessage(raw), nil
+}
+
+// ForgetMemory calls DELETE /api/v1/memory/{id} to perform a cascading delete.
+func (c *Client) ForgetMemory(ctx context.Context, id string) (*MemoryDeleteResponse, json.RawMessage, error) {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return nil, nil, errors.New("memory entry id is required")
+	}
+	path := "/api/v1/memory/" + url.PathEscape(trimmed)
+	raw, err := c.doJSON(ctx, http.MethodDelete, path, nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out MemoryDeleteResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode memory forget response: %w", err)
+	}
+	return &out, json.RawMessage(raw), nil
+}
+
 // ListClusters fetches GET /api/v1/clusters.
 func (c *Client) ListClusters(ctx context.Context, namespace string) ([]ClusterView, json.RawMessage, error) {
 	q := url.Values{}

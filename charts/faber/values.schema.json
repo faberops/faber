@@ -162,6 +162,13 @@
         "enabled": { "type": "boolean" }
       }
     },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "webhook": {
       "type": "object",
       "additionalProperties": false,

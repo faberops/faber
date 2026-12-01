@@ -23,6 +23,7 @@ import (
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/memory"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -214,6 +215,7 @@ type PRFeedbackSyncerConfig struct {
 	Metrics         *observability.Metrics
 	Interval        time.Duration
 	LearningEnabled bool
+	MemoryEnabled   bool
 	Logger          *slog.Logger
 	Now             func() time.Time
 	// OnPRRevert is invoked when a pull request is detected as reverted so the
@@ -233,6 +235,7 @@ type PRFeedbackSyncer struct {
 	metrics         *observability.Metrics
 	interval        time.Duration
 	learningEnabled bool
+	memoryEnabled   bool
 	logger          *slog.Logger
 	now             func() time.Time
 	onPRRevert      func(ctx context.Context, namespace, automationName string, prNumber int, detail string) error
@@ -258,6 +261,7 @@ func NewPRFeedbackSyncer(cfg PRFeedbackSyncerConfig) (*PRFeedbackSyncer, error) 
 		metrics:         cfg.Metrics,
 		interval:        cfg.Interval,
 		learningEnabled: cfg.LearningEnabled,
+		memoryEnabled:   cfg.MemoryEnabled,
 		logger:          logger,
 		now:             cfg.Now,
 		onPRRevert:      cfg.OnPRRevert,
@@ -511,7 +515,8 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 		if auto == nil || auto.Spec.Suspended {
 			continue
 		}
-		if !automationRespondsToPRFeedback(auto) && !learningActive {
+		memoryActive := s.memoryEnabled && auto.Spec.Memory
+		if !automationRespondsToPRFeedback(auto) && !learningActive && !memoryActive {
 			continue
 		}
 
@@ -595,13 +600,21 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 		return nil, fmt.Errorf("forge(%s): list review comments for PR #%d: %w", drv.Provider(), prNumber, err)
 	}
 
+	// PR review comments only create sticky learning constraints or Gold memory
+	// when they carry an explicit `/faber remember` marker (never offhand remarks).
+	allFeedback := make([]PRReviewFeedback, 0, len(reviews)+len(comments))
+	allFeedback = append(allFeedback, reviews...)
+	allFeedback = append(allFeedback, comments...)
+	if s.isLearningActive(repo) {
+		s.recordReviewLearningSignals(ctx, repo, auto.Name, latestRun, prNumber, headSHA, allFeedback)
+	}
+	if s.memoryEnabled && auto != nil && auto.Spec.Memory {
+		s.recordPRRememberMemory(ctx, auto, latestRun, prNumber, allFeedback)
+	}
+
 	actionable := SelectActionableFeedback(reviews, comments, headSHA)
 	if len(actionable) == 0 {
 		return nil, nil
-	}
-
-	if s.isLearningActive(repo) {
-		s.recordReviewLearningSignals(ctx, repo, auto.Name, latestRun, prNumber, headSHA, actionable)
 	}
 	if !automationRespondsToPRFeedback(auto) {
 		return nil, nil
@@ -1132,16 +1145,21 @@ func (s *PRFeedbackSyncer) recordReviewLearningSignals(
 	items []PRReviewFeedback,
 ) {
 	for _, item := range items {
-		body := collapseSingleLine(item.Body, 400)
+		directive, ok := memory.ExtractRememberDirective(item.Body)
+		if !ok {
+			continue
+		}
+		redacted, _ := memory.Redact(directive)
+		body := collapseSingleLine(redacted, 400)
 		if body == "" {
 			continue
 		}
-		summary := fmt.Sprintf("PR #%d review feedback", prNumber)
+		summary := fmt.Sprintf("PR #%d remembered feedback", prNumber)
 		if item.Path != "" {
 			if item.Line > 0 {
-				summary = fmt.Sprintf("PR #%d inline review at %s:%d", prNumber, item.Path, item.Line)
+				summary = fmt.Sprintf("PR #%d inline remembered feedback at %s:%d", prNumber, item.Path, item.Line)
 			} else {
-				summary = fmt.Sprintf("PR #%d inline review at %s", prNumber, item.Path)
+				summary = fmt.Sprintf("PR #%d inline remembered feedback at %s", prNumber, item.Path)
 			}
 		}
 		candidate := body
@@ -1169,6 +1187,44 @@ func (s *PRFeedbackSyncer) recordReviewLearningSignals(
 			RuleCandidate: candidate,
 			Fingerprint:   fp,
 		})
+	}
+}
+
+func (s *PRFeedbackSyncer) recordPRRememberMemory(
+	ctx context.Context,
+	auto *faberv1beta1.Automation,
+	latestRun store.Run,
+	prNumber int,
+	items []PRReviewFeedback,
+) {
+	if s.store == nil || auto == nil || strings.TrimSpace(auto.Namespace) == "" {
+		return
+	}
+	memSvc, err := memory.NewService(memory.ServiceConfig{
+		Store:  s.store,
+		Logger: s.logger,
+		Now:    s.now,
+	})
+	if err != nil {
+		return
+	}
+	for _, item := range items {
+		if _, _, recErr := memSvc.RecordFromPRRemember(ctx, memory.PRRememberInput{
+			TenantNamespace: auto.Namespace,
+			AutomationName:  auto.Name,
+			RunID:           latestRun.ID,
+			PRNumber:        prNumber,
+			Path:            item.Path,
+			Actor:           item.Author,
+			CommentBody:     item.Body,
+		}); recErr != nil {
+			s.logger.Warn("record /faber remember Gold memory failed",
+				slog.String("namespace", auto.Namespace),
+				slog.String("automation", auto.Name),
+				slog.Int("pr_number", prNumber),
+				slog.Any("error", recErr),
+			)
+		}
 	}
 }
 

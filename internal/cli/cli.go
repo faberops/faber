@@ -132,6 +132,8 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runScorecard(ctx, subArgs, &gcfg, opts)
 	case "learning":
 		return runLearning(ctx, subArgs, &gcfg, opts)
+	case "memory":
+		return runMemory(ctx, subArgs, &gcfg, opts)
 	case "pack":
 		return runPack(ctx, subArgs, &gcfg, opts)
 	case "catalog":
@@ -1356,6 +1358,7 @@ Commands:
   resume                Resume runs via the global kill switch (--all)
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
   learning              Inspect active learning signals and propose rules pull requests
+  memory                List, search, and cascading-forget operational memory entries
   pack                  List, inspect, and render built-in policy presets
   catalog               Search, inspect, install, diff, upgrade, validate, test, build, and publish catalog packs
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
@@ -1415,5 +1418,212 @@ func printLearningUsage(w io.Writer) {
 Subcommands:
   list [--repo <name>] [--namespace <ns>] [--unconsumed] [--limit <n>]
   propose --repo <name> [--namespace <ns>] [--force]
+`)
+}
+
+func runMemory(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	if len(args) == 0 {
+		printMemoryUsage(opts.Stderr)
+		return errors.New("memory subcommand is required (list, search, or forget)")
+	}
+	action := args[0]
+	rest := args[1:]
+
+	switch action {
+	case "-h", "--help", "help":
+		printMemoryUsage(opts.Stdout)
+		return nil
+	case "list":
+		fs := flag.NewFlagSet("faberctl memory list", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		var (
+			namespace     string
+			tier          string
+			automation    string
+			includeBronze bool
+			limit         int
+		)
+		fs.StringVar(&namespace, "namespace", "", "Filter by owning Automation tenant namespace")
+		fs.StringVar(&tier, "tier", "", "Filter by memory tier (gold, silver, or bronze)")
+		fs.StringVar(&automation, "automation", "", "Filter by Automation name")
+		fs.BoolVar(&includeBronze, "include-bronze", true, "Include quarantined Bronze entries in output")
+		fs.IntVar(&limit, "limit", 0, "Maximum number of memory entries to return (1 to 500)")
+
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+		if fs.NArg() > 0 {
+			return fmt.Errorf("memory list accepts no positional arguments, got %q", fs.Arg(0))
+		}
+		if limit < 0 || limit > 500 {
+			return errors.New("--limit must be between 0 and 500")
+		}
+		asJSON, err := parseOutputFormat(gcfg.output, gcfg.jsonOutput)
+		if err != nil {
+			return err
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		resp, raw, err := client.ListMemory(ctx, MemoryQueryOptions{
+			Namespace:     namespace,
+			Tier:          tier,
+			Automation:    automation,
+			IncludeBronze: &includeBronze,
+			Limit:         limit,
+		})
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatMemoryList(opts.Stdout, resp)
+
+	case "search":
+		var leading string
+		rem := rest
+		if len(rem) > 0 && !strings.HasPrefix(rem[0], "-") {
+			leading = rem[0]
+			rem = rem[1:]
+		}
+
+		fs := flag.NewFlagSet("faberctl memory search", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		var (
+			namespace     string
+			tier          string
+			automation    string
+			includeBronze bool
+			limit         int
+		)
+		fs.StringVar(&namespace, "namespace", "", "Filter by owning Automation tenant namespace")
+		fs.StringVar(&tier, "tier", "", "Filter by memory tier (gold, silver, or bronze)")
+		fs.StringVar(&automation, "automation", "", "Filter by Automation name")
+		fs.BoolVar(&includeBronze, "include-bronze", true, "Include quarantined Bronze entries in search results")
+		fs.IntVar(&limit, "limit", 0, "Maximum number of memory entries to return (1 to 500)")
+
+		if err := fs.Parse(rem); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+
+		queryParts := make([]string, 0, 1+fs.NArg())
+		if strings.TrimSpace(leading) != "" {
+			queryParts = append(queryParts, strings.TrimSpace(leading))
+		}
+		for _, arg := range fs.Args() {
+			if trimmed := strings.TrimSpace(arg); trimmed != "" {
+				queryParts = append(queryParts, trimmed)
+			}
+		}
+		query := strings.Join(queryParts, " ")
+		if query == "" {
+			return errors.New("memory search requires <query>")
+		}
+		if limit < 0 || limit > 500 {
+			return errors.New("--limit must be between 0 and 500")
+		}
+		asJSON, err := parseOutputFormat(gcfg.output, gcfg.jsonOutput)
+		if err != nil {
+			return err
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		resp, raw, err := client.ListMemory(ctx, MemoryQueryOptions{
+			Namespace:     namespace,
+			Query:         query,
+			Tier:          tier,
+			Automation:    automation,
+			IncludeBronze: &includeBronze,
+			Limit:         limit,
+		})
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatMemoryList(opts.Stdout, resp)
+
+	case "forget":
+		var leading string
+		rem := rest
+		if len(rem) > 0 && !strings.HasPrefix(rem[0], "-") {
+			leading = rem[0]
+			rem = rem[1:]
+		}
+
+		fs := flag.NewFlagSet("faberctl memory forget", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		registerGlobalFlags(fs, gcfg)
+
+		if err := fs.Parse(rem); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		markTimeoutIfSet(fs, gcfg)
+
+		var ids []string
+		if strings.TrimSpace(leading) != "" {
+			ids = append(ids, strings.TrimSpace(leading))
+		}
+		for _, arg := range fs.Args() {
+			if trimmed := strings.TrimSpace(arg); trimmed != "" {
+				ids = append(ids, trimmed)
+			}
+		}
+		if len(ids) != 1 {
+			return errors.New("memory forget requires <id>")
+		}
+		asJSON, err := parseOutputFormat(gcfg.output, gcfg.jsonOutput)
+		if err != nil {
+			return err
+		}
+
+		client, err := newAPIClient(gcfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		resp, raw, err := client.ForgetMemory(ctx, ids[0])
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatMemoryDelete(opts.Stdout, resp)
+
+	default:
+		printMemoryUsage(opts.Stderr)
+		return fmt.Errorf("unknown memory subcommand %q", action)
+	}
+}
+
+func printMemoryUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl memory <subcommand> [args] [flags]
+
+Subcommands:
+  list [--namespace <ns>] [--tier gold|silver|bronze] [--automation <name>] [--include-bronze=true|false] [--limit <n>]
+  search <query> [--namespace <ns>] [--tier gold|silver|bronze] [--automation <name>] [--include-bronze=true|false] [--limit <n>]
+  forget <id>
 `)
 }

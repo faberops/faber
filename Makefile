@@ -91,6 +91,7 @@ helm-check: check-dashboards
 	$(HELM) lint charts/faber --strict --set auth.trustedProxy.userHeader=Remote-User --set auth.trustedProxy.groupsHeader=Remote-Groups
 	$(HELM) lint charts/faber --strict --set fleet.role=hub --set fleet.tokenExistingSecret=faber-fleet
 	$(HELM) lint charts/faber --strict --set fleet.role=spoke --set fleet.tokenExistingSecret=faber-fleet --set fleet.hubUrl=https://hub.faber.example.com --set fleet.clusterId=eu-west-1
+	$(HELM) lint charts/faber --strict --set memory.enabled=true
 	@out="$$($(HELM) template faber charts/faber --namespace faber --include-crds)"; \
 	! grep -Fq 'name: sandboxes.agents.x-k8s.io' <<< "$$out"; \
 	! grep -Fq 'name: sandboxclaims.extensions.agents.x-k8s.io' <<< "$$out"; \
@@ -100,6 +101,7 @@ helm-check: check-dashboards
 	! grep -Fq -- '--ui-enabled' <<< "$$out"; \
 	! grep -Fq -- '--ui-read-only' <<< "$$out"; \
 	! grep -Fq -- '--learning' <<< "$$out"; \
+	! grep -Fq -- '--memory-enabled' <<< "$$out"; \
 	! grep -Fq -- '--trusted-proxy-user-header' <<< "$$out"; \
 	! grep -Fq -- '--trusted-proxy-groups-header' <<< "$$out"; \
 	! grep -Fq -- '--fleet-role' <<< "$$out"; \

@@ -280,6 +280,28 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
+		Name:        "memory",
+		Description: "List, full-text search, and cascading-forget tenant-partitioned operational memory entries.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"memory", "list"},
+				Synopsis:    "faberctl memory list [flags]",
+				Description: "List operational memory entries with optional namespace, tier, automation, and limit filters.",
+			},
+			{
+				Path:        []string{"memory", "search"},
+				Synopsis:    "faberctl memory search <query> [flags]",
+				Description: "Run FTS5 or tsvector full-text search over operational memory entries.",
+			},
+			{
+				Path:        []string{"memory", "forget"},
+				Synopsis:    "faberctl memory forget <id> [flags]",
+				Description: "Perform a cascading forget of a memory entry, its reinforcements, derived children, and FTS index postings.",
+			},
+		},
+	},
+	{
 		Name:        "pack",
 		Description: "List, inspect, and render compiled-in catalog recipes locally without contacting a cluster.",
 		HasSubcmds:  true,

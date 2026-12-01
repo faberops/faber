@@ -562,6 +562,49 @@ func formatScorecard(w io.Writer, card *ShadowScorecard) error {
 	return errors.Join(err, tw.Flush())
 }
 
+func formatMemoryList(w io.Writer, resp *MemoryListResponse) error {
+	if resp == nil {
+		return nil
+	}
+	var err error
+	status := "disabled"
+	if resp.Enabled {
+		status = "enabled"
+	}
+	err = errors.Join(err, fprintf(w, "Operational Memory: %s  Entries: %d\n", status, len(resp.Entries)))
+	if len(resp.Entries) == 0 {
+		err = errors.Join(err, fprintf(w, "No operational memory entries found.\n"))
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	err = errors.Join(err, fprintf(tw, "ID\tNAMESPACE\tTIER\tSOURCE\tCOUNT\tAUTOMATION\tSUMMARY\n"))
+	for i := range resp.Entries {
+		e := &resp.Entries[i]
+		summary := e.Summary
+		if len(summary) > 72 {
+			summary = summary[:72]
+		}
+		err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+			shortLearningID(e.ID),
+			emptyDash(e.TenantNamespace),
+			emptyDash(e.Tier),
+			emptyDash(e.Source),
+			e.ReinforcementCount,
+			emptyDash(e.AutomationName),
+			emptyDash(summary),
+		))
+	}
+	err = errors.Join(err, tw.Flush())
+	return err
+}
+
+func formatMemoryDelete(w io.Writer, resp *MemoryDeleteResponse) error {
+	if resp == nil {
+		return nil
+	}
+	return fprintf(w, "Forgotten memory entry %s (%s)\n", resp.ID, resp.Status)
+}
+
 func formatLearning(w io.Writer, resp *LearningResponse) error {
 	if resp == nil {
 		return nil

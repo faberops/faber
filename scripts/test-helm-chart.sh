@@ -115,4 +115,17 @@ if "${HELM}" template faber "${CHART_DIR}" --namespace faber \
   exit 1
 fi
 
-echo "Helm chart catalog and Proba checks passed."
+echo "Checking memory.enabled default omits --memory-enabled and true emits it..."
+assert_not_contains "--memory-enabled" "${default_deploy}" "default deployment"
+memory_deploy="$("${HELM}" template faber "${CHART_DIR}" --namespace faber \
+  --set memory.enabled=true \
+  -s templates/deployment.yaml)"
+grep -Fq -- '- --memory-enabled=true' <<< "${memory_deploy}"
+"${HELM}" lint "${CHART_DIR}" --strict --set memory.enabled=true
+if "${HELM}" template faber "${CHART_DIR}" --namespace faber \
+  --set 'memory.unknownField=bad' >/dev/null 2>&1; then
+  echo "FAIL: unknown memory field should fail values.schema.json validation" >&2
+  exit 1
+fi
+
+echo "Helm chart catalog, Proba, and memory checks passed."

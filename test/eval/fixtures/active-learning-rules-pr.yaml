@@ -25,7 +25,7 @@ learningEval:
       reviewId: 901
       state: CHANGES_REQUESTED
       author: janpuc
-      body: Always pin HelmRelease chart versions to an explicit semver rather than floating ranges.
+      body: "/faber remember: Always pin HelmRelease chart versions to an explicit semver rather than floating ranges."
     - prNumber: 42
       policyName: ops-hygiene
       runId: eval-run-pr-42
@@ -33,7 +33,7 @@ learningEval:
       reviewId: 902
       state: CHANGES_REQUESTED
       author: janpuc
-      body: Never modify talos/ or flux/ manifests without explicit operator approval.
+      body: "/faber remember: Never modify talos/ or flux/ manifests without explicit operator approval."
   hitlRejections:
     - policyName: db-remediation
       runId: eval-run-hitl-1

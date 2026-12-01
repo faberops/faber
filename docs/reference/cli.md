@@ -33,6 +33,7 @@ Commands:
   resume                Resume runs via the global kill switch (--all)
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
   learning              Inspect active learning signals and propose rules pull requests
+  memory                List, search, and cascading-forget operational memory entries
   pack                  List, inspect, and render built-in policy presets
   catalog               Search, inspect, install, diff, upgrade, validate, test, build, and publish catalog packs
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
@@ -79,6 +80,7 @@ Global flags are accepted before or after any subcommand.
 | [`faberctl resume`](#faberctl-resume) | Resume remediation runs after pausing the global operator kill switch. |
 | [`faberctl scorecard`](#faberctl-scorecard) | Display the rolling Shadow Mode scorecard of runs, proposed actions, and LLM cost. |
 | [`faberctl learning`](#faberctl-learning) | Inspect active learning feedback signals and trigger rules pull request proposals. |
+| [`faberctl memory`](#faberctl-memory) | List, full-text search, and cascading-forget tenant-partitioned operational memory entries. |
 | [`faberctl pack`](#faberctl-pack) | List, inspect, and render compiled-in catalog recipes locally without contacting a cluster. |
 | [`faberctl catalog`](#faberctl-catalog) | Search, inspect, install, diff, upgrade, validate, test, build, and publish FaberOps catalog packs. |
 | [`faberctl init`](#faberctl-init) | Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tier 1 clusters. |
@@ -459,6 +461,55 @@ Distill unconsumed feedback signals into a repository rules pull request.
 | `--force` | `bool` | `false` | Bypass repository cooldown and minSignals threshold |
 | `--namespace` | `string` | - | Target Kubernetes namespace |
 | `--repo` | `string` | - | Target Repository name (required) |
+
+## `faberctl memory`
+
+List, full-text search, and cascading-forget tenant-partitioned operational memory entries.
+
+```text
+Usage: faberctl memory <subcommand> [args] [flags]
+
+Subcommands:
+  list [--namespace <ns>] [--tier gold|silver|bronze] [--automation <name>] [--include-bronze=true|false] [--limit <n>]
+  search <query> [--namespace <ns>] [--tier gold|silver|bronze] [--automation <name>] [--include-bronze=true|false] [--limit <n>]
+  forget <id>
+```
+
+### `faberctl memory list`
+
+List operational memory entries with optional namespace, tier, automation, and limit filters.
+
+**Synopsis**: `faberctl memory list [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--automation` | `string` | - | Filter by Automation name |
+| `--include-bronze` | `bool` | `true` | Include quarantined Bronze entries in output |
+| `--limit` | `int` | - | Maximum number of memory entries to return (1 to 500) |
+| `--namespace` | `string` | - | Filter by owning Automation tenant namespace |
+| `--tier` | `string` | - | Filter by memory tier (gold, silver, or bronze) |
+
+### `faberctl memory search`
+
+Run FTS5 or tsvector full-text search over operational memory entries.
+
+**Synopsis**: `faberctl memory search <query> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--automation` | `string` | - | Filter by Automation name |
+| `--include-bronze` | `bool` | `true` | Include quarantined Bronze entries in search results |
+| `--limit` | `int` | - | Maximum number of memory entries to return (1 to 500) |
+| `--namespace` | `string` | - | Filter by owning Automation tenant namespace |
+| `--tier` | `string` | - | Filter by memory tier (gold, silver, or bronze) |
+
+### `faberctl memory forget`
+
+Perform a cascading forget of a memory entry, its reinforcements, derived children, and FTS index postings.
+
+**Synopsis**: `faberctl memory forget <id> [flags]`
+
+Accepts global flags only.
 
 ## `faberctl pack`
 

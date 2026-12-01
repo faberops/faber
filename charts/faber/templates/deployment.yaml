@@ -42,6 +42,11 @@
 {{- if hasKey $learning "enabled" }}
 {{- $learningEnabled = $learning.enabled }}
 {{- end }}
+{{- $memory := (.Values.memory | default dict) }}
+{{- $memoryEnabled := false }}
+{{- if hasKey $memory "enabled" }}
+{{- $memoryEnabled = $memory.enabled }}
+{{- end }}
 {{- $webhook := (.Values.webhook | default dict) }}
 {{- $webhookSeparatePort := false }}
 {{- if hasKey $webhook "separatePort" }}
@@ -111,6 +116,9 @@ spec:
             {{- end }}
             {{- if not $learningEnabled }}
             - --learning=false
+            {{- end }}
+            {{- if $memoryEnabled }}
+            - --memory-enabled=true
             {{- end }}
             {{- if $webhookSeparatePort }}
             - --webhook-bind-address=:{{ $webhookPort }}

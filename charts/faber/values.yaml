@@ -103,6 +103,11 @@ learning:
   # Set to false to disable learning (--learning=false).
   enabled: true
 
+memory:
+  # Enable slim FTS5/tsvector operational memory with Gold/Silver/Bronze quarantine.
+  # Omitted at default false. Passes --memory-enabled=true only when set to true.
+  enabled: false
+
 webhook:
   # Run a dedicated ingest-only HTTP listener serving only POST /webhooks/* (zero Web UI or /api/v1/* surface).
   # When false, webhooks stay on controller.apiPort and zero extra webhook resources are rendered.
