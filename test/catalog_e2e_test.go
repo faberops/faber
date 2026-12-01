@@ -265,15 +265,12 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 	}
 
 	// Set initial release version to 1.0.0 so the later upgrade cleanly advances 1.0.0 -> 1.1.0.
-	packYAMLPath := filepath.Join(repoDir, "recipes", "sample-health-watch", "pack.yaml")
+	packYAMLPath := filepath.Join(repoDir, "playbooks", "sample-health-watch", "pack.yaml")
 	rawPack, err := os.ReadFile(packYAMLPath)
 	if err != nil {
 		t.Fatalf("read scaffolded pack.yaml: %v", err)
 	}
-	v100Pack := strings.Replace(string(rawPack), "version: 0.1.0", "version: 1.0.0", 1)
-	if err := os.WriteFile(packYAMLPath, []byte(v100Pack), 0o600); err != nil {
-		t.Fatalf("write v1.0.0 pack.yaml: %v", err)
-	}
+	v100Pack := string(rawPack)
 
 	valOut, _ := runCatalogCLICmd(t, ctx, []string{"catalog", "validate", repoDir}, regToken, ociOpts)
 	if !strings.Contains(valOut, "is valid") {
@@ -281,23 +278,23 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 	}
 
 	testOut, _ := runCatalogCLICmd(t, ctx, []string{"catalog", "test", repoDir}, regToken, ociOpts)
-	if !strings.Contains(testOut, "sample-health-watch-healthy-noop") || !strings.Contains(testOut, "PASS") {
+	if !strings.Contains(testOut, "sample-health-watch-negative-noop") || !strings.Contains(testOut, "PASS") {
 		t.Fatalf("expected passing catalog eval output, got:\n%s", testOut)
 	}
 
-	buildOut, _ := runCatalogCLICmd(t, ctx, []string{"catalog", "build", repoDir, "--name", "acme-catalog", "--version", "1.0.0"}, regToken, ociOpts)
+	buildOut, _ := runCatalogCLICmd(t, ctx, []string{"catalog", "build", repoDir, "--name", "acme-catalog", "--version", "2.0.0"}, regToken, ociOpts)
 	if !strings.Contains(buildOut, "Built catalog index") {
 		t.Fatalf("unexpected catalog build output:\n%s", buildOut)
 	}
 
-	ociRefV100 := fmt.Sprintf("oci://%s/faberops/acme-catalog:v1.0.0", reg.host(t))
+	ociRefV100 := fmt.Sprintf("oci://%s/faberops/acme-catalog:v2.0.0", reg.host(t))
 	pubV100JSON, _ := runCatalogCLICmd(t, ctx, []string{"catalog", "publish", repoDir, ociRefV100, "--json"}, regToken, ociOpts)
 	var pushV100 catalog.PushResult
 	if err := json.Unmarshal([]byte(pubV100JSON), &pushV100); err != nil {
-		t.Fatalf("decode v1.0.0 publish JSON: %v\nraw:\n%s", err, pubV100JSON)
+		t.Fatalf("decode v2.0.0 publish JSON: %v\nraw:\n%s", err, pubV100JSON)
 	}
-	if pushV100.PackCount != 1 || !strings.HasPrefix(pushV100.Digest, "sha256:") {
-		t.Fatalf("unexpected v1.0.0 publish result: %+v", pushV100)
+	if pushV100.PackCount != 4 || !strings.HasPrefix(pushV100.Digest, "sha256:") {
+		t.Fatalf("unexpected v2.0.0 publish result: %+v", pushV100)
 	}
 
 	// 2. CatalogManager sync against embedded + OCI registry + Prometheus metrics verification.
@@ -338,8 +335,8 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 		}
 	}
 	// Embedded has 5 recipes + 1 OCI recipe (recipes/sample-health-watch) = at least 6.
-	if got := testutil.ToFloat64(metrics.CatalogPacksLoaded.WithLabelValues(string(catalog.CategoryRecipes))); got < 6 {
-		t.Fatalf("faber_catalog_packs_loaded{category=recipes} = %v, want >= 6", got)
+	if got := testutil.ToFloat64(metrics.CatalogPacksLoaded.WithLabelValues(string(catalog.CategoryPlaybooks))); got < 7 {
+		t.Fatalf("faber_catalog_packs_loaded{category=playbooks} = %v, want >= 7", got)
 	}
 
 	families, err := promReg.Gather()
@@ -427,7 +424,7 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 	foundOCIPack := false
 	for _, item := range listResp.Items {
 		categoriesSeen[item.Category]++
-		if item.ID == "recipes/sample-health-watch" && item.Version == "1.0.0" {
+		if item.ID == "playbooks/sample-health-watch" && item.Version == "2.0.0" {
 			foundOCIPack = true
 		}
 	}
@@ -437,15 +434,15 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 		}
 	}
 	if !foundOCIPack {
-		t.Fatalf("GET /api/v1/catalog missing published OCI pack recipes/sample-health-watch@1.0.0")
+		t.Fatalf("GET /api/v1/catalog missing published OCI pack playbooks/sample-health-watch@2.0.0")
 	}
 
 	// 3c. GET /api/v1/catalog/{category}/{name} returns full detail and RBACDelta.
 	var detail ui.CatalogPackDetailResponse
-	if code := httpJSONRequest(t, httpClient, http.MethodGet, normalHTTP.URL+"/api/v1/catalog/recipes/sample-health-watch", nil, "", &detail); code != http.StatusOK {
-		t.Fatalf("GET /api/v1/catalog/recipes/sample-health-watch = %d, want 200", code)
+	if code := httpJSONRequest(t, httpClient, http.MethodGet, normalHTTP.URL+"/api/v1/catalog/playbooks/sample-health-watch", nil, "", &detail); code != http.StatusOK {
+		t.Fatalf("GET /api/v1/catalog/playbooks/sample-health-watch = %d, want 200", code)
 	}
-	if detail.ID != "recipes/sample-health-watch" || detail.Version != "1.0.0" || !strings.HasPrefix(detail.Digest, "sha256:") {
+	if detail.ID != "playbooks/sample-health-watch" || detail.Version != "2.0.0" || !strings.HasPrefix(detail.Digest, "sha256:") {
 		t.Fatalf("unexpected pack detail: id=%q version=%q digest=%q", detail.ID, detail.Version, detail.Digest)
 	}
 	packDigestV100 := detail.Digest
@@ -454,7 +451,7 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 	}
 
 	// 3d. POST /api/v1/catalog/render in normal mode.
-	renderPayload := `{"category":"recipes","name":"sample-health-watch","namespace":"ops","params":{"targetNamespace":"payments","appLabel":"checkout"}}`
+	renderPayload := `{"category":"playbooks","name":"sample-health-watch","namespace":"ops","params":{"targetNamespace":"payments","appLabel":"checkout"}}`
 	var normalRender ui.CatalogRenderResponse
 	if code := httpJSONRequest(t, httpClient, http.MethodPost, normalHTTP.URL+"/api/v1/catalog/render", nil, renderPayload, &normalRender); code != http.StatusOK {
 		t.Fatalf("POST /api/v1/catalog/render (normal) = %d, want 200", code)
@@ -488,7 +485,7 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 				}
 			case 1:
 				var out ui.CatalogPackDetailResponse
-				if code := httpJSONRequest(t, httpClient, http.MethodGet, normalHTTP.URL+"/api/v1/catalog/recipes/sample-health-watch", nil, "", &out); code != http.StatusOK {
+				if code := httpJSONRequest(t, httpClient, http.MethodGet, normalHTTP.URL+"/api/v1/catalog/playbooks/sample-health-watch", nil, "", &out); code != http.StatusOK {
 					t.Errorf("concurrent detail = %d", code)
 				}
 			case 2:
@@ -504,17 +501,17 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 	// 4. faberctl catalog install -> diff -> publish v1.1.0 -> diff -> upgrade.
 	installDir := t.TempDir()
 	installOut, _ := runCatalogCLICmd(t, ctx, []string{
-		"catalog", "install", "recipes/sample-health-watch",
+		"catalog", "install", "playbooks/sample-health-watch",
 		"--source", ociRefV100,
 		"--out-dir", installDir,
 		"--namespace", "ops",
 		"--set", "targetNamespace=payments",
 		"--set", "appLabel=checkout",
 	}, regToken, ociOpts)
-	if !strings.Contains(installOut, "RBAC Delta:") || !strings.Contains(installOut, "recipes-sample-health-watch.yaml") {
+	if !strings.Contains(installOut, "RBAC Delta:") || !strings.Contains(installOut, "playbooks-sample-health-watch.yaml") {
 		t.Fatalf("unexpected catalog install output:\n%s", installOut)
 	}
-	installedFile := filepath.Join(installDir, "recipes-sample-health-watch.yaml")
+	installedFile := filepath.Join(installDir, "playbooks-sample-health-watch.yaml")
 	installedV100Bytes, err := os.ReadFile(installedFile)
 	if err != nil {
 		t.Fatalf("read installed YAML: %v", err)
@@ -534,46 +531,46 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 	}
 
 	// Bump pack to 1.1.0, adjust cron schedule in template.yaml, validate, test, build, and publish v1.1.0.
-	v110Pack := strings.Replace(v100Pack, "version: 1.0.0", "version: 1.1.0", 1)
+	v110Pack := strings.Replace(v100Pack, "version: 2.0.0", "version: 2.1.0", 1)
 	if err := os.WriteFile(packYAMLPath, []byte(v110Pack), 0o600); err != nil {
-		t.Fatalf("write v1.1.0 pack.yaml: %v", err)
+		t.Fatalf("write v2.1.0 pack.yaml: %v", err)
 	}
-	tmplPath := filepath.Join(repoDir, "recipes", "sample-health-watch", "template.yaml")
+	tmplPath := filepath.Join(repoDir, "playbooks", "sample-health-watch", "playbook.yaml")
 	rawTmpl, err := os.ReadFile(tmplPath)
 	if err != nil {
-		t.Fatalf("read template.yaml: %v", err)
+		t.Fatalf("read playbook.yaml: %v", err)
 	}
 	v110Tmpl := strings.Replace(string(rawTmpl), `schedule: "*/15 * * * *"`, `schedule: "*/10 * * * *"`, 1)
 	if v110Tmpl == string(rawTmpl) {
-		t.Fatal("expected template.yaml schedule replacement to take effect")
+		t.Fatal("expected playbook.yaml schedule replacement to take effect")
 	}
 	if err := os.WriteFile(tmplPath, []byte(v110Tmpl), 0o600); err != nil {
-		t.Fatalf("write v1.1.0 template.yaml: %v", err)
+		t.Fatalf("write v2.1.0 playbook.yaml: %v", err)
 	}
 
 	runCatalogCLICmd(t, ctx, []string{"catalog", "validate", repoDir}, regToken, ociOpts)
 	runCatalogCLICmd(t, ctx, []string{"catalog", "test", repoDir}, regToken, ociOpts)
-	runCatalogCLICmd(t, ctx, []string{"catalog", "build", repoDir, "--name", "acme-catalog", "--version", "1.1.0"}, regToken, ociOpts)
+	runCatalogCLICmd(t, ctx, []string{"catalog", "build", repoDir, "--name", "acme-catalog", "--version", "2.1.0"}, regToken, ociOpts)
 
-	ociRefV110 := fmt.Sprintf("oci://%s/faberops/acme-catalog:v1.1.0", reg.host(t))
+	ociRefV110 := fmt.Sprintf("oci://%s/faberops/acme-catalog:v2.1.0", reg.host(t))
 	pubV110JSON, _ := runCatalogCLICmd(t, ctx, []string{"catalog", "publish", repoDir, ociRefV110, "--json"}, regToken, ociOpts)
 	var pushV110 catalog.PushResult
 	if err := json.Unmarshal([]byte(pubV110JSON), &pushV110); err != nil {
-		t.Fatalf("decode v1.1.0 publish JSON: %v\nraw:\n%s", err, pubV110JSON)
+		t.Fatalf("decode v2.1.0 publish JSON: %v\nraw:\n%s", err, pubV110JSON)
 	}
 	if pushV110.Digest == "" || pushV110.Digest == pushV100.Digest {
-		t.Fatalf("expected distinct OCI digest for v1.1.0, got v1.0.0=%q v1.1.0=%q", pushV100.Digest, pushV110.Digest)
+		t.Fatalf("expected distinct OCI digest for v2.1.0, got v2.0.0=%q v2.1.0=%q", pushV100.Digest, pushV110.Digest)
 	}
 
-	// diff against v1.1.0 detects upgrade and renders unified diff.
+	// diff against v2.1.0 detects upgrade and renders unified diff.
 	diffV110Out, _ := runCatalogCLICmd(t, ctx, []string{"catalog", "diff", installDir, "--source", ociRefV110}, regToken, ociOpts)
-	if !strings.Contains(diffV110Out, "upgrade available 1.0.0 -> 1.1.0") || !strings.Contains(diffV110Out, "*/10 * * * *") {
-		t.Fatalf("expected v1.0.0 -> v1.1.0 upgrade diff, got:\n%s", diffV110Out)
+	if !strings.Contains(diffV110Out, "upgrade available 2.0.0 -> 2.1.0") || !strings.Contains(diffV110Out, "*/10 * * * *") {
+		t.Fatalf("expected v2.0.0 -> v2.1.0 upgrade diff, got:\n%s", diffV110Out)
 	}
 
 	// upgrade --dry-run previews without touching disk.
 	dryUpgradeOut, _ := runCatalogCLICmd(t, ctx, []string{"catalog", "upgrade", installDir, "--source", ociRefV110, "--dry-run"}, regToken, ociOpts)
-	if !strings.Contains(dryUpgradeOut, "would upgrade 1.0.0 -> 1.1.0") {
+	if !strings.Contains(dryUpgradeOut, "would upgrade 2.0.0 -> 2.1.0") {
 		t.Fatalf("unexpected dry-run upgrade output:\n%s", dryUpgradeOut)
 	}
 	afterDryBytes, err := os.ReadFile(installedFile)
@@ -584,9 +581,9 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 		t.Fatal("catalog upgrade --dry-run modified file on disk")
 	}
 
-	// upgrade rewrites installed file to v1.1.0 while preserving operator parameters.
+	// upgrade rewrites installed file to v2.1.0 while preserving operator parameters.
 	upgradeOut, _ := runCatalogCLICmd(t, ctx, []string{"catalog", "upgrade", installDir, "--source", ociRefV110}, regToken, ociOpts)
-	if !strings.Contains(upgradeOut, "upgraded 1.0.0 -> 1.1.0") {
+	if !strings.Contains(upgradeOut, "upgraded 2.0.0 -> 2.1.0") {
 		t.Fatalf("unexpected catalog upgrade output:\n%s", upgradeOut)
 	}
 	upgradedBytes, err := os.ReadFile(installedFile)
@@ -601,10 +598,10 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseProvenance(upgraded): %v", err)
 	}
-	if upgradedProv.Version != "1.1.0" || !strings.HasPrefix(upgradedProv.Digest, "sha256:") || upgradedProv.Digest == packDigestV100 {
+	if upgradedProv.Version != "2.1.0" || !strings.HasPrefix(upgradedProv.Digest, "sha256:") || upgradedProv.Digest == packDigestV100 {
 		t.Fatalf("unexpected upgraded provenance: %+v (old digest %q)", upgradedProv, packDigestV100)
 	}
-	for _, want := range []string{"faberops.dev/catalog-version: 1.1.0", "*/10 * * * *", "namespace: ops", "namespace: payments", "app: checkout"} {
+	for _, want := range []string{"faberops.dev/catalog-version: 2.1.0", "*/10 * * * *", "namespace: ops", "namespace: payments", "app: checkout"} {
 		if !strings.Contains(upgraded, want) {
 			t.Fatalf("upgraded YAML missing %q:\n%s", want, upgraded)
 		}
@@ -619,7 +616,7 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 
 func assertRenderedPackResponse(t *testing.T, resp ui.CatalogRenderResponse, wantDigest string) {
 	t.Helper()
-	if resp.PackID != "recipes/sample-health-watch" || resp.Version != "1.0.0" {
+	if resp.PackID != "playbooks/sample-health-watch" || resp.Version != "2.0.0" {
 		t.Fatalf("unexpected render pack metadata: id=%q version=%q", resp.PackID, resp.Version)
 	}
 	if resp.Digest != wantDigest {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,7 +29,6 @@ func ParsePack(raw []byte) (*CatalogPack, error) {
 	if err := dec.Decode(&pack); err != nil {
 		return nil, fmt.Errorf("catalog: parse pack.yaml: %w", err)
 	}
-	// Reject trailing YAML documents in pack.yaml.
 	var extra any
 	if err := dec.Decode(&extra); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("catalog: unexpected extra document in pack.yaml: %w", err)
@@ -36,6 +36,26 @@ func ParsePack(raw []byte) (*CatalogPack, error) {
 		return nil, errors.New("catalog: pack.yaml must contain exactly one YAML document")
 	}
 	return &pack, nil
+}
+
+// ParseSignature decodes a FailureSignature signature.yaml manifest strictly.
+func ParseSignature(raw []byte) (*FailureSignature, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, errors.New("catalog: empty signature.yaml")
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	var sig FailureSignature
+	if err := dec.Decode(&sig); err != nil {
+		return nil, fmt.Errorf("catalog: parse signature.yaml: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("catalog: unexpected extra document in signature.yaml: %w", err)
+	} else if err == nil {
+		return nil, errors.New("catalog: signature.yaml must contain exactly one YAML document")
+	}
+	return &sig, nil
 }
 
 // MarshalPack encodes a CatalogPack into canonical YAML bytes.
@@ -52,8 +72,9 @@ func MarshalPack(pack CatalogPack) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// LoadPackDir reads a single catalog pack directory containing pack.yaml,
-// template.yaml, optional README.md, and optional evals/*.yaml fixtures.
+// LoadPackDir reads a single Catalog v2 pack directory containing pack.yaml,
+// its declared manifests (or signature.yaml), optional README.md, and optional
+// evals/*.yaml fixtures.
 func LoadPackDir(dir string) (*PackBundle, error) {
 	cleanDir := filepath.Clean(dir)
 	packPath := filepath.Join(cleanDir, "pack.yaml")
@@ -67,11 +88,52 @@ func LoadPackDir(dir string) (*PackBundle, error) {
 		return nil, fmt.Errorf("catalog: %s: %w", cleanDir, err)
 	}
 
-	templatePath := filepath.Join(cleanDir, "template.yaml")
-	// #nosec G304 -- template.yaml sits directly inside caller-supplied pack directory
-	templateRaw, err := os.ReadFile(templatePath)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: read %s: %w", templatePath, err)
+	manifestFiles := make(map[string]string)
+	var combinedDocs []string
+	var sigDoc *FailureSignature
+
+	switch {
+	case len(pack.Spec.Manifests) > 0:
+		for _, mf := range pack.Spec.Manifests {
+			cleanMF := filepath.ToSlash(filepath.Clean(mf))
+			if cleanMF == "" || strings.HasPrefix(cleanMF, "/") || strings.HasPrefix(cleanMF, "..") {
+				return nil, fmt.Errorf("catalog: invalid manifest path %q in %s", mf, packPath)
+			}
+			fullPath := filepath.Join(cleanDir, filepath.FromSlash(cleanMF))
+			// #nosec G304 -- manifest path is validated relative inside cleanDir
+			raw, readErr := os.ReadFile(fullPath)
+			if readErr != nil {
+				return nil, fmt.Errorf("catalog: read manifest %s: %w", fullPath, readErr)
+			}
+			manifestFiles[cleanMF] = string(raw)
+			combinedDocs = append(combinedDocs, strings.TrimSpace(string(raw)))
+		}
+	case pack.Metadata.Category == CategorySignatures && pack.Spec.Signature != nil && strings.TrimSpace(pack.Spec.Signature.File) != "":
+		sigFile := filepath.ToSlash(filepath.Clean(pack.Spec.Signature.File))
+		if strings.HasPrefix(sigFile, "/") || strings.HasPrefix(sigFile, "..") {
+			return nil, fmt.Errorf("catalog: invalid signature file %q in %s", sigFile, packPath)
+		}
+		sigPath := filepath.Join(cleanDir, filepath.FromSlash(sigFile))
+		// #nosec G304 -- signature file path is validated relative inside cleanDir
+		sigRaw, readErr := os.ReadFile(sigPath)
+		if readErr != nil {
+			return nil, fmt.Errorf("catalog: read signature %s: %w", sigPath, readErr)
+		}
+		parsedSig, sigErr := ParseSignature(sigRaw)
+		if sigErr != nil {
+			return nil, fmt.Errorf("catalog: %s: %w", sigPath, sigErr)
+		}
+		sigDoc = parsedSig
+		manifestFiles[sigFile] = string(sigRaw)
+		combinedDocs = append(combinedDocs, strings.TrimSpace(string(sigRaw)))
+	default:
+		// Fallback for minimal packs shipping template.yaml directly.
+		templatePath := filepath.Join(cleanDir, "template.yaml")
+		// #nosec G304 -- template.yaml sits directly inside caller-supplied pack directory
+		if templateRaw, readErr := os.ReadFile(templatePath); readErr == nil {
+			manifestFiles["template.yaml"] = string(templateRaw)
+			combinedDocs = append(combinedDocs, strings.TrimSpace(string(templateRaw)))
+		}
 	}
 
 	var readme string
@@ -88,15 +150,125 @@ func LoadPackDir(dir string) (*PackBundle, error) {
 		return nil, err
 	}
 
-	bundle := &PackBundle{
-		Pack:         *pack,
-		TemplateYAML: string(templateRaw),
-		ReadmeMD:     readme,
-		Evals:        evals,
-		Path:         pack.ID(),
+	files, dirDigest, err := computeDirFilesAndDigest(cleanDir)
+	if err != nil {
+		return nil, err
 	}
-	bundle.Digest = ComputePackDigest(bundle)
+
+	templateYAML := strings.Join(combinedDocs, "\n---\n")
+	if templateYAML != "" && !strings.HasSuffix(templateYAML, "\n") {
+		templateYAML += "\n"
+	}
+
+	bundle := &PackBundle{
+		Pack:          *pack,
+		ManifestFiles: manifestFiles,
+		TemplateYAML:  templateYAML,
+		Signature:     sigDoc,
+		ReadmeMD:      readme,
+		Evals:         evals,
+		Files:         files,
+		Path:          pack.ID(),
+		Digest:        dirDigest,
+	}
+	if pack.Metadata.Category == CategoryPlaybooks {
+		bundle.FixturesDigest = ComputeFixturesDigestFromDir(cleanDir, pack.Spec.Evals)
+	}
 	return bundle, nil
+}
+
+func computeDirFilesAndDigest(dir string) ([]string, string, error) {
+	var files []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") && p != dir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		rel, relErr := filepath.Rel(dir, p)
+		if relErr != nil {
+			return relErr
+		}
+		files = append(files, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("catalog: walk pack dir %s: %w", dir, err)
+	}
+	sort.Strings(files)
+	h := sha256.New()
+	for _, f := range files {
+		// #nosec G304 -- relative path discovered inside dir via WalkDir
+		raw, readErr := os.ReadFile(filepath.Join(dir, filepath.FromSlash(f)))
+		if readErr != nil {
+			return nil, "", fmt.Errorf("catalog: read %s for digest: %w", f, readErr)
+		}
+		h.Write([]byte(f))
+		h.Write([]byte{0})
+		h.Write(raw)
+		h.Write([]byte{0})
+	}
+	return files, "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ComputeFixturesDigestFromDir hashes the listed eval fixture files in path order,
+// matching catalog/hack/catalogcheck.
+func ComputeFixturesDigestFromDir(dir string, refs []EvalRef) string {
+	if len(refs) == 0 {
+		return ""
+	}
+	files := make([]string, 0, len(refs))
+	for _, r := range refs {
+		files = append(files, filepath.ToSlash(r.File))
+	}
+	sort.Strings(files)
+	h := sha256.New()
+	for _, f := range files {
+		// #nosec G304 -- eval file path within pack dir
+		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(f)))
+		if err != nil {
+			continue
+		}
+		h.Write([]byte(f))
+		h.Write([]byte{0})
+		h.Write(raw)
+		h.Write([]byte{0})
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// ComputeFixturesDigestFromBundle hashes the bundle's eval fixtures in path order.
+func ComputeFixturesDigestFromBundle(bundle *PackBundle) string {
+	if bundle == nil || len(bundle.Pack.Spec.Evals) == 0 {
+		return ""
+	}
+	files := make([]string, 0, len(bundle.Pack.Spec.Evals))
+	for _, r := range bundle.Pack.Spec.Evals {
+		files = append(files, filepath.ToSlash(r.File))
+	}
+	sort.Strings(files)
+	h := sha256.New()
+	for _, f := range files {
+		body, ok := bundle.Evals[f]
+		if !ok {
+			body, ok = bundle.Evals[strings.TrimPrefix(f, "evals/")]
+		}
+		if !ok {
+			continue
+		}
+		h.Write([]byte(f))
+		h.Write([]byte{0})
+		h.Write([]byte(body))
+		h.Write([]byte{0})
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 func loadPackEvals(evalsDir string) (map[string]string, error) {
@@ -132,8 +304,8 @@ func loadPackEvals(evalsDir string) (map[string]string, error) {
 	return evals, nil
 }
 
-// LoadCatalogDir loads all packs from inputs/, tools/, outputs/, and recipes/
-// under root and returns the sorted bundles together with a generated Index.
+// LoadCatalogDir loads all packs from playbooks/, connectors/, signatures/, and
+// validators/ under root and returns the sorted bundles together with a generated Index.
 func LoadCatalogDir(root string) ([]*PackBundle, *Index, error) {
 	cleanRoot := filepath.Clean(root)
 	info, err := os.Stat(cleanRoot)
@@ -160,16 +332,22 @@ func LoadCatalogDir(root string) ([]*PackBundle, *Index, error) {
 				continue
 			}
 			packDir := filepath.Join(catDir, entry.Name())
-			bundle, err := LoadPackDir(packDir)
-			if err != nil {
-				return nil, nil, err
+			bundle, loadErr := LoadPackDir(packDir)
+			if loadErr != nil {
+				return nil, nil, loadErr
 			}
-			bundle.Path = string(cat) + "/" + entry.Name()
+			if bundle.Pack.Metadata.Category != cat {
+				return nil, nil, fmt.Errorf("catalog: %s declares category %q inside %s/", packDir, bundle.Pack.Metadata.Category, cat)
+			}
+			if bundle.Pack.Metadata.Name != entry.Name() {
+				return nil, nil, fmt.Errorf("catalog: %s declares name %q in directory %q", packDir, bundle.Pack.Metadata.Name, entry.Name())
+			}
 			id := bundle.Pack.ID()
-			if prev, exists := seen[id]; exists {
+			if prev, dup := seen[id]; dup {
 				return nil, nil, fmt.Errorf("catalog: duplicate pack ID %q in %s and %s", id, prev, packDir)
 			}
 			seen[id] = packDir
+			bundle.Path = string(cat) + "/" + entry.Name()
 			bundles = append(bundles, bundle)
 		}
 	}
@@ -179,45 +357,59 @@ func LoadCatalogDir(root string) ([]*PackBundle, *Index, error) {
 	return bundles, idx, nil
 }
 
-// ComputePackDigest computes a deterministic sha256 content digest for a PackBundle.
+// ComputePackDigest computes a deterministic sha256 content digest for an in-memory PackBundle.
 func ComputePackDigest(bundle *PackBundle) string {
 	if bundle == nil {
 		return ""
 	}
-	var payload []byte
-	appendFramed := func(label, body string) {
-		payload = fmt.Appendf(payload, "%s:%d\n%s\n", label, len(body), body)
+	files := make(map[string][]byte)
+	if packBytes, err := MarshalPack(bundle.Pack); err == nil {
+		files["pack.yaml"] = packBytes
+	}
+	if len(bundle.ManifestFiles) > 0 {
+		for name, body := range bundle.ManifestFiles {
+			files[filepath.ToSlash(name)] = []byte(body)
+		}
+	} else if bundle.TemplateYAML != "" {
+		files["template.yaml"] = []byte(bundle.TemplateYAML)
+	}
+	if bundle.ReadmeMD != "" {
+		files["README.md"] = []byte(bundle.ReadmeMD)
+	}
+	for name, body := range bundle.Evals {
+		rel := name
+		if !strings.HasPrefix(rel, "evals/") {
+			rel = "evals/" + rel
+		}
+		files[filepath.ToSlash(rel)] = []byte(body)
 	}
 
-	packBytes, err := MarshalPack(bundle.Pack)
-	if err == nil {
-		appendFramed("pack.yaml", string(packBytes))
-	} else {
-		appendFramed("pack.id", bundle.Pack.ID()+"@"+bundle.Pack.Metadata.Version)
+	names := make([]string, 0, len(files))
+	for k := range files {
+		names = append(names, k)
 	}
-	appendFramed("template.yaml", bundle.TemplateYAML)
-	if bundle.ReadmeMD != "" {
-		appendFramed("README.md", bundle.ReadmeMD)
+	sort.Strings(names)
+
+	h := sha256.New()
+	for _, f := range names {
+		h.Write([]byte(f))
+		h.Write([]byte{0})
+		h.Write(files[f])
+		h.Write([]byte{0})
 	}
-	if len(bundle.Evals) > 0 {
-		names := make([]string, 0, len(bundle.Evals))
-		for name := range bundle.Evals {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			appendFramed("evals/"+name, bundle.Evals[name])
-		}
-	}
-	sum := sha256.Sum256(payload)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
-// BuildIndex constructs a deterministically ordered Index from loaded PackBundles.
+// BuildIndex constructs a deterministically ordered Catalog v2 Index from loaded PackBundles.
 func BuildIndex(catalogName, version string, bundles []*PackBundle) *Index {
 	sorted := make([]*PackBundle, len(bundles))
 	copy(sorted, bundles)
 	sortBundles(sorted)
+
+	categories := make(map[string]int, len(AllCategories()))
+	for _, c := range AllCategories() {
+		categories[string(c)] = 0
+	}
 
 	entries := make([]IndexEntry, 0, len(sorted))
 	for _, b := range sorted {
@@ -227,13 +419,19 @@ func BuildIndex(catalogName, version string, bundles []*PackBundle) *Index {
 		if b.Digest == "" {
 			b.Digest = ComputePackDigest(b)
 		}
+		if b.Pack.Metadata.Category == CategoryPlaybooks && b.FixturesDigest == "" {
+			b.FixturesDigest = ComputeFixturesDigestFromBundle(b)
+		}
+		categories[string(b.Pack.Metadata.Category)]++
 		entries = append(entries, IndexEntryFromBundle(b))
 	}
 	return &Index{
 		SchemaVersion: IndexSchemaVersion,
 		GeneratedAt:   time.Now().UTC().Truncate(time.Second),
 		CatalogName:   strings.TrimSpace(catalogName),
+		APIVersion:    IndexAPIVersion,
 		Version:       strings.TrimSpace(version),
+		Categories:    categories,
 		Packs:         entries,
 	}
 }
@@ -251,7 +449,7 @@ func ParseIndex(raw []byte) (*Index, error) {
 		idx.SchemaVersion = IndexSchemaVersion
 	}
 	if idx.SchemaVersion != IndexSchemaVersion {
-		return nil, fmt.Errorf("catalog: unsupported index schemaVersion %q", idx.SchemaVersion)
+		return nil, fmt.Errorf("catalog: unsupported index schemaVersion %q (expected %q)", idx.SchemaVersion, IndexSchemaVersion)
 	}
 	return &idx, nil
 }
@@ -261,11 +459,14 @@ func MarshalIndex(idx *Index) ([]byte, error) {
 	if idx == nil {
 		return nil, errors.New("catalog: nil index")
 	}
-	raw, err := json.MarshalIndent(idx, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(idx); err != nil {
 		return nil, fmt.Errorf("catalog: marshal index.json: %w", err)
 	}
-	return append(raw, '\n'), nil
+	return buf.Bytes(), nil
 }
 
 // WriteIndexFile scans a catalog root directory, builds index.json, and writes it atomically.
@@ -294,10 +495,7 @@ func sortBundles(bundles []*PackBundle) {
 		if bundles[i] == nil || bundles[j] == nil {
 			return bundles[i] != nil
 		}
-		if bundles[i].Pack.Metadata.Category != bundles[j].Pack.Metadata.Category {
-			return categoryOrder(bundles[i].Pack.Metadata.Category) < categoryOrder(bundles[j].Pack.Metadata.Category)
-		}
-		return bundles[i].Pack.Metadata.Name < bundles[j].Pack.Metadata.Name
+		return bundles[i].Pack.ID() < bundles[j].Pack.ID()
 	})
 }
 
@@ -312,13 +510,13 @@ func sortIndexEntries(entries []IndexEntry) {
 
 func categoryOrder(c Category) int {
 	switch c {
-	case CategoryRecipes:
+	case CategoryPlaybooks:
 		return 0
-	case CategoryInputs:
+	case CategoryConnectors:
 		return 1
-	case CategoryTools:
+	case CategorySignatures:
 		return 2
-	case CategoryOutputs:
+	case CategoryValidators:
 		return 3
 	default:
 		return 99

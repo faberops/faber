@@ -346,14 +346,35 @@ type PolicyShadowSummary struct {
 	CostUSD         float64 `json:"costUsd"`
 }
 
-// ShadowScorecard summarizes shadow-mode evaluation across policies over a lookback window.
+// Default scorecard benchmark constants.
+const (
+	// DefaultSaaSBenchmarkPerRunUSD is the reference SaaS AI SRE cost per incident run.
+	DefaultSaaSBenchmarkPerRunUSD = 4.00
+	// DefaultHumanAckBaselineSeconds is the 15-minute median human acknowledgement baseline.
+	DefaultHumanAckBaselineSeconds = 900.0
+)
+
+// ShadowScorecard summarizes shadow-mode and operational scorecard metrics over a lookback window.
 type ShadowScorecard struct {
-	WindowDays      int                   `json:"windowDays"`
-	TotalRuns       int                   `json:"totalRuns"`
-	ShadowRuns      int                   `json:"shadowRuns"`
-	ProposedActions int                   `json:"proposedActions"`
-	TotalCostUSD    float64               `json:"totalCostUsd"`
-	ByPolicy        []PolicyShadowSummary `json:"byPolicy"`
+	WindowDays               int                   `json:"windowDays"`
+	TotalRuns                int                   `json:"totalRuns"`
+	ShadowRuns               int                   `json:"shadowRuns"`
+	ProposedActions          int                   `json:"proposedActions"`
+	TotalCostUSD             float64               `json:"totalCostUsd"`
+	ModelSpendUSD            float64               `json:"modelSpendUsd"`
+	CostPerRunUSD            float64               `json:"costPerRunUsd"`
+	SaaSBenchmarkPerRunUSD   float64               `json:"saasBenchmarkPerRunUsd"`
+	SaaSBenchmarkTotalUSD    float64               `json:"saasBenchmarkTotalUsd"`
+	EstimatedSavingsUSD      float64               `json:"estimatedSavingsUsd"`
+	VerifiedRuns             int                   `json:"verifiedRuns"`
+	VerifiedOutcomes         int                   `json:"verifiedOutcomes"`
+	VerifiedPrecision        float64               `json:"verifiedPrecision"`
+	MedianTimeToBriefSeconds float64               `json:"medianTimeToBriefSeconds"`
+	HumanAckBaselineSeconds  float64               `json:"humanAckBaselineSeconds"`
+	TimeSavedVsHumanSeconds  float64               `json:"timeSavedVsHumanSeconds"`
+	PreCheckSkippedTriggers  int                   `json:"preCheckSkippedTriggers"`
+	PreCheckSkipRate         float64               `json:"preCheckSkipRate"`
+	ByPolicy                 []PolicyShadowSummary `json:"byPolicy"`
 }
 
 // Learning signal source values persisted in learning_signals.source.

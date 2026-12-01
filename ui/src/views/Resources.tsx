@@ -136,8 +136,55 @@ export function AutomationsView() {
   );
 }
 
+function downloadBlob(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 export function ScorecardView() {
-  const s = useLoad('scorecard');
+  const initial = useLoad('scorecard');
+  const [days, setDays] = useState<number>(7);
+  const [customLoad, setCustomLoad] = useState<Load<Loaded<'scorecard'>> | null>(null);
+  const [exportErr, setExportErr] = useState<string | null>(null);
+
+  const s = days === 7 && customLoad === null ? initial : (customLoad ?? initial);
+
+  function selectWindow(nextDays: number) {
+    setDays(nextDays);
+    setExportErr(null);
+    if (nextDays === 7) {
+      setCustomLoad(null);
+      return;
+    }
+    setCustomLoad({ state: 'loading' });
+    void api.scorecard(nextDays).then(
+      (data) => setCustomLoad({ state: 'ok', data }),
+      (e: unknown) => setCustomLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) }),
+    );
+  }
+
+  async function handleExportMarkdown() {
+    setExportErr(null);
+    try {
+      const md = await api.scorecardMarkdown(days);
+      downloadBlob(`faber-scorecard-${days}d.md`, md, 'text/markdown;charset=utf-8');
+    } catch (e: unknown) {
+      setExportErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  function handleExportJSON(card: Loaded<'scorecard'>) {
+    setExportErr(null);
+    downloadBlob(`faber-scorecard-${card.windowDays}d.json`, JSON.stringify(card, null, 2) + '\n', 'application/json;charset=utf-8');
+  }
+
   if (s.state === 'loading') return <div className="empty">Loading</div>;
   if (s.state === 'error')
     return (
@@ -147,30 +194,88 @@ export function ScorecardView() {
       </div>
     );
   const card = s.data;
+  const precisionPct = card.verifiedRuns > 0 ? `${(card.verifiedPrecision * 100).toFixed(1)}%` : 'n/a';
+  const precisionSub =
+    card.verifiedRuns > 0
+      ? `${card.verifiedOutcomes} of ${card.verifiedRuns} verified outcomes`
+      : 'no verified runs yet';
+  const ttbVal = card.medianTimeToBriefSeconds > 0 ? `${card.medianTimeToBriefSeconds.toFixed(1)}s` : 'n/a';
+  const humanBaseline = card.humanAckBaselineSeconds > 0 ? card.humanAckBaselineSeconds : 900;
+  const ttbSub =
+    card.medianTimeToBriefSeconds > 0
+      ? `${card.timeSavedVsHumanSeconds.toFixed(0)}s faster than ${Math.round(humanBaseline / 60)}m human ack`
+      : `baseline ${Math.round(humanBaseline / 60)}m human ack`;
+  const skipPct = `${(card.preCheckSkipRate * 100).toFixed(1)}%`;
+  const spend = card.modelSpendUsd || card.totalCostUsd;
+  const saasRate = card.saasBenchmarkPerRunUsd > 0 ? card.saasBenchmarkPerRunUsd : 4;
+
   return (
     <>
-      <div className="metrics" aria-label="Shadow scorecard summary">
+      <div className="view-toolbar" aria-label="Scorecard controls">
+        <div className="seg" role="group" aria-label="Scorecard window">
+          {[7, 30].map((w) => (
+            <button key={w} type="button" aria-pressed={days === w} onClick={() => selectWindow(w)}>
+              {w}d window
+            </button>
+          ))}
+        </div>
+        <div className="view-toolbar-actions">
+          {exportErr && <span className="ink2">{exportErr}</span>}
+          <button type="button" className="btn-secondary" onClick={() => void handleExportMarkdown()}>
+            Export Markdown
+          </button>
+          <button type="button" className="btn-secondary" onClick={() => handleExportJSON(card)}>
+            Export JSON
+          </button>
+        </div>
+      </div>
+
+      <div className="metrics" aria-label="Scorecard precision and speed summary">
+        <div className="metric">
+          <div className="l">Verified precision</div>
+          <div className="v mono">{precisionPct}</div>
+          <div className="s">{precisionSub}</div>
+        </div>
+        <div className="metric">
+          <div className="l">Median time to brief</div>
+          <div className="v mono">{ttbVal}</div>
+          <div className="s">{ttbSub}</div>
+        </div>
+        <div className="metric">
+          <div className="l">Pre-check skip rate</div>
+          <div className="v mono">{skipPct}</div>
+          <div className="s">{card.preCheckSkippedTriggers} of {card.totalRuns} skipped at $0</div>
+        </div>
+        <div className="metric">
+          <div className="l">Savings vs SaaS</div>
+          <div className="v mono">{usd(card.estimatedSavingsUsd)}</div>
+          <div className="s">vs ${saasRate.toFixed(2)}/run benchmark</div>
+        </div>
+      </div>
+
+      <div className="metrics" aria-label="Shadow scorecard volume and spend">
+        <div className="metric">
+          <div className="l">Model spend</div>
+          <div className="v mono">{usd(spend)}</div>
+          <div className="s">{usd(card.costPerRunUsd)} per run</div>
+        </div>
+        <div className="metric">
+          <div className="l">Total runs</div>
+          <div className="v mono">{card.totalRuns}</div>
+          <div className="s">in {card.windowDays} days</div>
+        </div>
         <div className="metric">
           <div className="l">Shadow runs</div>
-          <div className="v">{card.shadowRuns}</div>
-          <div className="s">of {card.totalRuns} runs in {card.windowDays} days</div>
+          <div className="v mono">{card.shadowRuns}</div>
+          <div className="s">{card.byPolicy.length} automations in shadow</div>
         </div>
         <div className="metric">
           <div className="l">Proposed actions</div>
-          <div className="v">{card.proposedActions}</div>
+          <div className="v mono">{card.proposedActions}</div>
           <div className="s">not executed, Observe trust</div>
         </div>
-        <div className="metric">
-          <div className="l">Shadow spend</div>
-          <div className="v mono">{usd(card.totalCostUsd)}</div>
-          <div className="s">model cost of the shadow runs</div>
-        </div>
-        <div className="metric">
-          <div className="l">Automations</div>
-          <div className="v">{card.byPolicy.length}</div>
-          <div className="s">with shadow runs</div>
-        </div>
       </div>
+
       {card.byPolicy.length === 0 ? (
         <div className="empty">
           <strong>No shadow runs in this window</strong>
@@ -194,25 +299,84 @@ export function ScorecardView() {
   );
 }
 
+const CATALOG_CATEGORIES = [
+  { id: 'all', label: 'All' },
+  { id: 'playbooks', label: 'Playbooks' },
+  { id: 'connectors', label: 'Connectors' },
+  { id: 'signatures', label: 'Signatures' },
+  { id: 'validators', label: 'Validators' },
+] as const;
+
+function catalogDetailSummary(r: CatalogEntry): string {
+  switch (r.category) {
+    case 'playbooks': {
+      const ceiling = r.safety?.ceiling ?? r.defaultTrustMode ?? 'Observe';
+      const defTrust = r.safety?.defaultTrust ?? r.defaultTrustMode ?? 'Observe';
+      return `${defTrust} default, ${ceiling} ceiling`;
+    }
+    case 'connectors':
+      return r.connectorType
+        ? `${r.connectorType}${r.priority ? ` (${r.priority})` : ''}`
+        : (r.capabilities ?? []).join(', ') || 'connector';
+    case 'signatures':
+      return (r.signatureSources ?? []).join(', ') || 'signature';
+    case 'validators':
+      return r.validatorVariant ? `variant ${r.validatorVariant}` : 'validator';
+    default:
+      return r.defaultTrustMode ?? 'Observe';
+  }
+}
+
 export function CatalogView() {
   const load = useLoad('catalog');
+  const [category, setCategory] = useState<string>('all');
+
   return (
     <Body load={load} empty={<strong>The catalog is empty</strong>}>
-      {(rows) => (
-        <Table
-          label="Catalog packs"
-          rows={rows}
-          rowKey={(r) => r.id}
-          cols={[
-            { head: 'Pack', cell: (r) => <span className="mono">{r.id}</span> },
-            { head: 'Title', cell: (r) => r.title },
-            { head: 'Tier', cell: (r) => <span className="mono ink2">{r.tier}</span> },
-            { head: 'Default trust', cell: (r) => <span className="mono ink2">{r.defaultTrustMode ?? 'Observe'}</span> },
-            { head: 'Version', cell: (r) => <span className="mono ink2">{r.version}</span> },
-            { head: 'Source', cell: (r) => <span className="ink2">{r.source ?? 'embedded'}</span> },
-          ]}
-        />
-      )}
+      {(rows) => {
+        const counts: Record<string, number> = { all: rows.length, playbooks: 0, connectors: 0, signatures: 0, validators: 0 };
+        for (const r of rows) {
+          counts[r.category] = (counts[r.category] ?? 0) + 1;
+        }
+        const filtered = category === 'all' ? rows : rows.filter((r) => r.category === category);
+        return (
+          <>
+            <div className="view-toolbar" aria-label="Catalog category filter">
+              <div className="seg" role="group" aria-label="Catalog categories">
+                {CATALOG_CATEGORIES.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    aria-pressed={category === c.id}
+                    onClick={() => setCategory(c.id)}
+                  >
+                    {c.label} ({counts[c.id] ?? 0})
+                  </button>
+                ))}
+              </div>
+              <span className="mono ink2">Catalog v2</span>
+            </div>
+            {filtered.length === 0 ? (
+              <div className="empty">No packs in this category.</div>
+            ) : (
+              <Table
+                label="Catalog packs"
+                rows={filtered}
+                rowKey={(r) => r.id}
+                cols={[
+                  { head: 'Pack', cell: (r) => <span className="mono">{r.id}</span> },
+                  { head: 'Category', cell: (r) => <Badge tone="dim">{r.category}</Badge> },
+                  { head: 'Title', cell: (r) => r.title },
+                  { head: 'Tier', cell: (r) => <span className="mono ink2">{r.tier}</span> },
+                  { head: 'Contract', cell: (r) => <span className="mono ink2">{catalogDetailSummary(r)}</span> },
+                  { head: 'Version', cell: (r) => <span className="mono ink2">{r.version}</span> },
+                  { head: 'Source', cell: (r) => <span className="ink2">{r.source ?? 'embedded'}</span> },
+                ]}
+              />
+            )}
+          </>
+        );
+      }}
     </Body>
   );
 }

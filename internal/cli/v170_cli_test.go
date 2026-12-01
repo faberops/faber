@@ -48,7 +48,7 @@ func TestCLICatalogInitValidateTestBuildLifecycle(t *testing.T) {
 		t.Fatalf("unexpected validate output: %s", valOut.String())
 	}
 
-	packDir := filepath.Join(repoDir, "recipes", "sample-health-watch")
+	packDir := filepath.Join(repoDir, "playbooks", "sample-health-watch")
 	var valPackOut bytes.Buffer
 	if err := Run(ctx, []string{"catalog", "validate", packDir, "--json"}, Options{
 		Stdout: &valPackOut,
@@ -60,7 +60,7 @@ func TestCLICatalogInitValidateTestBuildLifecycle(t *testing.T) {
 	if err := json.Unmarshal(valPackOut.Bytes(), &valRes); err != nil {
 		t.Fatalf("decode validate JSON: %v", err)
 	}
-	if !valRes.Valid() || valRes.PackID != "recipes/sample-health-watch" {
+	if !valRes.Valid() || valRes.PackID != "playbooks/sample-health-watch" {
 		t.Fatalf("unexpected single-pack validation result: %+v", valRes)
 	}
 
@@ -72,7 +72,7 @@ func TestCLICatalogInitValidateTestBuildLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("catalog test failed: %v (stdout=%s stderr=%s)", err, testOut.String(), testErr.String())
 	}
-	if !strings.Contains(testOut.String(), "sample-health-watch-healthy-noop") || !strings.Contains(testOut.String(), "PASS") {
+	if !strings.Contains(testOut.String(), "sample-health-watch-negative-noop") || !strings.Contains(testOut.String(), "PASS") {
 		t.Fatalf("expected passing eval report in catalog test output, got:\n%s", testOut.String())
 	}
 
@@ -104,8 +104,8 @@ func TestCLICatalogInitValidateTestBuildLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseIndex: %v", err)
 	}
-	if len(idx.Packs) != 1 || idx.Packs[0].ID != "recipes/sample-health-watch" {
-		t.Fatalf("unexpected built index packs: %+v", idx.Packs)
+	if len(idx.Packs) != 4 {
+		t.Fatalf("unexpected built index packs count=%d: %+v", len(idx.Packs), idx.Packs)
 	}
 
 	// 5. Invalid pack fails catalog validate cleanly.
@@ -134,18 +134,18 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 
 	// 1. search (table + JSON + filters)
 	var searchTable bytes.Buffer
-	if err := Run(ctx, []string{"catalog", "search", "sample-health", "--category", "recipes", "--tier", "readonly", "--source", sourceArg}, Options{
+	if err := Run(ctx, []string{"catalog", "search", "sample-health", "--category", "playbooks", "--tier", "verified", "--source", sourceArg}, Options{
 		Stdout: &searchTable,
 		Stderr: &bytes.Buffer{},
 	}); err != nil {
 		t.Fatalf("catalog search table failed: %v", err)
 	}
-	if !strings.Contains(searchTable.String(), "recipes/sample-health-watch") {
-		t.Fatalf("expected recipes/sample-health-watch in search table:\n%s", searchTable.String())
+	if !strings.Contains(searchTable.String(), "playbooks/sample-health-watch") {
+		t.Fatalf("expected playbooks/sample-health-watch in search table:\n%s", searchTable.String())
 	}
 
 	var searchJSON bytes.Buffer
-	if err := Run(ctx, []string{"catalog", "search", "--category", "recipes", "--source", sourceArg, "-o", "json"}, Options{
+	if err := Run(ctx, []string{"catalog", "search", "--category", "playbooks", "--source", sourceArg, "-o", "json"}, Options{
 		Stdout: &searchJSON,
 		Stderr: &bytes.Buffer{},
 	}); err != nil {
@@ -159,12 +159,12 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 		t.Fatalf("decode search json: %v", err)
 	}
 	if searchPayload.Count < 2 {
-		t.Fatalf("expected embedded + local recipes, got count=%d", searchPayload.Count)
+		t.Fatalf("expected embedded + local playbooks, got count=%d", searchPayload.Count)
 	}
 
 	// 2. inspect (table + JSON)
 	var inspectOut bytes.Buffer
-	if err := Run(ctx, []string{"catalog", "inspect", "recipes/sample-health-watch", "--source", sourceArg}, Options{
+	if err := Run(ctx, []string{"catalog", "inspect", "playbooks/sample-health-watch", "--source", sourceArg}, Options{
 		Stdout: &inspectOut,
 		Stderr: &bytes.Buffer{},
 	}); err != nil {
@@ -175,7 +175,7 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 	}
 
 	var inspectJSON bytes.Buffer
-	if err := Run(ctx, []string{"catalog", "inspect", "recipes/sample-health-watch", "--source", sourceArg, "-o", "json"}, Options{
+	if err := Run(ctx, []string{"catalog", "inspect", "playbooks/sample-health-watch", "--source", sourceArg, "-o", "json"}, Options{
 		Stdout: &inspectJSON,
 		Stderr: &bytes.Buffer{},
 	}); err != nil {
@@ -189,7 +189,7 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 	applyCalled := false
 	var stdoutYAML, stderrSummary bytes.Buffer
 	if err := Run(ctx, []string{
-		"catalog", "install", "recipes/sample-health-watch",
+		"catalog", "install", "playbooks/sample-health-watch",
 		"--source", sourceArg,
 		"--namespace", "platform-ops",
 		"--set", "targetNamespace=payments",
@@ -221,7 +221,7 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 	installDir := t.TempDir()
 	var outDirStdout bytes.Buffer
 	if err := Run(ctx, []string{
-		"catalog", "install", "recipes/sample-health-watch",
+		"catalog", "install", "playbooks/sample-health-watch",
 		"--source", sourceArg,
 		"--out-dir", installDir,
 		"--namespace", "platform-ops",
@@ -240,10 +240,10 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 	if applyCalled {
 		t.Fatal("expected KubectlApplyFunc NOT to be called without --apply")
 	}
-	if !strings.Contains(outDirStdout.String(), "RBAC Delta:") || !strings.Contains(outDirStdout.String(), "recipes-sample-health-watch.yaml") {
+	if !strings.Contains(outDirStdout.String(), "RBAC Delta:") || !strings.Contains(outDirStdout.String(), "playbooks-sample-health-watch.yaml") {
 		t.Fatalf("unexpected --out-dir stdout:\n%s", outDirStdout.String())
 	}
-	writtenFile := filepath.Join(installDir, "recipes-sample-health-watch.yaml")
+	writtenFile := filepath.Join(installDir, "playbooks-sample-health-watch.yaml")
 	if _, err := os.Stat(writtenFile); err != nil {
 		t.Fatalf("expected written file %s: %v", writtenFile, err)
 	}
@@ -252,7 +252,7 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 	var appliedDoc string
 	var applyStdout bytes.Buffer
 	if err := Run(ctx, []string{
-		"catalog", "install", "recipes/sample-health-watch",
+		"catalog", "install", "playbooks/sample-health-watch",
 		"--source", sourceArg,
 		"--namespace", "platform-ops",
 		"--apply",
@@ -283,13 +283,13 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 		t.Fatalf("expected up to date in diff output:\n%s", diffClean.String())
 	}
 
-	// Bump local catalog pack version 0.1.0 -> 0.2.0.
-	packYAMLPath := filepath.Join(localCat, "recipes", "sample-health-watch", "pack.yaml")
+	// Bump local catalog pack version 2.0.0 -> 2.1.0.
+	packYAMLPath := filepath.Join(localCat, "playbooks", "sample-health-watch", "pack.yaml")
 	rawPack, err := os.ReadFile(packYAMLPath)
 	if err != nil {
 		t.Fatalf("read pack.yaml: %v", err)
 	}
-	updatedPack := strings.Replace(string(rawPack), "version: 0.1.0", "version: 0.2.0", 1)
+	updatedPack := strings.Replace(string(rawPack), "version: 2.0.0", "version: 2.1.0", 1)
 	if err := os.WriteFile(packYAMLPath, []byte(updatedPack), 0o600); err != nil {
 		t.Fatalf("write bumped pack.yaml: %v", err)
 	}
@@ -302,7 +302,7 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("catalog diff (upgrade available) failed: %v", err)
 	}
-	if !strings.Contains(diffUp.String(), "upgrade available 0.1.0 -> 0.2.0") {
+	if !strings.Contains(diffUp.String(), "upgrade available 2.0.0 -> 2.1.0") {
 		t.Fatalf("expected upgrade available in diff output:\n%s", diffUp.String())
 	}
 
@@ -318,7 +318,7 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("catalog upgrade --dry-run failed: %v", err)
 	}
-	if !strings.Contains(dryOut.String(), "would upgrade 0.1.0 -> 0.2.0") {
+	if !strings.Contains(dryOut.String(), "would upgrade 2.0.0 -> 2.1.0") {
 		t.Fatalf("expected dry-run upgrade preview:\n%s", dryOut.String())
 	}
 	afterDry, err := os.ReadFile(writtenFile)
@@ -337,14 +337,14 @@ func TestCLICatalogSearchInspectInstallDiffUpgrade(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("catalog upgrade failed: %v", err)
 	}
-	if !strings.Contains(upgradeOut.String(), "upgraded 0.1.0 -> 0.2.0") {
+	if !strings.Contains(upgradeOut.String(), "upgraded 2.0.0 -> 2.1.0") {
 		t.Fatalf("unexpected upgrade stdout:\n%s", upgradeOut.String())
 	}
 	afterUpgrade, err := os.ReadFile(writtenFile)
 	if err != nil {
 		t.Fatalf("read upgraded file: %v", err)
 	}
-	if !strings.Contains(string(afterUpgrade), "0.2.0") || !strings.Contains(string(afterUpgrade), "app: ledger") {
+	if !strings.Contains(string(afterUpgrade), "2.1.0") || !strings.Contains(string(afterUpgrade), "app: ledger") {
 		t.Fatalf("upgraded YAML missing new version or preserved params:\n%s", string(afterUpgrade))
 	}
 }
@@ -493,7 +493,7 @@ func TestCLICatalogPublishAndOCISearch(t *testing.T) {
 	if err := json.Unmarshal(pubOut.Bytes(), &pushRes); err != nil {
 		t.Fatalf("decode publish JSON: %v", err)
 	}
-	if pushRes.PackCount != 1 || !strings.HasPrefix(pushRes.Digest, "sha256:") {
+	if pushRes.PackCount != 4 || !strings.HasPrefix(pushRes.Digest, "sha256:") {
 		t.Fatalf("unexpected publish result: %+v", pushRes)
 	}
 
@@ -556,7 +556,7 @@ func TestCLICatalogPublishAndOCISearch(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("catalog search against published OCI ref failed: %v", err)
 	}
-	if !strings.Contains(searchOut.String(), "recipes/sample-health-watch") {
+	if !strings.Contains(searchOut.String(), "playbooks/sample-health-watch") {
 		t.Fatalf("expected published pack in OCI search output:\n%s", searchOut.String())
 	}
 }

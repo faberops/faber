@@ -18,6 +18,16 @@ const (
 	SignaturePackSoftOOMHeap = "soft-oom-heap"
 	// SignaturePackDNSWedged matches wedged DNS resolver and lookup timeout failures.
 	SignaturePackDNSWedged = "dns-wedged"
+	// SignaturePackK8sOOMCrashLoop matches kernel OOMKills, CrashLoopBackOff, and runtime heap exhaustion.
+	SignaturePackK8sOOMCrashLoop = "k8s-oom-crashloop"
+	// SignaturePackFluxArgoCDSync matches Flux reconciliation and Argo CD sync or health failures.
+	SignaturePackFluxArgoCDSync = "flux-argocd-sync"
+	// SignaturePackTLSCertExpiry matches expired or untrusted TLS certificate failures.
+	SignaturePackTLSCertExpiry = "tls-cert-expiry"
+	// SignaturePackCiliumHubbleDrops matches Cilium Hubble DROPPED flow verdicts and policy denials.
+	SignaturePackCiliumHubbleDrops = "cilium-hubble-drops"
+	// SignaturePackTetragonRuntime matches Tetragon process and kprobe runtime security events.
+	SignaturePackTetragonRuntime = "tetragon-runtime"
 
 	maxCompiledPatterns = 64
 	maxPatternLength    = 512
@@ -72,6 +82,59 @@ var curatedSignaturePacks = map[string]signaturePackDef{
 			`\bEAI_AGAIN\b`,
 		},
 		queryFragment: `("no such host" OR "i/o timeout" OR "Temporary failure in name resolution" OR "EAI_AGAIN")`,
+	},
+	SignaturePackK8sOOMCrashLoop: {
+		patterns: []string{
+			`(?i)\bOOMKilled\b`,
+			`(?i)Memory cgroup out of memory`,
+			`(?i)Back-off restarting failed container`,
+			`java\.lang\.OutOfMemoryError`,
+			`(?i)JavaScript heap out of memory`,
+			`(?i)fatal error: runtime: out of memory`,
+		},
+		queryFragment: `("OOMKilled" OR "Memory cgroup out of memory" OR "Back-off restarting failed container" OR "OutOfMemoryError")`,
+	},
+	SignaturePackFluxArgoCDSync: {
+		patterns: []string{
+			`(?i)Reconciliation failed`,
+			`(?i)dry-run failed`,
+			`(?i)(install|upgrade) retries exhausted`,
+			`(?i)HelmChart '[^']+' is not ready`,
+			`(?i)ComparisonError`,
+			`(?i)one or more objects failed to apply`,
+			`(?i)health status[^\n]*Degraded`,
+		},
+		queryFragment: `("Reconciliation failed" OR "dry-run failed" OR "retries exhausted" OR "ComparisonError" OR "failed to apply")`,
+	},
+	SignaturePackTLSCertExpiry: {
+		patterns: []string{
+			`(?i)x509: certificate has expired`,
+			`(?i)certificate has expired or is not yet valid`,
+			`(?i)tls: bad certificate`,
+			`SSL_ERROR_EXPIRED_CERT`,
+			`(?i)certificate verify failed`,
+		},
+		queryFragment: `("x509: certificate has expired" OR "certificate has expired or is not yet valid" OR "tls: bad certificate" OR "certificate verify failed")`,
+	},
+	SignaturePackCiliumHubbleDrops: {
+		patterns: []string{
+			`\bverdict"?[=: ]+"?DROPPED\b`,
+			`(?i)Policy denied`,
+			`(?i)Stale or unroutable IP`,
+			`(?i)CT: Map insertion failed`,
+			`drop_reason_desc"?[=: ]+"?[A-Z_]+`,
+		},
+		queryFragment: `("DROPPED" OR "Policy denied" OR "Stale or unroutable IP" OR "CT: Map insertion failed")`,
+	},
+	SignaturePackTetragonRuntime: {
+		patterns: []string{
+			`"binary":"[^"]*/(sh|bash|dash|ash|zsh)"`,
+			`"binary":"[^"]*/(nc|ncat|socat|nmap)"`,
+			`/etc/(shadow|sudoers)\b`,
+			`(?i)\b(__x64_sys_setuid|__arm64_sys_setuid|commit_creds)\b`,
+			`(?i)"policy_name":"[^"]*(privilege|escalation|sensitive)[^"]*"`,
+		},
+		queryFragment: `("process_exec" OR "process_kprobe" OR "/etc/shadow" OR "/etc/sudoers" OR "setuid")`,
 	},
 }
 

@@ -1905,7 +1905,7 @@ func (s *PostgresStore) GetShadowScorecard(ctx context.Context, since time.Time,
 	}
 
 	var b strings.Builder
-	b.WriteString(`SELECT id, namespace, policy_name, dry_run, output_json, cost_usd FROM runs`)
+	b.WriteString(`SELECT id, namespace, policy_name, dry_run, output_json, cost_usd, steps, pr_verified, pr_state, started_at, finished_at FROM runs`)
 	if len(clauses) > 0 {
 		b.WriteString(` WHERE `)
 		b.WriteString(strings.Join(clauses, " AND "))
@@ -1921,7 +1921,10 @@ func (s *PostgresStore) GetShadowScorecard(ctx context.Context, since time.Time,
 	runIDs := make([]string, 0)
 	for rows.Next() {
 		var r shadowRunRow
-		if scanErr := rows.Scan(&r.ID, &r.Namespace, &r.PolicyName, &r.DryRun, &r.OutputJSON, &r.CostUSD); scanErr != nil {
+		if scanErr := rows.Scan(
+			&r.ID, &r.Namespace, &r.PolicyName, &r.DryRun, &r.OutputJSON,
+			&r.CostUSD, &r.Steps, &r.PRVerified, &r.PRState, &r.StartedAt, &r.FinishedAt,
+		); scanErr != nil {
 			return ShadowScorecard{}, fmt.Errorf("store: scan shadow scorecard run: %w", scanErr)
 		}
 		matchedRows = append(matchedRows, r)
@@ -1932,30 +1935,38 @@ func (s *PostgresStore) GetShadowScorecard(ctx context.Context, since time.Time,
 	}
 
 	stepShadowCounts := make(map[string]int)
+	preCheckSkipped := make(map[string]bool)
 	if len(runIDs) > 0 {
 		stepRows, stepErr := s.pool.Query(ctx,
-			`SELECT run_id, payload_json FROM run_steps WHERE kind = $1 AND run_id = ANY($2)`,
-			string(StepKindAction), runIDs,
+			`SELECT run_id, kind, name, payload_json FROM run_steps WHERE kind = ANY($1) AND run_id = ANY($2)`,
+			[]string{string(StepKindAction), string(StepKindPreCheck)}, runIDs,
 		)
 		if stepErr != nil {
-			return ShadowScorecard{}, fmt.Errorf("store: query shadow action steps: %w", stepErr)
+			return ShadowScorecard{}, fmt.Errorf("store: query shadow scorecard steps: %w", stepErr)
 		}
 		defer stepRows.Close()
 		for stepRows.Next() {
-			var runID, payloadJSON string
-			if scanErr := stepRows.Scan(&runID, &payloadJSON); scanErr != nil {
-				return ShadowScorecard{}, fmt.Errorf("store: scan shadow action step: %w", scanErr)
+			var runID, kind, name, payloadJSON string
+			if scanErr := stepRows.Scan(&runID, &kind, &name, &payloadJSON); scanErr != nil {
+				return ShadowScorecard{}, fmt.Errorf("store: scan shadow scorecard step: %w", scanErr)
 			}
-			if isShadowActionStep(payloadJSON) {
-				stepShadowCounts[runID]++
+			switch StepKind(kind) {
+			case StepKindAction:
+				if isShadowActionStep(payloadJSON) {
+					stepShadowCounts[runID]++
+				}
+			case StepKindPreCheck:
+				if isPreCheckSkipStep(name, payloadJSON) {
+					preCheckSkipped[runID] = true
+				}
 			}
 		}
 		if iterErr := stepRows.Err(); iterErr != nil {
-			return ShadowScorecard{}, fmt.Errorf("store: iterate shadow action steps: %w", iterErr)
+			return ShadowScorecard{}, fmt.Errorf("store: iterate shadow scorecard steps: %w", iterErr)
 		}
 	}
 
-	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts), nil
+	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts, preCheckSkipped), nil
 }
 
 // RecordLearningSignal persists an active learning signal idempotently by Fingerprint.

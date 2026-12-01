@@ -336,10 +336,10 @@ func (m *CatalogManager) recordLoadedPackMetrics() {
 	}
 	merged := m.mergedBundles()
 	counts := map[Category]int{
-		CategoryRecipes: 0,
-		CategoryInputs:  0,
-		CategoryTools:   0,
-		CategoryOutputs: 0,
+		CategoryPlaybooks:  0,
+		CategoryConnectors: 0,
+		CategorySignatures: 0,
+		CategoryValidators: 0,
 	}
 	for _, b := range merged {
 		counts[b.Pack.Metadata.Category]++

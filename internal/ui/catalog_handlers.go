@@ -17,33 +17,40 @@ const maxCatalogRenderBodyBytes = 1 << 20
 type CatalogListResponse struct {
 	Items       []catalog.IndexEntry   `json:"items"`
 	Count       int                    `json:"count"`
+	Categories  map[string]int         `json:"categories,omitempty"`
 	Sources     []catalog.SourceStatus `json:"sources"`
 	SyncWarning string                 `json:"syncWarning,omitempty"`
 }
 
 // CatalogPackDetailResponse is returned by GET /api/v1/catalog/{category}/{name}.
 type CatalogPackDetailResponse struct {
-	ID               string                   `json:"id"`
-	Name             string                   `json:"name"`
-	Category         catalog.Category         `json:"category"`
-	Version          string                   `json:"version"`
-	Title            string                   `json:"title"`
-	Description      string                   `json:"description"`
-	Tags             []string                 `json:"tags,omitempty"`
-	Maintainers      []string                 `json:"maintainers,omitempty"`
-	MinFaberVersion  string                   `json:"minFaberVersion,omitempty"`
-	Tier             catalog.Tier             `json:"tier"`
-	DefaultTrustMode string                   `json:"defaultTrustMode,omitempty"`
-	DependsOn        catalog.PackDependencies `json:"dependsOn,omitempty"`
-	Parameters       []catalog.PackParameter  `json:"parameters"`
-	RequiredRBAC     catalog.PackRequiredRBAC `json:"requiredRBAC"`
-	RequiredSecrets  []string                 `json:"requiredSecrets"`
-	RBACDelta        catalog.RBACDelta        `json:"rbacDelta"`
-	TemplateYAML     string                   `json:"templateYaml"`
-	ReadmeMD         string                   `json:"readmeMd,omitempty"`
-	Source           string                   `json:"source,omitempty"`
-	SourceRef        string                   `json:"sourceRef,omitempty"`
-	Digest           string                   `json:"digest,omitempty"`
+	ID               string                    `json:"id"`
+	Name             string                    `json:"name"`
+	Category         catalog.Category          `json:"category"`
+	Version          string                    `json:"version"`
+	Title            string                    `json:"title"`
+	Description      string                    `json:"description"`
+	Tags             []string                  `json:"tags,omitempty"`
+	Maintainers      []string                  `json:"maintainers,omitempty"`
+	MinFaberVersion  string                    `json:"minFaberVersion,omitempty"`
+	Tier             catalog.Tier              `json:"tier"`
+	DefaultTrustMode string                    `json:"defaultTrustMode,omitempty"`
+	DependsOn        *catalog.PackDependencies `json:"dependsOn,omitempty"`
+	Safety           *catalog.SafetyContract   `json:"safety,omitempty"`
+	Evals            []catalog.EvalRef         `json:"evals,omitempty"`
+	FixturesDigest   string                    `json:"fixturesDigest,omitempty"`
+	Connector        *catalog.ConnectorInfo    `json:"connector,omitempty"`
+	Signature        *catalog.SignatureInfo    `json:"signature,omitempty"`
+	Validator        *catalog.ValidatorInfo    `json:"validator,omitempty"`
+	Parameters       []catalog.PackParameter   `json:"parameters"`
+	RequiredRBAC     catalog.PackRequiredRBAC  `json:"requiredRBAC"`
+	RequiredSecrets  []string                  `json:"requiredSecrets"`
+	RBACDelta        catalog.RBACDelta         `json:"rbacDelta"`
+	TemplateYAML     string                    `json:"templateYaml"`
+	ReadmeMD         string                    `json:"readmeMd,omitempty"`
+	Source           string                    `json:"source,omitempty"`
+	SourceRef        string                    `json:"sourceRef,omitempty"`
+	Digest           string                    `json:"digest,omitempty"`
 }
 
 // CatalogRenderRequest is the JSON payload accepted by POST /api/v1/catalog/render.
@@ -92,7 +99,7 @@ func (s *Server) handleListCatalog(w http.ResponseWriter, r *http.Request) {
 	if rawCat != "" {
 		cat = catalog.Category(strings.ToLower(rawCat))
 		if !catalog.IsValidCategory(cat) {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid category: expected recipes, inputs, tools, or outputs"})
+			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid category: expected playbooks, connectors, signatures, or validators"})
 			return
 		}
 	}
@@ -102,7 +109,7 @@ func (s *Server) handleListCatalog(w http.ResponseWriter, r *http.Request) {
 	if rawTier != "" {
 		tier = catalog.Tier(strings.ToLower(rawTier))
 		if !catalog.IsValidTier(tier) {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid tier: expected readonly, gitops-pr, or rw"})
+			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid tier: expected verified, community, or experimental"})
 			return
 		}
 	}
@@ -142,9 +149,20 @@ func (s *Server) handleListCatalog(w http.ResponseWriter, r *http.Request) {
 		sources = make([]catalog.SourceStatus, 0)
 	}
 
+	categories := map[string]int{
+		string(catalog.CategoryPlaybooks):  0,
+		string(catalog.CategoryConnectors): 0,
+		string(catalog.CategorySignatures): 0,
+		string(catalog.CategoryValidators): 0,
+	}
+	for _, it := range items {
+		categories[string(it.Category)]++
+	}
+
 	s.writeJSON(w, http.StatusOK, CatalogListResponse{
 		Items:       items,
 		Count:       len(items),
+		Categories:  categories,
 		Sources:     sources,
 		SyncWarning: syncWarning,
 	})
@@ -163,7 +181,7 @@ func (s *Server) handleGetCatalogPack(w http.ResponseWriter, r *http.Request) {
 	cat := catalog.Category(strings.ToLower(strings.TrimSpace(r.PathValue("category"))))
 	name := strings.TrimSpace(r.PathValue("name"))
 	if !catalog.IsValidCategory(cat) || name == "" {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid category (recipes, inputs, tools, outputs) and pack name are required"})
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid category (playbooks, connectors, signatures, validators) and pack name are required"})
 		return
 	}
 
@@ -213,7 +231,7 @@ func (s *Server) handleRenderCatalogPack(w http.ResponseWriter, r *http.Request)
 
 	cat := catalog.Category(catStr)
 	if !catalog.IsValidCategory(cat) || name == "" {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid category (recipes, inputs, tools, outputs) and name are required"})
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid category (playbooks, connectors, signatures, validators) and name are required"})
 		return
 	}
 
@@ -256,7 +274,7 @@ func (s *Server) handleRenderCatalogPack(w http.ResponseWriter, r *http.Request)
 		Title:            bundle.Pack.Metadata.Title,
 		Description:      bundle.Pack.Metadata.Description,
 		Tier:             bundle.Pack.Spec.Tier,
-		DefaultTrustMode: bundle.Pack.Spec.DefaultTrustMode,
+		DefaultTrustMode: bundle.Pack.DefaultTrustMode(),
 		Source:           bundle.Source,
 		SourceRef:        rendered.SourceRef,
 		Digest:           rendered.Digest,
@@ -289,10 +307,16 @@ func buildCatalogPackDetailResponse(bundle *catalog.PackBundle) CatalogPackDetai
 		Maintainers:      bundle.Pack.Metadata.Maintainers,
 		MinFaberVersion:  bundle.Pack.Spec.MinFaberVersion,
 		Tier:             bundle.Pack.Spec.Tier,
-		DefaultTrustMode: bundle.Pack.Spec.DefaultTrustMode,
+		DefaultTrustMode: bundle.Pack.DefaultTrustMode(),
 		DependsOn:        bundle.Pack.Spec.DependsOn,
+		Safety:           bundle.Pack.Spec.Safety,
+		Evals:            bundle.Pack.Spec.Evals,
+		FixturesDigest:   bundle.FixturesDigest,
+		Connector:        bundle.Pack.Spec.Connector,
+		Signature:        bundle.Pack.Spec.Signature,
+		Validator:        bundle.Pack.Spec.Validator,
 		Parameters:       params,
-		RequiredRBAC:     bundle.Pack.Spec.RequiredRBAC,
+		RequiredRBAC:     bundle.Pack.EffectiveRequiredRBAC(),
 		RequiredSecrets:  secrets,
 		RBACDelta:        rbacDelta,
 		TemplateYAML:     bundle.TemplateYAML,
@@ -318,9 +342,10 @@ func previewCatalogRBACDelta(bundle *catalog.PackBundle) catalog.RBACDelta {
 	if rendered, err := catalog.RenderPack(bundle, sampleParams, bundle.SourceRef, bundle.Digest); err == nil {
 		return rendered.RBACDelta
 	}
+	eff := bundle.Pack.EffectiveRequiredRBAC()
 	return catalog.RBACDelta{
-		Read:  bundle.Pack.Spec.RequiredRBAC.Read,
-		Write: bundle.Pack.Spec.RequiredRBAC.Write,
+		Read:  eff.Read,
+		Write: eff.Write,
 	}
 }
 

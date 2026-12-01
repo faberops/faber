@@ -659,7 +659,7 @@ func TestParseFlagsCatalogSourcesAndManager(t *testing.T) {
 	foundSample := false
 	foundEmbedded := false
 	for _, e := range entries {
-		if e.ID == "recipes/sample-health-watch" {
+		if e.ID == "playbooks/sample-health-watch" {
 			foundSample = true
 		}
 		if e.Source == catalog.EmbeddedSourceName {

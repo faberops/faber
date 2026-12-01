@@ -42,7 +42,7 @@ const (
 	defaultMaxBlobBytes     = 32 << 20 // 32 MiB
 	defaultMaxUnpackedBytes = 64 << 20 // 64 MiB
 	defaultMaxTarFiles      = 2000
-	ociUserAgent            = "faber-catalog/1.7"
+	ociUserAgent            = "faber-catalog/2.0"
 )
 
 var (
@@ -1303,9 +1303,40 @@ func bundleFromArchivePrefix(files map[string][]byte, prefix string) (*PackBundl
 	if err != nil {
 		return nil, err
 	}
-	tmplRaw, ok := files[join("template.yaml")]
-	if !ok {
-		return nil, fmt.Errorf("catalog: archive missing %s", join("template.yaml"))
+
+	manifestFiles := make(map[string]string)
+	var combinedDocs []string
+	var sigDoc *FailureSignature
+
+	switch {
+	case len(pack.Spec.Manifests) > 0:
+		for _, mf := range pack.Spec.Manifests {
+			cleanMF := path.Clean(strings.ReplaceAll(mf, "\\", "/"))
+			raw, has := files[join(cleanMF)]
+			if !has {
+				return nil, fmt.Errorf("catalog: archive missing manifest %s", join(cleanMF))
+			}
+			manifestFiles[cleanMF] = string(raw)
+			combinedDocs = append(combinedDocs, strings.TrimSpace(string(raw)))
+		}
+	case pack.Metadata.Category == CategorySignatures && pack.Spec.Signature != nil && strings.TrimSpace(pack.Spec.Signature.File) != "":
+		sigFile := path.Clean(strings.ReplaceAll(pack.Spec.Signature.File, "\\", "/"))
+		raw, has := files[join(sigFile)]
+		if !has {
+			return nil, fmt.Errorf("catalog: archive missing signature %s", join(sigFile))
+		}
+		parsedSig, sigErr := ParseSignature(raw)
+		if sigErr != nil {
+			return nil, sigErr
+		}
+		sigDoc = parsedSig
+		manifestFiles[sigFile] = string(raw)
+		combinedDocs = append(combinedDocs, strings.TrimSpace(string(raw)))
+	default:
+		if tmplRaw, has := files[join("template.yaml")]; has {
+			manifestFiles["template.yaml"] = string(tmplRaw)
+			combinedDocs = append(combinedDocs, strings.TrimSpace(string(tmplRaw)))
+		}
 	}
 
 	var readme string
@@ -1333,12 +1364,35 @@ func bundleFromArchivePrefix(files map[string][]byte, prefix string) (*PackBundl
 		evals[rel] = string(raw)
 	}
 
+	var packFiles []string
+	prefixSlash := prefix
+	if prefixSlash != "" {
+		prefixSlash += "/"
+	}
+	for p := range files {
+		if prefixSlash == "" || strings.HasPrefix(p, prefixSlash) {
+			packFiles = append(packFiles, strings.TrimPrefix(p, prefixSlash))
+		}
+	}
+	sort.Strings(packFiles)
+
+	templateYAML := strings.Join(combinedDocs, "\n---\n")
+	if templateYAML != "" && !strings.HasSuffix(templateYAML, "\n") {
+		templateYAML += "\n"
+	}
+
 	bundle := &PackBundle{
-		Pack:         *pack,
-		TemplateYAML: string(tmplRaw),
-		ReadmeMD:     readme,
-		Evals:        evals,
-		Path:         pack.ID(),
+		Pack:          *pack,
+		ManifestFiles: manifestFiles,
+		TemplateYAML:  templateYAML,
+		Signature:     sigDoc,
+		ReadmeMD:      readme,
+		Evals:         evals,
+		Files:         packFiles,
+		Path:          pack.ID(),
+	}
+	if pack.Metadata.Category == CategoryPlaybooks {
+		bundle.FixturesDigest = ComputeFixturesDigestFromBundle(bundle)
 	}
 	bundle.Digest = ComputePackDigest(bundle)
 	return bundle, nil

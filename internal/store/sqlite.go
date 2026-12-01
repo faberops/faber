@@ -1984,7 +1984,7 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 		queryBuilder strings.Builder
 		args         []any
 	)
-	queryBuilder.WriteString(`SELECT id, namespace, policy_name, dry_run, output_json, cost_usd, started_at FROM runs`)
+	queryBuilder.WriteString(`SELECT id, namespace, policy_name, dry_run, output_json, cost_usd, steps, pr_verified, pr_state, started_at, finished_at FROM runs`)
 	if len(nsFilter) > 0 {
 		placeholders := make([]string, len(nsFilter))
 		for i, ns := range nsFilter {
@@ -2009,11 +2009,16 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 	runIDSet := make(map[string]struct{})
 	for rows.Next() {
 		var (
-			r            shadowRunRow
-			dryRunInt    int
-			startedAtRaw string
+			r             shadowRunRow
+			dryRunInt     int
+			prVerifiedInt int
+			startedAtRaw  string
+			finishedAtRaw sql.NullString
 		)
-		if scanErr := rows.Scan(&r.ID, &r.Namespace, &r.PolicyName, &dryRunInt, &r.OutputJSON, &r.CostUSD, &startedAtRaw); scanErr != nil {
+		if scanErr := rows.Scan(
+			&r.ID, &r.Namespace, &r.PolicyName, &dryRunInt, &r.OutputJSON,
+			&r.CostUSD, &r.Steps, &prVerifiedInt, &r.PRState, &startedAtRaw, &finishedAtRaw,
+		); scanErr != nil {
 			return ShadowScorecard{}, fmt.Errorf("store: scan shadow scorecard run: %w", scanErr)
 		}
 		startedAt, parseErr := parseTime(startedAtRaw)
@@ -2024,6 +2029,13 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 			continue
 		}
 		r.DryRun = dryRunInt != 0
+		r.PRVerified = prVerifiedInt != 0
+		r.StartedAt = startedAt
+		if finishedAtRaw.Valid && strings.TrimSpace(finishedAtRaw.String) != "" {
+			if ft, ftErr := parseTime(finishedAtRaw.String); ftErr == nil {
+				r.FinishedAt = &ft
+			}
+		}
 		matchedRows = append(matchedRows, r)
 		runIDSet[r.ID] = struct{}{}
 	}
@@ -2032,32 +2044,40 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 	}
 
 	stepShadowCounts := make(map[string]int)
+	preCheckSkipped := make(map[string]bool)
 	if len(runIDSet) > 0 {
-		stepRows, stepErr := s.db.QueryContext(ctx, `SELECT run_id, payload_json FROM run_steps WHERE kind = ?`, string(StepKindAction))
+		stepRows, stepErr := s.db.QueryContext(ctx, `SELECT run_id, kind, name, payload_json FROM run_steps WHERE kind IN (?, ?)`, string(StepKindAction), string(StepKindPreCheck))
 		if stepErr != nil {
-			return ShadowScorecard{}, fmt.Errorf("store: query shadow action steps: %w", stepErr)
+			return ShadowScorecard{}, fmt.Errorf("store: query shadow scorecard steps: %w", stepErr)
 		}
 		defer func() {
 			err = errors.Join(err, stepRows.Close())
 		}()
 		for stepRows.Next() {
-			var runID, payloadJSON string
-			if scanErr := stepRows.Scan(&runID, &payloadJSON); scanErr != nil {
-				return ShadowScorecard{}, fmt.Errorf("store: scan shadow action step: %w", scanErr)
+			var runID, kind, name, payloadJSON string
+			if scanErr := stepRows.Scan(&runID, &kind, &name, &payloadJSON); scanErr != nil {
+				return ShadowScorecard{}, fmt.Errorf("store: scan shadow scorecard step: %w", scanErr)
 			}
 			if _, ok := runIDSet[runID]; !ok {
 				continue
 			}
-			if isShadowActionStep(payloadJSON) {
-				stepShadowCounts[runID]++
+			switch StepKind(kind) {
+			case StepKindAction:
+				if isShadowActionStep(payloadJSON) {
+					stepShadowCounts[runID]++
+				}
+			case StepKindPreCheck:
+				if isPreCheckSkipStep(name, payloadJSON) {
+					preCheckSkipped[runID] = true
+				}
 			}
 		}
 		if iterErr := stepRows.Err(); iterErr != nil {
-			return ShadowScorecard{}, fmt.Errorf("store: iterate shadow action steps: %w", iterErr)
+			return ShadowScorecard{}, fmt.Errorf("store: iterate shadow scorecard steps: %w", iterErr)
 		}
 	}
 
-	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts), nil
+	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts, preCheckSkipped), nil
 }
 
 // RecordLearningSignal persists an active learning signal idempotently by Fingerprint.

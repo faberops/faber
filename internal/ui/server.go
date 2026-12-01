@@ -1213,14 +1213,14 @@ func (s *Server) handleListPresets(w http.ResponseWriter, r *http.Request) {
 	snap := catalog.EmbeddedCoreCatalog()
 	items := make([]StarterPresetView, 0)
 	for _, b := range snap.Bundles {
-		if b.Pack.Metadata.Category != catalog.CategoryRecipes {
+		if b.Pack.Metadata.Category != catalog.CategoryPlaybooks {
 			continue
 		}
 		params := map[string]string{
 			"name":      b.Pack.Metadata.Name,
 			"namespace": ns,
 		}
-		if repo != "" && b.Pack.Spec.Tier != catalog.TierReadOnly {
+		if repo != "" && b.Pack.DefaultTrustMode() != catalog.TrustModeObserve {
 			params["repositoryRef"] = repo
 		}
 		rendered, err := catalog.RenderPack(b, params, b.SourceRef, b.Digest)
@@ -1232,7 +1232,7 @@ func (s *Server) handleListPresets(w http.ResponseWriter, r *http.Request) {
 			Title:          b.Pack.Metadata.Title,
 			Description:    b.Pack.Metadata.Description,
 			Tier:           b.Pack.Spec.Tier,
-			DefaultTrust:   b.Pack.Spec.DefaultTrustMode,
+			DefaultTrust:   b.Pack.DefaultTrustMode(),
 			RBACRules:      rendered.RBACDelta.Read,
 			HelmRBACValues: rendered.RBACDelta.HelmRBACValues,
 			SampleYAML:     rendered.YAML,
@@ -1602,6 +1602,15 @@ func (s *Server) handleScorecard(w http.ResponseWriter, r *http.Request) {
 		days = parsed
 	}
 
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "" {
+		format = "json"
+	}
+	if format != "json" && format != "markdown" && format != "md" {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "format must be json or markdown"})
+		return
+	}
+
 	since := s.now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
 	var filterNS []string
 	if len(s.watchNamespaces) > 0 || ns != "" {
@@ -1611,10 +1620,13 @@ func (s *Server) handleScorecard(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if len(filterNS) == 0 && (len(s.watchNamespaces) > 0 || ns != "") {
-			s.writeJSON(w, http.StatusOK, store.ShadowScorecard{
-				WindowDays: days,
-				ByPolicy:   []store.PolicyShadowSummary{},
-			})
+			emptyCard := store.ShadowScorecard{
+				WindowDays:              days,
+				SaaSBenchmarkPerRunUSD:  store.DefaultSaaSBenchmarkPerRunUSD,
+				HumanAckBaselineSeconds: store.DefaultHumanAckBaselineSeconds,
+				ByPolicy:                []store.PolicyShadowSummary{},
+			}
+			s.writeScorecardResponse(w, emptyCard, format)
 			return
 		}
 	}
@@ -1626,6 +1638,21 @@ func (s *Server) handleScorecard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	card.WindowDays = days
+	s.writeScorecardResponse(w, card, format)
+}
+
+func (s *Server) writeScorecardResponse(w http.ResponseWriter, card store.ShadowScorecard, format string) {
+	if format == "markdown" || format == "md" {
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="faber-scorecard-%dd.md"`, card.WindowDays))
+		w.WriteHeader(http.StatusOK)
+		// #nosec G705 -- Markdown attachment served as text/markdown with nosniff, not HTML
+		if _, err := w.Write([]byte(store.FormatShadowScorecardMarkdown(card))); err != nil {
+			s.logger.Debug("write scorecard markdown failed", slog.Any("error", err))
+		}
+		return
+	}
 	s.writeJSON(w, http.StatusOK, card)
 }
 

@@ -1,186 +1,97 @@
 # Actions, Trust Gradient, and Safety Controls
 
-Faber is designed so you never have to hand autonomous write access to an AI operator on day one. You can start in Shadow Mode, review proposed actions over a week, require human sign-off on every change, and later move low-risk policies to verifier-gated execution while keeping change freezes, post-action rollback, and an instant global kill switch in place.
+Faber is built so platform and security teams never have to grant autonomous write access on day one. Every action is governed by one deterministic trust formula, a cryptographic evidence verdict gate, post-merge verification, Shadow Scorecard v2, change freezes, and an instant global kill switch.
 
-## `ActionProfile` (`fap`, `aprof`)
+## Single Trust Formula and `TrustPolicy` (`ftp`)
 
-`ActionProfile` is a namespaced CRD that defines where actions go, what trust level applies, when change freezes take effect, and how Faber verifies recovery afterward.
+In `faberops.dev/v1beta1`, security teams own **`TrustPolicy`** (`ftp`) while playbook authors declare action ceilings on **`Playbook`** (`fpb`) and app teams request autonomy on **`Automation`** (`fauto`).
 
-A single `ActionProfile` can configure any combination of output actions:
+Effective trust for every action is computed by one formula:
 
-- **Pull Requests (`spec.openPR`)**: Open draft or ready PRs, post diagnostic comments on existing PRs (`commentOnPR`), push validated fixes onto existing PR branches (`pushToPR` with an explicit fail-closed `allowedAuthors` list such as `renovate[bot]`), or enable forge auto-merge (`autoMerge`) once CI and trust gates pass.
-- **Issues (`spec.createIssue`)**: Open triage issues with optional labels, assignees, and title deduplication (`dedupeByTitle`).
-- **Signed Webhooks (`spec.webhook`)**: Dispatch SSRF-guarded HTTP webhooks or CloudEvents signed with HMAC-SHA256 (`X-Faber-Signature-256`).
-- **Scoped Kubernetes Actions (`spec.k8sAction`)**: Opt-in read-write Kubernetes actions such as `rollout-restart` or `scale`, gated by strict RBAC and blast-radius limits.
+```text
+effectiveTrust = min(requested, playbookCeiling, trustPolicyCeiling, earnedLevel)
+```
 
-Set `spec.default: true` on at most one `TrustPolicy` per namespace to supply approval and promotion defaults automatically, or reference specific policies via `Automation.spec.trustPolicyRef`. See [`config/samples/trustpolicy-default.yaml`](../../config/samples/trustpolicy-default.yaml) for a full example and the [CRD API Reference](../reference/api.md#trustpolicy) for every field.
+Key invariants:
 
-## The Trust Gradient
-
-Every action runs under one of four progressive trust modes:
+- **Safe default**: When no `TrustPolicy` exists or trust is unspecified, the default ceiling is **`HITL`**.
+- **Protected workloads and refusal list**: `TrustPolicy` can cap protected namespaces or workloads to `Observe` or `HITL` and unconditionally refuse forbidden kinds (`Secret`, `Role`, `ClusterRole`, `CustomResourceDefinition`, `PersistentVolumeClaim`).
+- **Hard overrides**: An active change freeze, global kill switch (`faberctl pause --all`), or exhausted budget forces `Observe` (or blocks execution) regardless of requested or earned trust.
 
 | Mode | What Faber Does | Best Used For |
 | --- | --- | --- |
-| `Observe` | Runs full diagnosis and records what it *would* do in `status.shadowPlan`, with zero mutations | Onboarding new policies, evaluating prompt quality and cost safely |
-| `HITL` (default) | Pauses in `WaitingApproval` until a human approves or rejects via Web UI, API, or `faberctl` | Day-1 PRs, production changes, and any new `K8sAction` policy |
-| `AITL` | Executes after deterministic blast-radius checks and an independent second-model verifier both approve | Proven low-risk fixes with a clean approval streak |
-| `Auto` | Executes after deterministic blast-radius checks pass without waiting on a human or verifier | Strictly bounded, reversible, non-destructive maintenance |
+| `Observe` | Runs full investigation and records proposed actions in `status.shadowPlan` with zero writes | Shadow Mode onboarding and 7-day scorecard evaluation |
+| `HITL` (default) | Pauses in `WaitingApproval` until approved via Slack interactive quorum, Proba, API, or `faberctl` | Day-1 PRs, production changes, and read-write `k8s_action` playbooks |
+| `AITL` | Executes after blast-radius checks, evidence verdict gate, and second-model verifier pass | Proven low-risk fixes with verified post-merge history |
+| `Auto` | Executes after blast-radius checks and evidence verdict gate pass | Strictly bounded, reversible, non-destructive maintenance |
 
-Effective trust mode precedence is deterministic:
+See [`config/samples/trustpolicy-default.yaml`](../../config/samples/trustpolicy-default.yaml) and the [CRD API Reference](../reference/api.md#trustpolicy).
 
-1. `MaintenancePolicy.spec.shadowMode: true` always forces `Observe`.
-2. Route-level `spec.routes[].trustMode`.
-3. Policy-level `spec.trustMode`.
-4. Profile-level `ActionProfile.spec.trustMode`.
-5. Unspecified defaults to `HITL` (including all read-write `K8sAction` policies).
+## Evidence Verdict Digest Gate and Server-Side Dry-Run
 
-Faber tracks `status.trustStreak` on `ActionProfile` as consecutive approved, regression-free runs succeed (recommending graduation from `HITL` to `AITL` after 5 clean runs by default).
+Before Faber executes any mutating action (`open_pr`, `push_to_pr`, or `k8s_action`), it seals `AutomationRun.status.evidence` with a SHA-256 `verdictDigest` covering:
 
-For full approval checkpoint details, see [Human-in-the-Loop Approvals](hitl-approvals.md).
+- Input digest, model identifier, and repository bundle digest
+- Ephemeral `sandboxClaimName`, runtime class, and observed egress hosts (empty for zero-egress sandboxes)
+- Validator command and exit code
+- Server-side `dryRun=All` pass status for Kubernetes mutations
+- Diff file/line counts and secret-scan pass status
 
-## Shadow Mode and the 7-Day Scorecard
+`ValidateEvidenceForMutation` fails closed: any missing or mismatched `verdictDigest` blocks the write before reaching the forge or Kubernetes API.
 
-Enable Shadow Mode on a policy (`spec.shadowMode: true`) or set `trustMode: Observe` on its `ActionProfile` to run real triggers and diagnostics without touching Git or cluster workloads. Each run records its proposed action plan under `RemediationRun.status.shadowPlan`.
+## Post-Merge Verification (`PostMergeVerifier`) and Evidence-Gated Promotion
 
-Inspect the rolling 7-day summary of observed runs, proposed actions, and total LLM cost before turning on mutations:
+A leader-elected `PostMergeVerifier` controller watches merged PRs and completed `k8s_action` mutations across each action's verification window:
+
+- Runs configured post-checks (Kubernetes CEL, Prometheus PromQL, HTTP status, or Cilium Hubble flow checks) and records `AutomationRun.status.verification` (`Verified`, `Failed`, `Reverted`, or `Skipped`).
+- Updates `Automation.status.trust[]` per action.
+- **Evidence-gated promotion**: `EvaluatePromotion` reads only verified `VerificationOutcome` records (never operational memory) to evaluate graduation eligibility.
+- **Automatic demotion**: Any `postCheck` failure or PR revert (detected by `PRFeedbackSyncer.OnPRRevert`) immediately triggers `EvaluateDemotion`, rolling back reversible snapshots and demoting the action back to `HITL`.
+
+## Shadow Scorecard v2 and Executive Export
+
+Run Automations in `Observe` trust (Shadow Mode) to measure precision, speed, and cost savings before enabling writes. Shadow Scorecard v2 surfaces:
+
+- **Verified precision**: Post-merge verified outcomes divided by verified runs
+- **Median time to brief**: Seconds from trigger to completed brief compared against a 15-minute (900s) human acknowledgement baseline
+- **Deterministic `$0` pre-check skip rate**: Triggers short-circuited at `$0.00` before waking an LLM
+- **Model spend and SaaS benchmark savings**: Total spend, cost per run, and estimated savings vs a `$4.00/run` SaaS AI SRE benchmark
+
+Export a 7-day executive report from the CLI, REST API, or Proba **Scorecard** view:
 
 ```bash
+# Compact terminal summary
 faberctl scorecard --days 7
-faberctl scorecard --days 14 --namespace apps
+
+# Exportable 7-day executive Markdown report
+faberctl scorecard --days 7 -o markdown > faber-scorecard-7d.md
+
+# Machine-readable JSON
+faberctl scorecard --days 7 -o json
 ```
 
-The same aggregation is exposed at `GET /api/v1/scorecard?days=7` and in the embedded Web UI.
+REST API endpoints:
 
-## Change Freezes
+- `GET /api/v1/scorecard?days=7` (JSON)
+- `GET /api/v1/scorecard?days=7&format=markdown` (Executive Markdown report)
 
-Declare recurring freeze windows on `ActionProfile.spec.changeFreeze.windows` to downgrade or block autonomous actions during weekends, deploys, or overnight off-hours:
+## Slack Interactive Quorum Approvals
 
-```yaml
-spec:
-  trustMode: AITL
-  changeFreeze:
-    windows:
-      - name: weekend-freeze
-        daysOfWeek: [Sat, Sun]
-        startHour: 0
-        endHour: 23
-        timezone: Europe/Warsaw
-        mode: downgrade_to_hitl
-      - name: overnight-quiet-hours
-        daysOfWeek: [Mon, Tue, Wed, Thu, Fri]
-        startHour: 22
-        endHour: 6
-        timezone: Europe/Warsaw
-        mode: observe_only
-```
+For `HITL` checkpoints, teams can approve or reject directly inside Slack in addition to Proba and `faberctl`. Faber verifies Slack HMAC-SHA256 signatures with a 5-minute replay window on both the admin and dedicated webhook ports (`--webhook-bind-address`), records verified actor votes atomically in the backing store (`RecordApprovalVote`), and enforces `TrustPolicy` `minApprovals` and `requireDistinctApprover` quorum rules.
 
-Overnight windows (where `startHour > endHour`) automatically evaluate against the previous weekday after midnight. Supported `mode` values are:
+## Change Freezes and Opt-In `k8s_action`
 
-- `downgrade_to_hitl` (default): downgrades `AITL` and `Auto` runs to `HITL` approval.
-- `observe_only`: forces non-mutating `Observe` mode and captures `status.shadowPlan`.
-- `block`: denies action execution during the window.
+Declare recurring freeze windows on `TrustPolicy.spec.changeFreeze.windows` (`downgrade_to_hitl`, `observe_only`, or `block`). Overnight windows (`startHour > endHour`) automatically evaluate against the previous weekday after midnight.
 
-## Opt-In Read-Write `K8sAction`
-
-Default Faber workload RBAC is strictly read-only. You never need cluster write permissions for Tier 0 triage or Tier 1 GitOps PR remediation.
-
-If you explicitly want a policy to perform bounded live cluster actions (`rollout-restart`, `scale`, `delete-pod`, `cordon`, or `annotate`), you must opt in at two layers:
-
-1. **Helm RBAC (`rbac.writeRules`)**: Grant only the narrow verbs and resources required (or use `rbac.extraNamespaceRules` for single-namespace writes in cluster mode). Before every mutation, Faber runs a `SelfSubjectAccessReview` pre-flight check.
-2. **`ActionProfile.spec.k8sAction`**: Explicitly allowlist `allowedOperations`, `allowedNamespaces`, `allowedKinds`, `maxTargets` (default `1`, hard cap `10`), `cooldown`, and `minReplicas`/`maxReplicas`.
-
-Hard guardrails enforced in both CRD CEL validation and runtime code:
-
-- **Forbidden sensitive kinds**: `Secret`, `Role`, `ClusterRole`, `CustomResourceDefinition`, and `PersistentVolumeClaim` are unconditionally rejected.
-- **No `Auto` for destructive operations**: CRD validation rejects `trustMode: Auto` whenever `delete-pod` or `cordon` is enabled in `allowedOperations`. Use `Observe`, `HITL`, or `AITL` instead.
-- **Pre-mutation snapshot**: Before mutating any workload, Faber captures a `RollbackSnapshot` (previous replica count, annotations, or node schedulable state) so failed post-checks can revert automatically.
-
-Example Helm values snippet granting narrow write permissions only for `Deployment` scale and restart:
-
-```yaml
-rbac:
-  writeRules:
-    - apiGroups: ["apps"]
-      resources: ["deployments", "deployments/scale"]
-      verbs: ["patch", "update"]
-```
-
-## Post-Action Verification (`postCheck`), Rollback, and Demotion
-
-Attach `ActionProfile.spec.postCheck` to verify recovery after a write action finishes. Faber waits `delay`, then polls `kubernetes`, `http`, or `prometheus` recovery predicates (`passWhen` CEL expressions) until they pass or `timeout` (default `3m`) expires.
-
-```yaml
-spec:
-  trustMode: AITL
-  postCheck:
-    enabled: true
-    delay: 1m
-    timeout: 3m
-    onFailure: rollback_and_demote
-    kubernetes:
-      apiVersion: apps/v1
-      kind: Deployment
-      namespace: apps
-      labelSelector:
-        matchLabels:
-          app: checkout
-      passWhen: 'items.all(d, d.status.availableReplicas == d.spec.replicas)'
-```
-
-When verification fails or times out, `onFailure` controls the response:
-
-- `rollback_and_demote` (default): Executes automatic rollback (restoring the captured `RollbackSnapshot` for reversible `K8sAction` changes) and automatically demotes an `AITL` `ActionProfile` back to `HITL`, recording `status.demotedAt` so a human reviews subsequent runs.
-- `rollback`: Executes automatic rollback without changing the profile's trust mode.
-- `alert`: Leaves the change intact and records the failed post-check for alerting.
+Default Faber workload RBAC is strictly read-only. To opt into bounded live cluster actions (`rollout-restart`, `scale`, `delete-pod`, `cordon`, `annotate`), grant narrow write rules in Helm `rbac.writeRules` (or enable opt-in per-automation `faber-actor-<automation>` Kubernetes actor impersonation) and declare `blastRadius` plus `rollback` on the `Playbook` action.
 
 ## Global Kill Switch
 
-To halt all remediation activity across every policy and namespace immediately, activate the persisted global kill switch:
+Halt all remediation activity across every namespace immediately with the persisted global kill switch:
 
 ```bash
-faberctl pause --all --reason "incident bridge active"
+faberctl pause --all --reason "database failover window"
+faberctl resume --all --reason "failover complete"
 ```
 
-When maintenance or triage finishes, resume operations:
-
-```bash
-faberctl resume --all --reason "cluster healthy"
-```
-
-The kill switch persists in Faber's backing store (SQLite or PostgreSQL) across restarts, is also exposed at `GET` and `POST /api/v1/system/pause`, and records `system.paused` and `system.resumed` entries in the audit log with the verified actor and origin.
-
-## Dedicated Webhook Listener and Read-Only UI
-
-Faber lets you shrink and split its HTTP attack surface with two independent controls:
-
-### Dedicated Ingest-Only Webhook Listener
-
-By default, `/webhooks/*` is served on the main HTTP port (`8080`). To expose webhook ingestion to external alert routers or CI runners without exposing the Web UI or `/api/v1/*` management API, enable a separate ingest-only listener:
-
-- **Controller flag**: `--webhook-bind-address=:8082` (or env `FABER_WEBHOOK_BIND_ADDRESS`). Serves only `POST /webhooks/*` and `GET /healthz`.
-- **Helm values**:
-
-```yaml
-webhook:
-  separatePort: true
-  port: 8082
-  ingressFrom:
-    - namespaceSelector:
-        matchLabels:
-          kubernetes.io/metadata.name: monitoring
-  httpRoute:
-    enabled: true
-    hostnames:
-      - hooks.faber.example.com
-```
-
-Enabling `webhook.separatePort=true` renders a dedicated `<fullname>-webhooks` `Service`, an optional Gateway API `HTTPRoute` matching `/webhooks`, and a scoped `NetworkPolicy` ingress rule on `webhook.port`.
-
-### Hubble-Style Read-Only or Headless Web UI
-
-Faber's embedded Web UI is built for observability first. You can lock it down or disable it completely without affecting CRDs, `faberctl`, or automation APIs:
-
-- **Read-only Web UI** (`--ui-read-only=true`, env `FABER_UI_READ_ONLY`, Helm `ui.readOnly=true`): Keeps live run traces, diffs, scorecards, and metrics visible in the browser while hiding mutating UI controls and rejecting any browser-originated mutating request (`X-Faber-Origin: ui`) with HTTP `403`. `faberctl` and direct API callers remain authorized per `--auth-mode`.
-- **Headless mode** (`--ui-enabled=false`, env `FABER_UI_ENABLED`, Helm `ui.enabled=false`): Stops serving the embedded SPA completely (returning HTTP `404` on `/`) while keeping `/api/v1/*`, `/v1/invoke/*`, `/mcp`, `/webhooks/*`, and `/metrics` active.
-
-See the [Helm Values Reference](../reference/helm-values.md) for all `ui.*`, `webhook.*`, and `rbac.*` keys.
+When paused, every run drops to read-only or skips mutation until an operator explicitly runs `faberctl resume --all`.

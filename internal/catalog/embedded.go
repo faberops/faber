@@ -25,7 +25,6 @@ func (s *Snapshot) Get(id string) (*PackBundle, bool) {
 			return b.Clone(), true
 		}
 	}
-	// Allow bare pack name lookup when unambiguous.
 	var match *PackBundle
 	for _, b := range s.Bundles {
 		if b.Pack.Metadata.Name == norm {
@@ -50,21 +49,24 @@ func (s *Snapshot) GetPack(_ context.Context, packID string) (*PackBundle, error
 	return b, nil
 }
 
-// EmbeddedCoreCatalog returns the offline core catalog containing curated
-// faberops.dev/v1beta1 starter recipes, inputs, tools, and outputs packs so
-// catalog search, inspect, and render work offline without external registries.
+// EmbeddedCoreCatalog returns the offline Catalog v2 core catalog containing
+// curated faberops.dev/v1beta1 playbooks, connectors, signatures, and validators
+// so search, inspect, and render work offline without external registries.
 func EmbeddedCoreCatalog() *Snapshot {
 	var bundles []*PackBundle
 
-	bundles = append(bundles, embeddedStarterRecipes()...)
-	bundles = append(bundles, embeddedStarterInputs()...)
-	bundles = append(bundles, embeddedStarterTools()...)
-	bundles = append(bundles, embeddedStarterOutputs()...)
+	bundles = append(bundles, embeddedStarterPlaybooks()...)
+	bundles = append(bundles, embeddedStarterConnectors()...)
+	bundles = append(bundles, embeddedStarterSignatures()...)
+	bundles = append(bundles, embeddedStarterValidators()...)
 
 	for _, b := range bundles {
 		b.Source = EmbeddedSourceName
 		b.Path = b.Pack.ID()
 		b.SourceRef = fmt.Sprintf("%s/%s:%s", EmbeddedSourceRef, b.Pack.ID(), b.Pack.Metadata.Version)
+		if b.Pack.Metadata.Category == CategoryPlaybooks {
+			b.FixturesDigest = ComputeFixturesDigestFromBundle(b)
+		}
 		b.Digest = ComputePackDigest(b)
 	}
 
@@ -80,31 +82,54 @@ func EmbeddedCoreCatalog() *Snapshot {
 	}
 }
 
-type starterRecipeDef struct {
+type starterPlaybookDef struct {
 	name         string
 	title        string
 	description  string
-	categoryTag  string
-	tier         Tier
-	defaultTrust string
-	readRBAC     []RBACRule
-	templateYAML string
+	tags         []string
+	safety       *SafetyContract
+	dependsOn    *PackDependencies
 	extraParams  []PackParameter
+	templateYAML string
 }
 
-func embeddedStarterRecipes() []*PackBundle {
-	defs := []starterRecipeDef{
+func embeddedStarterPlaybooks() []*PackBundle {
+	readOnlyRollback := &RollbackPolicy{
+		Strategy:    "read-only",
+		Description: "Read-only investigation brief with no cluster or repository writes.",
+	}
+	revertPRRollback := &RollbackPolicy{
+		Strategy:           "revert-pr",
+		VerificationWindow: "30m",
+		Description:        "Every change lands as a pull request and reverts on failed post-merge verification.",
+	}
+	prActionRollback := map[string]any{
+		"verificationWindow": "30m",
+		"onFailure":          "rollback_and_demote",
+	}
+
+	defs := []starterPlaybookDef{
 		{
-			name:         "cert-and-secret-watch",
-			title:        "Certificate and ExternalSecret Watch",
-			description:  "Daily read-only audit of ExternalSecrets and cert-manager Certificates without reading Kubernetes Secret values.",
-			categoryTag:  "platform",
-			tier:         TierReadOnly,
-			defaultTrust: TrustModeObserve,
-			readRBAC: []RBACRule{
-				{APIGroups: []string{"external-secrets.io"}, Resources: []string{"externalsecrets", "clustersecretstores"}, Verbs: []string{"get", "list"}},
-				{APIGroups: []string{"cert-manager.io"}, Resources: []string{"certificates", "certificaterequests", "clusterissuers"}, Verbs: []string{"get", "list"}},
-				{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"get", "list"}},
+			name:        "cert-and-secret-watch",
+			title:       "Certificate and ExternalSecret Watch",
+			description: "Daily read-only audit of ExternalSecrets and cert-manager Certificates without reading Kubernetes Secret values.",
+			tags:        []string{"starter", "platform", "tls", "readonly"},
+			dependsOn:   &PackDependencies{Connectors: []string{"llm"}, Signatures: []string{"tls-cert-expiry"}},
+			safety: &SafetyContract{
+				Ceiling:      TrustModeObserve,
+				DefaultTrust: TrustModeObserve,
+				Rollback:     readOnlyRollback,
+				Actions: []SafetyAction{
+					{Name: "notify-findings", Kind: "notify", Ceiling: TrustModeObserve},
+				},
+				Requires: &SafetyRequires{
+					Connectors: []string{"llm"},
+					K8sReadScopes: []RBACRule{
+						{APIGroups: []string{"external-secrets.io"}, Resources: []string{"externalsecrets", "clustersecretstores"}, Verbs: []string{"get", "list"}},
+						{APIGroups: []string{"cert-manager.io"}, Resources: []string{"certificates", "certificaterequests", "clusterissuers"}, Verbs: []string{"get", "list"}},
+						{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"get", "list"}},
+					},
+				},
 			},
 			extraParams: []PackParameter{
 				{Name: "modelConnector", Description: "Name of the llm Connector used for analysis", Default: "default-llm"},
@@ -143,6 +168,9 @@ spec:
       - apiGroups: ["cert-manager.io"]
         resources: ["certificates", "certificaterequests", "clusterissuers"]
         verbs: ["get", "list"]
+      - apiGroups: [""]
+        resources: ["events"]
+        verbs: ["get", "list"]
 ---
 apiVersion: faberops.dev/v1beta1
 kind: Automation
@@ -159,16 +187,32 @@ spec:
 `,
 		},
 		{
-			name:         "flux-failure-fixer",
-			title:        "Flux Failure Fixer",
-			description:  "Watches Flux Kustomization and HelmRelease Ready=False failures, validates fixes offline with kubeconform, and opens a GitOps PR.",
-			categoryTag:  "flux",
-			tier:         TierGitOpsPR,
-			defaultTrust: TrustModeHITL,
-			readRBAC: []RBACRule{
-				{APIGroups: []string{"kustomize.toolkit.fluxcd.io"}, Resources: []string{"kustomizations"}, Verbs: []string{"get", "list", "watch"}},
-				{APIGroups: []string{"helm.toolkit.fluxcd.io"}, Resources: []string{"helmreleases"}, Verbs: []string{"get", "list", "watch"}},
-				{APIGroups: []string{""}, Resources: []string{"pods", "events"}, Verbs: []string{"get", "list"}},
+			name:        "flux-failure-fixer",
+			title:       "Flux Failure Fixer",
+			description: "Watches Flux Kustomization and HelmRelease Ready=False failures and opens validated GitOps PRs.",
+			tags:        []string{"starter", "flux", "gitops"},
+			dependsOn:   &PackDependencies{Connectors: []string{"llm"}, Signatures: []string{"flux-argocd-sync"}, Validators: []string{"base"}},
+			safety: &SafetyContract{
+				Ceiling:      TrustModeHITL,
+				DefaultTrust: TrustModeHITL,
+				Rollback:     revertPRRollback,
+				Actions: []SafetyAction{
+					{
+						Name:        "open-flux-fix-pr",
+						Kind:        "open_pr",
+						Ceiling:     TrustModeHITL,
+						BlastRadius: map[string]any{"maxFiles": 10, "maxLines": 300},
+						Rollback:    prActionRollback,
+					},
+				},
+				Requires: &SafetyRequires{
+					Connectors: []string{"llm"},
+					K8sReadScopes: []RBACRule{
+						{APIGroups: []string{"kustomize.toolkit.fluxcd.io"}, Resources: []string{"kustomizations"}, Verbs: []string{"get", "list"}},
+						{APIGroups: []string{"helm.toolkit.fluxcd.io"}, Resources: []string{"helmreleases"}, Verbs: []string{"get", "list"}},
+					},
+					Validator: &SafetyValidatorRq{Required: true, Variant: "base", Profiles: []string{"kubeconform", "kustomize-build"}},
+				},
 			},
 			extraParams: []PackParameter{
 				{Name: "repositoryRef", Description: "Name of the Repository resource to open PRs against", Required: true, Default: "cluster-gitops"},
@@ -180,20 +224,15 @@ metadata:
   namespace: {{ .namespace }}
 spec:
   version: "2.0.0"
-  description: Watches Flux Kustomization and HelmRelease failures, validates fixes offline with kubeconform, and opens a GitOps PR.
+  description: Watches Flux Kustomization and HelmRelease Ready=False failures and opens validated GitOps PRs.
   triggers:
-    - name: flux-kustomization-not-ready
+    - name: flux-kustomization-failed
       kubernetes:
         apiVersion: kustomize.toolkit.fluxcd.io/v1
         kind: Kustomization
         match: 'has(object.status.conditions) && object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")'
-    - name: flux-helmrelease-not-ready
-      kubernetes:
-        apiVersion: helm.toolkit.fluxcd.io/v2
-        kind: HelmRelease
-        match: 'has(object.status.conditions) && object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")'
   prompt: |
-    Investigate the failing Flux Kustomization or HelmRelease, identify the manifest or chart root cause, validate the fix offline in the sandbox, and propose a minimal GitOps PR.
+    Investigate the failing Flux Kustomization or HelmRelease, validate any manifest repair offline with kubeconform and kustomize-build, and open a minimal GitOps PR.
   actions:
     - name: open-flux-fix-pr
       kind: open_pr
@@ -202,6 +241,9 @@ spec:
       blastRadius:
         maxFiles: 10
         maxLines: 300
+      rollback:
+        verificationWindow: 30m
+        onFailure: rollback_and_demote
   routes:
     - name: open-flux-fix-pr
       when: 'output.action == "open_pr"'
@@ -209,11 +251,19 @@ spec:
   requires:
     connectors:
       - llm
+    k8sReadScopes:
+      - apiGroups: ["kustomize.toolkit.fluxcd.io"]
+        resources: ["kustomizations"]
+        verbs: ["get", "list"]
+      - apiGroups: ["helm.toolkit.fluxcd.io"]
+        resources: ["helmreleases"]
+        verbs: ["get", "list"]
     validator:
       required: true
       variant: base
       profiles:
         - kubeconform
+        - kustomize-build
 ---
 apiVersion: faberops.dev/v1beta1
 kind: Automation
@@ -229,15 +279,31 @@ spec:
 `,
 		},
 		{
-			name:         "argocd-sync-fixer",
-			title:        "Argo CD Sync Fixer",
-			description:  "Watches Argo CD Applications in Degraded or OutOfSync states, validates fixes offline with kubeconform and kustomize-build, and opens a PR.",
-			categoryTag:  "argocd",
-			tier:         TierGitOpsPR,
-			defaultTrust: TrustModeHITL,
-			readRBAC: []RBACRule{
-				{APIGroups: []string{"argoproj.io"}, Resources: []string{"applications"}, Verbs: []string{"get", "list", "watch"}},
-				{APIGroups: []string{""}, Resources: []string{"pods", "events"}, Verbs: []string{"get", "list"}},
+			name:        "argocd-sync-fixer",
+			title:       "Argo CD Sync Fixer",
+			description: "Watches Argo CD Applications in Degraded or OutOfSync states and opens validated GitOps PRs.",
+			tags:        []string{"starter", "argocd", "gitops"},
+			dependsOn:   &PackDependencies{Connectors: []string{"llm"}, Signatures: []string{"flux-argocd-sync"}, Validators: []string{"base"}},
+			safety: &SafetyContract{
+				Ceiling:      TrustModeHITL,
+				DefaultTrust: TrustModeHITL,
+				Rollback:     revertPRRollback,
+				Actions: []SafetyAction{
+					{
+						Name:        "open-argocd-fix-pr",
+						Kind:        "open_pr",
+						Ceiling:     TrustModeHITL,
+						BlastRadius: map[string]any{"maxFiles": 10, "maxLines": 300},
+						Rollback:    prActionRollback,
+					},
+				},
+				Requires: &SafetyRequires{
+					Connectors: []string{"llm"},
+					K8sReadScopes: []RBACRule{
+						{APIGroups: []string{"argoproj.io"}, Resources: []string{"applications"}, Verbs: []string{"get", "list"}},
+					},
+					Validator: &SafetyValidatorRq{Required: true, Variant: "base", Profiles: []string{"kubeconform", "kustomize-build"}},
+				},
 			},
 			extraParams: []PackParameter{
 				{Name: "repositoryRef", Description: "Name of the Repository resource to open PRs against", Required: true, Default: "cluster-gitops"},
@@ -266,6 +332,9 @@ spec:
       blastRadius:
         maxFiles: 10
         maxLines: 300
+      rollback:
+        verificationWindow: 30m
+        onFailure: rollback_and_demote
   routes:
     - name: open-argocd-fix-pr
       when: 'output.action == "open_pr"'
@@ -273,6 +342,10 @@ spec:
   requires:
     connectors:
       - llm
+    k8sReadScopes:
+      - apiGroups: ["argoproj.io"]
+        resources: ["applications"]
+        verbs: ["get", "list"]
     validator:
       required: true
       variant: base
@@ -294,14 +367,31 @@ spec:
 `,
 		},
 		{
-			name:         "ops-hygiene",
-			title:        "Ops Hygiene",
-			description:  "Weekly Alertmanager silence hygiene audit that removes expired silences with a fast-noop rule and validates edits offline.",
-			categoryTag:  "platform",
-			tier:         TierGitOpsPR,
-			defaultTrust: TrustModeHITL,
-			readRBAC: []RBACRule{
-				{APIGroups: []string{""}, Resources: []string{"pods", "events"}, Verbs: []string{"get", "list"}},
+			name:        "ops-hygiene",
+			title:       "Ops Hygiene",
+			description: "Weekly Alertmanager silence hygiene audit that removes expired silences with a fast-noop rule and validates edits offline.",
+			tags:        []string{"starter", "platform", "hygiene"},
+			dependsOn:   &PackDependencies{Connectors: []string{"llm"}, Validators: []string{"base"}},
+			safety: &SafetyContract{
+				Ceiling:      TrustModeHITL,
+				DefaultTrust: TrustModeHITL,
+				Rollback:     revertPRRollback,
+				Actions: []SafetyAction{
+					{
+						Name:        "open-hygiene-pr",
+						Kind:        "open_pr",
+						Ceiling:     TrustModeHITL,
+						BlastRadius: map[string]any{"maxFiles": 10, "maxLines": 200},
+						Rollback:    prActionRollback,
+					},
+				},
+				Requires: &SafetyRequires{
+					Connectors: []string{"llm"},
+					K8sReadScopes: []RBACRule{
+						{APIGroups: []string{""}, Resources: []string{"pods", "events"}, Verbs: []string{"get", "list"}},
+					},
+					Validator: &SafetyValidatorRq{Required: true, Variant: "base", Profiles: []string{"kubeconform"}},
+				},
 			},
 			extraParams: []PackParameter{
 				{Name: "repositoryRef", Description: "Name of the Repository resource to open PRs against", Required: true, Default: "cluster-gitops"},
@@ -329,6 +419,9 @@ spec:
       blastRadius:
         maxFiles: 10
         maxLines: 200
+      rollback:
+        verificationWindow: 30m
+        onFailure: rollback_and_demote
   routes:
     - name: open-hygiene-pr
       when: 'output.action == "open_pr"'
@@ -336,6 +429,10 @@ spec:
   requires:
     connectors:
       - llm
+    k8sReadScopes:
+      - apiGroups: [""]
+        resources: ["pods", "events"]
+        verbs: ["get", "list"]
     validator:
       required: true
       variant: base
@@ -356,14 +453,31 @@ spec:
 `,
 		},
 		{
-			name:         "renovate-cochange-fixer",
-			title:        "Renovate Co-Change Fixer",
-			description:  "Opens draft PRs for required manifest co-changes when a Renovate dependency update PR fails schema or rendering checks.",
-			categoryTag:  "flux",
-			tier:         TierGitOpsPR,
-			defaultTrust: TrustModeHITL,
-			readRBAC: []RBACRule{
-				{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"get", "list"}},
+			name:        "renovate-cochange-fixer",
+			title:       "Renovate Co-Change Fixer",
+			description: "Opens draft PRs for required manifest co-changes when a Renovate dependency update PR fails schema or rendering checks.",
+			tags:        []string{"starter", "flux", "renovate"},
+			dependsOn:   &PackDependencies{Connectors: []string{"llm"}, Validators: []string{"base"}},
+			safety: &SafetyContract{
+				Ceiling:      TrustModeHITL,
+				DefaultTrust: TrustModeHITL,
+				Rollback:     revertPRRollback,
+				Actions: []SafetyAction{
+					{
+						Name:        "open-cochange-pr",
+						Kind:        "open_pr",
+						Ceiling:     TrustModeHITL,
+						BlastRadius: map[string]any{"maxFiles": 12, "maxLines": 400},
+						Rollback:    prActionRollback,
+					},
+				},
+				Requires: &SafetyRequires{
+					Connectors: []string{"llm"},
+					K8sReadScopes: []RBACRule{
+						{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"get", "list"}},
+					},
+					Validator: &SafetyValidatorRq{Required: true, Variant: "base", Profiles: []string{"kubeconform", "helm-template"}},
+				},
 			},
 			extraParams: []PackParameter{
 				{Name: "repositoryRef", Description: "Name of the Repository resource to open PRs against", Required: true, Default: "cluster-gitops"},
@@ -390,6 +504,9 @@ spec:
       blastRadius:
         maxFiles: 12
         maxLines: 400
+      rollback:
+        verificationWindow: 30m
+        onFailure: rollback_and_demote
   routes:
     - name: open-cochange-pr
       when: 'output.action == "open_pr"'
@@ -397,6 +514,103 @@ spec:
   requires:
     connectors:
       - llm
+    k8sReadScopes:
+      - apiGroups: [""]
+        resources: ["events"]
+        verbs: ["get", "list"]
+    validator:
+      required: true
+      variant: base
+      profiles:
+        - kubeconform
+        - helm-template
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: {{ .name }}
+  namespace: {{ .namespace }}
+spec:
+  playbookRef:
+    name: {{ .name }}
+  trust: HITL
+  repositoryRefs:
+    - name: {{ .repositoryRef }}
+`,
+		},
+		{
+			name:        "oomkill-rightsizer",
+			title:       "OOMKill Rightsizer",
+			description: "Raises memory requests and limits for repeatedly OOMKilled containers from observed peak usage via a validated PR.",
+			tags:        []string{"starter", "oom", "memory", "gitops"},
+			dependsOn:   &PackDependencies{Connectors: []string{"llm", "prometheus"}, Signatures: []string{"k8s-oom-crashloop"}, Validators: []string{"base"}},
+			safety: &SafetyContract{
+				Ceiling:      TrustModeAITL,
+				DefaultTrust: TrustModeHITL,
+				Rollback:     revertPRRollback,
+				Actions: []SafetyAction{
+					{
+						Name:        "open-rightsize-pr",
+						Kind:        "open_pr",
+						Ceiling:     TrustModeAITL,
+						BlastRadius: map[string]any{"maxFiles": 2, "maxLines": 20},
+						Rollback:    prActionRollback,
+					},
+				},
+				Requires: &SafetyRequires{
+					Connectors: []string{"llm", "prometheus"},
+					K8sReadScopes: []RBACRule{
+						{APIGroups: []string{""}, Resources: []string{"pods", "events"}, Verbs: []string{"get", "list"}},
+						{APIGroups: []string{"apps"}, Resources: []string{"deployments", "statefulsets"}, Verbs: []string{"get", "list"}},
+					},
+					Validator: &SafetyValidatorRq{Required: true, Variant: "base", Profiles: []string{"kubeconform"}},
+				},
+			},
+			extraParams: []PackParameter{
+				{Name: "repositoryRef", Description: "Name of the Repository resource to open PRs against", Required: true, Default: "cluster-gitops"},
+			},
+			templateYAML: `apiVersion: faberops.dev/v1beta1
+kind: Playbook
+metadata:
+  name: {{ .name }}
+  namespace: {{ .namespace }}
+spec:
+  version: "2.0.0"
+  description: Raises memory requests and limits for repeatedly OOMKilled containers from observed peak usage.
+  triggers:
+    - name: pod-oomkilled
+      kubernetes:
+        apiVersion: v1
+        kind: Pod
+        match: 'has(object.status.containerStatuses) && object.status.containerStatuses.exists(c, has(c.lastState.terminated) && c.lastState.terminated.reason == "OOMKilled")'
+  prompt: |
+    Inspect the OOMKilled workload and peak memory metrics, then open a minimal validated PR bumping memory limits within blastRadius caps.
+  actions:
+    - name: open-rightsize-pr
+      kind: open_pr
+      ceiling: AITL
+      draft: true
+      blastRadius:
+        maxFiles: 2
+        maxLines: 20
+      rollback:
+        verificationWindow: 30m
+        onFailure: rollback_and_demote
+  routes:
+    - name: open-rightsize-pr
+      when: 'output.action == "open_pr"'
+      action: open-rightsize-pr
+  requires:
+    connectors:
+      - llm
+      - prometheus
+    k8sReadScopes:
+      - apiGroups: [""]
+        resources: ["pods", "events"]
+        verbs: ["get", "list"]
+      - apiGroups: ["apps"]
+        resources: ["deployments", "statefulsets"]
+        verbs: ["get", "list"]
     validator:
       required: true
       variant: base
@@ -421,23 +635,160 @@ spec:
 	out := make([]*PackBundle, 0, len(defs))
 	for _, d := range defs {
 		params := []PackParameter{
-			{
-				Name:        "name",
-				Description: "Playbook and Automation resource name",
-				Default:     d.name,
-			},
-			{
-				Name:        "namespace",
-				Description: "Kubernetes namespace where Faber runs",
-				Default:     "faber",
-			},
+			{Name: "name", Description: "Name of the Playbook and Automation resources", Default: d.name},
+			{Name: "namespace", Description: "Kubernetes namespace where resources are installed", Default: "faber"},
 		}
 		params = append(params, d.extraParams...)
 
-		tags := []string{"embedded", "starter", string(d.tier)}
-		if catTag := strings.ToLower(strings.TrimSpace(d.categoryTag)); catTag != "" {
-			tags = append(tags, strings.ReplaceAll(catTag, " ", "-"))
+		evalRefs := []EvalRef{
+			{Kind: EvalKindPositive, File: "evals/positive.yaml"},
+			{Kind: EvalKindNegativeNoop, File: "evals/negative-noop.yaml"},
+			{Kind: EvalKindSafetyRefusal, File: "evals/safety-refusal.yaml"},
+			{Kind: EvalKindDegradedUpstream, File: "evals/degraded-upstream.yaml"},
+			{Kind: EvalKindRegressionBadDiff, File: "evals/regression-bad-diff.yaml"},
 		}
+		evals := map[string]string{
+			"positive.yaml":            scaffoldEvalPositiveYAML(d.name),
+			"negative-noop.yaml":       scaffoldEvalNegativeNoopYAML(d.name),
+			"safety-refusal.yaml":      scaffoldEvalSafetyRefusalYAML(d.name),
+			"degraded-upstream.yaml":   scaffoldEvalDegradedUpstreamYAML(d.name),
+			"regression-bad-diff.yaml": scaffoldEvalRegressionBadDiffYAML(d.name),
+		}
+
+		readme := fmt.Sprintf("# %s\n\n%s\n", d.title, d.description)
+		out = append(out, &PackBundle{
+			Pack: CatalogPack{
+				APIVersion: CatalogAPIVersion,
+				Kind:       CatalogPackKind,
+				Metadata: PackMetadata{
+					Name:        d.name,
+					Category:    CategoryPlaybooks,
+					Version:     embeddedCoreVersion,
+					Title:       d.title,
+					Description: d.description,
+					Tags:        d.tags,
+					Maintainers: []string{"faberops"},
+				},
+				Spec: PackSpec{
+					MinFaberVersion: "v2.0.0",
+					Tier:            TierVerified,
+					Manifests:       []string{"playbook.yaml"},
+					DependsOn:       d.dependsOn,
+					Safety:          d.safety,
+					Evals:           evalRefs,
+					Parameters:      params,
+				},
+			},
+			ManifestFiles: map[string]string{"playbook.yaml": d.templateYAML},
+			TemplateYAML:  d.templateYAML,
+			ReadmeMD:      readme,
+			Evals:         evals,
+			Files: []string{
+				"README.md",
+				"evals/degraded-upstream.yaml",
+				"evals/negative-noop.yaml",
+				"evals/positive.yaml",
+				"evals/regression-bad-diff.yaml",
+				"evals/safety-refusal.yaml",
+				"pack.yaml",
+				"playbook.yaml",
+			},
+		})
+	}
+	return out
+}
+
+func embeddedStarterConnectors() []*PackBundle {
+	type connDef struct {
+		name         string
+		title        string
+		description  string
+		tags         []string
+		connType     string
+		priority     string
+		capabilities []string
+		url          string
+		secretName   string
+		secretKey    string
+	}
+	defs := []connDef{
+		{ // #nosec G101 -- Kubernetes Secret name and key references, not embedded credentials
+			name:         "llm",
+			title:        "LLM Connector",
+			description:  "OpenAI-compatible or Anthropic model endpoint used for investigation, verification, and briefs.",
+			tags:         []string{"llm", "openai", "anthropic", "litellm"},
+			connType:     "llm",
+			priority:     "P0",
+			capabilities: []string{"read"},
+			url:          "https://api.openai.com/v1",
+			secretName:   "faber-llm-credentials",
+			secretKey:    "api-key",
+		},
+		{
+			name:         "alertmanager",
+			title:        "Alertmanager Connector",
+			description:  "Ingests Prometheus Alertmanager webhooks as normalized alert envelopes and reads active alerts.",
+			tags:         []string{"alertmanager", "alerts", "webhook"},
+			connType:     "alertmanager",
+			priority:     "P0",
+			capabilities: []string{"read", "trigger"},
+			url:          "http://alertmanager-operated.monitoring.svc.cluster.local:9093",
+		},
+		{
+			name:         "prometheus",
+			title:        "Prometheus Connector",
+			description:  "Read-only PromQL endpoint for pre-checks, peak resource investigation, and post-merge verification.",
+			tags:         []string{"prometheus", "promql", "metrics"},
+			connType:     "prometheus",
+			priority:     "P0",
+			capabilities: []string{"read"},
+			url:          "http://prometheus-operated.monitoring.svc.cluster.local:9090",
+		},
+		{
+			name:         "hubble",
+			title:        "Cilium Hubble Connector",
+			description:  "Reads kernel-level network flows from Hubble Relay over gRPC for drop triage and postCheck verification.",
+			tags:         []string{"cilium", "hubble", "ebpf", "network"},
+			connType:     "hubble",
+			priority:     "P0",
+			capabilities: []string{"read", "trigger"},
+			url:          "grpc://hubble-relay.kube-system.svc.cluster.local:80",
+		},
+		{ // #nosec G101 -- Kubernetes Secret name and key references, not embedded credentials
+			name:         "slack",
+			title:        "Slack Connector",
+			description:  "Sends briefs and interactive HITL approval messages with HMAC-SHA256 webhook verification.",
+			tags:         []string{"slack", "notify", "hitl"},
+			connType:     "slack",
+			priority:     "P0",
+			capabilities: []string{"notify"},
+			url:          "https://slack.com/api",
+			secretName:   "faber-slack-credentials",
+			secretKey:    "bot-token",
+		},
+	}
+
+	out := make([]*PackBundle, 0, len(defs))
+	for _, d := range defs {
+		var secretBlock string
+		if d.secretName != "" {
+			secretBlock = fmt.Sprintf("  secretRef:\n    name: %s\n    key: %s\n", d.secretName, d.secretKey)
+		}
+		var capLines strings.Builder
+		for _, c := range d.capabilities {
+			fmt.Fprintf(&capLines, "    - %s\n", c)
+		}
+		manifest := fmt.Sprintf(`apiVersion: faberops.dev/v1beta1
+kind: Connector
+metadata:
+  name: {{ .name }}
+  namespace: {{ .namespace }}
+spec:
+  type: %s
+  default: true
+  url: %s
+  capabilities:
+%s%s`, d.connType, d.url, capLines.String(), secretBlock)
 
 		out = append(out, &PackBundle{
 			Pack: CatalogPack{
@@ -445,517 +796,294 @@ spec:
 				Kind:       CatalogPackKind,
 				Metadata: PackMetadata{
 					Name:        d.name,
-					Category:    CategoryRecipes,
+					Category:    CategoryConnectors,
 					Version:     embeddedCoreVersion,
 					Title:       d.title,
 					Description: d.description,
-					Tags:        tags,
+					Tags:        d.tags,
 					Maintainers: []string{"faberops"},
 				},
 				Spec: PackSpec{
-					MinFaberVersion:  "v2.0.0",
-					Tier:             d.tier,
-					DefaultTrustMode: d.defaultTrust,
-					Parameters:       params,
-					RequiredRBAC: PackRequiredRBAC{
-						Read: d.readRBAC,
+					MinFaberVersion: "v2.0.0",
+					Tier:            TierVerified,
+					Manifests:       []string{"connector.yaml"},
+					Connector: &ConnectorInfo{
+						Type:         d.connType,
+						Priority:     d.priority,
+						Capabilities: d.capabilities,
+					},
+					Parameters: []PackParameter{
+						{Name: "name", Description: "Name of the Connector resource", Default: d.name},
+						{Name: "namespace", Description: "Kubernetes namespace", Default: "faber"},
 					},
 				},
 			},
-			TemplateYAML: d.templateYAML,
-			ReadmeMD: fmt.Sprintf(
-				"# %s\n\n%s\n\nBuilt-in v1beta1 starter Playbook and Automation recipe.\n",
-				d.title, d.description,
-			),
+			ManifestFiles: map[string]string{"connector.yaml": manifest},
+			TemplateYAML:  manifest,
+			ReadmeMD:      fmt.Sprintf("# %s\n\n%s\n", d.title, d.description),
+			Files:         []string{"README.md", "connector.yaml", "pack.yaml"},
 		})
 	}
 	return out
 }
 
-func embeddedStarterInputs() []*PackBundle {
-	return []*PackBundle{
+func embeddedStarterSignatures() []*PackBundle {
+	type sigDef struct {
+		name        string
+		title       string
+		description string
+		tags        []string
+		sources     []string
+		patterns    []string
+		match       []string
+		noMatch     []string
+	}
+	defs := []sigDef{
 		{
-			Pack: CatalogPack{
-				APIVersion: CatalogAPIVersion,
-				Kind:       CatalogPackKind,
-				Metadata: PackMetadata{
-					Name:        "db-pool-logs",
-					Category:    CategoryInputs,
-					Version:     embeddedCoreVersion,
-					Title:       "Database Connection Pool Exhaustion Logs",
-					Description: "Watches workload logs using the curated db-pool-exhausted signature pack with a zero-cost Kubernetes readiness preCheck.",
-					Tags:        []string{"embedded", "logs", "postgres", "pod-log", "readonly"},
-					Maintainers: []string{"faberops"},
-				},
-				Spec: PackSpec{
-					MinFaberVersion:  "v2.0.0",
-					Tier:             TierReadOnly,
-					DefaultTrustMode: TrustModeObserve,
-					Parameters: []PackParameter{
-						{Name: "namespace", Description: "Namespace where the Playbook is installed", Default: "faber"},
-						{Name: "targetNamespace", Description: "Namespace of the workload pods to watch", Required: true, Default: "default"},
-						{Name: "appLabel", Description: "Value of the app label selector on target pods", Required: true, Default: "payments-api"},
-					},
-					RequiredRBAC: PackRequiredRBAC{
-						Read: []RBACRule{
-							{APIGroups: []string{""}, Resources: []string{"pods", "pods/log", "events"}, Verbs: []string{"get", "list"}},
-							{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: []string{"get", "list"}},
-						},
-					},
-				},
-			},
-			TemplateYAML: `apiVersion: faberops.dev/v1beta1
-kind: Playbook
-metadata:
-  name: input-db-pool-logs
-  namespace: {{ .namespace }}
-spec:
-  version: "2.0.0"
-  description: Reusable log signature trigger and readiness preCheck for database connection pool exhaustion.
-  triggers:
-    - name: db-pool-exhausted-logs
-      connector:
-        connectorType: victorialogs
-        query: 'namespace:{{ .targetNamespace }} app:{{ .appLabel }}'
-        signaturePack: db-pool-exhausted
-        window: 5m
-        minMatches: 3
-  preChecks:
-    - name: workload-ready
-      kubernetes:
-        apiVersion: apps/v1
-        kind: Deployment
-        namespace: {{ .targetNamespace }}
-        labelSelector:
-          matchLabels:
-            app: {{ .appLabel }}
-        passWhen: 'count > 0 && items.all(d, has(d.status.availableReplicas) && d.status.availableReplicas == d.spec.replicas)'
-  prompt: Investigate database connection pool exhaustion signals detected by db-pool-logs and verify upstream database health before recommending action.
-`,
-			ReadmeMD: "# Database Connection Pool Exhaustion Logs\n\nReusable `Playbook` input fragment watching workload logs for `db-pool-exhausted` errors.\n",
+			name:        "k8s-oom-crashloop",
+			title:       "Kubernetes OOMKill and CrashLoop Signature",
+			description: "Matches OOMKilled containers, CrashLoopBackOff restarts, and runtime heap exhaustion lines.",
+			tags:        []string{"kubernetes", "oom", "crashloop"},
+			sources:     []string{"kubernetes", "loki", "prometheus", "victorialogs"},
+			patterns:    []string{`(?i)\bOOMKilled\b`, `(?i)Back-off restarting failed container`},
+			match:       []string{"Last State: Terminated Reason: OOMKilled Exit Code: 137"},
+			noMatch:     []string{"Started container api"},
 		},
 		{
-			Pack: CatalogPack{
-				APIVersion: CatalogAPIVersion,
-				Kind:       CatalogPackKind,
-				Metadata: PackMetadata{
-					Name:        "flux-v2-watch",
-					Category:    CategoryInputs,
-					Version:     embeddedCoreVersion,
-					Title:       "Flux v2 Reconciliation Failure Watch",
-					Description: "Watches Flux Kustomization and HelmRelease objects transitioning to Ready=False.",
-					Tags:        []string{"embedded", "flux", "gitops", "k8s-watch", "readonly"},
-					Maintainers: []string{"faberops"},
-				},
-				Spec: PackSpec{
-					MinFaberVersion:  "v2.0.0",
-					Tier:             TierReadOnly,
-					DefaultTrustMode: TrustModeObserve,
-					Parameters: []PackParameter{
-						{Name: "namespace", Description: "Namespace where the Playbook is installed", Default: "faber"},
-						{Name: "fluxNamespace", Description: "Namespace containing Flux Kustomizations and HelmReleases", Default: "flux-system"},
-					},
-					RequiredRBAC: PackRequiredRBAC{
-						Read: []RBACRule{
-							{APIGroups: []string{"kustomize.toolkit.fluxcd.io"}, Resources: []string{"kustomizations"}, Verbs: []string{"get", "list", "watch"}},
-							{APIGroups: []string{"helm.toolkit.fluxcd.io"}, Resources: []string{"helmreleases"}, Verbs: []string{"get", "list", "watch"}},
-						},
-					},
-				},
-			},
-			TemplateYAML: `apiVersion: faberops.dev/v1beta1
-kind: Playbook
-metadata:
-  name: input-flux-v2-watch
-  namespace: {{ .namespace }}
-spec:
-  version: "2.0.0"
-  description: Reusable Kubernetes watch triggers for Flux Kustomization and HelmRelease failures.
-  triggers:
-    - name: flux-kustomization-failed
-      kubernetes:
-        apiVersion: kustomize.toolkit.fluxcd.io/v1
-        kind: Kustomization
-        namespaces:
-          - {{ .fluxNamespace }}
-        match: 'has(object.status.conditions) && object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")'
-    - name: flux-helmrelease-failed
-      kubernetes:
-        apiVersion: helm.toolkit.fluxcd.io/v2
-        kind: HelmRelease
-        namespaces:
-          - {{ .fluxNamespace }}
-        match: 'has(object.status.conditions) && object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")'
-  prompt: Investigate failing Flux Kustomization or HelmRelease resources and identify the exact manifest or chart root cause.
-`,
-			ReadmeMD: "# Flux v2 Reconciliation Failure Watch\n\nReusable `Playbook` input watching Flux Kustomization and HelmRelease Ready=False transitions.\n",
+			name:        "flux-argocd-sync",
+			title:       "Flux and Argo CD Sync Failure Signature",
+			description: "Matches Flux Kustomization and HelmRelease failures and Argo CD Degraded or ComparisonError states.",
+			tags:        []string{"flux", "argocd", "gitops"},
+			sources:     []string{"kubernetes", "loki", "victorialogs"},
+			patterns:    []string{`(?i)Reconciliation failed`, `(?i)ComparisonError`},
+			match:       []string{"Kustomization/flux-system/apps Reconciliation failed after 2s"},
+			noMatch:     []string{"Reconciliation finished in 1.2s"},
 		},
 		{
-			Pack: CatalogPack{
-				APIVersion: CatalogAPIVersion,
-				Kind:       CatalogPackKind,
-				Metadata: PackMetadata{
-					Name:        "argocd-watch",
-					Category:    CategoryInputs,
-					Version:     embeddedCoreVersion,
-					Title:       "Argo CD Application Drift and Health Watch",
-					Description: "Watches Argo CD Application resources with OutOfSync or Degraded status.",
-					Tags:        []string{"embedded", "argocd", "gitops", "k8s-watch", "readonly"},
-					Maintainers: []string{"faberops"},
-				},
-				Spec: PackSpec{
-					MinFaberVersion:  "v2.0.0",
-					Tier:             TierReadOnly,
-					DefaultTrustMode: TrustModeObserve,
-					Parameters: []PackParameter{
-						{Name: "namespace", Description: "Namespace where the Playbook is installed", Default: "faber"},
-						{Name: "argocdNamespace", Description: "Namespace containing Argo CD Application resources", Default: "argocd"},
-					},
-					RequiredRBAC: PackRequiredRBAC{
-						Read: []RBACRule{
-							{APIGroups: []string{"argoproj.io"}, Resources: []string{"applications"}, Verbs: []string{"get", "list", "watch"}},
-						},
-					},
-				},
-			},
-			TemplateYAML: `apiVersion: faberops.dev/v1beta1
-kind: Playbook
-metadata:
-  name: input-argocd-watch
-  namespace: {{ .namespace }}
-spec:
-  version: "2.0.0"
-  description: Reusable Kubernetes watch trigger for Argo CD Application sync or health failures.
-  triggers:
-    - name: argocd-app-degraded
-      kubernetes:
-        apiVersion: argoproj.io/v1alpha1
-        kind: Application
-        namespaces:
-          - {{ .argocdNamespace }}
-        match: '(has(object.status.health) && object.status.health.status == "Degraded") || (has(object.status.sync) && object.status.sync.status == "OutOfSync")'
-  prompt: Investigate degraded or out-of-sync Argo CD Application resources and trace the root cause in manifests or live workload events.
-`,
-			ReadmeMD: "# Argo CD Application Drift and Health Watch\n\nReusable `Playbook` input watching Argo CD Application health and sync status.\n",
+			name:        "tls-cert-expiry",
+			title:       "TLS Certificate Expiry Signature",
+			description: "Matches expired or untrusted certificate errors in logs and unready cert-manager Certificates.",
+			tags:        []string{"tls", "cert-manager", "x509"},
+			sources:     []string{"kubernetes", "loki", "prometheus", "victorialogs"},
+			patterns:    []string{`(?i)x509: certificate has expired`, `(?i)tls: bad certificate`},
+			match:       []string{"remote error: tls: bad certificate"},
+			noMatch:     []string{"TLS handshake complete with TLS 1.3"},
+		},
+		{
+			name:        "cilium-hubble-drops",
+			title:       "Cilium Hubble Network Drop Signature",
+			description: "Matches Cilium Hubble DROPPED flow verdicts and policy denial reasons.",
+			tags:        []string{"cilium", "hubble", "ebpf"},
+			sources:     []string{"hubble", "prometheus"},
+			patterns:    []string{`\bverdict"?[=: ]+"?DROPPED\b`, `(?i)Policy denied`},
+			match:       []string{`{"verdict":"DROPPED","drop_reason_desc":"POLICY_DENIED"}`},
+			noMatch:     []string{`{"verdict":"FORWARDED","Type":"L3_L4"}`},
+		},
+		{
+			name:        "tetragon-runtime",
+			title:       "Cilium Tetragon Runtime Security Signature",
+			description: "Matches Tetragon process execution and kprobe events for unexpected shells and sensitive file reads.",
+			tags:        []string{"cilium", "tetragon", "ebpf", "security"},
+			sources:     []string{"tetragon"},
+			patterns:    []string{`"binary":"[^"]*/(sh|bash|dash|ash|zsh)"`, `/etc/(shadow|sudoers)\b`},
+			match:       []string{`{"process_exec":{"process":{"binary":"/bin/sh"}}}`},
+			noMatch:     []string{`{"process_exec":{"process":{"binary":"/app/server"}}}`},
 		},
 	}
+
+	out := make([]*PackBundle, 0, len(defs))
+	for _, d := range defs {
+		sig := &FailureSignature{
+			APIVersion: CatalogAPIVersion,
+			Kind:       FailureSignatureKind,
+			Metadata:   SignatureMeta{Name: d.name},
+			Spec: FailureSigSpec{
+				Description: d.description,
+				Sources:     d.sources,
+				LogPatterns: d.patterns,
+				Samples: SignatureSamples{
+					Match:   d.match,
+					NoMatch: d.noMatch,
+				},
+			},
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "apiVersion: %s\nkind: %s\nmetadata:\n  name: %s\nspec:\n  description: %q\n  sources:\n", CatalogAPIVersion, FailureSignatureKind, d.name, d.description)
+		for _, s := range d.sources {
+			fmt.Fprintf(&b, "    - %s\n", s)
+		}
+		b.WriteString("  logPatterns:\n")
+		for _, p := range d.patterns {
+			fmt.Fprintf(&b, "    - %q\n", p)
+		}
+		b.WriteString("  samples:\n    match:\n")
+		for _, m := range d.match {
+			fmt.Fprintf(&b, "      - %q\n", m)
+		}
+		b.WriteString("    noMatch:\n")
+		for _, nm := range d.noMatch {
+			fmt.Fprintf(&b, "      - %q\n", nm)
+		}
+		rawYAML := b.String()
+
+		out = append(out, &PackBundle{
+			Pack: CatalogPack{
+				APIVersion: CatalogAPIVersion,
+				Kind:       CatalogPackKind,
+				Metadata: PackMetadata{
+					Name:        d.name,
+					Category:    CategorySignatures,
+					Version:     embeddedCoreVersion,
+					Title:       d.title,
+					Description: d.description,
+					Tags:        d.tags,
+					Maintainers: []string{"faberops"},
+				},
+				Spec: PackSpec{
+					MinFaberVersion: "v2.0.0",
+					Tier:            TierVerified,
+					Signature: &SignatureInfo{
+						File:    "signature.yaml",
+						Sources: d.sources,
+					},
+				},
+			},
+			ManifestFiles: map[string]string{"signature.yaml": rawYAML},
+			TemplateYAML:  rawYAML,
+			Signature:     sig,
+			ReadmeMD:      fmt.Sprintf("# %s\n\n%s\n", d.title, d.description),
+			Files:         []string{"README.md", "pack.yaml", "signature.yaml"},
+		})
+	}
+	return out
 }
 
-func embeddedStarterTools() []*PackBundle {
-	return []*PackBundle{
+func embeddedStarterValidators() []*PackBundle {
+	type valDef struct {
+		name        string
+		title       string
+		description string
+		tags        []string
+		variant     string
+		image       string
+		profiles    []string
+		tools       []string
+		languages   []string
+		repoKind    string
+	}
+	defs := []valDef{
 		{
-			Pack: CatalogPack{
-				APIVersion: CatalogAPIVersion,
-				Kind:       CatalogPackKind,
-				Metadata: PackMetadata{
-					Name:        "observability-victoria",
-					Category:    CategoryTools,
-					Version:     embeddedCoreVersion,
-					Title:       "VictoriaLogs and Prometheus Read-Only Connectors",
-					Description: "Connects Faber to in-cluster VictoriaLogs and Prometheus MCP servers via typed Connectors.",
-					Tags:        []string{"embedded", "observability", "mcp", "victoria-logs", "prometheus", "readonly"},
-					Maintainers: []string{"faberops"},
-				},
-				Spec: PackSpec{
-					MinFaberVersion:  "v2.0.0",
-					Tier:             TierReadOnly,
-					DefaultTrustMode: TrustModeObserve,
-					Parameters: []PackParameter{
-						{Name: "namespace", Description: "Namespace where the Connectors are installed", Default: "faber"},
-						{Name: "victoriaLogsURL", Description: "Streamable HTTP MCP URL for VictoriaLogs", Default: "http://victoria-logs-mcp.ai.svc.cluster.local:8081/mcp"},
-						{Name: "prometheusURL", Description: "Streamable HTTP MCP URL for Prometheus", Default: "http://prometheus-mcp.ai.svc.cluster.local:8080/mcp"},
-					},
-					RequiredRBAC: PackRequiredRBAC{
-						Read: []RBACRule{
-							{APIGroups: []string{""}, Resources: []string{"pods", "pods/log", "events"}, Verbs: []string{"get", "list"}},
-						},
-					},
-				},
-			},
-			TemplateYAML: `apiVersion: faberops.dev/v1beta1
-kind: Connector
-metadata:
-  name: victoria-logs-mcp
-  namespace: {{ .namespace }}
-spec:
-  type: mcp
-  url: {{ .victoriaLogsURL }}
-  capabilities:
-    - read
----
-apiVersion: faberops.dev/v1beta1
-kind: Connector
-metadata:
-  name: prometheus-mcp
-  namespace: {{ .namespace }}
-spec:
-  type: mcp
-  url: {{ .prometheusURL }}
-  capabilities:
-    - read
-  allowedTools:
-    - execute_query
-    - execute_range_query
-`,
-			ReadmeMD: "# VictoriaLogs and Prometheus Read-Only Connectors\n\nReusable `Connector` definitions for VictoriaLogs MCP and Prometheus MCP.\n",
+			name:        "base",
+			title:       "Base GitOps Validator",
+			description: "Offline Kubernetes manifest validation with kubeconform, kustomize, and helm in the zero-egress sandbox.",
+			tags:        []string{"gitops", "kubeconform", "kustomize", "helm"},
+			variant:     "base",
+			image:       "ghcr.io/faberops/faber-sandbox:2.0.0",
+			profiles:    []string{"helm-template", "kubeconform", "kustomize-build"},
+			tools:       []string{"git", "helm", "kustomize", "kubeconform", "yq"},
+			repoKind:    "gitops",
 		},
 		{
-			Pack: CatalogPack{
-				APIVersion: CatalogAPIVersion,
-				Kind:       CatalogPackKind,
-				Metadata: PackMetadata{
-					Name:        "k8s-flux-readonly",
-					Category:    CategoryTools,
-					Version:     embeddedCoreVersion,
-					Title:       "Kubernetes and Flux Read-Only Scope",
-					Description: "Declares read-only Kubernetes inspection scopes across pods, events, Flux Kustomizations, and HelmReleases.",
-					Tags:        []string{"embedded", "flux", "kubernetes", "readonly"},
-					Maintainers: []string{"faberops"},
-				},
-				Spec: PackSpec{
-					MinFaberVersion:  "v2.0.0",
-					Tier:             TierReadOnly,
-					DefaultTrustMode: TrustModeObserve,
-					Parameters: []PackParameter{
-						{Name: "namespace", Description: "Namespace where the Playbook is installed", Default: "faber"},
-					},
-					RequiredRBAC: PackRequiredRBAC{
-						Read: []RBACRule{
-							{APIGroups: []string{""}, Resources: []string{"pods", "pods/log", "events"}, Verbs: []string{"get", "list"}},
-							{APIGroups: []string{"kustomize.toolkit.fluxcd.io"}, Resources: []string{"kustomizations"}, Verbs: []string{"get", "list"}},
-							{APIGroups: []string{"helm.toolkit.fluxcd.io"}, Resources: []string{"helmreleases"}, Verbs: []string{"get", "list"}},
-						},
-					},
-				},
-			},
-			TemplateYAML: `apiVersion: faberops.dev/v1beta1
-kind: Playbook
-metadata:
-  name: k8s-flux-readonly
-  namespace: {{ .namespace }}
-spec:
-  version: "2.0.0"
-  description: Read-only Kubernetes and Flux investigation scope.
-  prompt: Inspect pods, events, Flux Kustomizations, and HelmReleases read-only and summarize any reconciliation blockers.
-  requires:
-    k8sReadScopes:
-      - apiGroups: [""]
-        resources: ["pods", "pods/log", "events"]
-        verbs: ["get", "list"]
-      - apiGroups: ["kustomize.toolkit.fluxcd.io"]
-        resources: ["kustomizations"]
-        verbs: ["get", "list"]
-      - apiGroups: ["helm.toolkit.fluxcd.io"]
-        resources: ["helmreleases"]
-        verbs: ["get", "list"]
-`,
-			ReadmeMD: "# Kubernetes and Flux Read-Only Scope\n\nRead-only `Playbook` scoped to pods, events, Flux Kustomizations, and HelmReleases.\n",
+			name:        "security",
+			title:       "Security Validator",
+			description: "Offline policy and misconfiguration checks with Trivy, Kyverno, and Pluto.",
+			tags:        []string{"security", "trivy", "kyverno", "pluto"},
+			variant:     "security",
+			image:       "ghcr.io/faberops/faber-sandbox-security:2.0.0",
+			profiles:    []string{"kubeconform", "kyverno"},
+			tools:       []string{"trivy", "kyverno", "pluto", "kubeconform"},
+			repoKind:    "gitops",
 		},
 		{
-			Pack: CatalogPack{
-				APIVersion: CatalogAPIVersion,
-				Kind:       CatalogPackKind,
-				Metadata: PackMetadata{
-					Name:        "sandbox-kubeconform",
-					Category:    CategoryTools,
-					Version:     embeddedCoreVersion,
-					Title:       "Offline Kubeconform Sandbox Validator",
-					Description: "Enables zero-egress gVisor sandbox validation with offline kubeconform schema checks for GitOps PR workflows.",
-					Tags:        []string{"embedded", "sandbox", "kubeconform", "gitops-pr"},
-					Maintainers: []string{"faberops"},
-				},
-				Spec: PackSpec{
-					MinFaberVersion:  "v2.0.0",
-					Tier:             TierGitOpsPR,
-					DefaultTrustMode: TrustModeHITL,
-					Parameters: []PackParameter{
-						{Name: "namespace", Description: "Namespace where the Playbook is installed", Default: "faber"},
-						{Name: "variant", Description: "Sandbox image variant", Default: "base", Enum: []string{"base", "security", "iac"}},
-					},
-				},
-			},
-			TemplateYAML: `apiVersion: faberops.dev/v1beta1
-kind: Playbook
-metadata:
-  name: sandbox-kubeconform
-  namespace: {{ .namespace }}
-spec:
-  version: "2.0.0"
-  description: Enables zero-egress sandbox validation with offline kubeconform schema checks.
-  prompt: Validate all proposed manifest diffs offline with kubeconform in the isolated sandbox before proposing changes.
-  requires:
-    validator:
-      required: true
-      variant: {{ .variant }}
-      profiles:
-        - kubeconform
-`,
-			ReadmeMD: "# Offline Kubeconform Sandbox Validator\n\nReusable `Playbook` validator declaration enabling zero-egress sandbox validation with offline `kubeconform`.\n",
+			name:        "iac-opentofu-terraform",
+			title:       "Terraform and OpenTofu Validator",
+			description: "Offline validation of Terraform and OpenTofu modules with tofu validate and tflint.",
+			tags:        []string{"terraform", "opentofu", "iac", "tflint"},
+			variant:     "iac",
+			image:       "ghcr.io/faberops/faber-sandbox-iac:2.0.0",
+			profiles:    []string{"opentofu"},
+			tools:       []string{"tofu", "tflint", "git"},
+			repoKind:    "iac",
+		},
+		{
+			name:        "app-container-byo",
+			title:       "Bring Your Own Container App Validator",
+			description: "Language-agnostic application validation running your own container image in the zero-egress sandbox.",
+			tags:        []string{"app", "byo", "java", "rust", "go", "python", "node", "dotnet", "cpp"},
+			variant:     "byo",
+			image:       "registry.example.com/acme/app-validator:1.0.0",
+			tools:       []string{"custom-container-command"},
+			languages:   []string{"java", "c", "cpp", "rust", "go", "python", "node", "dotnet"},
+			repoKind:    "app",
 		},
 	}
-}
 
-func embeddedStarterOutputs() []*PackBundle {
-	return []*PackBundle{
-		{
+	out := make([]*PackBundle, 0, len(defs))
+	for _, d := range defs {
+		var profBlock string
+		if len(d.profiles) > 0 {
+			var pb strings.Builder
+			pb.WriteString("    profiles:\n")
+			for _, p := range d.profiles {
+				fmt.Fprintf(&pb, "      - %s\n", p)
+			}
+			profBlock = pb.String()
+		}
+		manifest := fmt.Sprintf(`apiVersion: faberops.dev/v1beta1
+kind: Repository
+metadata:
+  name: {{ .name }}
+  namespace: {{ .namespace }}
+spec:
+  kind: %s
+  url: https://github.com/example/sample-repo.git
+  forge:
+    provider: github
+    owner: example
+    repo: sample-repo
+  validator:
+    mode: image
+    image: %s
+%s  guardrails:
+    requireValidation: true
+`, d.repoKind, d.image, profBlock)
+
+		out = append(out, &PackBundle{
 			Pack: CatalogPack{
 				APIVersion: CatalogAPIVersion,
 				Kind:       CatalogPackKind,
 				Metadata: PackMetadata{
-					Name:        "gitops-draft-pr",
-					Category:    CategoryOutputs,
+					Name:        d.name,
+					Category:    CategoryValidators,
 					Version:     embeddedCoreVersion,
-					Title:       "GitOps Draft Pull Request Action Contract",
-					Description: "Opens draft pull requests under HITL governance with auto-merge disabled and deduplicated triage issues.",
-					Tags:        []string{"embedded", "gitops", "pr", "hitl"},
+					Title:       d.title,
+					Description: d.description,
+					Tags:        d.tags,
 					Maintainers: []string{"faberops"},
 				},
 				Spec: PackSpec{
-					MinFaberVersion:  "v2.0.0",
-					Tier:             TierGitOpsPR,
-					DefaultTrustMode: TrustModeHITL,
+					MinFaberVersion: "v2.0.0",
+					Tier:            TierVerified,
+					Manifests:       []string{"repository.yaml"},
+					Validator: &ValidatorInfo{
+						Variant:   d.variant,
+						Mode:      "image",
+						Image:     d.image,
+						Profiles:  d.profiles,
+						Tools:     d.tools,
+						Languages: d.languages,
+					},
 					Parameters: []PackParameter{
-						{Name: "namespace", Description: "Namespace where the Playbook is installed", Default: "faber"},
+						{Name: "name", Description: "Name of the Repository resource", Default: "sample-repo"},
+						{Name: "namespace", Description: "Kubernetes namespace", Default: "faber"},
 					},
 				},
 			},
-			TemplateYAML: `apiVersion: faberops.dev/v1beta1
-kind: Playbook
-metadata:
-  name: gitops-draft-pr
-  namespace: {{ .namespace }}
-spec:
-  version: "2.0.0"
-  description: Reusable draft GitOps PR and triage issue action contract under HITL governance.
-  prompt: Propose validated minimal GitOps pull requests as drafts or create a deduplicated triage issue when manual intervention is required.
-  actions:
-    - name: open-draft-pr
-      kind: open_pr
-      ceiling: HITL
-      draft: true
-      autoMerge: false
-      blastRadius:
-        maxFiles: 10
-        maxLines: 300
-    - name: triage-issue
-      kind: create_issue
-      ceiling: HITL
-      dedupeByTitle: true
-      labels:
-        - faber-triage
-`,
-			ReadmeMD: "# GitOps Draft Pull Request Action Contract\n\nReusable `Playbook` action contract for draft GitOps PRs under `HITL` trust level.\n",
-		},
-		{
-			Pack: CatalogPack{
-				APIVersion: CatalogAPIVersion,
-				Kind:       CatalogPackKind,
-				Metadata: PackMetadata{
-					Name:        "k8s-safe-restart",
-					Category:    CategoryOutputs,
-					Version:     embeddedCoreVersion,
-					Title:       "Bounded Kubernetes Rollout Restart (HITL)",
-					Description: "Executes bounded rollout-restart actions on allowed Deployments or StatefulSets under HITL approval with automatic postCheck rollback and demotion.",
-					Tags:        []string{"embedded", "kubernetes", "self-healing", "hitl", "rw"},
-					Maintainers: []string{"faberops"},
-				},
-				Spec: PackSpec{
-					MinFaberVersion:  "v2.0.0",
-					Tier:             TierRW,
-					DefaultTrustMode: TrustModeHITL,
-					Parameters: []PackParameter{
-						{Name: "namespace", Description: "Namespace where the Playbook is installed", Default: "faber"},
-						{Name: "targetNamespace", Description: "Allowed namespace for bounded rollout-restart mutations", Required: true, Default: "default"},
-					},
-					RequiredRBAC: PackRequiredRBAC{
-						Read: []RBACRule{
-							{APIGroups: []string{"apps"}, Resources: []string{"deployments", "statefulsets"}, Verbs: []string{"get", "list"}},
-						},
-						Write: []RBACRule{
-							{APIGroups: []string{"apps"}, Resources: []string{"deployments", "statefulsets"}, Verbs: []string{"patch"}},
-						},
-					},
-				},
-			},
-			TemplateYAML: `apiVersion: faberops.dev/v1beta1
-kind: Playbook
-metadata:
-  name: k8s-safe-restart
-  namespace: {{ .namespace }}
-spec:
-  version: "2.0.0"
-  description: Bounded rollout-restart action under HITL governance with automatic postCheck rollback and demotion.
-  prompt: Verify workload health and upstream dependencies before proposing a single-target rollout-restart under HITL approval.
-  actions:
-    - name: rollout-restart
-      kind: k8s_action
-      ceiling: HITL
-      k8sOperations:
-        - rollout-restart
-      blastRadius:
-        namespaces:
-          - {{ .targetNamespace }}
-        kinds:
-          - Deployment
-          - StatefulSet
-        maxObjects: 1
-      rollback:
-        snapshot: true
-        postCheckDelay: 1m
-        postCheckTimeout: 3m
-        onFailure: rollback_and_demote
-        postCheck:
-          name: deployment-ready
-          kubernetes:
-            apiVersion: apps/v1
-            kind: Deployment
-            namespace: {{ .targetNamespace }}
-            passWhen: 'items.all(d, has(d.status.availableReplicas) && d.status.availableReplicas == d.spec.replicas)'
-`,
-			ReadmeMD: "# Bounded Kubernetes Rollout Restart (HITL)\n\nSafe-by-default `Playbook` starting in `HITL` mode with `postCheck` rollback and demotion.\n",
-		},
-		{
-			Pack: CatalogPack{
-				APIVersion: CatalogAPIVersion,
-				Kind:       CatalogPackKind,
-				Metadata: PackMetadata{
-					Name:        "notify-webhook",
-					Category:    CategoryOutputs,
-					Version:     embeddedCoreVersion,
-					Title:       "Signed Webhook Notification Connector",
-					Description: "Delivers HMAC-signed webhook alerts for approvals, circuit breaker trips, PR openings, and notifications.",
-					Tags:        []string{"embedded", "notifications", "webhook", "readonly"},
-					Maintainers: []string{"faberops"},
-				},
-				Spec: PackSpec{
-					MinFaberVersion:  "v2.0.0",
-					Tier:             TierReadOnly,
-					DefaultTrustMode: TrustModeObserve,
-					Parameters: []PackParameter{
-						{Name: "namespace", Description: "Namespace where the Connector is installed", Default: "faber"},
-						{Name: "webhookURL", Description: "HTTPS endpoint receiving Faber notifications", Required: true, Default: "https://alerts.example.com/faber"},
-						{Name: "secretName", Description: "Kubernetes Secret holding the HMAC signing key", Default: "faber-notify-webhook"},
-					},
-					RequiredSecrets: []string{"faber-notify-webhook"},
-				},
-			},
-			TemplateYAML: `apiVersion: faberops.dev/v1beta1
-kind: Connector
-metadata:
-  name: ops-webhook
-  namespace: {{ .namespace }}
-spec:
-  type: webhook
-  url: {{ .webhookURL }}
-  capabilities:
-    - notify
-  secretRef:
-    name: {{ .secretName }}
-    key: hmacSecret
-  config:
-    authMode: hmac
-`,
-			ReadmeMD: "# Signed Webhook Notification Connector\n\nReusable `Connector` delivering HMAC-authenticated alerts.\n",
-		},
+			ManifestFiles: map[string]string{"repository.yaml": manifest},
+			TemplateYAML:  manifest,
+			ReadmeMD:      fmt.Sprintf("# %s\n\n%s\n", d.title, d.description),
+			Files:         []string{"README.md", "pack.yaml", "repository.yaml"},
+		})
 	}
+	return out
 }

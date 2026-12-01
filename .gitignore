@@ -33,8 +33,6 @@ coverage.html
 *.pem
 *.key
 
-# Frontend artifacts (when web/ is added)
-internal/ui/web/node_modules/
-# Always track built embedded SPA assets even when global gitignore ignores dist/
-!internal/ui/dist/
-!internal/ui/dist/**
+# Standalone Proba web console artifacts
+ui/node_modules/
+ui/dist/

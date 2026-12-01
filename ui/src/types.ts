@@ -199,15 +199,29 @@ export interface TargetCluster {
   lastCheckedAt?: string;
 }
 
+export interface CatalogSafety {
+  ceiling: TrustLevel;
+  defaultTrust: TrustLevel;
+  rollbackStrategy?: string;
+}
+
 export interface CatalogEntry {
   id: string;
   name: string;
-  category: string;
+  category: 'playbooks' | 'connectors' | 'signatures' | 'validators' | string;
   version: string;
   title: string;
   description: string;
   tier: string;
   defaultTrustMode?: string;
+  safety?: CatalogSafety;
+  evalKinds?: string[];
+  connectorType?: string;
+  priority?: string;
+  capabilities?: string[];
+  signatureSources?: string[];
+  validatorVariant?: string;
+  validatorImage?: string;
   source?: string;
 }
 
@@ -217,6 +231,19 @@ export interface Scorecard {
   shadowRuns: number;
   proposedActions: number;
   totalCostUsd: number;
+  modelSpendUsd: number;
+  costPerRunUsd: number;
+  saasBenchmarkPerRunUsd: number;
+  saasBenchmarkTotalUsd: number;
+  estimatedSavingsUsd: number;
+  verifiedRuns: number;
+  verifiedOutcomes: number;
+  verifiedPrecision: number;
+  medianTimeToBriefSeconds: number;
+  humanAckBaselineSeconds: number;
+  timeSavedVsHumanSeconds: number;
+  preCheckSkippedTriggers: number;
+  preCheckSkipRate: number;
   byPolicy: { policyName: string; namespace: string; runs: number; proposedActions: number; costUsd: number }[];
 }
 

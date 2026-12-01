@@ -11,7 +11,7 @@ import (
 func TestRenderPackSubstitutionProvenanceAndRBAC(t *testing.T) {
 	t.Parallel()
 
-	bundle := validRWRecipeBundle()
+	bundle := validPlaybookBundle()
 	bundle.Pack.Spec.Parameters = append(bundle.Pack.Spec.Parameters, PackParameter{
 		Name:     "env",
 		Required: true,
@@ -24,24 +24,21 @@ func TestRenderPackSubstitutionProvenanceAndRBAC(t *testing.T) {
 		1,
 	)
 
-	// Missing required parameter without default must fail clearly.
 	if _, err := RenderPack(bundle, map[string]string{
 		"targetNamespace": "billing",
 		"appLabel":        "invoicer",
-	}, "oci://ghcr.io/faberops/catalog/recipes/silent-db-pool-healer:1.0.0", "abcd1234"); err == nil || !strings.Contains(err.Error(), "env") {
+	}, "oci://ghcr.io/faberops/catalog/playbooks/silent-db-pool-healer:2.0.0", "abcd1234"); err == nil || !strings.Contains(err.Error(), "env") {
 		t.Fatalf("expected missing required parameter error mentioning env, got: %v", err)
 	}
 
-	// Invalid enum value must fail clearly.
 	if _, err := RenderPack(bundle, map[string]string{
 		"targetNamespace": "billing",
 		"appLabel":        "invoicer",
 		"env":             "dev",
-	}, "oci://ghcr.io/faberops/catalog/recipes/silent-db-pool-healer:1.0.0", "abcd1234"); err == nil || !strings.Contains(err.Error(), "allowed") {
+	}, "oci://ghcr.io/faberops/catalog/playbooks/silent-db-pool-healer:2.0.0", "abcd1234"); err == nil || !strings.Contains(err.Error(), "allowed") {
 		t.Fatalf("expected invalid enum error, got: %v", err)
 	}
 
-	// Unknown parameter must fail clearly.
 	if _, err := RenderPack(bundle, map[string]string{
 		"env":   "prod",
 		"extra": "bad",
@@ -49,7 +46,6 @@ func TestRenderPackSubstitutionProvenanceAndRBAC(t *testing.T) {
 		t.Fatalf("expected unknown parameter error, got: %v", err)
 	}
 
-	// Newline injection in parameter value must be rejected.
 	if _, err := RenderPack(bundle, map[string]string{
 		"env":             "prod",
 		"targetNamespace": "billing\n  evil: true",
@@ -57,18 +53,17 @@ func TestRenderPackSubstitutionProvenanceAndRBAC(t *testing.T) {
 		t.Fatal("expected newline injection in parameter to be rejected")
 	}
 
-	// Successful render applies defaults, substitutes params, stamps header + annotations, and builds RBACDelta.
 	res, err := RenderPack(
 		bundle,
 		map[string]string{"env": "prod", "appLabel": "ledger"},
-		"ghcr.io/faberops/catalog/recipes/silent-db-pool-healer:1.0.0",
+		"ghcr.io/faberops/catalog/playbooks/silent-db-pool-healer:2.0.0",
 		"1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
 	)
 	if err != nil {
 		t.Fatalf("RenderPack: %v", err)
 	}
 
-	wantPinned := "oci://ghcr.io/faberops/catalog/recipes/silent-db-pool-healer:1.0.0@sha256:1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"
+	wantPinned := "oci://ghcr.io/faberops/catalog/playbooks/silent-db-pool-healer:2.0.0@sha256:1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"
 	if res.PinnedRef != wantPinned {
 		t.Fatalf("PinnedRef = %q, want %q", res.PinnedRef, wantPinned)
 	}
@@ -91,12 +86,11 @@ func TestRenderPackSubstitutionProvenanceAndRBAC(t *testing.T) {
 		t.Fatalf("expected both extraRules and writeRules in HelmRBACValues:\n%s", res.RBACDelta.HelmRBACValues)
 	}
 
-	// ParseProvenance round-trips pack ID, version, digest, and saved params.
 	prov, err := ParseProvenance(res.YAML)
 	if err != nil {
 		t.Fatalf("ParseProvenance: %v", err)
 	}
-	if prov.PackID != "recipes/silent-db-pool-healer" || prov.Version != "1.0.0" || prov.Params["appLabel"] != "ledger" {
+	if prov.PackID != "playbooks/silent-db-pool-healer" || prov.Version != "2.0.0" || prov.Params["appLabel"] != "ledger" {
 		t.Fatalf("unexpected provenance: %+v", prov)
 	}
 }
@@ -104,15 +98,15 @@ func TestRenderPackSubstitutionProvenanceAndRBAC(t *testing.T) {
 func TestDiffAndUpgradeInstalledDir(t *testing.T) {
 	t.Parallel()
 
-	v1 := validRWRecipeBundle()
-	v1.Pack.Metadata.Version = "1.0.0"
-	v1.SourceRef = "oci://ghcr.io/faberops/catalog/recipes/silent-db-pool-healer:1.0.0"
+	v1 := validPlaybookBundle()
+	v1.Pack.Metadata.Version = "2.0.0"
+	v1.SourceRef = "oci://ghcr.io/faberops/catalog/playbooks/silent-db-pool-healer:2.0.0"
 	v1.Digest = ComputePackDigest(v1)
 
-	v2 := validRWRecipeBundle()
-	v2.Pack.Metadata.Version = "1.1.0"
+	v2 := validPlaybookBundle()
+	v2.Pack.Metadata.Version = "2.1.0"
 	v2.TemplateYAML = strings.Replace(v2.TemplateYAML, "postCheckTimeout: 3m", "postCheckTimeout: 5m", 1)
-	v2.SourceRef = "oci://ghcr.io/faberops/catalog/recipes/silent-db-pool-healer:1.1.0"
+	v2.SourceRef = "oci://ghcr.io/faberops/catalog/playbooks/silent-db-pool-healer:2.1.0"
 	v2.Digest = ComputePackDigest(v2)
 
 	installDir := t.TempDir()
@@ -128,14 +122,12 @@ func TestDiffAndUpgradeInstalledDir(t *testing.T) {
 	if err := os.WriteFile(pinnedPath, []byte(renderedV1.YAML), 0o600); err != nil {
 		t.Fatalf("write pinned YAML: %v", err)
 	}
-	// Ordinary non-catalog YAML file must be ignored untouched.
 	unrelatedPath := filepath.Join(installDir, "custom-policy.yaml")
 	unrelatedContent := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: unrelated\n"
 	if err := os.WriteFile(unrelatedPath, []byte(unrelatedContent), 0o600); err != nil {
 		t.Fatalf("write unrelated YAML: %v", err)
 	}
 
-	// Against v1 source: no upgrade available.
 	snapV1 := &Snapshot{Bundles: []*PackBundle{v1}}
 	diffsV1, err := DiffInstalledDir(context.Background(), installDir, snapV1)
 	if err != nil {
@@ -145,7 +137,6 @@ func TestDiffAndUpgradeInstalledDir(t *testing.T) {
 		t.Fatalf("expected 1 up-to-date diff entry, got %+v", diffsV1)
 	}
 
-	// Against v2 source: upgrade detected with unified YAML diff.
 	snapV2 := &Snapshot{Bundles: []*PackBundle{v2}}
 	diffsV2, err := DiffInstalledDir(context.Background(), installDir, snapV2)
 	if err != nil {
@@ -154,7 +145,7 @@ func TestDiffAndUpgradeInstalledDir(t *testing.T) {
 	if len(diffsV2) != 1 || !diffsV2[0].UpgradeAvailable {
 		t.Fatalf("expected upgrade available against v2, got %+v", diffsV2)
 	}
-	if diffsV2[0].InstalledVersion != "1.0.0" || diffsV2[0].AvailableVersion != "1.1.0" {
+	if diffsV2[0].InstalledVersion != "2.0.0" || diffsV2[0].AvailableVersion != "2.1.0" {
 		t.Fatalf("unexpected versions in diff: %+v", diffsV2[0])
 	}
 	if !strings.Contains(diffsV2[0].UnifiedDiff, "--- a/silent-db-pool-healer.yaml") ||
@@ -163,7 +154,6 @@ func TestDiffAndUpgradeInstalledDir(t *testing.T) {
 		t.Fatalf("unexpected unified diff:\n%s", diffsV2[0].UnifiedDiff)
 	}
 
-	// Dry-run upgrade leaves disk unchanged.
 	dryEntries, err := UpgradeInstalledDir(context.Background(), installDir, snapV2, UpgradeOptions{DryRun: true})
 	if err != nil {
 		t.Fatalf("UpgradeInstalledDir dry-run: %v", err)
@@ -179,7 +169,6 @@ func TestDiffAndUpgradeInstalledDir(t *testing.T) {
 		t.Fatal("DryRun modified file on disk")
 	}
 
-	// Real upgrade rewrites file atomically, preserves custom params, leaves unrelated file intact.
 	upgraded, err := UpgradeInstalledDir(context.Background(), installDir, snapV2, UpgradeOptions{DryRun: false})
 	if err != nil {
 		t.Fatalf("UpgradeInstalledDir apply: %v", err)
@@ -202,7 +191,6 @@ func TestDiffAndUpgradeInstalledDir(t *testing.T) {
 		t.Fatal("UpgradeInstalledDir modified unrelated YAML file")
 	}
 
-	// Second diff after upgrade reports zero pending upgrades.
 	diffsAfter, err := DiffInstalledDir(context.Background(), installDir, snapV2)
 	if err != nil {
 		t.Fatalf("DiffInstalledDir post-upgrade: %v", err)

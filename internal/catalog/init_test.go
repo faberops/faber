@@ -16,14 +16,21 @@ func TestInitCatalogRepoScaffoldAndValidate(t *testing.T) {
 	}
 
 	requiredPaths := []string{
-		"inputs",
-		"tools",
-		"outputs",
-		"recipes",
-		filepath.Join("recipes", "sample-health-watch", "pack.yaml"),
-		filepath.Join("recipes", "sample-health-watch", "template.yaml"),
-		filepath.Join("recipes", "sample-health-watch", "README.md"),
-		filepath.Join("recipes", "sample-health-watch", "evals", "healthy-noop.yaml"),
+		"playbooks",
+		"connectors",
+		"signatures",
+		"validators",
+		filepath.Join("playbooks", "sample-health-watch", "pack.yaml"),
+		filepath.Join("playbooks", "sample-health-watch", "playbook.yaml"),
+		filepath.Join("playbooks", "sample-health-watch", "README.md"),
+		filepath.Join("playbooks", "sample-health-watch", "evals", "positive.yaml"),
+		filepath.Join("playbooks", "sample-health-watch", "evals", "negative-noop.yaml"),
+		filepath.Join("playbooks", "sample-health-watch", "evals", "safety-refusal.yaml"),
+		filepath.Join("playbooks", "sample-health-watch", "evals", "degraded-upstream.yaml"),
+		filepath.Join("playbooks", "sample-health-watch", "evals", "regression-bad-diff.yaml"),
+		filepath.Join("connectors", "llm", "pack.yaml"),
+		filepath.Join("signatures", "k8s-oom-crashloop", "signature.yaml"),
+		filepath.Join("validators", "base", "repository.yaml"),
 		"index.json",
 		"README.md",
 		filepath.Join(".github", "workflows", "validate.yaml"),
@@ -42,18 +49,15 @@ func TestInitCatalogRepoScaffoldAndValidate(t *testing.T) {
 		t.Errorf("validate.yaml missing faberctl catalog validate step:\n%s", string(workflowBytes))
 	}
 
-	// Scaffolded repo must pass strict ValidateCatalogDir immediately with 0 issues.
 	res, err := ValidateCatalogDir(target)
 	if err != nil || !res.Valid() {
 		t.Fatalf("scaffolded catalog failed ValidateCatalogDir: %v", err)
 	}
 
-	// Re-running InitCatalogRepo on an already-initialized directory must fail safely.
 	if err := InitCatalogRepo(target, "acme-catalog"); err == nil {
 		t.Fatal("expected InitCatalogRepo to refuse overwriting an existing catalog directory")
 	}
 
-	// Invalid catalog names must be rejected.
 	for _, badName := range []string{"", "UPPER_CASE", "../escape", "has space"} {
 		if err := InitCatalogRepo(t.TempDir(), badName); err == nil {
 			t.Errorf("expected invalid catalog name %q to be rejected", badName)

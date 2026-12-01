@@ -91,10 +91,50 @@ func TestCuratedSignaturePacks(t *testing.T) {
 			},
 			noMatch: "resolved db.internal in 2ms",
 		},
+		{
+			pack: SignaturePackK8sOOMCrashLoop,
+			matches: []string{
+				"Last State: Terminated Reason: OOMKilled Exit Code: 137",
+				"Warning BackOff kubelet Back-off restarting failed container api",
+			},
+			noMatch: "Started container api",
+		},
+		{
+			pack: SignaturePackFluxArgoCDSync,
+			matches: []string{
+				"Kustomization/flux-system/apps Reconciliation failed after 2s",
+				"ComparisonError: failed to load target state",
+			},
+			noMatch: "Sync operation to 4f2a succeeded",
+		},
+		{
+			pack: SignaturePackTLSCertExpiry,
+			matches: []string{
+				"remote error: tls: bad certificate",
+				"Get https://api.example.com: x509: certificate has expired or is not yet valid",
+			},
+			noMatch: "TLS handshake complete with TLS 1.3",
+		},
+		{
+			pack: SignaturePackCiliumHubbleDrops,
+			matches: []string{
+				`{"verdict":"DROPPED","drop_reason_desc":"POLICY_DENIED"}`,
+				"xx drop (Policy denied) flow 0x1f to endpoint 1234",
+			},
+			noMatch: `{"verdict":"FORWARDED","Type":"L3_L4"}`,
+		},
+		{
+			pack: SignaturePackTetragonRuntime,
+			matches: []string{
+				`{"process_exec":{"process":{"binary":"/bin/sh","pod":{"namespace":"shop"}}}}`,
+				`{"process_kprobe":{"function_name":"__x64_sys_setuid"}}`,
+			},
+			noMatch: `{"process_exec":{"process":{"binary":"/app/server"}}}`,
+		},
 	}
 
-	if got := len(KnownSignaturePacks()); got != 5 {
-		t.Fatalf("KnownSignaturePacks count = %d, want 5", got)
+	if got := len(KnownSignaturePacks()); got != 10 {
+		t.Fatalf("KnownSignaturePacks count = %d, want 10", got)
 	}
 
 	for _, tc := range cases {

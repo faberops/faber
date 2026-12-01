@@ -34,5 +34,4 @@ cmd/faber-docgen/
 internal/cli/
 internal/docgen/
 internal/eval/
-internal/ui/dist/
-internal/ui/web/node_modules/
+ui/

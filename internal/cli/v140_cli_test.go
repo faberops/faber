@@ -41,12 +41,32 @@ func TestV140CLIOriginHeaderPauseResumeAndScorecard(t *testing.T) {
 			}
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/scorecard":
 			daysParams = append(daysParams, r.URL.Query().Get("days"))
+			if r.URL.Query().Get("format") == "markdown" {
+				w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+				if _, err := w.Write([]byte("# Faber Shadow Scorecard (7-Day Executive Report)\n")); err != nil {
+					t.Errorf("write scorecard markdown: %v", err)
+				}
+				return
+			}
 			if err := json.NewEncoder(w).Encode(ShadowScorecard{
-				WindowDays:      7,
-				TotalRuns:       12,
-				ShadowRuns:      9,
-				ProposedActions: 6,
-				TotalCostUSD:    0.185,
+				WindowDays:               7,
+				TotalRuns:                12,
+				ShadowRuns:               9,
+				ProposedActions:          6,
+				TotalCostUSD:             0.185,
+				ModelSpendUSD:            0.185,
+				CostPerRunUSD:            0.0154,
+				SaaSBenchmarkPerRunUSD:   4.00,
+				SaaSBenchmarkTotalUSD:    48.00,
+				EstimatedSavingsUSD:      47.815,
+				VerifiedRuns:             4,
+				VerifiedOutcomes:         4,
+				VerifiedPrecision:        1.0,
+				MedianTimeToBriefSeconds: 32.5,
+				HumanAckBaselineSeconds:  900,
+				TimeSavedVsHumanSeconds:  867.5,
+				PreCheckSkippedTriggers:  3,
+				PreCheckSkipRate:         0.25,
 				ByPolicy: []PolicyShadowSummary{
 					{
 						PolicyName:      "cert-watch",
@@ -129,9 +149,20 @@ func TestV140CLIOriginHeaderPauseResumeAndScorecard(t *testing.T) {
 		t.Fatalf("unexpected scorecard json: %+v", decodedCard)
 	}
 
+	var cardMDOut bytes.Buffer
+	if err := Run(context.Background(), []string{"--server", srv.URL, "scorecard", "--days", "7", "-o", "markdown"}, Options{
+		Stdout: &cardMDOut,
+		Stderr: &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("faberctl scorecard -o markdown failed: %v", err)
+	}
+	if !strings.Contains(cardMDOut.String(), "# Faber Shadow Scorecard (7-Day Executive Report)") {
+		t.Fatalf("unexpected scorecard markdown output:\n%s", cardMDOut.String())
+	}
+
 	// Verify every HTTP request carried X-Faber-Origin: cli.
-	if len(origins) != 4 {
-		t.Fatalf("expected 4 HTTP requests, got %d", len(origins))
+	if len(origins) != 5 {
+		t.Fatalf("expected 5 HTTP requests, got %d", len(origins))
 	}
 	for i, origin := range origins {
 		if origin != "cli" {
@@ -141,7 +172,7 @@ func TestV140CLIOriginHeaderPauseResumeAndScorecard(t *testing.T) {
 	if len(pauseReqs) != 2 || !pauseReqs[0].Paused || pauseReqs[1].Paused {
 		t.Fatalf("unexpected pause requests: %+v", pauseReqs)
 	}
-	if len(daysParams) != 2 || daysParams[0] != "7" || daysParams[1] != "14" {
+	if len(daysParams) != 3 || daysParams[0] != "7" || daysParams[1] != "14" || daysParams[2] != "7" {
 		t.Fatalf("unexpected scorecard days query params: %v", daysParams)
 	}
 }

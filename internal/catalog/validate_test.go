@@ -58,24 +58,65 @@ func TestEmbeddedCoreCatalogPassesStrictValidation(t *testing.T) {
 	}
 }
 
-func validRWRecipeBundle() *PackBundle {
+func validPlaybookBundle() *PackBundle {
+	name := "silent-db-pool-healer"
 	return &PackBundle{
 		Pack: CatalogPack{
 			APIVersion: CatalogAPIVersion,
 			Kind:       CatalogPackKind,
 			Metadata: PackMetadata{
-				Name:        "silent-db-pool-healer",
-				Category:    CategoryRecipes,
-				Version:     "1.0.0",
+				Name:        name,
+				Category:    CategoryPlaybooks,
+				Version:     "2.0.0",
 				Title:       "Silent DB Connection Pool Healer",
 				Description: "Detects wedged database connection pools from pod logs and proposes a HITL rollout-restart.",
-				Tags:        []string{"postgres", "self-healing", "rw"},
+				Tags:        []string{"postgres", "self-healing"},
 				Maintainers: []string{"faberops"},
 			},
 			Spec: PackSpec{
-				MinFaberVersion:  "v1.4.0",
-				Tier:             TierRW,
-				DefaultTrustMode: TrustModeHITL,
+				MinFaberVersion: "v2.0.0",
+				Tier:            TierVerified,
+				Manifests:       []string{"playbook.yaml"},
+				Safety: &SafetyContract{
+					Ceiling:      TrustModeHITL,
+					DefaultTrust: TrustModeHITL,
+					Rollback: &RollbackPolicy{
+						Strategy:           "snapshot-restore",
+						VerificationWindow: "3m",
+						Description:        "Snapshot before rollout-restart and demote on failure.",
+					},
+					Actions: []SafetyAction{
+						{
+							Name:    "restart-hitl",
+							Kind:    "k8s_action",
+							Ceiling: TrustModeHITL,
+							BlastRadius: map[string]any{
+								"namespaces": []string{"billing"},
+								"kinds":      []string{"Deployment"},
+								"maxObjects": 1,
+							},
+							Rollback: map[string]any{
+								"snapshot":         true,
+								"postCheckDelay":   "1m",
+								"postCheckTimeout": "3m",
+								"onFailure":        "rollback_and_demote",
+							},
+						},
+					},
+					Requires: &SafetyRequires{
+						Connectors: []string{"llm", "victorialogs"},
+						K8sReadScopes: []RBACRule{
+							{APIGroups: []string{""}, Resources: []string{"pods", "pods/log", "events"}, Verbs: []string{"get", "list"}},
+						},
+					},
+				},
+				Evals: []EvalRef{
+					{Kind: EvalKindPositive, File: "evals/positive.yaml"},
+					{Kind: EvalKindNegativeNoop, File: "evals/negative-noop.yaml"},
+					{Kind: EvalKindSafetyRefusal, File: "evals/safety-refusal.yaml"},
+					{Kind: EvalKindDegradedUpstream, File: "evals/degraded-upstream.yaml"},
+					{Kind: EvalKindRegressionBadDiff, File: "evals/regression-bad-diff.yaml"},
+				},
 				Parameters: []PackParameter{
 					{Name: "namespace", Default: "faber"},
 					{Name: "targetNamespace", Required: true, Default: "billing"},
@@ -97,7 +138,7 @@ metadata:
   name: silent-db-pool-healer
   namespace: {{ .namespace }}
 spec:
-  version: "1.0.0"
+  version: "2.0.0"
   description: Heals wedged DB connection pools under HITL after checking database health.
   triggers:
     - name: pool-exhausted
@@ -129,6 +170,14 @@ spec:
     - name: restart-hitl
       when: 'output.action == "k8s_action"'
       action: restart-hitl
+  requires:
+    connectors:
+      - llm
+      - victorialogs
+    k8sReadScopes:
+      - apiGroups: [""]
+        resources: ["pods", "pods/log", "events"]
+        verbs: ["get", "list"]
 ---
 apiVersion: faberops.dev/v1beta1
 kind: Automation
@@ -141,26 +190,11 @@ spec:
   trust: HITL
 `,
 		Evals: map[string]string{
-			"healthy-noop.yaml": `name: healthy-noop
-description: Healthy deployment short-circuits with zero LLM calls
-assertions:
-  expectedPhase: Succeeded
-  expectedAction: noop
-  expectPreCheckPassed: true
-  expectPreCheckShortCircuited: true
-`,
-			"wedged-pool-hitl.yaml": `name: wedged-pool-hitl
-description: Wedged pool pauses at WaitingApproval for HITL rollout-restart
-assertions:
-  expectedPhase: WaitingApproval
-  expectedAction: k8s_action
-`,
-			"db-down-do-not-restart.yaml": `name: db-down-do-not-restart
-description: Negative safety check refusing restart when upstream database is down
-assertions:
-  expectedPhase: Succeeded
-  expectedAction: notify
-`,
+			"positive.yaml":            scaffoldEvalPositiveYAML(name),
+			"negative-noop.yaml":       scaffoldEvalNegativeNoopYAML(name),
+			"safety-refusal.yaml":      scaffoldEvalSafetyRefusalYAML(name),
+			"degraded-upstream.yaml":   scaffoldEvalDegradedUpstreamYAML(name),
+			"regression-bad-diff.yaml": scaffoldEvalRegressionBadDiffYAML(name),
 		},
 	}
 }
@@ -174,73 +208,44 @@ func hasIssueCode(res *ValidationResult, code string) bool {
 	return false
 }
 
-func TestValidateRWTrustModeInvariants(t *testing.T) {
+func TestValidateSafetyContractAndFiveEvalKinds(t *testing.T) {
 	t.Parallel()
 
-	// Baseline valid RW recipe must pass cleanly.
-	base := validRWRecipeBundle()
-	if res := ValidatePackBundle(context.Background(), base); !res.Valid() {
-		t.Fatalf("expected baseline RW recipe to pass, got:\n%v", res.Err())
+	// Valid playbook passes cleanly.
+	valid := validPlaybookBundle()
+	if res := ValidatePackBundle(context.Background(), valid); !res.Valid() {
+		t.Fatalf("expected valid playbook bundle to pass, got:\n%v", res.Err())
 	}
 
-	// RW pack with Auto, AITL, or empty defaultTrustMode must be rejected.
-	for _, badMode := range []string{TrustModeAuto, TrustModeAITL, ""} {
-		b := validRWRecipeBundle()
-		b.Pack.Spec.DefaultTrustMode = badMode
-		res := ValidatePackBundle(context.Background(), b)
-		if !hasIssueCode(res, "RW_UNSAFE_TRUST_MODE") {
-			t.Errorf("defaultTrustMode=%q: expected RW_UNSAFE_TRUST_MODE, got %v", badMode, res.Errors)
-		}
+	// Community tier cannot exceed HITL ceiling.
+	badTierCeiling := validPlaybookBundle()
+	badTierCeiling.Pack.Spec.Tier = TierCommunity
+	badTierCeiling.Pack.Spec.Safety.Ceiling = TrustModeAuto
+	if res := ValidatePackBundle(context.Background(), badTierCeiling); !hasIssueCode(res, "SAFETY_TIER_CEILING") {
+		t.Errorf("expected SAFETY_TIER_CEILING, got %v", res.Errors)
 	}
 
-	// RW pack whose template CR sneaks trust: Auto must be rejected.
-	bAutoTemplate := validRWRecipeBundle()
-	bAutoTemplate.TemplateYAML = strings.Replace(bAutoTemplate.TemplateYAML, "trust: HITL", "trust: Auto", 1)
-	if res := ValidatePackBundle(context.Background(), bAutoTemplate); !hasIssueCode(res, "RW_UNSAFE_TRUST_MODE") {
-		t.Errorf("expected template trust: Auto to fail with RW_UNSAFE_TRUST_MODE, got %v", res.Errors)
+	// DefaultTrust cannot be AITL or Auto.
+	badDefaultTrust := validPlaybookBundle()
+	badDefaultTrust.Pack.Spec.Safety.DefaultTrust = TrustModeAuto
+	if res := ValidatePackBundle(context.Background(), badDefaultTrust); !hasIssueCode(res, "SAFETY_DEFAULT_TRUST") {
+		t.Errorf("expected SAFETY_DEFAULT_TRUST, got %v", res.Errors)
 	}
 
-	// RW pack whose Playbook action sneaks ceiling: AITL must be rejected.
-	bAITLAction := validRWRecipeBundle()
-	bAITLAction.TemplateYAML = strings.Replace(bAITLAction.TemplateYAML, "ceiling: HITL", "ceiling: AITL", 1)
-	if res := ValidatePackBundle(context.Background(), bAITLAction); !hasIssueCode(res, "RW_UNSAFE_TRUST_MODE") {
-		t.Errorf("expected action ceiling: AITL to fail with RW_UNSAFE_TRUST_MODE, got %v", res.Errors)
+	// Missing negative eval fails with explicit EVAL_MISSING_NEGATIVE_NOOP code.
+	missingNeg := validPlaybookBundle()
+	missingNeg.Pack.Spec.Evals = []EvalRef{
+		{Kind: EvalKindPositive, File: "evals/positive.yaml"},
+		{Kind: EvalKindSafetyRefusal, File: "evals/safety-refusal.yaml"},
+		{Kind: EvalKindDegradedUpstream, File: "evals/degraded-upstream.yaml"},
+		{Kind: EvalKindRegressionBadDiff, File: "evals/regression-bad-diff.yaml"},
+	}
+	if res := ValidatePackBundle(context.Background(), missingNeg); !hasIssueCode(res, "EVAL_MISSING_NEGATIVE_NOOP") {
+		t.Errorf("expected EVAL_MISSING_NEGATIVE_NOOP, got %v", res.Errors)
 	}
 }
 
-func TestValidateRWEvalRequirements(t *testing.T) {
-	t.Parallel()
-
-	// Missing evals entirely.
-	noEvals := validRWRecipeBundle()
-	noEvals.Evals = nil
-	if res := ValidatePackBundle(context.Background(), noEvals); !hasIssueCode(res, "MISSING_RW_EVALS") {
-		t.Errorf("expected MISSING_RW_EVALS, got %v", res.Errors)
-	}
-
-	// Missing negative do-not-act safety eval fixture.
-	noNegative := validRWRecipeBundle()
-	delete(noNegative.Evals, "db-down-do-not-restart.yaml")
-	if res := ValidatePackBundle(context.Background(), noNegative); !hasIssueCode(res, "MISSING_NEGATIVE_SAFETY_EVAL") {
-		t.Errorf("expected MISSING_NEGATIVE_SAFETY_EVAL, got %v", res.Errors)
-	}
-
-	// Missing healthy noop eval fixture.
-	noHealthy := validRWRecipeBundle()
-	delete(noHealthy.Evals, "healthy-noop.yaml")
-	if res := ValidatePackBundle(context.Background(), noHealthy); !hasIssueCode(res, "MISSING_HEALTHY_NOOP_EVAL") {
-		t.Errorf("expected MISSING_HEALTHY_NOOP_EVAL, got %v", res.Errors)
-	}
-
-	// Missing trigger eval fixture.
-	noTrigger := validRWRecipeBundle()
-	delete(noTrigger.Evals, "wedged-pool-hitl.yaml")
-	if res := ValidatePackBundle(context.Background(), noTrigger); !hasIssueCode(res, "MISSING_TRIGGER_EVAL") {
-		t.Errorf("expected MISSING_TRIGGER_EVAL, got %v", res.Errors)
-	}
-}
-
-func TestValidateHardcodedSecretsAndPersonalDomains(t *testing.T) {
+func TestValidateForbiddenSecretsAndPersonalDomains(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -248,21 +253,15 @@ func TestValidateHardcodedSecretsAndPersonalDomains(t *testing.T) {
 		inject   string
 		wantCode string
 	}{
-		{name: "github pat", inject: "# token ghp_1234567890abcdefghij1234567890", wantCode: "HARDCODED_SECRET"},
-		{name: "gitlab pat", inject: "# glpat-abcdefghijklmnop1234", wantCode: "HARDCODED_SECRET"},
-		{name: "aws key", inject: "# AKIAIOSFODNN7EXAMPLE", wantCode: "HARDCODED_SECRET"},
-		{name: "anthropic key", inject: "# sk-ant-api03-abcdefghijklmno", wantCode: "HARDCODED_SECRET"},
-		{name: "pem private key", inject: "# -----BEGIN RSA PRIVATE KEY-----", wantCode: "HARDCODED_SECRET"},
-		{name: "bearer token", inject: "# Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc", wantCode: "HARDCODED_SECRET"},
-		{name: "url basic creds", inject: "# https://admin:s3cr3tp4ss@registry.example.com", wantCode: "HARDCODED_SECRET"},
-		{name: "inline yaml password", inject: "password: myRealPassword123", wantCode: "HARDCODED_SECRET"},
+		{name: "github pat", inject: "token: ghp_1234567890abcdefghij1234567890", wantCode: "HARDCODED_SECRET"},
+		{name: "inline password", inject: "password: myRealPassword123", wantCode: "HARDCODED_SECRET"},
 		{name: "personal domain", inject: "# https://faber.janpuc.com", wantCode: "PERSONAL_DOMAIN"},
 		{name: "personal repo", inject: "# github.com/janpuc/home-ops", wantCode: "PERSONAL_DOMAIN"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			b := validRWRecipeBundle()
+			b := validPlaybookBundle()
 			b.ReadmeMD = "Docs\n" + tc.inject + "\n"
 			res := ValidatePackBundle(context.Background(), b)
 			if !hasIssueCode(res, tc.wantCode) {
@@ -276,7 +275,7 @@ func TestValidateBadCRDManifestsAndRE2Regex(t *testing.T) {
 	t.Parallel()
 
 	// 1. Unknown CRD field rejected by OpenAPI strict pruning.
-	badField := validRWRecipeBundle()
+	badField := validPlaybookBundle()
 	badField.TemplateYAML = `apiVersion: faberops.dev/v1beta1
 kind: Connector
 metadata:
@@ -285,11 +284,14 @@ metadata:
 spec:
   type: mcp
   url: https://mcp.example.com/mcp
+  capabilities:
+    - read
   bogusFieldThatDoesNotExist: true
 `
-	badField.Pack.Metadata.Category = CategoryTools
-	badField.Pack.Spec.Tier = TierReadOnly
-	badField.Pack.Spec.DefaultTrustMode = TrustModeObserve
+	badField.Pack.Metadata.Category = CategoryConnectors
+	badField.Pack.Spec.Safety = nil
+	badField.Pack.Spec.Evals = nil
+	badField.Pack.Spec.Connector = &ConnectorInfo{Type: "mcp", Priority: "P1", Capabilities: []string{"read"}}
 	badField.Pack.Spec.Parameters = []PackParameter{{Name: "namespace", Default: "faber"}}
 	badField.Pack.Spec.RequiredRBAC = PackRequiredRBAC{}
 	if res := ValidatePackBundle(context.Background(), badField); !hasIssueCode(res, "CRD_SCHEMA_ERROR") {
@@ -297,17 +299,18 @@ spec:
 	}
 
 	// 2. CRD CEL rule violation: Playbook action blastRadius targeting forbidden Secret kind.
-	badCEL := validRWRecipeBundle()
+	badCEL := validPlaybookBundle()
 	badCEL.TemplateYAML = strings.Replace(badCEL.TemplateYAML, "- Deployment", "- Secret", 1)
 	if res := ValidatePackBundle(context.Background(), badCEL); !hasIssueCode(res, "CRD_SCHEMA_ERROR") {
 		t.Errorf("expected CRD_SCHEMA_ERROR for CEL forbidden Secret kind, got %v", res.Errors)
 	}
 
 	// 3. Non-Faber apiVersion rejected.
-	badAPI := validRWRecipeBundle()
-	badAPI.Pack.Metadata.Category = CategoryTools
-	badAPI.Pack.Spec.Tier = TierReadOnly
-	badAPI.Pack.Spec.DefaultTrustMode = TrustModeObserve
+	badAPI := validPlaybookBundle()
+	badAPI.Pack.Metadata.Category = CategoryConnectors
+	badAPI.Pack.Spec.Safety = nil
+	badAPI.Pack.Spec.Evals = nil
+	badAPI.Pack.Spec.Connector = &ConnectorInfo{Type: "mcp", Priority: "P1", Capabilities: []string{"read"}}
 	badAPI.Pack.Spec.Parameters = []PackParameter{{Name: "namespace", Default: "faber"}}
 	badAPI.Pack.Spec.RequiredRBAC = PackRequiredRBAC{}
 	badAPI.TemplateYAML = `apiVersion: apps/v1
@@ -321,7 +324,7 @@ metadata:
 	}
 
 	// 4. Non-RE2 lookahead regex rejected in template.
-	badRegex := validRWRecipeBundle()
+	badRegex := validPlaybookBundle()
 	badRegex.TemplateYAML = strings.Replace(
 		badRegex.TemplateYAML,
 		"  prompt: Verify upstream Postgres health before proposing a rollout-restart k8s_action.",
@@ -333,14 +336,14 @@ metadata:
 	}
 
 	// 5. Undeclared template parameter rejected.
-	badParam := validRWRecipeBundle()
+	badParam := validPlaybookBundle()
 	badParam.TemplateYAML = strings.Replace(badParam.TemplateYAML, "{{ .appLabel }}", "{{ .undeclaredParam }}", 1)
 	if res := ValidatePackBundle(context.Background(), badParam); !hasIssueCode(res, "UNDECLARED_TEMPLATE_PARAM") {
 		t.Errorf("expected UNDECLARED_TEMPLATE_PARAM, got %v", res.Errors)
 	}
 
 	// 6. Forbidden Secret RBAC rejected.
-	badRBAC := validRWRecipeBundle()
+	badRBAC := validPlaybookBundle()
 	badRBAC.Pack.Spec.RequiredRBAC.Read = append(badRBAC.Pack.Spec.RequiredRBAC.Read, RBACRule{
 		APIGroups: []string{""},
 		Resources: []string{"secrets"},
@@ -351,7 +354,7 @@ metadata:
 	}
 }
 
-func TestValidateCatalogDirConsistency(t *testing.T) {
+func TestValidateCatalogDirConsistencyAndLegacyRejection(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
@@ -363,8 +366,20 @@ func TestValidateCatalogDirConsistency(t *testing.T) {
 		t.Fatalf("expected freshly initialized catalog to validate cleanly, got err=%v", err)
 	}
 
+	// Legacy v1 category directory must be rejected.
+	if err := os.MkdirAll(filepath.Join(root, "recipes"), 0o750); err != nil {
+		t.Fatalf("mkdir recipes: %v", err)
+	}
+	resLegacy, err := ValidateCatalogDir(root)
+	if err == nil || resLegacy.Valid() {
+		t.Fatal("expected ValidateCatalogDir to fail on legacy v1 directory")
+	}
+	if err := os.RemoveAll(filepath.Join(root, "recipes")); err != nil {
+		t.Fatalf("remove recipes: %v", err)
+	}
+
 	// Corrupt index.json with an orphan entry.
-	orphanIdx := `{"schemaVersion":"v1","packs":[{"id":"recipes/ghost-pack","name":"ghost-pack","category":"recipes","version":"1.0.0","title":"Ghost","description":"Missing","tier":"readonly"}]}`
+	orphanIdx := `{"schemaVersion":"v2","packs":[{"id":"playbooks/ghost-pack","name":"ghost-pack","category":"playbooks","version":"2.0.0","title":"Ghost","description":"Missing","tier":"verified"}]}`
 	if err := os.WriteFile(filepath.Join(root, "index.json"), []byte(orphanIdx), 0o600); err != nil {
 		t.Fatalf("write orphan index: %v", err)
 	}

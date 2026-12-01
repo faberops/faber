@@ -78,7 +78,9 @@ export const api = {
   trustPolicies: () => getJSON<List<TrustPolicy>>('/api/v1/trustpolicies'),
   clusters: () => getJSON<TargetCluster[]>('/api/v1/clusters'),
   catalog: () => getJSON<List<CatalogEntry>>('/api/v1/catalog'),
-  scorecard: () => getJSON<Scorecard>('/api/v1/scorecard?days=30'),
+  scorecard: (days = 7) => getJSON<Scorecard>(`/api/v1/scorecard?days=${days}`),
+  scorecardMarkdown: async (days = 7) =>
+    (await request(`/api/v1/scorecard?days=${days}&format=markdown`, { headers: { Accept: 'text/markdown' } })).text(),
   fleetClusters: () => getJSON<FleetCluster[]>('/api/v1/fleet/clusters'),
 };
 

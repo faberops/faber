@@ -252,13 +252,13 @@ var cliCommandTree = []cliGroupSpec{
 	},
 	{
 		Name:        "scorecard",
-		Description: "Display the rolling Shadow Mode scorecard of runs, proposed actions, and LLM cost.",
+		Description: "Display or export the rolling Shadow Mode scorecard of verified precision, time to brief, pre-check skip rate, model spend, and estimated savings.",
 		HasSubcmds:  false,
 		Leaves: []cliLeafSpec{
 			{
 				Path:        []string{"scorecard"},
 				Synopsis:    "faberctl scorecard [flags]",
-				Description: "Render a summary table or JSON report of Shadow Mode runs, proposed actions, and total spend.",
+				Description: "Render a text summary, JSON payload, or executive Markdown report (`-o markdown`) of Shadow Mode runs, verified outcomes, pre-check skip rate, and spend.",
 			},
 		},
 	},
@@ -303,40 +303,40 @@ var cliCommandTree = []cliGroupSpec{
 	},
 	{
 		Name:        "pack",
-		Description: "List, inspect, and render compiled-in catalog recipes locally without contacting a cluster.",
+		Description: "List, inspect, and render compiled-in Catalog v2 playbooks locally without contacting a cluster.",
 		HasSubcmds:  true,
 		Leaves: []cliLeafSpec{
 			{
 				Path:        []string{"pack", "list"},
 				Synopsis:    "faberctl pack list [flags]",
-				Description: "List all built-in catalog recipes, tiers, categories, and extra RBAC requirements.",
+				Description: "List all built-in Catalog v2 playbooks, tiers, categories, and extra RBAC requirements.",
 			},
 			{
 				Path:        []string{"pack", "inspect"},
 				Synopsis:    "faberctl pack inspect <name> [flags]",
-				Description: "Show recipe details, parameters, required Helm RBAC snippet, and rendered Playbook + Automation YAML.",
+				Description: "Show playbook details, parameters, safety contract, required Helm RBAC snippet, and rendered Playbook + Automation YAML.",
 			},
 			{
 				Path:        []string{"pack", "render"},
 				Synopsis:    "faberctl pack render <name> [flags]",
-				Description: "Render Playbook and Automation YAML for a built-in catalog recipe.",
+				Description: "Render Playbook and Automation YAML for a built-in Catalog v2 playbook.",
 			},
 		},
 	},
 	{
 		Name:        "catalog",
-		Description: "Search, inspect, install, diff, upgrade, validate, test, build, and publish FaberOps catalog packs.",
+		Description: "Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog v2 packs (`playbooks`, `connectors`, `signatures`, `validators`).",
 		HasSubcmds:  true,
 		Leaves: []cliLeafSpec{
 			{
 				Path:        []string{"catalog", "search"},
 				Synopsis:    "faberctl catalog search [query] [flags]",
-				Description: "Search merged embedded, local, and OCI catalog packs by query, category, tag, tier, or source.",
+				Description: "Search merged embedded, local, and OCI Catalog v2 packs by query, category, tag, tier, or source.",
 			},
 			{
 				Path:        []string{"catalog", "inspect"},
 				Synopsis:    "faberctl catalog inspect <category>/<name> [flags]",
-				Description: "Show full catalog pack metadata, parameters, required RBAC, required secrets, and template preview.",
+				Description: "Show full Catalog v2 pack metadata, safety contract, parameters, required RBAC, required secrets, and template preview.",
 			},
 			{
 				Path:        []string{"catalog", "install"},
@@ -356,22 +356,22 @@ var cliCommandTree = []cliGroupSpec{
 			{
 				Path:        []string{"catalog", "init"},
 				Synopsis:    "faberctl catalog init <dir> [flags]",
-				Description: "Scaffold a new private or community catalog repository with a sample pack, eval fixture, and validation workflow.",
+				Description: "Scaffold a new Catalog v2 repository with sample playbooks, 5 eval fixtures, and validation workflow.",
 			},
 			{
 				Path:        []string{"catalog", "validate"},
 				Synopsis:    "faberctl catalog validate <path> [flags]",
-				Description: "Validate a catalog pack or catalog repository against embedded CRD schemas, RBAC rules, trust-mode policies, and secret hygiene.",
+				Description: "Validate a Catalog v2 pack or catalog repository against embedded `faberops.dev/v1beta1` CRD schemas, safety contracts, RBAC rules, and secret hygiene.",
 			},
 			{
 				Path:        []string{"catalog", "test"},
 				Synopsis:    "faberctl catalog test <path> [flags]",
-				Description: "Validate a catalog pack or repository and execute all offline eval fixtures under `evals/`.",
+				Description: "Validate a Catalog v2 pack or repository and execute all offline eval fixtures under `evals/`.",
 			},
 			{
 				Path:        []string{"catalog", "build"},
 				Synopsis:    "faberctl catalog build <dir> [flags]",
-				Description: "Build a deterministic `index.json` manifest from all packs in a catalog repository.",
+				Description: "Build a deterministic Catalog v2 `index.json` manifest (in place or to `--out-dir`) from all packs in a catalog repository.",
 			},
 			{
 				Path:        []string{"catalog", "publish"},

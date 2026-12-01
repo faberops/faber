@@ -29,7 +29,7 @@ func embeddedRecipeBundles() []*catalog.PackBundle {
 	snap := catalog.EmbeddedCoreCatalog()
 	var out []*catalog.PackBundle
 	for _, b := range snap.Bundles {
-		if b.Pack.Metadata.Category == catalog.CategoryRecipes {
+		if b.Pack.Metadata.Category == catalog.CategoryPlaybooks {
 			out = append(out, b.Clone())
 		}
 	}
@@ -38,8 +38,8 @@ func embeddedRecipeBundles() []*catalog.PackBundle {
 
 func findEmbeddedRecipe(name string) (*catalog.PackBundle, bool) {
 	snap := catalog.EmbeddedCoreCatalog()
-	norm := strings.TrimPrefix(strings.TrimSpace(name), "recipes/")
-	return snap.Get("recipes/" + norm)
+	norm := strings.TrimPrefix(strings.TrimSpace(name), "playbooks/")
+	return snap.Get("playbooks/" + norm)
 }
 
 func runPack(_ context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -84,14 +84,14 @@ func runPackList(args []string, gcfg *globalConfig, opts Options) error {
 	bundles := embeddedRecipeBundles()
 	items := make([]starterPackSummary, 0, len(bundles))
 	for _, b := range bundles {
-		delta := catalog.BuildRBACDelta(b.Pack.Spec.RequiredRBAC)
+		delta := catalog.BuildRBACDelta(b.Pack.EffectiveRequiredRBAC())
 		items = append(items, starterPackSummary{
 			Name:           b.Pack.Metadata.Name,
 			ID:             b.Pack.ID(),
 			Title:          b.Pack.Metadata.Title,
 			Description:    b.Pack.Metadata.Description,
 			Tier:           b.Pack.Spec.Tier,
-			DefaultTrust:   b.Pack.Spec.DefaultTrustMode,
+			DefaultTrust:   b.Pack.DefaultTrustMode(),
 			Tags:           b.Pack.Metadata.Tags,
 			RBACRules:      delta.Read,
 			HelmRBACValues: delta.HelmRBACValues,
@@ -164,7 +164,7 @@ func runPackInspect(args []string, gcfg *globalConfig, opts Options) error {
 			Title:          bundle.Pack.Metadata.Title,
 			Description:    bundle.Pack.Metadata.Description,
 			Tier:           bundle.Pack.Spec.Tier,
-			DefaultTrust:   bundle.Pack.Spec.DefaultTrustMode,
+			DefaultTrust:   bundle.Pack.DefaultTrustMode(),
 			Tags:           bundle.Pack.Metadata.Tags,
 			RBACRules:      rendered.RBACDelta.Read,
 			HelmRBACValues: rendered.RBACDelta.HelmRBACValues,
@@ -175,7 +175,7 @@ func runPackInspect(args []string, gcfg *globalConfig, opts Options) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Pack:         %s (%s)\n", bundle.Pack.Metadata.Name, bundle.Pack.Metadata.Title)
 	fmt.Fprintf(&b, "Tier:         %s\n", bundle.Pack.Spec.Tier)
-	fmt.Fprintf(&b, "Trust:        %s\n", bundle.Pack.Spec.DefaultTrustMode)
+	fmt.Fprintf(&b, "Trust:        %s\n", bundle.Pack.DefaultTrustMode())
 	fmt.Fprintf(&b, "Description:  %s\n", bundle.Pack.Metadata.Description)
 	if rendered.RBACDelta.HelmRBACValues != "" {
 		b.WriteString("\nRequired Helm RBAC (values.yaml):\n")

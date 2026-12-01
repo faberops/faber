@@ -158,21 +158,23 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 	snap := catalog.EmbeddedCoreCatalog()
 	var mergedRBAC catalog.PackRequiredRBAC
 	for _, recipeName := range recommended {
-		bundle, ok := snap.Get("recipes/" + recipeName)
+		bundle, ok := snap.Get("playbooks/" + recipeName)
 		if !ok {
 			continue
 		}
-		mergedRBAC.Read = append(mergedRBAC.Read, bundle.Pack.Spec.RequiredRBAC.Read...)
-		mergedRBAC.Write = append(mergedRBAC.Write, bundle.Pack.Spec.RequiredRBAC.Write...)
+		effRBAC := bundle.Pack.EffectiveRequiredRBAC()
+		mergedRBAC.Read = append(mergedRBAC.Read, effRBAC.Read...)
+		mergedRBAC.Write = append(mergedRBAC.Write, effRBAC.Write...)
 
+		isReadOnly := bundle.Pack.DefaultTrustMode() == catalog.TrustModeObserve
 		params := map[string]string{
 			"name":      recipeName,
 			"namespace": ns,
 		}
-		if hasRepo && bundle.Pack.Spec.Tier != catalog.TierReadOnly {
+		if hasRepo && !isReadOnly {
 			params["repositoryRef"] = repoResourceName
 		}
-		if bundle.Pack.Spec.Tier == catalog.TierReadOnly {
+		if isReadOnly {
 			params["modelConnector"] = "default-llm"
 		}
 
@@ -181,7 +183,7 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 			return err
 		}
 		yamlDoc := rendered.YAML
-		if bundle.Pack.Spec.Tier != catalog.TierReadOnly {
+		if !isReadOnly {
 			yamlDoc = injectAutomationSuspended(yamlDoc)
 		}
 		if err := writeManifest(recipeName+".yaml", yamlDoc); err != nil {

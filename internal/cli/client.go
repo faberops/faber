@@ -706,6 +706,27 @@ func (c *Client) GetScorecard(ctx context.Context, days int, namespace string) (
 	return &out, json.RawMessage(raw), nil
 }
 
+// GetScorecardMarkdown calls GET /api/v1/scorecard?format=markdown to fetch the
+// exportable executive Markdown report.
+func (c *Client) GetScorecardMarkdown(ctx context.Context, days int, namespace string) (string, error) {
+	q := url.Values{}
+	if days > 0 {
+		q.Set("days", strconv.Itoa(days))
+	}
+	if ns := strings.TrimSpace(namespace); ns != "" {
+		q.Set("namespace", ns)
+	}
+	q.Set("format", "markdown")
+	raw, status, err := c.doRaw(ctx, http.MethodGet, "/api/v1/scorecard", q, nil)
+	if err != nil {
+		return "", err
+	}
+	if status < 200 || status >= 300 {
+		return "", c.parseError(status, raw)
+	}
+	return string(raw), nil
+}
+
 // GetLearning calls GET /api/v1/learning with optional repository, namespace and unconsumed filters.
 func (c *Client) GetLearning(ctx context.Context, opts LearningListOptions) (*LearningResponse, json.RawMessage, error) {
 	q := url.Values{}

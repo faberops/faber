@@ -543,6 +543,33 @@ func formatScorecard(w io.Writer, card *ShadowScorecard) error {
 		card.ProposedActions,
 		card.TotalCostUSD,
 	))
+
+	precisionStr := "n/a (0 verified)"
+	if card.VerifiedRuns > 0 {
+		precisionStr = fmt.Sprintf("%.1f%% (%d/%d)", card.VerifiedPrecision*100.0, card.VerifiedOutcomes, card.VerifiedRuns)
+	}
+	ttbStr := "n/a"
+	if card.MedianTimeToBriefSeconds > 0 {
+		baseline := card.HumanAckBaselineSeconds
+		if baseline <= 0 {
+			baseline = 900.0
+		}
+		ttbStr = fmt.Sprintf("%.1fs (vs %.0fs human ack)", card.MedianTimeToBriefSeconds, baseline)
+	}
+	skipStr := fmt.Sprintf("%.1f%% (%d/%d at $0)", card.PreCheckSkipRate*100.0, card.PreCheckSkippedTriggers, card.TotalRuns)
+	spend := card.ModelSpendUSD
+	if spend == 0 && card.TotalCostUSD > 0 {
+		spend = card.TotalCostUSD
+	}
+	benchmark := card.SaaSBenchmarkPerRunUSD
+	if benchmark <= 0 {
+		benchmark = 4.00
+	}
+	err = errors.Join(err, fprintf(w, "Verified Precision: %s  Median Time to Brief: %s\n", precisionStr, ttbStr))
+	err = errors.Join(err, fprintf(w, "Pre-Check Skip Rate: %s  Model Spend: $%.4f ($%.4f/run)  Savings vs $%.2f/run SaaS: $%.2f\n",
+		skipStr, spend, card.CostPerRunUSD, benchmark, card.EstimatedSavingsUSD,
+	))
+
 	if len(card.ByPolicy) == 0 {
 		return errors.Join(err, fprintf(w, "\nNo shadow mode runs recorded in the last %d days.\n", card.WindowDays))
 	}

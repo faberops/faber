@@ -206,12 +206,12 @@ func TestOCIPushAndPullCatalogRoundTrip(t *testing.T) {
 		AllowPlainHTTP: true,
 	})
 
-	ref := fmt.Sprintf("oci://%s/faberops/acme-catalog:0.1.0", reg.host(t))
+	ref := fmt.Sprintf("oci://%s/faberops/acme-catalog:2.0.0", reg.host(t))
 	pushRes, err := client.PushCatalogBundle(context.Background(), catDir, ref, auth)
 	if err != nil {
 		t.Fatalf("PushCatalogBundle: %v", err)
 	}
-	if !strings.HasPrefix(pushRes.Digest, "sha256:") || pushRes.PackCount != 1 {
+	if !strings.HasPrefix(pushRes.Digest, "sha256:") || pushRes.PackCount != 4 {
 		t.Fatalf("unexpected PushResult: %+v", pushRes)
 	}
 
@@ -223,17 +223,17 @@ func TestOCIPushAndPullCatalogRoundTrip(t *testing.T) {
 	if manifestDigest != pushRes.Digest {
 		t.Fatalf("manifestDigest = %q, want %q", manifestDigest, pushRes.Digest)
 	}
-	if len(idx.Packs) != 1 || idx.Packs[0].ID != "recipes/sample-health-watch" {
-		t.Fatalf("unexpected pulled index: %+v", idx.Packs)
+	if len(idx.Packs) != 4 {
+		t.Fatalf("unexpected pulled index count=%d: %+v", len(idx.Packs), idx.Packs)
 	}
 
 	// Pull specific pack from full bundle using fragment selector.
-	pack, err := client.PullPack(context.Background(), ref+"#recipes/sample-health-watch")
+	pack, err := client.PullPack(context.Background(), ref+"#playbooks/sample-health-watch")
 	if err != nil {
 		t.Fatalf("PullPack with fragment: %v", err)
 	}
-	if pack.Pack.ID() != "recipes/sample-health-watch" {
-		t.Fatalf("pulled pack ID = %q, want recipes/sample-health-watch", pack.Pack.ID())
+	if pack.Pack.ID() != "playbooks/sample-health-watch" {
+		t.Fatalf("pulled pack ID = %q, want playbooks/sample-health-watch", pack.Pack.ID())
 	}
 
 	// Pull full catalog bundle pinned by exact digest.
@@ -241,7 +241,7 @@ func TestOCIPushAndPullCatalogRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PullCatalogBundle by digest: %v", err)
 	}
-	if digest2 != pushRes.Digest || len(snap.Bundles) != 1 {
+	if digest2 != pushRes.Digest || len(snap.Bundles) != 4 {
 		t.Fatalf("unexpected bundle snapshot: digest=%q bundles=%d", digest2, len(snap.Bundles))
 	}
 }
@@ -254,13 +254,13 @@ func TestOCIPushAndPullSinglePackRoundTrip(t *testing.T) {
 	if err := InitCatalogRepo(catDir, "single-pack-cat"); err != nil {
 		t.Fatalf("InitCatalogRepo: %v", err)
 	}
-	packDir := filepath.Join(catDir, "recipes", "sample-health-watch")
+	packDir := filepath.Join(catDir, "playbooks", "sample-health-watch")
 
 	client := NewOCIClient(OCIOptions{
 		AllowLoopback:  true,
 		AllowPlainHTTP: true,
 	})
-	ref := fmt.Sprintf("oci://%s/faberops/catalog/recipes/sample-health-watch:0.1.0", reg.host(t))
+	ref := fmt.Sprintf("oci://%s/faberops/catalog/playbooks/sample-health-watch:2.0.0", reg.host(t))
 	pushRes, err := client.PushCatalogBundle(context.Background(), packDir, ref, RegistryAuth{})
 	if err != nil {
 		t.Fatalf("PushCatalogBundle single pack: %v", err)
@@ -273,7 +273,7 @@ func TestOCIPushAndPullSinglePackRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PullPack single pack: %v", err)
 	}
-	if pulled.Pack.ID() != "recipes/sample-health-watch" || pulled.Digest != pushRes.Digest {
+	if pulled.Pack.ID() != "playbooks/sample-health-watch" || pulled.Digest != pushRes.Digest {
 		t.Fatalf("unexpected single pulled pack: id=%q digest=%q want=%q", pulled.Pack.ID(), pulled.Digest, pushRes.Digest)
 	}
 }

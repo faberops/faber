@@ -110,9 +110,9 @@ func runCatalogSearch(ctx context.Context, args []string, gcfg *globalConfig, op
 		tierStr     string
 		sources     cliStringListFlag
 	)
-	fs.StringVar(&categoryStr, "category", "", "Filter by catalog category (recipes, inputs, tools, outputs)")
+	fs.StringVar(&categoryStr, "category", "", "Filter by catalog category (playbooks, connectors, signatures, validators)")
 	fs.StringVar(&tag, "tag", "", "Filter by pack tag")
-	fs.StringVar(&tierStr, "tier", "", "Filter by operational tier (readonly, gitops-pr, rw)")
+	fs.StringVar(&tierStr, "tier", "", "Filter by maturity tier (verified, community, experimental)")
 	fs.Var(&sources, "source", "Repeatable external catalog source (oci://, dir://, local path, or source name)")
 
 	if err := fs.Parse(flagArgs); err != nil {
@@ -132,7 +132,7 @@ func runCatalogSearch(ctx context.Context, args []string, gcfg *globalConfig, op
 	if strings.TrimSpace(categoryStr) != "" {
 		cat = catalog.Category(strings.ToLower(strings.TrimSpace(categoryStr)))
 		if !catalog.IsValidCategory(cat) {
-			return fmt.Errorf("invalid --category %q (expected recipes, inputs, tools, or outputs)", categoryStr)
+			return fmt.Errorf("invalid --category %q (expected playbooks, connectors, signatures, or validators)", categoryStr)
 		}
 	}
 
@@ -140,7 +140,7 @@ func runCatalogSearch(ctx context.Context, args []string, gcfg *globalConfig, op
 	if strings.TrimSpace(tierStr) != "" {
 		tier = catalog.Tier(strings.ToLower(strings.TrimSpace(tierStr)))
 		if !catalog.IsValidTier(tier) {
-			return fmt.Errorf("invalid --tier %q (expected readonly, gitops-pr, or rw)", tierStr)
+			return fmt.Errorf("invalid --tier %q (expected verified, community, or experimental)", tierStr)
 		}
 	}
 
@@ -260,10 +260,16 @@ func runCatalogInspect(ctx context.Context, args []string, gcfg *globalConfig, o
 			"maintainers":      bundle.Pack.Metadata.Maintainers,
 			"minFaberVersion":  bundle.Pack.Spec.MinFaberVersion,
 			"tier":             bundle.Pack.Spec.Tier,
-			"defaultTrustMode": bundle.Pack.Spec.DefaultTrustMode,
+			"defaultTrustMode": bundle.Pack.DefaultTrustMode(),
 			"dependsOn":        bundle.Pack.Spec.DependsOn,
+			"safety":           bundle.Pack.Spec.Safety,
+			"evals":            bundle.Pack.Spec.Evals,
+			"fixturesDigest":   bundle.FixturesDigest,
+			"connector":        bundle.Pack.Spec.Connector,
+			"signature":        bundle.Pack.Spec.Signature,
+			"validator":        bundle.Pack.Spec.Validator,
 			"parameters":       params,
-			"requiredRBAC":     bundle.Pack.Spec.RequiredRBAC,
+			"requiredRBAC":     bundle.Pack.EffectiveRequiredRBAC(),
 			"requiredSecrets":  secrets,
 			"rbacDelta":        rbacDelta,
 			"templateYaml":     bundle.TemplateYAML,
@@ -279,8 +285,26 @@ func runCatalogInspect(ctx context.Context, args []string, gcfg *globalConfig, o
 	fmt.Fprintf(&b, "Version:       %s\n", bundle.Pack.Metadata.Version)
 	fmt.Fprintf(&b, "Category:      %s\n", bundle.Pack.Metadata.Category)
 	fmt.Fprintf(&b, "Tier:          %s\n", bundle.Pack.Spec.Tier)
-	if bundle.Pack.Spec.DefaultTrustMode != "" {
-		fmt.Fprintf(&b, "Trust Mode:    %s\n", bundle.Pack.Spec.DefaultTrustMode)
+	if trustMode := bundle.Pack.DefaultTrustMode(); trustMode != "" {
+		fmt.Fprintf(&b, "Trust Mode:    %s\n", trustMode)
+	}
+	if s := bundle.Pack.Spec.Safety; s != nil {
+		fmt.Fprintf(&b, "Ceiling:       %s\n", s.Ceiling)
+		if s.Rollback != nil && s.Rollback.Strategy != "" {
+			fmt.Fprintf(&b, "Rollback:      %s\n", s.Rollback.Strategy)
+		}
+	}
+	if bundle.FixturesDigest != "" {
+		fmt.Fprintf(&b, "Fixtures:      %s\n", bundle.FixturesDigest)
+	}
+	if c := bundle.Pack.Spec.Connector; c != nil {
+		fmt.Fprintf(&b, "Connector:     %s (%s, capabilities=%s)\n", c.Type, c.Priority, strings.Join(c.Capabilities, ","))
+	}
+	if sig := bundle.Pack.Spec.Signature; sig != nil {
+		fmt.Fprintf(&b, "Sources:       %s\n", strings.Join(sig.Sources, ", "))
+	}
+	if v := bundle.Pack.Spec.Validator; v != nil {
+		fmt.Fprintf(&b, "Validator:     %s (%s)\n", v.Variant, v.Image)
 	}
 	if bundle.Source != "" {
 		fmt.Fprintf(&b, "Source:        %s\n", bundle.Source)
@@ -708,7 +732,14 @@ func runCatalogValidate(args []string, gcfg *globalConfig, opts Options) error {
 		return repoRes.Err()
 	}
 	if repoRes.Valid() {
-		_, err = fmt.Fprintf(opts.Stdout, "Catalog repository at %s is valid (%d pack(s) validated)\n", cleanPath, len(repoRes.Packs))
+		_, err = fmt.Fprintf(opts.Stdout, "Catalog repository at %s is valid (%d pack(s) validated: %d playbooks, %d connectors, %d signatures, %d validators)\n",
+			cleanPath,
+			len(repoRes.Packs),
+			repoRes.Categories[string(catalog.CategoryPlaybooks)],
+			repoRes.Categories[string(catalog.CategoryConnectors)],
+			repoRes.Categories[string(catalog.CategorySignatures)],
+			repoRes.Categories[string(catalog.CategoryValidators)],
+		)
 		return err
 	}
 	return repoRes.Err()
@@ -824,10 +855,12 @@ func runCatalogBuild(args []string, gcfg *globalConfig, opts Options) error {
 
 	var (
 		outIndex string
+		outDir   string
 		name     string
 		version  string
 	)
 	fs.StringVar(&outIndex, "out-index", "", "Optional output file path for generated index.json (defaults to <dir>/index.json)")
+	fs.StringVar(&outDir, "out-dir", "", "Optional output directory to write index.json into without modifying <dir>")
 	fs.StringVar(&name, "name", "", "Optional catalog name recorded in index.json (defaults to directory basename)")
 	fs.StringVar(&version, "version", "", "Optional catalog version recorded in index.json")
 
@@ -849,11 +882,16 @@ func runCatalogBuild(args []string, gcfg *globalConfig, opts Options) error {
 		catalogName = filepath.Base(cleanDir)
 	}
 
+	targetIndex := strings.TrimSpace(outIndex)
+	if targetIndex == "" && strings.TrimSpace(outDir) != "" {
+		targetIndex = filepath.Join(filepath.Clean(strings.TrimSpace(outDir)), "index.json")
+	}
+
 	var (
 		idx     *catalog.Index
 		outPath string
 	)
-	if strings.TrimSpace(outIndex) == "" {
+	if targetIndex == "" {
 		idx, err = catalog.WriteIndexFile(cleanDir, catalogName, strings.TrimSpace(version))
 		if err != nil {
 			return err
@@ -869,7 +907,7 @@ func runCatalogBuild(args []string, gcfg *globalConfig, opts Options) error {
 		if marshalErr != nil {
 			return marshalErr
 		}
-		outPath = filepath.Clean(outIndex)
+		outPath = filepath.Clean(targetIndex)
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o750); err != nil {
 			return fmt.Errorf("create output directory for %s: %w", outPath, err)
 		}
@@ -884,7 +922,14 @@ func runCatalogBuild(args []string, gcfg *globalConfig, opts Options) error {
 			"index":    idx,
 		})
 	}
-	_, err = fmt.Fprintf(opts.Stdout, "Built catalog index %s (%d pack(s))\n", outPath, len(idx.Packs))
+	_, err = fmt.Fprintf(opts.Stdout, "Built catalog index %s (%d pack(s): %d playbooks, %d connectors, %d signatures, %d validators)\n",
+		outPath,
+		len(idx.Packs),
+		idx.Categories[string(catalog.CategoryPlaybooks)],
+		idx.Categories[string(catalog.CategoryConnectors)],
+		idx.Categories[string(catalog.CategorySignatures)],
+		idx.Categories[string(catalog.CategoryValidators)],
+	)
 	return err
 }
 
@@ -1048,9 +1093,10 @@ func previewCLIRBACDelta(bundle *catalog.PackBundle) catalog.RBACDelta {
 	if rendered, err := catalog.RenderPack(bundle, sampleParams, bundle.SourceRef, bundle.Digest); err == nil {
 		return rendered.RBACDelta
 	}
+	eff := bundle.Pack.EffectiveRequiredRBAC()
 	return catalog.RBACDelta{
-		Read:  bundle.Pack.Spec.RequiredRBAC.Read,
-		Write: bundle.Pack.Spec.RequiredRBAC.Write,
+		Read:  eff.Read,
+		Write: eff.Write,
 	}
 }
 
@@ -1152,7 +1198,7 @@ Subcommands:
   init <dir> [--name <name>]
   validate <path>
   test <path>
-  build <dir> [--out-index <file>]
+  build <dir> [--out-dir <dir>] [--out-index <file>]
   publish <dir> <oci-ref> [--token <token>]
 `)
 }

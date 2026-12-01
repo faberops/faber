@@ -973,6 +973,10 @@ func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts O
 		return err
 	}
 	markTimeoutIfSet(fs, gcfg)
+	outFormat := strings.ToLower(strings.TrimSpace(gcfg.output))
+	if outFormat == "markdown" || outFormat == "md" {
+		gcfg.outputErr = nil
+	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("scorecard accepts no positional arguments, got %q", fs.Arg(0))
 	}
@@ -984,14 +988,32 @@ func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts O
 	if err != nil {
 		return err
 	}
-	card, raw, err := client.GetScorecard(ctx, days, namespace)
-	if err != nil {
-		return err
-	}
 	if gcfg.jsonOutput {
-		return writeRawJSON(opts.Stdout, raw)
+		outFormat = "json"
 	}
-	return formatScorecard(opts.Stdout, card)
+	switch outFormat {
+	case "", "text", "table":
+		card, _, err := client.GetScorecard(ctx, days, namespace)
+		if err != nil {
+			return err
+		}
+		return formatScorecard(opts.Stdout, card)
+	case "json":
+		_, raw, err := client.GetScorecard(ctx, days, namespace)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(opts.Stdout, raw)
+	case "markdown", "md":
+		md, err := client.GetScorecardMarkdown(ctx, days, namespace)
+		if err != nil {
+			return err
+		}
+		_, err = io.WriteString(opts.Stdout, md)
+		return err
+	default:
+		return fmt.Errorf("invalid -o output format %q for scorecard (expected text, json, or markdown)", gcfg.output)
+	}
 }
 
 func runLearning(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {

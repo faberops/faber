@@ -115,7 +115,7 @@ func TestCatalogAPIListDetailRenderAndOpenAPI(t *testing.T) {
 
 	// Filter by category, tier, query, tag, and source.
 	recFilter := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recFilter, httptest.NewRequest(http.MethodGet, "/api/v1/catalog?category=recipes&tier=readonly&q=sample-health&source="+sourceURL, nil))
+	srv.Handler().ServeHTTP(recFilter, httptest.NewRequest(http.MethodGet, "/api/v1/catalog?category=playbooks&tier=verified&q=sample-health&source="+sourceURL, nil))
 	if recFilter.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/catalog filtered = %d: %s", recFilter.Code, recFilter.Body.String())
 	}
@@ -123,8 +123,8 @@ func TestCatalogAPIListDetailRenderAndOpenAPI(t *testing.T) {
 	if err := json.Unmarshal(recFilter.Body.Bytes(), &filteredResp); err != nil {
 		t.Fatalf("decode filtered catalog: %v", err)
 	}
-	if filteredResp.Count != 1 || filteredResp.Items[0].ID != "recipes/sample-health-watch" {
-		t.Fatalf("expected only recipes/sample-health-watch, got %+v", filteredResp.Items)
+	if filteredResp.Count != 1 || filteredResp.Items[0].ID != "playbooks/sample-health-watch" {
+		t.Fatalf("expected only playbooks/sample-health-watch, got %+v", filteredResp.Items)
 	}
 
 	// Invalid filter query parameters return HTTP 400.
@@ -138,7 +138,7 @@ func TestCatalogAPIListDetailRenderAndOpenAPI(t *testing.T) {
 
 	// 3. GET /api/v1/catalog/{category}/{name} returns full pack detail.
 	recDetail := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recDetail, httptest.NewRequest(http.MethodGet, "/api/v1/catalog/recipes/sample-health-watch", nil))
+	srv.Handler().ServeHTTP(recDetail, httptest.NewRequest(http.MethodGet, "/api/v1/catalog/playbooks/sample-health-watch", nil))
 	if recDetail.Code != http.StatusOK {
 		t.Fatalf("GET pack detail = %d: %s", recDetail.Code, recDetail.Body.String())
 	}
@@ -146,7 +146,7 @@ func TestCatalogAPIListDetailRenderAndOpenAPI(t *testing.T) {
 	if err := json.Unmarshal(recDetail.Body.Bytes(), &detail); err != nil {
 		t.Fatalf("decode pack detail: %v", err)
 	}
-	if detail.ID != "recipes/sample-health-watch" || len(detail.Parameters) == 0 || detail.TemplateYAML == "" {
+	if detail.ID != "playbooks/sample-health-watch" || len(detail.Parameters) == 0 || detail.TemplateYAML == "" {
 		t.Fatalf("incomplete pack detail: %+v", detail)
 	}
 	if len(detail.RequiredRBAC.Read) == 0 || detail.RBACDelta.HelmRBACValues == "" {
@@ -155,7 +155,7 @@ func TestCatalogAPIListDetailRenderAndOpenAPI(t *testing.T) {
 
 	// Unknown pack returns 404; invalid category returns 400.
 	recNotFound := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recNotFound, httptest.NewRequest(http.MethodGet, "/api/v1/catalog/recipes/does-not-exist", nil))
+	srv.Handler().ServeHTTP(recNotFound, httptest.NewRequest(http.MethodGet, "/api/v1/catalog/playbooks/does-not-exist", nil))
 	if recNotFound.Code != http.StatusNotFound {
 		t.Fatalf("GET unknown pack = %d, want 404", recNotFound.Code)
 	}
@@ -166,7 +166,7 @@ func TestCatalogAPIListDetailRenderAndOpenAPI(t *testing.T) {
 	}
 
 	// 4. POST /api/v1/catalog/render renders provenance-pinned GitOps YAML + RBACDelta.
-	renderBody := `{"category":"recipes","name":"sample-health-watch","namespace":"ops-ns","params":{"targetNamespace":"billing","appLabel":"invoicer"}}`
+	renderBody := `{"category":"playbooks","name":"sample-health-watch","namespace":"ops-ns","params":{"targetNamespace":"billing","appLabel":"invoicer"}}`
 	recRender := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recRender, httptest.NewRequest(http.MethodPost, "/api/v1/catalog/render", strings.NewReader(renderBody)))
 	if recRender.Code != http.StatusOK {
@@ -176,7 +176,7 @@ func TestCatalogAPIListDetailRenderAndOpenAPI(t *testing.T) {
 	if err := json.Unmarshal(recRender.Body.Bytes(), &renderResp); err != nil {
 		t.Fatalf("decode render response: %v", err)
 	}
-	if renderResp.PackID != "recipes/sample-health-watch" {
+	if renderResp.PackID != "playbooks/sample-health-watch" {
 		t.Fatalf("unexpected render packId: %q", renderResp.PackID)
 	}
 	if !strings.HasPrefix(renderResp.YAML, catalog.CatalogHeaderPrefix) {
@@ -191,14 +191,14 @@ func TestCatalogAPIListDetailRenderAndOpenAPI(t *testing.T) {
 
 	// Unknown parameter returns HTTP 400.
 	recBadParam := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recBadParam, httptest.NewRequest(http.MethodPost, "/api/v1/catalog/render", strings.NewReader(`{"category":"recipes","name":"sample-health-watch","params":{"nonexistent":"x"}}`)))
+	srv.Handler().ServeHTTP(recBadParam, httptest.NewRequest(http.MethodPost, "/api/v1/catalog/render", strings.NewReader(`{"category":"playbooks","name":"sample-health-watch","params":{"nonexistent":"x"}}`)))
 	if recBadParam.Code != http.StatusBadRequest {
 		t.Fatalf("POST render unknown param = %d, want 400", recBadParam.Code)
 	}
 
 	// Unconfigured source filter returns HTTP 404 (never reaches arbitrary URL).
 	recBadSrc := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recBadSrc, httptest.NewRequest(http.MethodPost, "/api/v1/catalog/render", strings.NewReader(`{"category":"recipes","name":"sample-health-watch","source":"oci://evil.invalid/cat:v1"}`)))
+	srv.Handler().ServeHTTP(recBadSrc, httptest.NewRequest(http.MethodPost, "/api/v1/catalog/render", strings.NewReader(`{"category":"playbooks","name":"sample-health-watch","source":"oci://evil.invalid/cat:v1"}`)))
 	if recBadSrc.Code != http.StatusNotFound {
 		t.Fatalf("POST render unconfigured source = %d, want 404", recBadSrc.Code)
 	}
@@ -261,7 +261,7 @@ func TestCatalogRenderAllowedInUIReadOnlyAndProtectedByAuth(t *testing.T) {
 		t.Fatalf("NewServer(uiReadOnly): %v", err)
 	}
 
-	reqRender := httptest.NewRequest(http.MethodPost, "/api/v1/catalog/render", strings.NewReader(`{"category":"recipes","name":"flux-failure-fixer","namespace":"faber"}`))
+	reqRender := httptest.NewRequest(http.MethodPost, "/api/v1/catalog/render", strings.NewReader(`{"category":"playbooks","name":"flux-failure-fixer","namespace":"faber"}`))
 	reqRender.Header.Set(HeaderFaberOrigin, "ui")
 	recRender := httptest.NewRecorder()
 	roSrv.Handler().ServeHTTP(recRender, reqRender)
@@ -296,8 +296,8 @@ func TestCatalogRenderAllowedInUIReadOnlyAndProtectedByAuth(t *testing.T) {
 		body   string
 	}{
 		{http.MethodGet, "/api/v1/catalog", ""},
-		{http.MethodGet, "/api/v1/catalog/recipes/flux-failure-fixer", ""},
-		{http.MethodPost, "/api/v1/catalog/render", `{"category":"recipes","name":"flux-failure-fixer"}`},
+		{http.MethodGet, "/api/v1/catalog/playbooks/flux-failure-fixer", ""},
+		{http.MethodPost, "/api/v1/catalog/render", `{"category":"playbooks","name":"flux-failure-fixer"}`},
 	} {
 		rec := httptest.NewRecorder()
 		authSrv.Handler().ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
@@ -313,8 +313,8 @@ func TestCatalogRenderAllowedInUIReadOnlyAndProtectedByAuth(t *testing.T) {
 		body   string
 	}{
 		{http.MethodGet, "/api/v1/catalog", ""},
-		{http.MethodGet, "/api/v1/catalog/recipes/flux-failure-fixer", ""},
-		{http.MethodPost, "/api/v1/catalog/render", `{"category":"recipes","name":"flux-failure-fixer"}`},
+		{http.MethodGet, "/api/v1/catalog/playbooks/flux-failure-fixer", ""},
+		{http.MethodPost, "/api/v1/catalog/render", `{"category":"playbooks","name":"flux-failure-fixer"}`},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		req.Header.Set("Authorization", "Bearer valid-k8s-token")
@@ -349,12 +349,12 @@ func TestCatalogAPIConcurrentRaceSafety(t *testing.T) {
 				}
 			case 1:
 				rec := httptest.NewRecorder()
-				srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/catalog/recipes/flux-failure-fixer", nil))
+				srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/catalog/playbooks/flux-failure-fixer", nil))
 				if rec.Code != http.StatusOK {
 					t.Errorf("concurrent detail = %d", rec.Code)
 				}
 			case 2:
-				body := bytes.NewBufferString(`{"category":"recipes","name":"flux-failure-fixer","namespace":"faber"}`)
+				body := bytes.NewBufferString(`{"category":"playbooks","name":"flux-failure-fixer","namespace":"faber"}`)
 				rec := httptest.NewRecorder()
 				srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/catalog/render", body))
 				if rec.Code != http.StatusOK {

@@ -97,9 +97,12 @@ func RenderPack(bundle *PackBundle, params map[string]string, sourceRef, digest 
 		return nil, err
 	}
 
-	renderedBody, err := executeTemplate(bundle.TemplateYAML, resolvedParams)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: render %s: %w", bundle.Pack.ID(), err)
+	renderedBody := bundle.TemplateYAML
+	if len(bundle.Pack.Spec.Parameters) > 0 {
+		renderedBody, err = executeTemplate(bundle.TemplateYAML, resolvedParams)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: render %s: %w", bundle.Pack.ID(), err)
+		}
 	}
 
 	effectiveDigest := normalizeDigest(digest)
@@ -139,7 +142,7 @@ func RenderPack(bundle *PackBundle, params map[string]string, sourceRef, digest 
 	}
 	out.WriteString(annotatedYAML)
 
-	rbacDelta := buildRBACDelta(bundle.Pack.Spec.RequiredRBAC)
+	rbacDelta := buildRBACDelta(bundle.Pack.EffectiveRequiredRBAC())
 
 	return &RenderResult{
 		PackID:    bundle.Pack.ID(),
