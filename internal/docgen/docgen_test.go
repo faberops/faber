@@ -68,14 +68,37 @@ func TestGenerateCLIDeterministic(t *testing.T) {
 		"## `faberctl overview`",
 		"### `faberctl runs trigger`",
 		"### `faberctl pack render`",
+		"## `faberctl catalog`",
+		"### `faberctl catalog search`",
+		"### `faberctl catalog inspect`",
+		"### `faberctl catalog install`",
+		"### `faberctl catalog diff`",
+		"### `faberctl catalog upgrade`",
+		"### `faberctl catalog init`",
+		"### `faberctl catalog validate`",
+		"### `faberctl catalog test`",
+		"### `faberctl catalog build`",
+		"### `faberctl catalog publish`",
 		"### `faberctl audit export`",
 		"## `faberctl init`",
 		"`--tier0-only`",
 		"`--expanded`",
+		"`--out-dir`",
+		"`--out-index`",
+		"`FABER_CATALOG_TOKEN`",
 	} {
 		if !strings.Contains(first, expected) {
 			t.Errorf("expected generated CLI reference to contain %q", expected)
 		}
+	}
+
+	tmpDir := t.TempDir()
+	cliDocPath := filepath.Join(tmpDir, "cli.md")
+	if err := os.WriteFile(cliDocPath, []byte(first), 0o600); err != nil {
+		t.Fatalf("write generated cli.md: %v", err)
+	}
+	if issues := CheckNamingAndProseHygiene(tmpDir, []string{cliDocPath}); len(issues) != 0 {
+		t.Errorf("generated CLI reference failed prose hygiene: %v", issues)
 	}
 }
 
