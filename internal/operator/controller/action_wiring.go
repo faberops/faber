@@ -7,25 +7,25 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/engine/httptool"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/ocitool"
 	"github.com/faberops/faber/internal/engine/runner"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/action"
+	"github.com/faberops/faber/internal/operator/effective"
 	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/operator/precheck"
+	"github.com/faberops/faber/internal/operator/trust"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -36,7 +36,7 @@ const (
 	maxActionResultsItems = 32
 )
 
-func (r *RemediationRunReconciler) checkSystemPaused(ctx context.Context) (bool, string, error) {
+func (r *AutomationRunReconciler) checkSystemPaused(ctx context.Context) (bool, string, error) {
 	if r.Store == nil {
 		return false, "", nil
 	}
@@ -54,7 +54,7 @@ func (r *RemediationRunReconciler) checkSystemPaused(ctx context.Context) (bool,
 	return true, msg, nil
 }
 
-func (r *RemediationRunReconciler) resolvePreCheckEvaluator(logger *slog.Logger) (*precheck.Evaluator, error) {
+func (r *AutomationRunReconciler) resolvePreCheckEvaluator(logger *slog.Logger) (*precheck.Evaluator, error) {
 	if r.PreCheckEvaluator != nil {
 		return r.PreCheckEvaluator, nil
 	}
@@ -71,17 +71,18 @@ func (r *RemediationRunReconciler) resolvePreCheckEvaluator(logger *slog.Logger)
 
 // evaluateRunPreChecks runs deterministic $0.00 pre-checks before waking any LLM.
 // Returns (shortCircuited, evidencePromptSuffix, err).
-func (r *RemediationRunReconciler) evaluateRunPreChecks(
+func (r *AutomationRunReconciler) evaluateRunPreChecks(
 	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
-	run *faberv1alpha1.RemediationRun,
+	auto *faberv1beta1.Automation,
+	pb *faberv1beta1.Playbook,
+	run *faberv1beta1.AutomationRun,
 	storeRun *store.Run,
 	runID string,
 	startedAt time.Time,
 	nextSeq func() int,
 	logger *slog.Logger,
 ) (bool, string, error) {
-	if policy == nil || len(policy.Spec.PreChecks) == 0 {
+	if auto == nil || pb == nil || len(pb.Spec.PreChecks) == 0 {
 		return false, "", nil
 	}
 
@@ -96,9 +97,8 @@ func (r *RemediationRunReconciler) evaluateRunPreChecks(
 	}
 
 	pcStart := time.Now()
-	pcRes, pcErr := eval.EvaluatePolicy(ctx, policy)
+	pcRes, pcErr := eval.EvaluatePlaybook(ctx, auto.Namespace, pb, auto.Spec.ConnectorRefs)
 	pcDur := time.Since(pcStart)
-	evalMeta := metav1.NewTime(nowFn().UTC())
 
 	checkName := ""
 	for _, chk := range pcRes.Checks {
@@ -108,7 +108,7 @@ func (r *RemediationRunReconciler) evaluateRunPreChecks(
 		}
 	}
 
-	appendStepAndPublish(ctx, r.Store, logger, policy.Name, &store.RunStep{
+	appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
 		RunID: runID,
 		Seq:   nextSeq(),
 		Kind:  store.StepKindPreCheck,
@@ -128,14 +128,6 @@ func (r *RemediationRunReconciler) evaluateRunPreChecks(
 		return false, "", fmt.Errorf("evaluate preChecks: %w", pcErr)
 	}
 
-	run.Status.PreCheckResult = &faberv1alpha1.PreCheckResultStatus{
-		Passed:         pcRes.Passed,
-		ShortCircuited: pcRes.Passed,
-		CheckName:      truncateTo(checkName, 128),
-		Summary:        truncateTo(pcRes.Summary, 1024),
-		EvaluatedAt:    &evalMeta,
-	}
-
 	if !pcRes.Passed {
 		return false, formatPreCheckEvidencePrompt(pcRes), nil
 	}
@@ -153,11 +145,10 @@ func (r *RemediationRunReconciler) evaluateRunPreChecks(
 	}
 
 	run.Status.ObservedGeneration = run.Generation
-	run.Status.Phase = faberv1alpha1.RunPhaseSucceeded
-	run.Status.Tier = 0
+	run.Status.Phase = faberv1beta1.RunPhaseSucceeded
 	run.Status.Steps = 0
 	run.Status.FinishedAt = &finishedMeta
-	run.Status.Usage = &faberv1alpha1.TokenUsage{
+	run.Status.Usage = &faberv1beta1.TokenUsage{
 		CostUSD: formatUSD(0),
 	}
 	run.Status.Output = &apiextensionsv1.JSON{Raw: outputBytes}
@@ -170,7 +161,7 @@ func (r *RemediationRunReconciler) evaluateRunPreChecks(
 	})
 
 	if storeRun != nil {
-		storeRun.Phase = string(faberv1alpha1.RunPhaseSucceeded)
+		storeRun.Phase = string(faberv1beta1.RunPhaseSucceeded)
 		storeRun.Tier = 0
 		storeRun.Steps = 0
 		storeRun.InputTokens = 0
@@ -186,16 +177,16 @@ func (r *RemediationRunReconciler) evaluateRunPreChecks(
 	if err := r.updateRunStatus(ctx, run); err != nil {
 		return true, "", err
 	}
-	r.publishLifecycleEvent(ctx, runID, policy.Name, "run.updated", map[string]any{
-		"phase":          string(faberv1alpha1.RunPhaseSucceeded),
+	r.publishLifecycleEvent(ctx, runID, auto.Name, "run.updated", map[string]any{
+		"phase":          string(faberv1beta1.RunPhaseSucceeded),
 		"steps":          0,
 		"costUsd":        0,
 		"preCheckPassed": true,
 	})
 	if r.Metrics != nil {
-		r.Metrics.RecordRunCompleted(policy.Name, string(faberv1alpha1.RunPhaseSucceeded), 0, run.Spec.TriggerSource, finishedAt.Sub(startedAt), 0)
+		r.Metrics.RecordRunCompleted(auto.Name, string(faberv1beta1.RunPhaseSucceeded), 0, run.Spec.TriggerSource, finishedAt.Sub(startedAt), 0)
 	}
-	r.closePolicyCircuitIfOpen(ctx, policy, runID)
+	r.closeAutomationCircuitIfOpen(ctx, auto, runID)
 	return true, "", nil
 }
 
@@ -229,48 +220,45 @@ func formatPreCheckEvidencePrompt(res precheck.Result) string {
 	return "\n\nDeterministic pre-check anomaly evidence (cost $0.00):\n```json\n" + text + "\n```"
 }
 
-func codeModeConfigFromCRD(cfg *faberv1alpha1.CodeModeToolConfig) *runner.CodeModeConfig {
-	if cfg == nil || !cfg.Enabled {
-		return nil
-	}
-	out := runner.DefaultCodeModeConfig()
-	out.Enabled = true
-	if cfg.MaxSteps > 0 {
-		out.MaxSteps = uint64(cfg.MaxSteps)
-	}
-	if cfg.Timeout != nil && cfg.Timeout.Duration > 0 {
-		out.Timeout = cfg.Timeout.Duration
-	}
-	if cfg.MaxToolCalls > 0 {
-		out.MaxToolCalls = int(cfg.MaxToolCalls)
-	}
-	if cfg.MaxOutputBytes > 0 {
-		out.MaxOutputBytes = int(cfg.MaxOutputBytes)
-	}
-	if cfg.MaxBatchConcurrency > 0 {
-		out.MaxBatchConcurrency = int(cfg.MaxBatchConcurrency)
-	}
-	return &out
-}
-
-func (r *RemediationRunReconciler) buildOCITools(ctx context.Context, namespace string, cfg *faberv1alpha1.OCIToolConfig) ([]runner.Tool, error) {
-	if cfg == nil || !cfg.Enabled {
+func (r *AutomationRunReconciler) buildOCIToolsFromConnectors(
+	ctx context.Context,
+	namespace string,
+	connectors []faberv1beta1.Connector,
+) ([]runner.Tool, error) {
+	if len(connectors) == 0 {
 		return nil, nil
 	}
+	var allowedRegistries []string
+	creds := make(map[string]ocitool.RegistryCredentials)
+
+	for _, c := range connectors {
+		host := strings.TrimSpace(c.Spec.URL)
+		if parsed, err := url.Parse(host); err == nil && strings.TrimSpace(parsed.Host) != "" {
+			host = strings.TrimSpace(parsed.Host)
+		}
+		if host == "" {
+			continue
+		}
+		allowedRegistries = append(allowedRegistries, host)
+		if c.Spec.SecretRef != nil {
+			raw, err := r.readSecretString(ctx, namespace, *c.Spec.SecretRef)
+			if err != nil {
+				return nil, fmt.Errorf("read OCI Connector %q auth secret: %w", c.Name, err)
+			}
+			for h, cred := range parseOCISecretCredentials(raw, []string{host}) {
+				creds[h] = cred
+			}
+		}
+	}
+	if len(allowedRegistries) == 0 {
+		return nil, nil
+	}
+
 	ociCfg := ocitool.Config{
-		AllowedRegistries:              append([]string(nil), cfg.AllowedRegistries...),
+		AllowedRegistries:              allowedRegistries,
+		Credentials:                    creds,
 		AllowPrivateNetworksForTesting: r.AllowPrivateToolsForTesting,
 		UsePlainHTTPForTesting:         r.AllowPrivateToolsForTesting,
-	}
-	if cfg.AuthSecretRef != nil {
-		raw, err := r.readSecretString(ctx, namespace, *cfg.AuthSecretRef)
-		if err != nil {
-			return nil, fmt.Errorf("read OCI auth secret: %w", err)
-		}
-		creds := parseOCISecretCredentials(raw, cfg.AllowedRegistries)
-		if len(creds) > 0 {
-			ociCfg.Credentials = creds
-		}
 	}
 	tk, err := ocitool.NewToolkit(ociCfg)
 	if err != nil {
@@ -284,7 +272,6 @@ func parseOCISecretCredentials(raw string, allowedRegistries []string) map[strin
 	if trimmed == "" {
 		return nil
 	}
-	// Support Docker config JSON (.dockerconfigjson) format first.
 	var dockerCfg struct {
 		Auths map[string]struct {
 			Username string `json:"username"`
@@ -312,7 +299,6 @@ func parseOCISecretCredentials(raw string, allowedRegistries []string) map[strin
 		return out
 	}
 
-	// Fallback: apply username:password or bearer token across allowlisted registries.
 	var cred ocitool.RegistryCredentials
 	if user, pass, hasColon := strings.Cut(trimmed, ":"); hasColon && !strings.ContainsAny(user, " \t\n") {
 		cred = ocitool.RegistryCredentials{Username: user, Password: pass}
@@ -328,134 +314,35 @@ func parseOCISecretCredentials(raw string, allowedRegistries []string) map[strin
 	return out
 }
 
-func (r *RemediationRunReconciler) buildHTTPFetchTools(cfg *faberv1alpha1.HTTPFetchToolConfig) ([]runner.Tool, error) {
-	if cfg == nil || !cfg.Enabled {
-		return nil, nil
-	}
-	httpCfg := httptool.Config{
-		AllowedHosts:                   append([]string(nil), cfg.AllowedHosts...),
-		MaxBytes:                       int(cfg.MaxBytes),
-		AllowPrivateNetworksForTesting: r.AllowPrivateToolsForTesting,
-	}
-	if cfg.Timeout != nil && cfg.Timeout.Duration > 0 {
-		httpCfg.Timeout = cfg.Timeout.Duration
-	}
-	tk, err := httptool.NewToolkit(httpCfg)
-	if err != nil {
-		return nil, fmt.Errorf("init HTTP fetch toolkit: %w", err)
-	}
-	return runner.ToolsFromHTTPFetch(tk), nil
-}
-
-func isV140ActionType(raw faberv1alpha1.RouteActionType) bool {
-	switch strings.ToLower(strings.TrimSpace(string(raw))) {
-	case "comment_on_pr", "commentonpr",
-		"push_to_pr", "pushtopr",
-		"create_issue", "createissue",
-		"webhook",
-		"k8s_action", "k8saction",
-		"noop":
-		return true
-	default:
-		return false
-	}
-}
-
-func isActionRouterRule(
-	rule faberv1alpha1.RouteRule,
-	policy *faberv1alpha1.MaintenancePolicy,
-	effective *EffectivePolicyConfig,
+func (r *AutomationRunReconciler) anyMatchedRouteUsesAITL(
+	resolved *ResolvedAutomation,
+	matchedRoutes []MatchedPlaybookRoute,
+	now time.Time,
 ) bool {
-	if isV140ActionType(rule.Action) {
-		return true
-	}
-	// Legacy EmitCloudEvent and TriggerPolicy continue using RouteExecutor directly.
-	if rule.Action == faberv1alpha1.RouteActionEmitCloudEvent || rule.Action == faberv1alpha1.RouteActionTriggerPolicy {
+	if resolved == nil || resolved.Automation == nil || resolved.Playbook == nil {
 		return false
 	}
-	// Route OpenPR and Notify through action.Router whenever any v1.4.0 trust or
-	// ActionProfile feature is configured on the policy, template, namespace, or route.
-	if rule.ActionProfileRef != nil || rule.TrustMode != "" {
-		return true
-	}
-	if policy != nil && (policy.Spec.TrustMode != "" || policy.Spec.ShadowMode || len(policy.Spec.ActionProfileRefs) > 0) {
-		return true
-	}
-	if effective != nil && len(effective.ActionProfiles) > 0 {
-		return true
-	}
-	return false
-}
-
-func anyProfileDemoted(profiles []*faberv1alpha1.ActionProfile) bool {
-	for _, prof := range profiles {
-		if prof != nil && prof.Status.DemotedAt != nil && !prof.Status.DemotedAt.IsZero() {
-			return true
-		}
-	}
-	return false
-}
-
-func minProfileTrustStreak(profiles []*faberv1alpha1.ActionProfile) int32 {
-	if len(profiles) == 0 {
-		return 0
-	}
-	var (
-		initialized bool
-		minStreak   int32
-	)
-	for _, prof := range profiles {
-		if prof == nil {
+	pbVerified := resolved.Playbook.Status.VerificationState.IsVerified()
+	for _, m := range matchedRoutes {
+		if m.Action.Kind == action.ActionKindNoop || m.Action.Kind == faberv1beta1.ActionKindNotify {
 			continue
 		}
-		if !initialized || prof.Status.TrustStreak < minStreak {
-			minStreak = prof.Status.TrustStreak
-			initialized = true
+		var targetKinds []string
+		if m.Action.BlastRadius != nil {
+			targetKinds = m.Action.BlastRadius.Kinds
 		}
-	}
-	return minStreak
-}
-
-func resolvePolicyVerifierModel(policy *faberv1alpha1.MaintenancePolicy, profile *faberv1alpha1.ModelProfile) string {
-	if policy == nil || policy.Spec.Model.DisableVerifier {
-		return ""
-	}
-	if v := strings.TrimSpace(policy.Spec.Model.Verifier); v != "" {
-		return v
-	}
-	if profile != nil {
-		return strings.TrimSpace(profile.Spec.Verifier)
-	}
-	return ""
-}
-
-func (r *RemediationRunReconciler) anyMatchedRouteUsesAITL(
-	ctx context.Context,
-	effective *EffectivePolicyConfig,
-	policy *faberv1alpha1.MaintenancePolicy,
-	matchedRoutes []faberv1alpha1.RouteRule,
-) bool {
-	if policy == nil || policy.Spec.ShadowMode {
-		return false
-	}
-	var tmpl *faberv1alpha1.PolicyTemplate
-	if effective != nil {
-		tmpl = effective.Template
-	}
-	for _, rule := range matchedRoutes {
-		if !isActionRouterRule(rule, policy, effective) {
-			continue
-		}
-		profiles, resolvedProfile, err := resolvePolicyActionProfiles(ctx, r.Client, tmpl, policy, &rule)
-		if err != nil {
-			continue
-		}
-		if anyProfileDemoted(profiles) {
-			continue
-		}
-		isK8s := strings.EqualFold(string(rule.Action), string(faberv1alpha1.RouteActionK8sAction))
-		mode := action.ResolveEffectiveTrustMode(policy.Spec.TrustMode, rule.TrustMode, resolvedProfile.TrustMode, isK8s, policy.Spec.ShadowMode || resolvedProfile.ShadowMode)
-		if mode == faberv1alpha1.TrustModeAITL && !rule.RequireApproval {
+		dec := trust.Evaluate(trust.Input{
+			Now:              now,
+			Requested:        resolved.Automation.Spec.Trust,
+			PlaybookCeiling:  m.Action.Ceiling,
+			PlaybookVerified: pbVerified,
+			ActionKind:       m.Action.Kind,
+			K8sOperations:    m.Action.K8sOperations,
+			TargetKinds:      targetKinds,
+			TrustPolicy:      resolved.TrustPolicy,
+			EarnedLevel:      resolveActionEarnedTrust(resolved.Automation, m.Action.Name),
+		})
+		if dec.Effective == faberv1beta1.TrustLevelAITL {
 			return true
 		}
 	}
@@ -463,14 +350,13 @@ func (r *RemediationRunReconciler) anyMatchedRouteUsesAITL(
 }
 
 type routeDispatchOptions struct {
-	Effective        *EffectivePolicyConfig
-	Repo             *faberv1alpha1.GitOpsRepository
-	Policy           *faberv1alpha1.MaintenancePolicy
-	Run              *faberv1alpha1.RemediationRun
+	Resolved         *ResolvedAutomation
+	Run              *faberv1beta1.AutomationRun
 	RunID            string
 	Output           []byte
 	Tier1            *Tier1ExecutionResult
-	MatchedRoutes    []faberv1alpha1.RouteRule
+	EvidenceInput    *effective.EvidenceInput
+	MatchedRoutes    []MatchedPlaybookRoute
 	RouteExec        *RouteExecutor
 	HumanApproved    bool
 	HumanRejected    bool
@@ -481,13 +367,16 @@ type routeDispatchOptions struct {
 	Logger           *slog.Logger
 }
 
-// evaluateRoutesApprovalNeed checks whether any matched route requires human
-// approval either via legacy RequireApproval or via v1.4.0 Trust Gradient HITL.
-func (r *RemediationRunReconciler) evaluateRoutesApprovalNeed(
+// evaluateRoutesApprovalNeed checks whether any matched Playbook route evaluates
+// to TrustOutcomeWaitApproval under the canonical v1beta1 trust formula.
+func (r *AutomationRunReconciler) evaluateRoutesApprovalNeed(
 	ctx context.Context,
 	opts routeDispatchOptions,
 ) (bool, error) {
 	if opts.Run != nil && opts.Run.Spec.DryRun {
+		return false, nil
+	}
+	if opts.Resolved == nil || opts.Resolved.Automation == nil {
 		return false, nil
 	}
 	nowFn := r.Now
@@ -496,72 +385,73 @@ func (r *RemediationRunReconciler) evaluateRoutesApprovalNeed(
 	}
 	now := nowFn().UTC()
 
-	for _, rule := range opts.MatchedRoutes {
-		if !isActionRouterRule(rule, opts.Policy, opts.Effective) {
-			if rule.RequireApproval {
-				return true, nil
-			}
+	for _, m := range opts.MatchedRoutes {
+		if m.Action.Kind == action.ActionKindNoop || m.Action.Kind == faberv1beta1.ActionKindNotify {
 			continue
 		}
-		var tmpl *faberv1alpha1.PolicyTemplate
-		if opts.Effective != nil {
-			tmpl = opts.Effective.Template
-		}
-		profiles, resolvedProfile, err := resolvePolicyActionProfiles(ctx, r.Client, tmpl, opts.Policy, &rule)
+		dispReq, err := r.buildActionDispatchRequest(ctx, m, opts, false)
 		if err != nil {
-			return false, fmt.Errorf("route %q resolve ActionProfile: %w", rule.Name, err)
+			return false, fmt.Errorf("route %q build request: %w", m.Route.Name, err)
 		}
-		dispReq, err := r.buildActionDispatchRequest(ctx, rule, &resolvedProfile, opts, false)
-		if err != nil {
-			return false, fmt.Errorf("route %q build request: %w", rule.Name, err)
-		}
-		dispReq.ProfileDemoted = anyProfileDemoted(profiles)
-		dispReq.CurrentTrustStreak = minProfileTrustStreak(profiles)
 
-		// Dry-evaluate trust decision without executing any action.
-		var k8sOp faberv1alpha1.K8sActionOperation
-		if dispReq.K8sAction != nil {
-			k8sOp = dispReq.K8sAction.Operation
-		}
+		k8sPolicy := action.K8sActionPolicyFromPlaybookAction(&m.Action)
 		blastPassed := true
 		blastReason := ""
-		if strings.EqualFold(string(rule.Action), string(faberv1alpha1.RouteActionK8sAction)) && dispReq.K8sAction != nil {
-			if valErr := action.ValidateK8sActionRequest(resolvedProfile.K8sAction, *dispReq.K8sAction); valErr != nil {
+		if m.Action.Kind == faberv1beta1.ActionKindK8sAction && dispReq.K8sAction != nil {
+			if valErr := action.ValidateK8sActionRequest(k8sPolicy, *dispReq.K8sAction); valErr != nil {
 				blastPassed = false
 				blastReason = valErr.Error()
 			}
 		}
+
+		var targetKinds []string
+		if m.Action.BlastRadius != nil {
+			targetKinds = append(targetKinds, m.Action.BlastRadius.Kinds...)
+		}
+		k8sOps := append([]faberv1beta1.K8sActionOperation(nil), m.Action.K8sOperations...)
+		if dispReq.K8sAction != nil {
+			if dispReq.K8sAction.Operation != "" {
+				k8sOps = append(k8sOps, dispReq.K8sAction.Operation)
+			}
+			for _, t := range dispReq.K8sAction.Targets {
+				if strings.TrimSpace(t.Kind) != "" {
+					targetKinds = append(targetKinds, strings.TrimSpace(t.Kind))
+				}
+			}
+		}
+
 		decision := action.EvaluateTrustDecision(action.TrustInput{
-			Now:                    now,
-			PolicyTrust:            opts.Policy.Spec.TrustMode,
-			RouteTrust:             rule.TrustMode,
-			ProfileTrust:           resolvedProfile.TrustMode,
-			ShadowMode:             dispReq.ShadowMode,
-			RequireApproval:        rule.RequireApproval,
-			ProfileDemoted:         dispReq.ProfileDemoted,
-			ChangeFreeze:           resolvedProfile.ChangeFreeze,
-			Action:                 rule.Action,
-			K8sOperation:           k8sOp,
-			ProposedSummary:        dispReq.Summary,
-			HumanApproved:          opts.HumanApproved,
-			HumanRejected:          opts.HumanRejected,
-			VerifierRan:            opts.VerifierRan,
-			VerifierApproved:       opts.VerifierApproved,
-			VerifierReason:         opts.VerifierReason,
-			BlastRadiusPassed:      blastPassed,
-			BlastRadiusReason:      blastReason,
-			CurrentTrustStreak:     dispReq.CurrentTrustStreak,
-			GraduationStreakTarget: action.DefaultGraduationStreakTarget,
+			Now:               now,
+			Requested:         dispReq.RequestedTrust,
+			PlaybookCeiling:   m.Action.Ceiling,
+			PlaybookVerified:  dispReq.PlaybookVerified,
+			TrustPolicy:       dispReq.TrustPolicy,
+			EarnedLevel:       dispReq.EarnedTrust,
+			GlobalKillSwitch:  dispReq.GlobalKillSwitch,
+			DryRun:            dispReq.DryRun,
+			ActionKind:        m.Action.Kind,
+			K8sOperations:     k8sOps,
+			TargetKinds:       targetKinds,
+			Workload:          dispReq.Workload,
+			WorkloadNamespace: dispReq.WorkloadNamespace,
+			ProposedSummary:   dispReq.Summary,
+			HumanApproved:     opts.HumanApproved,
+			HumanRejected:     opts.HumanRejected,
+			VerifierRan:       opts.VerifierRan,
+			VerifierApproved:  opts.VerifierApproved,
+			VerifierReason:    opts.VerifierReason,
+			BlastRadiusPassed: blastPassed,
+			BlastRadiusReason: blastReason,
 		})
 		if decision.Outcome == action.TrustOutcomeWaitApproval {
-			verdictCopy := decision.Verdict
-			opts.Run.Status.TrustVerdict = &verdictCopy
+			stCopy := decision.Status
+			opts.Run.Status.TrustDecision = &stCopy
 			ts := metav1.NewTime(now)
-			appendActionResultStatus(opts.Run, faberv1alpha1.ActionResultStatus{
-				RouteName:  rule.Name,
-				Action:     rule.Action,
+			appendActionResultStatus(opts.Run, faberv1beta1.ActionResultStatus{
+				ActionName: m.Action.Name,
+				Kind:       m.Action.Kind,
 				Status:     "pending_approval",
-				Target:     strings.TrimSpace(rule.Target),
+				Target:     strings.TrimSpace(m.Route.Target),
 				Message:    truncateTo(decision.Reason, 1024),
 				ExecutedAt: &ts,
 			})
@@ -571,23 +461,25 @@ func (r *RemediationRunReconciler) evaluateRoutesApprovalNeed(
 	return false, nil
 }
 
-// executeMatchedRoutes dispatches every matched route rule through either the
-// v1.4.0 action.Router (recording trustVerdict, shadowPlan, actionResults,
-// postCheckResult, ActionProfile trustStreak/demotedAt, and circuit breaker
-// trips) or the backwards-compatible RouteExecutor for legacy routes.
-func (r *RemediationRunReconciler) executeMatchedRoutes(
+// executeMatchedRoutes dispatches every matched Playbook route through
+// internal/operator/action.Router, sealing dryRun=All into AutomationRun.status.evidence,
+// enforcing effective.ValidateEvidenceForMutation fail-closed before every mutating
+// write, recording trustDecision, actionResults, and verification status, and
+// triggering automatic earned trust demotion on postCheck failure.
+func (r *AutomationRunReconciler) executeMatchedRoutes(
 	ctx context.Context,
 	opts routeDispatchOptions,
 ) error {
-	if opts.Policy == nil || len(opts.MatchedRoutes) == 0 {
+	if opts.Resolved == nil || opts.Resolved.Automation == nil || len(opts.MatchedRoutes) == 0 {
 		return nil
 	}
+	auto := opts.Resolved.Automation
+	repo := opts.Resolved.PrimaryRepo
 	logger := opts.Logger
 	if logger == nil {
 		logger = r.logger()
 	}
 
-	// Replace any previous pending_approval entries on resume with fresh execution outcomes.
 	if opts.HumanApproved && opts.Run != nil {
 		opts.Run.Status.ActionResults = nil
 	}
@@ -600,16 +492,16 @@ func (r *RemediationRunReconciler) executeMatchedRoutes(
 		if forgeClientLoaded {
 			return forgeClient, nil
 		}
-		if opts.Repo == nil {
-			return nil, errors.New("repositoryRef is required for forge action")
+		if repo == nil {
+			return nil, errors.New("spec.repositoryRefs is required for forge action")
 		}
-		f, err := r.buildForge(ctx, opts.Repo)
+		f, err := r.buildForge(ctx, repo)
 		if err != nil {
 			return nil, err
 		}
 		fc, ok := forge.AsClient(f)
 		if !ok {
-			return nil, fmt.Errorf("forge provider %q does not implement v1.4.0 action operations", f.Provider())
+			return nil, fmt.Errorf("forge provider %q does not implement action client operations", f.Provider())
 		}
 		forgeClient = fc
 		forgeClientLoaded = true
@@ -617,43 +509,25 @@ func (r *RemediationRunReconciler) executeMatchedRoutes(
 	}
 
 	var firstErr error
-	for _, rule := range opts.MatchedRoutes {
-		if !isActionRouterRule(rule, opts.Policy, opts.Effective) {
-			if err := opts.RouteExec.ExecuteRulesWithTier1(ctx, opts.Repo, opts.Policy, opts.Run, opts.Output, opts.Tier1, []faberv1alpha1.RouteRule{rule}); err != nil {
-				return err
-			}
-			continue
-		}
-
-		var tmpl *faberv1alpha1.PolicyTemplate
-		if opts.Effective != nil {
-			tmpl = opts.Effective.Template
-		}
-		profiles, resolvedProfile, err := resolvePolicyActionProfiles(ctx, r.Client, tmpl, opts.Policy, &rule)
+	for _, m := range opts.MatchedRoutes {
+		dispReq, err := r.buildActionDispatchRequest(ctx, m, opts, true)
 		if err != nil {
-			return fmt.Errorf("route %q resolve ActionProfile: %w", rule.Name, err)
+			return fmt.Errorf("route %q build request: %w", m.Route.Name, err)
 		}
-
-		dispReq, err := r.buildActionDispatchRequest(ctx, rule, &resolvedProfile, opts, true)
-		if err != nil {
-			return fmt.Errorf("route %q build request: %w", rule.Name, err)
-		}
-		dispReq.ProfileDemoted = anyProfileDemoted(profiles)
-		dispReq.CurrentTrustStreak = minProfileTrustStreak(profiles)
 
 		var fc forge.Client
-		if needsForgeClientForRule(rule.Action) {
-			if opts.Repo != nil && (r.ForgeFactory != nil || r.GitHubClientFactory != nil || forge.HasCredentials(opts.Repo)) {
+		if needsForgeClientForAction(m.Action.Kind) {
+			if repo != nil && (r.ForgeFactory != nil || r.GitHubClientFactory != nil || forge.HasCredentials(repo)) {
 				loaded, ferr := loadForgeClient()
 				if ferr != nil {
-					return fmt.Errorf("route %q init forge client: %w", rule.Name, ferr)
+					return fmt.Errorf("route %q init forge client: %w", m.Route.Name, ferr)
 				}
 				fc = loaded
-			} else if strings.EqualFold(string(rule.Action), string(faberv1alpha1.RouteActionOpenPR)) && opts.RouteExec != nil && opts.RouteExec.PRSink != nil {
+			} else if m.Action.Kind == faberv1beta1.ActionKindOpenPR && opts.RouteExec != nil && opts.RouteExec.PRSink != nil {
 				fc = &prSinkForgeAdapter{
 					sink:  opts.RouteExec.PRSink,
-					repo:  opts.Repo,
-					pol:   opts.Policy,
+					repo:  repo,
+					auto:  auto,
 					run:   opts.Run,
 					raw:   opts.Output,
 					tier1: opts.Tier1,
@@ -663,32 +537,33 @@ func (r *RemediationRunReconciler) executeMatchedRoutes(
 
 		k8sExec, err := r.resolveK8sActionExecutor()
 		if err != nil {
-			return fmt.Errorf("route %q init k8sAction executor: %w", rule.Name, err)
+			return fmt.Errorf("route %q init k8sAction executor: %w", m.Route.Name, err)
 		}
 		webhookExec := r.resolveWebhookExecutor()
 		postCheckRunner, err := r.resolvePostCheckRunner()
 		if err != nil {
-			return fmt.Errorf("route %q init postCheck runner: %w", rule.Name, err)
+			return fmt.Errorf("route %q init postCheck runner: %w", m.Route.Name, err)
 		}
 
 		demotedApplied := false
+		actionName := m.Action.Name
 		onDemote := func(demoteCtx context.Context, outcome *action.PostCheckOutcome) error {
 			demotedApplied = true
-			return r.handlePostCheckDemotion(demoteCtx, profiles, opts.Policy, opts.Run, opts.RunID, outcome, logger)
+			return r.handlePostCheckDemotion(demoteCtx, auto, opts.Run, opts.RunID, actionName, outcome, logger)
 		}
 
 		var notifyFn func(ctx context.Context, req action.NotifyActionRequest) error
 		if opts.RouteExec != nil {
 			notifyFn = func(nctx context.Context, nreq action.NotifyActionRequest) error {
 				return opts.RouteExec.dispatchNotify(nctx, NotifyRequest{
-					RuleName:     nreq.RouteName,
+					RuleName:     m.Route.Name,
 					Target:       nreq.Target,
-					Policy:       opts.Policy.Name,
-					Namespace:    opts.Policy.Namespace,
+					Policy:       auto.Name,
+					Namespace:    auto.Namespace,
 					RunName:      opts.Run.Name,
 					RunID:        opts.RunID,
 					Output:       json.RawMessage(opts.Output),
-					Targets:      opts.Policy.Spec.Notifications,
+					Connectors:   opts.Resolved.Connectors,
 					TriggerDepth: parseRunTriggerDepth(opts.Run),
 				}, logger)
 			}
@@ -709,55 +584,56 @@ func (r *RemediationRunReconciler) executeMatchedRoutes(
 		stepDur := time.Since(stepStart)
 
 		if dispRes != nil {
-			if dispRes.TrustDecision.Verdict.EffectiveMode != "" || dispRes.TrustDecision.Verdict.Reason != "" {
-				verdictCopy := dispRes.TrustDecision.Verdict
-				opts.Run.Status.TrustVerdict = &verdictCopy
+			if dispRes.Evidence != nil && opts.Run != nil {
+				opts.Run.Status.Evidence = dispRes.Evidence.DeepCopy()
 			}
-			if dispRes.ShadowPlan != nil {
-				mergeShadowPlanStatus(opts.Run, dispRes.ShadowPlan)
+			if dispRes.TrustDecision.Status.Effective != "" || dispRes.TrustDecision.Status.Reason != "" {
+				stCopy := dispRes.TrustDecision.Status
+				opts.Run.Status.TrustDecision = &stCopy
 			}
 			appendActionResultStatus(opts.Run, dispRes.Status)
 			if dispRes.PRResult != nil && dispRes.PRResult.Status != nil {
 				opts.Run.Status.PR = dispRes.PRResult.Status
 			}
 			if dispRes.PushResult != nil {
-				opts.Run.Status.PR = &faberv1alpha1.PullRequestStatus{
+				opts.Run.Status.PR = &faberv1beta1.PullRequestStatus{
 					URL:       dispRes.PushResult.URL,
 					Number:    dispRes.PushResult.Number,
 					Branch:    dispRes.PushResult.Branch,
 					CommitSHA: dispRes.PushResult.CommitSHA,
 					Verified:  dispRes.PushResult.Verified,
-					State:     faberv1alpha1.PullRequestStateOpen,
+					State:     faberv1beta1.PullRequestStateOpen,
 				}
 			}
-			if dispRes.PostCheckStatus != nil {
-				opts.Run.Status.PostCheckResult = dispRes.PostCheckStatus
+			if dispRes.Verification != nil && opts.Run != nil {
+				opts.Run.Status.Verification = dispRes.Verification.DeepCopy()
 			}
 
 			seq := 0
 			if opts.NextSeq != nil {
 				seq = opts.NextSeq()
 			}
-			appendStepAndPublish(ctx, r.Store, logger, opts.Policy.Name, &store.RunStep{
+			appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
 				RunID: opts.RunID,
 				Seq:   seq,
 				Kind:  store.StepKindAction,
-				Name:  rule.Name,
+				Name:  m.Route.Name,
 				PayloadJSON: marshalJSONOrEmpty(map[string]any{
-					"routeName":     dispRes.Status.RouteName,
-					"action":        dispRes.Status.Action,
-					"status":        dispRes.Status.Status,
-					"shadow":        dispRes.Status.Status == "shadow",
-					"target":        dispRes.Status.Target,
-					"message":       dispRes.Status.Message,
-					"effectiveMode": dispRes.TrustDecision.EffectiveMode,
+					"routeName":      m.Route.Name,
+					"actionName":     dispRes.Status.ActionName,
+					"kind":           dispRes.Status.Kind,
+					"status":         dispRes.Status.Status,
+					"observe":        dispRes.Status.Status == "observe",
+					"target":         dispRes.Status.Target,
+					"message":        dispRes.Status.Message,
+					"effectiveTrust": dispRes.TrustDecision.Formula.Effective,
 				}),
 				DurationMs: stepDur.Milliseconds(),
 			})
 
 			if dispRes.PostCheck != nil && !dispRes.PostCheck.Passed {
 				if dispRes.PostCheck.DemotedToHITL && !demotedApplied {
-					if demoteErr := r.handlePostCheckDemotion(ctx, profiles, opts.Policy, opts.Run, opts.RunID, dispRes.PostCheck, logger); demoteErr != nil && logger != nil {
+					if demoteErr := r.handlePostCheckDemotion(ctx, auto, opts.Run, opts.RunID, actionName, dispRes.PostCheck, logger); demoteErr != nil && logger != nil {
 						logger.Warn("postCheck demotion update failed", slog.Any("error", demoteErr))
 					}
 				}
@@ -767,38 +643,31 @@ func (r *RemediationRunReconciler) executeMatchedRoutes(
 			}
 
 			if dispErr == nil && dispRes.Status.Status == "blocked" {
-				dispErr = fmt.Errorf("action blocked by trust policy: %s", dispRes.Status.Message)
-			}
-
-			if dispErr == nil &&
-				dispRes.Status.Status == "succeeded" &&
-				dispRes.TrustDecision.StreakEligible &&
-				(dispRes.PostCheck == nil || dispRes.PostCheck.Passed) {
-				r.incrementActionProfileTrustStreak(ctx, profiles, logger)
+				dispErr = fmt.Errorf("action blocked by trust or evidence gate: %s", dispRes.Status.Message)
 			}
 		}
 
 		if dispErr != nil && firstErr == nil {
-			firstErr = fmt.Errorf("route %q (%s): %w", rule.Name, rule.Action, dispErr)
+			firstErr = fmt.Errorf("route %q (%s): %w", m.Route.Name, m.Action.Kind, dispErr)
 		}
 	}
 
 	return firstErr
 }
 
-func needsForgeClientForRule(raw faberv1alpha1.RouteActionType) bool {
-	switch strings.ToLower(strings.TrimSpace(string(raw))) {
-	case "openpr", "open_pr",
-		"comment_on_pr", "commentonpr",
-		"push_to_pr", "pushtopr",
-		"create_issue", "createissue":
+func needsForgeClientForAction(kind faberv1beta1.ActionKind) bool {
+	switch kind {
+	case faberv1beta1.ActionKindOpenPR,
+		faberv1beta1.ActionKindCommentOnPR,
+		faberv1beta1.ActionKindPushToPR,
+		faberv1beta1.ActionKindCreateIssue:
 		return true
 	default:
 		return false
 	}
 }
 
-func (r *RemediationRunReconciler) resolveK8sActionExecutor() (*action.K8sActionExecutor, error) {
+func (r *AutomationRunReconciler) resolveK8sActionExecutor() (*action.K8sActionExecutor, error) {
 	if r.K8sActionExecutor != nil {
 		return r.K8sActionExecutor, nil
 	}
@@ -811,7 +680,7 @@ func (r *RemediationRunReconciler) resolveK8sActionExecutor() (*action.K8sAction
 	})
 }
 
-func (r *RemediationRunReconciler) resolveWebhookExecutor() *action.WebhookExecutor {
+func (r *AutomationRunReconciler) resolveWebhookExecutor() *action.WebhookExecutor {
 	if r.WebhookExecutor != nil {
 		return r.WebhookExecutor
 	}
@@ -821,7 +690,7 @@ func (r *RemediationRunReconciler) resolveWebhookExecutor() *action.WebhookExecu
 	})
 }
 
-func (r *RemediationRunReconciler) resolvePostCheckRunner() (*action.PostCheckRunner, error) {
+func (r *AutomationRunReconciler) resolvePostCheckRunner() (*action.PostCheckRunner, error) {
 	if r.PostCheckRunner != nil {
 		return r.PostCheckRunner, nil
 	}
@@ -834,13 +703,16 @@ func (r *RemediationRunReconciler) resolvePostCheckRunner() (*action.PostCheckRu
 	})
 }
 
-func (r *RemediationRunReconciler) buildActionDispatchRequest(
+func (r *AutomationRunReconciler) buildActionDispatchRequest(
 	ctx context.Context,
-	rule faberv1alpha1.RouteRule,
-	profile *faberv1alpha1.ResolvedActionProfile,
+	m MatchedPlaybookRoute,
 	opts routeDispatchOptions,
 	loadSecrets bool,
 ) (action.DispatchRequest, error) {
+	auto := opts.Resolved.Automation
+	pb := opts.Resolved.Playbook
+	repo := opts.Resolved.PrimaryRepo
+
 	outputMap := parseJSONMap(opts.Output)
 	var inputMap map[string]any
 	if opts.Run != nil && opts.Run.Spec.Input != nil {
@@ -848,55 +720,56 @@ func (r *RemediationRunReconciler) buildActionDispatchRequest(
 	}
 
 	title, summary, rootCause, lesson, suggestedRule := parsePROutputFields(opts.Output)
-	shadowMode := opts.Policy.Spec.ShadowMode || profile.ShadowMode
-	if opts.Run != nil && opts.Run.Spec.DryRun {
-		shadowMode = true
-	}
+	actCopy := m.Action
 
 	req := action.DispatchRequest{
-		RouteName:              rule.Name,
-		Action:                 rule.Action,
-		Target:                 strings.TrimSpace(rule.Target),
-		Summary:                summary,
-		PolicyTrust:            opts.Policy.Spec.TrustMode,
-		RouteTrust:             rule.TrustMode,
-		Profile:                profile,
-		ShadowMode:             shadowMode,
-		RequireApproval:        rule.RequireApproval,
-		HumanApproved:          opts.HumanApproved,
-		HumanRejected:          opts.HumanRejected,
-		VerifierRan:            opts.VerifierRan,
-		VerifierApproved:       opts.VerifierApproved,
-		VerifierReason:         opts.VerifierReason,
-		GraduationStreakTarget: action.DefaultGraduationStreakTarget,
+		ActionName:       actCopy.Name,
+		Action:           &actCopy,
+		ActionKind:       actCopy.Kind,
+		Target:           strings.TrimSpace(m.Route.Target),
+		Summary:          summary,
+		RequestedTrust:   auto.Spec.Trust,
+		PlaybookVerified: pb != nil && pb.Status.VerificationState.IsVerified(),
+		TrustPolicy:      opts.Resolved.TrustPolicy,
+		EarnedTrust:      resolveActionEarnedTrust(auto, actCopy.Name),
+		DryRun:           opts.Run != nil && opts.Run.Spec.DryRun,
+		HumanApproved:    opts.HumanApproved,
+		HumanRejected:    opts.HumanRejected,
+		VerifierRan:      opts.VerifierRan,
+		VerifierApproved: opts.VerifierApproved,
+		VerifierReason:   opts.VerifierReason,
+		EvidenceInput:    opts.EvidenceInput,
+	}
+	if opts.Run != nil && opts.Run.Status.Evidence != nil {
+		req.Evidence = opts.Run.Status.Evidence.DeepCopy()
 	}
 
-	switch strings.ToLower(strings.TrimSpace(string(rule.Action))) {
-	case "notify":
+	switch actCopy.Kind {
+	case faberv1beta1.ActionKindNotify:
 		req.Notify = &action.NotifyActionRequest{
-			RouteName: rule.Name,
-			Target:    strings.TrimSpace(rule.Target),
-			Summary:   summary,
-			Details:   outputMap,
+			ActionName: actCopy.Name,
+			Target:     strings.TrimSpace(m.Route.Target),
+			Summary:    summary,
+			Details:    outputMap,
 		}
 
-	case "openpr", "open_pr":
+	case faberv1beta1.ActionKindOpenPR:
 		syncReq := &forge.SyncPRRequest{
-			PolicyName:    opts.Policy.Name,
+			PolicyName:    auto.Name,
 			DedupeKey:     opts.Run.Spec.DedupeKey,
 			RunID:         opts.RunID,
 			DryRun:        opts.Run.Spec.DryRun,
-			Draft:         rule.Draft || (profile.OpenPR != nil && profile.OpenPR.Draft),
-			Labels:        append([]string(nil), rule.Labels...),
+			Draft:         actCopy.Draft,
+			Labels:        append([]string(nil), actCopy.Labels...),
 			Title:         title,
 			Summary:       summary,
 			RootCause:     rootCause,
 			Lesson:        lesson,
 			SuggestedRule: suggestedRule,
-			Attribution:   ResolveAttribution(r.Attribution, opts.Repo),
+			Attribution:   ResolveAttribution(r.Attribution, repo),
 		}
-		if opts.Repo != nil {
-			ef := opts.Repo.Spec.EffectiveForge()
+		if repo != nil {
+			ef := repo.Spec.EffectiveForge()
 			syncReq.Owner = ef.Owner
 			syncReq.Repo = ef.Repo
 			syncReq.DefaultBranch = ef.DefaultBranch
@@ -910,7 +783,7 @@ func (r *RemediationRunReconciler) buildActionDispatchRequest(
 		}
 		req.OpenPR = syncReq
 
-	case "comment_on_pr", "commentonpr":
+	case faberv1beta1.ActionKindCommentOnPR:
 		prNum := extractPRNumber(outputMap, inputMap, opts.Run)
 		body := firstNonEmptyString(
 			stringFromMap(outputMap, "comment"),
@@ -921,28 +794,28 @@ func (r *RemediationRunReconciler) buildActionDispatchRequest(
 		req.CommentOnPR = &forge.CommentOnPRRequest{
 			PRNumber:    prNum,
 			Body:        body,
-			Attribution: ResolveAttribution(r.Attribution, opts.Repo),
+			Attribution: ResolveAttribution(r.Attribution, repo),
 		}
 
-	case "push_to_pr", "pushtopr":
+	case faberv1beta1.ActionKindPushToPR:
 		prNum := extractPRNumber(outputMap, inputMap, opts.Run)
 		p := &forge.PushToPRRequest{
 			PRNumber:    prNum,
 			Headline:    firstNonEmptyString(title, stringFromMap(outputMap, "commitMessage"), summary),
 			Body:        summary,
-			Attribution: ResolveAttribution(r.Attribution, opts.Repo),
+			Attribution: ResolveAttribution(r.Attribution, repo),
 		}
 		if opts.Tier1 != nil {
 			p.Diff = opts.Tier1.Diff
 		}
 		req.PushToPR = p
 
-	case "create_issue", "createissue":
+	case faberv1beta1.ActionKindCreateIssue:
 		issueTitle := firstNonEmptyString(
 			stringFromMap(outputMap, "issueTitle"),
 			title,
 			summary,
-			fmt.Sprintf("Faber report for %s", opts.Policy.Name),
+			fmt.Sprintf("Faber report for %s", auto.Name),
 		)
 		issueBody := firstNonEmptyString(
 			stringFromMap(outputMap, "issueBody"),
@@ -950,177 +823,138 @@ func (r *RemediationRunReconciler) buildActionDispatchRequest(
 			summary,
 		)
 		req.CreateIssue = &forge.CreateIssueRequest{
-			Title:       issueTitle,
-			Body:        issueBody,
-			Labels:      append([]string(nil), rule.Labels...),
-			Attribution: ResolveAttribution(r.Attribution, opts.Repo),
+			Title:         issueTitle,
+			Body:          issueBody,
+			Labels:        append([]string(nil), actCopy.Labels...),
+			DedupeByTitle: actCopy.DedupeByTitle,
+			Attribution:   ResolveAttribution(r.Attribution, repo),
 		}
 
-	case "webhook":
+	case faberv1beta1.ActionKindWebhook:
+		whCfg, whConn := resolveWebhookActionConfig(opts.Resolved.Connectors, m.Route.Target)
+		req.WebhookConfig = whCfg
 		var secret string
-		if loadSecrets && profile.Webhook != nil && profile.Webhook.SecretRef != nil {
-			val, err := r.readSecretString(ctx, opts.Policy.Namespace, *profile.Webhook.SecretRef)
+		if loadSecrets && whConn != nil && whConn.Spec.SecretRef != nil {
+			val, err := r.readSecretString(ctx, auto.Namespace, *whConn.Spec.SecretRef)
 			if err != nil {
-				return action.DispatchRequest{}, fmt.Errorf("read webhook secret: %w", err)
+				return action.DispatchRequest{}, fmt.Errorf("read webhook Connector %q secret: %w", whConn.Name, err)
 			}
 			secret = val
 		}
 		req.Webhook = &action.WebhookActionRequest{
 			EventID:       opts.RunID,
-			Source:        "faber/policy/" + opts.Policy.Name,
+			Source:        "faber/automation/" + auto.Name,
 			Subject:       opts.Run.Name,
 			Payload:       outputMap,
 			SigningSecret: secret,
 		}
 
-	case "k8s_action", "k8saction":
-		k8sReq, err := extractK8sActionRequest(outputMap, opts.Policy.Namespace)
+	case faberv1beta1.ActionKindK8sAction:
+		k8sReq, err := extractK8sActionRequest(outputMap, auto.Namespace)
 		if err != nil {
 			return action.DispatchRequest{}, err
 		}
 		req.K8sAction = k8sReq
+		req.K8sPolicy = action.K8sActionPolicyFromPlaybookAction(&actCopy)
+		if len(k8sReq.Targets) > 0 {
+			req.Workload = k8sReq.Targets[0].Name
+			req.WorkloadNamespace = k8sReq.Targets[0].Namespace
+		}
 	}
 
-	if loadSecrets && profile.PostCheck != nil && profile.PostCheck.Enabled {
-		if profile.PostCheck.HTTP != nil && profile.PostCheck.HTTP.AuthSecretRef != nil {
-			tok, err := r.readSecretString(ctx, opts.Policy.Namespace, *profile.PostCheck.HTTP.AuthSecretRef)
-			if err != nil {
-				return action.DispatchRequest{}, fmt.Errorf("read postCheck http auth secret: %w", err)
+	if postCfg, httpSec, promSec := resolvePostCheckConfig(pb, &actCopy, opts.Resolved.Connectors); postCfg != nil {
+		req.PostCheck = postCfg
+		if loadSecrets {
+			if httpSec != nil {
+				tok, err := r.readSecretString(ctx, auto.Namespace, *httpSec)
+				if err != nil {
+					return action.DispatchRequest{}, fmt.Errorf("read postCheck http auth secret: %w", err)
+				}
+				req.PostCheckHTTPAuthToken = tok
 			}
-			req.PostCheckHTTPAuthToken = tok
-		}
-		if profile.PostCheck.Prometheus != nil && profile.PostCheck.Prometheus.AuthSecretRef != nil {
-			tok, err := r.readSecretString(ctx, opts.Policy.Namespace, *profile.PostCheck.Prometheus.AuthSecretRef)
-			if err != nil {
-				return action.DispatchRequest{}, fmt.Errorf("read postCheck prometheus auth secret: %w", err)
+			if promSec != nil {
+				tok, err := r.readSecretString(ctx, auto.Namespace, *promSec)
+				if err != nil {
+					return action.DispatchRequest{}, fmt.Errorf("read postCheck prometheus auth secret: %w", err)
+				}
+				req.PostCheckPrometheusAuthToken = tok
 			}
-			req.PostCheckPrometheusAuthToken = tok
 		}
 	}
 
 	return req, nil
 }
 
-func (r *RemediationRunReconciler) handlePostCheckDemotion(
+func (r *AutomationRunReconciler) handlePostCheckDemotion(
 	ctx context.Context,
-	profiles []*faberv1alpha1.ActionProfile,
-	policy *faberv1alpha1.MaintenancePolicy,
-	run *faberv1alpha1.RemediationRun,
+	auto *faberv1beta1.Automation,
+	run *faberv1beta1.AutomationRun,
 	runID string,
+	actionName string,
 	outcome *action.PostCheckOutcome,
 	logger *slog.Logger,
 ) error {
-	nowFn := r.Now
-	if nowFn == nil {
-		nowFn = time.Now
+	if auto == nil {
+		return nil
 	}
-	now := nowFn().UTC()
-	nowMeta := metav1.NewTime(now)
-
-	var errs []error
-	for _, prof := range profiles {
-		if prof == nil || r.Client == nil {
-			continue
-		}
-		var latest faberv1alpha1.ActionProfile
-		if err := r.Get(ctx, types.NamespacedName{Namespace: prof.Namespace, Name: prof.Name}, &latest); err != nil {
-			if !apierrors.IsNotFound(err) {
-				errs = append(errs, err)
-			}
-			continue
-		}
-		latest.Status.DemotedAt = &nowMeta
-		latest.Status.TrustStreak = 0
-		if err := r.Status().Update(ctx, &latest); err != nil {
-			if apierrors.IsConflict(err) {
-				var retry faberv1alpha1.ActionProfile
-				if gerr := r.Get(ctx, types.NamespacedName{Namespace: prof.Namespace, Name: prof.Name}, &retry); gerr == nil {
-					retry.Status.DemotedAt = &nowMeta
-					retry.Status.TrustStreak = 0
-					err = r.Status().Update(ctx, &retry)
-				}
-			}
-			if err != nil {
-				errs = append(errs, err)
-			}
-		}
-	}
-
-	msg := "post-action verification failed and demoted ActionProfile to HITL"
+	msg := "post-action verification failed and demoted earned trust"
 	if outcome != nil && strings.TrimSpace(outcome.Message) != "" {
 		msg = outcome.Message
 	}
-	r.setPolicyCircuitCondition(ctx, policy, true, "PostCheckFailed", truncateTo(msg, 1024))
-	if r.Metrics != nil && policy != nil {
+
+	var actionNames []string
+	if strings.TrimSpace(actionName) != "" {
+		actionNames = []string{strings.TrimSpace(actionName)}
+	}
+	err := applyAutomationTrustDemotion(
+		ctx,
+		r.Client,
+		r.Now,
+		auto.Namespace,
+		auto.Name,
+		actionNames,
+		trust.DemotionTriggerPostCheckFailure,
+		msg,
+	)
+
+	r.setAutomationCircuitCondition(ctx, auto, true, "PostCheckFailed", truncateTo(msg, 1024))
+	if r.Metrics != nil {
 		r.Metrics.IncCircuitBreakerTrip(
-			policy.Name,
+			auto.Name,
 			observability.CircuitBreakerScopePolicy,
 			"post_check_failed",
 		)
 	}
-	if r.Audit != nil && policy != nil {
-		ns := policy.Namespace
+	if r.Audit != nil {
+		ns := auto.Namespace
 		if run != nil && run.Namespace != "" {
 			ns = run.Namespace
 		}
 		r.Audit.Record(observability.AuditEvent{
 			EventType: observability.AuditEventCircuitBreakerTripped,
 			Namespace: ns,
-			Policy:    policy.Name,
+			Policy:    auto.Name,
 			RunID:     runID,
 			Outcome:   "demoted",
 			Reason:    "post_check_failed",
 			Details: map[string]any{
+				"action":  actionName,
 				"message": msg,
 			},
 		})
 	}
-	if logger != nil && policy != nil {
-		logger.Warn("postCheck regression demoted ActionProfile to HITL and tripped policy circuit breaker",
-			slog.String("policy", policy.Name),
+	if logger != nil {
+		logger.Warn("postCheck regression demoted earned trust and tripped automation circuit breaker",
+			slog.String("automation", auto.Name),
+			slog.String("action", actionName),
 			slog.String("run_id", runID),
 			slog.String("message", msg),
 		)
 	}
-	return errors.Join(errs...)
+	return err
 }
 
-func (r *RemediationRunReconciler) incrementActionProfileTrustStreak(
-	ctx context.Context,
-	profiles []*faberv1alpha1.ActionProfile,
-	logger *slog.Logger,
-) {
-	if r.Client == nil {
-		return
-	}
-	for _, prof := range profiles {
-		if prof == nil {
-			continue
-		}
-		var latest faberv1alpha1.ActionProfile
-		if err := r.Get(ctx, types.NamespacedName{Namespace: prof.Namespace, Name: prof.Name}, &latest); err != nil {
-			continue
-		}
-		latest.Status.TrustStreak++
-		if err := r.Status().Update(ctx, &latest); err != nil {
-			if apierrors.IsConflict(err) {
-				var retry faberv1alpha1.ActionProfile
-				if gerr := r.Get(ctx, types.NamespacedName{Namespace: prof.Namespace, Name: prof.Name}, &retry); gerr == nil {
-					retry.Status.TrustStreak++
-					err = r.Status().Update(ctx, &retry)
-				}
-			}
-			if err != nil && logger != nil {
-				logger.Warn("increment ActionProfile trustStreak failed",
-					slog.String("profile", prof.Name),
-					slog.Any("error", err),
-				)
-			}
-		}
-	}
-}
-
-func appendActionResultStatus(run *faberv1alpha1.RemediationRun, res faberv1alpha1.ActionResultStatus) {
+func appendActionResultStatus(run *faberv1beta1.AutomationRun, res faberv1beta1.ActionResultStatus) {
 	if run == nil {
 		return
 	}
@@ -1130,38 +964,6 @@ func appendActionResultStatus(run *faberv1alpha1.RemediationRun, res faberv1alph
 	res.Target = truncateTo(res.Target, 512)
 	res.Message = truncateTo(res.Message, 1024)
 	run.Status.ActionResults = append(run.Status.ActionResults, res)
-}
-
-func mergeShadowPlanStatus(run *faberv1alpha1.RemediationRun, plan *faberv1alpha1.ShadowPlanStatus) {
-	if run == nil || plan == nil {
-		return
-	}
-	if run.Status.ShadowPlan == nil {
-		cp := plan.DeepCopy()
-		cp.Summary = truncateTo(cp.Summary, 2048)
-		run.Status.ShadowPlan = cp
-		return
-	}
-	cur := run.Status.ShadowPlan
-	for _, act := range plan.WouldExecute {
-		if len(cur.WouldExecute) >= 16 {
-			break
-		}
-		cur.WouldExecute = append(cur.WouldExecute, act)
-	}
-	for _, tgt := range plan.Targets {
-		if len(cur.Targets) >= 32 {
-			break
-		}
-		cur.Targets = append(cur.Targets, truncateTo(tgt, 256))
-	}
-	if strings.TrimSpace(plan.Summary) != "" {
-		if cur.Summary == "" {
-			cur.Summary = truncateTo(plan.Summary, 2048)
-		} else {
-			cur.Summary = truncateTo(cur.Summary+"\n"+plan.Summary, 2048)
-		}
-	}
 }
 
 func parseJSONMap(raw []byte) map[string]any {
@@ -1227,7 +1029,7 @@ func extractIntFromMap(m map[string]any, keys ...string) int {
 	return 0
 }
 
-func extractPRNumber(outputMap, inputMap map[string]any, run *faberv1alpha1.RemediationRun) int {
+func extractPRNumber(outputMap, inputMap map[string]any, run *faberv1beta1.AutomationRun) int {
 	if n := extractIntFromMap(outputMap, "prNumber", "pr_number", "pullRequestNumber"); n > 0 {
 		return n
 	}
@@ -1235,7 +1037,7 @@ func extractPRNumber(outputMap, inputMap map[string]any, run *faberv1alpha1.Reme
 		return n
 	}
 	if run != nil && run.Annotations != nil {
-		if raw := strings.TrimSpace(run.Annotations[faberv1alpha1.AnnotationPRNumber]); raw != "" {
+		if raw := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationPRNumber]); raw != "" {
 			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
 				return parsed
 			}
@@ -1310,19 +1112,19 @@ func errStringOrEmpty(err error) string {
 	return err.Error()
 }
 
-// prSinkForgeAdapter bridges a test or legacy PRSink into action.Router for OpenPR
-// when a full forge.Client is not configured.
+// prSinkForgeAdapter bridges a PRSink into action.Router for open_pr when a full
+// forge.Client is not configured (for example in unit tests).
 type prSinkForgeAdapter struct {
 	sink  PRSink
-	repo  *faberv1alpha1.GitOpsRepository
-	pol   *faberv1alpha1.MaintenancePolicy
-	run   *faberv1alpha1.RemediationRun
+	repo  *faberv1beta1.Repository
+	auto  *faberv1beta1.Automation
+	run   *faberv1beta1.AutomationRun
 	raw   []byte
 	tier1 *Tier1ExecutionResult
 }
 
-func (a *prSinkForgeAdapter) Provider() faberv1alpha1.ForgeProvider {
-	return faberv1alpha1.ForgeProviderGitHub
+func (a *prSinkForgeAdapter) Provider() faberv1beta1.ForgeProvider {
+	return faberv1beta1.ForgeProviderGitHub
 }
 
 func (a *prSinkForgeAdapter) FetchRepoBundle(context.Context, string, []string) (*sandbox.RepoBundle, error) {
@@ -1332,7 +1134,7 @@ func (a *prSinkForgeAdapter) FetchRepoBundle(context.Context, string, []string) 
 func (a *prSinkForgeAdapter) SyncPullRequest(ctx context.Context, req forge.SyncPRRequest) (*forge.SyncPRResult, error) {
 	sinkReq := PRSinkRequest{
 		Repository: a.repo,
-		Policy:     a.pol,
+		Automation: a.auto,
 		Run:        a.run,
 		Output:     json.RawMessage(a.raw),
 		Draft:      req.Draft,

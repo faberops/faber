@@ -70,7 +70,7 @@ func (r *TargetClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 
-	version, checkErr := pool.CheckCluster(ctx, &tc)
+	version, checkErr := pool.CheckConnectivity(ctx, &tc)
 	tc.Status.ObservedGeneration = tc.Generation
 	tc.Status.LastCheckedAt = &now
 

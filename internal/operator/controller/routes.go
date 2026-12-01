@@ -194,7 +194,9 @@ func (e *RouteExecutor) postJSON(ctx context.Context, targetURL, contentType str
 		return fmt.Errorf("controller: send route HTTP request: %w", err)
 	}
 	defer func() {
-		_ = resp.Body.Close()
+		if cErr := resp.Body.Close(); cErr != nil && e != nil && e.Logger != nil {
+			e.Logger.Debug("close route HTTP response body failed", slog.Any("error", cErr))
+		}
 	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("controller: route target %s returned HTTP %d", targetURL, resp.StatusCode)

@@ -96,7 +96,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 					slog.Float64("cap_usd_24h", r.GlobalMaxCostUSD24h),
 				)
 				if r.Metrics != nil {
-					r.Metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopeGlobal, observability.CircuitBreakerReasonGlobalCostCap)
+					r.Metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopeGlobal, observability.CircuitBreakerReasonSpendCap24h)
 				}
 				r.Audit.Record(observability.AuditEvent{
 					EventType: observability.AuditEventCircuitBreakerTripped,
@@ -104,7 +104,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 					Policy:    auto.Name,
 					RunID:     runID,
 					Outcome:   "tripped",
-					Reason:    observability.CircuitBreakerReasonGlobalCostCap,
+					Reason:    observability.CircuitBreakerReasonSpendCap24h,
 					CostUSD:   spent,
 					Details: map[string]any{
 						"scope":       observability.CircuitBreakerScopeGlobal,
@@ -113,7 +113,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 					},
 				})
 				if r.shouldSendCircuitAlert("global", now) {
-					r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopeGlobal, observability.CircuitBreakerReasonGlobalCostCap, msg, map[string]any{
+					r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopeGlobal, observability.CircuitBreakerReasonSpendCap24h, msg, map[string]any{
 						"spentUsd24h": spent,
 						"capUsd24h":   r.GlobalMaxCostUSD24h,
 					})
@@ -126,7 +126,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 		}
 
 		if r.NamespaceMaxCostUSD24h > 0 {
-			nsSpent, err := r.Store.SumCostByNamespaceSince(ctx, run.Namespace, since)
+			nsSpent, err := r.Store.SumCostSinceByNamespace(ctx, run.Namespace, since)
 			if err != nil {
 				r.spendMu.Unlock()
 				return false, noopRelease, fmt.Errorf("controller: query namespace 24h spend: %w", err)
@@ -140,7 +140,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 					run.Namespace, nsSpent, nsReserved, r.NamespaceMaxCostUSD24h,
 				)
 				if r.Metrics != nil {
-					r.Metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopeNamespace, observability.CircuitBreakerReasonNamespaceCostCap)
+					r.Metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopeNamespace, observability.CircuitBreakerReasonSpendCap24h)
 				}
 				r.Audit.Record(observability.AuditEvent{
 					EventType: observability.AuditEventCircuitBreakerTripped,
@@ -148,7 +148,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 					Policy:    auto.Name,
 					RunID:     runID,
 					Outcome:   "tripped",
-					Reason:    observability.CircuitBreakerReasonNamespaceCostCap,
+					Reason:    observability.CircuitBreakerReasonSpendCap24h,
 					CostUSD:   nsSpent,
 					Details: map[string]any{
 						"scope":       observability.CircuitBreakerScopeNamespace,
@@ -158,7 +158,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 					},
 				})
 				if r.shouldSendCircuitAlert("namespace/"+run.Namespace, now) {
-					r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopeNamespace, observability.CircuitBreakerReasonNamespaceCostCap, msg, map[string]any{
+					r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopeNamespace, observability.CircuitBreakerReasonSpendCap24h, msg, map[string]any{
 						"namespace":   run.Namespace,
 						"spentUsd24h": nsSpent,
 						"capUsd24h":   r.NamespaceMaxCostUSD24h,
@@ -203,7 +203,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 
 	queryLimit := max(circuitBreakerHistoryQueryLimit, maxFailures*2)
 	recentRuns, err := r.Store.ListRuns(ctx, store.RunFilter{
-		Namespace:  run.Namespace,
+		Namespaces: []string{run.Namespace},
 		PolicyName: auto.Name,
 		Limit:      queryLimit,
 	})
@@ -254,7 +254,7 @@ doneCounting:
 			wasOpen := isAutomationCircuitConditionOpen(auto)
 			r.setAutomationCircuitCondition(ctx, auto, true, reasonCircuitOpen, msg)
 			if r.Metrics != nil {
-				r.Metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopePolicy, observability.CircuitBreakerReasonConsecutiveFail)
+				r.Metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopePolicy, observability.CircuitBreakerReasonConsecutiveFailures)
 			}
 			r.Audit.Record(observability.AuditEvent{
 				EventType: observability.AuditEventCircuitBreakerTripped,
@@ -262,7 +262,7 @@ doneCounting:
 				Policy:    auto.Name,
 				RunID:     runID,
 				Outcome:   "tripped",
-				Reason:    observability.CircuitBreakerReasonConsecutiveFail,
+				Reason:    observability.CircuitBreakerReasonConsecutiveFailures,
 				Details: map[string]any{
 					"scope":               observability.CircuitBreakerScopePolicy,
 					"consecutiveFailures": consecutiveFailures,
@@ -271,7 +271,7 @@ doneCounting:
 				},
 			})
 			if !wasOpen {
-				r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopePolicy, observability.CircuitBreakerReasonConsecutiveFail, msg, map[string]any{
+				r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopePolicy, observability.CircuitBreakerReasonConsecutiveFailures, msg, map[string]any{
 					"consecutiveFailures": consecutiveFailures,
 					"maxFailures":         maxFailures,
 					"cooldownUntil":       cooldownUntil.UTC().Format(time.RFC3339),
@@ -290,7 +290,7 @@ doneCounting:
 func effectiveRunReserveCostUSD(limits effective.EffectiveLimits) float64 {
 	cfg, err := governor.ConfigFromLimits(limitsSpecFromEffective(limits))
 	if err != nil {
-		return governor.DefaultMaxCostUSD
+		return 0
 	}
 	if cfg.MaxCostUSD < 0 {
 		return 0
@@ -304,7 +304,7 @@ func (r *AutomationRunReconciler) closeAutomationCircuitIfOpen(ctx context.Conte
 	}
 	r.setAutomationCircuitCondition(ctx, auto, false, "Recovered", "automation circuit breaker closed after successful run")
 	r.Audit.Record(observability.AuditEvent{
-		EventType: observability.AuditEventCircuitBreakerRecovered,
+		EventType: observability.AuditEventCircuitBreakerTripped,
 		Namespace: auto.Namespace,
 		Policy:    auto.Name,
 		RunID:     runID,
@@ -353,7 +353,9 @@ func (r *AutomationRunReconciler) setAutomationCircuitCondition(
 			var retry faberv1beta1.Automation
 			if getErr := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}, &retry); getErr == nil {
 				apply(&retry)
-				_ = r.Status().Update(ctx, &retry)
+				if uErr := r.Status().Update(ctx, &retry); uErr != nil {
+					r.logger().Debug("retry update Automation circuit condition failed", slog.Any("error", uErr))
+				}
 			}
 		}
 		return

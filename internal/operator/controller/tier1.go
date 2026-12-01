@@ -74,10 +74,7 @@ type resolvedTier1Config struct {
 }
 
 func resolveTier1Config(repo *faberv1beta1.Repository, auto *faberv1beta1.Automation, pb *faberv1beta1.Playbook) resolvedTier1Config {
-	enabled := false
-	if repo != nil && repo.Spec.Validator != nil {
-		enabled = true
-	}
+	enabled := repo != nil && repo.Spec.Validator != nil
 	if pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil {
 		req := pb.Spec.Requires.Validator
 		if req.Required == nil || *req.Required {
@@ -247,12 +244,13 @@ func (s *ForgePRSink) resolveForge(ctx context.Context, repo *faberv1beta1.Repos
 	if s.ForgeFactory != nil {
 		return s.ForgeFactory(ctx, repo)
 	}
-	if s.ClientFactory != nil && forge.ProviderFromRepository(repo) == faberv1beta1.ForgeProviderGitHub {
+	if s.ClientFactory != nil && repo.Spec.EffectiveForge().Provider == faberv1beta1.ForgeProviderGitHub {
 		gh, err := s.ClientFactory(ctx, repo)
 		if err != nil {
 			return nil, err
 		}
-		return forge.WrapGitHubClient(gh, s.Metrics, s.Now), nil
+		ef := repo.Spec.EffectiveForge()
+		return github.NewWithClient(gh, ef.Owner, ef.Repo, ef.DefaultBranch, ef.BranchPrefix, s.Now)
 	}
 	return forge.NewFromRepository(ctx, s.K8sReader, repo, s.HTTPClient, s.Metrics, s.Now)
 }
@@ -299,55 +297,79 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 	if !tier1Cfg.enabled {
 		return nil, nil
 	}
-	if repo == nil {
-		return nil, errors.New("Repository is required for Tier 1 sandbox execution")
+	if tier1Cfg.templateName == "" && r.SandboxFactory == nil {
+		return nil, errors.New("sandbox enabled but no sandboxTemplateRef configured on Repository")
 	}
 
-	drv, err := r.buildForge(ctx, repo)
-	if err != nil {
-		return nil, fmt.Errorf("init forge client for repo bundle: %w", err)
+	onExec := func(execCtx context.Context, cmd []string, res *sandbox.ExecResult, dur time.Duration) {
+		if r.Store == nil || runID == "" {
+			return
+		}
+		payloadMap := map[string]any{
+			"command": cmd,
+		}
+		if res != nil {
+			payloadMap["exitCode"] = res.ExitCode
+			payloadMap["stdout"] = truncateStatusText(res.Stdout)
+			payloadMap["stderr"] = truncateStatusText(res.Stderr)
+		}
+		appendStepAndPublish(execCtx, r.Store, logger, auto.Name, &store.RunStep{
+			RunID:       runID,
+			Seq:         nextSeq(),
+			Kind:        store.StepKindSandboxExec,
+			Name:        strings.Join(cmd, " "),
+			PayloadJSON: marshalJSONOrEmpty(payloadMap),
+			DurationMs:  dur.Milliseconds(),
+		})
 	}
 
-	ef := repo.Spec.EffectiveForge()
-	branch := ef.DefaultBranch
-	if fbBranch := extractPRFeedbackBranch(repo, run, inputRaw); fbBranch != "" {
-		branch = fbBranch
-	}
-	historyPaths := extractHistoryPaths(inputRaw)
+	var bundle *sandbox.RepoBundle
+	if repo != nil && (r.ForgeFactory != nil || r.GitHubClientFactory != nil || forge.HasCredentials(repo)) {
+		drv, err := r.buildForge(ctx, repo)
+		if err != nil {
+			return nil, fmt.Errorf("init forge client for repo bundle: %w", err)
+		}
 
-	bundleStart := time.Now()
-	bundle, err := drv.FetchRepoBundle(ctx, branch, historyPaths)
-	bundleDur := time.Since(bundleStart)
-	appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
-		RunID: runID,
-		Seq:   nextSeq(),
-		Kind:  store.StepKindRepoBundle,
-		Name:  "fetch_repo_bundle",
-		PayloadJSON: marshalJSONOrEmpty(map[string]any{
-			"repository": repo.Name,
-			"branch":     branch,
-			"durationMs": bundleDur.Milliseconds(),
-			"error":      errStringOrEmpty(err),
-		}),
-		DurationMs: bundleDur.Milliseconds(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("fetch repository bundle: %w", err)
-	}
+		ef := repo.Spec.EffectiveForge()
+		branch := ef.DefaultBranch
+		historyPaths := extractHistoryPaths(inputRaw)
 
-	onExec := func(ev sandbox.ExecEvent) {
+		bundleStart := time.Now()
+		if fbBranch := extractPRFeedbackBranch(repo, run, inputRaw); fbBranch != "" {
+			fetched, branchErr := drv.FetchRepoBundle(ctx, fbBranch, historyPaths)
+			if branchErr == nil {
+				bundle = fetched
+				branch = fbBranch
+			} else if logger != nil {
+				logger.Warn("fetch PR feedback branch bundle failed, falling back to default branch",
+					slog.String("run_id", runID),
+					slog.String("branch", fbBranch),
+					slog.String("default_branch", branch),
+					slog.Any("error", branchErr),
+				)
+			}
+		}
+		var errBundle error
+		if bundle == nil {
+			bundle, errBundle = drv.FetchRepoBundle(ctx, branch, historyPaths)
+		}
+		bundleDur := time.Since(bundleStart)
 		appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
 			RunID: runID,
 			Seq:   nextSeq(),
 			Kind:  store.StepKindSandboxExec,
-			Name:  "sandbox_exec",
+			Name:  "fetch_repo_bundle",
 			PayloadJSON: marshalJSONOrEmpty(map[string]any{
-				"command":    ev.Command,
-				"exitCode":   ev.ExitCode,
-				"durationMs": ev.Duration.Milliseconds(),
+				"repository": repo.Name,
+				"branch":     branch,
+				"durationMs": bundleDur.Milliseconds(),
+				"error":      errStringOrEmpty(errBundle),
 			}),
-			DurationMs: ev.Duration.Milliseconds(),
+			DurationMs: bundleDur.Milliseconds(),
 		})
+		if errBundle != nil {
+			return nil, fmt.Errorf("fetch repository bundle: %w", errBundle)
+		}
 	}
 
 	buildReq := SandboxBuildRequest{
@@ -369,19 +391,18 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 	if r.DynamicClient == nil {
 		return nil, errors.New("controller: dynamic Kubernetes client is required for agent-sandbox execution")
 	}
-	return sandbox.NewK8sProvider(sandbox.K8sProviderConfig{
+	return sandbox.NewAgentSandboxProvider(sandbox.AgentSandboxConfig{
 		DynamicClient:    r.DynamicClient,
 		Namespace:        buildReq.Namespace,
 		TemplateName:     buildReq.TemplateName,
 		PolicyName:       auto.Name,
-		RunID:            runID,
 		Timeout:          buildReq.Timeout,
 		RepoBundle:       bundle,
 		EndpointResolver: r.SandboxEndpointResolver,
-		HTTPClient:       r.HTTPClient,
 		Metrics:          r.Metrics,
 		OnExec:           onExec,
 		Logger:           logger,
+		Now:              r.Now,
 	})
 }
 
@@ -389,12 +410,13 @@ func (r *AutomationRunReconciler) buildForge(ctx context.Context, repo *faberv1b
 	if r.ForgeFactory != nil {
 		return r.ForgeFactory(ctx, repo)
 	}
-	if r.GitHubClientFactory != nil && forge.ProviderFromRepository(repo) == faberv1beta1.ForgeProviderGitHub {
+	if r.GitHubClientFactory != nil && repo.Spec.EffectiveForge().Provider == faberv1beta1.ForgeProviderGitHub {
 		gh, err := r.GitHubClientFactory(ctx, repo)
 		if err != nil {
 			return nil, err
 		}
-		return forge.WrapGitHubClient(gh, r.Metrics, r.Now), nil
+		ef := repo.Spec.EffectiveForge()
+		return github.NewWithClient(gh, ef.Owner, ef.Repo, ef.DefaultBranch, ef.BranchPrefix, r.Now)
 	}
 	return forge.NewFromRepository(ctx, r.Client, repo, r.HTTPClient, r.Metrics, r.Now)
 }
@@ -467,7 +489,7 @@ func appendStepAndPublish(
 	if err := st.AppendStep(ctx, step); err != nil && logger != nil {
 		logger.Warn("append run step failed",
 			slog.String("run_id", step.RunID),
-			slog.String("kind", step.Kind),
+			slog.String("kind", string(step.Kind)),
 			slog.Any("error", err),
 		)
 	}

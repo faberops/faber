@@ -71,7 +71,7 @@ func (r *AutomationRunReconciler) checkPostSettleCondition(
 		u, err := r.DynamicClient.Resource(gvr).Namespace(sourceNS).Get(ctx, sourceName, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			msg := fmt.Sprintf("source %s %s/%s no longer exists after settleWindow", kind, sourceNS, sourceName)
-			r.recordPostSettleSkip(ctx, auto, run, runID, msg)
+			r.recordPostSettleSkip(auto, run, runID, msg)
 			if err := r.skipRun(ctx, run, auto, runID, now, reasonConditionCleared, msg); err != nil {
 				return false, err
 			}
@@ -90,7 +90,7 @@ func (r *AutomationRunReconciler) checkPostSettleCondition(
 		u, err := r.DynamicClient.Resource(gvr).Get(ctx, sourceName, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			msg := fmt.Sprintf("source %s %s no longer exists after settleWindow", kind, sourceName)
-			r.recordPostSettleSkip(ctx, auto, run, runID, msg)
+			r.recordPostSettleSkip(auto, run, runID, msg)
 			if err := r.skipRun(ctx, run, auto, runID, now, reasonConditionCleared, msg); err != nil {
 				return false, err
 			}
@@ -113,14 +113,15 @@ func (r *AutomationRunReconciler) checkPostSettleCondition(
 
 	celEval := r.CEL
 	if celEval == nil {
-		created, err := trigger.NewCELEvaluator()
-		if err != nil {
-			return false, nil
+		created, cErr := trigger.NewCELEvaluator()
+		if cErr != nil {
+			r.logger().Warn("post-settle CEL evaluator init failed, continuing run", slog.Any("error", cErr))
+			return false, nil //nolint:nilerr // Fail-open on post-settle recheck init error so genuine failures still run.
 		}
 		celEval = created
 	}
 
-	matched, err := celEval.EvalMatch(k8sTrigger.Match, objMap)
+	matched, err := celEval.EvalMatch(k8sTrigger.Match, objMap, nil)
 	if err != nil {
 		r.logger().Warn("post-settle CEL re-evaluation failed, continuing run",
 			slog.String("automation", auto.Name),
@@ -131,7 +132,7 @@ func (r *AutomationRunReconciler) checkPostSettleCondition(
 	}
 	if !matched {
 		msg := fmt.Sprintf("source %s %s/%s no longer matches trigger condition after settleWindow", kind, sourceNS, sourceName)
-		r.recordPostSettleSkip(ctx, auto, run, runID, msg)
+		r.recordPostSettleSkip(auto, run, runID, msg)
 		if err := r.skipRun(ctx, run, auto, runID, now, reasonConditionCleared, msg); err != nil {
 			return false, err
 		}
@@ -141,7 +142,6 @@ func (r *AutomationRunReconciler) checkPostSettleCondition(
 }
 
 func (r *AutomationRunReconciler) recordPostSettleSkip(
-	ctx context.Context,
 	auto *faberv1beta1.Automation,
 	run *faberv1beta1.AutomationRun,
 	runID, msg string,

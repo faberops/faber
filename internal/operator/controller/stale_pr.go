@@ -13,7 +13,6 @@ import (
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
-	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -123,10 +122,10 @@ func (r *AutomationRunReconciler) cleanupStalePRIfNeeded(
 			DurationMs: stepDur.Milliseconds(),
 		})
 		if r.Metrics != nil {
-			r.Metrics.IncPR(auto.Name, observability.PRActionClosedStale)
+			r.Metrics.IncPR(auto.Name, observability.PRActionClosed, prev.PRVerified)
 		}
 		r.Audit.Record(observability.AuditEvent{
-			EventType: observability.AuditEventPRClosedStale,
+			EventType: observability.AuditEventPRClosed,
 			Namespace: run.Namespace,
 			Policy:    auto.Name,
 			RunID:     runID,
@@ -177,5 +176,3 @@ func outputAction(raw []byte) string {
 	}
 	return ""
 }
-
-var _ = forge.ProviderFromRepository

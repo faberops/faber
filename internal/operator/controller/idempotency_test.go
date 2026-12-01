@@ -2,238 +2,184 @@ package controller
 
 import (
 	"context"
-	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/store"
 )
 
-// staleStatusClient simulates a controller-runtime informer cache that returns
-// a stale Running status on a subsequent Reconcile right after Status().Update
-// wrote Succeeded to the API server.
-type staleStatusClient struct {
-	client.Client
-	stalePhase faberv1alpha1.RunPhase
-	forceStale atomic.Bool
-}
+func TestAutomationRunStaleCacheDoesNotDoubleExecute(t *testing.T) {
+	sc := newTestScheme(t)
+	ns := "ops"
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
-func (c *staleStatusClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
-		return err
-	}
-	if c.forceStale.Load() {
-		if run, ok := obj.(*faberv1alpha1.RemediationRun); ok {
-			run.Status.Phase = c.stalePhase
-		}
-	}
-	return nil
-}
-
-type countingLLMClient struct {
-	calls atomic.Int32
-}
-
-func (c *countingLLMClient) Generate(_ context.Context, _ llm.Request) (*llm.Response, error) {
-	c.calls.Add(1)
-	return &llm.Response{
-		Content: `{"action":"noop","summary":"nothing to change"}`,
-		Usage:   llm.Usage{InputTokens: 10, OutputTokens: 5, CostUSD: 0.0001},
-	}, nil
-}
-
-func TestRemediationRunStaleCacheDoesNotDoubleExecute(t *testing.T) {
-	ctx := context.Background()
-	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "faber.db")})
-	if err != nil {
-		t.Fatalf("OpenSQLite: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := st.Close(); err != nil {
-			t.Errorf("close store: %v", err)
-		}
-	})
-
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatalf("AddToScheme core: %v", err)
-	}
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("AddToScheme faber: %v", err)
-	}
-
-	runID := "11111111-2222-3333-4444-555555555555"
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "faber-litellm", Namespace: "faber"},
-		Data:       map[string][]byte{"apiKey": []byte("test-key")},
-	}
-	repo := &faberv1alpha1.GitOpsRepository{
-		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "janpuc",
-				Repo:                "home-ops",
-				DefaultBranch:       "main",
-				AppID:               1,
-				InstallationID:      1,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-gh", Key: "privateKey"},
-			},
-		},
-	}
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: repo.Name},
-			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
-					BaseURL:         "http://litellm.local/v1",
-					Protocol:        faberv1alpha1.ModelProtocolOpenAI,
-					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: secret.Name, Key: "apiKey"},
-				},
-				Primary: "opencode-go/deepseek-v4.1-flash",
-			},
-			SystemPrompt: "Audit silences.",
-		},
-	}
-	run := &faberv1alpha1.RemediationRun{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "ops-hygiene-sync-1",
-			Namespace: "faber",
-			UID:       types.UID("uid-sync-1"),
-			Annotations: map[string]string{
-				faberv1alpha1.AnnotationRunID: runID,
-			},
-			CreationTimestamp: metav1.NewTime(time.Now().UTC()),
-		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: pol.Name},
-			TriggerSource: "sync_api",
-			DedupeKey:     "sync-test",
-			DryRun:        true,
-		},
-	}
-
-	if err := st.CreateRun(ctx, &store.Run{
-		ID:            runID,
-		Namespace:     run.Namespace,
-		Name:          run.Name,
-		PolicyName:    pol.Name,
-		RepoName:      repo.Name,
-		DedupeKey:     run.Spec.DedupeKey,
-		TriggerSource: run.Spec.TriggerSource,
-		Phase:         string(faberv1alpha1.RunPhasePending),
-		DryRun:        true,
-		StartedAt:     time.Now().UTC(),
+	runID := "already-done-run"
+	fin := now.Add(-time.Minute)
+	if err := st.CreateRun(context.Background(), &store.Run{
+		ID:         runID,
+		Namespace:  ns,
+		Name:       "run-stale",
+		PolicyName: "auto-idem",
+		Phase:      string(faberv1beta1.RunPhaseSucceeded),
+		OutputJSON: `{"action":"noop"}`,
+		StartedAt:  fin.Add(-time.Second),
+		FinishedAt: &fin,
 	}); err != nil {
-		t.Fatalf("CreateRun: %v", err)
+		t.Fatalf("seed terminal store run: %v", err)
 	}
 
-	baseClient := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(repo, pol, secret, run).
-		Build()
-
-	staleClient := &staleStatusClient{
-		Client:     baseClient,
-		stalePhase: faberv1alpha1.RunPhaseRunning,
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "pb-idem"},
+		Spec:       faberv1beta1.PlaybookSpec{Prompt: "Check."},
 	}
-
-	llmClient := &countingLLMClient{}
-	reconciler := &RemediationRunReconciler{
-		Client: staleClient,
-		Scheme: scheme,
-		Store:  st,
-		LLMClientFactory: func(_ llm.ClientConfig) (llm.Client, error) {
-			return llmClient, nil
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "auto-idem"},
+		Spec:       faberv1beta1.AutomationSpec{PlaybookRef: &faberv1beta1.LocalObjectRef{Name: pb.Name}},
+	}
+	// CR status still empty (stale cache), but store already has terminal Succeeded record.
+	run := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   ns,
+			Name:        "run-stale",
+			UID:         "uid-stale",
+			Annotations: map[string]string{faberv1beta1.AnnotationRunID: runID},
 		},
+		Spec: faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name}, TriggerSource: "manual"},
 	}
 
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "faber", Name: run.Name}}
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
-		t.Fatalf("first Reconcile failed: %v", err)
-	}
-	if got := llmClient.calls.Load(); got != 1 {
-		t.Fatalf("LLM calls after first reconcile = %d, want 1", got)
-	}
-
-	// Simulate a stale informer cache still showing Phase=Running on a second
-	// reconcile right after Status().Update wrote Succeeded.
-	staleClient.forceStale.Store(true)
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
-		t.Fatalf("second Reconcile (same reconciler, stale cache) failed: %v", err)
-	}
-	if got := llmClient.calls.Load(); got != 1 {
-		t.Fatalf("LLM calls after stale-cache second reconcile = %d, want 1", got)
+	llmClient := &scriptLLMClient{}
+	cl := newFakeClient(t, sc, makeLLMKeySecret(ns, "llm-secret"), makeDefaultLLMConnector(ns), pb, auto, run)
+	rec := &AutomationRunReconciler{
+		Client:           cl,
+		Scheme:           sc,
+		Store:            st,
+		LLMClientFactory: staticLLMFactory(llmClient),
+		Now:              fixedClock(now),
 	}
 
-	// Simulate a controller restart (fresh in-memory completedKeys) with stale CR
-	// cache: authoritative SQLite store must still prevent double execution.
-	freshReconciler := &RemediationRunReconciler{
-		Client: staleClient,
-		Scheme: scheme,
-		Store:  st,
-		LLMClientFactory: func(_ llm.ClientConfig) (llm.Client, error) {
-			return llmClient, nil
-		},
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}); err != nil {
+		t.Fatalf("reconcile: %v", err)
 	}
-	if _, err := freshReconciler.Reconcile(ctx, req); err != nil {
-		t.Fatalf("third Reconcile (fresh reconciler, store guard) failed: %v", err)
+	if llmClient.CallCount() != 0 {
+		t.Fatalf("expected 0 LLM calls when store run is already terminal, got %d", llmClient.CallCount())
 	}
-	if got := llmClient.calls.Load(); got != 1 {
-		t.Fatalf("LLM calls after fresh reconciler store guard = %d, want 1", got)
+	var got faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: run.Name}, &got); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if got.Status.Phase != faberv1beta1.RunPhaseSucceeded {
+		t.Fatalf("expected CR phase synced to Succeeded, got %s", got.Status.Phase)
 	}
 }
 
-func TestRemediationRunEventPredicate(t *testing.T) {
-	pred := remediationRunEventPredicate()
+func TestMaxConcurrentSlotSerializationAndCrossNamespaceSandboxIsolation(t *testing.T) {
+	sc := newTestScheme(t)
+	ns := "ops"
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
-	oldRun := &faberv1alpha1.RemediationRun{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:       "r1",
-			Namespace:  "faber",
-			Generation: 1,
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "pb-conc"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Check.",
+			Limits: &faberv1beta1.RunLimits{MaxConcurrent: 1},
 		},
-		Status: faberv1alpha1.RemediationRunStatus{Phase: faberv1alpha1.RunPhasePending},
 	}
-	statusOnlyUpdate := oldRun.DeepCopy()
-	statusOnlyUpdate.Status.Phase = faberv1alpha1.RunPhaseRunning
-
-	if pred.Update(event.UpdateEvent{ObjectOld: oldRun, ObjectNew: statusOnlyUpdate}) {
-		t.Fatal("expected status-only update to be filtered out by predicate")
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "auto-conc"},
+		Spec:       faberv1beta1.AutomationSpec{PlaybookRef: &faberv1beta1.LocalObjectRef{Name: pb.Name}},
 	}
-
-	cancelUpdate := oldRun.DeepCopy()
-	cancelUpdate.Annotations = map[string]string{
-		faberv1alpha1.AnnotationCancelRequested: "true",
+	r1 := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-c1", UID: "uid-c1"},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name}, TriggerSource: "manual"},
 	}
-	if !pred.Update(event.UpdateEvent{ObjectOld: oldRun, ObjectNew: cancelUpdate}) {
-		t.Fatal("expected cancel-requested annotation update to pass predicate")
+	r2 := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-c2", UID: "uid-c2"},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name}, TriggerSource: "manual"},
 	}
 
-	genUpdate := oldRun.DeepCopy()
-	genUpdate.Generation = 2
-	if !pred.Update(event.UpdateEvent{ObjectOld: oldRun, ObjectNew: genUpdate}) {
-		t.Fatal("expected generation update to pass predicate")
+	gate := make(chan struct{})
+	inFlight := make(chan struct{}, 1)
+	var active atomic.Int32
+	var maxSeen atomic.Int32
+	llmClient := &scriptLLMClient{
+		onCall: func(_ context.Context, _ llm.Request) (*llm.Response, error) {
+			cur := active.Add(1)
+			defer active.Add(-1)
+			for {
+				prev := maxSeen.Load()
+				if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			select {
+			case inFlight <- struct{}{}:
+			default:
+			}
+			<-gate
+			return &llm.Response{Content: `{"action":"noop"}`}, nil
+		},
 	}
 
-	if !pred.Create(event.CreateEvent{Object: oldRun}) {
-		t.Fatal("expected Create event to pass predicate")
+	cl := newFakeClient(t, sc, makeLLMKeySecret(ns, "llm-secret"), makeDefaultLLMConnector(ns), makeForgeSecret(ns), pb, auto, r1, r2)
+	rec := &AutomationRunReconciler{
+		Client:           cl,
+		Scheme:           sc,
+		Store:            st,
+		LLMClientFactory: staticLLMFactory(llmClient),
+		Now:              fixedClock(now),
 	}
-	if pred.Delete(event.DeleteEvent{Object: oldRun}) {
-		t.Fatal("expected Delete event to be ignored by predicate")
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, rErr := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: r1.Name}}); rErr != nil {
+			t.Errorf("reconcile r1: %v", rErr)
+		}
+	}()
+
+	<-inFlight
+	// Second run must be deferred to Pending with RequeueAfter while r1 holds the slot.
+	res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: r2.Name}})
+	if err != nil {
+		t.Fatalf("reconcile r2: %v", err)
+	}
+	if res2.RequeueAfter <= 0 {
+		t.Fatalf("expected r2 requeued while concurrency slot busy")
+	}
+	close(gate)
+	wg.Wait()
+	if maxSeen.Load() != 1 {
+		t.Fatalf("expected maxConcurrent=1 enforced, maxSeen=%d", maxSeen.Load())
+	}
+
+	// Cross-namespace SandboxTemplateRef denied by RepositoryReconciler when AllowCrossNamespaceRefs=false.
+	crossRepo := makeTestRepository(ns, "cross-repo")
+	crossRepo.Spec.Validator.SandboxTemplateRef.Namespace = "other-ns"
+	if err := cl.Create(context.Background(), crossRepo); err != nil {
+		t.Fatalf("create crossRepo: %v", err)
+	}
+	repoRec := &RepositoryReconciler{Client: cl, Scheme: sc, AllowCrossNamespaceRefs: false, Now: fixedClock(now)}
+	if _, err := repoRec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: crossRepo.Name}}); err != nil {
+		t.Fatalf("reconcile crossRepo: %v", err)
+	}
+	var gotCross faberv1beta1.Repository
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: crossRepo.Name}, &gotCross); err != nil {
+		t.Fatalf("get crossRepo: %v", err)
+	}
+	cond := meta.FindStatusCondition(gotCross.Status.Conditions, conditionTypeReady)
+	if gotCross.Status.Ready || cond == nil || cond.Reason != reasonCrossNamespaceRefDenied {
+		t.Fatalf("expected CrossNamespaceRefDenied, got ready=%v cond=%+v", gotCross.Status.Ready, cond)
 	}
 }

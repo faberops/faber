@@ -206,5 +206,5 @@ func handleStatusConflict(err error, logger *slog.Logger, kind string, req ctrl.
 			slog.String("name", req.Name),
 		)
 	}
-	return ctrl.Result{Requeue: true}, true
+	return ctrl.Result{RequeueAfter: time.Second}, true
 }

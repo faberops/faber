@@ -9,7 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/catalog"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/controller"
@@ -309,8 +309,8 @@ func TestLeaderElectionRunnablePlacement(t *testing.T) {
 }
 
 func TestSchemeRegistersFaberCRDs(t *testing.T) {
-	for _, kind := range []string{"GitOpsRepository", "MaintenancePolicy", "RemediationRun"} {
-		gvk := faberv1alpha1.GroupVersion.WithKind(kind)
+	for _, kind := range []string{"Connector", "Repository", "Playbook", "Automation", "AutomationRun", "TrustPolicy", "TargetCluster"} {
+		gvk := faberv1beta1.GroupVersion.WithKind(kind)
 		if !scheme.Recognizes(gvk) {
 			t.Errorf("controller scheme missing %s", gvk)
 		}

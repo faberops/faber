@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,18 +18,25 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/effective"
 	gitopspolicy "github.com/faberops/faber/internal/operator/policy"
-	"github.com/faberops/faber/internal/operator/presets"
 	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
 )
 
-// DefaultApprovalSweepInterval is the default period between background
-// approval expiry sweeps.
-const DefaultApprovalSweepInterval = time.Minute
+const (
+	// DefaultApprovalTimeout is the default window before a WaitingApproval run expires.
+	DefaultApprovalTimeout = 24 * time.Hour
+
+	// DefaultApprovalSweepInterval is the default period between background
+	// approval expiry sweeps.
+	DefaultApprovalSweepInterval = time.Minute
+
+	annotationApprovedByLegacy = "faberops.dev/approved-by"
+)
 
 // CheckpointUsage preserves exact token and USD cost accounting across a
 // WaitingApproval pause/resume boundary.
@@ -44,60 +52,92 @@ type CheckpointUsage struct {
 // store.Checkpoint.CheckpointBlob when a run pauses for human approval after
 // sandbox teardown.
 type RunCheckpoint struct {
-	Output               json.RawMessage           `json:"output,omitempty"`
-	Diff                 *sandbox.DiffResult       `json:"diff,omitempty"`
-	Validation           *sandbox.ValidationResult `json:"validation,omitempty"`
-	DiffArtifactID       string                    `json:"diffArtifactId,omitempty"`
-	ValidationArtifactID string                    `json:"validationArtifactId,omitempty"`
-	VerifierSummary      string                    `json:"verifierSummary,omitempty"`
-	VerifierModel        string                    `json:"verifierModel,omitempty"`
-	MatchedRouteNames    []string                  `json:"matchedRouteNames,omitempty"`
-	SuggestedRule        string                    `json:"suggestedRule,omitempty"`
-	Lesson               string                    `json:"lesson,omitempty"`
-	RootCause            string                    `json:"rootCause,omitempty"`
-	TargetPath           string                    `json:"targetPath,omitempty"`
-	Tier                 int                       `json:"tier"`
-	Steps                int                       `json:"steps"`
-	Usage                CheckpointUsage           `json:"usage"`
-	StartedAt            time.Time                 `json:"startedAt"`
-	SandboxClaimName     string                    `json:"sandboxClaimName,omitempty"`
-	ModelPrimary         string                    `json:"modelPrimary,omitempty"`
-	TriggeredBy          string                    `json:"triggeredBy,omitempty"`
+	Output               json.RawMessage              `json:"output,omitempty"`
+	Diff                 *sandbox.DiffResult          `json:"diff,omitempty"`
+	Validation           *sandbox.ValidationResult    `json:"validation,omitempty"`
+	DiffArtifactID       string                       `json:"diffArtifactId,omitempty"`
+	ValidationArtifactID string                       `json:"validationArtifactId,omitempty"`
+	VerifierSummary      string                       `json:"verifierSummary,omitempty"`
+	VerifierModel        string                       `json:"verifierModel,omitempty"`
+	SandboxClass         string                       `json:"sandboxClass,omitempty"`
+	ValidatorCommand     string                       `json:"validatorCommand,omitempty"`
+	Evidence             *faberv1beta1.EvidenceStatus `json:"evidence,omitempty"`
+	EvidenceInput        *effective.EvidenceInput     `json:"evidenceInput,omitempty"`
+	MatchedRouteNames    []string                     `json:"matchedRouteNames,omitempty"`
+	SuggestedRule        string                       `json:"suggestedRule,omitempty"`
+	Lesson               string                       `json:"lesson,omitempty"`
+	RootCause            string                       `json:"rootCause,omitempty"`
+	TargetPath           string                       `json:"targetPath,omitempty"`
+	Tier                 int                          `json:"tier"`
+	Steps                int                          `json:"steps"`
+	Usage                CheckpointUsage              `json:"usage"`
+	StartedAt            time.Time                    `json:"startedAt"`
+	ModelPrimary         string                       `json:"modelPrimary,omitempty"`
+	TriggeredBy          string                       `json:"triggeredBy,omitempty"`
 }
 
-const annotationApprovedByLegacy = "faberops.dev/approved-by"
+type resolvedApproverACL struct {
+	AllowedActors           []string
+	AllowedGroups           []string
+	RequireDistinctApprover bool
+	MinApprovals            int32
+}
 
-func (r *RemediationRunReconciler) resolvePolicyOwnerACL(
-	ctx context.Context,
-	namespace, policyName string,
-	matchedRoutes []faberv1alpha1.RouteRule,
-) faberv1alpha1.ResolvedOwnerACL {
-	if r.Client == nil || strings.TrimSpace(namespace) == "" || strings.TrimSpace(policyName) == "" {
-		return faberv1alpha1.ResolvedOwnerACL{MinApprovals: 1}
+func (a resolvedApproverACL) hasSubjects() bool {
+	return len(a.AllowedActors) > 0 || len(a.AllowedGroups) > 0
+}
+
+func (a resolvedApproverACL) allows(actor string, groups []string) bool {
+	if !a.hasSubjects() {
+		return true
 	}
-	var rawPolicy faberv1alpha1.MaintenancePolicy
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: policyName}, &rawPolicy); err != nil {
-		return faberv1alpha1.ResolvedOwnerACL{MinApprovals: 1}
-	}
-	expanded, tmpl, err := presets.ResolvePolicy(ctx, r.Client, &rawPolicy)
-	if err != nil {
-		return faberv1alpha1.ResolveOwnerACL(&rawPolicy, nil, nil)
-	}
-	actionProfiles, _, apErr := resolvePolicyActionProfiles(ctx, r.Client, tmpl, expanded, nil)
-	if apErr != nil {
-		actionProfiles = nil
-	}
-	for i := range matchedRoutes {
-		if matchedRoutes[i].ActionProfileRef != nil {
-			if routeProfiles, _, rErr := resolvePolicyActionProfiles(ctx, r.Client, tmpl, expanded, &matchedRoutes[i]); rErr == nil {
-				actionProfiles = append(actionProfiles, routeProfiles...)
+	trimmed := strings.TrimSpace(actor)
+	if trimmed != "" {
+		for _, allowed := range a.AllowedActors {
+			if strings.EqualFold(strings.TrimSpace(allowed), trimmed) {
+				return true
 			}
 		}
 	}
-	return ResolveEffectiveOwnerACL(expanded, tmpl, actionProfiles)
+	for _, g := range groups {
+		tg := strings.TrimSpace(g)
+		if tg == "" {
+			continue
+		}
+		for _, allowed := range a.AllowedGroups {
+			if strings.EqualFold(strings.TrimSpace(allowed), tg) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-func (r *RemediationRunReconciler) resolveCheckpointRunID(ctx context.Context, run *faberv1alpha1.RemediationRun, preRunID string) (string, bool) {
+func (r *AutomationRunReconciler) resolveAutomationApproverACL(
+	ctx context.Context,
+	namespace, automationName string,
+) resolvedApproverACL {
+	acl := resolvedApproverACL{MinApprovals: 1}
+	if r.Client == nil || strings.TrimSpace(namespace) == "" || strings.TrimSpace(automationName) == "" {
+		return acl
+	}
+	var auto faberv1beta1.Automation
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: automationName}, &auto); err != nil {
+		return acl
+	}
+	tp, err := selectMatchingTrustPolicy(ctx, r.Client, &auto)
+	if err != nil || tp == nil || tp.Spec.Approvers == nil {
+		return acl
+	}
+	ap := tp.Spec.Approvers
+	acl.AllowedActors = append([]string(nil), ap.AllowedActors...)
+	acl.AllowedGroups = append([]string(nil), ap.AllowedGroups...)
+	acl.RequireDistinctApprover = ap.RequireDistinctApprover
+	acl.MinApprovals = ap.EffectiveMinVotes()
+	return acl
+}
+
+func (r *AutomationRunReconciler) resolveCheckpointRunID(ctx context.Context, run *faberv1beta1.AutomationRun, preRunID string) (string, bool) {
 	if r.Store == nil || run == nil {
 		return "", false
 	}
@@ -119,21 +159,23 @@ func (r *RemediationRunReconciler) resolveCheckpointRunID(ctx context.Context, r
 	return "", false
 }
 
-func (r *RemediationRunReconciler) pauseForApproval(
+func (r *AutomationRunReconciler) pauseForApproval(
 	ctx context.Context,
-	repo *faberv1alpha1.GitOpsRepository,
-	policy *faberv1alpha1.MaintenancePolicy,
-	run *faberv1alpha1.RemediationRun,
+	resolved *ResolvedAutomation,
+	run *faberv1beta1.AutomationRun,
 	storeRun *store.Run,
 	runID string,
 	output []byte,
 	tier1Res *Tier1ExecutionResult,
-	matchedRoutes []faberv1alpha1.RouteRule,
+	evInput *effective.EvidenceInput,
+	matchedRoutes []MatchedPlaybookRoute,
 	startedAt time.Time,
 	nextSeq func() int,
 ) (ctrl.Result, error) {
+	auto := resolved.Automation
+	repo := resolved.PrimaryRepo
 	if r.Store == nil {
-		return ctrl.Result{}, r.failRun(ctx, run, policy, runID, startedAt, errors.New("store is required for routes with requireApproval"))
+		return ctrl.Result{}, r.failRun(ctx, run, auto, resolved.Connectors, runID, startedAt, errors.New("store is required for HITL approval checkpoints"))
 	}
 
 	nowFn := r.Now
@@ -142,19 +184,30 @@ func (r *RemediationRunReconciler) pauseForApproval(
 	}
 	now := nowFn().UTC()
 
-	approvalTimeout := faberv1alpha1.DefaultApprovalTimeout
-	if policy.Spec.Policy.ApprovalTimeout != nil && policy.Spec.Policy.ApprovalTimeout.Duration > 0 {
-		approvalTimeout = policy.Spec.Policy.ApprovalTimeout.Duration
+	approvalTimeout := DefaultApprovalTimeout
+	if auto.Spec.Parameters != nil {
+		if raw := strings.TrimSpace(auto.Spec.Parameters["approvalTimeout"]); raw != "" {
+			if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+				approvalTimeout = d
+			}
+		}
 	}
 	expiresAt := now.Add(approvalTimeout)
 
 	matchedNames := make([]string, 0, len(matchedRoutes))
-	for _, route := range matchedRoutes {
-		matchedNames = append(matchedNames, route.Name)
+	for _, m := range matchedRoutes {
+		matchedNames = append(matchedNames, m.Route.Name)
+	}
+
+	var evCopy *faberv1beta1.EvidenceStatus
+	if run.Status.Evidence != nil {
+		evCopy = run.Status.Evidence.DeepCopy()
 	}
 
 	payload := RunCheckpoint{
 		Output:            append([]byte(nil), output...),
+		Evidence:          evCopy,
+		EvidenceInput:     evInput,
 		MatchedRouteNames: matchedNames,
 		SuggestedRule:     storeRun.SuggestedRule,
 		Lesson:            storeRun.Lesson,
@@ -169,10 +222,9 @@ func (r *RemediationRunReconciler) pauseForApproval(
 			ReasoningTokens: storeRun.ReasoningTokens,
 			CostUSD:         storeRun.CostUSD,
 		},
-		StartedAt:        startedAt,
-		SandboxClaimName: run.Status.SandboxClaimName,
-		ModelPrimary:     storeRun.ModelPrimary,
-		TriggeredBy:      strings.TrimSpace(run.Spec.Actor),
+		StartedAt:    startedAt,
+		ModelPrimary: storeRun.ModelPrimary,
+		TriggeredBy:  strings.TrimSpace(run.Spec.Actor),
 	}
 	if tier1Res != nil {
 		payload.Diff = tier1Res.Diff
@@ -181,26 +233,28 @@ func (r *RemediationRunReconciler) pauseForApproval(
 		payload.ValidationArtifactID = tier1Res.ValidationArtifactID
 		payload.VerifierSummary = tier1Res.VerifierSummary
 		payload.VerifierModel = tier1Res.VerifierModel
+		payload.SandboxClass = tier1Res.SandboxClass
+		payload.ValidatorCommand = tier1Res.ValidatorCommand
 	}
 
 	blob, err := json.Marshal(payload)
 	if err != nil {
-		return ctrl.Result{}, r.failRun(ctx, run, policy, runID, startedAt, fmt.Errorf("marshal approval checkpoint: %w", err))
+		return ctrl.Result{}, r.failRun(ctx, run, auto, resolved.Connectors, runID, startedAt, fmt.Errorf("marshal approval checkpoint: %w", err))
 	}
 
 	repoName := ""
 	if repo != nil {
 		repoName = repo.Name
 	}
-	acl := r.resolvePolicyOwnerACL(ctx, policy.Namespace, policy.Name, matchedRoutes)
+	acl := r.resolveAutomationApproverACL(ctx, auto.Namespace, auto.Name)
 	requiredApprovals := int(acl.MinApprovals)
 	if requiredApprovals <= 0 {
 		requiredApprovals = 1
 	}
 	cp := &store.Checkpoint{
 		RunID:             runID,
-		PolicyNamespace:   policy.Namespace,
-		PolicyName:        policy.Name,
+		PolicyNamespace:   auto.Namespace,
+		PolicyName:        auto.Name,
 		RepoName:          repoName,
 		CheckpointBlob:    blob,
 		Decision:          store.ApprovalDecisionPending,
@@ -210,20 +264,20 @@ func (r *RemediationRunReconciler) pauseForApproval(
 		UpdatedAt:         now,
 	}
 	if err := r.Store.SaveCheckpoint(ctx, cp); err != nil {
-		return ctrl.Result{}, r.failRun(ctx, run, policy, runID, startedAt, fmt.Errorf("save approval checkpoint: %w", err))
+		return ctrl.Result{}, r.failRun(ctx, run, auto, resolved.Connectors, runID, startedAt, fmt.Errorf("save approval checkpoint: %w", err))
 	}
 
 	seq := 0
 	if nextSeq != nil {
 		seq = nextSeq()
 	}
-	appendStepAndPublish(ctx, r.Store, r.logger(), policy.Name, &store.RunStep{
+	appendStepAndPublish(ctx, r.Store, r.logger(), auto.Name, &store.RunStep{
 		RunID: runID,
 		Seq:   seq,
 		Kind:  store.StepKindApproval,
 		Name:  "approval_requested",
 		PayloadJSON: marshalJSONOrEmpty(map[string]any{
-			"state":         faberv1alpha1.ApprovalStatePending,
+			"state":         faberv1beta1.ApprovalStatePending,
 			"expiresAt":     expiresAt.Format(time.RFC3339),
 			"matchedRoutes": matchedNames,
 		}),
@@ -231,11 +285,11 @@ func (r *RemediationRunReconciler) pauseForApproval(
 
 	expiresMeta := metav1.NewTime(expiresAt)
 	run.Status.ObservedGeneration = run.Generation
-	run.Status.Phase = faberv1alpha1.RunPhaseWaitingApproval
+	run.Status.Phase = faberv1beta1.RunPhaseWaitingApproval
 	run.Status.FinishedAt = nil
-	run.Status.Approval = &faberv1alpha1.ApprovalStatus{
+	run.Status.Approval = &faberv1beta1.ApprovalStatus{
 		Required:          true,
-		State:             faberv1alpha1.ApprovalStatePending,
+		State:             faberv1beta1.ApprovalStatePending,
 		ExpiresAt:         &expiresMeta,
 		RequiredApprovals: int32(requiredApprovals), // #nosec G115 -- bounded to [1,5]
 	}
@@ -250,45 +304,38 @@ func (r *RemediationRunReconciler) pauseForApproval(
 		return ctrl.Result{}, err
 	}
 
-	storeRun.Phase = string(faberv1alpha1.RunPhaseWaitingApproval)
+	storeRun.Phase = string(faberv1beta1.RunPhaseWaitingApproval)
 	storeRun.FinishedAt = nil
 	r.persistStoreRun(ctx, storeRun)
 
-	r.publishLifecycleEvent(ctx, runID, policy.Name, store.EventRunWaitingApproval, map[string]any{
-		"phase":         storeRun.Phase,
+	r.publishLifecycleEvent(ctx, runID, auto.Name, store.EventRunWaitingApproval, map[string]any{
+		"phase":         string(faberv1beta1.RunPhaseWaitingApproval),
 		"expiresAt":     expiresAt.Format(time.RFC3339),
 		"matchedRoutes": matchedNames,
 	})
 	if r.Metrics != nil {
-		r.Metrics.IncWaitingApprovals(policy.Name)
+		r.Metrics.IncWaitingApprovals(auto.Name)
 	}
-	r.logger().Info("remediation run paused for approval",
-		slog.String("run_id", runID),
-		slog.String("policy", policy.Name),
-		slog.String("run", run.Name),
-		slog.Time("expires_at", expiresAt),
-		slog.Any("matched_routes", matchedNames),
-	)
-	r.notifyWaitingApproval(ctx, policy, run, runID, tier1Res, matchedNames, storeRun, expiresAt)
 	r.Audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventApprovalRequested,
-		Namespace: run.Namespace,
-		Policy:    policy.Name,
+		Namespace: auto.Namespace,
+		Policy:    auto.Name,
 		RunID:     runID,
 		Outcome:   "pending",
-		CostUSD:   storeRun.CostUSD,
 		Details: map[string]any{
-			"expiresAt":     expiresAt.Format(time.RFC3339),
-			"matchedRoutes": matchedNames,
+			"expiresAt":         expiresAt.Format(time.RFC3339),
+			"matchedRoutes":     matchedNames,
+			"requiredApprovals": requiredApprovals,
 		},
 	})
+	r.notifyWaitingApproval(ctx, auto, resolved.Connectors, run, runID, tier1Res, matchedNames, storeRun, expiresAt)
 
 	return ctrl.Result{RequeueAfter: requeueDelayUntil(expiresAt, now)}, nil
 }
 
-func (r *RemediationRunReconciler) reconcileWaitingApproval(
+func (r *AutomationRunReconciler) reconcileWaitingApproval(
 	ctx context.Context,
-	run *faberv1alpha1.RemediationRun,
+	run *faberv1beta1.AutomationRun,
 	runID, execKey string,
 	now time.Time,
 ) (ctrl.Result, error) {
@@ -303,19 +350,19 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 	}
 
 	if r.Store == nil || runID == "" {
-		return ctrl.Result{}, r.failRun(ctx, run, nil, runID, now, errors.New("approval checkpoint unavailable: store or run id missing"))
+		return ctrl.Result{}, r.failRun(ctx, run, nil, nil, runID, now, errors.New("approval checkpoint unavailable: store or run id missing"))
 	}
 
 	cp, err := r.Store.GetCheckpoint(ctx, runID)
 	if errors.Is(err, store.ErrNotFound) {
-		return ctrl.Result{}, r.failRun(ctx, run, nil, runID, now, errors.New("approval checkpoint not found"))
+		return ctrl.Result{}, r.failRun(ctx, run, nil, nil, runID, now, errors.New("approval checkpoint not found"))
 	}
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("controller: load approval checkpoint %q: %w", runID, err)
 	}
 
 	if r.isCancellationRequested(run, runID) && cp.Decision == store.ApprovalDecisionPending {
-		decided, decErr := r.Store.DecideCheckpoint(ctx, runID, store.ApprovalDecisionRejected, "cancel", "remediation run cancelled", now)
+		decided, decErr := r.Store.DecideCheckpoint(ctx, runID, store.ApprovalDecisionRejected, "cancel", "automation run cancelled", now)
 		if decErr == nil {
 			cp = decided
 			r.Audit.Record(observability.AuditEvent{
@@ -335,7 +382,7 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 			if run.Status.StartedAt != nil {
 				startedAt = run.Status.StartedAt.UTC()
 			}
-			return ctrl.Result{}, r.cancelRun(ctx, run, cp.PolicyName, runID, startedAt, now, int(run.Status.Steps), int(run.Status.Tier), nil)
+			return ctrl.Result{}, r.cancelRun(ctx, run, cp.PolicyName, runID, startedAt, now, int(run.Status.Steps), 0, nil)
 		}
 		if !errors.Is(decErr, store.ErrConflict) {
 			return ctrl.Result{}, decErr
@@ -348,7 +395,7 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 
 	if cp.Decision == store.ApprovalDecisionPending {
 		if annDec, ok := parseApprovalDecisionAnnotation(run); ok {
-			rawActor := strings.TrimSpace(run.Annotations[faberv1alpha1.AnnotationApprovalActor])
+			rawActor := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationApprovalActor])
 			if rawActor == "" {
 				rawActor = strings.TrimSpace(run.Annotations[annotationApprovedByLegacy])
 			}
@@ -356,14 +403,14 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 			if actor == "" {
 				actor = "annotation"
 			}
-			comment := strings.TrimSpace(run.Annotations[faberv1alpha1.AnnotationApprovalComment])
+			comment := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationApprovalComment])
 
-			acl := r.resolvePolicyOwnerACL(ctx, cp.PolicyNamespace, cp.PolicyName, nil)
+			acl := r.resolveAutomationApproverACL(ctx, cp.PolicyNamespace, cp.PolicyName)
 			actionName := "approve"
 			if annDec == store.ApprovalDecisionRejected {
 				actionName = "reject"
 			}
-			if acl.HasSubjects() && (rawActor == "" || !acl.Allows(rawActor, nil)) {
+			if acl.hasSubjects() && (rawActor == "" || !acl.allows(rawActor, nil)) {
 				r.Audit.Record(observability.AuditEvent{
 					EventType: observability.AuditEventAuthzDenied,
 					Namespace: cp.PolicyNamespace,
@@ -377,11 +424,6 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 				if r.Metrics != nil {
 					r.Metrics.IncAuthzDenied(actionName, "not_owner")
 				}
-				r.logger().Warn("CRD annotation approval denied by OwnerACL",
-					slog.String("run_id", runID),
-					slog.String("actor", actor),
-					slog.String("action", actionName),
-				)
 				return ctrl.Result{RequeueAfter: requeueDelayUntil(cp.ExpiresAt, now)}, nil
 			}
 			if annDec == store.ApprovalDecisionApproved && acl.RequireDistinctApprover {
@@ -400,10 +442,6 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 					if r.Metrics != nil {
 						r.Metrics.IncAuthzDenied("approve", "distinct_approver_required")
 					}
-					r.logger().Warn("CRD annotation approval denied: distinct approver required",
-						slog.String("run_id", runID),
-						slog.String("actor", actor),
-					)
 					return ctrl.Result{RequeueAfter: requeueDelayUntil(cp.ExpiresAt, now)}, nil
 				}
 			}
@@ -514,9 +552,9 @@ func (r *RemediationRunReconciler) reconcileWaitingApproval(
 
 // FinalizeExpiredCheckpoint finalizes a checkpoint that has already been
 // transitioned to ApprovalDecisionExpired by ApprovalExpirySweeper.
-func (r *RemediationRunReconciler) FinalizeExpiredCheckpoint(
+func (r *AutomationRunReconciler) FinalizeExpiredCheckpoint(
 	ctx context.Context,
-	run *faberv1alpha1.RemediationRun,
+	run *faberv1beta1.AutomationRun,
 	cp *store.Checkpoint,
 	now time.Time,
 ) error {
@@ -536,473 +574,363 @@ func (r *RemediationRunReconciler) FinalizeExpiredCheckpoint(
 	return r.finalizeDecidedCheckpoint(ctx, run, cp, now)
 }
 
-func (r *RemediationRunReconciler) finalizeDecidedCheckpoint(
+func (r *AutomationRunReconciler) finalizeDecidedCheckpoint(
 	ctx context.Context,
-	run *faberv1alpha1.RemediationRun,
+	run *faberv1beta1.AutomationRun,
 	cp *store.Checkpoint,
 	now time.Time,
 ) error {
-	logger := r.logger()
-
+	if cp == nil {
+		return errors.New("controller: nil checkpoint")
+	}
 	var payload RunCheckpoint
 	if len(cp.CheckpointBlob) > 0 {
 		if err := json.Unmarshal(cp.CheckpointBlob, &payload); err != nil {
-			if run != nil {
-				return r.failRun(ctx, run, nil, cp.RunID, now, fmt.Errorf("decode approval checkpoint: %w", err))
-			}
 			return fmt.Errorf("controller: decode approval checkpoint %q: %w", cp.RunID, err)
 		}
 	}
 
-	storeRun, err := r.Store.GetRun(ctx, cp.RunID)
-	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
-			return fmt.Errorf("controller: load store run %q for approval finalization: %w", cp.RunID, err)
-		}
-		storeRun = &store.Run{
-			ID:              cp.RunID,
-			Namespace:       cp.PolicyNamespace,
-			PolicyName:      cp.PolicyName,
-			RepoName:        cp.RepoName,
-			Phase:           string(faberv1alpha1.RunPhaseWaitingApproval),
-			Tier:            payload.Tier,
-			Steps:           payload.Steps,
-			OutputJSON:      string(payload.Output),
-			ModelPrimary:    payload.ModelPrimary,
-			ModelVerifier:   payload.VerifierModel,
-			InputTokens:     payload.Usage.InputTokens,
-			CachedTokens:    payload.Usage.CachedTokens,
-			OutputTokens:    payload.Usage.OutputTokens,
-			ReasoningTokens: payload.Usage.ReasoningTokens,
-			CostUSD:         payload.Usage.CostUSD,
-			SuggestedRule:   payload.SuggestedRule,
-			Lesson:          payload.Lesson,
-			RootCause:       payload.RootCause,
-			TargetPath:      payload.TargetPath,
-			StartedAt:       payload.StartedAt,
-		}
-		if run != nil {
-			storeRun.Namespace = run.Namespace
-			storeRun.Name = run.Name
-			storeRun.DedupeKey = run.Spec.DedupeKey
-			storeRun.TriggerSource = run.Spec.TriggerSource
-			storeRun.DryRun = run.Spec.DryRun
-		}
-	}
-
-	if faberv1alpha1.RunPhase(storeRun.Phase).IsTerminal() {
-		if run != nil && !run.Status.Phase.IsTerminal() {
-			if err := r.syncCRStatusFromStoreRun(ctx, run, storeRun, cp); err != nil {
-				return err
+	var stRun *store.Run
+	if r.Store != nil {
+		if fetched, err := r.Store.GetRun(ctx, cp.RunID); err == nil {
+			stRun = fetched
+			if faberv1beta1.RunPhase(fetched.Phase).IsTerminal() {
+				if run != nil && !run.Status.Phase.IsTerminal() {
+					return r.syncCRStatusFromStoreRun(ctx, run, fetched, cp)
+				}
+				return nil
 			}
 		}
-		return nil
 	}
 
-	startedAt := payload.StartedAt
-	if startedAt.IsZero() {
-		startedAt = storeRun.StartedAt
-	}
-	if startedAt.IsZero() {
-		startedAt = now
-	}
-
-	if run != nil {
-		hydrateStatusFromCheckpoint(run, &payload, cp)
+	if r.Metrics != nil {
+		r.Metrics.DecWaitingApprovals(cp.PolicyName)
+		r.Metrics.IncApproval(cp.PolicyName, string(cp.Decision))
 	}
 
 	switch cp.Decision {
 	case store.ApprovalDecisionApproved:
-		return r.resumeApprovedCheckpoint(ctx, run, storeRun, cp, &payload, startedAt, now, logger)
+		return r.resumeApprovedCheckpoint(ctx, run, stRun, cp, &payload, now)
 	case store.ApprovalDecisionRejected, store.ApprovalDecisionExpired:
-		return r.finalizeRejectedOrExpiredCheckpoint(ctx, run, storeRun, cp, &payload, startedAt, now, logger)
+		return r.finalizeRejectedOrExpiredCheckpoint(ctx, run, stRun, cp, &payload, now)
 	default:
 		return nil
 	}
 }
 
-func (r *RemediationRunReconciler) resumeApprovedCheckpoint(
+func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 	ctx context.Context,
-	run *faberv1alpha1.RemediationRun,
-	storeRun *store.Run,
+	run *faberv1beta1.AutomationRun,
+	stRun *store.Run,
 	cp *store.Checkpoint,
 	payload *RunCheckpoint,
-	startedAt, now time.Time,
-	logger *slog.Logger,
+	now time.Time,
 ) error {
-	if run == nil {
-		return fmt.Errorf("controller: RemediationRun CR is required to resume approved checkpoint %q", cp.RunID)
+	logger := r.logger()
+	startedAt := payload.StartedAt
+	if startedAt.IsZero() {
+		startedAt = cp.CreatedAt
+	}
+	if startedAt.IsZero() {
+		startedAt = now
+	}
+	if stRun == nil {
+		stRun = &store.Run{
+			ID:              cp.RunID,
+			PolicyName:      cp.PolicyName,
+			RepoName:        cp.RepoName,
+			Phase:           string(faberv1beta1.RunPhaseWaitingApproval),
+			Tier:            payload.Tier,
+			Steps:           payload.Steps,
+			InputTokens:     payload.Usage.InputTokens,
+			CachedTokens:    payload.Usage.CachedTokens,
+			OutputTokens:    payload.Usage.OutputTokens,
+			ReasoningTokens: payload.Usage.ReasoningTokens,
+			CostUSD:         payload.Usage.CostUSD,
+			OutputJSON:      string(payload.Output),
+			SuggestedRule:   payload.SuggestedRule,
+			Lesson:          payload.Lesson,
+			RootCause:       payload.RootCause,
+			TargetPath:      payload.TargetPath,
+			ModelPrimary:    payload.ModelPrimary,
+			StartedAt:       startedAt,
+		}
+		if run != nil {
+			stRun.Namespace = run.Namespace
+			stRun.Name = run.Name
+			stRun.DedupeKey = run.Spec.DedupeKey
+			stRun.TriggerSource = run.Spec.TriggerSource
+			stRun.DryRun = run.Spec.DryRun
+		}
 	}
 
-	logger.Info("resuming approved remediation run",
-		slog.String("run_id", cp.RunID),
-		slog.String("policy", cp.PolicyName),
-		slog.String("run", run.Name),
-		slog.String("decided_by", cp.DecidedBy),
-	)
-
-	var rawPolicy faberv1alpha1.MaintenancePolicy
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &rawPolicy); err != nil {
-		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("load MaintenancePolicy %q on resume: %w", run.Spec.PolicyRef.Name, err))
+	if run != nil {
+		hydrateStatusFromCheckpoint(run, payload, cp)
 	}
-	expandedPolicy, expandedTmpl, err := presets.ResolvePolicy(ctx, r.Client, &rawPolicy)
+
+	var auto faberv1beta1.Automation
+	if err := r.Get(ctx, types.NamespacedName{Namespace: cp.PolicyNamespace, Name: cp.PolicyName}, &auto); err != nil {
+		return r.failApprovedResume(ctx, run, nil, nil, stRun, cp, startedAt, now, fmt.Errorf("load Automation %s/%s: %w", cp.PolicyNamespace, cp.PolicyName, err))
+	}
+
+	resolved, err := ResolveAutomation(ctx, r.Client, &auto, ResolveOptions{Now: now})
 	if err != nil {
-		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("resolve MaintenancePolicy %q on resume: %w", rawPolicy.Name, err))
+		return r.failApprovedResume(ctx, run, &auto, nil, stRun, cp, startedAt, now, fmt.Errorf("resolve Automation %s/%s: %w", auto.Namespace, auto.Name, err))
 	}
-	policy := *expandedPolicy
+	pb := resolved.Playbook
+	repo := resolved.PrimaryRepo
 
-	var repo *faberv1alpha1.GitOpsRepository
-	if repoName := strings.TrimSpace(policy.Spec.RepositoryRef.Name); repoName != "" {
-		var loaded faberv1alpha1.GitOpsRepository
-		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: repoName}, &loaded); err != nil {
-			return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, fmt.Errorf("load GitOpsRepository %q on resume: %w", repoName, err))
+	var tier1Res *Tier1ExecutionResult
+	if payload.Diff != nil || payload.Validation != nil || payload.VerifierSummary != "" {
+		tier1Res = &Tier1ExecutionResult{
+			Diff:                 payload.Diff,
+			Validation:           payload.Validation,
+			DiffArtifactID:       payload.DiffArtifactID,
+			ValidationArtifactID: payload.ValidationArtifactID,
+			VerifierSummary:      payload.VerifierSummary,
+			VerifierModel:        payload.VerifierModel,
+			SandboxClass:         payload.SandboxClass,
+			ValidatorCommand:     payload.ValidatorCommand,
 		}
-		repo = &loaded
-	}
-	if resolvedNotifs, nerr := resolvePolicyNotifications(ctx, r.Client, repo, expandedTmpl, &rawPolicy); nerr == nil {
-		policy.Spec.Notifications = resolvedNotifs.Targets
 	}
 
-	// Re-check Global Kill Switch before executing any approved mutating action.
-	if paused, pauseMsg, pauseErr := r.checkSystemPaused(ctx); pauseErr != nil {
-		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, pauseErr)
-	} else if paused {
-		if r.Metrics != nil {
-			r.Metrics.DecWaitingApprovals(policy.Name)
-		}
-		run.Status.Approval = buildApprovalStatus(cp)
-		return r.skipRun(ctx, run, &policy, cp.RunID, now, reasonSystemPaused, pauseMsg)
-	}
-
-	appendStepAndPublish(ctx, r.Store, logger, policy.Name, &store.RunStep{
-		RunID: cp.RunID,
-		Kind:  store.StepKindApproval,
-		Name:  "approval_approved",
-		PayloadJSON: marshalJSONOrEmpty(map[string]any{
-			"decision":  string(cp.Decision),
-			"state":     faberv1alpha1.ApprovalStateApproved,
-			"decidedBy": cp.DecidedBy,
-			"comment":   cp.Comment,
-		}),
-	})
-
-	tier1Res := &Tier1ExecutionResult{
-		Diff:                 payload.Diff,
-		Validation:           payload.Validation,
-		DiffArtifactID:       payload.DiffArtifactID,
-		ValidationArtifactID: payload.ValidationArtifactID,
-		VerifierSummary:      payload.VerifierSummary,
-		VerifierModel:        payload.VerifierModel,
-	}
-
-	// Defense-in-depth: re-evaluate hard diff policy gates on the stored diff
-	// before performing any GitHub write.
+	// Re-enforce hard diff policy gates before any post-approval mutation.
 	if tier1Res.HasChanges() {
 		diffEval := r.DiffEvaluator
 		if diffEval == nil {
 			diffEval = gitopspolicy.NewEvaluator(r.Metrics)
 		}
-		gateStart := time.Now()
+		var protectedWorkloads []faberv1beta1.ProtectedWorkloadSelector
+		if resolved.TrustPolicy != nil {
+			protectedWorkloads = append(protectedWorkloads, resolved.TrustPolicy.Spec.ProtectedWorkloads...)
+		}
+		if repo != nil {
+			protectedWorkloads = append(protectedWorkloads, repo.Spec.Guardrails.ProtectedWorkloads...)
+		}
 		evalRes := diffEval.Evaluate(gitopspolicy.EvalRequest{
-			PolicyName: policy.Name,
-			Repository: repo,
-			Policy:     &policy,
-			Diff:       tier1Res.Diff,
-			Validation: tier1Res.Validation,
-		})
-		appendStepAndPublish(ctx, r.Store, logger, policy.Name, &store.RunStep{
-			RunID: cp.RunID,
-			Kind:  store.StepKindDiffGate,
-			Name:  "diff_policy_gate_resume",
-			PayloadJSON: marshalJSONOrEmpty(map[string]any{
-				"allowed":              evalRes.Allowed,
-				"changedFiles":         evalRes.ChangedFiles,
-				"changedLines":         evalRes.ChangedLines,
-				"violations":           evalRes.Violations,
-				"diffArtifactId":       tier1Res.DiffArtifactID,
-				"validationArtifactId": tier1Res.ValidationArtifactID,
-				"reEvaluatedOnResume":  true,
-			}),
-			RawBlobID:  tier1Res.DiffArtifactID,
-			DurationMs: time.Since(gateStart).Milliseconds(),
-		})
-		gateOutcome := "allowed"
-		gateReason := ""
-		if !evalRes.Allowed {
-			gateOutcome = "denied"
-			if len(evalRes.Violations) > 0 {
-				gateReason = string(evalRes.Violations[0].Reason)
-			}
-		}
-		r.Audit.Record(observability.AuditEvent{
-			EventType: observability.AuditEventDiffGateEvaluated,
-			Namespace: run.Namespace,
-			Policy:    policy.Name,
-			RunID:     cp.RunID,
-			Actor:     cp.DecidedBy,
-			Outcome:   gateOutcome,
-			Reason:    gateReason,
-			CostUSD:   storeRun.CostUSD,
-			Details: map[string]any{
-				"changedFiles":        evalRes.ChangedFiles,
-				"changedLines":        evalRes.ChangedLines,
-				"violations":          len(evalRes.Violations),
-				"reEvaluatedOnResume": true,
-			},
+			PolicyName:         auto.Name,
+			Repository:         repo,
+			Automation:         &auto,
+			ProtectedWorkloads: protectedWorkloads,
+			Diff:               tier1Res.Diff,
+			Validation:         tier1Res.Validation,
 		})
 		if !evalRes.Allowed {
-			return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, evalRes.Err())
+			return r.failApprovedResume(ctx, run, &auto, resolved.Connectors, stRun, cp, startedAt, now, evalRes.Err())
 		}
 	}
 
-	tier1Cfg := resolveTier1Config(repo, &policy)
-	routeExec := r.resolveRouteExecutor(tier1Cfg.enabled || payload.Tier == 1, logger)
-	pendingRules, err := selectPendingRoutes(r.CEL, &policy, payload.Output, payload.MatchedRouteNames)
+	nextSeq := func() int {
+		if r.Store == nil {
+			return payload.Steps + 1
+		}
+		steps, err := r.Store.ListSteps(ctx, cp.RunID)
+		if err != nil || len(steps) == 0 {
+			return payload.Steps + 1
+		}
+		return steps[len(steps)-1].Seq + 1
+	}
+
+	appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
+		RunID: cp.RunID,
+		Seq:   nextSeq(),
+		Kind:  store.StepKindApproval,
+		Name:  "approval_approved",
+		PayloadJSON: marshalJSONOrEmpty(map[string]any{
+			"state":     faberv1beta1.ApprovalStateApproved,
+			"decidedBy": cp.DecidedBy,
+			"comment":   cp.Comment,
+		}),
+	})
+
+	tier1Cfg := resolveTier1Config(repo, &auto, pb)
+	routeExec := r.resolveRouteExecutor(tier1Cfg.enabled, logger)
+	allMatched, err := EvaluateMatchingRoutes(routeExec.CEL, pb, payload.Output)
 	if err != nil {
-		return r.failApprovedResume(ctx, run, storeRun, cp, startedAt, now, err)
+		return r.failApprovedResume(ctx, run, &auto, resolved.Connectors, stRun, cp, startedAt, now, err)
 	}
+	pendingRoutes := selectPendingRoutes(allMatched, payload.MatchedRouteNames)
 
-	nowFn := r.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-
-	effectiveCfg := &EffectivePolicyConfig{
-		Policy:   &policy,
-		Template: expandedTmpl,
-	}
-	if actionProfiles, resolvedAction, apErr := resolvePolicyActionProfiles(ctx, r.Client, expandedTmpl, &policy, nil); apErr == nil {
-		effectiveCfg.ActionProfiles = actionProfiles
-		effectiveCfg.ActionProfile = resolvedAction
-	}
-	effectiveCfg.Routes = pendingRules
-	effectiveCfg.Automation = AdaptV1Alpha1ToEffectiveAutomation(effectiveCfg, repo)
-
-	routeErr := r.executeMatchedRoutes(ctx, routeDispatchOptions{
-		Effective:        effectiveCfg,
-		Repo:             repo,
-		Policy:           &policy,
+	if err := r.executeMatchedRoutes(ctx, routeDispatchOptions{
+		Resolved:         resolved,
 		Run:              run,
 		RunID:            cp.RunID,
 		Output:           payload.Output,
 		Tier1:            tier1Res,
-		MatchedRoutes:    pendingRules,
+		EvidenceInput:    payload.EvidenceInput,
+		MatchedRoutes:    pendingRoutes,
 		RouteExec:        routeExec,
 		HumanApproved:    true,
-		VerifierRan:      strings.TrimSpace(payload.VerifierModel) != "",
-		VerifierApproved: strings.TrimSpace(payload.VerifierModel) != "",
+		VerifierRan:      tier1Res != nil && strings.TrimSpace(tier1Res.VerifierModel) != "",
+		VerifierApproved: tier1Res != nil && strings.TrimSpace(tier1Res.VerifierModel) != "",
 		VerifierReason:   payload.VerifierSummary,
+		NextSeq:          nextSeq,
 		Logger:           logger,
-	})
-	finishedAt := nowFn().UTC()
-	finishedMeta := metav1.NewTime(finishedAt)
-	run.Status.FinishedAt = &finishedMeta
-	run.Status.Approval = buildApprovalStatus(cp)
+	}); err != nil {
+		return r.failApprovedResume(ctx, run, &auto, resolved.Connectors, stRun, cp, startedAt, now, err)
+	}
 
-	if routeErr != nil {
-		run.Status.Phase = faberv1alpha1.RunPhaseFailed
-		run.Status.Error = truncateStatusText(routeErr.Error())
-		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
-			Type:               conditionTypeReady,
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: run.Generation,
-			Reason:             "RouteFailed",
-			Message:            run.Status.Error,
-		})
-		storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
-		storeRun.Error = routeErr.Error()
-	} else {
-		run.Status.Phase = faberv1alpha1.RunPhaseSucceeded
+	finishedAt := now
+	if r.Now != nil {
+		finishedAt = r.Now().UTC()
+	}
+	finishedMeta := metav1.NewTime(finishedAt)
+
+	if run != nil {
+		run.Status.ObservedGeneration = run.Generation
+		run.Status.Phase = faberv1beta1.RunPhaseSucceeded
+		run.Status.FinishedAt = &finishedMeta
+		run.Status.Error = ""
+		run.Status.Approval = buildApprovalStatus(cp)
 		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionTrue,
 			ObservedGeneration: run.Generation,
 			Reason:             "Succeeded",
-			Message:            "remediation run approved and completed",
+			Message:            fmt.Sprintf("approved by %s and completed successfully", cp.DecidedBy),
 		})
-		storeRun.Phase = string(faberv1alpha1.RunPhaseSucceeded)
-		storeRun.Error = ""
-	}
-
-	if run.Status.PR != nil {
-		storeRun.PRURL = run.Status.PR.URL
-		storeRun.PRNumber = int(run.Status.PR.Number)
-		storeRun.PRBranch = run.Status.PR.Branch
-		storeRun.PRCommitSHA = run.Status.PR.CommitSHA
-		storeRun.PRVerified = run.Status.PR.Verified
-		storeRun.PRState = string(run.Status.PR.State)
-	}
-	storeRun.FinishedAt = &finishedAt
-
-	// Persist terminal store state BEFORE updating Kubernetes CR status so a
-	// transient API status update error never re-executes external routes on retry.
-	r.persistStoreRun(ctx, storeRun)
-	if err := r.updateRunStatus(ctx, run); err != nil {
-		return err
-	}
-
-	r.publishLifecycleEvent(ctx, cp.RunID, policy.Name, store.EventRunApproved, map[string]any{
-		"phase":     storeRun.Phase,
-		"decidedBy": cp.DecidedBy,
-		"comment":   cp.Comment,
-	})
-	if routeErr != nil {
-		r.publishLifecycleEvent(ctx, cp.RunID, policy.Name, "run.failed", map[string]any{
-			"phase": storeRun.Phase,
-			"error": storeRun.Error,
-		})
-	} else {
-		r.publishLifecycleEvent(ctx, cp.RunID, policy.Name, "run.completed", map[string]any{
-			"phase":   storeRun.Phase,
-			"steps":   storeRun.Steps,
-			"costUsd": storeRun.CostUSD,
-		})
-	}
-
-	if r.Metrics != nil {
-		r.Metrics.IncApproval(policy.Name, string(store.ApprovalDecisionApproved))
-		r.Metrics.DecWaitingApprovals(policy.Name)
-		dur := finishedAt.Sub(startedAt)
-		if dur < 0 {
-			dur = 0
+		if run.Status.PR != nil {
+			stRun.PRURL = run.Status.PR.URL
+			stRun.PRNumber = int(run.Status.PR.Number)
+			stRun.PRBranch = run.Status.PR.Branch
+			stRun.PRCommitSHA = run.Status.PR.CommitSHA
+			stRun.PRVerified = run.Status.PR.Verified
+			stRun.PRState = string(run.Status.PR.State)
 		}
-		r.Metrics.RecordRunCompleted(policy.Name, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, dur, int(run.Status.Steps))
+		if err := r.updateRunStatus(ctx, run); err != nil {
+			return err
+		}
 	}
-	switch run.Status.Phase {
-	case faberv1alpha1.RunPhaseSucceeded:
-		r.closePolicyCircuitIfOpen(ctx, &policy, cp.RunID)
-		r.notifyPROpened(ctx, &policy, run, cp.RunID)
-	case faberv1alpha1.RunPhaseFailed:
-		r.notifyRunFailed(ctx, &policy, run, cp.RunID, storeRun.Error)
+
+	stRun.Phase = string(faberv1beta1.RunPhaseSucceeded)
+	stRun.Error = ""
+	stRun.FinishedAt = &finishedAt
+	r.persistStoreRun(ctx, stRun)
+
+	r.publishLifecycleEvent(ctx, cp.RunID, auto.Name, store.EventRunApproved, map[string]any{
+		"phase":     stRun.Phase,
+		"decidedBy": cp.DecidedBy,
+		"prUrl":     stRun.PRURL,
+	})
+	if r.Metrics != nil {
+		triggerSrc := stRun.TriggerSource
+		if run != nil {
+			triggerSrc = run.Spec.TriggerSource
+		}
+		r.Metrics.RecordRunCompleted(auto.Name, string(faberv1beta1.RunPhaseSucceeded), stRun.Tier, triggerSrc, finishedAt.Sub(startedAt), stRun.Steps)
 	}
-	logger.Info("approved remediation run finalized",
-		slog.String("run_id", cp.RunID),
-		slog.String("policy", policy.Name),
-		slog.String("run", run.Name),
-		slog.String("phase", string(run.Status.Phase)),
-		slog.String("decided_by", cp.DecidedBy),
-	)
+	if run != nil {
+		r.notifyPROpened(ctx, &auto, resolved.Connectors, run, cp.RunID)
+		if run.Status.Verification != nil && run.Status.Verification.State == faberv1beta1.VerificationStateVerified {
+			r.refreshAutomationTrustStatus(ctx, &auto, pb, resolved.TrustPolicy, finishedAt)
+		}
+	}
+	r.closeAutomationCircuitIfOpen(ctx, &auto, cp.RunID)
+	r.markCompletedKey(runExecutionKey(run, cp.RunID))
 	return nil
 }
 
-func (r *RemediationRunReconciler) failApprovedResume(
+func (r *AutomationRunReconciler) failApprovedResume(
 	ctx context.Context,
-	run *faberv1alpha1.RemediationRun,
-	storeRun *store.Run,
+	run *faberv1beta1.AutomationRun,
+	auto *faberv1beta1.Automation,
+	connectors []faberv1beta1.Connector,
+	stRun *store.Run,
 	cp *store.Checkpoint,
 	startedAt, now time.Time,
-	cause error,
+	err error,
 ) error {
-	finishedMeta := metav1.NewTime(now)
-	run.Status.ObservedGeneration = run.Generation
-	run.Status.Phase = faberv1alpha1.RunPhaseFailed
-	run.Status.Approval = buildApprovalStatus(cp)
-	run.Status.Error = truncateStatusText(cause.Error())
-	run.Status.FinishedAt = &finishedMeta
-	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
-		Type:               conditionTypeReady,
-		Status:             metav1.ConditionFalse,
-		ObservedGeneration: run.Generation,
-		Reason:             "PolicyDenied",
-		Message:            run.Status.Error,
-	})
-	storeRun.Phase = string(faberv1alpha1.RunPhaseFailed)
-	storeRun.Error = cause.Error()
-	storeRun.FinishedAt = &now
-	r.persistStoreRun(ctx, storeRun)
-
-	if err := r.updateRunStatus(ctx, run); err != nil {
-		return err
-	}
-
-	r.publishLifecycleEvent(ctx, cp.RunID, cp.PolicyName, store.EventRunApproved, map[string]any{
-		"phase":     storeRun.Phase,
-		"decidedBy": cp.DecidedBy,
-		"comment":   cp.Comment,
-	})
-	r.publishLifecycleEvent(ctx, cp.RunID, cp.PolicyName, "run.failed", map[string]any{
-		"phase": storeRun.Phase,
-		"error": storeRun.Error,
-	})
-	if r.Metrics != nil {
-		r.Metrics.IncApproval(cp.PolicyName, string(store.ApprovalDecisionApproved))
-		r.Metrics.DecWaitingApprovals(cp.PolicyName)
-		dur := now.Sub(startedAt)
-		if dur < 0 {
-			dur = 0
-		}
-		r.Metrics.RecordRunCompleted(cp.PolicyName, string(run.Status.Phase), int(run.Status.Tier), run.Spec.TriggerSource, dur, int(run.Status.Steps))
-	}
-	r.logger().Info("approved remediation run failed",
-		slog.String("run_id", cp.RunID),
-		slog.String("policy", cp.PolicyName),
-		slog.String("decided_by", cp.DecidedBy),
-		slog.Any("error", cause),
-	)
-	return nil
-}
-
-func (r *RemediationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
-	ctx context.Context,
-	run *faberv1alpha1.RemediationRun,
-	storeRun *store.Run,
-	cp *store.Checkpoint,
-	payload *RunCheckpoint,
-	startedAt, now time.Time,
-	logger *slog.Logger,
-) error {
-	var (
-		stepName  string
-		eventType string
-		reason    string
-		lesson    string
-		state     faberv1alpha1.ApprovalState
-	)
-	if cp.Decision == store.ApprovalDecisionRejected {
-		stepName = "approval_rejected"
-		eventType = store.EventRunRejected
-		reason = "ApprovalRejected"
-		state = faberv1alpha1.ApprovalStateRejected
-		if trimmed := strings.TrimSpace(cp.Comment); trimmed != "" {
-			lesson = fmt.Sprintf("Human rejected proposed change: %s", trimmed)
-		} else {
-			lesson = "Human rejected proposed change"
-		}
-	} else {
-		stepName = "approval_expired"
-		eventType = store.EventRunApprovalExpired
-		reason = "ApprovalExpired"
-		state = faberv1alpha1.ApprovalStateExpired
-		lesson = "Approval timed out without human decision"
-	}
-
-	appendStepAndPublish(ctx, r.Store, logger, cp.PolicyName, &store.RunStep{
-		RunID: cp.RunID,
-		Kind:  store.StepKindApproval,
-		Name:  stepName,
-		PayloadJSON: marshalJSONOrEmpty(map[string]any{
-			"decision":  string(cp.Decision),
-			"state":     state,
-			"decidedBy": cp.DecidedBy,
-			"comment":   cp.Comment,
-			"lesson":    lesson,
-		}),
-	})
-
 	finishedAt := now
+	if r.Now != nil {
+		finishedAt = r.Now().UTC()
+	}
 	finishedMeta := metav1.NewTime(finishedAt)
-	storeRun.Phase = string(faberv1alpha1.RunPhaseCancelled)
-	storeRun.Error = lesson
-	storeRun.Lesson = lesson
-	storeRun.FinishedAt = &finishedAt
-	r.persistStoreRun(ctx, storeRun)
-
 	if run != nil {
 		run.Status.ObservedGeneration = run.Generation
-		run.Status.Phase = faberv1alpha1.RunPhaseCancelled
-		run.Status.Approval = buildApprovalStatus(cp)
-		run.Status.Error = truncateStatusText(lesson)
+		run.Status.Phase = faberv1beta1.RunPhaseFailed
 		run.Status.FinishedAt = &finishedMeta
+		run.Status.Error = truncateStatusText(err.Error())
+		run.Status.Approval = buildApprovalStatus(cp)
+		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: run.Generation,
+			Reason:             "ResumeFailed",
+			Message:            run.Status.Error,
+		})
+		if uerr := r.updateRunStatus(ctx, run); uerr != nil {
+			return uerr
+		}
+	}
+	if stRun != nil {
+		stRun.Phase = string(faberv1beta1.RunPhaseFailed)
+		stRun.Error = err.Error()
+		stRun.FinishedAt = &finishedAt
+		r.persistStoreRun(ctx, stRun)
+	}
+	r.publishLifecycleEvent(ctx, cp.RunID, cp.PolicyName, "run.updated", map[string]any{
+		"phase": string(faberv1beta1.RunPhaseFailed),
+		"error": err.Error(),
+	})
+	if r.Metrics != nil {
+		tier := 0
+		steps := 0
+		triggerSrc := ""
+		if stRun != nil {
+			tier = stRun.Tier
+			steps = stRun.Steps
+			triggerSrc = stRun.TriggerSource
+		}
+		if run != nil {
+			triggerSrc = run.Spec.TriggerSource
+		}
+		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1beta1.RunPhaseFailed), tier, triggerSrc, finishedAt.Sub(startedAt), steps)
+	}
+	r.notifyRunFailed(ctx, auto, connectors, run, cp.RunID, err.Error())
+	r.markCompletedKey(runExecutionKey(run, cp.RunID))
+	return nil
+}
+
+func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+	stRun *store.Run,
+	cp *store.Checkpoint,
+	payload *RunCheckpoint,
+	now time.Time,
+) error {
+	startedAt := payload.StartedAt
+	if startedAt.IsZero() {
+		startedAt = cp.CreatedAt
+	}
+	if startedAt.IsZero() {
+		startedAt = now
+	}
+	finishedAt := now
+	if cp.DecidedAt != nil && !cp.DecidedAt.IsZero() {
+		finishedAt = cp.DecidedAt.UTC()
+	}
+	finishedMeta := metav1.NewTime(finishedAt)
+
+	reason := "ApprovalRejected"
+	eventType := store.EventRunRejected
+	msg := fmt.Sprintf("approval rejected by %s", cp.DecidedBy)
+	if strings.TrimSpace(cp.Comment) != "" {
+		msg = fmt.Sprintf("%s: %s", msg, strings.TrimSpace(cp.Comment))
+	}
+	if cp.Decision == store.ApprovalDecisionExpired {
+		reason = "ApprovalExpired"
+		eventType = store.EventRunApprovalExpired
+		msg = "approval expired without human decision"
+	}
+
+	if run != nil {
+		hydrateStatusFromCheckpoint(run, payload, cp)
+		run.Status.ObservedGeneration = run.Generation
+		run.Status.Phase = faberv1beta1.RunPhaseCancelled
+		run.Status.FinishedAt = &finishedMeta
+		run.Status.Error = truncateStatusText(msg)
+		run.Status.Approval = buildApprovalStatus(cp)
 		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionFalse,
@@ -1010,96 +938,86 @@ func (r *RemediationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 			Reason:             reason,
 			Message:            run.Status.Error,
 		})
-		if err := r.updateRunStatus(ctx, run); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.updateRunStatus(ctx, run); err != nil {
 			return err
 		}
 	}
 
-	storeRun.Phase = string(faberv1alpha1.RunPhaseCancelled)
-	storeRun.Lesson = lesson
-	storeRun.Error = lesson
-	storeRun.FinishedAt = &finishedAt
-	r.persistStoreRun(ctx, storeRun)
-
-	r.publishLifecycleEvent(ctx, cp.RunID, cp.PolicyName, eventType, map[string]any{
-		"phase":     storeRun.Phase,
-		"state":     state,
-		"decidedBy": cp.DecidedBy,
-		"comment":   cp.Comment,
-		"lesson":    lesson,
-	})
-	r.publishLifecycleEvent(ctx, cp.RunID, cp.PolicyName, "run.cancelled", map[string]any{
-		"phase":  storeRun.Phase,
-		"reason": lesson,
-	})
-
-	if r.Metrics != nil {
-		r.Metrics.IncApproval(cp.PolicyName, string(cp.Decision))
-		r.Metrics.DecWaitingApprovals(cp.PolicyName)
-		dur := finishedAt.Sub(startedAt)
-		if dur < 0 {
-			dur = 0
+	if stRun == nil {
+		stRun = &store.Run{
+			ID:         cp.RunID,
+			PolicyName: cp.PolicyName,
+			RepoName:   cp.RepoName,
+			StartedAt:  startedAt,
 		}
-		tier := payload.Tier
-		steps := payload.Steps
-		triggerSource := storeRun.TriggerSource
 		if run != nil {
-			tier = int(run.Status.Tier)
-			steps = int(run.Status.Steps)
-			if run.Spec.TriggerSource != "" {
-				triggerSource = run.Spec.TriggerSource
+			stRun.Namespace = run.Namespace
+			stRun.Name = run.Name
+			stRun.DedupeKey = run.Spec.DedupeKey
+			stRun.TriggerSource = run.Spec.TriggerSource
+		}
+	}
+	stRun.Phase = string(faberv1beta1.RunPhaseCancelled)
+	stRun.Error = msg
+	stRun.FinishedAt = &finishedAt
+	if cp.Decision == store.ApprovalDecisionRejected && strings.TrimSpace(cp.Comment) != "" {
+		stRun.Lesson = fmt.Sprintf("Human reviewer (%s) rejected proposed changes: %s", cp.DecidedBy, strings.TrimSpace(cp.Comment))
+		if cp.RepoName != "" && r.Client != nil {
+			var repo faberv1beta1.Repository
+			if err := r.Get(ctx, types.NamespacedName{Namespace: cp.PolicyNamespace, Name: cp.RepoName}, &repo); err == nil {
+				r.recordHITLRejectionSignal(ctx, &repo, cp.PolicyName, cp.RunID, cp.DecidedBy, cp.Comment, r.logger())
 			}
 		}
-		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1alpha1.RunPhaseCancelled), tier, triggerSource, dur, steps)
 	}
-	if cp.Decision == store.ApprovalDecisionRejected {
-		r.recordHITLRejectionSignal(ctx, storeRun, cp, logger)
-		logger.Info("remediation run approval rejected",
-			slog.String("run_id", cp.RunID),
-			slog.String("policy", cp.PolicyName),
-			slog.String("decided_by", cp.DecidedBy),
-			slog.String("comment", cp.Comment),
-		)
-	} else {
-		logger.Info("remediation run approval expired",
-			slog.String("run_id", cp.RunID),
-			slog.String("policy", cp.PolicyName),
-			slog.Time("expires_at", cp.ExpiresAt),
-		)
+	r.persistStoreRun(ctx, stRun)
+
+	nextSeq := payload.Steps + 1
+	if r.Store != nil {
+		if steps, err := r.Store.ListSteps(ctx, cp.RunID); err == nil && len(steps) > 0 {
+			nextSeq = steps[len(steps)-1].Seq + 1
+		}
 	}
+
+	appendStepAndPublish(ctx, r.Store, r.logger(), cp.PolicyName, &store.RunStep{
+		RunID: cp.RunID,
+		Seq:   nextSeq,
+		Kind:  store.StepKindApproval,
+		Name:  "approval_" + string(cp.Decision),
+		PayloadJSON: marshalJSONOrEmpty(map[string]any{
+			"state":     approvalStateFromDecision(cp.Decision),
+			"decidedBy": cp.DecidedBy,
+			"comment":   cp.Comment,
+		}),
+	})
+	r.publishLifecycleEvent(ctx, cp.RunID, cp.PolicyName, eventType, map[string]any{
+		"phase":     stRun.Phase,
+		"decision":  string(cp.Decision),
+		"decidedBy": cp.DecidedBy,
+		"comment":   cp.Comment,
+	})
+	if r.Metrics != nil {
+		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1beta1.RunPhaseCancelled), stRun.Tier, stRun.TriggerSource, finishedAt.Sub(startedAt), stRun.Steps)
+	}
+	r.markCompletedKey(runExecutionKey(run, cp.RunID))
 	return nil
 }
 
-func (r *RemediationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, logger *slog.Logger) *RouteExecutor {
-	routeExec := r.RouteExecutor
-	if routeExec == nil {
-		routeExec = &RouteExecutor{
-			K8sClient:  r.Client,
-			CEL:        r.CEL,
-			Store:      r.Store,
-			Metrics:    r.Metrics,
-			Audit:      r.Audit,
-			Notifier:   NewNotifyAdapter(r.Notifier),
-			HTTPClient: r.HTTPClient,
-			Logger:     logger,
+func (r *AutomationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, logger *slog.Logger) *RouteExecutor {
+	if r.RouteExecutor != nil {
+		cp := *r.RouteExecutor
+		if cp.CEL == nil {
+			cp.CEL = r.CEL
 		}
-		if enableGitHubSink {
-			routeExec.PRSink = &ForgePRSink{
-				K8sReader:     r.Client,
-				ForgeFactory:  r.ForgeFactory,
-				ClientFactory: r.GitHubClientFactory,
-				Metrics:       r.Metrics,
-				HTTPClient:    r.HTTPClient,
-				Now:           r.Now,
-				Attribution:   r.Attribution,
-			}
+		if cp.K8sClient == nil {
+			cp.K8sClient = r.Client
 		}
-		return routeExec
-	}
-	needsCopy := (routeExec.PRSink == nil && enableGitHubSink) || (routeExec.Notifier == nil && r.Notifier != nil) || (routeExec.Audit == nil && r.Audit != nil)
-	if needsCopy {
-		cp := *routeExec
-		if cp.Audit == nil && r.Audit != nil {
+		if cp.Store == nil {
+			cp.Store = r.Store
+		}
+		if cp.Metrics == nil {
+			cp.Metrics = r.Metrics
+		}
+		if cp.Audit == nil {
 			cp.Audit = r.Audit
 		}
 		if cp.Notifier == nil && r.Notifier != nil {
@@ -1116,59 +1034,76 @@ func (r *RemediationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, l
 				Attribution:   r.Attribution,
 			}
 		}
+		if cp.Logger == nil {
+			cp.Logger = logger
+		}
 		return &cp
 	}
-	return routeExec
+
+	var prSink PRSink
+	if enableGitHubSink {
+		prSink = &ForgePRSink{
+			K8sReader:     r.Client,
+			ForgeFactory:  r.ForgeFactory,
+			ClientFactory: r.GitHubClientFactory,
+			Metrics:       r.Metrics,
+			HTTPClient:    r.HTTPClient,
+			Now:           r.Now,
+			Attribution:   r.Attribution,
+		}
+	}
+	celEval := r.CEL
+	if celEval == nil {
+		if created, cerr := trigger.NewCELEvaluator(); cerr == nil {
+			celEval = created
+		}
+	}
+	return &RouteExecutor{
+		K8sClient:  r.Client,
+		CEL:        celEval,
+		Store:      r.Store,
+		Metrics:    r.Metrics,
+		Audit:      r.Audit,
+		Notifier:   NewNotifyAdapter(r.Notifier),
+		PRSink:     prSink,
+		HTTPClient: r.HTTPClient,
+		Logger:     logger,
+	}
 }
 
-func selectPendingRoutes(
-	celEval *trigger.CELEvaluator,
-	policy *faberv1alpha1.MaintenancePolicy,
-	output []byte,
-	matchedNames []string,
-) ([]faberv1alpha1.RouteRule, error) {
-	_, effectiveRoutes := faberv1alpha1.ResolveEffectiveOutputSchemaAndRoutes(policy)
-	if policy == nil || len(effectiveRoutes) == 0 {
-		return nil, nil
+func selectPendingRoutes(all []MatchedPlaybookRoute, recordedNames []string) []MatchedPlaybookRoute {
+	if len(recordedNames) == 0 {
+		return all
 	}
-	if len(matchedNames) > 0 {
-		want := make(map[string]struct{}, len(matchedNames))
-		for _, n := range matchedNames {
-			want[n] = struct{}{}
+	var out []MatchedPlaybookRoute
+	for _, m := range all {
+		if slices.Contains(recordedNames, m.Route.Name) {
+			out = append(out, m)
 		}
-		selected := make([]faberv1alpha1.RouteRule, 0, len(matchedNames))
-		for _, rule := range effectiveRoutes {
-			if _, ok := want[rule.Name]; ok {
-				selected = append(selected, rule)
-			}
-		}
-		return selected, nil
 	}
-	return EvaluateMatchingRoutes(celEval, policy, output)
+	return out
 }
 
-func hydrateStatusFromCheckpoint(run *faberv1alpha1.RemediationRun, payload *RunCheckpoint, cp *store.Checkpoint) {
+func hydrateStatusFromCheckpoint(run *faberv1beta1.AutomationRun, payload *RunCheckpoint, cp *store.Checkpoint) {
 	if run == nil || payload == nil {
 		return
 	}
-	if run.Status.TranscriptRef == "" {
+	run.Status.Steps = int32(payload.Steps) // #nosec G115 -- bounded by governor maxSteps
+	if !payload.StartedAt.IsZero() && run.Status.StartedAt == nil {
+		t := metav1.NewTime(payload.StartedAt.UTC())
+		run.Status.StartedAt = &t
+	}
+	if cp != nil && run.Status.TranscriptRef == "" {
 		run.Status.TranscriptRef = cp.RunID
 	}
-	if run.Status.StartedAt == nil && !payload.StartedAt.IsZero() {
-		startedMeta := metav1.NewTime(payload.StartedAt)
-		run.Status.StartedAt = &startedMeta
+	if len(payload.Output) > 0 && run.Status.Output == nil {
+		run.Status.Output = &apiextensionsv1.JSON{Raw: append([]byte(nil), payload.Output...)}
 	}
-	if run.Status.Tier == 0 && payload.Tier > 0 {
-		run.Status.Tier = int32(payload.Tier) // #nosec G115 -- tier is 0 or 1
+	if payload.Evidence != nil {
+		run.Status.Evidence = payload.Evidence.DeepCopy()
 	}
-	if run.Status.Steps == 0 && payload.Steps > 0 {
-		run.Status.Steps = int32(payload.Steps) // #nosec G115 -- step counts are bounded by governor maxSteps
-	}
-	if run.Status.SandboxClaimName == "" {
-		run.Status.SandboxClaimName = payload.SandboxClaimName
-	}
-	if run.Status.Usage == nil {
-		run.Status.Usage = &faberv1alpha1.TokenUsage{
+	if run.Status.Usage == nil && (payload.Usage.InputTokens > 0 || payload.Usage.OutputTokens > 0 || payload.Usage.CostUSD > 0) {
+		run.Status.Usage = &faberv1beta1.TokenUsage{
 			InputTokens:     payload.Usage.InputTokens,
 			CachedTokens:    payload.Usage.CachedTokens,
 			OutputTokens:    payload.Usage.OutputTokens,
@@ -1176,26 +1111,13 @@ func hydrateStatusFromCheckpoint(run *faberv1alpha1.RemediationRun, payload *Run
 			CostUSD:         formatUSD(payload.Usage.CostUSD),
 		}
 	}
-	if run.Status.Output == nil && len(payload.Output) > 0 {
-		run.Status.Output = &apiextensionsv1.JSON{Raw: append([]byte(nil), payload.Output...)}
-	}
-	if run.Status.SuggestedRule == "" && payload.SuggestedRule != "" {
-		run.Status.SuggestedRule = truncateStatusText(payload.SuggestedRule)
-	}
 }
 
-func (r *RemediationRunReconciler) syncPendingApprovalStatus(ctx context.Context, run *faberv1alpha1.RemediationRun, cp *store.Checkpoint) {
-	if run == nil || cp == nil {
+func (r *AutomationRunReconciler) syncPendingApprovalStatus(ctx context.Context, run *faberv1beta1.AutomationRun, cp *store.Checkpoint) {
+	if run == nil || cp == nil || r.Client == nil {
 		return
 	}
-	desired := buildApprovalStatus(cp)
-	if run.Status.Approval != nil &&
-		run.Status.Approval.State == desired.State &&
-		run.Status.Approval.RequiredApprovals == desired.RequiredApprovals &&
-		len(run.Status.Approval.Approvals) == len(desired.Approvals) {
-		return
-	}
-	run.Status.Approval = desired
+	run.Status.Approval = buildApprovalStatus(cp)
 	if err := r.updateRunStatus(ctx, run); err != nil && !apierrors.IsNotFound(err) {
 		r.logger().Warn("sync pending multi-approval CR status failed",
 			slog.String("run_id", cp.RunID),
@@ -1212,7 +1134,7 @@ func truncateApprovalField(s string, maxLen int) string {
 	return trimmed[:maxLen]
 }
 
-func buildApprovalStatus(cp *store.Checkpoint) *faberv1alpha1.ApprovalStatus {
+func buildApprovalStatus(cp *store.Checkpoint) *faberv1beta1.ApprovalStatus {
 	if cp == nil {
 		return nil
 	}
@@ -1223,7 +1145,7 @@ func buildApprovalStatus(cp *store.Checkpoint) *faberv1alpha1.ApprovalStatus {
 	if reqApprovals > 5 {
 		reqApprovals = 5
 	}
-	st := &faberv1alpha1.ApprovalStatus{
+	st := &faberv1beta1.ApprovalStatus{
 		Required:          true,
 		State:             approvalStateFromDecision(cp.Decision),
 		DecidedBy:         cp.DecidedBy,
@@ -1240,13 +1162,13 @@ func buildApprovalStatus(cp *store.Checkpoint) *faberv1alpha1.ApprovalStatus {
 	}
 	if len(cp.Approvals) > 0 {
 		limit := min(len(cp.Approvals), 10)
-		records := make([]faberv1alpha1.ApprovalRecord, 0, limit)
+		records := make([]faberv1beta1.ApprovalRecord, 0, limit)
 		for _, v := range cp.Approvals[:limit] {
 			actor := truncateApprovalField(v.Actor, 256)
 			if actor == "" {
 				continue
 			}
-			rec := faberv1alpha1.ApprovalRecord{
+			rec := faberv1beta1.ApprovalRecord{
 				Actor:   actor,
 				Comment: truncateApprovalField(v.Comment, 512),
 			}
@@ -1263,24 +1185,24 @@ func buildApprovalStatus(cp *store.Checkpoint) *faberv1alpha1.ApprovalStatus {
 	return st
 }
 
-func approvalStateFromDecision(dec store.ApprovalDecision) faberv1alpha1.ApprovalState {
+func approvalStateFromDecision(dec store.ApprovalDecision) faberv1beta1.ApprovalState {
 	switch dec {
 	case store.ApprovalDecisionApproved:
-		return faberv1alpha1.ApprovalStateApproved
+		return faberv1beta1.ApprovalStateApproved
 	case store.ApprovalDecisionRejected:
-		return faberv1alpha1.ApprovalStateRejected
+		return faberv1beta1.ApprovalStateRejected
 	case store.ApprovalDecisionExpired:
-		return faberv1alpha1.ApprovalStateExpired
+		return faberv1beta1.ApprovalStateExpired
 	default:
-		return faberv1alpha1.ApprovalStatePending
+		return faberv1beta1.ApprovalStatePending
 	}
 }
 
-func parseApprovalDecisionAnnotation(run *faberv1alpha1.RemediationRun) (store.ApprovalDecision, bool) {
+func parseApprovalDecisionAnnotation(run *faberv1beta1.AutomationRun) (store.ApprovalDecision, bool) {
 	if run == nil || run.Annotations == nil {
 		return "", false
 	}
-	switch strings.ToLower(strings.TrimSpace(run.Annotations[faberv1alpha1.AnnotationApprovalDecision])) {
+	switch strings.ToLower(strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationApprovalDecision])) {
 	case string(store.ApprovalDecisionApproved):
 		return store.ApprovalDecisionApproved, true
 	case string(store.ApprovalDecisionRejected):
@@ -1302,7 +1224,7 @@ func requeueDelayUntil(target, now time.Time) time.Duration {
 type ApprovalExpirySweeperConfig struct {
 	Store      store.Store
 	K8sClient  client.Client
-	Reconciler *RemediationRunReconciler
+	Reconciler *AutomationRunReconciler
 	Metrics    *observability.Metrics
 	Audit      *observability.AuditLogger
 	Interval   time.Duration
@@ -1311,11 +1233,11 @@ type ApprovalExpirySweeperConfig struct {
 }
 
 // ApprovalExpirySweeper periodically expires overdue WaitingApproval checkpoints
-// and finalizes their RemediationRun CR, store record, Layer 3 lesson and metrics.
+// and finalizes their AutomationRun CR, store record, Layer 3 lesson and metrics.
 type ApprovalExpirySweeper struct {
 	store      store.Store
 	k8sClient  client.Client
-	reconciler *RemediationRunReconciler
+	reconciler *AutomationRunReconciler
 	metrics    *observability.Metrics
 	audit      *observability.AuditLogger
 	interval   time.Duration
@@ -1388,7 +1310,7 @@ func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
 
 	rec := s.reconciler
 	if rec == nil {
-		rec = &RemediationRunReconciler{
+		rec = &AutomationRunReconciler{
 			Client:  s.k8sClient,
 			Store:   s.store,
 			Metrics: s.metrics,
@@ -1412,14 +1334,14 @@ func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
 			Outcome:   string(cp.Decision),
 			Reason:    cp.Comment,
 		})
-		var cr *faberv1alpha1.RemediationRun
+		var cr *faberv1beta1.AutomationRun
 		if s.k8sClient != nil {
 			if stRun, getErr := s.store.GetRun(ctx, cp.RunID); getErr == nil && stRun.Namespace != "" && stRun.Name != "" {
-				var fetched faberv1alpha1.RemediationRun
+				var fetched faberv1beta1.AutomationRun
 				if k8sErr := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: stRun.Namespace, Name: stRun.Name}, &fetched); k8sErr == nil {
 					cr = &fetched
 				} else if !apierrors.IsNotFound(k8sErr) {
-					s.logger.Warn("fetch RemediationRun CR during expiry sweep failed",
+					s.logger.Warn("fetch AutomationRun CR during expiry sweep failed",
 						slog.String("run_id", cp.RunID),
 						slog.Any("error", k8sErr),
 					)
@@ -1449,7 +1371,7 @@ func (s *ApprovalExpirySweeper) syncWaitingGauge(ctx context.Context) {
 	for _, cp := range pending {
 		counts[cp.PolicyName]++
 	}
-	for policyName, count := range counts {
-		s.metrics.SetWaitingApprovals(policyName, float64(count))
+	for pol, count := range counts {
+		s.metrics.SetWaitingApprovals(pol, float64(count))
 	}
 }

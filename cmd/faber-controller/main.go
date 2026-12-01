@@ -28,7 +28,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/catalog"
 	"github.com/faberops/faber/internal/observability"
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
@@ -51,7 +51,7 @@ var (
 
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
-	utilruntime.Must(faberv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(faberv1beta1.AddToScheme(scheme))
 }
 
 const (
@@ -459,59 +459,42 @@ func run(args []string) error {
 		return fmt.Errorf("setup TargetCluster controller: %w", err)
 	}
 
-	if err := (&controller.ModelProfileReconciler{
+	if err := (&controller.ConnectorReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
 		Logger: logger,
 	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup ModelProfile controller: %w", err)
+		return fmt.Errorf("setup Connector controller: %w", err)
 	}
 
-	if err := (&controller.ToolProfileReconciler{
+	if err := (&controller.RepositoryReconciler{
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
 		Logger:                  logger,
 	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup ToolProfile controller: %w", err)
+		return fmt.Errorf("setup Repository controller: %w", err)
 	}
 
-	if err := (&controller.NotificationProfileReconciler{
+	if err := (&controller.PlaybookReconciler{
+		Client:     mgr.GetClient(),
+		Scheme:     mgr.GetScheme(),
+		RESTMapper: mgr.GetRESTMapper(),
+		CEL:        celEval,
+		Logger:     logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup Playbook controller: %w", err)
+	}
+
+	if err := (&controller.TrustPolicyReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
 		Logger: logger,
 	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup NotificationProfile controller: %w", err)
+		return fmt.Errorf("setup TrustPolicy controller: %w", err)
 	}
 
-	if err := (&controller.ActionProfileReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Logger: logger,
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup ActionProfile controller: %w", err)
-	}
-
-	if err := (&controller.PolicyTemplateReconciler{
-		Client:                  mgr.GetClient(),
-		Scheme:                  mgr.GetScheme(),
-		RESTMapper:              mgr.GetRESTMapper(),
-		CEL:                     celEval,
-		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
-		Logger:                  logger,
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup PolicyTemplate controller: %w", err)
-	}
-
-	if err := (&controller.GitOpsRepositoryReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Logger: logger,
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup GitOpsRepository controller: %w", err)
-	}
-
-	if err := (&controller.MaintenancePolicyReconciler{
+	if err := (&controller.AutomationReconciler{
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
 		RESTMapper:              mgr.GetRESTMapper(),
@@ -524,11 +507,12 @@ func run(args []string) error {
 		MetricQuery:             metricQueryMgr,
 		HTTPPoll:                httpPollMgr,
 		RBACChecker:             controller.NewClientsetRBACChecker(clientset),
+		Store:                   st,
 		WatchNamespaces:         cfg.watchNamespaces,
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
 		Logger:                  logger,
 	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup MaintenancePolicy controller: %w", err)
+		return fmt.Errorf("setup Automation controller: %w", err)
 	}
 
 	prSink := &controller.ForgePRSink{
@@ -554,7 +538,7 @@ func run(args []string) error {
 		return fmt.Errorf("init notification router: %w", err)
 	}
 
-	reconciler := &controller.RemediationRunReconciler{
+	reconciler := &controller.AutomationRunReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		Scheme:                  mgr.GetScheme(),
@@ -595,7 +579,7 @@ func run(args []string) error {
 		Logger: logger,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup RemediationRun controller: %w", err)
+		return fmt.Errorf("setup AutomationRun controller: %w", err)
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
@@ -658,6 +642,7 @@ func run(args []string) error {
 			Metrics:         metrics,
 			Interval:        cfg.prSyncInterval,
 			LearningEnabled: cfg.learningEnabled,
+			OnPRRevert:      reconciler.DemoteAutomationTrustOnPRRevert,
 			Logger:          logger,
 		})
 		if err != nil {
@@ -820,7 +805,7 @@ func parseFlags(args []string) (config, error) {
 	)
 	fs.Float64Var(&cfg.globalMaxCostUSD24h, "global-max-cost-usd-24h", 0, "Rolling 24h global USD spend ceiling across all policies (0 disables cap).")
 	fs.Float64Var(&cfg.namespaceMaxCostUSD24h, "namespace-max-cost-usd-24h", 0, "Rolling 24h per-namespace USD spend ceiling (0 disables cap).")
-	fs.BoolVar(&cfg.allowCrossNamespaceRefs, "allow-cross-namespace-refs", false, "Allow MaintenancePolicy sandbox.templateRef and targetClusterRefs to reference another namespace.")
+	fs.BoolVar(&cfg.allowCrossNamespaceRefs, "allow-cross-namespace-refs", false, "Allow Repository validator.sandboxTemplateRef to reference another namespace.")
 	fs.StringVar(&rawWatchNamespace, "watch-namespace", os.Getenv("FABER_WATCH_NAMESPACE"), "Optional namespace or comma-separated list of namespaces to watch (empty watches all namespaces).")
 	fs.StringVar(&cfg.auditLogPath, "audit-log-path", os.Getenv("FABER_AUDIT_LOG_PATH"), "Immutable JSONL audit log sink: empty for memory ring only, stdout, or file path.")
 	fs.StringVar(&rawAuthMode, "auth-mode", envOrDefault("FABER_AUTH_MODE", string(ui.AuthModeNone)), "HTTP API authentication mode (none, oidc, or k8s).")

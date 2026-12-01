@@ -2,664 +2,455 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
-	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/testutil"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
-	"github.com/faberops/faber/internal/engine/runner"
 	"github.com/faberops/faber/internal/engine/sandbox"
-	"github.com/faberops/faber/internal/observability"
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
-	gitopspolicy "github.com/faberops/faber/internal/operator/policy"
+	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/store"
 )
 
-type approvalTestSandboxSession struct {
-	claimName  string
-	diff       *sandbox.DiffResult
-	validation *sandbox.ValidationResult
-	closed     atomic.Bool
-}
+func TestWaitingApprovalPauseTeardownAndResumeWithoutSandboxOrLLM(t *testing.T) {
+	sc := newTestScheme(t)
+	ns := "ops"
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
-func (s *approvalTestSandboxSession) ClaimName() string    { return s.claimName }
-func (s *approvalTestSandboxSession) Tools() []runner.Tool { return nil }
-func (s *approvalTestSandboxSession) Close(_ context.Context) error {
-	s.closed.Store(true)
-	return nil
-}
-func (s *approvalTestSandboxSession) ExtractDiff(_ context.Context) (*sandbox.DiffResult, error) {
-	return s.diff, nil
-}
-func (s *approvalTestSandboxSession) RunValidation(_ context.Context, _ []string) (*sandbox.ValidationResult, error) {
-	return s.validation, nil
-}
-func (s *approvalTestSandboxSession) SetOutcome(_ string) {}
-
-type approvalTestSandboxProvider struct {
-	mu       sync.Mutex
-	acquires atomic.Int32
-	sessions []*approvalTestSandboxSession
-	diff     *sandbox.DiffResult
-}
-
-func (p *approvalTestSandboxProvider) Acquire(_ context.Context, runID string) (runner.SandboxSession, error) {
-	p.acquires.Add(1)
-	sess := &approvalTestSandboxSession{
-		claimName: "claim-" + runID[:8],
-		diff:      p.diff,
-		validation: &sandbox.ValidationResult{
-			Passed:   true,
-			Commands: []sandbox.ValidationCommandResult{{Command: "kubeconform -strict", ExitCode: 0}},
-			Log:      "$ kubeconform -strict\nexit_code: 0\n",
-		},
-	}
-	p.mu.Lock()
-	p.sessions = append(p.sessions, sess)
-	p.mu.Unlock()
-	return sess, nil
-}
-
-type approvalTestPRSink struct {
-	mu    sync.Mutex
-	calls int
-	last  PRSinkRequest
-}
-
-func (s *approvalTestPRSink) OpenOrUpdatePR(_ context.Context, req PRSinkRequest) (*faberv1alpha1.PullRequestStatus, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls++
-	s.last = req
-	return &faberv1alpha1.PullRequestStatus{
-		URL:       "https://github.com/janpuc/home-ops/pull/401",
-		Number:    401,
-		Branch:    "agent/flux-fixer/app-test",
-		CommitSHA: "abcdef1234567890",
-		Verified:  true,
-		State:     faberv1alpha1.PullRequestStateOpen,
-	}, nil
-}
-
-type approvalTestLLM struct {
-	calls   atomic.Int32
-	content string
-}
-
-func (c *approvalTestLLM) Generate(_ context.Context, req llm.Request) (*llm.Response, error) {
-	c.calls.Add(1)
-	return &llm.Response{
-		Model:        req.Model,
-		Content:      c.content,
-		FinishReason: "stop",
-		Usage:        llm.Usage{InputTokens: 200, CachedTokens: 100, OutputTokens: 50, CostUSD: 0.002},
-	}, nil
-}
-
-func newApprovalHarness(
-	t *testing.T,
-	dryRun bool,
-	timeout time.Duration,
-	nowPtr *time.Time,
-) (
-	*RemediationRunReconciler,
-	*staleStatusClient,
-	*store.SQLiteStore,
-	*observability.Metrics,
-	*approvalTestLLM,
-	*approvalTestSandboxProvider,
-	*approvalTestPRSink,
-	*faberv1alpha1.RemediationRun,
-) {
-	t.Helper()
-	ctx := context.Background()
-	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "approval.db")})
-	if err != nil {
-		t.Fatalf("OpenSQLite: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := st.Close(); err != nil {
-			t.Errorf("close store: %v", err)
-		}
-	})
-
-	sc := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(sc); err != nil {
-		t.Fatalf("AddToScheme core: %v", err)
-	}
-	if err := faberv1alpha1.AddToScheme(sc); err != nil {
-		t.Fatalf("AddToScheme faber: %v", err)
-	}
-
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "faber-litellm", Namespace: "faber"},
-		Data:       map[string][]byte{"apiKey": []byte("test-key")},
-	}
-	repo := &faberv1alpha1.GitOpsRepository{
-		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "janpuc",
-				Repo:                "home-ops",
-				DefaultBranch:       "main",
-				AppID:               1,
-				InstallationID:      1,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "gh", Key: "pem"},
+	repo := makeTestRepository(ns, "home-ops")
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "fix-pr"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Propose a fix.",
+			Actions: []faberv1beta1.PlaybookAction{
+				{Name: "open-pr", Kind: faberv1beta1.ActionKindOpenPR, Ceiling: faberv1beta1.TrustLevelHITL},
+			},
+			Routes: []faberv1beta1.PlaybookRoute{
+				{Name: "pr", When: `output.action == "fix"`, Action: "open-pr"},
 			},
 		},
 	}
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "flux-fixer", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: repo.Name},
-			Model: faberv1alpha1.ModelConfig{
-				EndpointRef: &faberv1alpha1.ModelEndpointConfig{
-					BaseURL:         "http://litellm.local/v1",
-					Protocol:        faberv1alpha1.ModelProtocolOpenAI,
-					APIKeySecretRef: faberv1alpha1.SecretKeyRef{Name: secret.Name, Key: "apiKey"},
-				},
-				Primary: "opencode-go/deepseek-v4.1-flash",
-			},
-			Policy: faberv1alpha1.ExecutionPolicy{
-				ApprovalTimeout: &metav1.Duration{Duration: timeout},
-			},
-			Tools: faberv1alpha1.ToolsConfig{
-				Sandbox: &faberv1alpha1.SandboxToolConfig{Enabled: true},
-			},
-			DiffPolicy: &faberv1alpha1.DiffPolicyConfig{
-				AllowPaths: []string{"kubernetes/apps/**"},
-			},
-			SystemPrompt: "Fix broken Flux manifests.",
-			Routes: []faberv1alpha1.RouteRule{
-				{
-					Name:            "open-pr",
-					When:            `output.action == "open_pr"`,
-					Action:          faberv1alpha1.RouteActionOpenPR,
-					RequireApproval: true,
-					Labels:          []string{"skip-kritika"},
-				},
-			},
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "auto-hitl"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: pb.Name},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: repo.Name}},
+			Trust:          faberv1beta1.TrustLevelHITL,
 		},
 	}
-	runID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-	run := &faberv1alpha1.RemediationRun{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "flux-fixer-hitl-1",
-			Namespace: "faber",
-			UID:       types.UID("uid-hitl-1"),
-			Annotations: map[string]string{
-				faberv1alpha1.AnnotationRunID: runID,
-			},
-			CreationTimestamp: metav1.NewTime(*nowPtr),
-		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: pol.Name},
-			TriggerSource: "gui",
-			DedupeKey:     "app/demo",
-			DryRun:        dryRun,
+	run := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-hitl-1", UID: "uid-hitl-1"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
+			TriggerSource: "manual",
+			DedupeKey:     "app-1",
 		},
 	}
 
-	baseClient := fake.NewClientBuilder().
-		WithScheme(sc).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(secret, repo, pol, run).
-		Build()
-	staleCl := &staleStatusClient{Client: baseClient, stalePhase: faberv1alpha1.RunPhaseRunning}
-
-	llmStub := &approvalTestLLM{
-		content: `{"action":"open_pr","summary":"Update Flux HelmRelease image tag","rootCause":"stale digest"}`,
+	llmClient := &scriptLLMClient{
+		responses: []*llm.Response{{
+			Content: `{"action":"fix","title":"Fix replicas","summary":"bump replicas"}`,
+			Usage:   llm.Usage{InputTokens: 120, OutputTokens: 40, CostUSD: 0.005},
+		}},
 	}
-	sbProv := &approvalTestSandboxProvider{
-		diff: &sandbox.DiffResult{
-			Additions: []sandbox.FileChange{
-				{
-					Path:       "kubernetes/apps/default/demo/helmrelease.yaml",
-					OldContent: []byte("tag: v1.0.0\n"),
-					Content:    []byte("tag: v1.0.1\n"),
-				},
+	sess := &fakeTier1Session{diff: validSampleDiff()}
+	sbx := &fakeSandboxProvider{session: sess}
+	fc := &fakeForgeClient{}
+
+	cl := newFakeClient(t, sc, makeLLMKeySecret(ns, "llm-secret"), makeDefaultLLMConnector(ns), makeForgeSecret(ns), repo, pb, auto, run)
+	rec := &AutomationRunReconciler{
+		Client:           cl,
+		Scheme:           sc,
+		Store:            st,
+		SandboxProvider:  sbx,
+		ForgeFactory:     func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) { return fc, nil },
+		LLMClientFactory: staticLLMFactory(llmClient),
+		Now:              fixedClock(now),
+	}
+
+	// Phase 1: pauses in WaitingApproval after sandbox teardown, with zero PR writes.
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}); err != nil {
+		t.Fatalf("pause reconcile: %v", err)
+	}
+	if !sess.closed.Load() {
+		t.Fatalf("expected sandbox session closed before pausing for approval")
+	}
+	if len(fc.prCalls) != 0 {
+		t.Fatalf("expected 0 PR calls before human approval, got %d", len(fc.prCalls))
+	}
+
+	var paused faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: run.Name}, &paused); err != nil {
+		t.Fatalf("get paused run: %v", err)
+	}
+	if paused.Status.Phase != faberv1beta1.RunPhaseWaitingApproval {
+		t.Fatalf("expected WaitingApproval, got %s", paused.Status.Phase)
+	}
+	if paused.Status.Evidence == nil || !strings.HasPrefix(paused.Status.Evidence.VerdictDigest, "sha256:") {
+		t.Fatalf("expected sealed evidence digest before pausing, got %+v", paused.Status.Evidence)
+	}
+
+	// Phase 2: approve via annotation -> resumes WITHOUT calling LLM or acquiring sandbox again.
+	paused.Annotations = map[string]string{
+		faberv1beta1.AnnotationApprovalDecision: "approved",
+		faberv1beta1.AnnotationApprovalActor:    "jan@example.com",
+		faberv1beta1.AnnotationApprovalComment:  "LGTM",
+	}
+	if err := cl.Update(context.Background(), &paused); err != nil {
+		t.Fatalf("annotate approval: %v", err)
+	}
+
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}); err != nil {
+		t.Fatalf("resume reconcile: %v", err)
+	}
+	if llmClient.CallCount() != 1 || sbx.acquires.Load() != 1 {
+		t.Fatalf("expected zero extra LLM or sandbox calls on resume, got llm=%d sbx=%d", llmClient.CallCount(), sbx.acquires.Load())
+	}
+	if len(fc.prCalls) != 1 {
+		t.Fatalf("expected 1 PR opened after approval, got %d", len(fc.prCalls))
+	}
+
+	var done faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: run.Name}, &done); err != nil {
+		t.Fatalf("get completed run: %v", err)
+	}
+	if done.Status.Phase != faberv1beta1.RunPhaseSucceeded || done.Status.PR == nil || done.Status.PR.Number != 77 {
+		t.Fatalf("expected Succeeded with PR #77, got phase=%s pr=%+v", done.Status.Phase, done.Status.PR)
+	}
+}
+
+func TestWaitingApprovalRejectRecordsLayer3LessonAndExpirySweeper(t *testing.T) {
+	sc := newTestScheme(t)
+	ns := "ops"
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	repo := makeTestRepository(ns, "home-ops")
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "fix-pr"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Fix.",
+			Actions: []faberv1beta1.PlaybookAction{
+				{Name: "open-pr", Kind: faberv1beta1.ActionKindOpenPR, Ceiling: faberv1beta1.TrustLevelHITL},
 			},
-			UnifiedDiff:  "--- a/kubernetes/apps/default/demo/helmrelease.yaml\n+++ b/kubernetes/apps/default/demo/helmrelease.yaml\n@@ -1 +1 @@\n-tag: v1.0.0\n+tag: v1.0.1\n",
-			ChangedFiles: 1,
-			ChangedLines: 2,
+			Routes: []faberv1beta1.PlaybookRoute{
+				{Name: "pr", When: `output.action == "fix"`, Action: "open-pr"},
+			},
 		},
 	}
-	prSink := &approvalTestPRSink{}
-	metrics := observability.NewMetrics()
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "auto-reject"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: pb.Name},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: repo.Name}},
+			Trust:          faberv1beta1.TrustLevelHITL,
+		},
+	}
+	runReject := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-reject", UID: "uid-reject"},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name}, TriggerSource: "manual", DedupeKey: "k-rej"},
+	}
+	runExpire := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-expire", UID: "uid-expire"},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name}, TriggerSource: "manual", DedupeKey: "k-exp"},
+	}
 
-	reconciler := &RemediationRunReconciler{
-		Client:          staleCl,
+	cl := newFakeClient(t, sc, makeLLMKeySecret(ns, "llm-secret"), makeDefaultLLMConnector(ns), makeForgeSecret(ns), repo, pb, auto, runReject, runExpire)
+	rec := &AutomationRunReconciler{
+		Client:          cl,
 		Scheme:          sc,
 		Store:           st,
-		Metrics:         metrics,
-		SandboxProvider: sbProv,
-		DiffEvaluator:   gitopspolicy.NewEvaluator(metrics),
-		Assembler:       &gitopscontext.Assembler{K8sReader: staleCl, Store: st},
-		RouteExecutor: &RouteExecutor{
-			K8sClient: staleCl,
-			Store:     st,
-			Metrics:   metrics,
-			PRSink:    prSink,
+		LearningEnabled: true,
+		Assembler: &gitopscontext.Assembler{
+			K8sReader:       cl,
+			Store:           st,
+			LearningEnabled: true,
+			RulesFetcher:    func(context.Context, *faberv1beta1.Repository, string) (string, error) { return "", nil },
 		},
-		LLMClientFactory: func(_ llm.ClientConfig) (llm.Client, error) {
-			return llmStub, nil
+		SandboxProvider: &fakeSandboxProvider{session: &fakeTier1Session{diff: validSampleDiff()}},
+		LLMClientFactory: staticLLMFactory(&scriptLLMClient{
+			responses: []*llm.Response{{Content: `{"action":"fix","title":"Fix","summary":"patch"}`}},
+		}),
+		Now: fixedClock(now),
+	}
+
+	// Pause both runs.
+	for _, name := range []string{runReject.Name, runExpire.Name} {
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}); err != nil {
+			t.Fatalf("pause %s: %v", name, err)
+		}
+	}
+
+	// Reject first run with comment -> records Layer 3 lesson and learning signal.
+	var rej faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: runReject.Name}, &rej); err != nil {
+		t.Fatalf("get rej: %v", err)
+	}
+	rej.Annotations = map[string]string{
+		faberv1beta1.AnnotationApprovalDecision: "rejected",
+		faberv1beta1.AnnotationApprovalActor:    "ops@example.com",
+		faberv1beta1.AnnotationApprovalComment:  "Do not touch replicas on stateful workload",
+	}
+	if err := cl.Update(context.Background(), &rej); err != nil {
+		t.Fatalf("update rej: %v", err)
+	}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: runReject.Name}}); err != nil {
+		t.Fatalf("reconcile rej: %v", err)
+	}
+	stRej, err := st.GetRun(context.Background(), rej.Status.TranscriptRef)
+	if err != nil {
+		t.Fatalf("get store run rej: %v", err)
+	}
+	if stRej.Phase != string(faberv1beta1.RunPhaseCancelled) || !strings.Contains(stRej.Lesson, "Do not touch replicas") {
+		t.Fatalf("expected Cancelled with rejection lesson, got phase=%s lesson=%q", stRej.Phase, stRej.Lesson)
+	}
+	sigs, err := st.ListLearningSignals(context.Background(), store.LearningSignalFilter{RepoNamespace: ns, RepoName: repo.Name})
+	if err != nil || len(sigs) != 1 {
+		t.Fatalf("expected 1 HITL rejection learning signal, got %d (err=%v)", len(sigs), err)
+	}
+
+	// Expire second run via ApprovalExpirySweeper after 25h.
+	sweeper, err := NewApprovalExpirySweeper(ApprovalExpirySweeperConfig{
+		Store:      st,
+		K8sClient:  cl,
+		Reconciler: rec,
+		Now:        fixedClock(now.Add(25 * time.Hour)),
+	})
+	if err != nil {
+		t.Fatalf("new sweeper: %v", err)
+	}
+	expiredCount, err := sweeper.SweepOnce(context.Background())
+	if err != nil || expiredCount != 1 {
+		t.Fatalf("expected 1 expired checkpoint, got %d (err=%v)", expiredCount, err)
+	}
+	var exp faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: runExpire.Name}, &exp); err != nil {
+		t.Fatalf("get expired run: %v", err)
+	}
+	if exp.Status.Phase != faberv1beta1.RunPhaseCancelled || exp.Status.Approval == nil || exp.Status.Approval.State != faberv1beta1.ApprovalStateExpired {
+		t.Fatalf("expected Cancelled/Expired after sweep, got phase=%s approval=%+v", exp.Status.Phase, exp.Status.Approval)
+	}
+}
+
+func TestAnnotationApprovalRespectsTrustPolicyApproverACLAndMultiVoteQuorum(t *testing.T) {
+	sc := newTestScheme(t)
+	ns := "ops"
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	repo := makeTestRepository(ns, "home-ops")
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "fix-pr"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Fix.",
+			Actions: []faberv1beta1.PlaybookAction{
+				{Name: "open-pr", Kind: faberv1beta1.ActionKindOpenPR, Ceiling: faberv1beta1.TrustLevelHITL},
+			},
+			Routes: []faberv1beta1.PlaybookRoute{
+				{Name: "pr", When: `output.action == "fix"`, Action: "open-pr"},
+			},
 		},
-		Now: func() time.Time { return *nowPtr },
 	}
-	return reconciler, staleCl, st, metrics, llmStub, sbProv, prSink, run
-}
-
-func TestWaitingApprovalPauseTeardownAndResumeWithoutSandboxOrLLM(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 11, 28, 21, 0, 0, 0, time.UTC)
-	rec, staleCl, st, metrics, llmStub, sbProv, prSink, run := newApprovalHarness(t, false, 2*time.Hour, &now)
-
-	evCh, unsub := st.Subscribe(ctx, store.EventFilter{RunID: run.Annotations[faberv1alpha1.AnnotationRunID]})
-	defer unsub()
-
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: run.Namespace, Name: run.Name}}
-	res, err := rec.Reconcile(ctx, req)
-	if err != nil {
-		t.Fatalf("first Reconcile failed: %v", err)
+	tp := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "quorum-tp"},
+		Spec: faberv1beta1.TrustPolicySpec{
+			DefaultCeiling: faberv1beta1.TrustLevelHITL,
+			Approvers: &faberv1beta1.TrustPolicyApprovers{
+				MinVotes:                2,
+				AllowedActors:           []string{"alice@example.com", "bob@example.com", "carol@example.com"},
+				RequireDistinctApprover: true,
+			},
+		},
 	}
-	if res.RequeueAfter != 2*time.Hour {
-		t.Fatalf("RequeueAfter = %v, want 2h", res.RequeueAfter)
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "auto-quorum"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: pb.Name},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: repo.Name}},
+			Trust:          faberv1beta1.TrustLevelHITL,
+		},
 	}
-
-	// Sandbox must already be closed/deleted before entering WaitingApproval.
-	if sbProv.acquires.Load() != 1 || len(sbProv.sessions) != 1 || !sbProv.sessions[0].closed.Load() {
-		t.Fatalf("expected exactly 1 sandbox acquired and immediately closed before WaitingApproval")
-	}
-	if llmStub.calls.Load() != 1 {
-		t.Fatalf("LLM calls = %d, want 1", llmStub.calls.Load())
-	}
-	if prSink.calls != 0 {
-		t.Fatalf("PR sink calls while WaitingApproval = %d, want 0", prSink.calls)
+	run := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-quorum", UID: "uid-quorum"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
+			TriggerSource: "manual",
+			Actor:         "alice@example.com",
+		},
 	}
 
-	// Verify CR status, store phase, checkpoint, metrics and waiting event.
-	var pausedCR faberv1alpha1.RemediationRun
-	if err := staleCl.Client.Get(ctx, req.NamespacedName, &pausedCR); err != nil {
-		t.Fatalf("Get paused CR: %v", err)
-	}
-	if pausedCR.Status.Phase != faberv1alpha1.RunPhaseWaitingApproval {
-		t.Fatalf("paused phase = %q, want WaitingApproval", pausedCR.Status.Phase)
-	}
-	if pausedCR.Status.FinishedAt != nil {
-		t.Fatalf("WaitingApproval FinishedAt must be nil, got %v", pausedCR.Status.FinishedAt)
-	}
-	if pausedCR.Status.Approval == nil || !pausedCR.Status.Approval.Required || pausedCR.Status.Approval.State != faberv1alpha1.ApprovalStatePending {
-		t.Fatalf("unexpected paused Approval status: %+v", pausedCR.Status.Approval)
-	}
-	if got := testutil.ToFloat64(metrics.WaitingApprovals.WithLabelValues("flux-fixer")); got != 1 {
-		t.Fatalf("faber_waiting_approvals = %v, want 1", got)
+	fc := &fakeForgeClient{}
+	cl := newFakeClient(t, sc, makeLLMKeySecret(ns, "llm-secret"), makeDefaultLLMConnector(ns), makeForgeSecret(ns), repo, pb, tp, auto, run)
+	rec := &AutomationRunReconciler{
+		Client:          cl,
+		Scheme:          sc,
+		Store:           st,
+		SandboxProvider: &fakeSandboxProvider{session: &fakeTier1Session{diff: validSampleDiff()}},
+		ForgeFactory:    func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) { return fc, nil },
+		LLMClientFactory: staticLLMFactory(&scriptLLMClient{
+			responses: []*llm.Response{{Content: `{"action":"fix","title":"Fix","summary":"patch"}`}},
+		}),
+		Now: fixedClock(now),
 	}
 
-	// Stale cache reconcile while still pending must NOT re-run LLM or sandbox.
-	staleCl.forceStale.Store(true)
-	res2, err := rec.Reconcile(ctx, req)
-	if err != nil {
-		t.Fatalf("stale-cache pending reconcile failed: %v", err)
-	}
-	if res2.RequeueAfter <= 0 {
-		t.Fatalf("expected positive RequeueAfter while still pending, got %v", res2.RequeueAfter)
-	}
-	if llmStub.calls.Load() != 1 || sbProv.acquires.Load() != 1 || prSink.calls != 0 {
-		t.Fatalf("stale-cache pending reconcile must not re-run LLM/sandbox/PR (llm=%d sb=%d pr=%d)", llmStub.calls.Load(), sbProv.acquires.Load(), prSink.calls)
-	}
-	staleCl.forceStale.Store(false)
-
-	// Approve via CR annotation (kubectl annotate path) and advance clock by 10m.
-	now = now.Add(10 * time.Minute)
-	if err := staleCl.Client.Get(ctx, req.NamespacedName, &pausedCR); err != nil {
-		t.Fatalf("Get paused CR before annotate: %v", err)
-	}
-	pausedCR.Annotations[faberv1alpha1.AnnotationApprovalDecision] = "approved"
-	pausedCR.Annotations[faberv1alpha1.AnnotationApprovalActor] = "jan"
-	pausedCR.Annotations[faberv1alpha1.AnnotationApprovalComment] = "looks safe"
-	if err := staleCl.Update(ctx, &pausedCR); err != nil {
-		t.Fatalf("Update CR with approval annotations: %v", err)
+	// Pause for approval.
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}); err != nil {
+		t.Fatalf("pause reconcile: %v", err)
 	}
 
-	if _, err := rec.Reconcile(ctx, req); err != nil {
-		t.Fatalf("resume Reconcile failed: %v", err)
-	}
-
-	// Zero extra LLM calls and zero extra sandbox pods on resume!
-	if llmStub.calls.Load() != 1 {
-		t.Fatalf("LLM calls after resume = %d, want 1", llmStub.calls.Load())
-	}
-	if sbProv.acquires.Load() != 1 {
-		t.Fatalf("sandbox acquires after resume = %d, want 1", sbProv.acquires.Load())
-	}
-	if prSink.calls != 1 {
-		t.Fatalf("PR sink calls after resume = %d, want 1", prSink.calls)
-	}
-	if prSink.last.Diff == nil || len(prSink.last.Diff.Additions) != 1 {
-		t.Fatalf("expected checkpointed diff to be forwarded to PRSink, got %+v", prSink.last.Diff)
-	}
-
-	// Double reconcile after approval (including stale cache) must be strictly idempotent.
-	staleCl.forceStale.Store(true)
-	if _, err := rec.Reconcile(ctx, req); err != nil {
-		t.Fatalf("duplicate post-approval reconcile failed: %v", err)
-	}
-	staleCl.forceStale.Store(false)
-	if prSink.calls != 1 {
-		t.Fatalf("PR sink calls after duplicate reconcile = %d, want 1", prSink.calls)
-	}
-
-	var doneCR faberv1alpha1.RemediationRun
-	if err := staleCl.Client.Get(ctx, req.NamespacedName, &doneCR); err != nil {
-		t.Fatalf("Get done CR: %v", err)
-	}
-	if doneCR.Status.Phase != faberv1alpha1.RunPhaseSucceeded {
-		t.Fatalf("done phase = %q, want Succeeded", doneCR.Status.Phase)
-	}
-	if doneCR.Status.PR == nil || doneCR.Status.PR.Number != 401 || !doneCR.Status.PR.Verified {
-		t.Fatalf("unexpected PR status: %+v", doneCR.Status.PR)
-	}
-	if doneCR.Status.Approval == nil || doneCR.Status.Approval.State != faberv1alpha1.ApprovalStateApproved || doneCR.Status.Approval.DecidedBy != "jan" || doneCR.Status.Approval.Comment != "looks safe" {
-		t.Fatalf("unexpected Approval status: %+v", doneCR.Status.Approval)
-	}
-	if got := testutil.ToFloat64(metrics.WaitingApprovals.WithLabelValues("flux-fixer")); got != 0 {
-		t.Fatalf("faber_waiting_approvals after resume = %v, want 0", got)
-	}
-	if got := testutil.ToFloat64(metrics.ApprovalsTotal.WithLabelValues("flux-fixer", "approved")); got != 1 {
-		t.Fatalf("faber_approvals_total{approved} = %v, want 1", got)
-	}
-
-	// Verify approval + pr_sync steps recorded.
-	steps, err := st.ListSteps(ctx, doneCR.Status.TranscriptRef)
-	if err != nil {
-		t.Fatalf("ListSteps: %v", err)
-	}
-	var sawReq, sawApproved, sawPRSync, sawResumeGate bool
-	for _, s := range steps {
-		switch {
-		case s.Kind == store.StepKindApproval && s.Name == "approval_requested":
-			sawReq = true
-		case s.Kind == store.StepKindApproval && s.Name == "approval_approved":
-			sawApproved = true
-		case s.Kind == store.StepKindDiffGate && s.Name == "diff_policy_gate_resume":
-			sawResumeGate = true
-		case s.Kind == store.StepKindPRSync:
-			sawPRSync = true
+	annotate := func(actor string) {
+		var cur faberv1beta1.AutomationRun
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: run.Name}, &cur); err != nil {
+			t.Fatalf("get cur: %v", err)
+		}
+		cur.Annotations = map[string]string{
+			faberv1beta1.AnnotationApprovalDecision: "approved",
+			faberv1beta1.AnnotationApprovalActor:    actor,
+		}
+		if err := cl.Update(context.Background(), &cur); err != nil {
+			t.Fatalf("update cur: %v", err)
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}); err != nil {
+			t.Fatalf("reconcile actor %s: %v", actor, err)
 		}
 	}
-	if !sawReq || !sawApproved || !sawResumeGate || !sawPRSync {
-		t.Fatalf("missing expected steps (req=%v approved=%v resumeGate=%v prSync=%v)", sawReq, sawApproved, sawResumeGate, sawPRSync)
+
+	// 1. Unauthorized actor -> denied, still waiting.
+	annotate("mallory@example.com")
+	// 2. Same actor who triggered the run (alice) -> denied by RequireDistinctApprover.
+	annotate("alice@example.com")
+	// 3. First valid vote (bob) -> 1/2 votes, still waiting.
+	annotate("bob@example.com")
+	var mid faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: run.Name}, &mid); err != nil {
+		t.Fatalf("get mid: %v", err)
+	}
+	if mid.Status.Phase != faberv1beta1.RunPhaseWaitingApproval || len(mid.Status.Approval.Approvals) != 1 {
+		t.Fatalf("expected still WaitingApproval with 1 vote, got phase=%s approval=%+v", mid.Status.Phase, mid.Status.Approval)
 	}
 
-	// Verify SSE events emitted include run.waiting_approval, run.approved and run.completed.
-	seenEvents := map[string]bool{}
-drainLoop:
-	for {
-		select {
-		case ev := <-evCh:
-			seenEvents[ev.Type] = true
-		default:
-			break drainLoop
-		}
+	// 4. Second distinct vote (carol) -> quorum met (2/2), PR opened and run succeeds.
+	annotate("carol@example.com")
+	var done faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: run.Name}, &done); err != nil {
+		t.Fatalf("get done: %v", err)
 	}
-	for _, wantEv := range []string{store.EventRunWaitingApproval, store.EventRunApproved, "run.completed"} {
-		if !seenEvents[wantEv] {
-			t.Fatalf("expected SSE event %q, got %v", wantEv, seenEvents)
-		}
+	if done.Status.Phase != faberv1beta1.RunPhaseSucceeded || len(fc.prCalls) != 1 {
+		t.Fatalf("expected Succeeded with 1 PR after quorum, got phase=%s prCalls=%d", done.Status.Phase, len(fc.prCalls))
 	}
 }
 
-func TestWaitingApprovalRejectRecordsLayer3Lesson(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 11, 28, 21, 0, 0, 0, time.UTC)
-	rec, staleCl, st, metrics, _, _, prSink, run := newApprovalHarness(t, false, 24*time.Hour, &now)
+func TestDryRunSkipsApprovalPauseAndDefenseInDepthDiffGateOnResume(t *testing.T) {
+	sc := newTestScheme(t)
+	ns := "ops"
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: run.Namespace, Name: run.Name}}
-	if _, err := rec.Reconcile(ctx, req); err != nil {
-		t.Fatalf("pause Reconcile failed: %v", err)
+	repo := makeTestRepository(ns, "home-ops")
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "fix-pr"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Fix.",
+			Actions: []faberv1beta1.PlaybookAction{
+				{Name: "open-pr", Kind: faberv1beta1.ActionKindOpenPR, Ceiling: faberv1beta1.TrustLevelHITL},
+			},
+			Routes: []faberv1beta1.PlaybookRoute{
+				{Name: "pr", When: `output.action == "fix"`, Action: "open-pr"},
+			},
+		},
 	}
-
-	runID := run.Annotations[faberv1alpha1.AnnotationRunID]
-	now = now.Add(5 * time.Minute)
-	if _, err := st.DecideCheckpoint(ctx, runID, store.ApprovalDecisionRejected, "jan", "Do not bump tag during freeze", now); err != nil {
-		t.Fatalf("DecideCheckpoint reject: %v", err)
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "auto-dry"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: pb.Name},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: repo.Name}},
+			Trust:          faberv1beta1.TrustLevelHITL,
+		},
 	}
-
-	if _, err := rec.Reconcile(ctx, req); err != nil {
-		t.Fatalf("reject Reconcile failed: %v", err)
-	}
-	if prSink.calls != 0 {
-		t.Fatalf("rejected run must not open PR, got %d calls", prSink.calls)
-	}
-
-	var doneCR faberv1alpha1.RemediationRun
-	if err := staleCl.Client.Get(ctx, req.NamespacedName, &doneCR); err != nil {
-		t.Fatalf("Get rejected CR: %v", err)
-	}
-	if doneCR.Status.Phase != faberv1alpha1.RunPhaseCancelled {
-		t.Fatalf("rejected phase = %q, want Cancelled", doneCR.Status.Phase)
-	}
-	if doneCR.Status.Approval == nil || doneCR.Status.Approval.State != faberv1alpha1.ApprovalStateRejected {
-		t.Fatalf("unexpected rejected approval status: %+v", doneCR.Status.Approval)
-	}
-
-	// Layer 3 history must surface the human rejection lesson for future runs.
-	history, err := st.ListRecentByDedupeKey(ctx, "flux-fixer", "app/demo", 5)
-	if err != nil {
-		t.Fatalf("ListRecentByDedupeKey: %v", err)
-	}
-	if len(history) != 1 || !strings.Contains(history[0].Lesson, "Human rejected proposed change: Do not bump tag during freeze") {
-		t.Fatalf("unexpected Layer 3 history after rejection: %+v", history)
-	}
-	if got := testutil.ToFloat64(metrics.ApprovalsTotal.WithLabelValues("flux-fixer", "rejected")); got != 1 {
-		t.Fatalf("faber_approvals_total{rejected} = %v, want 1", got)
-	}
-	if got := testutil.ToFloat64(metrics.WaitingApprovals.WithLabelValues("flux-fixer")); got != 0 {
-		t.Fatalf("faber_waiting_approvals after rejection = %v, want 0", got)
-	}
-}
-
-func TestWaitingApprovalTimeoutExpiryViaReconcileAndSweeper(t *testing.T) {
-	t.Run("reconcile_timeout", func(t *testing.T) {
-		ctx := context.Background()
-		now := time.Date(2026, 11, 28, 21, 0, 0, 0, time.UTC)
-		rec, staleCl, st, metrics, _, _, prSink, run := newApprovalHarness(t, false, 1*time.Hour, &now)
-
-		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: run.Namespace, Name: run.Name}}
-		if _, err := rec.Reconcile(ctx, req); err != nil {
-			t.Fatalf("pause Reconcile failed: %v", err)
-		}
-
-		// Advance past 1h timeout and reconcile.
-		now = now.Add(61 * time.Minute)
-		if _, err := rec.Reconcile(ctx, req); err != nil {
-			t.Fatalf("expiry Reconcile failed: %v", err)
-		}
-		if prSink.calls != 0 {
-			t.Fatalf("expired run must not open PR")
-		}
-
-		var expiredCR faberv1alpha1.RemediationRun
-		if err := staleCl.Client.Get(ctx, req.NamespacedName, &expiredCR); err != nil {
-			t.Fatalf("Get expired CR: %v", err)
-		}
-		if expiredCR.Status.Phase != faberv1alpha1.RunPhaseCancelled || expiredCR.Status.Approval == nil || expiredCR.Status.Approval.State != faberv1alpha1.ApprovalStateExpired {
-			t.Fatalf("unexpected expired CR status: phase=%q approval=%+v", expiredCR.Status.Phase, expiredCR.Status.Approval)
-		}
-
-		history, err := st.ListRecentByDedupeKey(ctx, "flux-fixer", "app/demo", 5)
-		if err != nil {
-			t.Fatalf("ListRecentByDedupeKey: %v", err)
-		}
-		if len(history) != 1 || history[0].Lesson != "Approval timed out without human decision" {
-			t.Fatalf("unexpected Layer 3 history after expiry: %+v", history)
-		}
-		if got := testutil.ToFloat64(metrics.ApprovalsTotal.WithLabelValues("flux-fixer", "expired")); got != 1 {
-			t.Fatalf("faber_approvals_total{expired} = %v, want 1", got)
-		}
-		if got := testutil.ToFloat64(metrics.WaitingApprovals.WithLabelValues("flux-fixer")); got != 0 {
-			t.Fatalf("faber_waiting_approvals after expiry = %v, want 0", got)
-		}
-	})
-
-	t.Run("background_sweeper", func(t *testing.T) {
-		ctx := context.Background()
-		now := time.Date(2026, 11, 28, 21, 0, 0, 0, time.UTC)
-		rec, staleCl, st, metrics, _, _, _, run := newApprovalHarness(t, false, 30*time.Minute, &now)
-
-		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: run.Namespace, Name: run.Name}}
-		if _, err := rec.Reconcile(ctx, req); err != nil {
-			t.Fatalf("pause Reconcile failed: %v", err)
-		}
-
-		sweeper, err := NewApprovalExpirySweeper(ApprovalExpirySweeperConfig{
-			Store:      st,
-			K8sClient:  staleCl.Client,
-			Reconciler: rec,
-			Metrics:    metrics,
-			Now:        func() time.Time { return now },
-		})
-		if err != nil {
-			t.Fatalf("NewApprovalExpirySweeper: %v", err)
-		}
-
-		// Before expiry: sweep expires 0.
-		if n, err := sweeper.SweepOnce(ctx); err != nil || n != 0 {
-			t.Fatalf("SweepOnce before expiry = (%d, %v), want (0, nil)", n, err)
-		}
-
-		// Advance past 30m: sweep expires 1 and finalizes CR + store + metrics.
-		now = now.Add(31 * time.Minute)
-		if n, err := sweeper.SweepOnce(ctx); err != nil || n != 1 {
-			t.Fatalf("SweepOnce after expiry = (%d, %v), want (1, nil)", n, err)
-		}
-
-		var expiredCR faberv1alpha1.RemediationRun
-		if err := staleCl.Client.Get(ctx, req.NamespacedName, &expiredCR); err != nil {
-			t.Fatalf("Get sweeper-expired CR: %v", err)
-		}
-		if expiredCR.Status.Phase != faberv1alpha1.RunPhaseCancelled || expiredCR.Status.Approval == nil || expiredCR.Status.Approval.State != faberv1alpha1.ApprovalStateExpired {
-			t.Fatalf("unexpected sweeper-expired CR status: phase=%q approval=%+v", expiredCR.Status.Phase, expiredCR.Status.Approval)
-		}
-		if got := testutil.ToFloat64(metrics.ApprovalsTotal.WithLabelValues("flux-fixer", "expired")); got != 1 {
-			t.Fatalf("faber_approvals_total{expired} = %v, want 1", got)
-		}
-		if got := testutil.ToFloat64(metrics.WaitingApprovals.WithLabelValues("flux-fixer")); got != 0 {
-			t.Fatalf("faber_waiting_approvals after sweep = %v, want 0", got)
-		}
-	})
-}
-
-func TestWaitingApprovalDefenseInDepthDiffGateOnResume(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 11, 28, 21, 0, 0, 0, time.UTC)
-	rec, staleCl, st, _, _, _, prSink, run := newApprovalHarness(t, false, 24*time.Hour, &now)
-
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: run.Namespace, Name: run.Name}}
-	if _, err := rec.Reconcile(ctx, req); err != nil {
-		t.Fatalf("pause Reconcile failed: %v", err)
+	dryRun := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-dry", UID: "uid-dry"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
+			TriggerSource: "manual",
+			DryRun:        true,
+		},
 	}
 
-	// Tighten policy denyPaths while waiting so the stored diff is now forbidden.
-	var pol faberv1alpha1.MaintenancePolicy
-	if err := staleCl.Client.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "flux-fixer"}, &pol); err != nil {
-		t.Fatalf("Get policy: %v", err)
+	fc := &fakeForgeClient{}
+	cl := newFakeClient(t, sc, makeLLMKeySecret(ns, "llm-secret"), makeDefaultLLMConnector(ns), makeForgeSecret(ns), repo, pb, auto, dryRun)
+	rec := &AutomationRunReconciler{
+		Client:          cl,
+		Scheme:          sc,
+		Store:           st,
+		SandboxProvider: &fakeSandboxProvider{session: &fakeTier1Session{diff: validSampleDiff()}},
+		ForgeFactory:    func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) { return fc, nil },
+		LLMClientFactory: staticLLMFactory(&scriptLLMClient{
+			responses: []*llm.Response{{Content: `{"action":"fix","title":"Fix","summary":"patch"}`}},
+		}),
+		Now: fixedClock(now),
 	}
-	pol.Spec.DiffPolicy.DenyPaths = []string{"kubernetes/apps/default/**"}
-	if err := staleCl.Update(ctx, &pol); err != nil {
-		t.Fatalf("Update policy: %v", err)
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: dryRun.Name}}); err != nil {
+		t.Fatalf("dryrun reconcile: %v", err)
 	}
-
-	runID := run.Annotations[faberv1alpha1.AnnotationRunID]
-	if _, err := st.DecideCheckpoint(ctx, runID, store.ApprovalDecisionApproved, "jan", "approve", now.Add(time.Minute)); err != nil {
-		t.Fatalf("DecideCheckpoint approve: %v", err)
+	var got faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: dryRun.Name}, &got); err != nil {
+		t.Fatalf("get dryrun: %v", err)
 	}
-	if _, err := rec.Reconcile(ctx, req); err != nil {
-		t.Fatalf("resume Reconcile failed: %v", err)
-	}
-	if prSink.calls != 0 {
-		t.Fatalf("PR must not open when resume diff gate denies, got %d calls", prSink.calls)
-	}
-
-	var failedCR faberv1alpha1.RemediationRun
-	if err := staleCl.Client.Get(ctx, req.NamespacedName, &failedCR); err != nil {
-		t.Fatalf("Get failed CR: %v", err)
-	}
-	if failedCR.Status.Phase != faberv1alpha1.RunPhaseFailed {
-		t.Fatalf("phase = %q, want Failed after resume diff gate denial", failedCR.Status.Phase)
-	}
-}
-
-func TestDryRunSkipsApprovalPause(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 11, 28, 21, 0, 0, 0, time.UTC)
-	rec, staleCl, st, _, _, _, prSink, run := newApprovalHarness(t, true, 24*time.Hour, &now)
-
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: run.Namespace, Name: run.Name}}
-	if _, err := rec.Reconcile(ctx, req); err != nil {
-		t.Fatalf("dry-run Reconcile failed: %v", err)
+	if got.Status.Phase != faberv1beta1.RunPhaseSucceeded || len(fc.prCalls) != 0 {
+		t.Fatalf("expected Succeeded without pause or PR write in dryRun, got phase=%s prCalls=%d", got.Status.Phase, len(fc.prCalls))
 	}
 
-	var doneCR faberv1alpha1.RemediationRun
-	if err := staleCl.Client.Get(ctx, req.NamespacedName, &doneCR); err != nil {
-		t.Fatalf("Get dry-run CR: %v", err)
+	// Defense-in-depth diff gate re-evaluated on resume blocks denied path (talos/**).
+	badRunID := "run-bad-diff-resume"
+	badRun := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      "run-bad-diff",
+			UID:       "uid-bad-diff",
+			Annotations: map[string]string{
+				faberv1beta1.AnnotationRunID:            badRunID,
+				faberv1beta1.AnnotationApprovalDecision: "approved",
+				faberv1beta1.AnnotationApprovalActor:    "ops@example.com",
+			},
+		},
+		Spec:   faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name}, TriggerSource: "manual"},
+		Status: faberv1beta1.AutomationRunStatus{Phase: faberv1beta1.RunPhaseWaitingApproval, TranscriptRef: badRunID},
 	}
-	if doneCR.Status.Phase != faberv1alpha1.RunPhaseSucceeded {
-		t.Fatalf("dry-run phase = %q, want Succeeded (must not pause in WaitingApproval)", doneCR.Status.Phase)
+	if err := cl.Create(context.Background(), badRun); err != nil {
+		t.Fatalf("create badRun: %v", err)
 	}
-	if prSink.calls != 1 {
-		t.Fatalf("expected dry-run route to run directly, got %d PRSink calls", prSink.calls)
-	}
-	if _, err := st.GetCheckpoint(ctx, doneCR.Status.TranscriptRef); err == nil {
-		t.Fatalf("expected no checkpoint created for dry-run")
-	}
-}
-
-func TestRemediationRunEventPredicateAllowsApprovalDecision(t *testing.T) {
-	pred := remediationRunEventPredicate()
-	oldRun := &faberv1alpha1.RemediationRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "faber", Generation: 1},
-		Status:     faberv1alpha1.RemediationRunStatus{Phase: faberv1alpha1.RunPhaseWaitingApproval},
-	}
-	approvedRun := oldRun.DeepCopy()
-	approvedRun.Annotations = map[string]string{
-		faberv1alpha1.AnnotationApprovalDecision: "approved",
-	}
-	if !pred.Update(event.UpdateEvent{ObjectOld: oldRun, ObjectNew: approvedRun}) {
-		t.Fatal("expected approval-decision annotation update to pass predicate")
-	}
-
-	// Ensure JSON serialization of RunCheckpoint round-trips diff additions cleanly.
-	cp := RunCheckpoint{
-		Output: json.RawMessage(`{"action":"open_pr"}`),
+	blob := makeRawJSON(t, RunCheckpoint{
+		Output:            []byte(`{"action":"fix","title":"Bad","summary":"patch"}`),
+		MatchedRouteNames: []string{"pr"},
 		Diff: &sandbox.DiffResult{
-			Additions: []sandbox.FileChange{{Path: "kubernetes/apps/a.yaml", Content: []byte("k: v\n")}},
+			Additions:    []sandbox.FileChange{{Path: "talos/controlplane.yaml", Content: []byte("foo: bar\n")}},
+			ChangedFiles: 1,
+			ChangedLines: 1,
 		},
+		StartedAt: now,
+	})
+	if err := st.CreateRun(context.Background(), &store.Run{ID: badRunID, Namespace: ns, Name: badRun.Name, PolicyName: auto.Name, Phase: string(faberv1beta1.RunPhaseWaitingApproval), StartedAt: now}); err != nil {
+		t.Fatalf("create badRun store record: %v", err)
 	}
-	raw, err := json.Marshal(cp)
-	if err != nil {
-		t.Fatalf("marshal RunCheckpoint: %v", err)
+	if err := st.SaveCheckpoint(context.Background(), &store.Checkpoint{RunID: badRunID, PolicyNamespace: ns, PolicyName: auto.Name, RepoName: repo.Name, CheckpointBlob: blob, Decision: store.ApprovalDecisionPending, RequiredApprovals: 1, ExpiresAt: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("save badRun checkpoint: %v", err)
 	}
-	var decoded RunCheckpoint
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal RunCheckpoint: %v", err)
+
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: badRun.Name}}); err != nil {
+		t.Fatalf("reconcile badRun: %v", err)
 	}
-	if decoded.Diff == nil || len(decoded.Diff.Additions) != 1 || string(decoded.Diff.Additions[0].Content) != "k: v\n" {
-		t.Fatalf("RunCheckpoint diff round-trip failed: %+v", decoded.Diff)
+	var gotBad faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: badRun.Name}, &gotBad); err != nil {
+		t.Fatalf("get badRun: %v", err)
+	}
+	if gotBad.Status.Phase != faberv1beta1.RunPhaseFailed || len(fc.prCalls) != 0 {
+		t.Fatalf("expected Failed and 0 PR calls when resume diff gate denies talos/**, got phase=%s prCalls=%d", gotBad.Status.Phase, len(fc.prCalls))
 	}
 }

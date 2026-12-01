@@ -237,11 +237,13 @@ func (s *OrphanRunSweeper) failOrphanStoreRun(ctx context.Context, run *store.Ru
 	if err := s.store.UpdateRun(ctx, run); err != nil {
 		return err
 	}
-	_, _ = s.store.Publish(ctx, store.RunEvent{
+	if _, pubErr := s.store.Publish(ctx, store.RunEvent{
 		RunID:       run.ID,
 		PolicyName:  run.PolicyName,
 		Type:        "run.failed",
 		PayloadJSON: marshalJSONOrEmpty(map[string]any{"phase": run.Phase, "error": run.Error}),
-	})
+	}); pubErr != nil {
+		s.logger.Debug("publish orphan run failed event failed", slog.String("run_id", run.ID), slog.Any("error", pubErr))
+	}
 	return nil
 }

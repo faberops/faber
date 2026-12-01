@@ -53,14 +53,12 @@ func (a *NotifyAdapter) Notify(ctx context.Context, req NotifyRequest) error {
 		summary = strings.TrimSpace(s)
 	}
 	msg := notify.Notification{
-		Event:     notify.EventNotify,
-		Policy:    req.Policy,
-		Namespace: req.Namespace,
-		RunID:     req.RunID,
-		RunName:   req.RunName,
-		Title:     fmt.Sprintf("Faber notification: %s", req.Policy),
-		Summary:   summary,
-		Details:   details,
+		Event:   notify.EventNotify,
+		Policy:  req.Policy,
+		RunID:   req.RunID,
+		RunName: req.RunName,
+		Summary: summary,
+		Details: details,
 	}
 	return a.Router.NotifyRoute(ctx, req.Connectors, req.Target, req.RuleName, msg)
 }
@@ -125,14 +123,12 @@ func (r *AutomationRunReconciler) notifyWaitingApproval(
 		details["verdictDigest"] = run.Status.Evidence.VerdictDigest
 	}
 	r.dispatchLifecycleNotification(ctx, auto, connectors, notify.Notification{
-		Event:     notify.EventWaitingApproval,
-		Policy:    auto.Name,
-		Namespace: run.Namespace,
-		RunID:     runID,
-		RunName:   run.Name,
-		Title:     fmt.Sprintf("Approval required: %s", auto.Name),
-		Summary:   summary,
-		Details:   details,
+		Event:   notify.EventWaitingApproval,
+		Policy:  auto.Name,
+		RunID:   runID,
+		RunName: run.Name,
+		Summary: summary,
+		Details: details,
 	})
 }
 
@@ -147,15 +143,13 @@ func (r *AutomationRunReconciler) notifyPROpened(
 		return
 	}
 	r.dispatchLifecycleNotification(ctx, auto, connectors, notify.Notification{
-		Event:     notify.EventPROpened,
-		Policy:    auto.Name,
-		Namespace: run.Namespace,
-		RunID:     runID,
-		RunName:   run.Name,
-		Title:     fmt.Sprintf("Pull request opened: %s (#%d)", auto.Name, run.Status.PR.Number),
-		Summary:   fmt.Sprintf("Faber opened or updated PR #%d on branch %s", run.Status.PR.Number, run.Status.PR.Branch),
-		PRURL:     run.Status.PR.URL,
+		Event:   notify.EventPROpened,
+		Policy:  auto.Name,
+		RunID:   runID,
+		RunName: run.Name,
+		Summary: fmt.Sprintf("Faber opened or updated PR #%d on branch %s", run.Status.PR.Number, run.Status.PR.Branch),
 		Details: map[string]any{
+			"prUrl":     run.Status.PR.URL,
 			"prNumber":  run.Status.PR.Number,
 			"branch":    run.Status.PR.Branch,
 			"commitSha": run.Status.PR.CommitSHA,
@@ -176,13 +170,11 @@ func (r *AutomationRunReconciler) notifyRunFailed(
 		return
 	}
 	r.dispatchLifecycleNotification(ctx, auto, connectors, notify.Notification{
-		Event:     notify.EventFailed,
-		Policy:    auto.Name,
-		Namespace: run.Namespace,
-		RunID:     runID,
-		RunName:   run.Name,
-		Title:     fmt.Sprintf("Run failed: %s", auto.Name),
-		Summary:   truncateStatusText(strings.TrimSpace(errMsg)),
+		Event:   notify.EventFailed,
+		Policy:  auto.Name,
+		RunID:   runID,
+		RunName: run.Name,
+		Summary: truncateStatusText(strings.TrimSpace(errMsg)),
 		Details: map[string]any{
 			"phase": string(run.Status.Phase),
 			"error": strings.TrimSpace(errMsg),
@@ -203,16 +195,11 @@ func (r *AutomationRunReconciler) notifyCircuitOpen(
 		return
 	}
 	autoName := ""
-	ns := ""
 	runName := ""
 	if auto != nil {
 		autoName = auto.Name
-		ns = auto.Namespace
 	}
 	if run != nil {
-		if ns == "" {
-			ns = run.Namespace
-		}
 		runName = run.Name
 	}
 	merged := map[string]any{
@@ -223,13 +210,11 @@ func (r *AutomationRunReconciler) notifyCircuitOpen(
 		merged[k] = v
 	}
 	r.dispatchLifecycleNotification(ctx, auto, connectors, notify.Notification{
-		Event:     notify.EventCircuitOpen,
-		Policy:    autoName,
-		Namespace: ns,
-		RunID:     runID,
-		RunName:   runName,
-		Title:     fmt.Sprintf("Circuit breaker open (%s): %s", scope, autoName),
-		Summary:   message,
-		Details:   merged,
+		Event:   notify.EventCircuitOpen,
+		Policy:  autoName,
+		RunID:   runID,
+		RunName: runName,
+		Summary: message,
+		Details: merged,
 	})
 }
