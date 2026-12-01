@@ -1722,6 +1722,56 @@ EOF
     --wait --timeout 180s
 
   create_mockllm_secret_and_profile faber-spoke spoke-mockllm
+  cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: e2e-spoke-app
+  namespace: faber-spoke
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: e2e-spoke-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: e2e-spoke-app
+    spec:
+      containers:
+        - name: app
+          image: ${SANDBOX_IMAGE_REPO}:${SANDBOX_IMAGE_TAG}
+          command: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: faber-spoke-workload-patch
+  namespace: faber-spoke
+rules:
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - get
+      - list
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: faber-spoke-workload-patch
+  namespace: faber-spoke
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: faber-spoke-workload-patch
+subjects:
+  - kind: ServiceAccount
+    name: faber-spoke
+    namespace: faber-spoke
+EOF
   kubectl apply -f "${SCRIPT_DIR}/manifests/scenario6-spoke-policies.yaml" >/dev/null
   wait_for_json_condition "Automation faber-spoke/e2e-v160-spoke-hitl ready" 60 faber-spoke "automation/e2e-v160-spoke-hitl" '(.status.ready // false) == true'
 

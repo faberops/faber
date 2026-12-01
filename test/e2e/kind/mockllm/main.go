@@ -580,8 +580,18 @@ func buildScenario6ACLQuorumResponse(model string, req ChatCompletionRequest) (C
 
 func buildScenario6SpokeHITLResponse(model string, req ChatCompletionRequest) (ChatCompletionResponse, string, error) {
 	finalObj := map[string]any{
-		"action":  "notify",
-		"summary": "Spoke incident ready for remote Fleet Hub approval verification.",
+		"action":  "k8s_action",
+		"summary": "Proposing HITL rollout-restart on Deployment faber-spoke/e2e-spoke-app for remote Fleet Hub approval verification.",
+		"k8sAction": map[string]any{
+			"operation": "rollout-restart",
+			"targets": []map[string]any{
+				{
+					"kind":      "Deployment",
+					"namespace": "faber-spoke",
+					"name":      "e2e-spoke-app",
+				},
+			},
+		},
 	}
 	payload, err := json.Marshal(finalObj)
 	if err != nil {

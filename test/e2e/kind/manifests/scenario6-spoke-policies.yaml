@@ -22,28 +22,65 @@ spec:
   version: 2.0.0
   prompt: |
     E2E_SCENARIO_6_SPOKE_HITL
-    Report a spoke incident requiring remote Fleet Hub approval before completion.
+    Propose a HITL rollout-restart k8s_action on Deployment faber-spoke/e2e-spoke-app requiring remote Fleet Hub approval before execution.
   outputSchema:
     type: object
     required:
       - action
       - summary
+      - k8sAction
     properties:
       action:
         type: string
         enum:
-          - notify
+          - k8s_action
           - noop
       summary:
         type: string
+      k8sAction:
+        type: object
+        required:
+          - operation
+          - targets
+        properties:
+          operation:
+            type: string
+            enum:
+              - rollout-restart
+          targets:
+            type: array
+            items:
+              type: object
+              required:
+                - kind
+                - namespace
+                - name
+              properties:
+                kind:
+                  type: string
+                namespace:
+                  type: string
+                name:
+                  type: string
   actions:
-    - name: spoke-hitl-notify
-      kind: notify
+    - name: spoke-hitl-restart
+      kind: k8s_action
       ceiling: HITL
+      k8sOperations:
+        - rollout-restart
+      blastRadius:
+        namespaces:
+          - faber-spoke
+        kinds:
+          - Deployment
+        maxObjects: 1
+      rollback:
+        snapshot: true
+        onFailure: rollback_and_demote
   routes:
-    - name: spoke-hitl-notify
-      when: 'output.action == "notify"'
-      action: spoke-hitl-notify
+    - name: spoke-hitl-restart
+      when: 'output.action == "k8s_action"'
+      action: spoke-hitl-restart
 ---
 apiVersion: faberops.dev/v1beta1
 kind: Automation
