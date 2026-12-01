@@ -2,11 +2,29 @@ diff --git a/apps/payments/api/helmrelease.yaml b/apps/payments/api/helmrelease.
 index 3f1c2a0..9b7e4d1 100644
 --- a/apps/payments/api/helmrelease.yaml
 +++ b/apps/payments/api/helmrelease.yaml
-@@ -41,7 +41,7 @@ spec:
-         resources:
-           requests:
-             cpu: 100m
-             memory: 192Mi
-           limits:
--            memory: 256Mi
-+            memory: 512Mi
+@@ -42,19 +42,19 @@ spec:
+           app:
+             resources:
+               requests:
+                 cpu: 100m
+                 memory: 192Mi
+               limits:
+-                memory: 256Mi
++                memory: 512Mi
+             env:
+               GOMEMLIMIT: 448MiB
+               OTEL_SERVICE_NAME: payments-api
+             probes:
+               liveness:
+                 enabled: true
+                 spec:
+                   periodSeconds: 15
+                   timeoutSeconds: 3
+               readiness:
+                 enabled: true
+                 spec:
+                   periodSeconds: 10
+                   failureThreshold: 3
+             securityContext:
+               allowPrivilegeEscalation: false
+               readOnlyRootFilesystem: true

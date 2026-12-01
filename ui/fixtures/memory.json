@@ -1,0 +1,57 @@
+{
+  "enabled": true,
+  "entries": [
+    {
+      "id": "mem-901a",
+      "tenantNamespace": "faber",
+      "automationName": "oomkill-rightsizer",
+      "tier": "gold",
+      "source": "hitl_rejection",
+      "summary": "Never lower memory requests on media/transcoder because GPU GTT buffers are invisible to cgroups",
+      "content": "Operator rejected frun-88f0 on media/transcoder. AMD iGPU GTT memory allocations are not accounted in container_memory_working_set_bytes. Keep memory requests at or above 2Gi for all media workloads.",
+      "reinforcementCount": 3,
+      "verifiedRunId": "frun-88f0",
+      "createdAt": "@-19100s",
+      "updatedAt": "@-19100s"
+    },
+    {
+      "id": "mem-8f42",
+      "tenantNamespace": "faber",
+      "automationName": "oomkill-rightsizer",
+      "tier": "silver",
+      "source": "verified_run",
+      "summary": "search/indexer nightly bulk reindex peaks near 690Mi and stabilizes at a 768Mi limit",
+      "content": "Post-merge verification on frun-8a6e confirmed 0 OOM kills over 10 minutes after raising search/indexer limit from 512Mi to 768Mi in apps/search/indexer/helmrelease.yaml.",
+      "reinforcementCount": 2,
+      "verifiedRunId": "frun-8a6e",
+      "createdAt": "@-3100s",
+      "updatedAt": "@-3100s"
+    },
+    {
+      "id": "mem-8e19",
+      "tenantNamespace": "faber",
+      "automationName": "pvc-capacity-guard",
+      "tier": "bronze",
+      "source": "episodic",
+      "summary": "StorageClass local-path rejects online PVC resize because allowVolumeExpansion is false",
+      "content": "Observed during frun-8930 on data/postgres-main. Server-side dry-run rejected storage request bump from 40Gi to 60Gi. Quarantined until a second independent run or operator promotion confirms it.",
+      "reinforcementCount": 1,
+      "verifiedRunId": "frun-8930",
+      "createdAt": "@-15100s",
+      "updatedAt": "@-15100s"
+    },
+    {
+      "id": "mem-8d05",
+      "tenantNamespace": "faber",
+      "automationName": "image-tag-drift",
+      "tier": "silver",
+      "source": "verified_run",
+      "summary": "Flux HelmRelease image digest pinning for platform/grafana reconciles cleanly within 90s",
+      "content": "Verified on frun-89f2 (PR #211). Pinning tag 11.4.0 to its sha256 digest passed kubeconform and reconciled without pod disruption.",
+      "reinforcementCount": 2,
+      "verifiedRunId": "frun-89f2",
+      "createdAt": "@-9100s",
+      "updatedAt": "@-9100s"
+    }
+  ]
+}

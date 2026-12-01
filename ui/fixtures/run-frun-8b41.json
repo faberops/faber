@@ -1,0 +1,68 @@
+{
+  "run": {
+    "id": "frun-8b41",
+    "namespace": "checkout",
+    "name": "frun-8b41",
+    "policyName": "crashloop-triage",
+    "repoName": "home-ops",
+    "targetPath": "worker",
+    "rootCause": "Investigating CrashLoopBackOff on checkout/worker after Redis connection timeout",
+    "triggerSource": "k8s-event:BackOff",
+    "phase": "Running",
+    "tier": 0,
+    "dryRun": false,
+    "modelPrimary": "qwen3-coder-30b",
+    "steps": 4,
+    "costUsd": 0.0008,
+    "startedAt": "@-40s",
+    "updatedAt": "@-2s",
+    "trustDecision": {
+      "effective": "Observe",
+      "requested": "Observe",
+      "reason": "shadow mode"
+    }
+  },
+  "steps": [
+    {
+      "id": "r1",
+      "seq": 1,
+      "kind": "pre_check",
+      "payloadJson": "{\"summary\":\"BackOff event observed on checkout/worker-5d4c9b-9k2pl (restarts: 5)\",\"restarts\":5}",
+      "durationMs": 6,
+      "costUsd": 0
+    },
+    {
+      "id": "r2",
+      "seq": 2,
+      "kind": "tool_call",
+      "name": "kubernetes.pod_logs",
+      "payloadJson": "{\"summary\":\"Fetched last 80 lines of previous container logs\",\"errorLine\":\"dial tcp 10.43.82.19:6379: i/o timeout\"}",
+      "durationMs": 145,
+      "costUsd": 0
+    },
+    {
+      "id": "r3",
+      "seq": 3,
+      "kind": "tool_call",
+      "name": "victoria_logs.query",
+      "payloadJson": "{\"summary\":\"Correlating Redis pod restarts in checkout namespace\",\"hits\":12}",
+      "durationMs": 230,
+      "costUsd": 0
+    },
+    {
+      "id": "r4",
+      "seq": 4,
+      "kind": "llm_turn",
+      "model": "qwen3-coder-30b",
+      "payloadJson": "{\"summary\":\"Synthesizing root cause brief from logs and Cilium policy status\",\"status\":\"in_progress\"}",
+      "durationMs": 1820,
+      "costUsd": 0.0008
+    }
+  ],
+  "artifacts": [],
+  "trustDecision": {
+    "effective": "Observe",
+    "requested": "Observe",
+    "reason": "shadow mode"
+  }
+}

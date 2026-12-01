@@ -1,7 +1,8 @@
 {
-  "authMode": "none",
-  "authenticated": false,
-  "trustedProxy": false,
+  "authMode": "proxy",
+  "authenticated": true,
+  "subject": "jan@faberops.dev",
+  "trustedProxy": true,
   "fleetRole": "hub",
   "watchNamespaces": [],
   "catalogSources": [],

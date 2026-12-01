@@ -1,4 +1,4 @@
-import type { Run } from './types';
+import type { Evidence, Run, RunStep } from './types';
 
 export function ago(iso?: string, now = Date.now()): string {
   if (!iso) return 'never';
@@ -13,18 +13,45 @@ export function ago(iso?: string, now = Date.now()): string {
   return `${Math.round(h / 24)}d ago`;
 }
 
-export function until(iso?: string, now = Date.now()): string {
+export function absTime(iso?: string): string {
   if (!iso) return '';
   const t = Date.parse(iso);
-  if (Number.isNaN(t)) return '';
-  const m = Math.round((t - now) / 60000);
+  if (Number.isNaN(t)) return iso;
+  try {
+    return new Date(t).toLocaleString();
+  } catch {
+    return iso;
+  }
+}
+
+export function untilMinutes(iso?: string, now = Date.now()): number | null {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return null;
+  return Math.round((t - now) / 60000);
+}
+
+export function until(iso?: string, now = Date.now()): string {
+  const m = untilMinutes(iso, now);
+  if (m === null) return '';
   if (m <= 0) return 'expired';
   if (m < 60) return `expires in ${m}m`;
   return `expires in ${Math.round(m / 60)}h`;
 }
 
+export function elapsed(iso?: string, now = Date.now()): string {
+  if (!iso) return '';
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return '';
+  const s = Math.max(0, Math.round((now - t) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+}
+
 export function usd(v?: number): string {
-  if (v === undefined || v === null) return '$0';
+  if (v === undefined || v === null || !Number.isFinite(v)) return 'No data';
   if (v === 0) return '$0';
   if (v < 0.01) return `$${v.toFixed(4)}`;
   if (v < 100) return `$${v.toFixed(2)}`;
@@ -32,8 +59,8 @@ export function usd(v?: number): string {
 }
 
 export function ms(v?: number): string {
-  if (!v) return '0 ms';
-  if (v < 1000) return `${v} ms`;
+  if (!v || !Number.isFinite(v) || v <= 0) return '';
+  if (v < 1000) return `${Math.round(v)} ms`;
   return `${(v / 1000).toFixed(1)} s`;
 }
 
@@ -57,12 +84,13 @@ const phaseMap: Record<string, [string, Tone]> = {
   Succeeded: ['Succeeded', 'ok'],
   Completed: ['Completed', 'ok'],
   Failed: ['Failed', 'fail'],
-  Rejected: ['Rejected', 'fail'],
-  Cancelled: ['Cancelled', 'fail'],
-  ApprovalExpired: ['Approval expired', 'fail'],
+  Rejected: ['Rejected', 'dim'],
+  Cancelled: ['Cancelled', 'dim'],
+  ApprovalExpired: ['Approval expired', 'warn'],
   Skipped: ['Skipped', 'dim'],
   Pending: ['Queued', 'dim'],
   Verifying: ['Verifying', 'blue'],
+  Running: ['Running', 'blue'],
 };
 
 export function phase(p: string): [string, Tone] {
@@ -71,6 +99,12 @@ export function phase(p: string): [string, Tone] {
 
 export function isWaiting(run?: Run): boolean {
   return run?.phase === 'WaitingApproval';
+}
+
+export function isRunning(run?: Run): boolean {
+  if (!run) return false;
+  if (run.phase === 'Pending' || run.phase === 'Running' || run.phase === 'Verifying') return true;
+  return phase(run.phase)[1] === 'blue';
 }
 
 export function target(run: Run): string {
@@ -85,3 +119,146 @@ export function host(url?: string): string {
     return url;
   }
 }
+
+export function fallbackLeadFromSteps(steps?: RunStep[]): string {
+  if (!steps || steps.length === 0) return '';
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const st = steps[i];
+    if (st.kind !== 'llm_turn' || !st.payloadJson) continue;
+    try {
+      const p = JSON.parse(st.payloadJson) as Record<string, unknown>;
+      if (typeof p.summary === 'string' && p.summary.trim()) return p.summary.trim();
+    } catch {
+      if (st.payloadJson.trim()) return st.payloadJson.trim().slice(0, 160);
+    }
+  }
+  return '';
+}
+
+export function runProposal(run: Run, steps?: RunStep[]): string {
+  if (run.rootCause && run.rootCause.trim()) return run.rootCause.trim();
+  const fromStep = fallbackLeadFromSteps(steps);
+  if (fromStep) return fromStep;
+  return `${run.policyName} on ${target(run)}`;
+}
+
+export interface DiffLine {
+  kind: 'hunk' | 'add' | 'del' | 'ctx';
+  oldNum: number | null;
+  newNum: number | null;
+  sign: string;
+  body: string;
+}
+
+export interface DiffFile {
+  path: string;
+  adds: number;
+  dels: number;
+  lines: DiffLine[];
+}
+
+export interface ParsedDiff {
+  files: DiffFile[];
+  totalAdds: number;
+  totalDels: number;
+  totalLines: number;
+  truncated: boolean;
+}
+
+const MAX_DIFF_LINES = 600;
+
+export function parseUnifiedDiff(text: string): ParsedDiff {
+  const rawLines = text.replace(/\n$/, '').split('\n');
+  const totalLines = rawLines.length;
+  const truncated = totalLines > MAX_DIFF_LINES;
+  const slice = rawLines.slice(0, MAX_DIFF_LINES);
+
+  const files: DiffFile[] = [];
+  let current: DiffFile | null = null;
+  let oldNum = 0;
+  let newNum = 0;
+  let totalAdds = 0;
+  let totalDels = 0;
+
+  const ensureFile = (filePath: string): DiffFile => {
+    const f: DiffFile = { path: filePath, adds: 0, dels: 0, lines: [] };
+    files.push(f);
+    current = f;
+    return f;
+  };
+
+  for (const line of slice) {
+    if (line.startsWith('diff --git ')) {
+      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      ensureFile(m ? m[2] : line.slice(11));
+      continue;
+    }
+    if (line.startsWith('index ') || line.startsWith('--- ')) continue;
+    if (line.startsWith('+++ ')) {
+      const p = line.replace(/^\+\+\+ (b\/)?/, '');
+      if (current === null) ensureFile(p);
+      else if (p && p !== '/dev/null') (current as DiffFile).path = p;
+      continue;
+    }
+    const file: DiffFile = current ?? ensureFile('patch');
+    if (line.startsWith('@@')) {
+      const m = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (m) {
+        oldNum = Number(m[1]);
+        newNum = Number(m[2]);
+      }
+      file.lines.push({ kind: 'hunk', oldNum: null, newNum: null, sign: '', body: line });
+    } else if (line.startsWith('+')) {
+      file.adds++;
+      totalAdds++;
+      file.lines.push({ kind: 'add', oldNum: null, newNum: newNum++, sign: '+', body: line.slice(1) });
+    } else if (line.startsWith('-')) {
+      file.dels++;
+      totalDels++;
+      file.lines.push({ kind: 'del', oldNum: oldNum++, newNum: null, sign: '-', body: line.slice(1) });
+    } else if (line.startsWith('\\')) {
+      file.lines.push({ kind: 'hunk', oldNum: null, newNum: null, sign: '', body: line });
+    } else {
+      file.lines.push({
+        kind: 'ctx',
+        oldNum: oldNum++,
+        newNum: newNum++,
+        sign: ' ',
+        body: line.startsWith(' ') ? line.slice(1) : line,
+      });
+    }
+  }
+
+  return { files, totalAdds, totalDels, totalLines, truncated };
+}
+
+export function changeBadge(ev?: Evidence, parsed?: ParsedDiff | null): string {
+  if (parsed && (parsed.totalAdds > 0 || parsed.totalDels > 0)) {
+    return `+${parsed.totalAdds} -${parsed.totalDels}`;
+  }
+  if (ev && ev.diffLines && ev.diffLines > 0) {
+    const half = Math.ceil(ev.diffLines / 2);
+    const other = ev.diffLines - half;
+    return other > 0 ? `+${half} -${other}` : `${ev.diffLines} lines`;
+  }
+  return '';
+}
+
+export function changeDetail(ev?: Evidence, parsed?: ParsedDiff | null): string {
+  const files = parsed ? parsed.files.length : (ev?.diffFiles ?? 0);
+  if (parsed && (parsed.totalAdds > 0 || parsed.totalDels > 0)) {
+    return `+${parsed.totalAdds} -${parsed.totalDels} in ${files} ${files === 1 ? 'file' : 'files'}`;
+  }
+  if (ev && ev.diffLines && ev.diffLines > 0) {
+    const f = files || 1;
+    return `${ev.diffLines} ${ev.diffLines === 1 ? 'line' : 'lines'} in ${f} ${f === 1 ? 'file' : 'files'}`;
+  }
+  return 'No diff';
+}
+
+export const TRUST_EXPLANATIONS: Record<string, string> = {
+  Observe: 'Observe: read-only findings and briefs, never opens pull requests or mutates cluster state.',
+  HITL: 'HITL (Human in the loop): proposes a validated diff and waits for human approval before opening a pull request.',
+  AITL: 'AITL (AI in the loop): a second verifier model checks the validated diff before opening a pull request.',
+  Auto: 'Auto: opens and merges validated changes automatically when all safety checks pass.',
+};

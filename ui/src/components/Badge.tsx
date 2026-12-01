@@ -1,5 +1,6 @@
-import type { ReactNode } from 'react';
-import { phase, type Tone } from '../format';
+import { Tooltip } from '@base-ui/react/tooltip';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { phase, TRUST_EXPLANATIONS, type Tone } from '../format';
 
 export function Badge(props: { tone: Tone; children: ReactNode }) {
   return <span className={`badge b-${props.tone}`}>{props.children}</span>;
@@ -24,23 +25,109 @@ export function Pass(props: { value?: boolean; none?: string }) {
   return props.value ? <Badge tone="ok">Pass</Badge> : <Badge tone="fail">Fail</Badge>;
 }
 
-export function Copy(props: { text: string; label: string }) {
+export function TrustLabel(props: { level?: string }) {
+  const val = props.level;
+  if (!val) return <span className="muted">None</span>;
+  const explanation = TRUST_EXPLANATIONS[val] ?? `Trust level ${val}`;
   return (
-    <button
-      type="button"
-      className="copy"
-      aria-label={`Copy ${props.label}`}
-      onClick={(e) => {
-        const btn = e.currentTarget;
-        void navigator.clipboard?.writeText(props.text).then(() => {
-          btn.textContent = 'Copied';
-          window.setTimeout(() => {
-            btn.textContent = 'Copy';
-          }, 1400);
-        });
-      }}
-    >
-      Copy
-    </button>
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        render={<span className="trust-tip" title={explanation} />}
+      >
+        {val}
+      </Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Positioner sideOffset={6} className="tip-pos">
+          <Tooltip.Popup className="tip-pop">{explanation}</Tooltip.Popup>
+        </Tooltip.Positioner>
+      </Tooltip.Portal>
+    </Tooltip.Root>
+  );
+}
+
+/**
+ * React-state Copy button with HTTP non-localhost fallback.
+ * When navigator.clipboard is unavailable, opens an inline selected readonly input.
+ */
+export function Copy(props: { text: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  const [fallback, setFallback] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const timerRef = useRef<number>(0);
+
+  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+
+  useEffect(() => {
+    if (fallback && inputRef.current) {
+      inputRef.current.focus();
+      inputRef.current.select();
+    }
+  }, [fallback]);
+
+  const markCopied = () => {
+    setCopied(true);
+    window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+  };
+
+  const handleCopy = async () => {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(props.text);
+        setFallback(false);
+        markCopied();
+        return;
+      } catch {
+        // Fall through to manual selection fallback.
+      }
+    }
+    setFallback(true);
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.select();
+      try {
+        if (document.execCommand('copy')) {
+          markCopied();
+        }
+      } catch {
+        // Leave input selected for Ctrl/Cmd+C.
+      }
+    });
+  };
+
+  return (
+    <span className="copy-wrap">
+      <button
+        type="button"
+        className="copy"
+        aria-label={`Copy ${props.label}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          void handleCopy();
+        }}
+      >
+        {copied ? 'Copied' : 'Copy'}
+      </button>
+      {fallback ? (
+        <input
+          ref={inputRef}
+          type="text"
+          readOnly
+          value={props.text}
+          aria-label={`Full ${props.label}`}
+          className="copy-fallback mono"
+          onClick={(e) => {
+            e.stopPropagation();
+            e.currentTarget.select();
+          }}
+          onBlur={() => setFallback(false)}
+        />
+      ) : null}
+      <span className="sr-only" role="status" aria-live="polite">
+        {copied ? `Copied ${props.label}` : ''}
+      </span>
+    </span>
   );
 }

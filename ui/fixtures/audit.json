@@ -1,0 +1,101 @@
+{
+  "items": [
+    {
+      "timestamp": "@-95s",
+      "eventType": "approval.requested",
+      "namespace": "payments",
+      "policy": "oomkill-rightsizer",
+      "runId": "frun-8c1a",
+      "actor": "faber-controller",
+      "outcome": "pending",
+      "reason": "TrustPolicy prod-ceiling caps Auto at HITL",
+      "costUsd": 0.0021,
+      "details": {
+        "requestedTrust": "Auto",
+        "effectiveTrust": "HITL",
+        "policy": "prod-ceiling"
+      }
+    },
+    {
+      "timestamp": "@-100s",
+      "eventType": "diff_gate.evaluated",
+      "namespace": "payments",
+      "policy": "oomkill-rightsizer",
+      "runId": "frun-8c1a",
+      "actor": "faber-controller",
+      "outcome": "passed",
+      "reason": "1 file, 4 lines within allowed paths, zero secrets",
+      "details": {
+        "diffFiles": 1,
+        "diffLines": 4,
+        "secretScan": "pass"
+      }
+    },
+    {
+      "timestamp": "@-485s",
+      "eventType": "approval.requested",
+      "namespace": "edge",
+      "policy": "cert-secret-expiry",
+      "runId": "frun-8b97",
+      "actor": "faber-controller",
+      "outcome": "pending",
+      "reason": "Automation requires HITL approval",
+      "costUsd": 0.0019
+    },
+    {
+      "timestamp": "@-3100s",
+      "eventType": "verifier.completed",
+      "namespace": "search",
+      "policy": "oomkill-rightsizer",
+      "runId": "frun-8a6e",
+      "actor": "faber-controller",
+      "outcome": "verified",
+      "reason": "Pod search/indexer healthy for 10m with zero OOM kills",
+      "commitSha": "e7a41b9c8d20",
+      "prUrl": "https://github.com/faberops/home-ops/pull/212"
+    },
+    {
+      "timestamp": "@-3640s",
+      "eventType": "pr.synced",
+      "namespace": "search",
+      "policy": "oomkill-rightsizer",
+      "runId": "frun-8a6e",
+      "actor": "faber-controller",
+      "outcome": "merged",
+      "reason": "Auto trust merged pull request #212",
+      "commitSha": "e7a41b9c8d20",
+      "prUrl": "https://github.com/faberops/home-ops/pull/212"
+    },
+    {
+      "timestamp": "@-15140s",
+      "eventType": "diff_gate.evaluated",
+      "namespace": "data",
+      "policy": "pvc-capacity-guard",
+      "runId": "frun-8930",
+      "actor": "faber-controller",
+      "outcome": "failed",
+      "reason": "Server-side dry-run rejected PVC resize on local-path StorageClass"
+    },
+    {
+      "timestamp": "@-19100s",
+      "eventType": "approval.decided",
+      "namespace": "media",
+      "policy": "oomkill-rightsizer",
+      "runId": "frun-88f0",
+      "actor": "jan@faberops.dev",
+      "outcome": "rejected",
+      "reason": "AMD iGPU GTT memory is invisible to cgroup metrics"
+    },
+    {
+      "timestamp": "@-19090s",
+      "eventType": "memory.promoted",
+      "namespace": "faber",
+      "policy": "oomkill-rightsizer",
+      "runId": "frun-88f0",
+      "actor": "jan@faberops.dev",
+      "outcome": "gold",
+      "reason": "Recorded HITL rejection as gold operational memory"
+    }
+  ],
+  "count": 8
+}

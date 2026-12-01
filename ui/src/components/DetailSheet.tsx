@@ -1,0 +1,681 @@
+import { useEffect, useState } from 'react';
+import { api } from '../api';
+import { absTime, ago, host, usd } from '../format';
+import type {
+  AuditEvent,
+  Automation,
+  CatalogEntry,
+  CatalogPackDetail,
+  Connector,
+  FleetCluster,
+  MemoryEntry,
+  Repository,
+  Run,
+  TargetCluster,
+  TrustPolicy,
+} from '../types';
+import { Badge, Copy, PhaseBadge, Ready, TrustLabel } from './Badge';
+import { BackIcon, CloseIcon } from './Icons';
+
+export type SelectedResource =
+  | { kind: 'automations'; item: Automation }
+  | { kind: 'catalog'; item: CatalogEntry }
+  | { kind: 'connectors'; item: Connector }
+  | { kind: 'repositories'; item: Repository }
+  | { kind: 'trustpolicies'; item: TrustPolicy }
+  | { kind: 'targetclusters'; item: TargetCluster }
+  | { kind: 'fleet'; item: FleetCluster }
+  | { kind: 'memory'; item: MemoryEntry }
+  | { kind: 'audit'; item: AuditEvent };
+
+export interface DetailSheetProps {
+  resource: SelectedResource;
+  runs: Run[];
+  readOnly: boolean;
+  onClose: () => void;
+  onOpenRun: (runId: string) => void;
+  onViewPolicyRuns: (policyName: string) => void;
+  onTriggerAutomation: (ns: string, name: string) => Promise<void>;
+  onPromoteMemory: (id: string) => Promise<void>;
+  onDeleteMemory: (id: string) => Promise<void>;
+  now: number;
+}
+
+export function DetailSheet(p: DetailSheetProps) {
+  const { resource } = p;
+  const [confirmAction, setConfirmAction] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+
+  // Catalog detail fetch + render preview state
+  const [packDetail, setPackDetail] = useState<CatalogPackDetail | null>(null);
+  const [packLoading, setPackLoading] = useState(false);
+  const [renderedYaml, setRenderedYaml] = useState<string | null>(null);
+  const [renderBusy, setRenderBusy] = useState(false);
+
+  const itemKey =
+    resource.kind === 'catalog'
+      ? resource.item.id
+      : resource.kind === 'fleet'
+        ? resource.item.clusterId
+        : resource.kind === 'memory'
+          ? resource.item.id
+          : resource.kind === 'audit'
+            ? `${resource.item.timestamp}-${resource.item.eventType}`
+            : `${resource.item.namespace}/${resource.item.name}`;
+
+  useEffect(() => {
+    setConfirmAction(null);
+    setRenderedYaml(null);
+    setPackDetail(null);
+    if (resource.kind !== 'catalog') return;
+    const ac = new AbortController();
+    setPackLoading(true);
+    void api
+      .catalogPack(resource.item.category, resource.item.name, ac.signal)
+      .then((d) => {
+        setPackDetail(d);
+      })
+      .catch(() => {
+        setPackDetail(null);
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setPackLoading(false);
+      });
+    return () => ac.abort();
+  }, [resource.kind, itemKey]);
+
+  const title =
+    resource.kind === 'catalog'
+      ? resource.item.name
+      : resource.kind === 'fleet'
+        ? resource.item.displayName || resource.item.clusterId
+        : resource.kind === 'memory'
+          ? resource.item.id
+          : resource.kind === 'audit'
+            ? resource.item.eventType
+            : resource.item.name;
+
+  const relatedRuns =
+    resource.kind === 'automations'
+      ? p.runs.filter((r) => r.policyName === resource.item.name).slice(0, 6)
+      : resource.kind === 'repositories'
+        ? p.runs.filter((r) => r.repoName === resource.item.name).slice(0, 6)
+        : [];
+
+  return (
+    <section className="inspector detail-sheet" aria-label={`Details for ${title}`}>
+      <header className="insp-head">
+        <div className="insp-r1">
+          <div className="insp-r1-l">
+            <button type="button" className="sheet-back" onClick={p.onClose} aria-label="Back to list">
+              <BackIcon />
+              <span>Back</span>
+            </button>
+            <h2 className="insp-id mono">{title}</h2>
+          </div>
+          <button type="button" className="icon-btn sheet-close-desktop" onClick={p.onClose} aria-label="Close detail sheet">
+            <CloseIcon />
+          </button>
+        </div>
+        <div className="parts">
+          <span className="ink2">{resource.kind}</span>
+          {'namespace' in resource.item && resource.item.namespace ? (
+            <>
+              <span className="sep" aria-hidden="true">/</span>
+              <span className="ink2">{resource.item.namespace}</span>
+            </>
+          ) : null}
+        </div>
+      </header>
+
+      <div className="insp-body">
+        <div key={itemKey} className="insp-fade">
+          {resource.kind === 'automations' ? (
+            <>
+              <div className="insp-sec">
+                <h3><span>Automation</span></h3>
+                <div className="kv">
+                  <span className="k">Namespace</span>
+                  <span className="v">{resource.item.namespace}</span>
+                  <span className="k">Playbook</span>
+                  <span className="v mono">{resource.item.spec.playbookRef?.name ?? 'inline'}</span>
+                  <span className="k">Requested trust</span>
+                  <span className="v"><TrustLabel level={resource.item.spec.trust ?? 'Observe'} /></span>
+                  <span className="k">Effective trust</span>
+                  <span className="v"><TrustLabel level={resource.item.status.trustDecision ?? resource.item.spec.trust ?? 'Observe'} /></span>
+                  <span className="k">Model</span>
+                  <span className="v">{resource.item.effectiveModel ?? 'Default'}</span>
+                  <span className="k">State</span>
+                  <span className="v">
+                    {resource.item.spec.suspended ? <Badge tone="dim">Suspended</Badge> : <Ready ready={resource.item.status.ready} />}
+                  </span>
+                  <span className="k">Last run</span>
+                  <span className="v">
+                    {resource.item.status.lastRunName ? (
+                      <button
+                        type="button"
+                        className="link mono"
+                        onClick={() => p.onOpenRun(resource.item.status.lastRunName!)}
+                      >
+                        {resource.item.status.lastRunName}
+                      </button>
+                    ) : (
+                      <span className="muted">None</span>
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              <div className="sheet-actions">
+                <button type="button" className="btn" onClick={() => p.onViewPolicyRuns(resource.item.name)}>
+                  View runs
+                </button>
+                {!p.readOnly ? (
+                  confirmAction === 'run-now' ? (
+                    <div className="foot-confirm-pair">
+                      <button type="button" className="btn" onClick={() => setConfirmAction(null)}>
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-primary btn-sm-h"
+                        disabled={actionBusy}
+                        onClick={async () => {
+                          setActionBusy(true);
+                          try {
+                            await p.onTriggerAutomation(resource.item.namespace, resource.item.name);
+                            setConfirmAction(null);
+                          } finally {
+                            setActionBusy(false);
+                          }
+                        }}
+                      >
+                        {actionBusy ? 'Starting' : 'Confirm run now'}
+                      </button>
+                    </div>
+                  ) : (
+                    <button type="button" className="btn-primary btn-sm-h" onClick={() => setConfirmAction('run-now')}>
+                      Run now
+                    </button>
+                  )
+                ) : null}
+              </div>
+            </>
+          ) : null}
+
+          {resource.kind === 'catalog' ? (
+            <>
+              <div className="lead-block">
+                <p className="lead-title">{resource.item.title}</p>
+                <p className="ink2 text-[12.5px] mt-1">{packDetail?.description || resource.item.description || 'No description provided.'}</p>
+              </div>
+              <div className="insp-sec mt-4">
+                <h3>
+                  <span>Pack details</span>
+                  <Badge tone="dim">{resource.item.category}</Badge>
+                </h3>
+                <div className="kv">
+                  <span className="k">ID</span>
+                  <span className="v mono">{resource.item.id}</span>
+                  <span className="k">Version</span>
+                  <span className="v mono">{resource.item.version}</span>
+                  <span className="k">Tier</span>
+                  <span className="v">{resource.item.tier}</span>
+                  <span className="k">Source</span>
+                  <span className="v">{resource.item.source ?? 'embedded'}</span>
+                  {resource.item.safety ? (
+                    <>
+                      <span className="k">Safety</span>
+                      <span className="v">
+                        Default {resource.item.safety.defaultTrust}, ceiling {resource.item.safety.ceiling}
+                        {resource.item.safety.rollbackStrategy ? `, rollback ${resource.item.safety.rollbackStrategy}` : ''}
+                      </span>
+                    </>
+                  ) : null}
+                  {packDetail?.minFaberVersion ? (
+                    <>
+                      <span className="k">Min Faber</span>
+                      <span className="v mono">{packDetail.minFaberVersion}</span>
+                    </>
+                  ) : null}
+                  {packDetail?.digest ? (
+                    <>
+                      <span className="k">Digest</span>
+                      <span className="v digest">
+                        <span className="mono">{packDetail.digest.slice(0, 19)}</span>
+                        <Copy text={packDetail.digest} label="pack digest" />
+                      </span>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="insp-sec mt-4">
+                <h3><span>Install command</span></h3>
+                <div className="cmd-row">
+                  <code className="mono">faberctl catalog install {resource.item.id}</code>
+                  <Copy text={`faberctl catalog install ${resource.item.id}`} label="install command" />
+                </div>
+              </div>
+
+              {packLoading ? <p className="muted text-[12px] mt-3">Loading pack schema</p> : null}
+
+              <div className="sheet-actions mt-4">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={renderBusy}
+                  onClick={async () => {
+                    setRenderBusy(true);
+                    try {
+                      const res = await api.catalogRender({
+                        category: resource.item.category,
+                        name: resource.item.name,
+                        namespace: 'faber',
+                      });
+                      setRenderedYaml(res.yaml);
+                    } finally {
+                      setRenderBusy(false);
+                    }
+                  }}
+                >
+                  {renderBusy ? 'Rendering' : 'Preview manifest YAML'}
+                </button>
+              </div>
+              {renderedYaml ? (
+                <div className="insp-sec mt-4">
+                  <h3>
+                    <span>Rendered YAML</span>
+                    <Copy text={renderedYaml} label="rendered YAML" />
+                  </h3>
+                  <pre className="code-block mono">{renderedYaml}</pre>
+                </div>
+              ) : null}
+            </>
+          ) : null}
+
+          {resource.kind === 'connectors' ? (
+            <>
+              <div className="insp-sec">
+                <h3>
+                  <span>Connector</span>
+                  <Ready ready={resource.item.ready} />
+                </h3>
+                <div className="kv">
+                  <span className="k">Namespace</span>
+                  <span className="v">{resource.item.namespace}</span>
+                  <span className="k">Type</span>
+                  <span className="v">{resource.item.type}</span>
+                  <span className="k">Default</span>
+                  <span className="v">{resource.item.default ? 'Yes' : 'No'}</span>
+                  <span className="k">Endpoint</span>
+                  <span className="v mono">{resource.item.spec.url}</span>
+                  <span className="k">Resolved host</span>
+                  <span className="v mono">{resource.item.status.resolvedHost || 'Unknown'}</span>
+                  <span className="k">Last checked</span>
+                  <span className="v" title={absTime(resource.item.status.lastCheckedAt)}>
+                    {ago(resource.item.status.lastCheckedAt, p.now)}
+                  </span>
+                  {resource.item.spec.capabilities?.length ? (
+                    <>
+                      <span className="k">Capabilities</span>
+                      <span className="v">{resource.item.spec.capabilities.join(', ')}</span>
+                    </>
+                  ) : null}
+                  {resource.item.spec.allowedTools?.length ? (
+                    <>
+                      <span className="k">Allowed tools</span>
+                      <span className="v mono">{resource.item.spec.allowedTools.join(', ')}</span>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+              {resource.item.status.conditions?.length ? (
+                <div className="insp-sec mt-4">
+                  <h3><span>Conditions</span></h3>
+                  {resource.item.status.conditions.map((c, idx) => (
+                    <div key={idx} className={c.status === 'False' ? 'failure-block mt-2' : 'cond-box mt-2'}>
+                      <div className="cond-head">
+                        <strong>{c.type}</strong>
+                        <Badge tone={c.status === 'True' ? 'ok' : 'fail'}>{c.reason || c.status}</Badge>
+                      </div>
+                      {c.message ? <p className="text-[12px] mt-1">{c.message}</p> : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </>
+          ) : null}
+
+          {resource.kind === 'repositories' ? (
+            <div className="insp-sec">
+              <h3>
+                <span>Repository</span>
+                <Ready ready={resource.item.status.ready} />
+              </h3>
+              <div className="kv">
+                <span className="k">Namespace</span>
+                <span className="v">{resource.item.namespace}</span>
+                <span className="k">Forge</span>
+                <span className="v">{resource.item.forge.provider ?? 'Unknown'}</span>
+                <span className="k">Web URL</span>
+                <span className="v">
+                  {resource.item.forge.webUrl ? (
+                    <a className="link mono" href={resource.item.forge.webUrl} target="_blank" rel="noreferrer">
+                      {resource.item.forge.webUrl}
+                    </a>
+                  ) : (
+                    <span className="mono">{resource.item.spec.url}</span>
+                  )}
+                </span>
+                <span className="k">Validator</span>
+                <span className="v mono">{resource.item.spec.validator?.image ?? 'Default'}</span>
+                <span className="k">Head SHA</span>
+                <span className="v mono">{resource.item.status.defaultBranchSha ?? 'None'}</span>
+                <span className="k">Last synced</span>
+                <span className="v" title={absTime(resource.item.status.lastSyncedAt)}>
+                  {ago(resource.item.status.lastSyncedAt, p.now)}
+                </span>
+              </div>
+            </div>
+          ) : null}
+
+          {resource.kind === 'trustpolicies' ? (
+            <div className="insp-sec">
+              <h3>
+                <span>Trust policy</span>
+                {resource.item.status.freezeActive ? <Badge tone="warn">Freeze active</Badge> : <Badge tone="dim">Normal</Badge>}
+              </h3>
+              <div className="kv">
+                <span className="k">Namespace</span>
+                <span className="v">{resource.item.namespace}</span>
+                <span className="k">Default ceiling</span>
+                <span className="v"><TrustLabel level={resource.item.spec.defaultCeiling ?? 'HITL'} /></span>
+                <span className="k">Matched automations</span>
+                <span className="v mono">{resource.item.status.matchedAutomations ?? 0}</span>
+                <span className="k">Protected workloads</span>
+                <span className="v mono">{resource.item.spec.protectedWorkloads?.length ?? 0}</span>
+              </div>
+              {resource.item.spec.actionCeilings?.length ? (
+                <div className="insp-sec mt-4">
+                  <h3><span>Action ceilings</span></h3>
+                  <div className="kv">
+                    {resource.item.spec.actionCeilings.map((a, i) => (
+                      <div key={i} className="contents">
+                        <span className="k">{a.actionKind}</span>
+                        <span className="v"><TrustLabel level={a.ceiling} /></span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {resource.kind === 'targetclusters' ? (
+            <div className="insp-sec">
+              <h3>
+                <span>Target cluster</span>
+                <Ready ready={resource.item.ready} />
+              </h3>
+              <div className="kv">
+                <span className="k">Namespace</span>
+                <span className="v">{resource.item.namespace}</span>
+                <span className="k">Mode</span>
+                <span className="v">{resource.item.mode}</span>
+                <span className="k">Endpoint</span>
+                <span className="v mono">{resource.item.endpoint || 'in-cluster'}</span>
+                <span className="k">Kubernetes</span>
+                <span className="v mono">{resource.item.kubernetesVersion ?? 'Unknown'}</span>
+                <span className="k">Access</span>
+                <span className="v">{resource.item.readOnly ? 'Read only' : 'Read and write'}</span>
+                <span className="k">Last checked</span>
+                <span className="v" title={absTime(resource.item.lastCheckedAt)}>
+                  {ago(resource.item.lastCheckedAt, p.now)}
+                </span>
+              </div>
+            </div>
+          ) : null}
+
+          {resource.kind === 'fleet' ? (
+            <div className="insp-sec">
+              <h3>
+                <span>Spoke cluster</span>
+                <Ready ready={resource.item.status === 'online'} yes="Online" no={resource.item.status} />
+              </h3>
+              <div className="kv">
+                <span className="k">Cluster ID</span>
+                <span className="v mono">{resource.item.clusterId}</span>
+                <span className="k">Display name</span>
+                <span className="v">{resource.item.displayName ?? resource.item.clusterId}</span>
+                <span className="k">Region</span>
+                <span className="v">{resource.item.region ?? 'None'}</span>
+                <span className="k">Version</span>
+                <span className="v mono">{resource.item.version ?? 'Unknown'}</span>
+                <span className="k">Last heartbeat</span>
+                <span className="v" title={absTime(resource.item.lastHeartbeatAt)}>
+                  {ago(resource.item.lastHeartbeatAt, p.now)}
+                </span>
+              </div>
+            </div>
+          ) : null}
+
+          {resource.kind === 'memory' ? (
+            <>
+              <div className="lead-block">
+                <p className="lead-title">{resource.item.summary}</p>
+              </div>
+              <div className="insp-sec mt-4">
+                <h3>
+                  <span>Operational memory</span>
+                  <Badge tone={resource.item.tier === 'gold' ? 'ok' : resource.item.tier === 'silver' ? 'blue' : 'warn'}>
+                    {resource.item.tier}
+                  </Badge>
+                </h3>
+                <div className="kv">
+                  <span className="k">ID</span>
+                  <span className="v mono">{resource.item.id}</span>
+                  <span className="k">Tenant namespace</span>
+                  <span className="v">{resource.item.tenantNamespace}</span>
+                  <span className="k">Automation</span>
+                  <span className="v">{resource.item.automationName || 'Global'}</span>
+                  <span className="k">Source</span>
+                  <span className="v">{resource.item.source}</span>
+                  <span className="k">Reinforcements</span>
+                  <span className="v mono">{resource.item.reinforcementCount}</span>
+                  <span className="k">Verified run</span>
+                  <span className="v">
+                    {resource.item.verifiedRunId ? (
+                      <button type="button" className="link mono" onClick={() => p.onOpenRun(resource.item.verifiedRunId!)}>
+                        {resource.item.verifiedRunId}
+                      </button>
+                    ) : (
+                      <span className="muted">None</span>
+                    )}
+                  </span>
+                  <span className="k">Updated</span>
+                  <span className="v" title={absTime(resource.item.updatedAt)}>
+                    {ago(resource.item.updatedAt, p.now)}
+                  </span>
+                </div>
+              </div>
+              <div className="insp-sec mt-4">
+                <h3><span>Content</span></h3>
+                <div className="content-box">{resource.item.content}</div>
+              </div>
+              {!p.readOnly ? (
+                <div className="sheet-actions mt-4">
+                  {resource.item.tier !== 'gold' ? (
+                    confirmAction === 'promote' ? (
+                      <div className="foot-confirm-pair">
+                        <button type="button" className="btn" onClick={() => setConfirmAction(null)}>Cancel</button>
+                        <button
+                          type="button"
+                          className="btn-primary btn-sm-h"
+                          disabled={actionBusy}
+                          onClick={async () => {
+                            setActionBusy(true);
+                            try {
+                              await p.onPromoteMemory(resource.item.id);
+                              setConfirmAction(null);
+                            } finally {
+                              setActionBusy(false);
+                            }
+                          }}
+                        >
+                          Confirm promote
+                        </button>
+                      </div>
+                    ) : (
+                      <button type="button" className="btn" onClick={() => setConfirmAction('promote')}>
+                        Promote to gold
+                      </button>
+                    )
+                  ) : null}
+                  {confirmAction === 'delete' ? (
+                    <div className="foot-confirm-pair">
+                      <button type="button" className="btn" onClick={() => setConfirmAction(null)}>Cancel</button>
+                      <button
+                        type="button"
+                        className="btn-danger-solid"
+                        disabled={actionBusy}
+                        onClick={async () => {
+                          setActionBusy(true);
+                          try {
+                            await p.onDeleteMemory(resource.item.id);
+                            setConfirmAction(null);
+                          } finally {
+                            setActionBusy(false);
+                          }
+                        }}
+                      >
+                        Confirm delete
+                      </button>
+                    </div>
+                  ) : (
+                    <button type="button" className="btn-danger btn-sm" onClick={() => setConfirmAction('delete')}>
+                      Delete
+                    </button>
+                  )}
+                </div>
+              ) : null}
+            </>
+          ) : null}
+
+          {resource.kind === 'audit' ? (
+            <>
+              <div className="insp-sec">
+                <h3>
+                  <span>Audit record</span>
+                  {resource.item.outcome ? (
+                    <Badge
+                      tone={
+                        ['passed', 'verified', 'merged', 'approved', 'gold', 'resumed', 'started'].includes(resource.item.outcome)
+                          ? 'ok'
+                          : ['failed', 'denied'].includes(resource.item.outcome)
+                            ? 'fail'
+                            : ['pending', 'paused'].includes(resource.item.outcome)
+                              ? 'warn'
+                              : 'dim'
+                      }
+                    >
+                      {resource.item.outcome}
+                    </Badge>
+                  ) : null}
+                </h3>
+                <div className="kv">
+                  <span className="k">Time</span>
+                  <span className="v">{absTime(resource.item.timestamp)} ({ago(resource.item.timestamp, p.now)})</span>
+                  <span className="k">Event</span>
+                  <span className="v mono">{resource.item.eventType}</span>
+                  <span className="k">Actor</span>
+                  <span className="v">{resource.item.actor || 'System'}</span>
+                  {resource.item.namespace ? (
+                    <>
+                      <span className="k">Namespace</span>
+                      <span className="v">{resource.item.namespace}</span>
+                    </>
+                  ) : null}
+                  {resource.item.policy ? (
+                    <>
+                      <span className="k">Automation</span>
+                      <span className="v">{resource.item.policy}</span>
+                    </>
+                  ) : null}
+                  {resource.item.runId ? (
+                    <>
+                      <span className="k">Run</span>
+                      <span className="v">
+                        <button type="button" className="link mono" onClick={() => p.onOpenRun(resource.item.runId!)}>
+                          {resource.item.runId}
+                        </button>
+                      </span>
+                    </>
+                  ) : null}
+                  {resource.item.reason ? (
+                    <>
+                      <span className="k">Reason</span>
+                      <span className="v">{resource.item.reason}</span>
+                    </>
+                  ) : null}
+                  {resource.item.commitSha ? (
+                    <>
+                      <span className="k">Commit</span>
+                      <span className="v mono">{resource.item.commitSha}</span>
+                    </>
+                  ) : null}
+                  {resource.item.prUrl ? (
+                    <>
+                      <span className="k">Pull request</span>
+                      <span className="v">
+                        <a className="link" href={resource.item.prUrl} target="_blank" rel="noreferrer">
+                          {host(resource.item.prUrl)}{new URL(resource.item.prUrl).pathname}
+                        </a>
+                      </span>
+                    </>
+                  ) : null}
+                  {resource.item.costUsd !== undefined && resource.item.costUsd > 0 ? (
+                    <>
+                      <span className="k">Cost</span>
+                      <span className="v mono">{usd(resource.item.costUsd)}</span>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+              {resource.item.details && Object.keys(resource.item.details).length > 0 ? (
+                <div className="insp-sec mt-4">
+                  <h3><span>Details</span></h3>
+                  <div className="kv">
+                    {Object.entries(resource.item.details).map(([k, v]) => (
+                      <div key={k} className="contents">
+                        <span className="k">{k}</span>
+                        <span className="v mono">{typeof v === 'string' ? v : JSON.stringify(v)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </>
+          ) : null}
+
+          {relatedRuns.length > 0 ? (
+            <div className="insp-sec mt-5">
+              <h3><span>Recent runs</span></h3>
+              <ul className="related-runs">
+                {relatedRuns.map((r) => (
+                  <li key={r.id}>
+                    <button type="button" className="related-run-btn" onClick={() => p.onOpenRun(r.id)}>
+                      <span className="mono">{r.name}</span>
+                      <PhaseBadge phase={r.phase} />
+                      <span className="muted text-[11.5px]">{ago(r.startedAt, p.now)}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </section>
+  );
+}

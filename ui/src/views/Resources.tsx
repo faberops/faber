@@ -1,12 +1,23 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { api } from '../api';
-import { ago, host, usd } from '../format';
-import { Badge, Ready } from '../components/Badge';
-import type { Automation, CatalogEntry, Connector, Repository, TrustPolicy } from '../types';
+import { Badge, Ready, TrustLabel } from '../components/Badge';
+import type { SelectedResource } from '../components/DetailSheet';
+import { absTime, ago, host, usd } from '../format';
+import type {
+  AuditEvent,
+  Automation,
+  CatalogEntry,
+  Connector,
+  MemoryEntry,
+  Repository,
+  Scorecard,
+  TrustPolicy,
+} from '../types';
 
 interface Column<T> {
   head: string;
   num?: boolean;
+  priority?: boolean;
   cell: (row: T) => ReactNode;
 }
 
@@ -14,11 +25,11 @@ type Load<T> = { state: 'loading' } | { state: 'error'; error: string } | { stat
 
 const items = <T,>(p: Promise<{ items: T[] }>) => p.then((r) => r.items ?? []);
 
-// One loader per view. Results are cached so the first paint of a deep link
-// already holds its rows and nothing below the table moves when they arrive.
 const loaders = {
   automations: () => items<Automation>(api.automations()),
-  scorecard: () => api.scorecard(),
+  scorecard: () => api.scorecard(7),
+  memory: () => api.memory(),
+  audit: () => items<AuditEvent>(api.audit({ limit: 200 })),
   catalog: () => items<CatalogEntry>(api.catalog()),
   connectors: () => items<Connector>(api.connectors()),
   repositories: () => items<Repository>(api.repositories()),
@@ -45,8 +56,21 @@ export async function preload(key: string): Promise<void> {
   cache.set(k, await settle(k));
 }
 
-function useLoad<K extends LoaderKey>(key: K): Load<Loaded<K>> {
-  const [s, set] = useState<Load<Loaded<K>>>(() => (cache.get(key) as Load<Loaded<K>> | undefined) ?? { state: 'loading' });
+export function invalidateCache(key: LoaderKey) {
+  cache.delete(key);
+}
+
+function useLoad<K extends LoaderKey>(key: K, rev = 0): Load<Loaded<K>> & { reload: () => void } {
+  const [s, set] = useState<Load<Loaded<K>>>(
+    () => (cache.get(key) as Load<Loaded<K>> | undefined) ?? { state: 'loading' },
+  );
+  const reload = useCallback(() => {
+    void settle(key).then((next) => {
+      cache.set(key, next);
+      set(next);
+    });
+  }, [key]);
+
   useEffect(() => {
     let live = true;
     void settle(key).then((next) => {
@@ -56,46 +80,131 @@ function useLoad<K extends LoaderKey>(key: K): Load<Loaded<K>> {
     return () => {
       live = false;
     };
-  }, [key]);
-  return s;
+  }, [key, rev]);
+
+  return { ...s, reload };
 }
 
-function Table<T>(props: { rows: T[]; cols: Column<T>[]; rowKey: (r: T) => string; label: string }) {
+function SkeletonRows() {
+  return (
+    <div className="skel-table" aria-busy="true" aria-label="Loading rows">
+      {[0, 1, 2, 3, 4, 5].map((i) => (
+        <div key={i} className="skel-row">
+          <div className="skel-bar" style={{ width: '22%' }} />
+          <div className="skel-bar" style={{ width: '34%' }} />
+          <div className="skel-bar" style={{ width: '16%' }} />
+          <div className="skel-bar" style={{ width: '14%' }} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ViewHeader(props: {
+  purpose: string;
+  count?: number;
+  query?: string;
+  onQueryChange?: (q: string) => void;
+  placeholder?: string;
+  right?: ReactNode;
+}) {
+  return (
+    <div className="view-header">
+      <div className="view-header-l">
+        <p className="view-purpose">{props.purpose}</p>
+        {props.count !== undefined ? <span className="count-pill mono">{props.count}</span> : null}
+      </div>
+      <div className="view-header-r">
+        {props.onQueryChange ? (
+          <input
+            type="search"
+            className="filter-input"
+            value={props.query ?? ''}
+            onChange={(e) => props.onQueryChange!(e.target.value)}
+            placeholder={props.placeholder ?? 'Filter rows'}
+            aria-label={props.placeholder ?? 'Filter rows'}
+          />
+        ) : null}
+        {props.right}
+      </div>
+    </div>
+  );
+}
+
+function Table<T>(props: {
+  rows: T[];
+  cols: Column<T>[];
+  rowKey: (r: T) => string;
+  label: string;
+  selectedKey?: string | null;
+  onSelect?: (r: T, key: string) => void;
+}) {
+  const onKey = (e: KeyboardEvent<HTMLTableRowElement>, r: T, key: string) => {
+    if (!props.onSelect) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      props.onSelect(r, key);
+    }
+  };
   return (
     <div className="table-wrap">
-      <table className="tbl" aria-label={props.label}>
+      <table className={`tbl${props.onSelect ? ' rows' : ''}`} aria-label={props.label}>
         <thead>
           <tr>
             {props.cols.map((c) => (
-              <th key={c.head} className={c.num ? 'num' : undefined} scope="col">
+              <th
+                key={c.head}
+                className={`${c.num ? 'num ' : ''}${c.priority ? '' : 'col-sec'}`.trim() || undefined}
+                scope="col"
+              >
                 {c.head}
               </th>
             ))}
           </tr>
         </thead>
         <tbody>
-          {props.rows.map((r) => (
-            <tr key={props.rowKey(r)}>
-              {props.cols.map((c) => (
-                <td key={c.head} className={c.num ? 'num' : undefined}>
-                  {c.cell(r)}
-                </td>
-              ))}
-            </tr>
-          ))}
+          {props.rows.map((r) => {
+            const key = props.rowKey(r);
+            const selected = props.selectedKey === key;
+            return (
+              <tr
+                key={key}
+                tabIndex={props.onSelect ? 0 : undefined}
+                aria-selected={props.onSelect ? selected : undefined}
+                onClick={() => props.onSelect?.(r, key)}
+                onKeyDown={(e) => onKey(e, r, key)}
+              >
+                {props.cols.map((c) => (
+                  <td
+                    key={c.head}
+                    className={`${c.num ? 'num ' : ''}${c.priority ? '' : 'col-sec'}`.trim() || undefined}
+                  >
+                    {c.cell(r)}
+                  </td>
+                ))}
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
   );
 }
 
-function Body<T>(props: { load: Load<T[]>; empty: ReactNode; children: (rows: T[]) => ReactNode }) {
-  if (props.load.state === 'loading') return <div className="empty">Loading</div>;
+function Body<T>(props: {
+  load: Load<T[]> & { reload: () => void };
+  empty: ReactNode;
+  children: (rows: T[]) => ReactNode;
+}) {
+  if (props.load.state === 'loading') return <SkeletonRows />;
   if (props.load.state === 'error')
     return (
-      <div className="empty">
-        <strong>Could not load this view</strong>
-        {props.load.error}
+      <div className="error-panel" role="alert">
+        <strong>Cannot reach faber-controller</strong>
+        <p>{props.load.error}</p>
+        <button type="button" className="btn" onClick={props.load.reload}>
+          Retry
+        </button>
       </div>
     );
   if (props.load.data.length === 0) return <div className="empty">{props.empty}</div>;
@@ -104,35 +213,114 @@ function Body<T>(props: { load: Load<T[]>; empty: ReactNode; children: (rows: T[
 
 const nsName = (r: { namespace: string; name: string }) => `${r.namespace}/${r.name}`;
 
-export function AutomationsView() {
-  const load = useLoad('automations');
+export interface ResourceViewProps {
+  selectedRowKey: string | null;
+  onSelectRow: (key: string, resource: SelectedResource) => void;
+  onSyncSelected: (resource: SelectedResource | null) => void;
+  onOpenRun: (runId: string) => void;
+  now: number;
+  rev?: number;
+}
+
+function useSyncSelectedRow<T>(
+  rows: T[] | null,
+  selectedKey: string | null,
+  rowKey: (r: T) => string,
+  build: (r: T) => SelectedResource,
+  onSync: (res: SelectedResource | null) => void,
+) {
+  useEffect(() => {
+    if (!selectedKey || !rows) {
+      onSync(null);
+      return;
+    }
+    const found = rows.find((r) => rowKey(r) === selectedKey);
+    onSync(found ? build(found) : null);
+  }, [rows, selectedKey]);
+}
+
+export function AutomationsView(p: ResourceViewProps) {
+  const load = useLoad('automations', p.rev);
+  const [q, setQ] = useState('');
+  const data = load.state === 'ok' ? load.data : null;
+  useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'automations', item }), p.onSyncSelected);
+
   return (
-    <Body
-      load={load}
-      empty={
-        <>
-          <strong>No Automations yet</strong>
-          Install one from the Catalog view or run <span className="mono">faberctl catalog install</span>.
-        </>
-      }
-    >
-      {(rows) => (
-        <Table
-          label="Automations"
-          rows={rows}
-          rowKey={nsName}
-          cols={[
-            { head: 'Automation', cell: (r) => <span className="mono">{r.name}</span> },
-            { head: 'Namespace', cell: (r) => <span className="mono ink2">{r.namespace}</span> },
-            { head: 'Playbook', cell: (r) => <span className="mono ink2">{r.spec.playbookRef?.name ?? 'inline'}</span> },
-            { head: 'Trust', cell: (r) => <span className="mono">{r.status.trustDecision ?? r.spec.trust ?? 'Observe'}</span> },
-            { head: 'Model', cell: (r) => <span className="mono ink2">{r.effectiveModel ?? 'default'}</span> },
-            { head: 'State', cell: (r) => (r.spec.suspended ? <Badge tone="dim">Suspended</Badge> : <Ready ready={r.status.ready} />) },
-            { head: 'Last run', cell: (r) => <span className="mono ink2">{r.status.lastRunName ?? 'none'}</span> },
-          ]}
-        />
-      )}
-    </Body>
+    <>
+      <ViewHeader
+        purpose="Event-driven Playbooks bound to repositories and trust ceilings."
+        count={data?.length}
+        query={q}
+        onQueryChange={setQ}
+        placeholder="Filter automations"
+      />
+      <Body
+        load={load}
+        empty={
+          <>
+            <strong>No Automations yet</strong>
+            Install one from Catalog or run <span className="mono">faberctl catalog install</span>.
+          </>
+        }
+      >
+        {(rows) => {
+          const needle = q.trim().toLowerCase();
+          const filtered = needle
+            ? rows.filter((r) => `${r.name} ${r.namespace} ${r.spec.playbookRef?.name ?? ''} ${r.effectiveModel ?? ''}`.toLowerCase().includes(needle))
+            : rows;
+          if (filtered.length === 0) {
+            return (
+              <div className="empty">
+                <strong>No automations match</strong>
+                <button type="button" className="btn mt-2" onClick={() => setQ('')}>Clear filter</button>
+              </div>
+            );
+          }
+          return (
+            <Table
+              label="Automations"
+              rows={filtered}
+              rowKey={nsName}
+              selectedKey={p.selectedRowKey}
+              onSelect={(item, key) => p.onSelectRow(key, { kind: 'automations', item })}
+              cols={[
+                { head: 'Automation', priority: true, cell: (r) => <span className="mono">{r.name}</span> },
+                { head: 'Namespace', cell: (r) => <span className="ink2">{r.namespace}</span> },
+                { head: 'Playbook', cell: (r) => <span className="ink2">{r.spec.playbookRef?.name ?? 'inline'}</span> },
+                {
+                  head: 'Trust',
+                  cell: (r) => <TrustLabel level={r.status.trustDecision ?? r.spec.trust ?? 'Observe'} />,
+                },
+                { head: 'Model', cell: (r) => <span className="ink2">{r.effectiveModel ?? 'Default'}</span> },
+                {
+                  head: 'State',
+                  priority: true,
+                  cell: (r) => (r.spec.suspended ? <Badge tone="dim">Suspended</Badge> : <Ready ready={r.status.ready} />),
+                },
+                {
+                  head: 'Last run',
+                  cell: (r) =>
+                    r.status.lastRunName ? (
+                      <button
+                        type="button"
+                        className="link mono"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          p.onOpenRun(r.status.lastRunName!);
+                        }}
+                      >
+                        {r.status.lastRunName}
+                      </button>
+                    ) : (
+                      <span className="muted">None</span>
+                    ),
+                },
+              ]}
+            />
+          );
+        }}
+      </Body>
+    </>
   );
 }
 
@@ -148,10 +336,24 @@ function downloadBlob(filename: string, content: string, mime: string) {
   URL.revokeObjectURL(url);
 }
 
+function safePercent(ratio?: number): string {
+  if (ratio === undefined || ratio === null || !Number.isFinite(ratio)) return 'No data';
+  return `${(ratio * 100).toFixed(1)}%`;
+}
+
+function safeSeconds(sec?: number): string {
+  if (sec === undefined || sec === null || !Number.isFinite(sec) || sec <= 0) return 'No data';
+  return `${sec.toFixed(1)}s`;
+}
+
+function safeInt(v?: number): number {
+  return v !== undefined && v !== null && Number.isFinite(v) ? v : 0;
+}
+
 export function ScorecardView() {
   const initial = useLoad('scorecard');
   const [days, setDays] = useState<number>(7);
-  const [customLoad, setCustomLoad] = useState<Load<Loaded<'scorecard'>> | null>(null);
+  const [customLoad, setCustomLoad] = useState<Load<Scorecard> | null>(null);
   const [exportErr, setExportErr] = useState<string | null>(null);
 
   const s = days === 7 && customLoad === null ? initial : (customLoad ?? initial);
@@ -180,34 +382,52 @@ export function ScorecardView() {
     }
   }
 
-  function handleExportJSON(card: Loaded<'scorecard'>) {
+  function handleExportJSON(card: Scorecard) {
     setExportErr(null);
-    downloadBlob(`faber-scorecard-${card.windowDays}d.json`, JSON.stringify(card, null, 2) + '\n', 'application/json;charset=utf-8');
+    downloadBlob(`faber-scorecard-${days}d.json`, JSON.stringify(card, null, 2) + '\n', 'application/json;charset=utf-8');
   }
 
-  if (s.state === 'loading') return <div className="empty">Loading</div>;
+  if (s.state === 'loading') return <SkeletonRows />;
   if (s.state === 'error')
     return (
-      <div className="empty">
-        <strong>Could not load this view</strong>
-        {s.error}
+      <div className="error-panel" role="alert">
+        <strong>Cannot reach faber-controller</strong>
+        <p>{s.error}</p>
+        <button type="button" className="btn" onClick={() => selectWindow(days)}>
+          Retry
+        </button>
       </div>
     );
+
   const card = s.data;
-  const precisionPct = card.verifiedRuns > 0 ? `${(card.verifiedPrecision * 100).toFixed(1)}%` : 'n/a';
-  const precisionSub =
-    card.verifiedRuns > 0
-      ? `${card.verifiedOutcomes} of ${card.verifiedRuns} verified outcomes`
-      : 'no verified runs yet';
-  const ttbVal = card.medianTimeToBriefSeconds > 0 ? `${card.medianTimeToBriefSeconds.toFixed(1)}s` : 'n/a';
-  const humanBaseline = card.humanAckBaselineSeconds > 0 ? card.humanAckBaselineSeconds : 900;
+  const verifiedRuns = safeInt(card.verifiedRuns);
+  const verifiedOutcomes = safeInt(card.verifiedOutcomes);
+  const precisionVal = verifiedRuns > 0 ? safePercent(card.verifiedPrecision) : 'No data';
+  const precisionSub = verifiedRuns > 0 ? `${verifiedOutcomes} of ${verifiedRuns} verified outcomes` : 'No verified runs yet';
+
+  const ttbVal = safeSeconds(card.medianTimeToBriefSeconds);
+  const humanBaseline = Number.isFinite(card.humanAckBaselineSeconds) && card.humanAckBaselineSeconds > 0 ? card.humanAckBaselineSeconds : 900;
+  const timeSaved = Number.isFinite(card.timeSavedVsHumanSeconds) ? card.timeSavedVsHumanSeconds : 0;
   const ttbSub =
-    card.medianTimeToBriefSeconds > 0
-      ? `${card.timeSavedVsHumanSeconds.toFixed(0)}s faster than ${Math.round(humanBaseline / 60)}m human ack`
-      : `baseline ${Math.round(humanBaseline / 60)}m human ack`;
-  const skipPct = `${(card.preCheckSkipRate * 100).toFixed(1)}%`;
-  const spend = card.modelSpendUsd || card.totalCostUsd;
-  const saasRate = card.saasBenchmarkPerRunUsd > 0 ? card.saasBenchmarkPerRunUsd : 4;
+    Number.isFinite(card.medianTimeToBriefSeconds) && card.medianTimeToBriefSeconds > 0
+      ? `${Math.round(timeSaved)}s faster than ${Math.round(humanBaseline / 60)}m human ack`
+      : `Baseline ${Math.round(humanBaseline / 60)}m human ack`;
+
+  const skipVal = safeInt(card.totalRuns) > 0 ? safePercent(card.preCheckSkipRate) : 'No data';
+  const skipSub = `${safeInt(card.preCheckSkippedTriggers)} of ${safeInt(card.totalRuns)} skipped at $0`;
+
+  const spend = Number.isFinite(card.modelSpendUsd) && card.modelSpendUsd > 0 ? card.modelSpendUsd : card.totalCostUsd;
+  const saasRate = Number.isFinite(card.saasBenchmarkPerRunUsd) && card.saasBenchmarkPerRunUsd > 0 ? card.saasBenchmarkPerRunUsd : 4;
+  const savingsVal = Number.isFinite(card.estimatedSavingsUsd) ? usd(card.estimatedSavingsUsd) : 'No data';
+  const costPerRun =
+    Number.isFinite(card.costPerRunUsd) && card.costPerRunUsd > 0
+      ? usd(card.costPerRunUsd)
+      : safeInt(card.totalRuns) > 0 && Number.isFinite(spend)
+        ? usd(spend / safeInt(card.totalRuns))
+        : 'No data';
+
+  const byPolicy = card.byPolicy ?? [];
+  const headline = `${safeInt(card.shadowRuns)} shadow runs proposed ${safeInt(card.proposedActions)} actions in ${days} days for ${usd(spend)}`;
 
   return (
     <>
@@ -215,25 +435,29 @@ export function ScorecardView() {
         <div className="seg" role="group" aria-label="Scorecard window">
           {[7, 30].map((w) => (
             <button key={w} type="button" aria-pressed={days === w} onClick={() => selectWindow(w)}>
-              {w}d window
+              {w} days
             </button>
           ))}
         </div>
         <div className="view-toolbar-actions">
-          {exportErr && <span className="ink2">{exportErr}</span>}
-          <button type="button" className="btn-secondary" onClick={() => void handleExportMarkdown()}>
+          {exportErr ? <span className="ink2">{exportErr}</span> : null}
+          <button type="button" className="btn" onClick={() => void handleExportMarkdown()}>
             Export Markdown
           </button>
-          <button type="button" className="btn-secondary" onClick={() => handleExportJSON(card)}>
+          <button type="button" className="btn" onClick={() => handleExportJSON(card)}>
             Export JSON
           </button>
         </div>
       </div>
 
-      <div className="metrics" aria-label="Scorecard precision and speed summary">
+      <div className="scorecard-headline">
+        <p>{headline}</p>
+      </div>
+
+      <div className="metrics" aria-label="Scorecard outcome metrics">
         <div className="metric">
           <div className="l">Verified precision</div>
-          <div className="v mono">{precisionPct}</div>
+          <div className="v mono">{precisionVal}</div>
           <div className="s">{precisionSub}</div>
         </div>
         <div className="metric">
@@ -243,53 +467,54 @@ export function ScorecardView() {
         </div>
         <div className="metric">
           <div className="l">Pre-check skip rate</div>
-          <div className="v mono">{skipPct}</div>
-          <div className="s">{card.preCheckSkippedTriggers} of {card.totalRuns} skipped at $0</div>
+          <div className="v mono">{skipVal}</div>
+          <div className="s">{skipSub}</div>
         </div>
         <div className="metric">
           <div className="l">Savings vs SaaS</div>
-          <div className="v mono">{usd(card.estimatedSavingsUsd)}</div>
-          <div className="s">vs ${saasRate.toFixed(2)}/run benchmark</div>
+          <div className="v mono">{savingsVal}</div>
+          <div className="s">vs {usd(saasRate)} per run benchmark</div>
         </div>
       </div>
 
-      <div className="metrics" aria-label="Shadow scorecard volume and spend">
-        <div className="metric">
-          <div className="l">Model spend</div>
-          <div className="v mono">{usd(spend)}</div>
-          <div className="s">{usd(card.costPerRunUsd)} per run</div>
-        </div>
+      <div className="strip-label">Volume and spend</div>
+      <div className="metrics metrics-compact" aria-label="Scorecard volume and spend">
         <div className="metric">
           <div className="l">Total runs</div>
-          <div className="v mono">{card.totalRuns}</div>
-          <div className="s">in {card.windowDays} days</div>
+          <div className="v mono">{safeInt(card.totalRuns)}</div>
+          <div className="s">Last {days} days</div>
         </div>
         <div className="metric">
           <div className="l">Shadow runs</div>
-          <div className="v mono">{card.shadowRuns}</div>
-          <div className="s">{card.byPolicy.length} automations in shadow</div>
+          <div className="v mono">{safeInt(card.shadowRuns)}</div>
+          <div className="s">{byPolicy.length} automations in shadow</div>
         </div>
         <div className="metric">
           <div className="l">Proposed actions</div>
-          <div className="v mono">{card.proposedActions}</div>
-          <div className="s">not executed, Observe trust</div>
+          <div className="v mono">{safeInt(card.proposedActions)}</div>
+          <div className="s">Observe trust, not executed</div>
+        </div>
+        <div className="metric">
+          <div className="l">Model spend</div>
+          <div className="v mono">{usd(spend)}</div>
+          <div className="s">{costPerRun} per run</div>
         </div>
       </div>
 
-      {card.byPolicy.length === 0 ? (
+      {byPolicy.length === 0 ? (
         <div className="empty">
           <strong>No shadow runs in this window</strong>
-          Set an Automation to Observe trust to see what it would have done before you raise its ceiling.
+          Set an Automation to Observe trust to see what it would have done before raising its ceiling.
         </div>
       ) : (
         <Table
-          label="Shadow scorecard by Automation"
-          rows={card.byPolicy}
+          label="Scorecard by Automation"
+          rows={byPolicy}
           rowKey={(r) => `${r.namespace}/${r.policyName}`}
           cols={[
-            { head: 'Automation', cell: (r) => <span className="mono">{r.policyName}</span> },
-            { head: 'Namespace', cell: (r) => <span className="mono ink2">{r.namespace}</span> },
-            { head: 'Shadow runs', num: true, cell: (r) => <span className="mono">{r.runs}</span> },
+            { head: 'Automation', priority: true, cell: (r) => <span className="mono">{r.policyName}</span> },
+            { head: 'Namespace', cell: (r) => <span className="ink2">{r.namespace}</span> },
+            { head: 'Shadow runs', num: true, priority: true, cell: (r) => <span className="mono">{r.runs}</span> },
             { head: 'Proposed actions', num: true, cell: (r) => <span className="mono">{r.proposedActions}</span> },
             { head: 'Cost', num: true, cell: (r) => <span className="mono">{usd(r.costUsd)}</span> },
           ]}
@@ -299,13 +524,12 @@ export function ScorecardView() {
   );
 }
 
-const CATALOG_CATEGORIES = [
-  { id: 'all', label: 'All' },
-  { id: 'playbooks', label: 'Playbooks' },
-  { id: 'connectors', label: 'Connectors' },
-  { id: 'signatures', label: 'Signatures' },
-  { id: 'validators', label: 'Validators' },
-] as const;
+const KNOWN_CATEGORY_LABELS: Record<string, string> = {
+  playbooks: 'Playbooks',
+  connectors: 'Connectors',
+  signatures: 'Signatures',
+  validators: 'Validators',
+};
 
 function catalogDetailSummary(r: CatalogEntry): string {
   switch (r.category) {
@@ -327,230 +551,838 @@ function catalogDetailSummary(r: CatalogEntry): string {
   }
 }
 
-export function CatalogView() {
-  const load = useLoad('catalog');
+export function CatalogView(p: ResourceViewProps) {
+  const load = useLoad('catalog', p.rev);
   const [category, setCategory] = useState<string>('all');
+  const [q, setQ] = useState('');
+  const data = load.state === 'ok' ? load.data : null;
+  useSyncSelectedRow(data, p.selectedRowKey, (r) => r.id, (item) => ({ kind: 'catalog', item }), p.onSyncSelected);
 
   return (
-    <Body load={load} empty={<strong>The catalog is empty</strong>}>
-      {(rows) => {
-        const counts: Record<string, number> = { all: rows.length, playbooks: 0, connectors: 0, signatures: 0, validators: 0 };
-        for (const r of rows) {
-          counts[r.category] = (counts[r.category] ?? 0) + 1;
-        }
-        const filtered = category === 'all' ? rows : rows.filter((r) => r.category === category);
-        return (
-          <>
-            <div className="view-toolbar" aria-label="Catalog category filter">
-              <div className="seg" role="group" aria-label="Catalog categories">
-                {CATALOG_CATEGORIES.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    aria-pressed={category === c.id}
-                    onClick={() => setCategory(c.id)}
-                  >
-                    {c.label} ({counts[c.id] ?? 0})
-                  </button>
-                ))}
+    <>
+      <ViewHeader
+        purpose="Signed Playbooks, Connectors, Signatures and Validators ready to install."
+        count={data?.length}
+        query={q}
+        onQueryChange={setQ}
+        placeholder="Filter catalog packs"
+      />
+      <Body load={load} empty={<strong>The catalog is empty</strong>}>
+        {(rows) => {
+          const counts = new Map<string, number>();
+          for (const r of rows) {
+            counts.set(r.category, (counts.get(r.category) ?? 0) + 1);
+          }
+          // Derive categories from rows so zero-count tabs stay hidden and unknown categories get a tab (P0-4).
+          const presentOrder = [
+            ...Object.keys(KNOWN_CATEGORY_LABELS).filter((k) => (counts.get(k) ?? 0) > 0),
+            ...[...counts.keys()].filter((k) => !(k in KNOWN_CATEGORY_LABELS)),
+          ];
+          const tabs = [
+            { id: 'all', label: 'All', count: rows.length },
+            ...presentOrder.map((id) => ({
+              id,
+              label: KNOWN_CATEGORY_LABELS[id] ?? id.charAt(0).toUpperCase() + id.slice(1),
+              count: counts.get(id) ?? 0,
+            })),
+          ];
+          const needle = q.trim().toLowerCase();
+          const filtered = rows.filter((r) => {
+            if (category !== 'all' && r.category !== category) return false;
+            if (!needle) return true;
+            return `${r.id} ${r.title} ${r.description} ${r.category}`.toLowerCase().includes(needle);
+          });
+          return (
+            <>
+              <div className="view-toolbar" aria-label="Catalog category filter">
+                <div className="seg" role="group" aria-label="Catalog categories">
+                  {tabs.map((c) => (
+                    <button key={c.id} type="button" aria-pressed={category === c.id} onClick={() => setCategory(c.id)}>
+                      <span>{c.label}</span>
+                      <span className="seg-count mono">{c.count}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
-              <span className="mono ink2">Catalog v2</span>
-            </div>
-            {filtered.length === 0 ? (
-              <div className="empty">No packs in this category.</div>
-            ) : (
-              <Table
-                label="Catalog packs"
-                rows={filtered}
-                rowKey={(r) => r.id}
-                cols={[
-                  { head: 'Pack', cell: (r) => <span className="mono">{r.id}</span> },
-                  { head: 'Category', cell: (r) => <Badge tone="dim">{r.category}</Badge> },
-                  { head: 'Title', cell: (r) => r.title },
-                  { head: 'Tier', cell: (r) => <span className="mono ink2">{r.tier}</span> },
-                  { head: 'Contract', cell: (r) => <span className="mono ink2">{catalogDetailSummary(r)}</span> },
-                  { head: 'Version', cell: (r) => <span className="mono ink2">{r.version}</span> },
-                  { head: 'Source', cell: (r) => <span className="ink2">{r.source ?? 'embedded'}</span> },
-                ]}
-              />
-            )}
+              {filtered.length === 0 ? (
+                <div className="empty">
+                  <strong>No packs match</strong>
+                  <button
+                    type="button"
+                    className="btn mt-2"
+                    onClick={() => {
+                      setCategory('all');
+                      setQ('');
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                </div>
+              ) : (
+                <Table
+                  label="Catalog packs"
+                  rows={filtered}
+                  rowKey={(r) => r.id}
+                  selectedKey={p.selectedRowKey}
+                  onSelect={(item, key) => p.onSelectRow(key, { kind: 'catalog', item })}
+                  cols={[
+                    { head: 'Pack', priority: true, cell: (r) => <span className="mono">{r.id}</span> },
+                    { head: 'Category', cell: (r) => <Badge tone="dim">{r.category}</Badge> },
+                    {
+                      head: 'Summary',
+                      priority: true,
+                      cell: (r) => (
+                        <span className="cell-trunc" data-allow-clip title={r.description || r.title}>
+                          {r.description || r.title}
+                        </span>
+                      ),
+                    },
+                    { head: 'Tier', cell: (r) => <span className="ink2">{r.tier}</span> },
+                    { head: 'Contract', cell: (r) => <span className="ink2">{catalogDetailSummary(r)}</span> },
+                    { head: 'Version', cell: (r) => <span className="mono ink2">{r.version}</span> },
+                    { head: 'Source', cell: (r) => <span className="ink2">{r.source ?? 'embedded'}</span> },
+                  ]}
+                />
+              )}
+            </>
+          );
+        }}
+      </Body>
+    </>
+  );
+}
+
+export function ConnectorsView(p: ResourceViewProps) {
+  const load = useLoad('connectors', p.rev);
+  const [q, setQ] = useState('');
+  const data = load.state === 'ok' ? load.data : null;
+  useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'connectors', item }), p.onSyncSelected);
+
+  return (
+    <>
+      <ViewHeader
+        purpose="External models, MCP servers, alert webhooks and notification sinks."
+        count={data?.length}
+        query={q}
+        onQueryChange={setQ}
+        placeholder="Filter connectors"
+      />
+      <Body
+        load={load}
+        empty={
+          <>
+            <strong>No Connectors</strong>
+            Add an LLM or MCP Connector so Playbooks can read signals and propose changes.
           </>
-        );
-      }}
-    </Body>
+        }
+      >
+        {(rows) => {
+          const needle = q.trim().toLowerCase();
+          const filtered = needle
+            ? rows.filter((r) => `${r.name} ${r.namespace} ${r.type} ${r.spec.url}`.toLowerCase().includes(needle))
+            : rows;
+          return (
+            <Table
+              label="Connectors"
+              rows={filtered}
+              rowKey={nsName}
+              selectedKey={p.selectedRowKey}
+              onSelect={(item, key) => p.onSelectRow(key, { kind: 'connectors', item })}
+              cols={[
+                { head: 'Connector', priority: true, cell: (r) => <span className="mono">{r.name}</span> },
+                { head: 'Namespace', cell: (r) => <span className="ink2">{r.namespace}</span> },
+                { head: 'Type', cell: (r) => <span className="ink2">{r.type}</span> },
+                { head: 'Endpoint', cell: (r) => <span className="ink2">{host(r.spec.url)}</span> },
+                { head: 'Default', cell: (r) => (r.default ? 'Yes' : <span className="muted">No</span>) },
+                {
+                  head: 'State',
+                  priority: true,
+                  cell: (r) => {
+                    const failCond = !r.ready ? r.status.conditions?.find((c) => c.status === 'False') : null;
+                    return (
+                      <span title={failCond?.message}>
+                        <Ready ready={r.ready} />
+                        {failCond?.message ? (
+                          <span className="cond-inline" data-allow-clip>
+                            {failCond.message}
+                          </span>
+                        ) : null}
+                      </span>
+                    );
+                  },
+                },
+                {
+                  head: 'Checked',
+                  cell: (r) => (
+                    <span className="ink2" title={absTime(r.status.lastCheckedAt)}>
+                      {ago(r.status.lastCheckedAt, p.now)}
+                    </span>
+                  ),
+                },
+              ]}
+            />
+          );
+        }}
+      </Body>
+    </>
   );
 }
 
-export function ConnectorsView() {
-  const load = useLoad('connectors');
+export function RepositoriesView(p: ResourceViewProps) {
+  const load = useLoad('repositories', p.rev);
+  const [q, setQ] = useState('');
+  const data = load.state === 'ok' ? load.data : null;
+  useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'repositories', item }), p.onSyncSelected);
+
   return (
-    <Body
-      load={load}
-      empty={
-        <>
-          <strong>No Connectors declared</strong>
-          Runs cannot reach a model or a forge until you create an <span className="mono">fconn</span>.
-        </>
-      }
-    >
-      {(rows) => (
-        <Table
-          label="Connectors"
-          rows={rows}
-          rowKey={nsName}
-          cols={[
-            { head: 'Connector', cell: (r) => <span className="mono">{`fconn/${r.name}`}</span> },
-            { head: 'Type', cell: (r) => <span className="mono ink2">{r.type}</span> },
-            { head: 'Egress host', cell: (r) => <span className="mono ink2">{r.status.resolvedHost ?? host(r.spec.url)}</span> },
-            { head: 'Default', cell: (r) => (r.default ? 'Yes' : <span className="muted">No</span>) },
-            { head: 'State', cell: (r) => <Ready ready={r.ready} /> },
-            { head: 'Checked', cell: (r) => <span className="ink2">{ago(r.status.lastCheckedAt)}</span> },
-          ]}
-        />
-      )}
-    </Body>
+    <>
+      <ViewHeader
+        purpose="GitOps and IaC repositories where Automations validate patches and open pull requests."
+        count={data?.length}
+        query={q}
+        onQueryChange={setQ}
+        placeholder="Filter repositories"
+      />
+      <Body
+        load={load}
+        empty={
+          <>
+            <strong>No Repositories</strong>
+            Register a Git repository to let Automations open pull requests.
+          </>
+        }
+      >
+        {(rows) => {
+          const needle = q.trim().toLowerCase();
+          const filtered = needle
+            ? rows.filter((r) => `${r.name} ${r.forge.provider ?? ''} ${r.forge.webUrl ?? r.spec.url ?? ''}`.toLowerCase().includes(needle))
+            : rows;
+          return (
+            <Table
+              label="Repositories"
+              rows={filtered}
+              rowKey={nsName}
+              selectedKey={p.selectedRowKey}
+              onSelect={(item, key) => p.onSelectRow(key, { kind: 'repositories', item })}
+              cols={[
+                { head: 'Repository', priority: true, cell: (r) => <span className="mono">{r.name}</span> },
+                { head: 'Forge', cell: (r) => <span className="ink2">{r.forge.provider ?? 'Unknown'}</span> },
+                {
+                  head: 'URL',
+                  cell: (r) =>
+                    r.forge.webUrl ? (
+                      <a
+                        className="link"
+                        href={r.forge.webUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {host(r.forge.webUrl)}
+                        {new URL(r.forge.webUrl).pathname}
+                      </a>
+                    ) : (
+                      <span className="ink2">{r.spec.url}</span>
+                    ),
+                },
+                { head: 'Validator', cell: (r) => <span className="ink2">{r.spec.validator?.image ?? 'Default'}</span> },
+                { head: 'Head', cell: (r) => <span className="mono ink2">{r.status.defaultBranchSha?.slice(0, 7) ?? 'None'}</span> },
+                { head: 'State', priority: true, cell: (r) => <Ready ready={r.status.ready} /> },
+                {
+                  head: 'Synced',
+                  cell: (r) => (
+                    <span className="ink2" title={absTime(r.status.lastSyncedAt)}>
+                      {ago(r.status.lastSyncedAt, p.now)}
+                    </span>
+                  ),
+                },
+              ]}
+            />
+          );
+        }}
+      </Body>
+    </>
   );
 }
 
-export function RepositoriesView() {
-  const load = useLoad('repositories');
+export function TrustPoliciesView(p: ResourceViewProps) {
+  const load = useLoad('trustpolicies', p.rev);
+  const [q, setQ] = useState('');
+  const data = load.state === 'ok' ? load.data : null;
+  useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'trustpolicies', item }), p.onSyncSelected);
+
   return (
-    <Body load={load} empty={<strong>No Repositories declared</strong>}>
-      {(rows) => (
+    <>
+      <ViewHeader
+        purpose="Cluster-enforced ceilings, change freezes and protected workload rules."
+        count={data?.length}
+        query={q}
+        onQueryChange={setQ}
+        placeholder="Filter trust policies"
+      />
+      <Body
+        load={load}
+        empty={
+          <>
+            <strong>No Trust policies</strong>
+            Without one every Automation is capped at its own trust setting.
+          </>
+        }
+      >
+        {(rows) => {
+          const needle = q.trim().toLowerCase();
+          const filtered = needle ? rows.filter((r) => `${r.name} ${r.namespace}`.toLowerCase().includes(needle)) : rows;
+          return (
+            <Table
+              label="Trust policies"
+              rows={filtered}
+              rowKey={nsName}
+              selectedKey={p.selectedRowKey}
+              onSelect={(item, key) => p.onSelectRow(key, { kind: 'trustpolicies', item })}
+              cols={[
+                { head: 'Trust policy', priority: true, cell: (r) => <span className="mono">{`ftp/${r.name}`}</span> },
+                { head: 'Namespace', cell: (r) => <span className="ink2">{r.namespace}</span> },
+                { head: 'Default ceiling', priority: true, cell: (r) => <TrustLabel level={r.spec.defaultCeiling ?? 'HITL'} /> },
+                {
+                  head: 'Action ceilings',
+                  cell: (r) => (
+                    <span className="ink2">
+                      {(r.spec.actionCeilings ?? []).map((a) => `${a.actionKind} ${a.ceiling}`).join(', ') || 'None'}
+                    </span>
+                  ),
+                },
+                { head: 'Protected', num: true, cell: (r) => <span className="mono">{r.spec.protectedWorkloads?.length ?? 0}</span> },
+                { head: 'Matched', num: true, cell: (r) => <span className="mono">{r.status.matchedAutomations ?? 0}</span> },
+                { head: 'Freeze', cell: (r) => (r.status.freezeActive ? <Badge tone="warn">Active</Badge> : <span className="muted">Off</span>) },
+              ]}
+            />
+          );
+        }}
+      </Body>
+    </>
+  );
+}
+
+export function TargetClustersView(p: ResourceViewProps) {
+  const load = useLoad('targetclusters', p.rev);
+  const [q, setQ] = useState('');
+  const data = load.state === 'ok' ? load.data : null;
+  useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'targetclusters', item }), p.onSyncSelected);
+
+  return (
+    <>
+      <ViewHeader
+        purpose="Kubernetes clusters reachable by Automations for read-only telemetry or scoped actions."
+        count={data?.length}
+        query={q}
+        onQueryChange={setQ}
+        placeholder="Filter target clusters"
+      />
+      <Body
+        load={load}
+        empty={
+          <>
+            <strong>Only the local cluster</strong>
+            Declare a TargetCluster to let Automations act on another cluster.
+          </>
+        }
+      >
+        {(rows) => {
+          const needle = q.trim().toLowerCase();
+          const filtered = needle ? rows.filter((r) => `${r.name} ${r.mode} ${r.endpoint ?? ''}`.toLowerCase().includes(needle)) : rows;
+          return (
+            <Table
+              label="Target clusters"
+              rows={filtered}
+              rowKey={nsName}
+              selectedKey={p.selectedRowKey}
+              onSelect={(item, key) => p.onSelectRow(key, { kind: 'targetclusters', item })}
+              cols={[
+                { head: 'Target cluster', priority: true, cell: (r) => <span className="mono">{r.name}</span> },
+                { head: 'Mode', cell: (r) => <span className="ink2">{r.mode}</span> },
+                { head: 'Endpoint', cell: (r) => <span className="ink2">{host(r.endpoint) || 'in-cluster'}</span> },
+                { head: 'Kubernetes', cell: (r) => <span className="mono ink2">{r.kubernetesVersion ?? 'Unknown'}</span> },
+                { head: 'Access', cell: (r) => (r.readOnly ? 'Read only' : 'Read and write') },
+                { head: 'State', priority: true, cell: (r) => <Ready ready={r.ready} /> },
+                {
+                  head: 'Checked',
+                  cell: (r) => (
+                    <span className="ink2" title={absTime(r.lastCheckedAt)}>
+                      {ago(r.lastCheckedAt, p.now)}
+                    </span>
+                  ),
+                },
+              ]}
+            />
+          );
+        }}
+      </Body>
+    </>
+  );
+}
+
+export function FleetView(p: ResourceViewProps) {
+  const load = useLoad('fleet', p.rev);
+  const [q, setQ] = useState('');
+  const data = load.state === 'ok' ? load.data : null;
+  useSyncSelectedRow(data, p.selectedRowKey, (r) => r.clusterId, (item) => ({ kind: 'fleet', item }), p.onSyncSelected);
+
+  return (
+    <>
+      <ViewHeader
+        purpose="Spoke controllers reporting heartbeats and runs to this hub."
+        count={data?.length}
+        query={q}
+        onQueryChange={setQ}
+        placeholder="Filter fleet clusters"
+      />
+      <Body
+        load={load}
+        empty={
+          <>
+            <strong>No spoke clusters</strong>
+            Fleet lists spokes when this controller runs with <span className="mono">fleet.role=hub</span>.
+          </>
+        }
+      >
+        {(rows) => {
+          const needle = q.trim().toLowerCase();
+          const filtered = needle
+            ? rows.filter((r) => `${r.clusterId} ${r.displayName ?? ''} ${r.region ?? ''}`.toLowerCase().includes(needle))
+            : rows;
+          return (
+            <Table
+              label="Fleet clusters"
+              rows={filtered}
+              rowKey={(r) => r.clusterId}
+              selectedKey={p.selectedRowKey}
+              onSelect={(item, key) => p.onSelectRow(key, { kind: 'fleet', item })}
+              cols={[
+                { head: 'Cluster', priority: true, cell: (r) => <span className="mono">{r.clusterId}</span> },
+                { head: 'Name', cell: (r) => r.displayName ?? r.clusterId },
+                { head: 'Region', cell: (r) => <span className="ink2">{r.region ?? 'None'}</span> },
+                { head: 'Version', cell: (r) => <span className="mono ink2">{r.version ?? 'Unknown'}</span> },
+                {
+                  head: 'Status',
+                  priority: true,
+                  cell: (r) => {
+                    const label = r.status ? r.status[0].toUpperCase() + r.status.slice(1) : 'Unknown';
+                    return <Ready ready={r.status === 'online'} yes={label} no={label} />;
+                  },
+                },
+                {
+                  head: 'Heartbeat',
+                  cell: (r) => (
+                    <span className="ink2" title={absTime(r.lastHeartbeatAt)}>
+                      {ago(r.lastHeartbeatAt, p.now)}
+                    </span>
+                  ),
+                },
+              ]}
+            />
+          );
+        }}
+      </Body>
+    </>
+  );
+}
+
+const MEMORY_TIERS = [
+  { id: 'all', label: 'All' },
+  { id: 'gold', label: 'Gold' },
+  { id: 'silver', label: 'Silver' },
+  { id: 'bronze', label: 'Bronze' },
+] as const;
+
+export function MemoryView(p: ResourceViewProps) {
+  const [q, setQ] = useState('');
+  const [tier, setTier] = useState<string>('all');
+  const [automation, setAutomation] = useState<string>('');
+  const [load, setLoad] = useState<Load<{ enabled: boolean; entries: MemoryEntry[] }>>(() => {
+    const cached = cache.get('memory') as Load<{ enabled: boolean; entries: MemoryEntry[] }> | undefined;
+    return cached ?? { state: 'loading' };
+  });
+
+  const fetchMemory = useCallback(() => {
+    const ac = new AbortController();
+    void api
+      .memory(
+        {
+          q: q.trim() || undefined,
+          tier: tier === 'all' ? undefined : tier,
+          automation: automation || undefined,
+        },
+        ac.signal,
+      )
+      .then((data) => {
+        if (!q && tier === 'all' && !automation) cache.set('memory', { state: 'ok', data });
+        setLoad({ state: 'ok', data });
+      })
+      .catch((e: unknown) => {
+        if (ac.signal.aborted) return;
+        setLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
+      });
+    return () => ac.abort();
+  }, [q, tier, automation, p.rev]);
+
+  useEffect(() => fetchMemory(), [fetchMemory]);
+
+  const entries = load.state === 'ok' ? load.data.entries : null;
+  useSyncSelectedRow(entries, p.selectedRowKey, (r) => r.id, (item) => ({ kind: 'memory', item }), p.onSyncSelected);
+
+  const automations = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of entries ?? []) {
+      if (e.automationName) set.add(e.automationName);
+    }
+    return [...set].sort();
+  }, [entries]);
+
+  return (
+    <>
+      <ViewHeader
+        purpose="Tenant-partitioned operational memory with gold, silver and quarantined bronze tiers."
+        count={entries?.length}
+        query={q}
+        onQueryChange={setQ}
+        placeholder="Search memory"
+      />
+      <div className="view-toolbar" aria-label="Memory filters">
+        <div className="seg" role="group" aria-label="Memory tier">
+          {MEMORY_TIERS.map((t) => (
+            <button key={t.id} type="button" aria-pressed={tier === t.id} onClick={() => setTier(t.id)}>
+              {t.label}
+            </button>
+          ))}
+        </div>
+        {automations.length > 0 ? (
+          <select
+            className="select-input"
+            aria-label="Filter memory by automation"
+            value={automation}
+            onChange={(e) => setAutomation(e.target.value)}
+          >
+            <option value="">All automations</option>
+            {automations.map((a) => (
+              <option key={a} value={a}>
+                {a}
+              </option>
+            ))}
+          </select>
+        ) : null}
+      </div>
+
+      {load.state === 'loading' ? (
+        <SkeletonRows />
+      ) : load.state === 'error' ? (
+        <div className="error-panel" role="alert">
+          <strong>Cannot reach faber-controller</strong>
+          <p>{load.error}</p>
+          <button type="button" className="btn" onClick={() => fetchMemory()}>
+            Retry
+          </button>
+        </div>
+      ) : !load.data.enabled ? (
+        <div className="empty">
+          <strong>Memory is disabled on this controller</strong>
+          Enable operational memory in the controller flags to store verified facts and rejections.
+        </div>
+      ) : load.data.entries.length === 0 ? (
+        <div className="empty">
+          <strong>No memory entries</strong>
+          {q || tier !== 'all' || automation ? (
+            <button
+              type="button"
+              className="btn mt-2"
+              onClick={() => {
+                setQ('');
+                setTier('all');
+                setAutomation('');
+              }}
+            >
+              Clear filters
+            </button>
+          ) : (
+            'Verified runs and HITL rejections populate operational memory.'
+          )}
+        </div>
+      ) : (
         <Table
-          label="Repositories"
-          rows={rows}
-          rowKey={nsName}
+          label="Operational memory"
+          rows={load.data.entries}
+          rowKey={(r) => r.id}
+          selectedKey={p.selectedRowKey}
+          onSelect={(item, key) => p.onSelectRow(key, { kind: 'memory', item })}
           cols={[
-            { head: 'Repository', cell: (r) => <span className="mono">{r.name}</span> },
-            { head: 'Forge', cell: (r) => <span className="ink2">{r.forge.provider ?? 'unknown'}</span> },
             {
-              head: 'URL',
-              cell: (r) =>
-                r.forge.webUrl ? (
-                  <a className="link mono" href={r.forge.webUrl} target="_blank" rel="noreferrer">
-                    {host(r.forge.webUrl)}
-                    {new URL(r.forge.webUrl).pathname}
-                  </a>
-                ) : (
-                  <span className="mono ink2">{r.spec.url}</span>
-                ),
-            },
-            { head: 'Validator', cell: (r) => <span className="mono ink2">{r.spec.validator?.image ?? 'default'}</span> },
-            { head: 'Head', cell: (r) => <span className="mono ink2">{r.status.defaultBranchSha?.slice(0, 7) ?? 'none'}</span> },
-            { head: 'State', cell: (r) => <Ready ready={r.status.ready} /> },
-            { head: 'Synced', cell: (r) => <span className="ink2">{ago(r.status.lastSyncedAt)}</span> },
-          ]}
-        />
-      )}
-    </Body>
-  );
-}
-
-export function TrustPoliciesView() {
-  const load = useLoad('trustpolicies');
-  return (
-    <Body
-      load={load}
-      empty={
-        <>
-          <strong>No TrustPolicies</strong>
-          Without one every Automation is capped at its own trust setting.
-        </>
-      }
-    >
-      {(rows) => (
-        <Table
-          label="TrustPolicies"
-          rows={rows}
-          rowKey={nsName}
-          cols={[
-            { head: 'TrustPolicy', cell: (r) => <span className="mono">{`ftp/${r.name}`}</span> },
-            { head: 'Namespace', cell: (r) => <span className="mono ink2">{r.namespace}</span> },
-            { head: 'Default ceiling', cell: (r) => <span className="mono">{r.spec.defaultCeiling ?? 'HITL'}</span> },
-            {
-              head: 'Action ceilings',
+              head: 'Tier',
+              priority: true,
               cell: (r) => (
-                <span className="mono ink2">
-                  {(r.spec.actionCeilings ?? []).map((a) => `${a.actionKind} ${a.ceiling}`).join(', ') || 'none'}
+                <Badge tone={r.tier === 'gold' ? 'ok' : r.tier === 'silver' ? 'blue' : 'warn'}>
+                  {r.tier.charAt(0).toUpperCase() + r.tier.slice(1)}
+                </Badge>
+              ),
+            },
+            {
+              head: 'Summary',
+              priority: true,
+              cell: (r) => (
+                <span className="cell-trunc" data-allow-clip title={r.summary}>
+                  {r.summary}
                 </span>
               ),
             },
-            { head: 'Protected', num: true, cell: (r) => <span className="mono">{r.spec.protectedWorkloads?.length ?? 0}</span> },
-            { head: 'Matched', num: true, cell: (r) => <span className="mono">{r.status.matchedAutomations ?? 0}</span> },
-            { head: 'Freeze', cell: (r) => (r.status.freezeActive ? <Badge tone="warn">Active</Badge> : <span className="muted">Off</span>) },
-          ]}
-        />
-      )}
-    </Body>
-  );
-}
-
-export function TargetClustersView() {
-  const load = useLoad('targetclusters');
-  return (
-    <Body
-      load={load}
-      empty={
-        <>
-          <strong>Only the local cluster</strong>
-          Declare a TargetCluster to let Automations act on another cluster.
-        </>
-      }
-    >
-      {(rows) => (
-        <Table
-          label="TargetClusters"
-          rows={rows}
-          rowKey={nsName}
-          cols={[
-            { head: 'TargetCluster', cell: (r) => <span className="mono">{r.name}</span> },
-            { head: 'Mode', cell: (r) => <span className="ink2">{r.mode}</span> },
-            { head: 'Endpoint', cell: (r) => <span className="mono ink2">{host(r.endpoint) || 'in-cluster'}</span> },
-            { head: 'Kubernetes', cell: (r) => <span className="mono ink2">{r.kubernetesVersion ?? 'unknown'}</span> },
-            { head: 'Access', cell: (r) => (r.readOnly ? 'Read only' : 'Read and write') },
-            { head: 'State', cell: (r) => <Ready ready={r.ready} /> },
-            { head: 'Checked', cell: (r) => <span className="ink2">{ago(r.lastCheckedAt)}</span> },
-          ]}
-        />
-      )}
-    </Body>
-  );
-}
-
-export function FleetView() {
-  const load = useLoad('fleet');
-  return (
-    <Body
-      load={load}
-      empty={
-        <>
-          <strong>No spoke clusters</strong>
-          Fleet lists spokes when this controller runs with <span className="mono">fleet.role=hub</span>.
-        </>
-      }
-    >
-      {(rows) => (
-        <Table
-          label="Fleet clusters"
-          rows={rows}
-          rowKey={(r) => r.clusterId}
-          cols={[
-            { head: 'Cluster', cell: (r) => <span className="mono">{r.clusterId}</span> },
-            { head: 'Name', cell: (r) => r.displayName ?? r.clusterId },
-            { head: 'Region', cell: (r) => <span className="mono ink2">{r.region ?? 'none'}</span> },
-            { head: 'Version', cell: (r) => <span className="mono ink2">{r.version ?? 'unknown'}</span> },
+            { head: 'Automation', cell: (r) => <span className="ink2">{r.automationName || 'Global'}</span> },
+            { head: 'Reinforcements', num: true, cell: (r) => <span className="mono">{r.reinforcementCount}</span> },
             {
-              head: 'Status',
-              cell: (r) => {
-                const label = r.status ? r.status[0].toUpperCase() + r.status.slice(1) : 'Unknown';
-                return <Ready ready={r.status === 'online'} yes={label} no={label} />;
-              },
+              head: 'Verified run',
+              cell: (r) =>
+                r.verifiedRunId ? (
+                  <button
+                    type="button"
+                    className="link mono"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      p.onOpenRun(r.verifiedRunId!);
+                    }}
+                  >
+                    {r.verifiedRunId}
+                  </button>
+                ) : (
+                  <span className="muted">None</span>
+                ),
             },
-            { head: 'Heartbeat', cell: (r) => <span className="ink2">{ago(r.lastHeartbeatAt)}</span> },
+            {
+              head: 'Updated',
+              cell: (r) => (
+                <span className="ink2" title={absTime(r.updatedAt)}>
+                  {ago(r.updatedAt, p.now)}
+                </span>
+              ),
+            },
           ]}
         />
       )}
-    </Body>
+    </>
+  );
+}
+
+const AUDIT_WINDOWS = [
+  { id: '24h', label: '24 hours' },
+  { id: '7d', label: '7 days' },
+  { id: '30d', label: '30 days' },
+  { id: 'all', label: 'All' },
+] as const;
+
+const auditKey = (r: AuditEvent) => `${r.timestamp}-${r.eventType}-${r.runId ?? ''}`;
+
+export function AuditView(p: ResourceViewProps) {
+  const [since, setSince] = useState<string>('7d');
+  const [eventType, setEventType] = useState<string>('');
+  const [q, setQ] = useState('');
+  const [dlErr, setDlErr] = useState('');
+  const [load, setLoad] = useState<Load<AuditEvent[]>>(() => {
+    const cached = cache.get('audit') as Load<AuditEvent[]> | undefined;
+    return cached ?? { state: 'loading' };
+  });
+
+  const fetchAudit = useCallback(() => {
+    const ac = new AbortController();
+    void api
+      .audit(
+        {
+          since: since === 'all' ? undefined : since,
+          eventType: eventType || undefined,
+          limit: 200,
+        },
+        ac.signal,
+      )
+      .then((res) => {
+        const list = res.items ?? [];
+        if (since === '7d' && !eventType) cache.set('audit', { state: 'ok', data: list });
+        setLoad({ state: 'ok', data: list });
+      })
+      .catch((e: unknown) => {
+        if (ac.signal.aborted) return;
+        setLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
+      });
+    return () => ac.abort();
+  }, [since, eventType, p.rev]);
+
+  useEffect(() => fetchAudit(), [fetchAudit]);
+
+  const data = load.state === 'ok' ? load.data : null;
+  useSyncSelectedRow(data, p.selectedRowKey, auditKey, (item) => ({ kind: 'audit', item }), p.onSyncSelected);
+
+  const eventTypes = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of data ?? []) set.add(e.eventType);
+    return [...set].sort();
+  }, [data]);
+
+  async function handleDownloadJSONL() {
+    setDlErr('');
+    try {
+      const txt = await api.auditJSONL({
+        since: since === 'all' ? undefined : since,
+        eventType: eventType || undefined,
+        limit: 1000,
+      });
+      downloadBlob(`faber-audit-${since}.jsonl`, txt, 'application/x-ndjson;charset=utf-8');
+    } catch (e: unknown) {
+      setDlErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  return (
+    <>
+      <ViewHeader
+        purpose="Immutable governance log of triggers, diff gates, approvals, verification and pause actions."
+        count={data?.length}
+        query={q}
+        onQueryChange={setQ}
+        placeholder="Filter audit log"
+        right={
+          <button type="button" className="btn" onClick={() => void handleDownloadJSONL()}>
+            Download JSONL
+          </button>
+        }
+      />
+      <div className="view-toolbar" aria-label="Audit controls">
+        <div className="seg" role="group" aria-label="Audit time window">
+          {AUDIT_WINDOWS.map((w) => (
+            <button key={w.id} type="button" aria-pressed={since === w.id} onClick={() => setSince(w.id)}>
+              {w.label}
+            </button>
+          ))}
+        </div>
+        <div className="view-toolbar-actions">
+          {dlErr ? <span className="ink2">{dlErr}</span> : null}
+          <select
+            className="select-input"
+            aria-label="Filter by event type"
+            value={eventType}
+            onChange={(e) => setEventType(e.target.value)}
+          >
+            <option value="">All events</option>
+            {eventTypes.map((et) => (
+              <option key={et} value={et}>
+                {et}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {load.state === 'loading' ? (
+        <SkeletonRows />
+      ) : load.state === 'error' ? (
+        <div className="error-panel" role="alert">
+          <strong>Cannot reach faber-controller</strong>
+          <p>{load.error}</p>
+          <button type="button" className="btn" onClick={() => fetchAudit()}>
+            Retry
+          </button>
+        </div>
+      ) : (
+        (() => {
+          const needle = q.trim().toLowerCase();
+          const filtered = needle
+            ? load.data.filter((e) =>
+                `${e.eventType} ${e.actor ?? ''} ${e.outcome ?? ''} ${e.runId ?? ''} ${e.reason ?? ''}`
+                  .toLowerCase()
+                  .includes(needle),
+              )
+            : load.data;
+          if (filtered.length === 0) {
+            return (
+              <div className="empty">
+                <strong>No audit events match</strong>
+                <button
+                  type="button"
+                  className="btn mt-2"
+                  onClick={() => {
+                    setSince('all');
+                    setEventType('');
+                    setQ('');
+                  }}
+                >
+                  Clear filters
+                </button>
+              </div>
+            );
+          }
+          return (
+            <Table
+              label="Audit log"
+              rows={filtered}
+              rowKey={auditKey}
+              selectedKey={p.selectedRowKey}
+              onSelect={(item, key) => p.onSelectRow(key, { kind: 'audit', item })}
+              cols={[
+                {
+                  head: 'Time',
+                  cell: (r) => (
+                    <span className="ink2 nw" title={absTime(r.timestamp)}>
+                      {ago(r.timestamp, p.now)}
+                    </span>
+                  ),
+                },
+                { head: 'Event', priority: true, cell: (r) => <span className="mono">{r.eventType}</span> },
+                { head: 'Actor', cell: (r) => <span className="ink2">{r.actor || 'System'}</span> },
+                {
+                  head: 'Outcome',
+                  priority: true,
+                  cell: (r) =>
+                    r.outcome ? (
+                      <Badge
+                        tone={
+                          ['passed', 'verified', 'merged', 'approved', 'gold', 'resumed', 'started'].includes(r.outcome)
+                            ? 'ok'
+                            : ['failed', 'denied'].includes(r.outcome)
+                              ? 'fail'
+                              : ['pending', 'paused'].includes(r.outcome)
+                                ? 'warn'
+                                : 'dim'
+                        }
+                      >
+                        {r.outcome}
+                      </Badge>
+                    ) : (
+                      <span className="muted">None</span>
+                    ),
+                },
+                {
+                  head: 'Run',
+                  cell: (r) =>
+                    r.runId ? (
+                      <button
+                        type="button"
+                        className="link mono"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          p.onOpenRun(r.runId!);
+                        }}
+                      >
+                        {r.runId}
+                      </button>
+                    ) : (
+                      <span className="muted">None</span>
+                    ),
+                },
+                {
+                  head: 'Reason',
+                  cell: (r) => (
+                    <span className="cell-trunc" data-allow-clip title={r.reason || ''}>
+                      {r.reason || <span className="muted">None</span>}
+                    </span>
+                  ),
+                },
+              ]}
+            />
+          );
+        })()
+      )}
+    </>
   );
 }

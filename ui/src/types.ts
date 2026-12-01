@@ -50,7 +50,7 @@ export interface Run {
   dryRun: boolean;
   modelPrimary?: string;
   steps: number;
-  costUsd: number;
+  costUsd?: number;
   prUrl?: string;
   prNumber?: number;
   prState?: string;
@@ -156,7 +156,7 @@ export interface Automation {
     trust?: TrustLevel;
     targetClusters?: { name: string }[];
   };
-  status: { ready?: boolean; trustDecision?: string; lastRunName?: string };
+  status: { ready?: boolean; trustDecision?: string; lastRunName?: string; conditions?: Condition[] };
 }
 
 export interface Connector {
@@ -174,7 +174,7 @@ export interface Repository {
   namespace: string;
   forge: { provider?: string; webUrl?: string };
   spec: { url?: string; kind?: string; validator?: { image?: string } };
-  status: { ready?: boolean; defaultBranchSha?: string; lastSyncedAt?: string };
+  status: { ready?: boolean; defaultBranchSha?: string; lastSyncedAt?: string; conditions?: Condition[] };
 }
 
 export interface TrustPolicy {
@@ -225,6 +225,28 @@ export interface CatalogEntry {
   source?: string;
 }
 
+export interface CatalogPackDetail extends CatalogEntry {
+  tags?: string[];
+  maintainers?: string[];
+  minFaberVersion?: string;
+  parameters?: { name: string; description?: string; default?: string; required?: boolean }[];
+  requiredSecrets?: string[];
+  templateYaml?: string;
+  readmeMd?: string;
+  sourceRef?: string;
+  digest?: string;
+}
+
+export interface CatalogRenderResponse {
+  packId: string;
+  name: string;
+  category: string;
+  version: string;
+  yaml: string;
+  pinnedRef?: string;
+  requiredSecrets?: string[];
+}
+
 export interface Scorecard {
   windowDays: number;
   totalRuns: number;
@@ -254,6 +276,43 @@ export interface FleetCluster {
   version?: string;
   status: string;
   lastHeartbeatAt: string;
+}
+
+export type MemoryTier = 'gold' | 'silver' | 'bronze';
+
+export interface MemoryEntry {
+  id: string;
+  tenantNamespace: string;
+  automationName?: string;
+  tier: MemoryTier;
+  source: string;
+  summary: string;
+  content: string;
+  reinforcementCount: number;
+  verifiedRunId?: string;
+  parentId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryListResponse {
+  enabled: boolean;
+  entries: MemoryEntry[];
+}
+
+export interface AuditEvent {
+  timestamp: string;
+  eventType: string;
+  namespace?: string;
+  policy?: string;
+  runId?: string;
+  actor?: string;
+  outcome?: string;
+  reason?: string;
+  commitSha?: string;
+  prUrl?: string;
+  costUsd?: number;
+  details?: Record<string, unknown>;
 }
 
 export interface List<T> {

@@ -1,0 +1,17 @@
+diff --git a/apps/edge/ingress-tls/certificate.yaml b/apps/edge/ingress-tls/certificate.yaml
+index 81c4a12..d2f9e04 100644
+--- a/apps/edge/ingress-tls/certificate.yaml
++++ b/apps/edge/ingress-tls/certificate.yaml
+@@ -8,11 +8,12 @@ spec:
+   secretName: edge-ingress-tls
+   duration: 2160h
+-  renewBefore: 240h
++  renewBefore: 720h
+   issuerRef:
+-    name: letsencrypt-staging
++    name: letsencrypt-production
+     kind: ClusterIssuer
+   dnsNames:
+     - api.faberops.dev
+     - status.faberops.dev
++    - proba.faberops.dev

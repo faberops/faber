@@ -1,0 +1,350 @@
+import { Dialog } from '@base-ui/react/dialog';
+import { useEffect, useState, type ReactNode } from 'react';
+import { parseUnifiedDiff } from '../format';
+import type { Pause } from '../types';
+import type { ViewKey } from '../urlState';
+import { Copy } from './Badge';
+import { BrandMark, CloseIcon, MoonIcon, NavIcon, SunIcon } from './Icons';
+
+export function PauseDialog(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  pause: Pause | null;
+  readOnly: boolean;
+  busy: boolean;
+  onConfirm: (paused: boolean, reason: string) => void;
+}) {
+  const isPaused = Boolean(props.pause?.paused);
+  const [reason, setReason] = useState('');
+
+  useEffect(() => {
+    if (props.open) setReason('');
+  }, [props.open]);
+
+  const targetPaused = !isPaused;
+  const canSubmit = !props.busy && (!targetPaused || reason.trim().length > 0);
+
+  return (
+    <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="dlg-backdrop" />
+        <Dialog.Popup className="dlg" aria-label={targetPaused ? 'Pause all automation' : 'Resume automation'}>
+          <div className="dlg-head">
+            <Dialog.Title className="dlg-title">
+              {props.readOnly
+                ? isPaused
+                  ? 'Autonomy is paused'
+                  : 'Autonomy is running'
+                : targetPaused
+                  ? 'Pause all automation'
+                  : 'Resume automation'}
+            </Dialog.Title>
+            <Dialog.Close className="icon-btn" aria-label="Close dialog">
+              <CloseIcon />
+            </Dialog.Close>
+          </div>
+          <div className="dlg-body">
+            {props.readOnly ? (
+              <>
+                <p className="dlg-desc">
+                  This console runs in read-only mode. Change the kill switch from the CLI instead.
+                </p>
+                <div className="cmd-row">
+                  <code className="mono">
+                    {isPaused ? 'faberctl resume' : 'faberctl pause --reason "incident response"'}
+                  </code>
+                  <Copy
+                    text={isPaused ? 'faberctl resume' : 'faberctl pause --reason "incident response"'}
+                    label="CLI command"
+                  />
+                </div>
+              </>
+            ) : targetPaused ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (canSubmit) props.onConfirm(true, reason.trim());
+                }}
+              >
+                <p className="dlg-desc">
+                  Pausing halts new automated actions across the controller until an operator resumes autonomy.
+                </p>
+                <label className="field-label" htmlFor="pause-reason">
+                  Reason (required)
+                </label>
+                <input
+                  id="pause-reason"
+                  autoFocus
+                  className="text-input"
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  placeholder="Maintenance window or active incident"
+                  required
+                />
+                <div className="dlg-actions">
+                  <Dialog.Close className="btn">Cancel</Dialog.Close>
+                  <button type="submit" className="btn-danger-solid" disabled={!canSubmit}>
+                    {props.busy ? 'Pausing' : 'Pause automation'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!props.busy) props.onConfirm(false, reason.trim() || 'Resumed from Proba');
+                }}
+              >
+                <p className="dlg-desc">
+                  {props.pause?.reason
+                    ? `Currently paused: ${props.pause.reason}. Resuming re-enables triggers and approved actions.`
+                    : 'Resuming re-enables triggers and approved actions.'}
+                </p>
+                <label className="field-label" htmlFor="resume-reason">
+                  Note (optional)
+                </label>
+                <input
+                  id="resume-reason"
+                  autoFocus
+                  className="text-input"
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  placeholder="Incident resolved"
+                />
+                <div className="dlg-actions">
+                  <Dialog.Close className="btn">Cancel</Dialog.Close>
+                  <button type="submit" className="btn-primary btn-sm-h" disabled={props.busy}>
+                    {props.busy ? 'Resuming' : 'Resume automation'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+export function DiffDialog(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  runName: string;
+  diff: string | null;
+  artifactId?: string | null;
+}) {
+  const parsed = props.diff ? parseUnifiedDiff(props.diff) : null;
+  return (
+    <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="dlg-backdrop" />
+        <Dialog.Popup className="dlg dlg-diff" aria-label={`Expanded diff for ${props.runName}`}>
+          <div className="dlg-head">
+            <div className="dlg-head-l">
+              <Dialog.Title className="dlg-title mono">{props.runName} diff</Dialog.Title>
+              {parsed ? (
+                <span className="mono muted text-[12px]">
+                  {parsed.files.length} {parsed.files.length === 1 ? 'file' : 'files'}, +{parsed.totalAdds} -{parsed.totalDels}
+                </span>
+              ) : null}
+            </div>
+            <div className="dlg-head-r">
+              {props.diff ? <Copy text={props.diff} label="diff" /> : null}
+              <Dialog.Close className="icon-btn" aria-label="Close expanded diff">
+                <CloseIcon />
+              </Dialog.Close>
+            </div>
+          </div>
+          <div className="dlg-diff-body mono">
+            {parsed ? (
+              <>
+                {parsed.files.map((f) => (
+                  <div key={f.path} className="diff-file">
+                    <div className="diff-file-head">
+                      <span className="file">{f.path}</span>
+                      <span className="nw">
+                        +{f.adds} -{f.dels}
+                      </span>
+                    </div>
+                    {f.lines.map((l, idx) => (
+                      <div key={idx} className={`dl dl-num ${l.kind !== 'ctx' ? l.kind : ''}`}>
+                        <span className="ln">{l.oldNum ?? ''}</span>
+                        <span className="ln">{l.newNum ?? ''}</span>
+                        <span className="sg">{l.sign}</span>
+                        <span className="tx">{l.body}</span>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+                {parsed.truncated ? (
+                  <div className="diff-trunc">
+                    Showing 600 of {parsed.totalLines} lines.{' '}
+                    {props.artifactId ? (
+                      <a
+                        className="link"
+                        href={`/api/v1/artifacts/${encodeURIComponent(props.artifactId)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Open full artifact
+                      </a>
+                    ) : null}
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <div className="empty">No diff available.</div>
+            )}
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+const SHORTCUTS: [string, string][] = [
+  ['Cmd/Ctrl K', 'Open command palette'],
+  ['/', 'Focus search filter on Runs'],
+  ['j / k', 'Select next or previous run'],
+  ['1 / 2 / 3', 'Switch inspector tab (Change, Evidence, Trace)'],
+  ['x', 'Expand proposed diff'],
+  ['A', 'Arm approve, press A or Enter again to confirm'],
+  ['R', 'Open inline reject reason field'],
+  ['Esc', 'Disarm approval, close sheet or dialog'],
+  ['?', 'Show keyboard shortcuts'],
+];
+
+export function ShortcutDialog(props: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  return (
+    <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="dlg-backdrop" />
+        <Dialog.Popup className="dlg dlg-sm" aria-label="Keyboard shortcuts">
+          <div className="dlg-head">
+            <Dialog.Title className="dlg-title">Keyboard shortcuts</Dialog.Title>
+            <Dialog.Close className="icon-btn" aria-label="Close shortcuts">
+              <CloseIcon />
+            </Dialog.Close>
+          </div>
+          <div className="dlg-body">
+            <dl className="shortcut-list">
+              {SHORTCUTS.map(([k, desc]) => (
+                <div key={k} className="shortcut-row">
+                  <dt>
+                    <span className="kbd">{k}</span>
+                  </dt>
+                  <dd>{desc}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+export interface NavGroup {
+  label: string;
+  items: { key: ViewKey; label: string }[];
+}
+
+export function MobileNavDrawer(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  groups: NavGroup[];
+  view: ViewKey;
+  waitingCount: number;
+  onSelectView: (v: ViewKey) => void;
+  autonomyPaused: boolean;
+  autonomySub: string;
+  onOpenPause: () => void;
+  subject: string;
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+  version: string;
+  footerExtra?: ReactNode;
+}) {
+  return (
+    <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="dlg-backdrop" />
+        <Dialog.Popup className="drawer" aria-label="Navigation menu">
+          <div className="drawer-head">
+            <span className="brand-name">
+              <BrandMark />
+              Proba
+            </span>
+            <Dialog.Close className="icon-btn" aria-label="Close navigation menu">
+              <CloseIcon />
+            </Dialog.Close>
+          </div>
+          <nav className="drawer-nav" aria-label="Views">
+            {props.groups.map((g) => (
+              <div key={g.label} className="nav-group">
+                <div className="nav-label">{g.label}</div>
+                <div className="nav">
+                  {g.items.map((item) => (
+                    <a
+                      key={item.key}
+                      href={`#/${item.key}`}
+                      aria-current={item.key === props.view ? 'page' : undefined}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        props.onOpenChange(false);
+                        props.onSelectView(item.key);
+                      }}
+                    >
+                      <span className="nav-item-l">
+                        <NavIcon view={item.key} />
+                        <span>{item.label}</span>
+                      </span>
+                      {item.key === 'runs' && props.waitingCount > 0 ? (
+                        <span className="nav-count mono" aria-label={`${props.waitingCount} awaiting approval`}>
+                          {props.waitingCount}
+                        </span>
+                      ) : null}
+                    </a>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </nav>
+          <div className="drawer-foot">
+            <button
+              type="button"
+              className={`autonomy-btn${props.autonomyPaused ? ' paused' : ''}`}
+              onClick={() => {
+                props.onOpenChange(false);
+                props.onOpenPause();
+              }}
+            >
+              <span className="r1">
+                <span className={`dot ${props.autonomyPaused ? 'warn' : 'ok'}`} aria-hidden="true" />
+                {props.autonomyPaused ? 'Autonomy paused' : 'Autonomy running'}
+              </span>
+              <span className="r2">{props.autonomySub}</span>
+            </button>
+            <div className="rail-meta">
+              <span className="rail-subject" data-allow-clip title={props.subject}>
+                {props.subject}
+              </span>
+              <div className="rail-meta-r">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={`Switch to ${props.theme === 'dark' ? 'light' : 'dark'} theme`}
+                  onClick={props.onToggleTheme}
+                >
+                  {props.theme === 'dark' ? <SunIcon /> : <MoonIcon />}
+                </button>
+                <span className="mono muted text-[11.5px]">{props.version}</span>
+              </div>
+            </div>
+            {props.footerExtra}
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}

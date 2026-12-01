@@ -1,60 +1,136 @@
 {
   "items": [
     {
-      "id": "recipes/oomkill-rightsizer",
+      "id": "playbooks/oomkill-rightsizer",
       "name": "oomkill-rightsizer",
-      "category": "recipes",
+      "category": "playbooks",
       "version": "2.0.0",
       "title": "Raise memory limits after repeated OOM kills",
-      "description": "",
-      "tier": "gitops-pr",
+      "description": "Reads container working set memory from Prometheus and opens a bounded HelmRelease patch when OOM kills repeat.",
+      "tier": "verified",
       "defaultTrustMode": "HITL",
+      "safety": {
+        "ceiling": "Auto",
+        "defaultTrust": "HITL",
+        "rollbackStrategy": "git-revert"
+      },
+      "evalKinds": ["happy", "no-op", "protected-workload", "diff-gate", "rollback"],
       "source": "embedded"
     },
     {
-      "id": "recipes/cert-secret-expiry",
+      "id": "playbooks/cert-secret-expiry",
       "name": "cert-secret-expiry",
-      "category": "recipes",
+      "category": "playbooks",
       "version": "2.0.0",
-      "title": "Renew certificates and secrets before they expire",
-      "description": "",
-      "tier": "gitops-pr",
+      "title": "Renew certificates and secrets before expiry",
+      "description": "Detects expiring TLS secrets and updates cert-manager issuer annotations or certificate spec via GitOps.",
+      "tier": "verified",
       "defaultTrustMode": "HITL",
+      "safety": {
+        "ceiling": "AITL",
+        "defaultTrust": "HITL",
+        "rollbackStrategy": "git-revert"
+      },
+      "evalKinds": ["happy", "no-op", "missing-issuer", "diff-gate", "rollback"],
       "source": "embedded"
     },
     {
-      "id": "recipes/crashloop-triage",
+      "id": "playbooks/crashloop-triage",
       "name": "crashloop-triage",
-      "category": "recipes",
+      "category": "playbooks",
       "version": "2.0.0",
       "title": "Explain a CrashLoopBackOff with logs and events",
-      "description": "",
-      "tier": "readonly",
+      "description": "Correlates pod events, previous container logs and recent rollouts into a read-only root cause brief.",
+      "tier": "verified",
       "defaultTrustMode": "Observe",
+      "safety": {
+        "ceiling": "Observe",
+        "defaultTrust": "Observe",
+        "rollbackStrategy": "none"
+      },
+      "evalKinds": ["happy", "no-op", "log-redaction", "missing-pod", "timeout"],
       "source": "embedded"
     },
     {
-      "id": "recipes/image-tag-drift",
+      "id": "playbooks/image-tag-drift",
       "name": "image-tag-drift",
-      "category": "recipes",
+      "category": "playbooks",
       "version": "2.0.0",
-      "title": "Pin drifting image tags to digests",
-      "description": "",
-      "tier": "gitops-pr",
+      "title": "Pin drifting image tags to immutable digests",
+      "description": "Resolves mutable container image tags to OCI digests and opens a validated pull request.",
+      "tier": "verified",
       "defaultTrustMode": "AITL",
+      "safety": {
+        "ceiling": "Auto",
+        "defaultTrust": "AITL",
+        "rollbackStrategy": "git-revert"
+      },
+      "evalKinds": ["happy", "no-op", "private-registry", "diff-gate", "rollback"],
       "source": "embedded"
     },
     {
-      "id": "inputs/alertmanager",
-      "name": "alertmanager",
-      "category": "inputs",
+      "id": "connectors/prometheus-mcp",
+      "name": "prometheus-mcp",
+      "category": "connectors",
       "version": "2.0.0",
-      "title": "Alertmanager webhook trigger",
-      "description": "",
-      "tier": "readonly",
+      "title": "Prometheus MCP read-only metrics connector",
+      "description": "Exposes PromQL instant and range queries to Playbooks over in-cluster HTTP MCP.",
+      "tier": "verified",
+      "connectorType": "prometheus",
+      "priority": "core",
+      "capabilities": ["metrics.query", "metrics.query_range", "alerts.list"],
+      "source": "embedded"
+    },
+    {
+      "id": "connectors/alertmanager-webhook",
+      "name": "alertmanager-webhook",
+      "category": "connectors",
+      "version": "2.0.0",
+      "title": "Alertmanager webhook trigger connector",
+      "description": "Receives Alertmanager firing payloads and maps alert labels to Automation triggers.",
+      "tier": "verified",
+      "connectorType": "webhook",
+      "priority": "core",
+      "capabilities": ["triggers.webhook"],
+      "source": "embedded"
+    },
+    {
+      "id": "signatures/kube-oomkilled",
+      "name": "kube-oomkilled",
+      "category": "signatures",
+      "version": "2.0.0",
+      "title": "Repeated container OOMKill signature",
+      "description": "Zero-cost pre-check verifying exit code 137 repeats at least twice in 60 minutes before calling a model.",
+      "tier": "verified",
+      "signatureSources": ["alertmanager", "kubernetes-events"],
+      "source": "embedded"
+    },
+    {
+      "id": "validators/k8s-kubeconform",
+      "name": "k8s-kubeconform",
+      "category": "validators",
+      "version": "2.0.0",
+      "title": "Offline Kubernetes and CRD schema validator",
+      "description": "Runs kubeconform and helm template inside a zero-egress gVisor sandbox with bundled CRD schemas.",
+      "tier": "verified",
+      "validatorVariant": "k8s",
+      "validatorImage": "ghcr.io/faberops/faber-sandbox:v2.0.1",
       "source": "embedded"
     }
   ],
-  "count": 5,
-  "sources": []
+  "count": 8,
+  "categories": {
+    "playbooks": 4,
+    "connectors": 2,
+    "signatures": 1,
+    "validators": 1
+  },
+  "sources": [
+    {
+      "name": "embedded",
+      "kind": "embedded",
+      "packs": 8,
+      "ready": true
+    }
+  ]
 }

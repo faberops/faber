@@ -1,16 +1,34 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, APIError, loadDiff } from './api';
-import { ago, isWaiting, phase, shortHex, target, usd } from './format';
-import type { Health, Overview, Pause, Run, RunDetail, WhoAmI } from './types';
+import { Tooltip } from '@base-ui/react/tooltip';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyEvent } from 'react';
+import { api, APIError, latestDiffArtifact, loadDiff } from './api';
+import { Copy, PhaseBadge, TrustLabel } from './components/Badge';
+import { DetailSheet, type SelectedResource } from './components/DetailSheet';
+import { DiffDialog, MobileNavDrawer, PauseDialog, ShortcutDialog, type NavGroup } from './components/Dialogs';
+import { BrandMark, MenuIcon, MoonIcon, NavIcon, SearchIcon, SunIcon } from './components/Icons';
 import { Inspector } from './components/Inspector';
 import { Palette, type Command } from './components/Palette';
 import { Tabs } from './components/Tabs';
-import { PhaseBadge } from './components/Badge';
+import { ToastRegion, type ToastItem } from './components/Toast';
+import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction, type ArmState } from './decisionGuard';
+import { absTime, ago, changeBadge, phase, runProposal, target, usd } from './format';
+import type { Health, Overview, Pause, Run, RunDetail, WhoAmI } from './types';
 import {
+  commitRoute,
+  parseRoute,
+  type InspectorTab,
+  type PhaseFilter,
+  type RouteState,
+  type ViewKey,
+  type WindowKey,
+} from './urlState';
+import {
+  AuditView,
   AutomationsView,
   CatalogView,
   ConnectorsView,
   FleetView,
+  invalidateCache,
+  MemoryView,
   RepositoriesView,
   ScorecardView,
   TargetClustersView,
@@ -18,6 +36,7 @@ import {
 } from './views/Resources';
 
 export interface Boot {
+  route: RouteState;
   health: Health | null;
   whoami: WhoAmI | null;
   overview: Overview | null;
@@ -26,34 +45,35 @@ export interface Boot {
   detail: RunDetail | null;
   diff: string | null;
   error: string;
+  lastUpdatedAt: string | null;
 }
 
-type ViewKey = 'runs' | 'automations' | 'scorecard' | 'catalog' | 'connectors' | 'repositories' | 'trustpolicies' | 'targetclusters' | 'fleet';
+const VIEW_TITLES: Record<ViewKey, string> = {
+  runs: 'Runs',
+  automations: 'Automations',
+  scorecard: 'Scorecard',
+  memory: 'Memory',
+  audit: 'Audit',
+  catalog: 'Catalog',
+  connectors: 'Connectors',
+  repositories: 'Repositories',
+  trustpolicies: 'Trust policies',
+  targetclusters: 'Target clusters',
+  fleet: 'Fleet',
+};
 
-const views: { key: ViewKey; label: string; title: string }[] = [
-  { key: 'runs', label: 'AutomationRuns', title: 'AutomationRuns' },
-  { key: 'automations', label: 'Automations', title: 'Automations' },
-  { key: 'scorecard', label: 'Shadow scorecard', title: 'Shadow scorecard, last 30 days' },
-  { key: 'catalog', label: 'Catalog', title: 'Catalog' },
-  { key: 'connectors', label: 'Connectors', title: 'Connectors' },
-  { key: 'repositories', label: 'Repositories', title: 'Repositories' },
-  { key: 'trustpolicies', label: 'TrustPolicies', title: 'TrustPolicies' },
-  { key: 'targetclusters', label: 'TargetClusters', title: 'TargetClusters' },
-  { key: 'fleet', label: 'Fleet', title: 'Fleet' },
-];
-
-type Window = '7d' | '30d' | 'all';
-type Filter = 'all' | 'waiting' | 'running' | 'failed' | 'done';
-
-const filters: { key: Filter; label: string }[] = [
+const PHASE_FILTERS: { key: PhaseFilter; label: string; fullLabel?: string }[] = [
   { key: 'all', label: 'All' },
-  { key: 'waiting', label: 'Awaiting approval' },
+  { key: 'waiting', label: 'Awaiting', fullLabel: 'Awaiting approval' },
   { key: 'running', label: 'Running' },
   { key: 'failed', label: 'Failed' },
   { key: 'done', label: 'Succeeded' },
 ];
 
-function matchFilter(r: Run, f: Filter): boolean {
+type SortField = 'started' | 'cost';
+type SortDir = 'desc' | 'asc';
+
+function matchPhase(r: Run, f: PhaseFilter): boolean {
   const tone = phase(r.phase)[1];
   switch (f) {
     case 'waiting':
@@ -69,26 +89,22 @@ function matchFilter(r: Run, f: Filter): boolean {
   }
 }
 
-function viewFromHash(): ViewKey {
-  const k = location.hash.replace(/^#\/?/, '').split(/[/?]/)[0];
-  return (views.find((v) => v.key === k)?.key ?? 'runs') as ViewKey;
-}
-
-function setRunInURL(id: string | null) {
-  const u = new URL(location.href);
-  if (id) u.searchParams.set('run', id);
-  else u.searchParams.delete('run');
-  history.replaceState(null, '', u);
-}
-
 function isTyping(e: KeyboardEvent): boolean {
   const t = e.target as HTMLElement | null;
   if (!t) return false;
   return t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName);
 }
 
-function setTheme(mode: 'light' | 'dark') {
+function isApplePlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const plat = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform || '';
+  return /Mac|iPhone|iPad|iPod/i.test(plat);
+}
+
+function applyTheme(mode: 'light' | 'dark') {
   document.documentElement.dataset.theme = mode;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', mode === 'dark' ? '#08090C' : '#F6F7F9');
   try {
     localStorage.setItem('proba-theme', mode);
   } catch {
@@ -101,82 +117,267 @@ function setTheme(mode: 'light' | 'dark') {
   }
 }
 
+function currentTheme(): 'light' | 'dark' {
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
 export function App({ boot }: { boot: Boot }) {
-  const [view, setView] = useState<ViewKey>(viewFromHash);
+  const [route, setRoute] = useState<RouteState>(() => {
+    const r = boot.route;
+    // On desktop/tablet keep initial selected run synced with boot detail if none specified.
+    if (r.view === 'runs' && !r.run && boot.detail?.run.id) {
+      return { ...r, run: boot.detail.run.id };
+    }
+    return r;
+  });
+
   const [runs, setRuns] = useState<Run[]>(boot.runs);
+  const [runLimit, setRunLimit] = useState<number>(200);
+  const [hasMoreRuns, setHasMoreRuns] = useState<boolean>(boot.runs.length >= 200);
   const [overview, setOverview] = useState<Overview | null>(boot.overview);
   const [pause, setPause] = useState<Pause | null>(boot.pause);
-  const [selected, setSelected] = useState<string | null>(boot.detail?.run.id ?? null);
+  const [health, setHealth] = useState<Health | null>(boot.health);
+  const [whoami, setWhoami] = useState<WhoAmI | null>(boot.whoami);
+
   const [detail, setDetail] = useState<RunDetail | null>(boot.detail);
   const [diff, setDiff] = useState<string | null>(boot.diff);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [win, setWin] = useState<Window>('7d');
-  const [filter, setFilter] = useState<Filter>('all');
-  const [live, setLive] = useState(false);
-  const [palette, setPalette] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState('');
-  const [error, setError] = useState(boot.error);
-  const rowRefs = useRef(new Map<string, HTMLTableRowElement>());
-  const readOnly = boot.whoami?.uiReadOnly ?? false;
 
-  const visible = useMemo(() => runs.filter((r) => matchFilter(r, filter)), [runs, filter]);
-  const waitingCount = useMemo(() => runs.filter((r) => r.phase === 'WaitingApproval').length, [runs]);
+  const [liveState, setLiveState] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
+  const [error, setError] = useState(boot.error);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(boot.lastUpdatedAt);
+  const [now, setNow] = useState<number>(() => Date.now());
+  const [theme, setThemeState] = useState<'light' | 'dark'>(currentTheme);
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [pauseOpen, setPauseOpen] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const [busy, setBusy] = useState(false);
+  const [arm, setArm] = useState<ArmState | null>(null);
+  const [rejectOpen, setRejectOpen] = useState(false);
+  const [toast, setToast] = useState<ToastItem | null>(null);
+  const [flashedRunId, setFlashedRunId] = useState<string | null>(null);
+
+  const [sortField, setSortField] = useState<SortField>('started');
+  const [sortDir, setSortDir] = useState<SortDir>('desc');
+
+  const [selectedResource, setSelectedResource] = useState<SelectedResource | null>(null);
+  const [resourceRev, setResourceRev] = useState(0);
+  const [isNarrow, setIsNarrow] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
+  );
 
   useEffect(() => {
-    const onHash = () => setView(viewFromHash());
-    addEventListener('hashchange', onHash);
-    return () => removeEventListener('hashchange', onHash);
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const onChange = () => setIsNarrow(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  const refreshRuns = useCallback(async () => {
-    try {
-      const [r, o, p] = await Promise.all([api.runs(), api.overview(), api.pause()]);
-      setRuns(r.items ?? []);
-      setOverview(o);
-      setPause(p);
-      setError('');
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+  const rowRefs = useRef(new Map<string, HTMLElement>());
+  const searchRef = useRef<HTMLInputElement>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const toastTimerRef = useRef<number>(0);
+  const armTimerRef = useRef<number>(0);
+  const flashTimerRef = useRef<number>(0);
+  const toastSeq = useRef(0);
+
+  const readOnly = whoami?.uiReadOnly ?? false;
+  const shortcutK = useMemo(() => (isApplePlatform() ? '⌘K' : 'Ctrl K'), []);
+
+  const navGroups = useMemo<NavGroup[]>(() => {
+    const cfgItems: { key: ViewKey; label: string }[] = [
+      { key: 'catalog', label: 'Catalog' },
+      { key: 'connectors', label: 'Connectors' },
+      { key: 'repositories', label: 'Repositories' },
+      { key: 'trustpolicies', label: 'Trust policies' },
+      { key: 'targetclusters', label: 'Target clusters' },
+    ];
+    if (whoami?.fleetRole === 'hub') {
+      cfgItems.push({ key: 'fleet', label: 'Fleet' });
+    }
+    return [
+      {
+        label: 'Operate',
+        items: [
+          { key: 'runs', label: 'Runs' },
+          { key: 'automations', label: 'Automations' },
+        ],
+      },
+      {
+        label: 'Evidence',
+        items: [
+          { key: 'scorecard', label: 'Scorecard' },
+          { key: 'memory', label: 'Memory' },
+          { key: 'audit', label: 'Audit' },
+        ],
+      },
+      {
+        label: 'Configure',
+        items: cfgItems,
+      },
+    ];
+  }, [whoami?.fleetRole]);
+
+  const showToast = useCallback((tone: 'ok' | 'fail' | 'info', title: string, detailText?: string, onRetry?: () => void) => {
+    window.clearTimeout(toastTimerRef.current);
+    const id = ++toastSeq.current;
+    setToast({ id, tone, title, detail: detailText, onRetry });
+    if (tone !== 'fail') {
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast((cur) => (cur?.id === id ? null : cur));
+      }, 4500);
     }
   }, []);
 
+  const updateRoute = useCallback((patch: Partial<RouteState>, mode: 'push' | 'replace' = 'replace') => {
+    setRoute((prev) => {
+      const next: RouteState = { ...prev, ...patch };
+      commitRoute(next, mode);
+      return next;
+    });
+  }, []);
+
+  // Re-render relative timestamps every 30s (P1-9).
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Live elapsed tick every 1s when viewing a Running run.
+  const selectedRunObj = useMemo(() => runs.find((r) => r.id === route.run) ?? null, [runs, route.run]);
+  useEffect(() => {
+    if (route.view !== 'runs' || selectedRunObj?.phase !== 'Running') return;
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [route.view, selectedRunObj?.phase]);
+
+  // Load detail with AbortController (P1-6).
   const loadDetail = useCallback(async (id: string) => {
+    detailAbortRef.current?.abort();
+    const ac = new AbortController();
+    detailAbortRef.current = ac;
     setLoadingDetail(true);
     try {
-      const d = await api.run(id);
-      const text = await loadDiff(d).catch(() => null);
+      const d = await api.run(id, ac.signal);
+      const text = await loadDiff(d, ac.signal).catch(() => null);
+      if (ac.signal.aborted) return;
       setDetail(d);
       setDiff(text);
     } catch (e) {
-      setStatus(e instanceof APIError ? e.message : 'Could not load this run');
+      if (ac.signal.aborted) return;
+      showToast('fail', 'Could not load run detail', e instanceof APIError ? e.message : String(e), () => void loadDetail(id));
     } finally {
-      setLoadingDetail(false);
+      if (!ac.signal.aborted) setLoadingDetail(false);
     }
-  }, []);
+  }, [showToast]);
 
-  const select = useCallback(
-    (id: string) => {
-      setSelected(id);
-      setRunInURL(id);
-      setStatus('');
-      rowRefs.current.get(id)?.scrollIntoView({ block: 'nearest' });
-      void loadDetail(id);
+  // Listen to Back/Forward navigation (P1-8).
+  useEffect(() => {
+    const onNav = () => {
+      const { route: next } = parseRoute(location.hash, location.search);
+      setRoute(next);
+      setArm(null);
+      setRejectOpen(false);
+      if (next.view === 'runs' && next.run) {
+        void loadDetail(next.run);
+      }
+      if (next.view !== 'runs' && !next.row) {
+        setSelectedResource(null);
+      }
+    };
+    addEventListener('popstate', onNav);
+    addEventListener('hashchange', onNav);
+    return () => {
+      removeEventListener('popstate', onNav);
+      removeEventListener('hashchange', onNav);
+    };
+  }, [loadDetail]);
+
+  const refreshRuns = useCallback(
+    async (overrideWindow?: WindowKey, overrideLimit?: number) => {
+      const w = overrideWindow ?? route.window;
+      const lim = overrideLimit ?? runLimit;
+      const since = w === 'all' ? undefined : w;
+      try {
+        const [r, o, p, h, who] = await Promise.all([
+          api.runs({ limit: lim, since }),
+          api.overview(),
+          api.pause(),
+          health ? Promise.resolve(health) : api.health().catch(() => null),
+          whoami ? Promise.resolve(whoami) : api.whoami().catch(() => null),
+        ]);
+        const list = r.items ?? [];
+        setRuns(list);
+        setHasMoreRuns(list.length >= lim);
+        setOverview(o);
+        setPause(p);
+        if (h) setHealth(h);
+        if (who) setWhoami(who);
+        setError('');
+        setLastUpdatedAt(new Date().toISOString());
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     },
-    [loadDetail],
+    [route.window, runLimit, health, whoami],
   );
 
-  // Live updates from the controller SSE stream. Bursts are coalesced into one refresh.
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
+  // Refetch runs whenever window or limit changes (P1-7).
+  const firstWindowMount = useRef(true);
+  useEffect(() => {
+    if (firstWindowMount.current) {
+      firstWindowMount.current = false;
+      return;
+    }
+    void refreshRuns(route.window, runLimit);
+  }, [route.window, runLimit, refreshRuns]);
+
+  // Retry boot with backoff if initial load failed and there is no data (P1-10).
+  useEffect(() => {
+    if (!error || runs.length > 0) return;
+    let attempt = 0;
+    let timer = 0;
+    const schedule = () => {
+      const delay = Math.min(3000 * 2 ** attempt, 15_000);
+      attempt++;
+      timer = window.setTimeout(async () => {
+        await refreshRuns();
+        schedule();
+      }, delay);
+    };
+    schedule();
+    return () => window.clearTimeout(timer);
+  }, [error, runs.length, refreshRuns]);
+
+  // Poll every 15s while SSE is down (P1-10).
+  useEffect(() => {
+    if (liveState === 'live') return;
+    const id = window.setInterval(() => {
+      void refreshRuns();
+    }, 15_000);
+    return () => window.clearInterval(id);
+  }, [liveState, refreshRuns]);
+
+  // SSE stream with row flash on update (P1-10, P2-11).
+  const routeRunRef = useRef(route.run);
+  routeRunRef.current = route.run;
+  const refreshRunsRef = useRef(refreshRuns);
+  refreshRunsRef.current = refreshRuns;
   useEffect(() => {
     if (typeof EventSource === 'undefined') return;
     let es: EventSource | null = null;
     let timer = 0;
     const start = () => {
       es = new EventSource('/api/v1/events');
-      es.onopen = () => setLive(true);
-      es.onerror = () => setLive(false);
+      es.onopen = () => setLiveState('live');
+      es.onerror = () => setLiveState('reconnecting');
       es.onmessage = (m) => {
         let runId = '';
         try {
@@ -184,14 +385,18 @@ export function App({ boot }: { boot: Boot }) {
         } catch {
           return;
         }
+        if (runId) {
+          setFlashedRunId(runId);
+          window.clearTimeout(flashTimerRef.current);
+          flashTimerRef.current = window.setTimeout(() => setFlashedRunId(null), 1200);
+        }
         window.clearTimeout(timer);
         timer = window.setTimeout(() => {
-          void refreshRuns();
-          if (runId && runId === selectedRef.current) void loadDetail(runId);
-        }, 400);
+          void refreshRunsRef.current();
+          if (runId && runId === routeRunRef.current) void loadDetail(runId);
+        }, 350);
       };
     };
-    // Open after load so the stream never holds the load event.
     if (document.readyState === 'complete') start();
     else addEventListener('load', start, { once: true });
     return () => {
@@ -199,237 +404,818 @@ export function App({ boot }: { boot: Boot }) {
       window.clearTimeout(timer);
       removeEventListener('load', start);
     };
-  }, [refreshRuns, loadDetail]);
+  }, [loadDetail]);
 
-  const decide = useCallback(
-    async (approve: boolean) => {
-      const run = detail?.run;
-      if (!run || !isWaiting(run) || readOnly || busy) return;
+  const selectRun = useCallback(
+    (id: string, mode: 'push' | 'replace' = 'push') => {
+      setArm(null);
+      setRejectOpen(false);
+      updateRoute({ view: 'runs', run: id }, mode);
+      rowRefs.current.get(id)?.scrollIntoView({ block: 'nearest' });
+      void loadDetail(id);
+    },
+    [updateRoute, loadDetail],
+  );
+
+  const navigateView = useCallback(
+    (v: ViewKey, extra?: Partial<RouteState>) => {
+      setArm(null);
+      setRejectOpen(false);
+      if (v !== 'runs') setSelectedResource(null);
+      const nextRun =
+        v === 'runs'
+          ? (extra?.run ?? route.run ?? (window.innerWidth >= 1024 ? (runs.find((r) => r.phase === 'WaitingApproval')?.id ?? runs[0]?.id ?? null) : null))
+          : null;
+      updateRoute({ view: v, row: null, ...extra, run: nextRun }, 'push');
+      if (v === 'runs' && nextRun) {
+        void loadDetail(nextRun);
+      }
+    },
+    [route.run, runs, updateRoute, loadDetail],
+  );
+
+  // Filtered and sorted runs for Runs pane (P1-7).
+  const policyOptions = useMemo(() => {
+    const s = new Set<string>();
+    for (const r of runs) s.add(r.policyName);
+    return [...s].sort();
+  }, [runs]);
+
+  const baseFilteredRuns = useMemo(() => {
+    const needle = route.q.trim().toLowerCase();
+    return runs.filter((r) => {
+      if (route.policy && r.policyName !== route.policy) return false;
+      if (!needle) return true;
+      return `${r.name} ${r.policyName} ${r.namespace} ${r.targetPath ?? ''} ${r.rootCause ?? ''}`
+        .toLowerCase()
+        .includes(needle);
+    });
+  }, [runs, route.policy, route.q]);
+
+  const phaseCounts = useMemo(() => {
+    const c: Record<PhaseFilter, number> = { all: baseFilteredRuns.length, waiting: 0, running: 0, failed: 0, done: 0 };
+    for (const r of baseFilteredRuns) {
+      if (matchPhase(r, 'waiting')) c.waiting++;
+      if (matchPhase(r, 'running')) c.running++;
+      if (matchPhase(r, 'failed')) c.failed++;
+      if (matchPhase(r, 'done')) c.done++;
+    }
+    return c;
+  }, [baseFilteredRuns]);
+
+  const visibleRuns = useMemo(() => {
+    const list = baseFilteredRuns.filter((r) => matchPhase(r, route.phase));
+    const mult = sortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      if (sortField === 'cost') return ((a.costUsd ?? 0) - (b.costUsd ?? 0)) * mult;
+      return (Date.parse(a.startedAt) - Date.parse(b.startedAt)) * mult;
+    });
+  }, [baseFilteredRuns, route.phase, sortField, sortDir]);
+
+  const waitingRuns = useMemo(() => runs.filter((r) => r.phase === 'WaitingApproval'), [runs]);
+  const waitingCount = waitingRuns.length;
+  const oldestWaitingAge = useMemo(() => {
+    if (waitingRuns.length === 0) return '';
+    let oldest = Infinity;
+    for (const r of waitingRuns) {
+      const t = Date.parse(r.startedAt);
+      if (!Number.isNaN(t) && t < oldest) oldest = t;
+    }
+    if (!Number.isFinite(oldest)) return '';
+    const mins = Math.max(1, Math.round((now - oldest) / 60_000));
+    return mins < 60 ? `${mins}m` : `${Math.round(mins / 60)}h`;
+  }, [waitingRuns, now]);
+
+  // Decision guard (P1-1).
+  const decisionCtx = useMemo(
+    () => ({
+      view: route.view,
+      selectedId: route.run,
+      detailRunId: detail?.run.id ?? null,
+      detailPhase: detail?.run.phase ?? null,
+      loadingDetail,
+      readOnly,
+      busy,
+    }),
+    [route.view, route.run, detail?.run.id, detail?.run.phase, loadingDetail, readOnly, busy],
+  );
+  const canDecide = canDecideRun(decisionCtx);
+  const armedApprove = isArmedFor(arm, route.run);
+
+  const commitDecision = useCallback(
+    async (approve: boolean, comment?: string) => {
+      if (!canDecideRun(decisionCtx) || !detail?.run) return;
+      const targetRun = detail.run;
       setBusy(true);
-      setStatus(approve ? 'Approving' : 'Rejecting');
+      setArm(null);
+      setRejectOpen(false);
+      // Optimistic row phase update (P1-2).
+      const optimisticPhase = approve ? 'Succeeded' : 'Rejected';
+      setRuns((prev) => prev.map((r) => (r.id === targetRun.id ? { ...r, phase: optimisticPhase } : r)));
       try {
-        if (approve) await api.approve(run.id);
-        else await api.reject(run.id);
-        setStatus(`${approve ? 'Approved' : 'Rejected'} ${run.name}`);
-        await Promise.all([refreshRuns(), loadDetail(run.id)]);
+        if (approve) await api.approve(targetRun.id);
+        else await api.reject(targetRun.id, comment);
+        showToast(
+          'ok',
+          `${approve ? 'Approved' : 'Rejected'} ${targetRun.name}`,
+          approve ? 'Opening pull request' : comment ? `Reason: ${comment}` : 'Decision recorded',
+        );
+        const nextWaiting = runs.find((r) => r.id !== targetRun.id && r.phase === 'WaitingApproval');
+        await refreshRuns();
+        if (nextWaiting) {
+          selectRun(nextWaiting.id, 'push');
+        } else {
+          await loadDetail(targetRun.id);
+        }
       } catch (e) {
-        setStatus(e instanceof Error ? e.message : String(e));
+        await refreshRuns();
+        showToast(
+          'fail',
+          `Could not ${approve ? 'approve' : 'reject'} ${targetRun.name}`,
+          e instanceof Error ? e.message : String(e),
+          () => void commitDecision(approve, comment),
+        );
       } finally {
         setBusy(false);
       }
     },
-    [detail, readOnly, busy, refreshRuns, loadDetail],
+    [decisionCtx, detail, runs, refreshRuns, selectRun, loadDetail, showToast],
   );
 
-  const move = useCallback(
-    (delta: number) => {
-      if (visible.length === 0) return;
-      const i = visible.findIndex((r) => r.id === selected);
-      const next = i < 0 ? 0 : Math.min(Math.max(i + delta, 0), visible.length - 1);
-      if (visible[next].id !== selected) select(visible[next].id);
+  const handleApproveStep = useCallback(() => {
+    const res = nextApproveAction(decisionCtx, arm);
+    if (res.action === 'noop') return;
+    if (res.action === 'arm') {
+      setArm(res.nextArm);
+      window.clearTimeout(armTimerRef.current);
+      armTimerRef.current = window.setTimeout(() => setArm(null), ARM_DURATION_MS);
+    } else if (res.action === 'commit') {
+      void commitDecision(true);
+    }
+  }, [decisionCtx, arm, commitDecision]);
+
+  const handleCancelRun = useCallback(
+    async (runId: string) => {
+      if (readOnly || busy) return;
+      setBusy(true);
+      setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, phase: 'Cancelled' } : r)));
+      try {
+        await api.cancel(runId);
+        showToast('ok', `Cancelled ${runId}`, 'Execution halted');
+        await Promise.all([refreshRuns(), loadDetail(runId)]);
+      } catch (e) {
+        await refreshRuns();
+        showToast('fail', `Could not cancel ${runId}`, e instanceof Error ? e.message : String(e));
+      } finally {
+        setBusy(false);
+      }
     },
-    [visible, selected, select],
+    [readOnly, busy, refreshRuns, loadDetail, showToast],
   );
 
+  const handlePauseConfirm = useCallback(
+    async (paused: boolean, reason: string) => {
+      setPauseBusy(true);
+      try {
+        const next = await api.setPause(paused, reason);
+        setPause(next);
+        setPauseOpen(false);
+        showToast('ok', paused ? 'Autonomy paused' : 'Autonomy resumed', reason || undefined);
+      } catch (e) {
+        showToast('fail', paused ? 'Could not pause autonomy' : 'Could not resume autonomy', e instanceof Error ? e.message : String(e));
+      } finally {
+        setPauseBusy(false);
+      }
+    },
+    [showToast],
+  );
+
+  const handleTriggerAutomation = useCallback(
+    async (ns: string, name: string) => {
+      try {
+        const res = await api.triggerAutomation(ns, name);
+        showToast('ok', `Started ${name}`, res.runId ? `Run ${res.runId} queued` : 'Run queued');
+        await refreshRuns();
+        if (res.runId) {
+          navigateView('runs', { run: res.runId });
+        }
+      } catch (e) {
+        showToast('fail', `Could not start ${name}`, e instanceof Error ? e.message : String(e));
+      }
+    },
+    [refreshRuns, navigateView, showToast],
+  );
+
+  const handlePromoteMemory = useCallback(
+    async (id: string) => {
+      try {
+        await api.promoteMemory(id);
+        invalidateCache('memory');
+        setResourceRev((r) => r + 1);
+        showToast('ok', 'Promoted memory entry to gold');
+      } catch (e) {
+        showToast('fail', 'Could not promote memory entry', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [showToast],
+  );
+
+  const handleDeleteMemory = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteMemory(id);
+        invalidateCache('memory');
+        setSelectedResource(null);
+        updateRoute({ row: null }, 'replace');
+        setResourceRev((r) => r + 1);
+        showToast('ok', 'Deleted memory entry');
+      } catch (e) {
+        showToast('fail', 'Could not delete memory entry', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [updateRoute, showToast],
+  );
+
+  const toggleTheme = useCallback(() => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    setThemeState(next);
+  }, [theme]);
+
+  const moveRun = useCallback(
+    (delta: number) => {
+      if (visibleRuns.length === 0) return;
+      const i = visibleRuns.findIndex((r) => r.id === route.run);
+      const next = i < 0 ? 0 : Math.min(Math.max(i + delta, 0), visibleRuns.length - 1);
+      if (visibleRuns[next].id !== route.run) selectRun(visibleRuns[next].id, 'push');
+    },
+    [visibleRuns, route.run, selectRun],
+  );
+
+  // Global keyboard shortcuts (P0-7, P1-1, P1-7, P2-5).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setPalette((o) => !o);
+        setPaletteOpen((o) => !o);
         return;
       }
-      if (palette || isTyping(e) || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === '/') {
+      if (paletteOpen || pauseOpen || diffOpen || shortcutsOpen || mobileNavOpen) return;
+
+      if (e.key === 'Escape') {
+        if (arm) {
+          setArm(null);
+          return;
+        }
+        if (rejectOpen) {
+          setRejectOpen(false);
+          return;
+        }
+        if (route.view !== 'runs' && selectedResource) {
+          setSelectedResource(null);
+          updateRoute({ row: null }, 'push');
+          return;
+        }
+        if (route.view === 'runs' && route.run && window.innerWidth < 1024) {
+          updateRoute({ run: null }, 'push');
+          return;
+        }
+      }
+
+      if (isTyping(e) || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === '?') {
         e.preventDefault();
-        setPalette(true);
-      } else if (e.key === 'j' && view === 'runs') {
+        setShortcutsOpen(true);
+      } else if (e.key === '/') {
         e.preventDefault();
-        move(1);
-      } else if (e.key === 'k' && view === 'runs') {
+        if (route.view === 'runs' && searchRef.current) {
+          searchRef.current.focus();
+        } else {
+          setPaletteOpen(true);
+        }
+      } else if (e.key === 'j' && route.view === 'runs') {
         e.preventDefault();
-        move(-1);
-      } else if (e.key === 'a') {
-        void decide(true);
-      } else if (e.key === 'r') {
-        void decide(false);
+        moveRun(1);
+      } else if (e.key === 'k' && route.view === 'runs') {
+        e.preventDefault();
+        moveRun(-1);
+      } else if (route.view === 'runs' && (e.key === '1' || e.key === '2' || e.key === '3')) {
+        e.preventDefault();
+        const tabMap: Record<string, InspectorTab> = { '1': 'change', '2': 'evidence', '3': 'trace' };
+        updateRoute({ tab: tabMap[e.key] }, 'replace');
+      } else if (route.view === 'runs' && e.key.toLowerCase() === 'x' && diff) {
+        e.preventDefault();
+        setDiffOpen(true);
+      } else if (e.key.toLowerCase() === 'a') {
+        if (canDecideRun(decisionCtx)) {
+          e.preventDefault();
+          handleApproveStep();
+        }
+      } else if (e.key === 'Enter' && isArmedFor(arm, route.run)) {
+        e.preventDefault();
+        void commitDecision(true);
+      } else if (e.key.toLowerCase() === 'r') {
+        if (canDecideRun(decisionCtx)) {
+          e.preventDefault();
+          setArm(null);
+          setRejectOpen(true);
+        }
       }
     };
     addEventListener('keydown', onKey);
     return () => removeEventListener('keydown', onKey);
-  }, [palette, view, move, decide]);
+  }, [
+    paletteOpen,
+    pauseOpen,
+    diffOpen,
+    shortcutsOpen,
+    mobileNavOpen,
+    arm,
+    rejectOpen,
+    route.view,
+    route.run,
+    selectedResource,
+    diff,
+    decisionCtx,
+    moveRun,
+    handleApproveStep,
+    commitDecision,
+    updateRoute,
+  ]);
 
+  // Grouped command palette commands (P1-16).
   const commands = useMemo<Command[]>(() => {
-    const out: Command[] = views.map((v) => ({
-      id: `view-${v.key}`,
-      label: `Go to ${v.label}`,
-      run: () => {
-        location.hash = `#/${v.key}`;
-      },
-    }));
-    out.push(
-      { id: 'theme-light', label: 'Switch to light theme', run: () => setTheme('light') },
-      { id: 'theme-dark', label: 'Switch to dark theme', run: () => setTheme('dark') },
-    );
-    for (const r of runs.slice(0, 50)) {
+    const out: Command[] = [];
+    // Actions
+    if (canDecide && detail?.run) {
       out.push({
-        id: `run-${r.id}`,
-        label: `${r.name} ${r.policyName}`,
-        hint: phase(r.phase)[0],
+        id: 'act-approve',
+        group: 'Actions',
+        label: `Approve ${detail.run.name}`,
+        hint: 'A',
+        run: () => handleApproveStep(),
+      });
+      out.push({
+        id: 'act-reject',
+        group: 'Actions',
+        label: `Reject ${detail.run.name}`,
+        hint: 'R',
+        run: () => setRejectOpen(true),
+      });
+    }
+    if (!readOnly) {
+      out.push({
+        id: 'act-pause',
+        group: 'Actions',
+        label: pause?.paused ? 'Resume all automation' : 'Pause all automation',
+        run: () => setPauseOpen(true),
+      });
+    }
+    const verdict = detail?.evidence?.verdictDigest ?? selectedRunObj?.evidence?.verdictDigest;
+    if (route.view === 'runs' && verdict) {
+      out.push({
+        id: 'act-copy-digest',
+        group: 'Actions',
+        label: 'Copy verdict digest',
+        hint: verdict.slice(0, 19),
         run: () => {
-          location.hash = '#/runs';
-          select(r.id);
+          void navigator.clipboard?.writeText(verdict).then(() => showToast('ok', 'Copied verdict digest'));
         },
       });
     }
-    return out;
-  }, [runs, select]);
+    out.push({
+      id: 'act-theme',
+      group: 'Actions',
+      label: theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme',
+      run: toggleTheme,
+    });
+    out.push({
+      id: 'act-shortcuts',
+      group: 'Actions',
+      label: 'Show keyboard shortcuts',
+      hint: '?',
+      run: () => setShortcutsOpen(true),
+    });
 
-  const current = views.find((v) => v.key === view) ?? views[0];
-  const autonomy = pause ? (pause.paused ? 'PAUSED' : 'RUNNING') : 'UNKNOWN';
+    // Views
+    for (const g of navGroups) {
+      for (const item of g.items) {
+        out.push({
+          id: `view-${item.key}`,
+          group: 'Views',
+          label: `Go to ${item.label}`,
+          hint: g.label,
+          run: () => navigateView(item.key),
+        });
+      }
+    }
+
+    // Runs
+    for (const r of runs.slice(0, 50)) {
+      out.push({
+        id: `run-${r.id}`,
+        group: 'Runs',
+        label: `${r.name} ${r.policyName}`,
+        hint: target(r),
+        phase: r.phase,
+        run: () => selectRun(r.id, 'push'),
+      });
+    }
+    return out;
+  }, [
+    canDecide,
+    detail,
+    readOnly,
+    pause?.paused,
+    selectedRunObj,
+    route.view,
+    theme,
+    navGroups,
+    runs,
+    handleApproveStep,
+    toggleTheme,
+    navigateView,
+    selectRun,
+    showToast,
+  ]);
+
+  const isPaused = Boolean(pause?.paused);
+  const autonomySub = isPaused
+    ? `Paused by ${pause?.actor || 'operator'}`
+    : `${overview?.activeRuns ?? 0} active, kill switch off`;
+  const subjectLabel = whoami?.subject || (whoami?.authMode === 'none' ? 'Local operator' : 'Operator');
+  const versionLabel = health?.version ?? 'dev';
+
+  // Contextual right pane visibility (P0-1, P2-2, P2-3).
+  const hasMobileRunSheet = route.view === 'runs' && route.run !== null;
+  const hasRunInspector = route.view === 'runs' && (!isNarrow || hasMobileRunSheet);
+  const hasDetailSheet = route.view !== 'runs' && selectedResource !== null;
+  const rightOpen = hasRunInspector || hasDetailSheet;
+
+  const liveLabel = liveState === 'live' ? 'Live' : liveState === 'reconnecting' ? 'Reconnecting' : 'Connecting';
+  const liveDot = liveState === 'live' ? 'ok' : liveState === 'reconnecting' ? 'warn' : 'dim';
+
+  const onSelectResourceRow = useCallback(
+    (key: string, res: SelectedResource) => {
+      setSelectedResource(res);
+      updateRoute({ row: key }, 'push');
+    },
+    [updateRoute],
+  );
+
+  const onSyncSelectedResource = useCallback((res: SelectedResource | null) => {
+    setSelectedResource(res);
+  }, []);
+
+  const handleSort = (field: SortField) => {
+    if (sortField === field) {
+      setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortField(field);
+      setSortDir('desc');
+    }
+  };
 
   return (
-    <div className="shell">
-      <aside className="rail" aria-label="Proba navigation">
-        <div className="rail-top">
-          <div className="brand">
-            <span className="brand-name">
-              <svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true">
-                <rect width="32" height="32" rx="7" fill="var(--blue)" />
-                <path d="M10 25V11l4-4h10l-4 4h-6v14h-4Z" fill="#FFFFFF" />
-                <path d="M8 15h14l-4 4H8v-4Z" fill="#FFFFFF" />
-              </svg>
-              Proba
-            </span>
-            <span className="brand-auto" aria-label={`Autonomy: ${autonomy}`}>
-              <span className={`dot ${autonomy === 'RUNNING' ? 'ok' : autonomy === 'PAUSED' ? 'warn' : 'dim'}`} aria-hidden="true" />
-              Autonomy: {autonomy}
-            </span>
-            <span className="ver mono">{boot.health?.version ?? 'dev'}</span>
+    <Tooltip.Provider delay={200}>
+      <div className={`shell${rightOpen ? '' : ' shell-no-insp'}${hasMobileRunSheet || hasDetailSheet ? ' mobile-sheet-open' : ''}`}>
+        {/* Left rail (desktop 200px, tablet 56px icon rail, hidden below 1024px in favor of top mobile bar + drawer) */}
+        <aside className="rail" aria-label="Proba navigation">
+          <div className="rail-top">
+            <div className="brand">
+              <div className="brand-l">
+                <button
+                  type="button"
+                  className="icon-btn mobile-menu-btn"
+                  aria-label="Open navigation menu"
+                  onClick={() => setMobileNavOpen(true)}
+                >
+                  <MenuIcon />
+                </button>
+                <a
+                  href="#/runs"
+                  className="brand-name"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigateView('runs');
+                  }}
+                >
+                  <BrandMark />
+                  <span className="brand-text">Proba</span>
+                </a>
+              </div>
+              <div className="mobile-head-r">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Open command palette"
+                  onClick={() => setPaletteOpen(true)}
+                >
+                  <SearchIcon />
+                </button>
+              </div>
+            </div>
+
+            <nav className="rail-nav" aria-label="Views">
+              {navGroups.map((g) => (
+                <div key={g.label} className="nav-group">
+                  <div className="nav-label">{g.label}</div>
+                  <div className="nav">
+                    {g.items.map((item) => (
+                      <a
+                        key={item.key}
+                        href={`#/${item.key}`}
+                        title={item.label}
+                        aria-current={item.key === route.view ? 'page' : undefined}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          navigateView(item.key);
+                        }}
+                      >
+                        <span className="nav-item-l">
+                          <NavIcon view={item.key} />
+                          <span className="nav-text">{item.label}</span>
+                        </span>
+                        {item.key === 'runs' && waitingCount > 0 ? (
+                          <span className="nav-count mono" aria-label={`${waitingCount} awaiting approval`}>
+                            {waitingCount}
+                          </span>
+                        ) : null}
+                      </a>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </nav>
           </div>
-          <nav aria-label="Views">
-            <div className="nav-label">Console</div>
-            <div className="nav">
-              {views.map((v) => (
-                <a key={v.key} href={`#/${v.key}`} aria-current={v.key === view ? 'page' : undefined}>
-                  <span>{v.label}</span>
-                  {v.key === 'runs' && waitingCount > 0 ? (
-                    <span className="nav-count mono" aria-label={`${waitingCount} awaiting approval`}>
-                      {waitingCount}
+
+          <div className="rail-foot">
+            <button
+              type="button"
+              className={`autonomy-btn${isPaused ? ' paused' : ''}`}
+              title={isPaused ? 'Autonomy paused' : 'Autonomy running'}
+              onClick={() => setPauseOpen(true)}
+            >
+              <span className="r1">
+                <span className={`dot ${isPaused ? 'warn' : 'ok'}`} aria-hidden="true" />
+                <span className="autonomy-label">{isPaused ? 'Autonomy paused' : 'Autonomy running'}</span>
+              </span>
+              <span className="r2 autonomy-sub">{autonomySub}</span>
+            </button>
+            <div className="rail-meta">
+              <span className="rail-subject" data-allow-clip title={subjectLabel}>
+                {subjectLabel}
+              </span>
+              <div className="rail-meta-r">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                  aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                  onClick={toggleTheme}
+                >
+                  {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
+                </button>
+                <span className="rail-ver mono muted">{versionLabel}</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <main>
+          <section className="center" aria-labelledby="view-title">
+            {/* P0-9 Global pause banner visible on every view when paused */}
+            {isPaused ? (
+              <div className="pause-banner" role="alert">
+                <div className="pause-banner-text">
+                  <span className="dot warn" aria-hidden="true" />
+                  <span>
+                    Autonomy paused by <strong>{pause?.actor || 'operator'}</strong>{' '}
+                    {pause?.updatedAt ? ago(pause.updatedAt, now) : ''}.{' '}
+                    {pause?.reason ? pause.reason : 'No reason provided.'}
+                  </span>
+                </div>
+                {readOnly ? (
+                  <span className="pause-ro">
+                    <code className="mono">faberctl resume</code>
+                    <Copy text="faberctl resume" label="resume command" />
+                  </span>
+                ) : (
+                  <button type="button" className="btn btn-sm" onClick={() => setPauseOpen(true)}>
+                    Resume
+                  </button>
+                )}
+              </div>
+            ) : null}
+
+            <header className="topbar">
+              <div className="topbar-l">
+                <h1 id="view-title">{VIEW_TITLES[route.view]}</h1>
+                <span className={`live live-${liveState}`} role="status">
+                  <span className={`dot ${liveDot}`} aria-hidden="true" />
+                  {liveLabel}
+                </span>
+                {error && runs.length > 0 ? <span className="badge b-warn">Stale</span> : null}
+              </div>
+              <div className="topbar-r">
+                {route.view === 'runs' ? (
+                  <Tabs<WindowKey>
+                    className="win-tabs"
+                    label="Metrics window"
+                    idPrefix="win"
+                    panelId="metrics-panel"
+                    value={route.window}
+                    onChange={(w) => updateRoute({ window: w }, 'replace')}
+                    items={[
+                      { key: '7d', label: '7 days' },
+                      { key: '30d', label: '30 days' },
+                      { key: 'all', label: 'All time' },
+                    ]}
+                  />
+                ) : null}
+                <button type="button" className="cmdk" onClick={() => setPaletteOpen(true)} aria-label="Open command palette">
+                  <span className="l-long">Jump to</span>
+                  <span className="kbd">{shortcutK}</span>
+                </button>
+              </div>
+            </header>
+
+            {/* P1-10 Distinct error panel keeping last good data below when available */}
+            {error ? (
+              <div className="error-bar" role="alert">
+                <div className="error-bar-l">
+                  <strong>Cannot reach faber-controller</strong>
+                  <span>{error}</span>
+                  {lastUpdatedAt ? (
+                    <span className="muted" title={absTime(lastUpdatedAt)}>
+                      Last updated {ago(lastUpdatedAt, now)}
                     </span>
                   ) : null}
-                </a>
-              ))}
-            </div>
-          </nav>
-        </div>
-        <div className="rail-foot">
-          <div className="autonomy" role="status">
-            <div className="r1">
-              <span className={`dot ${autonomy === 'RUNNING' ? 'ok' : autonomy === 'PAUSED' ? 'warn' : 'dim'}`} aria-hidden="true" />
-              Autonomy: {autonomy}
-            </div>
-            <div className="r2">
-              {pause?.paused ? `Paused by ${pause.actor || 'an operator'}` : `${overview?.activeRuns ?? 0} active, kill switch off`}
-            </div>
-          </div>
-          <button type="button" className="ghost-btn" onClick={() => setPalette(true)}>
-            <span>Commands</span>
-            <span className="kbd">Ctrl K</span>
-          </button>
-        </div>
-      </aside>
+                </div>
+                <button type="button" className="btn btn-sm" onClick={() => void refreshRuns()}>
+                  Retry
+                </button>
+              </div>
+            ) : null}
 
-      <main>
-        <section className="center" aria-labelledby="view-title">
-          <header className="topbar">
-            <div className="topbar-l">
-              <h1 id="view-title">{current.title}</h1>
-              <span className={`live${live ? ' on' : ''}`} role="status">
-                <span className={`dot ${live ? 'ok' : 'dim'}`} aria-hidden="true" />
-                {live ? 'Live' : 'Offline'}
-              </span>
-            </div>
-            <div className="topbar-r">
-              {view === 'runs' ? (
-                <Tabs
-                  className="win-tabs"
-                  label="Metrics window"
-                  idPrefix="win"
-                  panelId="metrics-panel"
-                  value={win}
-                  onChange={setWin}
-                  items={[
-                    { key: '7d', label: '7 days' },
-                    { key: '30d', label: '30 days' },
-                    { key: 'all', label: 'All time' },
-                  ]}
-                />
-              ) : null}
-              <button type="button" className="cmdk" onClick={() => setPalette(true)} aria-label="Open command palette">
-                <span className="l-long">Jump to</span>
-                <span className="kbd">Ctrl K</span>
-                <span className="l-short">Commands</span>
-              </button>
-            </div>
-          </header>
+            {route.view === 'runs' ? (
+              <RunsPane
+                runs={visibleRuns}
+                total={runs.length}
+                overview={overview}
+                waiting={waitingCount}
+                oldestWaitingAge={oldestWaitingAge}
+                win={route.window}
+                phaseFilter={route.phase}
+                phaseCounts={phaseCounts}
+                query={route.q}
+                policy={route.policy}
+                policyOptions={policyOptions}
+                sortField={sortField}
+                sortDir={sortDir}
+                selected={route.run}
+                flashedRunId={flashedRunId}
+                hasMore={hasMoreRuns}
+                searchRef={searchRef}
+                rowRefs={rowRefs.current}
+                now={now}
+                hasError={Boolean(error)}
+                onPhaseChange={(f) => updateRoute({ phase: f }, 'replace')}
+                onQueryChange={(q) => updateRoute({ q }, 'replace')}
+                onPolicyChange={(policy) => updateRoute({ policy }, 'replace')}
+                onClearFilters={() => updateRoute({ phase: 'all', q: '', policy: '' }, 'replace')}
+                onSort={handleSort}
+                onSelect={(id) => selectRun(id, 'push')}
+                onLoadMore={() => setRunLimit((n) => n + 200)}
+              />
+            ) : (
+              <ResourceViewSwitch
+                view={route.view}
+                selectedRowKey={route.row}
+                onSelectRow={onSelectResourceRow}
+                onSyncSelected={onSyncSelectedResource}
+                onOpenRun={(id) => navigateView('runs', { run: id })}
+                now={now}
+                rev={resourceRev}
+              />
+            )}
+          </section>
 
-          {error ? <div className="notice" role="alert">{error}</div> : null}
-
-          {view === 'runs' ? (
-            <RunsPane
-              runs={visible}
-              total={runs.length}
-              overview={overview}
-              waiting={waitingCount}
-              win={win}
-              filter={filter}
-              setFilter={setFilter}
-              selected={selected}
-              select={select}
-              rowRefs={rowRefs.current}
+          {/* Contextual right pane: Run inspector on Runs, DetailSheet on resource views when row selected */}
+          {hasRunInspector ? (
+            <Inspector
+              selectedRun={selectedRunObj}
+              detail={detail}
+              diff={diff}
+              loading={loadingDetail}
+              readOnly={readOnly}
+              busy={busy}
+              canDecide={canDecide}
+              armedApprove={armedApprove}
+              rejectOpen={rejectOpen}
+              tab={route.tab}
+              onTabChange={(tab) => updateRoute({ tab }, 'replace')}
+              onApproveClick={handleApproveStep}
+              onRejectOpenChange={(open) => {
+                setArm(null);
+                setRejectOpen(open);
+              }}
+              onRejectSubmit={(comment) => void commitDecision(false, comment)}
+              onCancelRun={(id) => void handleCancelRun(id)}
+              onExpandDiff={() => setDiffOpen(true)}
+              onCloseSheet={hasMobileRunSheet ? () => updateRoute({ run: null }, 'push') : undefined}
+              now={now}
             />
-          ) : (
-            <ResourceView view={view} />
-          )}
-        </section>
+          ) : null}
 
-        <Inspector
-          detail={detail}
-          diff={diff}
-          loading={loadingDetail}
+          {hasDetailSheet && selectedResource ? (
+            <DetailSheet
+              resource={selectedResource}
+              runs={runs}
+              readOnly={readOnly}
+              onClose={() => {
+                setSelectedResource(null);
+                updateRoute({ row: null }, 'push');
+              }}
+              onOpenRun={(id) => navigateView('runs', { run: id })}
+              onViewPolicyRuns={(policyName) => navigateView('runs', { policy: policyName, phase: 'all', q: '' })}
+              onTriggerAutomation={handleTriggerAutomation}
+              onPromoteMemory={handlePromoteMemory}
+              onDeleteMemory={handleDeleteMemory}
+              now={now}
+            />
+          ) : null}
+        </main>
+
+        <Palette open={paletteOpen} onOpenChange={setPaletteOpen} commands={commands} />
+        <PauseDialog
+          open={pauseOpen}
+          onOpenChange={setPauseOpen}
+          pause={pause}
           readOnly={readOnly}
-          busy={busy}
-          status={status}
-          onApprove={() => void decide(true)}
-          onReject={() => void decide(false)}
+          busy={pauseBusy}
+          onConfirm={(pVal, reason) => void handlePauseConfirm(pVal, reason)}
         />
-      </main>
-
-      <Palette open={palette} onOpenChange={setPalette} commands={commands} />
-    </div>
+        <DiffDialog
+          open={diffOpen}
+          onOpenChange={setDiffOpen}
+          runName={selectedRunObj?.name ?? detail?.run.name ?? 'run'}
+          diff={diff}
+          artifactId={detail ? (latestDiffArtifact(detail)?.id ?? null) : null}
+        />
+        <ShortcutDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
+        <MobileNavDrawer
+          open={mobileNavOpen}
+          onOpenChange={setMobileNavOpen}
+          groups={navGroups}
+          view={route.view}
+          waitingCount={waitingCount}
+          onSelectView={(v) => navigateView(v)}
+          autonomyPaused={isPaused}
+          autonomySub={autonomySub}
+          onOpenPause={() => setPauseOpen(true)}
+          subject={subjectLabel}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          version={versionLabel}
+        />
+        <ToastRegion toast={toast} onDismiss={() => setToast(null)} />
+      </div>
+    </Tooltip.Provider>
   );
 }
 
-function ResourceView({ view }: { view: ViewKey }) {
-  switch (view) {
+function ResourceViewSwitch(p: {
+  view: Exclude<ViewKey, 'runs'>;
+  selectedRowKey: string | null;
+  onSelectRow: (key: string, resource: SelectedResource) => void;
+  onSyncSelected: (resource: SelectedResource | null) => void;
+  onOpenRun: (runId: string) => void;
+  now: number;
+  rev: number;
+}) {
+  switch (p.view) {
     case 'automations':
-      return <AutomationsView />;
+      return <AutomationsView {...p} />;
     case 'scorecard':
       return <ScorecardView />;
+    case 'memory':
+      return <MemoryView {...p} />;
+    case 'audit':
+      return <AuditView {...p} />;
     case 'catalog':
-      return <CatalogView />;
+      return <CatalogView {...p} />;
     case 'connectors':
-      return <ConnectorsView />;
+      return <ConnectorsView {...p} />;
     case 'repositories':
-      return <RepositoriesView />;
+      return <RepositoriesView {...p} />;
     case 'trustpolicies':
-      return <TrustPoliciesView />;
+      return <TrustPoliciesView {...p} />;
     case 'targetclusters':
-      return <TargetClustersView />;
+      return <TargetClustersView {...p} />;
     case 'fleet':
-      return <FleetView />;
-    default:
-      return null;
+      return <FleetView {...p} />;
   }
 }
 
@@ -438,12 +1224,29 @@ function RunsPane(p: {
   total: number;
   overview: Overview | null;
   waiting: number;
-  win: Window;
-  filter: Filter;
-  setFilter: (f: Filter) => void;
+  oldestWaitingAge: string;
+  win: WindowKey;
+  phaseFilter: PhaseFilter;
+  phaseCounts: Record<PhaseFilter, number>;
+  query: string;
+  policy: string;
+  policyOptions: string[];
+  sortField: SortField;
+  sortDir: SortDir;
   selected: string | null;
-  select: (id: string) => void;
-  rowRefs: Map<string, HTMLTableRowElement>;
+  flashedRunId: string | null;
+  hasMore: boolean;
+  searchRef: React.RefObject<HTMLInputElement | null>;
+  rowRefs: Map<string, HTMLElement>;
+  now: number;
+  hasError: boolean;
+  onPhaseChange: (f: PhaseFilter) => void;
+  onQueryChange: (q: string) => void;
+  onPolicyChange: (policy: string) => void;
+  onClearFilters: () => void;
+  onSort: (field: SortField) => void;
+  onSelect: (id: string) => void;
+  onLoadMore: () => void;
 }) {
   const o = p.overview;
   const w = o ? (p.win === '7d' ? o.runs7d : p.win === '30d' ? o.runs30d : null) : null;
@@ -453,106 +1256,222 @@ function RunsPane(p: {
   const failed = w ? (w.byPhase.Failed ?? 0) : null;
   const winLabel = p.win === '7d' ? 'in 7 days' : p.win === '30d' ? 'in 30 days' : 'since install';
 
+  const onRowKey = (e: ReactKeyEvent<HTMLElement>, id: string) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      p.onSelect(id);
+    }
+  };
+
   return (
     <>
       <div className="metrics" id="metrics-panel" role="tabpanel" aria-labelledby={`win-${p.win}`}>
         <div className="metric">
-          <div className="l">Runs {winLabel}</div>
+          <div className="l">{`Runs ${winLabel}`}</div>
           <div className="v mono">{total}</div>
           <div className="s">{ok === null ? `${o?.activeRuns ?? 0} active now` : `${ok} succeeded, ${failed} failed`}</div>
         </div>
-        <div className="metric">
+        <button
+          type="button"
+          className={`metric metric-btn${p.phaseFilter === 'waiting' ? ' active' : ''}`}
+          onClick={() => p.onPhaseChange(p.phaseFilter === 'waiting' ? 'all' : 'waiting')}
+        >
           <div className="l">Awaiting approval</div>
           <div className="v mono">{p.waiting}</div>
-          <div className="s">{p.waiting > 0 ? 'press A or R in the inspector' : 'nothing to decide'}</div>
-        </div>
+          <div className="s">{p.waiting > 0 && p.oldestWaitingAge ? `oldest waiting ${p.oldestWaitingAge}` : 'nothing to decide'}</div>
+        </button>
         <div className="metric">
           <div className="l">Verified pull requests</div>
           <div className="v mono">{o?.prs.verified ?? 0}</div>
-          <div className="s">{o?.prs.merged ?? 0} merged since install</div>
+          <div className="s">{`${o?.prs.merged ?? 0} merged since install`}</div>
         </div>
         <div className="metric">
-          <div className="l">Model spend {winLabel}</div>
+          <div className="l">{`Model spend ${winLabel}`}</div>
           <div className="v mono">{usd(cost)}</div>
           <div className="s">{total > 0 ? `${usd(cost / total)} per run` : 'no runs yet'}</div>
         </div>
       </div>
 
+      {/* P1-7 One toolbar row: search (/), phase segments with counts, automation filter */}
       <div className="filterbar">
-        <div className="scroll-x">
-          <div className="seg" aria-label="Filter runs by phase">
-            {filters.map((f) => (
-              <button key={f.key} type="button" aria-pressed={p.filter === f.key} onClick={() => p.setFilter(f.key)}>
-                {f.label}
-              </button>
-            ))}
+        <div className="filterbar-l">
+          <input
+            ref={p.searchRef}
+            type="search"
+            className="filter-input runs-search"
+            value={p.query}
+            onChange={(e) => p.onQueryChange(e.target.value)}
+            placeholder="Search runs (/)"
+            aria-label="Search runs"
+          />
+          <div className="scroll-x">
+            <div className="seg" role="group" aria-label="Filter runs by phase">
+              {PHASE_FILTERS.map((f) => (
+                <button
+                  key={f.key}
+                  type="button"
+                  title={f.fullLabel ?? f.label}
+                  aria-label={f.fullLabel ?? f.label}
+                  aria-pressed={p.phaseFilter === f.key}
+                  onClick={() => p.onPhaseChange(f.key)}
+                >
+                  <span>{f.label}</span>
+                  <span className="seg-count mono">{p.phaseCounts[f.key]}</span>
+                </button>
+              ))}
+            </div>
           </div>
+          {p.policyOptions.length > 0 ? (
+            <select
+              className="select-input"
+              aria-label="Filter by automation"
+              value={p.policy}
+              onChange={(e) => p.onPolicyChange(e.target.value)}
+            >
+              <option value="">All automations</option>
+              {p.policyOptions.map((pol) => (
+                <option key={pol} value={pol}>
+                  {pol}
+                </option>
+              ))}
+            </select>
+          ) : null}
         </div>
-        <span className="count nw mono">
-          {p.runs.length} of {p.total}
-        </span>
+        <span className="count nw mono">{`${p.runs.length} of ${p.total}`}</span>
       </div>
 
       {p.runs.length === 0 ? (
-        <div className="empty">
-          <strong>No runs match</strong>
-          {p.total === 0 ? (
-            <>
-              Runs appear when an Automation fires. Run <span className="mono">faberctl status</span> to check the controller.
-            </>
-          ) : (
-            'Pick another phase filter.'
-          )}
-        </div>
+        p.hasError && p.total === 0 ? null : (
+          <div className="empty">
+            {p.total === 0 ? (
+              <>
+                <strong>No runs yet</strong>
+                Runs appear when an Automation fires. Run <span className="mono">faberctl status</span> to check the controller.
+              </>
+            ) : (
+              <>
+                <strong>No runs match these filters</strong>
+                <button type="button" className="btn mt-2" onClick={p.onClearFilters}>
+                  Clear filters
+                </button>
+              </>
+            )}
+          </div>
+        )
       ) : (
         <div className="table-wrap">
-          <table className="tbl rows" aria-label="AutomationRuns" role="grid">
+          {/* Desktop and tablet table (no role="grid" per P2-5) */}
+          <table className="tbl rows runs-table" aria-label="Runs">
             <thead>
               <tr>
                 <th scope="col">Run</th>
                 <th scope="col">Automation</th>
-                <th scope="col">Target</th>
+                <th scope="col" className="col-wide">Target</th>
+                <th scope="col">Summary</th>
+                <th scope="col">Change</th>
                 <th scope="col">Phase</th>
                 <th scope="col">Trust</th>
-                <th scope="col">Verdict sha256</th>
-                <th scope="col" className="num">
-                  Cost
+                <th scope="col" className="num col-wide">
+                  <button type="button" className="sort-btn" onClick={() => p.onSort('cost')}>
+                    Cost{p.sortField === 'cost' ? (p.sortDir === 'desc' ? ' ↓' : ' ↑') : ''}
+                  </button>
                 </th>
                 <th scope="col" className="num">
-                  Started
+                  <button type="button" className="sort-btn" onClick={() => p.onSort('started')}>
+                    Started{p.sortField === 'started' ? (p.sortDir === 'desc' ? ' ↓' : ' ↑') : ''}
+                  </button>
                 </th>
               </tr>
             </thead>
             <tbody>
-              {p.runs.map((r) => (
-                <tr
-                  key={r.id}
-                  ref={(el) => {
-                    if (el) p.rowRefs.set(r.id, el);
-                    else p.rowRefs.delete(r.id);
-                  }}
-                  aria-selected={r.id === p.selected}
-                  onClick={() => p.select(r.id)}
-                >
-                  <td className="mono">{r.name}</td>
-                  <td>{r.policyName}</td>
-                  <td className="mono ink2">{target(r)}</td>
-                  <td>
-                    <PhaseBadge phase={r.phase} />
-                  </td>
-                  <td className="mono">{r.trustDecision?.effective ?? <span className="muted">none</span>}</td>
-                  <td className="mono ink2" title={r.evidence?.verdictDigest}>
-                    {r.evidence?.verdictDigest ? shortHex(r.evidence.verdictDigest) : <span className="muted">none</span>}
-                  </td>
-                  <td className="num mono">{usd(r.costUsd)}</td>
-                  <td className="num ink2">{ago(r.startedAt)}</td>
-                </tr>
-              ))}
+              {p.runs.map((r) => {
+                const summary = runProposal(r);
+                const chg = changeBadge(r.evidence);
+                return (
+                  <tr
+                    key={r.id}
+                    tabIndex={0}
+                    className={p.flashedRunId === r.id ? 'sse-flash' : undefined}
+                    ref={(el) => {
+                      if (el) p.rowRefs.set(r.id, el);
+                      else p.rowRefs.delete(r.id);
+                    }}
+                    aria-selected={r.id === p.selected}
+                    onClick={() => p.onSelect(r.id)}
+                    onKeyDown={(e) => onRowKey(e, r.id)}
+                  >
+                    <td className="mono">{r.name}</td>
+                    <td>
+                      <span className="cell-trunc cell-auto" data-allow-clip title={r.policyName}>
+                        {r.policyName}
+                      </span>
+                    </td>
+                    <td className="ink2 col-wide">
+                      <span className="cell-trunc cell-target" data-allow-clip title={target(r)}>
+                        {target(r)}
+                      </span>
+                    </td>
+                    <td>
+                      <span className="cell-trunc cell-summary" data-allow-clip title={summary}>
+                        {summary}
+                      </span>
+                    </td>
+                    <td className="mono ink2">{chg || <span className="muted">None</span>}</td>
+                    <td>
+                      <PhaseBadge phase={r.phase} />
+                    </td>
+                    <td>
+                      <TrustLabel level={r.trustDecision?.effective} />
+                    </td>
+                    <td className="num mono col-wide">{usd(r.costUsd)}</td>
+                    <td className="num ink2" title={absTime(r.startedAt)}>
+                      {ago(r.startedAt, p.now)}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
+
+          {/* Phone (<720px) two-line list rows so Phase is always visible with zero horizontal scroll (P2-1) */}
+          <ul className="runs-mobile-list" aria-label="Runs">
+            {p.runs.map((r) => (
+              <li
+                key={r.id}
+                tabIndex={0}
+                className={`runs-mobile-row${r.id === p.selected ? ' is-selected' : ''}${p.flashedRunId === r.id ? ' sse-flash' : ''}`}
+                aria-selected={r.id === p.selected}
+                onClick={() => p.onSelect(r.id)}
+                onKeyDown={(e) => onRowKey(e, r.id)}
+              >
+                <div className="rm-line1">
+                  <span className="rm-policy" data-allow-clip>
+                    {r.policyName}
+                  </span>
+                  <PhaseBadge phase={r.phase} />
+                </div>
+                <div className="rm-line2">
+                  <span className="mono">{r.name}</span>
+                  <span className="sep" aria-hidden="true">/</span>
+                  <span className="ink2" data-allow-clip>{target(r)}</span>
+                  <span className="rm-age ink2" title={absTime(r.startedAt)}>
+                    {ago(r.startedAt, p.now)}
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+
+          {p.hasMore ? (
+            <div className="load-more-bar">
+              <span className="muted">Showing {p.runs.length} runs</span>
+              <button type="button" className="btn btn-sm" onClick={p.onLoadMore}>
+                Load more
+              </button>
+            </div>
+          ) : null}
         </div>
       )}
     </>
   );
 }
-

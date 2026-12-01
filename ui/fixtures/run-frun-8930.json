@@ -1,0 +1,116 @@
+{
+  "run": {
+    "id": "frun-8930",
+    "namespace": "data",
+    "name": "frun-8930",
+    "policyName": "pvc-capacity-guard",
+    "repoName": "home-ops",
+    "targetPath": "postgres-main",
+    "rootCause": "Expand data/postgres-main PVC from 40Gi to 60Gi after usage reached 88%",
+    "triggerSource": "alertmanager:KubePersistentVolumeFillingUp",
+    "phase": "Failed",
+    "tier": 1,
+    "dryRun": false,
+    "modelPrimary": "qwen3-coder-30b",
+    "steps": 6,
+    "costUsd": 0.0031,
+    "error": "Server-side dry-run rejected patch: StorageClass local-path does not allow volume expansion (allowVolumeExpansion is false)",
+    "startedAt": "@-15200s",
+    "updatedAt": "@-15140s",
+    "finishedAt": "@-15140s",
+    "trustDecision": {
+      "effective": "HITL",
+      "requested": "Auto",
+      "reason": "TrustPolicy prod-ceiling",
+      "blockedBy": "TrustPolicy/prod-ceiling"
+    },
+    "evidence": {
+      "verdictDigest": "sha256:c4f8a2e6b0d3f7a1c5e9b3d6f0a4c8e2b7d1f5a9c3e6b0d4f8a2c7e1b5d9f3a6",
+      "inputsDigest": "sha256:4c0e7d2a91b3f6e85d17c2a09b4e3f61a8d5c7e2b90f1d3a6c4e8b2d7f0a9c15",
+      "sandboxClaimName": "frun-8930-sbx",
+      "sandboxClass": "gvisor",
+      "egressHosts": [],
+      "validatorCommand": "kubeconform -strict",
+      "validatorExitCode": 0,
+      "dryRunPassed": false,
+      "diffFiles": 0,
+      "diffLines": 0,
+      "secretScanPassed": true,
+      "recordedAt": "@-15150s"
+    }
+  },
+  "steps": [
+    {
+      "id": "f1",
+      "seq": 1,
+      "kind": "pre_check",
+      "payloadJson": "{\"summary\":\"PVC data/postgres-main at 88.4% utilization (35.4Gi of 40Gi)\",\"pvc\":\"data/postgres-main\",\"usagePct\":88.4}",
+      "durationMs": 11,
+      "costUsd": 0
+    },
+    {
+      "id": "f2",
+      "seq": 2,
+      "kind": "llm_turn",
+      "model": "qwen3-coder-30b",
+      "payloadJson": "{\"summary\":\"Inspect PVC manifest and StorageClass capability\",\"inputTokens\":4910,\"outputTokens\":320}",
+      "durationMs": 1410,
+      "costUsd": 0.0014
+    },
+    {
+      "id": "f3",
+      "seq": 3,
+      "kind": "tool_call",
+      "name": "prometheus.query",
+      "payloadJson": "{\"summary\":\"Confirmed 1.8Gi/day growth rate over last 7 days\",\"growthRate\":\"1.8Gi/day\"}",
+      "durationMs": 74,
+      "costUsd": 0
+    },
+    {
+      "id": "f4",
+      "seq": 4,
+      "kind": "llm_turn",
+      "model": "qwen3-coder-30b",
+      "payloadJson": "{\"summary\":\"Propose PVC spec.resources.requests.storage increase from 40Gi to 60Gi\",\"proposedStorage\":\"60Gi\"}",
+      "durationMs": 1180,
+      "costUsd": 0.0017
+    },
+    {
+      "id": "f5",
+      "seq": 5,
+      "kind": "sandbox_exec",
+      "payloadJson": "{\"summary\":\"kubeconform schema validation passed\",\"command\":\"kubeconform -strict\",\"exitCode\":0}",
+      "durationMs": 1120,
+      "costUsd": 0
+    },
+    {
+      "id": "f6",
+      "seq": 6,
+      "kind": "diff_gate",
+      "payloadJson": "{\"summary\":\"Server-side dry-run rejected PVC resize on local-path StorageClass\",\"error\":\"StorageClass local-path has allowVolumeExpansion=false\",\"failed\":true}",
+      "durationMs": 165,
+      "costUsd": 0
+    }
+  ],
+  "artifacts": [],
+  "trustDecision": {
+    "effective": "HITL",
+    "requested": "Auto",
+    "reason": "TrustPolicy prod-ceiling",
+    "blockedBy": "TrustPolicy/prod-ceiling"
+  },
+  "evidence": {
+    "verdictDigest": "sha256:c4f8a2e6b0d3f7a1c5e9b3d6f0a4c8e2b7d1f5a9c3e6b0d4f8a2c7e1b5d9f3a6",
+    "inputsDigest": "sha256:4c0e7d2a91b3f6e85d17c2a09b4e3f61a8d5c7e2b90f1d3a6c4e8b2d7f0a9c15",
+    "sandboxClaimName": "frun-8930-sbx",
+    "sandboxClass": "gvisor",
+    "egressHosts": [],
+    "validatorCommand": "kubeconform -strict",
+    "validatorExitCode": 0,
+    "dryRunPassed": false,
+    "diffFiles": 0,
+    "diffLines": 0,
+    "secretScanPassed": true,
+    "recordedAt": "@-15150s"
+  }
+}

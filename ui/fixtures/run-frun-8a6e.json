@@ -1,0 +1,153 @@
+{
+  "run": {
+    "id": "frun-8a6e",
+    "namespace": "search",
+    "name": "frun-8a6e",
+    "policyName": "oomkill-rightsizer",
+    "repoName": "home-ops",
+    "targetPath": "indexer",
+    "rootCause": "Raise search/indexer memory limit from 512Mi to 768Mi after bulk reindex OOM kills",
+    "triggerSource": "alertmanager:KubePodOOMKilled",
+    "phase": "Succeeded",
+    "tier": 1,
+    "dryRun": false,
+    "modelPrimary": "qwen3-coder-30b",
+    "steps": 9,
+    "costUsd": 0.0023,
+    "prUrl": "https://github.com/faberops/home-ops/pull/212",
+    "prNumber": 212,
+    "prState": "merged",
+    "startedAt": "@-3700s",
+    "updatedAt": "@-3640s",
+    "finishedAt": "@-3640s",
+    "trustDecision": {
+      "effective": "Auto",
+      "requested": "Auto",
+      "reason": "promoted after 25 clean runs"
+    },
+    "evidence": {
+      "verdictDigest": "sha256:e27a90c4d1b5f3a86c0e2d7b9f4a1c3e5d8b0f2a6c9e1d3b7f5a0c8e2d4b6f19",
+      "inputsDigest": "sha256:4c0e7d2a91b3f6e85d17c2a09b4e3f61a8d5c7e2b90f1d3a6c4e8b2d7f0a9c15",
+      "sandboxClaimName": "frun-8a6e-sbx",
+      "sandboxClass": "gvisor",
+      "egressHosts": [],
+      "validatorCommand": "kubeconform -strict",
+      "validatorExitCode": 0,
+      "dryRunPassed": true,
+      "diffFiles": 1,
+      "diffLines": 2,
+      "secretScanPassed": true,
+      "recordedAt": "@-3670s"
+    },
+    "verification": {
+      "state": "Verified",
+      "checkedAt": "@-3100s",
+      "message": "Pod search/indexer healthy for 10m with zero OOM kills",
+      "commitSha": "e7a41b9c8d20"
+    }
+  },
+  "steps": [
+    {
+      "id": "a1",
+      "seq": 1,
+      "kind": "pre_check",
+      "payloadJson": "{\"summary\":\"Alert KubePodOOMKilled matched on search/indexer, 4 kills in 2h\",\"kills\":4}",
+      "durationMs": 5,
+      "costUsd": 0
+    },
+    {
+      "id": "a2",
+      "seq": 2,
+      "kind": "llm_turn",
+      "model": "qwen3-coder-30b",
+      "payloadJson": "{\"summary\":\"Read 7 day memory profile for search/indexer\",\"inputTokens\":4310,\"outputTokens\":240}",
+      "durationMs": 1150,
+      "costUsd": 0.0008
+    },
+    {
+      "id": "a3",
+      "seq": 3,
+      "kind": "tool_call",
+      "name": "prometheus.query_range",
+      "payloadJson": "{\"summary\":\"Peak working set 690Mi during nightly reindex\",\"peak\":\"690Mi\"}",
+      "durationMs": 92,
+      "costUsd": 0
+    },
+    {
+      "id": "a4",
+      "seq": 4,
+      "kind": "llm_turn",
+      "model": "qwen3-coder-30b",
+      "payloadJson": "{\"summary\":\"Raise memory limit from 512Mi to 768Mi in apps/search/indexer/helmrelease.yaml\",\"proposedLimit\":\"768Mi\"}",
+      "durationMs": 940,
+      "costUsd": 0.0009
+    },
+    {
+      "id": "a5",
+      "seq": 5,
+      "kind": "extract_diff",
+      "payloadJson": "{\"summary\":\"1 file changed, +1 -1\",\"files\":1,\"lines\":2}",
+      "durationMs": 10,
+      "costUsd": 0
+    },
+    {
+      "id": "a6",
+      "seq": 6,
+      "kind": "sandbox_exec",
+      "payloadJson": "{\"summary\":\"kubeconform -strict passed with zero egress\",\"exitCode\":0}",
+      "durationMs": 1520,
+      "costUsd": 0
+    },
+    {
+      "id": "a7",
+      "seq": 7,
+      "kind": "diff_gate",
+      "payloadJson": "{\"summary\":\"Diff within allowed paths and line budget, secret scan passed\",\"secretScan\":\"pass\"}",
+      "durationMs": 7,
+      "costUsd": 0
+    },
+    {
+      "id": "a8",
+      "seq": 8,
+      "kind": "pr_sync",
+      "payloadJson": "{\"summary\":\"Opened and merged pull request #212 under Auto trust\",\"prNumber\":212,\"commitSha\":\"e7a41b9c8d20\"}",
+      "durationMs": 640,
+      "costUsd": 0
+    },
+    {
+      "id": "a9",
+      "seq": 9,
+      "kind": "verifier",
+      "model": "qwen3-coder-30b",
+      "payloadJson": "{\"summary\":\"Post-merge verification passed after 10m steady state\",\"state\":\"Verified\"}",
+      "durationMs": 310,
+      "costUsd": 0.0006
+    }
+  ],
+  "artifacts": [],
+  "trustDecision": {
+    "effective": "Auto",
+    "requested": "Auto",
+    "reason": "promoted after 25 clean runs"
+  },
+  "evidence": {
+    "verdictDigest": "sha256:e27a90c4d1b5f3a86c0e2d7b9f4a1c3e5d8b0f2a6c9e1d3b7f5a0c8e2d4b6f19",
+    "inputsDigest": "sha256:4c0e7d2a91b3f6e85d17c2a09b4e3f61a8d5c7e2b90f1d3a6c4e8b2d7f0a9c15",
+    "sandboxClaimName": "frun-8a6e-sbx",
+    "sandboxClass": "gvisor",
+    "egressHosts": [],
+    "validatorCommand": "kubeconform -strict",
+    "validatorExitCode": 0,
+    "dryRunPassed": true,
+    "diffFiles": 1,
+    "diffLines": 2,
+    "secretScanPassed": true,
+    "recordedAt": "@-3670s"
+  },
+  "verification": {
+    "state": "Verified",
+    "checkedAt": "@-3100s",
+    "message": "Pod search/indexer healthy for 10m with zero OOM kills",
+    "commitSha": "e7a41b9c8d20"
+  }
+}

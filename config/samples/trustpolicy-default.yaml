@@ -10,7 +10,7 @@ spec:
       ceiling: AITL
     - actionKind: k8s_action
       ceiling: HITL
-  changeFreezeWindows:
+  changeFreeze:
     - name: weekend-freeze
       daysOfWeek:
         - Sat

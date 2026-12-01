@@ -7,11 +7,20 @@
       "default": true,
       "ready": true,
       "spec": {
-        "url": "http://litellm.ai.svc:4000"
+        "url": "http://litellm.ai.svc:4000",
+        "capabilities": ["chat.completions"]
       },
       "status": {
         "resolvedHost": "litellm.ai.svc",
-        "lastCheckedAt": "@-45s"
+        "lastCheckedAt": "@-45s",
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "reason": "Reachable",
+            "message": "HTTP 200 from /health in 14 ms"
+          }
+        ]
       }
     },
     {
@@ -21,11 +30,20 @@
       "default": false,
       "ready": true,
       "spec": {
-        "url": "https://api.github.com"
+        "url": "https://api.github.com",
+        "capabilities": ["pulls.write", "contents.write"]
       },
       "status": {
         "resolvedHost": "api.github.com",
-        "lastCheckedAt": "@-45s"
+        "lastCheckedAt": "@-45s",
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "reason": "Authenticated",
+            "message": "GitHub App installation token valid"
+          }
+        ]
       }
     },
     {
@@ -35,11 +53,21 @@
       "default": true,
       "ready": true,
       "spec": {
-        "url": "http://prometheus-mcp.observability.svc:8080/mcp"
+        "url": "http://prometheus-mcp.observability.svc:8080/mcp",
+        "capabilities": ["metrics.query", "metrics.query_range"],
+        "allowedTools": ["prometheus.query", "prometheus.query_range"]
       },
       "status": {
         "resolvedHost": "prometheus-mcp.observability.svc",
-        "lastCheckedAt": "@-45s"
+        "lastCheckedAt": "@-45s",
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "reason": "Reachable",
+            "message": "MCP tools/list returned 2 tools"
+          }
+        ]
       }
     },
     {
@@ -49,11 +77,20 @@
       "default": true,
       "ready": false,
       "spec": {
-        "url": "https://slack.com/api"
+        "url": "https://slack.com/api",
+        "capabilities": ["notifications.post"]
       },
       "status": {
         "resolvedHost": "slack.com",
-        "lastCheckedAt": "@-300s"
+        "lastCheckedAt": "@-300s",
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "False",
+            "reason": "SecretMissing",
+            "message": "Secret faber/slack-bot-token not found in namespace faber"
+          }
+        ]
       }
     }
   ],
