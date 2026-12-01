@@ -1901,7 +1901,7 @@ run_scenario_7() {
     --set image.pullPolicy=IfNotPresent \
     --set networkPolicy.enabled=true \
     --set-json 'networkPolicy.llmNamespaces=["faber-e2e-infra"]' \
-    --set-json 'rbac.extraClusterRules=[{"apiGroups":["external-secrets.io"],"resources":["externalsecrets"],"verbs":["get","list"]},{"apiGroups":["cert-manager.io"],"resources":["certificates"],"verbs":["get","list"]}]' \
+    --set-json 'rbac.extraClusterRules=[{"apiGroups":["external-secrets.io"],"resources":["externalsecrets","clustersecretstores"],"verbs":["get","list"]},{"apiGroups":["cert-manager.io"],"resources":["certificates","certificaterequests","clusterissuers"],"verbs":["get","list"]}]' \
     --wait --timeout 180s
 
   local deploy_s7_json
