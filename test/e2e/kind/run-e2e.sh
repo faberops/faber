@@ -771,13 +771,31 @@ EOF
   trigger_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/policies/e2e-manifest-fix/runs" \
     -H "Content-Type: application/json" \
     -d '{"namespace":"faber","input":{"targetPath":"kubernetes/apps/demo/deployment.yaml"}}')"
-  stop_port_forward
 
   run_name="$(printf '%s' "${trigger_resp}" | jq -r '.name // ""')"
   if [ -z "${run_name}" ]; then
+    stop_port_forward
     fail "Scenario 3 trigger did not return an AutomationRun name: ${trigger_resp}"
   fi
   log "Triggered Scenario 3 AutomationRun faber/${run_name}"
+
+  # Day-1 earned trust defaults to HITL even when Automation requests AITL; approve the verified sandbox diff.
+  wait_for_json_condition \
+    "AutomationRun faber/${run_name} paused in WaitingApproval with verified diff" \
+    180 faber "automationrun/${run_name}" \
+    '(.status.phase // "") == "WaitingApproval" and (.status.transcriptRef // "") != ""'
+
+  local s3_run_id s3_approve_resp
+  s3_run_id="$(kubectl -n faber get automationrun "${run_name}" -o json | jq -r '.status.transcriptRef // ""')"
+  s3_approve_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/runs/${s3_run_id}/approve" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d '{"actor":"e2e-cli","comment":"approve Scenario 3 sandbox-verified Forgejo PR"}')"
+  stop_port_forward
+  if ! printf '%s' "${s3_approve_resp}" | jq -e '.decision == "approved"' >/dev/null 2>&1; then
+    fail "Scenario 3 approve endpoint returned unexpected payload: ${s3_approve_resp}"
+  fi
+  log "Approved Day-1 HITL AutomationRun faber/${run_name} (runId=${s3_run_id})"
 
   wait_for_run_succeeded faber "${run_name}" 240
 
