@@ -23,8 +23,8 @@ func TestEmbeddedCRDParityWithConfigBases(t *testing.T) {
 		t.Fatalf("read embedded crds: %v", err)
 	}
 
-	if len(baseEntries) != 9 {
-		t.Fatalf("expected 9 CRDs in config/crd/bases, got %d", len(baseEntries))
+	if len(baseEntries) < 9 {
+		t.Fatalf("expected at least 9 CRDs in config/crd/bases, got %d", len(baseEntries))
 	}
 	if len(embeddedEntries) != len(baseEntries) {
 		t.Fatalf("embedded CRD count %d != config/crd/bases count %d", len(embeddedEntries), len(baseEntries))

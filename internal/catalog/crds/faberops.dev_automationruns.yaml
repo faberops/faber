@@ -1,0 +1,595 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: automationruns.faberops.dev
+spec:
+  group: faberops.dev
+  names:
+    categories:
+    - faber
+    kind: AutomationRun
+    listKind: AutomationRunList
+    plural: automationruns
+    shortNames:
+    - frun
+    singular: automationrun
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.automationRef.name
+      name: Automation
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.trustDecision.effective
+      name: Trust
+      type: string
+    - jsonPath: .status.verification.state
+      name: Verified
+      type: string
+    - jsonPath: .status.pr.number
+      name: PR
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          AutomationRun records one immutable execution of an Automation along with its
+          cryptographically verifiable sandbox evidence and post-merge verification outcome.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: AutomationRunSpec defines the immutable execution inputs
+              of one AutomationRun.
+            properties:
+              actor:
+                description: Actor identifies the verified user or service account
+                  that initiated the run, when applicable.
+                maxLength: 256
+                type: string
+              automationRef:
+                description: AutomationRef references the owning Automation in the
+                  same namespace.
+                properties:
+                  name:
+                    description: Name of the referenced object in the same namespace.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              dedupeKey:
+                description: DedupeKey identifies the logical target used for deduplication,
+                  cooldown, and history lookup.
+                maxLength: 256
+                type: string
+              dryRun:
+                description: DryRun runs investigation, validation, and evidence sealing
+                  without executing mutations.
+                type: boolean
+              input:
+                description: Input carries structured JSON input validated against
+                  Playbook.spec.inputSchema.
+                x-kubernetes-preserve-unknown-fields: true
+              triggerOrigin:
+                description: TriggerOrigin identifies the trust boundary that created
+                  this run.
+                enum:
+                - trigger
+                - crd
+                - cli
+                - api
+                - ui
+                type: string
+              triggerSource:
+                description: TriggerSource identifies what created this run (cron,
+                  webhook, kubernetes, connector, manual, api, ui).
+                maxLength: 64
+                minLength: 1
+                type: string
+            required:
+            - automationRef
+            - triggerSource
+            type: object
+            x-kubernetes-validations:
+            - message: AutomationRun spec is immutable once created
+              rule: self == oldSelf
+          status:
+            description: |-
+              AutomationRunStatus holds compact execution metadata kept strictly under 64 KiB
+              for etcd hygiene. Full transcripts, raw tool outputs, and evidence bundles live in internal/store.
+            properties:
+              actionResults:
+                description: ActionResults holds compact execution outcomes for routed
+                  actions triggered by this run.
+                items:
+                  description: ActionResultStatus records the compact execution outcome
+                    of one routed Playbook action.
+                  properties:
+                    actionName:
+                      description: ActionName identifies the PlaybookAction executed.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    executedAt:
+                      description: ExecutedAt records when the action finished executing.
+                      format: date-time
+                      type: string
+                    kind:
+                      description: Kind is the ActionKind executed.
+                      enum:
+                      - open_pr
+                      - push_to_pr
+                      - comment_on_pr
+                      - create_issue
+                      - k8s_action
+                      - notify
+                      - webhook
+                      type: string
+                    message:
+                      description: Message holds a compact human-readable status or
+                        error message.
+                      maxLength: 1024
+                      type: string
+                    status:
+                      description: Status summarizes the outcome (succeeded, failed,
+                        skipped, blocked, pending_approval, or observe).
+                      enum:
+                      - succeeded
+                      - failed
+                      - skipped
+                      - blocked
+                      - pending_approval
+                      - observe
+                      type: string
+                    target:
+                      description: Target identifies the affected resource, pull request,
+                        issue, or connector.
+                      maxLength: 512
+                      type: string
+                  required:
+                  - actionName
+                  - kind
+                  - status
+                  type: object
+                maxItems: 32
+                type: array
+              approval:
+                description: Approval holds human-in-the-loop approval state and quorum
+                  records.
+                properties:
+                  approvals:
+                    description: Approvals records individual verified approvals collected
+                      so far.
+                    items:
+                      description: ApprovalRecord captures one verified individual
+                        approval decision in a quorum workflow.
+                      properties:
+                        actor:
+                          description: Actor identifies the verified user who submitted
+                            this approval.
+                          maxLength: 256
+                          minLength: 1
+                          type: string
+                        comment:
+                          description: Comment holds an optional short review note
+                            attached to this approval.
+                          maxLength: 512
+                          type: string
+                        decidedAt:
+                          description: DecidedAt records when this approval was recorded.
+                          format: date-time
+                          type: string
+                      required:
+                      - actor
+                      type: object
+                    maxItems: 10
+                    type: array
+                  comment:
+                    description: Comment holds an optional review note attached to
+                      the decision.
+                    maxLength: 2048
+                    type: string
+                  decidedAt:
+                    description: DecidedAt records when the approval decision was
+                      finalized.
+                    format: date-time
+                    type: string
+                  decidedBy:
+                    description: DecidedBy identifies the human actor or system that
+                      finalized the approval.
+                    maxLength: 256
+                    type: string
+                  expiresAt:
+                    description: ExpiresAt records when a pending approval automatically
+                      expires.
+                    format: date-time
+                    type: string
+                  required:
+                    description: Required reports whether human approval was required
+                      for this run.
+                    type: boolean
+                  requiredApprovals:
+                    description: |-
+                      RequiredApprovals is the total number of distinct verified approvals required
+                      before this run transitions out of WaitingApproval.
+                    format: int32
+                    maximum: 5
+                    minimum: 1
+                    type: integer
+                  state:
+                    description: State is the current approval state (Pending, Approved,
+                      Rejected, or Expired).
+                    enum:
+                    - Pending
+                    - Approved
+                    - Rejected
+                    - Expired
+                    type: string
+                required:
+                - required
+                type: object
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the run state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              error:
+                description: Error holds a concise summary when the run failed.
+                maxLength: 2048
+                type: string
+              evidence:
+                description: |-
+                  Evidence records the sandbox validation verdict digest, egress audit list, diff metrics,
+                  secret scan outcome, and server-side dry-run result.
+                properties:
+                  bundleDigest:
+                    description: BundleDigest is the SHA-256 digest of the full off-etcd
+                      evidence bundle stored in internal/store.
+                    maxLength: 128
+                    type: string
+                  diffFiles:
+                    description: DiffFiles is the number of files changed in the validated
+                      diff.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  diffLines:
+                    description: DiffLines is the total added and removed lines in
+                      the validated diff.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  dryRunPassed:
+                    description: DryRunPassed records whether Kubernetes server-side
+                      dry-run (dryRun=All) succeeded.
+                    type: boolean
+                  egressHosts:
+                    description: EgressHosts lists every external host permitted during
+                      execution (empty for zero-egress runs).
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                  inputsDigest:
+                    description: InputsDigest is the SHA-256 digest of the normalized
+                      run inputs.
+                    maxLength: 128
+                    type: string
+                  modelDigest:
+                    description: ModelDigest is the SHA-256 digest binding the model
+                      identifier and prompt hash.
+                    maxLength: 128
+                    type: string
+                  recordedAt:
+                    description: RecordedAt records when the evidence verdict was
+                      computed and sealed.
+                    format: date-time
+                    type: string
+                  sandboxClaimName:
+                    description: SandboxClaimName records the ephemeral agent-sandbox
+                      SandboxClaim name used for validation.
+                    maxLength: 253
+                    type: string
+                  sandboxClass:
+                    description: SandboxClass records the sandbox runtime class or
+                      template class (for example gvisor).
+                    maxLength: 128
+                    type: string
+                  secretScanPassed:
+                    description: SecretScanPassed records whether deterministic secret
+                      scanning passed with zero findings.
+                    type: boolean
+                  validatorCommand:
+                    description: ValidatorCommand records the validation command executed
+                      inside the sandbox.
+                    maxLength: 1024
+                    type: string
+                  validatorExitCode:
+                    description: ValidatorExitCode records the process exit code of
+                      the sandbox validation command (0 indicates pass).
+                    format: int32
+                    type: integer
+                  verdictDigest:
+                    description: |-
+                      VerdictDigest is the canonical SHA-256 digest covering inputs, validator execution,
+                      egress hosts, diff summary, secret scan, and dry-run verdict in sha256 hex format.
+                    maxLength: 128
+                    type: string
+                type: object
+              finishedAt:
+                description: FinishedAt records when execution reached a terminal
+                  phase.
+                format: date-time
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the most recent generation observed
+                  by the controller.
+                format: int64
+                type: integer
+              output:
+                description: Output holds compact structured JSON matching Playbook.spec.outputSchema.
+                x-kubernetes-preserve-unknown-fields: true
+              phase:
+                description: Phase is the current lifecycle phase of the run.
+                enum:
+                - Pending
+                - Settling
+                - Running
+                - Verifying
+                - WaitingApproval
+                - Succeeded
+                - Failed
+                - Skipped
+                - Cancelled
+                type: string
+              pr:
+                description: PR holds pull request metadata created or updated by
+                  this run.
+                properties:
+                  branch:
+                    description: Branch is the head branch name used for the pull
+                      request.
+                    maxLength: 256
+                    type: string
+                  commitSha:
+                    description: CommitSHA is the latest commit SHA created by the
+                      run.
+                    maxLength: 128
+                    type: string
+                  number:
+                    description: Number is the forge pull request number.
+                    format: int32
+                    type: integer
+                  state:
+                    description: State is the last observed state of the pull request.
+                    enum:
+                    - open
+                    - merged
+                    - closed
+                    - skipped
+                    - failed
+                    type: string
+                  url:
+                    description: URL is the HTML URL of the pull request.
+                    maxLength: 2048
+                    type: string
+                  verified:
+                    description: Verified reports whether the commit carries a verified
+                      forge signature.
+                    type: boolean
+                type: object
+              startedAt:
+                description: StartedAt records when execution started.
+                format: date-time
+                type: string
+              steps:
+                description: Steps is the number of ReAct steps executed.
+                format: int32
+                minimum: 0
+                type: integer
+              transcriptRef:
+                description: |-
+                  TranscriptRef is an opaque reference pointing to the full run record and
+                  artifacts stored off-etcd in internal/store.
+                maxLength: 256
+                type: string
+              trustDecision:
+                description: TrustDecision records the canonical trust formula outcome
+                  applied to this run.
+                properties:
+                  blockedBy:
+                    description: BlockedBy identifies which factor limited or capped
+                      autonomy (for example trust_policy_ceiling, change_freeze, or
+                      kill_switch).
+                    maxLength: 64
+                    type: string
+                  budgetExceeded:
+                    description: BudgetExceeded reports whether a TrustPolicy action
+                      or cost budget was exceeded.
+                    type: boolean
+                  decidedAt:
+                    description: DecidedAt records when the trust decision was evaluated.
+                    format: date-time
+                    type: string
+                  effective:
+                    description: Effective is the final trust level enforced for this
+                      run.
+                    enum:
+                    - Observe
+                    - HITL
+                    - AITL
+                    - Auto
+                    type: string
+                  freezeActive:
+                    description: FreezeActive reports whether an active change freeze
+                      window capped autonomy to Observe.
+                    type: boolean
+                  killSwitchActive:
+                    description: KillSwitchActive reports whether a TrustPolicy or
+                      global kill switch capped autonomy to Observe.
+                    type: boolean
+                  reason:
+                    description: Reason holds the verbatim human-readable explanation
+                      of the trust decision.
+                    maxLength: 512
+                    type: string
+                  requested:
+                    description: Requested is the trust level requested by the Automation.
+                    enum:
+                    - Observe
+                    - HITL
+                    - AITL
+                    - Auto
+                    type: string
+                required:
+                - effective
+                type: object
+              usage:
+                description: Usage summarizes token counts and estimated USD spend.
+                properties:
+                  cachedTokens:
+                    description: CachedTokens is the subset of input tokens served
+                      from prompt cache.
+                    format: int64
+                    type: integer
+                  costUsd:
+                    description: CostUSD is the cumulative estimated cost in USD as
+                      a decimal string.
+                    pattern: ^[0-9]+(\.[0-9]+)?$
+                    type: string
+                  inputTokens:
+                    description: InputTokens is the total input token count across
+                      all LLM turns.
+                    format: int64
+                    type: integer
+                  outputTokens:
+                    description: OutputTokens is the total output token count across
+                      all LLM turns.
+                    format: int64
+                    type: integer
+                  reasoningTokens:
+                    description: ReasoningTokens is the reasoning token count reported
+                      by reasoning models.
+                    format: int64
+                    type: integer
+                type: object
+              verification:
+                description: Verification records post-merge or post-action recovery
+                  verification state.
+                properties:
+                  checkedAt:
+                    description: CheckedAt records when verification was last evaluated.
+                    format: date-time
+                    type: string
+                  commitSha:
+                    description: CommitSHA records the merged or reverted commit SHA
+                      verified by the controller.
+                    maxLength: 128
+                    type: string
+                  message:
+                    description: Message holds a compact human-readable verification
+                      summary or failure reason.
+                    maxLength: 1024
+                    type: string
+                  state:
+                    description: State is the current verification outcome (Pending,
+                      Verified, Reverted, Failed, or Skipped).
+                    enum:
+                    - Pending
+                    - Verified
+                    - Reverted
+                    - Failed
+                    - Skipped
+                    type: string
+                required:
+                - state
+                type: object
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

@@ -118,7 +118,8 @@ type TargetClusterStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:shortName=ftc;tcluster
+// +kubebuilder:storageversion
+// +kubebuilder:resource:shortName=ftc;tcluster,categories=faber
 // +kubebuilder:printcolumn:name="Endpoint",type="string",JSONPath=".spec.endpoint.server"
 // +kubebuilder:printcolumn:name="ReadOnly",type="boolean",JSONPath=".spec.readOnly"
 // +kubebuilder:printcolumn:name="Version",type="string",JSONPath=".status.kubernetesVersion"

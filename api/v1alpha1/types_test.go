@@ -1338,9 +1338,20 @@ func loadCompiledCRDValidators(t *testing.T) map[string]*compiledCRDValidator {
 			t.Fatalf("convert CRD %s: %v", entry.Name(), err)
 		}
 		var schemaProps *apiextensionsinternal.JSONSchemaProps
-		if len(internalCRD.Spec.Versions) > 0 && internalCRD.Spec.Versions[0].Schema != nil {
-			schemaProps = internalCRD.Spec.Versions[0].Schema.OpenAPIV3Schema
-		} else if internalCRD.Spec.Validation != nil {
+		hasV1Alpha1 := false
+		for i := range internalCRD.Spec.Versions {
+			if internalCRD.Spec.Versions[i].Name == GroupVersion.Version {
+				hasV1Alpha1 = true
+				if internalCRD.Spec.Versions[i].Schema != nil {
+					schemaProps = internalCRD.Spec.Versions[i].Schema.OpenAPIV3Schema
+				}
+				break
+			}
+		}
+		if !hasV1Alpha1 {
+			continue
+		}
+		if schemaProps == nil && internalCRD.Spec.Validation != nil {
 			schemaProps = internalCRD.Spec.Validation.OpenAPIV3Schema
 		}
 		if schemaProps == nil {

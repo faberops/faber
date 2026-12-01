@@ -51,12 +51,13 @@ func (f EventSinkFunc) Emit(ctx context.Context, event Event) {
 // external governors, staged tool-output truncation, SQLite steps, SSE events,
 // Prometheus metrics and OpenTelemetry spans.
 type Runner struct {
-	LLM       llm.Client
-	Store     store.Store
-	EventSink EventSink
-	Metrics   *observability.Metrics
-	Logger    *slog.Logger
-	CodeMode  CodeModeConfig
+	LLM        llm.Client
+	Store      store.Store
+	EventSink  EventSink
+	Metrics    *observability.Metrics
+	Logger     *slog.Logger
+	CodeMode   CodeModeConfig
+	Compaction CompactionConfig
 }
 
 // RunRequest carries all inputs for executing a single RemediationRun.
@@ -78,6 +79,7 @@ type RunRequest struct {
 	GovernorConfig     *governor.Config
 	Governor           *governor.Governor
 	CodeMode           *CodeModeConfig
+	Compaction         *CompactionConfig
 	Tools              []Tool
 	Sandbox            SandboxProvider
 	BeforeSandboxClose func(ctx context.Context, session SandboxSession, res *RunResult) error
@@ -94,6 +96,7 @@ type RunResult struct {
 	UsedFallback     bool
 	Repaired         bool
 	Model            string
+	CompactionCount  int
 }
 
 // Run executes the bounded ReAct loop and returns partial usage stats even on failure.
@@ -190,6 +193,11 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 	codeModeCfg := r.CodeMode
 	if req.CodeMode != nil {
 		codeModeCfg = *req.CodeMode
+	}
+
+	compactionCfg := r.Compaction
+	if req.Compaction != nil {
+		compactionCfg = *req.Compaction
 	}
 
 	toolMap := make(map[string]Tool, len(tools)+1)
@@ -432,6 +440,23 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 
 	// Multi-step ReAct loop with tools + forced submit_result tool.
 	for {
+		if compactionCfg.Enabled {
+			var didCompact bool
+			var cStats CompactionStats
+			messages, didCompact, cStats = CompactMessages(messages, compactionCfg)
+			if didCompact {
+				res.CompactionCount++
+				r.publishEvent(runCtx, req, "run.compacted", map[string]any{
+					"beforeMessages":        cStats.BeforeMessages,
+					"afterMessages":         cStats.AfterMessages,
+					"beforeEstimatedTokens": cStats.BeforeEstimatedTokens,
+					"afterEstimatedTokens":  cStats.AfterEstimatedTokens,
+					"compactedTurns":        cStats.CompactedTurns,
+					"compactedToolResults":  cStats.CompactedToolResults,
+				})
+			}
+		}
+
 		var choice *llm.ToolChoice
 		if forcedSubmit {
 			choice = &llm.ToolChoice{Mode: "tool", Name: schema.SubmitResultToolName}

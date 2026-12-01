@@ -1,0 +1,670 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: repositories.faberops.dev
+spec:
+  group: faberops.dev
+  names:
+    categories:
+    - faber
+    kind: Repository
+    listKind: RepositoryList
+    plural: repositories
+    shortNames:
+    - frepo
+    singular: repository
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.kind
+      name: Kind
+      type: string
+    - jsonPath: .spec.forge.provider
+      name: Provider
+      type: string
+    - jsonPath: .spec.forge.repo
+      name: Repo
+      type: string
+    - jsonPath: .status.ready
+      name: Ready
+      type: boolean
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Repository declares a Git repository, unified forge credentials, sandbox validator,
+          hard diff guardrails, active learning configuration, and workload ownership overrides.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              RepositorySpec defines forge access, sandbox validation, hard diff guardrails,
+              active learning, and workload ownership overrides for a Git repository.
+            properties:
+              context:
+                description: Context supplies curated repository conventions pinned
+                  in the cached prompt prefix.
+                properties:
+                  configMapRef:
+                    description: ConfigMapRef loads curated repository conventions
+                      from a ConfigMap in the same namespace.
+                    properties:
+                      key:
+                        description: Key within the ConfigMap data map.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name of the ConfigMap in the same namespace.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                  inline:
+                    description: Inline holds concise repository conventions directly
+                      in the CR.
+                    maxLength: 8192
+                    type: string
+                type: object
+              forge:
+                description: Forge configures the unified Git forge provider, coordinates,
+                  and credentials.
+                properties:
+                  baseUrl:
+                    description: BaseURL is the forge API base URL. Optional for github
+                      and gitlab, required for gitea and forgejo.
+                    maxLength: 512
+                    type: string
+                  branchPrefix:
+                    default: agent/
+                    description: BranchPrefix prefixes branches created by Faber for
+                      pull or merge requests.
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  defaultBranch:
+                    default: main
+                    description: DefaultBranch is the target base branch for pull
+                      or merge requests.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                  githubApp:
+                    description: |-
+                      GitHubApp configures GitHub App authentication when Provider is github.
+                      Mutually exclusive with tokenSecretRef.
+                    properties:
+                      appId:
+                        description: |-
+                          AppID is the optional numeric GitHub App identifier. When omitted, the controller
+                          reads appId from the referenced Secret.
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      installationId:
+                        description: |-
+                          InstallationID is the optional numeric GitHub App installation identifier.
+                          When omitted, the controller reads installationId from the referenced Secret.
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      secretRef:
+                        description: SecretRef references the same-namespace Secret
+                          key holding the GitHub App PEM private key.
+                        properties:
+                          key:
+                            description: Key within the Secret data map.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          name:
+                            description: Name of the Secret in the same namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - key
+                        - name
+                        type: object
+                    required:
+                    - secretRef
+                    type: object
+                  owner:
+                    description: Owner is the organization, user, or GitLab group
+                      path owning the repository.
+                    maxLength: 256
+                    minLength: 1
+                    type: string
+                  provider:
+                    description: Provider selects the forge API driver (github, gitlab,
+                      gitea, or forgejo).
+                    enum:
+                    - github
+                    - gitlab
+                    - gitea
+                    - forgejo
+                    type: string
+                  repo:
+                    description: Repo is the repository or project name within Owner.
+                    maxLength: 256
+                    minLength: 1
+                    type: string
+                  tokenSecretRef:
+                    description: |-
+                      TokenSecretRef points to a same-namespace Secret key holding a forge API token.
+                      Mutually exclusive with githubApp.
+                    properties:
+                      key:
+                        description: Key within the Secret data map.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name of the Secret in the same namespace.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                required:
+                - owner
+                - provider
+                - repo
+                type: object
+                x-kubernetes-validations:
+                - message: tokenSecretRef and githubApp are mutually exclusive
+                  rule: '!(has(self.tokenSecretRef) && has(self.githubApp))'
+                - message: githubApp authentication is only valid when provider is
+                    github
+                  rule: '!(has(self.githubApp) && self.provider != ''github'')'
+                - message: baseUrl is required when provider is gitea or forgejo
+                  rule: '!(self.provider in [''gitea'', ''forgejo''] && (!has(self.baseUrl)
+                    || size(self.baseUrl) == 0))'
+              guardrails:
+                description: Guardrails defines repository-wide hard diff gates enforced
+                  in operator code.
+                properties:
+                  allowPaths:
+                    description: AllowPaths restricts repository edits to matching
+                      path globs when non-empty.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                  denyPaths:
+                    default:
+                    - talos/**
+                    - .github/workflows/**
+                    - flux/**
+                    description: DenyPaths lists repository path globs that Faber
+                      may never modify.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                  maxChangedFiles:
+                    default: 20
+                    description: MaxChangedFiles caps the number of files modified
+                      by any single PR.
+                    format: int32
+                    maximum: 500
+                    minimum: 1
+                    type: integer
+                  maxChangedLines:
+                    default: 500
+                    description: MaxChangedLines caps the total added and removed
+                      lines in any single PR.
+                    format: int32
+                    maximum: 10000
+                    minimum: 1
+                    type: integer
+                  protectedWorkloads:
+                    description: ProtectedWorkloads protects sensitive workloads from
+                      automated resource reduction or edits.
+                    items:
+                      description: |-
+                        ProtectedWorkloadSelector identifies sensitive workloads protected from automated
+                        resource reduction or autonomous writes.
+                      properties:
+                        ceiling:
+                          description: |-
+                            Ceiling optionally caps the maximum trust level allowed against matching workloads.
+                            Defaults to HITL when omitted.
+                          enum:
+                          - Observe
+                          - HITL
+                          - AITL
+                          - Auto
+                          type: string
+                        forbidMemoryReduction:
+                          default: true
+                          description: ForbidMemoryReduction prevents lowering memory
+                            requests or limits for matching workloads.
+                          type: boolean
+                        labelSelector:
+                          description: LabelSelector matches pods or manifests carrying
+                            matching labels.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        name:
+                          description: Name is a human-readable identifier for this
+                            protection rule.
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        namespaces:
+                          description: Namespaces scopes this rule to specific namespaces.
+                            Empty matches all namespaces.
+                          items:
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                        pathPatterns:
+                          description: PathPatterns matches repository file path globs
+                            belonging to protected workloads.
+                          items:
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                        reason:
+                          description: Reason explains why these workloads are protected.
+                          maxLength: 512
+                          type: string
+                        workloadNames:
+                          description: WorkloadNames matches deployment, statefulset,
+                            daemonset, helmrelease, or pod names.
+                          items:
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                      required:
+                      - name
+                      type: object
+                    maxItems: 64
+                    type: array
+                  requireValidation:
+                    default: true
+                    description: RequireValidation requires a passing sandbox validation
+                      verdict before opening a PR.
+                    type: boolean
+                  secretScan:
+                    default: true
+                    description: SecretScan requires scanning proposed diffs for secrets
+                      before opening a PR.
+                    type: boolean
+                type: object
+              kind:
+                default: gitops
+                description: Kind classifies the repository content (gitops, app,
+                  iac, or helm).
+                enum:
+                - gitops
+                - app
+                - iac
+                - helm
+                type: string
+              learning:
+                description: Learning configures closed-loop active learning rules
+                  for this repository.
+                properties:
+                  cooldown:
+                    default: 24h
+                    description: Cooldown enforces a minimum interval between automated
+                      learning rule pull requests.
+                    type: string
+                  draft:
+                    description: Draft opens automated learning pull requests as drafts
+                      when true.
+                    type: boolean
+                  enabled:
+                    description: Enabled toggles active learning for this repository.
+                      Defaults to true when omitted.
+                    type: boolean
+                  maxRules:
+                    description: MaxRules caps the maximum number of active rules
+                      maintained in rulesFile.
+                    format: int32
+                    maximum: 500
+                    minimum: 1
+                    type: integer
+                  minSignals:
+                    description: MinSignals sets the minimum qualifying verified signals
+                      required before proposing a rules PR.
+                    format: int32
+                    maximum: 100
+                    minimum: 1
+                    type: integer
+                  prLabels:
+                    description: PRLabels attaches optional forge labels to automated
+                      learning pull requests.
+                    items:
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                    maxItems: 10
+                    type: array
+                  rulesFile:
+                    default: .faber/rules.md
+                    description: RulesFile is the repository-relative path where human-reviewed
+                      rules live.
+                    maxLength: 256
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: rulesFile must be a relative path without leading slash
+                    or path traversal
+                  rule: '!has(self.rulesFile) || size(self.rulesFile) == 0 || (!self.rulesFile.startsWith(''/'')
+                    && !self.rulesFile.contains(''..'') && !self.rulesFile.contains(''\\''))'
+              ownershipOverrides:
+                description: OwnershipOverrides explicitly binds Kubernetes workloads
+                  to paths in this repository.
+                items:
+                  description: |-
+                    OwnershipOverride maps a specific Kubernetes workload to a repository path,
+                    overriding automatic Flux, Argo CD, or OCI image label discovery.
+                  properties:
+                    deployPath:
+                      description: DeployPath is the repository-relative path holding
+                        deployment manifests for the workload.
+                      maxLength: 512
+                      type: string
+                    namespace:
+                      description: Namespace optionally restricts this override to
+                        a single namespace.
+                      maxLength: 63
+                      type: string
+                    sourcePath:
+                      description: SourcePath is the repository-relative path holding
+                        source code for the workload.
+                      maxLength: 512
+                      type: string
+                    workloadKind:
+                      description: WorkloadKind optionally matches the Kubernetes
+                        resource kind (for example Deployment or StatefulSet).
+                      maxLength: 64
+                      type: string
+                    workloadName:
+                      description: WorkloadName matches the target workload name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                  required:
+                  - workloadName
+                  type: object
+                  x-kubernetes-validations:
+                  - message: deployPath must be a relative path without leading slash
+                      or path traversal
+                    rule: '!has(self.deployPath) || size(self.deployPath) == 0 ||
+                      (!self.deployPath.startsWith(''/'') && !self.deployPath.contains(''..''))'
+                  - message: sourcePath must be a relative path without leading slash
+                      or path traversal
+                    rule: '!has(self.sourcePath) || size(self.sourcePath) == 0 ||
+                      (!self.sourcePath.startsWith(''/'') && !self.sourcePath.contains(''..''))'
+                maxItems: 100
+                type: array
+              url:
+                description: URL is the canonical HTTPS or HTTP repository clone URL
+                  used by the ownership resolver.
+                maxLength: 2048
+                type: string
+              validator:
+                description: Validator configures per-repository sandbox validation
+                  (image or mirror mode).
+                properties:
+                  command:
+                    description: Command lists explicit validation shell commands
+                      executed inside the sandbox.
+                    items:
+                      maxLength: 512
+                      minLength: 1
+                      type: string
+                    maxItems: 32
+                    type: array
+                  image:
+                    description: Image is the container image used to run offline
+                      validation commands in the sandbox.
+                    maxLength: 512
+                    type: string
+                  mirrorConnectorRef:
+                    description: |-
+                      MirrorConnectorRef references a same-namespace Connector providing an in-cluster
+                      package mirror (such as Athens, Verdaccio, or devpi) when Mode is mirror.
+                    properties:
+                      name:
+                        description: Name of the referenced object in the same namespace.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  mode:
+                    default: image
+                    description: Mode selects zero-egress pre-baked image validation
+                      (image) or in-cluster mirror egress (mirror).
+                    enum:
+                    - image
+                    - mirror
+                    type: string
+                  profiles:
+                    description: Profiles selects built-in deterministic offline validation
+                      presets expanded before Command.
+                    items:
+                      description: |-
+                        ValidatorProfile selects a built-in deterministic offline validation preset
+                        executed inside ephemeral sandboxes.
+                      enum:
+                      - kubeconform
+                      - helm-template
+                      - kustomize-build
+                      - kyverno
+                      - conftest
+                      - opentofu
+                      type: string
+                    maxItems: 16
+                    type: array
+                  sandboxTemplateRef:
+                    description: SandboxTemplateRef references an explicit agent-sandbox
+                      SandboxTemplate.
+                    properties:
+                      name:
+                        description: Name of the referenced object.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      namespace:
+                        description: Namespace of the referenced object. Defaults
+                          to the referrer namespace when omitted.
+                        maxLength: 63
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  timeout:
+                    description: Timeout bounds validation execution time inside the
+                      sandbox.
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: mirrorConnectorRef is required when validator.mode is mirror
+                  rule: '!has(self.mode) || self.mode != ''mirror'' || has(self.mirrorConnectorRef)'
+                - message: mirrorConnectorRef must be omitted when validator.mode
+                    is image
+                  rule: '(!has(self.mode) || self.mode == ''image'') ? !has(self.mirrorConnectorRef)
+                    : true'
+            required:
+            - forge
+            type: object
+            x-kubernetes-validations:
+            - message: url must start with https:// or http://
+              rule: '!has(self.url) || size(self.url) == 0 || self.url.startsWith(''https://'')
+                || self.url.startsWith(''http://'')'
+          status:
+            description: RepositoryStatus defines the observed connectivity and sync
+              state of a Repository.
+            properties:
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the repository state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              defaultBranchSha:
+                description: DefaultBranchSHA records the latest observed commit SHA
+                  on the default branch.
+                maxLength: 128
+                type: string
+              lastSyncedAt:
+                description: LastSyncedAt records when repository metadata was last
+                  synchronized.
+                format: date-time
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the most recent generation observed
+                  by the controller.
+                format: int64
+                type: integer
+              ready:
+                description: Ready indicates whether forge credentials and repository
+                  access are healthy.
+                type: boolean
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

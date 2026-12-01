@@ -1,0 +1,530 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: trustpolicies.faberops.dev
+spec:
+  group: faberops.dev
+  names:
+    categories:
+    - faber
+    kind: TrustPolicy
+    listKind: TrustPolicyList
+    plural: trustpolicies
+    shortNames:
+    - ftp
+    singular: trustpolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.defaultCeiling
+      name: Ceiling
+      type: string
+    - jsonPath: .spec.killSwitch
+      name: KillSwitch
+      type: boolean
+    - jsonPath: .status.freezeActive
+      name: Freeze
+      type: boolean
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          TrustPolicy is an optional RBAC-separated security governance resource controlling
+          autonomy ceilings, promotion and demotion criteria, budgets, change freezes,
+          approver quorums, and emergency kill switches.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              TrustPolicySpec defines RBAC-separated security governance for Automations in a namespace:
+              autonomy ceilings, protected workloads, evidence-gated promotion and automatic demotion,
+              action budgets, change freeze windows, approver quorum, and emergency kill switch.
+            properties:
+              actionCeilings:
+                description: ActionCeilings sets explicit autonomy ceilings per action
+                  kind and optional workload list.
+                items:
+                  description: |-
+                    ActionCeilingRule sets the maximum trust level allowed for a specific ActionKind
+                    and optional list of workload names or globs.
+                  properties:
+                    actionKind:
+                      description: ActionKind selects the Playbook action kind governed
+                        by this ceiling rule.
+                      enum:
+                      - open_pr
+                      - push_to_pr
+                      - comment_on_pr
+                      - create_issue
+                      - k8s_action
+                      - notify
+                      - webhook
+                      type: string
+                    ceiling:
+                      description: Ceiling sets the maximum permitted TrustLevel for
+                        matching actions.
+                      enum:
+                      - Observe
+                      - HITL
+                      - AITL
+                      - Auto
+                      type: string
+                    workloads:
+                      description: Workloads optionally narrows this ceiling rule
+                        to matching workload names.
+                      items:
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      maxItems: 64
+                      type: array
+                  required:
+                  - actionKind
+                  - ceiling
+                  type: object
+                maxItems: 32
+                type: array
+              approvers:
+                description: Approvers configures verified actors, groups, and quorum
+                  rules for HITL approvals.
+                properties:
+                  allowedActors:
+                    description: AllowedActors lists verified usernames or emails
+                      permitted to approve or reject runs.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 50
+                    type: array
+                  allowedGroups:
+                    description: AllowedGroups lists verified OIDC or Kubernetes groups
+                      permitted to approve or reject runs.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 50
+                    type: array
+                  minVotes:
+                    default: 1
+                    description: MinVotes sets the minimum number of distinct verified
+                      approvals required (1 to 5).
+                    format: int32
+                    maximum: 5
+                    minimum: 1
+                    type: integer
+                  requireDistinctApprover:
+                    description: RequireDistinctApprover requires the approver to
+                      differ from the actor who triggered the run.
+                    type: boolean
+                type: object
+              budgets:
+                description: Budgets caps mutating action volume and daily cost across
+                  governed automations.
+                properties:
+                  maxActionsPerDay:
+                    description: MaxActionsPerDay caps mutating actions executed within
+                      a rolling 24-hour window.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxActionsPerHour:
+                    description: MaxActionsPerHour caps mutating actions executed
+                      within a rolling 1-hour window.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxCostUsdPerDay:
+                    description: MaxCostUSDPerDay caps daily USD spend across governed
+                      automations as a decimal string.
+                    maxLength: 32
+                    pattern: ^[0-9]+(\.[0-9]+)?$
+                    type: string
+                type: object
+              changeFreeze:
+                description: ChangeFreeze defines recurring windows during which effective
+                  autonomy is capped to Observe.
+                items:
+                  description: |-
+                    ChangeFreezeWindow defines one recurring time window during which autonomous
+                    mutations are capped to Observe.
+                  properties:
+                    daysOfWeek:
+                      description: DaysOfWeek lists days when this window applies
+                        (for example Mon, Tue, Sat, Sun). Empty matches every day.
+                      items:
+                        maxLength: 16
+                        minLength: 1
+                        type: string
+                      maxItems: 7
+                      type: array
+                    endHour:
+                      description: EndHour is the window end hour in 24-hour time
+                        (0 to 23).
+                      format: int32
+                      maximum: 23
+                      minimum: 0
+                      type: integer
+                    name:
+                      description: Name identifies this change freeze window.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    startHour:
+                      description: StartHour is the inclusive window start hour in
+                        24-hour time (0 to 23).
+                      format: int32
+                      maximum: 23
+                      minimum: 0
+                      type: integer
+                    timezone:
+                      default: UTC
+                      description: Timezone is an IANA time zone name for evaluating
+                        daysOfWeek and hours. Defaults to UTC.
+                      maxLength: 64
+                      type: string
+                  required:
+                  - endHour
+                  - name
+                  - startHour
+                  type: object
+                maxItems: 32
+                type: array
+              defaultCeiling:
+                default: HITL
+                description: |-
+                  DefaultCeiling sets the default autonomy ceiling applied when no narrower actionCeiling matches.
+                  Defaults to HITL.
+                enum:
+                - Observe
+                - HITL
+                - AITL
+                - Auto
+                type: string
+              demotion:
+                description: Demotion configures automatic demotion on post-check
+                  failure or PR revert.
+                properties:
+                  onPostCheckFailure:
+                    default: true
+                    description: |-
+                      OnPostCheckFailure automatically demotes earned trust when post-action verification fails.
+                      Defaults to true when omitted.
+                    type: boolean
+                  onRevert:
+                    default: true
+                    description: |-
+                      OnRevert automatically demotes earned trust when a merged PR or action is reverted.
+                      Defaults to true when omitted.
+                    type: boolean
+                  targetLevel:
+                    default: HITL
+                    description: TargetLevel sets the trust level applied upon demotion
+                      (Observe or HITL). Defaults to HITL.
+                    enum:
+                    - Observe
+                    - HITL
+                    - AITL
+                    - Auto
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: demotion targetLevel must be Observe or HITL
+                  rule: '!has(self.targetLevel) || self.targetLevel in [''Observe'',
+                    ''HITL'']'
+              killSwitch:
+                description: KillSwitch immediately caps all governed automations
+                  to Observe with zero mutations when true.
+                type: boolean
+              promotion:
+                description: Promotion configures evidence-gated verification criteria
+                  for earning higher autonomy.
+                properties:
+                  autoPromote:
+                    default: false
+                    description: |-
+                      AutoPromote enables automatic promotion once criteria are satisfied.
+                      Defaults to false so promotion requires explicit human approval.
+                    type: boolean
+                  maxReverted:
+                    default: 0
+                    description: MaxReverted sets the maximum Reverted or Failed outcomes
+                      allowed within WindowDays.
+                    format: int32
+                    maximum: 100
+                    minimum: 0
+                    type: integer
+                  minPrecision:
+                    default: "0.95"
+                    description: MinPrecision sets the minimum verified precision
+                      ratio (0 to 1) as a decimal string.
+                    maxLength: 16
+                    pattern: ^(0(\.[0-9]+)?|1(\.0+)?)$
+                    type: string
+                  minVerified:
+                    default: 10
+                    description: MinVerified sets the minimum count of Verified outcomes
+                      required within WindowDays.
+                    format: int32
+                    maximum: 1000
+                    minimum: 1
+                    type: integer
+                  windowDays:
+                    default: 30
+                    description: WindowDays sets the rolling evaluation window in
+                      days for verified outcomes.
+                    format: int32
+                    maximum: 365
+                    minimum: 1
+                    type: integer
+                type: object
+              protectedWorkloads:
+                description: ProtectedWorkloads declares sensitive workloads capped
+                  at HITL or Observe.
+                items:
+                  description: |-
+                    ProtectedWorkloadSelector identifies sensitive workloads protected from automated
+                    resource reduction or autonomous writes.
+                  properties:
+                    ceiling:
+                      description: |-
+                        Ceiling optionally caps the maximum trust level allowed against matching workloads.
+                        Defaults to HITL when omitted.
+                      enum:
+                      - Observe
+                      - HITL
+                      - AITL
+                      - Auto
+                      type: string
+                    forbidMemoryReduction:
+                      default: true
+                      description: ForbidMemoryReduction prevents lowering memory
+                        requests or limits for matching workloads.
+                      type: boolean
+                    labelSelector:
+                      description: LabelSelector matches pods or manifests carrying
+                        matching labels.
+                      properties:
+                        matchExpressions:
+                          description: matchExpressions is a list of label selector
+                            requirements. The requirements are ANDed.
+                          items:
+                            description: |-
+                              A label selector requirement is a selector that contains values, a key, and an operator that
+                              relates the key and values.
+                            properties:
+                              key:
+                                description: key is the label key that the selector
+                                  applies to.
+                                type: string
+                              operator:
+                                description: |-
+                                  operator represents a key's relationship to a set of values.
+                                  Valid operators are In, NotIn, Exists and DoesNotExist.
+                                type: string
+                              values:
+                                description: |-
+                                  values is an array of string values. If the operator is In or NotIn,
+                                  the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                  the values array must be empty. This array is replaced during a strategic
+                                  merge patch.
+                                items:
+                                  type: string
+                                type: array
+                                x-kubernetes-list-type: atomic
+                            required:
+                            - key
+                            - operator
+                            type: object
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        matchLabels:
+                          additionalProperties:
+                            type: string
+                          description: |-
+                            matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                            map is equivalent to an element of matchExpressions, whose key field is "key", the
+                            operator is "In", and the values array contains only "value". The requirements are ANDed.
+                          type: object
+                      type: object
+                      x-kubernetes-map-type: atomic
+                    name:
+                      description: Name is a human-readable identifier for this protection
+                        rule.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    namespaces:
+                      description: Namespaces scopes this rule to specific namespaces.
+                        Empty matches all namespaces.
+                      items:
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                      maxItems: 64
+                      type: array
+                    pathPatterns:
+                      description: PathPatterns matches repository file path globs
+                        belonging to protected workloads.
+                      items:
+                        maxLength: 256
+                        minLength: 1
+                        type: string
+                      maxItems: 64
+                      type: array
+                    reason:
+                      description: Reason explains why these workloads are protected.
+                      maxLength: 512
+                      type: string
+                    workloadNames:
+                      description: WorkloadNames matches deployment, statefulset,
+                        daemonset, helmrelease, or pod names.
+                      items:
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      maxItems: 64
+                      type: array
+                  required:
+                  - name
+                  type: object
+                maxItems: 64
+                type: array
+              selector:
+                description: Selector identifies which Automations this TrustPolicy
+                  governs. Empty selects all Automations in the namespace.
+                properties:
+                  matchAutomations:
+                    description: MatchAutomations selects Automations by exact metadata.name.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: MatchLabels selects Automations carrying all specified
+                      labels.
+                    maxProperties: 32
+                    type: object
+                  matchNamespaces:
+                    description: MatchNamespaces restricts applicability to Automations
+                      targeting these namespaces.
+                    items:
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                type: object
+            type: object
+          status:
+            description: TrustPolicyStatus defines the observed status of a TrustPolicy.
+            properties:
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the trust policy state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              freezeActive:
+                description: FreezeActive reports whether any configured ChangeFreeze
+                  window is currently active.
+                type: boolean
+              matchedAutomations:
+                description: MatchedAutomations counts Automations currently governed
+                  by this TrustPolicy.
+                format: int32
+                minimum: 0
+                type: integer
+              observedGeneration:
+                description: ObservedGeneration is the most recent generation observed
+                  by the controller.
+                format: int64
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

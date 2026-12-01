@@ -1,0 +1,1203 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: playbooks.faberops.dev
+spec:
+  group: faberops.dev
+  names:
+    categories:
+    - faber
+    kind: Playbook
+    listKind: PlaybookList
+    plural: playbooks
+    shortNames:
+    - fpb
+    singular: playbook
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.version
+      name: Version
+      type: string
+    - jsonPath: .status.verificationState
+      name: Verified
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Playbook declares reusable investigation and remediation content together with
+          its machine-enforced safety contract.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              PlaybookSpec defines reusable investigation and remediation content together with
+              its machine-enforced safety contract.
+            properties:
+              actions:
+                description: Actions declares typed post-run actions with autonomy
+                  ceilings, blast radii, and rollback contracts.
+                items:
+                  description: PlaybookAction declares one typed action and its machine-enforced
+                    safety contract.
+                  properties:
+                    allowedAuthors:
+                      description: AllowedAuthors restricts push_to_pr to pull requests
+                        authored by these exact logins.
+                      items:
+                        maxLength: 128
+                        minLength: 1
+                        type: string
+                      maxItems: 32
+                      type: array
+                    autoMerge:
+                      description: AutoMerge enables forge auto-merge after required
+                        checks and trust gates pass.
+                      type: boolean
+                    blastRadius:
+                      description: BlastRadius defines deterministic scope and size
+                        caps for this action.
+                      properties:
+                        kinds:
+                          description: Kinds lists allowed Kubernetes resource kinds
+                            for k8s_action writes.
+                          items:
+                            maxLength: 64
+                            minLength: 1
+                            type: string
+                          maxItems: 32
+                          type: array
+                        maxFiles:
+                          description: MaxFiles caps the maximum number of files modified
+                            in a single PR.
+                          format: int32
+                          maximum: 500
+                          minimum: 1
+                          type: integer
+                        maxLines:
+                          description: MaxLines caps the total added and removed lines
+                            in a single PR.
+                          format: int32
+                          maximum: 10000
+                          minimum: 1
+                          type: integer
+                        maxObjects:
+                          description: MaxObjects caps the number of Kubernetes objects
+                            mutated in a single run.
+                          format: int32
+                          maximum: 50
+                          minimum: 1
+                          type: integer
+                        maxReplicaDelta:
+                          description: MaxReplicaDelta caps the maximum replica change
+                            per action invocation.
+                          format: int32
+                          maximum: 100
+                          minimum: 1
+                          type: integer
+                        maxReplicas:
+                          description: MaxReplicas sets the upper replica bound permitted
+                            for scale operations.
+                          format: int32
+                          minimum: 1
+                          type: integer
+                        minReplicas:
+                          description: MinReplicas sets the lower replica bound permitted
+                            for scale operations.
+                          format: int32
+                          minimum: 0
+                          type: integer
+                        namespaces:
+                          description: Namespaces restricts target Kubernetes objects
+                            to these namespaces.
+                          items:
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                        paths:
+                          description: Paths lists allowed repository path globs for
+                            Git diff actions.
+                          items:
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                        verbs:
+                          description: Verbs lists allowed Kubernetes write verbs
+                            or operations.
+                          items:
+                            maxLength: 32
+                            minLength: 1
+                            type: string
+                          maxItems: 16
+                          type: array
+                      type: object
+                      x-kubernetes-validations:
+                      - message: blastRadius.kinds must not include sensitive controller-refused
+                          kinds
+                        rule: '!has(self.kinds) || self.kinds.all(k, !(k.lowerAscii()
+                          in [''secret'', ''secrets'', ''role'', ''roles'', ''clusterrole'',
+                          ''clusterroles'', ''rolebinding'', ''rolebindings'', ''clusterrolebinding'',
+                          ''clusterrolebindings'', ''customresourcedefinition'', ''customresourcedefinitions'',
+                          ''persistentvolumeclaim'', ''persistentvolumeclaims'', ''networkpolicy'',
+                          ''networkpolicies'', ''validatingwebhookconfiguration'',
+                          ''mutatingwebhookconfiguration'', ''nodepool'', ''nodepools'']))'
+                      - message: minReplicas must be less than or equal to maxReplicas
+                        rule: '!has(self.minReplicas) || !has(self.maxReplicas) ||
+                          self.minReplicas <= self.maxReplicas'
+                    ceiling:
+                      description: |-
+                        Ceiling declares the highest trust level this action may ever execute under.
+                        Unverified playbooks are further capped at HITL by the trust engine.
+                      enum:
+                      - Observe
+                      - HITL
+                      - AITL
+                      - Auto
+                      type: string
+                    dedupeByTitle:
+                      description: DedupeByTitle skips creating duplicate issues with
+                        the same title.
+                      type: boolean
+                    draft:
+                      description: Draft opens newly created pull requests as drafts
+                        when true.
+                      type: boolean
+                    k8sOperations:
+                      description: K8sOperations restricts executable Kubernetes operations
+                        when Kind is k8s_action.
+                      items:
+                        description: K8sActionOperation enumerates allowlisted read-write
+                          Kubernetes operations.
+                        enum:
+                        - rollout-restart
+                        - scale
+                        - delete-pod
+                        - cordon
+                        - annotate
+                        type: string
+                      maxItems: 16
+                      type: array
+                    kind:
+                      description: Kind selects the action execution driver.
+                      enum:
+                      - open_pr
+                      - push_to_pr
+                      - comment_on_pr
+                      - create_issue
+                      - k8s_action
+                      - notify
+                      - webhook
+                      type: string
+                    labels:
+                      description: Labels attaches forge labels to pull requests or
+                        issues created by this action.
+                      items:
+                        maxLength: 64
+                        minLength: 1
+                        type: string
+                      maxItems: 32
+                      type: array
+                    name:
+                      description: Name uniquely identifies this action within the
+                        Playbook.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    rollback:
+                      description: Rollback defines snapshot and post-check recovery
+                        requirements. Required for k8s_action.
+                      properties:
+                        onFailure:
+                          default: rollback_and_demote
+                          description: OnFailure selects the automated response when
+                            verification fails. Defaults to rollback_and_demote.
+                          enum:
+                          - rollback_and_demote
+                          - rollback
+                          - alert
+                          type: string
+                        postCheck:
+                          description: PostCheck optionally overrides the Playbook
+                            preChecks used to confirm recovery.
+                          properties:
+                            connector:
+                              description: Connector checks telemetry or endpoint
+                                health through a typed Connector.
+                              properties:
+                                connectorRef:
+                                  description: ConnectorRef optionally selects a specific
+                                    Connector in the same namespace.
+                                  properties:
+                                    name:
+                                      description: Name of the referenced object in
+                                        the same namespace.
+                                      maxLength: 253
+                                      minLength: 1
+                                      type: string
+                                  required:
+                                  - name
+                                  type: object
+                                connectorType:
+                                  description: ConnectorType identifies the connector
+                                    driver type used for the check.
+                                  enum:
+                                  - llm
+                                  - prometheus
+                                  - loki
+                                  - victorialogs
+                                  - alertmanager
+                                  - grafana
+                                  - pagerduty
+                                  - slack
+                                  - matrix
+                                  - webhook
+                                  - mcp
+                                  - hubble
+                                  - tetragon
+                                  - oci
+                                  type: string
+                                passWhen:
+                                  description: PassWhen is a CEL boolean expression
+                                    evaluating true when state is healthy or recovered.
+                                  maxLength: 2048
+                                  minLength: 1
+                                  type: string
+                                query:
+                                  description: Query holds the connector-specific
+                                    query or path evaluated by the check.
+                                  maxLength: 4096
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - connectorType
+                              - passWhen
+                              - query
+                              type: object
+                            kubernetes:
+                              description: Kubernetes checks cluster objects with
+                                a deterministic CEL expression.
+                              properties:
+                                apiVersion:
+                                  description: APIVersion is the target Kubernetes
+                                    resource apiVersion.
+                                  maxLength: 128
+                                  minLength: 1
+                                  type: string
+                                kind:
+                                  description: Kind is the target Kubernetes resource
+                                    Kind.
+                                  maxLength: 128
+                                  minLength: 1
+                                  type: string
+                                labelSelector:
+                                  description: LabelSelector filters inspected Kubernetes
+                                    objects by labels.
+                                  properties:
+                                    matchExpressions:
+                                      description: matchExpressions is a list of label
+                                        selector requirements. The requirements are
+                                        ANDed.
+                                      items:
+                                        description: |-
+                                          A label selector requirement is a selector that contains values, a key, and an operator that
+                                          relates the key and values.
+                                        properties:
+                                          key:
+                                            description: key is the label key that
+                                              the selector applies to.
+                                            type: string
+                                          operator:
+                                            description: |-
+                                              operator represents a key's relationship to a set of values.
+                                              Valid operators are In, NotIn, Exists and DoesNotExist.
+                                            type: string
+                                          values:
+                                            description: |-
+                                              values is an array of string values. If the operator is In or NotIn,
+                                              the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                              the values array must be empty. This array is replaced during a strategic
+                                              merge patch.
+                                            items:
+                                              type: string
+                                            type: array
+                                            x-kubernetes-list-type: atomic
+                                        required:
+                                        - key
+                                        - operator
+                                        type: object
+                                      type: array
+                                      x-kubernetes-list-type: atomic
+                                    matchLabels:
+                                      additionalProperties:
+                                        type: string
+                                      description: |-
+                                        matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                        map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                        operator is "In", and the values array contains only "value". The requirements are ANDed.
+                                      type: object
+                                  type: object
+                                  x-kubernetes-map-type: atomic
+                                namespace:
+                                  description: Namespace restricts the query to a
+                                    single namespace.
+                                  maxLength: 63
+                                  type: string
+                                passWhen:
+                                  description: PassWhen is a CEL boolean expression
+                                    evaluating true when state is healthy or recovered.
+                                  maxLength: 2048
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - apiVersion
+                              - kind
+                              - passWhen
+                              type: object
+                              x-kubernetes-validations:
+                              - message: kubernetes preChecks must not inspect core
+                                  v1 Secret resources
+                                rule: '!(self.kind.lowerAscii() == ''secret'' && (self.apiVersion
+                                  == ''v1'' || size(self.apiVersion) == 0))'
+                            name:
+                              description: Name uniquely identifies this pre-check
+                                within the playbook.
+                              maxLength: 128
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                          x-kubernetes-validations:
+                          - message: exactly one of kubernetes or connector must be
+                              configured on a preCheck
+                            rule: '(has(self.kubernetes) ? 1 : 0) + (has(self.connector)
+                              ? 1 : 0) == 1'
+                        postCheckDelay:
+                          description: PostCheckDelay waits after action completion
+                            before evaluating recovery checks.
+                          type: string
+                        postCheckTimeout:
+                          description: PostCheckTimeout bounds total time spent running
+                            post-action verification checks.
+                          type: string
+                        snapshot:
+                          default: true
+                          description: Snapshot captures a pre-mutation resource snapshot
+                            before executing a k8s_action.
+                          type: boolean
+                        verificationWindow:
+                          description: VerificationWindow sets how long to watch for
+                            post-merge or post-action regression (defaults to 24h).
+                          type: string
+                      type: object
+                  required:
+                  - ceiling
+                  - kind
+                  - name
+                  type: object
+                  x-kubernetes-validations:
+                  - message: rollback contract is required when action kind is k8s_action
+                    rule: self.kind != 'k8s_action' || has(self.rollback)
+                  - message: ceiling Auto is forbidden for destructive k8sOperations
+                      (delete-pod or cordon)
+                    rule: '!(self.kind == ''k8s_action'' && self.ceiling == ''Auto''
+                      && has(self.k8sOperations) && self.k8sOperations.exists(op,
+                      op == ''delete-pod'' || op == ''cordon''))'
+                maxItems: 32
+                type: array
+              description:
+                description: Description summarizes what this Playbook investigates
+                  and resolves.
+                maxLength: 1024
+                type: string
+              fixturesDigest:
+                description: FixturesDigest records the SHA-256 digest of the offline
+                  evaluation fixture suite for this Playbook.
+                maxLength: 128
+                pattern: ^(sha256:[0-9a-f]{64})?$
+                type: string
+              inputSchema:
+                description: InputSchema optionally validates structured trigger input
+                  JSON before spending tokens.
+                x-kubernetes-preserve-unknown-fields: true
+              limits:
+                description: Limits defines default governor caps inherited by Automations
+                  referencing this Playbook.
+                properties:
+                  cooldown:
+                    description: Cooldown enforces a minimum interval between completed
+                      runs for the same dedupe key.
+                    type: string
+                  maxConcurrent:
+                    description: MaxConcurrent limits simultaneous active runs for
+                      one automation.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxCostUsd:
+                    description: MaxCostUSD caps cumulative estimated spend in USD
+                      as a decimal string (for example "0.10").
+                    pattern: ^[0-9]+(\.[0-9]+)?$
+                    type: string
+                  maxInputTokens:
+                    description: MaxInputTokens caps cumulative input tokens per run.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxOutputTokens:
+                    description: MaxOutputTokens caps cumulative output tokens per
+                      run.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxQueuedRuns:
+                    description: MaxQueuedRuns caps active or queued runs before new
+                      triggers are dropped.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxSteps:
+                    description: MaxSteps caps the number of ReAct loop steps per
+                      run.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  settleWindow:
+                    description: SettleWindow waits before starting a run so transient
+                      flapping events coalesce.
+                    type: string
+                  timeout:
+                    description: Timeout bounds total wall-clock execution duration
+                      for one run.
+                    type: string
+                  toolOutputBytes:
+                    description: ToolOutputBytes caps inline tool stdout/stderr before
+                      spilling full output to the store.
+                    format: int32
+                    minimum: 1024
+                    type: integer
+                type: object
+              outputSchema:
+                description: OutputSchema defines the strict JSON Schema enforced
+                  on the LLM final output.
+                x-kubernetes-preserve-unknown-fields: true
+              preChecks:
+                description: PreChecks defines deterministic zero-cost checks evaluated
+                  before invoking the LLM.
+                items:
+                  description: |-
+                    PlaybookPreCheck defines one deterministic zero-cost check evaluated before invoking the LLM
+                    and reused during post-merge verification.
+                  properties:
+                    connector:
+                      description: Connector checks telemetry or endpoint health through
+                        a typed Connector.
+                      properties:
+                        connectorRef:
+                          description: ConnectorRef optionally selects a specific
+                            Connector in the same namespace.
+                          properties:
+                            name:
+                              description: Name of the referenced object in the same
+                                namespace.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        connectorType:
+                          description: ConnectorType identifies the connector driver
+                            type used for the check.
+                          enum:
+                          - llm
+                          - prometheus
+                          - loki
+                          - victorialogs
+                          - alertmanager
+                          - grafana
+                          - pagerduty
+                          - slack
+                          - matrix
+                          - webhook
+                          - mcp
+                          - hubble
+                          - tetragon
+                          - oci
+                          type: string
+                        passWhen:
+                          description: PassWhen is a CEL boolean expression evaluating
+                            true when state is healthy or recovered.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                        query:
+                          description: Query holds the connector-specific query or
+                            path evaluated by the check.
+                          maxLength: 4096
+                          minLength: 1
+                          type: string
+                      required:
+                      - connectorType
+                      - passWhen
+                      - query
+                      type: object
+                    kubernetes:
+                      description: Kubernetes checks cluster objects with a deterministic
+                        CEL expression.
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the target Kubernetes resource
+                            apiVersion.
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        kind:
+                          description: Kind is the target Kubernetes resource Kind.
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        labelSelector:
+                          description: LabelSelector filters inspected Kubernetes
+                            objects by labels.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        namespace:
+                          description: Namespace restricts the query to a single namespace.
+                          maxLength: 63
+                          type: string
+                        passWhen:
+                          description: PassWhen is a CEL boolean expression evaluating
+                            true when state is healthy or recovered.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                      required:
+                      - apiVersion
+                      - kind
+                      - passWhen
+                      type: object
+                      x-kubernetes-validations:
+                      - message: kubernetes preChecks must not inspect core v1 Secret
+                          resources
+                        rule: '!(self.kind.lowerAscii() == ''secret'' && (self.apiVersion
+                          == ''v1'' || size(self.apiVersion) == 0))'
+                    name:
+                      description: Name uniquely identifies this pre-check within
+                        the playbook.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                  x-kubernetes-validations:
+                  - message: exactly one of kubernetes or connector must be configured
+                      on a preCheck
+                    rule: '(has(self.kubernetes) ? 1 : 0) + (has(self.connector) ?
+                      1 : 0) == 1'
+                maxItems: 16
+                type: array
+              prompt:
+                description: Prompt is the main investigation and remediation task
+                  prompt template.
+                maxLength: 32768
+                minLength: 1
+                type: string
+              requires:
+                description: Requires declares external connector types, Kubernetes
+                  read scopes, and validator capabilities.
+                properties:
+                  connectors:
+                    description: Connectors lists ConnectorType values required by
+                      this Playbook.
+                    items:
+                      description: ConnectorType classifies a typed external or in-cluster
+                        endpoint managed by a Connector.
+                      enum:
+                      - llm
+                      - prometheus
+                      - loki
+                      - victorialogs
+                      - alertmanager
+                      - grafana
+                      - pagerduty
+                      - slack
+                      - matrix
+                      - webhook
+                      - mcp
+                      - hubble
+                      - tetragon
+                      - oci
+                      type: string
+                    maxItems: 16
+                    type: array
+                  k8sReadScopes:
+                    description: K8sReadScopes lists read-only Kubernetes API scopes
+                      required for investigation.
+                    items:
+                      description: |-
+                        K8sReadScope declares read-only Kubernetes RBAC scopes required by a Playbook.
+                        Core Secrets and write verbs are unconditionally forbidden.
+                      properties:
+                        apiGroups:
+                          description: APIGroups lists Kubernetes API groups to inspect
+                            (empty string denotes core v1).
+                          items:
+                            maxLength: 128
+                            type: string
+                          maxItems: 16
+                          type: array
+                        resources:
+                          description: Resources lists Kubernetes resource plural
+                            names to inspect (for example pods, deployments, events).
+                          items:
+                            maxLength: 64
+                            minLength: 1
+                            type: string
+                          maxItems: 32
+                          minItems: 1
+                          type: array
+                        verbs:
+                          description: Verbs lists read-only Kubernetes verbs (get,
+                            list, watch). Defaults to get and list at runtime.
+                          items:
+                            maxLength: 16
+                            minLength: 1
+                            type: string
+                          maxItems: 3
+                          type: array
+                      required:
+                      - resources
+                      type: object
+                      x-kubernetes-validations:
+                      - message: k8sReadScopes must not request access to Secrets
+                        rule: self.resources.all(r, r.lowerAscii() != 'secrets' &&
+                          r.lowerAscii() != 'secret')
+                      - message: k8sReadScopes verbs may only include get, list, or
+                          watch
+                        rule: '!has(self.verbs) || self.verbs.all(v, v in [''get'',
+                          ''list'', ''watch''])'
+                    maxItems: 32
+                    type: array
+                  validator:
+                    description: Validator specifies sandbox validation requirements
+                      for mutating playbooks.
+                    properties:
+                      profiles:
+                        description: Profiles lists deterministic validation profiles
+                          expected by this Playbook.
+                        items:
+                          description: |-
+                            ValidatorProfile selects a built-in deterministic offline validation preset
+                            executed inside ephemeral sandboxes.
+                          enum:
+                          - kubeconform
+                          - helm-template
+                          - kustomize-build
+                          - kyverno
+                          - conftest
+                          - opentofu
+                          type: string
+                        maxItems: 16
+                        type: array
+                      required:
+                        default: true
+                        description: Required indicates whether a sandbox validator
+                          must run before any mutating action.
+                        type: boolean
+                      variant:
+                        description: Variant selects the sandbox image variant (base,
+                          security, or iac).
+                        enum:
+                        - base
+                        - security
+                        - iac
+                        type: string
+                    type: object
+                type: object
+              routes:
+                description: Routes maps CEL predicates over structured output to
+                  declared actions.
+                items:
+                  description: PlaybookRoute maps a CEL condition over structured
+                    LLM output to a declared PlaybookAction.
+                  properties:
+                    action:
+                      description: Action references the Name of a PlaybookAction
+                        declared in spec.actions.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    name:
+                      description: Name uniquely identifies this route within the
+                        Playbook.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    target:
+                      description: Target optionally specifies a named target connector,
+                        repository, or workload selector.
+                      maxLength: 256
+                      type: string
+                    when:
+                      description: When is a CEL boolean expression evaluated against
+                        the validated run output.
+                      maxLength: 2048
+                      minLength: 1
+                      type: string
+                  required:
+                  - action
+                  - name
+                  - when
+                  type: object
+                maxItems: 32
+                type: array
+              source:
+                description: Source records optional OCI catalog provenance and signature
+                  tier metadata.
+                properties:
+                  digest:
+                    description: Digest is the pinned content digest verified by Cosign
+                      in sha256 hex format.
+                    maxLength: 128
+                    pattern: ^(sha256:[0-9a-f]{64})?$
+                    type: string
+                  oci:
+                    description: OCI is the canonical OCI artifact reference (for
+                      example ghcr.io/faberops/catalog/playbooks/oomkill-rightsizer:2).
+                    maxLength: 512
+                    type: string
+                  tier:
+                    description: Tier records the catalog verification tier (verified,
+                      community, or experimental).
+                    enum:
+                    - verified
+                    - community
+                    - experimental
+                    type: string
+                type: object
+              systemPrompt:
+                description: SystemPrompt optionally overrides or extends the base
+                  operator system instructions.
+                maxLength: 16384
+                type: string
+              triggers:
+                description: Triggers declares event sources that can start runs for
+                  automations using this Playbook.
+                items:
+                  description: PlaybookTrigger defines one event source declared by
+                    a Playbook.
+                  properties:
+                    connector:
+                      description: Connector triggers runs from a typed telemetry,
+                        alert, or eBPF Connector.
+                      properties:
+                        condition:
+                          description: Condition is an optional CEL boolean expression
+                            evaluated against polled results or incoming events.
+                          maxLength: 2048
+                          type: string
+                        connectorRef:
+                          description: ConnectorRef optionally pins a specific same-namespace
+                            Connector rather than the namespace default.
+                          properties:
+                            name:
+                              description: Name of the referenced object in the same
+                                namespace.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        connectorType:
+                          description: ConnectorType identifies the connector driver
+                            type (for example alertmanager, prometheus, loki, hubble,
+                            tetragon).
+                          enum:
+                          - llm
+                          - prometheus
+                          - loki
+                          - victorialogs
+                          - alertmanager
+                          - grafana
+                          - pagerduty
+                          - slack
+                          - matrix
+                          - webhook
+                          - mcp
+                          - hubble
+                          - tetragon
+                          - oci
+                          type: string
+                        interval:
+                          description: Interval sets how frequently polling connectors
+                            are queried.
+                          type: string
+                        minMatches:
+                          default: 1
+                          description: MinMatches sets the minimum matching entries
+                            required within Window to trigger a run.
+                          format: int32
+                          minimum: 1
+                          type: integer
+                        query:
+                          description: Query is an optional LogsQL, LogQL, PromQL,
+                            or flow filter expression.
+                          maxLength: 4096
+                          type: string
+                        signaturePack:
+                          description: SignaturePack selects a curated catalog failure-signature
+                            pack name.
+                          maxLength: 128
+                          type: string
+                        window:
+                          description: Window sets the lookback window evaluated on
+                            each poll.
+                          type: string
+                      required:
+                      - connectorType
+                      type: object
+                    cron:
+                      description: Cron schedules runs on a cron cadence.
+                      properties:
+                        concurrencyPolicy:
+                          default: Forbid
+                          description: ConcurrencyPolicy specifies how to treat concurrent
+                            executions of the cron trigger.
+                          enum:
+                          - Allow
+                          - Forbid
+                          - Replace
+                          type: string
+                        schedule:
+                          description: Schedule is a standard 5-field cron expression.
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        timeZone:
+                          description: TimeZone is an optional IANA time zone name
+                            (for example Europe/Warsaw).
+                          maxLength: 64
+                          type: string
+                      required:
+                      - schedule
+                      type: object
+                    kubernetes:
+                      description: Kubernetes watches cluster objects for condition
+                        transitions.
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the watched resource apiVersion
+                            (for example kustomize.toolkit.fluxcd.io/v1).
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        input:
+                          description: Input is an optional CEL expression building
+                            run input JSON from the watched object.
+                          maxLength: 2048
+                          type: string
+                        kind:
+                          description: Kind is the watched resource Kind (for example
+                            Kustomization or Pod).
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        labelSelector:
+                          description: LabelSelector filters watched objects by labels.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        match:
+                          description: Match is an optional CEL boolean expression
+                            filtering watched object events.
+                          maxLength: 2048
+                          type: string
+                        namespaces:
+                          description: Namespaces restricts the watch to specific
+                            namespaces. Empty watches permitted namespaces.
+                          items:
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                      required:
+                      - apiVersion
+                      - kind
+                      type: object
+                      x-kubernetes-validations:
+                      - message: kubernetes triggers must not watch core v1 Secret
+                          resources
+                        rule: '!(self.kind.lowerAscii() == ''secret'' && (self.apiVersion
+                          == ''v1'' || size(self.apiVersion) == 0))'
+                    name:
+                      description: Name uniquely identifies this trigger within the
+                        playbook.
+                      maxLength: 128
+                      type: string
+                    webhook:
+                      description: Webhook accepts HTTP webhook or CloudEvent payloads.
+                      properties:
+                        cloudEvent:
+                          description: CloudEvent expects CloudEvents v1.0 structured
+                            or binary encoding when true.
+                          type: boolean
+                        connectorRef:
+                          description: ConnectorRef optionally binds an alert or webhook
+                            Connector for signature verification.
+                          properties:
+                            name:
+                              description: Name of the referenced object in the same
+                                namespace.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        input:
+                          description: Input is an optional CEL expression transforming
+                            the incoming event into run input JSON.
+                          maxLength: 2048
+                          type: string
+                        match:
+                          description: Match is an optional CEL boolean expression
+                            filtering incoming events.
+                          maxLength: 2048
+                          type: string
+                        path:
+                          description: Path is the HTTP path suffix handled by the
+                            operator webhook server.
+                          maxLength: 256
+                          minLength: 1
+                          type: string
+                      required:
+                      - path
+                      type: object
+                  type: object
+                  x-kubernetes-validations:
+                  - message: at least one trigger type (cron, webhook, kubernetes,
+                      or connector) must be configured
+                    rule: has(self.cron) || has(self.webhook) || has(self.kubernetes)
+                      || has(self.connector)
+                maxItems: 16
+                type: array
+              version:
+                description: Version is the semantic version of this Playbook content.
+                maxLength: 64
+                type: string
+            required:
+            - prompt
+            type: object
+          status:
+            description: PlaybookStatus defines the observed verification state of
+              a Playbook.
+            properties:
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the playbook state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              fixturesPassed:
+                description: FixturesPassed reports whether all offline evaluation
+                  fixtures passed.
+                type: boolean
+              lastVerifiedAt:
+                description: LastVerifiedAt records when signature or fixture verification
+                  last ran.
+                format: date-time
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the most recent generation observed
+                  by the controller.
+                format: int64
+                type: integer
+              verificationState:
+                description: VerificationState records whether this Playbook is Unverified,
+                  Verified, VerifiedLocal, or Failed.
+                enum:
+                - Unverified
+                - Verified
+                - VerifiedLocal
+                - Failed
+                type: string
+              verifiedDigest:
+                description: VerifiedDigest records the verified canonical content
+                  digest of the Playbook.
+                maxLength: 128
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

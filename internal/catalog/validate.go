@@ -190,9 +190,15 @@ func loadCRDValidators() (map[string]*compiledCRDValidator, error) {
 				return
 			}
 			var schemaProps *apiextensionsinternal.JSONSchemaProps
-			if len(internalCRD.Spec.Versions) > 0 && internalCRD.Spec.Versions[0].Schema != nil {
+			for i := range internalCRD.Spec.Versions {
+				if internalCRD.Spec.Versions[i].Storage && internalCRD.Spec.Versions[i].Schema != nil {
+					schemaProps = internalCRD.Spec.Versions[i].Schema.OpenAPIV3Schema
+					break
+				}
+			}
+			if schemaProps == nil && len(internalCRD.Spec.Versions) > 0 && internalCRD.Spec.Versions[0].Schema != nil {
 				schemaProps = internalCRD.Spec.Versions[0].Schema.OpenAPIV3Schema
-			} else if internalCRD.Spec.Validation != nil {
+			} else if schemaProps == nil && internalCRD.Spec.Validation != nil {
 				schemaProps = internalCRD.Spec.Validation.OpenAPIV3Schema
 			}
 			if schemaProps == nil {
@@ -216,8 +222,8 @@ func loadCRDValidators() (map[string]*compiledCRDValidator, error) {
 				celValidator:    cv,
 			}
 		}
-		if len(validators) != 9 {
-			crdValidatorsErr = fmt.Errorf("catalog: expected 9 embedded CRD validators, got %d", len(validators))
+		if len(validators) < 9 {
+			crdValidatorsErr = fmt.Errorf("catalog: expected at least 9 embedded CRD validators, got %d", len(validators))
 			return
 		}
 		crdValidatorsMap = validators

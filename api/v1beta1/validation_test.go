@@ -1,0 +1,910 @@
+package v1beta1
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	apiextensionsinternal "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	crdvalidation "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/validation"
+	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	celvalidator "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
+	schemadefaulting "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/defaulting"
+	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	celconfig "k8s.io/apiserver/pkg/apis/cel"
+	sigsyaml "sigs.k8s.io/yaml"
+)
+
+type compiledV1Beta1CRDValidator struct {
+	crd             apiextensionsv1.CustomResourceDefinition
+	schemaValidator apiservervalidation.SchemaValidator
+	structural      *structuralschema.Structural
+	celValidator    *celvalidator.Validator
+}
+
+func (v *compiledV1Beta1CRDValidator) validate(ctx context.Context, obj, oldObj map[string]any) []string {
+	defaulted := runtime.DeepCopyJSON(obj)
+	schemadefaulting.Default(defaulted, v.structural)
+
+	var errs []string
+	for _, ferr := range apiservervalidation.ValidateCustomResource(nil, defaulted, v.schemaValidator) {
+		errs = append(errs, ferr.Error())
+	}
+	if v.celValidator != nil {
+		var defaultedOld map[string]any
+		if oldObj != nil {
+			defaultedOld = runtime.DeepCopyJSON(oldObj)
+			schemadefaulting.Default(defaultedOld, v.structural)
+		}
+		celErrs, _ := v.celValidator.Validate(ctx, nil, v.structural, defaulted, defaultedOld, celconfig.RuntimeCELCostBudget)
+		for _, ferr := range celErrs {
+			errs = append(errs, ferr.Error())
+		}
+	}
+	return errs
+}
+
+func loadV1Beta1CRDValidators(t *testing.T) map[string]*compiledV1Beta1CRDValidator {
+	t.Helper()
+
+	crdDir := filepath.Join("..", "..", "config", "crd", "bases")
+	entries, err := os.ReadDir(crdDir)
+	if err != nil {
+		t.Fatalf("read config/crd/bases: %v", err)
+	}
+
+	validators := make(map[string]*compiledV1Beta1CRDValidator, 7)
+	for _, entry := range entries {
+		if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".yaml") && !strings.HasSuffix(entry.Name(), ".yml")) {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(crdDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("read CRD %s: %v", entry.Name(), err)
+		}
+		var v1CRD apiextensionsv1.CustomResourceDefinition
+		if err := sigsyaml.Unmarshal(raw, &v1CRD); err != nil {
+			t.Fatalf("unmarshal CRD %s: %v", entry.Name(), err)
+		}
+		apiextensionsv1.SetObjectDefaults_CustomResourceDefinition(&v1CRD)
+
+		var internalCRD apiextensionsinternal.CustomResourceDefinition
+		if err := apiextensionsv1.Convert_v1_CustomResourceDefinition_To_apiextensions_CustomResourceDefinition(&v1CRD, &internalCRD, nil); err != nil {
+			t.Fatalf("convert CRD %s: %v", entry.Name(), err)
+		}
+
+		var v1beta1Schema *apiextensionsinternal.JSONSchemaProps
+		hasV1Beta1 := false
+		for i := range internalCRD.Spec.Versions {
+			if internalCRD.Spec.Versions[i].Name == GroupVersion.Version {
+				hasV1Beta1 = true
+				if internalCRD.Spec.Versions[i].Schema != nil {
+					v1beta1Schema = internalCRD.Spec.Versions[i].Schema.OpenAPIV3Schema
+				}
+				break
+			}
+		}
+		if !hasV1Beta1 {
+			continue
+		}
+		if v1beta1Schema == nil && internalCRD.Spec.Validation != nil {
+			v1beta1Schema = internalCRD.Spec.Validation.OpenAPIV3Schema
+		}
+		if v1beta1Schema == nil {
+			t.Fatalf("CRD %s missing v1beta1 OpenAPI schema", entry.Name())
+		}
+
+		if crdErrs := crdvalidation.ValidateCustomResourceDefinition(context.Background(), &internalCRD); len(crdErrs) > 0 {
+			t.Fatalf("CRD %s failed API server admission/CEL cost validation: %v", entry.Name(), crdErrs.ToAggregate())
+		}
+
+		sv, _, err := apiservervalidation.NewSchemaValidator(v1beta1Schema)
+		if err != nil {
+			t.Fatalf("build OpenAPI validator for %s: %v", entry.Name(), err)
+		}
+		structural, err := structuralschema.NewStructural(v1beta1Schema)
+		if err != nil {
+			t.Fatalf("build structural schema for %s: %v", entry.Name(), err)
+		}
+		cv := celvalidator.NewValidator(structural, true, celconfig.PerCallLimit)
+		validators[v1CRD.Spec.Names.Kind] = &compiledV1Beta1CRDValidator{
+			crd:             v1CRD,
+			schemaValidator: sv,
+			structural:      structural,
+			celValidator:    cv,
+		}
+	}
+	return validators
+}
+
+func TestV1Beta1SevenCRDsAdmissionMetadataAndScheme(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme failed: %v", err)
+	}
+
+	validators := loadV1Beta1CRDValidators(t)
+	expected := map[string]string{
+		"Connector":     "fconn",
+		"Repository":    "frepo",
+		"Playbook":      "fpb",
+		"Automation":    "fauto",
+		"AutomationRun": "frun",
+		"TrustPolicy":   "ftp",
+		"TargetCluster": "ftc",
+	}
+
+	if len(validators) != len(expected) {
+		t.Fatalf("expected %d v1beta1 CRDs, got %d", len(expected), len(validators))
+	}
+
+	for kind, wantShort := range expected {
+		v, ok := validators[kind]
+		if !ok {
+			t.Fatalf("missing v1beta1 CRD for kind %s", kind)
+		}
+		if v.crd.Spec.Group != GroupVersion.Group {
+			t.Errorf("%s group = %q, want %q", kind, v.crd.Spec.Group, GroupVersion.Group)
+		}
+		if v.crd.Spec.Scope != apiextensionsv1.NamespaceScoped {
+			t.Errorf("%s scope = %q, want Namespaced", kind, v.crd.Spec.Scope)
+		}
+		foundShort := false
+		for _, sn := range v.crd.Spec.Names.ShortNames {
+			if sn == wantShort {
+				foundShort = true
+				break
+			}
+		}
+		if !foundShort {
+			t.Errorf("%s shortNames %v missing %q", kind, v.crd.Spec.Names.ShortNames, wantShort)
+		}
+		foundCategory := false
+		for _, cat := range v.crd.Spec.Names.Categories {
+			if cat == "faber" {
+				foundCategory = true
+				break
+			}
+		}
+		if !foundCategory {
+			t.Errorf("%s categories %v missing faber", kind, v.crd.Spec.Names.Categories)
+		}
+		if _, err := scheme.New(GroupVersion.WithKind(kind)); err != nil {
+			t.Errorf("scheme missing %s: %v", kind, err)
+		}
+	}
+}
+
+func TestConnectorCRDValidation(t *testing.T) {
+	t.Parallel()
+
+	v := loadV1Beta1CRDValidators(t)["Connector"]
+	ctx := context.Background()
+
+	allTypes := []ConnectorType{
+		ConnectorTypeLLM,
+		ConnectorTypePrometheus,
+		ConnectorTypeLoki,
+		ConnectorTypeVictoriaLogs,
+		ConnectorTypeAlertmanager,
+		ConnectorTypeGrafana,
+		ConnectorTypePagerDuty,
+		ConnectorTypeSlack,
+		ConnectorTypeMatrix,
+		ConnectorTypeWebhook,
+		ConnectorTypeMCP,
+		ConnectorTypeHubble,
+		ConnectorTypeTetragon,
+		ConnectorTypeOCI,
+	}
+
+	for _, ct := range allTypes {
+		if !ct.IsValid() {
+			t.Fatalf("ConnectorType %q should be valid", ct)
+		}
+		url := "https://example.internal/api"
+		if ct == ConnectorTypeHubble || ct == ConnectorTypeTetragon {
+			url = "grpc://hubble-relay.kube-system.svc.cluster.local:80"
+		}
+		if ct == ConnectorTypeOCI {
+			url = "oci://ghcr.io/faberops/catalog"
+		}
+		obj := map[string]any{
+			"apiVersion": GroupVersion.String(),
+			"kind":       "Connector",
+			"metadata":   map[string]any{"name": "conn-" + string(ct), "namespace": "faber"},
+			"spec": map[string]any{
+				"type":         string(ct),
+				"url":          url,
+				"capabilities": []any{"read"},
+				"default":      true,
+				"config":       map[string]any{"protocol": "openai"},
+			},
+		}
+		if errs := v.validate(ctx, obj, nil); len(errs) > 0 {
+			t.Errorf("Connector type %q rejected unexpectedly: %v", ct, errs)
+		}
+	}
+
+	badScheme := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Connector",
+		"metadata":   map[string]any{"name": "bad-url", "namespace": "faber"},
+		"spec": map[string]any{
+			"type": "webhook",
+			"url":  "ftp://invalid.example.com",
+		},
+	}
+	if errs := v.validate(ctx, badScheme, nil); len(errs) == 0 {
+		t.Fatal("expected Connector with ftp:// url to fail CEL validation")
+	}
+
+	badType := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Connector",
+		"metadata":   map[string]any{"name": "bad-type", "namespace": "faber"},
+		"spec": map[string]any{
+			"type": "unsupported",
+			"url":  "https://example.com",
+		},
+	}
+	if errs := v.validate(ctx, badType, nil); len(errs) == 0 {
+		t.Fatal("expected Connector with unsupported type to fail enum validation")
+	}
+
+	if caps := (ConnectorSpec{Type: ConnectorTypeMatrix}).EffectiveCapabilities(); len(caps) != 1 || caps[0] != ConnectorCapabilityNotify {
+		t.Fatalf("EffectiveCapabilities(matrix) = %v, want [notify]", caps)
+	}
+}
+
+func TestRepositoryCRDValidation(t *testing.T) {
+	t.Parallel()
+
+	v := loadV1Beta1CRDValidators(t)["Repository"]
+	ctx := context.Background()
+
+	validGitOps := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Repository",
+		"metadata":   map[string]any{"name": "home-ops", "namespace": "faber"},
+		"spec": map[string]any{
+			"kind": "gitops",
+			"url":  "https://github.com/janpuc/home-ops",
+			"forge": map[string]any{
+				"provider": "github",
+				"owner":    "janpuc",
+				"repo":     "home-ops",
+				"githubApp": map[string]any{
+					"appId":          int64(12345),
+					"installationId": int64(67890),
+					"secretRef":      map[string]any{"name": "faber-gh-app", "key": "private-key.pem"},
+				},
+			},
+			"validator": map[string]any{
+				"mode":    "image",
+				"image":   "ghcr.io/faberops/faber-sandbox:v2.0.0",
+				"command": []any{"kubeconform -strict kubernetes/apps"},
+			},
+			"learning": map[string]any{
+				"rulesFile": ".faber/rules.md",
+			},
+			"ownershipOverrides": []any{
+				map[string]any{
+					"workloadKind": "Deployment",
+					"workloadName": "api",
+					"namespace":    "prod",
+					"deployPath":   "kubernetes/apps/prod/api",
+				},
+			},
+		},
+	}
+	if errs := v.validate(ctx, validGitOps, nil); len(errs) > 0 {
+		t.Fatalf("valid gitops Repository failed validation: %v", errs)
+	}
+
+	validMirror := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Repository",
+		"metadata":   map[string]any{"name": "billing-app", "namespace": "faber"},
+		"spec": map[string]any{
+			"kind": "app",
+			"forge": map[string]any{
+				"provider":       "gitea",
+				"baseUrl":        "https://git.internal",
+				"owner":          "platform",
+				"repo":           "billing",
+				"tokenSecretRef": map[string]any{"name": "gitea-token", "key": "token"},
+			},
+			"validator": map[string]any{
+				"mode":               "mirror",
+				"mirrorConnectorRef": map[string]any{"name": "athens-mirror"},
+				"command":            []any{"go test ./..."},
+			},
+		},
+	}
+	if errs := v.validate(ctx, validMirror, nil); len(errs) > 0 {
+		t.Fatalf("valid mirror Repository failed validation: %v", errs)
+	}
+
+	invalidCases := []struct {
+		name string
+		spec map[string]any
+	}{
+		{
+			name: "mutually exclusive tokenSecretRef and githubApp",
+			spec: map[string]any{
+				"forge": map[string]any{
+					"provider":       "github",
+					"owner":          "org",
+					"repo":           "repo",
+					"tokenSecretRef": map[string]any{"name": "tok", "key": "token"},
+					"githubApp": map[string]any{
+						"secretRef": map[string]any{"name": "app", "key": "key"},
+					},
+				},
+			},
+		},
+		{
+			name: "githubApp with gitlab provider",
+			spec: map[string]any{
+				"forge": map[string]any{
+					"provider": "gitlab",
+					"owner":    "org",
+					"repo":     "repo",
+					"githubApp": map[string]any{
+						"secretRef": map[string]any{"name": "app", "key": "key"},
+					},
+				},
+			},
+		},
+		{
+			name: "gitea missing baseUrl",
+			spec: map[string]any{
+				"forge": map[string]any{
+					"provider": "gitea",
+					"owner":    "org",
+					"repo":     "repo",
+				},
+			},
+		},
+		{
+			name: "mirror validator missing mirrorConnectorRef",
+			spec: map[string]any{
+				"forge": map[string]any{"provider": "github", "owner": "org", "repo": "repo"},
+				"validator": map[string]any{
+					"mode": "mirror",
+				},
+			},
+		},
+		{
+			name: "image validator with mirrorConnectorRef",
+			spec: map[string]any{
+				"forge": map[string]any{"provider": "github", "owner": "org", "repo": "repo"},
+				"validator": map[string]any{
+					"mode":               "image",
+					"mirrorConnectorRef": map[string]any{"name": "athens"},
+				},
+			},
+		},
+		{
+			name: "learning rulesFile traversal",
+			spec: map[string]any{
+				"forge":    map[string]any{"provider": "github", "owner": "org", "repo": "repo"},
+				"learning": map[string]any{"rulesFile": "../etc/passwd"},
+			},
+		},
+		{
+			name: "ownership override absolute deployPath",
+			spec: map[string]any{
+				"forge": map[string]any{"provider": "github", "owner": "org", "repo": "repo"},
+				"ownershipOverrides": []any{
+					map[string]any{"workloadName": "api", "deployPath": "/abs/path"},
+				},
+			},
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := map[string]any{
+				"apiVersion": GroupVersion.String(),
+				"kind":       "Repository",
+				"metadata":   map[string]any{"name": "bad-repo", "namespace": "faber"},
+				"spec":       tc.spec,
+			}
+			if errs := v.validate(ctx, obj, nil); len(errs) == 0 {
+				t.Fatalf("expected invalid Repository (%s) to fail validation", tc.name)
+			}
+		})
+	}
+
+	// Ensure no legacy github field exists on RepositorySpec.
+	specProps := v.crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties
+	if _, hasLegacyGitHub := specProps["github"]; hasLegacyGitHub {
+		t.Fatal("v1beta1 RepositorySpec must not contain legacy spec.github field")
+	}
+
+	deny := (RepositoryGuardrails{DenyPaths: []string{"secrets/**"}}).EffectiveDenyPaths()
+	if len(deny) != 4 {
+		t.Fatalf("EffectiveDenyPaths() = %v, want 4 entries", deny)
+	}
+}
+
+func TestPlaybookCRDValidation(t *testing.T) {
+	t.Parallel()
+
+	v := loadV1Beta1CRDValidators(t)["Playbook"]
+	ctx := context.Background()
+
+	valid := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Playbook",
+		"metadata":   map[string]any{"name": "oomkill-rightsizer", "namespace": "faber"},
+		"spec": map[string]any{
+			"version":        "2.0.0",
+			"prompt":         "Investigate OOMKilled pods and propose a safe memory limit increase.",
+			"fixturesDigest": "sha256:" + strings.Repeat("a", 64),
+			"triggers": []any{
+				map[string]any{
+					"name": "oom-watch",
+					"kubernetes": map[string]any{
+						"apiVersion": "v1",
+						"kind":       "Pod",
+						"match":      "object.status.phase == 'Running'",
+					},
+				},
+			},
+			"preChecks": []any{
+				map[string]any{
+					"name": "pod-healthy",
+					"kubernetes": map[string]any{
+						"apiVersion": "v1",
+						"kind":       "Pod",
+						"passWhen":   "size(items) == 0",
+					},
+				},
+			},
+			"actions": []any{
+				map[string]any{
+					"name":    "open-pr",
+					"kind":    "open_pr",
+					"ceiling": "AITL",
+					"blastRadius": map[string]any{
+						"paths":    []any{"kubernetes/apps/**"},
+						"maxFiles": int64(3),
+						"maxLines": int64(80),
+					},
+				},
+				map[string]any{
+					"name":          "restart-deploy",
+					"kind":          "k8s_action",
+					"ceiling":       "AITL",
+					"k8sOperations": []any{"rollout-restart"},
+					"blastRadius": map[string]any{
+						"kinds":      []any{"Deployment"},
+						"namespaces": []any{"apps"},
+						"maxObjects": int64(1),
+					},
+					"rollback": map[string]any{
+						"onFailure": "rollback_and_demote",
+					},
+				},
+			},
+			"routes": []any{
+				map[string]any{
+					"name":   "pr-route",
+					"when":   "output.needs_fix == true",
+					"action": "open-pr",
+				},
+			},
+			"requires": map[string]any{
+				"connectors": []any{"llm", "prometheus"},
+				"k8sReadScopes": []any{
+					map[string]any{
+						"apiGroups": []any{""},
+						"resources": []any{"pods", "events"},
+						"verbs":     []any{"get", "list"},
+					},
+				},
+			},
+		},
+	}
+	if errs := v.validate(ctx, valid, nil); len(errs) > 0 {
+		t.Fatalf("valid Playbook failed validation: %v", errs)
+	}
+
+	invalidCases := []struct {
+		name string
+		spec map[string]any
+	}{
+		{
+			name: "kubernetes trigger watching Secret",
+			spec: map[string]any{
+				"prompt": "test",
+				"triggers": []any{
+					map[string]any{"kubernetes": map[string]any{"apiVersion": "v1", "kind": "Secret"}},
+				},
+			},
+		},
+		{
+			name: "preCheck inspecting Secret",
+			spec: map[string]any{
+				"prompt": "test",
+				"preChecks": []any{
+					map[string]any{
+						"name":       "bad",
+						"kubernetes": map[string]any{"apiVersion": "v1", "kind": "Secret", "passWhen": "true"},
+					},
+				},
+			},
+		},
+		{
+			name: "k8s_action missing rollback contract",
+			spec: map[string]any{
+				"prompt": "test",
+				"actions": []any{
+					map[string]any{"name": "bad-k8s", "kind": "k8s_action", "ceiling": "HITL"},
+				},
+			},
+		},
+		{
+			name: "destructive k8s_action with Auto ceiling",
+			spec: map[string]any{
+				"prompt": "test",
+				"actions": []any{
+					map[string]any{
+						"name":          "bad-auto",
+						"kind":          "k8s_action",
+						"ceiling":       "Auto",
+						"k8sOperations": []any{"delete-pod"},
+						"rollback":      map[string]any{"onFailure": "rollback_and_demote"},
+					},
+				},
+			},
+		},
+		{
+			name: "blastRadius targeting Secret",
+			spec: map[string]any{
+				"prompt": "test",
+				"actions": []any{
+					map[string]any{
+						"name":        "bad-br",
+						"kind":        "k8s_action",
+						"ceiling":     "HITL",
+						"blastRadius": map[string]any{"kinds": []any{"Secret"}},
+						"rollback":    map[string]any{"onFailure": "rollback"},
+					},
+				},
+			},
+		},
+		{
+			name: "k8sReadScopes requesting secrets",
+			spec: map[string]any{
+				"prompt": "test",
+				"requires": map[string]any{
+					"k8sReadScopes": []any{
+						map[string]any{"resources": []any{"secrets"}, "verbs": []any{"get"}},
+					},
+				},
+			},
+		},
+		{
+			name: "k8sReadScopes requesting write verb",
+			spec: map[string]any{
+				"prompt": "test",
+				"requires": map[string]any{
+					"k8sReadScopes": []any{
+						map[string]any{"resources": []any{"pods"}, "verbs": []any{"delete"}},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := map[string]any{
+				"apiVersion": GroupVersion.String(),
+				"kind":       "Playbook",
+				"metadata":   map[string]any{"name": "bad-pb", "namespace": "faber"},
+				"spec":       tc.spec,
+			}
+			if errs := v.validate(ctx, obj, nil); len(errs) == 0 {
+				t.Fatalf("expected invalid Playbook (%s) to fail validation", tc.name)
+			}
+		})
+	}
+}
+
+func TestAutomationCRDValidation(t *testing.T) {
+	t.Parallel()
+
+	v := loadV1Beta1CRDValidators(t)["Automation"]
+	ctx := context.Background()
+
+	dayOneOCI := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Automation",
+		"metadata":   map[string]any{"name": "cert-expiry", "namespace": "faber"},
+		"spec": map[string]any{
+			"playbook": map[string]any{
+				"oci": "ghcr.io/faberops/catalog/playbooks/cert-secret-expiry:2",
+			},
+			"trust": "Observe",
+		},
+	}
+	if errs := v.validate(ctx, dayOneOCI, nil); len(errs) > 0 {
+		t.Fatalf("Day-1 OCI Automation failed validation: %v", errs)
+	}
+
+	localRef := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Automation",
+		"metadata":   map[string]any{"name": "oomkill", "namespace": "faber"},
+		"spec": map[string]any{
+			"playbookRef":    map[string]any{"name": "oomkill-rightsizer"},
+			"parameters":     map[string]any{"headroomPercent": "25"},
+			"targetClusters": []any{map[string]any{"name": "prod-eu"}},
+			"repositoryRefs": []any{map[string]any{"name": "home-ops"}},
+			"trust":          "AITL",
+			"notify":         []any{map[string]any{"name": "matrix-ops"}},
+			"memory":         true,
+		},
+	}
+	if errs := v.validate(ctx, localRef, nil); len(errs) > 0 {
+		t.Fatalf("local PlaybookRef Automation failed validation: %v", errs)
+	}
+
+	bothSet := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Automation",
+		"metadata":   map[string]any{"name": "bad-both", "namespace": "faber"},
+		"spec": map[string]any{
+			"playbookRef": map[string]any{"name": "oomkill-rightsizer"},
+			"playbook":    map[string]any{"oci": "ghcr.io/faberops/catalog/playbooks/oomkill:2"},
+		},
+	}
+	if errs := v.validate(ctx, bothSet, nil); len(errs) == 0 {
+		t.Fatal("expected Automation with both playbookRef and playbook.oci to fail CEL validation")
+	}
+
+	neitherSet := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Automation",
+		"metadata":   map[string]any{"name": "bad-none", "namespace": "faber"},
+		"spec": map[string]any{
+			"trust": "Observe",
+		},
+	}
+	if errs := v.validate(ctx, neitherSet, nil); len(errs) == 0 {
+		t.Fatal("expected Automation with neither playbookRef nor playbook.oci to fail CEL validation")
+	}
+}
+
+func TestAutomationRunCRDValidationAndStatusCap(t *testing.T) {
+	t.Parallel()
+
+	v := loadV1Beta1CRDValidators(t)["AutomationRun"]
+	ctx := context.Background()
+
+	runObj := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "AutomationRun",
+		"metadata":   map[string]any{"name": "run-1", "namespace": "faber"},
+		"spec": map[string]any{
+			"automationRef": map[string]any{"name": "oomkill"},
+			"triggerSource": "kubernetes",
+			"triggerOrigin": "trigger",
+			"dedupeKey":     "media/jellyfin",
+		},
+		"status": map[string]any{
+			"phase": "Succeeded",
+			"evidence": map[string]any{
+				"verdictDigest":     "sha256:" + strings.Repeat("b", 64),
+				"sandboxClaimName":  "faber-run-1",
+				"sandboxClass":      "gvisor",
+				"egressHosts":       []any{},
+				"validatorCommand":  "kubeconform -strict kubernetes/apps",
+				"validatorExitCode": int64(0),
+				"dryRunPassed":      true,
+				"diffFiles":         int64(1),
+				"diffLines":         int64(4),
+				"secretScanPassed":  true,
+				"recordedAt":        time.Now().UTC().Format(time.RFC3339),
+			},
+			"verification": map[string]any{
+				"state":     "Verified",
+				"checkedAt": time.Now().UTC().Format(time.RFC3339),
+				"message":   "preCheck passed over 24h window",
+				"commitSha": "abc1234",
+			},
+		},
+	}
+	if errs := v.validate(ctx, runObj, nil); len(errs) > 0 {
+		t.Fatalf("valid AutomationRun failed validation: %v", errs)
+	}
+
+	// Immutability transition rule must reject spec modification on update.
+	mutated := runtime.DeepCopyJSON(runObj)
+	mutSpec, ok := mutated["spec"].(map[string]any)
+	if !ok {
+		t.Fatal("mutated spec is not a map")
+	}
+	mutSpec["triggerSource"] = "manual"
+	if errs := v.validate(ctx, mutated, runObj); len(errs) == 0 {
+		t.Fatal("expected AutomationRun spec mutation on update to be rejected by immutability CEL rule")
+	}
+
+	// Verify 64 KiB etcd status size budget check.
+	okStatus := &AutomationRunStatus{
+		Phase: RunPhaseSucceeded,
+		Verification: &VerificationStatus{
+			State:   VerificationStateVerified,
+			Message: "ok",
+		},
+	}
+	if err := ValidateAutomationRunStatusSize(okStatus); err != nil {
+		t.Fatalf("ValidateAutomationRunStatusSize(small) unexpected error: %v", err)
+	}
+	oversized := &AutomationRunStatus{
+		Phase:  RunPhaseSucceeded,
+		Output: &apiextensionsv1.JSON{Raw: []byte(`{"blob":"` + strings.Repeat("x", MaxAutomationRunStatusBytes+1024) + `"}`)},
+	}
+	if err := ValidateAutomationRunStatusSize(oversized); err == nil {
+		t.Fatal("expected oversized AutomationRunStatus to fail 64 KiB budget check")
+	}
+}
+
+func TestTrustPolicyAndTargetClusterCRDValidation(t *testing.T) {
+	t.Parallel()
+
+	validators := loadV1Beta1CRDValidators(t)
+	ctx := context.Background()
+
+	tp := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "TrustPolicy",
+		"metadata":   map[string]any{"name": "prod-security", "namespace": "faber"},
+		"spec": map[string]any{
+			"selector": map[string]any{
+				"matchLabels": map[string]any{"env": "prod"},
+			},
+			"actionCeilings": []any{
+				map[string]any{"actionKind": "open_pr", "ceiling": "AITL"},
+				map[string]any{"actionKind": "k8s_action", "ceiling": "HITL"},
+			},
+			"promotion": map[string]any{
+				"minVerified":  int64(15),
+				"maxReverted":  int64(0),
+				"minPrecision": "0.95",
+				"windowDays":   int64(30),
+				"autoPromote":  false,
+			},
+			"demotion": map[string]any{
+				"onPostCheckFailure": true,
+				"onRevert":           true,
+				"targetLevel":        "HITL",
+			},
+			"budgets": map[string]any{
+				"maxActionsPerHour": int64(5),
+				"maxActionsPerDay":  int64(20),
+				"maxCostUsdPerDay":  "10.00",
+			},
+			"changeFreeze": []any{
+				map[string]any{
+					"name":       "weekend-freeze",
+					"daysOfWeek": []any{"Sat", "Sun"},
+					"startHour":  int64(0),
+					"endHour":    int64(23),
+					"timezone":   "Europe/Warsaw",
+				},
+			},
+			"approvers": map[string]any{
+				"minVotes":      int64(2),
+				"allowedActors": []any{"jan@example.com"},
+				"allowedGroups": []any{"sre-oncall"},
+			},
+			"killSwitch": false,
+		},
+	}
+	if errs := validators["TrustPolicy"].validate(ctx, tp, nil); len(errs) > 0 {
+		t.Fatalf("valid TrustPolicy failed validation: %v", errs)
+	}
+
+	// Verify TrustPolicy defaultCeiling defaults to HITL.
+	defaultedTP := runtime.DeepCopyJSON(tp)
+	schemadefaulting.Default(defaultedTP, validators["TrustPolicy"].structural)
+	defSpec, ok := defaultedTP["spec"].(map[string]any)
+	if !ok {
+		t.Fatal("defaulted TrustPolicy spec is not a map")
+	}
+	if got := defSpec["defaultCeiling"]; got != string(TrustLevelHITL) {
+		t.Fatalf("TrustPolicy defaultCeiling default = %v, want HITL", got)
+	}
+
+	badDemotion := runtime.DeepCopyJSON(tp)
+	badSpec, ok := badDemotion["spec"].(map[string]any)
+	if !ok {
+		t.Fatal("badDemotion spec is not a map")
+	}
+	badDem, ok := badSpec["demotion"].(map[string]any)
+	if !ok {
+		t.Fatal("badDemotion.demotion is not a map")
+	}
+	badDem["targetLevel"] = "Auto"
+	if errs := validators["TrustPolicy"].validate(ctx, badDemotion, nil); len(errs) == 0 {
+		t.Fatal("expected TrustPolicy demotion.targetLevel=Auto to fail enum validation")
+	}
+
+	// TargetCluster validation.
+	validKubeconfig := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "TargetCluster",
+		"metadata":   map[string]any{"name": "prod-eu", "namespace": "faber"},
+		"spec": map[string]any{
+			"kubeconfigSecretRef": map[string]any{"name": "prod-eu-kc", "key": "kubeconfig"},
+			"labels":              map[string]any{"region": "eu-west"},
+		},
+	}
+	if errs := validators["TargetCluster"].validate(ctx, validKubeconfig, nil); len(errs) > 0 {
+		t.Fatalf("valid kubeconfig TargetCluster failed validation: %v", errs)
+	}
+
+	validAPIServer := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "TargetCluster",
+		"metadata":   map[string]any{"name": "staging", "namespace": "faber"},
+		"spec": map[string]any{
+			"apiServer": map[string]any{
+				"url":                  "https://10.0.0.1:6443",
+				"bearerTokenSecretRef": map[string]any{"name": "staging-token", "key": "token"},
+			},
+		},
+	}
+	if errs := validators["TargetCluster"].validate(ctx, validAPIServer, nil); len(errs) > 0 {
+		t.Fatalf("valid apiServer TargetCluster failed validation: %v", errs)
+	}
+
+	badBoth := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "TargetCluster",
+		"metadata":   map[string]any{"name": "bad-both", "namespace": "faber"},
+		"spec": map[string]any{
+			"kubeconfigSecretRef": map[string]any{"name": "kc", "key": "kubeconfig"},
+			"apiServer": map[string]any{
+				"url":                  "https://10.0.0.1:6443",
+				"bearerTokenSecretRef": map[string]any{"name": "tok", "key": "token"},
+			},
+		},
+	}
+	if errs := validators["TargetCluster"].validate(ctx, badBoth, nil); len(errs) == 0 {
+		t.Fatal("expected TargetCluster with both kubeconfigSecretRef and apiServer to fail CEL validation")
+	}
+
+	// Verify helper methods and deepcopy.
+	now := metav1.Now()
+	auto := &Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "faber"},
+		Status: AutomationStatus{
+			Trust: []ActionTrustStatus{{Action: "open-pr", Earned: TrustLevelAITL, LastTransitionAt: &now}},
+		},
+	}
+	cp := auto.DeepCopy()
+	if cp.Status.Trust[0].Earned != TrustLevelAITL {
+		t.Fatal("DeepCopy lost status.trust")
+	}
+	if !(TargetClusterSpec{}).EffectiveReadOnly() {
+		t.Fatal("TargetClusterSpec.EffectiveReadOnly() should default to true")
+	}
+	if got := (TargetClusterSpec{}).EffectiveKubeconfigKey(); got != DefaultKubeconfigSecretKey {
+		t.Fatalf("EffectiveKubeconfigKey() = %q, want %q", got, DefaultKubeconfigSecretKey)
+	}
+}

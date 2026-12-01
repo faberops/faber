@@ -112,9 +112,14 @@ const (
 	ConnectorTypeDiscord      ConnectorType = "discord"
 	ConnectorTypeApprise      ConnectorType = "apprise"
 	ConnectorTypeAlertmanager ConnectorType = "alertmanager"
+	ConnectorTypeGrafana      ConnectorType = "grafana"
+	ConnectorTypePagerDuty    ConnectorType = "pagerduty"
 	ConnectorTypePrometheus   ConnectorType = "prometheus"
 	ConnectorTypeLoki         ConnectorType = "loki"
 	ConnectorTypeVictoriaLogs ConnectorType = "victorialogs"
+	ConnectorTypeHubble       ConnectorType = "hubble"
+	ConnectorTypeTetragon     ConnectorType = "tetragon"
+	ConnectorTypeOCI          ConnectorType = "oci"
 )
 
 // ConnectorCapability describes what an automation may do over a connector.
@@ -235,7 +240,7 @@ type EffectiveAction struct { //nolint:revive // Intentional Effective* domain s
 // IsMutating reports whether the action mutates external or cluster state.
 func (a EffectiveAction) IsMutating() bool {
 	switch strings.ToLower(strings.TrimSpace(a.Kind)) {
-	case "openpr", "create_issue", "webhook", "k8s_action", "comment_on_pr", "push_to_pr":
+	case "openpr", "open_pr", "create_issue", "webhook", "k8s_action", "comment_on_pr", "push_to_pr":
 		return true
 	default:
 		return false

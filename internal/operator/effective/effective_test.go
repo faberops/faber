@@ -245,13 +245,14 @@ func TestEffectiveAutomationHelpersAndValidation(t *testing.T) {
 	}
 }
 
-// TestEffectivePackageIsVersionAgnostic guarantees internal/operator/effective
-// never imports CRD API packages or internal/operator/controller.
+// TestEffectivePackageIsVersionAgnostic guarantees core files in internal/operator/effective
+// never import CRD API packages, and no file in internal/operator/effective ever imports
+// legacy api/v1alpha1 or internal/operator/controller.
 func TestEffectivePackageIsVersionAgnostic(t *testing.T) {
 	t.Parallel()
 
-	forbidden := []string{
-		"github.com/faberops/faber/api/",
+	alwaysForbidden := []string{
+		"github.com/faberops/faber/api/v1alpha1",
 		"github.com/faberops/faber/internal/operator/controller",
 	}
 
@@ -269,15 +270,19 @@ func TestEffectivePackageIsVersionAgnostic(t *testing.T) {
 			t.Fatalf("parse imports of %s: %v", path, parseErr)
 		}
 		checked++
+		allowV1Beta1 := filepath.Base(path) == "v1beta1_builder.go"
 		for _, imp := range file.Imports {
 			importPath, unqErr := strconv.Unquote(imp.Path.Value)
 			if unqErr != nil {
 				t.Fatalf("unquote import %s: %v", imp.Path.Value, unqErr)
 			}
-			for _, prefix := range forbidden {
+			for _, prefix := range alwaysForbidden {
 				if importPath == strings.TrimSuffix(prefix, "/") || strings.HasPrefix(importPath, prefix) {
 					t.Errorf("effective seam violation: %s imports forbidden package %q", path, importPath)
 				}
+			}
+			if !allowV1Beta1 && strings.HasPrefix(importPath, "github.com/faberops/faber/api/") {
+				t.Errorf("effective core seam violation: %s must stay API-version-agnostic (imported %q)", path, importPath)
 			}
 		}
 		return nil
