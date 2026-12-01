@@ -6,7 +6,7 @@ import (
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/llm"
-	"github.com/faberops/faber/internal/gitops/policy"
+	"github.com/faberops/faber/internal/operator/policy"
 )
 
 // Suite represents a YAML or JSON fixture file containing one or more eval cases.

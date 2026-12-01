@@ -28,7 +28,7 @@ Faber treats LLM outputs, repository contents, pod logs, alert payloads, and PR 
 
 ### 3. Hard Operator-Side Diff Policy Gates
 
-Before any commit, PR, or `WaitingApproval` checkpoint is accepted, `internal/gitops/policy` extracts the diff operator-side against the clean baseline and evaluates hard gates inside the trusted controller:
+Before any commit, PR, or `WaitingApproval` checkpoint is accepted, `internal/operator/policy` extracts the diff operator-side against the clean baseline and evaluates hard gates inside the trusted controller:
 
 - **Hard denylist**: `talos/**`, `.github/workflows/**`, and `flux/**` are unconditionally blocked in operator code alongside any repository or policy `denyPaths`.
 - **Path allowlist**: Policy `diffPolicy.allowPaths` constrains edits strictly to approved directories (for example `kubernetes/apps/**`).

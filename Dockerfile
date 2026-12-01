@@ -36,7 +36,7 @@ COPY api/ ./api/
 COPY cmd/faber-controller/ ./cmd/faber-controller/
 COPY internal/catalog/ ./internal/catalog/
 COPY internal/engine/ ./internal/engine/
-COPY internal/gitops/ ./internal/gitops/
+COPY internal/operator/ ./internal/operator/
 COPY internal/observability/ ./internal/observability/
 COPY internal/store/ ./internal/store/
 COPY internal/ui/*.go ./internal/ui/

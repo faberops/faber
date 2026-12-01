@@ -20,10 +20,10 @@ import (
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/schema"
-	"github.com/faberops/faber/internal/gitops/action"
-	"github.com/faberops/faber/internal/gitops/precheck"
-	"github.com/faberops/faber/internal/gitops/presets"
-	"github.com/faberops/faber/internal/gitops/trigger"
+	"github.com/faberops/faber/internal/operator/action"
+	"github.com/faberops/faber/internal/operator/precheck"
+	"github.com/faberops/faber/internal/operator/presets"
+	"github.com/faberops/faber/internal/operator/trigger"
 )
 
 func TestHealthz(t *testing.T) {

@@ -6,7 +6,7 @@
 
 | Component | Paths | License |
 | --- | --- | --- |
-| Operator, Controller, CLI, Helm Chart, Web GUI, CRDs, GitOps Integrations, Evals | Root repository, `cmd/`, `api/`, `charts/`, `config/`, `deploy/`, `internal/gitops/`, `internal/ui/`, `internal/cli/`, `internal/eval/` | Dual-licensed: [GNU AGPL v3.0 or later](LICENSE) (`AGPL-3.0-or-later`) OR FaberOps Commercial License |
+| Operator, Controller, CLI, Helm Chart, Web GUI, CRDs, GitOps Integrations, Evals | Root repository, `cmd/`, `api/`, `charts/`, `config/`, `deploy/`, `internal/operator/`, `internal/ui/`, `internal/cli/`, `internal/eval/` | Dual-licensed: [GNU AGPL v3.0 or later](LICENSE) (`AGPL-3.0-or-later`) OR FaberOps Commercial License |
 | Public Go Agent SDK | `pkg/engine/` and its transitive internal packages (`internal/engine/`, `internal/observability/`, `internal/store/`) | [Apache License 2.0](pkg/engine/LICENSE) (`Apache-2.0`) |
 
 The `pkg/engine` Apache-2.0 boundary is enforced mechanically in CI by `TestApacheSDKLicenseBoundary` in `pkg/engine/boundary_test.go`.

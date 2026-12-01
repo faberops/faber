@@ -11,8 +11,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/gitops/presets"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/presets"
 )
 
 // Authorizer evaluates ownership-scoped ACLs (OwnerACLConfig) across

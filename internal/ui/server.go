@@ -24,11 +24,11 @@ import (
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/catalog"
-	"github.com/faberops/faber/internal/gitops/fleet"
-	"github.com/faberops/faber/internal/gitops/learning"
-	"github.com/faberops/faber/internal/gitops/presets"
-	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/fleet"
+	"github.com/faberops/faber/internal/operator/learning"
+	"github.com/faberops/faber/internal/operator/presets"
+	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
 )
 

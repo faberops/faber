@@ -16,7 +16,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/gitops/presets"
+	"github.com/faberops/faber/internal/operator/presets"
 )
 
 // ClusterCapabilities records CRDs and observability services detected in the

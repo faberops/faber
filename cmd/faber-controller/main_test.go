@@ -11,11 +11,11 @@ import (
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/catalog"
-	"github.com/faberops/faber/internal/gitops/controller"
-	"github.com/faberops/faber/internal/gitops/forge"
-	"github.com/faberops/faber/internal/gitops/learning"
-	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/controller"
+	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/learning"
+	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
 	"github.com/faberops/faber/internal/ui"
 )

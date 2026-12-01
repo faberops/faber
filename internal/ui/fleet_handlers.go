@@ -16,7 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/gitops/fleet"
+	"github.com/faberops/faber/internal/operator/fleet"
 	"github.com/faberops/faber/internal/store"
 )
 

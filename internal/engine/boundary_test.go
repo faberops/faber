@@ -11,7 +11,7 @@ import (
 )
 
 var forbiddenImportPrefixes = []string{
-	"github.com/faberops/faber/internal/gitops",
+	"github.com/faberops/faber/internal/operator",
 	"github.com/faberops/faber/api/v1alpha1",
 }
 

@@ -13,7 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/gitops/presets"
+	"github.com/faberops/faber/internal/operator/presets"
 	"github.com/faberops/faber/internal/store"
 )
 

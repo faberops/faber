@@ -1,6 +1,6 @@
 # Git Forges
 
-Faber supports GitHub, GitLab, Forgejo, and Gitea behind a unified `internal/gitops/forge` interface (`ForgePRSink` and forge-agnostic `PRFeedbackSyncer`).
+Faber supports GitHub, GitLab, Forgejo, and Gitea behind a unified `internal/operator/forge` interface (`ForgePRSink` and forge-agnostic `PRFeedbackSyncer`).
 
 Every driver supports:
 
@@ -90,7 +90,7 @@ spec:
 
 ## Forgejo and Gitea (REST API v1)
 
-Both `forgejo` and `gitea` use the REST API v1 driver (`internal/gitops/forge/gitea`). `spec.forge.baseUrl` is required for self-hosted instances.
+Both `forgejo` and `gitea` use the REST API v1 driver (`internal/operator/forge/gitea`). `spec.forge.baseUrl` is required for self-hosted instances.
 
 - **Authentication**: Personal or bot access token supplied via `spec.forge.tokenSecretRef` and sent with `Authorization: token <token>`.
 - **Batch Commits with Fallback**: The driver uses the batch Contents API when supported by the server and falls back cleanly to sequential file operations on older servers.

@@ -172,7 +172,7 @@ func TestEmitSuccessAndHMACWebhookCompatibility(t *testing.T) {
 		t.Fatalf("expected empty Authorization header, got %q", gotAuth)
 	}
 
-	// Verify exact compatibility with internal/gitops/trigger/webhook.go verifyAuth logic.
+	// Verify exact compatibility with internal/operator/trigger/webhook.go verifyAuth logic.
 	if !strings.HasPrefix(gotSig, "sha256=") {
 		t.Fatalf("expected X-Faber-Signature-256 with sha256= prefix, got %q", gotSig)
 	}

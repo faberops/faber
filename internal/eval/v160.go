@@ -26,8 +26,8 @@ import (
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/k8stool"
-	"github.com/faberops/faber/internal/gitops/fleet"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/fleet"
 	"github.com/faberops/faber/internal/store"
 	"github.com/faberops/faber/internal/ui"
 )

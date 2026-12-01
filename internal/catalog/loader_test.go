@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/faberops/faber/internal/gitops/presets"
+	"github.com/faberops/faber/internal/operator/presets"
 )
 
 func TestEmbeddedCoreCatalog(t *testing.T) {

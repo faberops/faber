@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/faberops/faber/internal/gitops/presets"
+	"github.com/faberops/faber/internal/operator/presets"
 )
 
 const embeddedCoreVersion = "1.7.0"
@@ -53,7 +53,7 @@ func (s *Snapshot) GetPack(_ context.Context, packID string) (*PackBundle, error
 }
 
 // EmbeddedCoreCatalog returns the offline core catalog wrapping the five built-in
-// starter presets from internal/gitops/presets plus built-in starter inputs,
+// starter presets from internal/operator/presets plus built-in starter inputs,
 // tools, and outputs packs so catalog search, inspect, and render work offline.
 func EmbeddedCoreCatalog() *Snapshot {
 	var bundles []*PackBundle

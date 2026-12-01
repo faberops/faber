@@ -29,10 +29,10 @@ import (
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/mcp"
 	"github.com/faberops/faber/internal/engine/schema"
-	gitopscontext "github.com/faberops/faber/internal/gitops/context"
-	"github.com/faberops/faber/internal/gitops/controller"
-	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/observability"
+	gitopscontext "github.com/faberops/faber/internal/operator/context"
+	"github.com/faberops/faber/internal/operator/controller"
+	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
 	"github.com/faberops/faber/internal/ui"
 )

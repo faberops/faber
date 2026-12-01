@@ -30,6 +30,10 @@ Faber (`faberops.dev/v1alpha1`, maintained by FaberOps) is a single-binary Kuber
 - [Multi-Cluster Inspection (`TargetCluster`) and Federated Fleet](guides/multicluster-and-fleet.md): `TargetCluster` CRD (`kubeconfigSecretRef` or `endpoint`), multi-cluster read-only K8s scopes, and outbound-only Federated Fleet Hub/Spoke sync with `FABER_FLEET_TOKEN`.
 - [Observability](guides/observability.md): Prometheus `/metrics`, `PrometheusRule` alerts, OTel tracing, and bundled Grafana dashboard.
 
+## Architecture Decision Records
+
+- [ADR 0001: `faberops.dev/v1beta1` Seven-CRD Model and Runtime Contracts](adr/0001-v1beta1-seven-crd-model.md): Locked v2.0.0 design covering the 7 `v1beta1` CRDs, single trust formula, `status.evidence` and `status.verification`, Ownership resolver, slim FTS5 Gold/Silver/Bronze memory, and Catalog v2 categories.
+
 ## Reference
 
 - [CRD API Reference](reference/api.md): Auto-generated OpenAPI schema, printer columns, and CEL validation rules for all 9 CRDs.

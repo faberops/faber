@@ -21,7 +21,7 @@ var apacheSDKSubtrees = []string{
 }
 
 var forbiddenSDKImportPrefixes = []string{
-	"github.com/faberops/faber/internal/gitops",
+	"github.com/faberops/faber/internal/operator",
 	"github.com/faberops/faber/api/v1alpha1",
 	"github.com/faberops/faber/internal/ui",
 	"github.com/faberops/faber/internal/store",

@@ -18,7 +18,7 @@ import (
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/schema"
-	"github.com/faberops/faber/internal/gitops/trigger"
+	"github.com/faberops/faber/internal/operator/trigger"
 )
 
 func splitYAMLDocuments(raw []byte) ([][]byte, error) {

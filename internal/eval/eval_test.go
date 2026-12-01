@@ -19,9 +19,9 @@ import (
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/schema"
 	"github.com/faberops/faber/internal/eval"
-	"github.com/faberops/faber/internal/gitops/controller"
-	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/controller"
+	"github.com/faberops/faber/internal/operator/trigger"
 )
 
 func TestGoldenFixturesOffline(t *testing.T) {

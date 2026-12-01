@@ -22,13 +22,13 @@ import (
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/runner"
 	"github.com/faberops/faber/internal/engine/sandbox"
-	"github.com/faberops/faber/internal/gitops/action"
-	gitopscontext "github.com/faberops/faber/internal/gitops/context"
-	"github.com/faberops/faber/internal/gitops/controller"
-	"github.com/faberops/faber/internal/gitops/correlate"
-	gitopspolicy "github.com/faberops/faber/internal/gitops/policy"
-	"github.com/faberops/faber/internal/gitops/precheck"
-	"github.com/faberops/faber/internal/gitops/trigger"
+	"github.com/faberops/faber/internal/operator/action"
+	gitopscontext "github.com/faberops/faber/internal/operator/context"
+	"github.com/faberops/faber/internal/operator/controller"
+	"github.com/faberops/faber/internal/operator/correlate"
+	gitopspolicy "github.com/faberops/faber/internal/operator/policy"
+	"github.com/faberops/faber/internal/operator/precheck"
+	"github.com/faberops/faber/internal/operator/trigger"
 )
 
 // RunSuite executes every case in order using the real faber engine runner,

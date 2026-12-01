@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/gitops/presets"
+	"github.com/faberops/faber/internal/operator/presets"
 )
 
 const openAPIDefaultServerURL = "https://faber.example.com"

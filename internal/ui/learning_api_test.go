@@ -15,8 +15,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/gitops/learning"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/learning"
 	"github.com/faberops/faber/internal/store"
 	"github.com/faberops/faber/internal/ui"
 )

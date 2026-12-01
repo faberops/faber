@@ -22,10 +22,10 @@ import (
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/sandbox"
-	"github.com/faberops/faber/internal/gitops/correlate"
-	"github.com/faberops/faber/internal/gitops/forge"
-	"github.com/faberops/faber/internal/gitops/learning"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/correlate"
+	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/learning"
 	"github.com/faberops/faber/internal/store"
 )
 

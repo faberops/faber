@@ -160,7 +160,7 @@ faberctl pause --all --reason "maintenance window"
 
 Faber is dual-licensed to balance open-source sustainability with permissive SDK adoption:
 
-- **Operator, Controller, Web GUI, CLI, and Helm Chart** (`cmd/`, `api/`, `charts/`, `internal/gitops/`, `internal/ui/`, `internal/cli/`, `internal/eval/`, `internal/docgen/`): Dual-licensed under [GNU AGPL v3.0 or later](LICENSE) (`AGPL-3.0-or-later`) OR a [FaberOps Commercial License](COMMERCIAL-LICENSE.md).
+- **Operator, Controller, Web GUI, CLI, and Helm Chart** (`cmd/`, `api/`, `charts/`, `internal/operator/`, `internal/ui/`, `internal/cli/`, `internal/eval/`, `internal/docgen/`): Dual-licensed under [GNU AGPL v3.0 or later](LICENSE) (`AGPL-3.0-or-later`) OR a [FaberOps Commercial License](COMMERCIAL-LICENSE.md).
 - **Public Go SDKs** (`pkg/engine`, `pkg/trigger`, and their transitive internal packages `internal/engine`, `internal/observability`, `internal/store`): Licensed under the [Apache License 2.0](pkg/engine/LICENSE) (`Apache-2.0`), enforced mechanically by `TestApacheSDKLicenseBoundary` and `TestTriggerStdlibOnlyBoundary`.
 
 For enterprise licensing (AGPL-3.0 exemption, white-label and attribution-off defaults, and support SLAs), see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) or email [sales@faberops.dev](mailto:sales@faberops.dev).

@@ -32,12 +32,12 @@ import (
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/engine/sandbox/sandboxtest"
-	gitopscontext "github.com/faberops/faber/internal/gitops/context"
-	"github.com/faberops/faber/internal/gitops/controller"
-	"github.com/faberops/faber/internal/gitops/github"
-	"github.com/faberops/faber/internal/gitops/policy"
-	"github.com/faberops/faber/internal/gitops/trigger"
 	"github.com/faberops/faber/internal/observability"
+	gitopscontext "github.com/faberops/faber/internal/operator/context"
+	"github.com/faberops/faber/internal/operator/controller"
+	"github.com/faberops/faber/internal/operator/forge/github"
+	"github.com/faberops/faber/internal/operator/policy"
+	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
 )
 
