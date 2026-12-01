@@ -98,7 +98,7 @@ dump_diagnostics() {
   kubectl get sandboxtemplates,sandboxwarmpools,sandboxclaims,sandboxes -A -o yaml 2>/dev/null || true
 
   local ns
-  for ns in faber faber-spoke team-b faber-e2e-infra agent-sandbox-system forgejo e2e-v140 e2e-v170-catalog; do
+  for ns in faber faber-spoke team-b faber-e2e-infra agent-sandbox-system forgejo e2e-v140; do
     if kubectl get namespace "${ns}" >/dev/null 2>&1; then
       log "--- Pod logs in namespace ${ns} ---"
       local pod
@@ -1771,8 +1771,7 @@ run_scenario_7() {
   fi
   log "Verified Deployment faber omits default --catalog-* flags"
 
-  local test_ns="e2e-v170-catalog"
-  ensure_namespace "${test_ns}"
+  local test_ns="faber"
   create_mockllm_secret_and_profile "${test_ns}" default-mockllm
 
   start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/healthz"
