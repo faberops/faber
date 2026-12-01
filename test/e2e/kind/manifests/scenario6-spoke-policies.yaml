@@ -30,5 +30,5 @@ spec:
   routes:
     - name: spoke-hitl-notify
       when: 'output.action == "notify"'
-      action: notify
+      action: Notify
       requireApproval: true
