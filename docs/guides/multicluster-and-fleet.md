@@ -159,7 +159,7 @@ kubectl -n faber create secret generic faber-fleet-token \
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.0.1 \
+  --version 2.0.2 \
   --namespace faber \
   --create-namespace \
   --set fleet.role=hub \
@@ -172,7 +172,7 @@ For production Hubs tracking many spokes, pair `fleet.role=hub` with PostgreSQL 
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.0.1 \
+  --version 2.0.2 \
   --namespace faber \
   --create-namespace \
   --set fleet.role=spoke \
