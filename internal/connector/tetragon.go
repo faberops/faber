@@ -329,12 +329,6 @@ func classifyTetragonSeverity(eventType, action, policyName string) string {
 	}
 }
 
-// TetragonClient streams normalized runtime security events from a Cilium Tetragon gRPC endpoint.
-type TetragonClient interface {
-	StreamEvents(ctx context.Context, limit int) ([]AlertEnvelope, error)
-	Close() error
-}
-
 // TetragonClientConfig configures a TetragonGRPCClient.
 type TetragonClientConfig struct {
 	Endpoint      string // grpc://host:port or grpcs://host:port

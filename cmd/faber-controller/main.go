@@ -325,23 +325,6 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("init log query manager: %w", err)
 	}
-	podLogMgr, err := trigger.NewPodLogManager(trigger.PodLogManagerConfig{
-		K8sClient:       mgr.GetClient(),
-		APIReader:       mgr.GetAPIReader(),
-		KubeClient:      clientset,
-		LogFetcher:      &trigger.KubePodLogFetcher{Client: clientset},
-		QueueGate:       queueGate,
-		Store:           st,
-		Metrics:         metrics,
-		Audit:           auditLogger,
-		CEL:             celEval,
-		Correlator:      correlator,
-		WatchNamespaces: cfg.watchNamespaces,
-		Logger:          logger,
-	})
-	if err != nil {
-		return fmt.Errorf("init pod log manager: %w", err)
-	}
 	metricQueryMgr, err := trigger.NewMetricQueryManager(trigger.MetricQueryManagerConfig{
 		K8sClient:  mgr.GetClient(),
 		APIReader:  mgr.GetAPIReader(),
@@ -548,7 +531,6 @@ func run(args []string) error {
 		Webhook:                 webhookHandler,
 		K8sWatch:                k8sWatchMgr,
 		LogQuery:                logQueryMgr,
-		PodLog:                  podLogMgr,
 		MetricQuery:             metricQueryMgr,
 		HTTPPoll:                httpPollMgr,
 		RBACChecker:             controller.NewClientsetRBACChecker(clientset),
@@ -682,9 +664,6 @@ func run(args []string) error {
 	}
 	if err := mgr.Add(logQueryMgr); err != nil {
 		return fmt.Errorf("register log query manager: %w", err)
-	}
-	if err := mgr.Add(podLogMgr); err != nil {
-		return fmt.Errorf("register pod log manager: %w", err)
 	}
 	if err := mgr.Add(metricQueryMgr); err != nil {
 		return fmt.Errorf("register metric query manager: %w", err)
@@ -972,7 +951,7 @@ func parseFlags(args []string) (config, error) {
 	cfg.oidcMutationGroups = splitCSVFlag(rawOIDCMutationGroups)
 	cfg.trustedProxyUserHeader = strings.TrimSpace(cfg.trustedProxyUserHeader)
 	cfg.trustedProxyGroupsHeader = strings.TrimSpace(cfg.trustedProxyGroupsHeader)
-	cfg.watchNamespaces = parseWatchNamespaces(rawWatchNamespace)
+	cfg.watchNamespaces = trigger.NormalizeWatchNamespaces(splitCSVFlag(rawWatchNamespace))
 	fleetRole, err := fleet.ParseRole(rawFleetRole)
 	if err != nil {
 		return config{}, fmt.Errorf("--fleet-role: %w", err)
@@ -1124,10 +1103,6 @@ func newManagerOptions(cfg config) ctrl.Options {
 		}
 	}
 	return opts
-}
-
-func parseWatchNamespaces(raw string) []string {
-	return trigger.NormalizeWatchNamespaces(splitCSVFlag(raw))
 }
 
 func envOrDefault(key, fallback string) string {

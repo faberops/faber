@@ -1564,114 +1564,6 @@ func (s *SQLiteStore) SumCostSinceByNamespace(ctx context.Context, namespace str
 	return total, nil
 }
 
-type consecutiveFailureCandidate struct {
-	id          string
-	phase       string
-	errMsg      string
-	lesson      string
-	effectiveAt time.Time
-	cpDecision  string
-	cpDecidedBy string
-}
-
-// CountConsecutiveFailures counts trailing consecutive Failed runs or
-// human-rejected Cancelled runs for policyName since the last Succeeded run.
-// When since is non-zero, only runs with an effective timestamp at or after
-// since are considered. It returns the streak length and the most recent
-// failure timestamp (nil when count is zero).
-func (s *SQLiteStore) CountConsecutiveFailures(ctx context.Context, policyName string, since time.Time) (count int, lastFail *time.Time, err error) {
-	if strings.TrimSpace(policyName) == "" {
-		return 0, nil, nil
-	}
-
-	const q = `
-SELECT
-	r.id, r.phase, r.error, r.lesson, r.started_at, r.finished_at,
-	COALESCE(rc.decision, ''), COALESCE(rc.decided_by, '')
-FROM runs r
-LEFT JOIN run_checkpoints rc ON rc.run_id = r.id
-WHERE r.policy_name = ?`
-
-	rows, err := s.db.QueryContext(ctx, q, policyName)
-	if err != nil {
-		return 0, nil, fmt.Errorf("store: query consecutive failures for %q: %w", policyName, err)
-	}
-	defer func() {
-		err = errors.Join(err, rows.Close())
-	}()
-
-	var (
-		cutoff     time.Time
-		hasCutoff  = !since.IsZero()
-		candidates []consecutiveFailureCandidate
-	)
-	if hasCutoff {
-		cutoff = since.UTC()
-	}
-
-	for rows.Next() {
-		var (
-			c             consecutiveFailureCandidate
-			startedAtRaw  string
-			finishedAtRaw sql.NullString
-		)
-		if scanErr := rows.Scan(
-			&c.id, &c.phase, &c.errMsg, &c.lesson, &startedAtRaw, &finishedAtRaw,
-			&c.cpDecision, &c.cpDecidedBy,
-		); scanErr != nil {
-			return 0, nil, fmt.Errorf("store: scan consecutive failure row: %w", scanErr)
-		}
-		ts, parseErr := parseTime(startedAtRaw)
-		if parseErr != nil {
-			return 0, nil, fmt.Errorf("store: parse consecutive failure started_at: %w", parseErr)
-		}
-		if finishedAtRaw.Valid && finishedAtRaw.String != "" {
-			fin, finErr := parseTime(finishedAtRaw.String)
-			if finErr != nil {
-				return 0, nil, fmt.Errorf("store: parse consecutive failure finished_at: %w", finErr)
-			}
-			ts = fin
-		}
-		c.effectiveAt = ts.UTC()
-		if hasCutoff && c.effectiveAt.Before(cutoff) {
-			continue
-		}
-		candidates = append(candidates, c)
-	}
-	if iterErr := rows.Err(); iterErr != nil {
-		return 0, nil, fmt.Errorf("store: iterate consecutive failure rows: %w", iterErr)
-	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		if !candidates[i].effectiveAt.Equal(candidates[j].effectiveAt) {
-			return candidates[i].effectiveAt.After(candidates[j].effectiveAt)
-		}
-		return candidates[i].id > candidates[j].id
-	})
-
-	for _, c := range candidates {
-		switch c.phase {
-		case "Succeeded":
-			return count, lastFail, nil
-		case "Failed":
-			count++
-			if lastFail == nil {
-				t := c.effectiveAt
-				lastFail = &t
-			}
-		case "Cancelled":
-			if isHumanRejectedCancellation(c.cpDecision, c.cpDecidedBy, c.lesson, c.errMsg) {
-				count++
-				if lastFail == nil {
-					t := c.effectiveAt
-					lastFail = &t
-				}
-			}
-		}
-	}
-	return count, lastFail, nil
-}
-
 // PruneExpiredData deletes terminal runs older than olderThan and cascades
 // their run_steps, artifacts, run_events and run_checkpoints rows.
 func (s *SQLiteStore) PruneExpiredData(ctx context.Context, olderThan time.Time) (stats PruneStats, err error) {
@@ -1792,20 +1684,6 @@ func (s *SQLiteStore) Compact(ctx context.Context) error {
 		return fmt.Errorf("store: sqlite wal checkpoint truncate: %w", err)
 	}
 	return nil
-}
-
-func isHumanRejectedCancellation(cpDecision, cpDecidedBy, lesson, errMsg string) bool {
-	if strings.EqualFold(strings.TrimSpace(cpDecision), string(ApprovalDecisionRejected)) &&
-		!strings.EqualFold(strings.TrimSpace(cpDecidedBy), "cancel") {
-		return true
-	}
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(lesson)), "human rejected") {
-		return true
-	}
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(errMsg)), "human rejected") {
-		return true
-	}
-	return false
 }
 
 func isTerminalPhase(phase string) bool {
@@ -2335,43 +2213,6 @@ func (s *SQLiteStore) ListLearningProposals(ctx context.Context, filter Learning
 		return nil, fmt.Errorf("store: iterate learning proposals: %w", iterErr)
 	}
 	return out, nil
-}
-
-// UpdateLearningProposal updates a learning proposal status and PR metadata.
-func (s *SQLiteStore) UpdateLearningProposal(ctx context.Context, proposalID, status string, prNumber int, prURL string) error {
-	pid := strings.TrimSpace(proposalID)
-	if pid == "" {
-		return errors.New("store: learning proposal id is required")
-	}
-	status = strings.TrimSpace(status)
-	prURL = strings.TrimSpace(prURL)
-	now := time.Now().UTC()
-
-	const q = `
-UPDATE learning_proposals
-SET status = CASE WHEN ? <> '' THEN ? ELSE status END,
-    pr_number = CASE WHEN ? > 0 THEN ? ELSE pr_number END,
-    pr_url = CASE WHEN ? <> '' THEN ? ELSE pr_url END,
-    updated_at = ?
-WHERE id = ?`
-	res, err := s.db.ExecContext(ctx, q,
-		status, status,
-		prNumber, prNumber,
-		prURL, prURL,
-		formatSortableTime(now),
-		pid,
-	)
-	if err != nil {
-		return fmt.Errorf("store: update learning proposal %q: %w", pid, err)
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("store: update learning proposal rows affected: %w", err)
-	}
-	if affected == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 // LastLearningProposalTime returns the creation timestamp of the most recent proposal

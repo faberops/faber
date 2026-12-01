@@ -18,12 +18,8 @@ import (
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
-	"github.com/faberops/faber/internal/operator/forge/github"
 	"github.com/faberops/faber/internal/store"
 )
-
-// GitHubClientFactory builds a GitHub App client for a Repository.
-type GitHubClientFactory func(ctx context.Context, repo *faberv1beta1.Repository) (*github.Client, error)
 
 // SandboxBuildRequest carries resolved Tier 1 sandbox provisioning parameters.
 type SandboxBuildRequest struct {
@@ -181,17 +177,13 @@ func ResolveAttribution(defaults *forge.Attribution, _ *faberv1beta1.Repository)
 
 // ForgePRSink opens or updates pull/merge requests through internal/operator/forge.
 type ForgePRSink struct {
-	K8sReader     client.Reader
-	ForgeFactory  forge.Factory
-	ClientFactory GitHubClientFactory
-	Metrics       *observability.Metrics
-	HTTPClient    *http.Client
-	Now           func() time.Time
-	Attribution   *forge.Attribution
+	K8sReader    client.Reader
+	ForgeFactory forge.Factory
+	Metrics      *observability.Metrics
+	HTTPClient   *http.Client
+	Now          func() time.Time
+	Attribution  *forge.Attribution
 }
-
-// GitHubPRSink is an alias for ForgePRSink.
-type GitHubPRSink = ForgePRSink
 
 // OpenOrUpdatePR creates or updates a pull request for req on the bound Repository.
 func (s *ForgePRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*faberv1beta1.PullRequestStatus, error) {
@@ -243,14 +235,6 @@ func (s *ForgePRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*f
 func (s *ForgePRSink) resolveForge(ctx context.Context, repo *faberv1beta1.Repository) (forge.Forge, error) {
 	if s.ForgeFactory != nil {
 		return s.ForgeFactory(ctx, repo)
-	}
-	if s.ClientFactory != nil && repo.Spec.EffectiveForge().Provider == faberv1beta1.ForgeProviderGitHub {
-		gh, err := s.ClientFactory(ctx, repo)
-		if err != nil {
-			return nil, err
-		}
-		ef := repo.Spec.EffectiveForge()
-		return github.NewWithClient(gh, ef.Owner, ef.Repo, ef.DefaultBranch, ef.BranchPrefix, s.Now)
 	}
 	return forge.NewFromRepository(ctx, s.K8sReader, repo, s.HTTPClient, s.Metrics, s.Now)
 }
@@ -324,7 +308,7 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 	}
 
 	var bundle *sandbox.RepoBundle
-	if repo != nil && (r.ForgeFactory != nil || r.GitHubClientFactory != nil || forge.HasCredentials(repo)) {
+	if repo != nil && (r.ForgeFactory != nil || forge.HasCredentials(repo)) {
 		drv, err := r.buildForge(ctx, repo)
 		if err != nil {
 			return nil, fmt.Errorf("init forge client for repo bundle: %w", err)
@@ -409,14 +393,6 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 func (r *AutomationRunReconciler) buildForge(ctx context.Context, repo *faberv1beta1.Repository) (forge.Forge, error) {
 	if r.ForgeFactory != nil {
 		return r.ForgeFactory(ctx, repo)
-	}
-	if r.GitHubClientFactory != nil && repo.Spec.EffectiveForge().Provider == faberv1beta1.ForgeProviderGitHub {
-		gh, err := r.GitHubClientFactory(ctx, repo)
-		if err != nil {
-			return nil, err
-		}
-		ef := repo.Spec.EffectiveForge()
-		return github.NewWithClient(gh, ef.Owner, ef.Repo, ef.DefaultBranch, ef.BranchPrefix, r.Now)
 	}
 	return forge.NewFromRepository(ctx, r.Client, repo, r.HTTPClient, r.Metrics, r.Now)
 }

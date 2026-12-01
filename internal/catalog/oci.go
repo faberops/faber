@@ -370,20 +370,7 @@ func (c *OCIClient) PullPack(ctx context.Context, ociRef string) (*PackBundle, e
 	if len(snap.Bundles) == 1 {
 		return snap.Bundles[0].Clone(), nil
 	}
-	return nil, fmt.Errorf("catalog: OCI bundle %s contains %d packs; specify #<category>/<name> or use PullPackFromBundle", ociRef, len(snap.Bundles))
-}
-
-// PullPackFromBundle pulls a full catalog OCI bundle and returns the specified pack ID.
-func (c *OCIClient) PullPackFromBundle(ctx context.Context, ociRef, packID string) (*PackBundle, error) {
-	snap, _, err := c.PullCatalogBundle(ctx, ociRef)
-	if err != nil {
-		return nil, err
-	}
-	b, ok := snap.Get(packID)
-	if !ok {
-		return nil, fmt.Errorf("catalog: pack %q not found in OCI bundle %s", packID, ociRef)
-	}
-	return b, nil
+	return nil, fmt.Errorf("catalog: OCI bundle %s contains %d packs; specify #<category>/<name>", ociRef, len(snap.Bundles))
 }
 
 // PushCatalogBundle packages a local catalog directory (or single pack

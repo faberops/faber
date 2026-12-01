@@ -37,7 +37,6 @@ type AutomationReconciler struct {
 	Webhook                 *trigger.WebhookHandler
 	K8sWatch                *trigger.K8sWatchManager
 	LogQuery                *trigger.LogQueryManager
-	PodLog                  *trigger.PodLogManager
 	MetricQuery             *trigger.MetricQueryManager
 	HTTPPoll                *trigger.HTTPPollManager
 	RBACChecker             RBACChecker
@@ -70,9 +69,6 @@ func (r *AutomationReconciler) removeAutomationTriggers(namespace, name string) 
 	}
 	if r.LogQuery != nil {
 		r.LogQuery.RemoveAutomation(namespace, name)
-	}
-	if r.PodLog != nil {
-		r.PodLog.RemoveAutomation(namespace, name)
 	}
 	if r.MetricQuery != nil {
 		r.MetricQuery.RemoveAutomation(namespace, name)

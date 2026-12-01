@@ -92,7 +92,6 @@ type AutomationRunReconciler struct {
 	SandboxEndpointResolver     sandbox.EndpointResolver
 	DiffEvaluator               *gitopspolicy.Evaluator
 	ForgeFactory                forge.Factory
-	GitHubClientFactory         GitHubClientFactory
 	Attribution                 *forge.Attribution
 	RouteExecutor               *RouteExecutor
 	PreCheckEvaluator           *precheck.Evaluator

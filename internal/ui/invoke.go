@@ -156,21 +156,6 @@ type InvokeResponse struct {
 	DurationMs    int64                   `json:"durationMs"`
 }
 
-// InvokeTimeoutError carries run identifiers when POST /v1/invoke/{policy} exceeds its wait budget.
-type InvokeTimeoutError struct {
-	RunID     string `json:"runId"`
-	RunName   string `json:"runName"`
-	Namespace string `json:"namespace"`
-	Policy    string `json:"policy"`
-	Phase     string `json:"phase"`
-	Timeout   time.Duration
-}
-
-// Error implements the error interface.
-func (e *InvokeTimeoutError) Error() string {
-	return fmt.Sprintf("timed out after %s waiting for run %s (%s) to reach terminal phase", e.Timeout, e.RunID, e.RunName)
-}
-
 func (s *Server) handleTriggerPolicyRun(w http.ResponseWriter, r *http.Request) {
 	if s.k8sClient == nil {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes client is not configured for write operations"})

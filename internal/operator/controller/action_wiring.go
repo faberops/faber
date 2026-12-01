@@ -519,7 +519,7 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 
 		var fc forge.Client
 		if needsForgeClientForAction(m.Action.Kind) {
-			if repo != nil && (r.ForgeFactory != nil || r.GitHubClientFactory != nil || forge.HasCredentials(repo)) {
+			if repo != nil && (r.ForgeFactory != nil || forge.HasCredentials(repo)) {
 				loaded, ferr := loadForgeClient()
 				if ferr != nil {
 					return fmt.Errorf("route %q init forge client: %w", m.Route.Name, ferr)

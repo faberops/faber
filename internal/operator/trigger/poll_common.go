@@ -29,8 +29,6 @@ import (
 const (
 	// TriggerSourceLogQuery identifies runs created by LogQueryManager.
 	TriggerSourceLogQuery = "log_query"
-	// TriggerSourcePodLog identifies runs created by PodLogManager.
-	TriggerSourcePodLog = "pod_log"
 	// TriggerSourceMetricQuery identifies runs created by MetricQueryManager.
 	TriggerSourceMetricQuery = "metric_query"
 	// TriggerSourceHTTPPoll identifies runs created by HTTPPollManager.

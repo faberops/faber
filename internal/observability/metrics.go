@@ -43,8 +43,6 @@ const (
 	DenialReasonValidationFailed DenialReason = "validation_failed"
 	// DenialReasonVerifierRejected indicates the independent second-model verifier rejected the diff.
 	DenialReasonVerifierRejected DenialReason = "verifier_rejected"
-	// DenialVerifierRejected is an alias for DenialReasonVerifierRejected.
-	DenialVerifierRejected = DenialReasonVerifierRejected
 )
 
 // PRAction labels faber_prs_total.

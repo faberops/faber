@@ -94,11 +94,6 @@ type SecretRef struct {
 	Key  string
 }
 
-// IsEmpty reports whether either Secret Name or Key is unset.
-func (s SecretRef) IsEmpty() bool {
-	return strings.TrimSpace(s.Name) == "" || strings.TrimSpace(s.Key) == ""
-}
-
 // ConnectorType classifies external endpoints used by an automation.
 type ConnectorType string
 

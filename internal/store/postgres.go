@@ -1640,81 +1640,6 @@ func (s *PostgresStore) SumCostSinceByNamespace(ctx context.Context, namespace s
 	return total, nil
 }
 
-// CountConsecutiveFailures counts trailing consecutive Failed runs or
-// human-rejected Cancelled runs for policyName since the last Succeeded run.
-// When since is non-zero, only runs with an effective timestamp at or after
-// since are considered. It returns the streak length and the most recent
-// failure timestamp (nil when count is zero).
-func (s *PostgresStore) CountConsecutiveFailures(ctx context.Context, policyName string, since time.Time) (int, *time.Time, error) {
-	if strings.TrimSpace(policyName) == "" {
-		return 0, nil, nil
-	}
-
-	var sinceArg *time.Time
-	if !since.IsZero() {
-		u := since.UTC()
-		sinceArg = &u
-	}
-
-	const q = `
-SELECT
-	r.phase, r.error, r.lesson,
-	COALESCE(r.finished_at, r.started_at) AS effective_at,
-	COALESCE(rc.decision, ''), COALESCE(rc.decided_by, '')
-FROM runs r
-LEFT JOIN run_checkpoints rc ON rc.run_id = r.id
-WHERE r.policy_name = $1
-  AND ($2::timestamptz IS NULL OR COALESCE(r.finished_at, r.started_at) >= $2)
-ORDER BY COALESCE(r.finished_at, r.started_at) DESC, r.id DESC`
-
-	rows, err := s.pool.Query(ctx, q, policyName, sinceArg)
-	if err != nil {
-		return 0, nil, fmt.Errorf("store: query consecutive failures for %q: %w", policyName, err)
-	}
-	defer rows.Close()
-
-	var (
-		count    int
-		lastFail *time.Time
-	)
-	for rows.Next() {
-		var (
-			phase       string
-			errMsg      string
-			lesson      string
-			effectiveAt time.Time
-			cpDecision  string
-			cpDecidedBy string
-		)
-		if scanErr := rows.Scan(&phase, &errMsg, &lesson, &effectiveAt, &cpDecision, &cpDecidedBy); scanErr != nil {
-			return 0, nil, fmt.Errorf("store: scan consecutive failure row: %w", scanErr)
-		}
-		ts := effectiveAt.UTC()
-		switch phase {
-		case "Succeeded":
-			return count, lastFail, nil
-		case "Failed":
-			count++
-			if lastFail == nil {
-				t := ts
-				lastFail = &t
-			}
-		case "Cancelled":
-			if isHumanRejectedCancellation(cpDecision, cpDecidedBy, lesson, errMsg) {
-				count++
-				if lastFail == nil {
-					t := ts
-					lastFail = &t
-				}
-			}
-		}
-	}
-	if iterErr := rows.Err(); iterErr != nil {
-		return 0, nil, fmt.Errorf("store: iterate consecutive failure rows: %w", iterErr)
-	}
-	return count, lastFail, nil
-}
-
 // PruneExpiredData deletes terminal runs older than olderThan and cascades
 // their run_steps, artifacts, run_events and run_checkpoints rows.
 func (s *PostgresStore) PruneExpiredData(ctx context.Context, olderThan time.Time) (stats PruneStats, err error) {
@@ -2201,33 +2126,6 @@ func (s *PostgresStore) ListLearningProposals(ctx context.Context, filter Learni
 		return nil, fmt.Errorf("store: iterate learning proposals: %w", iterErr)
 	}
 	return out, nil
-}
-
-// UpdateLearningProposal updates a learning proposal status and PR metadata.
-func (s *PostgresStore) UpdateLearningProposal(ctx context.Context, proposalID, status string, prNumber int, prURL string) error {
-	pid := strings.TrimSpace(proposalID)
-	if pid == "" {
-		return errors.New("store: learning proposal id is required")
-	}
-	status = strings.TrimSpace(status)
-	prURL = strings.TrimSpace(prURL)
-	now := time.Now().UTC().Truncate(time.Microsecond)
-
-	const q = `
-UPDATE learning_proposals
-SET status = CASE WHEN $1 <> '' THEN $1 ELSE status END,
-    pr_number = CASE WHEN $2 > 0 THEN $2 ELSE pr_number END,
-    pr_url = CASE WHEN $3 <> '' THEN $3 ELSE pr_url END,
-    updated_at = $4
-WHERE id = $5`
-	tag, err := s.pool.Exec(ctx, q, status, prNumber, prURL, now, pid)
-	if err != nil {
-		return fmt.Errorf("store: update learning proposal %q: %w", pid, err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 // LastLearningProposalTime returns the creation timestamp of the most recent proposal

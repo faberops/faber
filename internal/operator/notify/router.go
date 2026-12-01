@@ -115,11 +115,6 @@ func NewRouter(cfg RouterConfig) (*Router, error) {
 	}, nil
 }
 
-// PublicURL returns the configured external base URL used for run deep links.
-func (r *Router) PublicURL() string {
-	return r.publicURL
-}
-
 // HasDefaultSinks reports whether any controller-level default sink is configured.
 func (r *Router) HasDefaultSinks() bool {
 	return len(r.defaultSinks) > 0

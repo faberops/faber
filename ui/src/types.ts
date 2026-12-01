@@ -256,13 +256,6 @@ export interface FleetCluster {
   lastHeartbeatAt: string;
 }
 
-export interface RunEvent {
-  id: number;
-  runId: string;
-  policyName?: string;
-  type: string;
-}
-
 export interface List<T> {
   items: T[];
   count: number;

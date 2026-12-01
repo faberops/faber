@@ -320,7 +320,15 @@ func TestActionRouterObserveFreezeRollbackAndAutoDemotion(t *testing.T) {
 			return nil
 		},
 		OnDemote: func(_ context.Context, outcome *PostCheckOutcome) error {
-			ApplyDemotionToAutomation(autoObj, "scale-api", trust.DemotionTriggerPostCheckFailure, nil, outcome.Message, now)
+			res := trust.EvaluateDemotion(trust.DemotionInput{
+				CurrentEarned: autoObj.Status.Trust[0].Earned,
+				Trigger:       trust.DemotionTriggerPostCheckFailure,
+				Now:           now,
+				Detail:        outcome.Message,
+			})
+			if res.Demoted {
+				autoObj.Status.Trust[0].Earned = res.NewLevel
+			}
 			return nil
 		},
 		Notifier: func(context.Context, NotifyActionRequest) error {
@@ -423,7 +431,7 @@ func TestActionRouterObserveFreezeRollbackAndAutoDemotion(t *testing.T) {
 		RequestedTrust:   faberv1beta1.TrustLevelAITL,
 		PlaybookVerified: true,
 		TrustPolicy:      autoPolicy,
-		EarnedTrust:      EarnedTrustForAction(autoObj, "scale-api"),
+		EarnedTrust:      autoObj.Status.Trust[0].Earned,
 		VerifierRan:      true,
 		VerifierApproved: true,
 		Evidence:         evOK,
@@ -444,7 +452,7 @@ func TestActionRouterObserveFreezeRollbackAndAutoDemotion(t *testing.T) {
 	if k8sRes.PostCheck == nil || k8sRes.PostCheck.Passed || !k8sRes.PostCheck.RolledBack || !k8sRes.PostCheck.DemotedToHITL {
 		t.Fatalf("expected failed postCheck with rollback and demotion, got %+v", k8sRes.PostCheck)
 	}
-	if EarnedTrustForAction(autoObj, "scale-api") != faberv1beta1.TrustLevelHITL {
+	if autoObj.Status.Trust[0].Earned != faberv1beta1.TrustLevelHITL {
 		t.Fatalf("expected Automation.status.trust[] immediately demoted to HITL, got %+v", autoObj.Status.Trust)
 	}
 	gotDep, err := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})

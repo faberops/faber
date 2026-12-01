@@ -1033,13 +1033,12 @@ func (r *AutomationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, lo
 		}
 		if cp.PRSink == nil && enableGitHubSink {
 			cp.PRSink = &ForgePRSink{
-				K8sReader:     r.Client,
-				ForgeFactory:  r.ForgeFactory,
-				ClientFactory: r.GitHubClientFactory,
-				Metrics:       r.Metrics,
-				HTTPClient:    r.HTTPClient,
-				Now:           r.Now,
-				Attribution:   r.Attribution,
+				K8sReader:    r.Client,
+				ForgeFactory: r.ForgeFactory,
+				Metrics:      r.Metrics,
+				HTTPClient:   r.HTTPClient,
+				Now:          r.Now,
+				Attribution:  r.Attribution,
 			}
 		}
 		if cp.Logger == nil {
@@ -1051,13 +1050,12 @@ func (r *AutomationRunReconciler) resolveRouteExecutor(enableGitHubSink bool, lo
 	var prSink PRSink
 	if enableGitHubSink {
 		prSink = &ForgePRSink{
-			K8sReader:     r.Client,
-			ForgeFactory:  r.ForgeFactory,
-			ClientFactory: r.GitHubClientFactory,
-			Metrics:       r.Metrics,
-			HTTPClient:    r.HTTPClient,
-			Now:           r.Now,
-			Attribution:   r.Attribution,
+			K8sReader:    r.Client,
+			ForgeFactory: r.ForgeFactory,
+			Metrics:      r.Metrics,
+			HTTPClient:   r.HTTPClient,
+			Now:          r.Now,
+			Attribution:  r.Attribution,
 		}
 	}
 	celEval := r.CEL

@@ -775,23 +775,6 @@ func TestListPullRequestReviewsAndReviewComments(t *testing.T) {
 	if comments[2].ReviewID != 203 || comments[2].Line != 7 || comments[2].State != "COMMENTED" {
 		t.Fatalf("unexpected comment[2]: %+v", comments[2])
 	}
-
-	actionable := github.SelectActionableFeedback(reviews, comments, "sha-head")
-	// Expected: review 101 (CHANGES_REQUESTED), inline comment 201 (inherits CHANGES_REQUESTED),
-	// and standalone inline comment 203 (COMMENTED).
-	// Excluded: review 100 (old sha), review 102 & comment 202 (APPROVED), review 103 (superseded by 104 APPROVED).
-	if len(actionable) != 3 {
-		t.Fatalf("len(actionable) = %d, want 3: %+v", len(actionable), actionable)
-	}
-	if actionable[0].ReviewID != 101 || actionable[0].CommentID != 0 || actionable[0].State != "CHANGES_REQUESTED" {
-		t.Fatalf("unexpected actionable[0]: %+v", actionable[0])
-	}
-	if actionable[1].ReviewID != 101 || actionable[1].CommentID != 201 || actionable[1].State != "CHANGES_REQUESTED" || actionable[1].Line != 42 {
-		t.Fatalf("unexpected actionable[1]: %+v", actionable[1])
-	}
-	if actionable[2].CommentID != 203 || actionable[2].State != "COMMENTED" || actionable[2].Path != "kubernetes/apps/observability/kustomization.yaml" {
-		t.Fatalf("unexpected actionable[2]: %+v", actionable[2])
-	}
 }
 
 func TestClosePullRequestWithComment(t *testing.T) {

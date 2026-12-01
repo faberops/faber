@@ -102,22 +102,6 @@
 @theme inline {
   --font-sans: 'Geist', 'Geist Fallback', 'Geist Fallback DejaVu', sans-serif;
   --font-mono: 'JetBrains Mono', 'Mono Fallback', 'Mono Fallback DejaVu', monospace;
-  --color-bg: var(--bg);
-  --color-rail: var(--rail);
-  --color-surface: var(--surface);
-  --color-subtle: var(--subtle);
-  --color-hover: var(--hover);
-  --color-sel: var(--sel);
-  --color-line: var(--line);
-  --color-line-strong: var(--line-strong);
-  --color-ink: var(--ink);
-  --color-ink-2: var(--ink-2);
-  --color-ink-3: var(--ink-3);
-  --color-cobalt: var(--blue);
-  --color-cobalt-text: var(--blue-text);
-  --color-ok: var(--ok);
-  --color-warn: var(--warn);
-  --color-fail: var(--fail);
   --ease-out-quint: cubic-bezier(0.23, 1, 0.32, 1);
 }
 

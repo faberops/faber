@@ -494,11 +494,6 @@ type StatsStore interface {
 	// SumCostSinceByNamespace returns the total USD spend across runs in
 	// namespace started at or after since (or all runs in namespace when since is zero).
 	SumCostSinceByNamespace(ctx context.Context, namespace string, since time.Time) (float64, error)
-	// CountConsecutiveFailures counts trailing consecutive Failed runs or
-	// human-rejected Cancelled runs for policyName since the last Succeeded run
-	// (bounded to runs at or after since when non-zero), returning the count and
-	// the timestamp of the most recent failure.
-	CountConsecutiveFailures(ctx context.Context, policyName string, since time.Time) (int, *time.Time, error)
 	// GetShadowScorecard aggregates shadow-mode runs, proposed actions and USD cost
 	// since the given timestamp, optionally restricted to namespaces.
 	GetShadowScorecard(ctx context.Context, since time.Time, namespaces []string) (ShadowScorecard, error)
@@ -561,8 +556,6 @@ type LearningStore interface {
 	CreateLearningProposal(ctx context.Context, prop *LearningProposal) error
 	// ListLearningProposals returns persisted learning proposals matching filter, ordered newest first.
 	ListLearningProposals(ctx context.Context, filter LearningProposalFilter) ([]LearningProposal, error)
-	// UpdateLearningProposal updates a proposal's status and PR metadata, returning ErrNotFound when missing.
-	UpdateLearningProposal(ctx context.Context, proposalID, status string, prNumber int, prURL string) error
 	// LastLearningProposalTime returns the creation timestamp of the most recent proposal
 	// for the given repository, or (nil, nil) when no proposals exist.
 	LastLearningProposalTime(ctx context.Context, repoNamespace, repoName string) (*time.Time, error)

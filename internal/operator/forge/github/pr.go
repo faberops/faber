@@ -899,6 +899,100 @@ func sanitizeBranchSegment(raw string) string {
 	return out
 }
 
+// PullRequestInfo holds the current GitHub PR state and head metadata returned
+// by GetPullRequestInfo.
+type PullRequestInfo struct {
+	State   faberv1beta1.PullRequestState
+	HeadSHA string
+	HeadRef string
+	BaseRef string
+	Author  string
+	NodeID  string
+	HTMLURL string
+}
+
+// GetPullRequestInfo fetches the current GitHub pull request state along with
+// its head commit SHA, head branch name and HTML URL.
+func (c *Client) GetPullRequestInfo(ctx context.Context, token, owner, repo string, number int) (info PullRequestInfo, err error) {
+	if number <= 0 {
+		return PullRequestInfo{}, errors.New("github: pull request number must be positive")
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
+		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return PullRequestInfo{}, fmt.Errorf("github: build get pull request #%d: %w", number, err)
+	}
+	c.setTokenHeaders(req, token)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return PullRequestInfo{}, fmt.Errorf("github: get pull request #%d: %w", number, err)
+	}
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return PullRequestInfo{}, fmt.Errorf("github: read pull request #%d response: %w", number, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return PullRequestInfo{}, fmt.Errorf("github: get pull request #%d returned HTTP %d", number, resp.StatusCode)
+	}
+
+	var parsed struct {
+		State    string  `json:"state"`
+		Merged   bool    `json:"merged"`
+		MergedAt *string `json:"merged_at"`
+		HTMLURL  string  `json:"html_url"`
+		NodeID   string  `json:"node_id"`
+		User     *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Head *struct {
+			SHA string `json:"sha"`
+			Ref string `json:"ref"`
+		} `json:"head"`
+		Base *struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return PullRequestInfo{}, fmt.Errorf("github: decode pull request #%d response: %w", number, err)
+	}
+
+	out := PullRequestInfo{
+		HTMLURL: strings.TrimSpace(parsed.HTMLURL),
+		NodeID:  strings.TrimSpace(parsed.NodeID),
+	}
+	if parsed.User != nil {
+		out.Author = strings.TrimSpace(parsed.User.Login)
+	}
+	if parsed.Head != nil {
+		out.HeadSHA = strings.TrimSpace(parsed.Head.SHA)
+		out.HeadRef = strings.TrimSpace(parsed.Head.Ref)
+	}
+	if parsed.Base != nil {
+		out.BaseRef = strings.TrimSpace(parsed.Base.Ref)
+	}
+
+	if parsed.Merged || (parsed.MergedAt != nil && strings.TrimSpace(*parsed.MergedAt) != "") {
+		out.State = faberv1beta1.PullRequestStateMerged
+		return out, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(parsed.State)) {
+	case "open":
+		out.State = faberv1beta1.PullRequestStateOpen
+		return out, nil
+	case "closed":
+		out.State = faberv1beta1.PullRequestStateClosed
+		return out, nil
+	default:
+		return PullRequestInfo{}, fmt.Errorf("github: pull request #%d returned unrecognized state %q", number, parsed.State)
+	}
+}
+
 func fallbackText(s, fallback string) string {
 	if strings.TrimSpace(s) == "" {
 		return fallback

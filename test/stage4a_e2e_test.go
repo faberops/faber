@@ -35,7 +35,7 @@ import (
 	"github.com/faberops/faber/internal/observability"
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
 	"github.com/faberops/faber/internal/operator/controller"
-	"github.com/faberops/faber/internal/operator/forge/github"
+	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/operator/policy"
 	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
@@ -540,11 +540,11 @@ func TestStage4aEndToEndK8sWatchVerifierSignedPRLabelsAndFeedback(t *testing.T) 
 	ghState.prMerged = false
 	ghState.mu.Unlock()
 
-	syncer, err := github.NewPRFeedbackSyncer(github.PRFeedbackSyncerConfig{
+	syncer, err := forge.NewPRFeedbackSyncer(forge.PRFeedbackSyncerConfig{
 		Store:     st,
 		K8sClient: k8sClient,
 		Metrics:   metrics,
-		Interval:  github.DefaultPRSyncInterval,
+		Interval:  forge.DefaultPRSyncInterval,
 	})
 	if err != nil {
 		t.Fatalf("NewPRFeedbackSyncer: %v", err)

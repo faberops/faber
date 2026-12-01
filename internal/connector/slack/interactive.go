@@ -33,81 +33,12 @@ const (
 	maxInteractiveBodyBytes = 1 << 20 // 1 MiB
 )
 
-// ApprovalPromptRequest carries metadata for rendering Slack Block Kit approval buttons.
-type ApprovalPromptRequest struct {
-	RunID         string
-	Namespace     string
-	RunName       string
-	Automation    string
-	Summary       string
-	VerdictDigest string
-	RunURL        string
-}
-
 // ActionValue is the structured JSON payload embedded in Slack approval button values.
 type ActionValue struct {
 	RunID     string `json:"runId"`
 	Namespace string `json:"namespace,omitempty"`
 	RunName   string `json:"runName,omitempty"`
 	Comment   string `json:"comment,omitempty"`
-}
-
-// BuildApprovalBlocks renders a Slack Block Kit message with Approve and Reject buttons.
-func BuildApprovalBlocks(req ApprovalPromptRequest) []map[string]any {
-	valBytes, err := json.Marshal(ActionValue{
-		RunID:     strings.TrimSpace(req.RunID),
-		Namespace: strings.TrimSpace(req.Namespace),
-		RunName:   strings.TrimSpace(req.RunName),
-	})
-	if err != nil {
-		valBytes = []byte("{}")
-	}
-	valStr := string(valBytes)
-
-	headerText := fmt.Sprintf("Faber Approval Required: %s", strings.TrimSpace(req.Automation))
-	details := fmt.Sprintf("*Run:* `%s/%s`\n*Summary:* %s", req.Namespace, req.RunName, strings.TrimSpace(req.Summary))
-	if req.VerdictDigest != "" {
-		details += fmt.Sprintf("\n*Verdict Digest:* `%s`", req.VerdictDigest)
-	}
-	if req.RunURL != "" {
-		details += fmt.Sprintf("\n<%s|Inspect run in Faber>", req.RunURL)
-	}
-
-	return []map[string]any{
-		{
-			"type": "header",
-			"text": map[string]any{
-				"type": "plain_text",
-				"text": headerText,
-			},
-		},
-		{
-			"type": "section",
-			"text": map[string]any{
-				"type": "mrkdwn",
-				"text": details,
-			},
-		},
-		{
-			"type": "actions",
-			"elements": []map[string]any{
-				{
-					"type":      "button",
-					"action_id": ActionIDApprove,
-					"style":     "primary",
-					"text":      map[string]any{"type": "plain_text", "text": "Approve"},
-					"value":     valStr,
-				},
-				{
-					"type":      "button",
-					"action_id": ActionIDReject,
-					"style":     "danger",
-					"text":      map[string]any{"type": "plain_text", "text": "Reject"},
-					"value":     valStr,
-				},
-			},
-		},
-	}
 }
 
 type interactivePayload struct {

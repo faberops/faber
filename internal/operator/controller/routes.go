@@ -23,8 +23,6 @@ import (
 const (
 	// AnnotationTriggerDepth tracks follow-up fan-out depth to prevent cycles.
 	AnnotationTriggerDepth = trigger.AnnotationTriggerDepth
-	// MaxTriggerPolicyDepth caps follow-up fan-out at 1 hop.
-	MaxTriggerPolicyDepth = trigger.MaxTriggerDepth
 )
 
 // NotifyRequest carries structured notification payload for a notify route.

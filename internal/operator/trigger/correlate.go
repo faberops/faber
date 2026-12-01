@@ -129,19 +129,9 @@ func (d *CorrelatedDispatcher) Flush(ctx context.Context) error {
 	return d.correlator.Flush(ctx)
 }
 
-// Wait blocks until all background window timers and flushes finish.
-func (d *CorrelatedDispatcher) Wait() {
-	d.correlator.Wait()
-}
-
 // PendingGroups returns the number of currently open correlation windows.
 func (d *CorrelatedDispatcher) PendingGroups() int {
 	return d.correlator.PendingGroups()
-}
-
-// Correlator exposes the underlying correlate.Correlator.
-func (d *CorrelatedDispatcher) Correlator() *correlate.Correlator {
-	return d.correlator
 }
 
 func (d *CorrelatedDispatcher) emitIncident(ctx context.Context, incident correlate.CorrelatedIncident) error {

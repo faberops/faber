@@ -16,7 +16,7 @@ const items = <T,>(p: Promise<{ items: T[] }>) => p.then((r) => r.items ?? []);
 
 // One loader per view. Results are cached so the first paint of a deep link
 // already holds its rows and nothing below the table moves when they arrive.
-export const loaders = {
+const loaders = {
   automations: () => items<Automation>(api.automations()),
   scorecard: () => api.scorecard(),
   catalog: () => items<CatalogEntry>(api.catalog()),

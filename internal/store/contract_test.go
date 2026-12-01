@@ -1061,104 +1061,6 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 	})
 
-	t.Run("CountConsecutiveFailures", func(t *testing.T) {
-		ctx := context.Background()
-		st := newStore(t)
-
-		base := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
-
-		cnt, lastFail, err := st.CountConsecutiveFailures(ctx, "ops-hygiene", time.Time{})
-		if err != nil || cnt != 0 || lastFail != nil {
-			t.Fatalf("empty CountConsecutiveFailures = (%d, %v, %v), want (0, nil, nil)", cnt, lastFail, err)
-		}
-
-		addRun := func(id, policy, phase, lesson, errMsg string, ts time.Time) {
-			t.Helper()
-			fin := ts
-			var finPtr *time.Time
-			if isTerminalPhase(phase) {
-				finPtr = &fin
-			}
-			if err := st.CreateRun(ctx, &Run{
-				ID:         id,
-				Namespace:  "faber",
-				Name:       id,
-				PolicyName: policy,
-				RepoName:   "home-ops",
-				Phase:      phase,
-				Lesson:     lesson,
-				Error:      errMsg,
-				StartedAt:  ts.Add(-time.Minute),
-				FinishedAt: finPtr,
-			}); err != nil {
-				t.Fatalf("CreateRun %s: %v", id, err)
-			}
-		}
-
-		// Older failure before a Succeeded run must not count.
-		addRun("f0", "ops-hygiene", "Failed", "", "old boom", base)
-		addRun("s1", "ops-hygiene", "Succeeded", "", "", base.Add(10*time.Minute))
-		// Failure 1
-		f1Time := base.Add(20 * time.Minute)
-		addRun("f1", "ops-hygiene", "Failed", "", "boom 1", f1Time)
-		// Skipped run must not break or increment streak.
-		addRun("skip1", "ops-hygiene", "Skipped", "", "cooldown", base.Add(25*time.Minute))
-		// Failure 2: human-rejected Cancelled run with checkpoint.
-		f2Time := base.Add(30 * time.Minute)
-		addRun("rej1", "ops-hygiene", "Cancelled", "Human rejected proposed change: risky", "Human rejected proposed change: risky", f2Time)
-		if err := st.SaveCheckpoint(ctx, &Checkpoint{
-			RunID:           "rej1",
-			PolicyNamespace: "faber",
-			PolicyName:      "ops-hygiene",
-			RepoName:        "home-ops",
-			CheckpointBlob:  []byte(`{}`),
-			Decision:        ApprovalDecisionRejected,
-			DecidedBy:       "jan",
-			Comment:         "risky",
-			ExpiresAt:       f2Time.Add(time.Hour),
-		}); err != nil {
-			t.Fatalf("SaveCheckpoint rej1: %v", err)
-		}
-		// User-cancelled run must NOT count as a failure.
-		addRun("cancel1", "ops-hygiene", "Cancelled", "", "remediation run cancelled", base.Add(35*time.Minute))
-		// Failure 3 (most recent failure).
-		f3Time := base.Add(40 * time.Minute)
-		addRun("f3", "ops-hygiene", "Failed", "", "boom 3", f3Time)
-		// Active run and other policy runs must be ignored.
-		addRun("active1", "ops-hygiene", "Running", "", "", base.Add(45*time.Minute))
-		addRun("other-ok", "other-policy", "Succeeded", "", "", base.Add(50*time.Minute))
-
-		cnt, lastFail, err = st.CountConsecutiveFailures(ctx, "ops-hygiene", time.Time{})
-		if err != nil {
-			t.Fatalf("CountConsecutiveFailures: %v", err)
-		}
-		if cnt != 3 {
-			t.Fatalf("CountConsecutiveFailures = %d, want 3", cnt)
-		}
-		if lastFail == nil || !lastFail.Equal(f3Time) {
-			t.Fatalf("lastFail = %v, want %v", lastFail, f3Time)
-		}
-
-		// Bounded since excludes f1.
-		cntSince, lastSince, err := st.CountConsecutiveFailures(ctx, "ops-hygiene", base.Add(25*time.Minute))
-		if err != nil {
-			t.Fatalf("CountConsecutiveFailures(since): %v", err)
-		}
-		if cntSince != 2 || lastSince == nil || !lastSince.Equal(f3Time) {
-			t.Fatalf("CountConsecutiveFailures(since) = (%d, %v), want (2, %v)", cntSince, lastSince, f3Time)
-		}
-
-		// Subsequent Succeeded resets streak to 0.
-		addRun("s2", "ops-hygiene", "Succeeded", "", "", base.Add(60*time.Minute))
-		cntAfter, lastAfter, err := st.CountConsecutiveFailures(ctx, "ops-hygiene", time.Time{})
-		if err != nil {
-			t.Fatalf("CountConsecutiveFailures(after success): %v", err)
-		}
-		if cntAfter != 0 || lastAfter != nil {
-			t.Fatalf("CountConsecutiveFailures(after success) = (%d, %v), want (0, nil)", cntAfter, lastAfter)
-		}
-	})
-
 	t.Run("PruneExpiredDataAndCompact", func(t *testing.T) {
 		ctx := context.Background()
 		st := newStore(t)
@@ -1750,7 +1652,9 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			RulesFile:     ".faber/rules.md",
 			RulesMarkdown: "# Rules\n- Updated.\n",
 			SignalIDs:     []string{"sig-4"},
-			Status:        LearningProposalStatusPending,
+			Status:        LearningProposalStatusSuperseded,
+			PRNumber:      202,
+			PRURL:         "https://github.com/faberops/home-ops/pull/202",
 			CreatedAt:     p2Time,
 		}
 		if err := st.CreateLearningProposal(ctx, p2); err != nil {
@@ -1773,21 +1677,6 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("CreateLearningProposal pOther: %v", err)
 		}
 
-		// UpdateLearningProposal transitions and ErrNotFound check.
-		if err := st.UpdateLearningProposal(ctx, "does-not-exist", LearningProposalStatusPROpened, 1, "https://example.invalid/pr/1"); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("UpdateLearningProposal missing = %v, want ErrNotFound", err)
-		}
-		if err := st.UpdateLearningProposal(ctx, p1.ID, LearningProposalStatusPROpened, 201, "https://github.com/faberops/home-ops/pull/201"); err != nil {
-			t.Fatalf("UpdateLearningProposal pr_opened: %v", err)
-		}
-		// Transition to merged without re-passing PR metadata should preserve PRNumber and PRURL.
-		if err := st.UpdateLearningProposal(ctx, p1.ID, LearningProposalStatusMerged, 0, ""); err != nil {
-			t.Fatalf("UpdateLearningProposal merged: %v", err)
-		}
-		if err := st.UpdateLearningProposal(ctx, p2.ID, LearningProposalStatusSuperseded, 202, "https://github.com/faberops/home-ops/pull/202"); err != nil {
-			t.Fatalf("UpdateLearningProposal superseded: %v", err)
-		}
-
 		// ListLearningProposals with filters.
 		homeOpsProposals, err := st.ListLearningProposals(ctx, LearningProposalFilter{
 			RepoNamespace: "faber",
@@ -1803,21 +1692,21 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("unexpected proposal order: %+v", homeOpsProposals)
 		}
 		gotP1 := homeOpsProposals[1]
-		if gotP1.Status != LearningProposalStatusMerged || gotP1.PRNumber != 201 || gotP1.PRURL != "https://github.com/faberops/home-ops/pull/201" {
-			t.Fatalf("unexpected updated p1: %+v", gotP1)
+		if gotP1.Status != LearningProposalStatusPending {
+			t.Fatalf("unexpected p1: %+v", gotP1)
 		}
 		if len(gotP1.SignalIDs) != 2 || gotP1.SignalIDs[0] != "sig-1" || gotP1.SignalIDs[1] != "sig-2" {
 			t.Fatalf("unexpected p1 SignalIDs: %+v", gotP1.SignalIDs)
 		}
 
-		mergedOnly, err := st.ListLearningProposals(ctx, LearningProposalFilter{
-			Status: LearningProposalStatusMerged,
+		supersededOnly, err := st.ListLearningProposals(ctx, LearningProposalFilter{
+			Status: LearningProposalStatusSuperseded,
 		})
 		if err != nil {
-			t.Fatalf("ListLearningProposals merged: %v", err)
+			t.Fatalf("ListLearningProposals superseded: %v", err)
 		}
-		if len(mergedOnly) != 1 || mergedOnly[0].ID != p1.ID {
-			t.Fatalf("unexpected mergedOnly proposals: %+v", mergedOnly)
+		if len(supersededOnly) != 1 || supersededOnly[0].ID != p2.ID || supersededOnly[0].PRNumber != 202 {
+			t.Fatalf("unexpected supersededOnly proposals: %+v", supersededOnly)
 		}
 
 		limitedProposals, err := st.ListLearningProposals(ctx, LearningProposalFilter{

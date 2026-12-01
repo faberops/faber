@@ -143,18 +143,6 @@ type TrustPolicyView struct {
 	Status            faberv1beta1.TrustPolicyStatus `json:"status"`
 }
 
-// StarterPresetView is the read-only API representation of an embedded catalog starter recipe.
-type StarterPresetView struct {
-	Name           string             `json:"name"`
-	Title          string             `json:"title"`
-	Description    string             `json:"description"`
-	Tier           catalog.Tier       `json:"tier"`
-	DefaultTrust   string             `json:"defaultTrust"`
-	RBACRules      []catalog.RBACRule `json:"rbacRules,omitempty"`
-	HelmRBACValues string             `json:"helmRbacValues,omitempty"`
-	SampleYAML     string             `json:"sampleYaml"`
-}
-
 // SystemPauseRequest is the JSON payload accepted by POST /api/v1/system/pause.
 type SystemPauseRequest struct {
 	Paused bool   `json:"paused"`
@@ -397,7 +385,6 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/artifacts/{id}", s.handleGetArtifact)
 	s.mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
 	s.mux.HandleFunc("GET /api/v1/automations", s.handleListPolicies)
-	s.mux.HandleFunc("GET /api/v1/presets", s.handleListPresets)
 	s.mux.HandleFunc("GET /api/v1/catalog", s.handleListCatalog)
 	s.mux.HandleFunc("GET /api/v1/catalog/{category}/{name}", s.handleGetCatalogPack)
 	s.mux.HandleFunc("POST /api/v1/catalog/render", s.handleRenderCatalogPack)
@@ -1194,50 +1181,6 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 		return items[i].Name < items[j].Name
 	})
 
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"items": items,
-		"count": len(items),
-	})
-}
-
-func (s *Server) handleListPresets(w http.ResponseWriter, r *http.Request) {
-	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
-	if _, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automations", ns); code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
-		return
-	}
-	if ns == "" {
-		ns = "faber"
-	}
-	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
-	snap := catalog.EmbeddedCoreCatalog()
-	items := make([]StarterPresetView, 0)
-	for _, b := range snap.Bundles {
-		if b.Pack.Metadata.Category != catalog.CategoryPlaybooks {
-			continue
-		}
-		params := map[string]string{
-			"name":      b.Pack.Metadata.Name,
-			"namespace": ns,
-		}
-		if repo != "" && b.Pack.DefaultTrustMode() != catalog.TrustModeObserve {
-			params["repositoryRef"] = repo
-		}
-		rendered, err := catalog.RenderPack(b, params, b.SourceRef, b.Digest)
-		if err != nil {
-			continue
-		}
-		items = append(items, StarterPresetView{
-			Name:           b.Pack.Metadata.Name,
-			Title:          b.Pack.Metadata.Title,
-			Description:    b.Pack.Metadata.Description,
-			Tier:           b.Pack.Spec.Tier,
-			DefaultTrust:   b.Pack.DefaultTrustMode(),
-			RBACRules:      rendered.RBACDelta.Read,
-			HelmRBACValues: rendered.RBACDelta.HelmRBACValues,
-			SampleYAML:     rendered.YAML,
-		})
-	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"items": items,
 		"count": len(items),

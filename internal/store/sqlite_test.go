@@ -637,16 +637,15 @@ func TestSQLiteV150LearningSurvivesReopen(t *testing.T) {
 		RulesFile:     ".faber/rules.md",
 		RulesMarkdown: "# Repo Rules\n- Keep helm chart versions pinned.\n",
 		SignalIDs:     []string{"sig-reopen-1"},
-		Status:        LearningProposalStatusPending,
+		Status:        LearningProposalStatusPROpened,
+		PRNumber:      311,
+		PRURL:         "https://github.com/faberops/home-ops/pull/311",
 		CreatedAt:     propTime,
 	}); err != nil {
 		t.Fatalf("CreateLearningProposal: %v", err)
 	}
 	if err := st.MarkSignalsConsumed(ctx, []string{"sig-reopen-1"}, "prop-reopen-1"); err != nil {
 		t.Fatalf("MarkSignalsConsumed: %v", err)
-	}
-	if err := st.UpdateLearningProposal(ctx, "prop-reopen-1", LearningProposalStatusPROpened, 311, "https://github.com/faberops/home-ops/pull/311"); err != nil {
-		t.Fatalf("UpdateLearningProposal: %v", err)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close initial store: %v", err)

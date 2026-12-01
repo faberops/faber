@@ -252,14 +252,6 @@ func NewK8sWatchManager(cfg K8sWatchManagerConfig) (*K8sWatchManager, error) {
 	}, nil
 }
 
-// RESTMapper returns the configured RESTMapper.
-func (m *K8sWatchManager) RESTMapper() meta.RESTMapper {
-	if m == nil {
-		return nil
-	}
-	return m.restMapper
-}
-
 // WatchNamespaces returns a copy of the configured watched namespace list
 // (empty when running cluster-wide).
 func (m *K8sWatchManager) WatchNamespaces() []string {

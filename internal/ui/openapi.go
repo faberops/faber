@@ -251,20 +251,6 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 				},
 			},
 		},
-		"/api/v1/presets": map[string]any{
-			"get": map[string]any{
-				"operationId": "listPresets",
-				"summary":     "List curated built-in MaintenancePolicy presets with required RBAC and sample YAML",
-				"tags":        []string{"Policies", "Presets"},
-				"parameters": []map[string]any{
-					queryParam("namespace", "Optional target namespace for rendered sample YAML (defaults to faber)", "string"),
-					queryParam("repo", "Optional GitOpsRepository name for rendered Tier 1 sample YAML", "string"),
-				},
-				"responses": map[string]any{
-					"200": jsonResponse("Built-in policy presets", map[string]any{"$ref": "#/components/schemas/PresetListResponse"}),
-				},
-			},
-		},
 		"/api/v1/catalog": map[string]any{
 			"get": map[string]any{
 				"operationId": "listCatalog",
@@ -1135,40 +1121,6 @@ func openAPIComponentSchemas() map[string]any {
 				"events":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			},
 			"required": []string{"name", "type"},
-		},
-		"PresetRBACRule": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"apiGroups": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"resources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"verbs":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			},
-			"required": []string{"apiGroups", "resources", "verbs"},
-		},
-		"PresetView": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"name":               map[string]any{"type": "string"},
-				"title":              map[string]any{"type": "string"},
-				"description":        map[string]any{"type": "string"},
-				"tier":               map[string]any{"type": "integer"},
-				"category":           map[string]any{"type": "string"},
-				"rbacRules":          map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PresetRBACRule"}},
-				"helmRbacValues":     map[string]any{"type": "string"},
-				"sampleYaml":         map[string]any{"type": "string"},
-				"expandedYaml":       map[string]any{"type": "string"},
-				"triggers":           map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
-				"validationProfiles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			},
-			"required": []string{"name", "title", "description", "tier", "sampleYaml", "expandedYaml"},
-		},
-		"PresetListResponse": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PresetView"}},
-				"count": map[string]any{"type": "integer"},
-			},
-			"required": []string{"items", "count"},
 		},
 		"CatalogRBACRule": map[string]any{
 			"type": "object",

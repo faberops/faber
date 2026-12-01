@@ -208,22 +208,6 @@ func LoadConnector(path string) (*faberv1beta1.Connector, error) {
 	return &conn, nil
 }
 
-// LoadTrustPolicy reads and strictly unmarshals a TrustPolicy YAML or JSON file.
-func LoadTrustPolicy(path string) (*faberv1beta1.TrustPolicy, error) {
-	raw, err := os.ReadFile(path) // #nosec G304 -- operator-supplied trust policy file path
-	if err != nil {
-		return nil, fmt.Errorf("eval: read trust policy %q: %w", path, err)
-	}
-	var tp faberv1beta1.TrustPolicy
-	if err := sigsyaml.UnmarshalStrict(raw, &tp); err != nil {
-		return nil, fmt.Errorf("eval: unmarshal TrustPolicy %q: %w", path, err)
-	}
-	if tp.Kind != "" && tp.Kind != "TrustPolicy" {
-		return nil, fmt.Errorf("eval: %q has kind %q, want TrustPolicy", path, tp.Kind)
-	}
-	return &tp, nil
-}
-
 func discoverSiblingResources(dirs ...string) (map[string]*faberv1beta1.Connector, map[string]*faberv1beta1.Playbook) {
 	connectors := make(map[string]*faberv1beta1.Connector)
 	playbooks := make(map[string]*faberv1beta1.Playbook)

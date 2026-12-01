@@ -128,12 +128,6 @@ func TrustRank(mode string) (int, bool) {
 	}
 }
 
-// IsValidTrustMode reports whether mode is a recognized Faber trust mode.
-func IsValidTrustMode(mode string) bool {
-	_, ok := TrustRank(mode)
-	return ok
-}
-
 // The five mandatory offline eval kinds for every Playbook pack.
 const (
 	EvalKindPositive          = "positive"

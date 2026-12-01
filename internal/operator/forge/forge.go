@@ -114,24 +114,7 @@ func DeterministicBranchName(branchPrefix, policyName, dedupeKey, defaultBranch 
 	return forgetypes.DeterministicBranchName(branchPrefix, policyName, dedupeKey, defaultBranch)
 }
 
-// ValidateTargetBranch rejects empty, malformed or default branch targets.
-func ValidateTargetBranch(branch, defaultBranch string) error {
-	return forgetypes.ValidateTargetBranch(branch, defaultBranch)
-}
-
 // NormalizeBranchPrefix returns a trimmed branch prefix guaranteed to end with "/".
 func NormalizeBranchPrefix(raw string) string {
 	return forgetypes.NormalizeBranchPrefix(raw)
-}
-
-// BuildPRBody renders structured evidence, changed files, validation summary
-// and optional suggestedRule proposal for a pull or merge request.
-func BuildPRBody(req SyncPRRequest) string {
-	return forgetypes.BuildPRBody(req)
-}
-
-// SanitizeError strips URL query parameters, userinfo and any provided secrets
-// from an error string before logging or status reporting.
-func SanitizeError(err error, secrets ...string) error {
-	return forgetypes.SanitizeError(err, secrets...)
 }
