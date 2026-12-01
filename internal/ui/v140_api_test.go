@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -87,9 +86,6 @@ func TestV140DedicatedWebhookListenerIsolation(t *testing.T) {
 		Store:            st,
 		WebhookHandler:   wh,
 		WebhookDedicated: true,
-		WebFS: fstest.MapFS{
-			"index.html": &fstest.MapFile{Data: []byte("<html>faber</html>")},
-		},
 	})
 	if err != nil {
 		t.Fatalf("new admin server: %v", err)
@@ -112,7 +108,7 @@ func TestV140DedicatedWebhookListenerIsolation(t *testing.T) {
 	}
 }
 
-func TestV140UIEnabledFalseDisablesSPAOnly(t *testing.T) {
+func TestV140UIEnabledFalseRefusesProbaOriginOnly(t *testing.T) {
 	st := newV140UIStore(t)
 	srv, err := NewServer(ServerConfig{
 		Store:      st,
@@ -122,10 +118,18 @@ func TestV140UIEnabledFalseDisablesSPAOnly(t *testing.T) {
 		t.Fatalf("new server with UIDisabled: %v", err)
 	}
 
-	recSPA := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recSPA, httptest.NewRequest(http.MethodGet, "/", nil))
-	if recSPA.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 for / when ui-enabled=false, got %d", recSPA.Code)
+	reqProba := httptest.NewRequest(http.MethodGet, "/api/v1/runs", nil)
+	reqProba.Header.Set(HeaderFaberOrigin, "ui")
+	recProba := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recProba, reqProba)
+	if recProba.Code != http.StatusForbidden || !strings.Contains(recProba.Body.String(), "--ui-enabled=false") {
+		t.Fatalf("expected 403 for Proba-origin read when ui-enabled=false, got %d body=%s", recProba.Code, recProba.Body.String())
+	}
+
+	recCLI := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recCLI, httptest.NewRequest(http.MethodGet, "/api/v1/runs", nil))
+	if recCLI.Code != http.StatusOK {
+		t.Fatalf("expected 200 for non-Proba read when ui-enabled=false, got %d", recCLI.Code)
 	}
 
 	recHealth := httptest.NewRecorder()
@@ -171,7 +175,6 @@ func TestV140UIReadOnlyRejectsUIMutationsAllowsCLIAndPropagatesOrigin(t *testing
 		K8sClient:  k8sClient,
 		Audit:      auditLog,
 		UIReadOnly: true,
-		WebFS:      fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<html>ok</html>")}},
 	})
 	if err != nil {
 		t.Fatalf("new read-only server: %v", err)
@@ -337,7 +340,6 @@ func TestV140TrustPoliciesScorecardAndOpenAPI(t *testing.T) {
 		K8sReader:       k8sClient,
 		WatchNamespaces: []string{"team-a"},
 		Now:             func() time.Time { return now },
-		WebFS:           fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<html>ok</html>")}},
 	})
 	if err != nil {
 		t.Fatalf("new server: %v", err)

@@ -1,0 +1,242 @@
+// Shapes of the faber-controller /api/v1 responses that Proba reads.
+
+export type TrustLevel = 'Observe' | 'HITL' | 'AITL' | 'Auto';
+
+export interface TrustDecision {
+  effective: TrustLevel;
+  requested?: TrustLevel;
+  reason?: string;
+  blockedBy?: string;
+  freezeActive?: boolean;
+  killSwitchActive?: boolean;
+  budgetExceeded?: boolean;
+}
+
+export interface Evidence {
+  verdictDigest?: string;
+  inputsDigest?: string;
+  modelDigest?: string;
+  bundleDigest?: string;
+  sandboxClaimName?: string;
+  sandboxClass?: string;
+  egressHosts?: string[];
+  validatorCommand?: string;
+  validatorExitCode?: number;
+  dryRunPassed?: boolean;
+  diffFiles?: number;
+  diffLines?: number;
+  secretScanPassed?: boolean;
+  recordedAt?: string;
+}
+
+export interface Verification {
+  state: 'Pending' | 'Verified' | 'Reverted' | 'Failed' | 'Skipped';
+  checkedAt?: string;
+  message?: string;
+  commitSha?: string;
+}
+
+export interface Run {
+  id: string;
+  namespace: string;
+  name: string;
+  policyName: string;
+  repoName: string;
+  targetPath?: string;
+  rootCause?: string;
+  triggerSource?: string;
+  phase: string;
+  tier: number;
+  dryRun: boolean;
+  modelPrimary?: string;
+  steps: number;
+  costUsd: number;
+  prUrl?: string;
+  prNumber?: number;
+  prState?: string;
+  error?: string;
+  startedAt: string;
+  finishedAt?: string;
+  updatedAt: string;
+  trustDecision?: TrustDecision;
+  evidence?: Evidence;
+  verification?: Verification;
+}
+
+export interface RunStep {
+  id: string;
+  seq: number;
+  kind: string;
+  model?: string;
+  name?: string;
+  payloadJson?: string;
+  durationMs?: number;
+  costUsd?: number;
+}
+
+export interface ArtifactMeta {
+  id: string;
+  kind: string;
+  contentType: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface Approval {
+  required: boolean;
+  state: string;
+  decision: string;
+  decidedBy?: string;
+  expiresAt: string;
+  requiredApprovals?: number;
+}
+
+export interface RunDetail {
+  run: Run;
+  steps: RunStep[];
+  artifacts: ArtifactMeta[];
+  approval?: Approval;
+  trustDecision?: TrustDecision;
+  evidence?: Evidence;
+  verification?: Verification;
+}
+
+export interface WindowStats {
+  total: number;
+  byPhase: Record<string, number>;
+  costUsd: number;
+}
+
+export interface Overview {
+  generatedAt: string;
+  activeRuns: number;
+  runs7d: WindowStats;
+  runs30d: WindowStats;
+  prs: { opened: number; merged: number; verified: number };
+  totalRuns: number;
+  totalCostUsd: number;
+}
+
+export interface WhoAmI {
+  authMode: string;
+  authenticated: boolean;
+  subject?: string;
+  uiEnabled: boolean;
+  uiReadOnly: boolean;
+  fleetRole: string;
+}
+
+export interface Pause {
+  paused: boolean;
+  reason?: string;
+  actor?: string;
+  updatedAt?: string;
+}
+
+export interface Health {
+  status: string;
+  version: string;
+}
+
+export interface Condition {
+  type: string;
+  status: string;
+  reason?: string;
+  message?: string;
+}
+
+export interface Automation {
+  name: string;
+  namespace: string;
+  effectiveModel?: string;
+  effectiveTriggers?: { type?: string; name?: string }[];
+  spec: {
+    suspended?: boolean;
+    playbookRef?: { name: string };
+    trust?: TrustLevel;
+    targetClusters?: { name: string }[];
+  };
+  status: { ready?: boolean; trustDecision?: string; lastRunName?: string };
+}
+
+export interface Connector {
+  name: string;
+  namespace: string;
+  type: string;
+  default: boolean;
+  ready: boolean;
+  spec: { url: string; capabilities?: string[]; allowedTools?: string[] };
+  status: { resolvedHost?: string; lastCheckedAt?: string; conditions?: Condition[] };
+}
+
+export interface Repository {
+  name: string;
+  namespace: string;
+  forge: { provider?: string; webUrl?: string };
+  spec: { url?: string; kind?: string; validator?: { image?: string } };
+  status: { ready?: boolean; defaultBranchSha?: string; lastSyncedAt?: string };
+}
+
+export interface TrustPolicy {
+  name: string;
+  namespace: string;
+  spec: {
+    defaultCeiling?: TrustLevel;
+    actionCeilings?: { actionKind?: string; ceiling?: TrustLevel }[];
+    protectedWorkloads?: unknown[];
+  };
+  status: { matchedAutomations?: number; freezeActive?: boolean };
+}
+
+export interface TargetCluster {
+  name: string;
+  namespace: string;
+  mode: string;
+  endpoint?: string;
+  readOnly: boolean;
+  ready: boolean;
+  kubernetesVersion?: string;
+  lastCheckedAt?: string;
+}
+
+export interface CatalogEntry {
+  id: string;
+  name: string;
+  category: string;
+  version: string;
+  title: string;
+  description: string;
+  tier: string;
+  defaultTrustMode?: string;
+  source?: string;
+}
+
+export interface Scorecard {
+  windowDays: number;
+  totalRuns: number;
+  shadowRuns: number;
+  proposedActions: number;
+  totalCostUsd: number;
+  byPolicy: { policyName: string; namespace: string; runs: number; proposedActions: number; costUsd: number }[];
+}
+
+export interface FleetCluster {
+  clusterId: string;
+  displayName?: string;
+  region?: string;
+  version?: string;
+  status: string;
+  lastHeartbeatAt: string;
+}
+
+export interface RunEvent {
+  id: number;
+  runId: string;
+  policyName?: string;
+  type: string;
+}
+
+export interface List<T> {
+  items: T[];
+  count: number;
+}

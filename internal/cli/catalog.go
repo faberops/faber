@@ -105,17 +105,15 @@ func runCatalogSearch(ctx context.Context, args []string, gcfg *globalConfig, op
 	registerGlobalFlags(fs, gcfg)
 
 	var (
-		categoryStr  string
-		tag          string
-		tierStr      string
-		sources      cliStringListFlag
-		outputFormat string
+		categoryStr string
+		tag         string
+		tierStr     string
+		sources     cliStringListFlag
 	)
 	fs.StringVar(&categoryStr, "category", "", "Filter by catalog category (recipes, inputs, tools, outputs)")
 	fs.StringVar(&tag, "tag", "", "Filter by pack tag")
 	fs.StringVar(&tierStr, "tier", "", "Filter by operational tier (readonly, gitops-pr, rw)")
 	fs.Var(&sources, "source", "Repeatable external catalog source (oci://, dir://, local path, or source name)")
-	fs.StringVar(&outputFormat, "o", "table", "Output format: table or json")
 
 	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -125,7 +123,7 @@ func runCatalogSearch(ctx context.Context, args []string, gcfg *globalConfig, op
 	}
 	markTimeoutIfSet(fs, gcfg)
 
-	asJSON, err := resolveCatalogOutputJSON(outputFormat, gcfg.jsonOutput)
+	asJSON, err := resolveCatalogOutputJSON(gcfg.output, gcfg.jsonOutput)
 	if err != nil {
 		return err
 	}
@@ -211,12 +209,8 @@ func runCatalogInspect(ctx context.Context, args []string, gcfg *globalConfig, o
 	fs.SetOutput(opts.Stderr)
 	registerGlobalFlags(fs, gcfg)
 
-	var (
-		sources      cliStringListFlag
-		outputFormat string
-	)
+	var sources cliStringListFlag
 	fs.Var(&sources, "source", "Repeatable external catalog source (oci://, dir://, or local path)")
-	fs.StringVar(&outputFormat, "o", "table", "Output format: table or json")
 
 	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -226,7 +220,7 @@ func runCatalogInspect(ctx context.Context, args []string, gcfg *globalConfig, o
 	}
 	markTimeoutIfSet(fs, gcfg)
 
-	asJSON, err := resolveCatalogOutputJSON(outputFormat, gcfg.jsonOutput)
+	asJSON, err := resolveCatalogOutputJSON(gcfg.output, gcfg.jsonOutput)
 	if err != nil {
 		return err
 	}
@@ -1020,7 +1014,7 @@ func resolveCatalogOutputJSON(rawFormat string, globalJSON bool) (bool, error) {
 		return true, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(rawFormat)) {
-	case "", "table":
+	case "", "table", "text":
 		return false, nil
 	case "json":
 		return true, nil

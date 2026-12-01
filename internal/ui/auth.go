@@ -1084,10 +1084,7 @@ func (a *authController) checkK8sSAR(ctx context.Context, principal Principal, v
 func isUnauthenticatedRequest(r *http.Request) bool {
 	p := r.URL.Path
 	switch p {
-	case "/healthz", "/readyz", "/api/v1/health", "/metrics", "/", "/index.html", "/favicon.svg", "/theme.js":
-		return true
-	}
-	if strings.HasPrefix(p, "/assets/") {
+	case "/healthz", "/readyz", "/api/v1/health", "/metrics":
 		return true
 	}
 	// Webhooks carry their own per-policy HMAC/Bearer authentication.
@@ -1098,12 +1095,9 @@ func isUnauthenticatedRequest(r *http.Request) bool {
 	if p == "/api/v1/fleet/ingest" || (strings.HasPrefix(p, "/api/v1/fleet/commands/") && strings.HasSuffix(p, "/ack")) {
 		return true
 	}
-	// Protected API / MCP / OpenAPI prefixes always require auth.
-	if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/v1/") || p == "/mcp" || p == "/openapi.json" {
-		return false
-	}
-	// Non-API GET/HEAD paths serve the embedded SPA shell for client-side routing.
-	return r.Method == http.MethodGet || r.Method == http.MethodHead
+	// Everything else, including the API, MCP and OpenAPI, requires auth. The
+	// controller no longer serves a browser shell, Proba ships it separately.
+	return false
 }
 
 func extractBearerToken(header string) (string, bool) {

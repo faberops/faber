@@ -22,7 +22,7 @@ type WebhookServerConfig struct {
 
 // WebhookServer serves ONLY POST /webhooks/* and GET /healthz on a dedicated
 // port so untrusted webhook ingress can be network-isolated from the admin API,
-// embedded GUI, OpenAPI spec and MCP endpoints.
+// OpenAPI spec and MCP endpoints.
 type WebhookServer struct {
 	bindAddress string
 	logger      *slog.Logger

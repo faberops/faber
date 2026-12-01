@@ -1,5 +1,6 @@
-// Package ui serves the faber HTTP JSON API, live SSE event stream and
-// embedded web interface.
+// Package ui serves the faber HTTP JSON API, live SSE event stream, MCP and
+// webhook endpoints. The Proba web console ships separately from ui/ and talks
+// to this API through its own reverse proxy.
 package ui
 
 import (
@@ -7,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -18,6 +18,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -59,7 +60,7 @@ type LearningProposeRequest struct {
 	Force     bool   `json:"force,omitempty"`
 }
 
-// ServerConfig configures the faber HTTP API, webhook and embedded GUI server.
+// ServerConfig configures the faber HTTP API and webhook server.
 type ServerConfig struct {
 	BindAddress      string
 	Version          string
@@ -83,7 +84,6 @@ type ServerConfig struct {
 	FleetHub         *fleet.HubService
 	CatalogManager   *catalog.CatalogManager
 	CatalogSources   []string
-	WebFS            fs.FS
 	Now              func() time.Time
 	Logger           *slog.Logger
 }
@@ -172,7 +172,7 @@ type RepositoryView struct {
 }
 
 // Server serves /api/v1/* REST and SSE endpoints, optional /webhooks/* trigger
-// endpoints, the embedded web SPA and implements controller-runtime's
+// endpoints and implements controller-runtime's
 // manager.Runnable interface.
 type Server struct {
 	bindAddress       string
@@ -199,14 +199,13 @@ type Server struct {
 	uiReadOnly        bool
 	learningEnabled   bool
 	learningProposer  LearningProposer
-	webFS             fs.FS
 	now               func() time.Time
 	logger            *slog.Logger
 	mux               *http.ServeMux
 	handler           http.Handler
 }
 
-// NewServer creates a new HTTP API and embedded GUI server backed by Store.
+// NewServer creates a new HTTP API server backed by Store.
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("ui: store is required")
@@ -222,14 +221,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
-	}
-	webFS := cfg.WebFS
-	if !cfg.UIDisabled && webFS == nil {
-		var err error
-		webFS, err = defaultWebFS()
-		if err != nil {
-			return nil, fmt.Errorf("ui: load embedded web assets: %w", err)
-		}
 	}
 	reader := cfg.K8sReader
 	if reader == nil && cfg.K8sClient != nil {
@@ -309,22 +300,33 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		uiReadOnly:        cfg.UIReadOnly,
 		learningEnabled:   learningEnabled,
 		learningProposer:  cfg.LearningProposer,
-		webFS:             webFS,
 		now:               nowFn,
 		logger:            logger,
 		mux:               http.NewServeMux(),
 	}
 	s.registerRoutes()
-	s.handler = s.uiReadOnlyMiddleware(s.auth.middleware(s.mux))
+	s.handler = s.uiOriginMiddleware(s.auth.middleware(s.mux))
 	return s, nil
 }
 
-func (s *Server) uiReadOnlyMiddleware(next http.Handler) http.Handler {
-	if !s.uiReadOnly {
+// uiOriginMiddleware enforces the console switches for requests that carry
+// X-Faber-Origin: ui, which the Proba console sends on every API call.
+// --ui-enabled=false refuses all Proba traffic so the API serves only
+// faberctl, CRDs and direct API clients. --ui-read-only refuses Proba
+// mutations while keeping reads available.
+func (s *Server) uiOriginMiddleware(next http.Handler) http.Handler {
+	if !s.uiDisabled && !s.uiReadOnly {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isMutatingHTTPMethod(r.Method) && !isPureReadOnlyPostEndpoint(r) && strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderFaberOrigin)), string(faberv1beta1.TriggerOriginUI)) {
+		fromUI := strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderFaberOrigin)), string(faberv1beta1.TriggerOriginUI))
+		if fromUI && s.uiDisabled {
+			s.writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "Proba console access is disabled on this controller (--ui-enabled=false), use faberctl or CRDs",
+			})
+			return
+		}
+		if fromUI && s.uiReadOnly && isMutatingHTTPMethod(r.Method) && !isPureReadOnlyPostEndpoint(r) {
 			s.writeJSON(w, http.StatusForbidden, map[string]string{
 				"error": "UI is running in read-only mode, use faberctl or CRDs for mutations",
 			})
@@ -336,7 +338,7 @@ func (s *Server) uiReadOnlyMiddleware(next http.Handler) http.Handler {
 
 var _ manager.LeaderElectionRunnable = (*Server)(nil)
 
-// NeedLeaderElection returns false so the HTTP API, embedded web GUI, webhooks
+// NeedLeaderElection returns false so the HTTP API, webhooks
 // and live SSE endpoints continue serving on every replica when leader election
 // is enabled for HA deployments.
 func (s *Server) NeedLeaderElection() bool {
@@ -358,7 +360,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		s.logger.Info("starting HTTP API and GUI server", slog.String("addr", s.bindAddress))
+		s.logger.Info("starting HTTP API server", slog.String("addr", s.bindAddress))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 			return
@@ -431,11 +433,8 @@ func (s *Server) registerRoutes() {
 		s.mux.HandleFunc("/webhooks/", s.handleAPINotFound)
 	}
 
-	if !s.uiDisabled && s.webFS != nil {
-		s.mux.Handle("/", newSPAHandler(s.webFS))
-	} else {
-		s.mux.HandleFunc("/", s.handleAPINotFound)
-	}
+	// The Proba console is served by its own image, so every other path is a JSON 404.
+	s.mux.HandleFunc("/", s.handleAPINotFound)
 }
 
 func (s *Server) handleAPINotFound(w http.ResponseWriter, _ *http.Request) {
@@ -885,13 +884,54 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list runs"})
 		return
 	}
-	if runs == nil {
-		runs = []store.Run{}
-	}
+	items := s.joinRunRecords(r.Context(), runs)
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"items": runs,
-		"count": len(runs),
+		"items": items,
+		"count": len(items),
 	})
+}
+
+// RunListItem is a store run joined with the compact trust decision, evidence
+// and verification record from its AutomationRun status when the CR still
+// exists. Old runs whose CR expired keep only the store fields.
+type RunListItem struct {
+	store.Run
+	TrustDecision *faberv1beta1.TrustDecisionStatus `json:"trustDecision,omitempty"`
+	Evidence      *faberv1beta1.EvidenceStatus      `json:"evidence,omitempty"`
+	Verification  *faberv1beta1.VerificationStatus  `json:"verification,omitempty"`
+}
+
+func (s *Server) joinRunRecords(ctx context.Context, runs []store.Run) []RunListItem {
+	items := make([]RunListItem, len(runs))
+	namespaces := map[string]struct{}{}
+	for i := range runs {
+		items[i] = RunListItem{Run: runs[i]}
+		if runs[i].Namespace != "" {
+			namespaces[runs[i].Namespace] = struct{}{}
+		}
+	}
+	if s.k8sReader == nil || len(items) == 0 {
+		return items
+	}
+	statuses := map[string]*faberv1beta1.AutomationRunStatus{}
+	for ns := range namespaces {
+		var list faberv1beta1.AutomationRunList
+		if err := s.k8sReader.List(ctx, &list, client.InNamespace(ns)); err != nil {
+			s.logger.Warn("list AutomationRuns for run records failed", slog.String("namespace", ns), slog.Any("error", err))
+			continue
+		}
+		for j := range list.Items {
+			statuses[list.Items[j].Namespace+"/"+list.Items[j].Name] = &list.Items[j].Status
+		}
+	}
+	for i := range items {
+		if st, ok := statuses[items[i].Namespace+"/"+items[i].Name]; ok {
+			items[i].TrustDecision = st.TrustDecision
+			items[i].Evidence = st.Evidence
+			items[i].Verification = st.Verification
+		}
+	}
+	return items
 }
 
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
@@ -936,6 +976,25 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		"run":       run,
 		"steps":     steps,
 		"artifacts": artifacts,
+	}
+	if s.k8sReader != nil && run.Namespace != "" && run.Name != "" {
+		var cr faberv1beta1.AutomationRun
+		if crErr := s.k8sReader.Get(r.Context(), client.ObjectKey{Namespace: run.Namespace, Name: run.Name}, &cr); crErr == nil {
+			if cr.Status.TrustDecision != nil {
+				payload["trustDecision"] = cr.Status.TrustDecision
+			}
+			if cr.Status.Evidence != nil {
+				payload["evidence"] = cr.Status.Evidence
+			}
+			if cr.Status.Verification != nil {
+				payload["verification"] = cr.Status.Verification
+			}
+			if len(cr.Status.ActionResults) > 0 {
+				payload["actionResults"] = cr.Status.ActionResults
+			}
+		} else if !apierrors.IsNotFound(crErr) {
+			s.logger.Warn("load AutomationRun record for run detail failed", slog.String("run_id", id), slog.Any("error", crErr))
+		}
 	}
 	if cp, cpErr := s.store.GetCheckpoint(r.Context(), id); cpErr == nil {
 		payload["approval"] = buildRunApprovalView(cp)

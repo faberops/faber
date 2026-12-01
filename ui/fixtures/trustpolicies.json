@@ -1,0 +1,41 @@
+{
+  "items": [
+    {
+      "name": "prod-ceiling",
+      "namespace": "faber",
+      "spec": {
+        "defaultCeiling": "HITL",
+        "actionCeilings": [
+          {
+            "actionKind": "GitPatch",
+            "ceiling": "AITL"
+          },
+          {
+            "actionKind": "Notify",
+            "ceiling": "Auto"
+          }
+        ],
+        "protectedWorkloads": [
+          {},
+          {}
+        ]
+      },
+      "status": {
+        "matchedAutomations": 4,
+        "freezeActive": false
+      }
+    },
+    {
+      "name": "weekend-freeze",
+      "namespace": "faber",
+      "spec": {
+        "defaultCeiling": "Observe"
+      },
+      "status": {
+        "matchedAutomations": 6,
+        "freezeActive": false
+      }
+    }
+  ],
+  "count": 2
+}

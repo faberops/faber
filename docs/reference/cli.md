@@ -12,15 +12,20 @@ Usage: faberctl [global flags] <command> [subcommand] [flags]
 Global flags:
   --server <url>        Faber API base URL (default env FABER_SERVER or https://faber.example.com)
   --token <token>       Optional Bearer token (default env FABER_TOKEN)
+  -o text|json          Output format, json is the same as --json
   --json                Emit machine-readable JSON output
   --timeout <duration>  HTTP request timeout (default 30s)
 
 Commands:
   version               Print CLI version and query /api/v1/health
+  status                Summarize controller, autonomy, sandbox, Connector and Automation health (--wait)
+  doctor                Diagnose CRDs, RBAC, sandbox, Connectors and egress with fix hints
+  observe               Stream live runs, verdicts and trust decisions
+  proba                 Port-forward the Proba web console and print its URL (alias ui)
   overview              Show compact fleet summary
   runs                  Inspect, stream, trigger, cancel, approve or reject runs
-  policies              List MaintenancePolicy resources
-  repos                 List GitOpsRepository resources
+  policies              List Automation resources
+  repos                 List Repository resources
   clusters              List TargetCluster resources
   fleet                 Inspect federated spoke clusters and queue remote decisions
   audit                 Export immutable governance audit logs
@@ -41,6 +46,7 @@ Global flags are accepted before or after any subcommand.
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--json` | `bool` | `false` | Emit machine-readable JSON output |
+| `--o` | `string` | - | Output format: text (alias table) or json |
 | `--server` | `string` | `"https://faber.example.com"` | Faber HTTP API base URL (env FABER_SERVER) |
 | `--timeout` | `duration` | `30s` | HTTP request timeout |
 | `--token` | `string` | - | Optional Bearer token (env FABER_TOKEN) |
@@ -58,6 +64,10 @@ Global flags are accepted before or after any subcommand.
 | Command | Description |
 | --- | --- |
 | [`faberctl version`](#faberctl-version) | Print the `faberctl` version and query `/api/v1/health` on the configured Faber server. |
+| [`faberctl status`](#faberctl-status) | Summarize controller, autonomy, sandbox, Connector, Automation and run health, optionally waiting until ready with `--wait`. |
+| [`faberctl doctor`](#faberctl-doctor) | Diagnose API reachability, auth, `faberops.dev/v1beta1` CRDs, controller RBAC, agent-sandbox, Connectors and egress NetworkPolicies with actionable hints. |
+| [`faberctl observe`](#faberctl-observe) | Stream live run events, sandbox verdict digests and trust decisions from `/api/v1/events`, reconnecting from the last event ID. |
+| [`faberctl proba`](#faberctl-proba) | Port-forward the Proba web console Service and print or open its local URL. `faberctl ui` is an alias. |
 | [`faberctl overview`](#faberctl-overview) | Display a compact fleet summary from `/api/v1/overview`. |
 | [`faberctl runs`](#faberctl-runs) | Inspect, stream, trigger, cancel, approve, or reject remediation runs. |
 | [`faberctl policies`](#faberctl-policies) | Inspect Automation resources managed by Faber. |
@@ -80,6 +90,60 @@ Print the `faberctl` version and query `/api/v1/health` on the configured Faber 
 **Synopsis**: `faberctl version [flags]`
 
 Accepts global flags only.
+
+## `faberctl status`
+
+Summarize controller, autonomy, sandbox, Connector, Automation and run health, optionally waiting until ready with `--wait`.
+
+**Synopsis**: `faberctl status [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--interval` | `duration` | `2s` | Poll interval with --wait |
+| `--namespace` | `string` | `"faber"` | Namespace of the faber release for Kubernetes checks |
+| `--wait` | `bool` | `false` | Wait until the controller is healthy and every Connector is ready |
+| `--wait-duration` | `duration` | `5m0s` | Maximum time to wait with --wait |
+
+## `faberctl doctor`
+
+Diagnose API reachability, auth, `faberops.dev/v1beta1` CRDs, controller RBAC, agent-sandbox, Connectors and egress NetworkPolicies with actionable hints.
+
+**Synopsis**: `faberctl doctor [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--namespace` | `string` | `"faber"` | Namespace of the faber release |
+| `--service-account` | `string` | `"faber"` | Controller ServiceAccount name for RBAC checks |
+
+## `faberctl observe`
+
+Stream live run events, sandbox verdict digests and trust decisions from `/api/v1/events`, reconnecting from the last event ID.
+
+**Synopsis**: `faberctl observe [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--after-id` | `int` | - | Replay persisted events after this event ID before streaming |
+| `--automation` | `string` | - | Only show events for this Automation |
+| `--namespace` | `string` | - | Only show runs in this namespace |
+| `--once` | `bool` | `false` | Exit when the stream closes instead of reconnecting |
+| `--run` | `string` | - | Only show events for this run ID |
+| `--type` | `string` | - | Comma-separated event type prefixes to show (for example run.waiting_approval,run.succeeded) |
+
+## `faberctl proba`
+
+Port-forward the Proba web console Service and print or open its local URL. `faberctl ui` is an alias.
+
+**Synopsis**: `faberctl proba [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--kubectl` | `string` | `"kubectl"` | kubectl binary used for the port-forward |
+| `--namespace` | `string` | `"faber"` | Namespace of the Proba Service |
+| `--open` | `bool` | `false` | Open Proba in the default browser once the port-forward is ready |
+| `--port` | `int` | `8090` | Local port for the port-forward |
+| `--service` | `string` | `"faber-proba"` | Proba Service name |
+| `--service-port` | `int` | `80` | Proba Service port |
 
 ## `faberctl overview`
 
@@ -117,7 +181,7 @@ List remediation runs with optional policy, phase, tier, PR state, time window, 
 | --- | --- | --- | --- |
 | `--limit` | `int` | - | Maximum number of runs to return (1-500) |
 | `--phase` | `string` | - | Filter by run phase |
-| `--policy` | `string` | - | Filter by MaintenancePolicy name |
+| `--policy` | `string` | - | Filter by Automation name |
 | `--pr-state` | `string` | - | Filter by pull request state |
 | `--since` | `string` | - | Filter by start window (for example 24h, 7d or RFC3339) |
 | `--tier` | `int` | `-1` | Filter by execution tier (0 or 1) |
@@ -160,7 +224,7 @@ Trigger an Automation asynchronously or wait for terminal output with `--sync`.
 | `--dry-run` | `bool` | `false` | Run without mutating external systems |
 | `--input` | `string` | - | Inline JSON input object |
 | `--input-file` | `string` | - | Path to a JSON input file |
-| `--namespace` | `string` | - | Target MaintenancePolicy namespace |
+| `--namespace` | `string` | - | Target Automation namespace |
 | `--sync` | `bool` | `false` | Execute synchronously via POST /v1/invoke/{policy} |
 
 ### `faberctl runs cancel`
@@ -246,7 +310,6 @@ List TargetCluster resources with connectivity status and Kubernetes version.
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--namespace` | `string` | - | Filter by Kubernetes namespace |
-| `--o` | `string` | `"table"` | Output format: table or json |
 
 ## `faberctl fleet`
 
@@ -268,9 +331,7 @@ List federated spoke clusters registered with the Fleet Hub.
 
 **Synopsis**: `faberctl fleet clusters [flags]`
 
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--o` | `string` | `"table"` | Output format: table or json |
+Accepts global flags only.
 
 ### `faberctl fleet runs`
 
@@ -283,8 +344,7 @@ List aggregated remediation runs across federated spoke clusters.
 | `--cluster` | `string` | - | Filter by spoke cluster ID |
 | `--limit` | `int` | - | Maximum number of fleet runs to return |
 | `--namespace` | `string` | - | Filter by Kubernetes namespace |
-| `--o` | `string` | `"table"` | Output format: table or json |
-| `--policy` | `string` | - | Filter by MaintenancePolicy name |
+| `--policy` | `string` | - | Filter by Automation name |
 | `--status` | `string` | - | Filter by run phase |
 
 ### `faberctl fleet approve`
@@ -326,7 +386,7 @@ Export audit events in JSONL or table format with optional policy, namespace, ty
 | `--format` | `string` | `"jsonl"` | Output format (jsonl or table) |
 | `--limit` | `int` | - | Maximum number of audit events to return |
 | `--namespace` | `string` | - | Filter by Kubernetes namespace |
-| `--policy` | `string` | - | Filter by MaintenancePolicy name |
+| `--policy` | `string` | - | Filter by Automation name |
 | `--since` | `string` | - | Filter events at or after RFC3339 timestamp or duration (for example 24h) |
 | `--type` | `string` | - | Filter by audit event type |
 
@@ -385,7 +445,7 @@ List recorded active learning signals and synthesized rules proposals.
 | --- | --- | --- | --- |
 | `--limit` | `int` | - | Maximum number of signals and proposals to return |
 | `--namespace` | `string` | - | Filter by Kubernetes namespace |
-| `--repo` | `string` | - | Filter by GitOpsRepository name |
+| `--repo` | `string` | - | Filter by Repository name |
 | `--unconsumed` | `bool` | `false` | Show only unconsumed learning signals |
 
 ### `faberctl learning propose`
@@ -398,7 +458,7 @@ Distill unconsumed feedback signals into a repository rules pull request.
 | --- | --- | --- | --- |
 | `--force` | `bool` | `false` | Bypass repository cooldown and minSignals threshold |
 | `--namespace` | `string` | - | Target Kubernetes namespace |
-| `--repo` | `string` | - | Target GitOpsRepository name (required) |
+| `--repo` | `string` | - | Target Repository name (required) |
 
 ## `faberctl pack`
 
@@ -476,7 +536,6 @@ Search merged embedded, local, and OCI catalog packs by query, category, tag, ti
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--category` | `string` | - | Filter by catalog category (recipes, inputs, tools, outputs) |
-| `--o` | `string` | `"table"` | Output format: table or json |
 | `--source` | `value` | - | Repeatable external catalog source (oci://, dir://, local path, or source name) |
 | `--tag` | `string` | - | Filter by pack tag |
 | `--tier` | `string` | - | Filter by operational tier (readonly, gitops-pr, rw) |
@@ -489,7 +548,6 @@ Show full catalog pack metadata, parameters, required RBAC, required secrets, an
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--o` | `string` | `"table"` | Output format: table or json |
 | `--source` | `value` | - | Repeatable external catalog source (oci://, dir://, or local path) |
 
 ### `faberctl catalog install`

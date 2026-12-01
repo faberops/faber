@@ -1,0 +1,22 @@
+[
+  {
+    "clusterId": "eu-west-1",
+    "displayName": "Production EU",
+    "region": "eu-west-1",
+    "version": "v2.0.0",
+    "status": "online",
+    "lastHeartbeatAt": "@-20s",
+    "createdAt": "@-9000000s",
+    "updatedAt": "@-20s"
+  },
+  {
+    "clusterId": "edge-waw",
+    "displayName": "Edge Warsaw",
+    "region": "pl-central",
+    "version": "v2.0.0",
+    "status": "stale",
+    "lastHeartbeatAt": "@-600s",
+    "createdAt": "@-9000000s",
+    "updatedAt": "@-600s"
+  }
+]

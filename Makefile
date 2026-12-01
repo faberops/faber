@@ -12,7 +12,7 @@ GOLANGCI_LINT ?= golangci-lint
 GO ?= go
 PNPM ?= pnpm
 HELM ?= helm
-UI_WEB_DIR := internal/ui/web
+UI_WEB_DIR := ui
 API_DOC_OUT ?= docs/reference/api.md
 CLI_DOC_OUT ?= docs/reference/cli.md
 

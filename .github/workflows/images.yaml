@@ -64,9 +64,9 @@ jobs:
           fi
 
           if [ "${build_sandbox}" = "true" ]; then
-            echo 'images=[{"name":"faber-controller","dockerfile":"./Dockerfile","context":"."},{"name":"faber-sandbox","dockerfile":"./sandbox-image/Dockerfile","context":"./sandbox-image"}]' >> "${GITHUB_OUTPUT}"
+            echo 'images=[{"name":"faber-controller","dockerfile":"./Dockerfile","context":"."},{"name":"proba","dockerfile":"./ui/Dockerfile","context":"./ui"},{"name":"faber-sandbox","dockerfile":"./sandbox-image/Dockerfile","context":"./sandbox-image"}]' >> "${GITHUB_OUTPUT}"
           else
-            echo 'images=[{"name":"faber-controller","dockerfile":"./Dockerfile","context":"."}]' >> "${GITHUB_OUTPUT}"
+            echo 'images=[{"name":"faber-controller","dockerfile":"./Dockerfile","context":"."},{"name":"proba","dockerfile":"./ui/Dockerfile","context":"./ui"}]' >> "${GITHUB_OUTPUT}"
           fi
           echo "build_sandbox_security=${build_sandbox_security}" >> "${GITHUB_OUTPUT}"
           echo "build_sandbox_iac=${build_sandbox_iac}" >> "${GITHUB_OUTPUT}"

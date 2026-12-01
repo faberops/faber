@@ -1,0 +1,12 @@
+{
+  "authMode": "none",
+  "authenticated": false,
+  "trustedProxy": false,
+  "fleetRole": "hub",
+  "watchNamespaces": [],
+  "catalogSources": [],
+  "uiEnabled": true,
+  "uiReadOnly": false,
+  "webhookDedicated": false,
+  "learningEnabled": true
+}

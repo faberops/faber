@@ -1,0 +1,101 @@
+{
+  "items": [
+    {
+      "name": "oomkill-rightsizer",
+      "namespace": "faber",
+      "effectiveModel": "qwen3-coder-30b",
+      "spec": {
+        "playbookRef": {
+          "name": "oomkill-rightsizer"
+        },
+        "trust": "Auto"
+      },
+      "status": {
+        "ready": true,
+        "trustDecision": "HITL",
+        "lastRunName": "frun-8c1a"
+      }
+    },
+    {
+      "name": "cert-secret-expiry",
+      "namespace": "faber",
+      "effectiveModel": "qwen3-coder-30b",
+      "spec": {
+        "playbookRef": {
+          "name": "cert-secret-expiry"
+        },
+        "trust": "HITL"
+      },
+      "status": {
+        "ready": true,
+        "trustDecision": "HITL",
+        "lastRunName": "frun-8b97"
+      }
+    },
+    {
+      "name": "crashloop-triage",
+      "namespace": "faber",
+      "effectiveModel": "qwen3-coder-30b",
+      "spec": {
+        "playbookRef": {
+          "name": "crashloop-triage"
+        },
+        "trust": "Observe"
+      },
+      "status": {
+        "ready": true,
+        "trustDecision": "Observe",
+        "lastRunName": "frun-8b41"
+      }
+    },
+    {
+      "name": "image-tag-drift",
+      "namespace": "faber",
+      "effectiveModel": "qwen3-coder-30b",
+      "spec": {
+        "playbookRef": {
+          "name": "image-tag-drift"
+        },
+        "trust": "Auto"
+      },
+      "status": {
+        "ready": true,
+        "trustDecision": "AITL",
+        "lastRunName": "frun-89f2"
+      }
+    },
+    {
+      "name": "pvc-capacity-guard",
+      "namespace": "faber",
+      "effectiveModel": "qwen3-coder-30b",
+      "spec": {
+        "playbookRef": {
+          "name": "pvc-capacity-guard"
+        },
+        "trust": "Auto"
+      },
+      "status": {
+        "ready": true,
+        "trustDecision": "HITL",
+        "lastRunName": "frun-8930"
+      }
+    },
+    {
+      "name": "hpa-flap-damper",
+      "namespace": "faber",
+      "spec": {
+        "playbookRef": {
+          "name": "hpa-flap-damper"
+        },
+        "trust": "AITL",
+        "suspended": true
+      },
+      "status": {
+        "ready": true,
+        "trustDecision": "AITL",
+        "lastRunName": "frun-87ad"
+      }
+    }
+  ],
+  "count": 6
+}

@@ -197,3 +197,33 @@ Rendered in ClusterRole by default, or folded into the namespace-scoped Role whe
     - watch
 {{- end }}
 {{- end }}
+
+{{/*
+Proba web console name, rendered only when proba.enabled and ui.enabled are both true.
+*/}}
+{{- define "faber.proba.enabled" -}}
+{{- $ui := (.Values.ui | default dict) -}}
+{{- $uiEnabled := true -}}
+{{- if hasKey $ui "enabled" }}{{ $uiEnabled = $ui.enabled }}{{ end -}}
+{{- if and .Values.proba .Values.proba.enabled $uiEnabled }}true{{ end -}}
+{{- end }}
+
+{{- define "faber.proba.fullname" -}}
+{{- printf "%s-proba" (include "faber.fullname" . | trunc 57 | trimSuffix "-") }}
+{{- end }}
+
+{{- define "faber.proba.selectorLabels" -}}
+app.kubernetes.io/name: proba
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "faber.proba.labels" -}}
+helm.sh/chart: {{ include "faber.chart" . }}
+{{ include "faber.proba.selectorLabels" . }}
+app.kubernetes.io/component: console
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/part-of: faber
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}

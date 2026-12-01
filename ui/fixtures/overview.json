@@ -1,0 +1,45 @@
+{
+  "generatedAt": "@-5s",
+  "activeRuns": 2,
+  "activeByTier": {
+    "0": 1,
+    "1": 1
+  },
+  "runs7d": {
+    "total": 28,
+    "byPhase": {
+      "Succeeded": 24,
+      "Failed": 1,
+      "WaitingApproval": 2,
+      "Skipped": 1
+    },
+    "costUsd": 0.0588
+  },
+  "runs30d": {
+    "total": 131,
+    "byPhase": {
+      "Succeeded": 117,
+      "Failed": 4,
+      "WaitingApproval": 2,
+      "Skipped": 8
+    },
+    "costUsd": 0.2751
+  },
+  "prs": {
+    "opened": 41,
+    "open": 2,
+    "merged": 37,
+    "closed": 2,
+    "skipped": 0,
+    "failed": 0,
+    "verified": 35
+  },
+  "totalRuns": 412,
+  "totalCostUsd": 0.8652,
+  "totalInputTokens": 0,
+  "totalCachedTokens": 0,
+  "cacheHitRatio": 0.62,
+  "policyDenialsTotal": 0,
+  "policyDenials": {},
+  "policies": []
+}
