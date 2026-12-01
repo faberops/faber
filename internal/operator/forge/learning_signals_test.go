@@ -18,7 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
@@ -35,8 +35,8 @@ type learningTestForge struct {
 	bundle   *sandbox.RepoBundle
 }
 
-func (f *learningTestForge) Provider() faberv1alpha1.ForgeProvider {
-	return faberv1alpha1.ForgeProviderGitHub
+func (f *learningTestForge) Provider() faberv1beta1.ForgeProvider {
+	return faberv1beta1.ForgeProviderGitHub
 }
 
 func (f *learningTestForge) FetchRepoBundle(context.Context, string, []string) (*sandbox.RepoBundle, error) {
@@ -113,29 +113,29 @@ func TestPRFeedbackSyncerCapturesAllLearningSignals(t *testing.T) {
 	}
 
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			Forge: &faberv1alpha1.ForgeConfig{Provider: faberv1alpha1.ForgeProviderGitHub, Owner: "janpuc", Repo: "home-ops"},
+		Spec: faberv1beta1.RepositorySpec{
+			Forge: faberv1beta1.ForgeConfig{Provider: faberv1beta1.ForgeProviderGitHub, Owner: "janpuc", Repo: "home-ops"},
 		},
 	}
-	policy := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Policy: faberv1alpha1.ExecutionPolicy{RespondToPRFeedback: false},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
 		},
 	}
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(repo, policy).Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(repo, auto).Build()
 
 	drv := &learningTestForge{
 		prInfo: map[int]forge.PRInfo{
-			101: {State: faberv1alpha1.PullRequestStateOpen, HeadSHA: "aaa111", HeadRef: "agent/ops-hygiene/k1"},
-			102: {State: faberv1alpha1.PullRequestStateClosed, HeadSHA: "bbb222", HeadRef: "agent/ops-hygiene/k2"},
-			103: {State: faberv1alpha1.PullRequestStateMerged, HeadSHA: "eee999", HeadRef: "agent/ops-hygiene/k3"},
-			104: {State: faberv1alpha1.PullRequestStateMerged, HeadSHA: "ddd444", HeadRef: "agent/ops-hygiene/k4"},
+			101: {State: faberv1beta1.PullRequestStateOpen, HeadSHA: "aaa111", HeadRef: "agent/ops-hygiene/k1"},
+			102: {State: faberv1beta1.PullRequestStateClosed, HeadSHA: "bbb222", HeadRef: "agent/ops-hygiene/k2"},
+			103: {State: faberv1beta1.PullRequestStateMerged, HeadSHA: "eee999", HeadRef: "agent/ops-hygiene/k3"},
+			104: {State: faberv1beta1.PullRequestStateMerged, HeadSHA: "ddd444", HeadRef: "agent/ops-hygiene/k4"},
 		},
 		reviews: map[int][]forge.PRReviewFeedback{
 			101: {{ReviewID: 10, Author: "alice", State: "CHANGES_REQUESTED", Body: "Always keep PodDisruptionBudget intact", HeadCommitSHA: "aaa111", SubmittedAt: now}},
@@ -156,7 +156,7 @@ func TestPRFeedbackSyncerCapturesAllLearningSignals(t *testing.T) {
 	syncer, err := forge.NewPRFeedbackSyncer(forge.PRFeedbackSyncerConfig{
 		Store:           st,
 		K8sClient:       k8sClient,
-		ForgeFactory:    func(context.Context, *faberv1alpha1.GitOpsRepository) (forge.Forge, error) { return drv, nil },
+		ForgeFactory:    func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) { return drv, nil },
 		Metrics:         metrics,
 		LearningEnabled: true,
 		Now:             func() time.Time { return now },

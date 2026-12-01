@@ -3,6 +3,7 @@ package action
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -13,10 +14,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/effective"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/trust"
 )
 
 type stubForgeClient struct {
@@ -28,8 +31,8 @@ type stubForgeClient struct {
 	lastPushReq    forge.PushToPRRequest
 }
 
-func (s *stubForgeClient) Provider() faberv1alpha1.ForgeProvider {
-	return faberv1alpha1.ForgeProviderGitHub
+func (s *stubForgeClient) Provider() faberv1beta1.ForgeProvider {
+	return faberv1beta1.ForgeProviderGitHub
 }
 
 func (s *stubForgeClient) FetchRepoBundle(context.Context, string, []string) (*sandbox.RepoBundle, error) {
@@ -39,13 +42,13 @@ func (s *stubForgeClient) FetchRepoBundle(context.Context, string, []string) (*s
 func (s *stubForgeClient) SyncPullRequest(context.Context, forge.SyncPRRequest) (*forge.SyncPRResult, error) {
 	s.syncCalls.Add(1)
 	return &forge.SyncPRResult{
-		Status: &faberv1alpha1.PullRequestStatus{
+		Status: &faberv1beta1.PullRequestStatus{
 			URL:       "https://github.com/faberops/demo/pull/88",
 			Number:    88,
 			Branch:    "agent/pol/key",
 			CommitSHA: "abc123",
 			Verified:  true,
-			State:     faberv1alpha1.PullRequestStateOpen,
+			State:     faberv1beta1.PullRequestStateOpen,
 		},
 		Action: observability.PRActionOpened,
 	}, nil
@@ -113,17 +116,166 @@ func (s *stubForgeClient) MergePR(_ context.Context, req forge.AutoMergeRequest)
 	}, nil
 }
 
-func TestActionRouterShadowModeFreezeAndK8sRollback(t *testing.T) {
+func boolPtr(v bool) *bool { return &v }
+
+func passingEvidence() (*faberv1beta1.EvidenceStatus, *effective.EvidenceInput) {
+	evIn := &effective.EvidenceInput{
+		InputsDigest:      "sha256:1111",
+		ModelDigest:       "sha256:2222",
+		SandboxClaimName:  "sbx-claim-1",
+		SandboxClass:      "gvisor",
+		ValidatorCommand:  "kustomize build",
+		ValidatorExitCode: 0,
+		DiffFiles:         1,
+		DiffLines:         4,
+		SecretScanPassed:  true,
+		DiffDigest:        "sha256:3333",
+	}
+	zero := int32(0)
+	ev := &faberv1beta1.EvidenceStatus{
+		VerdictDigest:     effective.ComputeVerdictDigest(*evIn),
+		InputsDigest:      evIn.InputsDigest,
+		ModelDigest:       evIn.ModelDigest,
+		SandboxClaimName:  evIn.SandboxClaimName,
+		SandboxClass:      evIn.SandboxClass,
+		ValidatorCommand:  evIn.ValidatorCommand,
+		ValidatorExitCode: &zero,
+		DiffFiles:         evIn.DiffFiles,
+		DiffLines:         evIn.DiffLines,
+		SecretScanPassed:  boolPtr(true),
+	}
+	return ev, evIn
+}
+
+func TestActionRouterEvidenceVerdictGateBlocksWrites(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps"},
+		Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
+	}
+	cs := fake.NewClientset(dep)
+	allowAllSSAR(t, cs)
+	supportServerSideDryRun(t, cs, nil)
+
+	k8sExec, err := NewK8sActionExecutor(K8sActionExecutorConfig{Clientset: cs})
+	if err != nil {
+		t.Fatalf("NewK8sActionExecutor: %v", err)
+	}
+	forgeStub := &stubForgeClient{}
+	var webhookHits atomic.Int32
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webhookHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	router := NewRouter(RouterConfig{
+		Forge:           forgeStub,
+		K8sExecutor:     k8sExec,
+		WebhookExecutor: NewWebhookExecutor(WebhookExecutorConfig{AllowPrivateNetworksForTesting: true}),
+	})
+
+	autoPolicy := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-trust"},
+		Spec:       faberv1beta1.TrustPolicySpec{DefaultCeiling: faberv1beta1.TrustLevelAuto},
+	}
+
+	// 1. OpenPR blocked when Evidence is nil (missing verdictDigest).
+	res, err := router.Dispatch(ctx, DispatchRequest{
+		ActionName:       "open-pr",
+		Action:           &faberv1beta1.PlaybookAction{Name: "open-pr", Kind: faberv1beta1.ActionKindOpenPR, Ceiling: faberv1beta1.TrustLevelAuto},
+		RequestedTrust:   faberv1beta1.TrustLevelAuto,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelAuto,
+		OpenPR:           &forge.SyncPRRequest{PolicyName: "pol", DedupeKey: "k1"},
+	})
+	if !errors.Is(err, effective.ErrMissingVerdictDigest) || res.Status.Status != "blocked" {
+		t.Fatalf("expected ErrMissingVerdictDigest block, got res=%+v err=%v", res, err)
+	}
+	if forgeStub.syncCalls.Load() != 0 {
+		t.Fatalf("forge SyncPullRequest must not run when evidence is missing")
+	}
+
+	// 2. Webhook blocked when secret scan failed.
+	badEv, _ := passingEvidence()
+	badEv.SecretScanPassed = boolPtr(false)
+	res, err = router.Dispatch(ctx, DispatchRequest{
+		ActionName:       "notify-hook",
+		Action:           &faberv1beta1.PlaybookAction{Name: "notify-hook", Kind: faberv1beta1.ActionKindWebhook, Ceiling: faberv1beta1.TrustLevelAuto},
+		RequestedTrust:   faberv1beta1.TrustLevelAuto,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelAuto,
+		Evidence:         badEv,
+		WebhookConfig:    &WebhookActionConfig{Enabled: true, URL: whSrv.URL + "/hook"},
+		Webhook:          &WebhookActionRequest{Payload: map[string]any{"x": 1}},
+	})
+	if !errors.Is(err, effective.ErrSecretScanFailed) || res.Status.Status != "blocked" {
+		t.Fatalf("expected ErrSecretScanFailed block, got res=%+v err=%v", res, err)
+	}
+	if webhookHits.Load() != 0 {
+		t.Fatalf("webhook must not run when secret scan failed")
+	}
+
+	// 3. K8sAction blocked when server-side dryRun=All fails, recording dryRunPassed=false.
+	csDryFail := fake.NewClientset(dep.DeepCopy())
+	allowAllSSAR(t, csDryFail)
+	supportServerSideDryRun(t, csDryFail, errors.New("admission rejected dry-run"))
+	k8sExecFail, err := NewK8sActionExecutor(K8sActionExecutorConfig{Clientset: csDryFail})
+	if err != nil {
+		t.Fatalf("NewK8sActionExecutor(fail): %v", err)
+	}
+	routerFail := NewRouter(RouterConfig{K8sExecutor: k8sExecFail})
+	evOK, evIn := passingEvidence()
+	k8sAct := &faberv1beta1.PlaybookAction{
+		Name:          "scale-api",
+		Kind:          faberv1beta1.ActionKindK8sAction,
+		Ceiling:       faberv1beta1.TrustLevelAuto,
+		K8sOperations: []faberv1beta1.K8sActionOperation{faberv1beta1.K8sActionOperationScale},
+		BlastRadius:   &faberv1beta1.BlastRadius{Kinds: []string{"Deployment"}, Namespaces: []string{"apps"}, MaxObjects: 1},
+	}
+	res, err = routerFail.Dispatch(ctx, DispatchRequest{
+		ActionName:       "scale-api",
+		Action:           k8sAct,
+		RequestedTrust:   faberv1beta1.TrustLevelAuto,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelAuto,
+		Evidence:         evOK,
+		EvidenceInput:    evIn,
+		K8sAction: &K8sActionRequest{
+			Operation: faberv1beta1.K8sActionOperationScale,
+			Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
+			Replicas:  int32Ptr(3),
+		},
+	})
+	if err == nil || res.Status.Status != "blocked" {
+		t.Fatalf("expected dryRun=All block, got res=%+v err=%v", res, err)
+	}
+	if res.Evidence == nil || res.Evidence.DryRunPassed == nil || *res.Evidence.DryRunPassed {
+		t.Fatalf("expected Evidence.DryRunPassed=false recorded, got %+v", res.Evidence)
+	}
+	gotDep, err := csDryFail.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if err != nil || *gotDep.Spec.Replicas != 2 {
+		t.Fatalf("expected deployment untouched after dryRun failure, err=%v replicas=%v", err, gotDep.Spec.Replicas)
+	}
+}
+
+func TestActionRouterObserveFreezeRollbackAndAutoDemotion(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps", Labels: map[string]string{"app": "api"}},
 		Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
-		Status:     appsv1.DeploymentStatus{ReadyReplicas: 0}, // stays unhealthy to trigger rollback
+		Status:     appsv1.DeploymentStatus{ReadyReplicas: 0}, // unhealthy to trigger rollback + demotion
 	}
 	cs := fake.NewClientset(dep)
 	allowAllSSAR(t, cs)
+	supportServerSideDryRun(t, cs, nil)
 
 	k8sExec, err := NewK8sActionExecutor(K8sActionExecutorConfig{Clientset: cs})
 	if err != nil {
@@ -139,7 +291,14 @@ func TestActionRouterShadowModeFreezeAndK8sRollback(t *testing.T) {
 	}
 
 	forgeStub := &stubForgeClient{}
-	var demotedCount atomic.Int32
+	autoObj := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "scale-auto", Namespace: "faber"},
+		Status: faberv1beta1.AutomationStatus{
+			Trust: []faberv1beta1.ActionTrustStatus{
+				{Action: "scale-api", Earned: faberv1beta1.TrustLevelAITL, Effective: faberv1beta1.TrustLevelAITL},
+			},
+		},
+	}
 	var revertPRCalls atomic.Int32
 
 	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -150,6 +309,7 @@ func TestActionRouterShadowModeFreezeAndK8sRollback(t *testing.T) {
 	}))
 	defer whSrv.Close()
 
+	now := time.Date(2026, 11, 27, 23, 0, 0, 0, time.UTC) // Friday 23:00 UTC
 	router := NewRouter(RouterConfig{
 		Forge:           forgeStub,
 		K8sExecutor:     k8sExec,
@@ -159,109 +319,91 @@ func TestActionRouterShadowModeFreezeAndK8sRollback(t *testing.T) {
 			revertPRCalls.Add(1)
 			return nil
 		},
-		OnDemote: func(context.Context, *PostCheckOutcome) error {
-			demotedCount.Add(1)
+		OnDemote: func(_ context.Context, outcome *PostCheckOutcome) error {
+			ApplyDemotionToAutomation(autoObj, "scale-api", trust.DemotionTriggerPostCheckFailure, nil, outcome.Message, now)
 			return nil
 		},
 		Notifier: func(context.Context, NotifyActionRequest) error {
 			return nil
 		},
-		Now: func() time.Time {
-			// Friday 2026-11-27 23:00 UTC (inside weekend/Friday-night freeze).
-			return time.Date(2026, 11, 27, 23, 0, 0, 0, time.UTC)
-		},
+		Now: func() time.Time { return now },
 	})
 
-	profile := &faberv1alpha1.ResolvedActionProfile{
-		TrustMode: faberv1alpha1.TrustModeAITL,
-		K8sAction: &faberv1alpha1.K8sActionConfig{
-			Enabled:           true,
-			AllowedOperations: []faberv1alpha1.K8sActionOperation{faberv1alpha1.K8sActionOperationScale},
-			AllowedNamespaces: []string{"apps"},
-			AllowedKinds:      []string{"Deployment"},
-			MaxTargets:        1,
-			MinReplicas:       int32Ptr(1),
-			MaxReplicas:       int32Ptr(5),
-		},
-		OpenPR: &faberv1alpha1.OpenPRActionConfig{
-			AutoMerge:   true,
-			CommentOnPR: true,
-			PushToPR: &faberv1alpha1.PushToPRActionConfig{
-				Enabled:        true,
-				AllowedAuthors: []string{"renovate[bot]"},
-			},
-		},
-		CreateIssue: &faberv1alpha1.CreateIssueActionConfig{
-			Enabled:       true,
-			Labels:        []string{"automated"},
-			DedupeByTitle: true,
-		},
-		Webhook: &faberv1alpha1.WebhookActionConfig{
-			Enabled: true,
-			URL:     whSrv.URL + "/hook",
-		},
-		PostCheck: &faberv1alpha1.PostCheckConfig{
-			Enabled: true,
-			Timeout: &metav1.Duration{Duration: 40 * time.Millisecond},
-			Kubernetes: &faberv1alpha1.K8sPreCheck{
-				APIVersion: "apps/v1",
-				Kind:       "Deployment",
-				Namespace:  "apps",
-				PassWhen:   `items.all(d, d.status.readyReplicas >= 4)`,
-			},
-			OnFailure: faberv1alpha1.PostCheckFailureRollbackAndDemote,
-		},
+	autoPolicy := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-trust"},
+		Spec:       faberv1beta1.TrustPolicySpec{DefaultCeiling: faberv1beta1.TrustLevelAuto},
 	}
 
-	// 1. Observe / Shadow Mode: produces ShadowPlan with zero K8s or forge writes.
-	shadowRes, err := router.Dispatch(ctx, DispatchRequest{
-		RouteName:  "scale-api",
-		Action:     faberv1alpha1.RouteActionK8sAction,
-		Summary:    "Scale api from 2 to 4 replicas",
-		ShadowMode: true,
-		Profile:    profile,
+	scaleAct := &faberv1beta1.PlaybookAction{
+		Name:          "scale-api",
+		Kind:          faberv1beta1.ActionKindK8sAction,
+		Ceiling:       faberv1beta1.TrustLevelAITL,
+		K8sOperations: []faberv1beta1.K8sActionOperation{faberv1beta1.K8sActionOperationScale},
+		BlastRadius: &faberv1beta1.BlastRadius{
+			Kinds:       []string{"Deployment"},
+			Namespaces:  []string{"apps"},
+			MaxObjects:  1,
+			MinReplicas: int32Ptr(1),
+			MaxReplicas: int32Ptr(5),
+		},
+	}
+	postCheckCfg := &PostCheckConfig{
+		Enabled: true,
+		Timeout: 40 * time.Millisecond,
+		Kubernetes: &faberv1beta1.K8sPreCheck{
+			APIVersion: "apps/v1",
+			Kind:       "Deployment",
+			Namespace:  "apps",
+			PassWhen:   `items.all(d, d.status.readyReplicas >= 4)`,
+		},
+		OnFailure: faberv1beta1.PostCheckFailureRollbackAndDemote,
+	}
+
+	// 1. DryRun / Observe: produces ObservePlan with zero K8s writes.
+	obsRes, err := router.Dispatch(ctx, DispatchRequest{
+		ActionName:       "scale-api",
+		Action:           scaleAct,
+		Summary:          "Scale api from 2 to 4 replicas",
+		RequestedTrust:   faberv1beta1.TrustLevelAITL,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelAITL,
+		DryRun:           true,
 		K8sAction: &K8sActionRequest{
-			Operation: faberv1alpha1.K8sActionOperationScale,
+			Operation: faberv1beta1.K8sActionOperationScale,
 			Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
 			Replicas:  int32Ptr(4),
 		},
 	})
 	if err != nil {
-		t.Fatalf("Dispatch(shadow): %v", err)
+		t.Fatalf("Dispatch(observe): %v", err)
 	}
-	if shadowRes.Status.Status != "shadow" || shadowRes.ShadowPlan == nil || len(shadowRes.ShadowPlan.Targets) != 1 {
-		t.Fatalf("unexpected shadow result: %+v", shadowRes)
-	}
-	gotDep, err := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get dep after shadow: %v", err)
-	}
-	if *gotDep.Spec.Replicas != 2 {
-		t.Fatalf("shadow mode mutated Deployment replicas to %d", *gotDep.Spec.Replicas)
+	if obsRes.Status.Status != "observe" || obsRes.ObservePlan == nil || len(obsRes.ObservePlan.Targets) != 1 {
+		t.Fatalf("unexpected observe result: %+v", obsRes)
 	}
 
-	// 2. Change Freeze downgrades AITL to HITL (pending_approval, zero mutations).
-	frozenProfile := *profile
-	frozenProfile.ChangeFreeze = &faberv1alpha1.ChangeFreezeConfig{
-		Windows: []faberv1alpha1.ChangeFreezeWindow{
-			{
-				Name:       "friday-night",
-				DaysOfWeek: []string{"Fri"},
-				StartHour:  22,
-				EndHour:    6,
-				Timezone:   "UTC",
-				Mode:       faberv1alpha1.ChangeFreezeModeDowngradeToHITL,
-			},
+	// 2. Change Freeze caps AITL strictly to Observe with zero writes.
+	freezePolicy := autoPolicy.DeepCopy()
+	freezePolicy.Spec.ChangeFreeze = []faberv1beta1.ChangeFreezeWindow{
+		{
+			Name:       "friday-night",
+			DaysOfWeek: []string{"Fri"},
+			StartHour:  22,
+			EndHour:    6,
+			Timezone:   "UTC",
 		},
 	}
 	freezeRes, err := router.Dispatch(ctx, DispatchRequest{
-		RouteName:        "scale-api",
-		Action:           faberv1alpha1.RouteActionK8sAction,
-		Profile:          &frozenProfile,
+		ActionName:       "scale-api",
+		Action:           scaleAct,
+		RequestedTrust:   faberv1beta1.TrustLevelAITL,
+		PlaybookVerified: true,
+		TrustPolicy:      freezePolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelAITL,
 		VerifierRan:      true,
 		VerifierApproved: true,
 		K8sAction: &K8sActionRequest{
-			Operation: faberv1alpha1.K8sActionOperationScale,
+			Operation: faberv1beta1.K8sActionOperationScale,
 			Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
 			Replicas:  int32Ptr(4),
 		},
@@ -269,19 +411,26 @@ func TestActionRouterShadowModeFreezeAndK8sRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Dispatch(freeze): %v", err)
 	}
-	if !freezeRes.NeedsApproval || freezeRes.Status.Status != "pending_approval" || freezeRes.TrustDecision.FreezeWindow != "friday-night" {
-		t.Fatalf("expected freeze downgrade to HITL pending_approval, got %+v", freezeRes)
+	if freezeRes.Status.Status != "observe" || !freezeRes.TrustDecision.Formula.FreezeActive || freezeRes.TrustDecision.Formula.FreezeWindow != "friday-night" {
+		t.Fatalf("expected freeze cap to Observe, got %+v", freezeRes)
 	}
 
-	// 3. AITL scale execution -> postCheck regression -> auto-rollback restores replicas=2 AND DemotedToHITL=true!
+	// 3. AITL scale with valid evidence -> dryRun=All passes -> postCheck fails -> rollback + demotion on Automation.status.trust[].
+	evOK, evIn := passingEvidence()
 	k8sRes, err := router.Dispatch(ctx, DispatchRequest{
-		RouteName:        "scale-api",
-		Action:           faberv1alpha1.RouteActionK8sAction,
-		Profile:          profile,
+		ActionName:       "scale-api",
+		Action:           scaleAct,
+		RequestedTrust:   faberv1beta1.TrustLevelAITL,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      EarnedTrustForAction(autoObj, "scale-api"),
 		VerifierRan:      true,
 		VerifierApproved: true,
+		Evidence:         evOK,
+		EvidenceInput:    evIn,
+		PostCheck:        postCheckCfg,
 		K8sAction: &K8sActionRequest{
-			Operation: faberv1alpha1.K8sActionOperationScale,
+			Operation: faberv1beta1.K8sActionOperationScale,
 			Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
 			Replicas:  int32Ptr(4),
 		},
@@ -289,28 +438,32 @@ func TestActionRouterShadowModeFreezeAndK8sRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Dispatch(k8s_action): %v", err)
 	}
+	if k8sRes.Evidence == nil || k8sRes.Evidence.DryRunPassed == nil || !*k8sRes.Evidence.DryRunPassed {
+		t.Fatalf("expected DryRunPassed=true recorded in Evidence, got %+v", k8sRes.Evidence)
+	}
 	if k8sRes.PostCheck == nil || k8sRes.PostCheck.Passed || !k8sRes.PostCheck.RolledBack || !k8sRes.PostCheck.DemotedToHITL {
-		t.Fatalf("expected failed postCheck with RolledBack=true DemotedToHITL=true, got %+v", k8sRes.PostCheck)
+		t.Fatalf("expected failed postCheck with rollback and demotion, got %+v", k8sRes.PostCheck)
 	}
-	if demotedCount.Load() != 1 {
-		t.Fatalf("expected OnDemote callback once, got %d", demotedCount.Load())
+	if EarnedTrustForAction(autoObj, "scale-api") != faberv1beta1.TrustLevelHITL {
+		t.Fatalf("expected Automation.status.trust[] immediately demoted to HITL, got %+v", autoObj.Status.Trust)
 	}
-	gotDep, err = cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get dep after rollback: %v", err)
-	}
-	if *gotDep.Spec.Replicas != 2 {
-		t.Fatalf("expected automatic rollback to restore 2 replicas, got %d", *gotDep.Spec.Replicas)
+	gotDep, err := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if err != nil || *gotDep.Spec.Replicas != 2 {
+		t.Fatalf("expected automatic rollback to restore 2 replicas, err=%v replicas=%v", err, gotDep.Spec.Replicas)
 	}
 
-	// 4. OpenPR with AutoMerge enabled under Auto -> enables auto-merge AND triggers RevertPR on postCheck failure.
-	autoProfile := *profile
-	autoProfile.TrustMode = faberv1alpha1.TrustModeAuto
+	// 4. OpenPR with AutoMerge under Auto + valid evidence -> auto-merge + RevertPR on postCheck failure.
+	evPR, _ := passingEvidence()
 	prRes, err := router.Dispatch(ctx, DispatchRequest{
-		RouteName: "open-pr",
-		Action:    "open_pr",
-		Profile:   &autoProfile,
-		OpenPR:    &forge.SyncPRRequest{PolicyName: "pol", DedupeKey: "k1"},
+		ActionName:       "open-pr",
+		Action:           &faberv1beta1.PlaybookAction{Name: "open-pr", Kind: faberv1beta1.ActionKindOpenPR, Ceiling: faberv1beta1.TrustLevelAuto, AutoMerge: true},
+		RequestedTrust:   faberv1beta1.TrustLevelAuto,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelAuto,
+		Evidence:         evPR,
+		PostCheck:        postCheckCfg,
+		OpenPR:           &forge.SyncPRRequest{PolicyName: "pol", DedupeKey: "k1"},
 	})
 	if err != nil {
 		t.Fatalf("Dispatch(open_pr): %v", err)
@@ -323,58 +476,84 @@ func TestActionRouterShadowModeFreezeAndK8sRollback(t *testing.T) {
 	}
 
 	// 5. comment_on_pr, push_to_pr, create_issue, webhook, notify, noop.
-	noPostCheckProfile := autoProfile
-	noPostCheckProfile.PostCheck = nil
-
+	evCommon, _ := passingEvidence()
 	if _, err := router.Dispatch(ctx, DispatchRequest{
-		RouteName:   "comment",
-		Action:      faberv1alpha1.RouteActionCommentOnPR,
-		Profile:     &noPostCheckProfile,
-		CommentOnPR: &forge.CommentOnPRRequest{PRNumber: 88, Body: "Audit ok"},
+		ActionName:       "comment",
+		Action:           &faberv1beta1.PlaybookAction{Name: "comment", Kind: faberv1beta1.ActionKindCommentOnPR, Ceiling: faberv1beta1.TrustLevelAuto},
+		RequestedTrust:   faberv1beta1.TrustLevelAuto,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelAuto,
+		Evidence:         evCommon,
+		CommentOnPR:      &forge.CommentOnPRRequest{PRNumber: 88, Body: "Audit ok"},
 	}); err != nil || forgeStub.commentCalls.Load() != 1 {
 		t.Fatalf("comment_on_pr failed: %v", err)
 	}
 
 	if _, err := router.Dispatch(ctx, DispatchRequest{
-		RouteName: "push",
-		Action:    faberv1alpha1.RouteActionPushToPR,
-		Profile:   &noPostCheckProfile,
-		PushToPR:  &forge.PushToPRRequest{PRNumber: 88, Headline: "fix"},
+		ActionName: "push",
+		Action: &faberv1beta1.PlaybookAction{
+			Name:           "push",
+			Kind:           faberv1beta1.ActionKindPushToPR,
+			Ceiling:        faberv1beta1.TrustLevelAuto,
+			AllowedAuthors: []string{"renovate[bot]"},
+		},
+		RequestedTrust:   faberv1beta1.TrustLevelAuto,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelAuto,
+		Evidence:         evCommon,
+		PushToPR:         &forge.PushToPRRequest{PRNumber: 88, Headline: "fix"},
 	}); err != nil || forgeStub.pushCalls.Load() != 1 || len(forgeStub.lastPushReq.AllowedAuthors) != 1 || forgeStub.lastPushReq.AllowedAuthors[0] != "renovate[bot]" {
 		t.Fatalf("push_to_pr failed: err=%v req=%+v", err, forgeStub.lastPushReq)
 	}
 
 	if _, err := router.Dispatch(ctx, DispatchRequest{
-		RouteName:   "issue",
-		Action:      faberv1alpha1.RouteActionCreateIssue,
-		Profile:     &noPostCheckProfile,
-		CreateIssue: &forge.CreateIssueRequest{Title: "Drift alert"},
+		ActionName: "issue",
+		Action: &faberv1beta1.PlaybookAction{
+			Name:          "issue",
+			Kind:          faberv1beta1.ActionKindCreateIssue,
+			Ceiling:       faberv1beta1.TrustLevelAuto,
+			Labels:        []string{"automated"},
+			DedupeByTitle: true,
+		},
+		RequestedTrust:   faberv1beta1.TrustLevelAuto,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelAuto,
+		Evidence:         evCommon,
+		CreateIssue:      &forge.CreateIssueRequest{Title: "Drift alert"},
 	}); err != nil || forgeStub.issueCalls.Load() != 1 {
 		t.Fatalf("create_issue failed: %v", err)
 	}
 
 	whRes, err := router.Dispatch(ctx, DispatchRequest{
-		RouteName: "webhook",
-		Action:    faberv1alpha1.RouteActionWebhook,
-		Profile:   &noPostCheckProfile,
-		Webhook:   &WebhookActionRequest{Payload: map[string]any{"event": "ok"}},
+		ActionName:       "webhook",
+		Action:           &faberv1beta1.PlaybookAction{Name: "webhook", Kind: faberv1beta1.ActionKindWebhook, Ceiling: faberv1beta1.TrustLevelAuto},
+		RequestedTrust:   faberv1beta1.TrustLevelAuto,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelAuto,
+		Evidence:         evCommon,
+		WebhookConfig:    &WebhookActionConfig{Enabled: true, URL: whSrv.URL + "/hook"},
+		Webhook:          &WebhookActionRequest{Payload: map[string]any{"event": "ok"}},
 	})
 	if err != nil || whRes.WebhookResult == nil || whRes.WebhookResult.StatusCode != http.StatusOK {
 		t.Fatalf("webhook failed: err=%v res=%+v", err, whRes)
 	}
 
 	notifyRes, err := router.Dispatch(ctx, DispatchRequest{
-		RouteName: "notify",
-		Action:    "notify",
-		Summary:   "All clear",
+		ActionName: "notify",
+		ActionKind: faberv1beta1.ActionKindNotify,
+		Summary:    "All clear",
 	})
 	if err != nil || notifyRes.Status.Status != "succeeded" {
 		t.Fatalf("notify failed: err=%v res=%+v", err, notifyRes)
 	}
 
 	noopRes, err := router.Dispatch(ctx, DispatchRequest{
-		RouteName: "noop",
-		Action:    RouteActionNoop,
+		ActionName: "noop",
+		ActionKind: ActionKindNoop,
 	})
 	if err != nil || noopRes.Status.Status != "skipped" {
 		t.Fatalf("noop failed: err=%v res=%+v", err, noopRes)

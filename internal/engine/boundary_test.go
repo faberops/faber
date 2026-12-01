@@ -12,7 +12,7 @@ import (
 
 var forbiddenImportPrefixes = []string{
 	"github.com/faberops/faber/internal/operator",
-	"github.com/faberops/faber/api/v1alpha1",
+	"github.com/faberops/faber/api",
 }
 
 // TestEnginePackageBoundary enforces the Rule-of-Three architecture invariant:

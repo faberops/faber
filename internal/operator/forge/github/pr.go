@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 )
@@ -78,7 +78,7 @@ type SyncPRRequest struct {
 
 // SyncPRResult returns the updated PullRequestStatus and Prometheus action label.
 type SyncPRResult struct {
-	Status *faberv1alpha1.PullRequestStatus
+	Status *faberv1beta1.PullRequestStatus
 	Action observability.PRAction
 }
 
@@ -142,9 +142,9 @@ func (c *Client) SyncPullRequest(ctx context.Context, req SyncPRRequest) (*SyncP
 	if req.DryRun {
 		c.recordPRMetric(req.PolicyName, observability.PRActionSkipped, false)
 		return &SyncPRResult{
-			Status: &faberv1alpha1.PullRequestStatus{
+			Status: &faberv1beta1.PullRequestStatus{
 				Branch: branch,
-				State:  faberv1alpha1.PullRequestStateSkipped,
+				State:  faberv1beta1.PullRequestStateSkipped,
 			},
 			Action: observability.PRActionSkipped,
 		}, nil
@@ -153,9 +153,9 @@ func (c *Client) SyncPullRequest(ctx context.Context, req SyncPRRequest) (*SyncP
 	if req.Diff == nil || (len(req.Diff.Additions) == 0 && len(req.Diff.Deletions) == 0) {
 		c.recordPRMetric(req.PolicyName, observability.PRActionSkipped, false)
 		return &SyncPRResult{
-			Status: &faberv1alpha1.PullRequestStatus{
+			Status: &faberv1beta1.PullRequestStatus{
 				Branch: branch,
-				State:  faberv1alpha1.PullRequestStateSkipped,
+				State:  faberv1beta1.PullRequestStateSkipped,
 			},
 			Action: observability.PRActionSkipped,
 		}, nil
@@ -251,13 +251,13 @@ func (c *Client) SyncPullRequest(ctx context.Context, req SyncPRRequest) (*SyncP
 
 	c.recordPRMetric(req.PolicyName, action, commitRes.Verified)
 	return &SyncPRResult{
-		Status: &faberv1alpha1.PullRequestStatus{
+		Status: &faberv1beta1.PullRequestStatus{
 			URL:       prURL,
 			Number:    prNum,
 			Branch:    branch,
 			CommitSHA: commitRes.OID,
 			Verified:  commitRes.Verified,
-			State:     faberv1alpha1.PullRequestStateOpen,
+			State:     faberv1beta1.PullRequestStateOpen,
 		},
 		Action: action,
 	}, nil

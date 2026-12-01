@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 )
 
@@ -270,7 +270,7 @@ func (d *Driver) PushToPR(ctx context.Context, req forgetypes.PushToPRRequest) (
 	if err != nil {
 		return nil, err
 	}
-	if info.State != faberv1alpha1.PullRequestStateOpen {
+	if info.State != faberv1beta1.PullRequestStateOpen {
 		return nil, fmt.Errorf("gitlab: push_to_pr denied: MR !%d is %s, not open", req.PRNumber, info.State)
 	}
 	if err := forgetypes.ValidatePushToPRAuthor(info.Author, req.AllowedAuthors); err != nil {

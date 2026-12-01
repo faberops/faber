@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 const maxDiscordContentRunes = 1950
@@ -15,7 +13,7 @@ const maxDiscordContentRunes = 1950
 // ChatConfig configures a Slack, Discord or Apprise compatible webhook sink.
 type ChatConfig struct {
 	Name        string
-	Type        faberv1alpha1.NotificationTargetType
+	Type        SinkType
 	URL         string
 	BearerToken string
 	HTTPClient  *http.Client
@@ -24,7 +22,7 @@ type ChatConfig struct {
 // ChatSink posts concise markdown messages tailored for Slack, Discord or Apprise webhooks.
 type ChatSink struct {
 	name        string
-	targetType  faberv1alpha1.NotificationTargetType
+	targetType  SinkType
 	url         string
 	bearerToken string
 	httpClient  *http.Client
@@ -33,9 +31,9 @@ type ChatSink struct {
 // NewChatSink constructs a ChatSink for slack, discord or apprise targets.
 func NewChatSink(cfg ChatConfig) (*ChatSink, error) {
 	switch cfg.Type {
-	case faberv1alpha1.NotificationTargetSlack,
-		faberv1alpha1.NotificationTargetDiscord,
-		faberv1alpha1.NotificationTargetApprise:
+	case SinkTypeSlack,
+		SinkTypeDiscord,
+		SinkTypeApprise:
 	default:
 		return nil, fmt.Errorf("notify: unsupported chat sink type %q", cfg.Type)
 	}
@@ -62,7 +60,7 @@ func (s *ChatSink) Name() string {
 }
 
 // Type returns the chat sink target type (slack, discord or apprise).
-func (s *ChatSink) Type() faberv1alpha1.NotificationTargetType {
+func (s *ChatSink) Type() SinkType {
 	return s.targetType
 }
 
@@ -70,15 +68,15 @@ func (s *ChatSink) Type() faberv1alpha1.NotificationTargetType {
 func (s *ChatSink) Send(ctx context.Context, msg Notification) error {
 	var payload any
 	switch s.targetType {
-	case faberv1alpha1.NotificationTargetSlack:
+	case SinkTypeSlack:
 		payload = map[string]string{
 			"text": formatSlackMarkdown(msg),
 		}
-	case faberv1alpha1.NotificationTargetDiscord:
+	case SinkTypeDiscord:
 		payload = map[string]string{
 			"content": truncateRunes(formatDiscordMarkdown(msg), maxDiscordContentRunes),
 		}
-	case faberv1alpha1.NotificationTargetApprise:
+	case SinkTypeApprise:
 		payload = map[string]string{
 			"title":  fmt.Sprintf("[faber] %s", notificationHeadline(msg)),
 			"body":   formatAppriseMarkdown(msg),

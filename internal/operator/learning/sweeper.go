@@ -11,7 +11,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -166,17 +166,17 @@ func (s *Sweeper) SweepOnce(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (s *Sweeper) listRepositories(ctx context.Context) ([]faberv1alpha1.GitOpsRepository, error) {
+func (s *Sweeper) listRepositories(ctx context.Context) ([]faberv1beta1.Repository, error) {
 	if len(s.watchNamespaces) == 0 {
-		var list faberv1alpha1.GitOpsRepositoryList
+		var list faberv1beta1.RepositoryList
 		if err := s.k8sReader.List(ctx, &list); err != nil {
 			return nil, err
 		}
 		return list.Items, nil
 	}
-	var all []faberv1alpha1.GitOpsRepository
+	var all []faberv1beta1.Repository
 	for _, ns := range s.watchNamespaces {
-		var list faberv1alpha1.GitOpsRepositoryList
+		var list faberv1beta1.RepositoryList
 		if err := s.k8sReader.List(ctx, &list, client.InNamespace(ns)); err != nil {
 			return nil, err
 		}

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 )
@@ -47,7 +47,7 @@ type Attribution struct {
 
 // PRInfo holds the current state, author and head/base metadata of a pull or merge request.
 type PRInfo struct {
-	State   faberv1alpha1.PullRequestState
+	State   faberv1beta1.PullRequestState
 	HeadSHA string
 	HeadRef string
 	BaseRef string
@@ -177,7 +177,7 @@ type SyncPRRequest struct {
 
 // SyncPRResult returns the updated PullRequestStatus and Prometheus action label.
 type SyncPRResult struct {
-	Status *faberv1alpha1.PullRequestStatus
+	Status *faberv1beta1.PullRequestStatus
 	Action observability.PRAction
 }
 

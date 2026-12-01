@@ -21,9 +21,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
-	"github.com/faberops/faber/internal/operator/presets"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -282,7 +281,7 @@ func validateHTTPURL(raw string, allowHTTP bool) (*url.URL, error) {
 	return parsed, nil
 }
 
-func resolveSecretValue(ctx context.Context, reader client.Reader, namespace string, ref *faberv1alpha1.SecretKeyRef) (string, error) {
+func resolveSecretValue(ctx context.Context, reader client.Reader, namespace string, ref *faberv1beta1.SecretKeyRef) (string, error) {
 	if ref == nil {
 		return "", nil
 	}
@@ -322,7 +321,7 @@ func truncateSample(s string, maxBytes int) string {
 }
 
 // triggerRunEmitter centralizes settleWindow coalescing, cooldown suppression,
-// PolicyQueueGate queue-cap enforcement and RemediationRun CR creation across
+// PolicyQueueGate queue-cap enforcement and AutomationRun CR creation across
 // polling trigger managers.
 type triggerRunEmitter struct {
 	k8sClient  client.Client
@@ -389,35 +388,17 @@ func (e *triggerRunEmitter) secretReader() client.Reader {
 	return e.k8sClient
 }
 
-func (e *triggerRunEmitter) resolvePolicy(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) (*faberv1alpha1.MaintenancePolicy, error) {
-	if policy == nil {
-		return nil, nil
-	}
-	if e.k8sClient != nil && policy.Spec.TemplateRef != nil {
-		expanded, _, err := presets.ResolvePolicy(ctx, e.k8sClient, policy)
-		if err != nil {
-			return nil, err
-		}
-		return expanded, nil
-	}
-	return presets.ExpandPolicy(policy)
-}
-
 func (e *triggerRunEmitter) emitRun(
 	ctx context.Context,
-	policyNamespace, policyName, triggerSource, triggerName, fallbackDedupeKey string,
+	namespace, automationName, triggerSource, triggerName, fallbackDedupeKey string,
 	inputMap map[string]any,
-) (*faberv1alpha1.RemediationRun, bool, error) {
-	var rawPolicy faberv1alpha1.MaintenancePolicy
-	if err := e.k8sClient.Get(ctx, types.NamespacedName{Namespace: policyNamespace, Name: policyName}, &rawPolicy); err != nil {
-		return nil, false, fmt.Errorf("trigger: load policy %s/%s: %w", policyNamespace, policyName, err)
-	}
-	expanded, tmpl, err := presets.ResolvePolicy(ctx, e.k8sClient, &rawPolicy)
+) (*faberv1beta1.AutomationRun, bool, error) {
+	resolved, err := ResolveAutomation(ctx, e.k8sClient, namespace, automationName)
 	if err != nil {
-		return nil, false, fmt.Errorf("trigger: resolve policy %s/%s: %w", policyNamespace, policyName, err)
+		return nil, false, err
 	}
-	policy := *expanded
-	if policy.Spec.Suspended {
+	auto := resolved.Automation
+	if auto.Spec.Suspended {
 		return nil, false, nil
 	}
 
@@ -425,7 +406,7 @@ func (e *triggerRunEmitter) emitRun(
 		inputMap = map[string]any{}
 	}
 
-	dedupeKey, err := e.cel.EvalDedupeKey(policy.Spec.Policy.DedupeKey, inputMap)
+	dedupeKey, err := e.cel.EvalDedupeKey(resolved.DedupeKey, inputMap)
 	if err != nil {
 		return nil, false, fmt.Errorf("trigger: eval dedupeKey cel: %w", err)
 	}
@@ -433,16 +414,13 @@ func (e *triggerRunEmitter) emitRun(
 		if trimmed := strings.TrimSpace(fallbackDedupeKey); trimmed != "" {
 			dedupeKey = trimmed
 		} else {
-			dedupeKey = DefaultDedupeKey(policy.Name, inputMap)
+			dedupeKey = DefaultDedupeKey(auto.Name, inputMap)
 		}
 	}
 
-	corrSpec, corrErr := resolveCorrelationSpec(tmpl, &rawPolicy)
-	if corrErr != nil {
-		return nil, false, fmt.Errorf("trigger: resolve correlation for %s/%s: %w", policyNamespace, policyName, corrErr)
-	}
+	corrSpec := resolveCorrelationSpec(resolved.Correlation)
 	if corrSpec.Enabled && e.correlator != nil {
-		ev := buildCorrelatedEvent(&policy, triggerSource, triggerName, dedupeKey, inputMap, nil, e.now())
+		ev := buildCorrelatedEvent(auto, triggerSource, triggerName, dedupeKey, inputMap, nil, e.now())
 		if submitErr := e.correlator.Submit(ctx, corrSpec, ev); submitErr != nil {
 			return nil, false, fmt.Errorf("trigger: submit correlated event: %w", submitErr)
 		}
@@ -458,7 +436,7 @@ func (e *triggerRunEmitter) emitRun(
 	defer e.queueGate.Unlock()
 
 	if dedupeKey != "" {
-		coalescedName, err := e.findSettlingRun(ctx, &policy, dedupeKey)
+		coalescedName, err := e.findSettlingRun(ctx, resolved, dedupeKey)
 		if err != nil {
 			return nil, false, fmt.Errorf("trigger: check settling runs: %w", err)
 		}
@@ -466,7 +444,7 @@ func (e *triggerRunEmitter) emitRun(
 			return nil, false, nil
 		}
 
-		cooledDown, err := e.isCooledDown(ctx, &policy, dedupeKey)
+		cooledDown, err := e.isCooledDown(ctx, resolved, dedupeKey)
 		if err != nil {
 			return nil, false, fmt.Errorf("trigger: check cooldown: %w", err)
 		}
@@ -475,14 +453,14 @@ func (e *triggerRunEmitter) emitRun(
 		}
 	}
 
-	maxQueued := effectiveMaxQueuedRuns(&policy)
-	queuedCount, err := e.queueGate.CountQueuedOrActive(ctx, e.k8sClient, policy.Namespace, policy.Name)
+	maxQueued := effectiveMaxQueuedRuns(&resolved.Limits)
+	queuedCount, err := e.queueGate.CountQueuedOrActive(ctx, e.k8sClient, auto.Namespace, auto.Name)
 	if err != nil {
 		return nil, false, fmt.Errorf("trigger: count queued runs: %w", err)
 	}
 	if queuedCount >= maxQueued {
-		e.logger.Warn("dropped trigger because policy queue is full",
-			slog.String("policy", policy.Name),
+		e.logger.Warn("dropped trigger because automation queue is full",
+			slog.String("automation", auto.Name),
 			slog.String("trigger", triggerName),
 			slog.String("trigger_source", triggerSource),
 			slog.String("dedupe_key", dedupeKey),
@@ -490,12 +468,12 @@ func (e *triggerRunEmitter) emitRun(
 			slog.Int("max_queued_runs", maxQueued),
 		)
 		if e.metrics != nil {
-			e.metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonQueueFull)
+			e.metrics.IncTriggerDropped(auto.Name, observability.TriggerDropReasonQueueFull)
 		}
 		e.audit.Record(observability.AuditEvent{
 			EventType: observability.AuditEventTriggerDropped,
-			Namespace: policy.Namespace,
-			Policy:    policy.Name,
+			Namespace: auto.Namespace,
+			Policy:    auto.Name,
 			Actor:     triggerSource,
 			Outcome:   "dropped",
 			Reason:    observability.TriggerDropReasonQueueFull,
@@ -510,32 +488,32 @@ func (e *triggerRunEmitter) emitRun(
 		return nil, false, nil
 	}
 
-	run := &faberv1alpha1.RemediationRun{
+	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      generateRunName(policy.Name),
-			Namespace: policy.Namespace,
+			Name:      generateRunName(auto.Name),
+			Namespace: auto.Namespace,
 			Labels: map[string]string{
-				LabelPolicy:        policy.Name,
+				LabelAutomation:    auto.Name,
 				LabelTriggerSource: triggerSource,
 			},
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
 			TriggerSource: triggerSource,
-			TriggerOrigin: faberv1alpha1.TriggerOriginTrigger,
+			TriggerOrigin: faberv1beta1.TriggerOriginTrigger,
 			DedupeKey:     dedupeKey,
 			Input:         &apiextensionsv1.JSON{Raw: rawInput},
 		},
 	}
 	if err := e.k8sClient.Create(ctx, run); err != nil {
-		return nil, false, fmt.Errorf("trigger: create remediation run: %w", err)
+		return nil, false, fmt.Errorf("trigger: create automation run: %w", err)
 	}
-	e.queueGate.RecordCreated(run.Namespace, policy.Name, run.Name)
+	e.queueGate.RecordCreated(run.Namespace, auto.Name, run.Name)
 
 	e.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventTriggerAccepted,
 		Namespace: run.Namespace,
-		Policy:    policy.Name,
+		Policy:    auto.Name,
 		Actor:     triggerSource,
 		Outcome:   "accepted",
 		Details: map[string]any{
@@ -548,44 +526,41 @@ func (e *triggerRunEmitter) emitRun(
 	return run, true, nil
 }
 
-func (e *triggerRunEmitter) findSettlingRun(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, dedupeKey string) (string, error) {
-	if policy.Spec.Policy.SettleWindow == nil || policy.Spec.Policy.SettleWindow.Duration <= 0 {
+func (e *triggerRunEmitter) findSettlingRun(ctx context.Context, resolved *ResolvedAutomation, dedupeKey string) (string, error) {
+	if resolved.Limits.SettleWindow == nil || resolved.Limits.SettleWindow.Duration <= 0 {
 		return "", nil
 	}
-	var list faberv1alpha1.RemediationRunList
-	if err := e.k8sClient.List(ctx, &list, client.InNamespace(policy.Namespace)); err != nil {
+	var list faberv1beta1.AutomationRunList
+	if err := e.k8sClient.List(ctx, &list, client.InNamespace(resolved.Automation.Namespace)); err != nil {
 		return "", err
 	}
 	for i := range list.Items {
 		r := &list.Items[i]
-		if r.Spec.PolicyRef.Name != policy.Name || r.Spec.DedupeKey != dedupeKey {
+		if r.Spec.AutomationRef.Name != resolved.Automation.Name || r.Spec.DedupeKey != dedupeKey {
 			continue
 		}
-		if r.Status.Phase == "" || r.Status.Phase == faberv1alpha1.RunPhasePending || r.Status.Phase == faberv1alpha1.RunPhaseSettling {
+		if r.Status.Phase == "" || r.Status.Phase == faberv1beta1.RunPhasePending || r.Status.Phase == faberv1beta1.RunPhaseSettling {
 			return r.Name, nil
 		}
 	}
 	return "", nil
 }
 
-func (e *triggerRunEmitter) isCooledDown(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, dedupeKey string) (bool, error) {
-	if policy.Spec.Policy.Cooldown == nil || policy.Spec.Policy.Cooldown.Duration <= 0 {
+func (e *triggerRunEmitter) isCooledDown(ctx context.Context, resolved *ResolvedAutomation, dedupeKey string) (bool, error) {
+	if resolved.Limits.Cooldown == nil || resolved.Limits.Cooldown.Duration <= 0 {
 		return false, nil
 	}
-	cutoff := e.now().UTC().Add(-policy.Spec.Policy.Cooldown.Duration)
-	maxPerKey := int(policy.Spec.Policy.MaxRunsPerKey)
-	if maxPerKey <= 0 {
-		maxPerKey = 1
-	}
+	cutoff := e.now().UTC().Add(-resolved.Limits.Cooldown.Duration)
+	maxPerKey := 1
 
 	recentCount := 0
 	if e.store != nil {
-		records, err := e.store.ListRecentByDedupeKey(ctx, policy.Name, dedupeKey, maxPerKey+5)
+		records, err := e.store.ListRecentByDedupeKey(ctx, resolved.Automation.Name, dedupeKey, maxPerKey+5)
 		if err != nil {
 			return false, err
 		}
 		for _, rec := range records {
-			if rec.Phase == string(faberv1alpha1.RunPhaseSkipped) || rec.Phase == string(faberv1alpha1.RunPhaseCancelled) {
+			if rec.Phase == string(faberv1beta1.RunPhaseSkipped) || rec.Phase == string(faberv1beta1.RunPhaseCancelled) {
 				continue
 			}
 			if !rec.FinishedAt.Before(cutoff) {
@@ -597,19 +572,19 @@ func (e *triggerRunEmitter) isCooledDown(ctx context.Context, policy *faberv1alp
 		}
 	}
 
-	var list faberv1alpha1.RemediationRunList
-	if err := e.k8sClient.List(ctx, &list, client.InNamespace(policy.Namespace)); err != nil {
+	var list faberv1beta1.AutomationRunList
+	if err := e.k8sClient.List(ctx, &list, client.InNamespace(resolved.Automation.Namespace)); err != nil {
 		return false, err
 	}
 	k8sCount := 0
 	for i := range list.Items {
 		r := &list.Items[i]
-		if r.Spec.PolicyRef.Name != policy.Name || r.Spec.DedupeKey != dedupeKey {
+		if r.Spec.AutomationRef.Name != resolved.Automation.Name || r.Spec.DedupeKey != dedupeKey {
 			continue
 		}
 		if r.Status.FinishedAt != nil && !r.Status.FinishedAt.Time.Before(cutoff) &&
-			r.Status.Phase != faberv1alpha1.RunPhaseSkipped &&
-			r.Status.Phase != faberv1alpha1.RunPhaseCancelled {
+			r.Status.Phase != faberv1beta1.RunPhaseSkipped &&
+			r.Status.Phase != faberv1beta1.RunPhaseCancelled {
 			k8sCount++
 		}
 	}
@@ -730,7 +705,6 @@ func ParsePrometheusQueryResponse(body []byte) (PrometheusQueryResult, error) {
 			}
 		}
 	default:
-		// Empty or string result yields count 0.
 	}
 
 	return out, nil

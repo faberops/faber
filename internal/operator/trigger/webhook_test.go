@@ -22,7 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -33,10 +33,28 @@ func newTriggerTestScheme(t *testing.T) *runtime.Scheme {
 	if err := corev1.AddToScheme(s); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(s); err != nil {
-		t.Fatalf("add faber v1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(s); err != nil {
+		t.Fatalf("add faber v1beta1: %v", err)
 	}
 	return s
+}
+
+func makeAutoAndPlaybook(ns, name string, triggers []faberv1beta1.PlaybookTrigger, ov *faberv1beta1.AutomationOverrides) (*faberv1beta1.Playbook, *faberv1beta1.Automation) {
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: name + "-pb", Namespace: ns},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt:   "audit",
+			Triggers: triggers,
+		},
+	}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: pb.Name},
+			Overrides:   ov,
+		},
+	}
+	return pb, auto
 }
 
 func TestCELEvaluatorAllModes(t *testing.T) {
@@ -98,27 +116,21 @@ func TestCronSchedulerTimeZoneAndConcurrency(t *testing.T) {
 	}
 
 	scheme := newTriggerTestScheme(t)
-	policy := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			SystemPrompt: "audit",
-			Triggers: []faberv1alpha1.TriggerSpec{
-				{
-					Name: "weekly",
-					Cron: &faberv1alpha1.CronTrigger{
-						Schedule:          "0 6 * * 1",
-						TimeZone:          "Europe/Warsaw",
-						ConcurrencyPolicy: faberv1alpha1.CronConcurrencyForbid,
-					},
-				},
+	pb, auto := makeAutoAndPlaybook("faber", "ops-hygiene", []faberv1beta1.PlaybookTrigger{
+		{
+			Name: "weekly",
+			Cron: &faberv1beta1.CronTrigger{
+				Schedule:          "0 6 * * 1",
+				TimeZone:          "Europe/Warsaw",
+				ConcurrencyPolicy: faberv1beta1.CronConcurrencyForbid,
 			},
 		},
-	}
+	}, nil)
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(policy).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pb, auto).
 		Build()
 
 	sched, err := NewCronScheduler(CronSchedulerConfig{K8sClient: k8sClient})
@@ -126,44 +138,40 @@ func TestCronSchedulerTimeZoneAndConcurrency(t *testing.T) {
 		t.Fatalf("NewCronScheduler: %v", err)
 	}
 
-	if err := sched.SyncPolicy(policy); err != nil {
-		t.Fatalf("SyncPolicy: %v", err)
+	if err := sched.SyncAutomation(context.Background(), auto, pb); err != nil {
+		t.Fatalf("SyncAutomation: %v", err)
 	}
 	if sched.EntryCount("faber", "ops-hygiene") != 1 {
 		t.Fatalf("expected 1 cron entry, got %d", sched.EntryCount("faber", "ops-hygiene"))
 	}
 
-	// First fire creates a run.
-	run1, created, err := sched.Fire(context.Background(), "faber", "ops-hygiene", "weekly", *policy.Spec.Triggers[0].Cron)
+	run1, created, err := sched.Fire(context.Background(), "faber", "ops-hygiene", "weekly", *pb.Spec.Triggers[0].Cron)
 	if err != nil || !created || run1 == nil {
 		t.Fatalf("first Fire failed: created=%v err=%v", created, err)
 	}
 
-	// Second fire with Forbid skips because run1 is still non-terminal.
-	_, created, err = sched.Fire(context.Background(), "faber", "ops-hygiene", "weekly", *policy.Spec.Triggers[0].Cron)
+	_, created, err = sched.Fire(context.Background(), "faber", "ops-hygiene", "weekly", *pb.Spec.Triggers[0].Cron)
 	if err != nil || created {
 		t.Fatalf("Forbid should skip while active run exists: created=%v err=%v", created, err)
 	}
 
-	// Replace cancels run1 and creates run2.
-	replaceTrig := *policy.Spec.Triggers[0].Cron
-	replaceTrig.ConcurrencyPolicy = faberv1alpha1.CronConcurrencyReplace
+	replaceTrig := *pb.Spec.Triggers[0].Cron
+	replaceTrig.ConcurrencyPolicy = faberv1beta1.CronConcurrencyReplace
 	run2, created, err := sched.Fire(context.Background(), "faber", "ops-hygiene", "weekly", replaceTrig)
 	if err != nil || !created || run2 == nil {
 		t.Fatalf("Replace fire failed: created=%v err=%v", created, err)
 	}
 
-	var refreshed faberv1alpha1.RemediationRun
+	var refreshed faberv1beta1.AutomationRun
 	if err := k8sClient.Get(context.Background(), clientKey("faber", run1.Name), &refreshed); err != nil {
 		t.Fatalf("get run1: %v", err)
 	}
-	if refreshed.Status.Phase != faberv1alpha1.RunPhaseCancelled {
+	if refreshed.Status.Phase != faberv1beta1.RunPhaseCancelled {
 		t.Errorf("run1 phase = %q, want Cancelled", refreshed.Status.Phase)
 	}
 
-	// Allow always creates even when run2 is active.
-	allowTrig := *policy.Spec.Triggers[0].Cron
-	allowTrig.ConcurrencyPolicy = faberv1alpha1.CronConcurrencyAllow
+	allowTrig := *pb.Spec.Triggers[0].Cron
+	allowTrig.ConcurrencyPolicy = faberv1beta1.CronConcurrencyAllow
 	run3, created, err := sched.Fire(context.Background(), "faber", "ops-hygiene", "weekly", allowTrig)
 	if err != nil || !created || run3 == nil {
 		t.Fatalf("Allow fire failed: created=%v err=%v", created, err)
@@ -188,34 +196,37 @@ func TestWebhookCloudEventsAuthCoalesceAndCooldown(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "wh-auth", Namespace: "faber"},
 		Data:       map[string][]byte{"token": []byte("super-secret")},
 	}
-	policy := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "alert-triage", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			SystemPrompt: "triage",
-			Policy: faberv1alpha1.ExecutionPolicy{
-				DedupeKey:    `input.alert`,
-				SettleWindow: &metav1.Duration{Duration: 30 * time.Second},
-				Cooldown:     &metav1.Duration{Duration: 10 * time.Minute},
-			},
-			Triggers: []faberv1alpha1.TriggerSpec{
-				{
-					Name: "ce",
-					Webhook: &faberv1alpha1.WebhookTrigger{
-						Path:          "/alert-triage",
-						CloudEvent:    true,
-						AuthSecretRef: &faberv1alpha1.SecretKeyRef{Name: "wh-auth", Key: "token"},
-						Match:         `event.type == "alert.firing"`,
-						Input:         `{"alert": event.data.name, "ns": event.data.ns}`,
-					},
-				},
-			},
+	whConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "wh-auth-conn", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:      faberv1beta1.ConnectorTypeWebhook,
+			URL:       "https://webhook.local/alert-triage",
+			SecretRef: &faberv1beta1.SecretKeyRef{Name: "wh-auth", Key: "token"},
 		},
 	}
+	pb, auto := makeAutoAndPlaybook("faber", "alert-triage", []faberv1beta1.PlaybookTrigger{
+		{
+			Name: "ce",
+			Webhook: &faberv1beta1.WebhookTrigger{
+				Path:         "/alert-triage",
+				CloudEvent:   true,
+				ConnectorRef: &faberv1beta1.LocalObjectRef{Name: "wh-auth-conn"},
+				Match:        `event.type == "alert.firing"`,
+				Input:        `{"alert": event.data.name, "ns": event.data.ns}`,
+			},
+		},
+	}, &faberv1beta1.AutomationOverrides{
+		DedupeKey: `input.alert`,
+		Limits: &faberv1beta1.RunLimits{
+			SettleWindow: &metav1.Duration{Duration: 30 * time.Second},
+			Cooldown:     &metav1.Duration{Duration: 10 * time.Minute},
+		},
+	})
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(secret, policy).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(secret, whConn, pb, auto).
 		Build()
 
 	wh, err := NewWebhookHandler(WebhookHandlerConfig{
@@ -226,7 +237,7 @@ func TestWebhookCloudEventsAuthCoalesceAndCooldown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWebhookHandler: %v", err)
 	}
-	wh.SyncPolicy(policy)
+	wh.SyncAutomation(ctx, auto, pb)
 
 	// 1. Missing auth returns 401.
 	structuredBody := []byte(`{"specversion":"1.0","id":"ev-1","source":"alertmanager","type":"alert.firing","data":{"name":"HighMem","ns":"observability"}}`)
@@ -238,7 +249,7 @@ func TestWebhookCloudEventsAuthCoalesceAndCooldown(t *testing.T) {
 		t.Fatalf("missing auth status = %d, want 401", rec.Code)
 	}
 
-	// 2. Valid HMAC-SHA256 structured CloudEvent creates RemediationRun (201).
+	// 2. Valid HMAC-SHA256 structured CloudEvent creates AutomationRun (201).
 	mac := hmac.New(sha256.New, []byte("super-secret"))
 	mac.Write(structuredBody)
 	sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
@@ -262,8 +273,7 @@ func TestWebhookCloudEventsAuthCoalesceAndCooldown(t *testing.T) {
 		t.Fatalf("expected coalesced 202, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 4. Binary CloudEvent (ce-* headers) for a different alert passes with Bearer auth,
-	//    and a previously finished run within cooldown suppresses it.
+	// 4. Binary CloudEvent suppressed by cooldown.
 	finishedAt := now.Add(-2 * time.Minute)
 	if err := st.CreateRun(ctx, &store.Run{
 		ID:         "cooled-run",
@@ -312,31 +322,24 @@ func TestWebhookHandlerMaxQueuedRunsBurst(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
 
-	policy := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "alert-triage", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			SystemPrompt: "triage",
-			Policy: faberv1alpha1.ExecutionPolicy{
-				DedupeKey:     `input.alert`,
-				MaxQueuedRuns: 5,
-			},
-			Triggers: []faberv1alpha1.TriggerSpec{
-				{
-					Name: "alert-webhook",
-					Webhook: &faberv1alpha1.WebhookTrigger{
-						Path:  "/alert-burst",
-						Match: `event.status == "firing"`,
-						Input: `{"alert": event.name}`,
-					},
-				},
+	pb, auto := makeAutoAndPlaybook("faber", "alert-triage", []faberv1beta1.PlaybookTrigger{
+		{
+			Name: "alert-webhook",
+			Webhook: &faberv1beta1.WebhookTrigger{
+				Path:  "/alert-burst",
+				Match: `event.status == "firing"`,
+				Input: `{"alert": event.name}`,
 			},
 		},
-	}
+	}, &faberv1beta1.AutomationOverrides{
+		DedupeKey: `input.alert`,
+		Limits:    &faberv1beta1.RunLimits{MaxQueuedRuns: 5},
+	})
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(policy).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pb, auto).
 		Build()
 
 	metrics := observability.NewMetrics()
@@ -347,7 +350,7 @@ func TestWebhookHandlerMaxQueuedRunsBurst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWebhookHandler: %v", err)
 	}
-	wh.SyncPolicy(policy)
+	wh.SyncAutomation(ctx, auto, pb)
 
 	created := 0
 	droppedHTTP := 0
@@ -373,12 +376,12 @@ func TestWebhookHandlerMaxQueuedRunsBurst(t *testing.T) {
 		t.Fatalf("webhook burst created=%d dropped=%d, want 5 and 15", created, droppedHTTP)
 	}
 
-	var list faberv1alpha1.RemediationRunList
+	var list faberv1beta1.AutomationRunList
 	if err := k8sClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
 		t.Fatalf("list runs: %v", err)
 	}
 	if len(list.Items) != 5 {
-		t.Fatalf("expected 5 RemediationRuns in cluster, got %d", len(list.Items))
+		t.Fatalf("expected 5 AutomationRuns in cluster, got %d", len(list.Items))
 	}
 
 	droppedMetric := testutil.ToFloat64(metrics.TriggersDroppedTotal.WithLabelValues(
@@ -405,42 +408,32 @@ func TestWebhookCooldownIgnoresSkippedAndCancelledRuns(t *testing.T) {
 		}
 	})
 
-	policy := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "alert-triage",
-			Namespace: "faber",
-		},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Policy: faberv1alpha1.ExecutionPolicy{
-				DedupeKey:     "input.name",
-				Cooldown:      &metav1.Duration{Duration: 30 * time.Minute},
-				MaxRunsPerKey: 1,
-			},
-			Triggers: []faberv1alpha1.TriggerSpec{
-				{
-					Name: "alert-hook",
-					Webhook: &faberv1alpha1.WebhookTrigger{
-						Path:  "/webhooks/cooldown-test",
-						Input: `{"name": event.name}`,
-					},
-				},
+	pb, auto := makeAutoAndPlaybook("faber", "alert-triage", []faberv1beta1.PlaybookTrigger{
+		{
+			Name: "alert-hook",
+			Webhook: &faberv1beta1.WebhookTrigger{
+				Path:  "/webhooks/cooldown-test",
+				Input: `{"name": event.name}`,
 			},
 		},
-	}
+	}, &faberv1beta1.AutomationOverrides{
+		DedupeKey: "input.name",
+		Limits:    &faberv1beta1.RunLimits{Cooldown: &metav1.Duration{Duration: 30 * time.Minute}},
+	})
 
 	finishedAt := now.Add(-2 * time.Minute)
 	for _, tc := range []struct {
 		id    string
 		phase string
 	}{
-		{id: "wh-skipped-store", phase: string(faberv1alpha1.RunPhaseSkipped)},
-		{id: "wh-cancelled-store", phase: string(faberv1alpha1.RunPhaseCancelled)},
+		{id: "wh-skipped-store", phase: string(faberv1beta1.RunPhaseSkipped)},
+		{id: "wh-cancelled-store", phase: string(faberv1beta1.RunPhaseCancelled)},
 	} {
 		if err := st.CreateRun(ctx, &store.Run{
 			ID:         tc.id,
 			Name:       tc.id,
-			PolicyName: policy.Name,
-			Namespace:  policy.Namespace,
+			PolicyName: auto.Name,
+			Namespace:  auto.Namespace,
 			DedupeKey:  "alert-db-high",
 			Phase:      tc.phase,
 			FinishedAt: &finishedAt,
@@ -450,33 +443,33 @@ func TestWebhookCooldownIgnoresSkippedAndCancelledRuns(t *testing.T) {
 	}
 
 	finishedMeta := metav1.NewTime(finishedAt)
-	skippedCR := &faberv1alpha1.RemediationRun{
+	skippedCR := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "wh-cr-skipped", Namespace: "faber"},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef: faberv1alpha1.LocalObjectRef{Name: policy.Name},
-			DedupeKey: "alert-db-high",
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
+			DedupeKey:     "alert-db-high",
 		},
-		Status: faberv1alpha1.RemediationRunStatus{
-			Phase:      faberv1alpha1.RunPhaseSkipped,
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase:      faberv1beta1.RunPhaseSkipped,
 			FinishedAt: &finishedMeta,
 		},
 	}
-	cancelledCR := &faberv1alpha1.RemediationRun{
+	cancelledCR := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "wh-cr-cancelled", Namespace: "faber"},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef: faberv1alpha1.LocalObjectRef{Name: policy.Name},
-			DedupeKey: "alert-db-high",
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
+			DedupeKey:     "alert-db-high",
 		},
-		Status: faberv1alpha1.RemediationRunStatus{
-			Phase:      faberv1alpha1.RunPhaseCancelled,
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase:      faberv1beta1.RunPhaseCancelled,
 			FinishedAt: &finishedMeta,
 		},
 	}
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(policy, skippedCR, cancelledCR).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pb, auto, skippedCR, cancelledCR).
 		Build()
 
 	wh, err := NewWebhookHandler(WebhookHandlerConfig{
@@ -487,7 +480,7 @@ func TestWebhookCooldownIgnoresSkippedAndCancelledRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWebhookHandler: %v", err)
 	}
-	wh.SyncPolicy(policy)
+	wh.SyncAutomation(ctx, auto, pb)
 
 	req := httptest.NewRequest(http.MethodPost, "/webhooks/cooldown-test", bytes.NewReader([]byte(`{"name":"alert-db-high"}`)))
 	rec := httptest.NewRecorder()
@@ -497,14 +490,12 @@ func TestWebhookCooldownIgnoresSkippedAndCancelledRuns(t *testing.T) {
 	}
 }
 
-// laggingListClient wraps a controller-runtime client so List returns a stale
-// empty RemediationRunList (simulating informer cache lag behind Create).
 type laggingListClient struct {
 	client.Client
 }
 
 func (c *laggingListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	if rrList, ok := list.(*faberv1alpha1.RemediationRunList); ok {
+	if rrList, ok := list.(*faberv1beta1.AutomationRunList); ok {
 		rrList.Items = nil
 		return nil
 	}
@@ -515,27 +506,19 @@ func TestPolicyQueueGatePreventsOvershootUnderInformerLag(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
 
-	policy := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "burst-policy", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Policy: faberv1alpha1.ExecutionPolicy{
-				MaxQueuedRuns: 3,
-			},
-			Triggers: []faberv1alpha1.TriggerSpec{
-				{
-					Name: "hook",
-					Webhook: &faberv1alpha1.WebhookTrigger{
-						Path: "/webhooks/lag-burst",
-					},
-				},
-			},
+	pb, auto := makeAutoAndPlaybook("faber", "burst-auto", []faberv1beta1.PlaybookTrigger{
+		{
+			Name:    "hook",
+			Webhook: &faberv1beta1.WebhookTrigger{Path: "/webhooks/lag-burst"},
 		},
-	}
+	}, &faberv1beta1.AutomationOverrides{
+		Limits: &faberv1beta1.RunLimits{MaxQueuedRuns: 3},
+	})
 
 	baseClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(policy).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pb, auto).
 		Build()
 	staleClient := &laggingListClient{Client: baseClient}
 
@@ -547,7 +530,7 @@ func TestPolicyQueueGatePreventsOvershootUnderInformerLag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWebhookHandler: %v", err)
 	}
-	wh.SyncPolicy(policy)
+	wh.SyncAutomation(ctx, auto, pb)
 
 	created := 0
 	dropped := 0
@@ -569,97 +552,82 @@ func TestPolicyQueueGatePreventsOvershootUnderInformerLag(t *testing.T) {
 		t.Fatalf("lagging burst created=%d dropped=%d, want 3 and 5", created, dropped)
 	}
 
-	var list faberv1alpha1.RemediationRunList
+	var list faberv1beta1.AutomationRunList
 	if err := baseClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
 		t.Fatalf("list runs on base client: %v", err)
 	}
 	if len(list.Items) != 3 {
-		t.Fatalf("expected exactly 3 RemediationRuns created despite stale List, got %d", len(list.Items))
+		t.Fatalf("expected exactly 3 AutomationRuns created despite stale List, got %d", len(list.Items))
 	}
 }
 
-func TestWebhookRouteOwnershipIsolatesCollidingPolicies(t *testing.T) {
+func TestWebhookRouteOwnershipIsolatesCollidingAutomations(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
 
-	polA := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "policy-a", Namespace: "team-a"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Triggers: []faberv1alpha1.TriggerSpec{
-				{Name: "hook-a", Webhook: &faberv1alpha1.WebhookTrigger{Path: "/webhooks/shared-deploy"}},
-			},
-		},
-	}
-	polB := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "policy-b", Namespace: "team-b"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Triggers: []faberv1alpha1.TriggerSpec{
-				{Name: "hook-b", Webhook: &faberv1alpha1.WebhookTrigger{Path: "/webhooks/shared-deploy"}},
-			},
-		},
-	}
+	pbA, autoA := makeAutoAndPlaybook("team-a", "auto-a", []faberv1beta1.PlaybookTrigger{
+		{Name: "hook-a", Webhook: &faberv1beta1.WebhookTrigger{Path: "/webhooks/shared-deploy"}},
+	}, nil)
+	pbB, autoB := makeAutoAndPlaybook("team-b", "auto-b", []faberv1beta1.PlaybookTrigger{
+		{Name: "hook-b", Webhook: &faberv1beta1.WebhookTrigger{Path: "/webhooks/shared-deploy"}},
+	}, nil)
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(polA, polB).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pbA, autoA, pbB, autoB).
 		Build()
 
 	wh, err := NewWebhookHandler(WebhookHandlerConfig{K8sClient: k8sClient})
 	if err != nil {
 		t.Fatalf("NewWebhookHandler: %v", err)
 	}
-	wh.SyncPolicy(polA)
-	wh.SyncPolicy(polB) // Must not hijack polA's path.
+	wh.SyncAutomation(ctx, autoA, pbA)
+	wh.SyncAutomation(ctx, autoB, pbB)
 
 	req1 := httptest.NewRequest(http.MethodPost, "/webhooks/shared-deploy", bytes.NewReader([]byte(`{"seq":1}`)))
 	rec1 := httptest.NewRecorder()
 	wh.ServeHTTP(rec1, req1)
 	if rec1.Code != http.StatusCreated {
-		t.Fatalf("expected 201 for polA route, got %d: %s", rec1.Code, rec1.Body.String())
+		t.Fatalf("expected 201 for autoA route, got %d: %s", rec1.Code, rec1.Body.String())
 	}
 
-	var listA faberv1alpha1.RemediationRunList
+	var listA faberv1beta1.AutomationRunList
 	if err := k8sClient.List(ctx, &listA, client.InNamespace("team-a")); err != nil {
 		t.Fatalf("list team-a: %v", err)
 	}
-	if len(listA.Items) != 1 || listA.Items[0].Spec.PolicyRef.Name != "policy-a" {
-		t.Fatalf("expected run in team-a/policy-a, got %+v", listA.Items)
+	if len(listA.Items) != 1 || listA.Items[0].Spec.AutomationRef.Name != "auto-a" {
+		t.Fatalf("expected run in team-a/auto-a, got %+v", listA.Items)
 	}
 
-	// Deleting polB must NOT tear down polA's route.
-	wh.RemovePolicy(polB.Namespace, polB.Name)
+	wh.RemoveAutomation(autoB.Namespace, autoB.Name)
 
 	req2 := httptest.NewRequest(http.MethodPost, "/webhooks/shared-deploy", bytes.NewReader([]byte(`{"seq":2}`)))
 	rec2 := httptest.NewRecorder()
 	wh.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusCreated {
-		t.Fatalf("expected polA route to remain active after removing polB, got %d: %s", rec2.Code, rec2.Body.String())
+		t.Fatalf("expected autoA route to remain active after removing autoB, got %d: %s", rec2.Code, rec2.Body.String())
 	}
 }
 
 func TestWebhookDropsIndirectLoopDepthHeader(t *testing.T) {
+	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "loop-target", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Triggers: []faberv1alpha1.TriggerSpec{
-				{Name: "hook", Webhook: &faberv1alpha1.WebhookTrigger{Path: "/webhooks/loop-check"}},
-			},
-		},
-	}
+	pb, auto := makeAutoAndPlaybook("faber", "loop-target", []faberv1beta1.PlaybookTrigger{
+		{Name: "hook", Webhook: &faberv1beta1.WebhookTrigger{Path: "/webhooks/loop-check"}},
+	}, nil)
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(pol).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pb, auto).
 		Build()
 
 	wh, err := NewWebhookHandler(WebhookHandlerConfig{K8sClient: k8sClient})
 	if err != nil {
 		t.Fatalf("NewWebhookHandler: %v", err)
 	}
-	wh.SyncPolicy(pol)
+	wh.SyncAutomation(ctx, auto, pb)
 
 	req := httptest.NewRequest(http.MethodPost, "/webhooks/loop-check", bytes.NewReader([]byte(`{"msg":"loop"}`)))
 	req.Header.Set(HeaderTriggerDepth, "1")

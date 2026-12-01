@@ -2,7 +2,10 @@ package action
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,7 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 func allowAllSSAR(t *testing.T, cs *fake.Clientset) {
@@ -51,6 +54,55 @@ func denyAllSSAR(t *testing.T, cs *fake.Clientset) {
 	})
 }
 
+// supportServerSideDryRun emulates kube-apiserver server-side dryRun=All behavior
+// on client-go's fake Clientset (whose default ObjectTracker ignores DryRun options).
+func supportServerSideDryRun(t *testing.T, cs *fake.Clientset, dryRunErr error) *[]string {
+	t.Helper()
+	var (
+		mu     sync.Mutex
+		events []string
+	)
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+
+	cs.PrependReactor("patch", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		pa, ok := a.(k8stesting.PatchActionImpl)
+		if !ok {
+			return false, nil, nil
+		}
+		if slices.Contains(pa.PatchOptions.DryRun, metav1.DryRunAll) {
+			record("dryrun:patch:" + pa.GetResource().Resource)
+			if dryRunErr != nil {
+				return true, nil, dryRunErr
+			}
+			return true, nil, nil
+		}
+		record("write:patch:" + pa.GetResource().Resource)
+		return false, nil, nil
+	})
+
+	cs.PrependReactor("delete", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		da, ok := a.(k8stesting.DeleteActionImpl)
+		if !ok {
+			return false, nil, nil
+		}
+		if slices.Contains(da.DeleteOptions.DryRun, metav1.DryRunAll) {
+			record("dryrun:delete:" + da.GetResource().Resource)
+			if dryRunErr != nil {
+				return true, nil, dryRunErr
+			}
+			return true, nil, nil
+		}
+		record("write:delete:" + da.GetResource().Resource)
+		return false, nil, nil
+	})
+
+	return &events
+}
+
 func int32Ptr(v int32) *int32 { return &v }
 
 func TestK8sActionOperationsAndRollback(t *testing.T) {
@@ -84,6 +136,7 @@ func TestK8sActionOperationsAndRollback(t *testing.T) {
 
 	cs := fake.NewClientset(dep, pod, node)
 	allowAllSSAR(t, cs)
+	supportServerSideDryRun(t, cs, nil)
 
 	exec, err := NewK8sActionExecutor(K8sActionExecutorConfig{
 		Clientset: cs,
@@ -93,14 +146,14 @@ func TestK8sActionOperationsAndRollback(t *testing.T) {
 		t.Fatalf("NewK8sActionExecutor: %v", err)
 	}
 
-	cfg := &faberv1alpha1.K8sActionConfig{
+	cfg := &K8sActionPolicy{
 		Enabled: true,
-		AllowedOperations: []faberv1alpha1.K8sActionOperation{
-			faberv1alpha1.K8sActionOperationRolloutRestart,
-			faberv1alpha1.K8sActionOperationScale,
-			faberv1alpha1.K8sActionOperationDeletePod,
-			faberv1alpha1.K8sActionOperationCordon,
-			faberv1alpha1.K8sActionOperationAnnotate,
+		AllowedOperations: []faberv1beta1.K8sActionOperation{
+			faberv1beta1.K8sActionOperationRolloutRestart,
+			faberv1beta1.K8sActionOperationScale,
+			faberv1beta1.K8sActionOperationDeletePod,
+			faberv1beta1.K8sActionOperationCordon,
+			faberv1beta1.K8sActionOperationAnnotate,
 		},
 		AllowedNamespaces: []string{"apps"},
 		AllowedKinds:      []string{"Deployment", "Pod", "Node"},
@@ -111,11 +164,14 @@ func TestK8sActionOperationsAndRollback(t *testing.T) {
 
 	// 1. rollout-restart + rollback.
 	rrRes, err := exec.Execute(ctx, cfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationRolloutRestart,
+		Operation: faberv1beta1.K8sActionOperationRolloutRestart,
 		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
 	})
 	if err != nil {
 		t.Fatalf("rollout-restart: %v", err)
+	}
+	if !rrRes.DryRunPassed {
+		t.Fatalf("expected DryRunPassed=true")
 	}
 	gotDep, err := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
 	if err != nil {
@@ -137,14 +193,14 @@ func TestK8sActionOperationsAndRollback(t *testing.T) {
 
 	// 2. scale bounds rejection & success + rollback.
 	if _, err := exec.Execute(ctx, cfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationScale,
+		Operation: faberv1beta1.K8sActionOperationScale,
 		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
 		Replicas:  int32Ptr(10),
 	}); err == nil || !strings.Contains(err.Error(), "maxReplicas") {
 		t.Fatalf("expected maxReplicas error, got %v", err)
 	}
 	if _, err := exec.Execute(ctx, cfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationScale,
+		Operation: faberv1beta1.K8sActionOperationScale,
 		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
 		Replicas:  int32Ptr(0),
 	}); err == nil || !strings.Contains(err.Error(), "minReplicas") {
@@ -152,7 +208,7 @@ func TestK8sActionOperationsAndRollback(t *testing.T) {
 	}
 
 	scaleRes, err := exec.Execute(ctx, cfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationScale,
+		Operation: faberv1beta1.K8sActionOperationScale,
 		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
 		Replicas:  int32Ptr(4),
 	})
@@ -179,7 +235,7 @@ func TestK8sActionOperationsAndRollback(t *testing.T) {
 
 	// 3. cordon + rollback.
 	cordonRes, err := exec.Execute(ctx, cfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationCordon,
+		Operation: faberv1beta1.K8sActionOperationCordon,
 		Targets:   []K8sActionTarget{{Kind: "Node", Name: "k8s-2"}},
 	})
 	if err != nil {
@@ -203,9 +259,9 @@ func TestK8sActionOperationsAndRollback(t *testing.T) {
 		t.Fatalf("expected rollback to set node unschedulable=false")
 	}
 
-	// 4. annotate + rollback (restores modified key and removes newly added key).
+	// 4. annotate + rollback.
 	annRes, err := exec.Execute(ctx, cfg, K8sActionRequest{
-		Operation:   faberv1alpha1.K8sActionOperationAnnotate,
+		Operation:   faberv1beta1.K8sActionOperationAnnotate,
 		Targets:     []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
 		Annotations: map[string]string{"owner": "team-b", "faberops.dev/incident": "inc-1"},
 	})
@@ -235,17 +291,92 @@ func TestK8sActionOperationsAndRollback(t *testing.T) {
 
 	// 5. delete-pod.
 	delRes, err := exec.Execute(ctx, cfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationDeletePod,
+		Operation: faberv1beta1.K8sActionOperationDeletePod,
 		Targets:   []K8sActionTarget{{Kind: "Pod", Namespace: "apps", Name: "api-0"}},
 	})
 	if err != nil {
 		t.Fatalf("delete-pod: %v", err)
 	}
-	if len(delRes.Snapshot.Targets) != 1 || delRes.Snapshot.Targets[0].Reversible {
-		t.Fatalf("expected irreversible snapshot for delete-pod, got %+v", delRes.Snapshot)
+	if !delRes.DryRunPassed || len(delRes.Snapshot.Targets) != 1 || delRes.Snapshot.Targets[0].Reversible {
+		t.Fatalf("expected irreversible snapshot with DryRunPassed=true, got %+v", delRes)
 	}
 	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "api-0", metav1.GetOptions{}); err == nil {
 		t.Fatalf("expected pod api-0 to be deleted")
+	}
+}
+
+func TestK8sActionServerSideDryRunBeforeWriteAndBlocksOnFailure(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	cfg := &K8sActionPolicy{
+		Enabled:           true,
+		AllowedOperations: []faberv1beta1.K8sActionOperation{faberv1beta1.K8sActionOperationScale},
+		AllowedNamespaces: []string{"apps"},
+		AllowedKinds:      []string{"Deployment"},
+		MaxTargets:        1,
+		MinReplicas:       int32Ptr(1),
+		MaxReplicas:       int32Ptr(5),
+	}
+
+	// 1. Passing dryRun=All runs strictly before live write.
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps"},
+		Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
+	}
+	csOK := fake.NewClientset(dep)
+	allowAllSSAR(t, csOK)
+	eventsOK := supportServerSideDryRun(t, csOK, nil)
+
+	execOK, err := NewK8sActionExecutor(K8sActionExecutorConfig{Clientset: csOK})
+	if err != nil {
+		t.Fatalf("NewK8sActionExecutor: %v", err)
+	}
+	res, err := execOK.Execute(ctx, cfg, K8sActionRequest{
+		Operation: faberv1beta1.K8sActionOperationScale,
+		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
+		Replicas:  int32Ptr(3),
+	})
+	if err != nil {
+		t.Fatalf("Execute(ok): %v", err)
+	}
+	if !res.DryRunPassed {
+		t.Fatalf("expected DryRunPassed=true")
+	}
+	if !slices.Equal(*eventsOK, []string{"dryrun:patch:deployments", "write:patch:deployments"}) {
+		t.Fatalf("expected dryRun=All strictly before live patch, got order: %v", *eventsOK)
+	}
+
+	// 2. Failing server-side dryRun=All blocks live write with zero cluster mutation.
+	depBlocked := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps"},
+		Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
+	}
+	csFail := fake.NewClientset(depBlocked)
+	allowAllSSAR(t, csFail)
+	eventsFail := supportServerSideDryRun(t, csFail, errors.New("admission webhook denied patch"))
+
+	execFail, err := NewK8sActionExecutor(K8sActionExecutorConfig{Clientset: csFail})
+	if err != nil {
+		t.Fatalf("NewK8sActionExecutor(fail): %v", err)
+	}
+	_, err = execFail.Execute(ctx, cfg, K8sActionRequest{
+		Operation: faberv1beta1.K8sActionOperationScale,
+		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api"}},
+		Replicas:  int32Ptr(4),
+	})
+	if err == nil || !strings.Contains(err.Error(), "dryRun=All") {
+		t.Fatalf("expected dryRun=All error, got %v", err)
+	}
+	if !slices.Equal(*eventsFail, []string{"dryrun:patch:deployments"}) {
+		t.Fatalf("expected zero live write after dryRun=All failure, got events: %v", *eventsFail)
+	}
+	gotDep, err := csFail.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get dep after blocked dryRun: %v", err)
+	}
+	if *gotDep.Spec.Replicas != 2 {
+		t.Fatalf("expected replicas unchanged at 2 after dryRun failure, got %d", *gotDep.Spec.Replicas)
 	}
 }
 
@@ -259,6 +390,7 @@ func TestK8sActionHardDeniesRBACMaxTargetsAndCooldown(t *testing.T) {
 	dep2 := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "api-2", Namespace: "apps"}}
 	cs := fake.NewClientset(dep1, dep2)
 	allowAllSSAR(t, cs)
+	supportServerSideDryRun(t, cs, nil)
 
 	exec, err := NewK8sActionExecutor(K8sActionExecutorConfig{
 		Clientset: cs,
@@ -268,16 +400,16 @@ func TestK8sActionHardDeniesRBACMaxTargetsAndCooldown(t *testing.T) {
 		t.Fatalf("NewK8sActionExecutor: %v", err)
 	}
 
-	// 1. Hard-deny Secret, Role, ClusterRole, CustomResourceDefinition, PersistentVolumeClaim regardless of config.
-	for _, forbidden := range []string{"Secret", "Role", "ClusterRole", "CustomResourceDefinition", "PersistentVolumeClaim"} {
-		cfg := &faberv1alpha1.K8sActionConfig{
+	// 1. Hard-deny sensitive kinds regardless of config.
+	for _, forbidden := range []string{"Secret", "Role", "ClusterRole", "CustomResourceDefinition", "PersistentVolumeClaim", "NodePool"} {
+		cfg := &K8sActionPolicy{
 			Enabled:           true,
-			AllowedOperations: []faberv1alpha1.K8sActionOperation{faberv1alpha1.K8sActionOperationAnnotate},
+			AllowedOperations: []faberv1beta1.K8sActionOperation{faberv1beta1.K8sActionOperationAnnotate},
 			AllowedNamespaces: []string{"apps"},
 			AllowedKinds:      []string{forbidden},
 		}
 		if _, err := exec.Execute(ctx, cfg, K8sActionRequest{
-			Operation:   faberv1alpha1.K8sActionOperationAnnotate,
+			Operation:   faberv1beta1.K8sActionOperationAnnotate,
 			Targets:     []K8sActionTarget{{Kind: forbidden, Namespace: "apps", Name: "obj"}},
 			Annotations: map[string]string{"a": "b"},
 		}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "forbidden") {
@@ -286,15 +418,15 @@ func TestK8sActionHardDeniesRBACMaxTargetsAndCooldown(t *testing.T) {
 	}
 
 	// 2. MaxTargets default 1 rejects 2 targets.
-	baseCfg := &faberv1alpha1.K8sActionConfig{
+	baseCfg := &K8sActionPolicy{
 		Enabled:           true,
-		AllowedOperations: []faberv1alpha1.K8sActionOperation{faberv1alpha1.K8sActionOperationRolloutRestart},
+		AllowedOperations: []faberv1beta1.K8sActionOperation{faberv1beta1.K8sActionOperationRolloutRestart},
 		AllowedNamespaces: []string{"apps"},
 		AllowedKinds:      []string{"Deployment"},
-		Cooldown:          &metav1.Duration{Duration: 10 * time.Minute},
+		Cooldown:          10 * time.Minute,
 	}
 	if _, err := exec.Execute(ctx, baseCfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationRolloutRestart,
+		Operation: faberv1beta1.K8sActionOperationRolloutRestart,
 		Targets: []K8sActionTarget{
 			{Kind: "Deployment", Namespace: "apps", Name: "api-1"},
 			{Kind: "Deployment", Namespace: "apps", Name: "api-2"},
@@ -305,7 +437,7 @@ func TestK8sActionHardDeniesRBACMaxTargetsAndCooldown(t *testing.T) {
 
 	// 3. Disallowed namespace rejected.
 	if _, err := exec.Execute(ctx, baseCfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationRolloutRestart,
+		Operation: faberv1beta1.K8sActionOperationRolloutRestart,
 		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "kube-system", Name: "coredns"}},
 	}); err == nil || !strings.Contains(err.Error(), "allowedNamespaces") {
 		t.Fatalf("expected allowedNamespaces error, got %v", err)
@@ -313,21 +445,21 @@ func TestK8sActionHardDeniesRBACMaxTargetsAndCooldown(t *testing.T) {
 
 	// 4. Cooldown blocks immediate repeat, permits after cooldown expires.
 	if _, err := exec.Execute(ctx, baseCfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationRolloutRestart,
+		Operation: faberv1beta1.K8sActionOperationRolloutRestart,
 		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api-1"}},
 	}); err != nil {
 		t.Fatalf("first rollout-restart: %v", err)
 	}
 	curTime = curTime.Add(3 * time.Minute)
 	if _, err := exec.Execute(ctx, baseCfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationRolloutRestart,
+		Operation: faberv1beta1.K8sActionOperationRolloutRestart,
 		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api-1"}},
 	}); err == nil || !strings.Contains(err.Error(), "cooldown") {
 		t.Fatalf("expected cooldown error, got %v", err)
 	}
 	curTime = curTime.Add(8 * time.Minute)
 	if _, err := exec.Execute(ctx, baseCfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationRolloutRestart,
+		Operation: faberv1beta1.K8sActionOperationRolloutRestart,
 		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api-1"}},
 	}); err != nil {
 		t.Fatalf("expected rollout-restart after cooldown to succeed, got %v", err)
@@ -341,7 +473,7 @@ func TestK8sActionHardDeniesRBACMaxTargetsAndCooldown(t *testing.T) {
 		t.Fatalf("NewK8sActionExecutor(denied): %v", err)
 	}
 	if _, err := execDenied.Execute(ctx, baseCfg, K8sActionRequest{
-		Operation: faberv1alpha1.K8sActionOperationRolloutRestart,
+		Operation: faberv1beta1.K8sActionOperationRolloutRestart,
 		Targets:   []K8sActionTarget{{Kind: "Deployment", Namespace: "apps", Name: "api-1"}},
 	}); err == nil || !strings.Contains(err.Error(), "missing RBAC") {
 		t.Fatalf("expected missing RBAC error, got %v", err)

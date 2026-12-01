@@ -16,7 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
@@ -136,15 +136,15 @@ func (s *Service) ProposeForRepository(ctx context.Context, req ProposeRequest) 
 		}, nil
 	}
 
-	var repo faberv1alpha1.GitOpsRepository
+	var repo faberv1beta1.Repository
 	if err := s.k8sReader.Get(ctx, types.NamespacedName{Namespace: repoNS, Name: repoName}, &repo); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, fmt.Errorf("%w: %s/%s", ErrRepositoryNotFound, repoNS, repoName)
 		}
-		return nil, fmt.Errorf("learning: load GitOpsRepository %s/%s: %w", repoNS, repoName, err)
+		return nil, fmt.Errorf("learning: load Repository %s/%s: %w", repoNS, repoName, err)
 	}
 
-	if err := faberv1alpha1.ValidateLearningConfig(repo.Spec.Learning); err != nil {
+	if err := validateRepositoryLearning(repo.Spec.Learning); err != nil {
 		return nil, fmt.Errorf("learning: invalid repository learning config: %w", err)
 	}
 	eff := repo.Spec.EffectiveLearning()
@@ -250,7 +250,7 @@ func (s *Service) ProposeForRepository(ctx context.Context, req ProposeRequest) 
 			ChangedFiles: 1,
 			ChangedLines: distilled.AddedCount,
 		},
-		Attribution: resolveAttribution(s.attribution, &repo),
+		Attribution: resolveAttribution(s.attribution),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("learning: open rules pull request for %s/%s: %w", ef.Owner, ef.Repo, err)
@@ -302,11 +302,22 @@ func (s *Service) ProposeForRepository(ctx context.Context, req ProposeRequest) 
 	}, nil
 }
 
-func (s *Service) buildForge(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) (forge.Forge, error) {
+func (s *Service) buildForge(ctx context.Context, repo *faberv1beta1.Repository) (forge.Forge, error) {
 	if s.forgeFactory != nil {
 		return s.forgeFactory(ctx, repo)
 	}
 	return forge.NewFromRepository(ctx, s.k8sReader, repo, s.httpClient, s.metrics, s.now)
+}
+
+func validateRepositoryLearning(cfg *faberv1beta1.RepositoryLearning) error {
+	if cfg == nil {
+		return nil
+	}
+	rf := strings.TrimSpace(cfg.RulesFile)
+	if rf != "" && (strings.HasPrefix(rf, "/") || strings.Contains(rf, "..") || strings.Contains(rf, "\\")) {
+		return fmt.Errorf("rulesFile %q must be a relative path without path traversal", rf)
+	}
+	return nil
 }
 
 // DistillResult holds the output of DistillRules.
@@ -323,7 +334,7 @@ type DistillResult struct {
 // bullet rules at maxRules, and citing provenance for every added rule.
 func DistillRules(existing string, signals []store.LearningSignal, maxRules int) DistillResult {
 	if maxRules <= 0 {
-		maxRules = int(faberv1alpha1.DefaultLearningMaxRules)
+		maxRules = int(faberv1beta1.DefaultLearningMaxRules)
 	}
 
 	ordered := make([]store.LearningSignal, len(signals))
@@ -525,7 +536,7 @@ func buildLearningPRSummary(rulesFile string, distilled DistillResult) string {
 	return strings.TrimSpace(b.String())
 }
 
-func resolveAttribution(defaults *forge.Attribution, repo *faberv1alpha1.GitOpsRepository) *forge.Attribution {
+func resolveAttribution(defaults *forge.Attribution) *forge.Attribution {
 	res := &forge.Attribution{
 		Enabled: true,
 		Name:    forge.DefaultAttributionName,
@@ -537,17 +548,6 @@ func resolveAttribution(defaults *forge.Attribution, repo *faberv1alpha1.GitOpsR
 			res.Name = name
 		}
 		if email := strings.TrimSpace(defaults.Email); email != "" {
-			res.Email = email
-		}
-	}
-	if repo != nil && repo.Spec.Attribution != nil {
-		if repo.Spec.Attribution.Enabled != nil {
-			res.Enabled = *repo.Spec.Attribution.Enabled
-		}
-		if name := strings.TrimSpace(repo.Spec.Attribution.Name); name != "" {
-			res.Name = name
-		}
-		if email := strings.TrimSpace(repo.Spec.Attribution.Email); email != "" {
 			res.Email = email
 		}
 	}

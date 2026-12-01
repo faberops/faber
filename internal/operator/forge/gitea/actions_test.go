@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/operator/forge/forgetypes"
@@ -162,7 +162,7 @@ func TestGiteaForgeClientActions(t *testing.T) {
 	defer srv.Close()
 
 	drv, err := forgegitea.New(forgegitea.Config{
-		Provider:      faberv1alpha1.ForgeProviderForgejo,
+		Provider:      faberv1beta1.ForgeProviderForgejo,
 		BaseURL:       srv.URL,
 		Owner:         "faberops",
 		Repo:          "demo",

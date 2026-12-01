@@ -122,7 +122,7 @@ func TestEffectiveAutomationHelpersAndValidation(t *testing.T) {
 	t.Parallel()
 
 	auto := &effective.EffectiveAutomation{
-		SourceAPIVersion: "faberops.dev/v1alpha1",
+		SourceAPIVersion: "faberops.dev/v1beta1",
 		Name:             "oomkill-fixer",
 		Namespace:        "faber",
 		PlaybookName:     "oomkill-rightsizer",

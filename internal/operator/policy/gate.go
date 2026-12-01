@@ -8,7 +8,7 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 )
@@ -20,11 +20,13 @@ const (
 
 // EvalRequest supplies all inputs needed for the operator-side hard diff gate.
 type EvalRequest struct {
-	PolicyName string
-	Repository *faberv1alpha1.GitOpsRepository
-	Policy     *faberv1alpha1.MaintenancePolicy
-	Diff       *sandbox.DiffResult
-	Validation *sandbox.ValidationResult
+	PolicyName         string
+	Repository         *faberv1beta1.Repository
+	Automation         *faberv1beta1.Automation
+	BlastRadius        *faberv1beta1.BlastRadius
+	ProtectedWorkloads []faberv1beta1.ProtectedWorkloadSelector
+	Diff               *sandbox.DiffResult
+	Validation         *sandbox.ValidationResult
 }
 
 // Violation describes one policy gate failure without leaking secret values.
@@ -77,21 +79,18 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 		return res
 	}
 
-	var (
-		guardrails faberv1alpha1.RepoGuardrails
-		diffPolicy *faberv1alpha1.DiffPolicyConfig
-	)
+	var guardrails faberv1beta1.RepositoryGuardrails
 	if req.Repository != nil {
 		guardrails = req.Repository.Spec.Guardrails
 	}
-	if req.Policy != nil {
-		diffPolicy = req.Policy.Spec.DiffPolicy
-	}
 
-	denyPatterns := buildDenyPatterns(guardrails, diffPolicy)
+	denyPatterns := guardrails.EffectiveDenyPaths()
 	var allowPatterns []string
-	if diffPolicy != nil {
-		allowPatterns = diffPolicy.AllowPaths
+	if len(guardrails.AllowPaths) > 0 {
+		allowPatterns = append(allowPatterns, guardrails.AllowPaths...)
+	}
+	if req.BlastRadius != nil && len(req.BlastRadius.Paths) > 0 {
+		allowPatterns = req.BlastRadius.Paths
 	}
 
 	// 1. Symlink rejection across the sandbox workspace.
@@ -164,8 +163,8 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 	res.ChangedFiles = changedFiles
 	res.ChangedLines = changedLines
 
-	maxFiles := resolveTighterLimit(int(guardrails.MaxChangedFiles), defaultMaxChangedFiles, ptrInt(diffPolicy, true))
-	maxLines := resolveTighterLimit(int(guardrails.MaxChangedLines), defaultMaxChangedLines, ptrInt(diffPolicy, false))
+	maxFiles := resolveTighterLimit(int(guardrails.MaxChangedFiles), defaultMaxChangedFiles, blastRadiusLimit(req.BlastRadius, true))
+	maxLines := resolveTighterLimit(int(guardrails.MaxChangedLines), defaultMaxChangedLines, blastRadiusLimit(req.BlastRadius, false))
 
 	if changedFiles > maxFiles {
 		res.addViolation(Violation{
@@ -188,9 +187,12 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 		}
 	}
 
-	// 5. Protected GPU pod guard (forbid memory request/limit reductions or removals).
-	if len(guardrails.ProtectedPodSelectors) > 0 {
-		for _, v := range checkProtectedPods(allChanges, guardrails.ProtectedPodSelectors) {
+	// 5. Protected GPU/sensitive workload guard (forbid memory request/limit reductions or removals).
+	protectedSelectors := make([]faberv1beta1.ProtectedWorkloadSelector, 0, len(guardrails.ProtectedWorkloads)+len(req.ProtectedWorkloads))
+	protectedSelectors = append(protectedSelectors, guardrails.ProtectedWorkloads...)
+	protectedSelectors = append(protectedSelectors, req.ProtectedWorkloads...)
+	if len(protectedSelectors) > 0 {
+		for _, v := range checkProtectedPods(allChanges, protectedSelectors) {
 			res.addViolation(v)
 		}
 	}
@@ -199,8 +201,8 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 	// When requireValidation is true, at least one validation command must have
 	// executed and exited 0 so an empty command list cannot vacuously pass.
 	requireValidation := true
-	if diffPolicy != nil && diffPolicy.RequireValidation != nil {
-		requireValidation = *diffPolicy.RequireValidation
+	if guardrails.RequireValidation != nil {
+		requireValidation = *guardrails.RequireValidation
 	}
 	if requireValidation {
 		switch {
@@ -224,8 +226,8 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 
 	if !res.Allowed && e != nil && e.Metrics != nil {
 		policyLabel := req.PolicyName
-		if policyLabel == "" && req.Policy != nil {
-			policyLabel = req.Policy.Name
+		if policyLabel == "" && req.Automation != nil {
+			policyLabel = req.Automation.Name
 		}
 		seenReasons := make(map[observability.DenialReason]struct{})
 		for _, v := range res.Violations {
@@ -243,19 +245,6 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 func (r *EvalResult) addViolation(v Violation) {
 	r.Allowed = false
 	r.Violations = append(r.Violations, v)
-}
-
-func buildDenyPatterns(guardrails faberv1alpha1.RepoGuardrails, diffPolicy *faberv1alpha1.DiffPolicyConfig) []string {
-	out := guardrails.EffectiveDenyPaths()
-	if diffPolicy != nil {
-		for _, p := range diffPolicy.DenyPaths {
-			trimmed := strings.TrimSpace(p)
-			if trimmed != "" {
-				out = append(out, trimmed)
-			}
-		}
-	}
-	return out
 }
 
 func validateSafeRepoPath(raw string) (string, error) {
@@ -344,16 +333,16 @@ func resolveTighterLimit(repoCap, fallback int, policyCap *int) int {
 	return limit
 }
 
-func ptrInt(dp *faberv1alpha1.DiffPolicyConfig, files bool) *int {
-	if dp == nil {
+func blastRadiusLimit(br *faberv1beta1.BlastRadius, files bool) *int {
+	if br == nil {
 		return nil
 	}
-	if files && dp.MaxChangedFiles != nil {
-		v := int(*dp.MaxChangedFiles)
+	if files && br.MaxFiles > 0 {
+		v := int(br.MaxFiles)
 		return &v
 	}
-	if !files && dp.MaxChangedLines != nil {
-		v := int(*dp.MaxChangedLines)
+	if !files && br.MaxLines > 0 {
+		v := int(br.MaxLines)
 		return &v
 	}
 	return nil

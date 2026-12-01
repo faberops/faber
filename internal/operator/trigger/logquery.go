@@ -15,9 +15,10 @@ import (
 	"sync"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -26,6 +27,18 @@ const (
 	defaultLogQueryInterval = time.Minute
 	defaultLogQueryWindow   = 5 * time.Minute
 )
+
+// LogQuerySpec holds resolved parameters for one log backend polling trigger.
+type LogQuerySpec struct {
+	Backend       LogQueryBackend
+	URL           string
+	AuthSecretRef *faberv1beta1.SecretKeyRef
+	Query         string
+	SignaturePack string
+	Interval      *metav1.Duration
+	Window        *metav1.Duration
+	MinMatches    int32
+}
 
 // LogQueryManagerConfig configures LogQueryManager.
 type LogQueryManagerConfig struct {
@@ -44,29 +57,29 @@ type LogQueryManagerConfig struct {
 
 type logQueryTriggerEntry struct {
 	triggerName string
-	spec        faberv1alpha1.LogQueryTrigger
+	spec        LogQuerySpec
 }
 
-type logQueryPolicyState struct {
-	namespace  string
-	policyName string
-	entries    []logQueryTriggerEntry
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+type logQueryAutomationState struct {
+	namespace      string
+	automationName string
+	entries        []logQueryTriggerEntry
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 // LogQueryManager polls VictoriaLogs, Loki and HTTP log backends on configured
-// intervals and emits RemediationRun objects only when matches meet minMatches.
+// intervals and emits AutomationRun objects only when matches meet minMatches.
 type LogQueryManager struct {
 	emitter    *triggerRunEmitter
 	httpClient *http.Client
 	logger     *slog.Logger
 	now        func() time.Time
 
-	mu       sync.Mutex
-	runCtx   context.Context
-	started  bool
-	policies map[string]*logQueryPolicyState
+	mu          sync.Mutex
+	runCtx      context.Context
+	started     bool
+	automations map[string]*logQueryAutomationState
 }
 
 // NewLogQueryManager creates a LogQueryManager.
@@ -83,11 +96,11 @@ func NewLogQueryManager(cfg LogQueryManagerConfig) (*LogQueryManager, error) {
 		hc = newInClusterHTTPClient(defaultPollHTTPTimeout)
 	}
 	return &LogQueryManager{
-		emitter:    emitter,
-		httpClient: hc,
-		logger:     emitter.logger,
-		now:        emitter.now,
-		policies:   make(map[string]*logQueryPolicyState),
+		emitter:     emitter,
+		httpClient:  hc,
+		logger:      emitter.logger,
+		now:         emitter.now,
+		automations: make(map[string]*logQueryAutomationState),
 	}, nil
 }
 
@@ -96,16 +109,16 @@ func (m *LogQueryManager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	m.runCtx = ctx
 	m.started = true
-	for _, st := range m.policies {
-		m.startPolicyLocked(ctx, st)
+	for _, st := range m.automations {
+		m.startAutomationLocked(ctx, st)
 	}
 	m.mu.Unlock()
 
 	<-ctx.Done()
 
 	m.mu.Lock()
-	states := make([]*logQueryPolicyState, 0, len(m.policies))
-	for _, st := range m.policies {
+	states := make([]*logQueryAutomationState, 0, len(m.automations))
+	for _, st := range m.automations {
 		if st.cancel != nil {
 			st.cancel()
 		}
@@ -119,37 +132,43 @@ func (m *LogQueryManager) Start(ctx context.Context) error {
 	return nil
 }
 
-// SyncPolicy validates and reconciles logQuery triggers for policy.
-func (m *LogQueryManager) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) error {
-	return m.SyncPolicyContext(context.Background(), policy)
-}
-
-// SyncPolicyContext resolves any referenced PolicyTemplate using ctx before
-// reconciling logQuery polling loops for policy.
-func (m *LogQueryManager) SyncPolicyContext(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) error {
-	if policy == nil {
+// SyncAutomation resolves Playbook Connector triggers (victorialogs/loki) for auto
+// and reconciles polling loops.
+func (m *LogQueryManager) SyncAutomation(ctx context.Context, auto *faberv1beta1.Automation, pb *faberv1beta1.Playbook) error {
+	if auto == nil {
 		return nil
 	}
-	expanded, err := m.emitter.resolvePolicy(ctx, policy)
+	resolved, err := ResolveAutomationObject(ctx, m.emitter.k8sClient, auto, pb)
 	if err != nil {
 		return err
 	}
-	policy = expanded
-
-	if policy.Spec.Suspended {
-		m.RemovePolicy(policy.Namespace, policy.Name)
+	if auto.Spec.Suspended || resolved.Playbook == nil {
+		m.RemoveAutomation(auto.Namespace, auto.Name)
 		return nil
 	}
 
 	var entries []logQueryTriggerEntry
-	for idx, trig := range policy.Spec.Triggers {
-		if trig.LogQuery == nil {
+	for idx, trig := range resolved.Playbook.Spec.Triggers {
+		if trig.Connector == nil {
 			continue
 		}
-		if _, err := validateHTTPURL(trig.LogQuery.URL, true); err != nil {
+		var backend LogQueryBackend
+		switch trig.Connector.ConnectorType {
+		case faberv1beta1.ConnectorTypeVictoriaLogs:
+			backend = LogQueryBackendVictoriaLogs
+		case faberv1beta1.ConnectorTypeLoki:
+			backend = LogQueryBackendLoki
+		default:
+			continue
+		}
+		conn, err := ResolveConnector(ctx, m.emitter.secretReader(), auto.Namespace, trig.Connector.ConnectorType, trig.Connector.ConnectorRef, auto.Spec.ConnectorRefs)
+		if err != nil {
 			return err
 		}
-		if _, err := BuildLogQuery(trig.LogQuery.Backend, trig.LogQuery.Query, trig.LogQuery.SignaturePack); err != nil {
+		if _, err := validateHTTPURL(conn.Spec.URL, true); err != nil {
+			return err
+		}
+		if _, err := BuildLogQuery(backend, trig.Connector.Query, trig.Connector.SignaturePack); err != nil {
 			return err
 		}
 		trigName := strings.TrimSpace(trig.Name)
@@ -158,34 +177,43 @@ func (m *LogQueryManager) SyncPolicyContext(ctx context.Context, policy *faberv1
 		}
 		entries = append(entries, logQueryTriggerEntry{
 			triggerName: trigName,
-			spec:        *trig.LogQuery.DeepCopy(),
+			spec: LogQuerySpec{
+				Backend:       backend,
+				URL:           conn.Spec.URL,
+				AuthSecretRef: conn.Spec.SecretRef.DeepCopy(),
+				Query:         trig.Connector.Query,
+				SignaturePack: trig.Connector.SignaturePack,
+				Interval:      trig.Connector.Interval.DeepCopy(),
+				Window:        trig.Connector.Window.DeepCopy(),
+				MinMatches:    trig.Connector.MinMatches,
+			},
 		})
 	}
 
-	m.replacePolicyEntries(policy.Namespace, policy.Name, entries)
+	m.replaceAutomationEntries(auto.Namespace, auto.Name, entries)
 	return nil
 }
 
-func (m *LogQueryManager) replacePolicyEntries(namespace, policyName string, entries []logQueryTriggerEntry) {
-	key := namespace + "/" + policyName
+func (m *LogQueryManager) replaceAutomationEntries(namespace, automationName string, entries []logQueryTriggerEntry) {
+	key := namespace + "/" + automationName
 
 	m.mu.Lock()
-	prev := m.policies[key]
+	prev := m.automations[key]
 	if prev != nil && prev.cancel != nil {
 		prev.cancel()
 	}
-	delete(m.policies, key)
+	delete(m.automations, key)
 
-	var next *logQueryPolicyState
+	var next *logQueryAutomationState
 	if len(entries) > 0 {
-		next = &logQueryPolicyState{
-			namespace:  namespace,
-			policyName: policyName,
-			entries:    entries,
+		next = &logQueryAutomationState{
+			namespace:      namespace,
+			automationName: automationName,
+			entries:        entries,
 		}
-		m.policies[key] = next
+		m.automations[key] = next
 		if m.started && m.runCtx != nil {
-			m.startPolicyLocked(m.runCtx, next)
+			m.startAutomationLocked(m.runCtx, next)
 		}
 	}
 	m.mu.Unlock()
@@ -195,15 +223,15 @@ func (m *LogQueryManager) replacePolicyEntries(namespace, policyName string, ent
 	}
 }
 
-// RemovePolicy stops all logQuery pollers owned by namespace/name.
-func (m *LogQueryManager) RemovePolicy(namespace, name string) {
+// RemoveAutomation stops all logQuery pollers owned by namespace/name.
+func (m *LogQueryManager) RemoveAutomation(namespace, name string) {
 	key := namespace + "/" + name
 	m.mu.Lock()
-	prev := m.policies[key]
+	prev := m.automations[key]
 	if prev != nil && prev.cancel != nil {
 		prev.cancel()
 	}
-	delete(m.policies, key)
+	delete(m.automations, key)
 	m.mu.Unlock()
 
 	if prev != nil {
@@ -211,7 +239,7 @@ func (m *LogQueryManager) RemovePolicy(namespace, name string) {
 	}
 }
 
-func (m *LogQueryManager) startPolicyLocked(baseCtx context.Context, st *logQueryPolicyState) {
+func (m *LogQueryManager) startAutomationLocked(baseCtx context.Context, st *logQueryAutomationState) {
 	if st == nil || len(st.entries) == 0 || baseCtx == nil {
 		return
 	}
@@ -222,12 +250,12 @@ func (m *LogQueryManager) startPolicyLocked(baseCtx context.Context, st *logQuer
 		st.wg.Add(1)
 		go func() {
 			defer st.wg.Done()
-			m.pollLoop(ctx, st.namespace, st.policyName, ent)
+			m.pollLoop(ctx, st.namespace, st.automationName, ent)
 		}()
 	}
 }
 
-func (m *LogQueryManager) pollLoop(ctx context.Context, namespace, policyName string, entry logQueryTriggerEntry) {
+func (m *LogQueryManager) pollLoop(ctx context.Context, namespace, automationName string, entry logQueryTriggerEntry) {
 	interval := defaultLogQueryInterval
 	if entry.spec.Interval != nil && entry.spec.Interval.Duration > 0 {
 		interval = entry.spec.Interval.Duration
@@ -241,11 +269,11 @@ func (m *LogQueryManager) pollLoop(ctx context.Context, namespace, policyName st
 			return
 		case <-ticker.C:
 			pollCtx, cancel := context.WithTimeout(ctx, max(defaultPollHTTPTimeout, interval/2))
-			_, _, err := m.PollOnce(pollCtx, namespace, policyName, entry.triggerName, entry.spec)
+			_, _, err := m.PollOnce(pollCtx, namespace, automationName, entry.triggerName, entry.spec)
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				m.logger.Warn("logQuery poll failed",
-					slog.String("policy", policyName),
+					slog.String("automation", automationName),
 					slog.String("trigger", entry.triggerName),
 					slog.String("backend", string(entry.spec.Backend)),
 					slog.Any("error", err),
@@ -262,12 +290,12 @@ type logMatchResult struct {
 }
 
 // PollOnce executes a single logQuery poll against the configured backend and
-// emits a RemediationRun if the matched line count meets or exceeds minMatches.
+// emits an AutomationRun if the matched line count meets or exceeds minMatches.
 func (m *LogQueryManager) PollOnce(
 	ctx context.Context,
-	policyNamespace, policyName, triggerName string,
-	spec faberv1alpha1.LogQueryTrigger,
-) (*faberv1alpha1.RemediationRun, bool, error) {
+	namespace, automationName, triggerName string,
+	spec LogQuerySpec,
+) (*faberv1beta1.AutomationRun, bool, error) {
 	queryStr, err := BuildLogQuery(spec.Backend, spec.Query, spec.SignaturePack)
 	if err != nil {
 		return nil, false, err
@@ -281,7 +309,7 @@ func (m *LogQueryManager) PollOnce(
 		}
 	}
 
-	authToken, err := resolveSecretValue(ctx, m.emitter.secretReader(), policyNamespace, spec.AuthSecretRef)
+	authToken, err := resolveSecretValue(ctx, m.emitter.secretReader(), namespace, spec.AuthSecretRef)
 	if err != nil {
 		return nil, false, err
 	}
@@ -304,11 +332,11 @@ func (m *LogQueryManager) PollOnce(
 
 	var res logMatchResult
 	switch spec.Backend {
-	case faberv1alpha1.LogQueryBackendVictoriaLogs:
+	case LogQueryBackendVictoriaLogs:
 		res, err = m.queryVictoriaLogs(ctx, spec.URL, authToken, queryStr, startTime, endTime, limit, packPatterns)
-	case faberv1alpha1.LogQueryBackendLoki:
+	case LogQueryBackendLoki:
 		res, err = m.queryLoki(ctx, spec.URL, authToken, queryStr, startTime, endTime, limit, packPatterns)
-	case faberv1alpha1.LogQueryBackendHTTP:
+	case LogQueryBackendHTTP:
 		res, err = m.queryHTTP(ctx, spec.URL, authToken, queryStr, startTime, endTime, packPatterns)
 	default:
 		return nil, false, fmt.Errorf("trigger: unsupported logQuery backend %q", spec.Backend)
@@ -337,11 +365,11 @@ func (m *LogQueryManager) PollOnce(
 		inputMap["streams"] = res.streams
 	}
 
-	fallbackDedupe := policyName + "/" + triggerName
+	fallbackDedupe := automationName + "/" + triggerName
 	if strings.TrimSpace(spec.SignaturePack) != "" {
-		fallbackDedupe = policyName + "/" + strings.TrimSpace(spec.SignaturePack)
+		fallbackDedupe = automationName + "/" + strings.TrimSpace(spec.SignaturePack)
 	}
-	return m.emitter.emitRun(ctx, policyNamespace, policyName, TriggerSourceLogQuery, triggerName, fallbackDedupe, inputMap)
+	return m.emitter.emitRun(ctx, namespace, automationName, TriggerSourceLogQuery, triggerName, fallbackDedupe, inputMap)
 }
 
 func (m *LogQueryManager) queryVictoriaLogs(
@@ -611,7 +639,6 @@ func extractHTTPLogLines(body []byte) []string {
 		}
 	}
 
-	// Fallback: treat body as newline-delimited JSON or plain log lines.
 	var lines []string
 	scanner := bufio.NewScanner(bytes.NewReader(trimmed))
 	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)

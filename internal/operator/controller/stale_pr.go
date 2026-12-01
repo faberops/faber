@@ -3,44 +3,39 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
-	"sort"
 	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/store"
 )
 
-const stalePRCloseComment = "Closing stale PR: follow-up run confirmed no changes are needed."
-
-func (r *RemediationRunReconciler) cleanupStalePRIfNeeded(
+func (r *AutomationRunReconciler) cleanupStalePRIfNeeded(
 	ctx context.Context,
-	repo *faberv1alpha1.GitOpsRepository,
-	policy *faberv1alpha1.MaintenancePolicy,
-	run *faberv1alpha1.RemediationRun,
+	repo *faberv1beta1.Repository,
+	auto *faberv1beta1.Automation,
+	closeStalePRs bool,
+	run *faberv1beta1.AutomationRun,
 	runID string,
-	outputJSON []byte,
+	output []byte,
 	tier1Res *Tier1ExecutionResult,
 	nextSeq func() int,
 	logger *slog.Logger,
 ) {
-	if repo == nil || policy == nil || run == nil || r.Store == nil {
+	if !closeStalePRs || repo == nil || auto == nil || run == nil || r.Store == nil {
 		return
 	}
-	if run.Spec.DryRun || !policy.Spec.Policy.CloseStalePRs {
+	if run.Spec.DryRun || tier1Res.HasChanges() || run.Status.PR != nil {
 		return
 	}
-	if tier1Res.HasChanges() {
-		return
-	}
-	if outputAction(outputJSON) != "noop" {
+	if !strings.EqualFold(outputAction(output), "noop") {
 		return
 	}
 	dedupeKey := strings.TrimSpace(run.Spec.DedupeKey)
@@ -49,185 +44,123 @@ func (r *RemediationRunReconciler) cleanupStalePRIfNeeded(
 	}
 
 	openRuns, err := r.Store.ListRuns(ctx, store.RunFilter{
-		PolicyName: policy.Name,
+		PolicyName: auto.Name,
 		DedupeKey:  dedupeKey,
-		PRState:    string(faberv1alpha1.PullRequestStateOpen),
-		Limit:      50,
+		PRState:    string(faberv1beta1.PullRequestStateOpen),
+		Limit:      20,
 	})
 	if err != nil {
-		logger.Warn("list open runs for stale PR cleanup failed",
-			slog.String("run_id", runID),
-			slog.String("policy", policy.Name),
+		logger.Warn("stale PR lookup failed",
+			slog.String("automation", auto.Name),
 			slog.String("dedupe_key", dedupeKey),
 			slog.Any("error", err),
 		)
 		return
 	}
-
-	ef := repo.Spec.EffectiveForge()
-	branchPrefix := forge.NormalizeBranchPrefix(ef.BranchPrefix)
-
-	byPR := make(map[int][]store.Run)
-	var prNumbers []int
-	for i := range openRuns {
-		candidate := openRuns[i]
-		if candidate.PRNumber <= 0 {
-			continue
-		}
-		if candidate.RepoName != "" && candidate.RepoName != repo.Name {
-			continue
-		}
-		if candidate.PRBranch != "" && !strings.HasPrefix(candidate.PRBranch, branchPrefix) {
-			continue
-		}
-		if _, exists := byPR[candidate.PRNumber]; !exists {
-			prNumbers = append(prNumbers, candidate.PRNumber)
-		}
-		byPR[candidate.PRNumber] = append(byPR[candidate.PRNumber], candidate)
-	}
-	if len(prNumbers) == 0 {
+	if len(openRuns) == 0 {
 		return
 	}
-	sort.Ints(prNumbers)
 
 	drv, err := r.buildForge(ctx, repo)
 	if err != nil {
-		logger.Warn("init forge driver for stale PR cleanup failed",
-			slog.String("run_id", runID),
-			slog.String("policy", policy.Name),
+		logger.Warn("stale PR forge init failed",
+			slog.String("automation", auto.Name),
 			slog.Any("error", err),
 		)
 		return
 	}
 
-	for _, prNum := range prNumbers {
-		start := time.Now()
-		if closeErr := drv.ClosePullRequestWithComment(ctx, prNum, stalePRCloseComment); closeErr != nil {
-			logger.Warn("close stale pull request failed",
-				slog.String("run_id", runID),
-				slog.String("provider", string(drv.Provider())),
-				slog.String("policy", policy.Name),
-				slog.String("dedupe_key", dedupeKey),
-				slog.Int("pr_number", prNum),
+	closed := make(map[int]struct{})
+	for i := range openRuns {
+		prev := openRuns[i]
+		if prev.PRNumber <= 0 || prev.ID == runID {
+			continue
+		}
+		if prev.RepoName != "" && prev.RepoName != repo.Name {
+			continue
+		}
+		if _, already := closed[prev.PRNumber]; already {
+			continue
+		}
+		closed[prev.PRNumber] = struct{}{}
+
+		comment := fmt.Sprintf("Closing stale Faber PR automatically: follow-up run `%s` for `%s` reported no remaining drift or remediation needed.", runID, dedupeKey)
+		stepStart := time.Now()
+		closeErr := drv.ClosePullRequestWithComment(ctx, prev.PRNumber, comment)
+		stepDur := time.Since(stepStart)
+		if closeErr != nil {
+			logger.Warn("close stale PR failed",
+				slog.String("automation", auto.Name),
+				slog.Int("pr_number", prev.PRNumber),
 				slog.Any("error", closeErr),
 			)
 			continue
 		}
 
-		matching := byPR[prNum]
-		sampleBranch := ""
-		sampleURL := ""
-		for i := range matching {
-			openRun := matching[i]
-			if sampleBranch == "" {
-				sampleBranch = openRun.PRBranch
-			}
-			if sampleURL == "" {
-				sampleURL = openRun.PRURL
-			}
-			prevState := openRun.PRState
-			openRun.PRState = string(faberv1alpha1.PullRequestStateClosed)
-			if updateErr := r.Store.UpdateRun(ctx, &openRun); updateErr != nil {
-				logger.Warn("update closed stale PR state in store failed",
-					slog.String("stale_run_id", openRun.ID),
-					slog.Int("pr_number", prNum),
-					slog.Any("error", updateErr),
-				)
-				continue
-			}
-
-			r.patchRunCRPRStateBestEffort(ctx, openRun.Namespace, openRun.Name, faberv1alpha1.PullRequestStateClosed, logger)
-			r.publishLifecycleEvent(ctx, openRun.ID, policy.Name, "pr.state_changed", map[string]any{
-				"prNumber":      openRun.PRNumber,
-				"prUrl":         openRun.PRURL,
-				"prBranch":      openRun.PRBranch,
-				"previousState": prevState,
-				"state":         string(faberv1alpha1.PullRequestStateClosed),
-				"reason":        "stale_noop",
-				"closedByRunId": runID,
-			})
+		prev.PRState = string(faberv1beta1.PullRequestStateClosed)
+		if err := r.Store.UpdateRun(ctx, &prev); err != nil {
+			logger.Warn("update store stale PR state failed",
+				slog.String("prev_run_id", prev.ID),
+				slog.Any("error", err),
+			)
 		}
+		r.patchRunCRPRStateBestEffort(ctx, prev.Namespace, prev.Name, faberv1beta1.PullRequestStateClosed, logger)
 
-		if runID != "" {
-			seq := 0
-			if nextSeq != nil {
-				seq = nextSeq()
-			}
-			appendStepAndPublish(ctx, r.Store, logger, policy.Name, &store.RunStep{
-				RunID: runID,
-				Seq:   seq,
-				Kind:  store.StepKindPRSync,
-				Name:  "close_stale_pr",
-				PayloadJSON: marshalJSONOrEmpty(map[string]any{
-					"number": prNum,
-					"url":    sampleURL,
-					"branch": sampleBranch,
-					"state":  string(faberv1alpha1.PullRequestStateClosed),
-					"reason": "stale_noop",
-				}),
-				DurationMs: time.Since(start).Milliseconds(),
-			})
+		seq := 0
+		if nextSeq != nil {
+			seq = nextSeq()
 		}
-
+		appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
+			RunID: runID,
+			Seq:   seq,
+			Kind:  store.StepKindPRSync,
+			Name:  "close_stale_pr",
+			PayloadJSON: marshalJSONOrEmpty(map[string]any{
+				"prNumber": prev.PRNumber,
+				"prUrl":    prev.PRURL,
+				"action":   "closed_stale",
+			}),
+			DurationMs: stepDur.Milliseconds(),
+		})
 		if r.Metrics != nil {
-			r.Metrics.IncPR(policy.Name, observability.PRActionClosed, false)
+			r.Metrics.IncPR(auto.Name, observability.PRActionClosedStale)
 		}
 		r.Audit.Record(observability.AuditEvent{
-			EventType: observability.AuditEventPRClosed,
+			EventType: observability.AuditEventPRClosedStale,
 			Namespace: run.Namespace,
-			Policy:    policy.Name,
+			Policy:    auto.Name,
 			RunID:     runID,
-			Outcome:   "closed",
-			Reason:    "stale_noop",
-			PRURL:     sampleURL,
+			Outcome:   "closed_stale",
 			Details: map[string]any{
-				"prNumber":  prNum,
-				"branch":    sampleBranch,
-				"dedupeKey": dedupeKey,
+				"prNumber": prev.PRNumber,
+				"prUrl":    prev.PRURL,
 			},
 		})
-		logger.Info("closed stale pull request after noop run",
-			slog.String("run_id", runID),
-			slog.String("policy", policy.Name),
-			slog.String("dedupe_key", dedupeKey),
-			slog.Int("pr_number", prNum),
-			slog.String("branch", sampleBranch),
-		)
 	}
 }
 
-func (r *RemediationRunReconciler) patchRunCRPRStateBestEffort(
+func (r *AutomationRunReconciler) patchRunCRPRStateBestEffort(
 	ctx context.Context,
 	namespace, name string,
-	newState faberv1alpha1.PullRequestState,
+	state faberv1beta1.PullRequestState,
 	logger *slog.Logger,
 ) {
 	if r.Client == nil || namespace == "" || name == "" {
 		return
 	}
-	var cr faberv1alpha1.RemediationRun
+	var cr faberv1beta1.AutomationRun
 	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &cr); err != nil {
 		if !apierrors.IsNotFound(err) && logger != nil {
-			logger.Warn("load RemediationRun for stale PR state patch failed",
-				slog.String("namespace", namespace),
-				slog.String("name", name),
-				slog.Any("error", err),
-			)
+			logger.Warn("get AutomationRun for stale PR status update failed", slog.Any("error", err))
 		}
 		return
 	}
-	if cr.Status.PR == nil || cr.Status.PR.State == newState {
+	if cr.Status.PR == nil || cr.Status.PR.State == state {
 		return
 	}
-	patch := client.MergeFrom(cr.DeepCopy())
-	cr.Status.PR.State = newState
-	if err := r.Status().Patch(ctx, &cr, patch); err != nil && logger != nil {
-		logger.Warn("patch RemediationRun stale PR state failed",
-			slog.String("namespace", namespace),
-			slog.String("name", name),
-			slog.String("pr_state", string(newState)),
-			slog.Any("error", err),
-		)
+	cr.Status.PR.State = state
+	if err := r.Status().Update(ctx, &cr); err != nil && !apierrors.IsNotFound(err) && logger != nil {
+		logger.Warn("update AutomationRun stale PR state failed", slog.Any("error", err))
 	}
 }
 
@@ -236,12 +169,13 @@ func outputAction(raw []byte) string {
 		return ""
 	}
 	var parsed map[string]any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed == nil {
 		return ""
 	}
-	s, ok := parsed["action"].(string)
-	if !ok {
-		return ""
+	if s, ok := parsed["action"].(string); ok {
+		return strings.TrimSpace(s)
 	}
-	return strings.ToLower(strings.TrimSpace(s))
+	return ""
 }
+
+var _ = forge.ProviderFromRepository

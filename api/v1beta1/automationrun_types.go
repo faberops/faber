@@ -10,7 +10,62 @@ import (
 
 // MaxAutomationRunStatusBytes caps serialized AutomationRun.status strictly under 64 KiB
 // to preserve etcd hygiene while full transcripts and evidence bundles live in internal/store.
-const MaxAutomationRunStatusBytes = 64 * 1024
+const (
+	MaxAutomationRunStatusBytes = 64 * 1024
+
+	// AnnotationRunID pre-assigns the internal/store run UUID on API/GUI-created
+	// AutomationRun objects so clients can open /runs/<runId> with zero 404 race.
+	AnnotationRunID = "faberops.dev/run-id"
+
+	// AnnotationCancelRequested requests cooperative cancellation of an active or
+	// queued AutomationRun when set to "true".
+	AnnotationCancelRequested = "faberops.dev/cancel-requested"
+
+	// AnnotationApprovalDecision records a human approval decision ("approved" or
+	// "rejected") on a WaitingApproval AutomationRun to resume reconciliation.
+	AnnotationApprovalDecision = "faberops.dev/approval-decision"
+
+	// AnnotationApprovalActor identifies who approved or rejected a WaitingApproval run.
+	AnnotationApprovalActor = "faberops.dev/approval-actor"
+
+	// AnnotationApprovalComment carries an optional human review comment for an approval decision.
+	AnnotationApprovalComment = "faberops.dev/approval-comment"
+
+	// AnnotationPRFeedbackWatermark records the deterministic PR review feedback watermark
+	// processed by a pr_feedback follow-up AutomationRun so the same review never triggers twice.
+	AnnotationPRFeedbackWatermark = "faberops.dev/pr-feedback-watermark"
+
+	// AnnotationPRNumber records the target forge pull request number on a pr_feedback run.
+	AnnotationPRNumber = "faberops.dev/pr-number"
+
+	// AnnotationPRReviewIDs records the comma-separated forge review IDs handled by a pr_feedback run.
+	AnnotationPRReviewIDs = "faberops.dev/pr-review-ids"
+
+	// AnnotationPRCommentIDs records the comma-separated forge review comment IDs handled by a pr_feedback run.
+	AnnotationPRCommentIDs = "faberops.dev/pr-comment-ids"
+
+	// AnnotationSourceAPIVersion records the watched Kubernetes source object apiVersion
+	// for post-settle live CEL re-evaluation.
+	AnnotationSourceAPIVersion = "faberops.dev/source-apiversion"
+
+	// AnnotationSourceKind records the watched Kubernetes source object Kind
+	// for post-settle live CEL re-evaluation.
+	AnnotationSourceKind = "faberops.dev/source-kind"
+
+	// AnnotationSourceNamespace records the watched Kubernetes source object namespace
+	// for post-settle live CEL re-evaluation.
+	AnnotationSourceNamespace = "faberops.dev/source-namespace"
+
+	// AnnotationSourceName records the watched Kubernetes source object name
+	// for post-settle live CEL re-evaluation.
+	AnnotationSourceName = "faberops.dev/source-name"
+
+	// AnnotationTriggerName records the playbook trigger name that created this AutomationRun.
+	AnnotationTriggerName = "faberops.dev/trigger-name"
+
+	// TriggerSourcePRFeedback identifies a bounded follow-up run triggered by PR review feedback.
+	TriggerSourcePRFeedback = "pr_feedback"
+)
 
 // RunPhase represents the lifecycle phase of an AutomationRun.
 // +kubebuilder:validation:Enum=Pending;Settling;Running;Verifying;WaitingApproval;Succeeded;Failed;Skipped;Cancelled
@@ -370,6 +425,7 @@ func ValidateAutomationRunStatusSize(status *AutomationRunStatus) error {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:storageversion
 // +kubebuilder:resource:shortName=frun,categories=faber
 // +kubebuilder:printcolumn:name="Automation",type="string",JSONPath=".spec.automationRef.name"
 // +kubebuilder:printcolumn:name="Phase",type="string",JSONPath=".status.phase"

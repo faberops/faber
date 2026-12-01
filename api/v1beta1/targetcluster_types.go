@@ -118,6 +118,7 @@ type TargetClusterStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:storageversion
 // +kubebuilder:resource:shortName=ftc,categories=faber
 // +kubebuilder:printcolumn:name="APIServer",type="string",JSONPath=".spec.apiServer.url"
 // +kubebuilder:printcolumn:name="ReadOnly",type="boolean",JSONPath=".spec.readOnly"

@@ -20,8 +20,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/correlate"
 )
 
 func TestCorrelatedDispatcherWebhookBurstAndDisabledFastPath(t *testing.T) {
@@ -29,29 +30,18 @@ func TestCorrelatedDispatcherWebhookBurstAndDisabledFastPath(t *testing.T) {
 
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
 
-	tmpl := &faberv1alpha1.PolicyTemplate{
-		ObjectMeta: metav1.ObjectMeta{Name: "corr-tmpl", Namespace: "faber"},
-		Spec: faberv1alpha1.PolicyTemplateSpec{
-			Correlation: &faberv1alpha1.CorrelationConfig{
-				Enabled:      true,
-				Window:       &metav1.Duration{Duration: 5 * time.Second},
-				GroupBy:      faberv1alpha1.CorrelationGroupBySignature,
-				MaxGroupSize: 10,
-			},
-		},
-	}
-	corrPolicy := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "app-incidents", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			TemplateRef: &faberv1alpha1.LocalObjectRef{Name: "corr-tmpl"},
-			Triggers: []faberv1alpha1.TriggerSpec{
+	corrPB := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "corr-pb", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Diagnose correlated alert",
+			Triggers: []faberv1beta1.PlaybookTrigger{
 				{
 					Name: "alerts",
-					Webhook: &faberv1alpha1.WebhookTrigger{
+					Webhook: &faberv1beta1.WebhookTrigger{
 						Path:  "/webhooks/corr",
 						Input: `{"signature": event.signature, "namespace": event.namespace, "kind": "Pod", "name": event.pod, "summary": event.summary}`,
 					},
@@ -59,13 +49,28 @@ func TestCorrelatedDispatcherWebhookBurstAndDisabledFastPath(t *testing.T) {
 			},
 		},
 	}
-	directPolicy := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "direct-policy", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Triggers: []faberv1alpha1.TriggerSpec{
+	corrAuto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-incidents", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "corr-pb"},
+			Overrides: &faberv1beta1.AutomationOverrides{
+				Correlation: &faberv1beta1.CorrelationConfig{
+					Enabled:      true,
+					Window:       &metav1.Duration{Duration: 5 * time.Second},
+					GroupBy:      correlate.GroupBySignature,
+					MaxGroupSize: 10,
+				},
+			},
+		},
+	}
+	directPB := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "direct-pb", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Diagnose direct alert",
+			Triggers: []faberv1beta1.PlaybookTrigger{
 				{
 					Name: "direct",
-					Webhook: &faberv1alpha1.WebhookTrigger{
+					Webhook: &faberv1beta1.WebhookTrigger{
 						Path:  "/webhooks/direct",
 						Input: `{"signature": event.signature}`,
 					},
@@ -73,11 +78,17 @@ func TestCorrelatedDispatcherWebhookBurstAndDisabledFastPath(t *testing.T) {
 			},
 		},
 	}
+	directAuto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "direct-auto", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "direct-pb"},
+		},
+	}
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(tmpl, corrPolicy, directPolicy).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(corrPB, corrAuto, directPB, directAuto).
 		Build()
 
 	reg := prometheus.NewRegistry()
@@ -105,10 +116,10 @@ func TestCorrelatedDispatcherWebhookBurstAndDisabledFastPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWebhookHandler: %v", err)
 	}
-	handler.SyncPolicy(corrPolicy)
-	handler.SyncPolicy(directPolicy)
+	handler.SyncAutomation(ctx, corrAuto, corrPB)
+	handler.SyncAutomation(ctx, directAuto, directPB)
 
-	// 1. Correlation disabled: immediate 201 Created with zero added latency.
+	// 1. Correlation disabled: immediate 201 Created.
 	reqDirect := httptest.NewRequest(http.MethodPost, "/webhooks/direct", bytes.NewBufferString(`{"signature":"oom"}`))
 	recDirect := httptest.NewRecorder()
 	handler.ServeHTTP(recDirect, reqDirect)
@@ -116,7 +127,7 @@ func TestCorrelatedDispatcherWebhookBurstAndDisabledFastPath(t *testing.T) {
 		t.Fatalf("direct webhook status = %d, want 201 (%s)", recDirect.Code, recDirect.Body.String())
 	}
 
-	// 2. Correlation enabled (inherited from PolicyTemplate): 3 matching burst events collapse into 1 run.
+	// 2. Correlation enabled: 3 matching burst events collapse into 1 run.
 	for _, pod := range []string{"api-1", "api-2", "worker-1"} {
 		body := `{"signature":"postgres-connection-refused","namespace":"prod","pod":"` + pod + `","summary":"DB refused"}`
 		req := httptest.NewRequest(http.MethodPost, "/webhooks/corr", bytes.NewBufferString(body))
@@ -134,36 +145,27 @@ func TestCorrelatedDispatcherWebhookBurstAndDisabledFastPath(t *testing.T) {
 		t.Fatalf("Flush: %v", err)
 	}
 
-	var list faberv1alpha1.RemediationRunList
+	var list faberv1beta1.AutomationRunList
 	if err := k8sClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
 		t.Fatalf("List runs: %v", err)
 	}
 
-	var corrRuns []faberv1alpha1.RemediationRun
+	var corrRuns []faberv1beta1.AutomationRun
 	for _, r := range list.Items {
-		if r.Spec.PolicyRef.Name == "app-incidents" {
+		if r.Spec.AutomationRef.Name == "app-incidents" {
 			corrRuns = append(corrRuns, r)
 		}
 	}
 	if len(corrRuns) != 1 {
-		t.Fatalf("expected 1 correlated RemediationRun, got %d", len(corrRuns))
+		t.Fatalf("expected 1 correlated AutomationRun, got %d", len(corrRuns))
 	}
 
 	cr := corrRuns[0]
-	if cr.Status.Correlation == nil {
-		t.Fatal("expected RemediationRun.status.correlation to be populated")
+	if cr.Annotations[AnnotationCorrelationGroupBy] != correlate.GroupBySignature {
+		t.Fatalf("correlation groupBy annotation = %q, want signature", cr.Annotations[AnnotationCorrelationGroupBy])
 	}
-	if cr.Status.Correlation.GroupBy != faberv1alpha1.CorrelationGroupBySignature {
-		t.Fatalf("status.correlation.groupBy = %q, want signature", cr.Status.Correlation.GroupBy)
-	}
-	if cr.Status.Correlation.AbsorbedCount != 2 {
-		t.Fatalf("status.correlation.absorbedCount = %d, want 2", cr.Status.Correlation.AbsorbedCount)
-	}
-	if len(cr.Status.Correlation.AffectedWorkloads) != 3 {
-		t.Fatalf("status.correlation.affectedWorkloads = %v, want 3 workloads", cr.Status.Correlation.AffectedWorkloads)
-	}
-	if cr.Status.Correlation.WindowStartedAt == nil || cr.Status.Correlation.WindowClosedAt == nil {
-		t.Fatalf("expected WindowStartedAt and WindowClosedAt to be set: %+v", cr.Status.Correlation)
+	if cr.Annotations[AnnotationCorrelationAbsorbed] != "2" {
+		t.Fatalf("correlation absorbed annotation = %q, want 2", cr.Annotations[AnnotationCorrelationAbsorbed])
 	}
 
 	var inputObj map[string]any
@@ -174,8 +176,8 @@ func TestCorrelatedDispatcherWebhookBurstAndDisabledFastPath(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected correlation object in spec.input, got %v", inputObj)
 	}
-	if corrMap["groupId"] != cr.Status.Correlation.GroupID {
-		t.Fatalf("spec.input.correlation.groupId = %v, want %s", corrMap["groupId"], cr.Status.Correlation.GroupID)
+	if corrMap["groupId"] != cr.Annotations[AnnotationCorrelationGroupID] {
+		t.Fatalf("spec.input.correlation.groupId = %v, want %s", corrMap["groupId"], cr.Annotations[AnnotationCorrelationGroupID])
 	}
 
 	if got := testutil.ToFloat64(metrics.CorrelatedEventsTotal.WithLabelValues("app-incidents", "signature")); got != 2 {
@@ -188,25 +190,32 @@ func TestCorrelatedDispatcherK8sWatchAndPollingEmitter(t *testing.T) {
 
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
 
-	policy := &faberv1alpha1.MaintenancePolicy{
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "watch-pb", Namespace: "faber"},
+		Spec:       faberv1beta1.PlaybookSpec{Prompt: "Investigate pod crash"},
+	}
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "watch-corr", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Correlation: &faberv1alpha1.CorrelationConfig{
-				Enabled:      true,
-				Window:       &metav1.Duration{Duration: 5 * time.Second},
-				GroupBy:      faberv1alpha1.CorrelationGroupByNamespace,
-				MaxGroupSize: 10,
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "watch-pb"},
+			Overrides: &faberv1beta1.AutomationOverrides{
+				Correlation: &faberv1beta1.CorrelationConfig{
+					Enabled:      true,
+					Window:       &metav1.Duration{Duration: 5 * time.Second},
+					GroupBy:      correlate.GroupByNamespace,
+					MaxGroupSize: 10,
+				},
 			},
 		},
 	}
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(policy).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pb, auto).
 		Build()
 
 	reg := prometheus.NewRegistry()
@@ -223,7 +232,6 @@ func TestCorrelatedDispatcherK8sWatchAndPollingEmitter(t *testing.T) {
 		t.Fatalf("NewCorrelatedDispatcher: %v", err)
 	}
 
-	// Test K8sWatchManager.createRunForEvent submits to Correlator.
 	dynClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "", Version: "v1"}})
 	restMapper.Add(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}, meta.RESTScopeNamespace)
@@ -261,7 +269,6 @@ func TestCorrelatedDispatcherK8sWatchAndPollingEmitter(t *testing.T) {
 		}
 	}
 
-	// Also submit a polling event into the same namespace group via triggerRunEmitter.
 	emitter, err := newTriggerRunEmitter(k8sClient, nil, nil, nil, metrics, nil, nil, nil, nil, dispatcher)
 	if err != nil {
 		t.Fatalf("newTriggerRunEmitter: %v", err)
@@ -279,15 +286,15 @@ func TestCorrelatedDispatcherK8sWatchAndPollingEmitter(t *testing.T) {
 		t.Fatalf("Flush: %v", err)
 	}
 
-	var list faberv1alpha1.RemediationRunList
+	var list faberv1beta1.AutomationRunList
 	if err := k8sClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
 		t.Fatalf("List: %v", err)
 	}
 	if len(list.Items) != 1 {
-		t.Fatalf("expected 1 merged RemediationRun across k8s watch + log query, got %d", len(list.Items))
+		t.Fatalf("expected 1 merged AutomationRun across k8s watch + log query, got %d", len(list.Items))
 	}
-	if list.Items[0].Status.Correlation == nil || list.Items[0].Status.Correlation.AbsorbedCount != 2 {
-		t.Fatalf("unexpected correlation status: %+v", list.Items[0].Status.Correlation)
+	if list.Items[0].Annotations[AnnotationCorrelationAbsorbed] != "2" {
+		t.Fatalf("unexpected correlation absorbed annotation: %+v", list.Items[0].Annotations)
 	}
 	if got := testutil.ToFloat64(metrics.CorrelatedEventsTotal.WithLabelValues("watch-corr", "namespace")); got != 2 {
 		t.Fatalf("CorrelatedEventsTotal = %v, want 2", got)

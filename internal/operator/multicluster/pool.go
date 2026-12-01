@@ -20,7 +20,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 // ErrSecretNotFound indicates that a credential Secret referenced by a TargetCluster
@@ -96,7 +96,7 @@ func defaultClientFactory(cfg *rest.Config) (dynamic.Interface, kubernetes.Inter
 // GetClients returns cached Kubernetes clients for tc, automatically rebuilding
 // them whenever tc's resourceVersion or any referenced credential Secret's
 // resourceVersion changes.
-func (p *Pool) GetClients(ctx context.Context, tc *faberv1alpha1.TargetCluster) (*Clients, error) {
+func (p *Pool) GetClients(ctx context.Context, tc *faberv1beta1.TargetCluster) (*Clients, error) {
 	if tc == nil {
 		return nil, errors.New("multicluster: target cluster is nil")
 	}
@@ -105,9 +105,9 @@ func (p *Pool) GetClients(ctx context.Context, tc *faberv1alpha1.TargetCluster) 
 	}
 
 	hasKubeconfig := tc.Spec.KubeconfigSecretRef != nil
-	hasEndpoint := tc.Spec.Endpoint != nil
-	if hasKubeconfig == hasEndpoint {
-		return nil, fmt.Errorf("multicluster: TargetCluster %s/%s must set exactly one of kubeconfigSecretRef or endpoint", tc.Namespace, tc.Name)
+	hasAPIServer := tc.Spec.APIServer != nil
+	if hasKubeconfig == hasAPIServer {
+		return nil, fmt.Errorf("multicluster: TargetCluster %s/%s must set exactly one of kubeconfigSecretRef or apiServer", tc.Namespace, tc.Name)
 	}
 
 	var (
@@ -118,7 +118,7 @@ func (p *Pool) GetClients(ctx context.Context, tc *faberv1alpha1.TargetCluster) 
 	if hasKubeconfig {
 		restCfg, cacheKey, err = p.resolveKubeconfig(ctx, tc)
 	} else {
-		restCfg, cacheKey, err = p.resolveEndpoint(ctx, tc)
+		restCfg, cacheKey, err = p.resolveAPIServer(ctx, tc)
 	}
 	if err != nil {
 		return nil, err
@@ -163,7 +163,7 @@ func (p *Pool) GetClients(ctx context.Context, tc *faberv1alpha1.TargetCluster) 
 
 // CheckConnectivity probes the remote cluster discovery endpoint and returns
 // the reported Kubernetes server version (e.g. "v1.34.12").
-func (p *Pool) CheckConnectivity(ctx context.Context, tc *faberv1alpha1.TargetCluster) (string, error) {
+func (p *Pool) CheckConnectivity(ctx context.Context, tc *faberv1beta1.TargetCluster) (string, error) {
 	clients, err := p.GetClients(ctx, tc)
 	if err != nil {
 		return "", err
@@ -195,7 +195,7 @@ func (p *Pool) Evict(namespace, name string) {
 	p.mu.Unlock()
 }
 
-func (p *Pool) resolveKubeconfig(ctx context.Context, tc *faberv1alpha1.TargetCluster) (*rest.Config, string, error) {
+func (p *Pool) resolveKubeconfig(ctx context.Context, tc *faberv1beta1.TargetCluster) (*rest.Config, string, error) {
 	ref := tc.Spec.KubeconfigSecretRef
 	secName := strings.TrimSpace(ref.Name)
 	if secName == "" {
@@ -236,21 +236,21 @@ func (p *Pool) resolveKubeconfig(ctx context.Context, tc *faberv1alpha1.TargetCl
 	return restCfg, cacheKey, nil
 }
 
-func (p *Pool) resolveEndpoint(ctx context.Context, tc *faberv1alpha1.TargetCluster) (*rest.Config, string, error) {
-	ep := tc.Spec.Endpoint
-	serverURL := strings.TrimSpace(ep.Server)
+func (p *Pool) resolveAPIServer(ctx context.Context, tc *faberv1beta1.TargetCluster) (*rest.Config, string, error) {
+	ep := tc.Spec.APIServer
+	serverURL := strings.TrimSpace(ep.URL)
 	parsed, err := url.Parse(serverURL)
 	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
-		return nil, "", fmt.Errorf("multicluster: TargetCluster %s/%s has invalid endpoint server URL", tc.Namespace, tc.Name)
+		return nil, "", fmt.Errorf("multicluster: TargetCluster %s/%s has invalid apiServer URL", tc.Namespace, tc.Name)
 	}
 	if ep.BearerTokenSecretRef == nil || strings.TrimSpace(ep.BearerTokenSecretRef.Name) == "" {
-		return nil, "", fmt.Errorf("%w: endpoint.bearerTokenSecretRef is required on %s/%s", ErrSecretNotFound, tc.Namespace, tc.Name)
+		return nil, "", fmt.Errorf("%w: apiServer.bearerTokenSecretRef is required on %s/%s", ErrSecretNotFound, tc.Namespace, tc.Name)
 	}
 
 	tokRef := ep.BearerTokenSecretRef
 	tokKey := strings.TrimSpace(tokRef.Key)
 	if tokKey == "" {
-		return nil, "", fmt.Errorf("%w: endpoint.bearerTokenSecretRef.key is empty on %s/%s", ErrSecretNotFound, tc.Namespace, tc.Name)
+		return nil, "", fmt.Errorf("%w: apiServer.bearerTokenSecretRef.key is empty on %s/%s", ErrSecretNotFound, tc.Namespace, tc.Name)
 	}
 
 	var tokSec corev1.Secret
@@ -274,7 +274,7 @@ func (p *Pool) resolveEndpoint(ctx context.Context, tc *faberv1alpha1.TargetClus
 	if ep.CASecretRef != nil && strings.TrimSpace(ep.CASecretRef.Name) != "" {
 		caKey = strings.TrimSpace(ep.CASecretRef.Key)
 		if caKey == "" {
-			return nil, "", fmt.Errorf("%w: endpoint.caSecretRef.key is empty on %s/%s", ErrSecretNotFound, tc.Namespace, tc.Name)
+			return nil, "", fmt.Errorf("%w: apiServer.caSecretRef.key is empty on %s/%s", ErrSecretNotFound, tc.Namespace, tc.Name)
 		}
 		var caSec corev1.Secret
 		if err := p.reader.Get(ctx, types.NamespacedName{Namespace: tc.Namespace, Name: ep.CASecretRef.Name}, &caSec); err != nil {

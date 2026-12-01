@@ -8,303 +8,228 @@ import (
 	"strings"
 	"time"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
-	"github.com/faberops/faber/internal/observability"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/notify"
 	"github.com/faberops/faber/internal/store"
 )
 
-// EventNotifier dispatches lifecycle alerts and deterministic Notify route actions.
+// EventNotifier abstracts multi-sink notification delivery so tests and the
+// controller binary can plug in internal/operator/notify.Router cleanly.
 type EventNotifier interface {
-	NotifyEvent(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, msg notify.Notification) error
-	NotifyRoute(
-		ctx context.Context,
-		namespace string,
-		targets []faberv1alpha1.NotificationTarget,
-		targetName string,
-		ruleName string,
-		msg notify.Notification,
-	) error
+	NotifyEvent(ctx context.Context, auto *faberv1beta1.Automation, connectors []faberv1beta1.Connector, msg notify.Notification) error
+	NotifyRoute(ctx context.Context, connectors []faberv1beta1.Connector, targetName string, ruleName string, msg notify.Notification) error
 }
 
-// NewNotifyAdapter adapts an EventNotifier (such as *notify.Router) to the
-// RouteExecutor Notifier interface.
-func NewNotifyAdapter(n EventNotifier) Notifier {
-	if n == nil {
+// NotifyAdapter implements RouteExecutor's Notifier interface on top of
+// internal/operator/notify.Router.
+type NotifyAdapter struct {
+	Router EventNotifier
+}
+
+// NewNotifyAdapter wraps router as a RouteExecutor Notifier.
+func NewNotifyAdapter(router EventNotifier) Notifier {
+	if router == nil {
 		return nil
 	}
-	return &notifyAdapter{notifier: n}
+	return &NotifyAdapter{Router: router}
 }
 
-type notifyAdapter struct {
-	notifier EventNotifier
-}
-
-func (a *notifyAdapter) Notify(ctx context.Context, req NotifyRequest) error {
+// Notify dispatches a notify Playbook route through the 2-layer v1beta1 notification router.
+func (a *NotifyAdapter) Notify(ctx context.Context, req NotifyRequest) error {
+	if a == nil || a.Router == nil {
+		return nil
+	}
 	details := map[string]any{}
-	if req.RuleName != "" {
-		details["ruleName"] = req.RuleName
+	if len(req.Output) > 0 {
+		var parsed map[string]any
+		if err := json.Unmarshal(req.Output, &parsed); err == nil && parsed != nil {
+			details = parsed
+		} else {
+			details["rawOutput"] = string(req.Output)
+		}
 	}
-	if req.Target != "" {
-		details["target"] = req.Target
+	summary := fmt.Sprintf("Notify route %q matched for automation %s", req.RuleName, req.Policy)
+	if s, ok := details["summary"].(string); ok && strings.TrimSpace(s) != "" {
+		summary = strings.TrimSpace(s)
 	}
-	summary := summarizeOutputForNotification(req.Output, req.RuleName, req.RunName)
-	return a.notifier.NotifyRoute(ctx, req.Namespace, req.Targets, req.Target, req.RuleName, notify.Notification{
-		Event:   notify.EventNotify,
-		Policy:  req.Policy,
-		RunName: req.RunName,
-		RunID:   req.RunID,
-		Summary: summary,
-		Details: details,
-	})
+	msg := notify.Notification{
+		Event:     notify.EventNotify,
+		Policy:    req.Policy,
+		Namespace: req.Namespace,
+		RunID:     req.RunID,
+		RunName:   req.RunName,
+		Title:     fmt.Sprintf("Faber notification: %s", req.Policy),
+		Summary:   summary,
+		Details:   details,
+	}
+	return a.Router.NotifyRoute(ctx, req.Connectors, req.Target, req.RuleName, msg)
 }
 
-func (r *RemediationRunReconciler) notifyWaitingApproval(
+func (r *AutomationRunReconciler) dispatchLifecycleNotification(
 	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
-	run *faberv1alpha1.RemediationRun,
+	auto *faberv1beta1.Automation,
+	connectors []faberv1beta1.Connector,
+	msg notify.Notification,
+) {
+	if r == nil || r.Notifier == nil {
+		return
+	}
+	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := r.Notifier.NotifyEvent(notifyCtx, auto, connectors, msg); err != nil {
+		r.logger().Warn("lifecycle notification delivery failed",
+			slog.String("event", msg.Event),
+			slog.String("automation", msg.Policy),
+			slog.String("run_id", msg.RunID),
+			slog.Any("error", err),
+		)
+	}
+}
+
+func (r *AutomationRunReconciler) notifyWaitingApproval(
+	ctx context.Context,
+	auto *faberv1beta1.Automation,
+	connectors []faberv1beta1.Connector,
+	run *faberv1beta1.AutomationRun,
 	runID string,
 	tier1Res *Tier1ExecutionResult,
 	matchedRoutes []string,
 	storeRun *store.Run,
 	expiresAt time.Time,
 ) {
-	if r.Notifier == nil || policy == nil || run == nil {
+	if r.Notifier == nil || auto == nil || run == nil {
 		return
 	}
-	diffSummary, filesSummary := summarizeDiffForNotification(tier1Res)
-	expiry := expiresAt.UTC().Format(time.RFC3339)
-	summary := fmt.Sprintf("Run %s paused for human approval (%s), expires %s", run.Name, diffSummary, expiry)
+	filesChanged := 0
+	linesChanged := 0
+	if tier1Res != nil && tier1Res.Diff != nil {
+		filesChanged = tier1Res.Diff.ChangedFiles
+		linesChanged = tier1Res.Diff.ChangedLines
+	}
+	costUSD := 0.0
+	if storeRun != nil {
+		costUSD = storeRun.CostUSD
+	}
+	summary := fmt.Sprintf("Automation %s paused awaiting human approval until %s", auto.Name, expiresAt.UTC().Format(time.RFC3339))
+	if filesChanged > 0 || linesChanged > 0 {
+		summary = fmt.Sprintf("%s (%d files, %d lines changed)", summary, filesChanged, linesChanged)
+	}
 	details := map[string]any{
-		"diffSummary": diffSummary,
-		"expiresAt":   expiry,
+		"expiresAt":     expiresAt.UTC().Format(time.RFC3339),
+		"matchedRoutes": matchedRoutes,
+		"filesChanged":  filesChanged,
+		"linesChanged":  linesChanged,
+		"costUsd":       costUSD,
 	}
-	if filesSummary != "" {
-		details["files"] = filesSummary
+	if run.Status.Evidence != nil && run.Status.Evidence.VerdictDigest != "" {
+		details["verdictDigest"] = run.Status.Evidence.VerdictDigest
 	}
-	if len(matchedRoutes) > 0 {
-		details["matchedRoutes"] = strings.Join(matchedRoutes, ", ")
-	}
-	if storeRun != nil && strings.TrimSpace(storeRun.RootCause) != "" {
-		details["rootCause"] = strings.TrimSpace(storeRun.RootCause)
-	}
-	if err := r.Notifier.NotifyEvent(ctx, policy, notify.Notification{
-		Event:   notify.EventWaitingApproval,
-		Policy:  policy.Name,
-		RunName: run.Name,
-		RunID:   runID,
-		Summary: summary,
-		Details: details,
-	}); err != nil {
-		r.logger().Warn("waiting approval notification failed",
-			slog.String("run_id", runID),
-			slog.String("policy", policy.Name),
-			slog.String("error", err.Error()),
-		)
-	}
-}
-
-func (r *RemediationRunReconciler) notifyCircuitOpen(
-	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
-	run *faberv1alpha1.RemediationRun,
-	runID string,
-	scope string,
-	reason string,
-	summary string,
-	details map[string]any,
-	now time.Time,
-	window time.Duration,
-) {
-	if r.Notifier == nil || policy == nil {
-		return
-	}
-	key := circuitAlertKey(scope, policy)
-	if !r.shouldSendCircuitAlert(key, now, window) {
-		return
-	}
-	runName := ""
-	if run != nil {
-		runName = run.Name
-	}
-	if details == nil {
-		details = map[string]any{}
-	}
-	details["scope"] = scope
-	details["reason"] = reason
-	if err := r.Notifier.NotifyEvent(ctx, policy, notify.Notification{
-		Event:     notify.EventCircuitOpen,
-		Policy:    policy.Name,
-		RunName:   runName,
+	r.dispatchLifecycleNotification(ctx, auto, connectors, notify.Notification{
+		Event:     notify.EventWaitingApproval,
+		Policy:    auto.Name,
+		Namespace: run.Namespace,
 		RunID:     runID,
+		RunName:   run.Name,
+		Title:     fmt.Sprintf("Approval required: %s", auto.Name),
 		Summary:   summary,
 		Details:   details,
-		Timestamp: now.UTC(),
-	}); err != nil {
-		r.logger().Warn("circuit open notification failed",
-			slog.String("policy", policy.Name),
-			slog.String("scope", scope),
-			slog.String("reason", reason),
-			slog.String("error", err.Error()),
-		)
-	}
+	})
 }
 
-func (r *RemediationRunReconciler) notifyPROpened(
+func (r *AutomationRunReconciler) notifyPROpened(
 	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
-	run *faberv1alpha1.RemediationRun,
+	auto *faberv1beta1.Automation,
+	connectors []faberv1beta1.Connector,
+	run *faberv1beta1.AutomationRun,
 	runID string,
 ) {
-	if r.Notifier == nil || policy == nil || run == nil || run.Status.PR == nil {
+	if r.Notifier == nil || auto == nil || run == nil || run.Status.PR == nil || run.Status.PR.URL == "" {
 		return
 	}
-	pr := run.Status.PR
-	if pr.State != faberv1alpha1.PullRequestStateOpen {
-		return
-	}
-	summary := fmt.Sprintf("Pull request #%d opened for run %s", pr.Number, run.Name)
-	details := map[string]any{
-		"prState": string(pr.State),
-	}
-	if pr.URL != "" {
-		details["prUrl"] = pr.URL
-	}
-	if pr.Branch != "" {
-		details["branch"] = pr.Branch
-	}
-	if err := r.Notifier.NotifyEvent(ctx, policy, notify.Notification{
-		Event:   notify.EventPROpened,
-		Policy:  policy.Name,
-		RunName: run.Name,
-		RunID:   runID,
-		Summary: summary,
-		Details: details,
-	}); err != nil {
-		r.logger().Warn("pr opened notification failed",
-			slog.String("run_id", runID),
-			slog.String("policy", policy.Name),
-			slog.String("error", err.Error()),
-		)
-	}
+	r.dispatchLifecycleNotification(ctx, auto, connectors, notify.Notification{
+		Event:     notify.EventPROpened,
+		Policy:    auto.Name,
+		Namespace: run.Namespace,
+		RunID:     runID,
+		RunName:   run.Name,
+		Title:     fmt.Sprintf("Pull request opened: %s (#%d)", auto.Name, run.Status.PR.Number),
+		Summary:   fmt.Sprintf("Faber opened or updated PR #%d on branch %s", run.Status.PR.Number, run.Status.PR.Branch),
+		PRURL:     run.Status.PR.URL,
+		Details: map[string]any{
+			"prNumber":  run.Status.PR.Number,
+			"branch":    run.Status.PR.Branch,
+			"commitSha": run.Status.PR.CommitSHA,
+			"verified":  run.Status.PR.Verified,
+		},
+	})
 }
 
-func (r *RemediationRunReconciler) notifyRunFailed(
+func (r *AutomationRunReconciler) notifyRunFailed(
 	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
-	run *faberv1alpha1.RemediationRun,
+	auto *faberv1beta1.Automation,
+	connectors []faberv1beta1.Connector,
+	run *faberv1beta1.AutomationRun,
 	runID string,
 	errMsg string,
 ) {
-	if r.Notifier == nil || policy == nil || run == nil {
+	if r.Notifier == nil || auto == nil || run == nil {
 		return
 	}
-	summary := fmt.Sprintf("Remediation run %s failed", run.Name)
-	trimmedErr := strings.TrimSpace(errMsg)
-	if trimmedErr != "" {
-		if len(trimmedErr) > 300 {
-			trimmedErr = trimmedErr[:300]
+	r.dispatchLifecycleNotification(ctx, auto, connectors, notify.Notification{
+		Event:     notify.EventFailed,
+		Policy:    auto.Name,
+		Namespace: run.Namespace,
+		RunID:     runID,
+		RunName:   run.Name,
+		Title:     fmt.Sprintf("Run failed: %s", auto.Name),
+		Summary:   truncateStatusText(strings.TrimSpace(errMsg)),
+		Details: map[string]any{
+			"phase": string(run.Status.Phase),
+			"error": strings.TrimSpace(errMsg),
+		},
+	})
+}
+
+func (r *AutomationRunReconciler) notifyCircuitOpen(
+	ctx context.Context,
+	auto *faberv1beta1.Automation,
+	connectors []faberv1beta1.Connector,
+	run *faberv1beta1.AutomationRun,
+	runID string,
+	scope, reason, message string,
+	details map[string]any,
+) {
+	if r.Notifier == nil {
+		return
+	}
+	autoName := ""
+	ns := ""
+	runName := ""
+	if auto != nil {
+		autoName = auto.Name
+		ns = auto.Namespace
+	}
+	if run != nil {
+		if ns == "" {
+			ns = run.Namespace
 		}
-		summary = fmt.Sprintf("Remediation run %s failed: %s", run.Name, trimmedErr)
+		runName = run.Name
 	}
-	if err := r.Notifier.NotifyEvent(ctx, policy, notify.Notification{
-		Event:   notify.EventFailed,
-		Policy:  policy.Name,
-		RunName: run.Name,
-		RunID:   runID,
-		Summary: summary,
-	}); err != nil {
-		r.logger().Warn("run failed notification failed",
-			slog.String("run_id", runID),
-			slog.String("policy", policy.Name),
-			slog.String("error", err.Error()),
-		)
+	merged := map[string]any{
+		"scope":  scope,
+		"reason": reason,
 	}
-}
-
-func (r *RemediationRunReconciler) globalCircuitAlertWindow() time.Duration {
-	if r.GlobalCircuitAlertCooldown > 0 {
-		return r.GlobalCircuitAlertCooldown
+	for k, v := range details {
+		merged[k] = v
 	}
-	return faberv1alpha1.DefaultCircuitOpenCooldown
-}
-
-func circuitAlertKey(scope string, policy *faberv1alpha1.MaintenancePolicy) string {
-	if scope == observability.CircuitBreakerScopeGlobal {
-		return "global"
-	}
-	if policy == nil {
-		return "policy:unknown"
-	}
-	return "policy:" + policy.Namespace + "/" + policy.Name
-}
-
-func (r *RemediationRunReconciler) shouldSendCircuitAlert(key string, now time.Time, window time.Duration) bool {
-	if window <= 0 {
-		window = faberv1alpha1.DefaultCircuitOpenCooldown
-	}
-	r.alertMu.Lock()
-	defer r.alertMu.Unlock()
-	if r.circuitAlertSent == nil {
-		r.circuitAlertSent = make(map[string]time.Time)
-	}
-	if lastSent, ok := r.circuitAlertSent[key]; ok && now.Before(lastSent.Add(window)) {
-		return false
-	}
-	r.circuitAlertSent[key] = now
-	return true
-}
-
-func (r *RemediationRunReconciler) clearCircuitAlert(key string) {
-	r.alertMu.Lock()
-	defer r.alertMu.Unlock()
-	delete(r.circuitAlertSent, key)
-}
-
-func summarizeDiffForNotification(tier1Res *Tier1ExecutionResult) (string, string) {
-	if tier1Res == nil || tier1Res.Diff == nil {
-		return "no repository diff", ""
-	}
-	d := tier1Res.Diff
-	summary := fmt.Sprintf("%d file(s), %d line(s) changed", d.ChangedFiles, d.ChangedLines)
-	var paths []string
-	for _, f := range d.Additions {
-		if f.Path != "" {
-			paths = append(paths, f.Path)
-		}
-	}
-	for _, f := range d.Deletions {
-		if f.Path != "" {
-			paths = append(paths, f.Path)
-		}
-	}
-	if len(paths) > 5 {
-		more := len(paths) - 5
-		paths = append(paths[:5], fmt.Sprintf("and %d more", more))
-	}
-	return summary, strings.Join(paths, ", ")
-}
-
-func summarizeOutputForNotification(output json.RawMessage, ruleName, runName string) string {
-	if len(output) > 0 {
-		var parsed map[string]any
-		if err := json.Unmarshal(output, &parsed); err == nil {
-			for _, field := range []string{"summary", "message", "rootCause", "reason"} {
-				if v, ok := parsed[field].(string); ok && strings.TrimSpace(v) != "" {
-					s := strings.TrimSpace(v)
-					if len(s) > 400 {
-						s = s[:400]
-					}
-					return s
-				}
-			}
-		}
-	}
-	if ruleName != "" && runName != "" {
-		return fmt.Sprintf("Route %s triggered for run %s", ruleName, runName)
-	}
-	if runName != "" {
-		return fmt.Sprintf("Notification triggered for run %s", runName)
-	}
-	return "Policy notification triggered"
+	r.dispatchLifecycleNotification(ctx, auto, connectors, notify.Notification{
+		Event:     notify.EventCircuitOpen,
+		Policy:    autoName,
+		Namespace: ns,
+		RunID:     runID,
+		RunName:   runName,
+		Title:     fmt.Sprintf("Circuit breaker open (%s): %s", scope, autoName),
+		Summary:   message,
+		Details:   merged,
+	})
 }

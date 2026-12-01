@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 // WebhookConfig configures the generic JSON webhook notification sink.
@@ -37,7 +35,7 @@ func NewWebhookSink(cfg WebhookConfig) (*WebhookSink, error) {
 	}
 	name := strings.TrimSpace(cfg.Name)
 	if name == "" {
-		name = string(faberv1alpha1.NotificationTargetWebhook)
+		name = string(SinkTypeWebhook)
 	}
 	return &WebhookSink{
 		name:        name,
@@ -53,9 +51,9 @@ func (s *WebhookSink) Name() string {
 	return s.name
 }
 
-// Type returns NotificationTargetWebhook.
-func (s *WebhookSink) Type() faberv1alpha1.NotificationTargetType {
-	return faberv1alpha1.NotificationTargetWebhook
+// Type returns SinkTypeWebhook.
+func (s *WebhookSink) Type() SinkType {
+	return SinkTypeWebhook
 }
 
 // Send POSTs msg as structured JSON to the configured webhook endpoint.

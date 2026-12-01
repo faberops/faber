@@ -17,15 +17,13 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
-	"github.com/faberops/faber/internal/operator/presets"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -149,9 +147,9 @@ func ValidateTriggerWatchNamespaces(triggerName string, triggerNamespaces []stri
 }
 
 type transitionKey struct {
-	policyKey   string
-	triggerName string
-	objectID    string
+	automationKey string
+	triggerName   string
+	objectID      string
 }
 
 type desiredK8sWatch struct {
@@ -166,20 +164,19 @@ type desiredK8sWatch struct {
 	inputExpr     string
 }
 
-type activePolicyWatches struct {
-	namespace   string
-	policyName  string
-	fingerprint string
-	watches     []desiredK8sWatch
-	cancel      context.CancelFunc
-	syncFns     []cache.InformerSynced
-	running     bool
+type activeAutomationWatches struct {
+	namespace      string
+	automationName string
+	fingerprint    string
+	watches        []desiredK8sWatch
+	cancel         context.CancelFunc
+	syncFns        []cache.InformerSynced
+	running        bool
 }
 
 // K8sWatchManager runs client-go dynamic shared informers scoped strictly to
 // the GVRs, optional namespaces and label selectors declared by active,
-// non-suspended MaintenancePolicy objects. It implements controller-runtime's
-// manager.Runnable interface.
+// non-suspended Automation + Playbook objects.
 type K8sWatchManager struct {
 	k8sClient       client.Client
 	queueGate       *PolicyQueueGate
@@ -199,7 +196,7 @@ type K8sWatchManager struct {
 	runCtx       context.Context
 	startedCh    chan struct{}
 	startOnce    sync.Once
-	policies     map[string]*activePolicyWatches
+	automations  map[string]*activeAutomationWatches
 	matchedState map[transitionKey]bool
 }
 
@@ -250,7 +247,7 @@ func NewK8sWatchManager(cfg K8sWatchManagerConfig) (*K8sWatchManager, error) {
 		logger:          logger,
 		now:             nowFn,
 		startedCh:       make(chan struct{}),
-		policies:        make(map[string]*activePolicyWatches),
+		automations:     make(map[string]*activeAutomationWatches),
 		matchedState:    make(map[transitionKey]bool),
 	}, nil
 }
@@ -274,7 +271,7 @@ func (m *K8sWatchManager) WatchNamespaces() []string {
 
 // ResolveKubernetesTriggerGVR validates a KubernetesTrigger's apiVersion/kind,
 // refuses Secret watches unconditionally and resolves the target GVR via mapper.
-func ResolveKubernetesTriggerGVR(trig *faberv1alpha1.KubernetesTrigger, mapper meta.RESTMapper) (schema.GroupVersionResource, error) {
+func ResolveKubernetesTriggerGVR(trig *faberv1beta1.KubernetesTrigger, mapper meta.RESTMapper) (schema.GroupVersionResource, error) {
 	if trig == nil {
 		return schema.GroupVersionResource{}, errors.New("trigger: kubernetes trigger is nil")
 	}
@@ -310,7 +307,7 @@ func ResolveKubernetesTriggerGVR(trig *faberv1alpha1.KubernetesTrigger, mapper m
 }
 
 // ValidateKubernetesTrigger validates GVR resolution, label selector and CEL expressions.
-func ValidateKubernetesTrigger(trig *faberv1alpha1.KubernetesTrigger, mapper meta.RESTMapper, celEval *CELEvaluator) error {
+func ValidateKubernetesTrigger(trig *faberv1beta1.KubernetesTrigger, mapper meta.RESTMapper, celEval *CELEvaluator) error {
 	if _, err := ResolveKubernetesTriggerGVR(trig, mapper); err != nil {
 		return err
 	}
@@ -330,14 +327,13 @@ func ValidateKubernetesTrigger(trig *faberv1alpha1.KubernetesTrigger, mapper met
 	return nil
 }
 
-// Start runs all synced policy informers until ctx is cancelled and tears them
-// down cleanly on shutdown.
+// Start runs all synced informers until ctx is cancelled and tears them down cleanly on shutdown.
 func (m *K8sWatchManager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	m.runCtx = ctx
-	for key, pw := range m.policies {
+	for key, pw := range m.automations {
 		if !pw.running {
-			m.startPolicyWatchesLocked(ctx, key, pw)
+			m.startAutomationWatchesLocked(ctx, key, pw)
 		}
 	}
 	m.mu.Unlock()
@@ -346,34 +342,32 @@ func (m *K8sWatchManager) Start(ctx context.Context) error {
 	<-ctx.Done()
 
 	m.mu.Lock()
-	for _, pw := range m.policies {
-		m.stopPolicyWatchesLocked(pw)
+	for _, pw := range m.automations {
+		m.stopAutomationWatchesLocked(pw)
 	}
 	m.mu.Unlock()
 	return nil
 }
 
-// SyncPolicy reconciles dynamic shared informers for policy. Suspended policies
-// or policies without Kubernetes triggers have all watchers stopped immediately.
-func (m *K8sWatchManager) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) error {
-	if policy == nil {
+// SyncAutomation reconciles dynamic shared informers for auto and its Playbook.
+func (m *K8sWatchManager) SyncAutomation(ctx context.Context, auto *faberv1beta1.Automation, pb *faberv1beta1.Playbook) error {
+	if auto == nil {
 		return nil
 	}
-	expanded, err := presets.ExpandPolicy(policy)
+	resolved, err := ResolveAutomationObject(ctx, m.k8sClient, auto, pb)
 	if err != nil {
 		return err
 	}
-	policy = expanded
-	key := policy.Namespace + "/" + policy.Name
+	key := auto.Namespace + "/" + auto.Name
 
-	if policy.Spec.Suspended {
-		m.RemovePolicy(policy.Namespace, policy.Name)
+	if auto.Spec.Suspended || resolved.Playbook == nil {
+		m.RemoveAutomation(auto.Namespace, auto.Name)
 		return nil
 	}
 
-	watches, fp, err := m.buildDesiredWatches(policy)
+	watches, fp, err := m.buildDesiredWatches(resolved)
 	if err != nil {
-		m.RemovePolicy(policy.Namespace, policy.Name)
+		m.RemoveAutomation(auto.Namespace, auto.Name)
 		return err
 	}
 
@@ -381,52 +375,52 @@ func (m *K8sWatchManager) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) er
 	defer m.mu.Unlock()
 
 	if len(watches) == 0 {
-		m.removePolicyLocked(key)
+		m.removeAutomationLocked(key)
 		return nil
 	}
 
-	if existing, ok := m.policies[key]; ok && existing.fingerprint == fp {
+	if existing, ok := m.automations[key]; ok && existing.fingerprint == fp {
 		if m.runCtx != nil && !existing.running {
-			m.startPolicyWatchesLocked(m.runCtx, key, existing)
+			m.startAutomationWatchesLocked(m.runCtx, key, existing)
 		}
 		return nil
 	}
 
-	m.removePolicyLocked(key)
-	pw := &activePolicyWatches{
-		namespace:   policy.Namespace,
-		policyName:  policy.Name,
-		fingerprint: fp,
-		watches:     watches,
+	m.removeAutomationLocked(key)
+	pw := &activeAutomationWatches{
+		namespace:      auto.Namespace,
+		automationName: auto.Name,
+		fingerprint:    fp,
+		watches:        watches,
 	}
-	m.policies[key] = pw
+	m.automations[key] = pw
 	if m.runCtx != nil {
-		m.startPolicyWatchesLocked(m.runCtx, key, pw)
+		m.startAutomationWatchesLocked(m.runCtx, key, pw)
 	}
 	return nil
 }
 
-// RemovePolicy stops and removes all dynamic informers and cached transition
-// state owned by the named policy.
-func (m *K8sWatchManager) RemovePolicy(namespace, name string) {
+// RemoveAutomation stops and removes all dynamic informers and cached transition state
+// owned by the named Automation.
+func (m *K8sWatchManager) RemoveAutomation(namespace, name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.removePolicyLocked(namespace + "/" + name)
+	m.removeAutomationLocked(namespace + "/" + name)
 }
 
-func (m *K8sWatchManager) removePolicyLocked(key string) {
-	if pw, ok := m.policies[key]; ok {
-		m.stopPolicyWatchesLocked(pw)
-		delete(m.policies, key)
+func (m *K8sWatchManager) removeAutomationLocked(key string) {
+	if pw, ok := m.automations[key]; ok {
+		m.stopAutomationWatchesLocked(pw)
+		delete(m.automations, key)
 	}
 	for tk := range m.matchedState {
-		if tk.policyKey == key {
+		if tk.automationKey == key {
 			delete(m.matchedState, tk)
 		}
 	}
 }
 
-func (m *K8sWatchManager) stopPolicyWatchesLocked(pw *activePolicyWatches) {
+func (m *K8sWatchManager) stopAutomationWatchesLocked(pw *activeAutomationWatches) {
 	if pw == nil {
 		return
 	}
@@ -443,18 +437,18 @@ func (m *K8sWatchManager) stopPolicyWatchesLocked(pw *activePolicyWatches) {
 	for _, w := range pw.watches {
 		m.logger.Info("k8s informer watch stopped",
 			slog.String("gvr", w.gvr.String()),
-			slog.String("policy", pw.policyName),
+			slog.String("automation", pw.automationName),
 			slog.String("trigger", w.triggerName),
 			slog.Any("namespaces", formatWatchNamespaces(w.namespaces)),
 		)
 	}
 }
 
-// ActiveWatchCount returns the number of active informer instances for a policy.
+// ActiveWatchCount returns the number of active informer instances for an Automation.
 func (m *K8sWatchManager) ActiveWatchCount(namespace, name string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	pw, ok := m.policies[namespace+"/"+name]
+	pw, ok := m.automations[namespace+"/"+name]
 	if !ok {
 		return 0
 	}
@@ -465,8 +459,7 @@ func (m *K8sWatchManager) ActiveWatchCount(namespace, name string) int {
 	return count
 }
 
-// WaitForSync blocks until Start has launched all initial informers and their
-// caches have synced, or ctx expires. Intended for deterministic startup checks and tests.
+// WaitForSync blocks until Start has launched all initial informers and their caches have synced.
 func (m *K8sWatchManager) WaitForSync(ctx context.Context) bool {
 	select {
 	case <-m.startedCh:
@@ -476,7 +469,7 @@ func (m *K8sWatchManager) WaitForSync(ctx context.Context) bool {
 
 	m.mu.Lock()
 	var fns []cache.InformerSynced
-	for _, pw := range m.policies {
+	for _, pw := range m.automations {
 		fns = append(fns, pw.syncFns...)
 	}
 	m.mu.Unlock()
@@ -486,12 +479,12 @@ func (m *K8sWatchManager) WaitForSync(ctx context.Context) bool {
 	return cache.WaitForCacheSync(ctx.Done(), fns...)
 }
 
-func (m *K8sWatchManager) buildDesiredWatches(policy *faberv1alpha1.MaintenancePolicy) ([]desiredK8sWatch, string, error) {
+func (m *K8sWatchManager) buildDesiredWatches(resolved *ResolvedAutomation) ([]desiredK8sWatch, string, error) {
 	var (
 		out      []desiredK8sWatch
 		rawCheck = make([]map[string]any, 0)
 	)
-	for idx, trig := range policy.Spec.Triggers {
+	for idx, trig := range resolved.Playbook.Spec.Triggers {
 		if trig.Kubernetes == nil {
 			continue
 		}
@@ -506,10 +499,14 @@ func (m *K8sWatchManager) buildDesiredWatches(policy *faberv1alpha1.MaintenanceP
 		if trigName == "" {
 			trigName = fmt.Sprintf("kubernetes-%d", idx)
 		}
-		if err := ValidateTriggerWatchNamespaces(trigName, trig.Kubernetes.Namespaces, m.watchNamespaces); err != nil {
+		rawNamespaces := trig.Kubernetes.Namespaces
+		if len(rawNamespaces) == 0 && len(resolved.Namespaces) > 0 {
+			rawNamespaces = resolved.Namespaces
+		}
+		if err := ValidateTriggerWatchNamespaces(trigName, rawNamespaces, m.watchNamespaces); err != nil {
 			return nil, "", fmt.Errorf("triggers[%d].kubernetes: %w", idx, err)
 		}
-		namespaces := normalizeNamespaces(trig.Kubernetes.Namespaces)
+		namespaces := normalizeNamespaces(rawNamespaces)
 		labelSel := ""
 		var parsedSel labels.Selector
 		if trig.Kubernetes.LabelSelector != nil {
@@ -551,7 +548,7 @@ func (m *K8sWatchManager) buildDesiredWatches(policy *faberv1alpha1.MaintenanceP
 	return out, string(b), nil
 }
 
-func (m *K8sWatchManager) startPolicyWatchesLocked(parentCtx context.Context, policyKey string, pw *activePolicyWatches) {
+func (m *K8sWatchManager) startAutomationWatchesLocked(parentCtx context.Context, automationKey string, pw *activeAutomationWatches) {
 	watchCtx, cancel := context.WithCancel(parentCtx)
 	pw.cancel = cancel
 	pw.running = true
@@ -582,7 +579,7 @@ func (m *K8sWatchManager) startPolicyWatchesLocked(parentCtx context.Context, po
 					if u == nil {
 						return
 					}
-					m.handleEvent(watchCtx, policyKey, pw.namespace, pw.policyName, watchSpec, K8sEventAdded, u, nil)
+					m.handleEvent(watchCtx, automationKey, pw.namespace, pw.automationName, watchSpec, K8sEventAdded, u, nil)
 				},
 				UpdateFunc: func(oldObj, newObj any) {
 					newU := asUnstructured(newObj)
@@ -590,18 +587,18 @@ func (m *K8sWatchManager) startPolicyWatchesLocked(parentCtx context.Context, po
 						return
 					}
 					oldU := asUnstructured(oldObj)
-					m.handleEvent(watchCtx, policyKey, pw.namespace, pw.policyName, watchSpec, K8sEventModified, newU, oldU)
+					m.handleEvent(watchCtx, automationKey, pw.namespace, pw.automationName, watchSpec, K8sEventModified, newU, oldU)
 				},
 				DeleteFunc: func(obj any) {
 					u := asUnstructured(obj)
 					if u == nil {
 						return
 					}
-					m.handleEvent(watchCtx, policyKey, pw.namespace, pw.policyName, watchSpec, K8sEventDeleted, u, nil)
+					m.handleEvent(watchCtx, automationKey, pw.namespace, pw.automationName, watchSpec, K8sEventDeleted, u, nil)
 				},
 			}); err != nil {
 				m.logger.Error("register k8s watch event handler failed",
-					slog.String("policy", pw.policyName),
+					slog.String("automation", pw.automationName),
 					slog.String("trigger", watchSpec.triggerName),
 					slog.String("gvr", watchSpec.gvr.String()),
 					slog.Any("error", err),
@@ -616,7 +613,7 @@ func (m *K8sWatchManager) startPolicyWatchesLocked(parentCtx context.Context, po
 		if startedForSpec {
 			m.logger.Info("k8s informer watch started",
 				slog.String("gvr", watchSpec.gvr.String()),
-				slog.String("policy", pw.policyName),
+				slog.String("automation", pw.automationName),
 				slog.String("trigger", watchSpec.triggerName),
 				slog.Any("namespaces", formatWatchNamespaces(watchSpec.namespaces)),
 			)
@@ -638,7 +635,7 @@ func formatWatchNamespaces(namespaces []string) []string {
 
 func (m *K8sWatchManager) handleEvent(
 	ctx context.Context,
-	policyKey, policyNamespace, policyName string,
+	automationKey, namespace, automationName string,
 	watchSpec desiredK8sWatch,
 	eventType string,
 	obj, oldObj *unstructured.Unstructured,
@@ -646,8 +643,6 @@ func (m *K8sWatchManager) handleEvent(
 	if ctx.Err() != nil {
 		return
 	}
-	// Defense-in-depth client-side label selector filtering (also ensures
-	// deterministic filtering with client-go fake dynamic watch streams).
 	if watchSpec.selector != nil && !watchSpec.selector.Matches(labels.Set(obj.GetLabels())) {
 		return
 	}
@@ -665,7 +660,7 @@ func (m *K8sWatchManager) handleEvent(
 	matched, err := m.cel.EvalMatch(watchSpec.matchExpr, eventMap, nil)
 	if err != nil {
 		m.logger.Warn("k8s watch match cel evaluation failed",
-			slog.String("policy", policyName),
+			slog.String("automation", automationName),
 			slog.String("trigger", watchSpec.triggerName),
 			slog.String("event_type", eventType),
 			slog.Any("error", err),
@@ -674,9 +669,9 @@ func (m *K8sWatchManager) handleEvent(
 	}
 
 	tk := transitionKey{
-		policyKey:   policyKey,
-		triggerName: watchSpec.triggerName,
-		objectID:    objectIdentity(obj),
+		automationKey: automationKey,
+		triggerName:   watchSpec.triggerName,
+		objectID:      objectIdentity(obj),
 	}
 
 	shouldFire := m.recordTransition(tk, eventType, matched)
@@ -687,9 +682,9 @@ func (m *K8sWatchManager) handleEvent(
 	fireCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	if err := m.createRunForEvent(fireCtx, policyNamespace, policyName, watchSpec, obj, eventMap); err != nil {
-		m.logger.Error("create remediation run from k8s watch failed",
-			slog.String("policy", policyName),
+	if err := m.createRunForEvent(fireCtx, namespace, automationName, watchSpec, obj, eventMap); err != nil {
+		m.logger.Error("create automation run from k8s watch failed",
+			slog.String("automation", automationName),
 			slog.String("trigger", watchSpec.triggerName),
 			slog.String("object", obj.GetNamespace()+"/"+obj.GetName()),
 			slog.Any("error", err),
@@ -701,8 +696,7 @@ func (m *K8sWatchManager) recordTransition(tk transitionKey, eventType string, m
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Policy may have been removed or suspended concurrently while this event was in flight.
-	if _, active := m.policies[tk.policyKey]; !active {
+	if _, active := m.automations[tk.automationKey]; !active {
 		return false
 	}
 
@@ -724,21 +718,17 @@ func (m *K8sWatchManager) recordTransition(tk transitionKey, eventType string, m
 
 func (m *K8sWatchManager) createRunForEvent(
 	ctx context.Context,
-	policyNamespace, policyName string,
+	namespace, automationName string,
 	watchSpec desiredK8sWatch,
 	obj *unstructured.Unstructured,
 	eventMap map[string]any,
 ) error {
-	var rawPolicy faberv1alpha1.MaintenancePolicy
-	if err := m.k8sClient.Get(ctx, types.NamespacedName{Namespace: policyNamespace, Name: policyName}, &rawPolicy); err != nil {
-		return fmt.Errorf("load policy %s/%s: %w", policyNamespace, policyName, err)
-	}
-	expanded, tmpl, err := presets.ResolvePolicy(ctx, m.k8sClient, &rawPolicy)
+	resolved, err := ResolveAutomation(ctx, m.k8sClient, namespace, automationName)
 	if err != nil {
-		return fmt.Errorf("resolve policy %s/%s: %w", policyNamespace, policyName, err)
+		return err
 	}
-	policy := *expanded
-	if policy.Spec.Suspended {
+	auto := resolved.Automation
+	if auto.Spec.Suspended {
 		return nil
 	}
 
@@ -752,18 +742,15 @@ func (m *K8sWatchManager) createRunForEvent(
 		inputMap = map[string]any{}
 	}
 
-	dedupeKey, err := m.cel.EvalDedupeKey(policy.Spec.Policy.DedupeKey, inputMap)
+	dedupeKey, err := m.cel.EvalDedupeKey(resolved.DedupeKey, inputMap)
 	if err != nil {
 		return fmt.Errorf("eval dedupeKey cel: %w", err)
 	}
 	if dedupeKey == "" {
-		dedupeKey = defaultK8sWatchDedupeKey(policy.Name, watchSpec.kind, obj, inputMap)
+		dedupeKey = defaultK8sWatchDedupeKey(auto.Name, watchSpec.kind, obj, inputMap)
 	}
 
-	corrSpec, corrErr := resolveCorrelationSpec(tmpl, &rawPolicy)
-	if corrErr != nil {
-		return fmt.Errorf("resolve correlation for %s/%s: %w", policyNamespace, policyName, corrErr)
-	}
+	corrSpec := resolveCorrelationSpec(resolved.Correlation)
 	if corrSpec.Enabled && m.correlator != nil {
 		sourceAPIVersion := strings.TrimSpace(obj.GetAPIVersion())
 		if sourceAPIVersion == "" {
@@ -774,66 +761,63 @@ func (m *K8sWatchManager) createRunForEvent(
 			sourceKind = watchSpec.kind
 		}
 		annotations := map[string]string{
-			faberv1alpha1.AnnotationSourceAPIVersion: sourceAPIVersion,
-			faberv1alpha1.AnnotationSourceKind:       sourceKind,
-			faberv1alpha1.AnnotationSourceNamespace:  obj.GetNamespace(),
-			faberv1alpha1.AnnotationSourceName:       obj.GetName(),
-			faberv1alpha1.AnnotationTriggerName:      watchSpec.triggerName,
+			faberv1beta1.AnnotationSourceAPIVersion: sourceAPIVersion,
+			faberv1beta1.AnnotationSourceKind:       sourceKind,
+			faberv1beta1.AnnotationSourceNamespace:  obj.GetNamespace(),
+			faberv1beta1.AnnotationSourceName:       obj.GetName(),
+			faberv1beta1.AnnotationTriggerName:      watchSpec.triggerName,
 		}
-		ev := buildK8sCorrelatedEvent(&policy, watchSpec.triggerName, dedupeKey, obj, sourceKind, inputMap, annotations, m.now())
+		ev := buildK8sCorrelatedEvent(auto, watchSpec.triggerName, dedupeKey, obj, sourceKind, inputMap, annotations, m.now())
 		if submitErr := m.correlator.Submit(ctx, corrSpec, ev); submitErr != nil {
 			return fmt.Errorf("submit correlated k8s event: %w", submitErr)
 		}
 		return nil
 	}
 
-	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent
-	// watch bursts cannot race past maxQueuedRuns.
 	m.queueGate.Lock()
 	defer m.queueGate.Unlock()
 
-	// Deduplicate against any in-flight or settling run and enforce cooldown/maxRunsPerKey.
-	if existing, err := m.findActiveOrSettlingRun(ctx, &policy, dedupeKey); err != nil {
+	if existing, err := m.findActiveOrSettlingRun(ctx, auto, dedupeKey); err != nil {
 		return fmt.Errorf("check active runs: %w", err)
 	} else if existing != "" {
 		m.logger.Debug("coalesced k8s watch event into existing run",
-			slog.String("policy", policy.Name),
+			slog.String("automation", auto.Name),
 			slog.String("dedupe_key", dedupeKey),
 			slog.String("run", existing),
 		)
 		return nil
 	}
 
-	if cooledDown, err := m.isCooledDown(ctx, &policy, dedupeKey); err != nil {
+	if cooledDown, err := m.isCooledDown(ctx, resolved, dedupeKey); err != nil {
 		return fmt.Errorf("check cooldown: %w", err)
 	} else if cooledDown {
 		m.logger.Debug("suppressed k8s watch event during cooldown",
-			slog.String("policy", policy.Name),
+			slog.String("automation", auto.Name),
 			slog.String("dedupe_key", dedupeKey),
 		)
 		return nil
 	}
 
-	maxQueued := effectiveMaxQueuedRuns(&policy)
-	queuedCount, err := m.queueGate.CountQueuedOrActive(ctx, m.k8sClient, policy.Namespace, policy.Name)
+	maxQueued := effectiveMaxQueuedRuns(&resolved.Limits)
+	queuedCount, err := m.queueGate.CountQueuedOrActive(ctx, m.k8sClient, auto.Namespace, auto.Name)
 	if err != nil {
 		return fmt.Errorf("count queued runs: %w", err)
 	}
 	if queuedCount >= maxQueued {
-		m.logger.Warn("dropped k8s watch trigger because policy queue is full",
-			slog.String("policy", policy.Name),
+		m.logger.Warn("dropped k8s watch trigger because automation queue is full",
+			slog.String("automation", auto.Name),
 			slog.String("trigger", watchSpec.triggerName),
 			slog.String("dedupe_key", dedupeKey),
 			slog.Int("queued_runs", queuedCount),
 			slog.Int("max_queued_runs", maxQueued),
 		)
 		if m.metrics != nil {
-			m.metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonQueueFull)
+			m.metrics.IncTriggerDropped(auto.Name, observability.TriggerDropReasonQueueFull)
 		}
 		m.audit.Record(observability.AuditEvent{
 			EventType: observability.AuditEventTriggerDropped,
-			Namespace: policy.Namespace,
-			Policy:    policy.Name,
+			Namespace: auto.Namespace,
+			Policy:    auto.Name,
 			Actor:     "kubernetes",
 			Outcome:   "dropped",
 			Reason:    observability.TriggerDropReasonQueueFull,
@@ -856,38 +840,38 @@ func (m *K8sWatchManager) createRunForEvent(
 		sourceKind = watchSpec.kind
 	}
 
-	run := &faberv1alpha1.RemediationRun{
+	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      generateRunName(policy.Name),
-			Namespace: policy.Namespace,
+			Name:      generateRunName(auto.Name),
+			Namespace: auto.Namespace,
 			Labels: map[string]string{
-				LabelPolicy:        policy.Name,
+				LabelAutomation:    auto.Name,
 				LabelTriggerSource: "kubernetes",
 			},
 			Annotations: map[string]string{
-				faberv1alpha1.AnnotationSourceAPIVersion: sourceAPIVersion,
-				faberv1alpha1.AnnotationSourceKind:       sourceKind,
-				faberv1alpha1.AnnotationSourceNamespace:  obj.GetNamespace(),
-				faberv1alpha1.AnnotationSourceName:       obj.GetName(),
-				faberv1alpha1.AnnotationTriggerName:      watchSpec.triggerName,
+				faberv1beta1.AnnotationSourceAPIVersion: sourceAPIVersion,
+				faberv1beta1.AnnotationSourceKind:       sourceKind,
+				faberv1beta1.AnnotationSourceNamespace:  obj.GetNamespace(),
+				faberv1beta1.AnnotationSourceName:       obj.GetName(),
+				faberv1beta1.AnnotationTriggerName:      watchSpec.triggerName,
 			},
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
 			TriggerSource: "kubernetes",
-			TriggerOrigin: faberv1alpha1.TriggerOriginTrigger,
+			TriggerOrigin: faberv1beta1.TriggerOriginTrigger,
 			DedupeKey:     dedupeKey,
 			Input:         &apiextensionsv1.JSON{Raw: inputJSON},
 		},
 	}
 	if err := m.k8sClient.Create(ctx, run); err != nil {
-		return fmt.Errorf("create remediation run: %w", err)
+		return fmt.Errorf("create automation run: %w", err)
 	}
-	m.queueGate.RecordCreated(run.Namespace, policy.Name, run.Name)
+	m.queueGate.RecordCreated(run.Namespace, auto.Name, run.Name)
 	m.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventTriggerAccepted,
 		Namespace: run.Namespace,
-		Policy:    policy.Name,
+		Policy:    auto.Name,
 		Actor:     "kubernetes",
 		Outcome:   "accepted",
 		Details: map[string]any{
@@ -902,14 +886,14 @@ func (m *K8sWatchManager) createRunForEvent(
 	return nil
 }
 
-func (m *K8sWatchManager) findActiveOrSettlingRun(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, dedupeKey string) (string, error) {
-	var list faberv1alpha1.RemediationRunList
-	if err := m.k8sClient.List(ctx, &list, client.InNamespace(policy.Namespace)); err != nil {
+func (m *K8sWatchManager) findActiveOrSettlingRun(ctx context.Context, auto *faberv1beta1.Automation, dedupeKey string) (string, error) {
+	var list faberv1beta1.AutomationRunList
+	if err := m.k8sClient.List(ctx, &list, client.InNamespace(auto.Namespace)); err != nil {
 		return "", err
 	}
 	for i := range list.Items {
 		r := &list.Items[i]
-		if r.Spec.PolicyRef.Name != policy.Name || r.Spec.DedupeKey != dedupeKey {
+		if r.Spec.AutomationRef.Name != auto.Name || r.Spec.DedupeKey != dedupeKey {
 			continue
 		}
 		if !r.Status.Phase.IsTerminal() {
@@ -919,24 +903,21 @@ func (m *K8sWatchManager) findActiveOrSettlingRun(ctx context.Context, policy *f
 	return "", nil
 }
 
-func (m *K8sWatchManager) isCooledDown(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, dedupeKey string) (bool, error) {
-	if policy.Spec.Policy.Cooldown == nil || policy.Spec.Policy.Cooldown.Duration <= 0 {
+func (m *K8sWatchManager) isCooledDown(ctx context.Context, resolved *ResolvedAutomation, dedupeKey string) (bool, error) {
+	if resolved.Limits.Cooldown == nil || resolved.Limits.Cooldown.Duration <= 0 {
 		return false, nil
 	}
-	cutoff := m.now().UTC().Add(-policy.Spec.Policy.Cooldown.Duration)
-	maxPerKey := int(policy.Spec.Policy.MaxRunsPerKey)
-	if maxPerKey <= 0 {
-		maxPerKey = 1
-	}
+	cutoff := m.now().UTC().Add(-resolved.Limits.Cooldown.Duration)
+	maxPerKey := 1
 
 	if m.store != nil {
-		records, err := m.store.ListRecentByDedupeKey(ctx, policy.Name, dedupeKey, maxPerKey+5)
+		records, err := m.store.ListRecentByDedupeKey(ctx, resolved.Automation.Name, dedupeKey, maxPerKey+5)
 		if err != nil {
 			return false, err
 		}
 		recentCount := 0
 		for _, rec := range records {
-			if rec.Phase == string(faberv1alpha1.RunPhaseSkipped) || rec.Phase == string(faberv1alpha1.RunPhaseCancelled) {
+			if rec.Phase == string(faberv1beta1.RunPhaseSkipped) || rec.Phase == string(faberv1beta1.RunPhaseCancelled) {
 				continue
 			}
 			if !rec.FinishedAt.Before(cutoff) {
@@ -948,19 +929,19 @@ func (m *K8sWatchManager) isCooledDown(ctx context.Context, policy *faberv1alpha
 		}
 	}
 
-	var list faberv1alpha1.RemediationRunList
-	if err := m.k8sClient.List(ctx, &list, client.InNamespace(policy.Namespace)); err != nil {
+	var list faberv1beta1.AutomationRunList
+	if err := m.k8sClient.List(ctx, &list, client.InNamespace(resolved.Automation.Namespace)); err != nil {
 		return false, err
 	}
 	k8sCount := 0
 	for i := range list.Items {
 		r := &list.Items[i]
-		if r.Spec.PolicyRef.Name != policy.Name || r.Spec.DedupeKey != dedupeKey {
+		if r.Spec.AutomationRef.Name != resolved.Automation.Name || r.Spec.DedupeKey != dedupeKey {
 			continue
 		}
 		if r.Status.FinishedAt != nil && !r.Status.FinishedAt.Time.Before(cutoff) &&
-			r.Status.Phase != faberv1alpha1.RunPhaseSkipped &&
-			r.Status.Phase != faberv1alpha1.RunPhaseCancelled {
+			r.Status.Phase != faberv1beta1.RunPhaseSkipped &&
+			r.Status.Phase != faberv1beta1.RunPhaseCancelled {
 			k8sCount++
 		}
 	}
@@ -999,7 +980,7 @@ func asUnstructured(obj any) *unstructured.Unstructured {
 	return u
 }
 
-func defaultK8sWatchDedupeKey(policyName, watchKind string, obj *unstructured.Unstructured, inputMap map[string]any) string {
+func defaultK8sWatchDedupeKey(automationName, watchKind string, obj *unstructured.Unstructured, inputMap map[string]any) string {
 	if kind := inputStringField(inputMap, "kind"); kind != "" {
 		if name := inputStringField(inputMap, "name"); name != "" {
 			if ns := inputStringField(inputMap, "namespace"); ns != "" {
@@ -1021,7 +1002,7 @@ func defaultK8sWatchDedupeKey(policyName, watchKind string, obj *unstructured.Un
 			return kind + "/" + name
 		}
 	}
-	return DefaultDedupeKey(policyName, inputMap)
+	return DefaultDedupeKey(automationName, inputMap)
 }
 
 func objectIdentity(u *unstructured.Unstructured) string {

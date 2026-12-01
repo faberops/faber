@@ -19,7 +19,7 @@ import (
 	"k8s.io/client-go/rest"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 const testKubeconfigYAML = `apiVersion: v1
@@ -47,8 +47,8 @@ func newTestScheme(t *testing.T) *runtime.Scheme {
 	if err := corev1.AddToScheme(sch); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(sch); err != nil {
-		t.Fatalf("add faberv1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(sch); err != nil {
+		t.Fatalf("add faberv1beta1: %v", err)
 	}
 	return sch
 }
@@ -118,14 +118,14 @@ func TestPoolKubeconfigEndpointRotationAndConnectivity(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Kubeconfig mode + caching.
-	tcKube := &faberv1alpha1.TargetCluster{
+	tcKube := &faberv1beta1.TargetCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "prod-eu",
 			Namespace:       "faber",
 			ResourceVersion: "1",
 		},
-		Spec: faberv1alpha1.TargetClusterSpec{
-			KubeconfigSecretRef: &faberv1alpha1.SecretKeyRef{Name: "prod-kubeconfig"},
+		Spec: faberv1beta1.TargetClusterSpec{
+			KubeconfigSecretRef: &faberv1beta1.SecretKeyRef{Name: "prod-kubeconfig"},
 		},
 	}
 
@@ -154,18 +154,18 @@ func TestPoolKubeconfigEndpointRotationAndConnectivity(t *testing.T) {
 		t.Fatalf("got version %q, want v1.34.12", ver)
 	}
 
-	// 2. Endpoint + bearer token + CA mode.
-	tcEndpoint := &faberv1alpha1.TargetCluster{
+	// 2. APIServer + bearer token + CA mode.
+	tcEndpoint := &faberv1beta1.TargetCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "edge-us",
 			Namespace:       "faber",
 			ResourceVersion: "2",
 		},
-		Spec: faberv1alpha1.TargetClusterSpec{
-			Endpoint: &faberv1alpha1.TargetClusterEndpoint{
-				Server:               "https://edge.example.internal:6443",
-				BearerTokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "edge-token", Key: "token"},
-				CASecretRef:          &faberv1alpha1.SecretKeyRef{Name: "edge-ca", Key: "ca.crt"},
+		Spec: faberv1beta1.TargetClusterSpec{
+			APIServer: &faberv1beta1.TargetClusterAPIServer{
+				URL:                  "https://edge.example.internal:6443",
+				BearerTokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "edge-token", Key: "token"},
+				CASecretRef:          &faberv1beta1.SecretKeyRef{Name: "edge-ca", Key: "ca.crt"},
 			},
 		},
 	}
@@ -209,10 +209,10 @@ func TestPoolKubeconfigEndpointRotationAndConnectivity(t *testing.T) {
 	}
 
 	// 4. Missing Secret fails with ErrSecretNotFound.
-	tcMissing := &faberv1alpha1.TargetCluster{
+	tcMissing := &faberv1beta1.TargetCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "missing", Namespace: "faber", ResourceVersion: "1"},
-		Spec: faberv1alpha1.TargetClusterSpec{
-			KubeconfigSecretRef: &faberv1alpha1.SecretKeyRef{Name: "does-not-exist"},
+		Spec: faberv1beta1.TargetClusterSpec{
+			KubeconfigSecretRef: &faberv1beta1.SecretKeyRef{Name: "does-not-exist"},
 		},
 	}
 	if _, err := pool.GetClients(ctx, tcMissing); !errors.Is(err, ErrSecretNotFound) {

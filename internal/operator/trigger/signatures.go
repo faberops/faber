@@ -5,8 +5,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 const (
@@ -144,7 +142,7 @@ func CompileSignaturePatterns(packName string, extraPatterns []string) ([]*regex
 
 // BuildLogQuery combines an optional user query and optional curated signaturePack
 // into a backend-appropriate query string.
-func BuildLogQuery(backend faberv1alpha1.LogQueryBackend, userQuery, packName string) (string, error) {
+func BuildLogQuery(backend LogQueryBackend, userQuery, packName string) (string, error) {
 	q := strings.TrimSpace(userQuery)
 	pack := strings.TrimSpace(packName)
 	if q == "" && pack == "" {
@@ -160,12 +158,12 @@ func BuildLogQuery(backend faberv1alpha1.LogQueryBackend, userQuery, packName st
 	}
 
 	switch backend {
-	case faberv1alpha1.LogQueryBackendVictoriaLogs:
+	case LogQueryBackendVictoriaLogs:
 		if q == "" {
 			return fragment, nil
 		}
 		return fmt.Sprintf("(%s) AND (%s)", q, fragment), nil
-	case faberv1alpha1.LogQueryBackendLoki:
+	case LogQueryBackendLoki:
 		reExpr := strings.Join(patterns, "|")
 		escaped := strings.ReplaceAll(reExpr, `\`, `\\`)
 		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
@@ -174,7 +172,7 @@ func BuildLogQuery(backend faberv1alpha1.LogQueryBackend, userQuery, packName st
 			base = `{job=~".+"}`
 		}
 		return fmt.Sprintf(`%s |~ "%s"`, base, escaped), nil
-	case faberv1alpha1.LogQueryBackendHTTP:
+	case LogQueryBackendHTTP:
 		if q != "" {
 			return q, nil
 		}

@@ -13,7 +13,7 @@ import (
 	"sync"
 	"testing"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
@@ -340,7 +340,7 @@ func TestGiteaAndForgejoDriverLifecycle(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	drv, err := forgegitea.New(forgegitea.Config{
-		Provider:      faberv1alpha1.ForgeProviderForgejo,
+		Provider:      faberv1beta1.ForgeProviderForgejo,
 		BaseURL:       srv.URL,
 		Owner:         "infra",
 		Repo:          "home-ops",
@@ -352,7 +352,7 @@ func TestGiteaAndForgejoDriverLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gitea.New: %v", err)
 	}
-	if drv.Provider() != faberv1alpha1.ForgeProviderForgejo {
+	if drv.Provider() != faberv1beta1.ForgeProviderForgejo {
 		t.Fatalf("Provider() = %q, want forgejo", drv.Provider())
 	}
 
@@ -433,7 +433,7 @@ func TestGiteaAndForgejoDriverLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetPullRequestInfo: %v", err)
 	}
-	if info.State != faberv1alpha1.PullRequestStateOpen || info.HeadSHA != "gitea-sha-2" {
+	if info.State != faberv1beta1.PullRequestStateOpen || info.HeadSHA != "gitea-sha-2" {
 		t.Fatalf("unexpected PR info: %+v", info)
 	}
 
@@ -461,7 +461,7 @@ func TestGiteaAndForgejoDriverLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetPullRequestInfo after close: %v", err)
 	}
-	if closedInfo.State != faberv1alpha1.PullRequestStateClosed {
+	if closedInfo.State != faberv1beta1.PullRequestStateClosed {
 		t.Fatalf("state after close = %q, want closed", closedInfo.State)
 	}
 	mu.Lock()
@@ -514,7 +514,7 @@ func TestGiteaDriverSequentialContentsFallback(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	drv, err := forgegitea.New(forgegitea.Config{
-		Provider:   faberv1alpha1.ForgeProviderGitea,
+		Provider:   faberv1beta1.ForgeProviderGitea,
 		BaseURL:    srv.URL,
 		Owner:      "o",
 		Repo:       "r",
@@ -561,7 +561,7 @@ func TestGiteaDriverTokenRedaction(t *testing.T) {
 
 	const secret = "gitea-token-do-not-leak-98765"
 	drv, err := forgegitea.New(forgegitea.Config{
-		Provider: faberv1alpha1.ForgeProviderForgejo,
+		Provider: faberv1beta1.ForgeProviderForgejo,
 		BaseURL:  "https://code.example.org",
 		Owner:    "infra",
 		Repo:     "home-ops",
@@ -591,7 +591,7 @@ func TestGiteaDriverTokenRedaction(t *testing.T) {
 func TestGiteaAndForgejoAttributionCommitAndPRBody(t *testing.T) {
 	t.Parallel()
 
-	for _, provider := range []faberv1alpha1.ForgeProvider{faberv1alpha1.ForgeProviderGitea, faberv1alpha1.ForgeProviderForgejo} {
+	for _, provider := range []faberv1beta1.ForgeProvider{faberv1beta1.ForgeProviderGitea, faberv1beta1.ForgeProviderForgejo} {
 		t.Run(string(provider), func(t *testing.T) {
 			t.Parallel()
 

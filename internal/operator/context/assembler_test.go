@@ -13,7 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -59,26 +59,32 @@ func TestAssemblerThreeLayerContext(t *testing.T) {
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
 
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
-			Context: &faberv1alpha1.RepoContextConfig{
+		Spec: faberv1beta1.RepositorySpec{
+			Forge: faberv1beta1.ForgeConfig{Provider: faberv1beta1.ForgeProviderGitHub, Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
+			Context: &faberv1beta1.RepoContextConfig{
 				Inline:       "Cluster uses Flux v2 and Cilium.",
-				ConfigMapRef: &faberv1alpha1.ConfigMapKeyRef{Name: "repo-standards", Key: "standards.md"},
+				ConfigMapRef: &faberv1beta1.ConfigMapKeyRef{Name: "repo-standards", Key: "standards.md"},
 			},
 		},
 	}
-	policy := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
+		},
+	}
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
 			SystemPrompt: "Audit expired Alertmanager silences.",
 		},
 	}
-	run := &faberv1alpha1.RemediationRun{
+	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-now", Namespace: "faber"},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
 			TriggerSource: "cron",
 			DedupeKey:     "silences:observability",
 			Input:         &apiextensionsv1.JSON{Raw: []byte(`{"scope":"silences"}`)},
@@ -88,7 +94,8 @@ func TestAssemblerThreeLayerContext(t *testing.T) {
 	asm := &Assembler{K8sReader: k8sClient, Store: st}
 	assembled, err := asm.Assemble(ctx, AssembleRequest{
 		Repository: repo,
-		Policy:     policy,
+		Automation: auto,
+		Playbook:   pb,
 		Run:        run,
 	})
 	if err != nil {
@@ -125,16 +132,16 @@ func TestAssemblerMissingConfigMapKeyErrors(t *testing.T) {
 
 	asm := &Assembler{K8sReader: k8sClient}
 	_, err := asm.Assemble(context.Background(), AssembleRequest{
-		Repository: &faberv1alpha1.GitOpsRepository{
+		Repository: &faberv1beta1.Repository{
 			ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				Context: &faberv1alpha1.RepoContextConfig{
-					ConfigMapRef: &faberv1alpha1.ConfigMapKeyRef{Name: "repo-standards", Key: "missing.md"},
+			Spec: faberv1beta1.RepositorySpec{
+				Context: &faberv1beta1.RepoContextConfig{
+					ConfigMapRef: &faberv1beta1.ConfigMapKeyRef{Name: "repo-standards", Key: "missing.md"},
 				},
 			},
 		},
-		Policy: &faberv1alpha1.MaintenancePolicy{ObjectMeta: metav1.ObjectMeta{Name: "p"}},
-		Run:    &faberv1alpha1.RemediationRun{ObjectMeta: metav1.ObjectMeta{Name: "r"}},
+		Automation: &faberv1beta1.Automation{ObjectMeta: metav1.ObjectMeta{Name: "p"}},
+		Run:        &faberv1beta1.AutomationRun{ObjectMeta: metav1.ObjectMeta{Name: "r"}},
 	})
 	if err == nil || !strings.Contains(err.Error(), "missing.md") {
 		t.Fatalf("expected missing key error, got %v", err)
@@ -153,24 +160,28 @@ func TestAssemblerFormatsPRReviewFeedback(t *testing.T) {
 		}
 	})
 
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub:  &faberv1alpha1.GitHubConfig{Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
-			Context: &faberv1alpha1.RepoContextConfig{Inline: "Always preserve permanent silences."},
+		Spec: faberv1beta1.RepositorySpec{
+			Forge:   faberv1beta1.ForgeConfig{Provider: faberv1beta1.ForgeProviderGitHub, Owner: "janpuc", Repo: "home-ops", DefaultBranch: "main"},
+			Context: &faberv1beta1.RepoContextConfig{Inline: "Always preserve permanent silences."},
 		},
 	}
-	policy := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-		Spec:       faberv1alpha1.MaintenancePolicySpec{SystemPrompt: "Fix review findings."},
+		Spec:       faberv1beta1.AutomationSpec{PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "ops-hygiene"}},
+	}
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
+		Spec:       faberv1beta1.PlaybookSpec{SystemPrompt: "Fix review findings."},
 	}
 
 	// 1. Direct pr_feedback trigger input.
-	run := &faberv1alpha1.RemediationRun{
+	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene-pr42-abc", Namespace: "faber"},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
-			TriggerSource: faberv1alpha1.TriggerSourcePRFeedback,
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
+			TriggerSource: faberv1beta1.TriggerSourcePRFeedback,
 			DedupeKey:     "observability/silences",
 			Input: &apiextensionsv1.JSON{Raw: []byte(`{
 				"prNumber": 42,
@@ -192,7 +203,7 @@ func TestAssemblerFormatsPRReviewFeedback(t *testing.T) {
 	}
 
 	asm := &Assembler{Store: st}
-	assembled, err := asm.Assemble(ctx, AssembleRequest{Repository: repo, Policy: policy, Run: run})
+	assembled, err := asm.Assemble(ctx, AssembleRequest{Repository: repo, Automation: auto, Playbook: pb, Run: run})
 	if err != nil {
 		t.Fatalf("Assemble direct pr_feedback: %v", err)
 	}
@@ -244,16 +255,16 @@ func TestAssemblerFormatsPRReviewFeedback(t *testing.T) {
 		t.Fatalf("AppendStep: %v", err)
 	}
 
-	cronRun := &faberv1alpha1.RemediationRun{
+	cronRun := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene-cron-next", Namespace: "faber"},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
 			TriggerSource: "cron",
 			DedupeKey:     "observability/silences",
 			Input:         &apiextensionsv1.JSON{Raw: []byte(`{"scope":"silences"}`)},
 		},
 	}
-	assembledHist, err := asm.Assemble(ctx, AssembleRequest{Repository: repo, Policy: policy, Run: cronRun})
+	assembledHist, err := asm.Assemble(ctx, AssembleRequest{Repository: repo, Automation: auto, Playbook: pb, Run: cronRun})
 	if err != nil {
 		t.Fatalf("Assemble history feedback: %v", err)
 	}

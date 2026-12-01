@@ -17,7 +17,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/trigger"
 )
 
@@ -69,15 +69,13 @@ func writeTestBody(t *testing.T, w http.ResponseWriter, body string) {
 func TestEvaluator_AllPassShortCircuitAndAnomalyEvidence(t *testing.T) {
 	ctx := context.Background()
 
-	coreScheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(coreScheme); err != nil {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	authSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "probe-auth", Namespace: "faber"},
-		Data:       map[string][]byte{"token": []byte("probe-secret-123")},
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add v1beta1: %v", err)
 	}
-	k8sClient := fake.NewClientBuilder().WithScheme(coreScheme).WithObjects(authSecret).Build()
 
 	var httpAuthSeen string
 	httpHealthy := true
@@ -105,6 +103,28 @@ func TestEvaluator_AllPassShortCircuitAndAnomalyEvidence(t *testing.T) {
 	}))
 	defer promSrv.Close()
 
+	authSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "probe-auth", Namespace: "faber"},
+		Data:       map[string][]byte{"token": []byte("probe-secret-123")},
+	}
+	httpConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "api-probe", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:      faberv1beta1.ConnectorTypeWebhook,
+			URL:       httpSrv.URL,
+			SecretRef: &faberv1beta1.SecretKeyRef{Name: "probe-auth", Key: "token"},
+		},
+	}
+	promConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "prom", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:    faberv1beta1.ConnectorTypePrometheus,
+			URL:     promSrv.URL,
+			Default: true,
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(authSecret, httpConn, promConn).Build()
 	healthyDeploy := makeUnstructuredDeployment("apps", "checkout", map[string]string{"app": "checkout"}, 2, 2)
 	dynClient := newDynamicTestClient(healthyDeploy)
 
@@ -117,8 +137,7 @@ func TestEvaluator_AllPassShortCircuitAndAnomalyEvidence(t *testing.T) {
 		t.Fatalf("NewEvaluator: %v", err)
 	}
 
-	// Empty preChecks must NOT short-circuit.
-	emptyRes, err := eval.Evaluate(ctx, "faber", nil)
+	emptyRes, err := eval.Evaluate(ctx, "faber", nil, nil)
 	if err != nil {
 		t.Fatalf("Evaluate empty: %v", err)
 	}
@@ -126,10 +145,10 @@ func TestEvaluator_AllPassShortCircuitAndAnomalyEvidence(t *testing.T) {
 		t.Fatalf("expected Passed=false when no preChecks are configured")
 	}
 
-	checks := []faberv1alpha1.PreCheckSpec{
+	checks := []faberv1beta1.PlaybookPreCheck{
 		{
 			Name: "deploy-ready",
-			Kubernetes: &faberv1alpha1.K8sPreCheck{
+			Kubernetes: &faberv1beta1.K8sPreCheck{
 				APIVersion:    "apps/v1",
 				Kind:          "Deployment",
 				Namespace:     "apps",
@@ -139,24 +158,24 @@ func TestEvaluator_AllPassShortCircuitAndAnomalyEvidence(t *testing.T) {
 		},
 		{
 			Name: "api-healthz",
-			HTTP: &faberv1alpha1.HTTPPreCheck{
-				URL:           httpSrv.URL + "/healthz",
-				AuthSecretRef: &faberv1alpha1.SecretKeyRef{Name: "probe-auth", Key: "token"},
+			Connector: &faberv1beta1.ConnectorPreCheck{
+				ConnectorType: faberv1beta1.ConnectorTypeWebhook,
+				ConnectorRef:  &faberv1beta1.LocalObjectRef{Name: "api-probe"},
+				Query:         "/healthz",
 				PassWhen:      `statusCode == 200 && json.status == "ok"`,
 			},
 		},
 		{
 			Name: "error-rate-low",
-			Prometheus: &faberv1alpha1.PrometheusPreCheck{
-				URL:      promSrv.URL,
-				Query:    `rate(http_errors_total[5m])`,
-				PassWhen: `count > 0 && value < 0.05`,
+			Connector: &faberv1beta1.ConnectorPreCheck{
+				ConnectorType: faberv1beta1.ConnectorTypePrometheus,
+				Query:         `rate(http_errors_total[5m])`,
+				PassWhen:      `count > 0 && value < 0.05`,
 			},
 		},
 	}
 
-	// All 3 healthy -> Passed=true ($0 short-circuit).
-	res, err := eval.Evaluate(ctx, "faber", checks)
+	res, err := eval.Evaluate(ctx, "faber", checks, nil)
 	if err != nil {
 		t.Fatalf("Evaluate healthy: %v", err)
 	}
@@ -173,7 +192,6 @@ func TestEvaluator_AllPassShortCircuitAndAnomalyEvidence(t *testing.T) {
 		t.Fatalf("HTTP Authorization = %q, want Bearer probe-secret-123", httpAuthSeen)
 	}
 
-	// Flip HTTP + Prometheus to degraded + Deployment to 0/2 ready -> Passed=false with structured Evidence.
 	degradedDeploy := makeUnstructuredDeployment("apps", "checkout", map[string]string{"app": "checkout"}, 2, 0)
 	degradedEval, err := NewEvaluator(EvaluatorConfig{
 		K8sClient:       k8sClient,
@@ -186,7 +204,7 @@ func TestEvaluator_AllPassShortCircuitAndAnomalyEvidence(t *testing.T) {
 	httpHealthy = false
 	promValue = "0.42"
 
-	anomRes, err := degradedEval.Evaluate(ctx, "faber", checks)
+	anomRes, err := degradedEval.Evaluate(ctx, "faber", checks, nil)
 	if err != nil {
 		t.Fatalf("Evaluate anomaly: %v", err)
 	}
@@ -213,7 +231,33 @@ func TestEvaluator_AllPassShortCircuitAndAnomalyEvidence(t *testing.T) {
 func TestEvaluator_SecurityGuardsPlainTextAndProbeFailures(t *testing.T) {
 	ctx := context.Background()
 
+	scheme := runtime.NewScheme()
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add v1beta1: %v", err)
+	}
+
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		writeTestBody(t, w, "ok")
+	}))
+	defer plainSrv.Close()
+
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	plainConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: "apps"},
+		Spec:       faberv1beta1.ConnectorSpec{Type: faberv1beta1.ConnectorTypeWebhook, URL: plainSrv.URL},
+	}
+	deadConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "dead", Namespace: "apps"},
+		Spec:       faberv1beta1.ConnectorSpec{Type: faberv1beta1.ConnectorTypeWebhook, URL: deadURL},
+	}
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(plainConn, deadConn).Build()
 	eval, err := NewEvaluator(EvaluatorConfig{
+		K8sClient:       k8sClient,
 		DynamicClient:   newDynamicTestClient(),
 		WatchNamespaces: []string{"apps"},
 	})
@@ -222,64 +266,56 @@ func TestEvaluator_SecurityGuardsPlainTextAndProbeFailures(t *testing.T) {
 	}
 
 	// Core v1 Secret must be unconditionally rejected.
-	_, err = eval.Evaluate(ctx, "apps", []faberv1alpha1.PreCheckSpec{{
+	_, err = eval.Evaluate(ctx, "apps", []faberv1beta1.PlaybookPreCheck{{
 		Name: "secret-read",
-		Kubernetes: &faberv1alpha1.K8sPreCheck{
+		Kubernetes: &faberv1beta1.K8sPreCheck{
 			APIVersion: "v1",
 			Kind:       "Secret",
 			Namespace:  "apps",
 			PassWhen:   `count == 0`,
 		},
-	}})
+	}}, nil)
 	if err == nil {
 		t.Fatal("expected error when preCheck attempts to inspect core v1 Secret")
 	}
 
 	// Unwatched namespace must return NamespaceNotWatchedError.
-	_, err = eval.Evaluate(ctx, "apps", []faberv1alpha1.PreCheckSpec{{
+	_, err = eval.Evaluate(ctx, "apps", []faberv1beta1.PlaybookPreCheck{{
 		Name: "unwatched-ns",
-		Kubernetes: &faberv1alpha1.K8sPreCheck{
+		Kubernetes: &faberv1beta1.K8sPreCheck{
 			APIVersion: "v1",
 			Kind:       "Pod",
 			Namespace:  "kube-system",
 			PassWhen:   `count == 0`,
 		},
-	}})
+	}}, nil)
 	var nsErr *trigger.NamespaceNotWatchedError
 	if !errors.As(err, &nsErr) {
 		t.Fatalf("expected NamespaceNotWatchedError, got %v", err)
 	}
 
-	// Plain-text HTTP body (non-JSON) works cleanly with statusCode and body.
-	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		writeTestBody(t, w, "ok")
-	}))
-	defer plainSrv.Close()
-
-	plainRes, err := eval.Evaluate(ctx, "apps", []faberv1alpha1.PreCheckSpec{{
+	plainRes, err := eval.Evaluate(ctx, "apps", []faberv1beta1.PlaybookPreCheck{{
 		Name: "plain-health",
-		HTTP: &faberv1alpha1.HTTPPreCheck{
-			URL:      plainSrv.URL,
-			PassWhen: `statusCode == 200 && body == "ok"`,
+		Connector: &faberv1beta1.ConnectorPreCheck{
+			ConnectorType: faberv1beta1.ConnectorTypeWebhook,
+			ConnectorRef:  &faberv1beta1.LocalObjectRef{Name: "plain"},
+			Query:         "/",
+			PassWhen:      `statusCode == 200 && body == "ok"`,
 		},
-	}})
+	}}, nil)
 	if err != nil || !plainRes.Passed {
 		t.Fatalf("plain-text HTTP preCheck failed: res=%+v err=%v", plainRes, err)
 	}
 
-	// Closed HTTP server fails closed as Passed=false with error evidence.
-	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
-	deadURL := deadSrv.URL
-	deadSrv.Close()
-
-	deadRes, err := eval.Evaluate(ctx, "apps", []faberv1alpha1.PreCheckSpec{{
+	deadRes, err := eval.Evaluate(ctx, "apps", []faberv1beta1.PlaybookPreCheck{{
 		Name: "dead-endpoint",
-		HTTP: &faberv1alpha1.HTTPPreCheck{
-			URL:      deadURL,
-			PassWhen: `statusCode == 200`,
+		Connector: &faberv1beta1.ConnectorPreCheck{
+			ConnectorType: faberv1beta1.ConnectorTypeWebhook,
+			ConnectorRef:  &faberv1beta1.LocalObjectRef{Name: "dead"},
+			Query:         "/",
+			PassWhen:      `statusCode == 200`,
 		},
-	}})
+	}}, nil)
 	if err != nil {
 		t.Fatalf("expected connection error to produce failed CheckOutcome, got err=%v", err)
 	}
@@ -287,19 +323,20 @@ func TestEvaluator_SecurityGuardsPlainTextAndProbeFailures(t *testing.T) {
 		t.Fatalf("expected failed outcome with error evidence for dead endpoint, got %+v", deadRes)
 	}
 
-	// Concurrent evaluation under -race.
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, evalErr := eval.Evaluate(ctx, "apps", []faberv1alpha1.PreCheckSpec{{
+			r, evalErr := eval.Evaluate(ctx, "apps", []faberv1beta1.PlaybookPreCheck{{
 				Name: "plain-health",
-				HTTP: &faberv1alpha1.HTTPPreCheck{
-					URL:      plainSrv.URL,
-					PassWhen: `statusCode == 200 && body == "ok"`,
+				Connector: &faberv1beta1.ConnectorPreCheck{
+					ConnectorType: faberv1beta1.ConnectorTypeWebhook,
+					ConnectorRef:  &faberv1beta1.LocalObjectRef{Name: "plain"},
+					Query:         "/",
+					PassWhen:      `statusCode == 200 && body == "ok"`,
 				},
-			}})
+			}}, nil)
 			if evalErr != nil || !r.Passed {
 				t.Errorf("concurrent evaluate failed: res=%+v err=%v", r, evalErr)
 			}

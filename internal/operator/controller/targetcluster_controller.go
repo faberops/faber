@@ -2,11 +2,8 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
-	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -16,43 +13,35 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/multicluster"
-	"github.com/faberops/faber/internal/operator/trigger"
 )
 
 const (
-	// DefaultTargetClusterRequeueInterval is the default periodic connectivity refresh interval.
-	DefaultTargetClusterRequeueInterval = 5 * time.Minute
+	// DefaultTargetClusterCheckInterval is the periodic health check interval
+	// for verifying remote TargetCluster API server connectivity.
+	DefaultTargetClusterCheckInterval = 5 * time.Minute
 
-	reasonTargetClusterConnected        = "Connected"
-	reasonTargetClusterSecretNotFound   = "SecretNotFound"
-	reasonTargetClusterConnectionFailed = "ConnectionFailed"
-	reasonTargetClusterNotFound         = "TargetClusterNotFound"
-	reasonTargetClusterNotReady         = "TargetClusterNotReady"
+	reasonTargetClusterNotFound = "TargetClusterNotFound"
+	reasonTargetClusterNotReady = "TargetClusterNotReady"
 )
 
-// TargetClusterReconciler reconciles TargetCluster CRs, probes remote API server
-// connectivity through multicluster.Pool, and maintains Ready status and server version.
+// TargetClusterReconciler validates TargetCluster credentials, caches remote
+// Kubernetes clients in multicluster.Pool, probes remote discovery ServerVersion,
+// and updates TargetCluster.status.
 type TargetClusterReconciler struct {
 	client.Client
 	Scheme          *runtime.Scheme
 	Pool            *multicluster.Pool
 	WatchNamespaces []string
-	RequeueInterval time.Duration
+	CheckInterval   time.Duration
 	Now             func() time.Time
 	Logger          *slog.Logger
 }
 
-// Reconcile checks credentials and connectivity for one TargetCluster and updates its status.
+// Reconcile checks one TargetCluster and updates its readiness status.
 func (r *TargetClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	if watched := trigger.NormalizeWatchNamespaces(r.WatchNamespaces); len(watched) > 0 {
-		if !slices.Contains(watched, req.Namespace) {
-			return ctrl.Result{}, nil
-		}
-	}
-
-	var tc faberv1alpha1.TargetCluster
+	var tc faberv1beta1.TargetCluster
 	if err := r.Get(ctx, req.NamespacedName, &tc); err != nil {
 		if apierrors.IsNotFound(err) {
 			if r.Pool != nil {
@@ -69,50 +58,40 @@ func (r *TargetClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	now := metav1.NewTime(nowFn().UTC())
 
-	requeue := r.RequeueInterval
-	if requeue <= 0 {
-		requeue = DefaultTargetClusterRequeueInterval
+	pool := r.Pool
+	if pool == nil {
+		var err error
+		pool, err = multicluster.NewPool(multicluster.PoolConfig{
+			Reader: r.Client,
+			Logger: r.Logger,
+		})
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
+	version, checkErr := pool.CheckCluster(ctx, &tc)
 	tc.Status.ObservedGeneration = tc.Generation
 	tc.Status.LastCheckedAt = &now
 
-	var (
-		ver      string
-		probeErr error
-	)
-	if r.Pool == nil {
-		probeErr = errors.New("multi-cluster client pool is not configured")
-	} else {
-		ver, probeErr = r.Pool.CheckConnectivity(ctx, &tc)
-	}
-
-	if probeErr != nil {
+	if checkErr != nil {
 		tc.Status.Ready = false
-		reason := reasonTargetClusterConnectionFailed
-		if errors.Is(probeErr, multicluster.ErrSecretNotFound) {
-			reason = reasonTargetClusterSecretNotFound
-		}
 		meta.SetStatusCondition(&tc.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: tc.Generation,
-			Reason:             reason,
-			Message:            probeErr.Error(),
+			Reason:             "ConnectionFailed",
+			Message:            truncateTo(checkErr.Error(), 1024),
 		})
 	} else {
 		tc.Status.Ready = true
-		tc.Status.KubernetesVersion = strings.TrimSpace(ver)
-		msg := "Connected to remote Kubernetes cluster"
-		if tc.Status.KubernetesVersion != "" {
-			msg = fmt.Sprintf("Connected to remote Kubernetes cluster (%s)", tc.Status.KubernetesVersion)
-		}
+		tc.Status.KubernetesVersion = version
 		meta.SetStatusCondition(&tc.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionTrue,
 			ObservedGeneration: tc.Generation,
-			Reason:             reasonTargetClusterConnected,
-			Message:            msg,
+			Reason:             "Connected",
+			Message:            fmt.Sprintf("connected to remote Kubernetes cluster (%s)", version),
 		})
 	}
 
@@ -123,12 +102,16 @@ func (r *TargetClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, fmt.Errorf("controller: update TargetCluster status: %w", err)
 	}
 
-	return ctrl.Result{RequeueAfter: requeue}, nil
+	interval := r.CheckInterval
+	if interval <= 0 {
+		interval = DefaultTargetClusterCheckInterval
+	}
+	return ctrl.Result{RequeueAfter: interval}, nil
 }
 
 // SetupWithManager registers TargetClusterReconciler with the controller manager.
 func (r *TargetClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&faberv1alpha1.TargetCluster{}).
+		For(&faberv1beta1.TargetCluster{}).
 		Complete(r)
 }

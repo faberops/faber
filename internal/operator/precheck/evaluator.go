@@ -26,7 +26,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/trigger"
 )
 
@@ -47,7 +47,7 @@ const (
 	maxHTTPRedirects     = 5
 )
 
-// CheckOutcome records the deterministic result of evaluating one PreCheckSpec.
+// CheckOutcome records the deterministic result of evaluating one PlaybookPreCheck.
 type CheckOutcome struct {
 	Name     string         `json:"name"`
 	Kind     string         `json:"kind"`
@@ -80,7 +80,7 @@ type EvaluatorConfig struct {
 	Logger          *slog.Logger
 }
 
-// Evaluator runs MaintenancePolicy.Spec.PreChecks deterministically at $0.00
+// Evaluator runs Playbook.Spec.PreChecks deterministically at $0.00
 // before waking the LLM loop.
 type Evaluator struct {
 	k8sClient       client.Client
@@ -172,22 +172,19 @@ func NewEvaluator(cfg EvaluatorConfig) (*Evaluator, error) {
 }
 
 // ValidatePreChecks checks configuration, security rules and CEL compilation
-// for all PreCheckSpec entries without performing network or cluster calls.
-func (e *Evaluator) ValidatePreChecks(checks []faberv1alpha1.PreCheckSpec) error {
+// for all PlaybookPreCheck entries without performing network or cluster calls.
+func (e *Evaluator) ValidatePreChecks(checks []faberv1beta1.PlaybookPreCheck) error {
 	for i := range checks {
 		c := &checks[i]
 		configured := 0
 		if c.Kubernetes != nil {
 			configured++
 		}
-		if c.HTTP != nil {
-			configured++
-		}
-		if c.Prometheus != nil {
+		if c.Connector != nil {
 			configured++
 		}
 		if configured != 1 {
-			return fmt.Errorf("precheck %q: exactly one of kubernetes, http, or prometheus must be configured", c.Name)
+			return fmt.Errorf("precheck %q: exactly one of kubernetes or connector must be configured", c.Name)
 		}
 
 		switch {
@@ -210,21 +207,13 @@ func (e *Evaluator) ValidatePreChecks(checks []faberv1alpha1.PreCheckSpec) error
 			if _, err := e.program(CheckKindKubernetes, c.Kubernetes.PassWhen); err != nil {
 				return fmt.Errorf("precheck %q: %w", c.Name, err)
 			}
-		case c.HTTP != nil:
-			if _, err := parsePreCheckURL(c.HTTP.URL); err != nil {
-				return fmt.Errorf("precheck %q: %w", c.Name, err)
+
+		case c.Connector != nil:
+			if strings.TrimSpace(c.Connector.Query) == "" {
+				return fmt.Errorf("precheck %q: connector query is required", c.Name)
 			}
-			if _, err := e.program(CheckKindHTTP, c.HTTP.PassWhen); err != nil {
-				return fmt.Errorf("precheck %q: %w", c.Name, err)
-			}
-		case c.Prometheus != nil:
-			if _, err := parsePreCheckURL(c.Prometheus.URL); err != nil {
-				return fmt.Errorf("precheck %q: %w", c.Name, err)
-			}
-			if strings.TrimSpace(c.Prometheus.Query) == "" {
-				return fmt.Errorf("precheck %q: prometheus query is required", c.Name)
-			}
-			if _, err := e.program(CheckKindPrometheus, c.Prometheus.PassWhen); err != nil {
+			kind := connectorCheckKind(c.Connector.ConnectorType)
+			if _, err := e.program(kind, c.Connector.PassWhen); err != nil {
 				return fmt.Errorf("precheck %q: %w", c.Name, err)
 			}
 		}
@@ -232,20 +221,31 @@ func (e *Evaluator) ValidatePreChecks(checks []faberv1alpha1.PreCheckSpec) error
 	return nil
 }
 
-// EvaluatePolicy runs all PreChecks configured on policy.Spec.PreChecks.
-func (e *Evaluator) EvaluatePolicy(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) (Result, error) {
-	if policy == nil {
-		return Result{Passed: false, Summary: "no policy provided", Checks: []CheckOutcome{}}, nil
+// EvaluatePlaybook runs all PreChecks configured on pb.Spec.PreChecks using
+// auto's namespace and pinned ConnectorRefs.
+func (e *Evaluator) EvaluatePlaybook(
+	ctx context.Context,
+	namespace string,
+	pb *faberv1beta1.Playbook,
+	pinnedConnectors []faberv1beta1.LocalObjectRef,
+) (Result, error) {
+	if pb == nil {
+		return Result{Passed: false, Summary: "no playbook provided", Checks: []CheckOutcome{}}, nil
 	}
-	return e.Evaluate(ctx, policy.Namespace, policy.Spec.PreChecks)
+	return e.Evaluate(ctx, namespace, pb.Spec.PreChecks, pinnedConnectors)
 }
 
-// Evaluate runs all provided PreCheckSpec checks deterministically.
+// Evaluate runs all provided PlaybookPreCheck checks deterministically.
 // If len(checks) == 0, Passed is false so callers proceed with normal execution.
 // If all checks pass, Passed is true and callers short-circuit at $0.00.
 // If any check fails, Passed is false and Result.Evidence contains compact
 // structured ground truth ready to inject into the LLM Turn 1 prompt.
-func (e *Evaluator) Evaluate(ctx context.Context, policyNamespace string, checks []faberv1alpha1.PreCheckSpec) (Result, error) {
+func (e *Evaluator) Evaluate(
+	ctx context.Context,
+	namespace string,
+	checks []faberv1beta1.PlaybookPreCheck,
+	pinnedConnectors []faberv1beta1.LocalObjectRef,
+) (Result, error) {
 	if len(checks) == 0 {
 		return Result{
 			Passed:  false,
@@ -271,10 +271,8 @@ func (e *Evaluator) Evaluate(ctx context.Context, policyNamespace string, checks
 		switch {
 		case spec.Kubernetes != nil:
 			outcome, err = e.evalKubernetes(ctx, spec.Name, *spec.Kubernetes)
-		case spec.HTTP != nil:
-			outcome, err = e.evalHTTP(ctx, policyNamespace, spec.Name, *spec.HTTP)
-		case spec.Prometheus != nil:
-			outcome, err = e.evalPrometheus(ctx, policyNamespace, spec.Name, *spec.Prometheus)
+		case spec.Connector != nil:
+			outcome, err = e.evalConnector(ctx, namespace, spec.Name, *spec.Connector, pinnedConnectors)
 		default:
 			return Result{}, fmt.Errorf("precheck %q: unsupported check specification", spec.Name)
 		}
@@ -315,7 +313,54 @@ func (e *Evaluator) Evaluate(ctx context.Context, policyNamespace string, checks
 	}, nil
 }
 
-func (e *Evaluator) evalKubernetes(ctx context.Context, name string, spec faberv1alpha1.K8sPreCheck) (CheckOutcome, error) {
+func connectorCheckKind(ct faberv1beta1.ConnectorType) string {
+	if ct == faberv1beta1.ConnectorTypePrometheus {
+		return CheckKindPrometheus
+	}
+	return CheckKindHTTP
+}
+
+func (e *Evaluator) evalConnector(
+	ctx context.Context,
+	namespace, name string,
+	spec faberv1beta1.ConnectorPreCheck,
+	pinnedConnectors []faberv1beta1.LocalObjectRef,
+) (CheckOutcome, error) {
+	reader := e.apiReader
+	if reader == nil {
+		reader = e.k8sClient
+	}
+	conn, err := trigger.ResolveConnector(ctx, reader, namespace, spec.ConnectorType, spec.ConnectorRef, pinnedConnectors)
+	if err != nil {
+		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, err)
+	}
+	if spec.ConnectorType == faberv1beta1.ConnectorTypePrometheus {
+		return e.evalPrometheus(ctx, namespace, name, conn.Spec.URL, spec.Query, spec.PassWhen, conn.Spec.SecretRef)
+	}
+	targetURL := joinConnectorURL(conn.Spec.URL, spec.Query)
+	method := http.MethodGet
+	if conn.Spec.Config != nil && strings.TrimSpace(conn.Spec.Config["method"]) != "" {
+		method = conn.Spec.Config["method"]
+	}
+	return e.evalHTTP(ctx, namespace, name, targetURL, method, spec.PassWhen, conn.Spec.SecretRef)
+}
+
+func joinConnectorURL(baseURL, queryOrPath string) string {
+	q := strings.TrimSpace(queryOrPath)
+	if strings.HasPrefix(strings.ToLower(q), "http://") || strings.HasPrefix(strings.ToLower(q), "https://") {
+		return q
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if q == "" || q == "/" {
+		return base
+	}
+	if strings.HasPrefix(q, "/") {
+		return base + q
+	}
+	return base + "/" + q
+}
+
+func (e *Evaluator) evalKubernetes(ctx context.Context, name string, spec faberv1beta1.K8sPreCheck) (CheckOutcome, error) {
 	if isForbiddenSecretResource(spec.APIVersion, spec.Kind) {
 		return CheckOutcome{}, fmt.Errorf("precheck %q: kubernetes preChecks must not inspect core v1 Secret resources", name)
 	}
@@ -416,12 +461,16 @@ func (e *Evaluator) evalKubernetes(ctx context.Context, name string, spec faberv
 	}, nil
 }
 
-func (e *Evaluator) evalHTTP(ctx context.Context, policyNamespace, name string, spec faberv1alpha1.HTTPPreCheck) (CheckOutcome, error) {
-	u, err := parsePreCheckURL(spec.URL)
+func (e *Evaluator) evalHTTP(
+	ctx context.Context,
+	namespace, name, rawURL, rawMethod, passWhen string,
+	secretRef *faberv1beta1.SecretKeyRef,
+) (CheckOutcome, error) {
+	u, err := parsePreCheckURL(rawURL)
 	if err != nil {
 		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, err)
 	}
-	method := strings.ToUpper(strings.TrimSpace(spec.Method))
+	method := strings.ToUpper(strings.TrimSpace(rawMethod))
 	if method == "" {
 		method = http.MethodGet
 	}
@@ -431,7 +480,7 @@ func (e *Evaluator) evalHTTP(ctx context.Context, policyNamespace, name string, 
 		return CheckOutcome{}, fmt.Errorf("precheck %q: unsupported HTTP method %q", name, method)
 	}
 
-	authToken, err := e.resolveSecret(ctx, policyNamespace, spec.AuthSecretRef)
+	authToken, err := e.resolveSecret(ctx, namespace, secretRef)
 	if err != nil {
 		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, err)
 	}
@@ -499,7 +548,7 @@ func (e *Evaluator) evalHTTP(ctx context.Context, policyNamespace, name string, 
 		}
 	}
 
-	prg, err := e.program(CheckKindHTTP, spec.PassWhen)
+	prg, err := e.program(CheckKindHTTP, passWhen)
 	if err != nil {
 		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, err)
 	}
@@ -540,8 +589,12 @@ func (e *Evaluator) evalHTTP(ctx context.Context, policyNamespace, name string, 
 	}, nil
 }
 
-func (e *Evaluator) evalPrometheus(ctx context.Context, policyNamespace, name string, spec faberv1alpha1.PrometheusPreCheck) (CheckOutcome, error) {
-	u, err := parsePreCheckURL(spec.URL)
+func (e *Evaluator) evalPrometheus(
+	ctx context.Context,
+	namespace, name, baseURL, query, passWhen string,
+	secretRef *faberv1beta1.SecretKeyRef,
+) (CheckOutcome, error) {
+	u, err := parsePreCheckURL(baseURL)
 	if err != nil {
 		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, err)
 	}
@@ -549,10 +602,10 @@ func (e *Evaluator) evalPrometheus(ctx context.Context, policyNamespace, name st
 		u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/query"
 	}
 	q := u.Query()
-	q.Set("query", spec.Query)
+	q.Set("query", query)
 	u.RawQuery = q.Encode()
 
-	authToken, err := e.resolveSecret(ctx, policyNamespace, spec.AuthSecretRef)
+	authToken, err := e.resolveSecret(ctx, namespace, secretRef)
 	if err != nil {
 		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, err)
 	}
@@ -567,7 +620,7 @@ func (e *Evaluator) evalPrometheus(ctx context.Context, policyNamespace, name st
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		ev := map[string]any{
-			"query": spec.Query,
+			"query": query,
 			"error": err.Error(),
 		}
 		return CheckOutcome{
@@ -588,7 +641,7 @@ func (e *Evaluator) evalPrometheus(ctx context.Context, policyNamespace, name st
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, e.maxBodyBytes))
 	if err != nil {
 		ev := map[string]any{
-			"query": spec.Query,
+			"query": query,
 			"error": err.Error(),
 		}
 		return CheckOutcome{
@@ -608,7 +661,7 @@ func (e *Evaluator) evalPrometheus(ctx context.Context, policyNamespace, name st
 			Passed:  false,
 			Summary: errMsg,
 			Evidence: map[string]any{
-				"query":      spec.Query,
+				"query":      query,
 				"statusCode": resp.StatusCode,
 				"error":      errMsg,
 			},
@@ -624,7 +677,7 @@ func (e *Evaluator) evalPrometheus(ctx context.Context, policyNamespace, name st
 			Passed:  false,
 			Summary: err.Error(),
 			Evidence: map[string]any{
-				"query": spec.Query,
+				"query": query,
 				"error": err.Error(),
 			},
 			Error: err.Error(),
@@ -636,7 +689,7 @@ func (e *Evaluator) evalPrometheus(ctx context.Context, policyNamespace, name st
 		rawSeries[i] = promRes.Series[i]
 	}
 
-	prg, err := e.program(CheckKindPrometheus, spec.PassWhen)
+	prg, err := e.program(CheckKindPrometheus, passWhen)
 	if err != nil {
 		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, err)
 	}
@@ -658,7 +711,7 @@ func (e *Evaluator) evalPrometheus(ctx context.Context, policyNamespace, name st
 		seriesCap = seriesCap[:maxEvidenceSeries]
 	}
 	ev := map[string]any{
-		"query":  spec.Query,
+		"query":  query,
 		"value":  promRes.Value,
 		"count":  promRes.Count,
 		"series": seriesCap,
@@ -717,7 +770,7 @@ func (e *Evaluator) program(kind, expr string) (cel.Program, error) {
 	return prg, nil
 }
 
-func (e *Evaluator) resolveSecret(ctx context.Context, namespace string, ref *faberv1alpha1.SecretKeyRef) (string, error) {
+func (e *Evaluator) resolveSecret(ctx context.Context, namespace string, ref *faberv1beta1.SecretKeyRef) (string, error) {
 	if ref == nil {
 		return "", nil
 	}
@@ -726,7 +779,7 @@ func (e *Evaluator) resolveSecret(ctx context.Context, namespace string, ref *fa
 		reader = e.k8sClient
 	}
 	if reader == nil {
-		return "", errors.New("k8s client unavailable for authSecretRef lookup")
+		return "", errors.New("k8s client unavailable for secretRef lookup")
 	}
 	var sec corev1.Secret
 	if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &sec); err != nil {
@@ -752,7 +805,6 @@ func (e *Evaluator) resolveGVR(apiVersion, kind string) (schema.GroupVersionReso
 		}
 	}
 
-	// Fallback for common built-in Kubernetes kinds when RESTMapper is omitted.
 	switch strings.ToLower(gv.String() + "/" + gk.Kind) {
 	case "v1/pod":
 		return schema.GroupVersionResource{Version: "v1", Resource: "pods"}, true, nil

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 )
 
@@ -97,7 +97,7 @@ func (d *Driver) PushToPR(ctx context.Context, req forgetypes.PushToPRRequest) (
 	if err != nil {
 		return nil, forgetypes.SanitizeError(err, token)
 	}
-	if info.State != faberv1alpha1.PullRequestStateOpen {
+	if info.State != faberv1beta1.PullRequestStateOpen {
 		return nil, fmt.Errorf("forge/github: push_to_pr denied: PR #%d is %s, not open", req.PRNumber, info.State)
 	}
 	if err := forgetypes.ValidatePushToPRAuthor(info.Author, req.AllowedAuthors); err != nil {
@@ -163,7 +163,7 @@ func (d *Driver) EnableAutoMerge(ctx context.Context, req forgetypes.AutoMergeRe
 	if err != nil {
 		return nil, forgetypes.SanitizeError(err, token)
 	}
-	if info.State != faberv1alpha1.PullRequestStateOpen {
+	if info.State != faberv1beta1.PullRequestStateOpen {
 		return nil, fmt.Errorf("forge/github: cannot enable auto-merge on PR #%d in state %s", req.PRNumber, info.State)
 	}
 	expectedHead := strings.TrimSpace(req.ExpectedHead)

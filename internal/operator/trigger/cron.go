@@ -13,19 +13,10 @@ import (
 	"github.com/robfig/cron/v3"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
-	"github.com/faberops/faber/internal/operator/presets"
-)
-
-const (
-	// LabelPolicy links a RemediationRun to its MaintenancePolicy name.
-	LabelPolicy = "faberops.dev/policy"
-	// LabelTriggerSource records the trigger mechanism on a RemediationRun.
-	LabelTriggerSource = "faberops.dev/trigger-source"
 )
 
 var standardCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
@@ -49,7 +40,7 @@ func ParseCronSchedule(schedule, timeZone string) (cron.Schedule, error) {
 	return parsed, nil
 }
 
-// CronScheduler manages periodic cron triggers for MaintenancePolicy objects
+// CronScheduler manages periodic cron triggers for Automation objects
 // and implements controller-runtime's manager.Runnable interface.
 type CronScheduler struct {
 	k8sClient client.Client
@@ -119,29 +110,28 @@ func (s *CronScheduler) Start(ctx context.Context) error {
 	return nil
 }
 
-// SyncPolicy reconciles the scheduled cron entries for policy. Suspended
-// policies have all cron entries removed.
-func (s *CronScheduler) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) error {
-	if policy == nil {
+// SyncAutomation reconciles the scheduled cron entries for auto and its Playbook.
+// Suspended automations have all cron entries removed.
+func (s *CronScheduler) SyncAutomation(ctx context.Context, auto *faberv1beta1.Automation, pb *faberv1beta1.Playbook) error {
+	if auto == nil {
 		return nil
 	}
-	expanded, err := presets.ExpandPolicy(policy)
+	resolved, err := ResolveAutomationObject(ctx, s.k8sClient, auto, pb)
 	if err != nil {
 		return err
 	}
-	policy = expanded
-	key := policy.Namespace + "/" + policy.Name
+	key := auto.Namespace + "/" + auto.Name
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.removePolicyLocked(key)
-	if policy.Spec.Suspended {
+	s.removeAutomationLocked(key)
+	if auto.Spec.Suspended || resolved.Playbook == nil {
 		return nil
 	}
 
 	var added []cron.EntryID
-	for idx, trig := range policy.Spec.Triggers {
+	for idx, trig := range resolved.Playbook.Spec.Triggers {
 		if trig.Cron == nil {
 			continue
 		}
@@ -152,19 +142,19 @@ func (s *CronScheduler) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) erro
 			}
 			return err
 		}
-		ns := policy.Namespace
-		name := policy.Name
+		ns := auto.Namespace
+		name := auto.Name
 		cronSpec := *trig.Cron
-		trigName := trig.Name
+		trigName := strings.TrimSpace(trig.Name)
 		if trigName == "" {
 			trigName = fmt.Sprintf("cron-%d", idx)
 		}
 		entryID := s.cron.Schedule(sched, &scheduledCronJob{
-			scheduler:   s,
-			namespace:   ns,
-			policyName:  name,
-			triggerName: trigName,
-			cronSpec:    cronSpec,
+			scheduler:      s,
+			namespace:      ns,
+			automationName: name,
+			triggerName:    trigName,
+			cronSpec:       cronSpec,
 		})
 		added = append(added, entryID)
 	}
@@ -175,18 +165,18 @@ func (s *CronScheduler) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) erro
 }
 
 type scheduledCronJob struct {
-	scheduler   *CronScheduler
-	namespace   string
-	policyName  string
-	triggerName string
-	cronSpec    faberv1alpha1.CronTrigger
+	scheduler      *CronScheduler
+	namespace      string
+	automationName string
+	triggerName    string
+	cronSpec       faberv1beta1.CronTrigger
 }
 
 func (j *scheduledCronJob) Run() {
-	j.scheduler.runScheduledJob(j.namespace, j.policyName, j.triggerName, j.cronSpec)
+	j.scheduler.runScheduledJob(j.namespace, j.automationName, j.triggerName, j.cronSpec)
 }
 
-func (s *CronScheduler) runScheduledJob(ns, name, trigName string, cronSpec faberv1alpha1.CronTrigger) {
+func (s *CronScheduler) runScheduledJob(ns, name, trigName string, cronSpec faberv1beta1.CronTrigger) {
 	s.mu.Lock()
 	baseCtx := s.runCtx
 	s.mu.Unlock()
@@ -197,65 +187,61 @@ func (s *CronScheduler) runScheduledJob(ns, name, trigName string, cronSpec fabe
 	defer cancel()
 	if _, _, err := s.Fire(fireCtx, ns, name, trigName, cronSpec); err != nil {
 		s.logger.Error("cron trigger execution failed",
-			slog.String("policy", name),
+			slog.String("automation", name),
 			slog.String("trigger", trigName),
 			slog.Any("error", err),
 		)
 	}
 }
 
-// RemovePolicy unregisters all cron entries belonging to the named policy.
-func (s *CronScheduler) RemovePolicy(namespace, name string) {
+// RemoveAutomation unregisters all cron entries belonging to the named Automation.
+func (s *CronScheduler) RemoveAutomation(namespace, name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.removePolicyLocked(namespace + "/" + name)
+	s.removeAutomationLocked(namespace + "/" + name)
 }
 
-func (s *CronScheduler) removePolicyLocked(key string) {
+func (s *CronScheduler) removeAutomationLocked(key string) {
 	for _, id := range s.entries[key] {
 		s.cron.Remove(id)
 	}
 	delete(s.entries, key)
 }
 
-// EntryCount returns the number of active scheduled entries for a policy.
+// EntryCount returns the number of active scheduled entries for an Automation.
 func (s *CronScheduler) EntryCount(namespace, name string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.entries[namespace+"/"+name])
 }
 
-// Fire executes one cron tick for a policy, enforcing Suspended and
+// Fire executes one cron tick for an Automation, enforcing Suspended and
 // ConcurrencyPolicy (Forbid, Replace or Allow), and returns the created
-// RemediationRun and whether a run was created.
-func (s *CronScheduler) Fire(ctx context.Context, namespace, policyName, triggerName string, cronSpec faberv1alpha1.CronTrigger) (*faberv1alpha1.RemediationRun, bool, error) {
-	var rawPolicy faberv1alpha1.MaintenancePolicy
-	if err := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: policyName}, &rawPolicy); err != nil {
-		return nil, false, fmt.Errorf("trigger: load policy %s/%s for cron: %w", namespace, policyName, err)
-	}
-	expanded, _, err := presets.ResolvePolicy(ctx, s.k8sClient, &rawPolicy)
+// AutomationRun and whether a run was created.
+func (s *CronScheduler) Fire(ctx context.Context, namespace, automationName, triggerName string, cronSpec faberv1beta1.CronTrigger) (*faberv1beta1.AutomationRun, bool, error) {
+	resolved, err := ResolveAutomation(ctx, s.k8sClient, namespace, automationName)
 	if err != nil {
-		return nil, false, fmt.Errorf("trigger: resolve policy %s/%s for cron: %w", namespace, policyName, err)
+		return nil, false, err
 	}
-	policy := *expanded
-	if policy.Spec.Suspended {
+	auto := resolved.Automation
+	if auto.Spec.Suspended {
 		return nil, false, nil
 	}
 
 	concurrency := cronSpec.ConcurrencyPolicy
 	if concurrency == "" {
-		concurrency = faberv1alpha1.CronConcurrencyForbid
+		concurrency = faberv1beta1.CronConcurrencyForbid
 	}
 
-	if concurrency != faberv1alpha1.CronConcurrencyAllow {
-		var runList faberv1alpha1.RemediationRunList
+	if concurrency != faberv1beta1.CronConcurrencyAllow {
+		var runList faberv1beta1.AutomationRunList
 		if err := s.k8sClient.List(ctx, &runList, client.InNamespace(namespace)); err != nil {
 			return nil, false, fmt.Errorf("trigger: list runs for cron concurrency: %w", err)
 		}
-		var active []*faberv1alpha1.RemediationRun
+		var active []*faberv1beta1.AutomationRun
 		for i := range runList.Items {
 			r := &runList.Items[i]
-			if r.Spec.PolicyRef.Name != policyName {
+			if r.Spec.AutomationRef.Name != automationName {
 				continue
 			}
 			if !r.Status.Phase.IsTerminal() {
@@ -264,14 +250,14 @@ func (s *CronScheduler) Fire(ctx context.Context, namespace, policyName, trigger
 		}
 
 		switch concurrency {
-		case faberv1alpha1.CronConcurrencyForbid:
+		case faberv1beta1.CronConcurrencyForbid:
 			if len(active) > 0 {
 				return nil, false, nil
 			}
-		case faberv1alpha1.CronConcurrencyReplace:
+		case faberv1beta1.CronConcurrencyReplace:
 			nowMeta := metav1.NewTime(s.now().UTC())
 			for _, r := range active {
-				r.Status.Phase = faberv1alpha1.RunPhaseCancelled
+				r.Status.Phase = faberv1beta1.RunPhaseCancelled
 				r.Status.FinishedAt = &nowMeta
 				r.Status.Error = "replaced by newer cron trigger"
 				if err := s.k8sClient.Status().Update(ctx, r); err != nil {
@@ -286,12 +272,12 @@ func (s *CronScheduler) Fire(ctx context.Context, namespace, policyName, trigger
 		"schedule": cronSpec.Schedule,
 		"time":     s.now().UTC().Format(time.RFC3339),
 	}
-	dedupeKey, err := s.cel.EvalDedupeKey(policy.Spec.Policy.DedupeKey, inputMap)
+	dedupeKey, err := s.cel.EvalDedupeKey(resolved.DedupeKey, inputMap)
 	if err != nil {
 		return nil, false, err
 	}
 	if dedupeKey == "" {
-		dedupeKey = DefaultDedupeKey(policyName, inputMap)
+		dedupeKey = DefaultDedupeKey(automationName, inputMap)
 	}
 
 	rawInput, err := s.cel.EvalInput("", inputMap, nil)
@@ -299,30 +285,30 @@ func (s *CronScheduler) Fire(ctx context.Context, namespace, policyName, trigger
 		return nil, false, err
 	}
 
-	run := &faberv1alpha1.RemediationRun{
+	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      generateRunName(policyName),
+			Name:      generateRunName(automationName),
 			Namespace: namespace,
 			Labels: map[string]string{
-				LabelPolicy:        policyName,
+				LabelAutomation:    automationName,
 				LabelTriggerSource: "cron",
 			},
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policyName},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: automationName},
 			TriggerSource: "cron",
-			TriggerOrigin: faberv1alpha1.TriggerOriginTrigger,
+			TriggerOrigin: faberv1beta1.TriggerOriginTrigger,
 			DedupeKey:     dedupeKey,
 			Input:         &apiextensionsv1.JSON{Raw: rawInput},
 		},
 	}
 	if err := s.k8sClient.Create(ctx, run); err != nil {
-		return nil, false, fmt.Errorf("trigger: create cron remediation run: %w", err)
+		return nil, false, fmt.Errorf("trigger: create cron automation run: %w", err)
 	}
 	s.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventTriggerAccepted,
 		Namespace: run.Namespace,
-		Policy:    policyName,
+		Policy:    automationName,
 		Actor:     "cron",
 		Outcome:   "accepted",
 		Details: map[string]any{
@@ -335,8 +321,8 @@ func (s *CronScheduler) Fire(ctx context.Context, namespace, policyName, trigger
 	return run, true, nil
 }
 
-func generateRunName(policyName string) string {
-	prefix := strings.ToLower(strings.TrimSpace(policyName))
+func generateRunName(automationName string) string {
+	prefix := strings.ToLower(strings.TrimSpace(automationName))
 	if len(prefix) > 48 {
 		prefix = prefix[:48]
 	}

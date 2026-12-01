@@ -7,17 +7,17 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 const defaultRecentRunTTL = 15 * time.Second
 
 // PolicyQueueGate serializes trigger admission and tracks recently created runs
-// across watch and webhook triggers so informer cache lag cannot allow bursts
-// to overshoot policy.spec.policy.maxQueuedRuns.
+// across watch, webhook, and polling triggers so informer cache lag cannot allow
+// bursts to overshoot limits.maxQueuedRuns.
 type PolicyQueueGate struct {
 	mu        sync.Mutex
-	recent    map[string]map[string]time.Time // "ns/policy" -> runName -> expiresAt
+	recent    map[string]map[string]time.Time // "ns/automation" -> runName -> expiresAt
 	ttl       time.Duration
 	now       func() time.Time
 	apiReader client.Reader
@@ -47,29 +47,29 @@ func (g *PolicyQueueGate) Unlock() {
 	g.mu.Unlock()
 }
 
-// RecordCreated records a newly created RemediationRun name so subsequent burst
+// RecordCreated records a newly created AutomationRun name so subsequent burst
 // checks count it immediately even before the informer cache observes the object.
 // Caller must hold Lock().
-func (g *PolicyQueueGate) RecordCreated(namespace, policyName, runName string) {
+func (g *PolicyQueueGate) RecordCreated(namespace, automationName, runName string) {
 	if runName == "" {
 		return
 	}
-	key := namespace + "/" + policyName
+	key := namespace + "/" + automationName
 	if g.recent[key] == nil {
 		g.recent[key] = make(map[string]time.Time)
 	}
 	g.recent[key][runName] = g.now().Add(g.ttl)
 }
 
-// CountQueuedOrActive returns the current number of queued or active runs for a
-// policy, combining live list results with any recently created runs not yet
+// CountQueuedOrActive returns the current number of queued or active runs for an
+// Automation, combining live list results with any recently created runs not yet
 // visible in the list client. Caller must hold Lock().
-func (g *PolicyQueueGate) CountQueuedOrActive(ctx context.Context, k8sClient client.Client, namespace, policyName string) (int, error) {
+func (g *PolicyQueueGate) CountQueuedOrActive(ctx context.Context, k8sClient client.Client, namespace, automationName string) (int, error) {
 	reader := client.Reader(k8sClient)
 	if g.apiReader != nil {
 		reader = g.apiReader
 	}
-	var list faberv1alpha1.RemediationRunList
+	var list faberv1beta1.AutomationRunList
 	if err := reader.List(ctx, &list, client.InNamespace(namespace)); err != nil {
 		return 0, err
 	}
@@ -78,7 +78,7 @@ func (g *PolicyQueueGate) CountQueuedOrActive(ctx context.Context, k8sClient cli
 	count := 0
 	for i := range list.Items {
 		r := &list.Items[i]
-		if r.Spec.PolicyRef.Name != policyName {
+		if r.Spec.AutomationRef.Name != automationName {
 			continue
 		}
 		observed[r.Name] = struct{}{}
@@ -87,7 +87,7 @@ func (g *PolicyQueueGate) CountQueuedOrActive(ctx context.Context, k8sClient cli
 		}
 	}
 
-	key := namespace + "/" + policyName
+	key := namespace + "/" + automationName
 	if entries := g.recent[key]; len(entries) > 0 {
 		now := g.now()
 		for name, exp := range entries {
@@ -105,20 +105,20 @@ func (g *PolicyQueueGate) CountQueuedOrActive(ctx context.Context, k8sClient cli
 	return count, nil
 }
 
-func effectiveMaxQueuedRuns(policy *faberv1alpha1.MaintenancePolicy) int {
-	if policy != nil && policy.Spec.Policy.MaxQueuedRuns > 0 {
-		return int(policy.Spec.Policy.MaxQueuedRuns)
+func effectiveMaxQueuedRuns(limits *faberv1beta1.RunLimits) int {
+	if limits != nil && limits.MaxQueuedRuns > 0 {
+		return int(limits.MaxQueuedRuns)
 	}
-	return int(faberv1alpha1.DefaultMaxQueuedRuns)
+	return int(DefaultMaxQueuedRuns)
 }
 
-func isQueuedOrActivePhase(phase faberv1alpha1.RunPhase) bool {
+func isQueuedOrActivePhase(phase faberv1beta1.RunPhase) bool {
 	switch phase {
 	case "",
-		faberv1alpha1.RunPhasePending,
-		faberv1alpha1.RunPhaseSettling,
-		faberv1alpha1.RunPhaseRunning,
-		faberv1alpha1.RunPhaseVerifying:
+		faberv1beta1.RunPhasePending,
+		faberv1beta1.RunPhaseSettling,
+		faberv1beta1.RunPhaseRunning,
+		faberv1beta1.RunPhaseVerifying:
 		return true
 	default:
 		return false

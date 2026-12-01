@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge/forgetypes"
@@ -98,9 +98,9 @@ func New(cfg Config) (*Driver, error) {
 	}, nil
 }
 
-// Provider returns faberv1alpha1.ForgeProviderGitLab.
-func (d *Driver) Provider() faberv1alpha1.ForgeProvider {
-	return faberv1alpha1.ForgeProviderGitLab
+// Provider returns faberv1beta1.ForgeProviderGitLab.
+func (d *Driver) Provider() faberv1beta1.ForgeProvider {
+	return faberv1beta1.ForgeProviderGitLab
 }
 
 // FetchFile reads a single raw file from the GitLab repository at ref.
@@ -227,9 +227,9 @@ func (d *Driver) SyncPullRequest(ctx context.Context, req forgetypes.SyncPRReque
 	if req.DryRun || req.Diff == nil || (len(req.Diff.Additions) == 0 && len(req.Diff.Deletions) == 0) {
 		d.recordPRMetric(req.PolicyName, observability.PRActionSkipped)
 		return &forgetypes.SyncPRResult{
-			Status: &faberv1alpha1.PullRequestStatus{
+			Status: &faberv1beta1.PullRequestStatus{
 				Branch: branch,
-				State:  faberv1alpha1.PullRequestStateSkipped,
+				State:  faberv1beta1.PullRequestStateSkipped,
 			},
 			Action: observability.PRActionSkipped,
 		}, nil
@@ -309,13 +309,13 @@ func (d *Driver) SyncPullRequest(ctx context.Context, req forgetypes.SyncPRReque
 
 	d.recordPRMetric(req.PolicyName, action)
 	return &forgetypes.SyncPRResult{
-		Status: &faberv1alpha1.PullRequestStatus{
+		Status: &faberv1beta1.PullRequestStatus{
 			URL:       mrURL,
 			Number:    mrIID,
 			Branch:    branch,
 			CommitSHA: commitSHA,
 			Verified:  false,
-			State:     faberv1alpha1.PullRequestStateOpen,
+			State:     faberv1beta1.PullRequestStateOpen,
 		},
 		Action: action,
 	}, nil
@@ -383,16 +383,16 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 		HTMLURL: strings.TrimSpace(parsed.WebURL),
 	}
 	if parsed.MergedAt != nil && strings.TrimSpace(*parsed.MergedAt) != "" {
-		out.State = faberv1alpha1.PullRequestStateMerged
+		out.State = faberv1beta1.PullRequestStateMerged
 		return out, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(parsed.State)) {
 	case "opened":
-		out.State = faberv1alpha1.PullRequestStateOpen
+		out.State = faberv1beta1.PullRequestStateOpen
 	case "merged":
-		out.State = faberv1alpha1.PullRequestStateMerged
+		out.State = faberv1beta1.PullRequestStateMerged
 	case "closed":
-		out.State = faberv1alpha1.PullRequestStateClosed
+		out.State = faberv1beta1.PullRequestStateClosed
 	default:
 		return nil, fmt.Errorf("gitlab: MR !%d returned unrecognized state %q", prNumber, parsed.State)
 	}

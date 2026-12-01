@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 func TestWebhookExecutorHMACCloudEventAndRedaction(t *testing.T) {
@@ -47,7 +45,7 @@ func TestWebhookExecutorHMACCloudEventAndRedaction(t *testing.T) {
 
 	// 1. Default executor blocks loopback via SSRF guard.
 	strictExec := NewWebhookExecutor(WebhookExecutorConfig{})
-	_, err := strictExec.Execute(context.Background(), &faberv1alpha1.WebhookActionConfig{
+	_, err := strictExec.Execute(context.Background(), &WebhookActionConfig{
 		Enabled: true,
 		URL:     srv.URL + "/hook?token=" + signingSecret,
 	}, WebhookActionRequest{
@@ -68,7 +66,7 @@ func TestWebhookExecutorHMACCloudEventAndRedaction(t *testing.T) {
 		Now:                            func() time.Time { return now },
 	})
 
-	res, err := exec.Execute(context.Background(), &faberv1alpha1.WebhookActionConfig{
+	res, err := exec.Execute(context.Background(), &WebhookActionConfig{
 		Enabled:        true,
 		URL:            srv.URL + "/events?token=" + signingSecret,
 		Method:         http.MethodPost,
@@ -107,7 +105,7 @@ func TestWebhookExecutorHMACCloudEventAndRedaction(t *testing.T) {
 
 	// 3. Non-2xx error redacts URL path/query and secrets.
 	statusToReturn = http.StatusBadGateway
-	_, err = exec.Execute(context.Background(), &faberv1alpha1.WebhookActionConfig{
+	_, err = exec.Execute(context.Background(), &WebhookActionConfig{
 		Enabled: true,
 		URL:     srv.URL + "/hooks/" + signingSecret,
 	}, WebhookActionRequest{

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge/forgetypes"
@@ -109,9 +109,9 @@ func NewWithClient(c *Client, owner, repo, defaultBranch, branchPrefix string, n
 	}, nil
 }
 
-// Provider returns faberv1alpha1.ForgeProviderGitHub.
-func (d *Driver) Provider() faberv1alpha1.ForgeProvider {
-	return faberv1alpha1.ForgeProviderGitHub
+// Provider returns faberv1beta1.ForgeProviderGitHub.
+func (d *Driver) Provider() faberv1beta1.ForgeProvider {
+	return faberv1beta1.ForgeProviderGitHub
 }
 
 // FetchFile reads a single file from the repository at ref (defaulting to the

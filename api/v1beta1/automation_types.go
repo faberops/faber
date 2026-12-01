@@ -234,6 +234,7 @@ type AutomationStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:storageversion
 // +kubebuilder:resource:shortName=fauto,categories=faber
 // +kubebuilder:printcolumn:name="Trust",type="string",JSONPath=".spec.trust"
 // +kubebuilder:printcolumn:name="Suspended",type="boolean",JSONPath=".spec.suspended"

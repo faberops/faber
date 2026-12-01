@@ -14,7 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 )
@@ -34,10 +34,10 @@ type kustomizePatchRef struct {
 	target parsedYAMLDoc
 }
 
-func checkProtectedPods(changes []sandbox.FileChange, selectors []faberv1alpha1.ProtectedPodSelector) []Violation {
+func checkProtectedPods(changes []sandbox.FileChange, selectors []faberv1beta1.ProtectedWorkloadSelector) []Violation {
 	var violations []Violation
 
-	activeSelectors := make([]faberv1alpha1.ProtectedPodSelector, 0, len(selectors))
+	activeSelectors := make([]faberv1beta1.ProtectedWorkloadSelector, 0, len(selectors))
 	for _, sel := range selectors {
 		if sel.ForbidMemoryReduction != nil && !*sel.ForbidMemoryReduction {
 			continue
@@ -246,7 +246,7 @@ func extractKustomizePatchEntries(doc map[string]any) []kustomizePatchEntry {
 	return out
 }
 
-func checkKustomizePatches(ch sandbox.FileChange, refs []kustomizePatchRef, selectors []faberv1alpha1.ProtectedPodSelector) []Violation {
+func checkKustomizePatches(ch sandbox.FileChange, refs []kustomizePatchRef, selectors []faberv1beta1.ProtectedWorkloadSelector) []Violation {
 	var violations []Violation
 
 	oldInlineSet := make(map[string]struct{})
@@ -348,7 +348,7 @@ func checkKustomizePatches(ch sandbox.FileChange, refs []kustomizePatchRef, sele
 	return violations
 }
 
-func inspectInlinePatch(filePath string, entry kustomizePatchEntry, selectors []faberv1alpha1.ProtectedPodSelector) string {
+func inspectInlinePatch(filePath string, entry kustomizePatchEntry, selectors []faberv1beta1.ProtectedWorkloadSelector) string {
 	nodes := parseRawYAMLNodes([]byte(entry.patch))
 	for _, node := range nodes {
 		switch v := node.(type) {
@@ -402,7 +402,7 @@ func mergeTargetDoc(target, doc parsedYAMLDoc) parsedYAMLDoc {
 	return out
 }
 
-func matchPatchTarget(filePath string, doc parsedYAMLDoc, refs []kustomizePatchRef, selectors []faberv1alpha1.ProtectedPodSelector) *faberv1alpha1.ProtectedPodSelector {
+func matchPatchTarget(filePath string, doc parsedYAMLDoc, refs []kustomizePatchRef, selectors []faberv1beta1.ProtectedWorkloadSelector) *faberv1beta1.ProtectedWorkloadSelector {
 	if sel := matchProtectedSelector(filePath, doc, selectors); sel != nil {
 		return sel
 	}
@@ -571,7 +571,7 @@ func nodeContainsKey(node any, key string) bool {
 	return false
 }
 
-func matchProtectedSelector(filePath string, doc parsedYAMLDoc, selectors []faberv1alpha1.ProtectedPodSelector) *faberv1alpha1.ProtectedPodSelector {
+func matchProtectedSelector(filePath string, doc parsedYAMLDoc, selectors []faberv1beta1.ProtectedWorkloadSelector) *faberv1beta1.ProtectedWorkloadSelector {
 	pathSegments := strings.Split(strings.ToLower(filePath), "/")
 	for i := range selectors {
 		sel := &selectors[i]

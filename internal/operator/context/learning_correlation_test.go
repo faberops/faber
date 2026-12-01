@@ -8,7 +8,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
 )
 
@@ -18,31 +18,35 @@ func TestAssemblerAutoInjectsLearnedRulesAndBoundsSize(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			Context: &faberv1alpha1.RepoContextConfig{
+		Spec: faberv1beta1.RepositorySpec{
+			Context: &faberv1beta1.RepoContextConfig{
 				Inline: "Always preserve HelmRelease values comments.",
 			},
-			Learning: &faberv1alpha1.LearningConfig{
+			Learning: &faberv1beta1.RepositoryLearning{
 				Enabled:   boolPtr(true),
 				RulesFile: ".faber/custom-rules.md",
 			},
 		},
 	}
-	policy := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "cert-watch", Namespace: "faber"},
-		Spec:       faberv1alpha1.MaintenancePolicySpec{SystemPrompt: "Investigate."},
+		Spec:       faberv1beta1.AutomationSpec{PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "cert-watch"}},
 	}
-	run := &faberv1alpha1.RemediationRun{
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "cert-watch", Namespace: "faber"},
+		Spec:       faberv1beta1.PlaybookSpec{SystemPrompt: "Investigate."},
+	}
+	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "faber"},
-		Spec:       faberv1alpha1.RemediationRunSpec{TriggerSource: "manual"},
+		Spec:       faberv1beta1.AutomationRunSpec{TriggerSource: "manual"},
 	}
 
 	var requestedFile string
 	asm := &gitopscontext.Assembler{
 		LearningEnabled: true,
-		RulesFetcher: func(_ context.Context, _ *faberv1alpha1.GitOpsRepository, rulesFile string) (string, error) {
+		RulesFetcher: func(_ context.Context, _ *faberv1beta1.Repository, rulesFile string) (string, error) {
 			requestedFile = rulesFile
 			return "# Faber Learned Rules\n\n- Never edit Flux kustomization patches directly\n", nil
 		},
@@ -50,7 +54,8 @@ func TestAssemblerAutoInjectsLearnedRulesAndBoundsSize(t *testing.T) {
 
 	out, err := asm.Assemble(ctx, gitopscontext.AssembleRequest{
 		Repository: repo,
-		Policy:     policy,
+		Automation: auto,
+		Playbook:   pb,
 		Run:        run,
 	})
 	if err != nil {
@@ -72,12 +77,13 @@ func TestAssemblerAutoInjectsLearnedRulesAndBoundsSize(t *testing.T) {
 	for i := 0; i < 120; i++ {
 		big.WriteString("- Keep pinned image digests immutable across all cluster manifests\n")
 	}
-	repoNoInline := &faberv1alpha1.GitOpsRepository{
+	repoNoInline := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
 	}
 	outBounded, err := asm.Assemble(ctx, gitopscontext.AssembleRequest{
 		Repository:       repoNoInline,
-		Policy:           policy,
+		Automation:       auto,
+		Playbook:         pb,
 		Run:              run,
 		RepoRulesContent: big.String(),
 	})
@@ -95,14 +101,15 @@ func TestAssemblerAutoInjectsLearnedRulesAndBoundsSize(t *testing.T) {
 	fetchedWhenDisabled := false
 	asmOff := &gitopscontext.Assembler{
 		LearningEnabled: false,
-		RulesFetcher: func(context.Context, *faberv1alpha1.GitOpsRepository, string) (string, error) {
+		RulesFetcher: func(context.Context, *faberv1beta1.Repository, string) (string, error) {
 			fetchedWhenDisabled = true
 			return "- should not be fetched", nil
 		},
 	}
 	if _, err := asmOff.Assemble(ctx, gitopscontext.AssembleRequest{
 		Repository: repoNoInline,
-		Policy:     policy,
+		Automation: auto,
+		Playbook:   pb,
 		Run:        run,
 	}); err != nil {
 		t.Fatalf("Assemble disabled: %v", err)
@@ -116,58 +123,35 @@ func TestAssemblerInjectsCorrelationContextIntoPrompt(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	policy := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "crash-triage", Namespace: "faber"},
 	}
 
-	// Case 1: Status.Correlation populated.
-	runWithStatus := &faberv1alpha1.RemediationRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-corr-1", Namespace: "faber"},
-		Spec:       faberv1alpha1.RemediationRunSpec{TriggerSource: "kubernetes"},
-		Status: faberv1alpha1.RemediationRunStatus{
-			Correlation: &faberv1alpha1.CorrelationStatus{
-				GroupID:           "grp-123",
-				GroupBy:           "signature",
-				AbsorbedCount:     4,
-				AffectedWorkloads: []string{"prod/Pod/api-1", "prod/Pod/web-2"},
-				Summary:           "5 workloads hit db-connection-refused",
-			},
-		},
-	}
-
-	asm := &gitopscontext.Assembler{}
-	out, err := asm.Assemble(ctx, gitopscontext.AssembleRequest{Policy: policy, Run: runWithStatus})
-	if err != nil {
-		t.Fatalf("Assemble status correlation: %v", err)
-	}
-	for _, want := range []string{
-		"## Correlated Incident Context",
-		"shared upstream root cause",
-		"GroupID: grp-123",
-		"GroupBy: signature",
-		"AbsorbedEvents: 4",
-		"prod/Pod/api-1, prod/Pod/web-2",
-	} {
-		if !strings.Contains(out.UserMessage, want) {
-			t.Fatalf("UserMessage missing %q:\n%s", want, out.UserMessage)
-		}
-	}
-
-	// Case 2: Fallback from Spec.Input JSON correlation object when Status.Correlation is nil.
-	runWithInput := &faberv1alpha1.RemediationRun{
+	// Spec.Input JSON correlation object.
+	runWithInput := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-corr-2", Namespace: "faber"},
-		Spec: faberv1alpha1.RemediationRunSpec{
+		Spec: faberv1beta1.AutomationRunSpec{
 			TriggerSource: "webhook",
 			Input: &apiextensionsv1.JSON{
 				Raw: []byte(`{"signature":"dns-timeout","correlation":{"groupId":"grp-456","groupBy":"namespace","absorbedCount":2,"affectedWorkloads":["apps/Pod/a","apps/Pod/b"],"summary":"DNS timeout burst"}}`),
 			},
 		},
 	}
-	out2, err := asm.Assemble(ctx, gitopscontext.AssembleRequest{Policy: policy, Run: runWithInput})
+	asm := &gitopscontext.Assembler{}
+	out2, err := asm.Assemble(ctx, gitopscontext.AssembleRequest{Automation: auto, Run: runWithInput})
 	if err != nil {
 		t.Fatalf("Assemble input correlation: %v", err)
 	}
-	if !strings.Contains(out2.UserMessage, "GroupID: grp-456") || !strings.Contains(out2.UserMessage, "AbsorbedEvents: 2") {
-		t.Fatalf("expected correlation block from Spec.Input:\n%s", out2.UserMessage)
+	for _, want := range []string{
+		"## Correlated Incident Context",
+		"shared upstream root cause",
+		"GroupID: grp-456",
+		"GroupBy: namespace",
+		"AbsorbedEvents: 2",
+		"apps/Pod/a, apps/Pod/b",
+	} {
+		if !strings.Contains(out2.UserMessage, want) {
+			t.Fatalf("UserMessage missing %q:\n%s", want, out2.UserMessage)
+		}
 	}
 }

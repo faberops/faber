@@ -19,7 +19,7 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge/github"
@@ -360,7 +360,7 @@ func TestSyncPullRequestSignedGraphQLIdempotentAndDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncPullRequest dryRun: %v", err)
 	}
-	if dryRes.Status.State != faberv1alpha1.PullRequestStateSkipped || dryRes.Action != observability.PRActionSkipped {
+	if dryRes.Status.State != faberv1beta1.PullRequestStateSkipped || dryRes.Action != observability.PRActionSkipped {
 		t.Fatalf("unexpected dryRun result: %+v", dryRes)
 	}
 	if gqlCommits != 0 || prCreates != 0 {

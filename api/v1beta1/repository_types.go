@@ -2,6 +2,8 @@ package v1beta1
 
 import (
 	"slices"
+	"strings"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -35,6 +37,164 @@ const (
 	// ForgeProviderForgejo targets self-hosted Forgejo.
 	ForgeProviderForgejo ForgeProvider = "forgejo"
 )
+
+// IsValid reports whether p is a recognized ForgeProvider.
+func (p ForgeProvider) IsValid() bool {
+	switch p {
+	case ForgeProviderGitHub, ForgeProviderGitLab, ForgeProviderGitea, ForgeProviderForgejo:
+		return true
+	default:
+		return false
+	}
+}
+
+// DisplayName returns the human-readable forge provider name.
+func (p ForgeProvider) DisplayName() string {
+	switch p {
+	case ForgeProviderGitHub:
+		return "GitHub"
+	case ForgeProviderGitLab:
+		return "GitLab"
+	case ForgeProviderGitea:
+		return "Gitea"
+	case ForgeProviderForgejo:
+		return "Forgejo"
+	default:
+		return string(p)
+	}
+}
+
+// Default learning parameters used when RepositorySpec.Learning omits fields.
+const (
+	DefaultLearningRulesFile  = ".faber/rules.md"
+	DefaultLearningCooldown   = 24 * time.Hour
+	DefaultLearningMinSignals = 2
+	DefaultLearningMaxRules   = 100
+)
+
+// ResolvedLearning holds normalized active learning settings for a Repository.
+type ResolvedLearning struct {
+	Enabled    bool
+	RulesFile  string
+	Cooldown   time.Duration
+	MinSignals int32
+	MaxRules   int32
+	Draft      bool
+	PRLabels   []string
+}
+
+// EffectiveLearning returns normalized active learning settings for s.
+func (s RepositorySpec) EffectiveLearning() ResolvedLearning {
+	res := ResolvedLearning{
+		Enabled:    true,
+		RulesFile:  DefaultLearningRulesFile,
+		Cooldown:   DefaultLearningCooldown,
+		MinSignals: DefaultLearningMinSignals,
+		MaxRules:   DefaultLearningMaxRules,
+		Draft:      true,
+	}
+	if s.Learning == nil {
+		return res
+	}
+	if s.Learning.Enabled != nil {
+		res.Enabled = *s.Learning.Enabled
+	}
+	if rf := strings.TrimSpace(s.Learning.RulesFile); rf != "" {
+		res.RulesFile = rf
+	}
+	if s.Learning.Cooldown != nil && s.Learning.Cooldown.Duration > 0 {
+		res.Cooldown = s.Learning.Cooldown.Duration
+	}
+	if s.Learning.MinSignals > 0 {
+		res.MinSignals = s.Learning.MinSignals
+	}
+	if s.Learning.MaxRules > 0 {
+		res.MaxRules = s.Learning.MaxRules
+	}
+	if s.Learning.Draft != nil {
+		res.Draft = *s.Learning.Draft
+	}
+	if len(s.Learning.PRLabels) > 0 {
+		res.PRLabels = append([]string(nil), s.Learning.PRLabels...)
+	}
+	return res
+}
+
+// ResolvedForge holds normalized Git forge coordinates and credentials for a Repository.
+type ResolvedForge struct {
+	Provider       ForgeProvider
+	BaseURL        string
+	Owner          string
+	Repo           string
+	DefaultBranch  string
+	BranchPrefix   string
+	TokenSecretRef *SecretKeyRef
+	GitHubApp      *GitHubAppAuth
+	WebURL         string
+}
+
+// EffectiveForge returns normalized forge coordinates derived from s.Forge.
+func (s RepositorySpec) EffectiveForge() ResolvedForge {
+	res := ResolvedForge{
+		Provider:      s.Forge.Provider,
+		BaseURL:       strings.TrimRight(strings.TrimSpace(s.Forge.BaseURL), "/"),
+		Owner:         strings.Trim(strings.TrimSpace(s.Forge.Owner), "/"),
+		Repo:          strings.Trim(strings.TrimSpace(s.Forge.Repo), "/"),
+		DefaultBranch: "main",
+		BranchPrefix:  "agent/",
+	}
+	if b := strings.TrimSpace(s.Forge.DefaultBranch); b != "" {
+		res.DefaultBranch = b
+	}
+	if p := strings.TrimSpace(s.Forge.BranchPrefix); p != "" {
+		res.BranchPrefix = p
+	}
+	if s.Forge.TokenSecretRef != nil {
+		cp := *s.Forge.TokenSecretRef
+		res.TokenSecretRef = &cp
+	}
+	if s.Forge.GitHubApp != nil {
+		cp := *s.Forge.GitHubApp
+		res.GitHubApp = &cp
+	}
+	if u := strings.TrimSpace(s.URL); u != "" {
+		res.WebURL = u
+	} else {
+		res.WebURL = computeForgeWebURL(res.Provider, res.BaseURL, res.Owner, res.Repo)
+	}
+	return res
+}
+
+func computeForgeWebURL(provider ForgeProvider, baseURL, owner, repo string) string {
+	if owner == "" || repo == "" {
+		return ""
+	}
+	repoPath := owner + "/" + repo
+	cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+
+	switch provider {
+	case ForgeProviderGitHub:
+		if cleanBase == "" || strings.EqualFold(cleanBase, "https://api.github.com") {
+			return "https://github.com/" + repoPath
+		}
+		host := strings.TrimSuffix(cleanBase, "/api/v3")
+		return strings.TrimRight(host, "/") + "/" + repoPath
+	case ForgeProviderGitLab:
+		if cleanBase == "" {
+			return "https://gitlab.com/" + repoPath
+		}
+		host := strings.TrimSuffix(cleanBase, "/api/v4")
+		return strings.TrimRight(host, "/") + "/" + repoPath
+	case ForgeProviderGitea, ForgeProviderForgejo:
+		if cleanBase == "" {
+			return ""
+		}
+		host := strings.TrimSuffix(cleanBase, "/api/v1")
+		return strings.TrimRight(host, "/") + "/" + repoPath
+	default:
+		return ""
+	}
+}
 
 // ValidatorMode selects how the ephemeral sandbox acquires dependencies during validation.
 // +kubebuilder:validation:Enum=image;mirror
@@ -377,6 +537,7 @@ type RepositoryStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:storageversion
 // +kubebuilder:resource:shortName=frepo,categories=faber
 // +kubebuilder:printcolumn:name="Kind",type="string",JSONPath=".spec.kind"
 // +kubebuilder:printcolumn:name="Provider",type="string",JSONPath=".spec.forge.provider"

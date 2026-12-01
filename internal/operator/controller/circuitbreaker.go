@@ -9,389 +9,371 @@ import (
 	"sync"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	"github.com/faberops/faber/internal/engine/governor"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/effective"
+	"github.com/faberops/faber/internal/store"
 )
 
 const (
-	conditionTypeCircuitOpen       = "CircuitOpen"
-	reasonCircuitOpen              = "CircuitOpen"
-	reasonNamespaceCostCapExceeded = "NamespaceCostCapExceeded"
+	conditionTypeCircuitOpen        = "CircuitOpen"
+	reasonCircuitOpen               = "CircuitOpen"
+	reasonNamespaceCostCapExceeded  = "NamespaceCostCapExceeded"
+	defaultCircuitBreakerWindow     = 24 * time.Hour
+	defaultGlobalCircuitAlertCool   = 15 * time.Minute
+	defaultMaxConsecutiveFailures   = 5
+	defaultCircuitOpenCooldown      = 30 * time.Minute
+	circuitBreakerHistoryQueryLimit = 50
 )
 
-// checkCircuitBreakers enforces the global 24h USD spend ceiling, per-namespace
-// 24h USD spend ceiling, and per-policy consecutive-failure circuit breaker before
-// any LLM or sandbox work begins. When admitted, it reserves the run's maxCostUsd
-// budget in flight so concurrent workers cannot overcommit the 24h spend cap, and
-// returns a release function to invoke once the run persists its actual cost.
-func (r *RemediationRunReconciler) checkCircuitBreakers(
+func (r *AutomationRunReconciler) checkCircuitBreakers(
 	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
-	limits faberv1alpha1.RunLimits,
-	run *faberv1alpha1.RemediationRun,
+	auto *faberv1beta1.Automation,
+	connectors []faberv1beta1.Connector,
+	limits effective.EffectiveLimits,
+	run *faberv1beta1.AutomationRun,
 	runID string,
 	now time.Time,
 ) (bool, func(), error) {
-	noop := func() {}
-	if r.Store == nil || policy == nil || run == nil {
-		return false, noop, nil
+	noopRelease := func() {}
+	if r.Store == nil || auto == nil || run == nil {
+		return false, noopRelease, nil
 	}
-	logger := r.logger()
+
+	var releaseOnce sync.Once
+	var reservedGlobal float64
+	var reservedNS float64
+	releaseSpend := func() {
+		releaseOnce.Do(func() {
+			if reservedGlobal == 0 && reservedNS == 0 {
+				return
+			}
+			r.spendMu.Lock()
+			if reservedGlobal > 0 {
+				r.reservedGlobalCostUSD -= reservedGlobal
+				if r.reservedGlobalCostUSD < 0 {
+					r.reservedGlobalCostUSD = 0
+				}
+			}
+			if reservedNS > 0 && r.reservedNamespaceCostUSD != nil {
+				r.reservedNamespaceCostUSD[run.Namespace] -= reservedNS
+				if r.reservedNamespaceCostUSD[run.Namespace] <= 0 {
+					delete(r.reservedNamespaceCostUSD, run.Namespace)
+				}
+			}
+			r.spendMu.Unlock()
+		})
+	}
 
 	reserveUSD := effectiveRunReserveCostUSD(limits)
-	needSpendCap := r.GlobalMaxCostUSD24h > 0 || (r.NamespaceMaxCostUSD24h > 0 && run.Namespace != "")
-	releaseSpend := noop
-
-	if needSpendCap {
+	if r.GlobalMaxCostUSD24h > 0 || r.NamespaceMaxCostUSD24h > 0 {
+		since := now.Add(-defaultCircuitBreakerWindow)
 		r.spendMu.Lock()
 
-		// 1. Global rolling 24h USD spend cap applies to all runs unconditionally.
 		if r.GlobalMaxCostUSD24h > 0 {
-			spent, err := r.Store.SumCostSince(ctx, now.Add(-24*time.Hour))
+			spent, err := r.Store.SumCostSince(ctx, since)
 			if err != nil {
 				r.spendMu.Unlock()
-				return false, noop, fmt.Errorf("controller: sum global 24h spend: %w", err)
+				return false, noopRelease, fmt.Errorf("controller: query global 24h spend: %w", err)
 			}
-			effectiveSpent := spent + r.reservedGlobalCostUSD
-			if effectiveSpent >= r.GlobalMaxCostUSD24h {
+			projected := spent + r.reservedGlobalCostUSD + reserveUSD
+			if spent >= r.GlobalMaxCostUSD24h || projected > r.GlobalMaxCostUSD24h {
 				r.spendMu.Unlock()
-				if r.Metrics != nil {
-					r.Metrics.IncCircuitBreakerTrip(
-						policy.Name,
-						observability.CircuitBreakerScopeGlobal,
-						observability.CircuitBreakerReasonSpendCap24h,
-					)
-				}
-				logger.Warn("circuit breaker tripped",
-					slog.String("run_id", runID),
-					slog.String("run", run.Name),
-					slog.String("policy", policy.Name),
-					slog.String("scope", observability.CircuitBreakerScopeGlobal),
-					slog.String("reason", observability.CircuitBreakerReasonSpendCap24h),
-					slog.Float64("spent_usd_24h", effectiveSpent),
-					slog.Float64("limit_usd_24h", r.GlobalMaxCostUSD24h),
-				)
 				msg := fmt.Sprintf(
-					"circuit breaker open (global_spend_cap): 24h spend %.4f USD reached cap %.4f USD",
-					effectiveSpent,
-					r.GlobalMaxCostUSD24h,
+					"global 24h LLM spend circuit breaker open (spent $%.4f, reserved $%.4f, cap $%.4f)",
+					spent, r.reservedGlobalCostUSD, r.GlobalMaxCostUSD24h,
 				)
+				r.logger().Warn("global 24h cost circuit breaker tripped, skipping run",
+					slog.String("automation", auto.Name),
+					slog.String("run", run.Name),
+					slog.Float64("spent_usd_24h", spent),
+					slog.Float64("cap_usd_24h", r.GlobalMaxCostUSD24h),
+				)
+				if r.Metrics != nil {
+					r.Metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopeGlobal, observability.CircuitBreakerReasonGlobalCostCap)
+				}
 				r.Audit.Record(observability.AuditEvent{
 					EventType: observability.AuditEventCircuitBreakerTripped,
 					Namespace: run.Namespace,
-					Policy:    policy.Name,
+					Policy:    auto.Name,
 					RunID:     runID,
-					Outcome:   "skipped",
-					Reason:    observability.CircuitBreakerReasonSpendCap24h,
-					CostUSD:   effectiveSpent,
+					Outcome:   "tripped",
+					Reason:    observability.CircuitBreakerReasonGlobalCostCap,
+					CostUSD:   spent,
 					Details: map[string]any{
 						"scope":       observability.CircuitBreakerScopeGlobal,
-						"spentUsd24h": effectiveSpent,
-						"limitUsd24h": r.GlobalMaxCostUSD24h,
+						"spentUsd24h": spent,
+						"capUsd24h":   r.GlobalMaxCostUSD24h,
 					},
 				})
-				if err := r.skipRun(ctx, run, policy, runID, now, reasonCircuitOpen, msg); err != nil {
-					return false, noop, err
+				if r.shouldSendCircuitAlert("global", now) {
+					r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopeGlobal, observability.CircuitBreakerReasonGlobalCostCap, msg, map[string]any{
+						"spentUsd24h": spent,
+						"capUsd24h":   r.GlobalMaxCostUSD24h,
+					})
 				}
-				r.notifyCircuitOpen(
-					ctx,
-					policy,
-					run,
-					runID,
-					observability.CircuitBreakerScopeGlobal,
-					observability.CircuitBreakerReasonSpendCap24h,
-					msg,
-					map[string]any{
-						"spentUsd24h": fmt.Sprintf("%.4f", effectiveSpent),
-						"limitUsd24h": fmt.Sprintf("%.4f", r.GlobalMaxCostUSD24h),
-					},
-					now,
-					r.globalCircuitAlertWindow(),
-				)
-				return true, noop, nil
+				if err := r.skipRun(ctx, run, auto, runID, now, reasonCircuitOpen, msg); err != nil {
+					return false, noopRelease, err
+				}
+				return true, noopRelease, nil
 			}
 		}
 
-		// 1b. Per-namespace rolling 24h USD spend cap applies to all runs in that namespace.
-		if r.NamespaceMaxCostUSD24h > 0 && run.Namespace != "" {
-			nsSpent, err := r.Store.SumCostSinceByNamespace(ctx, run.Namespace, now.Add(-24*time.Hour))
+		if r.NamespaceMaxCostUSD24h > 0 {
+			nsSpent, err := r.Store.SumCostByNamespaceSince(ctx, run.Namespace, since)
 			if err != nil {
 				r.spendMu.Unlock()
-				return false, noop, fmt.Errorf("controller: sum namespace %q 24h spend: %w", run.Namespace, err)
+				return false, noopRelease, fmt.Errorf("controller: query namespace 24h spend: %w", err)
 			}
-			effectiveNSSpent := nsSpent + r.reservedNamespaceCostUSD[run.Namespace]
-			if effectiveNSSpent >= r.NamespaceMaxCostUSD24h {
+			nsReserved := r.reservedNamespaceCostUSD[run.Namespace]
+			projected := nsSpent + nsReserved + reserveUSD
+			if nsSpent >= r.NamespaceMaxCostUSD24h || projected > r.NamespaceMaxCostUSD24h {
 				r.spendMu.Unlock()
-				if r.Metrics != nil {
-					r.Metrics.IncCircuitBreakerTrip(
-						policy.Name,
-						observability.CircuitBreakerScopeNamespace,
-						observability.CircuitBreakerReasonSpendCap24h,
-					)
-				}
-				logger.Warn("circuit breaker tripped",
-					slog.String("run_id", runID),
-					slog.String("run", run.Name),
-					slog.String("namespace", run.Namespace),
-					slog.String("policy", policy.Name),
-					slog.String("scope", observability.CircuitBreakerScopeNamespace),
-					slog.String("reason", observability.CircuitBreakerReasonSpendCap24h),
-					slog.Float64("spent_usd_24h", effectiveNSSpent),
-					slog.Float64("limit_usd_24h", r.NamespaceMaxCostUSD24h),
-				)
 				msg := fmt.Sprintf(
-					"circuit breaker open (namespace_spend_cap): namespace %q 24h spend %.4f USD reached cap %.4f USD",
-					run.Namespace,
-					effectiveNSSpent,
-					r.NamespaceMaxCostUSD24h,
+					"namespace %q 24h LLM spend cap exceeded (spent $%.4f, reserved $%.4f, cap $%.4f)",
+					run.Namespace, nsSpent, nsReserved, r.NamespaceMaxCostUSD24h,
 				)
+				if r.Metrics != nil {
+					r.Metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopeNamespace, observability.CircuitBreakerReasonNamespaceCostCap)
+				}
 				r.Audit.Record(observability.AuditEvent{
 					EventType: observability.AuditEventCircuitBreakerTripped,
 					Namespace: run.Namespace,
-					Policy:    policy.Name,
+					Policy:    auto.Name,
 					RunID:     runID,
-					Outcome:   "skipped",
-					Reason:    reasonNamespaceCostCapExceeded,
-					CostUSD:   effectiveNSSpent,
+					Outcome:   "tripped",
+					Reason:    observability.CircuitBreakerReasonNamespaceCostCap,
+					CostUSD:   nsSpent,
 					Details: map[string]any{
 						"scope":       observability.CircuitBreakerScopeNamespace,
-						"spentUsd24h": effectiveNSSpent,
-						"limitUsd24h": r.NamespaceMaxCostUSD24h,
+						"namespace":   run.Namespace,
+						"spentUsd24h": nsSpent,
+						"capUsd24h":   r.NamespaceMaxCostUSD24h,
 					},
 				})
-				if err := r.skipRun(ctx, run, policy, runID, now, reasonNamespaceCostCapExceeded, msg); err != nil {
-					return false, noop, err
-				}
-				r.notifyCircuitOpen(
-					ctx,
-					policy,
-					run,
-					runID,
-					observability.CircuitBreakerScopeNamespace,
-					observability.CircuitBreakerReasonSpendCap24h,
-					msg,
-					map[string]any{
+				if r.shouldSendCircuitAlert("namespace/"+run.Namespace, now) {
+					r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopeNamespace, observability.CircuitBreakerReasonNamespaceCostCap, msg, map[string]any{
 						"namespace":   run.Namespace,
-						"spentUsd24h": fmt.Sprintf("%.4f", effectiveNSSpent),
-						"limitUsd24h": fmt.Sprintf("%.4f", r.NamespaceMaxCostUSD24h),
-					},
-					now,
-					r.globalCircuitAlertWindow(),
-				)
-				return true, noop, nil
+						"spentUsd24h": nsSpent,
+						"capUsd24h":   r.NamespaceMaxCostUSD24h,
+					})
+				}
+				if err := r.skipRun(ctx, run, auto, runID, now, reasonNamespaceCostCapExceeded, msg); err != nil {
+					return false, noopRelease, err
+				}
+				return true, noopRelease, nil
 			}
 		}
 
-		// Reserve this run's upper-bound cost while in flight so concurrent
-		// reconciles cannot blindly overcommit global or namespace 24h caps.
-		if reserveUSD > 0 {
+		if r.GlobalMaxCostUSD24h > 0 && reserveUSD > 0 {
 			r.reservedGlobalCostUSD += reserveUSD
-			ns := run.Namespace
-			if ns != "" {
-				if r.reservedNamespaceCostUSD == nil {
-					r.reservedNamespaceCostUSD = make(map[string]float64)
-				}
-				r.reservedNamespaceCostUSD[ns] += reserveUSD
+			reservedGlobal = reserveUSD
+		}
+		if r.NamespaceMaxCostUSD24h > 0 && reserveUSD > 0 {
+			if r.reservedNamespaceCostUSD == nil {
+				r.reservedNamespaceCostUSD = make(map[string]float64)
 			}
-			var once sync.Once
-			releaseSpend = func() {
-				once.Do(func() {
-					r.spendMu.Lock()
-					r.reservedGlobalCostUSD -= reserveUSD
-					if r.reservedGlobalCostUSD < 0 {
-						r.reservedGlobalCostUSD = 0
-					}
-					if ns != "" && r.reservedNamespaceCostUSD != nil {
-						r.reservedNamespaceCostUSD[ns] -= reserveUSD
-						if r.reservedNamespaceCostUSD[ns] <= 0 {
-							delete(r.reservedNamespaceCostUSD, ns)
-						}
-					}
-					r.spendMu.Unlock()
-				})
-			}
+			r.reservedNamespaceCostUSD[run.Namespace] += reserveUSD
+			reservedNS = reserveUSD
 		}
 		r.spendMu.Unlock()
 	}
 
-	// 2. Per-policy consecutive-failure circuit breaker blocks automatic triggers
-	//    until CircuitOpenCooldown elapses or an explicit interactive run succeeds.
-	if policy.Spec.Policy.MaxConsecutiveFailures > 0 {
-		if isInteractiveTrigger(run.Spec.TriggerSource) {
-			if isPolicyCircuitConditionOpen(policy) {
-				logger.Info("allowing interactive run while policy circuit is open",
-					slog.String("run_id", runID),
-					slog.String("run", run.Name),
-					slog.String("policy", policy.Name),
-					slog.String("trigger_source", run.Spec.TriggerSource),
-					slog.Bool("dry_run", run.Spec.DryRun),
-				)
+	// Per-automation consecutive-failure circuit breaker.
+	maxFailures := defaultMaxConsecutiveFailures
+	cooldown := defaultCircuitOpenCooldown
+	if auto.Spec.Parameters != nil {
+		if raw := strings.TrimSpace(auto.Spec.Parameters["maxConsecutiveFailures"]); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+				maxFailures = parsed
 			}
-			return false, releaseSpend, nil
 		}
+		if raw := strings.TrimSpace(auto.Spec.Parameters["circuitOpenCooldown"]); raw != "" {
+			if parsed, err := time.ParseDuration(raw); err == nil && parsed > 0 {
+				cooldown = parsed
+			}
+		}
+	}
 
-		failures, lastFail, err := r.Store.CountConsecutiveFailures(ctx, policy.Name, time.Time{})
-		if err != nil {
+	queryLimit := max(circuitBreakerHistoryQueryLimit, maxFailures*2)
+	recentRuns, err := r.Store.ListRuns(ctx, store.RunFilter{
+		Namespace:  run.Namespace,
+		PolicyName: auto.Name,
+		Limit:      queryLimit,
+	})
+	if err != nil {
+		releaseSpend()
+		return false, noopRelease, fmt.Errorf("controller: list recent runs for circuit breaker: %w", err)
+	}
+
+	consecutiveFailures := 0
+	var lastFailureAt time.Time
+	for i := range recentRuns {
+		rec := recentRuns[i]
+		if rec.ID == runID || (rec.Namespace == run.Namespace && rec.Name == run.Name) {
+			continue
+		}
+		phase := faberv1beta1.RunPhase(rec.Phase)
+		switch phase {
+		case faberv1beta1.RunPhaseFailed:
+			consecutiveFailures++
+			ts := rec.StartedAt
+			if rec.FinishedAt != nil && !rec.FinishedAt.IsZero() {
+				ts = *rec.FinishedAt
+			}
+			if lastFailureAt.IsZero() || ts.After(lastFailureAt) {
+				lastFailureAt = ts
+			}
+		case faberv1beta1.RunPhaseSucceeded:
+			goto doneCounting
+		case faberv1beta1.RunPhaseSkipped, faberv1beta1.RunPhaseCancelled:
+			continue
+		default:
+			continue
+		}
+		if consecutiveFailures >= maxFailures {
+			break
+		}
+	}
+doneCounting:
+
+	if consecutiveFailures >= maxFailures && !lastFailureAt.IsZero() {
+		cooldownUntil := lastFailureAt.Add(cooldown)
+		if now.Before(cooldownUntil) {
 			releaseSpend()
-			return false, noop, fmt.Errorf("controller: count consecutive failures for %q: %w", policy.Name, err)
-		}
-		cooldown := faberv1alpha1.DefaultCircuitOpenCooldown
-		if policy.Spec.Policy.CircuitOpenCooldown != nil && policy.Spec.Policy.CircuitOpenCooldown.Duration > 0 {
-			cooldown = policy.Spec.Policy.CircuitOpenCooldown.Duration
-		}
-		if failures >= int(policy.Spec.Policy.MaxConsecutiveFailures) && lastFail != nil {
-			resetsAt := lastFail.Add(cooldown)
-			if now.Before(resetsAt) {
-				releaseSpend()
-				if r.Metrics != nil {
-					r.Metrics.IncCircuitBreakerTrip(
-						policy.Name,
-						observability.CircuitBreakerScopePolicy,
-						observability.CircuitBreakerReasonConsecutiveFailures,
-					)
-				}
-				logger.Warn("circuit breaker tripped",
-					slog.String("run_id", runID),
-					slog.String("run", run.Name),
-					slog.String("policy", policy.Name),
-					slog.String("scope", observability.CircuitBreakerScopePolicy),
-					slog.String("reason", observability.CircuitBreakerReasonConsecutiveFailures),
-					slog.Int("consecutive_failures", failures),
-					slog.Int("max_consecutive_failures", int(policy.Spec.Policy.MaxConsecutiveFailures)),
-					slog.Time("last_failure_at", *lastFail),
-					slog.Time("resets_at", resetsAt),
-				)
-				condMsg := fmt.Sprintf(
-					"circuit open after %d consecutive failures, resets at %s",
-					failures,
-					resetsAt.UTC().Format(time.RFC3339),
-				)
-				r.setPolicyCircuitCondition(ctx, policy, true, "ConsecutiveFailures", condMsg)
-				skipMsg := fmt.Sprintf(
-					"circuit breaker open (consecutive_failures): %d consecutive failures reached limit %d, resets at %s",
-					failures,
-					policy.Spec.Policy.MaxConsecutiveFailures,
-					resetsAt.UTC().Format(time.RFC3339),
-				)
-				r.Audit.Record(observability.AuditEvent{
-					EventType: observability.AuditEventCircuitBreakerTripped,
-					Namespace: run.Namespace,
-					Policy:    policy.Name,
-					RunID:     runID,
-					Outcome:   "skipped",
-					Reason:    observability.CircuitBreakerReasonConsecutiveFailures,
-					Details: map[string]any{
-						"scope":                  observability.CircuitBreakerScopePolicy,
-						"consecutiveFailures":    failures,
-						"maxConsecutiveFailures": int(policy.Spec.Policy.MaxConsecutiveFailures),
-						"resetsAt":               resetsAt.UTC().Format(time.RFC3339),
-					},
+			msg := fmt.Sprintf(
+				"automation circuit breaker open after %d consecutive failures (cooldown until %s)",
+				consecutiveFailures, cooldownUntil.UTC().Format(time.RFC3339),
+			)
+			wasOpen := isAutomationCircuitConditionOpen(auto)
+			r.setAutomationCircuitCondition(ctx, auto, true, reasonCircuitOpen, msg)
+			if r.Metrics != nil {
+				r.Metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopePolicy, observability.CircuitBreakerReasonConsecutiveFail)
+			}
+			r.Audit.Record(observability.AuditEvent{
+				EventType: observability.AuditEventCircuitBreakerTripped,
+				Namespace: run.Namespace,
+				Policy:    auto.Name,
+				RunID:     runID,
+				Outcome:   "tripped",
+				Reason:    observability.CircuitBreakerReasonConsecutiveFail,
+				Details: map[string]any{
+					"scope":               observability.CircuitBreakerScopePolicy,
+					"consecutiveFailures": consecutiveFailures,
+					"maxFailures":         maxFailures,
+					"cooldownUntil":       cooldownUntil.UTC().Format(time.RFC3339),
+				},
+			})
+			if !wasOpen {
+				r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopePolicy, observability.CircuitBreakerReasonConsecutiveFail, msg, map[string]any{
+					"consecutiveFailures": consecutiveFailures,
+					"maxFailures":         maxFailures,
+					"cooldownUntil":       cooldownUntil.UTC().Format(time.RFC3339),
 				})
-				if err := r.skipRun(ctx, run, policy, runID, now, reasonCircuitOpen, skipMsg); err != nil {
-					return false, noop, err
-				}
-				r.notifyCircuitOpen(
-					ctx,
-					policy,
-					run,
-					runID,
-					observability.CircuitBreakerScopePolicy,
-					observability.CircuitBreakerReasonConsecutiveFailures,
-					skipMsg,
-					map[string]any{
-						"consecutiveFailures":    failures,
-						"maxConsecutiveFailures": int(policy.Spec.Policy.MaxConsecutiveFailures),
-						"resetsAt":               resetsAt.UTC().Format(time.RFC3339),
-					},
-					now,
-					cooldown,
-				)
-				return true, noop, nil
 			}
-			if isPolicyCircuitConditionOpen(policy) {
-				logger.Info("circuit breaker auto-reset after cooldown",
-					slog.String("policy", policy.Name),
-					slog.Time("last_failure_at", *lastFail),
-					slog.Duration("cooldown", cooldown),
-				)
-				r.setPolicyCircuitCondition(ctx, policy, false, "CooldownElapsed", "circuit breaker auto-reset after cooldown elapsed")
-				r.clearCircuitAlert(circuitAlertKey(observability.CircuitBreakerScopePolicy, policy))
+			if err := r.skipRun(ctx, run, auto, runID, now, reasonCircuitOpen, msg); err != nil {
+				return false, noopRelease, err
 			}
+			return true, noopRelease, nil
 		}
 	}
 
 	return false, releaseSpend, nil
 }
 
-func effectiveRunReserveCostUSD(limits faberv1alpha1.RunLimits) float64 {
-	raw := strings.TrimSpace(limits.MaxCostUSD)
-	if raw == "" {
+func effectiveRunReserveCostUSD(limits effective.EffectiveLimits) float64 {
+	cfg, err := governor.ConfigFromLimits(limitsSpecFromEffective(limits))
+	if err != nil {
+		return governor.DefaultMaxCostUSD
+	}
+	if cfg.MaxCostUSD < 0 {
 		return 0
 	}
-	parsed, err := strconv.ParseFloat(raw, 64)
-	if err != nil || parsed <= 0 {
-		return 0
-	}
-	return parsed
+	return cfg.MaxCostUSD
 }
 
-func (r *RemediationRunReconciler) closePolicyCircuitIfOpen(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, runID string) {
-	if policy == nil || !isPolicyCircuitConditionOpen(policy) {
+func (r *AutomationRunReconciler) closeAutomationCircuitIfOpen(ctx context.Context, auto *faberv1beta1.Automation, runID string) {
+	if auto == nil || !isAutomationCircuitConditionOpen(auto) {
 		return
 	}
-	r.logger().Info("circuit breaker closed after successful run",
-		slog.String("run_id", runID),
-		slog.String("policy", policy.Name),
-	)
-	r.setPolicyCircuitCondition(ctx, policy, false, "RunSucceeded", "circuit breaker closed after successful run")
-	r.clearCircuitAlert(circuitAlertKey(observability.CircuitBreakerScopePolicy, policy))
+	r.setAutomationCircuitCondition(ctx, auto, false, "Recovered", "automation circuit breaker closed after successful run")
+	r.Audit.Record(observability.AuditEvent{
+		EventType: observability.AuditEventCircuitBreakerRecovered,
+		Namespace: auto.Namespace,
+		Policy:    auto.Name,
+		RunID:     runID,
+		Outcome:   "closed",
+	})
 }
 
-func isPolicyCircuitConditionOpen(policy *faberv1alpha1.MaintenancePolicy) bool {
-	if policy == nil {
+func isAutomationCircuitConditionOpen(auto *faberv1beta1.Automation) bool {
+	if auto == nil {
 		return false
 	}
-	cond := meta.FindStatusCondition(policy.Status.Conditions, conditionTypeCircuitOpen)
+	cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen)
 	return cond != nil && cond.Status == metav1.ConditionTrue
 }
 
-func (r *RemediationRunReconciler) setPolicyCircuitCondition(
+func (r *AutomationRunReconciler) setAutomationCircuitCondition(
 	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
+	auto *faberv1beta1.Automation,
 	open bool,
 	reason, message string,
 ) {
-	if r.Client == nil || policy == nil {
+	if r.Client == nil || auto == nil {
 		return
 	}
-	var latest faberv1alpha1.MaintenancePolicy
-	if err := r.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}, &latest); err != nil {
-		r.logger().Warn("reload MaintenancePolicy for circuit condition failed",
-			slog.String("policy", policy.Name),
-			slog.Any("error", err),
-		)
-		return
-	}
-	status := metav1.ConditionFalse
+	statusVal := metav1.ConditionFalse
 	if open {
-		status = metav1.ConditionTrue
+		statusVal = metav1.ConditionTrue
 	}
-	meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{
-		Type:               conditionTypeCircuitOpen,
-		Status:             status,
-		ObservedGeneration: latest.Generation,
-		Reason:             reason,
-		Message:            message,
-	})
+	apply := func(target *faberv1beta1.Automation) {
+		meta.SetStatusCondition(&target.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeCircuitOpen,
+			Status:             statusVal,
+			ObservedGeneration: target.Generation,
+			Reason:             reason,
+			Message:            truncateStatusText(message),
+		})
+	}
+
+	var latest faberv1beta1.Automation
+	if err := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}, &latest); err != nil {
+		return
+	}
+	apply(&latest)
 	if err := r.Status().Update(ctx, &latest); err != nil {
-		r.logger().Warn("update MaintenancePolicy CircuitOpen condition failed",
-			slog.String("policy", policy.Name),
-			slog.Bool("open", open),
-			slog.Any("error", err),
-		)
+		if apierrors.IsConflict(err) {
+			var retry faberv1beta1.Automation
+			if getErr := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}, &retry); getErr == nil {
+				apply(&retry)
+				_ = r.Status().Update(ctx, &retry)
+			}
+		}
+		return
 	}
+	auto.Status = latest.Status
+}
+
+func (r *AutomationRunReconciler) shouldSendCircuitAlert(key string, now time.Time) bool {
+	cooldown := r.GlobalCircuitAlertCooldown
+	if cooldown <= 0 {
+		cooldown = defaultGlobalCircuitAlertCool
+	}
+	r.alertMu.Lock()
+	defer r.alertMu.Unlock()
+	if r.circuitAlertSent == nil {
+		r.circuitAlertSent = make(map[string]time.Time)
+	}
+	if last, ok := r.circuitAlertSent[key]; ok && now.Sub(last) < cooldown {
+		return false
+	}
+	r.circuitAlertSent[key] = now
+	return true
 }

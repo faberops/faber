@@ -15,17 +15,88 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 const (
-	// DefaultK8sActionMaxTargets is the default target cap when K8sActionConfig.MaxTargets is unset.
+	// DefaultK8sActionMaxTargets is the default target cap when K8sActionPolicy.MaxTargets is unset.
 	DefaultK8sActionMaxTargets = 1
 	// HardCapK8sActionMaxTargets is the unconditional upper bound on mutated Kubernetes objects per run.
 	HardCapK8sActionMaxTargets = 10
 	// RestartedAtAnnotation is the standard Kubernetes pod template annotation used for rollout restarts.
 	RestartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
 )
+
+// K8sActionPolicy defines the machine-enforced blast-radius policy for k8s_action execution.
+type K8sActionPolicy struct {
+	Enabled           bool
+	AllowedOperations []faberv1beta1.K8sActionOperation
+	AllowedKinds      []string
+	AllowedNamespaces []string
+	MaxTargets        int32
+	MinReplicas       *int32
+	MaxReplicas       *int32
+	MaxReplicaDelta   int32
+	Cooldown          time.Duration
+}
+
+// K8sActionPolicyFromPlaybookAction builds a K8sActionPolicy from a PlaybookAction contract.
+func K8sActionPolicyFromPlaybookAction(act *faberv1beta1.PlaybookAction) *K8sActionPolicy {
+	if act == nil || act.Kind != faberv1beta1.ActionKindK8sAction {
+		return nil
+	}
+	pol := &K8sActionPolicy{
+		Enabled:           true,
+		AllowedOperations: append([]faberv1beta1.K8sActionOperation(nil), act.K8sOperations...),
+	}
+	if act.BlastRadius != nil {
+		pol.AllowedKinds = append([]string(nil), act.BlastRadius.Kinds...)
+		pol.AllowedNamespaces = append([]string(nil), act.BlastRadius.Namespaces...)
+		pol.MaxTargets = act.BlastRadius.MaxObjects
+		pol.MinReplicas = act.BlastRadius.MinReplicas
+		pol.MaxReplicas = act.BlastRadius.MaxReplicas
+		pol.MaxReplicaDelta = act.BlastRadius.MaxReplicaDelta
+	}
+	return pol
+}
+
+// IsForbiddenK8sActionKind reports whether kind is unconditionally forbidden for k8s_action writes.
+func IsForbiddenK8sActionKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "secret", "secrets",
+		"role", "roles",
+		"clusterrole", "clusterroles",
+		"rolebinding", "rolebindings",
+		"clusterrolebinding", "clusterrolebindings",
+		"customresourcedefinition", "customresourcedefinitions",
+		"persistentvolumeclaim", "persistentvolumeclaims",
+		"networkpolicy", "networkpolicies",
+		"validatingwebhookconfiguration", "mutatingwebhookconfiguration",
+		"nodepool", "nodepools":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateK8sActionPolicy validates a K8sActionPolicy for internal consistency and forbidden kinds.
+func ValidateK8sActionPolicy(cfg *K8sActionPolicy) error {
+	if cfg == nil {
+		return errors.New("k8sAction policy is nil")
+	}
+	if len(cfg.AllowedOperations) == 0 {
+		return errors.New("k8sAction requires at least one allowed operation")
+	}
+	for _, kind := range cfg.AllowedKinds {
+		if IsForbiddenK8sActionKind(kind) {
+			return fmt.Errorf("k8sAction allowedKinds includes forbidden kind %q", kind)
+		}
+	}
+	if cfg.MinReplicas != nil && cfg.MaxReplicas != nil && *cfg.MinReplicas > *cfg.MaxReplicas {
+		return fmt.Errorf("k8sAction minReplicas %d exceeds maxReplicas %d", *cfg.MinReplicas, *cfg.MaxReplicas)
+	}
+	return nil
+}
 
 // K8sActionTarget identifies one Kubernetes object targeted by a scoped write action.
 type K8sActionTarget struct {
@@ -47,22 +118,22 @@ func (t K8sActionTarget) String() string {
 
 // K8sActionRequest specifies a scoped read-write Kubernetes action to execute.
 type K8sActionRequest struct {
-	Operation   faberv1alpha1.K8sActionOperation `json:"operation"`
-	Targets     []K8sActionTarget                `json:"targets"`
-	Replicas    *int32                           `json:"replicas,omitempty"`
-	Annotations map[string]string                `json:"annotations,omitempty"`
+	Operation   faberv1beta1.K8sActionOperation `json:"operation"`
+	Targets     []K8sActionTarget               `json:"targets"`
+	Replicas    *int32                          `json:"replicas,omitempty"`
+	Annotations map[string]string               `json:"annotations,omitempty"`
 }
 
 // TargetRollbackSnapshot captures pre-mutation state for a single Kubernetes object.
 type TargetRollbackSnapshot struct {
-	Operation             faberv1alpha1.K8sActionOperation `json:"operation"`
-	Target                K8sActionTarget                  `json:"target"`
-	Reversible            bool                             `json:"reversible"`
-	PreviousReplicas      *int32                           `json:"previousReplicas,omitempty"`
-	PreviousUnschedulable *bool                            `json:"previousUnschedulable,omitempty"`
-	PreviousAnnotations   map[string]string                `json:"previousAnnotations,omitempty"`
-	AddedAnnotationKeys   []string                         `json:"addedAnnotationKeys,omitempty"`
-	PreviousRestartedAt   *string                          `json:"previousRestartedAt,omitempty"`
+	Operation             faberv1beta1.K8sActionOperation `json:"operation"`
+	Target                K8sActionTarget                 `json:"target"`
+	Reversible            bool                            `json:"reversible"`
+	PreviousReplicas      *int32                          `json:"previousReplicas,omitempty"`
+	PreviousUnschedulable *bool                           `json:"previousUnschedulable,omitempty"`
+	PreviousAnnotations   map[string]string               `json:"previousAnnotations,omitempty"`
+	AddedAnnotationKeys   []string                        `json:"addedAnnotationKeys,omitempty"`
+	PreviousRestartedAt   *string                         `json:"previousRestartedAt,omitempty"`
 }
 
 // RollbackSnapshot captures pre-action state for every mutated target in a run.
@@ -73,10 +144,11 @@ type RollbackSnapshot struct {
 
 // K8sActionResult summarizes a completed scoped Kubernetes write execution.
 type K8sActionResult struct {
-	Operation faberv1alpha1.K8sActionOperation `json:"operation"`
-	Targets   []string                         `json:"targets"`
-	Snapshot  *RollbackSnapshot                `json:"snapshot,omitempty"`
-	Message   string                           `json:"message"`
+	Operation    faberv1beta1.K8sActionOperation `json:"operation"`
+	Targets      []string                        `json:"targets"`
+	DryRunPassed bool                            `json:"dryRunPassed"`
+	Snapshot     *RollbackSnapshot               `json:"snapshot,omitempty"`
+	Message      string                          `json:"message"`
 }
 
 // RBACChecker verifies Kubernetes API authorization via SelfSubjectAccessReview.
@@ -115,7 +187,8 @@ type K8sActionExecutorConfig struct {
 
 // K8sActionExecutor performs allowlisted, blast-radius-bounded Kubernetes write
 // operations with runtime kind denylists, SelfSubjectAccessReview pre-flight,
-// per-target cooldowns and pre-action RollbackSnapshot capture.
+// mandatory server-side dryRun=All verification, per-target cooldowns and
+// pre-action RollbackSnapshot capture.
 type K8sActionExecutor struct {
 	cs          kubernetes.Interface
 	rbacChecker RBACChecker
@@ -148,12 +221,12 @@ func NewK8sActionExecutor(cfg K8sActionExecutorConfig) (*K8sActionExecutor, erro
 
 // ValidateK8sActionRequest enforces static blast-radius, kind denylist,
 // operation allowlist, namespace allowlist, replica bounds and target count caps.
-func ValidateK8sActionRequest(cfg *faberv1alpha1.K8sActionConfig, req K8sActionRequest) error {
+func ValidateK8sActionRequest(cfg *K8sActionPolicy, req K8sActionRequest) error {
 	if cfg == nil || !cfg.Enabled {
-		return errors.New("action: k8s_action is disabled in ActionProfile")
+		return errors.New("action: k8s_action is disabled in Playbook action contract")
 	}
-	if err := faberv1alpha1.ValidateK8sActionConfig(cfg, ""); err != nil {
-		return fmt.Errorf("action: invalid k8sAction config: %w", err)
+	if err := ValidateK8sActionPolicy(cfg); err != nil {
+		return fmt.Errorf("action: invalid k8sAction policy: %w", err)
 	}
 	if req.Operation == "" {
 		return errors.New("action: k8s_action operation is required")
@@ -176,7 +249,7 @@ func ValidateK8sActionRequest(cfg *faberv1alpha1.K8sActionConfig, req K8sActionR
 		return fmt.Errorf("action: k8s_action target count %d exceeds maxTargets %d", len(req.Targets), maxTargets)
 	}
 
-	if req.Operation == faberv1alpha1.K8sActionOperationScale {
+	if req.Operation == faberv1beta1.K8sActionOperationScale {
 		if req.Replicas == nil {
 			return errors.New("action: scale operation requires target replicas")
 		}
@@ -190,7 +263,7 @@ func ValidateK8sActionRequest(cfg *faberv1alpha1.K8sActionConfig, req K8sActionR
 			return fmt.Errorf("action: scale replicas %d exceeds maxReplicas %d", *req.Replicas, *cfg.MaxReplicas)
 		}
 	}
-	if req.Operation == faberv1alpha1.K8sActionOperationAnnotate && len(req.Annotations) == 0 {
+	if req.Operation == faberv1beta1.K8sActionOperationAnnotate && len(req.Annotations) == 0 {
 		return errors.New("action: annotate operation requires at least one annotation key/value")
 	}
 
@@ -202,7 +275,7 @@ func ValidateK8sActionRequest(cfg *faberv1alpha1.K8sActionConfig, req K8sActionR
 			return fmt.Errorf("action: k8s_action target[%d] requires kind and name", i)
 		}
 		// Non-negotiable runtime hard-deny regardless of config.
-		if faberv1alpha1.IsForbiddenK8sActionKind(kind) {
+		if IsForbiddenK8sActionKind(kind) {
 			return fmt.Errorf("action: k8s_action target[%d] kind %q is unconditionally forbidden", i, kind)
 		}
 		if len(cfg.AllowedKinds) > 0 && !containsFold(cfg.AllowedKinds, kind) {
@@ -221,7 +294,7 @@ func ValidateK8sActionRequest(cfg *faberv1alpha1.K8sActionConfig, req K8sActionR
 			if ns == "" {
 				return fmt.Errorf("action: k8s_action target[%d] (%s/%s) requires a namespace", i, resMeta.canonicalKind, name)
 			}
-			if !slices.Contains(cfg.AllowedNamespaces, ns) {
+			if len(cfg.AllowedNamespaces) > 0 && !slices.Contains(cfg.AllowedNamespaces, ns) {
 				return fmt.Errorf("action: k8s_action target[%d] namespace %q is not in allowedNamespaces", i, ns)
 			}
 		} else if ns != "" {
@@ -232,10 +305,38 @@ func ValidateK8sActionRequest(cfg *faberv1alpha1.K8sActionConfig, req K8sActionR
 	return nil
 }
 
+type preparedK8sTarget struct {
+	target     K8sActionTarget
+	snapshot   TargetRollbackSnapshot
+	patchBytes []byte
+}
+
+// DryRun validates cfg and req, enforces cooldowns and RBAC preflight, builds
+// target patches, and executes server-side dryRun=All against every target
+// without applying any live cluster write.
+func (e *K8sActionExecutor) DryRun(ctx context.Context, cfg *K8sActionPolicy, req K8sActionRequest) error {
+	if err := ValidateK8sActionRequest(cfg, req); err != nil {
+		return err
+	}
+	now := e.now().UTC()
+	if err := e.checkCooldowns(cfg, req, now); err != nil {
+		return err
+	}
+	if err := e.preflightRBAC(ctx, req); err != nil {
+		return err
+	}
+	prepared, err := e.prepareTargets(ctx, cfg, req, now)
+	if err != nil {
+		return err
+	}
+	return e.runServerSideDryRun(ctx, req.Operation, prepared)
+}
+
 // Execute validates cfg and req, enforces per-target cooldowns, runs live
 // SelfSubjectAccessReview pre-flight checks, captures pre-action RollbackSnapshot
-// state and executes the Kubernetes write operation.
-func (e *K8sActionExecutor) Execute(ctx context.Context, cfg *faberv1alpha1.K8sActionConfig, req K8sActionRequest) (*K8sActionResult, error) {
+// state, runs mandatory server-side dryRun=All for every target, and only then
+// applies the live Kubernetes write operation.
+func (e *K8sActionExecutor) Execute(ctx context.Context, cfg *K8sActionPolicy, req K8sActionRequest) (*K8sActionResult, error) {
 	if err := ValidateK8sActionRequest(cfg, req); err != nil {
 		return nil, err
 	}
@@ -248,37 +349,37 @@ func (e *K8sActionExecutor) Execute(ctx context.Context, cfg *faberv1alpha1.K8sA
 		return nil, err
 	}
 
+	prepared, err := e.prepareTargets(ctx, cfg, req, now)
+	if err != nil {
+		return nil, err
+	}
+
+	// Mandatory server-side dryRun=All before any live mutation.
+	if err := e.runServerSideDryRun(ctx, req.Operation, prepared); err != nil {
+		return nil, err
+	}
+
 	snapshot := &RollbackSnapshot{
 		CapturedAt: now,
-		Targets:    make([]TargetRollbackSnapshot, 0, len(req.Targets)),
+		Targets:    make([]TargetRollbackSnapshot, 0, len(prepared)),
 	}
-	executedTargets := make([]string, 0, len(req.Targets))
+	executedTargets := make([]string, 0, len(prepared))
 
-	for _, rawTarget := range req.Targets {
-		meta, err := resolveK8sResourceMeta(rawTarget.Kind)
-		if err != nil {
+	for _, item := range prepared {
+		if err := e.applyPreparedTarget(ctx, req.Operation, item, false); err != nil {
 			return nil, err
 		}
-		target := K8sActionTarget{
-			Kind:      meta.canonicalKind,
-			Namespace: strings.TrimSpace(rawTarget.Namespace),
-			Name:      strings.TrimSpace(rawTarget.Name),
-		}
-
-		targetSnap, err := e.executeTarget(ctx, req, target, now)
-		if err != nil {
-			return nil, err
-		}
-		snapshot.Targets = append(snapshot.Targets, targetSnap)
-		executedTargets = append(executedTargets, target.String())
-		e.recordCooldown(req.Operation, target, now)
+		snapshot.Targets = append(snapshot.Targets, item.snapshot)
+		executedTargets = append(executedTargets, item.target.String())
+		e.recordCooldown(req.Operation, item.target, now)
 	}
 
 	return &K8sActionResult{
-		Operation: req.Operation,
-		Targets:   executedTargets,
-		Snapshot:  snapshot,
-		Message:   fmt.Sprintf("executed %s on %s", req.Operation, strings.Join(executedTargets, ", ")),
+		Operation:    req.Operation,
+		Targets:      executedTargets,
+		DryRunPassed: true,
+		Snapshot:     snapshot,
+		Message:      fmt.Sprintf("executed %s on %s", req.Operation, strings.Join(executedTargets, ", ")),
 	}, nil
 }
 
@@ -295,7 +396,7 @@ func (e *K8sActionExecutor) Rollback(ctx context.Context, snapshot *RollbackSnap
 		if !snap.Reversible {
 			continue
 		}
-		if faberv1alpha1.IsForbiddenK8sActionKind(snap.Target.Kind) {
+		if IsForbiddenK8sActionKind(snap.Target.Kind) {
 			errs = append(errs, fmt.Errorf("action: rollback refused for forbidden kind %q", snap.Target.Kind))
 			continue
 		}
@@ -306,8 +407,100 @@ func (e *K8sActionExecutor) Rollback(ctx context.Context, snapshot *RollbackSnap
 	return errors.Join(errs...)
 }
 
-func (e *K8sActionExecutor) checkCooldowns(cfg *faberv1alpha1.K8sActionConfig, req K8sActionRequest, now time.Time) error {
-	if cfg.Cooldown == nil || cfg.Cooldown.Duration <= 0 {
+func (e *K8sActionExecutor) prepareTargets(
+	ctx context.Context,
+	cfg *K8sActionPolicy,
+	req K8sActionRequest,
+	now time.Time,
+) ([]preparedK8sTarget, error) {
+	prepared := make([]preparedK8sTarget, 0, len(req.Targets))
+	for _, rawTarget := range req.Targets {
+		meta, err := resolveK8sResourceMeta(rawTarget.Kind)
+		if err != nil {
+			return nil, err
+		}
+		target := K8sActionTarget{
+			Kind:      meta.canonicalKind,
+			Namespace: strings.TrimSpace(rawTarget.Namespace),
+			Name:      strings.TrimSpace(rawTarget.Name),
+		}
+		item, err := e.prepareTarget(ctx, cfg, req, target, now)
+		if err != nil {
+			return nil, err
+		}
+		prepared = append(prepared, item)
+	}
+	return prepared, nil
+}
+
+func (e *K8sActionExecutor) runServerSideDryRun(
+	ctx context.Context,
+	op faberv1beta1.K8sActionOperation,
+	prepared []preparedK8sTarget,
+) error {
+	for _, item := range prepared {
+		if err := e.applyPreparedTarget(ctx, op, item, true); err != nil {
+			return fmt.Errorf("action: server-side dryRun=All failed for %s on %s: %w", op, item.target.String(), err)
+		}
+	}
+	return nil
+}
+
+func (e *K8sActionExecutor) prepareTarget(
+	ctx context.Context,
+	cfg *K8sActionPolicy,
+	req K8sActionRequest,
+	target K8sActionTarget,
+	now time.Time,
+) (preparedK8sTarget, error) {
+	switch req.Operation {
+	case faberv1beta1.K8sActionOperationRolloutRestart:
+		return e.prepareRolloutRestart(ctx, target, now)
+	case faberv1beta1.K8sActionOperationScale:
+		return e.prepareScale(ctx, cfg, target, *req.Replicas)
+	case faberv1beta1.K8sActionOperationDeletePod:
+		return e.prepareDeletePod(ctx, target)
+	case faberv1beta1.K8sActionOperationCordon:
+		return e.prepareCordon(ctx, target)
+	case faberv1beta1.K8sActionOperationAnnotate:
+		return e.prepareAnnotate(ctx, target, req.Annotations)
+	default:
+		return preparedK8sTarget{}, fmt.Errorf("action: unsupported k8s_action operation %q", req.Operation)
+	}
+}
+
+func (e *K8sActionExecutor) applyPreparedTarget(
+	ctx context.Context,
+	op faberv1beta1.K8sActionOperation,
+	item preparedK8sTarget,
+	dryRun bool,
+) error {
+	var dryRunSlice []string
+	if dryRun {
+		dryRunSlice = []string{metav1.DryRunAll}
+	}
+	switch op {
+	case faberv1beta1.K8sActionOperationRolloutRestart, faberv1beta1.K8sActionOperationScale:
+		return e.patchWorkload(ctx, item.target, item.patchBytes, metav1.PatchOptions{DryRun: dryRunSlice})
+	case faberv1beta1.K8sActionOperationDeletePod:
+		if err := e.cs.CoreV1().Pods(item.target.Namespace).Delete(ctx, item.target.Name, metav1.DeleteOptions{DryRun: dryRunSlice}); err != nil {
+			return fmt.Errorf("action: delete %s: %w", item.target.String(), err)
+		}
+		return nil
+	case faberv1beta1.K8sActionOperationCordon:
+		if _, err := e.cs.CoreV1().Nodes().Patch(ctx, item.target.Name, types.MergePatchType, item.patchBytes, metav1.PatchOptions{DryRun: dryRunSlice}); err != nil {
+			return fmt.Errorf("action: cordon %s: %w", item.target.String(), err)
+		}
+		return nil
+	case faberv1beta1.K8sActionOperationAnnotate:
+		return e.patchAnyObject(ctx, item.target, item.patchBytes, metav1.PatchOptions{DryRun: dryRunSlice})
+	default:
+		return fmt.Errorf("action: unsupported k8s_action operation %q", op)
+	}
+}
+
+func (e *K8sActionExecutor) checkCooldowns(cfg *K8sActionPolicy, req K8sActionRequest, now time.Time) error {
+	if cfg.Cooldown <= 0 {
 		return nil
 	}
 	e.mu.Lock()
@@ -326,8 +519,8 @@ func (e *K8sActionExecutor) checkCooldowns(cfg *faberv1alpha1.K8sActionConfig, r
 		key := cooldownKey(req.Operation, target)
 		if last, ok := e.cooldowns[key]; ok {
 			elapsed := now.Sub(last)
-			if elapsed < cfg.Cooldown.Duration {
-				remaining := cfg.Cooldown.Duration - elapsed
+			if elapsed < cfg.Cooldown {
+				remaining := cfg.Cooldown - elapsed
 				return fmt.Errorf("action: k8s_action %s on %s is in cooldown (%s remaining)", req.Operation, target.String(), remaining.Round(time.Second))
 			}
 		}
@@ -335,13 +528,13 @@ func (e *K8sActionExecutor) checkCooldowns(cfg *faberv1alpha1.K8sActionConfig, r
 	return nil
 }
 
-func (e *K8sActionExecutor) recordCooldown(op faberv1alpha1.K8sActionOperation, target K8sActionTarget, at time.Time) {
+func (e *K8sActionExecutor) recordCooldown(op faberv1beta1.K8sActionOperation, target K8sActionTarget, at time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.cooldowns[cooldownKey(op, target)] = at
 }
 
-func cooldownKey(op faberv1alpha1.K8sActionOperation, target K8sActionTarget) string {
+func cooldownKey(op faberv1beta1.K8sActionOperation, target K8sActionTarget) string {
 	return fmt.Sprintf("%s:%s", op, strings.ToLower(target.String()))
 }
 
@@ -378,31 +571,9 @@ func (e *K8sActionExecutor) preflightRBAC(ctx context.Context, req K8sActionRequ
 	return nil
 }
 
-func (e *K8sActionExecutor) executeTarget(
-	ctx context.Context,
-	req K8sActionRequest,
-	target K8sActionTarget,
-	now time.Time,
-) (TargetRollbackSnapshot, error) {
-	switch req.Operation {
-	case faberv1alpha1.K8sActionOperationRolloutRestart:
-		return e.executeRolloutRestart(ctx, target, now)
-	case faberv1alpha1.K8sActionOperationScale:
-		return e.executeScale(ctx, target, *req.Replicas)
-	case faberv1alpha1.K8sActionOperationDeletePod:
-		return e.executeDeletePod(ctx, target)
-	case faberv1alpha1.K8sActionOperationCordon:
-		return e.executeCordon(ctx, target)
-	case faberv1alpha1.K8sActionOperationAnnotate:
-		return e.executeAnnotate(ctx, target, req.Annotations)
-	default:
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: unsupported k8s_action operation %q", req.Operation)
-	}
-}
-
-func (e *K8sActionExecutor) executeRolloutRestart(ctx context.Context, target K8sActionTarget, now time.Time) (TargetRollbackSnapshot, error) {
+func (e *K8sActionExecutor) prepareRolloutRestart(ctx context.Context, target K8sActionTarget, now time.Time) (preparedK8sTarget, error) {
 	snap := TargetRollbackSnapshot{
-		Operation:  faberv1alpha1.K8sActionOperationRolloutRestart,
+		Operation:  faberv1beta1.K8sActionOperationRolloutRestart,
 		Target:     target,
 		Reversible: true,
 	}
@@ -412,23 +583,23 @@ func (e *K8sActionExecutor) executeRolloutRestart(ctx context.Context, target K8
 	case "Deployment":
 		obj, err := e.cs.AppsV1().Deployments(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
-			return TargetRollbackSnapshot{}, fmt.Errorf("action: get %s: %w", target.String(), err)
+			return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		prevAnnotations = obj.Spec.Template.Annotations
 	case "StatefulSet":
 		obj, err := e.cs.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
-			return TargetRollbackSnapshot{}, fmt.Errorf("action: get %s: %w", target.String(), err)
+			return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		prevAnnotations = obj.Spec.Template.Annotations
 	case "DaemonSet":
 		obj, err := e.cs.AppsV1().DaemonSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
-			return TargetRollbackSnapshot{}, fmt.Errorf("action: get %s: %w", target.String(), err)
+			return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		prevAnnotations = obj.Spec.Template.Annotations
 	default:
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: rollout-restart unsupported for kind %q", target.Kind)
+		return preparedK8sTarget{}, fmt.Errorf("action: rollout-restart unsupported for kind %q", target.Kind)
 	}
 
 	if prevAnnotations != nil {
@@ -451,22 +622,23 @@ func (e *K8sActionExecutor) executeRolloutRestart(ctx context.Context, target K8
 		},
 	})
 	if err != nil {
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: marshal rollout-restart patch: %w", err)
+		return preparedK8sTarget{}, fmt.Errorf("action: marshal rollout-restart patch: %w", err)
 	}
 
-	if err := e.patchWorkload(ctx, target, patchBytes); err != nil {
-		return TargetRollbackSnapshot{}, err
-	}
-	return snap, nil
+	return preparedK8sTarget{
+		target:     target,
+		snapshot:   snap,
+		patchBytes: patchBytes,
+	}, nil
 }
 
-func (e *K8sActionExecutor) executeScale(ctx context.Context, target K8sActionTarget, replicas int32) (TargetRollbackSnapshot, error) {
+func (e *K8sActionExecutor) prepareScale(ctx context.Context, cfg *K8sActionPolicy, target K8sActionTarget, replicas int32) (preparedK8sTarget, error) {
 	var prevReplicas int32 = 1
 	switch target.Kind {
 	case "Deployment":
 		obj, err := e.cs.AppsV1().Deployments(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
-			return TargetRollbackSnapshot{}, fmt.Errorf("action: get %s: %w", target.String(), err)
+			return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		if obj.Spec.Replicas != nil {
 			prevReplicas = *obj.Spec.Replicas
@@ -474,13 +646,23 @@ func (e *K8sActionExecutor) executeScale(ctx context.Context, target K8sActionTa
 	case "StatefulSet":
 		obj, err := e.cs.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if err != nil {
-			return TargetRollbackSnapshot{}, fmt.Errorf("action: get %s: %w", target.String(), err)
+			return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 		}
 		if obj.Spec.Replicas != nil {
 			prevReplicas = *obj.Spec.Replicas
 		}
 	default:
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: scale unsupported for kind %q", target.Kind)
+		return preparedK8sTarget{}, fmt.Errorf("action: scale unsupported for kind %q", target.Kind)
+	}
+
+	if cfg != nil && cfg.MaxReplicaDelta > 0 {
+		delta := replicas - prevReplicas
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta > cfg.MaxReplicaDelta {
+			return preparedK8sTarget{}, fmt.Errorf("action: scale replica delta %d exceeds maxReplicaDelta %d", delta, cfg.MaxReplicaDelta)
+		}
 	}
 
 	patchBytes, err := json.Marshal(map[string]any{
@@ -489,39 +671,40 @@ func (e *K8sActionExecutor) executeScale(ctx context.Context, target K8sActionTa
 		},
 	})
 	if err != nil {
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: marshal scale patch: %w", err)
-	}
-	if err := e.patchWorkload(ctx, target, patchBytes); err != nil {
-		return TargetRollbackSnapshot{}, err
+		return preparedK8sTarget{}, fmt.Errorf("action: marshal scale patch: %w", err)
 	}
 
 	prevCopy := prevReplicas
-	return TargetRollbackSnapshot{
-		Operation:        faberv1alpha1.K8sActionOperationScale,
-		Target:           target,
-		Reversible:       true,
-		PreviousReplicas: &prevCopy,
+	return preparedK8sTarget{
+		target: target,
+		snapshot: TargetRollbackSnapshot{
+			Operation:        faberv1beta1.K8sActionOperationScale,
+			Target:           target,
+			Reversible:       true,
+			PreviousReplicas: &prevCopy,
+		},
+		patchBytes: patchBytes,
 	}, nil
 }
 
-func (e *K8sActionExecutor) executeDeletePod(ctx context.Context, target K8sActionTarget) (TargetRollbackSnapshot, error) {
+func (e *K8sActionExecutor) prepareDeletePod(ctx context.Context, target K8sActionTarget) (preparedK8sTarget, error) {
 	if _, err := e.cs.CoreV1().Pods(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{}); err != nil {
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: get %s: %w", target.String(), err)
+		return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 	}
-	if err := e.cs.CoreV1().Pods(target.Namespace).Delete(ctx, target.Name, metav1.DeleteOptions{}); err != nil {
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: delete %s: %w", target.String(), err)
-	}
-	return TargetRollbackSnapshot{
-		Operation:  faberv1alpha1.K8sActionOperationDeletePod,
-		Target:     target,
-		Reversible: false,
+	return preparedK8sTarget{
+		target: target,
+		snapshot: TargetRollbackSnapshot{
+			Operation:  faberv1beta1.K8sActionOperationDeletePod,
+			Target:     target,
+			Reversible: false,
+		},
 	}, nil
 }
 
-func (e *K8sActionExecutor) executeCordon(ctx context.Context, target K8sActionTarget) (TargetRollbackSnapshot, error) {
+func (e *K8sActionExecutor) prepareCordon(ctx context.Context, target K8sActionTarget) (preparedK8sTarget, error) {
 	node, err := e.cs.CoreV1().Nodes().Get(ctx, target.Name, metav1.GetOptions{})
 	if err != nil {
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: get %s: %w", target.String(), err)
+		return preparedK8sTarget{}, fmt.Errorf("action: get %s: %w", target.String(), err)
 	}
 	prev := node.Spec.Unschedulable
 	patchBytes, err := json.Marshal(map[string]any{
@@ -530,27 +713,28 @@ func (e *K8sActionExecutor) executeCordon(ctx context.Context, target K8sActionT
 		},
 	})
 	if err != nil {
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: marshal cordon patch: %w", err)
+		return preparedK8sTarget{}, fmt.Errorf("action: marshal cordon patch: %w", err)
 	}
-	if _, err := e.cs.CoreV1().Nodes().Patch(ctx, target.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: cordon %s: %w", target.String(), err)
-	}
-	return TargetRollbackSnapshot{
-		Operation:             faberv1alpha1.K8sActionOperationCordon,
-		Target:                target,
-		Reversible:            true,
-		PreviousUnschedulable: &prev,
+	return preparedK8sTarget{
+		target: target,
+		snapshot: TargetRollbackSnapshot{
+			Operation:             faberv1beta1.K8sActionOperationCordon,
+			Target:                target,
+			Reversible:            true,
+			PreviousUnschedulable: &prev,
+		},
+		patchBytes: patchBytes,
 	}, nil
 }
 
-func (e *K8sActionExecutor) executeAnnotate(ctx context.Context, target K8sActionTarget, annotations map[string]string) (TargetRollbackSnapshot, error) {
+func (e *K8sActionExecutor) prepareAnnotate(ctx context.Context, target K8sActionTarget, annotations map[string]string) (preparedK8sTarget, error) {
 	existing, err := e.getObjectAnnotations(ctx, target)
 	if err != nil {
-		return TargetRollbackSnapshot{}, err
+		return preparedK8sTarget{}, err
 	}
 
 	snap := TargetRollbackSnapshot{
-		Operation:           faberv1alpha1.K8sActionOperationAnnotate,
+		Operation:           faberv1beta1.K8sActionOperationAnnotate,
 		Target:              target,
 		Reversible:          true,
 		PreviousAnnotations: make(map[string]string),
@@ -571,7 +755,7 @@ func (e *K8sActionExecutor) executeAnnotate(ctx context.Context, target K8sActio
 		snap.AddedAnnotationKeys = append(snap.AddedAnnotationKeys, key)
 	}
 	if len(patchAnn) == 0 {
-		return TargetRollbackSnapshot{}, errors.New("action: annotate operation has no non-empty annotation keys")
+		return preparedK8sTarget{}, errors.New("action: annotate operation has no non-empty annotation keys")
 	}
 
 	patchBytes, err := json.Marshal(map[string]any{
@@ -580,17 +764,18 @@ func (e *K8sActionExecutor) executeAnnotate(ctx context.Context, target K8sActio
 		},
 	})
 	if err != nil {
-		return TargetRollbackSnapshot{}, fmt.Errorf("action: marshal annotate patch: %w", err)
+		return preparedK8sTarget{}, fmt.Errorf("action: marshal annotate patch: %w", err)
 	}
-	if err := e.patchAnyObject(ctx, target, patchBytes); err != nil {
-		return TargetRollbackSnapshot{}, err
-	}
-	return snap, nil
+	return preparedK8sTarget{
+		target:     target,
+		snapshot:   snap,
+		patchBytes: patchBytes,
+	}, nil
 }
 
 func (e *K8sActionExecutor) rollbackTarget(ctx context.Context, snap TargetRollbackSnapshot) error {
 	switch snap.Operation {
-	case faberv1alpha1.K8sActionOperationScale:
+	case faberv1beta1.K8sActionOperationScale:
 		if snap.PreviousReplicas == nil {
 			return nil
 		}
@@ -602,9 +787,9 @@ func (e *K8sActionExecutor) rollbackTarget(ctx context.Context, snap TargetRollb
 		if err != nil {
 			return fmt.Errorf("action: marshal scale rollback patch: %w", err)
 		}
-		return e.patchWorkload(ctx, snap.Target, patchBytes)
+		return e.patchWorkload(ctx, snap.Target, patchBytes, metav1.PatchOptions{})
 
-	case faberv1alpha1.K8sActionOperationCordon:
+	case faberv1beta1.K8sActionOperationCordon:
 		prev := false
 		if snap.PreviousUnschedulable != nil {
 			prev = *snap.PreviousUnschedulable
@@ -622,7 +807,7 @@ func (e *K8sActionExecutor) rollbackTarget(ctx context.Context, snap TargetRollb
 		}
 		return nil
 
-	case faberv1alpha1.K8sActionOperationAnnotate:
+	case faberv1beta1.K8sActionOperationAnnotate:
 		annPatch := make(map[string]any, len(snap.PreviousAnnotations)+len(snap.AddedAnnotationKeys))
 		for k, v := range snap.PreviousAnnotations {
 			annPatch[k] = v
@@ -641,9 +826,9 @@ func (e *K8sActionExecutor) rollbackTarget(ctx context.Context, snap TargetRollb
 		if err != nil {
 			return fmt.Errorf("action: marshal annotate rollback patch: %w", err)
 		}
-		return e.patchAnyObject(ctx, snap.Target, patchBytes)
+		return e.patchAnyObject(ctx, snap.Target, patchBytes, metav1.PatchOptions{})
 
-	case faberv1alpha1.K8sActionOperationRolloutRestart:
+	case faberv1beta1.K8sActionOperationRolloutRestart:
 		var val any
 		if snap.PreviousRestartedAt != nil {
 			val = *snap.PreviousRestartedAt
@@ -662,27 +847,27 @@ func (e *K8sActionExecutor) rollbackTarget(ctx context.Context, snap TargetRollb
 		if err != nil {
 			return fmt.Errorf("action: marshal rollout-restart rollback patch: %w", err)
 		}
-		return e.patchWorkload(ctx, snap.Target, patchBytes)
+		return e.patchWorkload(ctx, snap.Target, patchBytes, metav1.PatchOptions{})
 
 	default:
 		return nil
 	}
 }
 
-func (e *K8sActionExecutor) patchWorkload(ctx context.Context, target K8sActionTarget, patchBytes []byte) error {
+func (e *K8sActionExecutor) patchWorkload(ctx context.Context, target K8sActionTarget, patchBytes []byte, opts metav1.PatchOptions) error {
 	switch target.Kind {
 	case "Deployment":
-		if _, err := e.cs.AppsV1().Deployments(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		if _, err := e.cs.AppsV1().Deployments(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
 	case "StatefulSet":
-		if _, err := e.cs.AppsV1().StatefulSets(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		if _, err := e.cs.AppsV1().StatefulSets(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
 	case "DaemonSet":
-		if _, err := e.cs.AppsV1().DaemonSets(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		if _, err := e.cs.AppsV1().DaemonSets(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
@@ -740,27 +925,27 @@ func (e *K8sActionExecutor) getObjectAnnotations(ctx context.Context, target K8s
 	}
 }
 
-func (e *K8sActionExecutor) patchAnyObject(ctx context.Context, target K8sActionTarget, patchBytes []byte) error {
+func (e *K8sActionExecutor) patchAnyObject(ctx context.Context, target K8sActionTarget, patchBytes []byte, opts metav1.PatchOptions) error {
 	switch target.Kind {
 	case "Deployment", "StatefulSet", "DaemonSet":
-		return e.patchWorkload(ctx, target, patchBytes)
+		return e.patchWorkload(ctx, target, patchBytes, opts)
 	case "Pod":
-		if _, err := e.cs.CoreV1().Pods(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		if _, err := e.cs.CoreV1().Pods(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
 	case "Node":
-		if _, err := e.cs.CoreV1().Nodes().Patch(ctx, target.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		if _, err := e.cs.CoreV1().Nodes().Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
 	case "Service":
-		if _, err := e.cs.CoreV1().Services(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		if _, err := e.cs.CoreV1().Services(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
 	case "ConfigMap":
-		if _, err := e.cs.CoreV1().ConfigMaps(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		if _, err := e.cs.CoreV1().ConfigMaps(target.Namespace).Patch(ctx, target.Name, types.MergePatchType, patchBytes, opts); err != nil {
 			return fmt.Errorf("action: patch %s: %w", target.String(), err)
 		}
 		return nil
@@ -797,25 +982,25 @@ func resolveK8sResourceMeta(kind string) (k8sResourceMeta, error) {
 	}
 }
 
-func validateOperationKind(op faberv1alpha1.K8sActionOperation, canonicalKind string) error {
+func validateOperationKind(op faberv1beta1.K8sActionOperation, canonicalKind string) error {
 	switch op {
-	case faberv1alpha1.K8sActionOperationRolloutRestart:
+	case faberv1beta1.K8sActionOperationRolloutRestart:
 		if canonicalKind != "Deployment" && canonicalKind != "StatefulSet" && canonicalKind != "DaemonSet" {
 			return fmt.Errorf("operation %q requires Deployment, StatefulSet or DaemonSet, got %s", op, canonicalKind)
 		}
-	case faberv1alpha1.K8sActionOperationScale:
+	case faberv1beta1.K8sActionOperationScale:
 		if canonicalKind != "Deployment" && canonicalKind != "StatefulSet" {
 			return fmt.Errorf("operation %q requires Deployment or StatefulSet, got %s", op, canonicalKind)
 		}
-	case faberv1alpha1.K8sActionOperationDeletePod:
+	case faberv1beta1.K8sActionOperationDeletePod:
 		if canonicalKind != "Pod" {
 			return fmt.Errorf("operation %q requires Pod, got %s", op, canonicalKind)
 		}
-	case faberv1alpha1.K8sActionOperationCordon:
+	case faberv1beta1.K8sActionOperationCordon:
 		if canonicalKind != "Node" {
 			return fmt.Errorf("operation %q requires Node, got %s", op, canonicalKind)
 		}
-	case faberv1alpha1.K8sActionOperationAnnotate:
+	case faberv1beta1.K8sActionOperationAnnotate:
 		return nil
 	default:
 		return fmt.Errorf("unsupported operation %q", op)
@@ -823,9 +1008,9 @@ func validateOperationKind(op faberv1alpha1.K8sActionOperation, canonicalKind st
 	return nil
 }
 
-func requiredVerbsForOperation(op faberv1alpha1.K8sActionOperation) []string {
+func requiredVerbsForOperation(op faberv1beta1.K8sActionOperation) []string {
 	switch op {
-	case faberv1alpha1.K8sActionOperationDeletePod:
+	case faberv1beta1.K8sActionOperationDeletePod:
 		return []string{"get", "delete"}
 	default:
 		return []string{"get", "patch"}

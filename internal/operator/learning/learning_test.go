@@ -15,7 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
@@ -36,8 +36,8 @@ var (
 	_ forge.FileReader = (*fakeLearningForge)(nil)
 )
 
-func (f *fakeLearningForge) Provider() faberv1alpha1.ForgeProvider {
-	return faberv1alpha1.ForgeProviderGitHub
+func (f *fakeLearningForge) Provider() faberv1beta1.ForgeProvider {
+	return faberv1beta1.ForgeProviderGitHub
 }
 
 func (f *fakeLearningForge) FetchFile(_ context.Context, _ string, path string) ([]byte, bool, error) {
@@ -72,18 +72,18 @@ func (f *fakeLearningForge) SyncPullRequest(_ context.Context, req forge.SyncPRR
 	}
 	prNum := f.nextPR
 	return &forge.SyncPRResult{
-		Status: &faberv1alpha1.PullRequestStatus{
+		Status: &faberv1beta1.PullRequestStatus{
 			Number: prNum,
 			URL:    "https://github.com/org/repo/pull/42",
 			Branch: req.BranchPrefix + req.PolicyName + "/" + req.DedupeKey,
-			State:  faberv1alpha1.PullRequestStateOpen,
+			State:  faberv1beta1.PullRequestStateOpen,
 		},
 		Action: observability.PRActionOpened,
 	}, nil
 }
 
 func (f *fakeLearningForge) GetPullRequestInfo(context.Context, int) (*forge.PRInfo, error) {
-	return &forge.PRInfo{State: faberv1alpha1.PullRequestStateOpen}, nil
+	return &forge.PRInfo{State: faberv1beta1.PullRequestStateOpen}, nil
 }
 
 func (f *fakeLearningForge) ListPullRequestReviews(context.Context, int) ([]forge.PRReviewFeedback, error) {
@@ -101,7 +101,7 @@ func (f *fakeLearningForge) ClosePullRequestWithComment(context.Context, int, st
 func newTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add faber scheme: %v", err)
 	}
 	return scheme
@@ -202,16 +202,16 @@ func TestServiceProposeLifecycleCooldownMinSignalsAndForce(t *testing.T) {
 		return now
 	}
 
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			Forge: &faberv1alpha1.ForgeConfig{
-				Provider:      faberv1alpha1.ForgeProviderGitHub,
+		Spec: faberv1beta1.RepositorySpec{
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
 				Owner:         "janpuc",
 				Repo:          "home-ops",
 				DefaultBranch: "main",
 			},
-			Learning: &faberv1alpha1.LearningConfig{
+			Learning: &faberv1beta1.RepositoryLearning{
 				Enabled:    boolPtr(true),
 				RulesFile:  ".faber/rules.md",
 				Cooldown:   &metav1.Duration{Duration: 24 * time.Hour},
@@ -234,7 +234,7 @@ func TestServiceProposeLifecycleCooldownMinSignalsAndForce(t *testing.T) {
 	svc, err := learning.NewService(learning.ServiceConfig{
 		Store:           st,
 		K8sReader:       cl,
-		ForgeFactory:    func(context.Context, *faberv1alpha1.GitOpsRepository) (forge.Forge, error) { return fakeForge, nil },
+		ForgeFactory:    func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) { return fakeForge, nil },
 		Metrics:         metrics,
 		LearningEnabled: true,
 		Now:             nowFn,
@@ -377,10 +377,10 @@ func TestServiceRespectsGlobalAndRepoDisable(t *testing.T) {
 
 	ctx := context.Background()
 	st := newTestStore(t)
-	disabledRepo := &faberv1alpha1.GitOpsRepository{
+	disabledRepo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "disabled-repo", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			Learning: &faberv1alpha1.LearningConfig{Enabled: boolPtr(false)},
+		Spec: faberv1beta1.RepositorySpec{
+			Learning: &faberv1beta1.RepositoryLearning{Enabled: boolPtr(false)},
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(disabledRepo).Build()
@@ -419,15 +419,15 @@ func TestLearningSweeperLeaderElectionAndSweepOnce(t *testing.T) {
 	st := newTestStore(t)
 	now := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
 
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "fleet", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			Forge: &faberv1alpha1.ForgeConfig{
-				Provider: faberv1alpha1.ForgeProviderGitHub,
+		Spec: faberv1beta1.RepositorySpec{
+			Forge: faberv1beta1.ForgeConfig{
+				Provider: faberv1beta1.ForgeProviderGitHub,
 				Owner:    "org",
 				Repo:     "fleet",
 			},
-			Learning: &faberv1alpha1.LearningConfig{
+			Learning: &faberv1beta1.RepositoryLearning{
 				MinSignals: 1,
 			},
 		},
@@ -450,7 +450,7 @@ func TestLearningSweeperLeaderElectionAndSweepOnce(t *testing.T) {
 	svc, err := learning.NewService(learning.ServiceConfig{
 		Store:           st,
 		K8sReader:       cl,
-		ForgeFactory:    func(context.Context, *faberv1alpha1.GitOpsRepository) (forge.Forge, error) { return fakeForge, nil },
+		ForgeFactory:    func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) { return fakeForge, nil },
 		LearningEnabled: true,
 		Now:             func() time.Time { return now },
 	})

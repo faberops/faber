@@ -21,7 +21,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 const (
@@ -35,6 +35,32 @@ const (
 	maxPostCheckBodyBytes = 256 * 1024
 )
 
+// PostCheckHTTPProbe evaluates a CEL expression against an HTTP endpoint response.
+type PostCheckHTTPProbe struct {
+	URL      string
+	Method   string
+	PassWhen string
+}
+
+// PostCheckPrometheusProbe evaluates a CEL expression against a Prometheus instant query.
+type PostCheckPrometheusProbe struct {
+	URL      string
+	Query    string
+	PassWhen string
+}
+
+// PostCheckConfig holds resolved v1beta1 post-action verification configuration
+// derived from ActionRollback and PlaybookPreCheck plus any resolved Connector endpoint.
+type PostCheckConfig struct {
+	Enabled    bool
+	Delay      time.Duration
+	Timeout    time.Duration
+	OnFailure  faberv1beta1.PostCheckFailureAction
+	Kubernetes *faberv1beta1.K8sPreCheck
+	HTTP       *PostCheckHTTPProbe
+	Prometheus *PostCheckPrometheusProbe
+}
+
 // PostCheckStatus enumerates high-level post-action verification results.
 type PostCheckStatus string
 
@@ -43,14 +69,14 @@ const (
 	PostCheckStatusPassed PostCheckStatus = "passed"
 	// PostCheckStatusFailed indicates post-action verification observed a regression or error.
 	PostCheckStatusFailed PostCheckStatus = "failed"
-	// PostCheckStatusTimeout indicates recovery predicates did not pass before postCheck.timeout.
+	// PostCheckStatusTimeout indicates recovery predicates did not pass before timeout.
 	PostCheckStatusTimeout PostCheckStatus = "timeout"
 	// PostCheckStatusSkipped indicates postCheck was nil or disabled.
 	PostCheckStatusSkipped PostCheckStatus = "skipped"
 )
 
 // PostCheckOutcome captures the outcome of post-action verification and any
-// automatic rollback or ActionProfile demotion triggered on failure.
+// automatic rollback or trust demotion triggered on failure.
 type PostCheckOutcome struct {
 	Status        PostCheckStatus
 	Passed        bool
@@ -60,8 +86,8 @@ type PostCheckOutcome struct {
 	EvaluatedAt   time.Time
 }
 
-// ToStatus converts PostCheckOutcome to a compact RemediationRunStatus.PostCheckResult.
-func (o *PostCheckOutcome) ToStatus() *faberv1alpha1.PostCheckResultStatus {
+// ToVerificationStatus converts PostCheckOutcome to a compact AutomationRunStatus.Verification.
+func (o *PostCheckOutcome) ToVerificationStatus() *faberv1beta1.VerificationStatus {
 	if o == nil {
 		return nil
 	}
@@ -70,12 +96,21 @@ func (o *PostCheckOutcome) ToStatus() *faberv1alpha1.PostCheckResultStatus {
 		msg = msg[:1024]
 	}
 	ts := metav1.NewTime(o.EvaluatedAt.UTC())
-	return &faberv1alpha1.PostCheckResultStatus{
-		Passed:      o.Passed,
-		RolledBack:  o.RolledBack,
-		Demoted:     o.DemotedToHITL,
-		Summary:     msg,
-		EvaluatedAt: &ts,
+	state := faberv1beta1.VerificationStateFailed
+	switch {
+	case o.Status == PostCheckStatusSkipped:
+		state = faberv1beta1.VerificationStateSkipped
+	case o.Passed:
+		state = faberv1beta1.VerificationStateVerified
+	case o.RolledBack:
+		state = faberv1beta1.VerificationStateReverted
+	default:
+		state = faberv1beta1.VerificationStateFailed
+	}
+	return &faberv1beta1.VerificationStatus{
+		State:     state,
+		CheckedAt: &ts,
+		Message:   msg,
 	}
 }
 
@@ -109,9 +144,9 @@ type PostCheckRunOptions struct {
 	OnDemote            func(ctx context.Context, outcome *PostCheckOutcome) error
 }
 
-// PostCheckRunner waits postCheck.delay, polls configured Kubernetes, HTTP or
-// Prometheus CEL recovery predicates until pass or postCheck.timeout, and runs
-// automated rollback and profile demotion on regression.
+// PostCheckRunner waits postCheck.Delay, polls configured Kubernetes, HTTP or
+// Prometheus CEL recovery predicates until pass or postCheck.Timeout, and runs
+// automated rollback and earned trust demotion on regression.
 type PostCheckRunner struct {
 	k8sLister    K8sObjectLister
 	httpClient   *http.Client
@@ -176,7 +211,7 @@ func NewPostCheckRunner(cfg PostCheckRunnerConfig) (*PostCheckRunner, error) {
 // and/or demotion according to cfg.OnFailure when verification fails or times out.
 func (r *PostCheckRunner) Run(
 	ctx context.Context,
-	cfg *faberv1alpha1.PostCheckConfig,
+	cfg *PostCheckConfig,
 	opts PostCheckRunOptions,
 ) (*PostCheckOutcome, error) {
 	if cfg == nil || !cfg.Enabled {
@@ -192,15 +227,15 @@ func (r *PostCheckRunner) Run(
 		return nil, errors.New("action: postCheck enabled but no kubernetes, http, or prometheus probe configured")
 	}
 
-	if cfg.Delay != nil && cfg.Delay.Duration > 0 {
-		if err := waitWithContext(ctx, cfg.Delay.Duration); err != nil {
+	if cfg.Delay > 0 {
+		if err := waitWithContext(ctx, cfg.Delay); err != nil {
 			return nil, fmt.Errorf("action: postCheck delay cancelled: %w", err)
 		}
 	}
 
 	timeout := DefaultPostCheckTimeout
-	if cfg.Timeout != nil && cfg.Timeout.Duration > 0 {
-		timeout = cfg.Timeout.Duration
+	if cfg.Timeout > 0 {
+		timeout = cfg.Timeout
 	}
 	pollCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -231,7 +266,6 @@ func (r *PostCheckRunner) Run(
 		}
 	}
 
-	// If parent ctx was explicitly cancelled (not just poll timeout), return cancellation cleanly.
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("action: postCheck cancelled: %w", ctx.Err())
 	}
@@ -250,14 +284,14 @@ func (r *PostCheckRunner) Run(
 
 func (r *PostCheckRunner) handleFailure(
 	ctx context.Context,
-	cfg *faberv1alpha1.PostCheckConfig,
+	cfg *PostCheckConfig,
 	opts PostCheckRunOptions,
 	status PostCheckStatus,
 	failMsg string,
 ) (*PostCheckOutcome, error) {
 	onFailure := cfg.OnFailure
 	if onFailure == "" {
-		onFailure = faberv1alpha1.PostCheckFailureRollbackAndDemote
+		onFailure = faberv1beta1.PostCheckFailureRollbackAndDemote
 	}
 
 	outcome := &PostCheckOutcome{
@@ -269,10 +303,10 @@ func (r *PostCheckRunner) handleFailure(
 
 	var errs []error
 	switch onFailure {
-	case faberv1alpha1.PostCheckFailureAlert:
+	case faberv1beta1.PostCheckFailureAlert:
 		outcome.Message = failMsg + " (onFailure=alert, no rollback executed)"
 
-	case faberv1alpha1.PostCheckFailureRollback:
+	case faberv1beta1.PostCheckFailureRollback:
 		if opts.Rollback != nil {
 			if rbErr := opts.Rollback(ctx); rbErr != nil {
 				errs = append(errs, fmt.Errorf("action: postCheck rollback failed: %w", rbErr))
@@ -285,18 +319,18 @@ func (r *PostCheckRunner) handleFailure(
 			outcome.Message = failMsg + " (no rollback handler available)"
 		}
 
-	case faberv1alpha1.PostCheckFailureRollbackAndDemote:
+	case faberv1beta1.PostCheckFailureRollbackAndDemote:
 		outcome.DemotedToHITL = true
 		if opts.Rollback != nil {
 			if rbErr := opts.Rollback(ctx); rbErr != nil {
 				errs = append(errs, fmt.Errorf("action: postCheck rollback failed: %w", rbErr))
-				outcome.Message = fmt.Sprintf("%s, rollback failed: %v (profile demoted to HITL)", failMsg, rbErr)
+				outcome.Message = fmt.Sprintf("%s, rollback failed: %v (earned trust demoted)", failMsg, rbErr)
 			} else {
 				outcome.RolledBack = true
-				outcome.Message = failMsg + " (automated rollback completed and profile demoted to HITL)"
+				outcome.Message = failMsg + " (automated rollback completed and earned trust demoted)"
 			}
 		} else {
-			outcome.Message = failMsg + " (profile demoted to HITL)"
+			outcome.Message = failMsg + " (earned trust demoted)"
 		}
 		if opts.OnDemote != nil {
 			if demoteErr := opts.OnDemote(ctx, outcome); demoteErr != nil {
@@ -310,7 +344,7 @@ func (r *PostCheckRunner) handleFailure(
 
 func (r *PostCheckRunner) evaluateAll(
 	ctx context.Context,
-	cfg *faberv1alpha1.PostCheckConfig,
+	cfg *PostCheckConfig,
 	opts PostCheckRunOptions,
 ) (bool, string, error) {
 	if cfg.Kubernetes != nil {
@@ -343,7 +377,7 @@ func (r *PostCheckRunner) evaluateAll(
 	return true, "", nil
 }
 
-func (r *PostCheckRunner) evalKubernetesCheck(ctx context.Context, check *faberv1alpha1.K8sPreCheck) (bool, error) {
+func (r *PostCheckRunner) evalKubernetesCheck(ctx context.Context, check *faberv1beta1.K8sPreCheck) (bool, error) {
 	if isForbiddenSecretCheck(check.APIVersion, check.Kind) {
 		return false, errors.New("action: postCheck kubernetes probe must not inspect core v1 Secret resources")
 	}
@@ -371,7 +405,7 @@ func (r *PostCheckRunner) evalKubernetesCheck(ctx context.Context, check *faberv
 	})
 }
 
-func (r *PostCheckRunner) evalHTTPCheck(ctx context.Context, check *faberv1alpha1.HTTPPreCheck, authToken string) (passed bool, retErr error) {
+func (r *PostCheckRunner) evalHTTPCheck(ctx context.Context, check *PostCheckHTTPProbe, authToken string) (passed bool, retErr error) {
 	method := strings.ToUpper(strings.TrimSpace(check.Method))
 	if method == "" {
 		method = http.MethodGet
@@ -385,7 +419,7 @@ func (r *PostCheckRunner) evalHTTPCheck(ctx context.Context, check *faberv1alpha
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	// #nosec G704 -- endpoint is explicitly configured via ActionProfile and dial-time SSRF guarded
+	// #nosec G704 -- endpoint is explicitly configured via Connector/Playbook and dial-time SSRF guarded
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
 		return false, sanitizeActionError(fmt.Errorf("action: postCheck http probe %s: %w", redactWebhookURL(rawURL), err), authToken)
@@ -427,7 +461,7 @@ func (r *PostCheckRunner) evalHTTPCheck(ctx context.Context, check *faberv1alpha
 	})
 }
 
-func (r *PostCheckRunner) evalPrometheusCheck(ctx context.Context, check *faberv1alpha1.PrometheusPreCheck, authToken string) (passed bool, retErr error) {
+func (r *PostCheckRunner) evalPrometheusCheck(ctx context.Context, check *PostCheckPrometheusProbe, authToken string) (passed bool, retErr error) {
 	base := strings.TrimRight(strings.TrimSpace(check.URL), "/")
 	endpoint := base + "/api/v1/query?query=" + url.QueryEscape(strings.TrimSpace(check.Query))
 
@@ -439,7 +473,7 @@ func (r *PostCheckRunner) evalPrometheusCheck(ctx context.Context, check *faberv
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	// #nosec G704 -- Prometheus endpoint is explicitly configured via ActionProfile and dial-time SSRF guarded
+	// #nosec G704 -- Prometheus endpoint is explicitly configured via Connector and dial-time SSRF guarded
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
 		return false, sanitizeActionError(fmt.Errorf("action: postCheck prometheus query %s: %w", redactWebhookURL(base), err), authToken)

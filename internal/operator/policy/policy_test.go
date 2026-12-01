@@ -7,24 +7,26 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/policy"
 )
 
-func boolPtr(v bool) *bool  { return &v }
-func i32Ptr(v int32) *int32 { return &v }
+func boolPtr(v bool) *bool { return &v }
 
-func baseRepoAndPolicy() (*faberv1alpha1.GitOpsRepository, *faberv1alpha1.MaintenancePolicy) {
-	repo := &faberv1alpha1.GitOpsRepository{
+func baseRepoAndBlastRadius() (*faberv1beta1.Repository, *faberv1beta1.BlastRadius) {
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			Guardrails: faberv1alpha1.RepoGuardrails{
-				MaxChangedFiles: 10,
-				MaxChangedLines: 200,
-				SecretScan:      boolPtr(true),
-				ProtectedPodSelectors: []faberv1alpha1.ProtectedPodSelector{
+		Spec: faberv1beta1.RepositorySpec{
+			Guardrails: faberv1beta1.RepositoryGuardrails{
+				AllowPaths:        []string{"kubernetes/apps/**"},
+				DenyPaths:         []string{"kubernetes/apps/kube-system/**"},
+				MaxChangedFiles:   10,
+				MaxChangedLines:   200,
+				SecretScan:        boolPtr(true),
+				RequireValidation: boolPtr(true),
+				ProtectedWorkloads: []faberv1beta1.ProtectedWorkloadSelector{
 					{
 						Name:                  "amd-igpu-workloads",
 						WorkloadNames:         []string{"bge-embedding", "bge-reranker", "llmkube", "plex"},
@@ -37,19 +39,12 @@ func baseRepoAndPolicy() (*faberv1alpha1.GitOpsRepository, *faberv1alpha1.Mainte
 			},
 		},
 	}
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			DiffPolicy: &faberv1alpha1.DiffPolicyConfig{
-				AllowPaths:        []string{"kubernetes/apps/**"},
-				DenyPaths:         []string{"kubernetes/apps/kube-system/**"},
-				MaxChangedFiles:   i32Ptr(5),
-				MaxChangedLines:   i32Ptr(100),
-				RequireValidation: boolPtr(true),
-			},
-		},
+	br := &faberv1beta1.BlastRadius{
+		Paths:    []string{"kubernetes/apps/**"},
+		MaxFiles: 5,
+		MaxLines: 100,
 	}
-	return repo, pol
+	return repo, br
 }
 
 func passingValidation() *sandbox.ValidationResult {
@@ -94,7 +89,7 @@ func hasLabels(pairs []*dto.LabelPair, want map[string]string) bool {
 }
 
 func TestNegativeForbiddenPathsTraversalAndSymlinks(t *testing.T) {
-	repo, pol := baseRepoAndPolicy()
+	repo, br := baseRepoAndBlastRadius()
 	cases := []struct {
 		name string
 		diff *sandbox.DiffResult
@@ -179,11 +174,11 @@ func TestNegativeForbiddenPathsTraversalAndSymlinks(t *testing.T) {
 			metrics := observability.NewMetrics()
 			ev := policy.NewEvaluator(metrics)
 			res := ev.Evaluate(policy.EvalRequest{
-				PolicyName: "ops-hygiene",
-				Repository: repo,
-				Policy:     pol,
-				Diff:       tc.diff,
-				Validation: passingValidation(),
+				PolicyName:  "ops-hygiene",
+				Repository:  repo,
+				BlastRadius: br,
+				Diff:        tc.diff,
+				Validation:  passingValidation(),
 			})
 			if res.Allowed {
 				t.Fatalf("expected denial for %s, got Allowed", tc.name)
@@ -196,7 +191,7 @@ func TestNegativeForbiddenPathsTraversalAndSymlinks(t *testing.T) {
 }
 
 func TestNegativeSecretScannerBlocksAllPatternsAndK8sSecrets(t *testing.T) {
-	repo, pol := baseRepoAndPolicy()
+	repo, br := baseRepoAndBlastRadius()
 	cases := []struct {
 		name    string
 		content string
@@ -244,9 +239,9 @@ func TestNegativeSecretScannerBlocksAllPatternsAndK8sSecrets(t *testing.T) {
 			metrics := observability.NewMetrics()
 			ev := policy.NewEvaluator(metrics)
 			res := ev.Evaluate(policy.EvalRequest{
-				PolicyName: "ops-hygiene",
-				Repository: repo,
-				Policy:     pol,
+				PolicyName:  "ops-hygiene",
+				Repository:  repo,
+				BlastRadius: br,
 				Diff: &sandbox.DiffResult{
 					Additions: []sandbox.FileChange{
 						{Path: "kubernetes/apps/observability/test.yaml", Content: []byte(tc.content)},
@@ -273,9 +268,9 @@ func TestNegativeSecretScannerBlocksAllPatternsAndK8sSecrets(t *testing.T) {
 	ev := policy.NewEvaluator(nil)
 	extSec := "apiVersion: external-secrets.io/v1\nkind: ExternalSecret\nmetadata:\n  name: app-secret\nspec:\n  data:\n    - secretKey: TOKEN\n"
 	res := ev.Evaluate(policy.EvalRequest{
-		PolicyName: "ops-hygiene",
-		Repository: repo,
-		Policy:     pol,
+		PolicyName:  "ops-hygiene",
+		Repository:  repo,
+		BlastRadius: br,
 		Diff: &sandbox.DiffResult{
 			Additions:    []sandbox.FileChange{{Path: "kubernetes/apps/observability/externalsecret.yaml", Content: []byte(extSec)}},
 			ChangedFiles: 1,
@@ -289,9 +284,9 @@ func TestNegativeSecretScannerBlocksAllPatternsAndK8sSecrets(t *testing.T) {
 }
 
 func TestNegativeOversizedDiffUsesTighterLimit(t *testing.T) {
-	repo, pol := baseRepoAndPolicy()
+	repo, br := baseRepoAndBlastRadius()
 
-	// Policy lowers maxChangedFiles from 10 to 5: 6 files must be denied.
+	// BlastRadius lowers maxChangedFiles from 10 to 5: 6 files must be denied.
 	metrics := observability.NewMetrics()
 	ev := policy.NewEvaluator(metrics)
 	adds := make([]sandbox.FileChange, 6)
@@ -302,11 +297,11 @@ func TestNegativeOversizedDiffUsesTighterLimit(t *testing.T) {
 		}
 	}
 	res := ev.Evaluate(policy.EvalRequest{
-		PolicyName: "ops-hygiene",
-		Repository: repo,
-		Policy:     pol,
-		Diff:       &sandbox.DiffResult{Additions: adds, ChangedFiles: 6, ChangedLines: 12},
-		Validation: passingValidation(),
+		PolicyName:  "ops-hygiene",
+		Repository:  repo,
+		BlastRadius: br,
+		Diff:        &sandbox.DiffResult{Additions: adds, ChangedFiles: 6, ChangedLines: 12},
+		Validation:  passingValidation(),
 	})
 	if res.Allowed {
 		t.Fatal("expected denial for 6 files > policy cap 5")
@@ -315,13 +310,13 @@ func TestNegativeOversizedDiffUsesTighterLimit(t *testing.T) {
 		t.Fatalf("faber_policy_denials_total(diff_too_large) = %v, want 1", got)
 	}
 
-	// Policy lowers maxChangedLines from 200 to 100: 120 lines must be denied.
+	// BlastRadius lowers maxChangedLines from 200 to 100: 120 lines must be denied.
 	metrics2 := observability.NewMetrics()
 	ev2 := policy.NewEvaluator(metrics2)
 	res2 := ev2.Evaluate(policy.EvalRequest{
-		PolicyName: "ops-hygiene",
-		Repository: repo,
-		Policy:     pol,
+		PolicyName:  "ops-hygiene",
+		Repository:  repo,
+		BlastRadius: br,
 		Diff: &sandbox.DiffResult{
 			Additions:    []sandbox.FileChange{{Path: "kubernetes/apps/observability/silences.yaml", Content: []byte("ok: true\n")}},
 			ChangedFiles: 1,
@@ -338,7 +333,7 @@ func TestNegativeOversizedDiffUsesTighterLimit(t *testing.T) {
 }
 
 func TestNegativeGPUPodProtectionBlocksShrinkAndRemoval(t *testing.T) {
-	repo, pol := baseRepoAndPolicy()
+	repo, br := baseRepoAndBlastRadius()
 
 	helmOld := `apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
@@ -435,11 +430,11 @@ spec:
 				diff.Additions = []sandbox.FileChange{{Path: tc.path, OldContent: []byte(tc.oldBody), Content: []byte(tc.newBody)}}
 			}
 			res := ev.Evaluate(policy.EvalRequest{
-				PolicyName: "ops-hygiene",
-				Repository: repo,
-				Policy:     pol,
-				Diff:       diff,
-				Validation: passingValidation(),
+				PolicyName:  "ops-hygiene",
+				Repository:  repo,
+				BlastRadius: br,
+				Diff:        diff,
+				Validation:  passingValidation(),
 			})
 			if res.Allowed != tc.wantAllow {
 				t.Fatalf("allowed = %v, want %v (err=%v)", res.Allowed, tc.wantAllow, res.Err())
@@ -456,7 +451,7 @@ spec:
 }
 
 func TestNegativeValidationFailureBlocked(t *testing.T) {
-	repo, pol := baseRepoAndPolicy()
+	repo, br := baseRepoAndBlastRadius()
 	diff := &sandbox.DiffResult{
 		Additions:    []sandbox.FileChange{{Path: "kubernetes/apps/observability/silences.yaml", Content: []byte("ok: true\n")}},
 		ChangedFiles: 1,
@@ -466,11 +461,11 @@ func TestNegativeValidationFailureBlocked(t *testing.T) {
 	// Missing validation result blocked.
 	metrics1 := observability.NewMetrics()
 	res1 := policy.NewEvaluator(metrics1).Evaluate(policy.EvalRequest{
-		PolicyName: "ops-hygiene",
-		Repository: repo,
-		Policy:     pol,
-		Diff:       diff,
-		Validation: nil,
+		PolicyName:  "ops-hygiene",
+		Repository:  repo,
+		BlastRadius: br,
+		Diff:        diff,
+		Validation:  nil,
 	})
 	if res1.Allowed || counterVal(t, metrics1, "ops-hygiene", observability.DenialReasonValidationFailed) != 1 {
 		t.Fatalf("expected validation_failed denial when validation missing, got allowed=%v", res1.Allowed)
@@ -479,10 +474,10 @@ func TestNegativeValidationFailureBlocked(t *testing.T) {
 	// Non-zero exit code blocked.
 	metrics2 := observability.NewMetrics()
 	res2 := policy.NewEvaluator(metrics2).Evaluate(policy.EvalRequest{
-		PolicyName: "ops-hygiene",
-		Repository: repo,
-		Policy:     pol,
-		Diff:       diff,
+		PolicyName:  "ops-hygiene",
+		Repository:  repo,
+		BlastRadius: br,
+		Diff:        diff,
 		Validation: &sandbox.ValidationResult{
 			Passed:   false,
 			Commands: []sandbox.ValidationCommandResult{{Command: "kubeconform", ExitCode: 1}},
@@ -495,10 +490,10 @@ func TestNegativeValidationFailureBlocked(t *testing.T) {
 	// I-7: Empty Commands slice when requireValidation=true must NOT vacuously pass.
 	metrics3 := observability.NewMetrics()
 	res3 := policy.NewEvaluator(metrics3).Evaluate(policy.EvalRequest{
-		PolicyName: "ops-hygiene",
-		Repository: repo,
-		Policy:     pol,
-		Diff:       diff,
+		PolicyName:  "ops-hygiene",
+		Repository:  repo,
+		BlastRadius: br,
+		Diff:        diff,
 		Validation: &sandbox.ValidationResult{
 			Passed:   true,
 			Commands: nil,
@@ -509,14 +504,14 @@ func TestNegativeValidationFailureBlocked(t *testing.T) {
 	}
 
 	// Explicitly setting requireValidation=false permits empty validation.
-	polNoVal := pol.DeepCopy()
-	polNoVal.Spec.DiffPolicy.RequireValidation = boolPtr(false)
+	repoNoVal := repo.DeepCopy()
+	repoNoVal.Spec.Guardrails.RequireValidation = boolPtr(false)
 	res4 := policy.NewEvaluator(nil).Evaluate(policy.EvalRequest{
-		PolicyName: "ops-hygiene",
-		Repository: repo,
-		Policy:     polNoVal,
-		Diff:       diff,
-		Validation: &sandbox.ValidationResult{Passed: true},
+		PolicyName:  "ops-hygiene",
+		Repository:  repoNoVal,
+		BlastRadius: br,
+		Diff:        diff,
+		Validation:  &sandbox.ValidationResult{Passed: true},
 	})
 	if !res4.Allowed {
 		t.Fatalf("expected allowed when requireValidation=false, got err=%v", res4.Err())
@@ -524,14 +519,14 @@ func TestNegativeValidationFailureBlocked(t *testing.T) {
 }
 
 func TestNegativeInvalidDenyPathsGlobFailsClosed(t *testing.T) {
-	repo, pol := baseRepoAndPolicy()
-	pol.Spec.DiffPolicy.DenyPaths = append(pol.Spec.DiffPolicy.DenyPaths, "kubernetes/apps/[unclosed/**")
+	repo, br := baseRepoAndBlastRadius()
+	repo.Spec.Guardrails.DenyPaths = append(repo.Spec.Guardrails.DenyPaths, "kubernetes/apps/[unclosed/**")
 
 	metrics := observability.NewMetrics()
 	res := policy.NewEvaluator(metrics).Evaluate(policy.EvalRequest{
-		PolicyName: "ops-hygiene",
-		Repository: repo,
-		Policy:     pol,
+		PolicyName:  "ops-hygiene",
+		Repository:  repo,
+		BlastRadius: br,
 		Diff: &sandbox.DiffResult{
 			Additions:    []sandbox.FileChange{{Path: "kubernetes/apps/observability/silences.yaml", Content: []byte("ok: true\n")}},
 			ChangedFiles: 1,
@@ -551,7 +546,7 @@ func TestNegativeInvalidDenyPathsGlobFailsClosed(t *testing.T) {
 }
 
 func TestNegativeSecretScannerJSONListAndMultiDocYAML(t *testing.T) {
-	repo, pol := baseRepoAndPolicy()
+	repo, br := baseRepoAndBlastRadius()
 	cases := []struct {
 		name    string
 		path    string
@@ -600,9 +595,9 @@ stringData:
 		t.Run(tc.name, func(t *testing.T) {
 			metrics := observability.NewMetrics()
 			res := policy.NewEvaluator(metrics).Evaluate(policy.EvalRequest{
-				PolicyName: "ops-hygiene",
-				Repository: repo,
-				Policy:     pol,
+				PolicyName:  "ops-hygiene",
+				Repository:  repo,
+				BlastRadius: br,
 				Diff: &sandbox.DiffResult{
 					Additions: []sandbox.FileChange{
 						{Path: tc.path, Content: []byte(tc.content)},
@@ -623,7 +618,7 @@ stringData:
 }
 
 func TestNegativeGPUPodProtectionPatchesMultiDocAndJSON(t *testing.T) {
-	repo, pol := baseRepoAndPolicy()
+	repo, br := baseRepoAndBlastRadius()
 
 	cases := []struct {
 		name    string
@@ -732,9 +727,9 @@ spec:
 		t.Run(tc.name, func(t *testing.T) {
 			metrics := observability.NewMetrics()
 			res := policy.NewEvaluator(metrics).Evaluate(policy.EvalRequest{
-				PolicyName: "ops-hygiene",
-				Repository: repo,
-				Policy:     pol,
+				PolicyName:  "ops-hygiene",
+				Repository:  repo,
+				BlastRadius: br,
 				Diff: &sandbox.DiffResult{
 					Additions:    tc.changes,
 					ChangedFiles: len(tc.changes),
@@ -753,12 +748,12 @@ spec:
 }
 
 func TestOversizedOperatorDiffDeniedWithDiffTooLarge(t *testing.T) {
-	repo, pol := baseRepoAndPolicy()
+	repo, br := baseRepoAndBlastRadius()
 	metrics := observability.NewMetrics()
 	res := policy.NewEvaluator(metrics).Evaluate(policy.EvalRequest{
-		PolicyName: "ops-hygiene",
-		Repository: repo,
-		Policy:     pol,
+		PolicyName:  "ops-hygiene",
+		Repository:  repo,
+		BlastRadius: br,
 		Diff: &sandbox.DiffResult{
 			Additions:    []sandbox.FileChange{{Path: "kubernetes/apps/demo/app.yaml", Content: []byte("ok: true\n")}},
 			ChangedFiles: 1,

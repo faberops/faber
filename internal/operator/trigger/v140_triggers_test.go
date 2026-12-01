@@ -20,7 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/store"
 	pkgtrigger "github.com/faberops/faber/pkg/trigger"
 )
@@ -128,17 +128,12 @@ func TestLogQueryManager_VictoriaLogsLokiAndHTTP(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
 
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "db-healer", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Triggers: []faberv1alpha1.TriggerSpec{{Name: "vl-db"}},
-		},
-	}
+	pb, auto := makeAutoAndPlaybook("faber", "db-healer", nil, nil)
 	authSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "log-auth", Namespace: "faber"},
 		Data:       map[string][]byte{"token": []byte("vlogs-secret-token")},
 	}
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pol, authSecret).Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pb, auto, authSecret).Build()
 
 	var vlAuthHeader string
 	var vlQueryParam string
@@ -165,16 +160,15 @@ func TestLogQueryManager_VictoriaLogsLokiAndHTTP(t *testing.T) {
 		t.Fatalf("NewLogQueryManager: %v", err)
 	}
 
-	vlSpec := faberv1alpha1.LogQueryTrigger{
-		Backend:       faberv1alpha1.LogQueryBackendVictoriaLogs,
+	vlSpec := LogQuerySpec{
+		Backend:       LogQueryBackendVictoriaLogs,
 		URL:           vlServer.URL,
-		AuthSecretRef: &faberv1alpha1.SecretKeyRef{Name: "log-auth", Key: "token"},
+		AuthSecretRef: &faberv1beta1.SecretKeyRef{Name: "log-auth", Key: "token"},
 		SignaturePack: SignaturePackDBPoolExhausted,
 		Window:        &metav1.Duration{Duration: 5 * time.Minute},
 		MinMatches:    2,
 	}
 
-	// Below minMatches (1 matching line + 1 non-matching line) -> $0 no run.
 	vlLines = []string{
 		`{"_msg":"SQLSTATE 53300 too many clients","_time":"2026-11-30T17:58:00Z"}`,
 		`{"_msg":"healthy request","_time":"2026-11-30T17:58:01Z"}`,
@@ -193,7 +187,6 @@ func TestLogQueryManager_VictoriaLogsLokiAndHTTP(t *testing.T) {
 		t.Fatalf("VictoriaLogs query param = %q, want signaturePack fragment", vlQueryParam)
 	}
 
-	// Meets minMatches (2 matching lines) -> creates RemediationRun.
 	vlLines = []string{
 		`{"_msg":"SQLSTATE 53300 too many clients","_time":"2026-11-30T17:58:00Z"}`,
 		`{"_msg":"pgxpool acquire timeout after 5s","_time":"2026-11-30T17:59:00Z"}`,
@@ -203,9 +196,9 @@ func TestLogQueryManager_VictoriaLogsLokiAndHTTP(t *testing.T) {
 		t.Fatalf("VictoriaLogs PollOnce threshold met: %v", err)
 	}
 	if !created || run == nil {
-		t.Fatal("expected RemediationRun when VictoriaLogs minMatches reached")
+		t.Fatal("expected AutomationRun when VictoriaLogs minMatches reached")
 	}
-	if run.Spec.TriggerSource != TriggerSourceLogQuery || run.Spec.TriggerOrigin != faberv1alpha1.TriggerOriginTrigger {
+	if run.Spec.TriggerSource != TriggerSourceLogQuery || run.Spec.TriggerOrigin != faberv1beta1.TriggerOriginTrigger {
 		t.Fatalf("unexpected trigger metadata: source=%q origin=%q", run.Spec.TriggerSource, run.Spec.TriggerOrigin)
 	}
 	if run.Spec.DedupeKey != "db-healer/db-pool-exhausted" {
@@ -220,7 +213,6 @@ func TestLogQueryManager_VictoriaLogsLokiAndHTTP(t *testing.T) {
 		t.Fatalf("expected 2 sample lines in payload, got %+v", payload["samples"])
 	}
 
-	// Loki backend test.
 	lokiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/loki/api/v1/query_range" {
 			http.NotFound(w, r)
@@ -243,8 +235,8 @@ func TestLogQueryManager_VictoriaLogsLokiAndHTTP(t *testing.T) {
 	}))
 	defer lokiServer.Close()
 
-	lokiRun, lokiCreated, err := mgr.PollOnce(ctx, "faber", "db-healer", "loki-tls", faberv1alpha1.LogQueryTrigger{
-		Backend:       faberv1alpha1.LogQueryBackendLoki,
+	lokiRun, lokiCreated, err := mgr.PollOnce(ctx, "faber", "db-healer", "loki-tls", LogQuerySpec{
+		Backend:       LogQueryBackendLoki,
 		URL:           lokiServer.URL,
 		Query:         `{app="checkout"}`,
 		SignaturePack: SignaturePackTLSCertExpiredInMemory,
@@ -254,18 +246,17 @@ func TestLogQueryManager_VictoriaLogsLokiAndHTTP(t *testing.T) {
 		t.Fatalf("Loki PollOnce: %v", err)
 	}
 	if !lokiCreated || lokiRun == nil {
-		t.Fatal("expected RemediationRun from Loki trigger")
+		t.Fatal("expected AutomationRun from Loki trigger")
 	}
 
-	// Generic HTTP JSON log backend test.
 	httpLogServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		writeTriggerTestResp(t, w, `{"logs":[{"message":"READONLY You can not write against a read only replica"},{"message":"OK"}]}`)
 	}))
 	defer httpLogServer.Close()
 
-	httpRun, httpCreated, err := mgr.PollOnce(ctx, "faber", "db-healer", "http-redis", faberv1alpha1.LogQueryTrigger{
-		Backend:       faberv1alpha1.LogQueryBackendHTTP,
+	httpRun, httpCreated, err := mgr.PollOnce(ctx, "faber", "db-healer", "http-redis", LogQuerySpec{
+		Backend:       LogQueryBackendHTTP,
 		URL:           httpLogServer.URL,
 		SignaturePack: SignaturePackRedisReadonlyFailover,
 		MinMatches:    1,
@@ -274,7 +265,7 @@ func TestLogQueryManager_VictoriaLogsLokiAndHTTP(t *testing.T) {
 		t.Fatalf("HTTP logQuery PollOnce: %v", err)
 	}
 	if !httpCreated || httpRun == nil {
-		t.Fatal("expected RemediationRun from HTTP logQuery trigger")
+		t.Fatal("expected AutomationRun from HTTP logQuery trigger")
 	}
 }
 
@@ -300,12 +291,10 @@ func TestPodLogManager_MaxPodsNamespaceRestrictionAndMatching(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
 
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "pod-healer", Namespace: "faber"},
-	}
+	pb, auto := makeAutoAndPlaybook("faber", "pod-healer", nil, nil)
 
 	controllerTrue := true
-	objs := []client.Object{pol}
+	objs := []client.Object{pb, auto}
 	logs := map[string]string{}
 	for i := 1; i <= 5; i++ {
 		name := fmt.Sprintf("api-7f8d9c-%d", i)
@@ -337,7 +326,6 @@ func TestPodLogManager_MaxPodsNamespaceRestrictionAndMatching(t *testing.T) {
 		t.Fatalf("NewPodLogManager: %v", err)
 	}
 
-	// Verify effective maxPods bounds: default 10, hard cap 50.
 	if got := EffectivePodLogMaxPods(0); got != 10 {
 		t.Fatalf("EffectivePodLogMaxPods(0) = %d, want 10", got)
 	}
@@ -345,8 +333,7 @@ func TestPodLogManager_MaxPodsNamespaceRestrictionAndMatching(t *testing.T) {
 		t.Fatalf("EffectivePodLogMaxPods(200) = %d, want 50", got)
 	}
 
-	// Unwatched namespace must return *NamespaceNotWatchedError.
-	_, err = mgr.PollOnce(ctx, "faber", "pod-healer", "unwatched", faberv1alpha1.PodLogTrigger{
+	_, err = mgr.PollOnce(ctx, "faber", "pod-healer", "unwatched", PodLogSpec{
 		Namespaces:    []string{"kube-system"},
 		SignaturePack: SignaturePackSoftOOMHeap,
 	})
@@ -355,16 +342,14 @@ func TestPodLogManager_MaxPodsNamespaceRestrictionAndMatching(t *testing.T) {
 		t.Fatalf("expected NamespaceNotWatchedError for unwatched namespace, got %v", err)
 	}
 
-	// Empty namespaces (all-namespaces) must also be rejected when WatchNamespaces is set.
-	_, err = mgr.PollOnce(ctx, "faber", "pod-healer", "clusterwide", faberv1alpha1.PodLogTrigger{
+	_, err = mgr.PollOnce(ctx, "faber", "pod-healer", "clusterwide", PodLogSpec{
 		SignaturePack: SignaturePackSoftOOMHeap,
 	})
 	if !errors.As(err, &nsErr) {
 		t.Fatalf("expected NamespaceNotWatchedError for empty namespaces, got %v", err)
 	}
 
-	// High minMatches threshold -> $0 no runs created, and maxPods=2 caps inspection to 2 pods.
-	runs, err := mgr.PollOnce(ctx, "faber", "pod-healer", "heap-oom", faberv1alpha1.PodLogTrigger{
+	runs, err := mgr.PollOnce(ctx, "faber", "pod-healer", "heap-oom", PodLogSpec{
 		Namespaces:    []string{"apps"},
 		LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
 		SignaturePack: SignaturePackSoftOOMHeap,
@@ -385,9 +370,8 @@ func TestPodLogManager_MaxPodsNamespaceRestrictionAndMatching(t *testing.T) {
 		t.Fatalf("sinceSeconds = %d, want 180", fetcher.sinceSeconds)
 	}
 
-	// Threshold met (2 pods * 2 matches = 4 >= 3) -> emits 1 workload-aggregated RemediationRun.
 	fetcher.fetchedPods = nil
-	runs, err = mgr.PollOnce(ctx, "faber", "pod-healer", "heap-oom", faberv1alpha1.PodLogTrigger{
+	runs, err = mgr.PollOnce(ctx, "faber", "pod-healer", "heap-oom", PodLogSpec{
 		Namespaces:    []string{"apps"},
 		LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
 		SignaturePack: SignaturePackSoftOOMHeap,
@@ -399,9 +383,9 @@ func TestPodLogManager_MaxPodsNamespaceRestrictionAndMatching(t *testing.T) {
 		t.Fatalf("PodLog PollOnce threshold met: %v", err)
 	}
 	if len(runs) != 1 {
-		t.Fatalf("expected 1 RemediationRun, got %d", len(runs))
+		t.Fatalf("expected 1 AutomationRun, got %d", len(runs))
 	}
-	if runs[0].Spec.TriggerSource != TriggerSourcePodLog || runs[0].Spec.TriggerOrigin != faberv1alpha1.TriggerOriginTrigger {
+	if runs[0].Spec.TriggerSource != TriggerSourcePodLog || runs[0].Spec.TriggerOrigin != faberv1beta1.TriggerOriginTrigger {
 		t.Fatalf("unexpected podLog run metadata: source=%q origin=%q", runs[0].Spec.TriggerSource, runs[0].Spec.TriggerOrigin)
 	}
 	if runs[0].Spec.DedupeKey != "Deployment/apps/api" {
@@ -413,10 +397,8 @@ func TestMetricQueryManager_PromQLAndForDuration(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
 
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "pvc-watcher", Namespace: "faber"},
-	}
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pol).Build()
+	pb, auto := makeAutoAndPlaybook("faber", "pvc-watcher", nil, nil)
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pb, auto).Build()
 
 	var currentVal atomic.Value
 	currentVal.Store("0.50")
@@ -445,34 +427,30 @@ func TestMetricQueryManager_PromQLAndForDuration(t *testing.T) {
 		t.Fatalf("NewMetricQueryManager: %v", err)
 	}
 
-	spec := faberv1alpha1.MetricQueryTrigger{
+	spec := MetricQuerySpec{
 		URL:         promServer.URL,
 		Query:       `kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes`,
 		Condition:   `count > 0 && value > 0.85`,
 		ForDuration: &metav1.Duration{Duration: 5 * time.Minute},
 	}
 
-	// 1. Healthy (0.50) -> no run.
 	run, created, err := mgr.PollOnce(ctx, "faber", "pvc-watcher", "pvc-high", spec)
 	if err != nil || created || run != nil {
 		t.Fatalf("healthy poll: created=%v run=%v err=%v", created, run, err)
 	}
 
-	// 2. First breach at t=0 (0.92) -> starts forDuration timer, no run yet.
 	currentVal.Store("0.92")
 	run, created, err = mgr.PollOnce(ctx, "faber", "pvc-watcher", "pvc-high", spec)
 	if err != nil || created || run != nil {
 		t.Fatalf("initial breach poll: created=%v run=%v err=%v", created, run, err)
 	}
 
-	// 3. t+2m still breaching -> < 5m, no run yet.
 	clock = clock.Add(2 * time.Minute)
 	run, created, err = mgr.PollOnce(ctx, "faber", "pvc-watcher", "pvc-high", spec)
 	if err != nil || created || run != nil {
 		t.Fatalf("partial breach poll: created=%v run=%v err=%v", created, run, err)
 	}
 
-	// 4. t+3m recovers (0.40) -> clears breach timer.
 	clock = clock.Add(1 * time.Minute)
 	currentVal.Store("0.40")
 	run, created, err = mgr.PollOnce(ctx, "faber", "pvc-watcher", "pvc-high", spec)
@@ -480,7 +458,6 @@ func TestMetricQueryManager_PromQLAndForDuration(t *testing.T) {
 		t.Fatalf("recovery poll: created=%v run=%v err=%v", created, run, err)
 	}
 
-	// 5. t+4m breaches again (0.95) -> fresh timer starts at t+4m.
 	clock = clock.Add(1 * time.Minute)
 	currentVal.Store("0.95")
 	run, created, err = mgr.PollOnce(ctx, "faber", "pvc-watcher", "pvc-high", spec)
@@ -488,20 +465,18 @@ func TestMetricQueryManager_PromQLAndForDuration(t *testing.T) {
 		t.Fatalf("fresh breach poll: created=%v run=%v err=%v", created, run, err)
 	}
 
-	// 6. t+9m (5m sustained) -> fires RemediationRun!
 	clock = clock.Add(5 * time.Minute)
 	run, created, err = mgr.PollOnce(ctx, "faber", "pvc-watcher", "pvc-high", spec)
 	if err != nil {
 		t.Fatalf("sustained breach poll failed: %v", err)
 	}
 	if !created || run == nil {
-		t.Fatal("expected RemediationRun after sustained forDuration breach")
+		t.Fatal("expected AutomationRun after sustained forDuration breach")
 	}
-	if run.Spec.TriggerSource != TriggerSourceMetricQuery || run.Spec.TriggerOrigin != faberv1alpha1.TriggerOriginTrigger {
+	if run.Spec.TriggerSource != TriggerSourceMetricQuery || run.Spec.TriggerOrigin != faberv1beta1.TriggerOriginTrigger {
 		t.Fatalf("unexpected metricQuery metadata: source=%q origin=%q", run.Spec.TriggerSource, run.Spec.TriggerOrigin)
 	}
 
-	// 7. t+10m still breaching in same episode -> does not re-fire.
 	clock = clock.Add(1 * time.Minute)
 	run, created, err = mgr.PollOnce(ctx, "faber", "pvc-watcher", "pvc-high", spec)
 	if err != nil || created || run != nil {
@@ -513,10 +488,8 @@ func TestHTTPPollManager_ETag304CursorPersistenceAndSSRF(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
 
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "cve-watcher", Namespace: "faber"},
-	}
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pol).Build()
+	pb, auto := makeAutoAndPlaybook("faber", "cve-watcher", nil, nil)
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pb, auto).Build()
 
 	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "poll.db")})
 	if err != nil {
@@ -552,7 +525,6 @@ func TestHTTPPollManager_ETag304CursorPersistenceAndSSRF(t *testing.T) {
 	}))
 	defer feedServer.Close()
 
-	// Default production manager blocks private loopback addresses (SSRF protection).
 	prodMgr, err := NewHTTPPollManager(HTTPPollManagerConfig{
 		K8sClient: k8sClient,
 		Store:     st,
@@ -560,18 +532,17 @@ func TestHTTPPollManager_ETag304CursorPersistenceAndSSRF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHTTPPollManager prod: %v", err)
 	}
-	if _, err := prodMgr.PollOnce(ctx, "faber", "cve-watcher", "feed", faberv1alpha1.HTTPPollTrigger{
+	if _, err := prodMgr.PollOnce(ctx, "faber", "cve-watcher", "feed", HTTPPollSpec{
 		URL: feedServer.URL,
 	}); !errors.Is(err, ErrPollSchemeNotAllowed) {
 		t.Fatalf("expected ErrPollSchemeNotAllowed for plain http in prod mode, got %v", err)
 	}
-	if _, err := prodMgr.PollOnce(ctx, "faber", "cve-watcher", "feed", faberv1alpha1.HTTPPollTrigger{
+	if _, err := prodMgr.PollOnce(ctx, "faber", "cve-watcher", "feed", HTTPPollSpec{
 		URL: "https://127.0.0.1:1/advisories.json",
 	}); !errors.Is(err, ErrPollPrivateNetworkBlocked) {
 		t.Fatalf("expected ErrPollPrivateNetworkBlocked for loopback in prod mode, got %v", err)
 	}
 
-	// Test manager with AllowPrivateNetworksForTesting enabled for httptest.
 	clock := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC)
 	mgr, err := NewHTTPPollManager(HTTPPollManagerConfig{
 		K8sClient:                      k8sClient,
@@ -583,13 +554,12 @@ func TestHTTPPollManager_ETag304CursorPersistenceAndSSRF(t *testing.T) {
 		t.Fatalf("NewHTTPPollManager test: %v", err)
 	}
 
-	spec := faberv1alpha1.HTTPPollTrigger{
+	spec := HTTPPollSpec{
 		URL:       feedServer.URL,
 		CursorKey: "id",
 		Filter:    `item.severity == "critical"`,
 	}
 
-	// Poll 1: 2 items in feed, only CVE-2026-0002 matches filter -> 1 run, cursor & ETag persisted.
 	runs, err := mgr.PollOnce(ctx, "faber", "cve-watcher", "feed", spec)
 	if err != nil {
 		t.Fatalf("PollOnce 1: %v", err)
@@ -597,7 +567,7 @@ func TestHTTPPollManager_ETag304CursorPersistenceAndSSRF(t *testing.T) {
 	if len(runs) != 1 {
 		t.Fatalf("PollOnce 1 created %d runs, want 1", len(runs))
 	}
-	if runs[0].Spec.TriggerSource != TriggerSourceHTTPPoll || runs[0].Spec.TriggerOrigin != faberv1alpha1.TriggerOriginTrigger {
+	if runs[0].Spec.TriggerSource != TriggerSourceHTTPPoll || runs[0].Spec.TriggerOrigin != faberv1beta1.TriggerOriginTrigger {
 		t.Fatalf("unexpected httpPoll metadata: source=%q origin=%q", runs[0].Spec.TriggerSource, runs[0].Spec.TriggerOrigin)
 	}
 	if runs[0].Spec.DedupeKey != "cve-watcher/feed/CVE-2026-0002" {
@@ -612,7 +582,6 @@ func TestHTTPPollManager_ETag304CursorPersistenceAndSSRF(t *testing.T) {
 		t.Fatalf("unexpected saved cursor: %+v", cur)
 	}
 
-	// Poll 2: server returns 304 Not Modified -> 0 runs at $0.00.
 	clock = clock.Add(5 * time.Minute)
 	runs, err = mgr.PollOnce(ctx, "faber", "cve-watcher", "feed", spec)
 	if err != nil {
@@ -625,7 +594,6 @@ func TestHTTPPollManager_ETag304CursorPersistenceAndSSRF(t *testing.T) {
 		t.Fatalf("notModifiedCount = %d, want 1", notModifiedCount)
 	}
 
-	// Poll 3: new critical item prepended with new ETag -> only CVE-2026-0003 triggers.
 	mu.Lock()
 	etag = `"v2"`
 	feedJSON = `{"advisories":[{"id":"CVE-2026-0003","severity":"critical","pkg":"envoy"},{"id":"CVE-2026-0002","severity":"critical","pkg":"nginx"}]}`
@@ -653,31 +621,34 @@ func TestWebhookHandler_AppIncidentCloudEventPropagation(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
 
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "billing-healer", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Triggers: []faberv1alpha1.TriggerSpec{{
-				Name: "app-incidents",
-				Webhook: &faberv1alpha1.WebhookTrigger{
-					Path:          "/app-incidents",
-					CloudEvent:    true,
-					AuthSecretRef: &faberv1alpha1.SecretKeyRef{Name: "app-hmac", Key: "secret"},
-					Match:         `event.type == "dev.faberops.app.incident" && event.severity == "critical"`,
-				},
-			}},
-		},
-	}
 	sec := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "app-hmac", Namespace: "faber"},
 		Data:       map[string][]byte{"secret": []byte("shared-hmac-key")},
 	}
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pol, sec).Build()
+	conn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-hmac-conn", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:      faberv1beta1.ConnectorTypeWebhook,
+			URL:       "https://webhook.local/app-incidents",
+			SecretRef: &faberv1beta1.SecretKeyRef{Name: "app-hmac", Key: "secret"},
+		},
+	}
+	pb, auto := makeAutoAndPlaybook("faber", "billing-healer", []faberv1beta1.PlaybookTrigger{{
+		Name: "app-incidents",
+		Webhook: &faberv1beta1.WebhookTrigger{
+			Path:         "/app-incidents",
+			CloudEvent:   true,
+			ConnectorRef: &faberv1beta1.LocalObjectRef{Name: "app-hmac-conn"},
+			Match:        `event.type == "dev.faberops.app.incident" && event.severity == "critical"`,
+		},
+	}}, nil)
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pb, auto, sec, conn).Build()
 
 	handler, err := NewWebhookHandler(WebhookHandlerConfig{K8sClient: k8sClient})
 	if err != nil {
 		t.Fatalf("NewWebhookHandler: %v", err)
 	}
-	handler.SyncPolicy(pol)
+	handler.SyncAutomation(ctx, auto, pb)
 
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
@@ -712,16 +683,16 @@ func TestWebhookHandler_AppIncidentCloudEventPropagation(t *testing.T) {
 		t.Fatalf("Emit DedupeKey = %q, want billing-api/pgxpool-exhausted", emitRes.DedupeKey)
 	}
 
-	var runs faberv1alpha1.RemediationRunList
+	var runs faberv1beta1.AutomationRunList
 	if err := k8sClient.List(ctx, &runs, client.InNamespace("faber")); err != nil {
 		t.Fatalf("list runs: %v", err)
 	}
 	if len(runs.Items) != 1 {
-		t.Fatalf("expected 1 RemediationRun, got %d", len(runs.Items))
+		t.Fatalf("expected 1 AutomationRun, got %d", len(runs.Items))
 	}
 	run := runs.Items[0]
-	if run.Spec.TriggerOrigin != faberv1alpha1.TriggerOriginTrigger {
-		t.Fatalf("TriggerOrigin = %q, want %q", run.Spec.TriggerOrigin, faberv1alpha1.TriggerOriginTrigger)
+	if run.Spec.TriggerOrigin != faberv1beta1.TriggerOriginTrigger {
+		t.Fatalf("TriggerOrigin = %q, want %q", run.Spec.TriggerOrigin, faberv1beta1.TriggerOriginTrigger)
 	}
 	if run.Spec.DedupeKey != "billing-api/pgxpool-exhausted" {
 		t.Fatalf("run DedupeKey = %q, want billing-api/pgxpool-exhausted", run.Spec.DedupeKey)
@@ -749,7 +720,6 @@ func TestWebhookHandler_AppIncidentCloudEventPropagation(t *testing.T) {
 		t.Fatalf("expected propagated metadata in input, got %+v", input["metadata"])
 	}
 
-	// Binary CloudEvent mode for dev.faberops.app.incident also propagates fields cleanly.
 	binBody := `{"severity":"critical","summary":"Binary incident","component":"worker","error":"timeout","metadata":{"attempt":3}}`
 	binReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/webhooks/app-incidents", strings.NewReader(binBody))
 	if err != nil {
@@ -781,18 +751,18 @@ func TestWebhookHandler_AppIncidentCloudEventPropagation(t *testing.T) {
 		t.Fatalf("binary CloudEvent status = %d, want 201: %s", binResp.StatusCode, string(bodyBytes))
 	}
 
-	var allRuns faberv1alpha1.RemediationRunList
+	var allRuns faberv1beta1.AutomationRunList
 	if err := k8sClient.List(ctx, &allRuns, client.InNamespace("faber")); err != nil {
 		t.Fatalf("list runs after binary event: %v", err)
 	}
 	if len(allRuns.Items) != 2 {
-		t.Fatalf("expected 2 RemediationRuns, got %d", len(allRuns.Items))
+		t.Fatalf("expected 2 AutomationRuns, got %d", len(allRuns.Items))
 	}
 	foundBinary := false
 	for _, r := range allRuns.Items {
 		if r.Spec.DedupeKey == "worker/timeout" {
 			foundBinary = true
-			if r.Spec.TriggerOrigin != faberv1alpha1.TriggerOriginTrigger {
+			if r.Spec.TriggerOrigin != faberv1beta1.TriggerOriginTrigger {
 				t.Errorf("binary run TriggerOrigin = %q, want trigger", r.Spec.TriggerOrigin)
 			}
 			var binInput map[string]any
@@ -805,7 +775,7 @@ func TestWebhookHandler_AppIncidentCloudEventPropagation(t *testing.T) {
 		}
 	}
 	if !foundBinary {
-		t.Fatal("did not find binary CloudEvent RemediationRun with dedupeKey worker/timeout")
+		t.Fatal("did not find binary CloudEvent AutomationRun with dedupeKey worker/timeout")
 	}
 }
 
@@ -813,14 +783,12 @@ func TestHTTPPollManager_RedirectStripsAuthHeader(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
 
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "redirect-pol", Namespace: "faber"},
-	}
+	pb, auto := makeAutoAndPlaybook("faber", "redirect-auto", nil, nil)
 	sec := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "feed-token", Namespace: "faber"},
 		Data:       map[string][]byte{"token": []byte("top-secret-token")},
 	}
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pol, sec).Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pb, auto, sec).Build()
 
 	var targetAuth string
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -845,9 +813,9 @@ func TestHTTPPollManager_RedirectStripsAuthHeader(t *testing.T) {
 		t.Fatalf("NewHTTPPollManager: %v", err)
 	}
 
-	runs, err := mgr.PollOnce(ctx, "faber", "redirect-pol", "feed", faberv1alpha1.HTTPPollTrigger{
+	runs, err := mgr.PollOnce(ctx, "faber", "redirect-auto", "feed", HTTPPollSpec{
 		URL:           originSrv.URL,
-		AuthSecretRef: &faberv1alpha1.SecretKeyRef{Name: "feed-token", Key: "token"},
+		AuthSecretRef: &faberv1beta1.SecretKeyRef{Name: "feed-token", Key: "token"},
 		CursorKey:     "id",
 	})
 	if err != nil {

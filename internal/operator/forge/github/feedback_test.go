@@ -19,7 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
 	"github.com/faberops/faber/internal/operator/forge/github"
@@ -87,57 +87,60 @@ func TestPRFeedbackSyncerUpdatesStoreCRSSEAndLayer3Context(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add faber v1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add faber v1beta1: %v", err)
 	}
 
 	ghSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "faber-gh-app", Namespace: "faber"},
 		Data:       map[string][]byte{"privateKey": pemBytes},
 	}
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "janpuc",
-				Repo:                "home-ops",
-				DefaultBranch:       "main",
-				AppID:               12345,
-				InstallationID:      999,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-gh-app", Key: "privateKey"},
-				APIBaseURL:          srv.URL,
+		Spec: faberv1beta1.RepositorySpec{
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "janpuc",
+				Repo:          "home-ops",
+				DefaultBranch: "main",
+				BaseURL:       srv.URL,
+				GitHubApp: &faberv1beta1.GitHubAppAuth{
+					AppID:          12345,
+					InstallationID: 999,
+					SecretRef:      faberv1beta1.SecretKeyRef{Name: "faber-gh-app", Key: "privateKey"},
+				},
 			},
 		},
 	}
-	pol := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-			SystemPrompt:  "Keep manifests clean.",
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
 		},
 	}
-	runCRMerged := &faberv1alpha1.RemediationRun{
+	runCRMerged := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-merged", Namespace: "faber"},
-		Spec:       faberv1alpha1.RemediationRunSpec{PolicyRef: faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"}, TriggerSource: "cron"},
-		Status: faberv1alpha1.RemediationRunStatus{
-			Phase: faberv1alpha1.RunPhaseSucceeded,
-			PR:    &faberv1alpha1.PullRequestStatus{Number: 10, State: faberv1alpha1.PullRequestStateOpen},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"}, TriggerSource: "cron"},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseSucceeded,
+			PR:    &faberv1beta1.PullRequestStatus{Number: 10, State: faberv1beta1.PullRequestStateOpen},
 		},
 	}
 	// Note: run-closed intentionally has no CR in k8s to verify best-effort CR patching when a CR was garbage-collected.
-	runCROpen := &faberv1alpha1.RemediationRun{
+	runCROpen := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-open", Namespace: "faber"},
-		Spec:       faberv1alpha1.RemediationRunSpec{PolicyRef: faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"}, TriggerSource: "cron"},
-		Status: faberv1alpha1.RemediationRunStatus{
-			Phase: faberv1alpha1.RunPhaseSucceeded,
-			PR:    &faberv1alpha1.PullRequestStatus{Number: 12, State: faberv1alpha1.PullRequestStateOpen},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"}, TriggerSource: "cron"},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseSucceeded,
+			PR:    &faberv1beta1.PullRequestStatus{Number: 12, State: faberv1beta1.PullRequestStateOpen},
 		},
 	}
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(ghSecret, repo, pol, runCRMerged, runCROpen).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(ghSecret, repo, auto, runCRMerged, runCROpen).
 		Build()
 
 	finishedAt := time.Date(2026, 11, 28, 18, 0, 0, 0, time.UTC)
@@ -186,24 +189,24 @@ func TestPRFeedbackSyncerUpdatesStoreCRSSEAndLayer3Context(t *testing.T) {
 
 	// Verify SQLite updates.
 	gotMerged, err := st.GetRun(ctx, "id-merged")
-	if err != nil || gotMerged.PRState != string(faberv1alpha1.PullRequestStateMerged) {
+	if err != nil || gotMerged.PRState != string(faberv1beta1.PullRequestStateMerged) {
 		t.Fatalf("id-merged pr_state = %q (err=%v), want merged", gotMerged.PRState, err)
 	}
 	gotClosed, err := st.GetRun(ctx, "id-closed")
-	if err != nil || gotClosed.PRState != string(faberv1alpha1.PullRequestStateClosed) {
+	if err != nil || gotClosed.PRState != string(faberv1beta1.PullRequestStateClosed) {
 		t.Fatalf("id-closed pr_state = %q (err=%v), want closed", gotClosed.PRState, err)
 	}
 	gotOpen, err := st.GetRun(ctx, "id-open")
-	if err != nil || gotOpen.PRState != string(faberv1alpha1.PullRequestStateOpen) {
+	if err != nil || gotOpen.PRState != string(faberv1beta1.PullRequestStateOpen) {
 		t.Fatalf("id-open pr_state = %q (err=%v), want open", gotOpen.PRState, err)
 	}
 
 	// Verify CR status patched best-effort for existing CR.
-	var patchedCR faberv1alpha1.RemediationRun
+	var patchedCR faberv1beta1.AutomationRun
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "faber", Name: "run-merged"}, &patchedCR); err != nil {
 		t.Fatalf("get patched run CR: %v", err)
 	}
-	if patchedCR.Status.PR == nil || patchedCR.Status.PR.State != faberv1alpha1.PullRequestStateMerged {
+	if patchedCR.Status.PR == nil || patchedCR.Status.PR.State != faberv1beta1.PullRequestStateMerged {
 		t.Fatalf("expected CR status.pr.state=merged, got %+v", patchedCR.Status.PR)
 	}
 
@@ -241,17 +244,17 @@ func TestPRFeedbackSyncerUpdatesStoreCRSSEAndLayer3Context(t *testing.T) {
 	}
 
 	asm := &gitopscontext.Assembler{K8sReader: k8sClient, Store: st}
-	nextRun := &faberv1alpha1.RemediationRun{
+	nextRun := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-next", Namespace: "faber"},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: "ops-hygiene"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
 			TriggerSource: "cron",
 			DedupeKey:     "media/plex-limits",
 		},
 	}
 	assembled, err := asm.Assemble(ctx, gitopscontext.AssembleRequest{
 		Repository: repo,
-		Policy:     pol,
+		Automation: auto,
 		Run:        nextRun,
 	})
 	if err != nil {
@@ -342,8 +345,8 @@ func TestPRFeedbackSyncerTriggersFollowUpDeduplicatesAndRespectsBudget(t *testin
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add faber v1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add faber v1beta1: %v", err)
 	}
 
 	now := time.Date(2026, 11, 28, 18, 15, 0, 0, time.UTC)
@@ -363,36 +366,40 @@ func TestPRFeedbackSyncerTriggersFollowUpDeduplicatesAndRespectsBudget(t *testin
 		ObjectMeta: metav1.ObjectMeta{Name: "faber-gh-app", Namespace: "faber"},
 		Data:       map[string][]byte{"privateKey": pemBytes},
 	}
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "janpuc",
-				Repo:                "home-ops",
-				DefaultBranch:       "main",
-				BranchPrefix:        "agent/",
-				AppID:               12345,
-				InstallationID:      999,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-gh-app", Key: "privateKey"},
-				APIBaseURL:          srv.URL,
+		Spec: faberv1beta1.RepositorySpec{
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "janpuc",
+				Repo:          "home-ops",
+				DefaultBranch: "main",
+				BranchPrefix:  "agent/",
+				BaseURL:       srv.URL,
+				GitHubApp: &faberv1beta1.GitHubAppAuth{
+					AppID:          12345,
+					InstallationID: 999,
+					SecretRef:      faberv1beta1.SecretKeyRef{Name: "faber-gh-app", Key: "privateKey"},
+				},
 			},
 		},
 	}
-	pol := &faberv1alpha1.MaintenancePolicy{
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-			SystemPrompt:  "Keep manifests clean.",
-			Policy: faberv1alpha1.ExecutionPolicy{
-				RespondToPRFeedback: true,
-				MaxConcurrent:       1,
-				MaxRunsPerKey:       2,
-				Cooldown:            &metav1.Duration{Duration: time.Hour},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "ops-hygiene"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+			Parameters:     map[string]string{"respondToPRFeedback": "true"},
+			Overrides: &faberv1beta1.AutomationOverrides{
+				Limits: &faberv1beta1.RunLimits{
+					MaxConcurrent: 1,
+					Cooldown:      &metav1.Duration{Duration: time.Hour},
+				},
 			},
 		},
 	}
 
-	initialFinished := time.Date(2026, 11, 28, 18, 0, 0, 0, time.UTC)
+	initialFinished := time.Date(2026, 11, 28, 16, 0, 0, 0, time.UTC)
 	if err := st.CreateRun(ctx, &store.Run{
 		ID:          "run-open-42",
 		Namespace:   "faber",
@@ -400,11 +407,11 @@ func TestPRFeedbackSyncerTriggersFollowUpDeduplicatesAndRespectsBudget(t *testin
 		PolicyName:  "ops-hygiene",
 		RepoName:    "home-ops",
 		DedupeKey:   "observability/silences",
-		Phase:       string(faberv1alpha1.RunPhaseSucceeded),
+		Phase:       string(faberv1beta1.RunPhaseSucceeded),
 		PRNumber:    42,
 		PRBranch:    "agent/ops-hygiene/observability-silences",
 		PRCommitSHA: "headsha111",
-		PRState:     string(faberv1alpha1.PullRequestStateOpen),
+		PRState:     string(faberv1beta1.PullRequestStateOpen),
 		PRURL:       "https://github.com/janpuc/home-ops/pull/42",
 		StartedAt:   initialFinished.Add(-time.Minute),
 		FinishedAt:  &initialFinished,
@@ -414,8 +421,8 @@ func TestPRFeedbackSyncerTriggersFollowUpDeduplicatesAndRespectsBudget(t *testin
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(ghSecret, repo, pol).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(ghSecret, repo, auto).
 		Build()
 
 	metrics := observability.NewMetrics()
@@ -430,26 +437,26 @@ func TestPRFeedbackSyncerTriggersFollowUpDeduplicatesAndRespectsBudget(t *testin
 		t.Fatalf("NewPRFeedbackSyncer: %v", err)
 	}
 
-	// Poll 1: triggers bounded follow-up RemediationRun and stores feedback step.
+	// Poll 1: triggers bounded follow-up AutomationRun and stores feedback step.
 	if err := syncer.SyncOnce(ctx); err != nil {
 		t.Fatalf("SyncOnce poll 1: %v", err)
 	}
 
-	var runList faberv1alpha1.RemediationRunList
+	var runList faberv1beta1.AutomationRunList
 	if err := k8sClient.List(ctx, &runList, client.InNamespace("faber")); err != nil {
 		t.Fatalf("list runs after poll 1: %v", err)
 	}
 	if len(runList.Items) != 1 {
-		t.Fatalf("expected 1 follow-up RemediationRun after poll 1, got %d", len(runList.Items))
+		t.Fatalf("expected 1 follow-up AutomationRun after poll 1, got %d", len(runList.Items))
 	}
 	followUp := runList.Items[0]
-	if followUp.Spec.TriggerSource != faberv1alpha1.TriggerSourcePRFeedback {
-		t.Fatalf("TriggerSource = %q, want %q", followUp.Spec.TriggerSource, faberv1alpha1.TriggerSourcePRFeedback)
+	if followUp.Spec.TriggerSource != faberv1beta1.TriggerSourcePRFeedback {
+		t.Fatalf("TriggerSource = %q, want %q", followUp.Spec.TriggerSource, faberv1beta1.TriggerSourcePRFeedback)
 	}
 	if followUp.Spec.DedupeKey != "observability/silences" {
 		t.Fatalf("DedupeKey = %q, want observability/silences", followUp.Spec.DedupeKey)
 	}
-	if followUp.Annotations[faberv1alpha1.AnnotationPRNumber] != "42" || followUp.Annotations[faberv1alpha1.AnnotationPRFeedbackWatermark] == "" {
+	if followUp.Annotations[faberv1beta1.AnnotationPRNumber] != "42" || followUp.Annotations[faberv1beta1.AnnotationPRFeedbackWatermark] == "" {
 		t.Fatalf("missing PR feedback annotations: %+v", followUp.Annotations)
 	}
 
@@ -504,10 +511,10 @@ func TestPRFeedbackSyncerTriggersFollowUpDeduplicatesAndRespectsBudget(t *testin
 		t.Fatalf("poll 3 must respect active run concurrency, got %d runs", len(runList.Items))
 	}
 
-	// Poll 4: complete followUp CR so 2 runs have executed inside the 1h cooldown (MaxRunsPerKey=2).
+	// Poll 4: complete followUp CR inside the 1h cooldown.
 	finished2 := time.Date(2026, 11, 28, 18, 17, 0, 0, time.UTC)
 	finishedMeta := metav1.NewTime(finished2)
-	followUp.Status.Phase = faberv1alpha1.RunPhaseSucceeded
+	followUp.Status.Phase = faberv1beta1.RunPhaseSucceeded
 	followUp.Status.FinishedAt = &finishedMeta
 	if err := k8sClient.Status().Update(ctx, &followUp); err != nil {
 		t.Fatalf("complete followUp CR: %v", err)
@@ -519,8 +526,8 @@ func TestPRFeedbackSyncerTriggersFollowUpDeduplicatesAndRespectsBudget(t *testin
 		PolicyName:    "ops-hygiene",
 		RepoName:      "home-ops",
 		DedupeKey:     "observability/silences",
-		TriggerSource: faberv1alpha1.TriggerSourcePRFeedback,
-		Phase:         string(faberv1alpha1.RunPhaseSucceeded),
+		TriggerSource: faberv1beta1.TriggerSourcePRFeedback,
+		Phase:         string(faberv1beta1.RunPhaseSucceeded),
 		StartedAt:     finished2.Add(-time.Minute),
 		FinishedAt:    &finished2,
 	}); err != nil {
@@ -616,43 +623,45 @@ func TestPRFeedbackSyncerSkipsDisabledPolicyAndNonAgentBranch(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add faber v1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add faber v1beta1: %v", err)
 	}
 
 	ghSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "faber-gh-app", Namespace: "faber"},
 		Data:       map[string][]byte{"privateKey": pemBytes},
 	}
-	repo := &faberv1alpha1.GitOpsRepository{
+	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-		Spec: faberv1alpha1.GitOpsRepositorySpec{
-			GitHub: &faberv1alpha1.GitHubConfig{
-				Owner:               "janpuc",
-				Repo:                "home-ops",
-				DefaultBranch:       "main",
-				BranchPrefix:        "agent/",
-				AppID:               12345,
-				InstallationID:      999,
-				PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "faber-gh-app", Key: "privateKey"},
-				APIBaseURL:          srv.URL,
+		Spec: faberv1beta1.RepositorySpec{
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "janpuc",
+				Repo:          "home-ops",
+				DefaultBranch: "main",
+				BranchPrefix:  "agent/",
+				BaseURL:       srv.URL,
+				GitHubApp: &faberv1beta1.GitHubAppAuth{
+					AppID:          12345,
+					InstallationID: 999,
+					SecretRef:      faberv1beta1.SecretKeyRef{Name: "faber-gh-app", Key: "privateKey"},
+				},
 			},
 		},
 	}
-	disabledPol := &faberv1alpha1.MaintenancePolicy{
+	disabledAuto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "disabled-pol", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-			SystemPrompt:  "Keep manifests clean.",
-			Policy:        faberv1alpha1.ExecutionPolicy{RespondToPRFeedback: false},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "disabled-pol"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
 		},
 	}
-	enabledPol := &faberv1alpha1.MaintenancePolicy{
+	enabledAuto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "enabled-pol", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "home-ops"},
-			SystemPrompt:  "Keep manifests clean.",
-			Policy:        faberv1alpha1.ExecutionPolicy{RespondToPRFeedback: true},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "enabled-pol"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+			Parameters:     map[string]string{"respondToPRFeedback": "true"},
 		},
 	}
 
@@ -668,8 +677,8 @@ func TestPRFeedbackSyncerSkipsDisabledPolicyAndNonAgentBranch(t *testing.T) {
 
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
-		WithObjects(ghSecret, repo, disabledPol, enabledPol).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(ghSecret, repo, disabledAuto, enabledAuto).
 		Build()
 
 	syncer, err := github.NewPRFeedbackSyncer(github.PRFeedbackSyncerConfig{

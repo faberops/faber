@@ -19,7 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 )
 
@@ -29,8 +29,8 @@ func newNotifyTestScheme(t *testing.T) *runtime.Scheme {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1 scheme: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add faberv1alpha1 scheme: %v", err)
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add faberv1beta1 scheme: %v", err)
 	}
 	return scheme
 }
@@ -289,12 +289,12 @@ func TestChatSinksSlackDiscordApprise(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		typ  faberv1alpha1.NotificationTargetType
+		typ  SinkType
 		path string
 	}{
-		{faberv1alpha1.NotificationTargetSlack, "/slack"},
-		{faberv1alpha1.NotificationTargetDiscord, "/discord"},
-		{faberv1alpha1.NotificationTargetApprise, "/apprise"},
+		{SinkTypeSlack, "/slack"},
+		{SinkTypeDiscord, "/discord"},
+		{SinkTypeApprise, "/apprise"},
 	} {
 		sink, err := NewChatSink(ChatConfig{
 			Name:       string(tc.typ) + "-sink",
@@ -411,36 +411,57 @@ func TestRouterSecretResolutionZeroLeakageAndMetrics(t *testing.T) {
 		t.Fatalf("NewRouter: %v", err)
 	}
 
-	policy := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Notifications: []faberv1alpha1.NotificationTarget{
-				{
-					Name:      "ops-matrix",
-					Type:      faberv1alpha1.NotificationTargetMatrix,
-					URL:       srv.URL,
-					RoomID:    "!ops:janpuc.com",
-					SecretRef: &faberv1alpha1.SecretKeyRef{Name: "notify-secrets", Key: "matrix-token"},
-					Events:    []faberv1alpha1.NotificationEvent{faberv1alpha1.NotificationEventWaitingApproval},
+	connectors := []faberv1beta1.Connector{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "ops-matrix", Namespace: "faber"},
+			Spec: faberv1beta1.ConnectorSpec{
+				Type:         faberv1beta1.ConnectorTypeMatrix,
+				URL:          srv.URL,
+				SecretRef:    &faberv1beta1.SecretKeyRef{Name: "notify-secrets", Key: "matrix-token"},
+				Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityNotify},
+				Config: map[string]string{
+					"roomId": "!ops:janpuc.com",
+					"events": EventWaitingApproval,
 				},
-				{
-					Name:      "ops-webhook",
-					Type:      faberv1alpha1.NotificationTargetWebhook,
-					URL:       srv.URL + "/webhook",
-					SecretRef: &faberv1alpha1.SecretKeyRef{Name: "notify-secrets", Key: "hmac-key"},
-					Events:    []faberv1alpha1.NotificationEvent{faberv1alpha1.NotificationEventWaitingApproval},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "ops-webhook", Namespace: "faber"},
+			Spec: faberv1beta1.ConnectorSpec{
+				Type:         faberv1beta1.ConnectorTypeWebhook,
+				URL:          srv.URL + "/webhook",
+				SecretRef:    &faberv1beta1.SecretKeyRef{Name: "notify-secrets", Key: "hmac-key"},
+				Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityNotify},
+				Config: map[string]string{
+					"events": EventWaitingApproval,
 				},
-				{
-					Name:      "ops-slack-down",
-					Type:      faberv1alpha1.NotificationTargetSlack,
-					SecretRef: &faberv1alpha1.SecretKeyRef{Name: "notify-secrets", Key: "slack-url"},
-					Events:    []faberv1alpha1.NotificationEvent{faberv1alpha1.NotificationEventWaitingApproval},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "ops-slack-down", Namespace: "faber"},
+			Spec: faberv1beta1.ConnectorSpec{
+				Type:         faberv1beta1.ConnectorTypeSlack,
+				URL:          closedURL,
+				Capabilities: []faberv1beta1.ConnectorCapability{faberv1beta1.ConnectorCapabilityNotify},
+				Config: map[string]string{
+					"events": EventWaitingApproval,
 				},
 			},
 		},
 	}
 
-	sendErr := router.NotifyEvent(context.Background(), policy, Notification{
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "ops-hygiene", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			Notify: []faberv1beta1.LocalObjectRef{
+				{Name: "ops-matrix"},
+				{Name: "ops-webhook"},
+				{Name: "ops-slack-down"},
+			},
+		},
+	}
+
+	sendErr := router.NotifyEvent(context.Background(), auto, connectors, Notification{
 		Event:   EventWaitingApproval,
 		RunName: "ops-hygiene-run-1",
 		RunID:   "run-101",
@@ -482,7 +503,7 @@ func TestRouterSecretResolutionZeroLeakageAndMetrics(t *testing.T) {
 	mu.Lock()
 	failNext = true
 	mu.Unlock()
-	err500 := router.NotifyRoute(context.Background(), "faber", policy.Spec.Notifications, "ops-matrix", "notify-ops", Notification{
+	err500 := router.NotifyRoute(context.Background(), connectors, "ops-matrix", "notify-ops", Notification{
 		Policy:  "ops-hygiene",
 		RunName: "ops-hygiene-run-2",
 		RunID:   "run-102",
@@ -533,11 +554,11 @@ func TestRouterDefaultsAndRouteDispatch(t *testing.T) {
 		t.Fatalf("expected HasDefaultSinks() == true")
 	}
 
-	// Policy without spec.notifications still notifies defaults on waiting_approval.
-	policy := &faberv1alpha1.MaintenancePolicy{
+	// Automation without spec.notify still notifies defaults on waiting_approval.
+	auto := &faberv1beta1.Automation{
 		ObjectMeta: metav1.ObjectMeta{Name: "cert-watch", Namespace: "faber"},
 	}
-	if err := router.NotifyEvent(context.Background(), policy, Notification{
+	if err := router.NotifyEvent(context.Background(), auto, nil, Notification{
 		Event:   EventWaitingApproval,
 		RunID:   "run-200",
 		Summary: "Default alert test",
@@ -545,8 +566,8 @@ func TestRouterDefaultsAndRouteDispatch(t *testing.T) {
 		t.Fatalf("NotifyEvent with defaults: %v", err)
 	}
 
-	// Direct URL target on NotifyRoute works without policy.Spec.Notifications.
-	if err := router.NotifyRoute(context.Background(), "faber", nil, srv.URL+"/direct", "rule-1", Notification{
+	// Direct URL target on NotifyRoute works without connectors.
+	if err := router.NotifyRoute(context.Background(), nil, srv.URL+"/direct", "rule-1", Notification{
 		Policy:  "cert-watch",
 		RunID:   "run-200",
 		Summary: "Direct URL route",
@@ -555,7 +576,7 @@ func TestRouterDefaultsAndRouteDispatch(t *testing.T) {
 	}
 
 	// Unknown named target returns clear error and increments failed metric.
-	if err := router.NotifyRoute(context.Background(), "faber", nil, "nonexistent", "rule-2", Notification{
+	if err := router.NotifyRoute(context.Background(), nil, "nonexistent", "rule-2", Notification{
 		Policy:  "cert-watch",
 		RunID:   "run-200",
 		Summary: "Missing target",

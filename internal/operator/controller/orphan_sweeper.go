@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,78 +14,65 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/store"
 )
 
 const (
-	// DefaultOrphanSweepInterval is how often OrphanRunSweeper checks for
-	// non-terminal store rows whose RemediationRun CR was deleted or abandoned.
+	// DefaultOrphanSweepInterval is the default period between orphan sweeps.
 	DefaultOrphanSweepInterval = 5 * time.Minute
-
-	// DefaultOrphanGraceWindow prevents periodic sweeps from racing newly
-	// created runs that have not yet claimed active execution.
-	DefaultOrphanGraceWindow = 2 * time.Minute
-
-	orphanSweepPageLimit = 500
+	// DefaultOrphanRunAge is the default minimum age before an inactive non-terminal
+	// store run without a live controller execution is marked Failed.
+	DefaultOrphanRunAge = 10 * time.Minute
+	orphanSweepPageSize = 200
 )
-
-var nonTerminalSweepPhases = []faberv1alpha1.RunPhase{
-	faberv1alpha1.RunPhasePending,
-	faberv1alpha1.RunPhaseSettling,
-	faberv1alpha1.RunPhaseRunning,
-	faberv1alpha1.RunPhaseVerifying,
-}
 
 // OrphanRunSweeperConfig configures OrphanRunSweeper.
 type OrphanRunSweeperConfig struct {
 	Store            store.Store
 	K8sClient        client.Client
-	Reconciler       *RemediationRunReconciler
-	WaitForCacheSync func(context.Context) bool
+	Reconciler       *AutomationRunReconciler
+	WaitForCacheSync func(ctx context.Context) bool
 	Interval         time.Duration
-	GraceWindow      time.Duration
-	Logger           *slog.Logger
+	OrphanAge        time.Duration
 	Now              func() time.Time
+	Logger           *slog.Logger
 }
 
-// OrphanRunSweeper reconciles non-terminal store rows (Pending, Settling,
-// Running, Verifying) whose RemediationRun CR was deleted externally, already
-// reached a terminal phase, or was abandoned across a controller restart.
+// OrphanRunSweeper detects store runs left stranded in Running, Verifying,
+// Pending, or Settling after a controller crash or restart and reconciles them
+// to Failed on both store and AutomationRun CR status.
 type OrphanRunSweeper struct {
 	store            store.Store
 	k8sClient        client.Client
-	reconciler       *RemediationRunReconciler
-	waitForCacheSync func(context.Context) bool
+	reconciler       *AutomationRunReconciler
+	waitForCacheSync func(ctx context.Context) bool
 	interval         time.Duration
-	graceWindow      time.Duration
-	logger           *slog.Logger
+	orphanAge        time.Duration
 	now              func() time.Time
+	logger           *slog.Logger
 }
 
-// NewOrphanRunSweeper creates a leader-elected OrphanRunSweeper.
+// NewOrphanRunSweeper constructs a manager.Runnable orphan run sweeper.
 func NewOrphanRunSweeper(cfg OrphanRunSweeperConfig) (*OrphanRunSweeper, error) {
 	if cfg.Store == nil {
-		return nil, errors.New("controller: orphan run sweeper requires a store")
-	}
-	if cfg.K8sClient == nil {
-		return nil, errors.New("controller: orphan run sweeper requires a kubernetes client")
+		return nil, errors.New("controller: store is required for OrphanRunSweeper")
 	}
 	interval := cfg.Interval
 	if interval <= 0 {
 		interval = DefaultOrphanSweepInterval
 	}
-	grace := cfg.GraceWindow
-	if grace <= 0 {
-		grace = DefaultOrphanGraceWindow
-	}
-	logger := cfg.Logger
-	if logger == nil {
-		logger = slog.Default()
+	orphanAge := cfg.OrphanAge
+	if orphanAge <= 0 {
+		orphanAge = DefaultOrphanRunAge
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
 	}
 	return &OrphanRunSweeper{
 		store:            cfg.Store,
@@ -94,26 +80,27 @@ func NewOrphanRunSweeper(cfg OrphanRunSweeperConfig) (*OrphanRunSweeper, error) 
 		reconciler:       cfg.Reconciler,
 		waitForCacheSync: cfg.WaitForCacheSync,
 		interval:         interval,
-		graceWindow:      grace,
-		logger:           logger,
+		orphanAge:        orphanAge,
 		now:              nowFn,
+		logger:           logger,
 	}, nil
 }
 
-// NeedLeaderElection ensures only the active leader reconciles orphaned runs.
+// NeedLeaderElection restricts orphan sweeping to the active leader replica.
 func (s *OrphanRunSweeper) NeedLeaderElection() bool {
 	return true
 }
 
-// Start runs one startup orphan sweep after informer caches sync, then sweeps
-// periodically until ctx is cancelled.
+// Start waits for cache sync, runs an initial startup pass, and repeats on
+// interval until ctx is cancelled.
 func (s *OrphanRunSweeper) Start(ctx context.Context) error {
-	if s.waitForCacheSync != nil && !s.waitForCacheSync(ctx) {
-		return nil
+	if s.waitForCacheSync != nil {
+		if !s.waitForCacheSync(ctx) {
+			return nil
+		}
 	}
-
 	if err := s.SweepOnce(ctx, true); err != nil && ctx.Err() == nil {
-		s.logger.Warn("startup orphan run sweep failed", slog.Any("error", err))
+		s.logger.Warn("initial orphan run sweep failed", slog.Any("error", err))
 	}
 
 	ticker := time.NewTicker(s.interval)
@@ -125,173 +112,136 @@ func (s *OrphanRunSweeper) Start(ctx context.Context) error {
 			return nil
 		case <-ticker.C:
 			if err := s.SweepOnce(ctx, false); err != nil && ctx.Err() == nil {
-				s.logger.Warn("periodic orphan run sweep failed", slog.Any("error", err))
+				s.logger.Warn("orphan run sweep failed", slog.Any("error", err))
 			}
 		}
 	}
 }
 
-// SweepOnce inspects non-terminal store rows and closes orphaned or stale runs.
-// When startupPass is true, live Running/Verifying CRs not executing in-process
-// are immediately marked Failed as interrupted by controller restart.
+// SweepOnce inspects non-terminal store runs and marks orphaned runs as Failed.
 func (s *OrphanRunSweeper) SweepOnce(ctx context.Context, startupPass bool) error {
 	now := s.now().UTC()
-	reconciled := 0
+	phases := []faberv1beta1.RunPhase{
+		faberv1beta1.RunPhaseRunning,
+		faberv1beta1.RunPhaseVerifying,
+		faberv1beta1.RunPhasePending,
+		faberv1beta1.RunPhaseSettling,
+	}
 
-	for _, phase := range nonTerminalSweepPhases {
+	var errs []error
+	for _, phase := range phases {
 		runs, err := s.store.ListRuns(ctx, store.RunFilter{
 			Phase: string(phase),
-			Limit: orphanSweepPageLimit,
+			Limit: orphanSweepPageSize,
 		})
 		if err != nil {
-			return fmt.Errorf("list %s runs: %w", phase, err)
+			errs = append(errs, fmt.Errorf("list %s runs: %w", phase, err))
+			continue
 		}
-		for idx := range runs {
-			run := runs[idx]
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			changed, err := s.reconcileStoreRun(ctx, &run, now, startupPass)
-			if err != nil {
-				s.logger.Warn("failed to reconcile orphaned run",
-					slog.String("run_id", run.ID),
-					slog.String("run", run.Name),
-					slog.String("namespace", run.Namespace),
-					slog.Any("error", err),
-				)
-				continue
-			}
-			if changed {
-				reconciled++
+		for i := range runs {
+			if _, recErr := s.reconcileStoreRun(ctx, &runs[i], now, startupPass); recErr != nil {
+				errs = append(errs, recErr)
 			}
 		}
 	}
-
-	if reconciled > 0 {
-		s.logger.Info("orphan run sweep reconciled stale runs",
-			slog.Int("count", reconciled),
-			slog.Bool("startup", startupPass),
-		)
-	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (s *OrphanRunSweeper) reconcileStoreRun(ctx context.Context, run *store.Run, now time.Time, startupPass bool) (bool, error) {
 	if run == nil {
 		return false, nil
 	}
-	if strings.TrimSpace(run.Namespace) == "" || strings.TrimSpace(run.Name) == "" {
+	phase := faberv1beta1.RunPhase(run.Phase)
+	if phase.IsTerminal() || phase == faberv1beta1.RunPhaseWaitingApproval {
 		return false, nil
 	}
 
-	var cr faberv1alpha1.RemediationRun
-	err := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &cr)
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			return false, fmt.Errorf("get RemediationRun %s/%s: %w", run.Namespace, run.Name, err)
+	var cr *faberv1beta1.AutomationRun
+	crMissing := false
+	if s.k8sClient != nil && run.Namespace != "" && run.Name != "" {
+		var fetched faberv1beta1.AutomationRun
+		err := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &fetched)
+		switch {
+		case err == nil:
+			cr = &fetched
+		case apierrors.IsNotFound(err):
+			crMissing = true
+		default:
+			return false, fmt.Errorf("fetch AutomationRun %s/%s: %w", run.Namespace, run.Name, err)
 		}
-		if s.reconciler != nil && s.reconciler.IsRunActive(nil, run.ID) {
-			return false, nil
-		}
-		prevPhase := run.Phase
-		if err := s.failOrphanStoreRun(ctx, run, now, "orphaned run: RemediationRun CR no longer exists"); err != nil {
-			return false, err
-		}
-		s.logger.Info("closed orphaned store run with missing CR",
-			slog.String("run_id", run.ID),
-			slog.String("policy", run.PolicyName),
-			slog.String("run", run.Name),
-			slog.String("previous_phase", prevPhase),
-		)
-		return true, nil
 	}
 
-	if s.reconciler != nil && s.reconciler.IsRunActive(&cr, run.ID) {
+	if s.reconciler != nil && s.reconciler.IsRunActive(cr, run.ID) {
 		return false, nil
 	}
 
-	if cr.Status.Phase.IsTerminal() {
-		fin := now
-		if cr.Status.FinishedAt != nil && !cr.Status.FinishedAt.IsZero() {
-			fin = cr.Status.FinishedAt.UTC()
-		}
+	if cr != nil && cr.Status.Phase.IsTerminal() {
 		run.Phase = string(cr.Status.Phase)
-		if strings.TrimSpace(cr.Status.Error) != "" && strings.TrimSpace(run.Error) == "" {
+		if cr.Status.Error != "" {
 			run.Error = cr.Status.Error
 		}
-		run.FinishedAt = &fin
-		run.UpdatedAt = now
+		if cr.Status.FinishedAt != nil {
+			t := cr.Status.FinishedAt.UTC()
+			run.FinishedAt = &t
+		} else {
+			run.FinishedAt = &now
+		}
 		if err := s.store.UpdateRun(ctx, run); err != nil {
-			return false, fmt.Errorf("sync terminal run %s: %w", run.ID, err)
+			return false, err
 		}
 		return true, nil
 	}
 
-	// Only Running/Verifying CRs can be abandoned mid-execution by a controller
-	// restart. Pending and Settling CRs that still exist will be reconciled normally.
-	if cr.Status.Phase != faberv1alpha1.RunPhaseRunning && cr.Status.Phase != faberv1alpha1.RunPhaseVerifying {
+	isOldEnough := !run.StartedAt.IsZero() && now.Sub(run.StartedAt) >= s.orphanAge
+	if !startupPass && !crMissing && !isOldEnough {
 		return false, nil
 	}
 
-	refTime := run.UpdatedAt
-	if refTime.IsZero() {
-		refTime = run.StartedAt
+	msg := "marked failed by orphan run sweeper: controller restarted or execution ceased before completion"
+	if crMissing {
+		msg = "marked failed by orphan run sweeper: AutomationRun CR no longer exists"
 	}
-	if !startupPass && !refTime.IsZero() && now.Sub(refTime) < s.graceWindow {
-		return false, nil
-	}
-
-	const orphanErr = "orphaned run: controller restarted while run was in progress"
-	finMeta := metav1.NewTime(now)
-	cr.Status.ObservedGeneration = cr.Generation
-	cr.Status.Phase = faberv1alpha1.RunPhaseFailed
-	cr.Status.FinishedAt = &finMeta
-	cr.Status.Error = orphanErr
-	meta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
-		Type:               conditionTypeReady,
-		Status:             metav1.ConditionFalse,
-		ObservedGeneration: cr.Generation,
-		Reason:             "OrphanedRun",
-		Message:            orphanErr,
-	})
-	if err := s.k8sClient.Status().Update(ctx, &cr); err != nil && !apierrors.IsNotFound(err) {
-		return false, fmt.Errorf("update orphaned RemediationRun status %s/%s: %w", cr.Namespace, cr.Name, err)
-	}
-	if err := s.failOrphanStoreRun(ctx, run, now, orphanErr); err != nil {
+	if err := s.failOrphanStoreRun(ctx, run, now, msg); err != nil {
 		return false, err
 	}
-	s.logger.Info("closed orphaned in-progress run after restart",
-		slog.String("run_id", run.ID),
-		slog.String("policy", run.PolicyName),
-		slog.String("run", run.Name),
-	)
+
+	if cr != nil && s.k8sClient != nil && !cr.Status.Phase.IsTerminal() {
+		finishedMeta := metav1.NewTime(now)
+		cr.Status.ObservedGeneration = cr.Generation
+		cr.Status.Phase = faberv1beta1.RunPhaseFailed
+		cr.Status.Error = truncateStatusText(msg)
+		cr.Status.FinishedAt = &finishedMeta
+		meta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: cr.Generation,
+			Reason:             "Orphaned",
+			Message:            cr.Status.Error,
+		})
+		if err := s.k8sClient.Status().Update(ctx, cr); err != nil && !apierrors.IsNotFound(err) {
+			s.logger.Warn("update orphaned AutomationRun CR status failed",
+				slog.String("run_id", run.ID),
+				slog.Any("error", err),
+			)
+		}
+	}
 	return true, nil
 }
 
 func (s *OrphanRunSweeper) failOrphanStoreRun(ctx context.Context, run *store.Run, now time.Time, msg string) error {
-	fin := now
-	run.Phase = string(faberv1alpha1.RunPhaseFailed)
-	run.Error = msg
-	run.FinishedAt = &fin
-	run.UpdatedAt = now
+	run.Phase = string(faberv1beta1.RunPhaseFailed)
+	if strings.TrimSpace(run.Error) == "" {
+		run.Error = msg
+	}
+	run.FinishedAt = &now
 	if err := s.store.UpdateRun(ctx, run); err != nil {
-		return fmt.Errorf("mark orphaned store run %s failed: %w", run.ID, err)
+		return err
 	}
-	payload, err := json.Marshal(map[string]any{
-		"phase": run.Phase,
-		"error": msg,
-	})
-	if err != nil {
-		return fmt.Errorf("marshal orphan run.failed payload: %w", err)
-	}
-	if _, err := s.store.Publish(ctx, store.RunEvent{
+	_, _ = s.store.Publish(ctx, store.RunEvent{
 		RunID:       run.ID,
 		PolicyName:  run.PolicyName,
 		Type:        "run.failed",
-		PayloadJSON: string(payload),
-		CreatedAt:   now,
-	}); err != nil {
-		s.logger.Warn("append orphan run.failed event failed", slog.String("run_id", run.ID), slog.Any("error", err))
-	}
+		PayloadJSON: marshalJSONOrEmpty(map[string]any{"phase": run.Phase, "error": run.Error}),
+	})
 	return nil
 }

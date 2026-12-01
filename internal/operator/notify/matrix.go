@@ -11,8 +11,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 // MatrixConfig configures the Matrix Client-Server API v3 notification sink.
@@ -49,7 +47,7 @@ func NewMatrixSink(cfg MatrixConfig) (*MatrixSink, error) {
 	}
 	name := strings.TrimSpace(cfg.Name)
 	if name == "" {
-		name = string(faberv1alpha1.NotificationTargetMatrix)
+		name = string(SinkTypeMatrix)
 	}
 	return &MatrixSink{
 		name:          name,
@@ -65,9 +63,9 @@ func (s *MatrixSink) Name() string {
 	return s.name
 }
 
-// Type returns NotificationTargetMatrix.
-func (s *MatrixSink) Type() faberv1alpha1.NotificationTargetType {
-	return faberv1alpha1.NotificationTargetMatrix
+// Type returns SinkTypeMatrix.
+func (s *MatrixSink) Type() SinkType {
+	return SinkTypeMatrix
 }
 
 // MatrixTxnID derives a deterministic Matrix transaction identifier for an event and run.

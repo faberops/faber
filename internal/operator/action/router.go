@@ -9,19 +9,20 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	"github.com/faberops/faber/internal/operator/effective"
 	"github.com/faberops/faber/internal/operator/forge"
 )
 
-// RouteActionNoop is the explicit no-op route action name.
-const RouteActionNoop faberv1alpha1.RouteActionType = "noop"
+// ActionKindNoop is the explicit no-op action kind name.
+const ActionKindNoop faberv1beta1.ActionKind = "noop"
 
-// NotifyActionRequest carries structured payload data for a Notify route action.
+// NotifyActionRequest carries structured payload data for a Notify action.
 type NotifyActionRequest struct {
-	RouteName string
-	Target    string
-	Summary   string
-	Details   map[string]any
+	ActionName string
+	Target     string
+	Summary    string
+	Details    map[string]any
 }
 
 // RevertPRFunc opens a revert PR or rolls back an auto-merged PR when postCheck fails.
@@ -39,9 +40,10 @@ type RouterConfig struct {
 	Now             func() time.Time
 }
 
-// Router dispatches MaintenancePolicy route actions through the
-// Progressive Autonomy Trust Gradient, Change Freezes, concrete action
-// executors and optional PostCheck verification with auto-rollback and demotion.
+// Router dispatches Playbook actions through the canonical trust formula,
+// mandatory Evidence Verdict Gate, server-side dryRun=All verification,
+// concrete action executors, and post-action verification with automatic
+// rollback and earned trust demotion.
 type Router struct {
 	forge     forge.Client
 	k8sExec   *K8sActionExecutor
@@ -71,35 +73,50 @@ func NewRouter(cfg RouterConfig) *Router {
 	}
 }
 
-// DispatchRequest bundles all inputs for routing a single post-run action.
+// DispatchRequest bundles all v1beta1 inputs for routing a single post-run action.
 type DispatchRequest struct {
-	RouteName       string
-	Action          faberv1alpha1.RouteActionType
-	Target          string
-	Summary         string
-	PolicyTrust     faberv1alpha1.TrustMode
-	RouteTrust      faberv1alpha1.TrustMode
-	Profile         *faberv1alpha1.ResolvedActionProfile
-	ShadowMode      bool
-	RequireApproval bool
-	ProfileDemoted  bool
+	ActionName string
+	Action     *faberv1beta1.PlaybookAction
+	ActionKind faberv1beta1.ActionKind
+	Target     string
+	Summary    string
+
+	// Trust formula inputs.
+	RequestedTrust    faberv1beta1.TrustLevel
+	PlaybookVerified  bool
+	TrustPolicy       *faberv1beta1.TrustPolicy
+	EarnedTrust       faberv1beta1.TrustLevel
+	GlobalKillSwitch  bool
+	ActionsInLastHour int32
+	ActionsInLastDay  int32
+	CostUSDLastDay    float64
+	DryRun            bool
+	Workload          string
+	WorkloadNamespace string
 
 	// Human approval state when resuming a WaitingApproval run.
 	HumanApproved bool
 	HumanRejected bool
 
-	// Independent verifier and blast-radius inputs.
+	// Independent verifier and deterministic blast-radius gate inputs.
 	VerifierRan       bool
 	VerifierApproved  bool
 	VerifierReason    string
 	BlastRadiusPassed *bool
 	BlastRadiusReason string
 
-	// Trust streak inputs.
-	CurrentTrustStreak     int32
-	GraduationStreakTarget int32
+	// Hard pre-mutation Evidence Verdict Gate inputs.
+	// Callers pass Evidence (sealed AutomationRun.status.evidence) and optionally
+	// EvidenceInput so k8s_action server-side dryRun=All updates the digest before execution.
+	Evidence      *faberv1beta1.EvidenceStatus
+	EvidenceInput *effective.EvidenceInput
 
-	// Action-specific payloads (populate the struct matching Action).
+	// Optional action driver configs derived from PlaybookAction and Connectors.
+	K8sPolicy     *K8sActionPolicy
+	WebhookConfig *WebhookActionConfig
+	PostCheck     *PostCheckConfig
+
+	// Action-specific payloads (populate the struct matching ActionKind).
 	Notify      *NotifyActionRequest
 	OpenPR      *forge.SyncPRRequest
 	AutoMerge   *forge.AutoMergeRequest
@@ -115,12 +132,14 @@ type DispatchRequest struct {
 }
 
 // DispatchResult captures the complete outcome of routing one action, including
-// trust verdict, shadow plan, action status, concrete outputs and post-check result.
+// trust decision, sealed evidence status, action result, concrete outputs, and
+// post-action verification result.
 type DispatchResult struct {
-	Status          faberv1alpha1.ActionResultStatus
+	Status          faberv1beta1.ActionResultStatus
 	TrustDecision   TrustDecision
 	NeedsApproval   bool
-	ShadowPlan      *faberv1alpha1.ShadowPlanStatus
+	ObservePlan     *ObservePlan
+	Evidence        *faberv1beta1.EvidenceStatus
 	PRResult        *forge.SyncPRResult
 	AutoMergeResult *forge.AutoMergeResult
 	IssueResult     *forge.IssueResult
@@ -129,26 +148,35 @@ type DispatchResult struct {
 	WebhookResult   *WebhookActionResult
 	K8sResult       *K8sActionResult
 	PostCheck       *PostCheckOutcome
-	PostCheckStatus *faberv1alpha1.PostCheckResultStatus
+	Verification    *faberv1beta1.VerificationStatus
 }
 
-// Dispatch normalizes req.Action, enforces Trust Gradient and Change Freeze
-// rules, executes the action when authorized and runs optional post-action
-// verification with automatic rollback and demotion.
+// Dispatch enforces the canonical trust formula, runs server-side dryRun=All
+// for k8s_action, enforces the hard pre-mutation Evidence Verdict Gate before
+// ANY write, executes authorized actions, and runs post-action verification
+// with automatic rollback and earned trust demotion on failure.
 func (r *Router) Dispatch(ctx context.Context, req DispatchRequest) (*DispatchResult, error) {
 	now := r.now().UTC()
-	actionType := normalizeRouteAction(req.Action)
-	routeName := strings.TrimSpace(req.RouteName)
-	if routeName == "" {
-		routeName = string(actionType)
+	actionKind := req.ActionKind
+	if actionKind == "" && req.Action != nil {
+		actionKind = req.Action.Kind
+	}
+	actionKind = normalizeActionKind(actionKind)
+
+	actionName := strings.TrimSpace(req.ActionName)
+	if actionName == "" && req.Action != nil {
+		actionName = strings.TrimSpace(req.Action.Name)
+	}
+	if actionName == "" {
+		actionName = string(actionKind)
 	}
 
-	if actionType == RouteActionNoop {
+	if actionKind == ActionKindNoop {
 		ts := metav1.NewTime(now)
 		return &DispatchResult{
-			Status: faberv1alpha1.ActionResultStatus{
-				RouteName:  routeName,
-				Action:     actionType,
+			Status: faberv1beta1.ActionResultStatus{
+				ActionName: actionName,
+				Kind:       faberv1beta1.ActionKindNotify,
 				Status:     "skipped",
 				Message:    "noop route executed with zero side effects",
 				ExecutedAt: &ts,
@@ -156,62 +184,89 @@ func (r *Router) Dispatch(ctx context.Context, req DispatchRequest) (*DispatchRe
 		}, nil
 	}
 
-	if actionType == faberv1alpha1.RouteActionNotify {
-		return r.dispatchNotify(ctx, routeName, req, now)
+	if actionKind == faberv1beta1.ActionKindNotify {
+		return r.dispatchNotify(ctx, actionName, req, now)
 	}
 
-	profile := req.Profile
-	if profile == nil {
-		profile = &faberv1alpha1.ResolvedActionProfile{}
+	k8sPolicy := req.K8sPolicy
+	if k8sPolicy == nil && req.Action != nil && actionKind == faberv1beta1.ActionKindK8sAction {
+		k8sPolicy = K8sActionPolicyFromPlaybookAction(req.Action)
 	}
 
-	shadowMode := req.ShadowMode || profile.ShadowMode
-	blastPassed, blastReason := r.evaluateBlastRadius(actionType, profile, req)
+	blastPassed, blastReason := r.evaluateBlastRadius(actionKind, req.Action, k8sPolicy, req)
 
-	var k8sOp faberv1alpha1.K8sActionOperation
+	var (
+		playbookCeiling faberv1beta1.TrustLevel
+		k8sOps          []faberv1beta1.K8sActionOperation
+		targetKinds     []string
+	)
+	if req.Action != nil {
+		playbookCeiling = req.Action.Ceiling
+		k8sOps = append(k8sOps, req.Action.K8sOperations...)
+		if req.Action.BlastRadius != nil {
+			targetKinds = append(targetKinds, req.Action.BlastRadius.Kinds...)
+		}
+	}
 	if req.K8sAction != nil {
-		k8sOp = req.K8sAction.Operation
+		if req.K8sAction.Operation != "" {
+			k8sOps = append(k8sOps, req.K8sAction.Operation)
+		}
+		for _, t := range req.K8sAction.Targets {
+			if strings.TrimSpace(t.Kind) != "" {
+				targetKinds = append(targetKinds, strings.TrimSpace(t.Kind))
+			}
+		}
 	}
 
 	decision := EvaluateTrustDecision(TrustInput{
-		Now:                    now,
-		PolicyTrust:            req.PolicyTrust,
-		RouteTrust:             req.RouteTrust,
-		ProfileTrust:           profile.TrustMode,
-		ShadowMode:             shadowMode,
-		RequireApproval:        req.RequireApproval,
-		ProfileDemoted:         req.ProfileDemoted,
-		ChangeFreeze:           profile.ChangeFreeze,
-		Action:                 actionType,
-		K8sOperation:           k8sOp,
-		Targets:                collectPlannedTargets(actionType, profile, req),
-		ProposedSummary:        req.Summary,
-		HumanApproved:          req.HumanApproved,
-		HumanRejected:          req.HumanRejected,
-		VerifierRan:            req.VerifierRan,
-		VerifierApproved:       req.VerifierApproved,
-		VerifierReason:         req.VerifierReason,
-		BlastRadiusPassed:      blastPassed,
-		BlastRadiusReason:      blastReason,
-		CurrentTrustStreak:     req.CurrentTrustStreak,
-		GraduationStreakTarget: req.GraduationStreakTarget,
+		Now:               now,
+		Requested:         req.RequestedTrust,
+		PlaybookCeiling:   playbookCeiling,
+		PlaybookVerified:  req.PlaybookVerified,
+		TrustPolicy:       req.TrustPolicy,
+		EarnedLevel:       req.EarnedTrust,
+		GlobalKillSwitch:  req.GlobalKillSwitch,
+		ActionsInLastHour: req.ActionsInLastHour,
+		ActionsInLastDay:  req.ActionsInLastDay,
+		CostUSDLastDay:    req.CostUSDLastDay,
+		DryRun:            req.DryRun,
+		ActionKind:        actionKind,
+		K8sOperations:     k8sOps,
+		TargetKinds:       targetKinds,
+		Workload:          req.Workload,
+		WorkloadNamespace: req.WorkloadNamespace,
+		Targets:           collectPlannedTargets(actionKind, req.WebhookConfig, req),
+		ProposedSummary:   req.Summary,
+		HumanApproved:     req.HumanApproved,
+		HumanRejected:     req.HumanRejected,
+		VerifierRan:       req.VerifierRan,
+		VerifierApproved:  req.VerifierApproved,
+		VerifierReason:    req.VerifierReason,
+		BlastRadiusPassed: blastPassed,
+		BlastRadiusReason: blastReason,
 	})
 
 	ts := metav1.NewTime(now)
+	var evCopy *faberv1beta1.EvidenceStatus
+	if req.Evidence != nil {
+		evCopy = req.Evidence.DeepCopy()
+	}
+
 	res := &DispatchResult{
 		TrustDecision: decision,
-		ShadowPlan:    decision.ShadowPlan,
-		Status: faberv1alpha1.ActionResultStatus{
-			RouteName:  routeName,
-			Action:     actionType,
+		ObservePlan:   decision.ObservePlan,
+		Evidence:      evCopy,
+		Status: faberv1beta1.ActionResultStatus{
+			ActionName: actionName,
+			Kind:       actionKind,
 			Target:     strings.TrimSpace(req.Target),
 			ExecutedAt: &ts,
 		},
 	}
 
 	switch decision.Outcome {
-	case TrustOutcomeShadow:
-		res.Status.Status = "shadow"
+	case TrustOutcomeObserve:
+		res.Status.Status = "observe"
 		res.Status.Message = decision.Reason
 		return res, nil
 
@@ -227,14 +282,48 @@ func (r *Router) Dispatch(ctx context.Context, req DispatchRequest) (*DispatchRe
 		return res, nil
 
 	case TrustOutcomeExecute:
-		// Proceed to concrete execution below.
+		// Proceed to pre-mutation dry-run and Evidence Verdict Gate below.
 	default:
 		res.Status.Status = "blocked"
 		res.Status.Message = fmt.Sprintf("unknown trust outcome %q", decision.Outcome)
 		return res, nil
 	}
 
-	rollbackFn, err := r.executeAuthorizedAction(ctx, actionType, profile, decision.EffectiveMode, req, res)
+	// For k8s_action, enforce server-side dryRun=All before the Evidence Verdict Gate
+	// and record dryRunPassed on the sealed evidence status.
+	if actionKind == faberv1beta1.ActionKindK8sAction {
+		if r.k8sExec == nil {
+			err := errors.New("action: K8sActionExecutor is required for k8s_action")
+			res.Status.Status = "blocked"
+			res.Status.Message = truncateActionMessage(err.Error())
+			return res, err
+		}
+		if req.K8sAction == nil {
+			err := errors.New("action: k8s_action request payload is required")
+			res.Status.Status = "blocked"
+			res.Status.Message = truncateActionMessage(err.Error())
+			return res, err
+		}
+		dryRunErr := r.k8sExec.DryRun(ctx, k8sPolicy, *req.K8sAction)
+		dryRunPassed := dryRunErr == nil
+		res.Evidence = stampDryRunEvidence(res.Evidence, req.EvidenceInput, dryRunPassed, r.now().UTC())
+		if dryRunErr != nil {
+			res.Status.Status = "blocked"
+			res.Status.Message = truncateActionMessage(dryRunErr.Error())
+			return res, dryRunErr
+		}
+	}
+
+	// Hard pre-mutation Evidence Verdict Gate: no mutating action may run without
+	// a valid verdictDigest, zero validator exit code, passing secret scan, and
+	// passing server-side dryRun=All (for k8s_action).
+	if err := validateEvidenceStatusForMutation(actionKind, res.Evidence); err != nil {
+		res.Status.Status = "blocked"
+		res.Status.Message = truncateActionMessage(err.Error())
+		return res, err
+	}
+
+	rollbackFn, err := r.executeAuthorizedAction(ctx, actionKind, req.Action, k8sPolicy, decision.Formula.Effective, req, res)
 	if err != nil {
 		res.Status.Status = "failed"
 		res.Status.Message = truncateActionMessage(err.Error())
@@ -245,8 +334,8 @@ func (r *Router) Dispatch(ctx context.Context, req DispatchRequest) (*DispatchRe
 	doneTS := metav1.NewTime(r.now().UTC())
 	res.Status.ExecutedAt = &doneTS
 
-	if profile.PostCheck != nil && profile.PostCheck.Enabled && r.postCheck != nil {
-		pcOutcome, pcErr := r.postCheck.Run(ctx, profile.PostCheck, PostCheckRunOptions{
+	if req.PostCheck != nil && req.PostCheck.Enabled && r.postCheck != nil {
+		pcOutcome, pcErr := r.postCheck.Run(ctx, req.PostCheck, PostCheckRunOptions{
 			HTTPAuthToken:       req.PostCheckHTTPAuthToken,
 			PrometheusAuthToken: req.PostCheckPrometheusAuthToken,
 			Rollback:            rollbackFn,
@@ -254,7 +343,7 @@ func (r *Router) Dispatch(ctx context.Context, req DispatchRequest) (*DispatchRe
 		})
 		if pcOutcome != nil {
 			res.PostCheck = pcOutcome
-			res.PostCheckStatus = pcOutcome.ToStatus()
+			res.Verification = pcOutcome.ToVerificationStatus()
 		}
 		if pcErr != nil {
 			return res, pcErr
@@ -264,17 +353,62 @@ func (r *Router) Dispatch(ctx context.Context, req DispatchRequest) (*DispatchRe
 	return res, nil
 }
 
+func stampDryRunEvidence(
+	ev *faberv1beta1.EvidenceStatus,
+	evIn *effective.EvidenceInput,
+	passed bool,
+	now time.Time,
+) *faberv1beta1.EvidenceStatus {
+	if ev == nil {
+		ev = &faberv1beta1.EvidenceStatus{}
+	}
+	p := passed
+	ev.DryRunPassed = &p
+	ts := metav1.NewTime(now.UTC())
+	ev.RecordedAt = &ts
+	if evIn != nil {
+		cp := *evIn
+		cp.DryRunRequired = true
+		cp.DryRunPassed = passed
+		ev.VerdictDigest = effective.ComputeVerdictDigest(cp)
+	}
+	return ev
+}
+
+func validateEvidenceStatusForMutation(kind faberv1beta1.ActionKind, ev *faberv1beta1.EvidenceStatus) error {
+	rec := effective.EvidenceRecord{
+		ActionKind:     string(kind),
+		DryRunRequired: kind == faberv1beta1.ActionKindK8sAction,
+	}
+	if ev != nil {
+		rec.VerdictDigest = ev.VerdictDigest
+		rec.SandboxClaimName = ev.SandboxClaimName
+		rec.SandboxClass = ev.SandboxClass
+		rec.EgressHosts = ev.EgressHosts
+		rec.ValidatorCommand = ev.ValidatorCommand
+		rec.ValidatorExitCode = ev.ValidatorExitCode
+		rec.DryRunPassed = ev.DryRunPassed
+		rec.DiffFiles = ev.DiffFiles
+		rec.DiffLines = ev.DiffLines
+		rec.SecretScanPassed = ev.SecretScanPassed
+		if ev.RecordedAt != nil {
+			rec.RecordedAt = ev.RecordedAt.Time
+		}
+	}
+	return effective.ValidateEvidenceForMutation(rec)
+}
+
 func (r *Router) dispatchNotify(
 	ctx context.Context,
-	routeName string,
+	actionName string,
 	req DispatchRequest,
 	now time.Time,
 ) (*DispatchResult, error) {
 	ts := metav1.NewTime(now)
 	res := &DispatchResult{
-		Status: faberv1alpha1.ActionResultStatus{
-			RouteName:  routeName,
-			Action:     faberv1alpha1.RouteActionNotify,
+		Status: faberv1beta1.ActionResultStatus{
+			ActionName: actionName,
+			Kind:       faberv1beta1.ActionKindNotify,
 			Target:     strings.TrimSpace(req.Target),
 			ExecutedAt: &ts,
 		},
@@ -285,14 +419,14 @@ func (r *Router) dispatchNotify(
 		return res, nil
 	}
 	notifyReq := NotifyActionRequest{
-		RouteName: routeName,
-		Target:    strings.TrimSpace(req.Target),
-		Summary:   strings.TrimSpace(req.Summary),
+		ActionName: actionName,
+		Target:     strings.TrimSpace(req.Target),
+		Summary:    strings.TrimSpace(req.Summary),
 	}
 	if req.Notify != nil {
 		notifyReq = *req.Notify
-		if notifyReq.RouteName == "" {
-			notifyReq.RouteName = routeName
+		if notifyReq.ActionName == "" {
+			notifyReq.ActionName = actionName
 		}
 	}
 	if err := r.notifier(ctx, notifyReq); err != nil {
@@ -306,29 +440,27 @@ func (r *Router) dispatchNotify(
 }
 
 func (r *Router) evaluateBlastRadius(
-	actionType faberv1alpha1.RouteActionType,
-	profile *faberv1alpha1.ResolvedActionProfile,
+	actionKind faberv1beta1.ActionKind,
+	act *faberv1beta1.PlaybookAction,
+	k8sPolicy *K8sActionPolicy,
 	req DispatchRequest,
 ) (bool, string) {
 	if req.BlastRadiusPassed != nil && !*req.BlastRadiusPassed {
 		return false, req.BlastRadiusReason
 	}
 
-	switch actionType {
-	case faberv1alpha1.RouteActionK8sAction:
+	switch actionKind {
+	case faberv1beta1.ActionKindK8sAction:
 		if req.K8sAction == nil {
 			return false, "k8s_action payload is missing"
 		}
-		if err := ValidateK8sActionRequest(profile.K8sAction, *req.K8sAction); err != nil {
+		if err := ValidateK8sActionRequest(k8sPolicy, *req.K8sAction); err != nil {
 			return false, err.Error()
 		}
 		return true, ""
 
-	case faberv1alpha1.RouteActionPushToPR:
-		if profile.OpenPR == nil || profile.OpenPR.PushToPR == nil || !profile.OpenPR.PushToPR.Enabled {
-			return false, "push_to_pr is disabled in ActionProfile"
-		}
-		if len(profile.OpenPR.PushToPR.AllowedAuthors) == 0 {
+	case faberv1beta1.ActionKindPushToPR:
+		if act == nil || len(act.AllowedAuthors) == 0 {
 			return false, "push_to_pr requires non-empty allowedAuthors"
 		}
 		return true, ""
@@ -343,22 +475,23 @@ func (r *Router) evaluateBlastRadius(
 
 func (r *Router) executeAuthorizedAction(
 	ctx context.Context,
-	actionType faberv1alpha1.RouteActionType,
-	profile *faberv1alpha1.ResolvedActionProfile,
-	effectiveMode faberv1alpha1.TrustMode,
+	actionKind faberv1beta1.ActionKind,
+	act *faberv1beta1.PlaybookAction,
+	k8sPolicy *K8sActionPolicy,
+	effectiveLevel faberv1beta1.TrustLevel,
 	req DispatchRequest,
 	res *DispatchResult,
 ) (RollbackFunc, error) {
-	switch actionType {
-	case faberv1alpha1.RouteActionOpenPR:
+	switch actionKind {
+	case faberv1beta1.ActionKindOpenPR:
 		if r.forge == nil {
-			return nil, errors.New("action: forge client is required for OpenPR")
+			return nil, errors.New("action: forge client is required for open_pr")
 		}
 		if req.OpenPR == nil {
-			return nil, errors.New("action: OpenPR request payload is required")
+			return nil, errors.New("action: open_pr request payload is required")
 		}
 		syncReq := *req.OpenPR
-		if profile.OpenPR != nil && profile.OpenPR.Draft {
+		if act != nil && act.Draft {
 			syncReq.Draft = true
 		}
 		prRes, err := r.forge.SyncPullRequest(ctx, syncReq)
@@ -372,9 +505,9 @@ func (r *Router) executeAuthorizedAction(
 		}
 
 		var rollbackFn RollbackFunc
-		if profile.OpenPR != nil && profile.OpenPR.AutoMerge &&
-			(effectiveMode == faberv1alpha1.TrustModeAuto || effectiveMode == faberv1alpha1.TrustModeAITL) &&
-			prRes.Status != nil && prRes.Status.Number > 0 && prRes.Status.State == faberv1alpha1.PullRequestStateOpen {
+		if act != nil && act.AutoMerge &&
+			(effectiveLevel == faberv1beta1.TrustLevelAuto || effectiveLevel == faberv1beta1.TrustLevelAITL) &&
+			prRes.Status != nil && prRes.Status.Number > 0 && prRes.Status.State == faberv1beta1.PullRequestStateOpen {
 			amReq := forge.AutoMergeRequest{
 				PRNumber:     int(prRes.Status.Number),
 				MergeMethod:  forge.MergeMethodSquash,
@@ -400,12 +533,9 @@ func (r *Router) executeAuthorizedAction(
 		}
 		return rollbackFn, nil
 
-	case faberv1alpha1.RouteActionCommentOnPR:
+	case faberv1beta1.ActionKindCommentOnPR:
 		if r.forge == nil {
 			return nil, errors.New("action: forge client is required for comment_on_pr")
-		}
-		if profile.OpenPR == nil || !profile.OpenPR.CommentOnPR {
-			return nil, errors.New("action: comment_on_pr is disabled in ActionProfile")
 		}
 		if req.CommentOnPR == nil {
 			return nil, errors.New("action: comment_on_pr request payload is required")
@@ -422,19 +552,18 @@ func (r *Router) executeAuthorizedAction(
 		res.Status.Message = fmt.Sprintf("posted comment %d on PR #%d", commentRes.ID, req.CommentOnPR.PRNumber)
 		return nil, nil
 
-	case faberv1alpha1.RouteActionPushToPR:
+	case faberv1beta1.ActionKindPushToPR:
 		if r.forge == nil {
 			return nil, errors.New("action: forge client is required for push_to_pr")
 		}
-		if profile.OpenPR == nil || profile.OpenPR.PushToPR == nil || !profile.OpenPR.PushToPR.Enabled {
-			return nil, errors.New("action: push_to_pr is disabled in ActionProfile")
+		if act == nil || len(act.AllowedAuthors) == 0 {
+			return nil, errors.New("action: push_to_pr requires allowedAuthors on Playbook action")
 		}
 		if req.PushToPR == nil {
 			return nil, errors.New("action: push_to_pr request payload is required")
 		}
 		pushReq := *req.PushToPR
-		// ActionProfile allowedAuthors always governs authorization.
-		pushReq.AllowedAuthors = append([]string(nil), profile.OpenPR.PushToPR.AllowedAuthors...)
+		pushReq.AllowedAuthors = append([]string(nil), act.AllowedAuthors...)
 		pushRes, err := r.forge.PushToPR(ctx, pushReq)
 		if err != nil {
 			return nil, err
@@ -444,25 +573,21 @@ func (r *Router) executeAuthorizedAction(
 		res.Status.Message = fmt.Sprintf("pushed commit %s to PR #%d (%s)", pushRes.CommitSHA, pushRes.Number, pushRes.Branch)
 		return nil, nil
 
-	case faberv1alpha1.RouteActionCreateIssue:
+	case faberv1beta1.ActionKindCreateIssue:
 		if r.forge == nil {
 			return nil, errors.New("action: forge client is required for create_issue")
-		}
-		if profile.CreateIssue == nil || !profile.CreateIssue.Enabled {
-			return nil, errors.New("action: create_issue is disabled in ActionProfile")
 		}
 		if req.CreateIssue == nil {
 			return nil, errors.New("action: create_issue request payload is required")
 		}
 		issueReq := *req.CreateIssue
-		if len(issueReq.Labels) == 0 && len(profile.CreateIssue.Labels) > 0 {
-			issueReq.Labels = append([]string(nil), profile.CreateIssue.Labels...)
-		}
-		if len(issueReq.Assignees) == 0 && len(profile.CreateIssue.Assignees) > 0 {
-			issueReq.Assignees = append([]string(nil), profile.CreateIssue.Assignees...)
-		}
-		if profile.CreateIssue.DedupeByTitle {
-			issueReq.DedupeByTitle = true
+		if act != nil {
+			if len(issueReq.Labels) == 0 && len(act.Labels) > 0 {
+				issueReq.Labels = append([]string(nil), act.Labels...)
+			}
+			if act.DedupeByTitle {
+				issueReq.DedupeByTitle = true
+			}
 		}
 		issueRes, err := r.forge.CreateIssue(ctx, issueReq)
 		if err != nil {
@@ -477,18 +602,18 @@ func (r *Router) executeAuthorizedAction(
 		}
 		return nil, nil
 
-	case faberv1alpha1.RouteActionWebhook:
+	case faberv1beta1.ActionKindWebhook:
 		if r.webhook == nil {
 			return nil, errors.New("action: webhook executor is required for webhook action")
 		}
-		if profile.Webhook == nil || !profile.Webhook.Enabled {
-			return nil, errors.New("action: webhook action is disabled in ActionProfile")
+		if req.WebhookConfig == nil || !req.WebhookConfig.Enabled {
+			return nil, errors.New("action: webhook connector config is required")
 		}
 		whReq := WebhookActionRequest{}
 		if req.Webhook != nil {
 			whReq = *req.Webhook
 		}
-		whRes, err := r.webhook.Execute(ctx, profile.Webhook, whReq)
+		whRes, err := r.webhook.Execute(ctx, req.WebhookConfig, whReq)
 		if err != nil {
 			return nil, err
 		}
@@ -497,14 +622,14 @@ func (r *Router) executeAuthorizedAction(
 		res.Status.Message = fmt.Sprintf("webhook delivered (HTTP %d)", whRes.StatusCode)
 		return nil, nil
 
-	case faberv1alpha1.RouteActionK8sAction:
+	case faberv1beta1.ActionKindK8sAction:
 		if r.k8sExec == nil {
 			return nil, errors.New("action: K8sActionExecutor is required for k8s_action")
 		}
 		if req.K8sAction == nil {
 			return nil, errors.New("action: k8s_action request payload is required")
 		}
-		k8sRes, err := r.k8sExec.Execute(ctx, profile.K8sAction, *req.K8sAction)
+		k8sRes, err := r.k8sExec.Execute(ctx, k8sPolicy, *req.K8sAction)
 		if err != nil {
 			return nil, err
 		}
@@ -518,47 +643,47 @@ func (r *Router) executeAuthorizedAction(
 		return rollbackFn, nil
 
 	default:
-		return nil, fmt.Errorf("action: unsupported route action %q", actionType)
+		return nil, fmt.Errorf("action: unsupported action kind %q", actionKind)
 	}
 }
 
-func normalizeRouteAction(raw faberv1alpha1.RouteActionType) faberv1alpha1.RouteActionType {
+func normalizeActionKind(raw faberv1beta1.ActionKind) faberv1beta1.ActionKind {
 	switch strings.ToLower(strings.TrimSpace(string(raw))) {
 	case "noop":
-		return RouteActionNoop
+		return ActionKindNoop
 	case "notify":
-		return faberv1alpha1.RouteActionNotify
+		return faberv1beta1.ActionKindNotify
 	case "openpr", "open_pr":
-		return faberv1alpha1.RouteActionOpenPR
+		return faberv1beta1.ActionKindOpenPR
 	case "comment_on_pr", "commentonpr":
-		return faberv1alpha1.RouteActionCommentOnPR
+		return faberv1beta1.ActionKindCommentOnPR
 	case "push_to_pr", "pushtopr":
-		return faberv1alpha1.RouteActionPushToPR
+		return faberv1beta1.ActionKindPushToPR
 	case "create_issue", "createissue":
-		return faberv1alpha1.RouteActionCreateIssue
+		return faberv1beta1.ActionKindCreateIssue
 	case "webhook":
-		return faberv1alpha1.RouteActionWebhook
+		return faberv1beta1.ActionKindWebhook
 	case "k8s_action", "k8saction":
-		return faberv1alpha1.RouteActionK8sAction
+		return faberv1beta1.ActionKindK8sAction
 	default:
 		return raw
 	}
 }
 
 func collectPlannedTargets(
-	actionType faberv1alpha1.RouteActionType,
-	profile *faberv1alpha1.ResolvedActionProfile,
+	actionKind faberv1beta1.ActionKind,
+	whCfg *WebhookActionConfig,
 	req DispatchRequest,
 ) []string {
 	var targets []string
-	switch actionType {
-	case faberv1alpha1.RouteActionK8sAction:
+	switch actionKind {
+	case faberv1beta1.ActionKindK8sAction:
 		if req.K8sAction != nil {
 			for _, t := range req.K8sAction.Targets {
 				targets = append(targets, fmt.Sprintf("%s:%s", req.K8sAction.Operation, t.String()))
 			}
 		}
-	case faberv1alpha1.RouteActionOpenPR:
+	case faberv1beta1.ActionKindOpenPR:
 		if req.OpenPR != nil && req.OpenPR.Diff != nil {
 			for _, a := range req.OpenPR.Diff.Additions {
 				targets = append(targets, a.Path)
@@ -567,21 +692,21 @@ func collectPlannedTargets(
 				targets = append(targets, d.Path)
 			}
 		}
-	case faberv1alpha1.RouteActionPushToPR:
+	case faberv1beta1.ActionKindPushToPR:
 		if req.PushToPR != nil {
 			targets = append(targets, fmt.Sprintf("pr#%d", req.PushToPR.PRNumber))
 		}
-	case faberv1alpha1.RouteActionCommentOnPR:
+	case faberv1beta1.ActionKindCommentOnPR:
 		if req.CommentOnPR != nil {
 			targets = append(targets, fmt.Sprintf("pr#%d", req.CommentOnPR.PRNumber))
 		}
-	case faberv1alpha1.RouteActionCreateIssue:
+	case faberv1beta1.ActionKindCreateIssue:
 		if req.CreateIssue != nil && strings.TrimSpace(req.CreateIssue.Title) != "" {
 			targets = append(targets, strings.TrimSpace(req.CreateIssue.Title))
 		}
-	case faberv1alpha1.RouteActionWebhook:
-		if profile != nil && profile.Webhook != nil && strings.TrimSpace(profile.Webhook.URL) != "" {
-			targets = append(targets, redactWebhookURL(profile.Webhook.URL))
+	case faberv1beta1.ActionKindWebhook:
+		if whCfg != nil && strings.TrimSpace(whCfg.URL) != "" {
+			targets = append(targets, redactWebhookURL(whCfg.URL))
 		}
 	}
 	if len(targets) == 0 && strings.TrimSpace(req.Target) != "" {

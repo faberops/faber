@@ -258,6 +258,7 @@ type TrustPolicyStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:storageversion
 // +kubebuilder:resource:shortName=ftp,categories=faber
 // +kubebuilder:printcolumn:name="Ceiling",type="string",JSONPath=".spec.defaultCeiling"
 // +kubebuilder:printcolumn:name="KillSwitch",type="boolean",JSONPath=".spec.killSwitch"

@@ -14,7 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 func TestPostCheckRecoverySuccessAcrossProbes(t *testing.T) {
@@ -51,18 +51,18 @@ func TestPostCheckRecoverySuccessAcrossProbes(t *testing.T) {
 	}()
 
 	var rollbackCalled atomic.Bool
-	outcome, err := runner.Run(ctx, &faberv1alpha1.PostCheckConfig{
+	outcome, err := runner.Run(ctx, &PostCheckConfig{
 		Enabled: true,
-		Delay:   &metav1.Duration{Duration: 5 * time.Millisecond},
-		Timeout: &metav1.Duration{Duration: 500 * time.Millisecond},
-		Kubernetes: &faberv1alpha1.K8sPreCheck{
+		Delay:   5 * time.Millisecond,
+		Timeout: 500 * time.Millisecond,
+		Kubernetes: &faberv1beta1.K8sPreCheck{
 			APIVersion:    "apps/v1",
 			Kind:          "Deployment",
 			Namespace:     "apps",
 			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
 			PassWhen:      `count == 1 && items.all(d, d.status.readyReplicas >= 2)`,
 		},
-		OnFailure: faberv1alpha1.PostCheckFailureRollbackAndDemote,
+		OnFailure: faberv1beta1.PostCheckFailureRollbackAndDemote,
 	}, PostCheckRunOptions{
 		Rollback: func(context.Context) error {
 			rollbackCalled.Store(true)
@@ -74,6 +74,10 @@ func TestPostCheckRecoverySuccessAcrossProbes(t *testing.T) {
 	}
 	if !outcome.Passed || outcome.Status != PostCheckStatusPassed || outcome.RolledBack || outcome.DemotedToHITL || rollbackCalled.Load() {
 		t.Fatalf("unexpected k8s recovery outcome: %+v", outcome)
+	}
+	ver := outcome.ToVerificationStatus()
+	if ver == nil || ver.State != faberv1beta1.VerificationStateVerified {
+		t.Fatalf("expected VerificationStateVerified, got %+v", ver)
 	}
 
 	// 2. HTTP + Prometheus probes pass together.
@@ -105,14 +109,14 @@ func TestPostCheckRecoverySuccessAcrossProbes(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	outcome, err = runner.Run(ctx, &faberv1alpha1.PostCheckConfig{
+	outcome, err = runner.Run(ctx, &PostCheckConfig{
 		Enabled: true,
-		Timeout: &metav1.Duration{Duration: 200 * time.Millisecond},
-		HTTP: &faberv1alpha1.HTTPPreCheck{
+		Timeout: 200 * time.Millisecond,
+		HTTP: &PostCheckHTTPProbe{
 			URL:      srv.URL + "/healthz",
 			PassWhen: `status == 200 && json.healthy == true`,
 		},
-		Prometheus: &faberv1alpha1.PrometheusPreCheck{
+		Prometheus: &PostCheckPrometheusProbe{
 			URL:      srv.URL,
 			Query:    `rate(http_5xx_total[1m])`,
 			PassWhen: `count == 1 && value < 0.05`,
@@ -139,7 +143,7 @@ func TestPostCheckRegressionTriggersRollbackAndDemotion(t *testing.T) {
 				"result": []map[string]any{
 					{
 						"metric": map[string]string{"service": "api"},
-						"value":  []any{1700000000.0, "0.42"}, // high error rate regression
+						"value":  []any{1700000000.0, "0.42"},
 					},
 				},
 			},
@@ -162,15 +166,15 @@ func TestPostCheckRegressionTriggersRollbackAndDemotion(t *testing.T) {
 		rollbackCalls atomic.Int32
 		demoteCalls   atomic.Int32
 	)
-	outcome, err := runner.Run(ctx, &faberv1alpha1.PostCheckConfig{
+	outcome, err := runner.Run(ctx, &PostCheckConfig{
 		Enabled: true,
-		Timeout: &metav1.Duration{Duration: 40 * time.Millisecond},
-		Prometheus: &faberv1alpha1.PrometheusPreCheck{
+		Timeout: 40 * time.Millisecond,
+		Prometheus: &PostCheckPrometheusProbe{
 			URL:      srv.URL,
 			Query:    `rate(http_5xx_total[1m])`,
 			PassWhen: `value < 0.05`,
 		},
-		OnFailure: faberv1alpha1.PostCheckFailureRollbackAndDemote,
+		OnFailure: faberv1beta1.PostCheckFailureRollbackAndDemote,
 	}, PostCheckRunOptions{
 		Rollback: func(context.Context) error {
 			rollbackCalls.Add(1)
@@ -190,21 +194,21 @@ func TestPostCheckRegressionTriggersRollbackAndDemotion(t *testing.T) {
 	if outcome.Passed || !outcome.RolledBack || !outcome.DemotedToHITL || rollbackCalls.Load() != 1 || demoteCalls.Load() != 1 {
 		t.Fatalf("expected RolledBack=true DemotedToHITL=true, got %+v (rb=%d demote=%d)", outcome, rollbackCalls.Load(), demoteCalls.Load())
 	}
-	status := outcome.ToStatus()
-	if status == nil || status.Passed || !status.RolledBack || !status.Demoted {
-		t.Fatalf("unexpected PostCheckResultStatus: %+v", status)
+	ver := outcome.ToVerificationStatus()
+	if ver == nil || ver.State != faberv1beta1.VerificationStateReverted {
+		t.Fatalf("expected VerificationStateReverted, got %+v", ver)
 	}
 
 	// 2. onFailure=alert -> no rollback, no demotion.
-	alertOutcome, err := runner.Run(ctx, &faberv1alpha1.PostCheckConfig{
+	alertOutcome, err := runner.Run(ctx, &PostCheckConfig{
 		Enabled: true,
-		Timeout: &metav1.Duration{Duration: 30 * time.Millisecond},
-		Prometheus: &faberv1alpha1.PrometheusPreCheck{
+		Timeout: 30 * time.Millisecond,
+		Prometheus: &PostCheckPrometheusProbe{
 			URL:      srv.URL,
 			Query:    `rate(http_5xx_total[1m])`,
 			PassWhen: `value < 0.05`,
 		},
-		OnFailure: faberv1alpha1.PostCheckFailureAlert,
+		OnFailure: faberv1beta1.PostCheckFailureAlert,
 	}, PostCheckRunOptions{
 		Rollback: func(context.Context) error {
 			t.Errorf("rollback must not run under onFailure=alert")
@@ -217,18 +221,21 @@ func TestPostCheckRegressionTriggersRollbackAndDemotion(t *testing.T) {
 	if alertOutcome.Passed || alertOutcome.RolledBack || alertOutcome.DemotedToHITL {
 		t.Fatalf("expected alert outcome with no rollback/demotion, got %+v", alertOutcome)
 	}
+	if alertVer := alertOutcome.ToVerificationStatus(); alertVer == nil || alertVer.State != faberv1beta1.VerificationStateFailed {
+		t.Fatalf("expected VerificationStateFailed, got %+v", alertVer)
+	}
 
 	// 3. Core v1 Secret probe is unconditionally denied.
-	secretOutcome, err := runner.Run(ctx, &faberv1alpha1.PostCheckConfig{
+	secretOutcome, err := runner.Run(ctx, &PostCheckConfig{
 		Enabled: true,
-		Timeout: &metav1.Duration{Duration: 30 * time.Millisecond},
-		Kubernetes: &faberv1alpha1.K8sPreCheck{
+		Timeout: 30 * time.Millisecond,
+		Kubernetes: &faberv1beta1.K8sPreCheck{
 			APIVersion: "v1",
 			Kind:       "Secret",
 			Namespace:  "apps",
 			PassWhen:   `count == 0`,
 		},
-		OnFailure: faberv1alpha1.PostCheckFailureAlert,
+		OnFailure: faberv1beta1.PostCheckFailureAlert,
 	}, PostCheckRunOptions{})
 	if err != nil {
 		t.Fatalf("PostCheckRunner.Run(secret): %v", err)

@@ -25,9 +25,8 @@ import (
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
-	"github.com/faberops/faber/internal/operator/presets"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -36,25 +35,25 @@ const (
 	webhookPrefix       = "/webhooks"
 
 	// HeaderTriggerDepth propagates follow-up fan-out depth across HTTP webhooks
-	// and CloudEvents to prevent indirect policy trigger loops.
+	// and CloudEvents to prevent indirect trigger loops.
 	HeaderTriggerDepth = "X-Faber-Trigger-Depth"
-	// AnnotationTriggerDepth tracks follow-up TriggerPolicy fan-out depth on RemediationRun CRs.
+	// AnnotationTriggerDepth tracks follow-up fan-out depth on AutomationRun CRs.
 	AnnotationTriggerDepth = "faberops.dev/trigger-depth"
-	// MaxTriggerDepth caps direct and indirect policy fan-out depth at 1 hop.
+	// MaxTriggerDepth caps direct and indirect fan-out depth at 1 hop.
 	MaxTriggerDepth = 1
 	// AppIncidentCloudEventType is the CloudEvents v1.0 type emitted by pkg/trigger.
 	AppIncidentCloudEventType = "dev.faberops.app.incident"
 )
 
 type webhookRoute struct {
-	namespace   string
-	policyName  string
-	triggerName string
-	spec        faberv1alpha1.WebhookTrigger
+	namespace      string
+	automationName string
+	triggerName    string
+	spec           faberv1beta1.WebhookTrigger
 }
 
 func (r webhookRoute) ownerKey() string {
-	return r.namespace + "/" + r.policyName
+	return r.namespace + "/" + r.automationName
 }
 
 // WebhookHandlerConfig configures the HTTP webhook and CloudEvents v1.0 handler.
@@ -72,11 +71,12 @@ type WebhookHandlerConfig struct {
 }
 
 // WebhookHandler accepts HTTP webhooks and CloudEvents v1.0 (structured JSON
-// and binary ce-* headers), enforces HMAC or Bearer auth, evaluates CEL match,
-// input and dedupeKey rules, handles settleWindow coalescing and cooldown, and
-// creates RemediationRun CRs.
+// and binary ce-* headers), enforces HMAC or Bearer auth via Connector authSecretRef,
+// evaluates CEL match, input and dedupeKey rules, handles settleWindow coalescing
+// and cooldown, and creates AutomationRun CRs.
 type WebhookHandler struct {
 	k8sClient  client.Client
+	apiReader  client.Reader
 	queueGate  *PolicyQueueGate
 	store      store.RunStore
 	metrics    *observability.Metrics
@@ -86,9 +86,9 @@ type WebhookHandler struct {
 	logger     *slog.Logger
 	now        func() time.Time
 
-	mu           sync.RWMutex
-	routesByPath map[string]webhookRoute
-	policyPaths  map[string][]string
+	mu              sync.RWMutex
+	routesByPath    map[string]webhookRoute
+	automationPaths map[string][]string
 }
 
 // NewWebhookHandler constructs a WebhookHandler.
@@ -118,57 +118,44 @@ func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
 	}
 
 	return &WebhookHandler{
-		k8sClient:    cfg.K8sClient,
-		queueGate:    gate,
-		store:        cfg.Store,
-		metrics:      cfg.Metrics,
-		audit:        cfg.Audit,
-		cel:          celEval,
-		correlator:   cfg.Correlator,
-		logger:       logger,
-		now:          nowFn,
-		routesByPath: make(map[string]webhookRoute),
-		policyPaths:  make(map[string][]string),
+		k8sClient:       cfg.K8sClient,
+		apiReader:       cfg.APIReader,
+		queueGate:       gate,
+		store:           cfg.Store,
+		metrics:         cfg.Metrics,
+		audit:           cfg.Audit,
+		cel:             celEval,
+		correlator:      cfg.Correlator,
+		logger:          logger,
+		now:             nowFn,
+		routesByPath:    make(map[string]webhookRoute),
+		automationPaths: make(map[string][]string),
 	}, nil
 }
 
-// SyncPolicy updates the registered webhook routes for a MaintenancePolicy.
-// Paths already owned by a different policy are preserved without overwrite.
-func (h *WebhookHandler) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) {
-	if policy == nil {
+// SyncAutomation updates the registered webhook routes for an Automation and its Playbook.
+// Paths already owned by a different Automation are preserved without overwrite.
+func (h *WebhookHandler) SyncAutomation(ctx context.Context, auto *faberv1beta1.Automation, pb *faberv1beta1.Playbook) {
+	if auto == nil {
 		return
 	}
-	if expanded, err := presets.ExpandPolicy(policy); err == nil {
-		policy = expanded
-	}
-	h.syncExpandedPolicy(policy)
-}
-
-// SyncPolicyContext resolves any referenced PolicyTemplate using ctx before
-// updating the registered webhook routes for policy.
-func (h *WebhookHandler) SyncPolicyContext(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) {
-	if policy == nil {
+	resolved, err := ResolveAutomationObject(ctx, h.k8sClient, auto, pb)
+	if err != nil || resolved.Playbook == nil {
+		h.RemoveAutomation(auto.Namespace, auto.Name)
 		return
 	}
-	if h.k8sClient != nil && policy.Spec.TemplateRef != nil {
-		if expanded, _, err := presets.ResolvePolicy(ctx, h.k8sClient, policy); err == nil && expanded != nil {
-			policy = expanded
-		}
-	} else if expanded, err := presets.ExpandPolicy(policy); err == nil {
-		policy = expanded
+	if auto.Spec.Suspended {
+		h.RemoveAutomation(auto.Namespace, auto.Name)
+		return
 	}
-	h.syncExpandedPolicy(policy)
-}
-
-func (h *WebhookHandler) syncExpandedPolicy(policy *faberv1alpha1.MaintenancePolicy) {
-	key := policy.Namespace + "/" + policy.Name
+	key := auto.Namespace + "/" + auto.Name
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.removePolicyLocked(key)
+	h.removeAutomationLocked(key)
 	var paths []string
-	for idx, trig := range policy.Spec.Triggers {
+	for idx, trig := range resolved.Playbook.Spec.Triggers {
 		if trig.Webhook == nil {
 			continue
 		}
@@ -177,44 +164,44 @@ func (h *WebhookHandler) syncExpandedPolicy(policy *faberv1alpha1.MaintenancePol
 			continue
 		}
 		if existing, occupied := h.routesByPath[norm]; occupied && existing.ownerKey() != key {
-			h.logger.Warn("refusing to overwrite webhook route owned by another policy",
+			h.logger.Warn("refusing to overwrite webhook route owned by another automation",
 				slog.String("path", norm),
 				slog.String("existing_owner", existing.ownerKey()),
-				slog.String("conflicting_policy", key),
+				slog.String("conflicting_automation", key),
 			)
 			continue
 		}
-		trigName := trig.Name
+		trigName := strings.TrimSpace(trig.Name)
 		if trigName == "" {
 			trigName = fmt.Sprintf("webhook-%d", idx)
 		}
 		h.routesByPath[norm] = webhookRoute{
-			namespace:   policy.Namespace,
-			policyName:  policy.Name,
-			triggerName: trigName,
-			spec:        *trig.Webhook,
+			namespace:      auto.Namespace,
+			automationName: auto.Name,
+			triggerName:    trigName,
+			spec:           *trig.Webhook,
 		}
 		paths = append(paths, norm)
 	}
 	if len(paths) > 0 {
-		h.policyPaths[key] = paths
+		h.automationPaths[key] = paths
 	}
 }
 
-// RemovePolicy unregisters all webhook routes owned by the named policy.
-func (h *WebhookHandler) RemovePolicy(namespace, name string) {
+// RemoveAutomation unregisters all webhook routes owned by the named Automation.
+func (h *WebhookHandler) RemoveAutomation(namespace, name string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.removePolicyLocked(namespace + "/" + name)
+	h.removeAutomationLocked(namespace + "/" + name)
 }
 
-func (h *WebhookHandler) removePolicyLocked(key string) {
-	for _, p := range h.policyPaths[key] {
+func (h *WebhookHandler) removeAutomationLocked(key string) {
+	for _, p := range h.automationPaths[key] {
 		if existing, ok := h.routesByPath[p]; ok && existing.ownerKey() == key {
 			delete(h.routesByPath, p)
 		}
 	}
-	delete(h.policyPaths, key)
+	delete(h.automationPaths, key)
 }
 
 // ServeHTTP handles incoming HTTP webhook and CloudEvents v1.0 POST requests.
@@ -230,18 +217,13 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var rawPolicy faberv1alpha1.MaintenancePolicy
-	if err := h.k8sClient.Get(r.Context(), types.NamespacedName{Namespace: route.namespace, Name: route.policyName}, &rawPolicy); err != nil {
-		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "policy not found"})
-		return
-	}
-	expanded, tmpl, err := presets.ResolvePolicy(r.Context(), h.k8sClient, &rawPolicy)
+	resolved, err := ResolveAutomation(r.Context(), h.k8sClient, route.namespace, route.automationName)
 	if err != nil {
-		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "automation not found"})
 		return
 	}
-	policy := *expanded
-	if policy.Spec.Suspended {
+	auto := resolved.Automation
+	if auto.Spec.Suspended {
 		h.writeJSON(w, http.StatusConflict, map[string]string{"status": "suspended"})
 		return
 	}
@@ -256,17 +238,24 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if route.spec.AuthSecretRef != nil {
-		if authErr := h.verifyAuth(r.Context(), route.namespace, *route.spec.AuthSecretRef, r.Header, body); authErr != nil {
-			h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": authErr.Error()})
+	if route.spec.ConnectorRef != nil {
+		conn, connErr := ResolveConnector(r.Context(), h.secretReader(), route.namespace, "", route.spec.ConnectorRef, auto.Spec.ConnectorRefs)
+		if connErr != nil {
+			h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "webhook auth connector unavailable"})
 			return
+		}
+		if conn.Spec.SecretRef != nil {
+			if authErr := h.verifyAuth(r.Context(), route.namespace, *conn.Spec.SecretRef, r.Header, body); authErr != nil {
+				h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": authErr.Error()})
+				return
+			}
 		}
 	}
 
 	incomingDepth, hasDepthHeader := parseTriggerDepthHeader(r.Header.Get(HeaderTriggerDepth))
 	if hasDepthHeader && incomingDepth >= MaxTriggerDepth {
 		h.logger.Warn("dropped webhook trigger because loop depth exceeded",
-			slog.String("policy", policy.Name),
+			slog.String("automation", auto.Name),
 			slog.String("trigger", route.triggerName),
 			slog.Int("trigger_depth", incomingDepth),
 			slog.Int("max_trigger_depth", MaxTriggerDepth),
@@ -274,7 +263,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"status":       "dropped",
 			"reason":       "loop_depth_exceeded",
-			"policy":       policy.Name,
+			"automation":   auto.Name,
 			"triggerDepth": incomingDepth,
 			"maxDepth":     MaxTriggerDepth,
 		})
@@ -309,7 +298,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		inputMap = map[string]any{}
 	}
 
-	dedupeKey, err := h.cel.EvalDedupeKey(policy.Spec.Policy.DedupeKey, inputMap)
+	dedupeKey, err := h.cel.EvalDedupeKey(resolved.DedupeKey, inputMap)
 	if err != nil {
 		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
@@ -319,15 +308,11 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			inputStringField(inputMap, "dedupeKey"),
 			mapStringField(eventMap, "dedupeKey"),
 			mapStringField(eventMap, "faberdedupekey"),
-			DefaultDedupeKey(policy.Name, inputMap),
+			DefaultDedupeKey(auto.Name, inputMap),
 		)
 	}
 
-	corrSpec, corrErr := resolveCorrelationSpec(tmpl, &rawPolicy)
-	if corrErr != nil {
-		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": corrErr.Error()})
-		return
-	}
+	corrSpec := resolveCorrelationSpec(resolved.Correlation)
 	if corrSpec.Enabled && h.correlator != nil {
 		var annotations map[string]string
 		if hasDepthHeader {
@@ -335,7 +320,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				AnnotationTriggerDepth: strconv.Itoa(incomingDepth),
 			}
 		}
-		ev := buildCorrelatedEvent(&policy, triggerSource, route.triggerName, dedupeKey, inputMap, annotations, h.now())
+		ev := buildCorrelatedEvent(auto, triggerSource, route.triggerName, dedupeKey, inputMap, annotations, h.now())
 		if submitErr := h.correlator.Submit(context.WithoutCancel(r.Context()), corrSpec, ev); submitErr != nil {
 			h.logger.Error("submit correlated webhook event failed", slog.Any("error", submitErr))
 			h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to correlate webhook event"})
@@ -343,7 +328,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.writeJSON(w, http.StatusAccepted, map[string]string{
 			"status":        "correlated",
-			"policy":        policy.Name,
+			"automation":    auto.Name,
 			"groupBy":       corrSpec.GroupBy,
 			"dedupeKey":     dedupeKey,
 			"triggerSource": triggerSource,
@@ -351,13 +336,10 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Serialize dedupe, cooldown, queue-cap checks and CR creation so concurrent
-	// webhook bursts cannot race past maxQueuedRuns.
 	h.queueGate.Lock()
 
-	// Enforce settleWindow coalescing and cooldown/maxRunsPerKey suppression.
 	if dedupeKey != "" {
-		coalescedName, err := h.findSettlingRun(r.Context(), &policy, dedupeKey)
+		coalescedName, err := h.findSettlingRun(r.Context(), resolved, dedupeKey)
 		if err != nil {
 			h.queueGate.Unlock()
 			h.logger.Error("check settling runs failed", slog.Any("error", err))
@@ -374,7 +356,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		cooledDown, err := h.isCooledDown(r.Context(), &policy, dedupeKey)
+		cooledDown, err := h.isCooledDown(r.Context(), resolved, dedupeKey)
 		if err != nil {
 			h.queueGate.Unlock()
 			h.logger.Error("check cooldown failed", slog.Any("error", err))
@@ -391,8 +373,8 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	maxQueued := effectiveMaxQueuedRuns(&policy)
-	queuedCount, err := h.queueGate.CountQueuedOrActive(r.Context(), h.k8sClient, policy.Namespace, policy.Name)
+	maxQueued := effectiveMaxQueuedRuns(&resolved.Limits)
+	queuedCount, err := h.queueGate.CountQueuedOrActive(r.Context(), h.k8sClient, auto.Namespace, auto.Name)
 	if err != nil {
 		h.queueGate.Unlock()
 		h.logger.Error("count queued runs failed", slog.Any("error", err))
@@ -401,20 +383,20 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if queuedCount >= maxQueued {
 		h.queueGate.Unlock()
-		h.logger.Warn("dropped webhook trigger because policy queue is full",
-			slog.String("policy", policy.Name),
+		h.logger.Warn("dropped webhook trigger because automation queue is full",
+			slog.String("automation", auto.Name),
 			slog.String("trigger", route.triggerName),
 			slog.String("dedupe_key", dedupeKey),
 			slog.Int("queued_runs", queuedCount),
 			slog.Int("max_queued_runs", maxQueued),
 		)
 		if h.metrics != nil {
-			h.metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonQueueFull)
+			h.metrics.IncTriggerDropped(auto.Name, observability.TriggerDropReasonQueueFull)
 		}
 		h.audit.Record(observability.AuditEvent{
 			EventType: observability.AuditEventTriggerDropped,
-			Namespace: policy.Namespace,
-			Policy:    policy.Name,
+			Namespace: auto.Namespace,
+			Policy:    auto.Name,
 			Actor:     triggerSource,
 			Outcome:   "dropped",
 			Reason:    observability.TriggerDropReasonQueueFull,
@@ -428,7 +410,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"status":        "dropped",
 			"reason":        observability.TriggerDropReasonQueueFull,
-			"policy":        policy.Name,
+			"automation":    auto.Name,
 			"queuedRuns":    queuedCount,
 			"maxQueuedRuns": maxQueued,
 		})
@@ -442,37 +424,37 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	run := &faberv1alpha1.RemediationRun{
+	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      generateRunName(policy.Name),
-			Namespace: policy.Namespace,
+			Name:      generateRunName(auto.Name),
+			Namespace: auto.Namespace,
 			Labels: map[string]string{
-				LabelPolicy:        policy.Name,
+				LabelAutomation:    auto.Name,
 				LabelTriggerSource: triggerSource,
 			},
 			Annotations: annotations,
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
 			TriggerSource: triggerSource,
-			TriggerOrigin: faberv1alpha1.TriggerOriginTrigger,
+			TriggerOrigin: faberv1beta1.TriggerOriginTrigger,
 			DedupeKey:     dedupeKey,
 			Input:         &apiextensionsv1.JSON{Raw: inputJSON},
 		},
 	}
 	if err := h.k8sClient.Create(r.Context(), run); err != nil {
 		h.queueGate.Unlock()
-		h.logger.Error("create remediation run from webhook failed", slog.Any("error", err))
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create remediation run"})
+		h.logger.Error("create automation run from webhook failed", slog.Any("error", err))
+		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create automation run"})
 		return
 	}
-	h.queueGate.RecordCreated(run.Namespace, policy.Name, run.Name)
+	h.queueGate.RecordCreated(run.Namespace, auto.Name, run.Name)
 	h.queueGate.Unlock()
 
 	h.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventTriggerAccepted,
 		Namespace: run.Namespace,
-		Policy:    policy.Name,
+		Policy:    auto.Name,
 		Actor:     triggerSource,
 		Outcome:   "accepted",
 		Details: map[string]any{
@@ -492,6 +474,13 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *WebhookHandler) secretReader() client.Reader {
+	if h.apiReader != nil {
+		return h.apiReader
+	}
+	return h.k8sClient
+}
+
 func (h *WebhookHandler) lookupRoute(rawPath string) (webhookRoute, bool) {
 	norm := normalizeWebhookPath(rawPath)
 	h.mu.RLock()
@@ -509,9 +498,9 @@ func (h *WebhookHandler) lookupRoute(rawPath string) (webhookRoute, bool) {
 	return webhookRoute{}, false
 }
 
-func (h *WebhookHandler) verifyAuth(ctx context.Context, namespace string, ref faberv1alpha1.SecretKeyRef, headers http.Header, body []byte) error {
+func (h *WebhookHandler) verifyAuth(ctx context.Context, namespace string, ref faberv1beta1.SecretKeyRef, headers http.Header, body []byte) error {
 	var sec corev1.Secret
-	if err := h.k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &sec); err != nil {
+	if err := h.secretReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &sec); err != nil {
 		return errors.New("webhook auth secret unavailable")
 	}
 	secretVal, ok := sec.Data[ref.Key]
@@ -519,7 +508,6 @@ func (h *WebhookHandler) verifyAuth(ctx context.Context, namespace string, ref f
 		return errors.New("webhook auth secret key empty")
 	}
 
-	// Check Bearer token authentication.
 	if authHeader := strings.TrimSpace(headers.Get("Authorization")); strings.HasPrefix(authHeader, "Bearer ") {
 		token := []byte(strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer ")))
 		if subtle.ConstantTimeCompare(token, secretVal) == 1 {
@@ -528,7 +516,6 @@ func (h *WebhookHandler) verifyAuth(ctx context.Context, namespace string, ref f
 		return errors.New("invalid bearer token")
 	}
 
-	// Check HMAC-SHA256 signature headers.
 	sigHeader := strings.TrimSpace(headers.Get("X-Hub-Signature-256"))
 	if sigHeader == "" {
 		sigHeader = strings.TrimSpace(headers.Get("X-Faber-Signature-256"))
@@ -551,44 +538,41 @@ func (h *WebhookHandler) verifyAuth(ctx context.Context, namespace string, ref f
 	return errors.New("missing webhook authentication header")
 }
 
-func (h *WebhookHandler) findSettlingRun(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, dedupeKey string) (string, error) {
-	if policy.Spec.Policy.SettleWindow == nil || policy.Spec.Policy.SettleWindow.Duration <= 0 {
+func (h *WebhookHandler) findSettlingRun(ctx context.Context, resolved *ResolvedAutomation, dedupeKey string) (string, error) {
+	if resolved.Limits.SettleWindow == nil || resolved.Limits.SettleWindow.Duration <= 0 {
 		return "", nil
 	}
-	var list faberv1alpha1.RemediationRunList
-	if err := h.k8sClient.List(ctx, &list, client.InNamespace(policy.Namespace)); err != nil {
+	var list faberv1beta1.AutomationRunList
+	if err := h.k8sClient.List(ctx, &list, client.InNamespace(resolved.Automation.Namespace)); err != nil {
 		return "", err
 	}
 	for i := range list.Items {
 		r := &list.Items[i]
-		if r.Spec.PolicyRef.Name != policy.Name || r.Spec.DedupeKey != dedupeKey {
+		if r.Spec.AutomationRef.Name != resolved.Automation.Name || r.Spec.DedupeKey != dedupeKey {
 			continue
 		}
-		if r.Status.Phase == "" || r.Status.Phase == faberv1alpha1.RunPhasePending || r.Status.Phase == faberv1alpha1.RunPhaseSettling {
+		if r.Status.Phase == "" || r.Status.Phase == faberv1beta1.RunPhasePending || r.Status.Phase == faberv1beta1.RunPhaseSettling {
 			return r.Name, nil
 		}
 	}
 	return "", nil
 }
 
-func (h *WebhookHandler) isCooledDown(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, dedupeKey string) (bool, error) {
-	if policy.Spec.Policy.Cooldown == nil || policy.Spec.Policy.Cooldown.Duration <= 0 {
+func (h *WebhookHandler) isCooledDown(ctx context.Context, resolved *ResolvedAutomation, dedupeKey string) (bool, error) {
+	if resolved.Limits.Cooldown == nil || resolved.Limits.Cooldown.Duration <= 0 {
 		return false, nil
 	}
-	cutoff := h.now().UTC().Add(-policy.Spec.Policy.Cooldown.Duration)
-	maxPerKey := int(policy.Spec.Policy.MaxRunsPerKey)
-	if maxPerKey <= 0 {
-		maxPerKey = 1
-	}
+	cutoff := h.now().UTC().Add(-resolved.Limits.Cooldown.Duration)
+	maxPerKey := 1
 
 	recentCount := 0
 	if h.store != nil {
-		records, err := h.store.ListRecentByDedupeKey(ctx, policy.Name, dedupeKey, maxPerKey+5)
+		records, err := h.store.ListRecentByDedupeKey(ctx, resolved.Automation.Name, dedupeKey, maxPerKey+5)
 		if err != nil {
 			return false, err
 		}
 		for _, rec := range records {
-			if rec.Phase == string(faberv1alpha1.RunPhaseSkipped) || rec.Phase == string(faberv1alpha1.RunPhaseCancelled) {
+			if rec.Phase == string(faberv1beta1.RunPhaseSkipped) || rec.Phase == string(faberv1beta1.RunPhaseCancelled) {
 				continue
 			}
 			if !rec.FinishedAt.Before(cutoff) {
@@ -600,20 +584,19 @@ func (h *WebhookHandler) isCooledDown(ctx context.Context, policy *faberv1alpha1
 		}
 	}
 
-	// Also inspect Kubernetes CRs in case a run finished without store visibility.
-	var list faberv1alpha1.RemediationRunList
-	if err := h.k8sClient.List(ctx, &list, client.InNamespace(policy.Namespace)); err != nil {
+	var list faberv1beta1.AutomationRunList
+	if err := h.k8sClient.List(ctx, &list, client.InNamespace(resolved.Automation.Namespace)); err != nil {
 		return false, err
 	}
 	k8sCount := 0
 	for i := range list.Items {
 		r := &list.Items[i]
-		if r.Spec.PolicyRef.Name != policy.Name || r.Spec.DedupeKey != dedupeKey {
+		if r.Spec.AutomationRef.Name != resolved.Automation.Name || r.Spec.DedupeKey != dedupeKey {
 			continue
 		}
 		if r.Status.FinishedAt != nil && !r.Status.FinishedAt.Time.Before(cutoff) &&
-			r.Status.Phase != faberv1alpha1.RunPhaseSkipped &&
-			r.Status.Phase != faberv1alpha1.RunPhaseCancelled {
+			r.Status.Phase != faberv1beta1.RunPhaseSkipped &&
+			r.Status.Phase != faberv1beta1.RunPhaseCancelled {
 			k8sCount++
 		}
 	}
@@ -708,10 +691,6 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// enrichAppIncidentCloudEvent normalizes dev.faberops.app.incident CloudEvents
-// emitted by pkg/trigger so Subject, DedupeKey, Severity, Summary, Component,
-// Error and Metadata are propagated cleanly into the trigger payload while
-// preserving the original CloudEvent envelope and data object.
 func enrichAppIncidentCloudEvent(event map[string]any) {
 	if event == nil || mapStringField(event, "type") != AppIncidentCloudEventType {
 		return
@@ -802,7 +781,6 @@ func parseTriggerDepthHeader(raw string) (int, bool) {
 	}
 	parsed, err := strconv.Atoi(trimmed)
 	if err != nil || parsed < 0 {
-		// Fail closed on malformed trigger depth header values.
 		return MaxTriggerDepth, true
 	}
 	return parsed, true
@@ -816,7 +794,7 @@ func (h *WebhookHandler) writeJSON(w http.ResponseWriter, status int, payload an
 	}
 }
 
-// WebhookRouteSyncer keeps WebhookHandler routes synchronized with MaintenancePolicy
+// WebhookRouteSyncer keeps WebhookHandler routes synchronized with Automation
 // objects on ALL replicas (leader and standbys) by implementing NeedLeaderElection() == false.
 type WebhookRouteSyncer struct {
 	Cache           ctrlcache.Cache
@@ -831,7 +809,7 @@ func (*WebhookRouteSyncer) NeedLeaderElection() bool {
 	return false
 }
 
-// Start registers MaintenancePolicy informer event handlers (or performs an initial
+// Start registers Automation informer event handlers (or performs an initial
 // list sync when Cache is nil) and blocks until ctx is cancelled.
 func (s *WebhookRouteSyncer) Start(ctx context.Context) error {
 	if s == nil || s.Handler == nil {
@@ -843,23 +821,23 @@ func (s *WebhookRouteSyncer) Start(ctx context.Context) error {
 	}
 
 	if s.Cache != nil {
-		inf, err := s.Cache.GetInformer(ctx, &faberv1alpha1.MaintenancePolicy{})
+		inf, err := s.Cache.GetInformer(ctx, &faberv1beta1.Automation{})
 		if err != nil {
-			return fmt.Errorf("trigger: get MaintenancePolicy informer for webhook route sync: %w", err)
+			return fmt.Errorf("trigger: get Automation informer for webhook route sync: %w", err)
 		}
 		_, err = inf.AddEventHandler(clientcache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj any) {
-				s.applyPolicyObj(ctx, obj)
+				s.applyAutomationObj(ctx, obj)
 			},
 			UpdateFunc: func(_, newObj any) {
-				s.applyPolicyObj(ctx, newObj)
+				s.applyAutomationObj(ctx, newObj)
 			},
 			DeleteFunc: func(obj any) {
-				s.removePolicyObj(obj)
+				s.removeAutomationObj(obj)
 			},
 		})
 		if err != nil {
-			return fmt.Errorf("trigger: add MaintenancePolicy event handler for webhook route sync: %w", err)
+			return fmt.Errorf("trigger: add Automation event handler for webhook route sync: %w", err)
 		}
 		if !s.Cache.WaitForCacheSync(ctx) {
 			return ctx.Err()
@@ -878,7 +856,7 @@ func (s *WebhookRouteSyncer) Start(ctx context.Context) error {
 	return nil
 }
 
-// SyncOnce lists all MaintenancePolicy objects from Reader (or Cache) and syncs
+// SyncOnce lists all Automation objects from Reader (or Cache) and syncs
 // their webhook routes into Handler.
 func (s *WebhookRouteSyncer) SyncOnce(ctx context.Context) error {
 	if s == nil || s.Handler == nil {
@@ -892,60 +870,60 @@ func (s *WebhookRouteSyncer) SyncOnce(ctx context.Context) error {
 		return nil
 	}
 	watched := NormalizeWatchNamespaces(s.WatchNamespaces)
-	var items []faberv1alpha1.MaintenancePolicy
+	var items []faberv1beta1.Automation
 	if len(watched) > 0 {
 		for _, ns := range watched {
-			var list faberv1alpha1.MaintenancePolicyList
+			var list faberv1beta1.AutomationList
 			if err := reader.List(ctx, &list, client.InNamespace(ns)); err != nil {
-				return fmt.Errorf("trigger: list MaintenancePolicies in namespace %q for webhook route sync: %w", ns, err)
+				return fmt.Errorf("trigger: list Automations in namespace %q for webhook route sync: %w", ns, err)
 			}
 			items = append(items, list.Items...)
 		}
 	} else {
-		var list faberv1alpha1.MaintenancePolicyList
+		var list faberv1beta1.AutomationList
 		if err := reader.List(ctx, &list); err != nil {
-			return fmt.Errorf("trigger: list MaintenancePolicies for webhook route sync: %w", err)
+			return fmt.Errorf("trigger: list Automations for webhook route sync: %w", err)
 		}
 		items = list.Items
 	}
 	for i := range items {
-		pol := &items[i]
-		if pol.Spec.Suspended {
-			s.Handler.RemovePolicy(pol.Namespace, pol.Name)
+		auto := &items[i]
+		if auto.Spec.Suspended {
+			s.Handler.RemoveAutomation(auto.Namespace, auto.Name)
 		} else {
-			s.Handler.SyncPolicyContext(ctx, pol)
+			s.Handler.SyncAutomation(ctx, auto, nil)
 		}
 	}
 	return nil
 }
 
-func (s *WebhookRouteSyncer) applyPolicyObj(ctx context.Context, obj any) {
-	pol := asMaintenancePolicy(obj)
-	if pol == nil {
+func (s *WebhookRouteSyncer) applyAutomationObj(ctx context.Context, obj any) {
+	auto := asAutomation(obj)
+	if auto == nil {
 		return
 	}
-	if pol.Spec.Suspended {
-		s.Handler.RemovePolicy(pol.Namespace, pol.Name)
+	if auto.Spec.Suspended {
+		s.Handler.RemoveAutomation(auto.Namespace, auto.Name)
 		return
 	}
-	s.Handler.SyncPolicyContext(ctx, pol)
+	s.Handler.SyncAutomation(ctx, auto, nil)
 }
 
-func (s *WebhookRouteSyncer) removePolicyObj(obj any) {
-	pol := asMaintenancePolicy(obj)
-	if pol == nil {
+func (s *WebhookRouteSyncer) removeAutomationObj(obj any) {
+	auto := asAutomation(obj)
+	if auto == nil {
 		return
 	}
-	s.Handler.RemovePolicy(pol.Namespace, pol.Name)
+	s.Handler.RemoveAutomation(auto.Namespace, auto.Name)
 }
 
-func asMaintenancePolicy(obj any) *faberv1alpha1.MaintenancePolicy {
+func asAutomation(obj any) *faberv1beta1.Automation {
 	if tombstone, ok := obj.(clientcache.DeletedFinalStateUnknown); ok {
 		obj = tombstone.Obj
 	}
-	pol, ok := obj.(*faberv1alpha1.MaintenancePolicy)
+	auto, ok := obj.(*faberv1beta1.Automation)
 	if !ok {
 		return nil
 	}
-	return pol
+	return auto
 }

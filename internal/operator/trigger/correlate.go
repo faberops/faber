@@ -7,20 +7,19 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"strconv"
 	"strings"
 	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/correlate"
-	"github.com/faberops/faber/internal/operator/presets"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -36,7 +35,7 @@ type EventCorrelator interface {
 }
 
 // CorrelatedDispatcherConfig configures a CorrelatedDispatcher that bridges
-// correlate.Correlator flushes onto RemediationRun CR creation via triggerRunEmitter.
+// correlate.Correlator flushes onto AutomationRun CR creation via triggerRunEmitter.
 type CorrelatedDispatcherConfig struct {
 	K8sClient            client.Client
 	APIReader            client.Reader
@@ -51,7 +50,7 @@ type CorrelatedDispatcherConfig struct {
 }
 
 // CorrelatedDispatcher wraps correlate.Correlator with controller-runtime lifecycle
-// management and RemediationRun CR emission on window flush.
+// management and AutomationRun CR emission on window flush.
 type CorrelatedDispatcher struct {
 	correlator *correlate.Correlator
 	emitter    *triggerRunEmitter
@@ -96,7 +95,7 @@ func NewCorrelatedDispatcher(cfg CorrelatedDispatcherConfig) (*CorrelatedDispatc
 		EmitFn: d.emitIncident,
 		OnEmitError: func(incident correlate.CorrelatedIncident, err error) {
 			logger.Error("emit correlated incident failed",
-				slog.String("policy", incident.PrimaryEvent.PolicyName),
+				slog.String("automation", incident.PrimaryEvent.PolicyName),
 				slog.String("group_id", incident.GroupID),
 				slog.String("group_by", incident.GroupBy),
 				slog.Int("absorbed_count", incident.AbsorbedCount),
@@ -148,11 +147,20 @@ func (d *CorrelatedDispatcher) Correlator() *correlate.Correlator {
 func (d *CorrelatedDispatcher) emitIncident(ctx context.Context, incident correlate.CorrelatedIncident) error {
 	primary := incident.PrimaryEvent
 	if strings.TrimSpace(primary.PolicyNamespace) == "" || strings.TrimSpace(primary.PolicyName) == "" {
-		return errors.New("trigger: correlated incident missing policy namespace or name")
+		return errors.New("trigger: correlated incident missing automation namespace or name")
 	}
 
 	inputMap, annotations, triggerName := unwrapCorrelatedPayload(primary.Payload)
-	corrStatus := buildCorrelationStatus(incident)
+	if annotations == nil {
+		annotations = make(map[string]string)
+	}
+	if strings.TrimSpace(incident.GroupID) != "" {
+		annotations[AnnotationCorrelationGroupID] = strings.TrimSpace(incident.GroupID)
+	}
+	if strings.TrimSpace(incident.GroupBy) != "" {
+		annotations[AnnotationCorrelationGroupBy] = strings.TrimSpace(incident.GroupBy)
+	}
+	annotations[AnnotationCorrelationAbsorbed] = strconv.Itoa(max(0, incident.AbsorbedCount))
 
 	corrInput := map[string]any{
 		"groupId":           incident.GroupID,
@@ -187,7 +195,7 @@ func (d *CorrelatedDispatcher) emitIncident(ctx context.Context, incident correl
 		dedupeKey,
 		inputMap,
 		annotations,
-		corrStatus,
+		incident,
 	)
 	if err != nil {
 		return err
@@ -196,8 +204,8 @@ func (d *CorrelatedDispatcher) emitIncident(ctx context.Context, incident correl
 		d.metrics.IncCorrelatedEvents(primary.PolicyName, incident.GroupBy, incident.AbsorbedCount)
 	}
 	if created && run != nil {
-		d.logger.Info("emitted correlated remediation run",
-			slog.String("policy", primary.PolicyName),
+		d.logger.Info("emitted correlated automation run",
+			slog.String("automation", primary.PolicyName),
 			slog.String("run", run.Name),
 			slog.String("group_id", incident.GroupID),
 			slog.String("group_by", incident.GroupBy),
@@ -208,60 +216,8 @@ func (d *CorrelatedDispatcher) emitIncident(ctx context.Context, incident correl
 	return nil
 }
 
-func buildCorrelationStatus(incident correlate.CorrelatedIncident) *faberv1alpha1.CorrelationStatus {
-	workloads := make([]string, 0, len(incident.AffectedWorkloads))
-	for _, wl := range incident.AffectedWorkloads {
-		if trimmed := strings.TrimSpace(wl); trimmed != "" {
-			if len(trimmed) > 256 {
-				trimmed = trimmed[:256]
-			}
-			workloads = append(workloads, trimmed)
-		}
-		if len(workloads) >= correlate.MaxAffectedWorkloads {
-			break
-		}
-	}
-	summary := strings.TrimSpace(incident.Summary)
-	if len(summary) > 1024 {
-		summary = summary[:1024]
-	}
-	groupID := strings.TrimSpace(incident.GroupID)
-	if len(groupID) > 128 {
-		groupID = groupID[:128]
-	}
-	status := &faberv1alpha1.CorrelationStatus{
-		GroupID:           groupID,
-		GroupBy:           strings.TrimSpace(incident.GroupBy),
-		AbsorbedCount:     int32(max(0, incident.AbsorbedCount)), // #nosec G115 -- bounded by correlation window
-		AffectedWorkloads: workloads,
-		Summary:           summary,
-	}
-	if !incident.WindowStartedAt.IsZero() {
-		started := metav1.NewTime(incident.WindowStartedAt.UTC())
-		status.WindowStartedAt = &started
-	}
-	if !incident.WindowClosedAt.IsZero() {
-		closed := metav1.NewTime(incident.WindowClosedAt.UTC())
-		status.WindowClosedAt = &closed
-	}
-	return status
-}
-
-func resolveCorrelationSpec(tmpl *faberv1alpha1.PolicyTemplate, rawPolicy *faberv1alpha1.MaintenancePolicy) (correlate.PolicyCorrelationSpec, error) {
-	resolved, err := faberv1alpha1.ResolveCorrelation(tmpl, rawPolicy)
-	if err != nil {
-		return correlate.PolicyCorrelationSpec{}, err
-	}
-	return correlate.PolicyCorrelationSpec{
-		Enabled:      resolved.Enabled,
-		Window:       resolved.Window,
-		GroupBy:      resolved.GroupBy,
-		MaxGroupSize: int(resolved.MaxGroupSize),
-	}, nil
-}
-
 func buildCorrelatedEvent(
-	policy *faberv1alpha1.MaintenancePolicy,
+	auto *faberv1beta1.Automation,
 	triggerSource, triggerName, dedupeKey string,
 	inputMap map[string]any,
 	annotations map[string]string,
@@ -269,8 +225,8 @@ func buildCorrelatedEvent(
 ) correlate.Event {
 	payload := wrapCorrelatedPayload(inputMap, annotations, triggerName)
 	return correlate.Event{
-		PolicyNamespace:   policy.Namespace,
-		PolicyName:        policy.Name,
+		PolicyNamespace:   auto.Namespace,
+		PolicyName:        auto.Name,
 		TriggerSource:     triggerSource,
 		Signature:         firstStringFromMap(inputMap, "signature", "signatureName", "reason", "alertName", "eventReason", "rule", "checkName"),
 		ResourceNamespace: firstStringFromMap(inputMap, "resourceNamespace", "namespace", "podNamespace"),
@@ -285,7 +241,7 @@ func buildCorrelatedEvent(
 }
 
 func buildK8sCorrelatedEvent(
-	policy *faberv1alpha1.MaintenancePolicy,
+	auto *faberv1beta1.Automation,
 	triggerName, dedupeKey string,
 	obj *unstructured.Unstructured,
 	fallbackKind string,
@@ -293,7 +249,7 @@ func buildK8sCorrelatedEvent(
 	annotations map[string]string,
 	now time.Time,
 ) correlate.Event {
-	ev := buildCorrelatedEvent(policy, "kubernetes", triggerName, dedupeKey, inputMap, annotations, now)
+	ev := buildCorrelatedEvent(auto, "kubernetes", triggerName, dedupeKey, inputMap, annotations, now)
 	if obj != nil {
 		if ns := strings.TrimSpace(obj.GetNamespace()); ns != "" {
 			ev.ResourceNamespace = ns
@@ -375,7 +331,6 @@ func firstStringFromMap(m map[string]any, keys ...string) string {
 			}
 		}
 	}
-	// Also inspect common nested maps ("labels", "metadata", "object").
 	for _, nestedKey := range []string{"metadata", "labels", "object"} {
 		sub, ok := m[nestedKey].(map[string]any)
 		if !ok {
@@ -392,25 +347,21 @@ func firstStringFromMap(m map[string]any, keys ...string) string {
 	return ""
 }
 
-// emitDirectRun creates a single RemediationRun CR with optional annotations and
-// initial CorrelationStatus without re-entering correlation buffering.
+// emitDirectRun creates a single AutomationRun CR with optional annotations
+// without re-entering correlation buffering.
 func (e *triggerRunEmitter) emitDirectRun(
 	ctx context.Context,
-	policyNamespace, policyName, triggerSource, triggerName, fallbackDedupeKey string,
+	namespace, automationName, triggerSource, triggerName, fallbackDedupeKey string,
 	inputMap map[string]any,
 	annotations map[string]string,
-	corrStatus *faberv1alpha1.CorrelationStatus,
-) (*faberv1alpha1.RemediationRun, bool, error) {
-	var rawPolicy faberv1alpha1.MaintenancePolicy
-	if err := e.k8sClient.Get(ctx, types.NamespacedName{Namespace: policyNamespace, Name: policyName}, &rawPolicy); err != nil {
-		return nil, false, fmt.Errorf("trigger: load policy %s/%s: %w", policyNamespace, policyName, err)
-	}
-	expanded, _, err := presets.ResolvePolicy(ctx, e.k8sClient, &rawPolicy)
+	incident correlate.CorrelatedIncident,
+) (*faberv1beta1.AutomationRun, bool, error) {
+	resolved, err := ResolveAutomation(ctx, e.k8sClient, namespace, automationName)
 	if err != nil {
-		return nil, false, fmt.Errorf("trigger: resolve policy %s/%s: %w", policyNamespace, policyName, err)
+		return nil, false, err
 	}
-	policy := *expanded
-	if policy.Spec.Suspended {
+	auto := resolved.Automation
+	if auto.Spec.Suspended {
 		return nil, false, nil
 	}
 
@@ -424,20 +375,20 @@ func (e *triggerRunEmitter) emitDirectRun(
 
 	dedupeKey := strings.TrimSpace(fallbackDedupeKey)
 	if dedupeKey == "" {
-		dedupeKey, err = e.cel.EvalDedupeKey(policy.Spec.Policy.DedupeKey, inputMap)
+		dedupeKey, err = e.cel.EvalDedupeKey(resolved.DedupeKey, inputMap)
 		if err != nil {
 			return nil, false, fmt.Errorf("trigger: eval dedupeKey cel: %w", err)
 		}
 	}
 	if dedupeKey == "" {
-		dedupeKey = DefaultDedupeKey(policy.Name, inputMap)
+		dedupeKey = DefaultDedupeKey(auto.Name, inputMap)
 	}
 
 	e.queueGate.Lock()
 	defer e.queueGate.Unlock()
 
 	if dedupeKey != "" {
-		coalescedName, err := e.findSettlingRun(ctx, &policy, dedupeKey)
+		coalescedName, err := e.findSettlingRun(ctx, resolved, dedupeKey)
 		if err != nil {
 			return nil, false, fmt.Errorf("trigger: check settling runs: %w", err)
 		}
@@ -445,7 +396,7 @@ func (e *triggerRunEmitter) emitDirectRun(
 			return nil, false, nil
 		}
 
-		cooledDown, err := e.isCooledDown(ctx, &policy, dedupeKey)
+		cooledDown, err := e.isCooledDown(ctx, resolved, dedupeKey)
 		if err != nil {
 			return nil, false, fmt.Errorf("trigger: check cooldown: %w", err)
 		}
@@ -454,14 +405,14 @@ func (e *triggerRunEmitter) emitDirectRun(
 		}
 	}
 
-	maxQueued := effectiveMaxQueuedRuns(&policy)
-	queuedCount, err := e.queueGate.CountQueuedOrActive(ctx, e.k8sClient, policy.Namespace, policy.Name)
+	maxQueued := effectiveMaxQueuedRuns(&resolved.Limits)
+	queuedCount, err := e.queueGate.CountQueuedOrActive(ctx, e.k8sClient, auto.Namespace, auto.Name)
 	if err != nil {
 		return nil, false, fmt.Errorf("trigger: count queued runs: %w", err)
 	}
 	if queuedCount >= maxQueued {
-		e.logger.Warn("dropped trigger because policy queue is full",
-			slog.String("policy", policy.Name),
+		e.logger.Warn("dropped trigger because automation queue is full",
+			slog.String("automation", auto.Name),
 			slog.String("trigger", triggerName),
 			slog.String("trigger_source", triggerSource),
 			slog.String("dedupe_key", dedupeKey),
@@ -469,12 +420,12 @@ func (e *triggerRunEmitter) emitDirectRun(
 			slog.Int("max_queued_runs", maxQueued),
 		)
 		if e.metrics != nil {
-			e.metrics.IncTriggerDropped(policy.Name, observability.TriggerDropReasonQueueFull)
+			e.metrics.IncTriggerDropped(auto.Name, observability.TriggerDropReasonQueueFull)
 		}
 		e.audit.Record(observability.AuditEvent{
 			EventType: observability.AuditEventTriggerDropped,
-			Namespace: policy.Namespace,
-			Policy:    policy.Name,
+			Namespace: auto.Namespace,
+			Policy:    auto.Name,
 			Actor:     triggerSource,
 			Outcome:   "dropped",
 			Reason:    observability.TriggerDropReasonQueueFull,
@@ -495,40 +446,28 @@ func (e *triggerRunEmitter) emitDirectRun(
 		maps.Copy(runAnnotations, annotations)
 	}
 
-	run := &faberv1alpha1.RemediationRun{
+	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      generateRunName(policy.Name),
-			Namespace: policy.Namespace,
+			Name:      generateRunName(auto.Name),
+			Namespace: auto.Namespace,
 			Labels: map[string]string{
-				LabelPolicy:        policy.Name,
+				LabelAutomation:    auto.Name,
 				LabelTriggerSource: triggerSource,
 			},
 			Annotations: runAnnotations,
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
 			TriggerSource: triggerSource,
-			TriggerOrigin: faberv1alpha1.TriggerOriginTrigger,
+			TriggerOrigin: faberv1beta1.TriggerOriginTrigger,
 			DedupeKey:     dedupeKey,
 			Input:         &apiextensionsv1.JSON{Raw: rawInput},
 		},
 	}
 	if err := e.k8sClient.Create(ctx, run); err != nil {
-		return nil, false, fmt.Errorf("trigger: create remediation run: %w", err)
+		return nil, false, fmt.Errorf("trigger: create automation run: %w", err)
 	}
-	e.queueGate.RecordCreated(run.Namespace, policy.Name, run.Name)
-
-	if corrStatus != nil {
-		patch := client.MergeFrom(run.DeepCopy())
-		run.Status.Correlation = corrStatus.DeepCopy()
-		if patchErr := e.k8sClient.Status().Patch(ctx, run, patch); patchErr != nil {
-			e.logger.Warn("patch initial correlation status on RemediationRun failed",
-				slog.String("namespace", run.Namespace),
-				slog.String("run", run.Name),
-				slog.Any("error", patchErr),
-			)
-		}
-	}
+	e.queueGate.RecordCreated(run.Namespace, auto.Name, run.Name)
 
 	details := map[string]any{
 		"runName":       run.Name,
@@ -536,15 +475,15 @@ func (e *triggerRunEmitter) emitDirectRun(
 		"triggerSource": triggerSource,
 		"dedupeKey":     dedupeKey,
 	}
-	if corrStatus != nil {
-		details["correlationGroupId"] = corrStatus.GroupID
-		details["correlationGroupBy"] = corrStatus.GroupBy
-		details["absorbedCount"] = corrStatus.AbsorbedCount
+	if strings.TrimSpace(incident.GroupID) != "" {
+		details["correlationGroupId"] = incident.GroupID
+		details["correlationGroupBy"] = incident.GroupBy
+		details["absorbedCount"] = incident.AbsorbedCount
 	}
 	e.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventTriggerAccepted,
 		Namespace: run.Namespace,
-		Policy:    policy.Name,
+		Policy:    auto.Name,
 		Actor:     triggerSource,
 		Outcome:   "accepted",
 		Details:   details,

@@ -9,7 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
 
 func TestDefaultDedupeKey(t *testing.T) {
@@ -39,34 +39,49 @@ func TestDefaultDedupeKey(t *testing.T) {
 	}
 }
 
-func TestCronSchedulerPresetExpansionAndDefaultDedupeKey(t *testing.T) {
+func TestCronSchedulerPlaybookSyncAndDefaultDedupeKey(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
-	if err := faberv1alpha1.AddToScheme(scheme); err != nil {
+	if err := faberv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme: %v", err)
 	}
 
-	pol := &faberv1alpha1.MaintenancePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "daily-certs", Namespace: "faber"},
-		Spec: faberv1alpha1.MaintenancePolicySpec{
-			Preset: faberv1alpha1.PolicyPresetCertAndSecretWatch,
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "cert-audit", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Audit expiring certificates",
+			Triggers: []faberv1beta1.PlaybookTrigger{
+				{
+					Name: "daily-cert-audit",
+					Cron: &faberv1beta1.CronTrigger{
+						Schedule:          "0 7 * * *",
+						ConcurrencyPolicy: faberv1beta1.CronConcurrencyForbid,
+					},
+				},
+			},
 		},
 	}
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pol).Build()
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "daily-certs", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "cert-audit"},
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pb, auto).Build()
 	sched, err := NewCronScheduler(CronSchedulerConfig{K8sClient: cl})
 	if err != nil {
 		t.Fatalf("NewCronScheduler: %v", err)
 	}
-	if err := sched.SyncPolicy(pol); err != nil {
-		t.Fatalf("SyncPolicy preset: %v", err)
+	if err := sched.SyncAutomation(ctx, auto, pb); err != nil {
+		t.Fatalf("SyncAutomation: %v", err)
 	}
 	if got := sched.EntryCount("faber", "daily-certs"); got != 1 {
 		t.Fatalf("EntryCount = %d, want 1", got)
 	}
 
-	run, created, err := sched.Fire(ctx, "faber", "daily-certs", "daily-cert-and-secret-audit", faberv1alpha1.CronTrigger{
+	run, created, err := sched.Fire(ctx, "faber", "daily-certs", "daily-cert-audit", faberv1beta1.CronTrigger{
 		Schedule:          "0 7 * * *",
-		ConcurrencyPolicy: faberv1alpha1.CronConcurrencyForbid,
+		ConcurrencyPolicy: faberv1beta1.CronConcurrencyForbid,
 	})
 	if err != nil {
 		t.Fatalf("Fire: %v", err)

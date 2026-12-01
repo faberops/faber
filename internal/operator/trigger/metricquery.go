@@ -10,14 +10,25 @@ import (
 	"sync"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
 
 const defaultMetricQueryInterval = time.Minute
+
+// MetricQuerySpec holds resolved parameters for one Prometheus/VictoriaMetrics polling trigger.
+type MetricQuerySpec struct {
+	URL           string
+	AuthSecretRef *faberv1beta1.SecretKeyRef
+	Query         string
+	Condition     string
+	Interval      *metav1.Duration
+	ForDuration   *metav1.Duration
+}
 
 // MetricQueryManagerConfig configures MetricQueryManager.
 type MetricQueryManagerConfig struct {
@@ -36,15 +47,15 @@ type MetricQueryManagerConfig struct {
 
 type metricQueryTriggerEntry struct {
 	triggerName string
-	spec        faberv1alpha1.MetricQueryTrigger
+	spec        MetricQuerySpec
 }
 
-type metricQueryPolicyState struct {
-	namespace  string
-	policyName string
-	entries    []metricQueryTriggerEntry
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+type metricQueryAutomationState struct {
+	namespace      string
+	automationName string
+	entries        []metricQueryTriggerEntry
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 type metricBreachState struct {
@@ -54,7 +65,7 @@ type metricBreachState struct {
 
 // MetricQueryManager polls Prometheus or VictoriaMetrics /api/v1/query on
 // configured intervals, evaluates CEL threshold conditions with optional
-// forDuration sustained windows, and emits RemediationRun objects at $0.00
+// forDuration sustained windows, and emits AutomationRun objects at $0.00
 // until breached.
 type MetricQueryManager struct {
 	emitter    *triggerRunEmitter
@@ -62,11 +73,11 @@ type MetricQueryManager struct {
 	logger     *slog.Logger
 	now        func() time.Time
 
-	mu       sync.Mutex
-	runCtx   context.Context
-	started  bool
-	policies map[string]*metricQueryPolicyState
-	breaches map[string]*metricBreachState
+	mu          sync.Mutex
+	runCtx      context.Context
+	started     bool
+	automations map[string]*metricQueryAutomationState
+	breaches    map[string]*metricBreachState
 }
 
 // NewMetricQueryManager creates a MetricQueryManager.
@@ -83,12 +94,12 @@ func NewMetricQueryManager(cfg MetricQueryManagerConfig) (*MetricQueryManager, e
 		hc = newInClusterHTTPClient(defaultPollHTTPTimeout)
 	}
 	return &MetricQueryManager{
-		emitter:    emitter,
-		httpClient: hc,
-		logger:     emitter.logger,
-		now:        emitter.now,
-		policies:   make(map[string]*metricQueryPolicyState),
-		breaches:   make(map[string]*metricBreachState),
+		emitter:     emitter,
+		httpClient:  hc,
+		logger:      emitter.logger,
+		now:         emitter.now,
+		automations: make(map[string]*metricQueryAutomationState),
+		breaches:    make(map[string]*metricBreachState),
 	}, nil
 }
 
@@ -97,16 +108,16 @@ func (m *MetricQueryManager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	m.runCtx = ctx
 	m.started = true
-	for _, st := range m.policies {
-		m.startPolicyLocked(ctx, st)
+	for _, st := range m.automations {
+		m.startAutomationLocked(ctx, st)
 	}
 	m.mu.Unlock()
 
 	<-ctx.Done()
 
 	m.mu.Lock()
-	states := make([]*metricQueryPolicyState, 0, len(m.policies))
-	for _, st := range m.policies {
+	states := make([]*metricQueryAutomationState, 0, len(m.automations))
+	for _, st := range m.automations {
 		if st.cancel != nil {
 			st.cancel()
 		}
@@ -120,40 +131,36 @@ func (m *MetricQueryManager) Start(ctx context.Context) error {
 	return nil
 }
 
-// SyncPolicy validates and reconciles metricQuery triggers for policy.
-func (m *MetricQueryManager) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) error {
-	return m.SyncPolicyContext(context.Background(), policy)
-}
-
-// SyncPolicyContext resolves any referenced PolicyTemplate using ctx before
-// validating and reconciling metricQuery polling loops for policy.
-func (m *MetricQueryManager) SyncPolicyContext(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) error {
-	if policy == nil {
+// SyncAutomation resolves Prometheus Connector triggers for auto and reconciles polling loops.
+func (m *MetricQueryManager) SyncAutomation(ctx context.Context, auto *faberv1beta1.Automation, pb *faberv1beta1.Playbook) error {
+	if auto == nil {
 		return nil
 	}
-	expanded, err := m.emitter.resolvePolicy(ctx, policy)
+	resolved, err := ResolveAutomationObject(ctx, m.emitter.k8sClient, auto, pb)
 	if err != nil {
 		return err
 	}
-	policy = expanded
-
-	if policy.Spec.Suspended {
-		m.RemovePolicy(policy.Namespace, policy.Name)
+	if auto.Spec.Suspended || resolved.Playbook == nil {
+		m.RemoveAutomation(auto.Namespace, auto.Name)
 		return nil
 	}
 
 	var entries []metricQueryTriggerEntry
-	for idx, trig := range policy.Spec.Triggers {
-		if trig.MetricQuery == nil {
+	for idx, trig := range resolved.Playbook.Spec.Triggers {
+		if trig.Connector == nil || trig.Connector.ConnectorType != faberv1beta1.ConnectorTypePrometheus {
 			continue
 		}
-		if _, err := validateHTTPURL(trig.MetricQuery.URL, true); err != nil {
+		conn, err := ResolveConnector(ctx, m.emitter.secretReader(), auto.Namespace, faberv1beta1.ConnectorTypePrometheus, trig.Connector.ConnectorRef, auto.Spec.ConnectorRefs)
+		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(trig.MetricQuery.Query) == "" {
+		if _, err := validateHTTPURL(conn.Spec.URL, true); err != nil {
+			return err
+		}
+		if strings.TrimSpace(trig.Connector.Query) == "" {
 			return fmt.Errorf("trigger: metricQuery query is required")
 		}
-		if err := m.emitter.cel.ValidateMetricCondition(trig.MetricQuery.Condition); err != nil {
+		if err := m.emitter.cel.ValidateMetricCondition(trig.Connector.Condition); err != nil {
 			return err
 		}
 		trigName := strings.TrimSpace(trig.Name)
@@ -162,35 +169,42 @@ func (m *MetricQueryManager) SyncPolicyContext(ctx context.Context, policy *fabe
 		}
 		entries = append(entries, metricQueryTriggerEntry{
 			triggerName: trigName,
-			spec:        *trig.MetricQuery.DeepCopy(),
+			spec: MetricQuerySpec{
+				URL:           conn.Spec.URL,
+				AuthSecretRef: conn.Spec.SecretRef.DeepCopy(),
+				Query:         trig.Connector.Query,
+				Condition:     trig.Connector.Condition,
+				Interval:      trig.Connector.Interval.DeepCopy(),
+				ForDuration:   trig.Connector.Window.DeepCopy(),
+			},
 		})
 	}
 
-	m.replacePolicyEntries(policy.Namespace, policy.Name, entries)
+	m.replaceAutomationEntries(auto.Namespace, auto.Name, entries)
 	return nil
 }
 
-func (m *MetricQueryManager) replacePolicyEntries(namespace, policyName string, entries []metricQueryTriggerEntry) {
-	key := namespace + "/" + policyName
+func (m *MetricQueryManager) replaceAutomationEntries(namespace, automationName string, entries []metricQueryTriggerEntry) {
+	key := namespace + "/" + automationName
 
 	m.mu.Lock()
-	prev := m.policies[key]
+	prev := m.automations[key]
 	if prev != nil && prev.cancel != nil {
 		prev.cancel()
 	}
-	delete(m.policies, key)
-	m.clearPolicyBreachesLocked(key)
+	delete(m.automations, key)
+	m.clearAutomationBreachesLocked(key)
 
-	var next *metricQueryPolicyState
+	var next *metricQueryAutomationState
 	if len(entries) > 0 {
-		next = &metricQueryPolicyState{
-			namespace:  namespace,
-			policyName: policyName,
-			entries:    entries,
+		next = &metricQueryAutomationState{
+			namespace:      namespace,
+			automationName: automationName,
+			entries:        entries,
 		}
-		m.policies[key] = next
+		m.automations[key] = next
 		if m.started && m.runCtx != nil {
-			m.startPolicyLocked(m.runCtx, next)
+			m.startAutomationLocked(m.runCtx, next)
 		}
 	}
 	m.mu.Unlock()
@@ -200,16 +214,16 @@ func (m *MetricQueryManager) replacePolicyEntries(namespace, policyName string, 
 	}
 }
 
-// RemovePolicy stops all metricQuery pollers and clears breach state for namespace/name.
-func (m *MetricQueryManager) RemovePolicy(namespace, name string) {
+// RemoveAutomation stops all metricQuery pollers and clears breach state for namespace/name.
+func (m *MetricQueryManager) RemoveAutomation(namespace, name string) {
 	key := namespace + "/" + name
 	m.mu.Lock()
-	prev := m.policies[key]
+	prev := m.automations[key]
 	if prev != nil && prev.cancel != nil {
 		prev.cancel()
 	}
-	delete(m.policies, key)
-	m.clearPolicyBreachesLocked(key)
+	delete(m.automations, key)
+	m.clearAutomationBreachesLocked(key)
 	m.mu.Unlock()
 
 	if prev != nil {
@@ -217,8 +231,8 @@ func (m *MetricQueryManager) RemovePolicy(namespace, name string) {
 	}
 }
 
-func (m *MetricQueryManager) clearPolicyBreachesLocked(policyKey string) {
-	prefix := policyKey + "/"
+func (m *MetricQueryManager) clearAutomationBreachesLocked(autoKey string) {
+	prefix := autoKey + "/"
 	for k := range m.breaches {
 		if strings.HasPrefix(k, prefix) {
 			delete(m.breaches, k)
@@ -226,7 +240,7 @@ func (m *MetricQueryManager) clearPolicyBreachesLocked(policyKey string) {
 	}
 }
 
-func (m *MetricQueryManager) startPolicyLocked(baseCtx context.Context, st *metricQueryPolicyState) {
+func (m *MetricQueryManager) startAutomationLocked(baseCtx context.Context, st *metricQueryAutomationState) {
 	if st == nil || len(st.entries) == 0 || baseCtx == nil {
 		return
 	}
@@ -237,12 +251,12 @@ func (m *MetricQueryManager) startPolicyLocked(baseCtx context.Context, st *metr
 		st.wg.Add(1)
 		go func() {
 			defer st.wg.Done()
-			m.pollLoop(ctx, st.namespace, st.policyName, ent)
+			m.pollLoop(ctx, st.namespace, st.automationName, ent)
 		}()
 	}
 }
 
-func (m *MetricQueryManager) pollLoop(ctx context.Context, namespace, policyName string, entry metricQueryTriggerEntry) {
+func (m *MetricQueryManager) pollLoop(ctx context.Context, namespace, automationName string, entry metricQueryTriggerEntry) {
 	interval := defaultMetricQueryInterval
 	if entry.spec.Interval != nil && entry.spec.Interval.Duration > 0 {
 		interval = entry.spec.Interval.Duration
@@ -256,11 +270,11 @@ func (m *MetricQueryManager) pollLoop(ctx context.Context, namespace, policyName
 			return
 		case <-ticker.C:
 			pollCtx, cancel := context.WithTimeout(ctx, max(defaultPollHTTPTimeout, interval/2))
-			_, _, err := m.PollOnce(pollCtx, namespace, policyName, entry.triggerName, entry.spec)
+			_, _, err := m.PollOnce(pollCtx, namespace, automationName, entry.triggerName, entry.spec)
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				m.logger.Warn("metricQuery poll failed",
-					slog.String("policy", policyName),
+					slog.String("automation", automationName),
 					slog.String("trigger", entry.triggerName),
 					slog.Any("error", err),
 				)
@@ -271,12 +285,12 @@ func (m *MetricQueryManager) pollLoop(ctx context.Context, namespace, policyName
 
 // PollOnce executes one PromQL instant query against spec.URL, evaluates
 // spec.Condition via CEL, updates any spec.ForDuration breach timer, and emits
-// a RemediationRun once the breach is sustained.
+// an AutomationRun once the breach is sustained.
 func (m *MetricQueryManager) PollOnce(
 	ctx context.Context,
-	policyNamespace, policyName, triggerName string,
-	spec faberv1alpha1.MetricQueryTrigger,
-) (*faberv1alpha1.RemediationRun, bool, error) {
+	namespace, automationName, triggerName string,
+	spec MetricQuerySpec,
+) (*faberv1beta1.AutomationRun, bool, error) {
 	u, err := validateHTTPURL(spec.URL, true)
 	if err != nil {
 		return nil, false, err
@@ -288,7 +302,7 @@ func (m *MetricQueryManager) PollOnce(
 	q.Set("query", spec.Query)
 	u.RawQuery = q.Encode()
 
-	authToken, err := resolveSecretValue(ctx, m.emitter.secretReader(), policyNamespace, spec.AuthSecretRef)
+	authToken, err := resolveSecretValue(ctx, m.emitter.secretReader(), namespace, spec.AuthSecretRef)
 	if err != nil {
 		return nil, false, err
 	}
@@ -329,7 +343,7 @@ func (m *MetricQueryManager) PollOnce(
 	}
 
 	now := m.now().UTC()
-	stateKey := policyNamespace + "/" + policyName + "/" + triggerName
+	stateKey := namespace + "/" + automationName + "/" + triggerName
 	var forDur time.Duration
 	if spec.ForDuration != nil && spec.ForDuration.Duration > 0 {
 		forDur = spec.ForDuration.Duration
@@ -358,11 +372,10 @@ func (m *MetricQueryManager) PollOnce(
 	}
 
 	run, emitted, emitErr := m.emitter.emitRun(
-		ctx, policyNamespace, policyName, TriggerSourceMetricQuery, triggerName,
-		policyName+"/"+triggerName, inputMap,
+		ctx, namespace, automationName, TriggerSourceMetricQuery, triggerName,
+		automationName+"/"+triggerName, inputMap,
 	)
 	if emitErr != nil {
-		// Allow retry on the next poll when run creation fails transiently.
 		m.resetBreachFired(stateKey)
 		return nil, false, emitErr
 	}

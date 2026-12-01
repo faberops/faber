@@ -14,7 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/store"
@@ -30,12 +30,12 @@ const MaxLearnedRulesBytes = 2048
 
 // RulesFetcherFunc reads a repository rules file (for example .faber/rules.md)
 // from the repository default branch. Missing files return ("", nil).
-type RulesFetcherFunc func(ctx context.Context, repo *faberv1alpha1.GitOpsRepository, rulesFile string) (string, error)
+type RulesFetcherFunc func(ctx context.Context, repo *faberv1beta1.Repository, rulesFile string) (string, error)
 
 // NewForgeRulesFetcher returns a RulesFetcherFunc backed by forge.NewFromRepository
 // and forge.ReadRepoFile. Repositories without forge credentials return ("", nil).
 func NewForgeRulesFetcher(k8sReader client.Reader, httpClient *http.Client, metrics *observability.Metrics) RulesFetcherFunc {
-	return func(ctx context.Context, repo *faberv1alpha1.GitOpsRepository, rulesFile string) (string, error) {
+	return func(ctx context.Context, repo *faberv1beta1.Repository, rulesFile string) (string, error) {
 		if repo == nil || k8sReader == nil || !forge.HasCredentials(repo) {
 			return "", nil
 		}
@@ -67,9 +67,11 @@ type Assembler struct {
 
 // AssembleRequest specifies the CRs and optional Tier 1 snippets for context assembly.
 type AssembleRequest struct {
-	Repository       *faberv1alpha1.GitOpsRepository
-	Policy           *faberv1alpha1.MaintenancePolicy
-	Run              *faberv1alpha1.RemediationRun
+	Repository       *faberv1beta1.Repository
+	Automation       *faberv1beta1.Automation
+	Playbook         *faberv1beta1.Playbook
+	Run              *faberv1beta1.AutomationRun
+	SystemPrompt     string
 	RepoSnippets     []string
 	RepoRulesContent string
 }
@@ -85,11 +87,11 @@ type AssembledContext struct {
 // Assemble loads curated repository standards into the cacheable prefix and
 // injects compact recent run records for the run's dedupe key into the user prompt.
 func (a *Assembler) Assemble(ctx context.Context, req AssembleRequest) (*AssembledContext, error) {
-	if req.Policy == nil {
-		return nil, errors.New("context: maintenance policy is required")
+	if req.Automation == nil {
+		return nil, errors.New("context: automation is required")
 	}
 	if req.Run == nil {
-		return nil, errors.New("context: remediation run is required")
+		return nil, errors.New("context: automation run is required")
 	}
 
 	standards, err := a.loadRepoStandards(ctx, req.Repository, req.RepoRulesContent)
@@ -104,9 +106,9 @@ func (a *Assembler) Assemble(ctx context.Context, req AssembleRequest) (*Assembl
 
 	var history []store.RunHistoryRecord
 	if a.Store != nil && strings.TrimSpace(req.Run.Spec.DedupeKey) != "" {
-		history, err = a.Store.ListRecentByDedupeKey(ctx, req.Policy.Name, req.Run.Spec.DedupeKey, limit)
+		history, err = a.Store.ListRecentByDedupeKey(ctx, req.Automation.Name, req.Run.Spec.DedupeKey, limit)
 		if err != nil {
-			return nil, fmt.Errorf("context: load recent runs for %s/%s: %w", req.Policy.Name, req.Run.Spec.DedupeKey, err)
+			return nil, fmt.Errorf("context: load recent runs for %s/%s: %w", req.Automation.Name, req.Run.Spec.DedupeKey, err)
 		}
 	}
 
@@ -115,16 +117,33 @@ func (a *Assembler) Assemble(ctx context.Context, req AssembleRequest) (*Assembl
 		prFeedback = a.loadPRFeedbackFromHistory(ctx, history)
 	}
 
+	sysPrompt := strings.TrimSpace(req.SystemPrompt)
+	if sysPrompt == "" && req.Playbook != nil {
+		var parts []string
+		if sp := strings.TrimSpace(req.Playbook.Spec.SystemPrompt); sp != "" {
+			parts = append(parts, sp)
+		}
+		if p := strings.TrimSpace(req.Playbook.Spec.Prompt); p != "" {
+			parts = append(parts, p)
+		}
+		if req.Automation.Spec.Overrides != nil {
+			if ap := strings.TrimSpace(req.Automation.Spec.Overrides.PromptAppend); ap != "" {
+				parts = append(parts, ap)
+			}
+		}
+		sysPrompt = strings.Join(parts, "\n\n")
+	}
+
 	userMsg := buildUserMessage(req, history, prFeedback)
 	return &AssembledContext{
 		RepoStandards: standards,
-		SystemPrompt:  strings.TrimSpace(req.Policy.Spec.SystemPrompt),
+		SystemPrompt:  sysPrompt,
 		UserMessage:   userMsg,
 		History:       history,
 	}, nil
 }
 
-func (a *Assembler) loadRepoStandards(ctx context.Context, repo *faberv1alpha1.GitOpsRepository, providedRules string) (string, error) {
+func (a *Assembler) loadRepoStandards(ctx context.Context, repo *faberv1beta1.Repository, providedRules string) (string, error) {
 	if repo == nil {
 		return "", nil
 	}
@@ -221,7 +240,7 @@ type prFeedbackContext struct {
 	ReviewFeedback []prFeedbackItem `json:"reviewFeedback"`
 }
 
-func extractPRFeedbackFromInput(run *faberv1alpha1.RemediationRun) *prFeedbackContext {
+func extractPRFeedbackFromInput(run *faberv1beta1.AutomationRun) *prFeedbackContext {
 	if run == nil || run.Spec.Input == nil || len(run.Spec.Input.Raw) == 0 {
 		return nil
 	}
@@ -229,7 +248,7 @@ func extractPRFeedbackFromInput(run *faberv1alpha1.RemediationRun) *prFeedbackCo
 	if err := json.Unmarshal(run.Spec.Input.Raw, &parsed); err != nil {
 		return nil
 	}
-	if len(parsed.ReviewFeedback) == 0 && !strings.EqualFold(strings.TrimSpace(run.Spec.TriggerSource), faberv1alpha1.TriggerSourcePRFeedback) {
+	if len(parsed.ReviewFeedback) == 0 && !strings.EqualFold(strings.TrimSpace(run.Spec.TriggerSource), faberv1beta1.TriggerSourcePRFeedback) {
 		return nil
 	}
 	if len(parsed.ReviewFeedback) == 0 && parsed.PRNumber <= 0 && strings.TrimSpace(parsed.Branch) == "" {
@@ -244,7 +263,7 @@ func (a *Assembler) loadPRFeedbackFromHistory(ctx context.Context, history []sto
 		return nil
 	}
 	for _, rec := range history {
-		if rec.PRState != string(faberv1alpha1.PullRequestStateOpen) || rec.RunID == "" {
+		if rec.PRState != string(faberv1beta1.PullRequestStateOpen) || rec.RunID == "" {
 			continue
 		}
 		steps, err := stepStore.ListSteps(ctx, rec.RunID)
@@ -274,7 +293,7 @@ func (a *Assembler) loadPRFeedbackFromHistory(ctx context.Context, history []sto
 func buildUserMessage(req AssembleRequest, history []store.RunHistoryRecord, prFeedback *prFeedbackContext) string {
 	var b strings.Builder
 	b.WriteString("## Run Metadata\n")
-	fmt.Fprintf(&b, "- Policy: %s\n", req.Policy.Name)
+	fmt.Fprintf(&b, "- Automation: %s\n", req.Automation.Name)
 	if req.Repository != nil {
 		ef := req.Repository.Spec.EffectiveForge()
 		fmt.Fprintf(&b, "- Repository: %s/%s (branch %s)\n",
@@ -429,20 +448,8 @@ type correlationPromptContext struct {
 	Summary           string   `json:"summary"`
 }
 
-func extractCorrelationContext(run *faberv1alpha1.RemediationRun) *correlationPromptContext {
-	if run == nil {
-		return nil
-	}
-	if c := run.Status.Correlation; c != nil && (c.GroupID != "" || c.AbsorbedCount > 0 || len(c.AffectedWorkloads) > 0 || c.Summary != "") {
-		return &correlationPromptContext{
-			GroupID:           strings.TrimSpace(c.GroupID),
-			GroupBy:           strings.TrimSpace(c.GroupBy),
-			AbsorbedCount:     int(c.AbsorbedCount),
-			AffectedWorkloads: append([]string(nil), c.AffectedWorkloads...),
-			Summary:           strings.TrimSpace(c.Summary),
-		}
-	}
-	if run.Spec.Input == nil || len(run.Spec.Input.Raw) == 0 {
+func extractCorrelationContext(run *faberv1beta1.AutomationRun) *correlationPromptContext {
+	if run == nil || run.Spec.Input == nil || len(run.Spec.Input.Raw) == 0 {
 		return nil
 	}
 	var wrapper struct {

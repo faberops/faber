@@ -21,7 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -34,7 +34,7 @@ const (
 	maxFeedbackItems     = 25
 	maxFeedbackBodyBytes = 2000
 
-	labelPolicy        = "faberops.dev/policy"
+	labelAutomation    = "faberops.dev/automation"
 	labelTriggerSource = "faberops.dev/trigger-source"
 )
 
@@ -216,12 +216,15 @@ type PRFeedbackSyncerConfig struct {
 	LearningEnabled bool
 	Logger          *slog.Logger
 	Now             func() time.Time
+	// OnPRRevert is invoked when a pull request is detected as reverted so the
+	// caller can automatically demote earned trust on Automation.status.trust[].
+	OnPRRevert func(ctx context.Context, namespace, automationName string, prNumber int, detail string) error
 }
 
 // PRFeedbackSyncer polls GitHub, GitLab, Forgejo and Gitea for stored runs whose
 // PR/MR state is still "open", syncs merged/closed transitions back into store
-// and RemediationRun CR status, and triggers bounded pr_feedback follow-up runs
-// for policies with spec.policy.respondToPRFeedback enabled.
+// and AutomationRun CR status, and triggers bounded pr_feedback follow-up runs
+// for automations that enable PR feedback handling.
 type PRFeedbackSyncer struct {
 	store           store.Store
 	k8sClient       client.Client
@@ -232,6 +235,7 @@ type PRFeedbackSyncer struct {
 	learningEnabled bool
 	logger          *slog.Logger
 	now             func() time.Time
+	onPRRevert      func(ctx context.Context, namespace, automationName string, prNumber int, detail string) error
 }
 
 // NewPRFeedbackSyncer constructs a forge-agnostic PRFeedbackSyncer.
@@ -256,6 +260,7 @@ func NewPRFeedbackSyncer(cfg PRFeedbackSyncerConfig) (*PRFeedbackSyncer, error) 
 		learningEnabled: cfg.LearningEnabled,
 		logger:          logger,
 		now:             cfg.Now,
+		onPRRevert:      cfg.OnPRRevert,
 	}, nil
 }
 
@@ -347,7 +352,7 @@ func (s *PRFeedbackSyncer) listAllOpenPRRuns(ctx context.Context) ([]store.Run, 
 	offset := 0
 	for {
 		batch, err := s.store.ListRuns(ctx, store.RunFilter{
-			PRState: string(faberv1alpha1.PullRequestStateOpen),
+			PRState: string(faberv1beta1.PullRequestStateOpen),
 			Limit:   prSyncPageSize,
 			Offset:  offset,
 		})
@@ -364,16 +369,16 @@ func (s *PRFeedbackSyncer) listAllOpenPRRuns(ctx context.Context) ([]store.Run, 
 }
 
 func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, runs []store.Run) error {
-	var repo faberv1alpha1.GitOpsRepository
+	var repo faberv1beta1.Repository
 	if err := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: key.namespace, Name: key.repoName}, &repo); err != nil {
 		if apierrors.IsNotFound(err) {
-			s.logger.Warn("skip PR sync for missing GitOpsRepository",
+			s.logger.Warn("skip PR sync for missing Repository",
 				slog.String("namespace", key.namespace),
 				slog.String("repository", key.repoName),
 			)
 			return nil
 		}
-		return fmt.Errorf("forge: load GitOpsRepository %s/%s: %w", key.namespace, key.repoName, err)
+		return fmt.Errorf("forge: load Repository %s/%s: %w", key.namespace, key.repoName, err)
 	}
 
 	drv, err := s.buildForge(ctx, &repo)
@@ -417,7 +422,7 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 			infoCache[run.PRNumber] = prInfo
 		}
 
-		if prInfo.State == faberv1alpha1.PullRequestStateMerged || prInfo.State == faberv1alpha1.PullRequestStateClosed {
+		if prInfo.State == faberv1beta1.PullRequestStateMerged || prInfo.State == faberv1beta1.PullRequestStateClosed {
 			prevState := run.PRState
 			run.PRState = string(prInfo.State)
 			if err := s.store.UpdateRun(ctx, &run); err != nil {
@@ -428,15 +433,21 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 			s.patchRunCRStatusBestEffort(ctx, run.Namespace, run.Name, prInfo.State)
 			s.publishPRStateChanged(ctx, &run, prevState, prInfo.State)
 
+			if prInfo.State == faberv1beta1.PullRequestStateClosed && s.onPRRevert != nil && strings.TrimSpace(run.PolicyName) != "" {
+				if demErr := s.onPRRevert(ctx, run.Namespace, run.PolicyName, run.PRNumber, fmt.Sprintf("PR #%d closed without merge", run.PRNumber)); demErr != nil {
+					errs = append(errs, fmt.Errorf("forge: demote trust on closed PR #%d: %w", run.PRNumber, demErr))
+				}
+			}
+
 			if learningActive {
 				latest := prLatestRun[run.PRNumber]
 				switch prInfo.State {
-				case faberv1alpha1.PullRequestStateClosed:
+				case faberv1beta1.PullRequestStateClosed:
 					if !recordedClosed[run.PRNumber] {
 						recordedClosed[run.PRNumber] = true
 						s.recordClosedPRSignal(ctx, drv, &repo, latest, prInfo)
 					}
-				case faberv1alpha1.PullRequestStateMerged:
+				case faberv1beta1.PullRequestStateMerged:
 					if !recordedHumanEdit[run.PRNumber] {
 						recordedHumanEdit[run.PRNumber] = true
 						s.recordHumanEditPRSignal(ctx, drv, &repo, latest, prInfo, prFaberSHAs[run.PRNumber])
@@ -446,7 +457,7 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 			continue
 		}
 
-		if prInfo.State == faberv1alpha1.PullRequestStateOpen {
+		if prInfo.State == faberv1beta1.PullRequestStateOpen {
 			gk := openPRGroupKey{policyName: run.PolicyName, prNumber: run.PRNumber}
 			grp, exists := stillOpen[gk]
 			if !exists {
@@ -474,8 +485,8 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 		return stillOpenKeys[i].prNumber < stillOpenKeys[j].prNumber
 	})
 
-	policyCache := make(map[string]*faberv1alpha1.MaintenancePolicy)
-	var existingCRs []faberv1alpha1.RemediationRun
+	autoCache := make(map[string]*faberv1beta1.Automation)
+	var existingCRs []faberv1beta1.AutomationRun
 	crsLoaded := false
 
 	for _, gk := range stillOpenKeys {
@@ -484,37 +495,37 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 			break
 		}
 
-		pol, loaded := policyCache[gk.policyName]
+		auto, loaded := autoCache[gk.policyName]
 		if !loaded {
-			var fetched faberv1alpha1.MaintenancePolicy
+			var fetched faberv1beta1.Automation
 			if getErr := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: key.namespace, Name: gk.policyName}, &fetched); getErr != nil {
 				if !apierrors.IsNotFound(getErr) {
-					errs = append(errs, fmt.Errorf("forge: load MaintenancePolicy %s/%s: %w", key.namespace, gk.policyName, getErr))
+					errs = append(errs, fmt.Errorf("forge: load Automation %s/%s: %w", key.namespace, gk.policyName, getErr))
 				}
-				policyCache[gk.policyName] = nil
+				autoCache[gk.policyName] = nil
 				continue
 			}
-			pol = &fetched
-			policyCache[gk.policyName] = pol
+			auto = &fetched
+			autoCache[gk.policyName] = auto
 		}
-		if pol == nil || pol.Spec.Suspended {
+		if auto == nil || auto.Spec.Suspended {
 			continue
 		}
-		if !pol.Spec.Policy.RespondToPRFeedback && !learningActive {
+		if !automationRespondsToPRFeedback(auto) && !learningActive {
 			continue
 		}
 
 		if !crsLoaded {
-			var runList faberv1alpha1.RemediationRunList
+			var runList faberv1beta1.AutomationRunList
 			if listErr := s.k8sClient.List(ctx, &runList, client.InNamespace(key.namespace)); listErr != nil {
-				errs = append(errs, fmt.Errorf("forge: list RemediationRuns in %s: %w", key.namespace, listErr))
+				errs = append(errs, fmt.Errorf("forge: list AutomationRuns in %s: %w", key.namespace, listErr))
 				break
 			}
 			existingCRs = runList.Items
 			crsLoaded = true
 		}
 
-		created, fbErr := s.syncOpenPRFeedback(ctx, drv, &repo, pol, stillOpen[gk], existingCRs)
+		created, fbErr := s.syncOpenPRFeedback(ctx, drv, &repo, auto, stillOpen[gk], existingCRs)
 		if fbErr != nil {
 			errs = append(errs, fbErr)
 			continue
@@ -527,14 +538,27 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 	return errors.Join(errs...)
 }
 
+func automationRespondsToPRFeedback(auto *faberv1beta1.Automation) bool {
+	if auto == nil {
+		return false
+	}
+	if auto.Spec.Parameters != nil && strings.EqualFold(strings.TrimSpace(auto.Spec.Parameters["respondToPRFeedback"]), "true") {
+		return true
+	}
+	if auto.Annotations != nil && strings.EqualFold(strings.TrimSpace(auto.Annotations["faberops.dev/respond-to-pr-feedback"]), "true") {
+		return true
+	}
+	return false
+}
+
 func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 	ctx context.Context,
 	drv Forge,
-	repo *faberv1alpha1.GitOpsRepository,
-	policy *faberv1alpha1.MaintenancePolicy,
+	repo *faberv1beta1.Repository,
+	auto *faberv1beta1.Automation,
 	grp *openPRGroup,
-	existingCRs []faberv1alpha1.RemediationRun,
-) (*faberv1alpha1.RemediationRun, error) {
+	existingCRs []faberv1beta1.AutomationRun,
+) (*faberv1beta1.AutomationRun, error) {
 	latestRun := grp.latestRun
 	prNumber := latestRun.PRNumber
 	ef := repo.Spec.EffectiveForge()
@@ -548,7 +572,7 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 		return nil, nil
 	}
 	if branch == "" {
-		if det, err := DeterministicBranchName(ef.BranchPrefix, policy.Name, latestRun.DedupeKey, ef.DefaultBranch); err == nil {
+		if det, err := DeterministicBranchName(ef.BranchPrefix, auto.Name, latestRun.DedupeKey, ef.DefaultBranch); err == nil {
 			branch = det
 		}
 	}
@@ -577,13 +601,13 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 	}
 
 	if s.isLearningActive(repo) {
-		s.recordReviewLearningSignals(ctx, repo, policy.Name, latestRun, prNumber, headSHA, actionable)
+		s.recordReviewLearningSignals(ctx, repo, auto.Name, latestRun, prNumber, headSHA, actionable)
 	}
-	if !policy.Spec.Policy.RespondToPRFeedback {
+	if !automationRespondsToPRFeedback(auto) {
 		return nil, nil
 	}
 
-	processedReviews, processedComments, processedWatermarks, err := s.loadProcessedFeedback(ctx, policy.Name, prNumber, grp.runIDs, existingCRs)
+	processedReviews, processedComments, processedWatermarks, err := s.loadProcessedFeedback(ctx, auto.Name, prNumber, grp.runIDs, existingCRs)
 	if err != nil {
 		return nil, err
 	}
@@ -603,10 +627,10 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 	}
 
 	if len(unprocessed) == 0 {
-		s.recordFeedbackMetric(policy.Name, observability.PRFeedbackOutcomeSkippedDuplicate)
+		s.recordFeedbackMetric(auto.Name, observability.PRFeedbackOutcomeSkippedDuplicate)
 		s.logger.Info("skipping duplicate PR review feedback",
 			slog.String("provider", string(drv.Provider())),
-			slog.String("policy", policy.Name),
+			slog.String("automation", auto.Name),
 			slog.Int("pr_number", prNumber),
 			slog.String("branch", branch),
 			slog.String("head_sha", headSHA),
@@ -618,10 +642,10 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 	reviewIDs, commentIDs := collectFeedbackIDs(unprocessed)
 	watermark := buildFeedbackWatermark(prNumber, headSHA, reviewIDs, commentIDs)
 	if _, seen := processedWatermarks[watermark]; seen {
-		s.recordFeedbackMetric(policy.Name, observability.PRFeedbackOutcomeSkippedDuplicate)
+		s.recordFeedbackMetric(auto.Name, observability.PRFeedbackOutcomeSkippedDuplicate)
 		s.logger.Info("skipping duplicate PR review feedback watermark",
 			slog.String("provider", string(drv.Provider())),
-			slog.String("policy", policy.Name),
+			slog.String("automation", auto.Name),
 			slog.Int("pr_number", prNumber),
 			slog.String("watermark", watermark),
 			slog.String("dedupe_key", latestRun.DedupeKey),
@@ -635,15 +659,15 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 	}
 	now := nowFn().UTC()
 
-	blocked, reason, err := s.checkFollowUpBudget(ctx, policy, latestRun.DedupeKey, existingCRs, now)
+	blocked, reason, err := s.checkFollowUpBudget(ctx, auto, latestRun.DedupeKey, existingCRs, now)
 	if err != nil {
 		return nil, err
 	}
 	if blocked {
-		s.recordFeedbackMetric(policy.Name, observability.PRFeedbackOutcomeSkippedBudget)
-		s.logger.Info("skipping PR review feedback follow-up due to policy budget",
+		s.recordFeedbackMetric(auto.Name, observability.PRFeedbackOutcomeSkippedBudget)
+		s.logger.Info("skipping PR review feedback follow-up due to automation budget",
 			slog.String("provider", string(drv.Provider())),
-			slog.String("policy", policy.Name),
+			slog.String("automation", auto.Name),
 			slog.Int("pr_number", prNumber),
 			slog.String("branch", branch),
 			slog.String("dedupe_key", latestRun.DedupeKey),
@@ -665,36 +689,36 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 	}
 
 	annotations := map[string]string{
-		faberv1alpha1.AnnotationPRFeedbackWatermark: watermark,
-		faberv1alpha1.AnnotationPRNumber:            strconv.Itoa(prNumber),
+		faberv1beta1.AnnotationPRFeedbackWatermark: watermark,
+		faberv1beta1.AnnotationPRNumber:            strconv.Itoa(prNumber),
 	}
 	if len(reviewIDs) > 0 {
-		annotations[faberv1alpha1.AnnotationPRReviewIDs] = joinInt64s(reviewIDs)
+		annotations[faberv1beta1.AnnotationPRReviewIDs] = joinInt64s(reviewIDs)
 	}
 	if len(commentIDs) > 0 {
-		annotations[faberv1alpha1.AnnotationPRCommentIDs] = joinInt64s(commentIDs)
+		annotations[faberv1beta1.AnnotationPRCommentIDs] = joinInt64s(commentIDs)
 	}
 
-	followUp := &faberv1alpha1.RemediationRun{
+	followUp := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      makePRFeedbackRunName(policy.Name, prNumber),
-			Namespace: policy.Namespace,
+			Name:      makePRFeedbackRunName(auto.Name, prNumber),
+			Namespace: auto.Namespace,
 			Labels: map[string]string{
-				labelPolicy:        policy.Name,
-				labelTriggerSource: faberv1alpha1.TriggerSourcePRFeedback,
+				labelAutomation:    auto.Name,
+				labelTriggerSource: faberv1beta1.TriggerSourcePRFeedback,
 			},
 			Annotations: annotations,
 		},
-		Spec: faberv1alpha1.RemediationRunSpec{
-			PolicyRef:     faberv1alpha1.LocalObjectRef{Name: policy.Name},
-			TriggerSource: faberv1alpha1.TriggerSourcePRFeedback,
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
+			TriggerSource: faberv1beta1.TriggerSourcePRFeedback,
 			DedupeKey:     latestRun.DedupeKey,
 			DryRun:        false,
 			Input:         &apiextensionsv1.JSON{Raw: rawInput},
 		},
 	}
 	if err := s.k8sClient.Create(ctx, followUp); err != nil {
-		return nil, fmt.Errorf("forge: create pr_feedback RemediationRun for PR #%d: %w", prNumber, err)
+		return nil, fmt.Errorf("forge: create pr_feedback AutomationRun for PR #%d: %w", prNumber, err)
 	}
 
 	stepPayload, marshalErr := json.Marshal(prFeedbackStepPayload{
@@ -724,7 +748,7 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 		}
 		if _, pubErr := s.store.Publish(ctx, store.RunEvent{
 			RunID:       latestRun.ID,
-			PolicyName:  policy.Name,
+			PolicyName:  auto.Name,
 			Type:        "pr.feedback_received",
 			PayloadJSON: string(stepPayload),
 		}); pubErr != nil {
@@ -736,10 +760,10 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 		}
 	}
 
-	s.recordFeedbackMetric(policy.Name, observability.PRFeedbackOutcomeTriggered)
-	s.logger.Info("triggered follow-up remediation run for PR review feedback",
+	s.recordFeedbackMetric(auto.Name, observability.PRFeedbackOutcomeTriggered)
+	s.logger.Info("triggered follow-up automation run for PR review feedback",
 		slog.String("provider", string(drv.Provider())),
-		slog.String("policy", policy.Name),
+		slog.String("automation", auto.Name),
 		slog.Int("pr_number", prNumber),
 		slog.String("branch", branch),
 		slog.String("head_sha", headSHA),
@@ -752,10 +776,10 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 
 func (s *PRFeedbackSyncer) loadProcessedFeedback(
 	ctx context.Context,
-	policyName string,
+	automationName string,
 	prNumber int,
 	runIDs []string,
-	existingCRs []faberv1alpha1.RemediationRun,
+	existingCRs []faberv1beta1.AutomationRun,
 ) (map[int64]struct{}, map[int64]struct{}, map[string]struct{}, error) {
 	reviewIDs := make(map[int64]struct{})
 	commentIDs := make(map[int64]struct{})
@@ -807,22 +831,22 @@ func (s *PRFeedbackSyncer) loadProcessedFeedback(
 	prNumStr := strconv.Itoa(prNumber)
 	for i := range existingCRs {
 		cr := &existingCRs[i]
-		if cr.Spec.PolicyRef.Name != policyName || cr.Spec.TriggerSource != faberv1alpha1.TriggerSourcePRFeedback {
+		if cr.Spec.AutomationRef.Name != automationName || cr.Spec.TriggerSource != faberv1beta1.TriggerSourcePRFeedback {
 			continue
 		}
 		if cr.Annotations == nil {
 			continue
 		}
-		if cr.Annotations[faberv1alpha1.AnnotationPRNumber] != prNumStr {
+		if cr.Annotations[faberv1beta1.AnnotationPRNumber] != prNumStr {
 			continue
 		}
-		if wm := strings.TrimSpace(cr.Annotations[faberv1alpha1.AnnotationPRFeedbackWatermark]); wm != "" {
+		if wm := strings.TrimSpace(cr.Annotations[faberv1beta1.AnnotationPRFeedbackWatermark]); wm != "" {
 			watermarks[wm] = struct{}{}
 		}
-		for _, id := range parseInt64List(cr.Annotations[faberv1alpha1.AnnotationPRReviewIDs]) {
+		for _, id := range parseInt64List(cr.Annotations[faberv1beta1.AnnotationPRReviewIDs]) {
 			reviewIDs[id] = struct{}{}
 		}
-		for _, id := range parseInt64List(cr.Annotations[faberv1alpha1.AnnotationPRCommentIDs]) {
+		for _, id := range parseInt64List(cr.Annotations[faberv1beta1.AnnotationPRCommentIDs]) {
 			commentIDs[id] = struct{}{}
 		}
 	}
@@ -832,30 +856,34 @@ func (s *PRFeedbackSyncer) loadProcessedFeedback(
 
 func (s *PRFeedbackSyncer) checkFollowUpBudget(
 	ctx context.Context,
-	policy *faberv1alpha1.MaintenancePolicy,
+	auto *faberv1beta1.Automation,
 	dedupeKey string,
-	existingCRs []faberv1alpha1.RemediationRun,
+	existingCRs []faberv1beta1.AutomationRun,
 	now time.Time,
 ) (bool, string, error) {
-	maxConcurrent := int(policy.Spec.Policy.MaxConcurrent)
-	if maxConcurrent <= 0 {
-		maxConcurrent = 1
+	var limits *faberv1beta1.RunLimits
+	if auto.Spec.Overrides != nil && auto.Spec.Overrides.Limits != nil {
+		limits = auto.Spec.Overrides.Limits
+	}
+	maxConcurrent := 1
+	if limits != nil && limits.MaxConcurrent > 0 {
+		maxConcurrent = int(limits.MaxConcurrent)
 	}
 
-	activePolicyRuns := 0
+	activeRuns := 0
 	for i := range existingCRs {
 		cr := &existingCRs[i]
-		if cr.Spec.PolicyRef.Name != policy.Name {
+		if cr.Spec.AutomationRef.Name != auto.Name {
 			continue
 		}
 		if !cr.Status.Phase.IsTerminal() {
 			if dedupeKey != "" && cr.Spec.DedupeKey == dedupeKey {
 				return true, "active_run_for_key", nil
 			}
-			activePolicyRuns++
+			activeRuns++
 		}
 	}
-	if activePolicyRuns >= maxConcurrent {
+	if activeRuns >= maxConcurrent {
 		return true, "max_concurrent", nil
 	}
 
@@ -863,40 +891,32 @@ func (s *PRFeedbackSyncer) checkFollowUpBudget(
 		return false, "", nil
 	}
 
-	hasCooldown := policy.Spec.Policy.Cooldown != nil && policy.Spec.Policy.Cooldown.Duration > 0
-	maxPerKey := int(policy.Spec.Policy.MaxRunsPerKey)
-	if !hasCooldown && maxPerKey <= 0 {
+	hasCooldown := limits != nil && limits.Cooldown != nil && limits.Cooldown.Duration > 0
+	if !hasCooldown {
 		return false, "", nil
 	}
 
-	var cutoff time.Time
-	if hasCooldown {
-		cutoff = now.Add(-policy.Spec.Policy.Cooldown.Duration)
-		if maxPerKey <= 0 {
-			maxPerKey = 1
-		}
-	}
+	cutoff := now.Add(-limits.Cooldown.Duration)
+	maxPerKey := 1
 
 	countedKeys := make(map[string]struct{})
 	recordRun := func(key, phase string, ts time.Time) {
-		if phase == string(faberv1alpha1.RunPhaseSkipped) || phase == string(faberv1alpha1.RunPhaseCancelled) {
+		if phase == string(faberv1beta1.RunPhaseSkipped) || phase == string(faberv1beta1.RunPhaseCancelled) {
 			return
 		}
-		if hasCooldown {
-			if ts.IsZero() || ts.Before(cutoff) {
-				return
-			}
+		if ts.IsZero() || ts.Before(cutoff) {
+			return
 		}
 		countedKeys[key] = struct{}{}
 	}
 
 	storeRuns, err := s.store.ListRuns(ctx, store.RunFilter{
-		PolicyName: policy.Name,
+		PolicyName: auto.Name,
 		DedupeKey:  dedupeKey,
 		Limit:      200,
 	})
 	if err != nil {
-		return false, "", fmt.Errorf("forge: list runs for %s/%s budget check: %w", policy.Name, dedupeKey, err)
+		return false, "", fmt.Errorf("forge: list runs for %s/%s budget check: %w", auto.Name, dedupeKey, err)
 	}
 	for i := range storeRuns {
 		r := storeRuns[i]
@@ -913,7 +933,7 @@ func (s *PRFeedbackSyncer) checkFollowUpBudget(
 
 	for i := range existingCRs {
 		cr := &existingCRs[i]
-		if cr.Spec.PolicyRef.Name != policy.Name || cr.Spec.DedupeKey != dedupeKey {
+		if cr.Spec.AutomationRef.Name != auto.Name || cr.Spec.DedupeKey != dedupeKey {
 			continue
 		}
 		var ts time.Time
@@ -929,10 +949,7 @@ func (s *PRFeedbackSyncer) checkFollowUpBudget(
 	}
 
 	if len(countedKeys) >= maxPerKey {
-		if hasCooldown {
-			return true, "cooldown", nil
-		}
-		return true, "max_runs_per_key", nil
+		return true, "cooldown", nil
 	}
 	return false, "", nil
 }
@@ -943,21 +960,21 @@ func (s *PRFeedbackSyncer) recordFeedbackMetric(policyName, outcome string) {
 	}
 }
 
-func (s *PRFeedbackSyncer) buildForge(ctx context.Context, repo *faberv1alpha1.GitOpsRepository) (Forge, error) {
+func (s *PRFeedbackSyncer) buildForge(ctx context.Context, repo *faberv1beta1.Repository) (Forge, error) {
 	if s.forgeFactory != nil {
 		return s.forgeFactory(ctx, repo)
 	}
 	return NewFromRepository(ctx, s.k8sClient, repo, s.httpClient, s.metrics, s.now)
 }
 
-func (s *PRFeedbackSyncer) patchRunCRStatusBestEffort(ctx context.Context, namespace, name string, newState faberv1alpha1.PullRequestState) {
+func (s *PRFeedbackSyncer) patchRunCRStatusBestEffort(ctx context.Context, namespace, name string, newState faberv1beta1.PullRequestState) {
 	if namespace == "" || name == "" {
 		return
 	}
-	var cr faberv1alpha1.RemediationRun
+	var cr faberv1beta1.AutomationRun
 	if err := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &cr); err != nil {
 		if !apierrors.IsNotFound(err) {
-			s.logger.Warn("load RemediationRun for PR state patch failed",
+			s.logger.Warn("load AutomationRun for PR state patch failed",
 				slog.String("namespace", namespace),
 				slog.String("name", name),
 				slog.Any("error", err),
@@ -971,7 +988,7 @@ func (s *PRFeedbackSyncer) patchRunCRStatusBestEffort(ctx context.Context, names
 	patch := client.MergeFrom(cr.DeepCopy())
 	cr.Status.PR.State = newState
 	if err := s.k8sClient.Status().Patch(ctx, &cr, patch); err != nil {
-		s.logger.Warn("patch RemediationRun PR state failed",
+		s.logger.Warn("patch AutomationRun PR state failed",
 			slog.String("namespace", namespace),
 			slog.String("name", name),
 			slog.String("pr_state", string(newState)),
@@ -980,7 +997,7 @@ func (s *PRFeedbackSyncer) patchRunCRStatusBestEffort(ctx context.Context, names
 	}
 }
 
-func (s *PRFeedbackSyncer) publishPRStateChanged(ctx context.Context, run *store.Run, prevState string, newState faberv1alpha1.PullRequestState) {
+func (s *PRFeedbackSyncer) publishPRStateChanged(ctx context.Context, run *store.Run, prevState string, newState faberv1beta1.PullRequestState) {
 	payload, err := json.Marshal(map[string]any{
 		"prNumber":      run.PRNumber,
 		"prUrl":         run.PRURL,
@@ -1101,13 +1118,13 @@ func makePRFeedbackRunName(policyName string, prNumber int) string {
 	return prefix + suffix
 }
 
-func (s *PRFeedbackSyncer) isLearningActive(repo *faberv1alpha1.GitOpsRepository) bool {
+func (s *PRFeedbackSyncer) isLearningActive(repo *faberv1beta1.Repository) bool {
 	return s.learningEnabled && repo != nil && repo.Spec.EffectiveLearning().Enabled
 }
 
 func (s *PRFeedbackSyncer) recordReviewLearningSignals(
 	ctx context.Context,
-	repo *faberv1alpha1.GitOpsRepository,
+	repo *faberv1beta1.Repository,
 	policyName string,
 	latestRun store.Run,
 	prNumber int,
@@ -1158,7 +1175,7 @@ func (s *PRFeedbackSyncer) recordReviewLearningSignals(
 func (s *PRFeedbackSyncer) recordClosedPRSignal(
 	ctx context.Context,
 	drv Forge,
-	repo *faberv1alpha1.GitOpsRepository,
+	repo *faberv1beta1.Repository,
 	run store.Run,
 	prInfo PRInfo,
 ) {
@@ -1225,7 +1242,7 @@ func (s *PRFeedbackSyncer) recordClosedPRSignal(
 func (s *PRFeedbackSyncer) recordHumanEditPRSignal(
 	ctx context.Context,
 	drv Forge,
-	repo *faberv1alpha1.GitOpsRepository,
+	repo *faberv1beta1.Repository,
 	run store.Run,
 	prInfo PRInfo,
 	faberSHAs map[string]struct{},

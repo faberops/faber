@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 )
 
@@ -26,7 +27,7 @@ const (
 
 // DefaultSinksConfig configures optional controller-level fallback sinks so
 // operators receive cluster-wide approval and circuit-breaker alerts without
-// repeating notification blocks on every MaintenancePolicy.
+// repeating notification Connectors on every Automation.
 type DefaultSinksConfig struct {
 	WebhookURL        string
 	WebhookHMACSecret string
@@ -46,8 +47,9 @@ type RouterConfig struct {
 	Now        func() time.Time
 }
 
-// Router resolves CRD NotificationTargets, Kubernetes Secrets and controller
-// defaults, dispatches notifications across matching sinks and records metrics.
+// Router resolves 2-layer v1beta1 notification Connectors (explicit Automation.spec.notify
+// refs, else namespace default notify Connectors), Kubernetes Secrets, and controller
+// defaults, dispatches notifications across matching sinks, and records metrics.
 type Router struct {
 	k8sReader    client.Reader
 	httpClient   *http.Client
@@ -74,10 +76,10 @@ func NewRouter(cfg RouterConfig) (*Router, error) {
 	}
 
 	var defaults []Sink
-	if url := strings.TrimSpace(cfg.Defaults.WebhookURL); url != "" {
+	if endpoint := strings.TrimSpace(cfg.Defaults.WebhookURL); endpoint != "" {
 		sink, err := NewWebhookSink(WebhookConfig{
 			Name:       DefaultWebhookSinkName,
-			URL:        url,
+			URL:        endpoint,
 			HMACSecret: cfg.Defaults.WebhookHMACSecret,
 			HTTPClient: cfg.HTTPClient,
 		})
@@ -123,29 +125,69 @@ func (r *Router) HasDefaultSinks() bool {
 	return len(r.defaultSinks) > 0
 }
 
-// NotifyEvent dispatches a lifecycle notification (waiting_approval, circuit_open,
-// pr_opened or failed) to every matching CRD target on policy plus controller
-// defaults for cluster-wide operator alerts (waiting_approval, circuit_open).
-func (r *Router) NotifyEvent(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy, msg Notification) error {
-	msg = r.normalizeNotification(msg, policy)
-
-	var (
-		namespace string
-		targets   []faberv1alpha1.NotificationTarget
-	)
-	if policy != nil {
-		namespace = policy.Namespace
-		targets = policy.Spec.Notifications
+// ResolveConnectors resolves the 2-layer v1beta1 notification Connectors for auto:
+// Layer 1: explicit auto.Spec.Notify Connector references.
+// Layer 2: namespace default Connectors advertising the notify capability.
+func (r *Router) ResolveConnectors(ctx context.Context, auto *faberv1beta1.Automation) ([]faberv1beta1.Connector, error) {
+	if auto == nil || r.k8sReader == nil {
+		return nil, nil
+	}
+	if len(auto.Spec.Notify) > 0 {
+		out := make([]faberv1beta1.Connector, 0, len(auto.Spec.Notify))
+		for _, ref := range auto.Spec.Notify {
+			name := strings.TrimSpace(ref.Name)
+			if name == "" {
+				continue
+			}
+			var conn faberv1beta1.Connector
+			if err := r.k8sReader.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: name}, &conn); err != nil {
+				return nil, fmt.Errorf("notify: get Connector %s/%s: %w", auto.Namespace, name, err)
+			}
+			out = append(out, conn)
+		}
+		return out, nil
 	}
 
-	var errs []error
-	for _, target := range targets {
-		if !targetSubscribesEvent(target, msg.Event) {
+	var list faberv1beta1.ConnectorList
+	if err := r.k8sReader.List(ctx, &list, client.InNamespace(auto.Namespace)); err != nil {
+		return nil, fmt.Errorf("notify: list Connectors in %s: %w", auto.Namespace, err)
+	}
+	var defaults []faberv1beta1.Connector
+	for _, conn := range list.Items {
+		if !conn.Spec.Default {
 			continue
 		}
-		sink, err := r.buildTargetSink(ctx, namespace, target)
+		if slices.Contains(conn.Spec.EffectiveCapabilities(), faberv1beta1.ConnectorCapabilityNotify) {
+			defaults = append(defaults, conn)
+		}
+	}
+	return defaults, nil
+}
+
+// NotifyEvent dispatches a lifecycle notification (waiting_approval, circuit_open,
+// pr_opened, or failed) to every matching Connector resolved for auto (explicit
+// Automation.spec.notify else namespace default notify Connectors) plus controller
+// defaults for cluster-wide operator alerts (waiting_approval, circuit_open).
+func (r *Router) NotifyEvent(ctx context.Context, auto *faberv1beta1.Automation, connectors []faberv1beta1.Connector, msg Notification) error {
+	msg = r.normalizeNotification(msg, auto)
+
+	resolved := connectors
+	var errs []error
+	if len(resolved) == 0 && auto != nil && r.k8sReader != nil {
+		var err error
+		resolved, err = r.ResolveConnectors(ctx, auto)
 		if err != nil {
-			r.recordDelivery(msg.Policy, targetLabel(target), msg.Event, err)
+			errs = append(errs, err)
+		}
+	}
+
+	for _, conn := range resolved {
+		if !connectorSubscribesEvent(conn, msg.Event) {
+			continue
+		}
+		sink, err := r.buildConnectorSink(ctx, conn)
+		if err != nil {
+			r.recordDelivery(msg.Policy, conn.Name, msg.Event, err)
 			errs = append(errs, err)
 			continue
 		}
@@ -169,14 +211,12 @@ func (r *Router) NotifyEvent(ctx context.Context, policy *faberv1alpha1.Maintena
 	return errors.Join(errs...)
 }
 
-// NotifyRoute dispatches a Notify route rule targeting either a named
-// MaintenancePolicy.spec.notifications entry, a controller default sink name,
-// a direct HTTP(S) webhook URL, or (when target is empty) all targets subscribed
-// to notify plus controller defaults.
+// NotifyRoute dispatches a notify Playbook route targeting either a named Connector,
+// a controller default sink name, a direct HTTP(S) webhook URL, or (when target is empty)
+// all resolved notify Connectors plus controller defaults.
 func (r *Router) NotifyRoute(
 	ctx context.Context,
-	namespace string,
-	targets []faberv1alpha1.NotificationTarget,
+	connectors []faberv1beta1.Connector,
 	targetName string,
 	ruleName string,
 	msg Notification,
@@ -198,12 +238,12 @@ func (r *Router) NotifyRoute(
 	// 1. Direct HTTP(S) URL target.
 	if strings.HasPrefix(trimmedTarget, "http://") || strings.HasPrefix(trimmedTarget, "https://") {
 		sink, err := NewWebhookSink(WebhookConfig{
-			Name:       string(faberv1alpha1.NotificationTargetWebhook),
+			Name:       string(SinkTypeWebhook),
 			URL:        trimmedTarget,
 			HTTPClient: r.httpClient,
 		})
 		if err != nil {
-			r.recordDelivery(msg.Policy, string(faberv1alpha1.NotificationTargetWebhook), msg.Event, err)
+			r.recordDelivery(msg.Policy, string(SinkTypeWebhook), msg.Event, err)
 			return err
 		}
 		sendErr := sink.Send(ctx, msg)
@@ -211,13 +251,13 @@ func (r *Router) NotifyRoute(
 		return sendErr
 	}
 
-	// 2. Named target in policy.Spec.Notifications.
+	// 2. Named Connector.
 	if trimmedTarget != "" {
-		for _, t := range targets {
-			if t.Name == trimmedTarget {
-				sink, err := r.buildTargetSink(ctx, namespace, t)
+		for _, conn := range connectors {
+			if conn.Name == trimmedTarget {
+				sink, err := r.buildConnectorSink(ctx, conn)
 				if err != nil {
-					r.recordDelivery(msg.Policy, targetLabel(t), msg.Event, err)
+					r.recordDelivery(msg.Policy, conn.Name, msg.Event, err)
 					return err
 				}
 				sendErr := sink.Send(ctx, msg)
@@ -233,22 +273,22 @@ func (r *Router) NotifyRoute(
 				return sendErr
 			}
 		}
-		err := fmt.Errorf("notify: target %q not found on policy %q", trimmedTarget, msg.Policy)
+		err := fmt.Errorf("notify: target %q not found on automation %q", trimmedTarget, msg.Policy)
 		r.recordDelivery(msg.Policy, trimmedTarget, msg.Event, err)
 		return err
 	}
 
-	// 4. Empty target: fan out to policy targets subscribed to "notify", or defaults if none matched.
+	// 4. Empty target: fan out to notify Connectors subscribed to "notify", or defaults if none matched.
 	var errs []error
 	matched := 0
-	for _, t := range targets {
-		if !targetSubscribesEvent(t, EventNotify) {
+	for _, conn := range connectors {
+		if !connectorSubscribesEvent(conn, EventNotify) {
 			continue
 		}
 		matched++
-		sink, err := r.buildTargetSink(ctx, namespace, t)
+		sink, err := r.buildConnectorSink(ctx, conn)
 		if err != nil {
-			r.recordDelivery(msg.Policy, targetLabel(t), msg.Event, err)
+			r.recordDelivery(msg.Policy, conn.Name, msg.Event, err)
 			errs = append(errs, err)
 			continue
 		}
@@ -270,9 +310,9 @@ func (r *Router) NotifyRoute(
 	return errors.Join(errs...)
 }
 
-func (r *Router) normalizeNotification(msg Notification, policy *faberv1alpha1.MaintenancePolicy) Notification {
-	if msg.Policy == "" && policy != nil {
-		msg.Policy = policy.Name
+func (r *Router) normalizeNotification(msg Notification, auto *faberv1beta1.Automation) Notification {
+	if msg.Policy == "" && auto != nil {
+		msg.Policy = auto.Name
 	}
 	if msg.Timestamp.IsZero() {
 		msg.Timestamp = r.now().UTC()
@@ -283,21 +323,57 @@ func (r *Router) normalizeNotification(msg Notification, policy *faberv1alpha1.M
 	return msg
 }
 
-func (r *Router) buildTargetSink(ctx context.Context, namespace string, target faberv1alpha1.NotificationTarget) (Sink, error) {
-	secretVal, err := r.resolveSecret(ctx, namespace, target.SecretRef)
+func (r *Router) buildConnectorSink(ctx context.Context, conn faberv1beta1.Connector) (Sink, error) {
+	secretVal, err := r.resolveSecret(ctx, conn.Namespace, conn.Spec.SecretRef)
 	if err != nil {
-		return nil, fmt.Errorf("notify: resolve secret for sink %q: %w", targetLabel(target), err)
+		return nil, fmt.Errorf("notify: resolve secret for connector %q: %w", conn.Name, err)
 	}
 
-	switch target.Type {
-	case faberv1alpha1.NotificationTargetWebhook:
+	driver := ""
+	authMode := ""
+	roomID := ""
+	if conn.Spec.Config != nil {
+		driver = strings.ToLower(strings.TrimSpace(conn.Spec.Config["driver"]))
+		authMode = strings.ToLower(strings.TrimSpace(conn.Spec.Config["authMode"]))
+		roomID = strings.TrimSpace(conn.Spec.Config["roomId"])
+	}
+
+	switch conn.Spec.Type {
+	case faberv1beta1.ConnectorTypeMatrix:
+		return NewMatrixSink(MatrixConfig{
+			Name:          conn.Name,
+			HomeserverURL: conn.Spec.URL,
+			RoomID:        roomID,
+			AccessToken:   secretVal,
+			HTTPClient:    r.httpClient,
+		})
+
+	case faberv1beta1.ConnectorTypeSlack:
+		return NewChatSink(ChatConfig{
+			Name:        conn.Name,
+			Type:        SinkTypeSlack,
+			URL:         strings.TrimSpace(conn.Spec.URL),
+			BearerToken: secretVal,
+			HTTPClient:  r.httpClient,
+		})
+
+	case faberv1beta1.ConnectorTypeWebhook:
+		if driver == string(SinkTypeDiscord) || driver == string(SinkTypeApprise) {
+			return NewChatSink(ChatConfig{
+				Name:        conn.Name,
+				Type:        SinkType(driver),
+				URL:         strings.TrimSpace(conn.Spec.URL),
+				BearerToken: secretVal,
+				HTTPClient:  r.httpClient,
+			})
+		}
 		cfg := WebhookConfig{
-			Name:       target.Name,
-			URL:        target.URL,
+			Name:       conn.Name,
+			URL:        conn.Spec.URL,
 			HTTPClient: r.httpClient,
 		}
 		if secretVal != "" {
-			if target.AuthMode == faberv1alpha1.WebhookAuthModeBearer {
+			if authMode == "bearer" {
 				cfg.BearerToken = secretVal
 			} else {
 				cfg.HMACSecret = secretVal
@@ -305,39 +381,12 @@ func (r *Router) buildTargetSink(ctx context.Context, namespace string, target f
 		}
 		return NewWebhookSink(cfg)
 
-	case faberv1alpha1.NotificationTargetMatrix:
-		return NewMatrixSink(MatrixConfig{
-			Name:          target.Name,
-			HomeserverURL: target.URL,
-			RoomID:        target.RoomID,
-			AccessToken:   secretVal,
-			HTTPClient:    r.httpClient,
-		})
-
-	case faberv1alpha1.NotificationTargetSlack,
-		faberv1alpha1.NotificationTargetDiscord,
-		faberv1alpha1.NotificationTargetApprise:
-		endpoint := strings.TrimSpace(target.URL)
-		bearer := ""
-		if endpoint == "" && secretVal != "" {
-			endpoint = secretVal
-		} else if secretVal != "" {
-			bearer = secretVal
-		}
-		return NewChatSink(ChatConfig{
-			Name:        target.Name,
-			Type:        target.Type,
-			URL:         endpoint,
-			BearerToken: bearer,
-			HTTPClient:  r.httpClient,
-		})
-
 	default:
-		return nil, fmt.Errorf("notify: unsupported notification target type %q for sink %q", target.Type, targetLabel(target))
+		return nil, fmt.Errorf("notify: unsupported notification connector type %q for connector %q", conn.Spec.Type, conn.Name)
 	}
 }
 
-func (r *Router) resolveSecret(ctx context.Context, namespace string, ref *faberv1alpha1.SecretKeyRef) (string, error) {
+func (r *Router) resolveSecret(ctx context.Context, namespace string, ref *faberv1beta1.SecretKeyRef) (string, error) {
 	if ref == nil {
 		return "", nil
 	}
@@ -381,9 +430,16 @@ func (r *Router) recordDelivery(policyName, sinkName, event string, err error) {
 	}
 }
 
-func targetSubscribesEvent(target faberv1alpha1.NotificationTarget, event string) bool {
-	for _, ev := range target.Events {
-		if string(ev) == event {
+func connectorSubscribesEvent(conn faberv1beta1.Connector, event string) bool {
+	if conn.Spec.Config == nil {
+		return true
+	}
+	raw := strings.TrimSpace(conn.Spec.Config["events"])
+	if raw == "" {
+		return true
+	}
+	for _, part := range strings.Split(raw, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), event) {
 			return true
 		}
 	}
@@ -392,11 +448,4 @@ func targetSubscribesEvent(target faberv1alpha1.NotificationTarget, event string
 
 func isDefaultAlertEvent(event string) bool {
 	return event == EventWaitingApproval || event == EventCircuitOpen
-}
-
-func targetLabel(target faberv1alpha1.NotificationTarget) string {
-	if name := strings.TrimSpace(target.Name); name != "" {
-		return name
-	}
-	return string(target.Type)
 }

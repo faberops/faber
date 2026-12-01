@@ -14,7 +14,7 @@ import (
 	"sync"
 	"testing"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
@@ -346,7 +346,7 @@ func TestGitLabDriverLifecycleAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gitlab.New: %v", err)
 	}
-	if drv.Provider() != faberv1alpha1.ForgeProviderGitLab {
+	if drv.Provider() != faberv1beta1.ForgeProviderGitLab {
 		t.Fatalf("Provider() = %q, want gitlab", drv.Provider())
 	}
 
@@ -466,7 +466,7 @@ func TestGitLabDriverLifecycleAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetPullRequestInfo: %v", err)
 	}
-	if info.State != faberv1alpha1.PullRequestStateOpen || info.HeadSHA != "commit-sha-2" || info.HeadRef != "agent/flux-fixer/demo-app" {
+	if info.State != faberv1beta1.PullRequestStateOpen || info.HeadSHA != "commit-sha-2" || info.HeadRef != "agent/flux-fixer/demo-app" {
 		t.Fatalf("unexpected MR info: %+v", info)
 	}
 
@@ -494,7 +494,7 @@ func TestGitLabDriverLifecycleAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetPullRequestInfo after close: %v", err)
 	}
-	if closedInfo.State != faberv1alpha1.PullRequestStateClosed {
+	if closedInfo.State != faberv1beta1.PullRequestStateClosed {
 		t.Fatalf("state after close = %q, want closed", closedInfo.State)
 	}
 	mu.Lock()

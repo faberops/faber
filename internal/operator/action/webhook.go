@@ -19,8 +19,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 const (
@@ -35,6 +33,17 @@ const (
 	maxWebhookRedirects  = 5
 	webhookUserAgent     = "faber-action-router"
 )
+
+// WebhookActionConfig configures an outbound webhook or CloudEvent action destination
+// resolved from a webhook Connector.
+type WebhookActionConfig struct {
+	Enabled        bool
+	URL            string
+	Method         string
+	CloudEventType string
+	HMACHeader     string
+	Headers        map[string]string
+}
 
 // ErrPrivateNetworkBlocked is returned when an outbound webhook or probe resolves
 // to a loopback, private, CGNAT, link-local, or otherwise non-public IP address.
@@ -133,11 +142,11 @@ func VerifyHMACSHA256(secret string, payload []byte, signature string) bool {
 // when req.SigningSecret is provided, and delivers it via the SSRF-guarded HTTP client.
 func (e *WebhookExecutor) Execute(
 	ctx context.Context,
-	cfg *faberv1alpha1.WebhookActionConfig,
+	cfg *WebhookActionConfig,
 	req WebhookActionRequest,
 ) (res *WebhookActionResult, retErr error) {
 	if cfg == nil || !cfg.Enabled {
-		return nil, errors.New("action: webhook action is disabled in ActionProfile")
+		return nil, errors.New("action: webhook action is disabled")
 	}
 
 	rawURL := strings.TrimSpace(cfg.URL)
@@ -253,7 +262,7 @@ func (e *WebhookExecutor) Execute(
 		httpReq.Header.Set(sigHeader, ComputeHMACSHA256(secret, body))
 	}
 
-	// #nosec G704 -- destination is explicitly configured via ActionProfile and dial-time SSRF guarded
+	// #nosec G704 -- destination is explicitly configured via Connector and dial-time SSRF guarded
 	resp, err := e.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, sanitizeActionError(fmt.Errorf("action: dispatch webhook %s: %w", redactWebhookURL(rawURL), err), secretsToRedact...)

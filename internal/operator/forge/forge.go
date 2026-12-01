@@ -5,7 +5,7 @@ package forge
 import (
 	"context"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 )
@@ -72,7 +72,7 @@ type AutoMergeResult = forgetypes.AutoMergeResult
 // Forge defines the unified Git hosting operations used by the controller,
 // Tier 1 sandbox bundle loader, PR sink, feedback syncer and stale PR cleanup.
 type Forge interface {
-	Provider() faberv1alpha1.ForgeProvider
+	Provider() faberv1beta1.ForgeProvider
 	FetchRepoBundle(ctx context.Context, ref string, commitPaths []string) (*sandbox.RepoBundle, error)
 	SyncPullRequest(ctx context.Context, req SyncPRRequest) (*SyncPRResult, error)
 	GetPullRequestInfo(ctx context.Context, prNumber int) (*PRInfo, error)

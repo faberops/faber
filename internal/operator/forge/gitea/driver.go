@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge/forgetypes"
@@ -25,7 +25,7 @@ var errBatchUnsupported = errors.New("gitea: batch contents endpoint unsupported
 
 // Config configures a Forgejo or Gitea REST API v1 forge driver for one repository.
 type Config struct {
-	Provider      faberv1alpha1.ForgeProvider
+	Provider      faberv1beta1.ForgeProvider
 	BaseURL       string
 	Owner         string
 	Repo          string
@@ -39,7 +39,7 @@ type Config struct {
 
 // Driver implements forge.Forge for Forgejo and Gitea instances using token auth.
 type Driver struct {
-	provider      faberv1alpha1.ForgeProvider
+	provider      faberv1beta1.ForgeProvider
 	apiBaseURL    string
 	owner         string
 	repo          string
@@ -55,9 +55,9 @@ type Driver struct {
 func New(cfg Config) (*Driver, error) {
 	provider := cfg.Provider
 	if provider == "" {
-		provider = faberv1alpha1.ForgeProviderGitea
+		provider = faberv1beta1.ForgeProviderGitea
 	}
-	if provider != faberv1alpha1.ForgeProviderGitea && provider != faberv1alpha1.ForgeProviderForgejo {
+	if provider != faberv1beta1.ForgeProviderGitea && provider != faberv1beta1.ForgeProviderForgejo {
 		return nil, fmt.Errorf("gitea: unsupported provider %q", provider)
 	}
 
@@ -101,8 +101,8 @@ func New(cfg Config) (*Driver, error) {
 	}, nil
 }
 
-// Provider returns faberv1alpha1.ForgeProviderGitea or faberv1alpha1.ForgeProviderForgejo.
-func (d *Driver) Provider() faberv1alpha1.ForgeProvider {
+// Provider returns faberv1beta1.ForgeProviderGitea or faberv1beta1.ForgeProviderForgejo.
+func (d *Driver) Provider() faberv1beta1.ForgeProvider {
 	return d.provider
 }
 
@@ -231,9 +231,9 @@ func (d *Driver) SyncPullRequest(ctx context.Context, req forgetypes.SyncPRReque
 	if req.DryRun || req.Diff == nil || (len(req.Diff.Additions) == 0 && len(req.Diff.Deletions) == 0) {
 		d.recordPRMetric(req.PolicyName, observability.PRActionSkipped)
 		return &forgetypes.SyncPRResult{
-			Status: &faberv1alpha1.PullRequestStatus{
+			Status: &faberv1beta1.PullRequestStatus{
 				Branch: branch,
-				State:  faberv1alpha1.PullRequestStateSkipped,
+				State:  faberv1beta1.PullRequestStateSkipped,
 			},
 			Action: observability.PRActionSkipped,
 		}, nil
@@ -276,9 +276,9 @@ func (d *Driver) SyncPullRequest(ctx context.Context, req forgetypes.SyncPRReque
 	if len(fileOps) == 0 {
 		d.recordPRMetric(req.PolicyName, observability.PRActionSkipped)
 		return &forgetypes.SyncPRResult{
-			Status: &faberv1alpha1.PullRequestStatus{
+			Status: &faberv1beta1.PullRequestStatus{
 				Branch: branch,
-				State:  faberv1alpha1.PullRequestStateSkipped,
+				State:  faberv1beta1.PullRequestStateSkipped,
 			},
 			Action: observability.PRActionSkipped,
 		}, nil
@@ -329,13 +329,13 @@ func (d *Driver) SyncPullRequest(ctx context.Context, req forgetypes.SyncPRReque
 
 	d.recordPRMetric(req.PolicyName, action)
 	return &forgetypes.SyncPRResult{
-		Status: &faberv1alpha1.PullRequestStatus{
+		Status: &faberv1beta1.PullRequestStatus{
 			URL:       prURL,
 			Number:    prNum,
 			Branch:    branch,
 			CommitSHA: commitSHA,
 			Verified:  false,
-			State:     faberv1alpha1.PullRequestStateOpen,
+			State:     faberv1beta1.PullRequestStateOpen,
 		},
 		Action: action,
 	}, nil
@@ -404,14 +404,14 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 		out.BaseRef = strings.TrimSpace(parsed.Base.Ref)
 	}
 	if parsed.Merged || (parsed.MergedAt != nil && strings.TrimSpace(*parsed.MergedAt) != "") {
-		out.State = faberv1alpha1.PullRequestStateMerged
+		out.State = faberv1beta1.PullRequestStateMerged
 		return out, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(parsed.State)) {
 	case "open":
-		out.State = faberv1alpha1.PullRequestStateOpen
+		out.State = faberv1beta1.PullRequestStateOpen
 	case "closed":
-		out.State = faberv1alpha1.PullRequestStateClosed
+		out.State = faberv1beta1.PullRequestStateClosed
 	default:
 		return nil, fmt.Errorf("gitea: PR #%d returned unrecognized state %q", prNumber, parsed.State)
 	}

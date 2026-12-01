@@ -19,7 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/store"
 )
@@ -42,8 +42,8 @@ func newForgeTestScheme(t *testing.T) *runtime.Scheme {
 	if err := corev1.AddToScheme(s); err != nil {
 		t.Fatalf("add corev1: %v", err)
 	}
-	if err := faberv1alpha1.AddToScheme(s); err != nil {
-		t.Fatalf("add faberv1alpha1: %v", err)
+	if err := faberv1beta1.AddToScheme(s); err != nil {
+		t.Fatalf("add faberv1beta1: %v", err)
 	}
 	return s
 }
@@ -77,24 +77,27 @@ func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 		).
 		Build()
 
-	t.Run("legacy spec.github resolves transparently to github driver", func(t *testing.T) {
-		repo := &faberv1alpha1.GitOpsRepository{
+	t.Run("githubApp resolves transparently to github driver", func(t *testing.T) {
+		repo := &faberv1beta1.Repository{
 			ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
-			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				GitHub: &faberv1alpha1.GitHubConfig{
-					Owner:               "janpuc",
-					Repo:                "home-ops",
-					AppID:               100,
-					InstallationID:      200,
-					PrivateKeySecretRef: faberv1alpha1.SecretKeyRef{Name: "gh-app", Key: "pem"},
+			Spec: faberv1beta1.RepositorySpec{
+				Forge: faberv1beta1.ForgeConfig{
+					Provider: faberv1beta1.ForgeProviderGitHub,
+					Owner:    "janpuc",
+					Repo:     "home-ops",
+					GitHubApp: &faberv1beta1.GitHubAppAuth{
+						AppID:          100,
+						InstallationID: 200,
+						SecretRef:      faberv1beta1.SecretKeyRef{Name: "gh-app", Key: "pem"},
+					},
 				},
 			},
 		}
 		drv, err := forge.NewFromRepository(ctx, k8s, repo, nil, nil, nil)
 		if err != nil {
-			t.Fatalf("NewFromRepository legacy github: %v", err)
+			t.Fatalf("NewFromRepository githubApp: %v", err)
 		}
-		if drv.Provider() != faberv1alpha1.ForgeProviderGitHub {
+		if drv.Provider() != faberv1beta1.ForgeProviderGitHub {
 			t.Fatalf("Provider() = %q, want github", drv.Provider())
 		}
 		if !forge.HasCredentials(repo) {
@@ -103,14 +106,14 @@ func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 	})
 
 	t.Run("gitlab resolves cleanly with default gitlab.com base url", func(t *testing.T) {
-		repo := &faberv1alpha1.GitOpsRepository{
+		repo := &faberv1beta1.Repository{
 			ObjectMeta: metav1.ObjectMeta{Name: "fleet", Namespace: "faber"},
-			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				Forge: &faberv1alpha1.ForgeConfig{
-					Provider:       faberv1alpha1.ForgeProviderGitLab,
+			Spec: faberv1beta1.RepositorySpec{
+				Forge: faberv1beta1.ForgeConfig{
+					Provider:       faberv1beta1.ForgeProviderGitLab,
 					Owner:          "platform/team",
 					Repo:           "fleet",
-					TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "gitlab-pat", Key: "token"},
+					TokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "gitlab-pat", Key: "token"},
 				},
 			},
 		}
@@ -118,22 +121,22 @@ func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFromRepository gitlab: %v", err)
 		}
-		if drv.Provider() != faberv1alpha1.ForgeProviderGitLab {
+		if drv.Provider() != faberv1beta1.ForgeProviderGitLab {
 			t.Fatalf("Provider() = %q, want gitlab", drv.Provider())
 		}
 	})
 
 	t.Run("forgejo and gitea resolve cleanly with baseUrl", func(t *testing.T) {
-		for _, prov := range []faberv1alpha1.ForgeProvider{faberv1alpha1.ForgeProviderForgejo, faberv1alpha1.ForgeProviderGitea} {
-			repo := &faberv1alpha1.GitOpsRepository{
+		for _, prov := range []faberv1beta1.ForgeProvider{faberv1beta1.ForgeProviderForgejo, faberv1beta1.ForgeProviderGitea} {
+			repo := &faberv1beta1.Repository{
 				ObjectMeta: metav1.ObjectMeta{Name: "gitops-" + string(prov), Namespace: "faber"},
-				Spec: faberv1alpha1.GitOpsRepositorySpec{
-					Forge: &faberv1alpha1.ForgeConfig{
+				Spec: faberv1beta1.RepositorySpec{
+					Forge: faberv1beta1.ForgeConfig{
 						Provider:       prov,
 						BaseURL:        "https://code.example.org",
 						Owner:          "infra",
 						Repo:           "clusters",
-						TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "forgejo-pat", Key: "token"},
+						TokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "forgejo-pat", Key: "token"},
 					},
 				},
 			}
@@ -148,14 +151,14 @@ func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 	})
 
 	t.Run("github tokenSecretRef quickstart mode", func(t *testing.T) {
-		repo := &faberv1alpha1.GitOpsRepository{
+		repo := &faberv1beta1.Repository{
 			ObjectMeta: metav1.ObjectMeta{Name: "gh-pat", Namespace: "faber"},
-			Spec: faberv1alpha1.GitOpsRepositorySpec{
-				Forge: &faberv1alpha1.ForgeConfig{
-					Provider:       faberv1alpha1.ForgeProviderGitHub,
+			Spec: faberv1beta1.RepositorySpec{
+				Forge: faberv1beta1.ForgeConfig{
+					Provider:       faberv1beta1.ForgeProviderGitHub,
 					Owner:          "my-org",
 					Repo:           "fleet",
-					TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "forgejo-pat", Key: "token"},
+					TokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "forgejo-pat", Key: "token"},
 				},
 			},
 		}
@@ -166,14 +169,14 @@ func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFromRepository github tokenSecretRef: %v", err)
 		}
-		if drv.Provider() != faberv1alpha1.ForgeProviderGitHub {
+		if drv.Provider() != faberv1beta1.ForgeProviderGitHub {
 			t.Fatalf("Provider() = %q, want github", drv.Provider())
 		}
 	})
 
 	errorCases := []struct {
 		name        string
-		repo        *faberv1alpha1.GitOpsRepository
+		repo        *faberv1beta1.Repository
 		errContains string
 	}{
 		{
@@ -182,18 +185,18 @@ func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 			errContains: "repository is required",
 		},
 		{
-			name: "neither spec.github nor spec.forge",
-			repo: &faberv1alpha1.GitOpsRepository{
+			name: "missing provider",
+			repo: &faberv1beta1.Repository{
 				ObjectMeta: metav1.ObjectMeta{Name: "empty", Namespace: "faber"},
 			},
-			errContains: "either spec.github or spec.forge",
+			errContains: "unsupported provider",
 		},
 		{
 			name: "unsupported provider",
-			repo: &faberv1alpha1.GitOpsRepository{
+			repo: &faberv1beta1.Repository{
 				ObjectMeta: metav1.ObjectMeta{Name: "bad", Namespace: "faber"},
-				Spec: faberv1alpha1.GitOpsRepositorySpec{
-					Forge: &faberv1alpha1.ForgeConfig{
+				Spec: faberv1beta1.RepositorySpec{
+					Forge: faberv1beta1.ForgeConfig{
 						Provider: "bitbucket",
 						Owner:    "o",
 						Repo:     "r",
@@ -204,11 +207,11 @@ func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 		},
 		{
 			name: "gitlab missing tokenSecretRef",
-			repo: &faberv1alpha1.GitOpsRepository{
+			repo: &faberv1beta1.Repository{
 				ObjectMeta: metav1.ObjectMeta{Name: "gl-notok", Namespace: "faber"},
-				Spec: faberv1alpha1.GitOpsRepositorySpec{
-					Forge: &faberv1alpha1.ForgeConfig{
-						Provider: faberv1alpha1.ForgeProviderGitLab,
+				Spec: faberv1beta1.RepositorySpec{
+					Forge: faberv1beta1.ForgeConfig{
+						Provider: faberv1beta1.ForgeProviderGitLab,
 						Owner:    "o",
 						Repo:     "r",
 					},
@@ -218,14 +221,14 @@ func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 		},
 		{
 			name: "forgejo missing baseUrl",
-			repo: &faberv1alpha1.GitOpsRepository{
+			repo: &faberv1beta1.Repository{
 				ObjectMeta: metav1.ObjectMeta{Name: "fj-nobase", Namespace: "faber"},
-				Spec: faberv1alpha1.GitOpsRepositorySpec{
-					Forge: &faberv1alpha1.ForgeConfig{
-						Provider:       faberv1alpha1.ForgeProviderForgejo,
+				Spec: faberv1beta1.RepositorySpec{
+					Forge: faberv1beta1.ForgeConfig{
+						Provider:       faberv1beta1.ForgeProviderForgejo,
 						Owner:          "o",
 						Repo:           "r",
-						TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "forgejo-pat", Key: "token"},
+						TokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "forgejo-pat", Key: "token"},
 					},
 				},
 			},
@@ -233,14 +236,14 @@ func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 		},
 		{
 			name: "empty token secret value",
-			repo: &faberv1alpha1.GitOpsRepository{
+			repo: &faberv1beta1.Repository{
 				ObjectMeta: metav1.ObjectMeta{Name: "gl-empty", Namespace: "faber"},
-				Spec: faberv1alpha1.GitOpsRepositorySpec{
-					Forge: &faberv1alpha1.ForgeConfig{
-						Provider:       faberv1alpha1.ForgeProviderGitLab,
+				Spec: faberv1beta1.RepositorySpec{
+					Forge: faberv1beta1.ForgeConfig{
+						Provider:       faberv1beta1.ForgeProviderGitLab,
 						Owner:          "o",
 						Repo:           "r",
-						TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "empty-secret", Key: "token"},
+						TokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "empty-secret", Key: "token"},
 					},
 				},
 			},
@@ -335,33 +338,34 @@ func TestPRFeedbackSyncerWorksWithGitLabMR(t *testing.T) {
 	now := time.Date(2026, 11, 28, 15, 0, 0, 0, time.UTC)
 	k8s := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&faberv1alpha1.RemediationRun{}).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
 		WithObjects(
 			&corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: "gl-sec", Namespace: "faber"},
 				Data:       map[string][]byte{"token": []byte(glToken)},
 			},
-			&faberv1alpha1.GitOpsRepository{
+			&faberv1beta1.Repository{
 				ObjectMeta: metav1.ObjectMeta{Name: "gitlab-ops", Namespace: "faber"},
-				Spec: faberv1alpha1.GitOpsRepositorySpec{
-					Forge: &faberv1alpha1.ForgeConfig{
-						Provider:       faberv1alpha1.ForgeProviderGitLab,
+				Spec: faberv1beta1.RepositorySpec{
+					Forge: faberv1beta1.ForgeConfig{
+						Provider:       faberv1beta1.ForgeProviderGitLab,
 						BaseURL:        srv.URL,
 						Owner:          "ops",
 						Repo:           "cluster",
 						DefaultBranch:  "main",
 						BranchPrefix:   "agent/",
-						TokenSecretRef: &faberv1alpha1.SecretKeyRef{Name: "gl-sec", Key: "token"},
+						TokenSecretRef: &faberv1beta1.SecretKeyRef{Name: "gl-sec", Key: "token"},
 					},
 				},
 			},
-			&faberv1alpha1.MaintenancePolicy{
+			&faberv1beta1.Automation{
 				ObjectMeta: metav1.ObjectMeta{Name: "flux-fixer", Namespace: "faber"},
-				Spec: faberv1alpha1.MaintenancePolicySpec{
-					RepositoryRef: faberv1alpha1.LocalObjectRef{Name: "gitlab-ops"},
-					Policy: faberv1alpha1.ExecutionPolicy{
-						RespondToPRFeedback: true,
-						MaxConcurrent:       2,
+				Spec: faberv1beta1.AutomationSpec{
+					PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "flux-fixer"},
+					RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "gitlab-ops"}},
+					Parameters:     map[string]string{"respondToPRFeedback": "true"},
+					Overrides: &faberv1beta1.AutomationOverrides{
+						Limits: &faberv1beta1.RunLimits{MaxConcurrent: 2},
 					},
 				},
 			},
@@ -376,11 +380,11 @@ func TestPRFeedbackSyncerWorksWithGitLabMR(t *testing.T) {
 		PolicyName:  "flux-fixer",
 		RepoName:    "gitlab-ops",
 		DedupeKey:   "app-a",
-		Phase:       string(faberv1alpha1.RunPhaseSucceeded),
+		Phase:       string(faberv1beta1.RunPhaseSucceeded),
 		PRNumber:    11,
 		PRBranch:    "agent/flux-fixer/app-a",
 		PRCommitSHA: "mr-head-sha",
-		PRState:     string(faberv1alpha1.PullRequestStateOpen),
+		PRState:     string(faberv1beta1.PullRequestStateOpen),
 		StartedAt:   now.Add(-15 * time.Minute),
 		FinishedAt:  &finished,
 	}); err != nil {
@@ -393,11 +397,11 @@ func TestPRFeedbackSyncerWorksWithGitLabMR(t *testing.T) {
 		PolicyName:  "flux-fixer",
 		RepoName:    "gitlab-ops",
 		DedupeKey:   "app-b",
-		Phase:       string(faberv1alpha1.RunPhaseSucceeded),
+		Phase:       string(faberv1beta1.RunPhaseSucceeded),
 		PRNumber:    12,
 		PRBranch:    "agent/flux-fixer/app-b",
 		PRCommitSHA: "mr-merged-sha",
-		PRState:     string(faberv1alpha1.PullRequestStateOpen),
+		PRState:     string(faberv1beta1.PullRequestStateOpen),
 		StartedAt:   now.Add(-15 * time.Minute),
 		FinishedAt:  &finished,
 	}); err != nil {
@@ -424,19 +428,19 @@ func TestPRFeedbackSyncerWorksWithGitLabMR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRun merged: %v", err)
 	}
-	if gotMerged.PRState != string(faberv1alpha1.PullRequestStateMerged) {
+	if gotMerged.PRState != string(faberv1beta1.PullRequestStateMerged) {
 		t.Fatalf("merged MR store pr_state = %q, want merged", gotMerged.PRState)
 	}
 
-	// Verify open MR #11 review feedback triggered exactly one pr_feedback RemediationRun.
-	var runs faberv1alpha1.RemediationRunList
+	// Verify open MR #11 review feedback triggered exactly one pr_feedback AutomationRun.
+	var runs faberv1beta1.AutomationRunList
 	if err := k8s.List(ctx, &runs); err != nil {
-		t.Fatalf("list RemediationRuns: %v", err)
+		t.Fatalf("list AutomationRuns: %v", err)
 	}
 	if len(runs.Items) != 1 {
-		t.Fatalf("expected 1 pr_feedback RemediationRun, got %d", len(runs.Items))
+		t.Fatalf("expected 1 pr_feedback AutomationRun, got %d", len(runs.Items))
 	}
-	if runs.Items[0].Spec.TriggerSource != faberv1alpha1.TriggerSourcePRFeedback {
+	if runs.Items[0].Spec.TriggerSource != faberv1beta1.TriggerSourcePRFeedback {
 		t.Fatalf("triggerSource = %q, want pr_feedback", runs.Items[0].Spec.TriggerSource)
 	}
 
@@ -444,9 +448,9 @@ func TestPRFeedbackSyncerWorksWithGitLabMR(t *testing.T) {
 	if err := syncer.SyncOnce(ctx); err != nil {
 		t.Fatalf("SyncOnce #2: %v", err)
 	}
-	runs = faberv1alpha1.RemediationRunList{}
+	runs = faberv1beta1.AutomationRunList{}
 	if err := k8s.List(ctx, &runs); err != nil {
-		t.Fatalf("list RemediationRuns #2: %v", err)
+		t.Fatalf("list AutomationRuns #2: %v", err)
 	}
 	if len(runs.Items) != 1 {
 		t.Fatalf("expected watermark dedupe to keep 1 run, got %d", len(runs.Items))

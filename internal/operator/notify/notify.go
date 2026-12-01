@@ -17,8 +17,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
 )
 
 const (
@@ -33,13 +31,24 @@ const (
 	userAgent     = "faber-controller"
 )
 
-// Event name constants matching MaintenancePolicy NotificationEvent enum values.
+// SinkType classifies the concrete notification delivery protocol.
+type SinkType string
+
 const (
-	EventWaitingApproval = string(faberv1alpha1.NotificationEventWaitingApproval)
-	EventCircuitOpen     = string(faberv1alpha1.NotificationEventCircuitOpen)
-	EventPROpened        = string(faberv1alpha1.NotificationEventPROpened)
-	EventFailed          = string(faberv1alpha1.NotificationEventFailed)
-	EventNotify          = string(faberv1alpha1.NotificationEventNotify)
+	SinkTypeWebhook SinkType = "webhook"
+	SinkTypeMatrix  SinkType = "matrix"
+	SinkTypeSlack   SinkType = "slack"
+	SinkTypeDiscord SinkType = "discord"
+	SinkTypeApprise SinkType = "apprise"
+)
+
+// Event name constants for lifecycle and route notifications.
+const (
+	EventWaitingApproval = "waiting_approval"
+	EventCircuitOpen     = "circuit_open"
+	EventPROpened        = "pr_opened"
+	EventFailed          = "failed"
+	EventNotify          = "notify"
 )
 
 // Notification is the structured payload delivered by all notification sinks.
@@ -57,7 +66,7 @@ type Notification struct {
 // Sink delivers a single formatted notification to one concrete destination.
 type Sink interface {
 	Name() string
-	Type() faberv1alpha1.NotificationTargetType
+	Type() SinkType
 	Send(ctx context.Context, msg Notification) error
 }
 

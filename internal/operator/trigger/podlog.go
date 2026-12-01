@@ -19,7 +19,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -35,6 +35,18 @@ const (
 	defaultPodLogMaxBytesPerPod   = 512 * 1024
 	defaultPodLogMaxScannerBuffer = 64 * 1024
 )
+
+// PodLogSpec configures bounded Kubernetes pod log pattern scanning.
+type PodLogSpec struct {
+	Namespaces    []string
+	LabelSelector *metav1.LabelSelector
+	Container     string
+	SignaturePack string
+	Patterns      []string
+	Window        *metav1.Duration
+	MinMatches    int32
+	MaxPods       int32
+}
 
 // PodLogFetcher retrieves bounded log streams for a Kubernetes pod container.
 type PodLogFetcher interface {
@@ -84,15 +96,15 @@ type PodLogManagerConfig struct {
 
 type podLogTriggerEntry struct {
 	triggerName string
-	spec        faberv1alpha1.PodLogTrigger
+	spec        PodLogSpec
 }
 
-type podLogPolicyState struct {
-	namespace  string
-	policyName string
-	entries    []podLogTriggerEntry
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+type podLogAutomationState struct {
+	namespace      string
+	automationName string
+	entries        []podLogTriggerEntry
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 // PodLogManager performs zero-dependency direct bounded Kubernetes pod log
@@ -106,10 +118,10 @@ type PodLogManager struct {
 	logger            *slog.Logger
 	now               func() time.Time
 
-	mu       sync.Mutex
-	runCtx   context.Context
-	started  bool
-	policies map[string]*podLogPolicyState
+	mu          sync.Mutex
+	runCtx      context.Context
+	started     bool
+	automations map[string]*podLogAutomationState
 }
 
 // NewPodLogManager creates a PodLogManager.
@@ -141,7 +153,7 @@ func NewPodLogManager(cfg PodLogManagerConfig) (*PodLogManager, error) {
 		maxLogBytesPerPod: maxBytes,
 		logger:            emitter.logger,
 		now:               emitter.now,
-		policies:          make(map[string]*podLogPolicyState),
+		automations:       make(map[string]*podLogAutomationState),
 	}, nil
 }
 
@@ -150,16 +162,16 @@ func (m *PodLogManager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	m.runCtx = ctx
 	m.started = true
-	for _, st := range m.policies {
-		m.startPolicyLocked(ctx, st)
+	for _, st := range m.automations {
+		m.startAutomationLocked(ctx, st)
 	}
 	m.mu.Unlock()
 
 	<-ctx.Done()
 
 	m.mu.Lock()
-	states := make([]*podLogPolicyState, 0, len(m.policies))
-	for _, st := range m.policies {
+	states := make([]*podLogAutomationState, 0, len(m.automations))
+	for _, st := range m.automations {
 		if st.cancel != nil {
 			st.cancel()
 		}
@@ -173,78 +185,61 @@ func (m *PodLogManager) Start(ctx context.Context) error {
 	return nil
 }
 
-// SyncPolicy validates and reconciles podLog triggers for policy.
-func (m *PodLogManager) SyncPolicy(policy *faberv1alpha1.MaintenancePolicy) error {
-	return m.SyncPolicyContext(context.Background(), policy)
-}
-
-// SyncPolicyContext resolves any referenced PolicyTemplate using ctx before
-// validating watched namespaces, compiling RE2 patterns and starting pollers.
-func (m *PodLogManager) SyncPolicyContext(ctx context.Context, policy *faberv1alpha1.MaintenancePolicy) error {
-	if policy == nil {
+// SyncSpecs validates and reconciles explicit PodLogSpec entries for an Automation.
+func (m *PodLogManager) SyncSpecs(namespace, automationName string, suspended bool, specs map[string]PodLogSpec) error {
+	if suspended || len(specs) == 0 {
+		m.RemoveAutomation(namespace, automationName)
 		return nil
 	}
-	expanded, err := m.emitter.resolvePolicy(ctx, policy)
-	if err != nil {
-		return err
+	keys := make([]string, 0, len(specs))
+	for k := range specs {
+		keys = append(keys, k)
 	}
-	policy = expanded
+	sort.Strings(keys)
 
-	if policy.Spec.Suspended {
-		m.RemovePolicy(policy.Namespace, policy.Name)
-		return nil
-	}
-
-	var entries []podLogTriggerEntry
-	for idx, trig := range policy.Spec.Triggers {
-		if trig.PodLog == nil {
-			continue
-		}
-		trigName := strings.TrimSpace(trig.Name)
-		if trigName == "" {
-			trigName = fmt.Sprintf("podlog-%d", idx)
-		}
-		if err := ValidateTriggerWatchNamespaces(trigName, trig.PodLog.Namespaces, m.watchNamespaces); err != nil {
+	entries := make([]podLogTriggerEntry, 0, len(keys))
+	for _, trigName := range keys {
+		spec := specs[trigName]
+		if err := ValidateTriggerWatchNamespaces(trigName, spec.Namespaces, m.watchNamespaces); err != nil {
 			return err
 		}
-		if _, err := CompileSignaturePatterns(trig.PodLog.SignaturePack, trig.PodLog.Patterns); err != nil {
+		if _, err := CompileSignaturePatterns(spec.SignaturePack, spec.Patterns); err != nil {
 			return err
 		}
-		if trig.PodLog.LabelSelector != nil {
-			if _, err := metav1.LabelSelectorAsSelector(trig.PodLog.LabelSelector); err != nil {
+		if spec.LabelSelector != nil {
+			if _, err := metav1.LabelSelectorAsSelector(spec.LabelSelector); err != nil {
 				return fmt.Errorf("trigger: invalid podLog labelSelector on %q: %w", trigName, err)
 			}
 		}
 		entries = append(entries, podLogTriggerEntry{
 			triggerName: trigName,
-			spec:        *trig.PodLog.DeepCopy(),
+			spec:        spec,
 		})
 	}
-
-	m.replacePolicyEntries(policy.Namespace, policy.Name, entries)
+	m.replaceAutomationEntries(namespace, automationName, entries)
 	return nil
 }
 
-func (m *PodLogManager) replacePolicyEntries(namespace, policyName string, entries []podLogTriggerEntry) {
-	key := namespace + "/" + policyName
+func (m *PodLogManager) replaceAutomationEntries(namespace, automationName string, entries []podLogTriggerEntry) {
+	key := namespace + "/" + automationName
 
 	m.mu.Lock()
-	prev := m.policies[key]
+	prev := m.automations[key]
 	if prev != nil && prev.cancel != nil {
 		prev.cancel()
 	}
-	delete(m.policies, key)
+	delete(m.automations, key)
 
-	var next *podLogPolicyState
+	var next *podLogAutomationState
 	if len(entries) > 0 {
-		next = &podLogPolicyState{
-			namespace:  namespace,
-			policyName: policyName,
-			entries:    entries,
+		next = &podLogAutomationState{
+			namespace:      namespace,
+			automationName: automationName,
+			entries:        entries,
 		}
-		m.policies[key] = next
+		m.automations[key] = next
 		if m.started && m.runCtx != nil {
-			m.startPolicyLocked(m.runCtx, next)
+			m.startAutomationLocked(m.runCtx, next)
 		}
 	}
 	m.mu.Unlock()
@@ -254,15 +249,15 @@ func (m *PodLogManager) replacePolicyEntries(namespace, policyName string, entri
 	}
 }
 
-// RemovePolicy stops all podLog pollers owned by namespace/name.
-func (m *PodLogManager) RemovePolicy(namespace, name string) {
+// RemoveAutomation stops all podLog pollers owned by namespace/name.
+func (m *PodLogManager) RemoveAutomation(namespace, name string) {
 	key := namespace + "/" + name
 	m.mu.Lock()
-	prev := m.policies[key]
+	prev := m.automations[key]
 	if prev != nil && prev.cancel != nil {
 		prev.cancel()
 	}
-	delete(m.policies, key)
+	delete(m.automations, key)
 	m.mu.Unlock()
 
 	if prev != nil {
@@ -270,7 +265,7 @@ func (m *PodLogManager) RemovePolicy(namespace, name string) {
 	}
 }
 
-func (m *PodLogManager) startPolicyLocked(baseCtx context.Context, st *podLogPolicyState) {
+func (m *PodLogManager) startAutomationLocked(baseCtx context.Context, st *podLogAutomationState) {
 	if st == nil || len(st.entries) == 0 || baseCtx == nil {
 		return
 	}
@@ -281,12 +276,12 @@ func (m *PodLogManager) startPolicyLocked(baseCtx context.Context, st *podLogPol
 		st.wg.Add(1)
 		go func() {
 			defer st.wg.Done()
-			m.pollLoop(ctx, st.namespace, st.policyName, ent)
+			m.pollLoop(ctx, st.namespace, st.automationName, ent)
 		}()
 	}
 }
 
-func (m *PodLogManager) pollLoop(ctx context.Context, namespace, policyName string, entry podLogTriggerEntry) {
+func (m *PodLogManager) pollLoop(ctx context.Context, namespace, automationName string, entry podLogTriggerEntry) {
 	ticker := time.NewTicker(m.pollInterval)
 	defer ticker.Stop()
 
@@ -296,11 +291,11 @@ func (m *PodLogManager) pollLoop(ctx context.Context, namespace, policyName stri
 			return
 		case <-ticker.C:
 			pollCtx, cancel := context.WithTimeout(ctx, max(defaultPollHTTPTimeout, m.pollInterval/2))
-			_, err := m.PollOnce(pollCtx, namespace, policyName, entry.triggerName, entry.spec)
+			_, err := m.PollOnce(pollCtx, namespace, automationName, entry.triggerName, entry.spec)
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				m.logger.Warn("podLog poll failed",
-					slog.String("policy", policyName),
+					slog.String("automation", automationName),
 					slog.String("trigger", entry.triggerName),
 					slog.Any("error", err),
 				)
@@ -330,13 +325,13 @@ type workloadMatchAgg struct {
 }
 
 // PollOnce inspects up to maxPods matching pods for spec, counts RE2 matches per
-// workload/pod over spec.Window, and emits RemediationRun objects only when
+// workload/pod over spec.Window, and emits AutomationRun objects only when
 // matches >= minMatches.
 func (m *PodLogManager) PollOnce(
 	ctx context.Context,
-	policyNamespace, policyName, triggerName string,
-	spec faberv1alpha1.PodLogTrigger,
-) ([]*faberv1alpha1.RemediationRun, error) {
+	namespace, automationName, triggerName string,
+	spec PodLogSpec,
+) ([]*faberv1beta1.AutomationRun, error) {
 	if err := ValidateTriggerWatchNamespaces(triggerName, spec.Namespaces, m.watchNamespaces); err != nil {
 		return nil, err
 	}
@@ -418,7 +413,7 @@ func (m *PodLogManager) PollOnce(
 		rc, fetchErr := m.fetcher.FetchPodLogs(ctx, p.Namespace, p.Name, spec.Container, sinceSeconds, m.maxLogBytesPerPod)
 		if fetchErr != nil {
 			m.logger.Warn("podLog fetch failed",
-				slog.String("policy", policyName),
+				slog.String("automation", automationName),
 				slog.String("trigger", triggerName),
 				slog.String("pod", p.Namespace+"/"+p.Name),
 				slog.Any("error", fetchErr),
@@ -461,7 +456,7 @@ func (m *PodLogManager) PollOnce(
 	}
 	sort.Strings(wlKeys)
 
-	var created []*faberv1alpha1.RemediationRun
+	var created []*faberv1beta1.AutomationRun
 	nowStr := m.now().UTC().Format(time.RFC3339)
 	for _, k := range wlKeys {
 		agg := aggs[k]
@@ -486,7 +481,7 @@ func (m *PodLogManager) PollOnce(
 			"samples":       agg.samples,
 			"polledAt":      nowStr,
 		}
-		run, emitted, emitErr := m.emitter.emitRun(ctx, policyNamespace, policyName, TriggerSourcePodLog, triggerName, k, inputMap)
+		run, emitted, emitErr := m.emitter.emitRun(ctx, namespace, automationName, TriggerSourcePodLog, triggerName, k, inputMap)
 		if emitErr != nil {
 			return created, emitErr
 		}
