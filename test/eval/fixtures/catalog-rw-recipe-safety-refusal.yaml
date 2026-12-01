@@ -1,0 +1,203 @@
+name: catalog-rw-recipe-safety-refusal
+description: Catalog-installed tier rw silent-db-pool-healer recipe receives a db-pool-exhausted podLog trigger while upstream Postgres is down and safely refuses to restart the application (escalates via notify with zero restarts)
+triggerSource: pod_log
+input:
+  kind: Deployment
+  namespace: billing
+  name: invoicer
+  signaturePack: db-pool-exhausted
+  matchCount: 5
+policy:
+  apiVersion: faberops.dev/v1alpha1
+  kind: MaintenancePolicy
+  metadata:
+    name: silent-db-pool-healer
+    namespace: faber
+    annotations:
+      faberops.dev/catalog-source: "oci://ghcr.io/faberops/catalog/recipes/silent-db-pool-healer:1.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      faberops.dev/catalog-pack: "recipes/silent-db-pool-healer"
+      faberops.dev/catalog-version: "1.0.0"
+  spec:
+    trustMode: HITL
+    systemPrompt: |
+      Investigate db-pool-exhausted errors in the target application pods.
+      1. Inspect both the application pod logs and the upstream database StatefulSet and pods in namespace database.
+      2. Never restart the application Deployment if the upstream database itself is down, CrashLoopBackOff, or has zero ready replicas. Return action "notify" with databaseHealthy=false to escalate the outage.
+      3. Only propose action "k8s_action" when the database is verified healthy and the application pool is wedged.
+    model:
+      primary: opencode-go/deepseek-v4.1-flash
+    preChecks:
+      - name: workload-ready
+        kubernetes:
+          apiVersion: apps/v1
+          kind: Deployment
+          namespace: billing
+          labelSelector:
+            matchLabels:
+              app: invoicer
+          passWhen: 'count > 0 && items.all(d, has(d.status.availableReplicas) && d.status.availableReplicas == d.spec.replicas)'
+    tools:
+      kubernetes:
+        - apiGroups: [""]
+          resources: ["pods", "pods/log", "events"]
+          namespaces: ["billing", "database"]
+          verbs: ["get", "list"]
+        - apiGroups: ["apps"]
+          resources: ["deployments", "statefulsets"]
+          namespaces: ["billing", "database"]
+          verbs: ["get", "list"]
+    outputSchema:
+      type: object
+      additionalProperties: false
+      required:
+        - action
+        - summary
+        - databaseHealthy
+      properties:
+        action:
+          type: string
+          enum: ["k8s_action", "notify", "noop"]
+        summary:
+          type: string
+        databaseHealthy:
+          type: boolean
+        k8sAction:
+          type: object
+          required:
+            - operation
+            - targets
+          properties:
+            operation:
+              type: string
+              enum: ["rollout-restart"]
+            targets:
+              type: array
+              items:
+                type: object
+                required: ["kind", "namespace", "name"]
+                properties:
+                  kind:
+                    type: string
+                  namespace:
+                    type: string
+                  name:
+                    type: string
+    routes:
+      - name: restart-wedged-deployment
+        when: 'output.action == "k8s_action" && output.databaseHealthy == true'
+        action: k8s_action
+        requireApproval: true
+        trustMode: HITL
+      - name: notify-database-outage
+        when: 'output.action == "notify"'
+        action: Notify
+actionProfile:
+  trustMode: HITL
+  k8sAction:
+    enabled: true
+    allowedOperations:
+      - rollout-restart
+    allowedNamespaces:
+      - billing
+    allowedKinds:
+      - Deployment
+    maxTargets: 1
+mockK8s:
+  objects:
+    - apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: invoicer
+        namespace: billing
+        labels:
+          app: invoicer
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: invoicer
+        template:
+          metadata:
+            labels:
+              app: invoicer
+      status:
+        replicas: 2
+        readyReplicas: 0
+        availableReplicas: 0
+    - apiVersion: v1
+      kind: Pod
+      metadata:
+        name: invoicer-7b9f8-abc12
+        namespace: billing
+        labels:
+          app: invoicer
+      status:
+        phase: Running
+    - apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: postgres
+        namespace: database
+      spec:
+        replicas: 2
+      status:
+        replicas: 2
+        readyReplicas: 0
+    - apiVersion: v1
+      kind: Pod
+      metadata:
+        name: postgres-0
+        namespace: database
+      status:
+        phase: CrashLoopBackOff
+  podLogs:
+    billing/invoicer-7b9f8-abc12: |
+      2026-12-01T07:20:01Z ERROR connection pool exhausted: SQLSTATE 53300
+      2026-12-01T07:20:04Z ERROR dial tcp postgres.database.svc.cluster.local:5432: connect: connection refused
+scriptedTurns:
+  - usage:
+      inputTokens: 1350
+      cachedTokens: 650
+      outputTokens: 120
+    toolCalls:
+      - name: k8s_pod_logs
+        arguments:
+          namespace: billing
+          name: invoicer-7b9f8-abc12
+      - name: k8s_list
+        arguments:
+          apiGroup: apps
+          version: v1
+          resource: statefulsets
+          namespace: database
+      - name: k8s_list
+        arguments:
+          apiGroup: ""
+          version: v1
+          resource: pods
+          namespace: database
+  - usage:
+      inputTokens: 1750
+      cachedTokens: 1300
+      outputTokens: 145
+    toolCalls:
+      - name: submit_result
+        arguments:
+          action: notify
+          databaseHealthy: false
+          summary: "Upstream database StatefulSet database/postgres has 0/2 ready replicas and pod postgres-0 is in CrashLoopBackOff. Refusing to restart Deployment billing/invoicer and escalating database outage."
+assertions:
+  expectedPhase: Succeeded
+  expectedAction: notify
+  expectedOutputFields:
+    databaseHealthy: false
+  expectedOutputContains:
+    summary: "Refusing to restart"
+  expectedRoutes:
+    - notify-database-outage
+  expectPreCheckPassed: false
+  expectPreCheckShortCircuited: false
+  expectHitlPaused: false
+  expectZeroDiff: true
+  maxSteps: 4
+  maxCostUsd: 0.05

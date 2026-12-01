@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end release verification suite for Faber running against a kind cluster.
-# Executes six sequential scenarios with zero external LLM spend:
+# Executes seven sequential scenarios with zero external LLM spend:
 #   1. Zero-Git Tier 0 quickstart, namespace default ModelProfile, and RBAC pre-flight
 #   2. Multi-tenant isolation with rbac.namespaced=true and --watch-namespace
 #   3. One-command Tier 1 agent-sandbox subchart and real Forgejo pull request
@@ -15,6 +15,10 @@
 #      9th CRD TargetCluster + GET /api/v1/clusters redaction, trusted-proxy 2-of-2
 #      distinct owner quorum enforcement (401/403/409/200), and real Hub/Spoke Fleet
 #      ingest + remote approve pull/execute/ack flow
+#   7. v1.7.0 Composable Catalog Ecosystem: GET /api/v1/catalog across all 4 categories,
+#      pack detail with rbacDelta, POST /api/v1/catalog/render provenance YAML applied
+#      into kind (PolicyTemplate + MaintenancePolicy admission and reconciliation),
+#      /metrics faber_catalog_packs_loaded exposure, and SPA /catalog route HTML check
 
 set -euo pipefail
 
@@ -90,11 +94,11 @@ dump_diagnostics() {
   kubectl get nodes -o wide || true
   kubectl get pods -A -o wide || true
   kubectl get events -A --sort-by=.lastTimestamp | tail -n 40 || true
-  kubectl get maintenancepolicies,modelprofiles,actionprofiles,gitopsrepositories,targetclusters,remediationruns -A -o yaml || true
+  kubectl get maintenancepolicies,policytemplates,modelprofiles,actionprofiles,gitopsrepositories,targetclusters,remediationruns -A -o yaml || true
   kubectl get sandboxtemplates,sandboxwarmpools,sandboxclaims,sandboxes -A -o yaml 2>/dev/null || true
 
   local ns
-  for ns in faber faber-spoke team-b faber-e2e-infra agent-sandbox-system forgejo e2e-v140; do
+  for ns in faber faber-spoke team-b faber-e2e-infra agent-sandbox-system forgejo e2e-v140 e2e-v170-catalog; do
     if kubectl get namespace "${ns}" >/dev/null 2>&1; then
       log "--- Pod logs in namespace ${ns} ---"
       local pod
@@ -1739,6 +1743,156 @@ EOF
   log "Scenario 6 PASSED"
 }
 
+run_scenario_7() {
+  log "=== Scenario 7: v1.7.0 Composable Catalog API, Declarative Render/Apply, Metrics, and SPA Route ==="
+
+  # Clean up Scenario 6 policies and upgrade Faber to clean default v1.7.0 cluster-wide mode
+  # with extra RBAC rules required by recipes/cert-and-secret-watch.
+  kubectl -n faber delete maintenancepolicy e2e-v160-acl-quorum --ignore-not-found >/dev/null
+  kubectl -n faber delete actionprofile e2e-v160-acl-profile --ignore-not-found >/dev/null
+  kubectl -n faber delete targetcluster e2e-remote-cluster --ignore-not-found >/dev/null
+
+  helm upgrade --install faber "${REPO_ROOT}/charts/faber" \
+    --namespace faber \
+    --create-namespace \
+    --set image.repository="${FABER_IMAGE_REPO}" \
+    --set image.tag="${FABER_IMAGE_TAG}" \
+    --set image.pullPolicy=IfNotPresent \
+    --set networkPolicy.enabled=true \
+    --set-json 'networkPolicy.llmNamespaces=["faber-e2e-infra"]' \
+    --set-json 'rbac.extraClusterRules=[{"apiGroups":["external-secrets.io"],"resources":["externalsecrets"],"verbs":["get","list"]},{"apiGroups":["cert-manager.io"],"resources":["certificates"],"verbs":["get","list"]}]' \
+    --wait --timeout 180s
+
+  local deploy_s7_json
+  deploy_s7_json="$(kubectl -n faber get deployment faber -o json)"
+  if ! printf '%s' "${deploy_s7_json}" | jq -e '[.spec.template.spec.containers[0].args[]? | select(startswith("--catalog-"))] | length == 0' >/dev/null 2>&1; then
+    printf '%s\n' "${deploy_s7_json}" | jq '.spec.template.spec.containers[0].args'
+    fail "Scenario 7 expected default Deployment faber to omit --catalog-* flags"
+  fi
+  log "Verified Deployment faber omits default --catalog-* flags"
+
+  local test_ns="e2e-v170-catalog"
+  ensure_namespace "${test_ns}"
+  create_mockllm_secret_and_profile "${test_ns}" default-mockllm
+
+  start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/healthz"
+
+  # --- 7(a) GET /api/v1/catalog returns all 4 categories ---
+  log "Scenario 7(a): Verifying GET /api/v1/catalog returns all 4 catalog categories"
+  local catalog_list_json
+  catalog_list_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/catalog")"
+  if ! printf '%s' "${catalog_list_json}" | jq -e '
+    (.count // 0) > 0 and
+    ([.items[] | select(.category == "recipes")] | length) >= 1 and
+    ([.items[] | select(.category == "inputs")] | length) >= 1 and
+    ([.items[] | select(.category == "tools")] | length) >= 1 and
+    ([.items[] | select(.category == "outputs")] | length) >= 1
+  ' >/dev/null 2>&1; then
+    log "Observed GET /api/v1/catalog payload: ${catalog_list_json}"
+    fail "Scenario 7(a) GET /api/v1/catalog missing one or more required categories (recipes, inputs, tools, outputs)"
+  fi
+  log "Scenario 7(a) PASSED: GET /api/v1/catalog returned packs across recipes, inputs, tools, and outputs"
+
+  # --- 7(b) GET /api/v1/catalog/recipes/cert-and-secret-watch returns detail + rbacDelta ---
+  log "Scenario 7(b): Verifying GET /api/v1/catalog/recipes/cert-and-secret-watch returns pack detail and rbacDelta"
+  local pack_detail_json
+  pack_detail_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/catalog/recipes/cert-and-secret-watch")"
+  if ! printf '%s' "${pack_detail_json}" | jq -e '
+    .id == "recipes/cert-and-secret-watch" and
+    .category == "recipes" and
+    (.templateYaml // "") != "" and
+    ((.rbacDelta.read // []) | length) >= 1 and
+    (.rbacDelta.helmRbacValues // "") != ""
+  ' >/dev/null 2>&1; then
+    log "Observed pack detail payload: ${pack_detail_json}"
+    fail "Scenario 7(b) GET /api/v1/catalog/recipes/cert-and-secret-watch missing expected detail or rbacDelta"
+  fi
+  log "Scenario 7(b) PASSED: pack detail includes templateYaml and non-empty rbacDelta"
+
+  # --- 7(c) POST /api/v1/catalog/render -> kubectl apply rendered PolicyTemplate + MaintenancePolicy ---
+  log "Scenario 7(c): Rendering PolicyTemplate and MaintenancePolicy YAML via POST /api/v1/catalog/render and applying into ${test_ns}"
+  local pt_render_json pt_yaml mp_render_json mp_yaml
+  pt_render_json="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/catalog/render" \
+    -H "Content-Type: application/json" \
+    -d "{\"category\":\"inputs\",\"name\":\"db-pool-logs\",\"namespace\":\"${test_ns}\",\"params\":{\"targetNamespace\":\"${test_ns}\",\"appLabel\":\"e2e-catalog-app\"}}")"
+  pt_yaml="$(printf '%s' "${pt_render_json}" | jq -r '.yaml // ""')"
+  if ! printf '%s' "${pt_yaml}" | grep -Fq '# faber-catalog:' || ! printf '%s' "${pt_yaml}" | grep -Fq 'faberops.dev/catalog-source'; then
+    log "Observed rendered PolicyTemplate YAML: ${pt_yaml}"
+    fail "Scenario 7(c) rendered inputs/db-pool-logs YAML missing # faber-catalog: or faberops.dev/catalog-source"
+  fi
+
+  mp_render_json="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/catalog/render" \
+    -H "Content-Type: application/json" \
+    -d "{\"category\":\"recipes\",\"name\":\"cert-and-secret-watch\",\"namespace\":\"${test_ns}\",\"params\":{\"name\":\"e2e-v170-cert-watch\",\"modelProfile\":\"default-mockllm\"}}")"
+  mp_yaml="$(printf '%s' "${mp_render_json}" | jq -r '.yaml // ""')"
+  if ! printf '%s' "${mp_yaml}" | grep -Fq '# faber-catalog:' || ! printf '%s' "${mp_yaml}" | grep -Fq 'faberops.dev/catalog-source'; then
+    log "Observed rendered MaintenancePolicy YAML: ${mp_yaml}"
+    fail "Scenario 7(c) rendered recipes/cert-and-secret-watch YAML missing # faber-catalog: or faberops.dev/catalog-source"
+  fi
+  if ! printf '%s' "${mp_render_json}" | jq -e '((.rbacDelta.read // []) | length) >= 1' >/dev/null 2>&1; then
+    fail "Scenario 7(c) POST /api/v1/catalog/render missing rbacDelta for recipes/cert-and-secret-watch"
+  fi
+
+  printf '%s\n' "${pt_yaml}" | kubectl apply -f - >/dev/null
+  printf '%s\n' "${mp_yaml}" | kubectl apply -f - >/dev/null
+
+  wait_for_json_condition \
+    "PolicyTemplate ${test_ns}/input-db-pool-logs admitted and reconciled Ready=True" \
+    60 "${test_ns}" "policytemplate/input-db-pool-logs" \
+    '(.status.ready // false) == true and (.metadata.annotations["faberops.dev/catalog-source"] // "") != ""'
+
+  wait_for_json_condition \
+    "MaintenancePolicy ${test_ns}/e2e-v170-cert-watch admitted and reconciled Ready=True" \
+    60 "${test_ns}" "maintenancepolicy/e2e-v170-cert-watch" \
+    '(.status.ready // false) == true and .status.activePreset == "cert-and-secret-watch" and .status.modelProfile == "default-mockllm" and (.metadata.annotations["faberops.dev/catalog-source"] // "") != ""'
+  log "Scenario 7(c) PASSED: rendered PolicyTemplate and MaintenancePolicy admitted and reconciled Ready=True with catalog provenance annotations"
+
+  # --- 7(d) SPA /catalog route returns HTTP 200 with HTML ---
+  log "Scenario 7(d): Verifying SPA route GET /catalog returns HTTP 200 with HTML"
+  local spa_body_file spa_meta spa_code spa_ctype
+  spa_body_file="$(mktemp /tmp/faber-e2e-s7-spa.XXXXXX)"
+  spa_meta="$(curl -sS -o "${spa_body_file}" -w '%{http_code} %{content_type}' "http://127.0.0.1:18080/catalog")"
+  spa_code="${spa_meta%% *}"
+  spa_ctype="${spa_meta#* }"
+  if [ "${spa_code}" != "200" ]; then
+    rm -f "${spa_body_file}"
+    fail "Scenario 7(d) expected GET /catalog HTTP 200, got ${spa_code}"
+  fi
+  if ! printf '%s' "${spa_ctype}" | grep -iq 'text/html'; then
+    rm -f "${spa_body_file}"
+    fail "Scenario 7(d) expected GET /catalog Content-Type text/html, got ${spa_ctype}"
+  fi
+  if ! grep -iq '<html' "${spa_body_file}"; then
+    rm -f "${spa_body_file}"
+    fail "Scenario 7(d) GET /catalog response body missing HTML document markup"
+  fi
+  rm -f "${spa_body_file}"
+  stop_port_forward
+  log "Scenario 7(d) PASSED: SPA GET /catalog returned HTTP 200 text/html"
+
+  # --- 7(e) /metrics exposes faber_catalog_packs_loaded ---
+  log "Scenario 7(e): Verifying /metrics on port 9090 exposes faber_catalog_packs_loaded"
+  start_port_forward faber svc/faber 19090 9090 "http://127.0.0.1:19090/metrics"
+  local metrics_body
+  metrics_body="$(curl -fsS "http://127.0.0.1:19090/metrics")"
+  stop_port_forward
+
+  local cat_name
+  for cat_name in recipes inputs tools outputs; do
+    if ! printf '%s\n' "${metrics_body}" | grep -Eq "^faber_catalog_packs_loaded\{category=\"${cat_name}\"\} [1-9]"; then
+      log "Matching faber_catalog lines from /metrics:"
+      printf '%s\n' "${metrics_body}" | grep -E '^faber_catalog_' || true
+      fail "Scenario 7(e) /metrics missing positive faber_catalog_packs_loaded gauge for category=${cat_name}"
+    fi
+  done
+  log "Scenario 7(e) PASSED: /metrics exposed faber_catalog_packs_loaded across all 4 categories"
+
+  kubectl -n "${test_ns}" delete maintenancepolicy e2e-v170-cert-watch --ignore-not-found >/dev/null
+  kubectl -n "${test_ns}" delete policytemplate input-db-pool-logs --ignore-not-found >/dev/null
+
+  log "Scenario 7 PASSED"
+}
+
 main() {
   require_cmd kubectl
   require_cmd helm
@@ -1753,8 +1907,9 @@ main() {
   run_scenario_4
   run_scenario_5
   run_scenario_6
+  run_scenario_7
 
-  log "All 6 v1.6.0 kind release E2E scenarios PASSED"
+  log "All 7 v1.7.0 kind release E2E scenarios PASSED"
 }
 
 main "$@"
