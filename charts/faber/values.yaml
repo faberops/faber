@@ -122,6 +122,20 @@ fleet:
   # Secret key inside fleet.tokenExistingSecret injected as FABER_FLEET_TOKEN.
   tokenSecretKey: "token"
 
+catalog:
+  # Optional list of OCI or HTTP catalog sources for the Web UI Catalog Browser
+  # (for example ["oci://ghcr.io/faberops/catalog:v1"]).
+  # Leave empty to serve only the embedded starter presets with zero network calls.
+  sources: []
+  # Optional catalog index refresh interval (for example "15m").
+  # Leave empty to use the controller default.
+  refreshInterval: ""
+  # Name of an existing Secret in the release namespace holding the OCI registry pull token
+  # for private catalog sources. Plaintext tokens are intentionally disallowed in values.yaml.
+  registryAuthExistingSecret: ""
+  # Secret key inside catalog.registryAuthExistingSecret injected as FABER_CATALOG_TOKEN.
+  registryAuthSecretKey: "token"
+
 store:
   # Persistence backend: "sqlite" (single-replica RWO PVC) or "postgres" (multi-replica HA).
   driver: sqlite

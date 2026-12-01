@@ -185,6 +185,19 @@
         "tokenSecretKey": { "type": "string", "minLength": 1 }
       }
     },
+    "catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sources": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "refreshInterval": { "type": "string" },
+        "registryAuthExistingSecret": { "type": "string" },
+        "registryAuthSecretKey": { "type": "string", "minLength": 1 }
+      }
+    },
     "store": {
       "type": "object",
       "additionalProperties": false,
