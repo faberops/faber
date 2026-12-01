@@ -63,6 +63,22 @@ faber {{ .Chart.AppVersion }} has been installed into namespace {{ .Release.Name
    Sync interval: {{ default "15s" $fleet.syncInterval }}
 {{- end }}
 {{- end }}
+{{- $catalog := (.Values.catalog | default dict) }}
+{{- $catalogSources := ($catalog.sources | default list) }}
+{{- if $catalogSources }}
+{{- $step = add $step 1 }}
+
+{{ $step }}. Catalog sources:
+{{- range $catalogSources }}
+   - {{ . }}
+{{- end }}
+{{- if $catalog.refreshInterval }}
+   Refresh interval: {{ $catalog.refreshInterval }}
+{{- end }}
+{{- if $catalog.registryAuthExistingSecret }}
+   Registry auth secret: {{ $catalog.registryAuthExistingSecret }} (key: {{ default "token" $catalog.registryAuthSecretKey }})
+{{- end }}
+{{- end }}
 {{- $acl := (.Values.acl | default dict) }}
 {{- $vap := ($acl.validatingAdmissionPolicy | default dict) }}
 {{- if $vap.enabled }}

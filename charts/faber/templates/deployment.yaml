@@ -24,6 +24,10 @@
 {{- if and (eq $fleetRole "spoke") (empty $fleet.clusterId) }}
 {{- fail "fleet.clusterId is required when fleet.role is spoke" }}
 {{- end }}
+{{- $catalog := (.Values.catalog | default dict) }}
+{{- $catalogSources := ($catalog.sources | default list) }}
+{{- $catalogRefreshInterval := (default "" $catalog.refreshInterval) }}
+{{- $catalogRegistryAuthExistingSecret := (default "" $catalog.registryAuthExistingSecret) }}
 {{- $ui := (.Values.ui | default dict) }}
 {{- $uiEnabled := true }}
 {{- if hasKey $ui "enabled" }}
@@ -179,6 +183,14 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- range $catalogSources }}
+            {{- if . }}
+            - --catalog-source={{ . }}
+            {{- end }}
+            {{- end }}
+            {{- if $catalogRefreshInterval }}
+            - --catalog-refresh-interval={{ $catalogRefreshInterval }}
+            {{- end }}
             {{- if hasKey .Values.controller "retentionDays" }}
             - --retention-days={{ .Values.controller.retentionDays }}
             {{- end }}
@@ -215,7 +227,7 @@ spec:
             {{- range .Values.controller.extraArgs }}
             - {{ . | quote }}
             {{- end }}
-          {{- if or (eq .Values.store.driver "postgres") (ne $fleetRole "standalone") .Values.controller.extraEnv }}
+          {{- if or (eq .Values.store.driver "postgres") (ne $fleetRole "standalone") $catalogRegistryAuthExistingSecret .Values.controller.extraEnv }}
           env:
             {{- if eq .Values.store.driver "postgres" }}
             - name: FABER_POSTGRES_DSN
@@ -230,6 +242,13 @@ spec:
                 secretKeyRef:
                   name: {{ $fleet.tokenExistingSecret }}
                   key: {{ default "token" $fleet.tokenSecretKey }}
+            {{- end }}
+            {{- if $catalogRegistryAuthExistingSecret }}
+            - name: FABER_CATALOG_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $catalogRegistryAuthExistingSecret }}
+                  key: {{ default "token" $catalog.registryAuthSecretKey }}
             {{- end }}
             {{- with .Values.controller.extraEnv }}
             {{- toYaml . | nindent 12 }}
