@@ -1,0 +1,60 @@
+{
+  "items": [
+    {
+      "id": "recipes/oomkill-rightsizer",
+      "name": "oomkill-rightsizer",
+      "category": "recipes",
+      "version": "2.0.0",
+      "title": "Raise memory limits after repeated OOM kills",
+      "description": "",
+      "tier": "gitops-pr",
+      "defaultTrustMode": "HITL",
+      "source": "embedded"
+    },
+    {
+      "id": "recipes/cert-secret-expiry",
+      "name": "cert-secret-expiry",
+      "category": "recipes",
+      "version": "2.0.0",
+      "title": "Renew certificates and secrets before they expire",
+      "description": "",
+      "tier": "gitops-pr",
+      "defaultTrustMode": "HITL",
+      "source": "embedded"
+    },
+    {
+      "id": "recipes/crashloop-triage",
+      "name": "crashloop-triage",
+      "category": "recipes",
+      "version": "2.0.0",
+      "title": "Explain a CrashLoopBackOff with logs and events",
+      "description": "",
+      "tier": "readonly",
+      "defaultTrustMode": "Observe",
+      "source": "embedded"
+    },
+    {
+      "id": "recipes/image-tag-drift",
+      "name": "image-tag-drift",
+      "category": "recipes",
+      "version": "2.0.0",
+      "title": "Pin drifting image tags to digests",
+      "description": "",
+      "tier": "gitops-pr",
+      "defaultTrustMode": "AITL",
+      "source": "embedded"
+    },
+    {
+      "id": "inputs/alertmanager",
+      "name": "alertmanager",
+      "category": "inputs",
+      "version": "2.0.0",
+      "title": "Alertmanager webhook trigger",
+      "description": "",
+      "tier": "readonly",
+      "source": "embedded"
+    }
+  ],
+  "count": 5,
+  "sources": []
+}

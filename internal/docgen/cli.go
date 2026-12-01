@@ -45,6 +45,54 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
+		Name:        "status",
+		Description: "Summarize controller, autonomy, sandbox, Connector, Automation and run health, optionally waiting until ready with `--wait`.",
+		HasSubcmds:  false,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"status"},
+				Synopsis:    "faberctl status [flags]",
+				Description: "Show one line per subsystem with OK, WARN, FAIL or SKIP and a fix hint.",
+			},
+		},
+	},
+	{
+		Name:        "doctor",
+		Description: "Diagnose API reachability, auth, `faberops.dev/v1beta1` CRDs, controller RBAC, agent-sandbox, Connectors and egress NetworkPolicies with actionable hints.",
+		HasSubcmds:  false,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"doctor"},
+				Synopsis:    "faberctl doctor [flags]",
+				Description: "Run every diagnostic check and exit non-zero when any check fails.",
+			},
+		},
+	},
+	{
+		Name:        "observe",
+		Description: "Stream live run events, sandbox verdict digests and trust decisions from `/api/v1/events`, reconnecting from the last event ID.",
+		HasSubcmds:  false,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"observe"},
+				Synopsis:    "faberctl observe [flags]",
+				Description: "Follow events for every Automation, or filter by `--automation`, `--namespace`, `--run` or `--type`.",
+			},
+		},
+	},
+	{
+		Name:        "proba",
+		Description: "Port-forward the Proba web console Service and print or open its local URL. `faberctl ui` is an alias.",
+		HasSubcmds:  false,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"proba"},
+				Synopsis:    "faberctl proba [flags]",
+				Description: "Run `kubectl port-forward svc/faber-proba` and keep it open until Ctrl+C.",
+			},
+		},
+	},
+	{
 		Name:        "overview",
 		Description: "Display a compact fleet summary from `/api/v1/overview`.",
 		HasSubcmds:  false,

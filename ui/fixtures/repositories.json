@@ -1,0 +1,46 @@
+{
+  "items": [
+    {
+      "name": "home-ops",
+      "namespace": "faber",
+      "effectiveDenyPaths": [],
+      "forge": {
+        "provider": "github",
+        "webUrl": "https://github.com/faberops/home-ops"
+      },
+      "spec": {
+        "url": "https://github.com/faberops/home-ops.git",
+        "kind": "git",
+        "forge": {}
+      },
+      "status": {
+        "ready": true,
+        "defaultBranchSha": "b41c9e07a2f3",
+        "lastSyncedAt": "@-300s"
+      }
+    },
+    {
+      "name": "platform-iac",
+      "namespace": "faber",
+      "effectiveDenyPaths": [],
+      "forge": {
+        "provider": "gitlab",
+        "webUrl": "https://gitlab.example.com/platform/iac"
+      },
+      "spec": {
+        "url": "https://gitlab.example.com/platform/iac.git",
+        "kind": "git",
+        "validator": {
+          "image": "ghcr.io/faberops/faber-sandbox-iac:v2.0.0"
+        },
+        "forge": {}
+      },
+      "status": {
+        "ready": true,
+        "defaultBranchSha": "7e2d0c41f9ab",
+        "lastSyncedAt": "@-900s"
+      }
+    }
+  ],
+  "count": 2
+}

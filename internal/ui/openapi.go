@@ -129,7 +129,7 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 					"200": jsonResponse("Run list", map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"items": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+							"items": map[string]any{"type": "array", "items": map[string]any{"type": "object", "description": "Store run joined with optional trustDecision, evidence and verification from its AutomationRun status"}},
 							"count": map[string]any{"type": "integer"},
 						},
 					}),
@@ -147,10 +147,14 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 					"200": jsonResponse("Run detail", map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"run":       map[string]any{"type": "object"},
-							"steps":     map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
-							"artifacts": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
-							"approval":  map[string]any{"$ref": "#/components/schemas/RunApprovalView"},
+							"run":           map[string]any{"type": "object"},
+							"steps":         map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+							"artifacts":     map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+							"approval":      map[string]any{"$ref": "#/components/schemas/RunApprovalView"},
+							"trustDecision": map[string]any{"type": "object", "description": "AutomationRun status.trustDecision when the CR still exists"},
+							"evidence":      map[string]any{"type": "object", "description": "AutomationRun status.evidence with the sandbox verdictDigest, egress audit and dry-run result"},
+							"verification":  map[string]any{"type": "object", "description": "AutomationRun status.verification post-merge outcome"},
+							"actionResults": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
 						},
 						"required": []string{"run", "steps", "artifacts"},
 					}),
@@ -321,7 +325,7 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 		"/api/v1/policies/{name}/runs": map[string]any{
 			"post": map[string]any{
 				"operationId": "triggerPolicyRun",
-				"summary":     "Trigger a RemediationRun asynchronously from the Web GUI or API",
+				"summary":     "Trigger a RemediationRun asynchronously from Proba, faberctl or the API",
 				"tags":        []string{"Policies"},
 				"parameters":  []map[string]any{pathParam("name", "MaintenancePolicy name")},
 				"requestBody": map[string]any{

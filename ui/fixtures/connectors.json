@@ -1,0 +1,61 @@
+{
+  "items": [
+    {
+      "name": "litellm",
+      "namespace": "faber",
+      "type": "llm",
+      "default": true,
+      "ready": true,
+      "spec": {
+        "url": "http://litellm.ai.svc:4000"
+      },
+      "status": {
+        "resolvedHost": "litellm.ai.svc",
+        "lastCheckedAt": "@-45s"
+      }
+    },
+    {
+      "name": "github",
+      "namespace": "faber",
+      "type": "webhook",
+      "default": false,
+      "ready": true,
+      "spec": {
+        "url": "https://api.github.com"
+      },
+      "status": {
+        "resolvedHost": "api.github.com",
+        "lastCheckedAt": "@-45s"
+      }
+    },
+    {
+      "name": "prometheus",
+      "namespace": "faber",
+      "type": "prometheus",
+      "default": true,
+      "ready": true,
+      "spec": {
+        "url": "http://prometheus-mcp.observability.svc:8080/mcp"
+      },
+      "status": {
+        "resolvedHost": "prometheus-mcp.observability.svc",
+        "lastCheckedAt": "@-45s"
+      }
+    },
+    {
+      "name": "slack",
+      "namespace": "faber",
+      "type": "slack",
+      "default": true,
+      "ready": false,
+      "spec": {
+        "url": "https://slack.com/api"
+      },
+      "status": {
+        "resolvedHost": "slack.com",
+        "lastCheckedAt": "@-300s"
+      }
+    }
+  ],
+  "count": 4
+}

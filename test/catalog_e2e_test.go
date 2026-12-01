@@ -17,7 +17,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/fstest"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -373,7 +372,6 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 		CatalogManager: catalogMgr,
 		CatalogSources: []string{ociRefV100},
 		Metrics:        metrics,
-		WebFS:          fstest.MapFS{"index.html": {Data: []byte("<!doctype html><html><body>Faber Catalog</body></html>")}},
 	})
 	if err != nil {
 		t.Fatalf("NewServer(normal): %v", err)
@@ -387,7 +385,6 @@ func TestCatalogFullLifecycleE2E(t *testing.T) {
 		CatalogSources: []string{ociRefV100},
 		Metrics:        metrics,
 		UIReadOnly:     true,
-		WebFS:          fstest.MapFS{"index.html": {Data: []byte("<!doctype html><html><body>Faber Catalog</body></html>")}},
 	})
 	if err != nil {
 		t.Fatalf("NewServer(uiReadOnly): %v", err)

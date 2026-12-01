@@ -1,0 +1,164 @@
+{
+  "run": {
+    "id": "frun-8c1a",
+    "namespace": "payments",
+    "name": "frun-8c1a",
+    "policyName": "oomkill-rightsizer",
+    "repoName": "home-ops",
+    "targetPath": "api",
+    "phase": "WaitingApproval",
+    "tier": 1,
+    "dryRun": false,
+    "modelPrimary": "qwen3-coder-30b",
+    "steps": 9,
+    "inputTokens": 18422,
+    "cachedTokens": 11260,
+    "outputTokens": 1310,
+    "reasoningTokens": 0,
+    "costUsd": 0.0021,
+    "startedAt": "@-130s",
+    "updatedAt": "@-90s",
+    "trustDecision": {
+      "effective": "HITL",
+      "requested": "Auto",
+      "reason": "TrustPolicy prod-ceiling"
+    },
+    "evidence": {
+      "verdictDigest": "sha256:9f3a81c04b7e2d1f6a5c8e3b0d7f4a2c9e1b6d8f3a0c5e7b2d4f6a8c1e3b5d70",
+      "inputsDigest": "sha256:4c0e7d2a91b3f6e85d17c2a09b4e3f61a8d5c7e2b90f1d3a6c4e8b2d7f0a9c15",
+      "sandboxClaimName": "frun-8c1a-sbx",
+      "sandboxClass": "gvisor",
+      "egressHosts": [],
+      "validatorCommand": "kubeconform -strict",
+      "validatorExitCode": 0,
+      "dryRunPassed": true,
+      "diffFiles": 1,
+      "diffLines": 2,
+      "secretScanPassed": true,
+      "recordedAt": "@-100s"
+    }
+  },
+  "steps": [
+    {
+      "id": "s1",
+      "runId": "frun-8c1a",
+      "seq": 1,
+      "kind": "pre_check",
+      "payloadJson": "{\"summary\": \"Alert KubePodOOMKilled matched, 3 kills in 1h\"}",
+      "durationMs": 4,
+      "costUsd": 0
+    },
+    {
+      "id": "s2",
+      "runId": "frun-8c1a",
+      "seq": 2,
+      "kind": "llm_turn",
+      "model": "qwen3-coder-30b",
+      "payloadJson": "{\"summary\": \"Read container memory history from Prometheus\"}",
+      "durationMs": 1210,
+      "costUsd": 0.0003
+    },
+    {
+      "id": "s3",
+      "runId": "frun-8c1a",
+      "seq": 3,
+      "kind": "tool_call",
+      "model": "prometheus.query_range",
+      "name": "prometheus.query_range",
+      "payloadJson": "{\"summary\": \"max_over_time(container_memory_working_set_bytes[7d])\"}",
+      "durationMs": 88,
+      "costUsd": 0
+    },
+    {
+      "id": "s4",
+      "runId": "frun-8c1a",
+      "seq": 4,
+      "kind": "llm_turn",
+      "model": "qwen3-coder-30b",
+      "payloadJson": "{\"summary\": \"Peak 412Mi against a 256Mi limit, propose 512Mi\"}",
+      "durationMs": 960,
+      "costUsd": 0.0003
+    },
+    {
+      "id": "s5",
+      "runId": "frun-8c1a",
+      "seq": 5,
+      "kind": "extract_diff",
+      "payloadJson": "{\"summary\": \"1 file changed in apps/payments/api/helmrelease.yaml\"}",
+      "durationMs": 12,
+      "costUsd": 0
+    },
+    {
+      "id": "s6",
+      "runId": "frun-8c1a",
+      "seq": 6,
+      "kind": "sandbox_exec",
+      "payloadJson": "{\"summary\": \"kubeconform -strict and helm template ran with network none\"}",
+      "durationMs": 1730,
+      "costUsd": 0
+    },
+    {
+      "id": "s7",
+      "runId": "frun-8c1a",
+      "seq": 7,
+      "kind": "diff_gate",
+      "payloadJson": "{\"summary\": \"2 lines, inside allowed paths, no secrets\"}",
+      "durationMs": 6,
+      "costUsd": 0
+    },
+    {
+      "id": "s8",
+      "runId": "frun-8c1a",
+      "seq": 8,
+      "kind": "verifier",
+      "model": "qwen3-coder-30b",
+      "payloadJson": "{\"summary\": \"Verifier agreed, limit raise is bounded\"}",
+      "durationMs": 180,
+      "costUsd": 0.0003
+    },
+    {
+      "id": "s9",
+      "runId": "frun-8c1a",
+      "seq": 9,
+      "kind": "approval",
+      "payloadJson": "{\"summary\": \"Waiting for a HITL decision, TrustPolicy prod-ceiling\"}",
+      "durationMs": 0,
+      "costUsd": 0
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "art-8c1a-diff",
+      "runId": "frun-8c1a",
+      "kind": "git_diff",
+      "contentType": "text/x-diff",
+      "sizeBytes": 420,
+      "createdAt": "@-100s"
+    }
+  ],
+  "approval": {
+    "required": true,
+    "state": "Pending",
+    "decision": "",
+    "expiresAt": "@+2520s"
+  },
+  "trustDecision": {
+    "effective": "HITL",
+    "requested": "Auto",
+    "reason": "TrustPolicy prod-ceiling"
+  },
+  "evidence": {
+    "verdictDigest": "sha256:9f3a81c04b7e2d1f6a5c8e3b0d7f4a2c9e1b6d8f3a0c5e7b2d4f6a8c1e3b5d70",
+    "inputsDigest": "sha256:4c0e7d2a91b3f6e85d17c2a09b4e3f61a8d5c7e2b90f1d3a6c4e8b2d7f0a9c15",
+    "sandboxClaimName": "frun-8c1a-sbx",
+    "sandboxClass": "gvisor",
+    "egressHosts": [],
+    "validatorCommand": "kubeconform -strict",
+    "validatorExitCode": 0,
+    "dryRunPassed": true,
+    "diffFiles": 1,
+    "diffLines": 2,
+    "secretScanPassed": true,
+    "recordedAt": "@-100s"
+  }
+}

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/client-go/kubernetes"
+
 	"github.com/faberops/faber/internal/catalog"
 )
 
@@ -28,6 +30,14 @@ type Options struct {
 	ClusterProbe     func(context.Context) (*ClusterCapabilities, error)
 	CatalogOCIOpts   *catalog.OCIOptions
 	KubectlApplyFunc func(ctx context.Context, yamlDoc string, namespace string) (string, error)
+	// KubeClient returns a Kubernetes client for status and doctor checks.
+	// Nil uses the current kubeconfig.
+	KubeClient func(ctx context.Context) (kubernetes.Interface, error)
+	// PortForward opens the Proba port-forward and calls ready with the local
+	// URL. Nil runs kubectl port-forward.
+	PortForward func(ctx context.Context, req PortForwardRequest, ready func(url string) error) error
+	// OpenURL opens a URL in a browser. Nil uses xdg-open or open.
+	OpenURL func(ctx context.Context, url string) error
 }
 
 type globalConfig struct {
@@ -35,6 +45,8 @@ type globalConfig struct {
 	token      string
 	tokenSet   bool
 	jsonOutput bool
+	output     string
+	outputErr  error
 	timeout    time.Duration
 	timeoutSet bool
 }
@@ -90,6 +102,14 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return nil
 	case "version":
 		return runVersion(ctx, subArgs, &gcfg, opts)
+	case "status":
+		return runStatus(ctx, subArgs, &gcfg, opts)
+	case "doctor":
+		return runDoctor(ctx, subArgs, &gcfg, opts)
+	case "observe":
+		return runObserve(ctx, subArgs, &gcfg, opts)
+	case "proba", "ui":
+		return runProba(ctx, subArgs, &gcfg, opts)
 	case "overview":
 		return runOverview(ctx, subArgs, &gcfg, opts)
 	case "runs":
@@ -128,10 +148,20 @@ func registerGlobalFlags(fs *flag.FlagSet, cfg *globalConfig) {
 	fs.StringVar(&cfg.server, "server", cfg.server, "Faber HTTP API base URL (env FABER_SERVER)")
 	fs.StringVar(&cfg.token, "token", cfg.token, "Optional Bearer token (env FABER_TOKEN)")
 	fs.BoolVar(&cfg.jsonOutput, "json", cfg.jsonOutput, "Emit machine-readable JSON output")
+	fs.StringVar(&cfg.output, "o", cfg.output, "Output format: text (alias table) or json")
 	fs.DurationVar(&cfg.timeout, "timeout", cfg.timeout, "HTTP request timeout")
 }
 
 func markTimeoutIfSet(fs *flag.FlagSet, cfg *globalConfig) {
+	switch strings.ToLower(strings.TrimSpace(cfg.output)) {
+	case "", "text", "table":
+		cfg.outputErr = nil
+	case "json":
+		cfg.jsonOutput = true
+		cfg.outputErr = nil
+	default:
+		cfg.outputErr = fmt.Errorf("invalid output format %q (expected text, table or json)", cfg.output)
+	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "timeout":
@@ -143,6 +173,9 @@ func markTimeoutIfSet(fs *flag.FlagSet, cfg *globalConfig) {
 }
 
 func newAPIClient(cfg *globalConfig, opts Options, overrideTimeout time.Duration) (*Client, error) {
+	if cfg.outputErr != nil {
+		return nil, cfg.outputErr
+	}
 	timeout := cfg.timeout
 	if overrideTimeout > 0 {
 		timeout = overrideTimeout
@@ -272,7 +305,7 @@ func runRunsList(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 		since   string
 		limit   int
 	)
-	fs.StringVar(&policy, "policy", "", "Filter by MaintenancePolicy name")
+	fs.StringVar(&policy, "policy", "", "Filter by Automation name")
 	fs.StringVar(&phase, "phase", "", "Filter by run phase")
 	fs.IntVar(&tier, "tier", -1, "Filter by execution tier (0 or 1)")
 	fs.StringVar(&prState, "pr-state", "", "Filter by pull request state")
@@ -451,7 +484,7 @@ func runRunsTrigger(ctx context.Context, args []string, gcfg *globalConfig, opts
 		inputFile string
 		syncMode  bool
 	)
-	fs.StringVar(&namespace, "namespace", "", "Target MaintenancePolicy namespace")
+	fs.StringVar(&namespace, "namespace", "", "Target Automation namespace")
 	fs.BoolVar(&dryRun, "dry-run", false, "Run without mutating external systems")
 	fs.StringVar(&dedupeKey, "dedupe-key", "", "Explicit deduplication key")
 	fs.StringVar(&inputStr, "input", "", "Inline JSON input object")
@@ -735,7 +768,7 @@ func runAudit(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 			limit     int
 			format    string
 		)
-		fs.StringVar(&policy, "policy", "", "Filter by MaintenancePolicy name")
+		fs.StringVar(&policy, "policy", "", "Filter by Automation name")
 		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
 		fs.StringVar(&eventType, "type", "", "Filter by audit event type")
 		fs.StringVar(&since, "since", "", "Filter events at or after RFC3339 timestamp or duration (for example 24h)")
@@ -982,7 +1015,7 @@ func runLearning(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 			unconsumed bool
 			limit      int
 		)
-		fs.StringVar(&repo, "repo", "", "Filter by GitOpsRepository name")
+		fs.StringVar(&repo, "repo", "", "Filter by Repository name")
 		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
 		fs.BoolVar(&unconsumed, "unconsumed", false, "Show only unconsumed learning signals")
 		fs.IntVar(&limit, "limit", 0, "Maximum number of signals and proposals to return")
@@ -1029,7 +1062,7 @@ func runLearning(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 			namespace string
 			force     bool
 		)
-		fs.StringVar(&repo, "repo", "", "Target GitOpsRepository name (required)")
+		fs.StringVar(&repo, "repo", "", "Target Repository name (required)")
 		fs.StringVar(&namespace, "namespace", "", "Target Kubernetes namespace")
 		fs.BoolVar(&force, "force", false, "Bypass repository cooldown and minSignals threshold")
 
@@ -1075,12 +1108,12 @@ func parseOutputFormat(raw string, globalJSON bool) (bool, error) {
 		return true, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "table":
+	case "", "table", "text":
 		return false, nil
 	case "json":
 		return true, nil
 	default:
-		return false, fmt.Errorf("invalid output format %q (expected table or json)", raw)
+		return false, fmt.Errorf("invalid output format %q (expected text, table or json)", raw)
 	}
 }
 
@@ -1101,12 +1134,8 @@ func runClusters(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 		fs.SetOutput(opts.Stderr)
 		registerGlobalFlags(fs, gcfg)
 
-		var (
-			namespace string
-			outputFmt string
-		)
+		var namespace string
 		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
-		fs.StringVar(&outputFmt, "o", "table", "Output format: table or json")
 		if err := fs.Parse(rest); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil
@@ -1117,7 +1146,7 @@ func runClusters(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 		if fs.NArg() > 0 {
 			return fmt.Errorf("clusters list accepts no positional arguments, got %q", fs.Arg(0))
 		}
-		asJSON, err := parseOutputFormat(outputFmt, gcfg.jsonOutput)
+		asJSON, err := parseOutputFormat(gcfg.output, gcfg.jsonOutput)
 		if err != nil {
 			return err
 		}
@@ -1157,8 +1186,6 @@ func runFleet(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 		fs.SetOutput(opts.Stderr)
 		registerGlobalFlags(fs, gcfg)
 
-		var outputFmt string
-		fs.StringVar(&outputFmt, "o", "table", "Output format: table or json")
 		if err := fs.Parse(rest); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil
@@ -1169,7 +1196,7 @@ func runFleet(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 		if fs.NArg() > 0 {
 			return fmt.Errorf("fleet clusters accepts no positional arguments, got %q", fs.Arg(0))
 		}
-		asJSON, err := parseOutputFormat(outputFmt, gcfg.jsonOutput)
+		asJSON, err := parseOutputFormat(gcfg.output, gcfg.jsonOutput)
 		if err != nil {
 			return err
 		}
@@ -1197,14 +1224,12 @@ func runFleet(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 			policy    string
 			namespace string
 			limit     int
-			outputFmt string
 		)
 		fs.StringVar(&clusterID, "cluster", "", "Filter by spoke cluster ID")
 		fs.StringVar(&status, "status", "", "Filter by run phase")
-		fs.StringVar(&policy, "policy", "", "Filter by MaintenancePolicy name")
+		fs.StringVar(&policy, "policy", "", "Filter by Automation name")
 		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
 		fs.IntVar(&limit, "limit", 0, "Maximum number of fleet runs to return")
-		fs.StringVar(&outputFmt, "o", "table", "Output format: table or json")
 		if err := fs.Parse(rest); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil
@@ -1218,7 +1243,7 @@ func runFleet(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 		if limit < 0 {
 			return errors.New("--limit must be non-negative")
 		}
-		asJSON, err := parseOutputFormat(outputFmt, gcfg.jsonOutput)
+		asJSON, err := parseOutputFormat(gcfg.output, gcfg.jsonOutput)
 		if err != nil {
 			return err
 		}
@@ -1310,15 +1335,20 @@ func printRootUsage(w io.Writer) {
 Global flags:
   --server <url>        Faber API base URL (default env FABER_SERVER or https://faber.example.com)
   --token <token>       Optional Bearer token (default env FABER_TOKEN)
+  -o text|json          Output format, json is the same as --json
   --json                Emit machine-readable JSON output
   --timeout <duration>  HTTP request timeout (default 30s)
 
 Commands:
   version               Print CLI version and query /api/v1/health
+  status                Summarize controller, autonomy, sandbox, Connector and Automation health (--wait)
+  doctor                Diagnose CRDs, RBAC, sandbox, Connectors and egress with fix hints
+  observe               Stream live runs, verdicts and trust decisions
+  proba                 Port-forward the Proba web console and print its URL (alias ui)
   overview              Show compact fleet summary
   runs                  Inspect, stream, trigger, cancel, approve or reject runs
-  policies              List MaintenancePolicy resources
-  repos                 List GitOpsRepository resources
+  policies              List Automation resources
+  repos                 List Repository resources
   clusters              List TargetCluster resources
   fleet                 Inspect federated spoke clusters and queue remote decisions
   audit                 Export immutable governance audit logs

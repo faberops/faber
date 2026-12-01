@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"io/fs"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -595,101 +594,14 @@ func TestAPIPoliciesAndRepositories(t *testing.T) {
 	}
 }
 
-func TestEmbeddedSPAServingAndFallback(t *testing.T) {
+func TestControllerServesNoBrowserShell(t *testing.T) {
 	srv, _ := newTestServer(t)
 
-	// Root serves embedded index.html.
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET / status = %d, want 200", rec.Code)
-	}
-	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
-		t.Fatalf("GET / Content-Type = %q, want text/html", ct)
-	}
-	if !strings.Contains(rec.Body.String(), `<div id="root"></div>`) {
-		t.Fatalf("GET / missing SPA root element")
-	}
-
-	// Client-side SPA history routes fall back to index.html.
-	for _, route := range []string{"/runs", "/runs/run-123", "/policies", "/repositories"} {
-		req = httptest.NewRequest(http.MethodGet, route, nil)
-		rec = httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET %s status = %d, want 200", route, rec.Code)
-		}
-		if !strings.Contains(rec.Body.String(), `<div id="root"></div>`) {
-			t.Fatalf("GET %s did not return SPA index.html", route)
-		}
-	}
-
-	// Embedded static assets (favicon, theme bootstrap, licenses, and hashed Vite JS/CSS/WOFF2 bundles) serve cleanly.
-	req = httptest.NewRequest(http.MethodGet, "/favicon.svg", nil)
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<svg") {
-		t.Fatalf("GET /favicon.svg status = %d", rec.Code)
-	}
-
-	req = httptest.NewRequest(http.MethodGet, "/theme.js", nil)
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "javascript") {
-		t.Fatalf("GET /theme.js status = %d ct = %q", rec.Code, rec.Header().Get("Content-Type"))
-	}
-
-	req = httptest.NewRequest(http.MethodGet, "/licenses/Geist-OFL.txt", nil)
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "SIL OPEN FONT LICENSE") {
-		t.Fatalf("GET /licenses/Geist-OFL.txt status = %d", rec.Code)
-	}
-
-	distSub, err := defaultWebFS()
-	if err != nil {
-		t.Fatalf("defaultWebFS: %v", err)
-	}
-	assetEntries, err := fs.ReadDir(distSub, "assets")
-	if err != nil || len(assetEntries) == 0 {
-		t.Fatalf("expected built static files under dist/assets, err=%v count=%d", err, len(assetEntries))
-	}
-	woff2Found := false
-	for _, entry := range assetEntries {
-		assetPath := "/assets/" + entry.Name()
-		req = httptest.NewRequest(http.MethodGet, assetPath, nil)
-		rec = httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET %s status = %d, want 200", assetPath, rec.Code)
-		}
-		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
-			t.Fatalf("GET %s Cache-Control = %q, want immutable", assetPath, cc)
-		}
-		if strings.HasSuffix(entry.Name(), ".woff2") {
-			woff2Found = true
-			if ct := rec.Header().Get("Content-Type"); ct != "font/woff2" {
-				t.Fatalf("GET %s Content-Type = %q, want font/woff2", assetPath, ct)
-			}
-		}
-	}
-	if !woff2Found {
-		t.Fatalf("expected bundled .woff2 fonts under dist/assets")
-	}
-
-	// Missing static asset returns 404 rather than HTML.
-	req = httptest.NewRequest(http.MethodGet, "/assets/does-not-exist.js", nil)
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("GET /assets/does-not-exist.js status = %d, want 404", rec.Code)
-	}
-
-	// Unknown /api/* and /webhooks/* return 404 JSON, never SPA index.html.
-	for _, p := range []string{"/api/v1/unknown", "/webhooks/unknown"} {
-		req = httptest.NewRequest(http.MethodGet, p, nil)
-		rec = httptest.NewRecorder()
+	// The Proba console ships as its own image, so the controller returns JSON
+	// 404 for every former SPA route and static asset path.
+	for _, p := range []string{"/", "/index.html", "/runs", "/runs/run-123", "/assets/app.js", "/theme.js", "/favicon.svg", "/api/v1/unknown", "/webhooks/unknown"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("GET %s status = %d, want 404", p, rec.Code)
@@ -697,14 +609,6 @@ func TestEmbeddedSPAServingAndFallback(t *testing.T) {
 		if !strings.Contains(rec.Header().Get("Content-Type"), "application/json") {
 			t.Fatalf("GET %s Content-Type = %q, want application/json", p, rec.Header().Get("Content-Type"))
 		}
-	}
-
-	// Non-GET/HEAD on SPA route returns 405.
-	req = httptest.NewRequest(http.MethodPost, "/runs", nil)
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST /runs status = %d, want 405", rec.Code)
 	}
 }
 

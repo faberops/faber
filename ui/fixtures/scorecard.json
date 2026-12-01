@@ -1,0 +1,23 @@
+{
+  "windowDays": 30,
+  "totalRuns": 131,
+  "shadowRuns": 38,
+  "proposedActions": 21,
+  "totalCostUsd": 0.0712,
+  "byPolicy": [
+    {
+      "policyName": "crashloop-triage",
+      "namespace": "faber",
+      "runs": 29,
+      "proposedActions": 14,
+      "costUsd": 0.0531
+    },
+    {
+      "policyName": "hpa-flap-damper",
+      "namespace": "faber",
+      "runs": 9,
+      "proposedActions": 7,
+      "costUsd": 0.0181
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+[
+  {
+    "name": "local",
+    "namespace": "faber",
+    "mode": "InCluster",
+    "readOnly": false,
+    "ready": true,
+    "kubernetesVersion": "v1.34.2",
+    "lastCheckedAt": "@-60s",
+    "creationTimestamp": "@-9000000s"
+  },
+  {
+    "name": "edge-waw",
+    "namespace": "faber",
+    "mode": "Kubeconfig",
+    "endpoint": "https://10.42.0.1:6443",
+    "readOnly": true,
+    "ready": true,
+    "kubernetesVersion": "v1.33.6",
+    "lastCheckedAt": "@-60s",
+    "creationTimestamp": "@-9000000s"
+  }
+]

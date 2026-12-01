@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/fstest"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
@@ -78,7 +77,6 @@ func TestCatalogAPIListDetailRenderAndOpenAPI(t *testing.T) {
 		Store:          st,
 		CatalogManager: catalogMgr,
 		CatalogSources: []string{sourceURL},
-		WebFS:          fstest.MapFS{"index.html": {Data: []byte("<html></html>")}},
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -258,7 +256,6 @@ func TestCatalogRenderAllowedInUIReadOnlyAndProtectedByAuth(t *testing.T) {
 	roSrv, err := NewServer(ServerConfig{
 		Store:      st,
 		UIReadOnly: true,
-		WebFS:      fstest.MapFS{"index.html": {Data: []byte("<html></html>")}},
 	})
 	if err != nil {
 		t.Fatalf("NewServer(uiReadOnly): %v", err)
@@ -287,7 +284,6 @@ func TestCatalogRenderAllowedInUIReadOnlyAndProtectedByAuth(t *testing.T) {
 			Mode:             AuthModeK8s,
 			K8sAuthenticator: fakeCatalogK8sAuth{allowRead: true, allowMutate: false},
 		},
-		WebFS: fstest.MapFS{"index.html": {Data: []byte("<html></html>")}},
 	})
 	if err != nil {
 		t.Fatalf("NewServer(k8s auth): %v", err)
@@ -334,7 +330,6 @@ func TestCatalogAPIConcurrentRaceSafety(t *testing.T) {
 	st := newCatalogTestStore(t)
 	srv, err := NewServer(ServerConfig{
 		Store: st,
-		WebFS: fstest.MapFS{"index.html": {Data: []byte("<html></html>")}},
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)

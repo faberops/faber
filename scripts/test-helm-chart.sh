@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verifies Helm chart lint and template rendering invariants for charts/faber,
-# including opt-in catalog configuration defaults and overrides.
+# including opt-in catalog configuration and the Proba console.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -84,4 +84,35 @@ if "${HELM}" template faber "${CHART_DIR}" --namespace faber \
   exit 1
 fi
 
-echo "Helm chart catalog checks passed."
+echo "Checking the Proba console renders with no token, no RBAC and a controller-only egress..."
+proba_out="$("${HELM}" template faber "${CHART_DIR}" --namespace faber -s templates/proba.yaml)"
+grep -Fq 'name: faber-proba' <<< "${proba_out}"
+grep -Fq 'automountServiceAccountToken: false' <<< "${proba_out}"
+grep -Fq 'value: "http://faber.faber.svc:8080"' <<< "${proba_out}"
+grep -Fq 'readOnlyRootFilesystem: true' <<< "${proba_out}"
+assert_not_contains "secretKeyRef" "${proba_out}" "proba template"
+assert_not_contains "serviceAccountName" "${proba_out}" "proba template"
+
+echo "Checking ui.enabled=false and proba.enabled=false both skip the Proba console..."
+headless_out="$("${HELM}" template faber "${CHART_DIR}" --namespace faber --set ui.enabled=false)"
+assert_not_contains "faber-proba" "${headless_out}" "ui.enabled=false template"
+no_proba_out="$("${HELM}" template faber "${CHART_DIR}" --namespace faber --set proba.enabled=false)"
+assert_not_contains "faber-proba" "${no_proba_out}" "proba.enabled=false template"
+
+echo "Checking proba.ingress and proba.httpRoute rendering..."
+proba_routes="$("${HELM}" template faber "${CHART_DIR}" --namespace faber \
+  --set proba.ingress.enabled=true \
+  --set proba.ingress.className=nginx \
+  --set proba.httpRoute.enabled=true \
+  --set 'proba.httpRoute.parentRefs[0].name=gateway' \
+  -s templates/proba.yaml)"
+grep -Fq 'kind: Ingress' <<< "${proba_routes}"
+grep -Fq 'ingressClassName: nginx' <<< "${proba_routes}"
+grep -Fq 'kind: HTTPRoute' <<< "${proba_routes}"
+if "${HELM}" template faber "${CHART_DIR}" --namespace faber \
+  --set 'proba.unknownField=bad' >/dev/null 2>&1; then
+  echo "FAIL: unknown proba field should fail values.schema.json validation" >&2
+  exit 1
+fi
+
+echo "Helm chart catalog and Proba checks passed."

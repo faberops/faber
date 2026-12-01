@@ -3,15 +3,22 @@ faber {{ .Chart.AppVersion }} has been installed into namespace {{ .Release.Name
 1. Check controller readiness:
    kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "faber.fullname" . }}
 
-2. Access the HTTP/SSE API{{ if and .Values.ui .Values.ui.enabled }} and embedded Web UI{{ if .Values.ui.readOnly }} (read-only mode){{ end }}{{ else }} (Web UI disabled){{ end }}:
+2. Access the HTTP/SSE API{{ if not (and .Values.ui .Values.ui.enabled) }} (Proba console access disabled){{ else if .Values.ui.readOnly }} (Proba console read-only){{ end }}:
 {{- if and .Values.httpRoute.enabled .Values.httpRoute.hostnames }}
-   https://{{ index .Values.httpRoute.hostnames 0 }}
+   https://{{ index .Values.httpRoute.hostnames 0 }}/api/v1/
 {{- else }}
    kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "faber.fullname" . }} 8080:{{ .Values.service.httpPort }}
-{{- if and .Values.ui .Values.ui.enabled }}
-   Open http://127.0.0.1:8080
-{{- else }}
    API endpoint: http://127.0.0.1:8080/api/v1/
+{{- end }}
+{{- if include "faber.proba.enabled" . }}
+
+   Open the Proba console:
+{{- if and .Values.proba.httpRoute.enabled .Values.proba.httpRoute.hostnames }}
+   https://{{ index .Values.proba.httpRoute.hostnames 0 }}
+{{- else if and .Values.proba.ingress.enabled .Values.proba.ingress.hosts }}
+   https://{{ index .Values.proba.ingress.hosts 0 }}
+{{- else }}
+   faberctl proba --namespace {{ .Release.Namespace }}
 {{- end }}
 {{- end }}
 

@@ -44,11 +44,59 @@ controller:
   extraEnv: []
 
 ui:
-  # Enable the embedded Hubble-style Web UI on the main HTTP port.
-  # Set to false to run headless (CRDs, faberctl and API only, zero browser UI surface).
+  # Accept requests from the Proba console (X-Faber-Origin: ui) on the controller API.
+  # Set to false to run headless (CRDs, faberctl and API only). This also skips the Proba Deployment.
   enabled: true
-  # Restrict the Web UI to read-only observability (hides mutating UI controls while keeping traces, scorecards and metrics visible).
+  # Refuse mutating requests from Proba (approve, reject, cancel, pause) while keeping every view readable.
   readOnly: false
+
+# Proba, the Faber web console. A separate unprivileged nginx Deployment that serves the
+# static console and proxies /api/v1 to the controller Service. It holds no RBAC and no secrets.
+# Rendered only when both proba.enabled and ui.enabled are true.
+proba:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: ghcr.io/faberops/proba
+    # Overrides the image tag whose default is the chart appVersion.
+    tag: ""
+    # Optional immutable sha256 digest (for example "sha256:...").
+    digest: ""
+    pullPolicy: IfNotPresent
+  podAnnotations: {}
+  podLabels: {}
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      memory: 64Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  service:
+    type: ClusterIP
+    port: 80
+    annotations: {}
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts:
+      - proba.example.com
+    # TLS entries, for example [{secretName: proba-tls, hosts: [proba.example.com]}].
+    tls: []
+  httpRoute:
+    enabled: false
+    annotations: {}
+    labels: {}
+    parentRefs: []
+    hostnames:
+      - proba.example.com
+  networkPolicy:
+    # Peers allowed to reach Proba on 8080, for example the ingress controller namespace.
+    # Empty allows any peer. Egress is always limited to DNS and the controller API.
+    ingressFrom: []
 
 learning:
   # Enable closed-loop learning from merged PRs and operator feedback.

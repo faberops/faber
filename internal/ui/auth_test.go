@@ -19,7 +19,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -120,15 +119,6 @@ func newAuthTestStore(t *testing.T) *store.SQLiteStore {
 	return st
 }
 
-func newAuthTestWebFS() fstest.MapFS {
-	return fstest.MapFS{
-		"index.html":    {Data: []byte("<html><body>faber</body></html>")},
-		"favicon.svg":   {Data: []byte("<svg></svg>")},
-		"theme.js":      {Data: []byte("console.log('theme');")},
-		"assets/app.js": {Data: []byte("console.log('app');")},
-	}
-}
-
 func TestOIDCAuthMiddlewareRS256ES256RotationAndClaims(t *testing.T) {
 	rsaKey1, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -207,7 +197,6 @@ func TestOIDCAuthMiddlewareRS256ES256RotationAndClaims(t *testing.T) {
 	srv, err := NewServer(ServerConfig{
 		Store:   st,
 		Audit:   auditLog,
-		WebFS:   newAuthTestWebFS(),
 		Version: "1.0.0-test",
 		Now:     func() time.Time { return now },
 		Auth: AuthConfig{
@@ -225,11 +214,19 @@ func TestOIDCAuthMiddlewareRS256ES256RotationAndClaims(t *testing.T) {
 	}
 
 	// 1. Unauthenticated paths remain accessible without a token.
-	for _, pubPath := range []string{"/api/v1/health", "/", "/assets/app.js", "/favicon.svg", "/theme.js"} {
+	for _, pubPath := range []string{"/api/v1/health"} {
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, pubPath, nil))
 		if rec.Code != http.StatusOK {
 			t.Errorf("unauthenticated GET %s = %d, want 200", pubPath, rec.Code)
+		}
+	}
+	// Former SPA paths are no longer public now that Proba serves the console.
+	for _, closedPath := range []string{"/", "/assets/app.js", "/theme.js"} {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, closedPath, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("unauthenticated GET %s = %d, want 401", closedPath, rec.Code)
 		}
 	}
 	// Verify middleware directly allows /healthz, /readyz, /metrics.
@@ -497,7 +494,6 @@ func TestK8sAuthTokenReviewAndSubjectAccessReview(t *testing.T) {
 		Store:     st,
 		K8sReader: k8sClient,
 		K8sClient: k8sClient,
-		WebFS:     newAuthTestWebFS(),
 		Now:       func() time.Time { return now },
 		Auth: AuthConfig{
 			Mode:             AuthModeK8s,
@@ -601,7 +597,6 @@ func TestAuditEndpointAndWhoAmIAuthModeNoneAndOpenAPI(t *testing.T) {
 	srv, err := NewServer(ServerConfig{
 		Store:   st,
 		Audit:   auditLog,
-		WebFS:   newAuthTestWebFS(),
 		Version: "1.0.0",
 		Now:     func() time.Time { return now },
 	})
@@ -758,7 +753,6 @@ func TestK8sAuthEnforcesSubjectAccessReviewOnReadEndpoints(t *testing.T) {
 		Audit:     auditLog,
 		K8sReader: k8sClient,
 		K8sClient: k8sClient,
-		WebFS:     newAuthTestWebFS(),
 		Now:       func() time.Time { return now },
 		Auth: AuthConfig{
 			Mode:             AuthModeK8s,
@@ -916,7 +910,6 @@ func TestOIDCGroupRBACDiscoveryIssuerAndRSAKeySize(t *testing.T) {
 
 	srv, err := NewServer(ServerConfig{
 		Store: st,
-		WebFS: newAuthTestWebFS(),
 		Now:   func() time.Time { return now },
 		Auth: AuthConfig{
 			Mode:               AuthModeOIDC,

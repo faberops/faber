@@ -422,7 +422,7 @@ func buildAuditQuery(filter AuditFilter, format string) url.Values {
 // WatchRun streams SSE events from GET /api/v1/events?runId=<id>, invoking onEvent for
 // each decoded RunEvent until a terminal phase or WaitingApproval event arrives, the
 // stream closes, or ctx is cancelled.
-func (c *Client) WatchRun(ctx context.Context, runID string, afterID int64, onEvent func(RunEvent) error) (err error) {
+func (c *Client) WatchRun(ctx context.Context, runID string, afterID int64, onEvent func(RunEvent) error) error {
 	runID = strings.TrimSpace(runID)
 	if runID == "" {
 		return errors.New("run id is required")
@@ -432,7 +432,49 @@ func (c *Client) WatchRun(ctx context.Context, runID string, afterID int64, onEv
 	if afterID > 0 {
 		q.Set("afterId", strconv.FormatInt(afterID, 10))
 	}
+	return c.StreamEvents(ctx, q, func(ev RunEvent) (bool, error) {
+		if ev.RunID == "" {
+			ev.RunID = runID
+		}
+		if onEvent != nil {
+			if err := onEvent(ev); err != nil {
+				return false, err
+			}
+		}
+		return isWatchStopEvent(ev), nil
+	})
+}
 
+// EventStreamQuery restricts GET /api/v1/events for StreamEvents callers.
+type EventStreamQuery struct {
+	RunID      string
+	Automation string
+	Namespace  string
+	AfterID    int64
+}
+
+// Values encodes the query for the SSE endpoint.
+func (q EventStreamQuery) Values() url.Values {
+	v := url.Values{}
+	if s := strings.TrimSpace(q.RunID); s != "" {
+		v.Set("runId", s)
+	}
+	if s := strings.TrimSpace(q.Automation); s != "" {
+		v.Set("policy", s)
+	}
+	if s := strings.TrimSpace(q.Namespace); s != "" {
+		v.Set("namespace", s)
+	}
+	if q.AfterID > 0 {
+		v.Set("afterId", strconv.FormatInt(q.AfterID, 10))
+	}
+	return v
+}
+
+// StreamEvents streams SSE events from GET /api/v1/events with query q and calls
+// onEvent for each decoded RunEvent until onEvent returns stop, the stream
+// closes, or ctx is cancelled.
+func (c *Client) StreamEvents(ctx context.Context, q url.Values, onEvent func(RunEvent) (bool, error)) (err error) {
 	req, err := c.newRequest(ctx, http.MethodGet, "/api/v1/events", q, nil)
 	if err != nil {
 		return err
@@ -495,15 +537,10 @@ func (c *Client) WatchRun(ctx context.Context, runID string, afterID int64, onEv
 				ev.ID = parsedID
 			}
 		}
-		if ev.RunID == "" {
-			ev.RunID = runID
+		if onEvent == nil {
+			return false, nil
 		}
-		if onEvent != nil {
-			if err := onEvent(ev); err != nil {
-				return false, err
-			}
-		}
-		return isWatchStopEvent(ev), nil
+		return onEvent(ev)
 	}
 
 	for scanner.Scan() {

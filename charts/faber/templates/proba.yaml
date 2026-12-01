@@ -1,0 +1,228 @@
+{{- if include "faber.proba.enabled" . }}
+{{- $p := .Values.proba }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "faber.proba.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.proba.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $p.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "faber.proba.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with $p.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "faber.proba.labels" . | nindent 8 }}
+        {{- with $p.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # Proba needs no Kubernetes API access and holds no secrets.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proba
+          image: "{{ $p.image.repository }}:{{ $p.image.tag | default .Chart.AppVersion }}{{- if $p.image.digest }}@{{ $p.image.digest }}{{- end }}"
+          imagePullPolicy: {{ $p.image.pullPolicy }}
+          env:
+            - name: FABER_API_UPSTREAM
+              value: "http://{{ include "faber.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.httpPort }}"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          {{- with $p.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: conf
+              mountPath: /etc/nginx/conf.d
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: conf
+          emptyDir:
+            sizeLimit: 1Mi
+      {{- with $p.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $p.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $p.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "faber.proba.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.proba.labels" . | nindent 4 }}
+  {{- with $p.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $p.service.type }}
+  selector:
+    {{- include "faber.proba.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $p.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- if $p.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "faber.proba.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.proba.labels" . | nindent 4 }}
+  {{- with $p.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $p.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with $p.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range $p.ingress.hosts }}
+    - host: {{ . | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "faber.proba.fullname" $ }}
+                port:
+                  name: http
+    {{- end }}
+{{- end }}
+{{- if $p.httpRoute.enabled }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "faber.proba.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.proba.labels" . | nindent 4 }}
+    {{- with $p.httpRoute.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $p.httpRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $p.httpRoute.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $p.httpRoute.parentRefs }}
+  parentRefs:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - backendRefs:
+        - name: {{ include "faber.proba.fullname" . }}
+          port: {{ $p.service.port }}
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "faber.proba.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "faber.proba.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "faber.proba.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+      {{- with $p.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  egress:
+    # Cluster DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # faber-controller HTTP API only
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "faber.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controller.apiPort }}
+{{- end }}
+{{- end }}

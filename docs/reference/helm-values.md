@@ -97,14 +97,49 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | `controller.extraArgs` | `[]` | Additional CLI flags passed to the controller container. |
 | `controller.extraEnv` | `[]` | Additional environment variables passed to the controller container. |
 
-## Embedded Web UI (`ui.*`)
+## Proba Console Access (`ui.*`)
 
-To support zero-downtime chart-first upgrades, the chart omits `--ui-enabled`, `--ui-read-only`, and `--learning` from controller container args whenever `ui.enabled`, `ui.readOnly`, and `learning.enabled` stay at their defaults. Each flag is rendered only when overridden to a non-default value.
+The chart omits `--ui-enabled`, `--ui-read-only` and `--learning` from controller container args while `ui.enabled`, `ui.readOnly` and `learning.enabled` stay at their defaults. Each flag is rendered only when set to a non-default value. The controller serves no browser UI itself. These keys govern requests that carry `X-Faber-Origin: ui`, which the Proba proxy sets on every request.
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `ui.enabled` | `true` | Serve the embedded Hubble-style Web UI on `controller.apiPort`. Omitted at default `true` and passes `--ui-enabled=false` when set to `false` to run headless with zero browser UI surface while keeping CRDs, `faberctl`, and the HTTP API active. |
-| `ui.readOnly` | `false` | Restrict the embedded Web UI to read-only observability. Omitted at default `false` and passes `--ui-read-only=true` when enabled, hiding mutating UI controls and rejecting browser-originated mutating requests (`X-Faber-Origin: ui`) with HTTP `403`, while keeping traces, scorecards, metrics, and CLI or API mutations available. |
+| `ui.enabled` | `true` | Accept Proba console requests on the controller API. Set to `false` to pass `--ui-enabled=false`, which refuses every `X-Faber-Origin: ui` request with HTTP `403` and skips the Proba Deployment. CRDs, `faberctl` and the HTTP API stay active. |
+| `ui.readOnly` | `false` | Keep Proba read-only. Set to `true` to pass `--ui-read-only=true`, which refuses mutating Proba requests (approve, reject, cancel, pause) with HTTP `403` while every view stays readable and CLI or API mutations keep working. |
+
+## Proba Web Console (`proba.*`)
+
+Proba is the Faber web console, shipped as `ghcr.io/faberops/proba`. It runs as its own unprivileged nginx Deployment (uid `101`, read-only root filesystem, no ServiceAccount token, no secrets) that serves the static console and proxies only `/api/v1` and the `/api/v1/events` stream to the controller Service. It renders when both `proba.enabled` and `ui.enabled` are `true`. Without an Ingress or HTTPRoute, open it with `faberctl proba`.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `proba.enabled` | `true` | Render the Proba Deployment, Service and NetworkPolicy. |
+| `proba.replicaCount` | `1` | Proba replicas. The pods are stateless. |
+| `proba.image.repository` | `ghcr.io/faberops/proba` | Proba image repository. |
+| `proba.image.tag` | `""` | Image tag override. Defaults to the chart `appVersion`. |
+| `proba.image.digest` | `""` | Optional immutable `sha256:` digest appended to the image reference. |
+| `proba.image.pullPolicy` | `IfNotPresent` | Image pull policy. |
+| `proba.podAnnotations` | `{}` | Extra Proba pod annotations. |
+| `proba.podLabels` | `{}` | Extra Proba pod labels. |
+| `proba.resources.requests.cpu` | `10m` | CPU request. |
+| `proba.resources.requests.memory` | `16Mi` | Memory request. |
+| `proba.resources.limits.memory` | `64Mi` | Memory limit. |
+| `proba.nodeSelector` | `{}` | Node selector for Proba pods. |
+| `proba.tolerations` | `[]` | Tolerations for Proba pods. |
+| `proba.affinity` | `{}` | Affinity for Proba pods. |
+| `proba.service.type` | `ClusterIP` | Service type of `<fullname>-proba`. |
+| `proba.service.port` | `80` | Service port, forwarded to container port `8080`. |
+| `proba.service.annotations` | `{}` | Service annotations. |
+| `proba.ingress.enabled` | `false` | Render an `Ingress` for Proba. |
+| `proba.ingress.className` | `""` | `ingressClassName` of the Ingress. |
+| `proba.ingress.annotations` | `{}` | Ingress annotations. |
+| `proba.ingress.hosts` | `["proba.example.com"]` | Hosts routed to Proba. |
+| `proba.ingress.tls` | `[]` | Ingress TLS entries. |
+| `proba.httpRoute.enabled` | `false` | Render a Gateway API `HTTPRoute` for Proba. |
+| `proba.httpRoute.annotations` | `{}` | HTTPRoute annotations. |
+| `proba.httpRoute.labels` | `{}` | HTTPRoute labels. |
+| `proba.httpRoute.parentRefs` | `[]` | Gateway `parentRefs` of the HTTPRoute. |
+| `proba.httpRoute.hostnames` | `["proba.example.com"]` | Hostnames matched by the HTTPRoute. |
+| `proba.networkPolicy.ingressFrom` | `[]` | Peers allowed to reach Proba on `8080` when `networkPolicy.enabled` is `true`. Empty allows any peer. Egress is always limited to DNS and the controller API port. |
 
 ## Active Learning (`learning.*`)
 
