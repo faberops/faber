@@ -29,6 +29,7 @@ Commands:
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
   learning              Inspect active learning signals and propose rules pull requests
   pack                  List, inspect, and render built-in policy presets
+  catalog               Search, inspect, install, diff, upgrade, validate, test, build, and publish catalog packs
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
   help                  Show this usage summary
 ```
@@ -50,6 +51,7 @@ Global flags are accepted before or after any subcommand.
 | --- | --- | --- |
 | `FABER_SERVER` | `--server` | Default Faber HTTP API base URL when `--server` is omitted. |
 | `FABER_TOKEN` | `--token` | Default Bearer token when `--token` is omitted. |
+| `FABER_CATALOG_TOKEN` | `--token` | Default OCI registry authentication token (`token` or `user:password`) for `faberctl catalog` OCI operations. |
 
 ## Commands
 
@@ -68,6 +70,7 @@ Global flags are accepted before or after any subcommand.
 | [`faberctl scorecard`](#faberctl-scorecard) | Display the rolling Shadow Mode scorecard of runs, proposed actions, and LLM cost. |
 | [`faberctl learning`](#faberctl-learning) | Inspect active learning feedback signals and trigger rules pull request proposals. |
 | [`faberctl pack`](#faberctl-pack) | List, inspect, and render compiled-in policy presets locally without contacting a cluster. |
+| [`faberctl catalog`](#faberctl-catalog) | Search, inspect, install, diff, upgrade, validate, test, build, and publish FaberOps catalog packs. |
 | [`faberctl init`](#faberctl-init) | Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tier 1 clusters. |
 
 ## `faberctl version`
@@ -443,6 +446,132 @@ Render minimal preset YAML or full expanded standalone MaintenancePolicy YAML.
 | `--repo` | `string` | - | Target GitOpsRepository name (optional for Tier 0 presets) |
 | `--schedule` | `string` | - | Override 5-field cron schedule |
 | `--tz` | `string` | - | Override IANA time zone (for example Europe/Warsaw) |
+
+## `faberctl catalog`
+
+Search, inspect, install, diff, upgrade, validate, test, build, and publish FaberOps catalog packs.
+
+```text
+Usage: faberctl catalog <subcommand> [args] [flags]
+
+Subcommands:
+  search [query] [--category <cat>] [--tag <tag>] [--tier <tier>] [--source <ref>] [-o table|json]
+  inspect <category>/<name> [--source <ref>] [-o table|json]
+  install <category>/<name> [--set key=val] [--namespace <ns>] [--out-dir <dir>] [--source <ref>] [--apply]
+  diff <dir> [--source <ref>]
+  upgrade <dir> [--source <ref>] [--dry-run]
+  init <dir> [--name <name>]
+  validate <path>
+  test <path>
+  build <dir> [--out-index <file>]
+  publish <dir> <oci-ref> [--token <token>]
+```
+
+### `faberctl catalog search`
+
+Search merged embedded, local, and OCI catalog packs by query, category, tag, tier, or source.
+
+**Synopsis**: `faberctl catalog search [query] [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--category` | `string` | - | Filter by catalog category (recipes, inputs, tools, outputs) |
+| `--o` | `string` | `"table"` | Output format: table or json |
+| `--source` | `value` | - | Repeatable external catalog source (oci://, dir://, local path, or source name) |
+| `--tag` | `string` | - | Filter by pack tag |
+| `--tier` | `string` | - | Filter by operational tier (readonly, gitops-pr, rw) |
+
+### `faberctl catalog inspect`
+
+Show full catalog pack metadata, parameters, required RBAC, required secrets, and template preview.
+
+**Synopsis**: `faberctl catalog inspect <category>/<name> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--o` | `string` | `"table"` | Output format: table or json |
+| `--source` | `value` | - | Repeatable external catalog source (oci://, dir://, or local path) |
+
+### `faberctl catalog install`
+
+Render parameterized provenance-pinned GitOps YAML with RBAC delta summary, optionally applying with `--apply`.
+
+**Synopsis**: `faberctl catalog install <category>/<name> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--apply` | `bool` | `writes declarative YAML only` | Apply the rendered YAML directly to the cluster with kubectl apply |
+| `--namespace` | `string` | - | Target namespace parameter override when supported by the pack |
+| `--out-dir` | `string` | - | Directory to write declarative GitOps YAML into (defaults to stdout) |
+| `--set` | `value` | - | Repeatable pack parameter override in key=val format |
+| `--source` | `value` | - | Repeatable external catalog source (oci://, dir://, or local path) |
+
+### `faberctl catalog diff`
+
+Compare installed catalog-pinned YAML files against upstream catalog sources and show unified diffs.
+
+**Synopsis**: `faberctl catalog diff <dir> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--source` | `value` | - | Repeatable external catalog source (oci://, dir://, or local path) |
+
+### `faberctl catalog upgrade`
+
+Upgrade outdated catalog-pinned YAML files in place while preserving saved render parameters (supports `--dry-run`).
+
+**Synopsis**: `faberctl catalog upgrade <dir> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--dry-run` | `bool` | `false` | Preview available upgrades without modifying files on disk |
+| `--source` | `value` | - | Repeatable external catalog source (oci://, dir://, or local path) |
+
+### `faberctl catalog init`
+
+Scaffold a new private or community catalog repository with a sample pack, eval fixture, and validation workflow.
+
+**Synopsis**: `faberctl catalog init <dir> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--name` | `string` | - | Catalog repository name (defaults to directory basename) |
+
+### `faberctl catalog validate`
+
+Validate a catalog pack or catalog repository against embedded CRD schemas, RBAC rules, trust-mode policies, and secret hygiene.
+
+**Synopsis**: `faberctl catalog validate <path> [flags]`
+
+Accepts global flags only.
+
+### `faberctl catalog test`
+
+Validate a catalog pack or repository and execute all offline eval fixtures under `evals/`.
+
+**Synopsis**: `faberctl catalog test <path> [flags]`
+
+Accepts global flags only.
+
+### `faberctl catalog build`
+
+Build a deterministic `index.json` manifest from all packs in a catalog repository.
+
+**Synopsis**: `faberctl catalog build <dir> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--name` | `string` | - | Optional catalog name recorded in index.json (defaults to directory basename) |
+| `--out-index` | `string` | - | Optional output file path for generated index.json (defaults to <dir>/index.json) |
+| `--version` | `string` | - | Optional catalog version recorded in index.json |
+
+### `faberctl catalog publish`
+
+Package and push a catalog repository or single pack to an OCI v2 registry using `--token` or `FABER_CATALOG_TOKEN`.
+
+**Synopsis**: `faberctl catalog publish <dir> <oci-ref> [flags]`
+
+Accepts global flags only.
 
 ## `faberctl init`
 

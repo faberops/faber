@@ -116,7 +116,7 @@ You can disable active learning at either scope:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.6.0 \
+  --version 1.7.0 \
   --namespace faber \
   --set learning.enabled=false
 ```

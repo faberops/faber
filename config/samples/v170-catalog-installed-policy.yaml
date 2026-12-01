@@ -1,0 +1,76 @@
+# faber-catalog: oci://ghcr.io/faberops/catalog/recipes/deployment-health-watch:1.0.0@sha256:4a9c6f8e2b7d1035c8a1f4e902b6d7c3e1a5f809b2c4d6e8f0a1b3c5d7e9f1a2
+# faber-catalog-params: {"appLabel":"payments-api","namespace":"faber","targetNamespace":"payments"}
+apiVersion: faberops.dev/v1alpha1
+kind: PolicyTemplate
+metadata:
+  name: catalog-deployment-health-watch
+  namespace: faber
+  annotations:
+    faberops.dev/catalog-source: "oci://ghcr.io/faberops/catalog/recipes/deployment-health-watch:1.0.0@sha256:4a9c6f8e2b7d1035c8a1f4e902b6d7c3e1a5f809b2c4d6e8f0a1b3c5d7e9f1a2"
+    faberops.dev/catalog-pack: "recipes/deployment-health-watch"
+    faberops.dev/catalog-version: "1.0.0"
+spec:
+  description: Catalog-installed read-only workload health watch checking Deployment readiness with a zero-cost preCheck before waking the LLM.
+  triggers:
+    - name: periodic-health-check
+      cron:
+        schedule: "*/15 * * * *"
+        concurrencyPolicy: Forbid
+  preChecks:
+    - name: deployment-ready
+      kubernetes:
+        apiVersion: apps/v1
+        kind: Deployment
+        namespace: payments
+        labelSelector:
+          matchLabels:
+            app: payments-api
+        passWhen: "count > 0 && items.all(d, has(d.status.availableReplicas) && d.status.availableReplicas == d.spec.replicas)"
+  limits:
+    maxSteps: 12
+    maxCostUsd: "0.10"
+    timeout: 5m
+  systemPrompt: |
+    Investigate degraded Deployment replicas for app=payments-api in namespace payments using read-only Kubernetes tools.
+    Check recent pod statuses, container exit reasons, and namespace events without requesting Secret objects.
+    Return a concise root cause summary and choose action "notify" when operator intervention is needed or "noop" if healthy.
+  outputSchema:
+    type: object
+    additionalProperties: false
+    required:
+      - action
+      - summary
+    properties:
+      action:
+        type: string
+        enum:
+          - notify
+          - noop
+      summary:
+        type: string
+  routes:
+    - name: notify-degraded
+      when: 'output.action == "notify"'
+      action: Notify
+      target: ops-webhook
+---
+apiVersion: faberops.dev/v1alpha1
+kind: MaintenancePolicy
+metadata:
+  name: payments-api-health-watch
+  namespace: faber
+  annotations:
+    faberops.dev/catalog-source: "oci://ghcr.io/faberops/catalog/recipes/deployment-health-watch:1.0.0@sha256:4a9c6f8e2b7d1035c8a1f4e902b6d7c3e1a5f809b2c4d6e8f0a1b3c5d7e9f1a2"
+    faberops.dev/catalog-pack: "recipes/deployment-health-watch"
+    faberops.dev/catalog-version: "1.0.0"
+spec:
+  templateRef:
+    name: catalog-deployment-health-watch
+  model:
+    profileRef:
+      name: default-model
+  tools:
+    profileRefs:
+      - name: observability-readonly
+  notificationProfileRefs:
+    - name: default-ops-notifications

@@ -15,6 +15,7 @@ Faber (`faberops.dev/v1alpha1`, maintained by FaberOps) is a single-binary Kuber
 
 ## Guides
 
+- [FaberOps Catalogs](guides/catalogs.md): 3-tier distribution (Embedded Core, Official `oci://ghcr.io/faberops/catalog`, Private OCI registries), `faberctl catalog` CLI, Flux `OCIRepository` + Cosign verification, Web GUI Catalog Browser (`/catalog`), RBAC transparency, and safe-by-default `Observe`/`HITL` RW packs.
 - [Triggers and Zero-Cost Pre-Checks](guides/triggers-and-prechecks.md): `LogQuery`, `PodLog` and failure-signature packs, `MetricQuery`, `HTTPPoll`, `pkg/trigger` CloudEvents, and `$0` deterministic `preChecks`.
 - [Active Learning and Cross-Service Incident Correlation](guides/active-learning-and-correlation.md): Closed-loop `.faber/rules.md` learning from PR feedback and HITL rejections, `faberctl learning`, and short-window cross-service `spec.correlation`.
 - [Specialized Zero-Egress Sandbox Variants](guides/sandbox-variants.md): Base `faber-sandbox` vs opt-in `faber-sandbox-security` (`trivy`, `kyverno`, `pluto`, `kubeconform`) and `faber-sandbox-iac` (`tofu`, `tflint`) bound via `ToolProfile.spec.sandbox`.

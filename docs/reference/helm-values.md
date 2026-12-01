@@ -6,7 +6,7 @@ Faber publishes a Cosign-signed OCI Helm chart at `oci://ghcr.io/faberops/charts
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.6.0 \
+  --version 1.7.0 \
   --namespace faber \
   --create-namespace
 ```
@@ -15,7 +15,7 @@ One-command Tier 1 install (bundles `kubernetes-sigs/agent-sandbox` CRDs, `agent
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.6.0 \
+  --version 1.7.0 \
   --namespace faber \
   --create-namespace \
   --set agentSandbox.enabled=true \
@@ -26,7 +26,7 @@ Multi-tenant namespaced install (zero `ClusterRole` or `ClusterRoleBinding`, con
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.6.0 \
+  --version 1.7.0 \
   --namespace team-a \
   --create-namespace \
   --set rbac.namespaced=true
@@ -164,6 +164,17 @@ To preserve chart-first upgrade compatibility, `--fleet-role` and spoke sync fla
 | `fleet.syncInterval` | `"15s"` | Interval between outbound spoke heartbeat and summary sync pushes (used when `fleet.role=spoke`). |
 | `fleet.tokenExistingSecret` | `""` | Name of an existing Secret in the release namespace holding the shared Fleet bearer token (required when `fleet.role` is `hub` or `spoke`). Plaintext tokens are intentionally disallowed in `values.yaml`. |
 | `fleet.tokenSecretKey` | `"token"` | Secret key inside `fleet.tokenExistingSecret` injected into the controller pod as `FABER_FLEET_TOKEN`. |
+
+## Catalog Sources (`catalog.*`)
+
+To preserve chart-first upgrade compatibility, `--catalog-source`, `--catalog-refresh-interval`, and `FABER_CATALOG_TOKEN` are omitted from the controller pod specification when left empty. By default, Faber serves only the embedded core catalog with zero outbound network calls. See [FaberOps Catalogs](../guides/catalogs.md).
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `catalog.sources` | `[]` | Optional list of OCI or local catalog sources served by the Web UI Catalog Browser and `/api/v1/catalog` API (for example `["oci://ghcr.io/faberops/catalog:v1"]`). Leave empty to serve only the embedded starter packs with zero network calls. |
+| `catalog.refreshInterval` | `""` | Optional cache refresh interval for external catalog sources (for example `"15m"`). Leave empty to use the controller default (`15m`). |
+| `catalog.registryAuthExistingSecret` | `""` | Name of an existing Secret in the release namespace holding the OCI registry pull token (`token` or `user:password`) for private catalog sources. Plaintext tokens are intentionally disallowed in `values.yaml`. |
+| `catalog.registryAuthSecretKey` | `"token"` | Secret key inside `catalog.registryAuthExistingSecret` injected into the controller pod as `FABER_CATALOG_TOKEN`. |
 
 ## Persistence and Leader Election (`store.*`, `persistence.*`, `leaderElection.*`)
 
