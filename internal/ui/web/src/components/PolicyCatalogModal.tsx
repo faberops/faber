@@ -1,29 +1,52 @@
 import { useEffect, useRef, useState } from 'react';
-import { copyToClipboard, fetchPresets, isAbortError } from '../api';
+import {
+  buildCatalogPath,
+  copyToClipboard,
+  downloadTextFile,
+  fetchCatalog,
+  fetchCatalogPack,
+  isAbortError,
+  isPlainLeftClick,
+  renderCatalogPack,
+} from '../api';
 import { useDialogA11y } from '../hooks/useDialogA11y';
-import type { PresetView } from '../types';
-import { CopyButton } from './Badges';
-import { IconClose } from './Icons';
+import type {
+  CatalogIndexEntry,
+  CatalogPackDetailResponse,
+  CatalogRenderResponse,
+} from '../types';
+import { CatalogTierBadge, CopyButton } from './Badges';
+import { IconClose, IconDownload, IconExternal } from './Icons';
 
 export function PolicyCatalogModal({
   open,
+  defaultNamespace,
   onClose,
+  onNavigateCatalog,
   onCopied,
 }: {
   open: boolean;
+  defaultNamespace?: string;
   onClose: () => void;
+  onNavigateCatalog: (path: string) => void;
   onCopied: (label: string) => void;
 }) {
-  const [presets, setPresets] = useState<PresetView[]>([]);
+  const [recipes, setRecipes] = useState<CatalogIndexEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedName, setSelectedName] = useState<string>('');
-  const [showExpanded, setShowExpanded] = useState(false);
+
+  const [detail, setDetail] = useState<CatalogPackDetailResponse | null>(null);
+  const [rendered, setRendered] = useState<CatalogRenderResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const reqSeqRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
+  const listSeqRef = useRef(0);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const detailSeqRef = useRef(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
 
   useDialogA11y({
     open,
@@ -33,30 +56,30 @@ export function PolicyCatalogModal({
   });
 
   useEffect(() => {
-    if (!open) return;
-    if (presets.length > 0) return;
+    if (!open) return undefined;
+    if (recipes.length > 0) return undefined;
 
-    abortRef.current?.abort();
+    listAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
-    const seq = ++reqSeqRef.current;
+    listAbortRef.current = controller;
+    const seq = ++listSeqRef.current;
 
     setLoading(true);
     setError(null);
-    fetchPresets(controller.signal)
+    fetchCatalog({ category: 'recipes' }, controller.signal)
       .then((res) => {
-        if (seq !== reqSeqRef.current || controller.signal.aborted) return;
-        setPresets(res.items);
+        if (seq !== listSeqRef.current || controller.signal.aborted) return;
+        setRecipes(res.items);
         if (res.items.length > 0) {
           setSelectedName((prev) => prev || res.items[0].name);
         }
       })
       .catch((err) => {
-        if (seq !== reqSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
-        setError(err instanceof Error ? err.message : 'Failed to load policy presets');
+        if (seq !== listSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
+        setError(err instanceof Error ? err.message : 'Failed to load catalog recipes');
       })
       .finally(() => {
-        if (seq === reqSeqRef.current) {
+        if (seq === listSeqRef.current) {
           setLoading(false);
         }
       });
@@ -64,20 +87,94 @@ export function PolicyCatalogModal({
     return () => {
       controller.abort();
     };
-  }, [open, presets.length]);
+  }, [open, recipes.length]);
+
+  const activeRecipe =
+    recipes.find((p) => p.name === selectedName) ?? recipes[0] ?? null;
+
+  useEffect(() => {
+    if (!open || !activeRecipe) return undefined;
+
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+    const seq = ++detailSeqRef.current;
+
+    setDetailLoading(true);
+    setDetailError(null);
+    setDetail(null);
+    setRendered(null);
+
+    fetchCatalogPack('recipes', activeRecipe.name, activeRecipe.source, controller.signal)
+      .then(async (packDetail) => {
+        if (seq !== detailSeqRef.current || controller.signal.aborted) return;
+        setDetail(packDetail);
+        const params: Record<string, string> = {};
+        const ns = defaultNamespace?.trim() || 'faber';
+        for (const p of packDetail.parameters) {
+          const val =
+            p.name === 'namespace'
+              ? ns
+              : p.default || (p.enum && p.enum.length > 0 ? p.enum[0] : '');
+          if (val) {
+            params[p.name] = val;
+          }
+        }
+        const missingRequired = packDetail.parameters.some(
+          (p) => p.required && !params[p.name],
+        );
+        if (!missingRequired) {
+          const renderRes = await renderCatalogPack(
+            {
+              category: 'recipes',
+              name: packDetail.name,
+              source: packDetail.source || undefined,
+              namespace: ns,
+              params,
+            },
+            controller.signal,
+          );
+          if (seq !== detailSeqRef.current || controller.signal.aborted) return;
+          setRendered(renderRes);
+        }
+      })
+      .catch((err) => {
+        if (seq !== detailSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
+        setDetailError(err instanceof Error ? err.message : 'Failed to load recipe details');
+      })
+      .finally(() => {
+        if (seq === detailSeqRef.current) {
+          setDetailLoading(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [open, activeRecipe, defaultNamespace]);
 
   if (!open) return null;
 
-  const activePreset =
-    presets.find((p) => p.name === selectedName) ?? presets[0] ?? null;
+  const activeYaml = rendered?.yaml ?? detail?.templateYaml ?? '';
+  const activeRbac = rendered?.rbacDelta ?? detail?.rbacDelta;
+  const fullCatalogHref = '/catalog';
+  const packCatalogHref = activeRecipe
+    ? buildCatalogPath({ tab: 'recipes', pack: `recipes/${activeRecipe.name}` })
+    : fullCatalogHref;
 
   const handleCopyActiveYAML = async () => {
-    if (!activePreset) return;
-    const yaml = showExpanded ? activePreset.expandedYaml : activePreset.sampleYaml;
-    const ok = await copyToClipboard(yaml);
+    if (!activeRecipe || !activeYaml) return;
+    const ok = await copyToClipboard(activeYaml);
     if (ok) {
-      onCopied(`${activePreset.name} GitOps YAML`);
+      onCopied(`${activeRecipe.id} GitOps YAML`);
     }
+  };
+
+  const handleDownloadActiveYAML = () => {
+    if (!activeRecipe || !activeYaml) return;
+    const safeName = `recipes-${activeRecipe.name}.yaml`.replace(/[^a-zA-Z0-9._-]/g, '-');
+    downloadTextFile(safeName, activeYaml);
+    onCopied(`Downloaded ${safeName}`);
   };
 
   return (
@@ -92,21 +189,36 @@ export function PolicyCatalogModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <div className="stack-xs">
+          <div className="stack-xs min-w-0">
             <h2 id="policy-catalog-title">Policy catalog</h2>
             <p className="meta">
-              Built-in MaintenancePolicy presets with required Helm RBAC and copyable GitOps YAML.
+              Catalog recipes with provenance-pinned GitOps YAML and Helm RBAC deltas.
             </p>
           </div>
-          <button
-            ref={closeBtnRef}
-            type="button"
-            className="modal-close"
-            onClick={onClose}
-            aria-label="Close modal"
-          >
-            <IconClose size={16} className="icon" />
-          </button>
+          <div className="row row-tight">
+            <a
+              href={fullCatalogHref}
+              className="btn quiet sm"
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onNavigateCatalog(fullCatalogHref);
+                }
+              }}
+            >
+              <span>Full Catalog</span>
+              <IconExternal size={12} className="icon-xs" />
+            </a>
+            <button
+              ref={closeBtnRef}
+              type="button"
+              className="modal-close"
+              onClick={onClose}
+              aria-label="Close modal"
+            >
+              <IconClose size={16} className="icon" />
+            </button>
+          </div>
         </div>
 
         <div className="modal-body stack-md">
@@ -116,16 +228,18 @@ export function PolicyCatalogModal({
             </div>
           )}
 
-          {loading && presets.length === 0 ? (
-            <p className="meta">Loading built-in policy presets</p>
+          {loading && recipes.length === 0 ? (
+            <p className="meta" role="status" aria-live="polite">
+              Loading catalog recipes
+            </p>
           ) : (
             <>
-              <div className="catalog-list" role="listbox" aria-label="Built-in policy presets">
-                {presets.map((preset) => {
-                  const isSelected = activePreset?.name === preset.name;
+              <div className="catalog-list" role="listbox" aria-label="Catalog recipes">
+                {recipes.map((recipe) => {
+                  const isSelected = activeRecipe?.name === recipe.name;
                   return (
                     <div
-                      key={preset.name}
+                      key={`${recipe.source || 'core'}:${recipe.id}`}
                       className={`catalog-row ${isSelected ? 'is-selected' : ''}`}
                     >
                       <button
@@ -133,20 +247,18 @@ export function PolicyCatalogModal({
                         role="option"
                         aria-selected={isSelected}
                         className="catalog-row-trigger"
-                        onClick={() => {
-                          setSelectedName(preset.name);
-                          setShowExpanded(false);
-                        }}
+                        onClick={() => setSelectedName(recipe.name)}
                       >
                         <div className="stack-xs min-w-0">
                           <div className="row row-snug">
-                            <span className="label-xs-strong">{preset.title}</span>
-                            <span className="meta mono">{preset.name}</span>
-                            <span className="subtle-tag">
-                              {preset.tier === 0 ? 'Tier 0' : 'Tier 1'}
-                            </span>
+                            <span className="label-xs-strong">{recipe.title}</span>
+                            <span className="meta mono">{recipe.name}</span>
+                            <CatalogTierBadge
+                              tier={recipe.tier}
+                              defaultTrustMode={recipe.defaultTrustMode}
+                            />
                           </div>
-                          <p className="meta">{preset.description}</p>
+                          <p className="meta">{recipe.description}</p>
                         </div>
                       </button>
                     </div>
@@ -154,63 +266,85 @@ export function PolicyCatalogModal({
                 })}
               </div>
 
-              {activePreset && (
+              {activeRecipe && (
                 <div className="stack-md catalog-detail">
                   <div className="spread">
                     <div className="stack-xs min-w-0">
-                      <h3>{activePreset.title}</h3>
+                      <h3>{activeRecipe.title}</h3>
                       <div className="meta meta-pairs mono">
-                        <span>preset: {activePreset.name}</span>
-                        <span>
-                          {activePreset.tier === 0 ? 'Tier 0 read-only' : 'Tier 1 sandbox'}
-                        </span>
-                        {activePreset.validationProfiles &&
-                          activePreset.validationProfiles.length > 0 && (
-                            <span>validators: {activePreset.validationProfiles.join(', ')}</span>
-                          )}
+                        <span>{activeRecipe.id}</span>
+                        <span>v{activeRecipe.version}</span>
+                        {activeRecipe.source && <span>source {activeRecipe.source}</span>}
                       </div>
                     </div>
                     <div className="row row-tight">
+                      <a
+                        href={packCatalogHref}
+                        className="btn quiet sm"
+                        onClick={(e) => {
+                          if (isPlainLeftClick(e)) {
+                            e.preventDefault();
+                            onNavigateCatalog(packCatalogHref);
+                          }
+                        }}
+                      >
+                        Customize params
+                      </a>
                       <button
                         type="button"
                         className="btn quiet sm"
-                        onClick={() => setShowExpanded((v) => !v)}
+                        onClick={handleDownloadActiveYAML}
+                        disabled={!activeYaml}
                       >
-                        {showExpanded ? 'Minimal YAML' : 'Expanded YAML'}
+                        <IconDownload size={13} className="icon-sm" />
+                        <span>Download</span>
                       </button>
                       <button
                         type="button"
                         className="btn primary sm"
                         onClick={() => void handleCopyActiveYAML()}
+                        disabled={!activeYaml}
                       >
                         Copy GitOps YAML
                       </button>
                     </div>
                   </div>
 
-                  <pre className="code-block">
-                    {showExpanded ? activePreset.expandedYaml : activePreset.sampleYaml}
-                  </pre>
-
-                  <div className="stack-xs">
-                    <div className="spread">
-                      <span className="eyebrow">Required Helm RBAC</span>
-                      {activePreset.helmRbacValues && (
-                        <CopyButton
-                          text={activePreset.helmRbacValues}
-                          label="Copy RBAC"
-                          onCopied={onCopied}
-                        />
-                      )}
+                  {detailError && (
+                    <div className="callout callout-error" role="alert">
+                      <span className="body-sm">{detailError}</span>
                     </div>
-                    {activePreset.helmRbacValues ? (
-                      <pre className="code-block">{activePreset.helmRbacValues}</pre>
-                    ) : (
-                      <p className="meta">
-                        No extra ClusterRole rules required beyond the default Helm chart RBAC.
-                      </p>
-                    )}
-                  </div>
+                  )}
+
+                  {detailLoading ? (
+                    <p className="meta" role="status" aria-live="polite">
+                      Rendering GitOps YAML
+                    </p>
+                  ) : (
+                    <>
+                      {activeYaml && <pre className="code-block">{activeYaml}</pre>}
+
+                      <div className="stack-xs">
+                        <div className="spread">
+                          <span className="eyebrow">Required Helm RBAC</span>
+                          {activeRbac?.helmRbacValues && (
+                            <CopyButton
+                              text={activeRbac.helmRbacValues}
+                              label="Copy RBAC"
+                              onCopied={onCopied}
+                            />
+                          )}
+                        </div>
+                        {activeRbac?.helmRbacValues ? (
+                          <pre className="code-block">{activeRbac.helmRbacValues}</pre>
+                        ) : (
+                          <p className="meta">
+                            No extra ClusterRole rules required beyond the default Helm chart RBAC.
+                          </p>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
             </>

@@ -14,6 +14,7 @@ export interface WhoAmIResponse {
   subject?: string;
   groups?: string[];
   watchNamespaces?: string[];
+  catalogSources?: string[];
   uiEnabled?: boolean;
   uiReadOnly?: boolean;
   webhookDedicated?: boolean;
@@ -917,6 +918,141 @@ export interface JSONSchemaObject {
   properties?: Record<string, JSONSchemaProperty>;
   required?: string[];
   additionalProperties?: boolean | JSONSchemaProperty;
+}
+
+export type CatalogCategory = 'recipes' | 'inputs' | 'tools' | 'outputs';
+
+export type CatalogTier = 'readonly' | 'gitops-pr' | 'rw';
+
+export type CatalogTierFilter = 'all' | 'ro' | 'rw';
+
+export type CatalogSourceKind = 'embedded' | 'local' | 'oci' | string;
+
+export interface RBACRule {
+  apiGroups: string[];
+  resources: string[];
+  verbs: string[];
+}
+
+export interface PackRequiredRBAC {
+  read?: RBACRule[];
+  write?: RBACRule[];
+}
+
+export interface RBACDelta {
+  read?: RBACRule[];
+  write?: RBACRule[];
+  helmRbacValues?: string;
+}
+
+export interface PackParameter {
+  name: string;
+  description?: string;
+  required?: boolean;
+  default?: string;
+  enum?: string[];
+}
+
+export interface PackDependency {
+  name: string;
+  version?: string;
+}
+
+export interface PackDependencies {
+  inputs?: PackDependency[];
+  tools?: PackDependency[];
+  outputs?: PackDependency[];
+  recipes?: PackDependency[];
+}
+
+export interface SourceStatus {
+  name: string;
+  kind: CatalogSourceKind;
+  url: string;
+  packCount: number;
+  lastSync?: string;
+  digest?: string;
+  lastError?: string;
+}
+
+export interface CatalogIndexEntry {
+  id: string;
+  name: string;
+  category: CatalogCategory;
+  version: string;
+  title: string;
+  description: string;
+  tags?: string[];
+  maintainers?: string[];
+  minFaberVersion?: string;
+  tier: CatalogTier;
+  defaultTrustMode?: string;
+  parameters?: PackParameter[];
+  requiredRBAC?: PackRequiredRBAC;
+  requiredSecrets?: string[];
+  path?: string;
+  digest?: string;
+  source?: string;
+  sourceRef?: string;
+}
+
+export interface CatalogListResponse {
+  items: CatalogIndexEntry[];
+  count: number;
+  sources: SourceStatus[];
+  syncWarning?: string;
+}
+
+export interface CatalogPackDetailResponse {
+  id: string;
+  name: string;
+  category: CatalogCategory;
+  version: string;
+  title: string;
+  description: string;
+  tags?: string[];
+  maintainers?: string[];
+  minFaberVersion?: string;
+  tier: CatalogTier;
+  defaultTrustMode?: string;
+  dependsOn?: PackDependencies;
+  parameters: PackParameter[];
+  requiredRBAC: PackRequiredRBAC;
+  requiredSecrets: string[];
+  rbacDelta: RBACDelta;
+  templateYaml: string;
+  readmeMd?: string;
+  source?: string;
+  sourceRef?: string;
+  digest?: string;
+}
+
+export interface CatalogRenderRequest {
+  category?: string;
+  name?: string;
+  id?: string;
+  source?: string;
+  namespace?: string;
+  params?: Record<string, string>;
+}
+
+export interface CatalogRenderResponse {
+  packId: string;
+  name: string;
+  category: CatalogCategory;
+  version: string;
+  title: string;
+  description: string;
+  tier: CatalogTier;
+  defaultTrustMode?: string;
+  source?: string;
+  sourceRef: string;
+  digest: string;
+  pinnedRef: string;
+  yaml: string;
+  params?: Record<string, string>;
+  rbacDelta: RBACDelta;
+  requiredSecrets: string[];
 }
 
 export type ToastTone = 'success' | 'info' | 'warning' | 'error';

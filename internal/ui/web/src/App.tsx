@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   approveFleetRun,
   approveRun,
+  buildCatalogPath,
   buildFleetPath,
   buildLearningPath,
   buildRunsPath,
   cancelRun,
   classifyApprovalError,
   fetchActionProfiles,
+  fetchCatalog,
   fetchClusters,
   fetchFleetClusters,
   fetchFleetRuns,
@@ -30,14 +32,22 @@ import {
   rejectFleetRun,
   rejectRun,
   setSystemPause,
+  type CatalogFilterState,
   type FleetRunsQuery,
   type LearningQuery,
   type RunQuery,
 } from './api';
 import { ApiMcpModal } from './components/ApiMcpModal';
-import { phaseTone, StatusDot, type StatusTone } from './components/Badges';
+import {
+  catalogCategoryPluralLabel,
+  phaseTone,
+  StatusDot,
+  type StatusTone,
+} from './components/Badges';
+import { CatalogView } from './components/CatalogView';
 import { FleetView } from './components/FleetView';
 import {
+  IconCatalog,
   IconFleet,
   IconLearning,
   IconLock,
@@ -66,6 +76,9 @@ import { useTheme } from './hooks/useTheme';
 import type {
   ActionProfileView,
   ApprovalDecisionResponse,
+  CatalogCategory,
+  CatalogListResponse,
+  CatalogTierFilter,
   ClusterView,
   FleetCluster,
   FleetCommand,
@@ -93,6 +106,7 @@ type Route =
   | { view: 'run-detail'; runId: string }
   | { view: 'fleet' }
   | { view: 'policies' }
+  | { view: 'catalog' }
   | { view: 'learning' }
   | { view: 'repositories' };
 
@@ -120,6 +134,7 @@ function parseLocation(pathname: string): Route {
   ) {
     return { view: 'policies' };
   }
+  if (clean === '/catalog') return { view: 'catalog' };
   if (clean === '/learning') return { view: 'learning' };
   if (clean === '/repositories') return { view: 'repositories' };
   return { view: 'overview' };
@@ -146,6 +161,30 @@ function readInitialFleetFilter(search = window.location.search): FleetRunsQuery
     approvalState: params.get('approvalState') || undefined,
     policy: params.get('policy') || undefined,
     namespace: params.get('namespace') || undefined,
+  };
+}
+
+function readInitialCatalogFilter(search = window.location.search): CatalogFilterState {
+  const params = new URLSearchParams(search);
+  const rawTab = (params.get('tab') ?? '').trim().toLowerCase();
+  let tab: CatalogCategory = 'recipes';
+  if (rawTab === 'inputs' || rawTab === 'tools' || rawTab === 'outputs' || rawTab === 'recipes') {
+    tab = rawTab;
+  }
+  const rawTier = (params.get('tier') ?? '').trim().toLowerCase();
+  let tier: CatalogTierFilter = 'all';
+  if (rawTier === 'ro' || rawTier === 'rw') {
+    tier = rawTier;
+  }
+  const q = params.get('q') ?? '';
+  const source = params.get('source') ?? '';
+  const pack = params.get('pack') ?? '';
+  return {
+    tab,
+    q: q || undefined,
+    tier,
+    source: source || undefined,
+    pack: pack || undefined,
   };
 }
 
@@ -227,6 +266,14 @@ export function App() {
   const [learningRefreshing, setLearningRefreshing] = useState(false);
   const [learningError, setLearningError] = useState<string | null>(null);
 
+  const [catalogFilter, setCatalogFilter] = useState<CatalogFilterState>(() =>
+    readInitialCatalogFilter(),
+  );
+  const [catalogData, setCatalogData] = useState<CatalogListResponse | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogRefreshing, setCatalogRefreshing] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+
   const [triggerModal, setTriggerModal] = useState<TriggerModalState>({
     open: false,
     dryRun: true,
@@ -250,6 +297,8 @@ export function App() {
   const learningAbortRef = useRef<AbortController | null>(null);
   const fleetSeqRef = useRef(0);
   const fleetAbortRef = useRef<AbortController | null>(null);
+  const catalogSeqRef = useRef(0);
+  const catalogAbortRef = useRef<AbortController | null>(null);
 
   const dismissToast = useCallback((id: string) => {
     const timer = toastTimersRef.current.get(id);
@@ -286,6 +335,7 @@ export function App() {
       crAbortRef.current?.abort();
       learningAbortRef.current?.abort();
       fleetAbortRef.current?.abort();
+      catalogAbortRef.current?.abort();
     };
   }, []);
 
@@ -317,6 +367,9 @@ export function App() {
     if (pathname === '/fleet') {
       setFleetFilter(readInitialFleetFilter(search));
     }
+    if (pathname === '/catalog') {
+      setCatalogFilter(readInitialCatalogFilter(search));
+    }
   }, []);
 
   useEffect(() => {
@@ -326,6 +379,7 @@ export function App() {
       setPoliciesTab(readInitialPoliciesTab());
       setLearningFilter(readInitialLearningFilter());
       setFleetFilter(readInitialFleetFilter());
+      setCatalogFilter(readInitialCatalogFilter());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -351,13 +405,16 @@ export function App() {
             : policiesTab === 'clusters'
               ? 'TargetClusters · faber'
               : 'Policies · faber';
+    } else if (route.view === 'catalog') {
+      const tabLabel = catalogCategoryPluralLabel(catalogFilter.tab ?? 'recipes');
+      title = `${tabLabel} · Catalog · faber`;
     } else if (route.view === 'learning') {
       title = 'Active Learning · faber';
     } else if (route.view === 'repositories') {
       title = 'Repositories · faber';
     }
     document.title = title;
-  }, [route, runDetail, runFilter.policy, fleetFilter.cluster, policiesTab]);
+  }, [route, runDetail, runFilter.policy, fleetFilter.cluster, policiesTab, catalogFilter.tab]);
 
   const handleChangeRunFilter = useCallback((next: RunQuery) => {
     setRunFilter(next);
@@ -382,6 +439,20 @@ export function App() {
       window.history.replaceState(null, '', nextPath);
     }
   }, []);
+
+  const handleChangeCatalogFilter = useCallback(
+    (next: CatalogFilterState | ((prev: CatalogFilterState) => CatalogFilterState)) => {
+      setCatalogFilter((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next;
+        const nextPath = buildCatalogPath(resolved);
+        if (window.location.pathname === '/catalog' && window.location.pathname + window.location.search !== nextPath) {
+          window.history.replaceState(null, '', nextPath);
+        }
+        return resolved;
+      });
+    },
+    [],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -593,6 +664,36 @@ export function App() {
     }
   }, []);
 
+  const loadCatalog = useCallback(async (forceRefresh = false, background = false) => {
+    catalogAbortRef.current?.abort();
+    const controller = new AbortController();
+    catalogAbortRef.current = controller;
+    const seq = ++catalogSeqRef.current;
+
+    if (background || forceRefresh) {
+      setCatalogRefreshing(true);
+    } else {
+      setCatalogLoading(true);
+    }
+    setCatalogError(null);
+    try {
+      const res = await fetchCatalog(
+        forceRefresh ? { refresh: true } : {},
+        controller.signal,
+      );
+      if (seq !== catalogSeqRef.current || controller.signal.aborted) return;
+      setCatalogData(res);
+    } catch (err) {
+      if (seq !== catalogSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
+      setCatalogError(err instanceof Error ? err.message : 'Failed to load catalog');
+    } finally {
+      if (seq === catalogSeqRef.current) {
+        setCatalogLoading(false);
+        setCatalogRefreshing(false);
+      }
+    }
+  }, []);
+
   // Keep left rail policy summaries hydrated even when landing on another route.
   useEffect(() => {
     if (!overview && route.view !== 'overview') {
@@ -621,6 +722,8 @@ export function App() {
       }
     } else if (route.view === 'policies' || route.view === 'repositories') {
       void loadPoliciesAndRepos(policies.length > 0 || repositories.length > 0 || clusters.length > 0);
+    } else if (route.view === 'catalog') {
+      void loadCatalog(false, catalogData !== null);
     } else if (route.view === 'learning') {
       void loadLearning(learningFilter, learningData !== null);
     } else if (route.view === 'fleet' && whoami?.fleetRole === 'hub') {
@@ -1176,6 +1279,25 @@ export function App() {
               </span>
             </a>
             <a
+              href="/catalog"
+              className="navitem"
+              aria-current={route.view === 'catalog' ? 'page' : undefined}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  navigate('/catalog');
+                }
+              }}
+            >
+              <span className="navitem-label">
+                <IconCatalog size={15} />
+                <span>Catalog</span>
+              </span>
+              {catalogData && catalogData.count > 0 && (
+                <span className="count">{catalogData.count}</span>
+              )}
+            </a>
+            <a
               href="/learning"
               className="navitem"
               aria-current={route.view === 'learning' ? 'page' : undefined}
@@ -1253,7 +1375,10 @@ export function App() {
           id="main-content"
           tabIndex={-1}
           className={`main-pane ${
-            route.view === 'run-detail' || route.view === 'runs' || route.view === 'fleet'
+            route.view === 'run-detail' ||
+            route.view === 'runs' ||
+            route.view === 'fleet' ||
+            route.view === 'catalog'
               ? 'main-pane-wide'
               : ''
           }`}
@@ -1367,6 +1492,21 @@ export function App() {
               />
             )}
 
+            {route.view === 'catalog' && (
+              <CatalogView
+                data={catalogData}
+                whoamiCatalogSources={whoami?.catalogSources}
+                defaultNamespace={whoami?.watchNamespaces?.[0]}
+                filter={catalogFilter}
+                loading={catalogLoading}
+                refreshing={catalogRefreshing}
+                error={catalogError}
+                onChangeFilter={handleChangeCatalogFilter}
+                onRefresh={(forceSync) => void loadCatalog(forceSync, catalogData !== null)}
+                onCopied={handleCopied}
+              />
+            )}
+
             {route.view === 'learning' && (
               <LearningView
                 data={learningData}
@@ -1403,7 +1543,7 @@ export function App() {
 
       {/* Mobile bottom tab bar */}
       <nav
-        className={`phone-nav ${isFleetHub ? 'phone-nav-6' : ''}`}
+        className={`phone-nav ${isFleetHub ? 'phone-nav-7' : 'phone-nav-6'}`}
         aria-label="Mobile navigation"
       >
         <a
@@ -1464,6 +1604,20 @@ export function App() {
         >
           <IconPolicies size={18} />
           <span>Policies</span>
+        </a>
+        <a
+          href="/catalog"
+          className="phone-nav-item"
+          aria-current={route.view === 'catalog' ? 'page' : undefined}
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              navigate('/catalog');
+            }
+          }}
+        >
+          <IconCatalog size={18} />
+          <span>Catalog</span>
         </a>
         <a
           href="/learning"
@@ -1528,7 +1682,12 @@ export function App() {
 
       <PolicyCatalogModal
         open={catalogModalOpen}
+        defaultNamespace={whoami?.watchNamespaces?.[0]}
         onClose={() => setCatalogModalOpen(false)}
+        onNavigateCatalog={(path) => {
+          setCatalogModalOpen(false);
+          navigate(path);
+        }}
         onCopied={handleCopied}
       />
 

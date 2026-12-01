@@ -261,3 +261,31 @@ export function IconCluster(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function IconCatalog(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1.1" />
+      <rect x="9" y="2.2" width="4.8" height="4.8" rx="1.1" />
+      <rect x="2.2" y="9" width="4.8" height="4.8" rx="1.1" />
+      <rect x="9" y="9" width="4.8" height="4.8" rx="1.1" />
+    </BaseIcon>
+  );
+}
+
+export function IconSearch(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="7.2" cy="7.2" r="4.5" />
+      <path d="m10.6 10.6 3.1 3.1" />
+    </BaseIcon>
+  );
+}
+
+export function IconShield(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M8 1.8 13.2 4v3.8c0 3.2-2.2 5.4-5.2 6.4-3-1-5.2-3.2-5.2-6.4V4L8 1.8Z" />
+    </BaseIcon>
+  );
+}
