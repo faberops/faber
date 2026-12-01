@@ -30,6 +30,8 @@ The controller serves a dedicated Prometheus metrics endpoint on `controller.met
 | `faber_authz_denied_total` | Counter | `action`, `reason` | Ownership ACL authorization denials by action and reason. |
 | `faber_fleet_clusters_online` | Gauge | none | Federated spoke clusters currently reporting online on a Fleet Hub. |
 | `faber_fleet_commands_total` | Counter | `action`, `status` | Federated fleet commands by action (`approve`, `reject`, `pause`, `resume`) and status. |
+| `faber_catalog_sync_total` | Counter | `source`, `result` | Catalog source synchronization attempts by source (`embedded` or configured source ref) and result (`ok`, `error`). |
+| `faber_catalog_packs_loaded` | Gauge | `category` | Current number of loaded catalog packs by category (`recipes`, `inputs`, `tools`, `outputs`). |
 
 ### Enable Prometheus Scraping (`ServiceMonitor`)
 
@@ -107,7 +109,7 @@ Install with Helm:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.6.0 \
+  --version 1.7.0 \
   --namespace faber \
   --set serviceMonitor.enabled=true \
   --set prometheusRule.enabled=true \
@@ -136,7 +138,7 @@ Install with Helm:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.6.0 \
+  --version 1.7.0 \
   --namespace faber \
   --set grafanaDashboard.enabled=true \
   --set grafanaDashboard.sidecar.enabled=false \

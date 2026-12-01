@@ -33,7 +33,7 @@ Try Faber safely on any Kubernetes cluster with zero write permissions. See the 
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.6.0 \
+  --version 1.7.0 \
   --namespace faber \
   --create-namespace
 ```
@@ -79,7 +79,7 @@ Upgrade to sandboxed manifest edits and Pull/Merge Requests when you are ready. 
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.6.0 \
+  --version 1.7.0 \
   --namespace faber \
   --set agentSandbox.enabled=true \
   --set sandbox.enabled=true
@@ -108,7 +108,7 @@ Faber separates reusable profiles from per-job policies across 9 namespaced CRDs
 - **`MaintenancePolicy`** (`mp`): Triggers, `$0` pre-checks, budgets, optional `spec.preset` or `spec.templateRef`, and post-run routes.
 - **`RemediationRun`** (`rr`): Immutable run record kept strictly under 64 KiB in etcd.
 
-Faber includes 5 ready-to-use presets (`cert-and-secret-watch`, `flux-failure-fixer`, `argocd-sync-fixer`, `ops-hygiene`, and `renovate-cochange-fixer`). Inspect or render them locally with `faberctl pack list` and `faberctl pack render <preset>`.
+Faber includes an Embedded Core catalog with 5 starter recipes (`cert-and-secret-watch`, `flux-failure-fixer`, `argocd-sync-fixer`, `ops-hygiene`, and `renovate-cochange-fixer`) plus starter inputs, tools, and outputs, and supports external Cosign-signed OCI catalogs (`oci://ghcr.io/faberops/catalog:v1` or private registries). Browse them in the Web GUI (`/catalog`) or manage them with `faberctl catalog search`, `inspect`, `install`, `diff`, and `upgrade` (see [FaberOps Catalogs](docs/guides/catalogs.md)).
 
 ## Documentation
 
@@ -121,6 +121,7 @@ Browse the full [Documentation Index](docs/README.md) or jump straight to a guid
 | **Getting Started** | [Upgrading](docs/getting-started/upgrading.md) | Two-step zero-downtime upgrades |
 | **Concepts** | [Architecture](docs/concepts/architecture.md) | Split control/execution planes, 9 CRDs, three-layer context, Go SDKs |
 | **Concepts** | [Threat Model](docs/concepts/threat-model.md) | Sandbox isolation, Secret/RBAC boundaries, diff gates, signing |
+| **Guides** | [FaberOps Catalogs](docs/guides/catalogs.md) | 3-tier OCI catalogs, `faberctl catalog`, Flux + Cosign verify, Web GUI `/catalog`, RBAC delta |
 | **Guides** | [Triggers & Pre-Checks](docs/guides/triggers-and-prechecks.md) | `LogQuery`, `PodLog` signature packs, `MetricQuery`, `HTTPPoll`, `pkg/trigger`, `$0` `preChecks` |
 | **Guides** | [Active Learning & Correlation](docs/guides/active-learning-and-correlation.md) | Closed-loop `.faber/rules.md` learning PRs, `faberctl learning`, cross-service `spec.correlation` |
 | **Guides** | [Sandbox Variants](docs/guides/sandbox-variants.md) | Base `faber-sandbox` vs zero-egress `faber-sandbox-security` and `faber-sandbox-iac` |
