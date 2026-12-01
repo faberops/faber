@@ -32,8 +32,8 @@ func TestGoldenFixturesOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFixtures(%s): %v", fixturesDir, err)
 	}
-	if len(cases) != 13 {
-		t.Fatalf("loaded %d golden fixture(s), want 13", len(cases))
+	if len(cases) != 14 {
+		t.Fatalf("loaded %d golden fixture(s), want 14", len(cases))
 	}
 
 	report, err := eval.RunSuite(context.Background(), cases, eval.RunOptions{})
@@ -41,12 +41,12 @@ func TestGoldenFixturesOffline(t *testing.T) {
 		t.Fatalf("RunSuite: %v", err)
 	}
 
-	if report.TotalCases != 13 || report.PassedCases != 13 || report.FailedCases != 0 {
+	if report.TotalCases != 14 || report.PassedCases != 14 || report.FailedCases != 0 {
 		var buf bytes.Buffer
 		if wErr := eval.WriteTable(&buf, report); wErr != nil {
 			t.Logf("WriteTable: %v", wErr)
 		}
-		t.Fatalf("expected 13/13 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
+		t.Fatalf("expected 14/14 passing golden fixtures, got %d/%d:\n%s", report.PassedCases, report.TotalCases, buf.String())
 	}
 
 	byName := make(map[string]eval.CaseReport, len(report.Cases))
