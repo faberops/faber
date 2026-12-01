@@ -1,0 +1,1684 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: maintenancepolicies.faberops.dev
+spec:
+  group: faberops.dev
+  names:
+    kind: MaintenancePolicy
+    listKind: MaintenancePolicyList
+    plural: maintenancepolicies
+    shortNames:
+    - mpolicy
+    - mp
+    singular: maintenancepolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.repositoryRef.name
+      name: Repository
+      type: string
+    - jsonPath: .status.effectiveModel
+      name: Model
+      type: string
+    - jsonPath: .spec.suspended
+      name: Suspended
+      type: boolean
+    - jsonPath: .status.activeRuns
+      name: Active
+      type: integer
+    - jsonPath: .status.ready
+      name: Ready
+      type: boolean
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: MaintenancePolicy declares one bounded GitOps maintenance job
+          bound to a GitOpsRepository.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: MaintenancePolicySpec defines the desired state of a MaintenancePolicy.
+            properties:
+              actionProfileRefs:
+                description: |-
+                  ActionProfileRefs references same-namespace ActionProfiles supplying output action
+                  destinations, trust mode, change freeze windows and post-action verification.
+                items:
+                  description: LocalObjectRef references another object in the same
+                    namespace.
+                  properties:
+                    name:
+                      description: Name of the referenced object in the same namespace.
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 16
+                type: array
+              correlation:
+                description: |-
+                  Correlation configures short-window cross-service incident correlation grouping burst
+                  failures across related workloads into a single root-cause run.
+                properties:
+                  enabled:
+                    description: Enabled activates cross-service incident correlation
+                      when true.
+                    type: boolean
+                  groupBy:
+                    description: |-
+                      GroupBy selects the correlation grouping key (signature, namespace, owner, or policy).
+                      Defaults to signature at runtime.
+                    enum:
+                    - signature
+                    - namespace
+                    - owner
+                    - policy
+                    type: string
+                  maxGroupSize:
+                    description: |-
+                      MaxGroupSize caps the maximum number of correlated trigger events absorbed into one run.
+                      Defaults to 20 at runtime.
+                    format: int32
+                    maximum: 100
+                    minimum: 2
+                    type: integer
+                  window:
+                    description: |-
+                      Window bounds the collection window before flushing a correlated burst into one run.
+                      Defaults to 30s at runtime and must not exceed 5m.
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: correlation window must be greater than 0s and at most
+                    5m
+                  rule: '!has(self.window) || size(self.window) == 0 || (duration(self.window)
+                    > duration(''0s'') && duration(self.window) <= duration(''5m''))'
+              diffPolicy:
+                description: DiffPolicy configures allowed and denied paths and validation
+                  requirements for proposed changes.
+                properties:
+                  allowPaths:
+                    description: AllowPaths restricts modified files to matching globs
+                      (for example kubernetes/apps/**).
+                    items:
+                      type: string
+                    type: array
+                  denyPaths:
+                    description: DenyPaths adds policy-specific forbidden path globs
+                      on top of GitOpsRepository guardrails.
+                    items:
+                      type: string
+                    type: array
+                  maxChangedFiles:
+                    description: MaxChangedFiles optionally lowers the file count
+                      cap for this policy.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxChangedLines:
+                    description: MaxChangedLines optionally lowers the changed line
+                      cap for this policy.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  requireValidation:
+                    default: true
+                    description: RequireValidation requires sandbox validation commands
+                      to pass before opening a PR.
+                    type: boolean
+                type: object
+              inputSchema:
+                description: InputSchema is an optional OpenAPI v3 JSON Schema validated
+                  before starting a run.
+                x-kubernetes-preserve-unknown-fields: true
+              limits:
+                description: Limits configures hard execution caps enforced by the
+                  engine governor.
+                properties:
+                  maxCostUsd:
+                    description: MaxCostUSD caps cumulative estimated spend in USD
+                      as a decimal string (for example "0.10").
+                    pattern: ^[0-9]+(\.[0-9]+)?$
+                    type: string
+                  maxInputTokens:
+                    description: MaxInputTokens caps cumulative input tokens per run.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxOutputTokens:
+                    description: MaxOutputTokens caps cumulative output tokens per
+                      run.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxSteps:
+                    description: MaxSteps caps the number of ReAct loop steps per
+                      run.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  timeout:
+                    description: Timeout bounds total wall-clock execution duration
+                      for one run.
+                    type: string
+                  toolOutputBytes:
+                    description: ToolOutputBytes caps inline tool stdout/stderr before
+                      spilling full output to the store.
+                    format: int32
+                    minimum: 1024
+                    type: integer
+                type: object
+              model:
+                description: |-
+                  Model configures the LLM endpoint, primary/fallback/verifier models and generation limits.
+                  Optional when inherited via GitOpsRepository.spec.defaultModelProfileRef.
+                properties:
+                  disableVerifier:
+                    description: DisableVerifier explicitly suppresses any verifier
+                      model inherited from a ModelProfile.
+                    type: boolean
+                  endpointRef:
+                    description: EndpointRef configures or overrides the LLM API endpoint
+                      and credentials.
+                    properties:
+                      apiKeySecretRef:
+                        description: APIKeySecretRef points to the Secret key holding
+                          the API key.
+                        properties:
+                          key:
+                            description: Key within the Secret data map.
+                            minLength: 1
+                            type: string
+                          name:
+                            description: Name of the Secret in the same namespace.
+                            minLength: 1
+                            type: string
+                        required:
+                        - key
+                        - name
+                        type: object
+                      baseUrl:
+                        description: BaseURL is the base HTTP URL for the model API
+                          endpoint.
+                        minLength: 1
+                        type: string
+                      protocol:
+                        default: openai
+                        description: Protocol selects the wire protocol (openai or
+                          anthropic).
+                        enum:
+                        - openai
+                        - anthropic
+                        type: string
+                    required:
+                    - apiKeySecretRef
+                    - baseUrl
+                    type: object
+                  fallback:
+                    description: Fallback is an optional backup model identifier when
+                      the primary is unavailable.
+                    type: string
+                  maxOutputTokens:
+                    description: MaxOutputTokens sets the per-turn output token ceiling
+                      (must leave headroom for reasoning tokens).
+                    format: int32
+                    minimum: 256
+                    type: integer
+                  primary:
+                    description: Primary is the main model identifier used for the
+                      remediation loop.
+                    type: string
+                  profileRef:
+                    description: |-
+                      ProfileRef references a same-namespace ModelProfile supplying default endpoint,
+                      model and limit settings for this policy.
+                    properties:
+                      name:
+                        description: Name of the referenced object in the same namespace.
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  reasoningEffort:
+                    description: ReasoningEffort hints reasoning token effort for
+                      reasoning-capable models.
+                    enum:
+                    - none
+                    - low
+                    - medium
+                    - high
+                    - xhigh
+                    type: string
+                  verifier:
+                    description: Verifier is an optional second model used for independent
+                      diff verification.
+                    type: string
+                type: object
+              notificationProfileRefs:
+                description: |-
+                  NotificationProfileRefs references same-namespace NotificationProfiles merged
+                  after repository defaults and PolicyTemplate notifications and before inline notifications.
+                items:
+                  description: LocalObjectRef references another object in the same
+                    namespace.
+                  properties:
+                    name:
+                      description: Name of the referenced object in the same namespace.
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+              notifications:
+                description: Notifications configures outbound notification sinks
+                  for lifecycle alerts and Notify routes.
+                items:
+                  description: NotificationTarget configures one outbound notification
+                    destination on a MaintenancePolicy.
+                  properties:
+                    authMode:
+                      description: AuthMode selects webhook credential delivery (hmac
+                        or bearer, defaults to hmac when secretRef is set).
+                      enum:
+                      - hmac
+                      - bearer
+                      type: string
+                    events:
+                      description: Events lists lifecycle and route events subscribed
+                        to this notification target.
+                      items:
+                        description: NotificationEvent enumerates lifecycle and route
+                          events that trigger outbound notifications.
+                        enum:
+                        - waiting_approval
+                        - circuit_open
+                        - pr_opened
+                        - failed
+                        - notify
+                        type: string
+                      type: array
+                    name:
+                      description: Name uniquely identifies this notification target
+                        within the policy.
+                      minLength: 1
+                      type: string
+                    roomId:
+                      description: RoomID is the Matrix room identifier when type
+                        is matrix.
+                      type: string
+                    secretRef:
+                      description: |-
+                        SecretRef references a Secret key in the policy namespace supplying auth credentials
+                        (HMAC signing secret or Bearer token for webhook, access token for matrix, or webhook URL/token for chat sinks).
+                      properties:
+                        key:
+                          description: Key within the Secret data map.
+                          minLength: 1
+                          type: string
+                        name:
+                          description: Name of the Secret in the same namespace.
+                          minLength: 1
+                          type: string
+                      required:
+                      - key
+                      - name
+                      type: object
+                    type:
+                      description: Type selects the sink implementation (webhook,
+                        matrix, slack, discord or apprise).
+                      enum:
+                      - webhook
+                      - matrix
+                      - slack
+                      - discord
+                      - apprise
+                      type: string
+                    url:
+                      description: URL is the target webhook URL or Matrix homeserver
+                        base URL.
+                      type: string
+                  required:
+                  - name
+                  - type
+                  type: object
+                type: array
+              outputSchema:
+                description: OutputSchema is an optional OpenAPI v3 JSON Schema enforced
+                  on completion.
+                x-kubernetes-preserve-unknown-fields: true
+              owners:
+                description: |-
+                  Owners configures ownership-scoped user and group ACLs and approval controls
+                  for approving runs, triggering runs, or changing pause state on this policy.
+                properties:
+                  groups:
+                    description: Groups lists authorized group or team identities
+                      matched against verified groups.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 50
+                    type: array
+                  minApprovals:
+                    description: |-
+                      MinApprovals sets the minimum number of distinct verified approvals required before
+                      executing a mutating action (1 to 5). Defaults to 1 at runtime when omitted.
+                    format: int32
+                    maximum: 5
+                    minimum: 1
+                    type: integer
+                  requireDistinctApprover:
+                    description: |-
+                      RequireDistinctApprover requires the user approving a run to differ from the user
+                      who triggered it.
+                    type: boolean
+                  users:
+                    description: Users lists authorized user identities matched against
+                      verified username or email.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 50
+                    type: array
+                type: object
+              policy:
+                description: Policy configures deduplication, settle window, cooldown
+                  and concurrency limits.
+                properties:
+                  approvalTimeout:
+                    description: |-
+                      ApprovalTimeout bounds how long a WaitingApproval run waits for a human decision
+                      before expiring automatically. Defaults to 24h when omitted.
+                    type: string
+                  circuitOpenCooldown:
+                    default: 6h
+                    description: |-
+                      CircuitOpenCooldown bounds how long a per-policy circuit breaker stays open
+                      before automatically resetting. Defaults to 6h when omitted.
+                    type: string
+                  closeStalePRs:
+                    description: |-
+                      CloseStalePRs closes an existing open agent PR with an explanatory comment
+                      when a subsequent non-dry run for the same dedupe key finishes as noop with zero diff.
+                    type: boolean
+                  cooldown:
+                    description: Cooldown enforces a minimum interval between completed
+                      runs for the same dedupe key.
+                    type: string
+                  dedupeKey:
+                    description: DedupeKey is a CEL expression deriving the deduplication
+                      key from the run input.
+                    type: string
+                  maxConcurrent:
+                    default: 1
+                    description: MaxConcurrent limits simultaneous active runs for
+                      this policy.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxConsecutiveFailures:
+                    description: |-
+                      MaxConsecutiveFailures opens the per-policy circuit breaker after this many
+                      consecutive failed or human-rejected runs. Zero disables the breaker.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxQueuedRuns:
+                    default: 10
+                    description: |-
+                      MaxQueuedRuns caps active or queued (Pending, Settling, Running, Verifying)
+                      RemediationRun objects for this policy before new watch or webhook triggers
+                      are dropped. Defaults to 10 when unset or zero.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxRunsPerKey:
+                    description: MaxRunsPerKey limits total runs executed for a single
+                      dedupe key within the cooldown window.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  respondToPRFeedback:
+                    description: |-
+                      RespondToPRFeedback enables automatic bounded follow-up runs when open agent PRs
+                      receive CHANGES_REQUESTED reviews or actionable inline review comments.
+                    type: boolean
+                  settleWindow:
+                    description: SettleWindow waits before starting a run so transient
+                      flapping events coalesce.
+                    type: string
+                type: object
+              preChecks:
+                description: PreChecks declares deterministic zero-cost checks evaluated
+                  before waking the LLM.
+                items:
+                  description: PreCheckSpec defines one deterministic zero-cost check
+                    evaluated before waking the LLM.
+                  properties:
+                    http:
+                      description: HTTP checks an HTTP endpoint response with a deterministic
+                        CEL expression.
+                      properties:
+                        authSecretRef:
+                          description: AuthSecretRef optionally supplies authentication
+                            credentials for the HTTP probe.
+                          properties:
+                            key:
+                              description: Key within the Secret data map.
+                              minLength: 1
+                              type: string
+                            name:
+                              description: Name of the Secret in the same namespace.
+                              minLength: 1
+                              type: string
+                          required:
+                          - key
+                          - name
+                          type: object
+                        method:
+                          default: GET
+                          description: Method is the HTTP method used for the probe.
+                            Defaults to GET.
+                          enum:
+                          - GET
+                          - HEAD
+                          - POST
+                          type: string
+                        passWhen:
+                          description: PassWhen is a CEL boolean expression evaluating
+                            true when state is healthy or recovered.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                        url:
+                          description: URL is the target HTTP or HTTPS endpoint to
+                            probe.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                      required:
+                      - passWhen
+                      - url
+                      type: object
+                    kubernetes:
+                      description: Kubernetes checks cluster objects with a deterministic
+                        CEL expression.
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the target Kubernetes resource
+                            apiVersion (for example apps/v1 or v1).
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        kind:
+                          description: Kind is the target Kubernetes resource Kind
+                            (for example Deployment or Pod).
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        labelSelector:
+                          description: LabelSelector filters inspected Kubernetes
+                            objects by labels.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        namespace:
+                          description: Namespace restricts the query to a single namespace.
+                            Empty queries across permitted namespaces.
+                          maxLength: 253
+                          type: string
+                        passWhen:
+                          description: PassWhen is a CEL boolean expression evaluating
+                            true when state is healthy or recovered.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                      required:
+                      - apiVersion
+                      - kind
+                      - passWhen
+                      type: object
+                      x-kubernetes-validations:
+                      - message: kubernetes preChecks must not inspect core v1 Secret
+                          resources
+                        rule: '!(self.kind.lowerAscii() == ''secret'' && (self.apiVersion
+                          == ''v1'' || size(self.apiVersion) == 0))'
+                    name:
+                      description: Name uniquely identifies this pre-check within
+                        the policy.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    prometheus:
+                      description: Prometheus checks a PromQL query result with a
+                        deterministic CEL expression.
+                      properties:
+                        authSecretRef:
+                          description: AuthSecretRef optionally supplies authentication
+                            credentials for the Prometheus endpoint.
+                          properties:
+                            key:
+                              description: Key within the Secret data map.
+                              minLength: 1
+                              type: string
+                            name:
+                              description: Name of the Secret in the same namespace.
+                              minLength: 1
+                              type: string
+                          required:
+                          - key
+                          - name
+                          type: object
+                        passWhen:
+                          description: PassWhen is a CEL boolean expression evaluating
+                            true when state is healthy or recovered.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                        query:
+                          description: Query is the PromQL expression executed for
+                            this check.
+                          maxLength: 4096
+                          minLength: 1
+                          type: string
+                        url:
+                          description: URL is the base HTTP endpoint of the Prometheus-compatible
+                            query API.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                      required:
+                      - passWhen
+                      - query
+                      - url
+                      type: object
+                  required:
+                  - name
+                  type: object
+                  x-kubernetes-validations:
+                  - message: exactly one of kubernetes, http, or prometheus must be
+                      configured on a preCheck
+                    rule: '(has(self.kubernetes) ? 1 : 0) + (has(self.http) ? 1 :
+                      0) + (has(self.prometheus) ? 1 : 0) == 1'
+                maxItems: 16
+                type: array
+              preset:
+                description: |-
+                  Preset selects a curated built-in MaintenancePolicy template whose defaults
+                  are merged beneath any explicit fields set on this spec.
+                  Cannot be combined with templateRef.
+                enum:
+                - cert-and-secret-watch
+                - flux-failure-fixer
+                - argocd-sync-fixer
+                - ops-hygiene
+                - renovate-cochange-fixer
+                type: string
+              repositoryRef:
+                description: |-
+                  RepositoryRef references the target GitOpsRepository in the same namespace.
+                  Optional for Tier 0 read-only policies (no sandbox and no OpenPR route) when
+                  model.profileRef or model.endpointRef is configured directly.
+                properties:
+                  name:
+                    description: Name of the referenced object in the same namespace.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              routes:
+                description: Routes declares deterministic CEL post-run routing rules.
+                items:
+                  description: RouteRule defines one deterministic CEL post-run routing
+                    rule.
+                  properties:
+                    action:
+                      description: Action selects the post-run action to perform when
+                        the expression evaluates true.
+                      enum:
+                      - OpenPR
+                      - Notify
+                      - EmitCloudEvent
+                      - TriggerPolicy
+                      - create_issue
+                      - webhook
+                      - k8s_action
+                      - comment_on_pr
+                      - push_to_pr
+                      type: string
+                    actionProfileRef:
+                      description: |-
+                        ActionProfileRef references a same-namespace ActionProfile supplying action settings
+                        and trust policy for this route.
+                      properties:
+                        name:
+                          description: Name of the referenced object in the same namespace.
+                          minLength: 1
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    draft:
+                      description: Draft opens new pull requests in draft mode when
+                        action is OpenPR.
+                      type: boolean
+                    labels:
+                      description: Labels applies GitHub labels to pull requests when
+                        action is OpenPR.
+                      items:
+                        type: string
+                      type: array
+                    maxDepth:
+                      default: 1
+                      description: MaxDepth bounds follow-up policy fan-out depth
+                        (capped at 1 to prevent cycles).
+                      format: int32
+                      maximum: 1
+                      minimum: 0
+                      type: integer
+                    name:
+                      description: Name identifies the route rule.
+                      minLength: 1
+                      type: string
+                    requireApproval:
+                      description: |-
+                        RequireApproval pauses the run in WaitingApproval before executing this route
+                        so a human can inspect the diff and approve or reject it.
+                      type: boolean
+                    target:
+                      description: Target identifies the destination (for example
+                        follow-up policy name or notification sink).
+                      type: string
+                    trustMode:
+                      description: TrustMode overrides the effective TrustMode for
+                        this route rule.
+                      enum:
+                      - Observe
+                      - HITL
+                      - AITL
+                      - Auto
+                      type: string
+                    when:
+                      description: When is a CEL boolean expression evaluated against
+                        status.output.
+                      minLength: 1
+                      type: string
+                  required:
+                  - action
+                  - name
+                  - when
+                  type: object
+                type: array
+              shadowMode:
+                description: ShadowMode forces non-mutating Observe execution and
+                  captures proposed plans in status.shadowPlan.
+                type: boolean
+              suspended:
+                description: Suspended pauses automatic triggers for this policy while
+                  keeping manual runs possible.
+                type: boolean
+              systemPrompt:
+                description: |-
+                  SystemPrompt provides concise task instructions appended after the cached repository standards.
+                  Optional when spec.preset is set.
+                type: string
+              targetClusterRefs:
+                description: |-
+                  TargetClusterRefs references TargetCluster resources that this policy may inspect
+                  or correlate across alongside the local cluster.
+                items:
+                  description: ObjectRef references an object in the same or another
+                    namespace.
+                  properties:
+                    name:
+                      description: Name of the referenced object.
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: Namespace of the referenced object. Defaults to
+                        the referrer's namespace when omitted.
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 10
+                type: array
+              templateRef:
+                description: |-
+                  TemplateRef references a same-namespace PolicyTemplate whose defaults
+                  (including any compiled-in preset on that template) are merged beneath any
+                  explicit fields set on this spec. Cannot be combined with preset.
+                properties:
+                  name:
+                    description: Name of the referenced object in the same namespace.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              tools:
+                description: Tools configures MCP servers, scoped read-only Kubernetes
+                  tools and optional sandbox execution.
+                properties:
+                  codeMode:
+                    description: CodeMode configures hermetic Starlark Code Mode wrapping
+                      authorized read-only tools.
+                    properties:
+                      enabled:
+                        description: Enabled activates Starlark Code Mode when true.
+                        type: boolean
+                      hideWrappedTools:
+                        description: |-
+                          HideWrappedTools hides individual wrapped read-only tools from the LLM tool list
+                          when Code Mode is active. Defaults to true when omitted.
+                        type: boolean
+                      maxBatchConcurrency:
+                        description: MaxBatchConcurrency caps concurrent tool calls
+                          inside a batch() invocation.
+                        format: int32
+                        maximum: 16
+                        minimum: 1
+                        type: integer
+                      maxOutputBytes:
+                        description: MaxOutputBytes caps serialized output bytes returned
+                          by result() in one script.
+                        format: int32
+                        minimum: 256
+                        type: integer
+                      maxSteps:
+                        description: MaxSteps caps the Starlark bytecode step budget
+                          per script execution.
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      maxToolCalls:
+                        description: MaxToolCalls caps nested tool invocations made
+                          from within a single script.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      timeout:
+                        description: Timeout bounds wall-clock execution duration
+                          for one script invocation.
+                        type: string
+                    required:
+                    - enabled
+                    type: object
+                  httpFetch:
+                    description: HTTPFetch configures SSRF-guarded read-only HTTP
+                      fetch tools.
+                    properties:
+                      allowedHosts:
+                        description: AllowedHosts is the explicit destination host
+                          allowlist. Wildcards are unconditionally rejected.
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        maxItems: 64
+                        type: array
+                      enabled:
+                        description: Enabled activates SSRF-guarded read-only HTTP
+                          fetch tools when true.
+                        type: boolean
+                      maxBytes:
+                        description: MaxBytes caps response body bytes read per fetch.
+                        format: int32
+                        maximum: 10485760
+                        minimum: 1024
+                        type: integer
+                      timeout:
+                        description: Timeout bounds wall-clock duration per HTTP fetch
+                          request.
+                        type: string
+                    required:
+                    - enabled
+                    type: object
+                    x-kubernetes-validations:
+                    - message: allowedHosts must not contain wildcard entries
+                      rule: '!has(self.allowedHosts) || self.allowedHosts.all(h, !h.contains(''*''))'
+                  kubernetes:
+                    description: Kubernetes configures scoped read-only cluster inspection
+                      tools.
+                    items:
+                      description: K8sToolScope grants scoped read-only Kubernetes
+                        inspection access to a policy.
+                      properties:
+                        apiGroups:
+                          description: APIGroups lists allowed API groups ("" for
+                            core).
+                          items:
+                            type: string
+                          type: array
+                        cluster:
+                          description: |-
+                            Cluster optionally names a TargetCluster in the same namespace to inspect.
+                            Empty targets the local cluster where Faber runs.
+                          maxLength: 63
+                          type: string
+                        namespaces:
+                          description: Namespaces scopes reads to specific namespaces.
+                            Empty allows all namespaces the operator may read.
+                          items:
+                            type: string
+                          type: array
+                        resources:
+                          description: Resources lists allowed resource plural names
+                            (for example pods, deployments).
+                          items:
+                            type: string
+                          minItems: 1
+                          type: array
+                        verbs:
+                          default:
+                          - get
+                          - list
+                          description: Verbs restricts Kubernetes access strictly
+                            to read-only verbs (get, list, watch).
+                          items:
+                            description: K8sReadVerb enumerates read-only Kubernetes
+                              API verbs permitted for agent tools.
+                            enum:
+                            - get
+                            - list
+                            - watch
+                            type: string
+                          type: array
+                      required:
+                      - apiGroups
+                      - resources
+                      type: object
+                    type: array
+                  mcp:
+                    description: MCP configures external Streamable HTTP MCP tool
+                      servers.
+                    items:
+                      description: MCPServerConfig declares a Streamable HTTP MCP
+                        server and its tool allowlist.
+                      properties:
+                        allowTools:
+                          description: AllowTools restricts callable MCP tools to
+                            this allowlist.
+                          items:
+                            type: string
+                          type: array
+                        authSecretRef:
+                          description: AuthSecretRef optionally supplies a bearer
+                            token Secret for the MCP server.
+                          properties:
+                            key:
+                              description: Key within the Secret data map.
+                              minLength: 1
+                              type: string
+                            name:
+                              description: Name of the Secret in the same namespace.
+                              minLength: 1
+                              type: string
+                          required:
+                          - key
+                          - name
+                          type: object
+                        name:
+                          description: Name identifies this MCP server in tool names
+                            and metrics.
+                          minLength: 1
+                          type: string
+                        url:
+                          description: URL is the Streamable HTTP endpoint of the
+                            MCP server.
+                          minLength: 1
+                          type: string
+                      required:
+                      - name
+                      - url
+                      type: object
+                    type: array
+                  oci:
+                    description: OCI configures SSRF-guarded read-only OCI registry
+                      inspection tools.
+                    properties:
+                      allowedRegistries:
+                        description: |-
+                          AllowedRegistries is the explicit host allowlist (for example ghcr.io or registry.k8s.io).
+                          Wildcards are unconditionally rejected.
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        maxItems: 64
+                        type: array
+                      authSecretRef:
+                        description: AuthSecretRef optionally supplies registry pull
+                          credentials from a same-namespace Secret.
+                        properties:
+                          key:
+                            description: Key within the Secret data map.
+                            minLength: 1
+                            type: string
+                          name:
+                            description: Name of the Secret in the same namespace.
+                            minLength: 1
+                            type: string
+                        required:
+                        - key
+                        - name
+                        type: object
+                      enabled:
+                        description: Enabled activates read-only OCI registry tools
+                          when true.
+                        type: boolean
+                    required:
+                    - enabled
+                    type: object
+                    x-kubernetes-validations:
+                    - message: allowedRegistries must not contain wildcard entries
+                      rule: '!has(self.allowedRegistries) || self.allowedRegistries.all(r,
+                        !r.contains(''*''))'
+                  profileRefs:
+                    description: |-
+                      ProfileRefs references same-namespace ToolProfiles composed in order after
+                      repository defaultToolProfileRefs and before inline MCP and Kubernetes tools.
+                    items:
+                      description: LocalObjectRef references another object in the
+                        same namespace.
+                      properties:
+                        name:
+                          description: Name of the referenced object in the same namespace.
+                          minLength: 1
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                  sandbox:
+                    description: Sandbox configures optional Tier 1 gvisor sandbox
+                      execution.
+                    properties:
+                      enabled:
+                        description: Enabled turns on Tier 1 sandbox execution for
+                          file editing and offline validation.
+                        type: boolean
+                      templateRef:
+                        description: TemplateRef overrides the GitOpsRepository default
+                          SandboxTemplate.
+                        properties:
+                          name:
+                            description: Name of the referenced object.
+                            minLength: 1
+                            type: string
+                          namespace:
+                            description: Namespace of the referenced object. Defaults
+                              to the referrer's namespace when omitted.
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      timeout:
+                        description: Timeout bounds sandbox lifetime for one run.
+                        type: string
+                      validationCommands:
+                        description: ValidationCommands overrides or appends validation
+                          commands executed inside the sandbox.
+                        items:
+                          type: string
+                        type: array
+                      validationProfiles:
+                        description: |-
+                          ValidationProfiles selects built-in deterministic offline validation presets
+                          expanded and merged cleanly with ValidationCommands.
+                        items:
+                          description: |-
+                            ValidatorProfile selects a built-in deterministic offline validation preset
+                            executed inside Tier 1 gVisor sandboxes.
+                          enum:
+                          - kubeconform
+                          - helm-template
+                          - kustomize-build
+                          - kyverno
+                          - conftest
+                          - opentofu
+                          type: string
+                        type: array
+                    required:
+                    - enabled
+                    type: object
+                type: object
+              triggers:
+                description: Triggers declares cron, webhook/CloudEvents, Kubernetes
+                  watch, log, metric, or HTTP poll triggers.
+                items:
+                  description: TriggerSpec defines one event source for a MaintenancePolicy.
+                  properties:
+                    cron:
+                      description: Cron schedules runs on a cron cadence.
+                      properties:
+                        concurrencyPolicy:
+                          default: Forbid
+                          description: ConcurrencyPolicy specifies how to treat concurrent
+                            executions of the cron trigger.
+                          enum:
+                          - Allow
+                          - Forbid
+                          - Replace
+                          type: string
+                        schedule:
+                          description: Schedule is a standard 5-field cron expression.
+                          minLength: 1
+                          type: string
+                        timeZone:
+                          description: TimeZone is an optional IANA time zone name
+                            (for example Europe/Warsaw).
+                          type: string
+                      required:
+                      - schedule
+                      type: object
+                    httpPoll:
+                      description: HTTPPoll polls an HTTP feed or JSON endpoint with
+                        ETag and cursor tracking.
+                      properties:
+                        authSecretRef:
+                          description: AuthSecretRef optionally supplies authentication
+                            credentials for the polled endpoint.
+                          properties:
+                            key:
+                              description: Key within the Secret data map.
+                              minLength: 1
+                              type: string
+                            name:
+                              description: Name of the Secret in the same namespace.
+                              minLength: 1
+                              type: string
+                          required:
+                          - key
+                          - name
+                          type: object
+                        cursorKey:
+                          description: CursorKey is the JSON field or expression identifying
+                            seen items for cursor persistence.
+                          maxLength: 256
+                          type: string
+                        filter:
+                          description: Filter is an optional CEL boolean expression
+                            filtering fetched items before triggering a run.
+                          maxLength: 2048
+                          type: string
+                        interval:
+                          description: Interval sets how frequently the endpoint is
+                            polled.
+                          type: string
+                        url:
+                          description: URL is the HTTP or HTTPS endpoint to poll.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                        useETag:
+                          default: true
+                          description: UseETag sends If-None-Match headers and skips
+                            unchanged 304 responses when true. Defaults to true.
+                          type: boolean
+                      required:
+                      - url
+                      type: object
+                    kubernetes:
+                      description: Kubernetes watches cluster objects for condition
+                        transitions (v0.2).
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the watched resource apiVersion
+                            (for example kustomize.toolkit.fluxcd.io/v1).
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        input:
+                          description: Input is an optional CEL expression building
+                            run input JSON from the watched object.
+                          type: string
+                        kind:
+                          description: Kind is the watched resource Kind (for example
+                            Kustomization).
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        labelSelector:
+                          description: LabelSelector filters watched objects by labels.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        match:
+                          description: Match is an optional CEL boolean expression
+                            filtering watched object events.
+                          type: string
+                        namespaces:
+                          description: Namespaces restricts the watch to specific
+                            namespaces. Empty watches all namespaces.
+                          items:
+                            type: string
+                          type: array
+                      required:
+                      - apiVersion
+                      - kind
+                      type: object
+                      x-kubernetes-validations:
+                      - message: kubernetes triggers must not watch core v1 Secret
+                          resources
+                        rule: '!(self.kind.lowerAscii() == ''secret'' && (self.apiVersion
+                          == ''v1'' || size(self.apiVersion) == 0))'
+                    logQuery:
+                      description: LogQuery polls a VictoriaLogs, Loki, or HTTP log
+                        backend for matching error patterns.
+                      properties:
+                        authSecretRef:
+                          description: AuthSecretRef optionally supplies authentication
+                            credentials for the log backend.
+                          properties:
+                            key:
+                              description: Key within the Secret data map.
+                              minLength: 1
+                              type: string
+                            name:
+                              description: Name of the Secret in the same namespace.
+                              minLength: 1
+                              type: string
+                          required:
+                          - key
+                          - name
+                          type: object
+                        backend:
+                          description: Backend selects the log API dialect (victorialogs,
+                            loki, or http).
+                          enum:
+                          - victorialogs
+                          - loki
+                          - http
+                          type: string
+                        interval:
+                          description: Interval sets how frequently the log backend
+                            is polled.
+                          type: string
+                        minMatches:
+                          default: 1
+                          description: MinMatches is the minimum matching log lines
+                            required within window to trigger a run.
+                          format: int32
+                          minimum: 1
+                          type: integer
+                        query:
+                          description: |-
+                            Query is the LogsQL, LogQL, or HTTP query string executed on each poll.
+                            Optional when signaturePack is set.
+                          maxLength: 4096
+                          type: string
+                        signaturePack:
+                          description: |-
+                            SignaturePack selects a curated built-in failure-signature pack
+                            (for example db-pool-exhausted or tls-cert-expired-in-memory).
+                          maxLength: 128
+                          type: string
+                        url:
+                          description: URL is the base HTTP endpoint of the log backend.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                        window:
+                          description: Window sets the lookback time window evaluated
+                            on each poll.
+                          type: string
+                      required:
+                      - backend
+                      - url
+                      type: object
+                      x-kubernetes-validations:
+                      - message: either query or signaturePack must be configured
+                          on a logQuery trigger
+                        rule: (has(self.query) && size(self.query) > 0) || (has(self.signaturePack)
+                          && size(self.signaturePack) > 0)
+                    metricQuery:
+                      description: MetricQuery polls a Prometheus-compatible endpoint
+                        and evaluates a CEL threshold condition.
+                      properties:
+                        authSecretRef:
+                          description: AuthSecretRef optionally supplies authentication
+                            credentials for the metrics endpoint.
+                          properties:
+                            key:
+                              description: Key within the Secret data map.
+                              minLength: 1
+                              type: string
+                            name:
+                              description: Name of the Secret in the same namespace.
+                              minLength: 1
+                              type: string
+                          required:
+                          - key
+                          - name
+                          type: object
+                        condition:
+                          description: Condition is a CEL boolean expression evaluated
+                            against the query result.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                        forDuration:
+                          description: ForDuration requires condition to hold continuously
+                            for this duration before triggering a run.
+                          type: string
+                        interval:
+                          description: Interval sets how frequently the metrics endpoint
+                            is polled.
+                          type: string
+                        query:
+                          description: Query is the PromQL expression evaluated on
+                            each poll.
+                          maxLength: 4096
+                          minLength: 1
+                          type: string
+                        url:
+                          description: URL is the base HTTP endpoint of the Prometheus-compatible
+                            query API.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                      required:
+                      - condition
+                      - query
+                      - url
+                      type: object
+                    name:
+                      description: Name uniquely identifies this trigger within the
+                        policy.
+                      type: string
+                    podLog:
+                      description: PodLog inspects bounded Kubernetes pod logs directly
+                        against RE2 patterns or a signature pack.
+                      properties:
+                        container:
+                          description: Container restricts log inspection to this
+                            container name. Empty uses the default container.
+                          maxLength: 128
+                          type: string
+                        labelSelector:
+                          description: LabelSelector selects target pods whose logs
+                            are inspected.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        maxPods:
+                          default: 20
+                          description: MaxPods caps the number of pods watched concurrently
+                            to bound controller memory.
+                          format: int32
+                          maximum: 50
+                          minimum: 1
+                          type: integer
+                        minMatches:
+                          default: 1
+                          description: MinMatches is the minimum matching log lines
+                            required within window to trigger a run.
+                          format: int32
+                          minimum: 1
+                          type: integer
+                        namespaces:
+                          description: Namespaces restricts watched pods to these
+                            namespaces. Empty watches permitted namespaces.
+                          items:
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                        patterns:
+                          description: |-
+                            Patterns lists RE2 regular expressions matched against log lines.
+                            Optional when signaturePack is set.
+                          items:
+                            maxLength: 512
+                            minLength: 1
+                            type: string
+                          maxItems: 32
+                          type: array
+                        signaturePack:
+                          description: SignaturePack selects a curated built-in failure-signature
+                            pack.
+                          maxLength: 128
+                          type: string
+                        window:
+                          description: Window sets the rolling time window over which
+                            matching log lines are counted.
+                          type: string
+                      type: object
+                      x-kubernetes-validations:
+                      - message: either patterns or signaturePack must be configured
+                          on a podLog trigger
+                        rule: (has(self.patterns) && size(self.patterns) > 0) || (has(self.signaturePack)
+                          && size(self.signaturePack) > 0)
+                    webhook:
+                      description: Webhook accepts HTTP webhook or CloudEvent payloads.
+                      properties:
+                        authSecretRef:
+                          description: AuthSecretRef optionally validates incoming
+                            webhook signatures or bearer tokens.
+                          properties:
+                            key:
+                              description: Key within the Secret data map.
+                              minLength: 1
+                              type: string
+                            name:
+                              description: Name of the Secret in the same namespace.
+                              minLength: 1
+                              type: string
+                          required:
+                          - key
+                          - name
+                          type: object
+                        cloudEvent:
+                          description: CloudEvent expects CloudEvents v1.0 structured
+                            or binary encoding when true.
+                          type: boolean
+                        input:
+                          description: Input is an optional CEL expression transforming
+                            the incoming event into run input JSON.
+                          type: string
+                        match:
+                          description: Match is an optional CEL boolean expression
+                            filtering incoming events.
+                          type: string
+                        path:
+                          description: Path is the HTTP path suffix handled by the
+                            operator webhook server.
+                          minLength: 1
+                          type: string
+                      required:
+                      - path
+                      type: object
+                  type: object
+                  x-kubernetes-validations:
+                  - message: at least one trigger type (cron, webhook, kubernetes,
+                      logQuery, podLog, metricQuery, or httpPoll) must be configured
+                    rule: has(self.cron) || has(self.webhook) || has(self.kubernetes)
+                      || has(self.logQuery) || has(self.podLog) || has(self.metricQuery)
+                      || has(self.httpPoll)
+                maxItems: 32
+                type: array
+              trustMode:
+                description: TrustMode overrides the default progressive autonomy
+                  mode for actions in this policy.
+                enum:
+                - Observe
+                - HITL
+                - AITL
+                - Auto
+                type: string
+            type: object
+            x-kubernetes-validations:
+            - message: diffPolicy maxChangedFiles must be <= 1000 and maxChangedLines
+                must be <= 50000
+              rule: '!has(self.diffPolicy) || ((!has(self.diffPolicy.maxChangedFiles)
+                || self.diffPolicy.maxChangedFiles <= 1000) && (!has(self.diffPolicy.maxChangedLines)
+                || self.diffPolicy.maxChangedLines <= 50000))'
+            - message: at least one of systemPrompt, preset, or templateRef must be
+                configured
+              rule: (has(self.systemPrompt) && size(self.systemPrompt) > 0) || (has(self.preset)
+                && size(self.preset) > 0) || has(self.templateRef)
+            - message: preset and templateRef cannot both be set on the same MaintenancePolicy
+              rule: '!(has(self.preset) && size(self.preset) > 0 && has(self.templateRef))'
+          status:
+            description: MaintenancePolicyStatus defines the observed state of a MaintenancePolicy.
+            properties:
+              activePreset:
+                description: ActivePreset records the built-in PolicyPreset active
+                  on this policy, if any.
+                type: string
+              activeRuns:
+                description: ActiveRuns counts currently running RemediationRun objects
+                  for this policy.
+                format: int32
+                type: integer
+              activeTemplate:
+                description: ActiveTemplate records the PolicyTemplate name active
+                  on this policy, if any.
+                type: string
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the policy state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              effectiveModel:
+                description: EffectiveModel is the resolved primary model after applying
+                  ModelProfile inheritance.
+                type: string
+              effectiveVerifier:
+                description: EffectiveVerifier is the resolved verifier model after
+                  applying ModelProfile inheritance.
+                type: string
+              lastRunTime:
+                description: LastRunTime records when the most recent RemediationRun
+                  started.
+                format: date-time
+                type: string
+              modelProfile:
+                description: ModelProfile is the name of the ModelProfile applied
+                  to this policy, if any.
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the most recent generation observed
+                  by the controller.
+                format: int64
+                type: integer
+              ready:
+                description: Ready indicates whether the policy and its referenced
+                  repository are valid.
+                type: boolean
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

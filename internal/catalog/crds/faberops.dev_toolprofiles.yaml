@@ -1,0 +1,425 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: toolprofiles.faberops.dev
+spec:
+  group: faberops.dev
+  names:
+    kind: ToolProfile
+    listKind: ToolProfileList
+    plural: toolprofiles
+    shortNames:
+    - tprofile
+    - tprof
+    singular: toolprofile
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.mcpCount
+      name: MCP
+      type: integer
+    - jsonPath: .status.k8sCount
+      name: K8s
+      type: integer
+    - jsonPath: .spec.default
+      name: Default
+      type: boolean
+    - jsonPath: .status.ready
+      name: Ready
+      type: boolean
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ToolProfile declares reusable MCP server and read-only Kubernetes tool scopes
+          within one namespace.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ToolProfileSpec defines a reusable set of MCP tool servers and read-only
+              Kubernetes inspection scopes shared across MaintenancePolicies in the same namespace.
+            properties:
+              codeMode:
+                description: CodeMode configures hermetic Starlark Code Mode wrapping
+                  authorized read-only tools.
+                properties:
+                  enabled:
+                    description: Enabled activates Starlark Code Mode when true.
+                    type: boolean
+                  hideWrappedTools:
+                    description: |-
+                      HideWrappedTools hides individual wrapped read-only tools from the LLM tool list
+                      when Code Mode is active. Defaults to true when omitted.
+                    type: boolean
+                  maxBatchConcurrency:
+                    description: MaxBatchConcurrency caps concurrent tool calls inside
+                      a batch() invocation.
+                    format: int32
+                    maximum: 16
+                    minimum: 1
+                    type: integer
+                  maxOutputBytes:
+                    description: MaxOutputBytes caps serialized output bytes returned
+                      by result() in one script.
+                    format: int32
+                    minimum: 256
+                    type: integer
+                  maxSteps:
+                    description: MaxSteps caps the Starlark bytecode step budget per
+                      script execution.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxToolCalls:
+                    description: MaxToolCalls caps nested tool invocations made from
+                      within a single script.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  timeout:
+                    description: Timeout bounds wall-clock execution duration for
+                      one script invocation.
+                    type: string
+                required:
+                - enabled
+                type: object
+              default:
+                description: |-
+                  Default marks this ToolProfile as the namespace-scoped default for
+                  MaintenancePolicies that do not set explicit tool profiles or inherit
+                  defaults from a GitOpsRepository. At most one ToolProfile per namespace
+                  may set default to true.
+                type: boolean
+              httpFetch:
+                description: HTTPFetch configures SSRF-guarded read-only HTTP fetch
+                  tools.
+                properties:
+                  allowedHosts:
+                    description: AllowedHosts is the explicit destination host allowlist.
+                      Wildcards are unconditionally rejected.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                  enabled:
+                    description: Enabled activates SSRF-guarded read-only HTTP fetch
+                      tools when true.
+                    type: boolean
+                  maxBytes:
+                    description: MaxBytes caps response body bytes read per fetch.
+                    format: int32
+                    maximum: 10485760
+                    minimum: 1024
+                    type: integer
+                  timeout:
+                    description: Timeout bounds wall-clock duration per HTTP fetch
+                      request.
+                    type: string
+                required:
+                - enabled
+                type: object
+                x-kubernetes-validations:
+                - message: allowedHosts must not contain wildcard entries
+                  rule: '!has(self.allowedHosts) || self.allowedHosts.all(h, !h.contains(''*''))'
+              kubernetes:
+                description: |-
+                  Kubernetes configures scoped read-only cluster inspection tools.
+                  Core v1 Secret access is unconditionally forbidden.
+                items:
+                  description: K8sToolScope grants scoped read-only Kubernetes inspection
+                    access to a policy.
+                  properties:
+                    apiGroups:
+                      description: APIGroups lists allowed API groups ("" for core).
+                      items:
+                        type: string
+                      type: array
+                    cluster:
+                      description: |-
+                        Cluster optionally names a TargetCluster in the same namespace to inspect.
+                        Empty targets the local cluster where Faber runs.
+                      maxLength: 63
+                      type: string
+                    namespaces:
+                      description: Namespaces scopes reads to specific namespaces.
+                        Empty allows all namespaces the operator may read.
+                      items:
+                        type: string
+                      type: array
+                    resources:
+                      description: Resources lists allowed resource plural names (for
+                        example pods, deployments).
+                      items:
+                        type: string
+                      minItems: 1
+                      type: array
+                    verbs:
+                      default:
+                      - get
+                      - list
+                      description: Verbs restricts Kubernetes access strictly to read-only
+                        verbs (get, list, watch).
+                      items:
+                        description: K8sReadVerb enumerates read-only Kubernetes API
+                          verbs permitted for agent tools.
+                        enum:
+                        - get
+                        - list
+                        - watch
+                        type: string
+                      type: array
+                  required:
+                  - apiGroups
+                  - resources
+                  type: object
+                type: array
+              mcp:
+                description: MCP configures external Streamable HTTP MCP tool servers.
+                items:
+                  description: MCPServerConfig declares a Streamable HTTP MCP server
+                    and its tool allowlist.
+                  properties:
+                    allowTools:
+                      description: AllowTools restricts callable MCP tools to this
+                        allowlist.
+                      items:
+                        type: string
+                      type: array
+                    authSecretRef:
+                      description: AuthSecretRef optionally supplies a bearer token
+                        Secret for the MCP server.
+                      properties:
+                        key:
+                          description: Key within the Secret data map.
+                          minLength: 1
+                          type: string
+                        name:
+                          description: Name of the Secret in the same namespace.
+                          minLength: 1
+                          type: string
+                      required:
+                      - key
+                      - name
+                      type: object
+                    name:
+                      description: Name identifies this MCP server in tool names and
+                        metrics.
+                      minLength: 1
+                      type: string
+                    url:
+                      description: URL is the Streamable HTTP endpoint of the MCP
+                        server.
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  - url
+                  type: object
+                type: array
+              oci:
+                description: OCI configures SSRF-guarded read-only OCI registry inspection
+                  tools.
+                properties:
+                  allowedRegistries:
+                    description: |-
+                      AllowedRegistries is the explicit host allowlist (for example ghcr.io or registry.k8s.io).
+                      Wildcards are unconditionally rejected.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                  authSecretRef:
+                    description: AuthSecretRef optionally supplies registry pull credentials
+                      from a same-namespace Secret.
+                    properties:
+                      key:
+                        description: Key within the Secret data map.
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name of the Secret in the same namespace.
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                  enabled:
+                    description: Enabled activates read-only OCI registry tools when
+                      true.
+                    type: boolean
+                required:
+                - enabled
+                type: object
+                x-kubernetes-validations:
+                - message: allowedRegistries must not contain wildcard entries
+                  rule: '!has(self.allowedRegistries) || self.allowedRegistries.all(r,
+                    !r.contains(''*''))'
+              sandbox:
+                description: |-
+                  Sandbox configures an optional specialized zero-egress sandbox variant or SandboxTemplate
+                  inherited by Tier 1 policies referencing this ToolProfile.
+                properties:
+                  templateRef:
+                    description: |-
+                      TemplateRef explicitly references an agent-sandbox SandboxTemplate overriding the
+                      default template name derived from Variant.
+                    properties:
+                      name:
+                        description: Name of the referenced object.
+                        minLength: 1
+                        type: string
+                      namespace:
+                        description: Namespace of the referenced object. Defaults
+                          to the referrer's namespace when omitted.
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  variant:
+                    description: Variant selects a built-in zero-egress sandbox image
+                      variant (base, security, or iac).
+                    enum:
+                    - base
+                    - security
+                    - iac
+                    type: string
+                type: object
+              targetClusterRefs:
+                description: |-
+                  TargetClusterRefs references TargetCluster resources that read-only inspection
+                  scopes in this ToolProfile may query alongside the local cluster.
+                items:
+                  description: ObjectRef references an object in the same or another
+                    namespace.
+                  properties:
+                    name:
+                      description: Name of the referenced object.
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: Namespace of the referenced object. Defaults to
+                        the referrer's namespace when omitted.
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 10
+                type: array
+            type: object
+          status:
+            description: ToolProfileStatus defines the observed state of a ToolProfile.
+            properties:
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the profile state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              k8sCount:
+                description: K8sCount is the number of configured Kubernetes read-only
+                  scopes in this profile.
+                format: int32
+                type: integer
+              mcpCount:
+                description: MCPCount is the number of configured MCP servers in this
+                  profile.
+                format: int32
+                type: integer
+              observedGeneration:
+                description: ObservedGeneration is the most recent generation observed
+                  by the controller.
+                format: int64
+                type: integer
+              ready:
+                description: Ready indicates whether all MCP endpoints, auth Secrets
+                  and K8s scopes are valid.
+                type: boolean
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

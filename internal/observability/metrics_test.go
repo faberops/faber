@@ -212,3 +212,80 @@ func TestV160MetricsRegisteredWithNewMetricsFor(t *testing.T) {
 		}
 	}
 }
+
+func TestV170CatalogMetrics(t *testing.T) {
+	t.Parallel()
+
+	m := NewMetrics()
+
+	m.IncCatalogSync("embedded", "ok")
+	m.IncCatalogSync("oci://ghcr.io/faberops/catalog:v1", "ok")
+	m.IncCatalogSync("oci://ghcr.io/faberops/catalog:v1", "error")
+
+	if got := testutil.ToFloat64(m.CatalogSyncTotal.WithLabelValues("embedded", "ok")); got != 1 {
+		t.Fatalf("faber_catalog_sync_total{embedded,ok} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.CatalogSyncTotal.WithLabelValues("oci://ghcr.io/faberops/catalog:v1", "error")); got != 1 {
+		t.Fatalf("faber_catalog_sync_total{oci,error} = %v, want 1", got)
+	}
+
+	m.SetCatalogPacksLoaded("recipes", 5)
+	m.SetCatalogPacksLoaded("inputs", -3)
+	if got := testutil.ToFloat64(m.CatalogPacksLoaded.WithLabelValues("recipes")); got != 5 {
+		t.Fatalf("faber_catalog_packs_loaded{recipes} = %v, want 5", got)
+	}
+	if got := testutil.ToFloat64(m.CatalogPacksLoaded.WithLabelValues("inputs")); got != 0 {
+		t.Fatalf("faber_catalog_packs_loaded{inputs} after negative = %v, want 0", got)
+	}
+
+	// Nil receiver safety.
+	var nilMetrics *Metrics
+	nilMetrics.IncCatalogSync("embedded", "ok")
+	nilMetrics.SetCatalogPacksLoaded("recipes", 2)
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, name := range []string{
+		"faber_catalog_sync_total",
+		"faber_catalog_packs_loaded",
+	} {
+		if !strings.Contains(body, name) {
+			t.Errorf("GET /metrics output missing %q", name)
+		}
+	}
+}
+
+func TestV170MetricsRegisteredWithNewMetricsFor(t *testing.T) {
+	t.Parallel()
+
+	reg := prometheus.NewRegistry()
+	m, err := NewMetricsFor(reg)
+	if err != nil {
+		t.Fatalf("NewMetricsFor: %v", err)
+	}
+
+	m.IncCatalogSync("local", "ok")
+	m.SetCatalogPacksLoaded("tools", 3)
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather custom registry: %v", err)
+	}
+	seen := make(map[string]bool, len(families))
+	for _, f := range families {
+		seen[f.GetName()] = true
+	}
+	for _, name := range []string{
+		"faber_catalog_sync_total",
+		"faber_catalog_packs_loaded",
+	} {
+		if !seen[name] {
+			t.Errorf("NewMetricsFor registry missing %q", name)
+		}
+	}
+}
