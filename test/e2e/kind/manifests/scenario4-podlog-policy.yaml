@@ -8,13 +8,6 @@ spec:
   prompt: |
     E2E_SCENARIO_4_K8S_ACTION_ROLLBACK
     Diagnose db-pool-exhausted pod logs on e2e-v140/e2e-error-app and propose a rollout-restart k8s_action.
-  triggers:
-    - name: pod-log-db-pool
-      connector:
-        connectorType: victorialogs
-        signaturePack: db-pool-exhausted
-        window: 5m
-        minMatches: 1
   preChecks:
     - name: error-app-ready
       kubernetes:

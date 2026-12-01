@@ -744,9 +744,9 @@ spec:
   requires:
     connectors:
       - llm
-    repository: true
     validator:
-      mode: image
+      required: true
+      variant: base
 ---
 apiVersion: faberops.dev/v1beta1
 kind: Automation
@@ -1063,26 +1063,33 @@ EOF
   fi
   log "Scenario 4(b) PASSED: preCheck short-circuited faber/${pc_run_name} with 0 steps and \$0.00 cost"
 
-  # --- 4(c) log trigger -> failing preCheck -> K8sAction HITL -> approve -> postCheck rollback + demotion ---
-  log "Scenario 4(c): Verifying log trigger, HITL approval, K8sAction rollout-restart, postCheck rollback and AITL->HITL demotion"
+  # --- 4(c) failing preCheck -> K8sAction HITL -> approve -> postCheck rollback + demotion ---
+  log "Scenario 4(c): Verifying failing preCheck, HITL approval, K8sAction rollout-restart, postCheck rollback and AITL->HITL demotion"
   kubectl apply -f "${SCRIPT_DIR}/manifests/scenario4-podlog-policy.yaml" >/dev/null
   wait_for_json_condition "Automation faber/e2e-v140-k8s-action-rollback ready" 60 faber "automation/e2e-v140-k8s-action-rollback" '(.status.ready // false) == true'
 
-  local podlog_run_name="" podlog_run_json="" podlog_run_id=""
+  local podlog_trigger_resp podlog_run_name="" podlog_run_json="" podlog_run_id=""
+  podlog_trigger_resp="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/policies/e2e-v140-k8s-action-rollback/runs" \
+    -H "Content-Type: application/json" \
+    -H "X-Faber-Origin: cli" \
+    -d '{"namespace":"faber","input":{"signature":"db-pool-exhausted","namespace":"e2e-v140","deployment":"e2e-error-app"}}')"
+  podlog_run_name="$(printf '%s' "${podlog_trigger_resp}" | jq -r '.name // ""')"
+  if [ -z "${podlog_run_name}" ]; then
+    fail "Scenario 4(c) trigger did not return an AutomationRun name: ${podlog_trigger_resp}"
+  fi
+  log "Triggered Scenario 4(c) AutomationRun faber/${podlog_run_name}"
+
   wait_start="$(date +%s)"
   while true; do
-    podlog_run_name="$(kubectl -n faber get automationruns -l faberops.dev/automation=e2e-v140-k8s-action-rollback -o json | jq -r '.items[0].metadata.name // ""')"
-    if [ -n "${podlog_run_name}" ]; then
-      podlog_run_json="$(kubectl -n faber get automationrun "${podlog_run_name}" -o json 2>/dev/null || true)"
-      if [ -n "${podlog_run_json}" ] && printf '%s' "${podlog_run_json}" | jq -e '(.status.phase // "") == "WaitingApproval"' >/dev/null 2>&1; then
-        log "Verified log-triggered AutomationRun faber/${podlog_run_name} paused in WaitingApproval"
-        break
-      fi
+    podlog_run_json="$(kubectl -n faber get automationrun "${podlog_run_name}" -o json 2>/dev/null || true)"
+    if [ -n "${podlog_run_json}" ] && printf '%s' "${podlog_run_json}" | jq -e '(.status.phase // "") == "WaitingApproval"' >/dev/null 2>&1; then
+      log "Verified AutomationRun faber/${podlog_run_name} paused in WaitingApproval"
+      break
     fi
     now_ts="$(date +%s)"
     if [ $((now_ts - wait_start)) -ge 120 ]; then
-      kubectl -n faber get automationruns -l faberops.dev/automation=e2e-v140-k8s-action-rollback -o yaml || true
-      fail "Timed out waiting for log-triggered AutomationRun to reach WaitingApproval"
+      kubectl -n faber get automationrun "${podlog_run_name}" -o yaml || true
+      fail "Timed out waiting for Scenario 4(c) AutomationRun faber/${podlog_run_name} to reach WaitingApproval"
     fi
     sleep 3
   done
@@ -1841,100 +1848,108 @@ run_scenario_7() {
 
   start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/healthz"
 
-  # --- 7(a) GET /api/v1/catalog returns all 4 categories ---
-  log "Scenario 7(a): Verifying GET /api/v1/catalog returns all 4 catalog categories"
+  # --- 7(a) GET /api/v1/catalog returns all 4 Catalog v2 categories ---
+  log "Scenario 7(a): Verifying GET /api/v1/catalog returns all 4 Catalog v2 categories"
   local catalog_list_json
   catalog_list_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/catalog")"
   if ! printf '%s' "${catalog_list_json}" | jq -e '
     (.count // 0) > 0 and
-    ([.items[] | select(.category == "recipes")] | length) >= 1 and
-    ([.items[] | select(.category == "inputs")] | length) >= 1 and
-    ([.items[] | select(.category == "tools")] | length) >= 1 and
-    ([.items[] | select(.category == "outputs")] | length) >= 1
+    ([.items[] | select(.category == "playbooks")] | length) >= 1 and
+    ([.items[] | select(.category == "connectors")] | length) >= 1 and
+    ([.items[] | select(.category == "signatures")] | length) >= 1 and
+    ([.items[] | select(.category == "validators")] | length) >= 1
   ' >/dev/null 2>&1; then
     log "Observed GET /api/v1/catalog payload: ${catalog_list_json}"
-    fail "Scenario 7(a) GET /api/v1/catalog missing one or more required categories (recipes, inputs, tools, outputs)"
+    fail "Scenario 7(a) GET /api/v1/catalog missing one or more required Catalog v2 categories (playbooks, connectors, signatures, validators)"
   fi
-  log "Scenario 7(a) PASSED: GET /api/v1/catalog returned packs across recipes, inputs, tools, and outputs"
+  log "Scenario 7(a) PASSED: GET /api/v1/catalog returned packs across playbooks, connectors, signatures, and validators"
 
-  # --- 7(b) GET /api/v1/catalog/recipes/cert-and-secret-watch returns detail + rbacDelta ---
-  log "Scenario 7(b): Verifying GET /api/v1/catalog/recipes/cert-and-secret-watch returns pack detail and rbacDelta"
+  # --- 7(b) GET /api/v1/catalog/playbooks/cert-and-secret-watch returns detail + rbacDelta ---
+  log "Scenario 7(b): Verifying GET /api/v1/catalog/playbooks/cert-and-secret-watch returns pack detail and rbacDelta"
   local pack_detail_json
-  pack_detail_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/catalog/recipes/cert-and-secret-watch")"
+  pack_detail_json="$(curl -fsS "http://127.0.0.1:18080/api/v1/catalog/playbooks/cert-and-secret-watch")"
   if ! printf '%s' "${pack_detail_json}" | jq -e '
-    .id == "recipes/cert-and-secret-watch" and
-    .category == "recipes" and
+    .id == "playbooks/cert-and-secret-watch" and
+    .category == "playbooks" and
     (.templateYaml // "") != "" and
     ((.rbacDelta.read // []) | length) >= 1 and
     (.rbacDelta.helmRbacValues // "") != ""
   ' >/dev/null 2>&1; then
     log "Observed pack detail payload: ${pack_detail_json}"
-    fail "Scenario 7(b) GET /api/v1/catalog/recipes/cert-and-secret-watch missing expected detail or rbacDelta"
+    fail "Scenario 7(b) GET /api/v1/catalog/playbooks/cert-and-secret-watch missing expected detail or rbacDelta"
   fi
   log "Scenario 7(b) PASSED: pack detail includes templateYaml and non-empty rbacDelta"
 
-  # --- 7(c) POST /api/v1/catalog/render -> kubectl apply rendered Playbook + Automation ---
-  log "Scenario 7(c): Rendering Playbook and Automation YAML via POST /api/v1/catalog/render and applying into ${test_ns}"
-  local pt_render_json pt_yaml mp_render_json mp_yaml
-  pt_render_json="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/catalog/render" \
+  # --- 7(c) POST /api/v1/catalog/render -> kubectl apply rendered Connector + Playbook/Automation ---
+  log "Scenario 7(c): Rendering Connector and Playbook/Automation YAML via POST /api/v1/catalog/render and applying into ${test_ns}"
+  local conn_render_json conn_yaml pb_render_json pb_yaml
+  conn_render_json="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/catalog/render" \
     -H "Content-Type: application/json" \
-    -d "{\"category\":\"inputs\",\"name\":\"db-pool-logs\",\"namespace\":\"${test_ns}\",\"params\":{\"targetNamespace\":\"${test_ns}\",\"appLabel\":\"e2e-catalog-app\"}}")"
-  pt_yaml="$(printf '%s' "${pt_render_json}" | jq -r '.yaml // ""')"
-  if ! printf '%s' "${pt_yaml}" | grep -Fq '# faber-catalog:' || ! printf '%s' "${pt_yaml}" | grep -Fq 'faberops.dev/catalog-source'; then
-    log "Observed rendered Playbook YAML: ${pt_yaml}"
-    fail "Scenario 7(c) rendered inputs/db-pool-logs YAML missing # faber-catalog: or faberops.dev/catalog-source"
+    -d "{\"category\":\"connectors\",\"name\":\"prometheus\",\"namespace\":\"${test_ns}\",\"params\":{\"name\":\"e2e-v200-prometheus\"}}")"
+  conn_yaml="$(printf '%s' "${conn_render_json}" | jq -r '.yaml // ""')"
+  if ! printf '%s' "${conn_yaml}" | grep -Fq '# faber-catalog:' || ! printf '%s' "${conn_yaml}" | grep -Fq 'faberops.dev/catalog-source'; then
+    log "Observed rendered Connector YAML: ${conn_yaml}"
+    fail "Scenario 7(c) rendered connectors/prometheus YAML missing # faber-catalog: or faberops.dev/catalog-source"
   fi
 
-  mp_render_json="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/catalog/render" \
+  pb_render_json="$(curl -fsS -X POST "http://127.0.0.1:18080/api/v1/catalog/render" \
     -H "Content-Type: application/json" \
-    -d "{\"category\":\"recipes\",\"name\":\"cert-and-secret-watch\",\"namespace\":\"${test_ns}\",\"params\":{\"name\":\"e2e-v170-cert-watch\",\"modelConnector\":\"default-mockllm\"}}")"
-  mp_yaml="$(printf '%s' "${mp_render_json}" | jq -r '.yaml // ""')"
-  if ! printf '%s' "${mp_yaml}" | grep -Fq '# faber-catalog:' || ! printf '%s' "${mp_yaml}" | grep -Fq 'faberops.dev/catalog-source'; then
-    log "Observed rendered Automation YAML: ${mp_yaml}"
-    fail "Scenario 7(c) rendered recipes/cert-and-secret-watch YAML missing # faber-catalog: or faberops.dev/catalog-source"
+    -d "{\"category\":\"playbooks\",\"name\":\"cert-and-secret-watch\",\"namespace\":\"${test_ns}\",\"params\":{\"name\":\"e2e-v200-cert-watch\",\"modelConnector\":\"default-mockllm\"}}")"
+  pb_yaml="$(printf '%s' "${pb_render_json}" | jq -r '.yaml // ""')"
+  if ! printf '%s' "${pb_yaml}" | grep -Fq '# faber-catalog:' || ! printf '%s' "${pb_yaml}" | grep -Fq 'faberops.dev/catalog-source'; then
+    log "Observed rendered Playbook/Automation YAML: ${pb_yaml}"
+    fail "Scenario 7(c) rendered playbooks/cert-and-secret-watch YAML missing # faber-catalog: or faberops.dev/catalog-source"
   fi
-  if ! printf '%s' "${mp_render_json}" | jq -e '((.rbacDelta.read // []) | length) >= 1' >/dev/null 2>&1; then
-    fail "Scenario 7(c) POST /api/v1/catalog/render missing rbacDelta for recipes/cert-and-secret-watch"
+  if ! printf '%s' "${pb_render_json}" | jq -e '((.rbacDelta.read // []) | length) >= 1' >/dev/null 2>&1; then
+    fail "Scenario 7(c) POST /api/v1/catalog/render missing rbacDelta for playbooks/cert-and-secret-watch"
   fi
 
-  printf '%s\n' "${pt_yaml}" | kubectl apply -f - >/dev/null
-  printf '%s\n' "${mp_yaml}" | kubectl apply -f - >/dev/null
+  printf '%s\n' "${conn_yaml}" | kubectl apply -f - >/dev/null
+  printf '%s\n' "${pb_yaml}" | kubectl apply -f - >/dev/null
 
   wait_for_json_condition \
-    "Playbook ${test_ns}/input-db-pool-logs admitted and reconciled Ready=True" \
-    60 "${test_ns}" "playbook/input-db-pool-logs" \
+    "Connector ${test_ns}/e2e-v200-prometheus admitted and reconciled Ready=True" \
+    60 "${test_ns}" "connector/e2e-v200-prometheus" \
     '(.status.ready // false) == true and (.metadata.annotations["faberops.dev/catalog-source"] // "") != ""'
 
   wait_for_json_condition \
-    "Automation ${test_ns}/e2e-v170-cert-watch admitted and reconciled Ready=True" \
-    60 "${test_ns}" "automation/e2e-v170-cert-watch" \
+    "Automation ${test_ns}/e2e-v200-cert-watch admitted and reconciled Ready=True" \
+    60 "${test_ns}" "automation/e2e-v200-cert-watch" \
     '(.status.ready // false) == true and (.metadata.annotations["faberops.dev/catalog-source"] // "") != ""'
-  log "Scenario 7(c) PASSED: rendered Playbook and Automation admitted and reconciled Ready=True with catalog provenance annotations"
+  log "Scenario 7(c) PASSED: rendered Connector, Playbook, and Automation admitted and reconciled Ready=True with catalog provenance annotations"
 
-  # --- 7(d) SPA /catalog route returns HTTP 200 with HTML ---
-  log "Scenario 7(d): Verifying SPA route GET /catalog returns HTTP 200 with HTML"
+  # --- 7(d) Controller returns JSON 404 on browser paths, standalone Proba serves HTML 200 ---
+  log "Scenario 7(d): Verifying controller returns 404 on GET /catalog and standalone Proba serves HTTP 200 HTML"
+  local ctrl_spa_code
+  ctrl_spa_code="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/catalog")"
+  if [ "${ctrl_spa_code}" != "404" ]; then
+    fail "Scenario 7(d) expected controller GET /catalog HTTP 404 (no embedded UI), got ${ctrl_spa_code}"
+  fi
+  stop_port_forward
+
+  start_port_forward faber svc/faber-proba 18085 80 "http://127.0.0.1:18085/"
   local spa_body_file spa_meta spa_code spa_ctype
   spa_body_file="$(mktemp /tmp/faber-e2e-s7-spa.XXXXXX)"
-  spa_meta="$(curl -sS -o "${spa_body_file}" -w '%{http_code} %{content_type}' "http://127.0.0.1:18080/catalog")"
+  spa_meta="$(curl -sS -o "${spa_body_file}" -w '%{http_code} %{content_type}' "http://127.0.0.1:18085/catalog")"
   spa_code="${spa_meta%% *}"
   spa_ctype="${spa_meta#* }"
   if [ "${spa_code}" != "200" ]; then
     rm -f "${spa_body_file}"
-    fail "Scenario 7(d) expected GET /catalog HTTP 200, got ${spa_code}"
+    fail "Scenario 7(d) expected Proba GET /catalog HTTP 200, got ${spa_code}"
   fi
   if ! printf '%s' "${spa_ctype}" | grep -iq 'text/html'; then
     rm -f "${spa_body_file}"
-    fail "Scenario 7(d) expected GET /catalog Content-Type text/html, got ${spa_ctype}"
+    fail "Scenario 7(d) expected Proba GET /catalog Content-Type text/html, got ${spa_ctype}"
   fi
   if ! grep -iq '<html' "${spa_body_file}"; then
     rm -f "${spa_body_file}"
-    fail "Scenario 7(d) GET /catalog response body missing HTML document markup"
+    fail "Scenario 7(d) Proba GET /catalog response body missing HTML document markup"
   fi
   rm -f "${spa_body_file}"
   stop_port_forward
-  log "Scenario 7(d) PASSED: SPA GET /catalog returned HTTP 200 text/html"
+  log "Scenario 7(d) PASSED: controller returned 404 and standalone Proba returned HTTP 200 text/html"
 
-  # --- 7(e) /metrics exposes faber_catalog_packs_loaded ---
+  # --- 7(e) /metrics exposes faber_catalog_packs_loaded across Catalog v2 categories ---
   log "Scenario 7(e): Verifying /metrics on port 9090 exposes faber_catalog_packs_loaded"
   start_port_forward faber svc/faber 19090 9090 "http://127.0.0.1:19090/metrics"
   local metrics_body
@@ -1942,17 +1957,18 @@ run_scenario_7() {
   stop_port_forward
 
   local cat_name
-  for cat_name in recipes inputs tools outputs; do
+  for cat_name in playbooks connectors signatures validators; do
     if ! grep -Eq "^faber_catalog_packs_loaded\{category=\"${cat_name}\"\} [1-9]" <<< "${metrics_body}"; then
       log "Matching faber_catalog lines from /metrics:"
       printf '%s\n' "${metrics_body}" | grep -E '^faber_catalog_' || true
       fail "Scenario 7(e) /metrics missing positive faber_catalog_packs_loaded gauge for category=${cat_name}"
     fi
   done
-  log "Scenario 7(e) PASSED: /metrics exposed faber_catalog_packs_loaded across all 4 categories"
+  log "Scenario 7(e) PASSED: /metrics exposed faber_catalog_packs_loaded across all 4 Catalog v2 categories"
 
-  kubectl -n "${test_ns}" delete automation e2e-v170-cert-watch --ignore-not-found >/dev/null
-  kubectl -n "${test_ns}" delete playbook e2e-v170-cert-watch input-db-pool-logs --ignore-not-found >/dev/null
+  kubectl -n "${test_ns}" delete automation e2e-v200-cert-watch --ignore-not-found >/dev/null
+  kubectl -n "${test_ns}" delete playbook e2e-v200-cert-watch --ignore-not-found >/dev/null
+  kubectl -n "${test_ns}" delete connector e2e-v200-prometheus --ignore-not-found >/dev/null
 
   log "Scenario 7 PASSED"
 }
