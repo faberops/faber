@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -164,19 +165,15 @@ func NewClient(cfg ClientConfig) (Client, error) {
 		cfg.Pricing = DefaultPriceTable()
 	}
 
-	proto := cfg.Protocol
-	if proto == "" {
-		proto = ProtocolOpenAI
-	}
-
+	proto := Protocol(strings.ToLower(strings.TrimSpace(string(cfg.Protocol))))
 	var base Client
 	switch proto {
-	case ProtocolOpenAI:
+	case "", ProtocolOpenAI, "openai-chat", "openai-responses":
 		base = NewOpenAIClient(cfg)
-	case ProtocolAnthropic:
+	case ProtocolAnthropic, "anthropic-messages":
 		base = NewAnthropicClient(cfg)
 	default:
-		return nil, fmt.Errorf("llm: unsupported protocol %q", proto)
+		return nil, fmt.Errorf("llm: unsupported protocol %q", cfg.Protocol)
 	}
 	return NewFallbackClient(base), nil
 }

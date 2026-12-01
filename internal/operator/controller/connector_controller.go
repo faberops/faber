@@ -167,7 +167,7 @@ func validateHTTPURL(raw string) error {
 
 func validateModelProtocol(protocol string) error {
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
-	case "", "openai-responses", "openai-chat", "anthropic-messages":
+	case "", "openai", "openai-responses", "openai-chat", "anthropic", "anthropic-messages":
 		return nil
 	default:
 		return fmt.Errorf("unsupported model protocol %q", protocol)
