@@ -34,6 +34,7 @@ RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
 
 COPY api/ ./api/
 COPY cmd/faber-controller/ ./cmd/faber-controller/
+COPY internal/catalog/ ./internal/catalog/
 COPY internal/engine/ ./internal/engine/
 COPY internal/gitops/ ./internal/gitops/
 COPY internal/observability/ ./internal/observability/

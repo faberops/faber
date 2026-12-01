@@ -163,7 +163,7 @@ kubectl -n faber create secret generic faber-catalog-auth \
   --from-literal=token="$REGISTRY_PULL_TOKEN"
 
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 1.7.0 \
+  --version 1.7.1 \
   --namespace faber \
   --set 'catalog.sources={oci://ghcr.io/faberops/catalog:v1,oci://registry.company.internal/faber-catalog:v1}' \
   --set catalog.refreshInterval=15m \
