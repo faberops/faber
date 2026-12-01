@@ -1552,7 +1552,7 @@ EOF
     --wait --timeout 180s
 
   kubectl apply -f "${SCRIPT_DIR}/manifests/scenario6-policies.yaml" >/dev/null
-  wait_for_json_condition "TrustPolicy faber/e2e-v160-acl-trust ready" 60 faber "trustpolicy/e2e-v160-acl-trust" '(.status.ready // false) == true'
+  wait_for_json_condition "TrustPolicy faber/e2e-v160-acl-trust ready" 60 faber "trustpolicy/e2e-v160-acl-trust" '([.status.conditions[]? | select(.type == "Ready" and .status == "True")] | length) >= 1'
   wait_for_json_condition "Automation faber/e2e-v160-acl-quorum ready" 60 faber "automation/e2e-v160-acl-quorum" '(.status.ready // false) == true'
 
   start_port_forward faber svc/faber 18080 8080 "http://127.0.0.1:18080/api/v1/whoami"
