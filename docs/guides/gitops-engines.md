@@ -15,7 +15,7 @@ For Argo CD clusters installed via the Helm chart, enable least-privilege read-o
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.0.0 \
+  --version 2.0.1 \
   --namespace faber \
   --set rbac.argocdReadOnly=true
 ```
