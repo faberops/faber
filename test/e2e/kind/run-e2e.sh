@@ -1878,7 +1878,7 @@ run_scenario_7() {
 
   local cat_name
   for cat_name in recipes inputs tools outputs; do
-    if ! printf '%s\n' "${metrics_body}" | grep -Eq "^faber_catalog_packs_loaded\{category=\"${cat_name}\"\} [1-9]"; then
+    if ! grep -Eq "^faber_catalog_packs_loaded\{category=\"${cat_name}\"\} [1-9]" <<< "${metrics_body}"; then
       log "Matching faber_catalog lines from /metrics:"
       printf '%s\n' "${metrics_body}" | grep -E '^faber_catalog_' || true
       fail "Scenario 7(e) /metrics missing positive faber_catalog_packs_loaded gauge for category=${cat_name}"
