@@ -129,7 +129,7 @@ When a shared dependency fails (such as a primary PostgreSQL instance, DNS resol
 
 Cross-service incident correlation (`spec.correlation`) buffers related trigger events over a short collection window and dispatches one single root-cause `RemediationRun` containing the full list of affected workloads and absorbed trigger evidence.
 
-All asynchronous trigger sources feed into the correlator when `spec.correlation.enabled: true`: Kubernetes watches, webhooks and `pkg/trigger` CloudEvents, `podLog`, `logQuery`, `metricQuery`, and `httpPoll`.
+All asynchronous trigger sources feed into the correlator when `spec.correlation.enabled: true`: Kubernetes watches, webhooks and CloudEvents, `podLog`, `logQuery`, `metricQuery`, and `httpPoll`.
 
 ### Grouping Modes and Configuration (`spec.correlation`)
 

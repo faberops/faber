@@ -54,4 +54,4 @@ golangci-lint run ./...
 
 ## Contributor License Agreement
 
-`faber` is dual-licensed under GNU AGPL v3.0 (`AGPL-3.0-or-later`) and a FaberOps Commercial License, with the `pkg/engine` and `pkg/trigger` Go SDKs licensed under Apache-2.0 (see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)). External contributions require signing a Contributor License Agreement (CLA) before merge so FaberOps can maintain dual licensing across open-source and commercial distributions.
+`faber` is dual-licensed under GNU AGPL v3.0 (`AGPL-3.0-or-later`) and a FaberOps Commercial License, while the official Catalog (`faberops/catalog`) is licensed under Apache-2.0 (see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)). External contributions require signing a Contributor License Agreement (CLA) before merge so FaberOps can maintain dual licensing across open-source and commercial distributions.

@@ -19,7 +19,6 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 
 	"github.com/faberops/faber/internal/engine/governor"
-	"github.com/faberops/faber/internal/engine/httptool"
 	"github.com/faberops/faber/internal/engine/k8stool"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/ocitool"
@@ -422,64 +421,47 @@ func TestRunnerCodeModeUpgradeAuditBatchInOneTurn(t *testing.T) {
 	st := openTestStore(t, "run-codemode-upgrade-audit")
 	metrics := observability.NewMetrics()
 
-	// 1. Mock GitHub Releases API server for http.fetch.
-	var githubHits atomic.Int32
-	githubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/repos/faberops/demo/releases/latest" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		githubHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("ETag", `"rel-v1.4.0"`)
-		if _, err := w.Write([]byte(`{
-			"tag_name": "v1.4.0",
-			"name": "v1.4.0",
-			"body": "No breaking changes. Adds Starlark Code Mode and allowlisted http_fetch.",
-			"html_url": "https://github.com/faberops/demo/releases/tag/v1.4.0"
-		}`)); err != nil {
-			t.Errorf("write github release: %v", err)
-		}
-	}))
-	defer githubSrv.Close()
-
-	// 2. Mock OCI Distribution Spec v2 registry server for oci.resolve_digest.
+	// 1. Mock OCI Distribution Spec v2 registry server for oci.list_tags and oci.resolve_digest.
 	const wantDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	var ociHits atomic.Int32
+	var ociTagHits atomic.Int32
+	var ociDigestHits atomic.Int32
 	ociSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v2/faberops/demo/manifests/v1.4.0" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		ociHits.Add(1)
-		w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
-		w.Header().Set("Docker-Content-Digest", wantDigest)
-		if r.Method == http.MethodHead {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if _, err := w.Write([]byte(`{
+		switch r.URL.Path {
+		case "/v2/faberops/demo/tags/list":
+			ociTagHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(`{"name":"faberops/demo","tags":["v1.3.1","v1.4.0"]}`)); err != nil {
+				t.Errorf("write oci tags: %v", err)
+			}
+		case "/v2/faberops/demo/manifests/v1.4.0":
+			ociDigestHits.Add(1)
+			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+			w.Header().Set("Docker-Content-Digest", wantDigest)
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if _, err := w.Write([]byte(`{
 			"mediaType": "application/vnd.oci.image.index.v1+json",
 			"manifests": [
 				{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:1111","platform":{"os":"linux","architecture":"amd64"}},
 				{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:2222","platform":{"os":"linux","architecture":"arm64"}}
 			]
 		}`)); err != nil {
-			t.Errorf("write oci index: %v", err)
+				t.Errorf("write oci index: %v", err)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer ociSrv.Close()
 
-	githubURL, err := url.Parse(githubSrv.URL)
-	if err != nil {
-		t.Fatalf("parse github mock url: %v", err)
-	}
 	ociURL, err := url.Parse(ociSrv.URL)
 	if err != nil {
 		t.Fatalf("parse oci mock url: %v", err)
 	}
 
-	// 3. Real k8stool.Toolkit backed by fake dynamic client.
+	// 2. Real k8stool.Toolkit backed by fake dynamic client.
 	k8sScheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(k8sScheme); err != nil {
 		t.Fatalf("add corev1 scheme: %v", err)
@@ -493,27 +475,9 @@ func TestRunnerCodeModeUpgradeAuditBatchInOneTurn(t *testing.T) {
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	})
-	k8sTk, err := k8stool.NewToolkit(k8stool.Config{
-		DynamicClient: dynClient,
-		Scopes: []k8stool.Scope{
-			{
-				APIGroups:  []string{""},
-				Resources:  []string{"pods"},
-				Namespaces: []string{"prod"},
-				Verbs:      []k8stool.ReadVerb{k8stool.ReadVerbList, k8stool.ReadVerbGet},
-			},
-		},
-	})
+	k8sTk, err := k8stool.NewToolkit(k8sToolCfg(dynClient))
 	if err != nil {
 		t.Fatalf("k8stool.NewToolkit: %v", err)
-	}
-
-	httpTk, err := httptool.NewToolkit(httptool.Config{
-		AllowedHosts:                   []string{githubURL.Host},
-		AllowPrivateNetworksForTesting: true,
-	})
-	if err != nil {
-		t.Fatalf("httptool.NewToolkit: %v", err)
 	}
 
 	ociTk, err := ocitool.NewToolkit(ocitool.Config{
@@ -525,29 +489,26 @@ func TestRunnerCodeModeUpgradeAuditBatchInOneTurn(t *testing.T) {
 		t.Fatalf("ocitool.NewToolkit: %v", err)
 	}
 
-	// Single Starlark script composing k8s.list + http.fetch + oci.resolve_digest inside one batch([...]) call.
+	// Single Starlark script composing k8s.list + oci.list_tags + oci.resolve_digest inside one batch([...]) call.
 	script := fmt.Sprintf(`
-pods, rel_resp, dig = batch([
+pods, tag_resp, dig = batch([
     call(k8s.list, resource="pods", namespace="prod", full=True),
-    call(http.fetch, url=%q, accept="application/vnd.github+json"),
+    call(oci.list_tags, repository=%q, semverOnly=True),
     call(oci.resolve_digest, reference=%q),
 ])
-rel = json.decode(rel_resp["body"])
 pod = pods["items"][0]
 result({
     "workload": pod["metadata"]["name"],
     "currentImage": pod["spec"]["containers"][0]["image"],
-    "targetTag": rel["tag_name"],
-    "releaseNotes": rel["body"],
-    "releaseEtag": rel_resp["etag"],
+    "targetTag": tag_resp["tags"][0],
     "targetDigest": dig["digest"],
     "platforms": [p["os"] + "/" + p["architecture"] for p in dig["platforms"]],
 })
-`, githubSrv.URL+"/repos/faberops/demo/releases/latest", ociURL.Host+"/faberops/demo:v1.4.0")
+`, ociURL.Host+"/faberops/demo", ociURL.Host+"/faberops/demo:v1.4.0")
 
 	runScriptArgs, err := json.Marshal(map[string]string{
 		"script":      script,
-		"description": "Collect running pod, GitHub release notes, and OCI manifest digest in one batch turn",
+		"description": "Collect running pod, OCI tags, and OCI manifest digest in one batch turn",
 	})
 	if err != nil {
 		t.Fatalf("marshal run_script args: %v", err)
@@ -596,9 +557,8 @@ result({
 		EventSink: EventSinkFunc(func(_ context.Context, ev Event) { events = append(events, ev) }),
 	}
 
-	tools := make([]Tool, 0, 7)
+	tools := make([]Tool, 0, 6)
 	tools = append(tools, ToolsFromK8s(k8sTk)...)
-	tools = append(tools, ToolsFromHTTPFetch(httpTk)...)
 	tools = append(tools, ToolsFromOCI(ociTk)...)
 
 	outSchema := []byte(`{
@@ -659,8 +619,7 @@ result({
 			runScriptDesc = td.Description
 		}
 	}
-	if !strings.Contains(runScriptDesc, "- http: http.fetch") ||
-		!strings.Contains(runScriptDesc, "- oci: oci.list_tags, oci.resolve_digest") ||
+	if !strings.Contains(runScriptDesc, "- oci: oci.list_tags, oci.resolve_digest") ||
 		!strings.Contains(runScriptDesc, "k8s.list") {
 		t.Fatalf("run_script description missing expected namespaces: %s", runScriptDesc)
 	}
@@ -679,8 +638,6 @@ result({
 		Workload     string   `json:"workload"`
 		CurrentImage string   `json:"currentImage"`
 		TargetTag    string   `json:"targetTag"`
-		ReleaseNotes string   `json:"releaseNotes"`
-		ReleaseETag  string   `json:"releaseEtag"`
 		TargetDigest string   `json:"targetDigest"`
 		Platforms    []string `json:"platforms"`
 	}
@@ -690,19 +647,17 @@ result({
 	if audit.Workload != "demo-api-0" ||
 		audit.CurrentImage != ociURL.Host+"/faberops/demo:v1.3.1" ||
 		audit.TargetTag != "v1.4.0" ||
-		!strings.Contains(audit.ReleaseNotes, "No breaking changes") ||
-		audit.ReleaseETag != `"rel-v1.4.0"` ||
 		audit.TargetDigest != wantDigest ||
 		!slices.Equal(audit.Platforms, []string{"linux/amd64", "linux/arm64"}) {
 		t.Fatalf("unexpected upgrade audit payload: %+v", audit)
 	}
 
-	// Verify real HTTP and OCI mock servers were hit.
-	if githubHits.Load() != 1 {
-		t.Fatalf("expected 1 mock GitHub release fetch, got %d", githubHits.Load())
+	// Verify real OCI mock endpoints were hit.
+	if ociTagHits.Load() != 1 {
+		t.Fatalf("expected 1 mock OCI tag list fetch, got %d", ociTagHits.Load())
 	}
-	if ociHits.Load() == 0 {
-		t.Fatalf("expected mock OCI registry hits, got %d", ociHits.Load())
+	if ociDigestHits.Load() == 0 {
+		t.Fatalf("expected mock OCI manifest digest hits, got %d", ociDigestHits.Load())
 	}
 
 	// Governor counts 1 run_script + 3 nested batch calls = 4.
@@ -723,7 +678,7 @@ result({
 				continue
 			}
 			if meta["nestedToolCalls"] == 3 &&
-				slices.Contains(invoked, "http_fetch") &&
+				slices.Contains(invoked, "oci_list_tags") &&
 				slices.Contains(invoked, "k8s_list") &&
 				slices.Contains(invoked, "oci_resolve_digest") {
 				sawAuditMeta = true
@@ -731,6 +686,20 @@ result({
 		}
 	}
 	if !sawAuditMeta {
-		t.Fatalf("expected run.step metadata with nestedToolCalls=3 and http_fetch/k8s_list/oci_resolve_digest, got %+v", events)
+		t.Fatalf("expected run.step metadata with nestedToolCalls=3 and oci_list_tags/k8s_list/oci_resolve_digest, got %+v", events)
+	}
+}
+
+func k8sToolCfg(dynClient *dynamicfake.FakeDynamicClient) k8stool.Config {
+	return k8stool.Config{
+		DynamicClient: dynClient,
+		Scopes: []k8stool.Scope{
+			{
+				APIGroups:  []string{""},
+				Resources:  []string{"pods"},
+				Namespaces: []string{"prod"},
+				Verbs:      []k8stool.ReadVerb{k8stool.ReadVerbList, k8stool.ReadVerbGet},
+			},
+		},
 	}
 }

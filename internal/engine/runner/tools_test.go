@@ -11,7 +11,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/faberops/faber/internal/engine/httptool"
 	"github.com/faberops/faber/internal/engine/mcp"
 	"github.com/faberops/faber/internal/engine/ocitool"
 )
@@ -110,14 +109,11 @@ func TestToolsFromMCPInitializesStatefulSession(t *testing.T) {
 	}
 }
 
-func TestToolsFromOCIAndHTTPFetch(t *testing.T) {
+func TestToolsFromOCI(t *testing.T) {
 	t.Parallel()
 
 	if got := ToolsFromOCI(nil); got != nil {
 		t.Fatalf("ToolsFromOCI(nil) expected nil, got %v", got)
-	}
-	if got := ToolsFromHTTPFetch(nil); got != nil {
-		t.Fatalf("ToolsFromHTTPFetch(nil) expected nil, got %v", got)
 	}
 
 	ociSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -181,46 +177,12 @@ func TestToolsFromOCIAndHTTPFetch(t *testing.T) {
 		t.Fatalf("oci_resolve_digest unexpected result: out=%+v err=%v", digOut, err)
 	}
 
-	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("ETag", `"rel-1"`)
-		if _, err := w.Write([]byte(`{"tag_name":"v1.4.0"}`)); err != nil {
-			t.Errorf("write http response: %v", err)
-		}
-	}))
-	defer httpSrv.Close()
-
-	httpURL, err := url.Parse(httpSrv.URL)
-	if err != nil {
-		t.Fatalf("parse http url: %v", err)
-	}
-	httpTk, err := httptool.NewToolkit(httptool.Config{
-		AllowedHosts:                   []string{httpURL.Host},
-		AllowPrivateNetworksForTesting: true,
-	})
-	if err != nil {
-		t.Fatalf("httptool.NewToolkit: %v", err)
-	}
-
-	httpTools := ToolsFromHTTPFetch(httpTk)
-	if len(httpTools) != 1 || httpTools[0].Definition().Name != httptool.ToolNameFetch {
-		t.Fatalf("unexpected HTTP tools: %+v", httpTools)
-	}
-
-	fetchOut, err := httpTools[0].Execute(
+	// Disallowed registry surfaces as IsError=true + non-nil error.
+	deniedOut, deniedErr := ociByName[ocitool.ToolNameListTags].Execute(
 		context.Background(),
-		json.RawMessage(fmt.Sprintf(`{"url":"%s/releases/latest"}`, httpSrv.URL)),
-	)
-	if err != nil || fetchOut.IsError || fetchOut.ContentType != "application/json" || !strings.Contains(fetchOut.Content, `"statusCode":200`) {
-		t.Fatalf("http_fetch unexpected result: out=%+v err=%v", fetchOut, err)
-	}
-
-	// Disallowed host surfaces as IsError=true + non-nil error.
-	deniedOut, deniedErr := httpTools[0].Execute(
-		context.Background(),
-		json.RawMessage(`{"url":"https://unlisted.example.com/bad"}`),
+		json.RawMessage(`{"repository":"unlisted.example.com/faberops/demo"}`),
 	)
 	if deniedErr == nil || !deniedOut.IsError {
-		t.Fatalf("expected denied http_fetch error, got out=%+v err=%v", deniedOut, deniedErr)
+		t.Fatalf("expected denied oci_list_tags error, got out=%+v err=%v", deniedOut, deniedErr)
 	}
 }

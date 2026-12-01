@@ -2,6 +2,9 @@ package trigger
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,8 +25,13 @@ import (
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/store"
-	pkgtrigger "github.com/faberops/faber/pkg/trigger"
 )
+
+func signWebhookHMAC256(secret string, payload []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(payload)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
 
 func writeTriggerTestResp(t *testing.T, w http.ResponseWriter, body string) {
 	t.Helper()
@@ -569,34 +577,53 @@ func TestWebhookHandler_AppIncidentCloudEventPropagation(t *testing.T) {
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
-	emitterClient, err := pkgtrigger.NewClient(pkgtrigger.ClientConfig{
-		EndpointURL: srv.URL + "/webhooks/app-incidents",
-		Policy:      "billing-healer",
-		Source:      "app://billing-api",
-		HMACSecret:  "shared-hmac-key",
-		MaxRetries:  -1,
-	})
+	structuredBody := `{
+		"specversion": "1.0",
+		"id": "evt-struct-1",
+		"source": "app://billing-api",
+		"type": "dev.faberops.app.incident",
+		"subject": "deployment/billing-api",
+		"faberdedupekey": "billing-api/pgxpool-exhausted",
+		"data": {
+			"severity": "critical",
+			"summary": "PostgreSQL connection pool exhausted",
+			"component": "pgxpool",
+			"error": "SQLSTATE 53300: too many clients",
+			"metadata": {"poolMax": 50, "waiting": 18}
+		}
+	}`
+	structReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/webhooks/app-incidents", strings.NewReader(structuredBody))
 	if err != nil {
-		t.Fatalf("pkg/trigger NewClient: %v", err)
+		t.Fatalf("new structured CloudEvent request: %v", err)
 	}
+	structReq.Header.Set("Content-Type", "application/cloudevents+json")
+	structReq.Header.Set("X-Faber-Signature-256", signWebhookHMAC256("shared-hmac-key", []byte(structuredBody)))
+	structReq.Header.Set("X-Faber-Policy", "billing-healer")
 
-	emitRes, err := emitterClient.Emit(ctx, pkgtrigger.IncidentEvent{
-		Subject:   "deployment/billing-api",
-		DedupeKey: "billing-api/pgxpool-exhausted",
-		Severity:  pkgtrigger.SeverityCritical,
-		Summary:   "PostgreSQL connection pool exhausted",
-		Component: "pgxpool",
-		Error:     "SQLSTATE 53300: too many clients",
-		Metadata:  map[string]any{"poolMax": 50, "waiting": 18},
-	})
+	structResp, err := http.DefaultClient.Do(structReq)
 	if err != nil {
-		t.Fatalf("pkg/trigger Emit: %v", err)
+		t.Fatalf("post structured CloudEvent: %v", err)
 	}
-	if emitRes.StatusCode != http.StatusCreated {
-		t.Fatalf("Emit status = %d, want 201", emitRes.StatusCode)
+	defer func() {
+		if closeErr := structResp.Body.Close(); closeErr != nil {
+			t.Errorf("close structured response body: %v", closeErr)
+		}
+	}()
+	structRespBody, err := io.ReadAll(structResp.Body)
+	if err != nil {
+		t.Fatalf("read structured CloudEvent response: %v", err)
+	}
+	if structResp.StatusCode != http.StatusCreated {
+		t.Fatalf("structured CloudEvent status = %d, want 201: %s", structResp.StatusCode, string(structRespBody))
+	}
+	var emitRes struct {
+		DedupeKey string `json:"dedupeKey"`
+	}
+	if err := json.Unmarshal(structRespBody, &emitRes); err != nil {
+		t.Fatalf("unmarshal structured CloudEvent response: %v", err)
 	}
 	if emitRes.DedupeKey != "billing-api/pgxpool-exhausted" {
-		t.Fatalf("Emit DedupeKey = %q, want billing-api/pgxpool-exhausted", emitRes.DedupeKey)
+		t.Fatalf("structured response DedupeKey = %q, want billing-api/pgxpool-exhausted", emitRes.DedupeKey)
 	}
 
 	var runs faberv1beta1.AutomationRunList
@@ -648,7 +675,7 @@ func TestWebhookHandler_AppIncidentCloudEventPropagation(t *testing.T) {
 	binReq.Header.Set("ce-type", AppIncidentCloudEventType)
 	binReq.Header.Set("ce-subject", "deployment/worker")
 	binReq.Header.Set("ce-faberdedupekey", "worker/timeout")
-	binReq.Header.Set(pkgtrigger.SignatureHeader256, pkgtrigger.ComputeHMACSHA256("shared-hmac-key", []byte(binBody)))
+	binReq.Header.Set("X-Faber-Signature-256", signWebhookHMAC256("shared-hmac-key", []byte(binBody)))
 
 	binResp, err := http.DefaultClient.Do(binReq)
 	if err != nil {

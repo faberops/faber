@@ -44,7 +44,7 @@ const (
 	AnnotationTriggerDepth = "faberops.dev/trigger-depth"
 	// MaxTriggerDepth caps direct and indirect fan-out depth at 1 hop.
 	MaxTriggerDepth = 1
-	// AppIncidentCloudEventType is the CloudEvents v1.0 type emitted by pkg/trigger.
+	// AppIncidentCloudEventType is the CloudEvents v1.0 type for application incident webhooks.
 	AppIncidentCloudEventType = "dev.faberops.app.incident"
 )
 

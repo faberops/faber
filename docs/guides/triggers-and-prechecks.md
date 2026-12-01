@@ -15,7 +15,7 @@ To keep LLM spend at `$0.00` when systems are healthy, attach deterministic `spe
 | Kubernetes watch | `spec.triggers[].kubernetes` | Watch any CRD or core resource with CEL `match` and 3-layer storm guards |
 | Cron schedule | `spec.triggers[].cron` | Scheduled audits and hygiene runs with timezone and `concurrencyPolicy` |
 | HTTP feed poll | `spec.triggers[].httpPoll` | Watch JSON feeds or release APIs with ETag `304` and persistent cursors |
-| Webhook and CloudEvents | `spec.triggers[].webhook` (`cloudEvent: true`) | Push signed `dev.faberops.app.incident` CloudEvents via `pkg/trigger` |
+| Webhook and CloudEvents | `spec.triggers[].webhook` (`cloudEvent: true`) | Push signed `dev.faberops.app.incident` CloudEvents v1.0 payloads over HTTP |
 
 See the [CRD API Reference](../reference/api.md#playbook) for full schema and CEL validation details.
 
@@ -81,25 +81,19 @@ preChecks:
 
 When every pre-check passes, the run completes immediately with `0` LLM steps and `$0.00` spend, and is recorded in Shadow Scorecard v2's pre-check skip rate.
 
-## Application CloudEvents with `pkg/trigger`
+## Application CloudEvents (`dev.faberops.app.incident`)
 
-Applications can push structured incidents directly into a Faber webhook trigger (`cloudEvent: true`) using the Apache-2.0, stdlib-only Go SDK at `github.com/faberops/faber/pkg/trigger`.
+Applications can push structured incidents directly into a Faber webhook trigger (`cloudEvent: true`) over plain HTTP using either structured JSON (`Content-Type: application/cloudevents+json`) or binary CloudEvents v1.0 headers (`ce-specversion`, `ce-id`, `ce-source`, `ce-type`, `ce-subject`, `ce-faberdedupekey`).
 
-It emits CloudEvents v1.0 payloads with default type `dev.faberops.app.incident`, signs requests with HMAC-SHA256 in `X-Faber-Signature-256` (or Bearer auth), sets `X-Faber-Policy` when configured, and retries on HTTP `429`, `5xx`, or transient network errors.
+Sign the raw request body with HMAC-SHA256 in `X-Faber-Signature-256: sha256=<hex>` (or authenticate with `Authorization: Bearer <token>`) matching the `Connector` secret referenced by the webhook trigger, and optionally include `X-Faber-Policy` to target a specific automation:
 
-```go
-client, err := trigger.NewClient(trigger.ClientConfig{
-	Endpoint:   "http://faber.faber.svc.cluster.local:8080/webhooks/app-incidents",
-	HMACSecret: os.Getenv("FABER_WEBHOOK_HMAC"),
-})
-if err != nil {
-	return err
-}
+```bash
+payload='{"specversion":"1.0","id":"evt-001","source":"app://checkout-service","type":"dev.faberops.app.incident","subject":"deployment/checkout-api","faberdedupekey":"checkout-api/db-pool","data":{"severity":"critical","summary":"Database connection pool saturated for 3m","component":"pgxpool"}}'
+sig="sha256=$(printf '%s' "$payload" | openssl dgst -sha256 -hmac "$FABER_WEBHOOK_HMAC" | awk '{print $2}')"
 
-_, err = client.Emit(ctx, trigger.IncidentEvent{
-	Source:   "checkout-service",
-	Severity: "critical",
-	Summary:  "Database connection pool saturated for 3m",
-	Workload: "production/checkout-api",
-})
+curl -fsS -X POST \
+  -H 'Content-Type: application/cloudevents+json' \
+  -H "X-Faber-Signature-256: $sig" \
+  -d "$payload" \
+  http://faber.faber.svc.cluster.local:8080/webhooks/app-incidents
 ```

@@ -15,7 +15,7 @@
 
 Faber (`faberops.dev/v1beta1`) is an autonomous reliability, security, and operations operator for **Kubernetes**, **infrastructure** (Terraform and OpenTofu), and **application code** (language-agnostic bring-your-own container validators across Java, C/C++, Rust, Go, Python, Node, and .NET).
 
-It ships as a single static `CGO_ENABLED=0` Go controller binary (~64Mi memory request), an optional decoupled web console (**Proba**, `ghcr.io/faberops/proba`), the `faberctl` operator CLI, and Apache-2.0 Go SDKs (`pkg/engine` and `pkg/trigger`). Faber diagnoses incidents within hard token and cost caps, validates fixes offline in zero-secret, zero-egress sandboxes, signs every sandbox outcome with a SHA-256 evidence verdict digest, and opens reviewable Pull or Merge Requests on GitHub, GitLab, Forgejo, and Gitea.
+It ships as a single static `CGO_ENABLED=0` Go controller binary (~64Mi memory request), an optional decoupled web console (**Proba**, `ghcr.io/faberops/proba`), and the `faberctl` operator CLI. Faber diagnoses incidents within hard token and cost caps, validates fixes offline in zero-secret, zero-egress sandboxes, signs every sandbox outcome with a SHA-256 evidence verdict digest, and opens reviewable Pull or Merge Requests on GitHub, GitLab, Forgejo, and Gitea.
 
 Start in Shadow Mode (`Observe` trust) with zero write permissions in five minutes, review the 7-day Shadow Scorecard, and raise trust ceilings only on verified evidence.
 
@@ -144,16 +144,16 @@ Browse the full documentation index at [docs/README.md](docs/README.md):
 | **Start** | [Tier 0 Quickstart](docs/getting-started/quickstart-tier0.md) | Read-only cluster audit with SQLite and zero write permissions |
 | **Start** | [Tier 1 Quickstart](docs/getting-started/quickstart-tier1.md) | Sandboxed manifest, IaC, and app code PRs with `agent-sandbox` |
 | **Start** | [Upgrading](docs/getting-started/upgrading.md) | Chart-first upgrades and clean v2.0.0 deployment |
-| **Concepts** | [Architecture](docs/concepts/architecture.md) | Split control/execution planes, 7 `v1beta1` CRDs, Proba, Ownership, Go SDKs |
+| **Concepts** | [Architecture](docs/concepts/architecture.md) | Split control/execution planes, 7 `v1beta1` CRDs, Proba, Ownership, extensibility |
 | **Concepts** | [Threat Model](docs/concepts/threat-model.md) | Zero-egress sandboxes, verdict digest gate, RBAC boundaries, signing |
 | **Guides** | [FaberOps Catalogs](docs/guides/catalogs.md) | Catalog v2 (`playbooks`, `connectors`, `signatures`, `validators`), safety contracts, 5 eval kinds, `faberctl catalog` |
 | **Guides** | [Operational Memory](docs/guides/memory.md) | SQLite FTS5 / Postgres `tsvector`, Gold/Silver/Bronze quarantine, redaction, `/faber remember`, `faberctl memory` |
 | **Guides** | [Proba Web Console](docs/guides/proba.md) | Standalone `ghcr.io/faberops/proba` Deployment, `faberctl proba`, zero secrets, nginx SSE proxy |
-| **Guides** | [Triggers & Pre-Checks](docs/guides/triggers-and-prechecks.md) | Alertmanager, Grafana, PagerDuty, Cilium Hubble/Tetragon, logs, metrics, `$0` `preChecks`, `pkg/trigger` |
+| **Guides** | [Triggers & Pre-Checks](docs/guides/triggers-and-prechecks.md) | Alertmanager, Grafana, PagerDuty, Cilium Hubble/Tetragon, logs, metrics, CloudEvents, `$0` `preChecks` |
 | **Guides** | [Actions & Trust Gradient](docs/guides/actions-and-trust.md) | Single trust formula, `TrustPolicy`, Verdict Digest Gate, `PostMergeVerifier`, Shadow Scorecard v2, freezes, kill switch |
 | **Guides** | [Sandbox Variants](docs/guides/sandbox-variants.md) | Base `faber-sandbox`, `security` (Trivy/Kyverno/Pluto), `iac` (Terraform/OpenTofu), and BYO app containers |
 | **Guides** | [Active Learning & Correlation](docs/guides/active-learning-and-correlation.md) | Closed-loop `.faber/rules.md` learning PRs and cross-service correlation |
-| **Guides** | [Code Mode & Go SDKs](docs/guides/codemode-and-sdk.md) | Starlark `run_script` and `batch()`, read-only `oci` and `httpFetch` tools, `pkg/engine` and `pkg/trigger` |
+| **Guides** | [Code Mode & Read-Only Tools](docs/guides/codemode.md) | Starlark `run_script` and `batch()`, read-only Kubernetes, MCP, and OCI registry tools |
 | **Guides** | [Git Forges](docs/guides/forges.md) | GitHub App, GitHub PAT, GitLab, Forgejo, and Gitea setup |
 | **Guides** | [GitOps Engines & Storm Guards](docs/guides/gitops-engines.md) | Flux v2 and Argo CD packs, 3-layer storm guard, validators, offline evals |
 | **Guides** | [HITL Approvals](docs/guides/hitl-approvals.md) | `WaitingApproval` checkpoints, Slack interactive quorums, Proba/CLI sign-off |
@@ -187,9 +187,9 @@ faberctl pause --all --reason "maintenance window"
 
 ## License and Commercial Licensing
 
-Faber is dual-licensed to balance open-source sustainability with permissive SDK adoption:
+Faber is dual-licensed to support sustainable open-source maintenance alongside permissive community catalog adoption:
 
-- **Operator, Controller, Proba Web Console, CLI, and Helm Chart** (`cmd/`, `api/`, `charts/`, `ui/`, `internal/operator/`, `internal/ui/`, `internal/cli/`, `internal/eval/`, `internal/docgen/`): Dual-licensed under [GNU AGPL v3.0 or later](LICENSE) (`AGPL-3.0-or-later`) OR a [FaberOps Commercial License](COMMERCIAL-LICENSE.md).
-- **Public Go SDKs** (`pkg/engine`, `pkg/trigger`, and their transitive internal packages `internal/engine`, `internal/observability`, `internal/store`): Licensed under the [Apache License 2.0](pkg/engine/LICENSE) (`Apache-2.0`), enforced mechanically by `TestApacheSDKLicenseBoundary` and `TestTriggerStdlibOnlyBoundary`.
+- **Faber Operator, Controller, Proba Web Console, CLI, and Helm Chart** (`faberops/faber`): Dual-licensed under [GNU AGPL v3.0 or later](LICENSE) (`AGPL-3.0-or-later`) OR a [FaberOps Commercial License](COMMERCIAL-LICENSE.md).
+- **Official FaberOps Catalog** (`faberops/catalog`): Licensed under the Apache License 2.0 (`Apache-2.0`) so teams can fork, customize, and publish Playbooks, Connectors, FailureSignatures, and Validators without AGPL-3.0 obligations.
 
 For enterprise licensing (AGPL-3.0 exemption, white-label and attribution-off defaults, and support SLAs), see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) or email [sales@faberops.dev](mailto:sales@faberops.dev).

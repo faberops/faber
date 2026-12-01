@@ -1,6 +1,6 @@
 # Faber Documentation
 
-Faber (`faberops.dev/v1beta1`, maintained by FaberOps) is an autonomous reliability, security, and operations operator for Kubernetes, infrastructure (Terraform and OpenTofu), and application code (language-agnostic BYO container validators across Java, C/C++, Rust, Go, Python, Node, and .NET), paired with the standalone Proba web console and Apache-2.0 Go SDKs (`pkg/engine` and `pkg/trigger`).
+Faber (`faberops.dev/v1beta1`, maintained by FaberOps) is an autonomous reliability, security, and operations operator for Kubernetes, infrastructure (Terraform and OpenTofu), and application code (language-agnostic BYO container validators across Java, C/C++, Rust, Go, Python, Node, and .NET), paired with the standalone Proba web console.
 
 ## Getting Started
 
@@ -11,7 +11,7 @@ Faber (`faberops.dev/v1beta1`, maintained by FaberOps) is an autonomous reliabil
 
 ## Concepts
 
-- [Architecture](concepts/architecture.md): Split control and execution planes, 7 `v1beta1` CRDs, decoupled Proba console, Ownership resolver, Evidence Verdict Digest Gate, PostMergeVerifier, and public Go SDKs.
+- [Architecture](concepts/architecture.md): Split control and execution planes, 7 `v1beta1` CRDs, decoupled Proba console, Ownership resolver, Evidence Verdict Digest Gate, PostMergeVerifier, and declarative extensibility.
 - [Threat Model](concepts/threat-model.md): Zero-egress sandbox isolation, RBAC and Secret boundaries, hard diff gates, verdict digests, and supply-chain signing.
 
 ## Guides
@@ -19,11 +19,11 @@ Faber (`faberops.dev/v1beta1`, maintained by FaberOps) is an autonomous reliabil
 - [FaberOps Catalogs (Catalog v2)](guides/catalogs.md): 4 domain categories (`playbooks`, `connectors`, `signatures`, `validators`), machine-enforced safety contracts, 5 mandatory offline eval kinds, `faberctl catalog`, Flux `OCIRepository` + Cosign verification, and Proba Catalog view.
 - [Operational Memory](guides/memory.md): Zero-extra-pod SQLite FTS5 and PostgreSQL `tsvector` memory, Gold/Silver/Bronze quarantine, PII and secret redaction, `/faber remember`, `faberctl memory`, and AST isolation from trust promotion.
 - [Proba Web Console](guides/proba.md): Standalone `ghcr.io/faberops/proba` console, `faberctl proba`, zero cluster secrets, unprivileged nginx SSE proxy, and controller-only egress.
-- [Triggers and Zero-Cost Pre-Checks](guides/triggers-and-prechecks.md): Normalized Alertmanager, Grafana, and PagerDuty envelopes, Cilium Hubble and Tetragon eBPF Connectors, log/metric/HTTP triggers, curated signature packs, `pkg/trigger` CloudEvents, and `$0` deterministic `preChecks`.
+- [Triggers and Zero-Cost Pre-Checks](guides/triggers-and-prechecks.md): Normalized Alertmanager, Grafana, and PagerDuty envelopes, Cilium Hubble and Tetragon eBPF Connectors, log/metric/HTTP triggers, curated signature packs, CloudEvents v1.0 webhooks, and `$0` deterministic `preChecks`.
 - [Actions, Trust Gradient, and Safety Controls](guides/actions-and-trust.md): Single trust formula, `TrustPolicy`, Evidence Verdict Digest Gate, `PostMergeVerifier`, Shadow Scorecard v2 with Markdown/JSON export, change freezes, opt-in `K8sAction`, rollback, and global kill switch.
 - [Active Learning and Cross-Service Incident Correlation](guides/active-learning-and-correlation.md): Closed-loop `.faber/rules.md` learning from PR feedback and HITL rejections, `faberctl learning`, and short-window cross-service correlation.
 - [Specialized Zero-Egress Sandbox Variants](guides/sandbox-variants.md): Base `faber-sandbox`, `faber-sandbox-security` (`trivy`, `kyverno`, `pluto`, `kubeconform`), `faber-sandbox-iac` (Terraform and OpenTofu with `tofu`, `tflint`), and BYO application validator containers.
-- [Starlark Code Mode, Built-In Read-Only Tools, and Go SDKs](guides/codemode-and-sdk.md): Hermetic Starlark `run_script`, `batch([call(fn, args)])`, `help()`, read-only `oci` and `httpFetch` tools, and embedding `pkg/engine` and `pkg/trigger`.
+- [Starlark Code Mode and Built-In Read-Only Tools](guides/codemode.md): Hermetic Starlark `run_script`, `batch([call(fn, args)])`, `help()`, and read-only Kubernetes, MCP, and OCI registry tools.
 - [Git Forges](guides/forges.md): GitHub App Verified GraphQL commits, GitHub `tokenSecretRef` quickstart, GitLab REST v4, Forgejo, and Gitea REST v1.
 - [GitOps Engines & Storm Guards](guides/gitops-engines.md): Flux v2 and Argo CD packs, 3-layer watch storm guard, validator profiles, and offline evals.
 - [Human-in-the-Loop Approvals](guides/hitl-approvals.md): `WaitingApproval` checkpoints, Slack interactive quorum approvals, pre-pause sandbox teardown, and verified `decidedBy`.

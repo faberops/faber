@@ -5,7 +5,7 @@ Faber (`faberops.dev/v1beta1`, maintained by FaberOps) is an autonomous reliabil
 ## Core Design Principles
 
 1. **Split Control and Execution Planes**: The operator pod (`faber-controller`) owns secrets, cluster watches, LLM calls, hard diff gates, evidence verdict verification, persistence, and forge PR writes. Untrusted shell commands and validation run inside ephemeral `kubernetes-sigs/agent-sandbox` pods with zero secrets and zero network egress. For universal cluster compatibility, the Helm chart leaves `sandbox.runtimeClassName` empty by default and recommends `gvisor` for production kernel hardening.
-2. **Engine vs Operator Domain Split**: The reusable ReAct agent runtime lives under `internal/engine/` and is exposed publicly via `pkg/engine/` alongside the stdlib-only `pkg/trigger/` CloudEvents SDK. Boundary tests (`internal/engine/boundary_test.go`, `pkg/engine/boundary_test.go`, and `pkg/trigger/boundary_test.go`) verify that the engine never imports `internal/operator`, `api/v1beta1`, `internal/ui`, or `internal/store`, and `TestApacheSDKLicenseBoundary` plus `TestTriggerStdlibOnlyBoundary` enforce Apache-2.0 isolation on the SDK subtrees.
+2. **Engine vs Operator Domain Split**: The bounded ReAct agent runtime lives under `internal/engine/` and stays decoupled from operator controllers and Kubernetes CRDs. The architectural boundary test (`internal/engine/boundary_test.go`, `TestEnginePackageBoundary`) enforces that `internal/engine/` never imports `internal/operator/` or `api/`.
 3. **Decoupled Proba Web Console**: The controller binary is completely Node-free and serves only `/api/v1`, SSE `/api/v1/events`, synchronous `/v1/invoke/{automation}`, MCP (`/mcp`), webhook and CloudEvents receivers (`/webhooks/*`, optionally split onto `--webhook-bind-address`), `/openapi.json`, and Prometheus `/metrics`. The standalone [Proba web console](../guides/proba.md) (`ui/` -> `ghcr.io/faberops/proba`) runs unprivileged nginx with zero cluster secrets and proxies `/api/v1` to the controller with `X-Faber-Origin: ui`.
 
 ## Component Topology
@@ -69,11 +69,11 @@ Faber consolidates all domain state into 7 orthogonal namespaced CRDs (`categori
 - **Namespaced RBAC Mode (`rbac.namespaced=true`)**: Deploys a namespace-scoped `Role` and `RoleBinding` with zero `ClusterRole` resources.
 - **Same-Namespace Reference Isolation**: Cross-namespace `repositoryRef`, `secretRef`, and `sandbox.templateRef` references are denied by default (`--allow-cross-namespace-refs=false`), and `--namespace-max-cost-usd-24h` caps rolling 24-hour spend per namespace.
 
-## Public Go SDKs (`pkg/engine` and `pkg/trigger`)
+## Extensibility
 
-External Go applications can embed Faber's bounded agent runtime and CloudEvents incident emitter directly without Kubernetes dependencies:
+Faber is extended declaratively without compiling or importing Go packages:
 
-- `github.com/faberops/faber/pkg/engine` (Apache-2.0): Exports `Runner`, `RunRequest`, `RunResult`, `Event`, `EventSink`, `LLMClient`, `OpenAIClient`, `AnthropicClient`, `Governor`, `Tool`, `MCPClient`, `Sandbox`, `StrictSchema`, `CodeModeConfig`, `OCIToolkit`, and `HTTPFetchToolkit`.
-- `github.com/faberops/faber/pkg/trigger` (Apache-2.0, stdlib-only): Exports `Client`, `ClientConfig`, `IncidentEvent`, and `EmitResult` for pushing signed `dev.faberops.app.incident` CloudEvents v1.0 payloads to Faber.
-
-See [Starlark Code Mode, Built-In Read-Only Tools, and Go SDKs](../guides/codemode-and-sdk.md) for usage examples.
+- **Declarative CRDs and Private OCI Catalogs**: Package `Playbook`, `Connector`, `FailureSignature`, and `Validator` packs as Cosign-signed OCI v2 artifacts (see [FaberOps Catalogs](../guides/catalogs.md)).
+- **BYO Container Validators**: Run any language toolchain (Java, C/C++, Rust, Go, Python, Node, .NET) inside zero-egress `agent-sandbox` pods (see [Specialized Zero-Egress Sandbox Variants](../guides/sandbox-variants.md)).
+- **Starlark Code Mode and Built-In Read-Only Tools**: Compose read-only Kubernetes, MCP, and OCI registry lookups in one hermetic `run_script` turn (see [Starlark Code Mode and Built-In Read-Only Tools](../guides/codemode.md)).
+- **Webhooks and CloudEvents v1.0**: Push signed `dev.faberops.app.incident` payloads from any service over plain HTTP (see [Triggers and Zero-Cost Pre-Checks](../guides/triggers-and-prechecks.md)).
