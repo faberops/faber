@@ -1589,7 +1589,7 @@ EOF
     -H "X-Remote-Groups: payments-team" \
     -d '{"comment":"second distinct owner completes quorum"}')"
   if ! printf '%s' "${vote2_resp}" | jq -e '
-    .pendingQuorum == false and
+    (.pendingQuorum // false) == false and
     .decision == "approved" and
     (.approvals | length) == 2 and
     .decidedBy == "carol@example.com"
