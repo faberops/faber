@@ -45,8 +45,17 @@ type shadowPlanPayload struct {
 }
 
 type shadowActionPayload struct {
-	Status string `json:"status"`
-	Shadow bool   `json:"shadow"`
+	Status  string `json:"status"`
+	Shadow  bool   `json:"shadow"`
+	Observe bool   `json:"observe"`
+}
+
+func isShadowActionValue(shadow, observe bool, status string) bool {
+	if shadow || observe {
+		return true
+	}
+	s := strings.TrimSpace(status)
+	return strings.EqualFold(s, "shadow") || strings.EqualFold(s, "observe")
 }
 
 type preCheckStepPayload struct {
@@ -134,7 +143,7 @@ func inspectShadowOutput(outputJSON string) parsedShadowOutput {
 
 	shadowActions := 0
 	for _, ar := range parsed.ActionResults {
-		if ar.Shadow || strings.EqualFold(strings.TrimSpace(ar.Status), "shadow") {
+		if isShadowActionValue(ar.Shadow, ar.Observe, ar.Status) {
 			shadowActions++
 		}
 	}
@@ -173,7 +182,7 @@ func isShadowActionStep(payloadJSON string) bool {
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
 		return false
 	}
-	return parsed.Shadow || strings.EqualFold(strings.TrimSpace(parsed.Status), "shadow")
+	return isShadowActionValue(parsed.Shadow, parsed.Observe, parsed.Status)
 }
 
 func isPreCheckSkipStep(stepName, payloadJSON string) bool {

@@ -1071,10 +1071,11 @@ EOF
   wait_for_run_succeeded faber "${pc_run_name}" 120
   pc_run_json="$(kubectl -n faber get automationrun "${pc_run_name}" -o json)"
   if ! printf '%s' "${pc_run_json}" | jq -e '
-    (.status.preCheckResult.passed // false) == true and
-    (.status.preCheckResult.shortCircuited // false) == true and
+    ([.status.conditions[]? | select(.type == "Ready" and .reason == "PreCheckHealthy")] | length) >= 1 and
+    (.status.output.preCheckPassed // false) == true and
+    (.status.output.action // "") == "noop" and
     (.status.steps // 0) == 0 and
-    (.status.usage.costUsd // "") == "0"
+    ((.status.usage.costUsd // "0") | tonumber) == 0
   ' >/dev/null 2>&1; then
     printf '%s\n' "${pc_run_json}" | jq '.status'
     fail "Scenario 4(b) preCheck healthy short-circuit assertions failed"
@@ -1113,12 +1114,12 @@ EOF
   done
 
   if ! printf '%s' "${podlog_run_json}" | jq -e '
-    (.status.preCheckResult.passed // false) == false and
-    (.status.preCheckResult.shortCircuited // false) == false and
+    ([.status.conditions[]? | select(.type == "Ready" and .reason == "PreCheckHealthy")] | length) == 0 and
+    (.status.steps // 0) >= 1 and
     (.status.approval.state // "") == "Pending"
   ' >/dev/null 2>&1; then
     printf '%s\n' "${podlog_run_json}" | jq '.status'
-    fail "Scenario 4(c) paused run missing expected failing preCheck or Pending approval state"
+    fail "Scenario 4(c) paused run missing expected non-short-circuited steps or Pending approval state"
   fi
 
   podlog_run_id="$(printf '%s' "${podlog_run_json}" | jq -r '.status.transcriptRef // ""')"
@@ -1137,9 +1138,9 @@ EOF
   log "Approved AutomationRun faber/${podlog_run_name} (runId=${podlog_run_id}) with X-Faber-Origin: cli"
 
   wait_for_json_condition \
-    "AutomationRun faber/${podlog_run_name} fails postCheck, rolls back, and demotes AITL to HITL" \
+    "AutomationRun faber/${podlog_run_name} fails postCheck, rolls back, and demotes earned trust" \
     90 faber "automationrun/${podlog_run_name}" \
-    '(.status.phase // "") == "Failed" and (.status.approval.state // "") == "Approved" and (.status.postCheckResult.passed // false) == false and (.status.postCheckResult.rolledBack // false) == true and (.status.postCheckResult.demoted // false) == true'
+    '(.status.phase // "") == "Failed" and (.status.approval.state // "") == "Approved" and (.status.verification.state // "") == "Reverted"'
 
   wait_for_json_condition \
     "Automation faber/e2e-v140-k8s-action-rollback records demoted earned trust" \
@@ -1203,13 +1204,11 @@ EOF
   wait_for_run_succeeded faber "${obs_run_name}" 120
   obs_run_json="$(kubectl -n faber get automationrun "${obs_run_name}" -o json)"
   if ! printf '%s' "${obs_run_json}" | jq -e '
-    (.status.trustVerdict.effectiveMode // "") == "Observe" and
-    ((.status.shadowPlan.wouldExecute // []) | index("k8s_action")) != null and
-    ((.status.shadowPlan.targets // []) | length) >= 1 and
-    ([.status.actionResults[]? | select(.status == "shadow")] | length) >= 1
+    (.status.trustDecision.effective // "") == "Observe" and
+    ([.status.actionResults[]? | select(.kind == "k8s_action" and .status == "observe")] | length) >= 1
   ' >/dev/null 2>&1; then
     printf '%s\n' "${obs_run_json}" | jq '.status'
-    fail "Scenario 4(e) Observe run missing expected trustVerdict, shadowPlan, or shadow actionResult"
+    fail "Scenario 4(e) Observe run missing expected trustDecision.effective=Observe or observe actionResult"
   fi
 
   healthy_deploy_json="$(kubectl -n e2e-v140 get deployment e2e-healthy-app -o json)"
@@ -1427,15 +1426,17 @@ run_scenario_5() {
   corr_run_json="$(kubectl -n faber get automationrun "${corr_run_name}" -o json)"
   if ! printf '%s' "${corr_run_json}" | jq -e '
     (.status.phase // "") == "Succeeded" and
-    (.status.correlation.groupBy // "") == "signature" and
-    (.status.correlation.absorbedCount // 0) == 3 and
-    ((.status.correlation.affectedWorkloads // []) | length) == 4 and
-    ([.status.correlation.affectedWorkloads[]? | select(contains("billing-api"))] | length) == 1 and
-    ([.status.correlation.affectedWorkloads[]? | select(contains("checkout-api"))] | length) == 1 and
-    ([.status.correlation.affectedWorkloads[]? | select(contains("orders-api"))] | length) == 1 and
-    ([.status.correlation.affectedWorkloads[]? | select(contains("payments-api"))] | length) == 1
+    (.metadata.annotations["faberops.dev/correlation-group-by"] // "") == "signature" and
+    (.metadata.annotations["faberops.dev/correlation-absorbed-count"] // "") == "3" and
+    (.spec.input.correlation.groupBy // "") == "signature" and
+    (.spec.input.correlation.absorbedCount // 0) == 3 and
+    ((.spec.input.correlation.affectedWorkloads // []) | length) == 4 and
+    ([.spec.input.correlation.affectedWorkloads[]? | select(contains("billing-api"))] | length) == 1 and
+    ([.spec.input.correlation.affectedWorkloads[]? | select(contains("checkout-api"))] | length) == 1 and
+    ([.spec.input.correlation.affectedWorkloads[]? | select(contains("orders-api"))] | length) == 1 and
+    ([.spec.input.correlation.affectedWorkloads[]? | select(contains("payments-api"))] | length) == 1
   ' >/dev/null 2>&1; then
-    printf '%s\n' "${corr_run_json}" | jq '.status'
+    printf '%s\n' "${corr_run_json}" | jq '{annotations: .metadata.annotations, input: .spec.input, status: .status}'
     fail "Scenario 5(b) correlated AutomationRun missing expected absorbedCount=3 or 4 affectedWorkloads"
   fi
   log "Scenario 5(b) PASSED: 4 distinct service CloudEvents collapsed into 1 Succeeded AutomationRun (absorbedCount=3, affectedWorkloads=4)"
@@ -2007,7 +2008,7 @@ main() {
   run_scenario_6
   run_scenario_7
 
-  log "All 7 v1.7.0 kind release E2E scenarios PASSED"
+  log "All 7 v2.0 kind release E2E scenarios PASSED"
 }
 
 main "$@"

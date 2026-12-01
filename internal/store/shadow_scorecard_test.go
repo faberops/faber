@@ -157,3 +157,58 @@ func TestShadowScorecardV2MetricsAndMarkdown(t *testing.T) {
 		}
 	}
 }
+
+func TestShadowScorecardCountsObserveActionSteps(t *testing.T) {
+	t.Parallel()
+
+	st, err := OpenSQLite(context.Background(), SQLiteOptions{Path: t.TempDir() + "/scorecard-observe.db"})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close sqlite store: %v", err)
+		}
+	})
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	fin := now.Add(-5*time.Minute + 12*time.Second)
+
+	if err := st.CreateRun(ctx, &Run{
+		ID:         "v2-observe-step",
+		Namespace:  "faber",
+		Name:       "run-observe",
+		PolicyName: "shadow-restart",
+		Phase:      "Succeeded",
+		DryRun:     false,
+		Steps:      2,
+		CostUSD:    0.02,
+		OutputJSON: `{"action":"k8s_action","summary":"would restart"}`,
+		StartedAt:  now.Add(-5 * time.Minute),
+		FinishedAt: &fin,
+		UpdatedAt:  fin,
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := st.AppendStep(ctx, &RunStep{
+		RunID:       "v2-observe-step",
+		Seq:         1,
+		Kind:        StepKindAction,
+		Name:        "shadow-restart",
+		PayloadJSON: `{"routeName":"shadow-restart","kind":"k8s_action","status":"observe","observe":true}`,
+	}); err != nil {
+		t.Fatalf("AppendStep: %v", err)
+	}
+
+	card, err := st.GetShadowScorecard(ctx, now.Add(-7*24*time.Hour), nil)
+	if err != nil {
+		t.Fatalf("GetShadowScorecard: %v", err)
+	}
+	if card.ShadowRuns != 1 || card.ProposedActions != 1 {
+		t.Fatalf("got ShadowRuns=%d ProposedActions=%d, want 1/1", card.ShadowRuns, card.ProposedActions)
+	}
+	if len(card.ByPolicy) != 1 || card.ByPolicy[0].PolicyName != "shadow-restart" || card.ByPolicy[0].ProposedActions != 1 {
+		t.Fatalf("unexpected ByPolicy: %+v", card.ByPolicy)
+	}
+}
