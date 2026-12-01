@@ -41,7 +41,7 @@ flowchart LR
 
 ## Custom Resources (`faberops.dev/v1beta1`)
 
-Faber consolidates all domain state into 7 orthogonal namespaced CRDs (`categories=faber`, see [ADR 0001](../adr/0001-v1beta1-seven-crd-model.md) and the generated [CRD API Reference](../reference/api.md)):
+Faber consolidates all domain state into 7 orthogonal namespaced CRDs (`categories=faber`, see the generated [CRD API Reference](../reference/api.md)):
 
 - **`Connector`** (`fconn`): Single typed external endpoint inventory (`llm`, `prometheus`, `loki`, `victorialogs`, `alertmanager`, `grafana`, `pagerduty`, `hubble`, `tetragon`, `slack`, `matrix`, `webhook`, `mcp`) with `url`, `secretRef`, `capabilities`, and optional `default: true` per type. `kubectl get fconn` lists every outbound integration in the namespace.
 - **`Repository`** (`frepo`): GitOps, IaC (Terraform/OpenTofu), Helm, or application repository with forge auth, zero-egress validator (`base`, `security`, `iac`, or BYO container image), guardrails, ownership overrides, and `.faber/rules.md` learning.

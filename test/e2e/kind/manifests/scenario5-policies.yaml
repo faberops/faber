@@ -5,6 +5,9 @@ metadata:
   namespace: faber
 spec:
   version: 2.0.0
+  requires:
+    validator:
+      required: false
   prompt: |
     E2E_SCENARIO_5_LEARNING_HITL
     Propose a rollout-restart k8s_action for Deployment e2e-v140/e2e-healthy-app requiring HITL approval.

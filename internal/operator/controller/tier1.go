@@ -73,7 +73,9 @@ func resolveTier1Config(repo *faberv1beta1.Repository, auto *faberv1beta1.Automa
 	enabled := repo != nil && repo.Spec.Validator != nil
 	if pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil {
 		req := pb.Spec.Requires.Validator
-		if req.Required == nil || *req.Required {
+		if req.Required != nil {
+			enabled = *req.Required
+		} else {
 			enabled = true
 		}
 	}

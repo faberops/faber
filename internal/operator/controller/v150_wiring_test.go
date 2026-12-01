@@ -38,6 +38,14 @@ func TestResolveTier1ConfigAndSuggestedRuleLearningCapture(t *testing.T) {
 	if !cfg.enabled || cfg.templateName != "faber-sandbox" || cfg.templateNamespace != ns {
 		t.Fatalf("unexpected resolved tier1 config: %+v", cfg)
 	}
+	notRequired := false
+	pbNoSandbox := pb.DeepCopy()
+	pbNoSandbox.Spec.Requires = &faberv1beta1.PlaybookRequirements{
+		Validator: &faberv1beta1.PlaybookValidatorRequirement{Required: &notRequired},
+	}
+	if optOut := resolveTier1Config(repo, auto, pbNoSandbox); optOut.enabled {
+		t.Fatalf("expected requires.validator.required=false to disable Tier 1 sandbox, got %+v", optOut)
+	}
 
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-learn", UID: "uid-learn"},
