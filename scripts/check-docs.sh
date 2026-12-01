@@ -14,7 +14,8 @@ cd "${REPO_ROOT}"
 echo "Checking generated CRD API and faberctl CLI reference docs..."
 make gen-docs \
   API_DOC_OUT="${TMP_DIR}/api.md" \
-  CLI_DOC_OUT="${TMP_DIR}/cli.md" >/dev/null
+  CLI_DOC_OUT="${TMP_DIR}/cli.md" \
+  DOCGEN_SYNC_VERSION=false >/dev/null
 
 if ! diff -u "${REPO_ROOT}/docs/reference/api.md" "${TMP_DIR}/api.md"; then
   echo "FAIL: docs/reference/api.md is out of date. Run 'make gen-docs'." >&2

@@ -153,23 +153,16 @@ func collectYAMLPaths(node *yaml.Node, prefix string, out *[]string) {
 	}
 }
 
-// CheckVersionParity verifies that every --version X.Y.Z flag across mdFiles matches
-// the chart version declared in charts/faber/Chart.yaml.
+// CheckVersionParity verifies that every Faber Helm chart --version flag, Faber
+// image tag line, and ghcr.io/faberops/faber*:vX.Y.Z reference across mdFiles
+// matches the version and appVersion declared in charts/faber/Chart.yaml.
 func CheckVersionParity(chartYAMLPath, repoRoot string, mdFiles []string) []string {
-	rawChart, err := os.ReadFile(chartYAMLPath) // #nosec G304 -- repo-controlled Chart.yaml path
+	info, err := ReadChartVersion(chartYAMLPath)
 	if err != nil {
-		return []string{fmt.Sprintf("version parity: read %s: %v", chartYAMLPath, err)}
+		return []string{fmt.Sprintf("version parity: %v", err)}
 	}
-	var chartMeta struct {
-		Version string `yaml:"version"`
-	}
-	if err := yaml.Unmarshal(rawChart, &chartMeta); err != nil {
-		return []string{fmt.Sprintf("version parity: parse %s: %v", chartYAMLPath, err)}
-	}
-	expected := strings.TrimSpace(chartMeta.Version)
-	if expected == "" {
-		return []string{fmt.Sprintf("version parity: empty .version in %s", chartYAMLPath)}
-	}
+	expected := info.Version
+	expectedApp := info.AppVersion
 
 	var issues []string
 	for _, path := range mdFiles {
@@ -180,11 +173,31 @@ func CheckVersionParity(chartYAMLPath, repoRoot string, mdFiles []string) []stri
 		}
 		lines := strings.Split(string(raw), "\n")
 		for idx, line := range lines {
-			matches := versionFlagRE.FindAllStringSubmatch(line, -1)
-			for _, m := range matches {
-				if m[1] != expected {
-					issues = append(issues, fmt.Sprintf("version parity: %s:%d has --version %s, expected %s (from charts/faber/Chart.yaml)",
-						relPath(repoRoot, path), idx+1, m[1], expected))
+			if !isCatalogVersionContext(lines, idx) {
+				matches := versionFlagRE.FindAllStringSubmatch(line, -1)
+				for _, m := range matches {
+					if m[1] != expected {
+						issues = append(issues, fmt.Sprintf("version parity: %s:%d has --version %s, expected %s (from charts/faber/Chart.yaml)",
+							relPath(repoRoot, path), idx+1, m[1], expected))
+					}
+				}
+			}
+			if idx > 0 && faberImageRepoRE.MatchString(lines[idx-1]) {
+				if m := yamlImageTagLineRE.FindStringSubmatch(line); m != nil {
+					wantTag := expectedApp
+					if !strings.HasPrefix(m[2], "v") {
+						wantTag = strings.TrimPrefix(expectedApp, "v")
+					}
+					if m[2] != wantTag {
+						issues = append(issues, fmt.Sprintf("version parity: %s:%d has image tag %s, expected %s (from charts/faber/Chart.yaml)",
+							relPath(repoRoot, path), idx+1, m[2], wantTag))
+					}
+				}
+			}
+			for _, m := range faberImageRefTagRE.FindAllStringSubmatch(line, -1) {
+				if m[2] != expectedApp {
+					issues = append(issues, fmt.Sprintf("version parity: %s:%d has image ref tag %s, expected %s (from charts/faber/Chart.yaml)",
+						relPath(repoRoot, path), idx+1, m[2], expectedApp))
 				}
 			}
 		}

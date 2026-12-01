@@ -16,7 +16,7 @@ UI_WEB_DIR := internal/ui/web
 API_DOC_OUT ?= docs/reference/api.md
 CLI_DOC_OUT ?= docs/reference/cli.md
 
-.PHONY: all ui-typecheck ui-build build build-faberctl build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas gen-docs check-docs helm-check eval vet fmt test test-race lint tidy clean
+.PHONY: all ui-typecheck ui-build build build-faberctl build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas gen-docs sync-version bump-version check-docs helm-check eval vet fmt test test-race lint tidy clean
 
 all: generate manifests sync-crds ui-build check-sandbox-schemas check-docs vet test-race eval lint helm-check build build-faberctl
 
@@ -63,8 +63,19 @@ check-dashboards:
 check-sandbox-schemas:
 	./scripts/check-sandbox-schemas.sh
 
+DOCGEN_SYNC_VERSION ?= true
+
 gen-docs:
-	$(GO) run ./cmd/faber-docgen generate --crd-dir config/crd/bases --api-out $(API_DOC_OUT) --cli-out $(CLI_DOC_OUT)
+	$(GO) run ./cmd/faber-docgen generate --crd-dir config/crd/bases --api-out $(API_DOC_OUT) --cli-out $(CLI_DOC_OUT) --repo-root . --sync-version=$(DOCGEN_SYNC_VERSION)
+
+sync-version:
+	$(GO) run ./cmd/faber-docgen sync-version --repo-root .
+
+bump-version:
+	@test -n "$(VERSION)" || (echo "Usage: make bump-version VERSION=X.Y.Z" >&2; exit 2)
+	$(GO) run ./cmd/faber-docgen bump-version --repo-root . --version "$(VERSION)"
+	$(MAKE) gen-docs
+	$(MAKE) check-docs
 
 check-docs:
 	./scripts/check-docs.sh

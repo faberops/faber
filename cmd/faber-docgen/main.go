@@ -28,6 +28,10 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 		return runGenerate(args[1:], stdout, stderr)
 	case "check":
 		return runCheck(args[1:], stdout, stderr)
+	case "sync-version":
+		return runSyncVersion(args[1:], stdout, stderr)
+	case "bump-version":
+		return runBumpVersion(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -43,13 +47,17 @@ func runGenerate(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var (
-		crdDir string
-		apiOut string
-		cliOut string
+		crdDir      string
+		apiOut      string
+		cliOut      string
+		repoRoot    string
+		syncVersion bool
 	)
 	fs.StringVar(&crdDir, "crd-dir", filepath.Join("config", "crd", "bases"), "Directory containing generated CRD YAML files")
 	fs.StringVar(&apiOut, "api-out", filepath.Join("docs", "reference", "api.md"), "Output path for generated CRD API reference")
 	fs.StringVar(&cliOut, "cli-out", filepath.Join("docs", "reference", "cli.md"), "Output path for generated faberctl CLI reference")
+	fs.StringVar(&repoRoot, "repo-root", ".", "Repository root directory for automatic version sync")
+	fs.BoolVar(&syncVersion, "sync-version", false, "Sync Faber version pins in README.md and docs/ from charts/faber/Chart.yaml")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -78,7 +86,89 @@ func runGenerate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	if syncVersion {
+		chartPath := filepath.Join(repoRoot, "charts", "faber", "Chart.yaml")
+		if _, statErr := os.Stat(chartPath); statErr == nil {
+			changed, syncErr := docgen.SyncVersions(repoRoot)
+			if syncErr != nil {
+				writef(stderr, "faber-docgen: sync versions: %v\n", syncErr)
+				return 1
+			}
+			if len(changed) > 0 {
+				writef(stdout, "Synced versions in %d doc file(s)\n", len(changed))
+			}
+		}
+	}
+
 	writef(stdout, "Generated %s and %s\n", apiOut, cliOut)
+	return 0
+}
+
+func runSyncVersion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("faber-docgen sync-version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var repoRoot string
+	fs.StringVar(&repoRoot, "repo-root", ".", "Repository root directory")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	changed, err := docgen.SyncVersions(repoRoot)
+	if err != nil {
+		writef(stderr, "faber-docgen: %v\n", err)
+		return 1
+	}
+	if len(changed) == 0 {
+		writef(stdout, "OK: all documentation version pins already match charts/faber/Chart.yaml.\n")
+		return 0
+	}
+	for _, file := range changed {
+		writef(stdout, "Updated %s\n", file)
+	}
+	writef(stdout, "Synced versions in %d file(s).\n", len(changed))
+	return 0
+}
+
+func runBumpVersion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("faber-docgen bump-version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		repoRoot string
+		version  string
+	)
+	fs.StringVar(&repoRoot, "repo-root", ".", "Repository root directory")
+	fs.StringVar(&version, "version", "", "Target semver version (for example 1.7.0)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if version == "" {
+		writef(stderr, "faber-docgen bump-version: --version is required (for example --version 1.7.0)\n")
+		return 2
+	}
+
+	chartPath := filepath.Join(repoRoot, "charts", "faber", "Chart.yaml")
+	info, err := docgen.BumpChartVersion(chartPath, version)
+	if err != nil {
+		writef(stderr, "faber-docgen: %v\n", err)
+		return 1
+	}
+	changed, err := docgen.SyncVersions(repoRoot)
+	if err != nil {
+		writef(stderr, "faber-docgen: %v\n", err)
+		return 1
+	}
+	writef(stdout, "Bumped charts/faber/Chart.yaml to version %s (appVersion %s) and synced %d doc file(s).\n",
+		info.Version, info.AppVersion, len(changed))
 	return 0
 }
 
@@ -123,10 +213,12 @@ func writef(w io.Writer, format string, args ...any) {
 }
 
 func printUsage(w io.Writer) {
-	writef(w, `Usage: faber-docgen <generate|check> [flags]
+	writef(w, `Usage: faber-docgen <generate|check|sync-version|bump-version> [flags]
 
 Subcommands:
-  generate  Generate docs/reference/api.md and docs/reference/cli.md
-  check     Verify Helm values parity, version parity, relative links, and prose hygiene
+  generate      Generate docs/reference/api.md and docs/reference/cli.md and sync doc versions
+  check         Verify Helm values parity, version parity, relative links, and prose hygiene
+  sync-version  Sync Faber version pins in README.md and docs/ from charts/faber/Chart.yaml
+  bump-version  Update charts/faber/Chart.yaml to --version X.Y.Z and sync all docs
 `)
 }
