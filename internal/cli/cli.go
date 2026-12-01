@@ -12,23 +12,28 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/faberops/faber/internal/catalog"
 )
 
 const defaultSyncInvokeTimeout = 6 * time.Minute
 
 // Options configures a single CLI invocation.
 type Options struct {
-	Version      string
-	Stdout       io.Writer
-	Stderr       io.Writer
-	EnvLookup    func(string) (string, bool)
-	HTTPClient   *http.Client
-	ClusterProbe func(context.Context) (*ClusterCapabilities, error)
+	Version          string
+	Stdout           io.Writer
+	Stderr           io.Writer
+	EnvLookup        func(string) (string, bool)
+	HTTPClient       *http.Client
+	ClusterProbe     func(context.Context) (*ClusterCapabilities, error)
+	CatalogOCIOpts   *catalog.OCIOptions
+	KubectlApplyFunc func(ctx context.Context, yamlDoc string, namespace string) (string, error)
 }
 
 type globalConfig struct {
 	server     string
 	token      string
+	tokenSet   bool
 	jsonOutput bool
 	timeout    time.Duration
 	timeoutSet bool
@@ -109,6 +114,8 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runLearning(ctx, subArgs, &gcfg, opts)
 	case "pack":
 		return runPack(ctx, subArgs, &gcfg, opts)
+	case "catalog":
+		return runCatalog(ctx, subArgs, &gcfg, opts)
 	case "init":
 		return runInit(ctx, subArgs, &gcfg, opts)
 	default:
@@ -126,8 +133,11 @@ func registerGlobalFlags(fs *flag.FlagSet, cfg *globalConfig) {
 
 func markTimeoutIfSet(fs *flag.FlagSet, cfg *globalConfig) {
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "timeout" {
+		switch f.Name {
+		case "timeout":
 			cfg.timeoutSet = true
+		case "token":
+			cfg.tokenSet = true
 		}
 	})
 }
@@ -1317,6 +1327,7 @@ Commands:
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
   learning              Inspect active learning signals and propose rules pull requests
   pack                  List, inspect, and render built-in policy presets
+  catalog               Search, inspect, install, diff, upgrade, validate, test, build, and publish catalog packs
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
   help                  Show this usage summary
 `)

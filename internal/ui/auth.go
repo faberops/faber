@@ -91,6 +91,7 @@ type WhoAmIResponse struct {
 	Subject          string   `json:"subject,omitempty"`
 	Groups           []string `json:"groups,omitempty"`
 	WatchNamespaces  []string `json:"watchNamespaces"`
+	CatalogSources   []string `json:"catalogSources"`
 	UIEnabled        bool     `json:"uiEnabled"`
 	UIReadOnly       bool     `json:"uiReadOnly"`
 	WebhookDedicated bool     `json:"webhookDedicated"`
@@ -121,6 +122,15 @@ func isMutatingHTTPMethod(method string) bool {
 	default:
 		return false
 	}
+}
+
+// isPureReadOnlyPostEndpoint reports whether a POST request performs zero
+// cluster, store, or Git mutations and is safe in read-only UI mode.
+func isPureReadOnlyPostEndpoint(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return r.Method == http.MethodPost && r.URL.Path == "/api/v1/catalog/render"
 }
 
 type principalContextKey struct{}
@@ -886,7 +896,7 @@ func (a *authController) middleware(next http.Handler) http.Handler {
 				next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), principal)))
 				return
 			}
-			if !isUnauthenticatedRequest(r) && isMutatingHTTPMethod(r.Method) {
+			if !isUnauthenticatedRequest(r) && isMutatingHTTPMethod(r.Method) && !isPureReadOnlyPostEndpoint(r) {
 				a.writeAuthError(w, http.StatusUnauthorized, "missing trusted proxy user header")
 				return
 			}

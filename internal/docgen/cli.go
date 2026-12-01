@@ -254,6 +254,63 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
+		Name:        "catalog",
+		Description: "Search, inspect, install, diff, upgrade, validate, test, build, and publish FaberOps catalog packs.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"catalog", "search"},
+				Synopsis:    "faberctl catalog search [query] [flags]",
+				Description: "Search merged embedded, local, and OCI catalog packs by query, category, tag, tier, or source.",
+			},
+			{
+				Path:        []string{"catalog", "inspect"},
+				Synopsis:    "faberctl catalog inspect <category>/<name> [flags]",
+				Description: "Show full catalog pack metadata, parameters, required RBAC, required secrets, and template preview.",
+			},
+			{
+				Path:        []string{"catalog", "install"},
+				Synopsis:    "faberctl catalog install <category>/<name> [flags]",
+				Description: "Render parameterized provenance-pinned GitOps YAML with RBAC delta summary, optionally applying with `--apply`.",
+			},
+			{
+				Path:        []string{"catalog", "diff"},
+				Synopsis:    "faberctl catalog diff <dir> [flags]",
+				Description: "Compare installed catalog-pinned YAML files against upstream catalog sources and show unified diffs.",
+			},
+			{
+				Path:        []string{"catalog", "upgrade"},
+				Synopsis:    "faberctl catalog upgrade <dir> [flags]",
+				Description: "Upgrade outdated catalog-pinned YAML files in place while preserving saved render parameters (supports `--dry-run`).",
+			},
+			{
+				Path:        []string{"catalog", "init"},
+				Synopsis:    "faberctl catalog init <dir> [flags]",
+				Description: "Scaffold a new private or community catalog repository with a sample pack, eval fixture, and validation workflow.",
+			},
+			{
+				Path:        []string{"catalog", "validate"},
+				Synopsis:    "faberctl catalog validate <path> [flags]",
+				Description: "Validate a catalog pack or catalog repository against embedded CRD schemas, RBAC rules, trust-mode policies, and secret hygiene.",
+			},
+			{
+				Path:        []string{"catalog", "test"},
+				Synopsis:    "faberctl catalog test <path> [flags]",
+				Description: "Validate a catalog pack or repository and execute all offline eval fixtures under `evals/`.",
+			},
+			{
+				Path:        []string{"catalog", "build"},
+				Synopsis:    "faberctl catalog build <dir> [flags]",
+				Description: "Build a deterministic `index.json` manifest from all packs in a catalog repository.",
+			},
+			{
+				Path:        []string{"catalog", "publish"},
+				Synopsis:    "faberctl catalog publish <dir> <oci-ref> [flags]",
+				Description: "Package and push a catalog repository or single pack to an OCI v2 registry using `--token` or `FABER_CATALOG_TOKEN`.",
+			},
+		},
+	},
+	{
 		Name:        "init",
 		Description: "Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tier 1 clusters.",
 		HasSubcmds:  false,
@@ -311,7 +368,8 @@ func GenerateCLI() (string, error) {
 	b.WriteString("| Variable | Flag | Description |\n")
 	b.WriteString("| --- | --- | --- |\n")
 	b.WriteString("| `FABER_SERVER` | `--server` | Default Faber HTTP API base URL when `--server` is omitted. |\n")
-	b.WriteString("| `FABER_TOKEN` | `--token` | Default Bearer token when `--token` is omitted. |\n\n")
+	b.WriteString("| `FABER_TOKEN` | `--token` | Default Bearer token when `--token` is omitted. |\n")
+	b.WriteString("| `FABER_CATALOG_TOKEN` | `--token` | Default OCI registry authentication token (`token` or `user:password`) for `faberctl catalog` OCI operations. |\n\n")
 
 	b.WriteString("## Commands\n\n")
 	b.WriteString("| Command | Description |\n")

@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/catalog"
 	"github.com/faberops/faber/internal/gitops/fleet"
 	"github.com/faberops/faber/internal/gitops/learning"
 	"github.com/faberops/faber/internal/gitops/presets"
@@ -81,6 +82,8 @@ type ServerConfig struct {
 	LearningProposer LearningProposer
 	FleetRole        fleet.Role
 	FleetHub         *fleet.HubService
+	CatalogManager   *catalog.CatalogManager
+	CatalogSources   []string
 	WebFS            fs.FS
 	Now              func() time.Time
 	Logger           *slog.Logger
@@ -202,6 +205,8 @@ type Server struct {
 	authorizer        *Authorizer
 	fleetRole         fleet.Role
 	fleetHub          *fleet.HubService
+	catalogManager    *catalog.CatalogManager
+	catalogSources    []string
 	watchNamespaces   []string
 	watchNamespaceSet map[string]struct{}
 	webhookHandler    http.Handler
@@ -282,6 +287,19 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		fleetRole = fleet.RoleStandalone
 	}
 
+	catalogMgr := cfg.CatalogManager
+	if catalogMgr == nil {
+		var err error
+		catalogMgr, err = catalog.NewCatalogManager(catalog.ManagerOptions{
+			Metrics: cfg.Metrics,
+			Now:     nowFn,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("ui: init default catalog manager: %w", err)
+		}
+	}
+	catalogSources := normalizeCatalogSourceURLs(cfg.CatalogSources, catalogMgr)
+
 	s := &Server{
 		bindAddress:       addr,
 		version:           cfg.Version,
@@ -297,6 +315,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		authorizer:        NewAuthorizer(reader, cfg.Metrics, cfg.Audit, logger),
 		fleetRole:         fleetRole,
 		fleetHub:          cfg.FleetHub,
+		catalogManager:    catalogMgr,
+		catalogSources:    catalogSources,
 		watchNamespaces:   watched,
 		watchNamespaceSet: watchedSet,
 		webhookHandler:    cfg.WebhookHandler,
@@ -320,7 +340,7 @@ func (s *Server) uiReadOnlyMiddleware(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isMutatingHTTPMethod(r.Method) && strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderFaberOrigin)), string(faberv1alpha1.TriggerOriginUI)) {
+		if isMutatingHTTPMethod(r.Method) && !isPureReadOnlyPostEndpoint(r) && strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderFaberOrigin)), string(faberv1alpha1.TriggerOriginUI)) {
 			s.writeJSON(w, http.StatusForbidden, map[string]string{
 				"error": "UI is running in read-only mode, use faberctl or CRDs for mutations",
 			})
@@ -388,6 +408,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/artifacts/{id}", s.handleGetArtifact)
 	s.mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
 	s.mux.HandleFunc("GET /api/v1/presets", s.handleListPresets)
+	s.mux.HandleFunc("GET /api/v1/catalog", s.handleListCatalog)
+	s.mux.HandleFunc("GET /api/v1/catalog/{category}/{name}", s.handleGetCatalogPack)
+	s.mux.HandleFunc("POST /api/v1/catalog/render", s.handleRenderCatalogPack)
 	s.mux.HandleFunc("POST /api/v1/policies/{name}/runs", s.handleTriggerPolicyRun)
 	s.mux.HandleFunc("POST /api/v1/policies/{namespace}/{name}/run", s.handleTriggerPolicyRun)
 	s.mux.HandleFunc("GET /api/v1/clusters", s.handleListClusters)
@@ -460,6 +483,33 @@ func (s *Server) watchNamespacesCopy() []string {
 	return out
 }
 
+func (s *Server) catalogSourcesCopy() []string {
+	if len(s.catalogSources) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(s.catalogSources))
+	copy(out, s.catalogSources)
+	return out
+}
+
+func normalizeCatalogSourceURLs(configured []string, mgr *catalog.CatalogManager) []string {
+	var out []string
+	for _, raw := range configured {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) > 0 || mgr == nil {
+		return out
+	}
+	for _, src := range mgr.Sources() {
+		if src.Kind != catalog.SourceKindEmbedded && strings.TrimSpace(src.URL) != "" {
+			out = append(out, src.URL)
+		}
+	}
+	return out
+}
+
 func (s *Server) isWatchedNamespace(ns string) bool {
 	if len(s.watchNamespaces) == 0 {
 		return true
@@ -528,6 +578,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 		trustedProxy = s.auth.hasTrustedProxy()
 	}
 	watchNS := s.watchNamespacesCopy()
+	catalogSources := s.catalogSourcesCopy()
 	fleetRole := string(s.fleetRole)
 	if fleetRole == "" {
 		fleetRole = string(fleet.RoleStandalone)
@@ -539,6 +590,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 			TrustedProxy:     false,
 			FleetRole:        fleetRole,
 			WatchNamespaces:  watchNS,
+			CatalogSources:   catalogSources,
 			UIEnabled:        !s.uiDisabled,
 			UIReadOnly:       s.uiReadOnly,
 			WebhookDedicated: s.webhookDedicated,
@@ -554,6 +606,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 			TrustedProxy:     trustedProxy,
 			FleetRole:        fleetRole,
 			WatchNamespaces:  watchNS,
+			CatalogSources:   catalogSources,
 			UIEnabled:        !s.uiDisabled,
 			UIReadOnly:       s.uiReadOnly,
 			WebhookDedicated: s.webhookDedicated,
@@ -569,6 +622,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 		Subject:          principal.Subject,
 		Groups:           principal.Groups,
 		WatchNamespaces:  watchNS,
+		CatalogSources:   catalogSources,
 		UIEnabled:        !s.uiDisabled,
 		UIReadOnly:       s.uiReadOnly,
 		WebhookDedicated: s.webhookDedicated,

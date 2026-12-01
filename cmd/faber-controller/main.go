@@ -29,6 +29,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/catalog"
 	gitopscontext "github.com/faberops/faber/internal/gitops/context"
 	"github.com/faberops/faber/internal/gitops/controller"
 	"github.com/faberops/faber/internal/gitops/fleet"
@@ -53,7 +54,10 @@ func init() {
 	utilruntime.Must(faberv1alpha1.AddToScheme(scheme))
 }
 
-const defaultLeaderElectionID = "faber-controller.faberops.dev"
+const (
+	defaultLeaderElectionID       = "faber-controller.faberops.dev"
+	defaultCatalogRefreshInterval = 15 * time.Minute
+)
 
 type config struct {
 	healthProbeAddr          string
@@ -109,6 +113,9 @@ type config struct {
 	attributionEmail         string
 	learningEnabled          bool
 	learningInterval         time.Duration
+	catalogSources           []string
+	catalogRefreshInterval   time.Duration
+	catalogToken             string
 }
 
 func main() {
@@ -391,6 +398,16 @@ func run(args []string) error {
 		return fmt.Errorf("init multi-cluster client pool: %w", err)
 	}
 
+	catalogMgr, err := buildCatalogManager(cfg, metrics)
+	if err != nil {
+		return fmt.Errorf("init catalog manager: %w", err)
+	}
+	logger.Info("initialized catalog manager",
+		slog.Int("configured_sources", len(cfg.catalogSources)),
+		slog.Duration("refresh_interval", cfg.catalogRefreshInterval),
+		slog.Bool("registry_token_configured", cfg.catalogToken != ""),
+	)
+
 	apiSrv, err := ui.NewServer(ui.ServerConfig{
 		BindAddress: cfg.apiAddr,
 		Version:     version,
@@ -424,6 +441,8 @@ func run(args []string) error {
 		LearningProposer: learningSvc,
 		FleetRole:        cfg.fleetRole,
 		FleetHub:         fleetHub,
+		CatalogManager:   catalogMgr,
+		CatalogSources:   cfg.catalogSources,
 		Logger:           logger,
 	})
 	if err != nil {
@@ -754,6 +773,8 @@ func run(args []string) error {
 		slog.Bool("attribution_enabled", cfg.attribution),
 		slog.Bool("learning_enabled", cfg.learningEnabled),
 		slog.Duration("learning_interval", cfg.learningInterval),
+		slog.Duration("catalog_refresh_interval", cfg.catalogRefreshInterval),
+		slog.Int("catalog_source_count", len(cfg.catalogSources)),
 	}
 	if cfg.leaderElectionNamespace != "" {
 		startAttrs = append(startAttrs, slog.String("leader_election_namespace", cfg.leaderElectionNamespace))
@@ -831,8 +852,12 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.attributionEmail, "attribution-email", forge.DefaultAttributionEmail, "Default Co-authored-by email address for automated commits.")
 	fs.BoolVar(&cfg.learningEnabled, "learning", envBoolOrDefault("FABER_LEARNING_ENABLED", true), "Enable closed-loop active learning signal capture and rules PR proposals (env FABER_LEARNING_ENABLED).")
 	fs.DurationVar(&cfg.learningInterval, "learning-interval", learning.DefaultSweepInterval, "Interval for periodic active learning rules sweeps (0 disables background sweeps).")
+	var catalogSourceFlags stringSliceFlag
+	fs.Var(&catalogSourceFlags, "catalog-source", "Repeatable external catalog source URL (oci://..., dir://..., or local directory path).")
+	fs.DurationVar(&cfg.catalogRefreshInterval, "catalog-refresh-interval", envDurationOrDefault("FABER_CATALOG_REFRESH_INTERVAL", defaultCatalogRefreshInterval), "Cache TTL / refresh interval for configured catalog sources (env FABER_CATALOG_REFRESH_INTERVAL).")
 	cfg.notifyMatrixAccessToken = strings.TrimSpace(os.Getenv("FABER_MATRIX_ACCESS_TOKEN"))
 	cfg.notifyWebhookSecret = strings.TrimSpace(os.Getenv("FABER_NOTIFY_WEBHOOK_SECRET"))
+	cfg.catalogToken = strings.TrimSpace(os.Getenv("FABER_CATALOG_TOKEN"))
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -926,6 +951,20 @@ func parseFlags(args []string) (config, error) {
 	}
 	if cfg.learningInterval < 0 {
 		return config{}, fmt.Errorf("--learning-interval must be non-negative")
+	}
+	if cfg.catalogRefreshInterval < 0 {
+		return config{}, fmt.Errorf("--catalog-refresh-interval must be non-negative")
+	}
+	if cfg.catalogRefreshInterval == 0 {
+		cfg.catalogRefreshInterval = defaultCatalogRefreshInterval
+	}
+	if len(catalogSourceFlags) > 0 {
+		cfg.catalogSources = append([]string(nil), catalogSourceFlags...)
+	} else if envSources := splitCSVFlag(os.Getenv("FABER_CATALOG_SOURCES")); len(envSources) > 0 {
+		cfg.catalogSources = envSources
+	}
+	if _, err := buildCatalogManager(cfg, nil); err != nil {
+		return config{}, fmt.Errorf("--catalog-source: %w", err)
 	}
 	cfg.publicURL = strings.TrimRight(strings.TrimSpace(cfg.publicURL), "/")
 	if cfg.publicURL == "" {
@@ -1028,6 +1067,66 @@ func envBoolOrDefault(key string, fallback bool) bool {
 		return fallback
 	}
 	return parsed
+}
+
+func envDurationOrDefault(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return fmt.Errorf("value must not be empty")
+	}
+	*s = append(*s, trimmed)
+	return nil
+}
+
+func parseCatalogRegistryAuth(raw string) catalog.RegistryAuth {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return catalog.RegistryAuth{}
+	}
+	if user, pass, ok := strings.Cut(trimmed, ":"); ok && user != "" && pass != "" && !strings.ContainsAny(user, " \t") {
+		return catalog.RegistryAuth{
+			Username: user,
+			Password: pass,
+		}
+	}
+	return catalog.RegistryAuth{BearerToken: trimmed}
+}
+
+func buildCatalogManager(cfg config, metrics *observability.Metrics) (*catalog.CatalogManager, error) {
+	auth := parseCatalogRegistryAuth(cfg.catalogToken)
+	sources := make([]catalog.SourceConfig, 0, len(cfg.catalogSources))
+	for _, rawURL := range cfg.catalogSources {
+		sources = append(sources, catalog.SourceConfig{
+			URL:  rawURL,
+			Auth: auth,
+		})
+	}
+	return catalog.NewCatalogManager(catalog.ManagerOptions{
+		Sources:  sources,
+		CacheTTL: cfg.catalogRefreshInterval,
+		OCIOptions: catalog.OCIOptions{
+			Auth: auth,
+		},
+		Metrics: metrics,
+	})
 }
 
 func splitCSVFlag(raw string) []string {

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -8,15 +10,20 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	faberv1alpha1 "github.com/faberops/faber/api/v1alpha1"
+	"github.com/faberops/faber/internal/catalog"
 	"github.com/faberops/faber/internal/gitops/controller"
 	"github.com/faberops/faber/internal/gitops/forge"
 	"github.com/faberops/faber/internal/gitops/learning"
 	"github.com/faberops/faber/internal/gitops/trigger"
+	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 	"github.com/faberops/faber/internal/ui"
 )
 
 func TestParseFlagsDefaults(t *testing.T) {
+	t.Setenv("FABER_CATALOG_SOURCES", "")
+	t.Setenv("FABER_CATALOG_REFRESH_INTERVAL", "")
+	t.Setenv("FABER_CATALOG_TOKEN", "")
 	t.Setenv("FABER_STORE_DRIVER", "")
 	t.Setenv("FABER_POSTGRES_DSN", "")
 	t.Setenv("FABER_LEADER_ELECTION_NAMESPACE", "")
@@ -560,5 +567,110 @@ func TestParseFlagsTrustedProxyAndFleet(t *testing.T) {
 		spokeCfg.fleetDisplayName != "EU Production" || spokeCfg.fleetRegion != "eu-central-1" ||
 		spokeCfg.fleetSyncInterval != 45*time.Second || spokeCfg.fleetSpokeToken != "spoke-bearer-token" {
 		t.Fatalf("unexpected spoke config: %+v", spokeCfg)
+	}
+}
+
+func TestParseFlagsCatalogSourcesAndManager(t *testing.T) {
+	t.Setenv("FABER_CATALOG_SOURCES", "")
+	t.Setenv("FABER_CATALOG_REFRESH_INTERVAL", "")
+	t.Setenv("FABER_CATALOG_TOKEN", "")
+
+	// Default configuration uses 15m refresh and zero external sources.
+	defCfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(default): %v", err)
+	}
+	if defCfg.catalogRefreshInterval != 15*time.Minute {
+		t.Fatalf("default catalogRefreshInterval = %s, want 15m", defCfg.catalogRefreshInterval)
+	}
+	if len(defCfg.catalogSources) != 0 {
+		t.Fatalf("expected 0 default catalog sources, got %v", defCfg.catalogSources)
+	}
+	if defCfg.catalogToken != "" {
+		t.Fatalf("expected empty default catalogToken, got %q", defCfg.catalogToken)
+	}
+
+	// Invalid catalog source schemes fail fast.
+	for _, bad := range []string{
+		"http://insecure.example.com/catalog",
+		"https://not-oci.example.com/catalog",
+		"ftp://files.example.com/catalog",
+		"oci://invalid-no-repo",
+		"dir://",
+	} {
+		if _, err := parseFlags([]string{"--catalog-source=" + bad}); err == nil {
+			t.Fatalf("expected invalid --catalog-source=%q to fail fast", bad)
+		}
+	}
+
+	// Negative refresh interval fails fast.
+	if _, err := parseFlags([]string{"--catalog-refresh-interval=-1m"}); err == nil {
+		t.Fatal("expected negative --catalog-refresh-interval to fail fast")
+	}
+
+	// Repeatable --catalog-source flags + custom refresh interval + FABER_CATALOG_TOKEN.
+	localDir := t.TempDir()
+	if err := catalog.InitCatalogRepo(localDir, "acme-test"); err != nil {
+		t.Fatalf("InitCatalogRepo: %v", err)
+	}
+	t.Setenv("FABER_CATALOG_TOKEN", "catalog-secret-token")
+	cfg, err := parseFlags([]string{
+		"--catalog-source=oci://ghcr.io/faberops/catalog:v1.7.0",
+		"--catalog-source=dir://" + localDir,
+		"--catalog-refresh-interval=5m",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags(catalog): %v", err)
+	}
+	if len(cfg.catalogSources) != 2 {
+		t.Fatalf("expected 2 catalog sources, got %v", cfg.catalogSources)
+	}
+	if cfg.catalogSources[0] != "oci://ghcr.io/faberops/catalog:v1.7.0" || cfg.catalogSources[1] != "dir://"+localDir {
+		t.Fatalf("unexpected catalog sources: %v", cfg.catalogSources)
+	}
+	if cfg.catalogRefreshInterval != 5*time.Minute {
+		t.Fatalf("catalogRefreshInterval = %s, want 5m", cfg.catalogRefreshInterval)
+	}
+	if cfg.catalogToken != "catalog-secret-token" {
+		t.Fatalf("catalogToken = %q, want catalog-secret-token", cfg.catalogToken)
+	}
+
+	// Verify registry auth helper supports both Bearer tokens and user:password pairs.
+	if got := parseCatalogRegistryAuth("bearer-tok-123"); got.BearerToken != "bearer-tok-123" || got.Username != "" {
+		t.Fatalf("unexpected bearer auth: %+v", got)
+	}
+	if got := parseCatalogRegistryAuth("ci-bot:ghp_secret"); got.Username != "ci-bot" || got.Password != "ghp_secret" || got.BearerToken != "" {
+		t.Fatalf("unexpected basic auth: %+v", got)
+	}
+
+	// Verify buildCatalogManager loads embedded + local directory source with metrics.
+	localCfg, err := parseFlags([]string{"--catalog-source=dir://" + localDir, "--catalog-refresh-interval=10m"})
+	if err != nil {
+		t.Fatalf("parseFlags(local dir): %v", err)
+	}
+	mgr, err := buildCatalogManager(localCfg, observability.NewMetrics())
+	if err != nil {
+		t.Fatalf("buildCatalogManager: %v", err)
+	}
+	entries, err := mgr.List(context.Background())
+	if err != nil {
+		t.Fatalf("mgr.List: %v", err)
+	}
+	foundSample := false
+	foundEmbedded := false
+	for _, e := range entries {
+		if e.ID == "recipes/sample-health-watch" {
+			foundSample = true
+		}
+		if e.Source == catalog.EmbeddedSourceName {
+			foundEmbedded = true
+		}
+	}
+	if !foundSample || !foundEmbedded {
+		t.Fatalf("expected both embedded and local catalog packs, foundEmbedded=%v foundSample=%v count=%d", foundEmbedded, foundSample, len(entries))
+	}
+	sources := mgr.Sources()
+	if len(sources) != 2 || !strings.HasPrefix(sources[1].URL, "dir://") {
+		t.Fatalf("unexpected catalog sources status: %+v", sources)
 	}
 }
