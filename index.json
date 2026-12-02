@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "v2",
+  "generatedAt": "2026-12-02T11:15:41Z",
+  "catalogName": "catalog",
+  "apiVersion": "faberops.dev/v1beta1",
+  "categories": {
+    "connectors": 0,
+    "playbooks": 0,
+    "signatures": 0,
+    "validators": 0
+  },
+  "packs": []
+}
