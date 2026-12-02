@@ -12,6 +12,7 @@ import {
   isObservationQuarantined,
   observationKey,
   soakStatusMeta,
+  splitPackageName,
   updateTypeTone,
 } from '../src/upgradesModel.ts';
 import { buildHash, parseRoute } from '../src/urlState.ts';
@@ -225,5 +226,18 @@ test('Upgrades: status tones, filtering, quarantine matching, and summary counts
     activeRuns: 1,
     openPrs: 1,
     quarantines: 1,
+  });
+
+  assert.deepEqual(splitPackageName('ghcr.io/home-operations/charts/chaski'), {
+    display: 'home-operations/charts/chaski',
+    registry: 'ghcr.io',
+  });
+  assert.deepEqual(splitPackageName('oci://registry.erwanleboucher.dev/eleboucher/charts/memini'), {
+    display: 'eleboucher/charts/memini',
+    registry: 'registry.erwanleboucher.dev',
+  });
+  assert.deepEqual(splitPackageName('home-operations/flate'), {
+    display: 'home-operations/flate',
+    registry: '',
   });
 });

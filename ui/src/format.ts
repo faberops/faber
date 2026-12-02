@@ -135,8 +135,60 @@ export function fallbackLeadFromSteps(steps?: RunStep[]): string {
   return '';
 }
 
+function proposalFromRunPayload(run: Run): string {
+  if (run.outputJson) {
+    try {
+      const out = JSON.parse(run.outputJson) as Record<string, unknown>;
+      const title =
+        (typeof out.prTitle === 'string' && out.prTitle.trim()) ||
+        (typeof out.title === 'string' && out.title.trim()) ||
+        '';
+      if (title) return title;
+      if (typeof out.summary === 'string' && out.summary.trim()) {
+        const firstLine = out.summary.trim().split(/\r?\n/)[0].trim();
+        if (firstLine) {
+          return firstLine.length > 140 ? `${firstLine.slice(0, 137)}...` : firstLine;
+        }
+      }
+    } catch {
+      /* ignore malformed JSON */
+    }
+  }
+  if (run.inputJson) {
+    try {
+      const inp = JSON.parse(run.inputJson) as Record<string, unknown>;
+      const pkgRaw = typeof inp.packageName === 'string' ? inp.packageName.trim() : '';
+      if (pkgRaw) {
+        const slash = pkgRaw.indexOf('/');
+        const shortPkg =
+          slash > 0 && (pkgRaw.slice(0, slash).includes('.') || pkgRaw.slice(0, slash).includes(':'))
+            ? pkgRaw.slice(slash + 1)
+            : pkgRaw;
+        const upg = inp.upgrade as Record<string, unknown> | undefined;
+        const changes = Array.isArray(upg?.changes) ? (upg.changes as Array<Record<string, unknown>>) : [];
+        const ch = changes[0];
+        const dep = (ch?.Dependency ?? ch?.dependency) as Record<string, unknown> | undefined;
+        const curV = typeof dep?.currentValue === 'string' ? dep.currentValue.trim() : '';
+        const newV =
+          (typeof ch?.NewVersion === 'string' && ch.NewVersion.trim()) ||
+          (typeof ch?.newVersion === 'string' && ch.newVersion.trim()) ||
+          '';
+        if (curV && newV && curV !== newV) {
+          return `Update ${shortPkg} (${curV} -> ${newV})`;
+        }
+        return `Update ${shortPkg}`;
+      }
+    } catch {
+      /* ignore malformed JSON */
+    }
+  }
+  return '';
+}
+
 export function runProposal(run: Run, steps?: RunStep[]): string {
   if (run.rootCause && run.rootCause.trim()) return run.rootCause.trim();
+  const fromPayload = proposalFromRunPayload(run);
+  if (fromPayload) return fromPayload;
   const fromStep = fallbackLeadFromSteps(steps);
   if (fromStep) return fromStep;
   return `${run.policyName} on ${target(run)}`;

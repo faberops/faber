@@ -1480,12 +1480,9 @@ function RunsPane(p: {
             <thead>
               <tr>
                 <th scope="col">Run</th>
-                <th scope="col">Automation</th>
-                <th scope="col" className="col-wide">Target</th>
-                <th scope="col">Summary</th>
-                <th scope="col">Change</th>
+                <th scope="col" className="col-wide">Change</th>
                 <th scope="col">Phase</th>
-                <th scope="col">Trust</th>
+                <th scope="col" className="col-xl">Trust</th>
                 <th scope="col" className="num col-wide">
                   <button type="button" className="sort-btn" onClick={() => p.onSort('cost')}>
                     Cost{p.sortField === 'cost' ? (p.sortDir === 'desc' ? ' ↓' : ' ↑') : ''}
@@ -1515,31 +1512,27 @@ function RunsPane(p: {
                     onClick={() => p.onSelect(r.id)}
                     onKeyDown={(e) => onRowKey(e, r.id)}
                   >
-                    <td className="mono">{r.name}</td>
                     <td>
-                      <span className="cell-trunc cell-auto" data-allow-clip title={r.policyName}>
-                        {r.policyName}
-                      </span>
+                      <div className="run-cell-stack">
+                        <span className="run-cell-title" data-allow-clip title={summary}>
+                          {summary}
+                        </span>
+                        <span className="run-cell-sub ink2" data-allow-clip title={`${r.policyName} / ${r.name}`}>
+                          <span className="mono">{r.name}</span>
+                          <span className="sep" aria-hidden="true"> / </span>
+                          <span>{r.policyName}</span>
+                        </span>
+                      </div>
                     </td>
-                    <td className="ink2 col-wide">
-                      <span className="cell-trunc cell-target" data-allow-clip title={target(r)}>
-                        {target(r)}
-                      </span>
-                    </td>
-                    <td>
-                      <span className="cell-trunc cell-summary" data-allow-clip title={summary}>
-                        {summary}
-                      </span>
-                    </td>
-                    <td className="mono ink2">{chg || <span className="muted">None</span>}</td>
+                    <td className="mono ink2 nw col-wide">{chg || <span className="muted">None</span>}</td>
                     <td>
                       <PhaseBadge phase={r.phase} />
                     </td>
-                    <td>
+                    <td className="col-xl">
                       <TrustLabel level={r.trustDecision?.effective} />
                     </td>
-                    <td className="num mono col-wide">{usd(r.costUsd)}</td>
-                    <td className="num ink2" title={absTime(r.startedAt)}>
+                    <td className="num mono col-wide nw">{usd(r.costUsd)}</td>
+                    <td className="num ink2 nw" title={absTime(r.startedAt)}>
                       {ago(r.startedAt, p.now)}
                     </td>
                   </tr>
@@ -1548,38 +1541,41 @@ function RunsPane(p: {
             </tbody>
           </table>
 
-          {/* Phone (<720px) two-line list rows so Phase is always visible with zero horizontal scroll (P2-1) */}
+          {/* Phone (<720px) list cards with zero horizontal scroll (P2-1) */}
           <ul className="runs-mobile-list" aria-label="Runs">
-            {p.runs.map((r) => (
-              <li
-                key={r.id}
-                tabIndex={0}
-                className={`runs-mobile-row${r.id === p.selected ? ' is-selected' : ''}${p.flashedRunId === r.id ? ' sse-flash' : ''}`}
-                aria-selected={r.id === p.selected}
-                onClick={() => p.onSelect(r.id)}
-                onKeyDown={(e) => onRowKey(e, r.id)}
-              >
-                <div className="rm-line1">
-                  <span className="rm-policy" data-allow-clip>
-                    {r.policyName}
-                  </span>
-                  <PhaseBadge phase={r.phase} />
-                </div>
-                <div className="rm-line2">
-                  <span className="mono rm-name" data-allow-clip>
-                    {r.name}
-                  </span>
-                  <span className="rm-age ink2 nw" title={absTime(r.startedAt)}>
-                    {ago(r.startedAt, p.now)}
-                  </span>
-                </div>
-                {target(r) ? (
-                  <div className="rm-target ink2 mono" data-allow-clip>
-                    {target(r)}
+            {p.runs.map((r) => {
+              const summary = runProposal(r);
+              return (
+                <li
+                  key={r.id}
+                  tabIndex={0}
+                  className={`runs-mobile-row${r.id === p.selected ? ' is-selected' : ''}${p.flashedRunId === r.id ? ' sse-flash' : ''}`}
+                  aria-selected={r.id === p.selected}
+                  onClick={() => p.onSelect(r.id)}
+                  onKeyDown={(e) => onRowKey(e, r.id)}
+                >
+                  <div className="rm-line1">
+                    <span className="rm-policy" data-allow-clip>
+                      {summary}
+                    </span>
+                    <PhaseBadge phase={r.phase} />
                   </div>
-                ) : null}
-              </li>
-            ))}
+                  <div className="rm-line2">
+                    <span className="mono rm-name" data-allow-clip>
+                      {r.name}
+                    </span>
+                    <span className="rm-age ink2 nw" title={absTime(r.startedAt)}>
+                      {ago(r.startedAt, p.now)}
+                    </span>
+                  </div>
+                  {target(r) ? (
+                    <div className="rm-target ink2 mono" data-allow-clip>
+                      {target(r)}
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
           </ul>
 
           {p.hasMore ? (

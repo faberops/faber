@@ -578,7 +578,11 @@ export function Inspector(p: InspectorProps) {
                   </span>
                   <span className="k">Diff size</span>
                   <span className="v mono">
-                    {ev?.diffFiles !== undefined ? `${ev.diffFiles} files, ${ev.diffLines ?? 0} lines` : <span className="muted">Not recorded</span>}
+                    {ev?.diffFiles !== undefined
+                      ? `${ev.diffFiles} ${ev.diffFiles === 1 ? 'file' : 'files'}, ${ev.diffLines ?? 0} ${
+                          (ev.diffLines ?? 0) === 1 ? 'line' : 'lines'
+                        }`
+                      : <span className="muted">Not recorded</span>}
                   </span>
                   <span className="k">Recorded</span>
                   <span className="v" title={absTime(ev?.recordedAt)}>

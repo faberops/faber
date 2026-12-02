@@ -44,6 +44,8 @@ export interface Run {
   repoName: string;
   targetPath?: string;
   rootCause?: string;
+  inputJson?: string;
+  outputJson?: string;
   triggerSource?: string;
   phase: string;
   tier: number;

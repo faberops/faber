@@ -16,6 +16,7 @@ import {
   isObservationQuarantined,
   observationKey,
   soakStatusMeta,
+  splitPackageName,
   updateTypeTone,
   type UpgradeQueueFilter,
 } from '../upgradesModel';
@@ -249,7 +250,7 @@ export function UpgradesView(p: UpgradesViewProps) {
         <div className="metric">
           <div className="l">Deferred</div>
           <div className="v mono upg-num">{String(summary.deferred)}</div>
-          <div className="s">Unhealthy pre-flight</div>
+          <div className="s">Pre-flight hold</div>
         </div>
       </div>
 
@@ -331,7 +332,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                       <th scope="col">Version</th>
                       <th scope="col">Soak</th>
                       <th scope="col">Health and signals</th>
-                      <th scope="col" className="num">
+                      <th scope="col" className="num upg-col-actions">
                         Actions
                       </th>
                     </tr>
@@ -356,12 +357,20 @@ export function UpgradesView(p: UpgradesViewProps) {
                         >
                           <td>
                             <div className="upg-cell-stack">
-                              <span className="mono upg-pkg" data-allow-clip title={obs.packageName}>
-                                {obs.packageName}
-                              </span>
-                              <span className="upg-sub-line ink2" data-allow-clip title={`${obs.repo} (${obs.manager})`}>
-                                {obs.repo} / {obs.manager}
-                              </span>
+                              {(() => {
+                                const parts = splitPackageName(obs.packageName);
+                                const subParts = [parts.registry, obs.repo, obs.manager].filter(Boolean).join(' / ');
+                                return (
+                                  <>
+                                    <span className="mono upg-pkg" data-allow-clip title={obs.packageName}>
+                                      {parts.display}
+                                    </span>
+                                    <span className="upg-sub-line ink2" data-allow-clip title={subParts}>
+                                      {subParts}
+                                    </span>
+                                  </>
+                                );
+                              })()}
                             </div>
                           </td>
                           <td>
@@ -414,7 +423,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                               ) : null}
                             </div>
                           </td>
-                          <td className="num">
+                          <td className="num upg-col-actions">
                             <div className="upg-actions" onClick={(e) => e.stopPropagation()}>
                               <button
                                 type="button"
@@ -490,7 +499,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                       >
                         <div className="upg-mc-head">
                           <span className="mono upg-mc-title" data-allow-clip title={obs.packageName}>
-                            {obs.packageName}
+                            {splitPackageName(obs.packageName).display}
                           </span>
                           <Badge tone={soakTone}>{soakLabel}</Badge>
                         </div>
@@ -498,6 +507,12 @@ export function UpgradesView(p: UpgradesViewProps) {
                           <span className="mono">
                             {obs.currentVersion ? `${obs.currentVersion} -> ${obs.version}` : obs.version}
                           </span>
+                          {splitPackageName(obs.packageName).registry ? (
+                            <>
+                              <span className="sep" aria-hidden="true">/</span>
+                              <span>{splitPackageName(obs.packageName).registry}</span>
+                            </>
+                          ) : null}
                           <span className="sep" aria-hidden="true">/</span>
                           <span>{obs.repo}</span>
                         </div>

@@ -196,3 +196,21 @@ export function buildUpgradesSummary(
   }
   return summary;
 }
+
+/**
+ * Splits an OCI or registry-prefixed package name into a concise display name
+ * and registry host so tables remain scannable without truncating distinct
+ * packages to identical prefixes like "ghcr.io/home-operations/c...".
+ */
+export function splitPackageName(raw: string): { display: string; registry: string } {
+  const trimmed = (raw || '').trim().replace(/^oci:\/\//, '');
+  const slash = trimmed.indexOf('/');
+  if (slash > 0) {
+    const first = trimmed.slice(0, slash);
+    const rest = trimmed.slice(slash + 1);
+    if ((first.includes('.') || first.includes(':')) && rest) {
+      return { display: rest, registry: first };
+    }
+  }
+  return { display: trimmed, registry: '' };
+}
