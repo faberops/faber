@@ -777,6 +777,13 @@ type PlaybookAction struct {
 	// +optional
 	AutoMerge bool `json:"autoMerge,omitempty"`
 
+	// MaxRiskScoreForApprove caps the cross-vendor AITL gatekeeper risk score (0 to 5)
+	// allowed to approve and merge a pull request. Defaults to 1 when omitted. Explicit 0 is preserved.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=5
+	// +optional
+	MaxRiskScoreForApprove *int32 `json:"maxRiskScoreForApprove,omitempty"`
+
 	// Labels attaches forge labels to pull requests or issues created by this action.
 	// +kubebuilder:validation:MaxItems=32
 	// +kubebuilder:validation:items:MinLength=1
@@ -798,6 +805,21 @@ type PlaybookAction struct {
 	// ReviewPR declares the review contract when Kind is review_pr.
 	// +optional
 	ReviewPR *ReviewPRConfig `json:"reviewPR,omitempty"`
+}
+
+// EffectiveMaxRiskScoreForApprove returns the configured AITL approval risk score ceiling
+// (preserving explicit 0) or defaults to 1 when omitted.
+func (a *PlaybookAction) EffectiveMaxRiskScoreForApprove() int32 {
+	if a == nil {
+		return 1
+	}
+	if a.MaxRiskScoreForApprove != nil {
+		return *a.MaxRiskScoreForApprove
+	}
+	if a.ReviewPR != nil && a.ReviewPR.MaxRiskScoreForApprove != nil {
+		return *a.ReviewPR.MaxRiskScoreForApprove
+	}
+	return 1
 }
 
 // PlaybookRoute maps a CEL condition over structured LLM output to a declared PlaybookAction.

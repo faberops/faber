@@ -561,6 +561,64 @@ spec:
                 description: Verification records post-merge or post-action recovery
                   verification state.
                 properties:
+                  aitlGatekeeper:
+                    description: AITLGatekeeper records the independent cross-vendor
+                      AITL PR gatekeeper outcome, when evaluated.
+                    properties:
+                      authorModel:
+                        description: AuthorModel records the author model identifier
+                          (empty for deterministic fast-path runs).
+                        maxLength: 256
+                        type: string
+                      decision:
+                        description: Decision is the final gatekeeper decision after
+                          applying deterministic Go hard-guards (APPROVE or ESCALATE_HITL).
+                        enum:
+                        - APPROVE
+                        - ESCALATE_HITL
+                        type: string
+                      destructiveChanges:
+                        description: DestructiveChanges reports whether the verifier
+                          or deterministic diff inspection detected destructive mutations.
+                        type: boolean
+                      evaluatedAt:
+                        description: EvaluatedAt records when the AITL gatekeeper
+                          evaluated the pull request.
+                        format: date-time
+                        type: string
+                      guardFailure:
+                        description: GuardFailure identifies the deterministic Go
+                          hard-guard that forced escalation to HITL, if any.
+                        maxLength: 256
+                        type: string
+                      merged:
+                        description: Merged reports whether the gatekeeper merged
+                          or enabled auto-merge on the pull request.
+                        type: boolean
+                      modelDecision:
+                        description: ModelDecision is the raw decision returned by
+                          the independent cross-vendor verifier model before Go hard-guards.
+                        enum:
+                        - APPROVE
+                        - ESCALATE_HITL
+                        type: string
+                      rationale:
+                        description: Rationale holds the concise verifier rationale
+                          or hard-guard explanation.
+                        maxLength: 1024
+                        type: string
+                      riskScore:
+                        description: RiskScore is the verifier risk score (0 to 5).
+                        format: int32
+                        maximum: 5
+                        minimum: 0
+                        type: integer
+                      verifierModel:
+                        description: VerifierModel records the independent cross-vendor
+                          verifier model identifier.
+                        maxLength: 256
+                        type: string
+                    type: object
                   checkedAt:
                     description: CheckedAt records when verification was last evaluated.
                     format: date-time
@@ -574,6 +632,20 @@ spec:
                     description: Message holds a compact human-readable verification
                       summary or failure reason.
                     maxLength: 1024
+                    type: string
+                  quarantinedVersions:
+                    description: QuarantinedVersions lists package@version entries
+                      automatically quarantined on post-merge regression.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                  revertPrUrl:
+                    description: RevertPRURL records the URL of an automated revert
+                      pull request opened on post-merge regression.
+                    maxLength: 512
                     type: string
                   state:
                     description: State is the current verification outcome (Pending,

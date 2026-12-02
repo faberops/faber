@@ -752,6 +752,8 @@ func run(args []string) error {
 			DynamicClient:      dynClient,
 			RESTMapper:         mgr.GetRESTMapper(),
 			Store:              st,
+			Notifier:           notifierRouter,
+			Attribution:        defaultAttribution,
 			WatchNamespaces:    cfg.watchNamespaces,
 			Interval:           cfg.verificationInterval,
 			VerificationWindow: cfg.verificationWindow,

@@ -107,6 +107,14 @@ func TestUpgradesAPICRUDRBACReadOnlyAndAudit(t *testing.T) {
 				URL:    "https://github.com/acme/gitops/pull/12",
 				State:  faberv1beta1.PullRequestStateOpen,
 			},
+			Verification: &faberv1beta1.VerificationStatus{
+				State:               faberv1beta1.VerificationStatePending,
+				RevertPRURL:         "https://github.com/acme/gitops/pull/99",
+				QuarantinedVersions: []string{"ghcr.io/acme/web@1.2.1"},
+				AITLGatekeeper: &faberv1beta1.AITLGatekeeperStatus{
+					Decision: faberv1beta1.AITLGatekeeperDecisionEscalateHITL,
+				},
+			},
 		},
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(sch).WithObjects(activeRun).Build()
@@ -174,6 +182,13 @@ func TestUpgradesAPICRUDRBACReadOnlyAndAudit(t *testing.T) {
 	}
 	if len(listResp.ActiveRuns) != 1 || listResp.Summary.OpenPRs != 1 || listResp.Summary.Soaking != 1 {
 		t.Fatalf("unexpected activeRuns/summary: runs=%+v summary=%+v", listResp.ActiveRuns, listResp.Summary)
+	}
+	gotRun := listResp.ActiveRuns[0]
+	if gotRun.VerificationState != string(faberv1beta1.VerificationStatePending) ||
+		gotRun.RevertPRURL != "https://github.com/acme/gitops/pull/99" ||
+		len(gotRun.QuarantinedVersions) != 1 || gotRun.QuarantinedVersions[0] != "ghcr.io/acme/web@1.2.1" ||
+		gotRun.AITLDecision != faberv1beta1.AITLGatekeeperDecisionEscalateHITL {
+		t.Fatalf("expected Phase 3 verification fields on UpgradeActiveRunView, got %+v", gotRun)
 	}
 
 	// 2. UIReadOnly blocks X-Faber-Origin: ui mutations with 403.

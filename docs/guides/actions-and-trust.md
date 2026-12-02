@@ -39,14 +39,41 @@ Before Faber executes any mutating action (`open_pr`, `push_to_pr`, or `k8s_acti
 
 `ValidateEvidenceForMutation` fails closed: any missing or mismatched `verdictDigest` blocks the write before reaching the forge or Kubernetes API.
 
-## Post-Merge Verification (`PostMergeVerifier`) and Evidence-Gated Promotion
+## Independent Cross-Vendor AITL PR Gatekeeper
 
-A leader-elected `PostMergeVerifier` controller watches merged PRs and completed `k8s_action` mutations across each action's verification window:
+Both `HITL` and `AITL` always execute through a real pull request (never direct pushes to the default branch) inside one atomic `AutomationRun` with zero duplicate webhook re-reviews.
 
-- Runs configured post-checks (Kubernetes CEL, Prometheus PromQL, HTTP status, or Cilium Hubble flow checks) and records `AutomationRun.status.verification` (`Verified`, `Failed`, `Reverted`, or `Skipped`).
-- Updates `Automation.status.trust[]` per action.
-- **Evidence-gated promotion**: `EvaluatePromotion` reads only verified `VerificationOutcome` records (never operational memory) to evaluate graduation eligibility.
-- **Automatic demotion**: Any `postCheck` failure or PR revert (detected by `PRFeedbackSyncer.OnPRRevert`) immediately triggers `EvaluateDemotion`, rolling back reversible snapshots and demoting the action back to `HITL`.
+When an upgrade or fix pull request runs under earned `AITL` trust, Faber opens the pull request, checks aggregate CI status (`GetPRChecks`) and live head SHA on GitHub, GitLab, or Gitea, and invokes an independent cross-vendor verifier model with a fresh zero-chat-bias context containing only objective artifacts:
+
+- Exact Git diff and rendered template (`flate`) diff summary
+- Upstream changelog, deployed env key, and OCI image config diff summary
+- SHA-256 sandbox verdict digest from `AutomationRun.status.evidence`
+- Aggregate CI check status and check summaries
+- Live cluster health summary and active operational memory rules
+
+The verifier returns strict JSON (`decision`, `riskScore` 0 to 5, `destructiveChanges`, `rationale`). Deterministic Go hard-guards always override the model and fail closed to `HITL` (`WaitingApproval`, posting the model rationale and exact guard reason on the pull request) if any of the following hold:
+
+1. Verifier model vendor equals the author model vendor or cannot be verified as distinct.
+2. `riskScore` exceeds `maxRiskScoreForApprove` (defaults to `1`, preserving explicit `0`).
+3. `destructiveChanges` is true or deterministic diff inspection detects CRD, PVC, StatefulSet `volumeClaimTemplates`, RBAC, Secret, or protected path mutations.
+4. `AutomationRun.status.evidence` is missing, invalid, or has a SHA-256 verdict digest mismatch.
+5. Pull request CI checks are not `passing` or the live PR head SHA drifted from the sandbox-verified head SHA.
+6. A `TrustPolicy` change freeze is active or the global kill switch is engaged.
+
+Only when the cross-vendor verifier returns `APPROVE` and all six Go hard-guards pass does Faber post the structured AITL audit comment, set `faber/review` to `success`, merge the pull request (or enable forge auto-merge when configured), emit an `aitl.gatekeeper` audit event, and transition into post-merge verification.
+
+## Post-Merge Verification (`PostMergeVerifier`) and Closed-Loop Safety
+
+A leader-elected `PostMergeVerifier` controller watches merged pull requests and completed `k8s_action` mutations across each action's verification window (`15m` default):
+
+- Watches Flux `HelmRelease` and `Kustomization` readiness, pod readiness, zero new CrashLoop or OOM warning events, configured playbook `preChecks`, and Cilium Hubble flow health. For shared-chart fan-out upgrades, monitors every affected release listed in the run input.
+- **Healthy rollout**: Marks `AutomationRun.status.verification.state` as `Verified`, records earned trust credit in `Automation.status.trust[]` via `internal/operator/trust`, and emits audit and Prometheus signals.
+- **Evidence-gated promotion**: `EvaluatePromotion` reads only verified `VerificationOutcome` records (never operational memory) to evaluate graduation eligibility from `HITL` to `AITL`.
+- **Closed-loop regression response**: On any rollout failure or revert, `PostMergeVerifier` automatically:
+  1. Opens an idempotent revert pull request on a deterministic branch (`faber/revert-pr-<num>`) with failure logs and a quarantine notice, recording `status.verification.revertPrUrl`.
+  2. Inserts `version_quarantines` rows for every upgraded package and version so future dependency scans skip the broken release, recording `status.verification.quarantinedVersions`.
+  3. Records a redacted Bronze operational memory observation with the failing package, version, and logs without ever granting trust.
+  4. Immediately demotes earned trust back to `HITL` via `EvaluateDemotion` and dispatches a high-signal notification through the Automation's notify Connectors.
 
 ## Shadow Scorecard and Executive Export
 

@@ -185,6 +185,169 @@ type CommitStatusResult struct {
 	State CommitStatusState
 }
 
+// PRCheckState represents the normalized aggregate CI check status for a PR head commit.
+type PRCheckState string
+
+const (
+	// PRCheckStatePassing indicates all reported checks and commit statuses passed.
+	PRCheckStatePassing PRCheckState = "passing"
+	// PRCheckStatePending indicates one or more checks are queued or in progress and none failed.
+	PRCheckStatePending PRCheckState = "pending"
+	// PRCheckStateFailing indicates at least one check or commit status failed, errored, or was cancelled.
+	PRCheckStateFailing PRCheckState = "failing"
+)
+
+// PRCheckSummary describes one individual CI check run, pipeline job, or commit status.
+type PRCheckSummary struct {
+	Name        string       `json:"name"`
+	State       PRCheckState `json:"state"`
+	Conclusion  string       `json:"conclusion,omitempty"`
+	DetailsURL  string       `json:"detailsUrl,omitempty"`
+	Description string       `json:"description,omitempty"`
+}
+
+// PRChecksResult summarizes the aggregate CI status and individual check summaries
+// for a pull or merge request head commit SHA.
+type PRChecksResult struct {
+	PRNumber int32            `json:"prNumber,omitempty"`
+	HeadSHA  string           `json:"headSha"`
+	State    PRCheckState     `json:"state"`
+	Checks   []PRCheckSummary `json:"checks,omitempty"`
+	Summary  string           `json:"summary,omitempty"`
+}
+
+// RevertPRRequest specifies an idempotent revert pull or merge request reversing a
+// merged pull request after post-merge verification detects a regression.
+type RevertPRRequest struct {
+	PRNumber            int
+	MergeCommitSHA      string
+	DefaultBranch       string
+	Branch              string
+	Title               string
+	Reason              string
+	FailureLogs         string
+	QuarantinedVersions []string
+	RunID               string
+	PolicyName          string
+	Labels              []string
+	Attribution         *Attribution
+	RevertDiff          *sandbox.DiffResult
+}
+
+// RevertPRResult describes the created or deduplicated revert pull or merge request.
+type RevertPRResult struct {
+	Number       int32
+	URL          string
+	Branch       string
+	CommitSHA    string
+	Verified     bool
+	Deduplicated bool
+}
+
+// DeterministicRevertBranchName builds the deterministic revert branch name
+// faber/revert-pr-<num> and validates it against defaultBranch, main, and master.
+func DeterministicRevertBranchName(prNumber int, defaultBranch string) (string, error) {
+	if prNumber <= 0 {
+		return "", errors.New("forge: pull request number must be positive for revert branch")
+	}
+	branch := fmt.Sprintf("faber/revert-pr-%d", prNumber)
+	if err := ValidateTargetBranch(branch, defaultBranch); err != nil {
+		return "", err
+	}
+	return branch, nil
+}
+
+// AggregatePRCheckState computes the aggregate CI state across checks:
+// any failing check -> failing; else any pending check -> pending; else passing.
+func AggregatePRCheckState(checks []PRCheckSummary) PRCheckState {
+	hasPending := false
+	for _, chk := range checks {
+		switch chk.State {
+		case PRCheckStateFailing:
+			return PRCheckStateFailing
+		case PRCheckStatePending:
+			hasPending = true
+		}
+	}
+	if hasPending {
+		return PRCheckStatePending
+	}
+	return PRCheckStatePassing
+}
+
+// FormatPRChecksSummary builds a compact human-readable summary of aggregate check counts.
+func FormatPRChecksSummary(state PRCheckState, checks []PRCheckSummary) string {
+	if len(checks) == 0 {
+		return fmt.Sprintf("%s (0 checks reported)", state)
+	}
+	var pass, pend, fail int
+	for _, chk := range checks {
+		switch chk.State {
+		case PRCheckStateFailing:
+			fail++
+		case PRCheckStatePending:
+			pend++
+		default:
+			pass++
+		}
+	}
+	return fmt.Sprintf("%s (%d passing, %d pending, %d failing)", state, pass, pend, fail)
+}
+
+// BuildRevertPRTitle returns a clean revert PR title capped at 120 characters.
+func BuildRevertPRTitle(req RevertPRRequest) string {
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = fmt.Sprintf("revert: PR #%d after post-merge regression", req.PRNumber)
+	}
+	if len(title) > 120 {
+		title = title[:120]
+	}
+	return title
+}
+
+// BuildRevertPRBody renders a clear markdown description for an automated revert PR
+// including the failure summary, bounded failure logs, and version quarantine notice.
+func BuildRevertPRBody(req RevertPRRequest) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Automated Revert of PR #%d\n\n", req.PRNumber)
+	b.WriteString("Faber post-merge verification detected a rollout regression and opened this automated revert pull request.\n\n")
+
+	if reason := strings.TrimSpace(req.Reason); reason != "" {
+		fmt.Fprintf(&b, "**Failure summary:** %s\n\n", reason)
+	}
+	if sha := strings.TrimSpace(req.MergeCommitSHA); sha != "" {
+		fmt.Fprintf(&b, "**Reverted commit:** `%s`\n", sha)
+	}
+	if policy := strings.TrimSpace(req.PolicyName); policy != "" {
+		fmt.Fprintf(&b, "**Automation:** `%s`\n", policy)
+	}
+	if runID := strings.TrimSpace(req.RunID); runID != "" {
+		fmt.Fprintf(&b, "**Run ID:** `%s`\n", runID)
+	}
+
+	if len(req.QuarantinedVersions) > 0 {
+		b.WriteString("\n### Version Quarantine Notice\n\n")
+		b.WriteString("The following package version(s) were automatically quarantined so future dependency scans will not re-propose them:\n")
+		for _, v := range req.QuarantinedVersions {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				fmt.Fprintf(&b, "- `%s`\n", trimmed)
+			}
+		}
+	}
+
+	if logs := strings.TrimSpace(req.FailureLogs); logs != "" {
+		if len(logs) > 4096 {
+			logs = logs[:4096] + "\n...[truncated]"
+		}
+		b.WriteString("\n### Failure Logs\n\n```\n")
+		b.WriteString(logs)
+		b.WriteString("\n```\n")
+	}
+
+	return AppendFooterAttribution(b.String(), req.Attribution)
+}
+
 // MaxCommitStatusDescriptionLength caps a commit status description at 140 characters.
 const MaxCommitStatusDescriptionLength = 140
 

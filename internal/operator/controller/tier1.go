@@ -53,6 +53,7 @@ type Tier1ExecutionResult struct {
 	ValidatorCommand     string
 	RenderedDiffSummary  string
 	FanOutImpactMatrix   string
+	UpstreamDiffSummary  string
 }
 
 // HasChanges reports whether the sandbox produced any file additions, deletions, or symlinks.
@@ -295,15 +296,15 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 	tier1Cfg resolvedTier1Config,
 	nextSeq func() int,
 	logger *slog.Logger,
-) (runner.SandboxProvider, error) {
+) (runner.SandboxProvider, string, error) {
 	if r.SandboxProvider != nil {
-		return r.SandboxProvider, nil
+		return r.SandboxProvider, "", nil
 	}
 	if !tier1Cfg.enabled {
-		return nil, nil
+		return nil, "", nil
 	}
 	if tier1Cfg.templateName == "" && r.SandboxFactory == nil {
-		return nil, errors.New("sandbox enabled but no sandboxTemplateRef configured on Repository")
+		return nil, "", errors.New("sandbox enabled but no sandboxTemplateRef configured on Repository")
 	}
 
 	onExec := func(execCtx context.Context, cmd []string, res *sandbox.ExecResult, dur time.Duration) {
@@ -332,7 +333,7 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 	if repo != nil && (r.ForgeFactory != nil || forge.HasCredentials(repo)) {
 		drv, err := r.buildForge(ctx, repo)
 		if err != nil {
-			return nil, fmt.Errorf("init forge client for repo bundle: %w", err)
+			return nil, "", fmt.Errorf("init forge client for repo bundle: %w", err)
 		}
 
 		ef := repo.Spec.EffectiveForge()
@@ -377,10 +378,11 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 			DurationMs: bundleDur.Milliseconds(),
 		})
 		if errBundle != nil {
-			return nil, fmt.Errorf("fetch repository bundle: %w", errBundle)
+			return nil, "", fmt.Errorf("fetch repository bundle: %w", errBundle)
 		}
 	}
 
+	var upstreamSections []string
 	if pb != nil && pb.Spec.Evidence != nil && pb.Spec.Evidence.FetchReleaseNotes {
 		if rnMarkdown := r.collectReleaseNotesEvidence(ctx, repo, pb.Spec.Evidence, inputRaw, auto.Name, runID, nextSeq, logger); len(rnMarkdown) > 0 {
 			if bundle == nil {
@@ -390,6 +392,7 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 				bundle.ReadOnlyContextFiles = map[string][]byte{}
 			}
 			bundle.ReadOnlyContextFiles["release-notes.md"] = rnMarkdown
+			upstreamSections = append(upstreamSections, string(rnMarkdown))
 		}
 	}
 
@@ -402,8 +405,10 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 				bundle.ReadOnlyContextFiles = map[string][]byte{}
 			}
 			bundle.ReadOnlyContextFiles["upstream-diff.md"] = upMarkdown
+			upstreamSections = append(upstreamSections, string(upMarkdown))
 		}
 	}
+	upstreamSummary := strings.Join(upstreamSections, "\n\n")
 
 	buildReq := SandboxBuildRequest{
 		Repository:   repo,
@@ -419,12 +424,13 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 	}
 
 	if r.SandboxFactory != nil {
-		return r.SandboxFactory(ctx, buildReq)
+		prov, provErr := r.SandboxFactory(ctx, buildReq)
+		return prov, upstreamSummary, provErr
 	}
 	if r.DynamicClient == nil {
-		return nil, errors.New("controller: dynamic Kubernetes client is required for agent-sandbox execution")
+		return nil, "", errors.New("controller: dynamic Kubernetes client is required for agent-sandbox execution")
 	}
-	return sandbox.NewAgentSandboxProvider(sandbox.AgentSandboxConfig{
+	prov, provErr := sandbox.NewAgentSandboxProvider(sandbox.AgentSandboxConfig{
 		DynamicClient:    r.DynamicClient,
 		Namespace:        buildReq.Namespace,
 		TemplateName:     buildReq.TemplateName,
@@ -437,6 +443,7 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 		Logger:           logger,
 		Now:              r.Now,
 	})
+	return prov, upstreamSummary, provErr
 }
 
 func (r *AutomationRunReconciler) buildForge(ctx context.Context, repo *faberv1beta1.Repository) (forge.Forge, error) {

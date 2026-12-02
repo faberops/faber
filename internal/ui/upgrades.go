@@ -57,20 +57,24 @@ type UpgradeObservationView struct {
 
 // UpgradeActiveRunView summarizes an active or open-PR upgrade AutomationRun.
 type UpgradeActiveRunView struct {
-	RunID         string    `json:"runId"`
-	Name          string    `json:"name"`
-	Namespace     string    `json:"namespace"`
-	Automation    string    `json:"automation"`
-	Repo          string    `json:"repo,omitempty"`
-	PackageName   string    `json:"packageName,omitempty"`
-	UpdateType    string    `json:"updateType,omitempty"`
-	Phase         string    `json:"phase"`
-	PRURL         string    `json:"prUrl,omitempty"`
-	PRNumber      int       `json:"prNumber,omitempty"`
-	PRState       string    `json:"prState,omitempty"`
-	PRBranch      string    `json:"prBranch,omitempty"`
-	VerdictDigest string    `json:"verdictDigest,omitempty"`
-	StartedAt     time.Time `json:"startedAt"`
+	RunID               string    `json:"runId"`
+	Name                string    `json:"name"`
+	Namespace           string    `json:"namespace"`
+	Automation          string    `json:"automation"`
+	Repo                string    `json:"repo,omitempty"`
+	PackageName         string    `json:"packageName,omitempty"`
+	UpdateType          string    `json:"updateType,omitempty"`
+	Phase               string    `json:"phase"`
+	PRURL               string    `json:"prUrl,omitempty"`
+	PRNumber            int       `json:"prNumber,omitempty"`
+	PRState             string    `json:"prState,omitempty"`
+	PRBranch            string    `json:"prBranch,omitempty"`
+	VerdictDigest       string    `json:"verdictDigest,omitempty"`
+	VerificationState   string    `json:"verificationState,omitempty"`
+	RevertPRURL         string    `json:"revertPrUrl,omitempty"`
+	QuarantinedVersions []string  `json:"quarantinedVersions,omitempty"`
+	AITLDecision        string    `json:"aitlDecision,omitempty"`
+	StartedAt           time.Time `json:"startedAt"`
 }
 
 // UpgradesSummary aggregates high-level upgrade queue counters.
@@ -653,7 +657,11 @@ func (s *Server) collectActiveUpgradeRuns(
 				}
 				isActive := !r.Status.Phase.IsTerminal()
 				hasOpenPR := r.Status.PR != nil && r.Status.PR.State == faberv1beta1.PullRequestStateOpen
-				if !isActive && !hasOpenPR {
+				hasActiveVerification := r.Status.Verification != nil &&
+					(r.Status.Verification.State == faberv1beta1.VerificationStatePending ||
+						strings.TrimSpace(r.Status.Verification.RevertPRURL) != "" ||
+						len(r.Status.Verification.QuarantinedVersions) > 0)
+				if !isActive && !hasOpenPR && !hasActiveVerification {
 					continue
 				}
 
@@ -700,6 +708,16 @@ func (s *Server) collectActiveUpgradeRuns(
 				}
 				if r.Status.Evidence != nil {
 					item.VerdictDigest = r.Status.Evidence.VerdictDigest
+				}
+				if r.Status.Verification != nil {
+					item.VerificationState = string(r.Status.Verification.State)
+					item.RevertPRURL = strings.TrimSpace(r.Status.Verification.RevertPRURL)
+					if len(r.Status.Verification.QuarantinedVersions) > 0 {
+						item.QuarantinedVersions = append([]string(nil), r.Status.Verification.QuarantinedVersions...)
+					}
+					if r.Status.Verification.AITLGatekeeper != nil {
+						item.AITLDecision = strings.TrimSpace(r.Status.Verification.AITLGatekeeper.Decision)
+					}
 				}
 				out = append(out, item)
 			}

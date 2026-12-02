@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -22,11 +25,14 @@ import (
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/connector"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/operator/memory"
+	"github.com/faberops/faber/internal/operator/notify"
 	"github.com/faberops/faber/internal/operator/ownership"
 	"github.com/faberops/faber/internal/operator/precheck"
 	"github.com/faberops/faber/internal/operator/trust"
 	"github.com/faberops/faber/internal/store"
+	"github.com/faberops/faber/internal/upgrades"
 )
 
 const (
@@ -57,6 +63,10 @@ type PostMergeVerifierConfig struct {
 	RESTMapper          meta.RESTMapper
 	HTTPClient          *http.Client
 	Store               store.Store
+	ForgeFactory        forge.Factory
+	Notifier            EventNotifier
+	Attribution         *forge.Attribution
+	MemoryService       *memory.Service
 	PreCheckEvaluator   *precheck.Evaluator
 	HubbleClientFactory HubbleClientFactory
 	RevertChecker       RevertChecker
@@ -72,8 +82,11 @@ type PostMergeVerifierConfig struct {
 
 // PostMergeVerifier watches merged pull requests and completed mutating
 // AutomationRuns over a verification window, checks target workload rollout,
-// playbook preChecks, and Cilium Hubble flow health, transitions
-// AutomationRun.status.verification (Pending -> Verified | Reverted | Failed),
+// Flux HelmRelease/Kustomization readiness, pod readiness and CrashLoop/OOM events
+// (including all affectedReleases for shared-chart fan-out upgrades), playbook
+// preChecks, and Cilium Hubble flow health, transitions AutomationRun.status.verification
+// (Pending -> Verified | Reverted | Failed), triggers auto-revert PRs, automatic
+// version quarantine, redacted Bronze memory observations, high-signal notifications,
 // and feeds verified, reverted, or failed outcomes into Automation.status.trust[]
 // via internal/operator/trust (auto-demoting on Reverted or Failed).
 type PostMergeVerifier struct {
@@ -84,6 +97,10 @@ type PostMergeVerifier struct {
 	restMapper          meta.RESTMapper
 	httpClient          *http.Client
 	store               store.Store
+	forgeFactory        forge.Factory
+	notifier            EventNotifier
+	attribution         *forge.Attribution
+	memoryService       *memory.Service
 	preCheckEvaluator   *precheck.Evaluator
 	hubbleClientFactory HubbleClientFactory
 	revertChecker       RevertChecker
@@ -131,6 +148,10 @@ func NewPostMergeVerifier(cfg PostMergeVerifierConfig) (*PostMergeVerifier, erro
 		restMapper:          cfg.RESTMapper,
 		httpClient:          cfg.HTTPClient,
 		store:               cfg.Store,
+		forgeFactory:        cfg.ForgeFactory,
+		notifier:            cfg.Notifier,
+		attribution:         cfg.Attribution,
+		memoryService:       cfg.MemoryService,
 		preCheckEvaluator:   cfg.PreCheckEvaluator,
 		hubbleClientFactory: hubbleFactory,
 		revertChecker:       cfg.RevertChecker,
@@ -280,6 +301,18 @@ func (v *PostMergeVerifier) VerifyRun(
 		} else if !healthy {
 			return v.finalizeVerification(ctx, run, &auto, faberv1beta1.VerificationStateFailed, msg)
 		}
+	}
+
+	// 2b. Check Flux HelmRelease/Kustomization readiness, pod readiness, and zero new
+	// CrashLoop/OOM events across the target workload and ALL affectedReleases for
+	// shared-chart fan-out upgrades.
+	if healthy, msg, err := v.checkFluxAndUpgradeTargetsHealth(ctx, run, wl, hasWL, windowStart); err != nil {
+		v.logger.Warn("post-merge flux/upgrade health check error",
+			slog.String("run", run.Name),
+			slog.Any("error", err),
+		)
+	} else if !healthy {
+		return v.finalizeVerification(ctx, run, &auto, faberv1beta1.VerificationStateFailed, msg)
 	}
 
 	// 3. Re-evaluate Playbook PreChecks if configured and evaluator/dynamic client available.
@@ -570,6 +603,7 @@ func (v *PostMergeVerifier) recordPendingVerification(
 		Message:   truncateTo(message, 1024),
 		CommitSHA: commitSHAFromRun(run),
 	}
+	preserveVerificationMetadata(status, run.Status.Verification)
 	if run.Annotations == nil || strings.TrimSpace(run.Annotations[AnnotationVerificationStartedAt]) == "" {
 		base := run.DeepCopy()
 		if run.Annotations == nil {
@@ -601,6 +635,21 @@ func (v *PostMergeVerifier) finalizeVerification(
 		Message:   truncateTo(message, 1024),
 		CommitSHA: commitSHAFromRun(run),
 	}
+	preserveVerificationMetadata(status, run.Status.Verification)
+
+	var resolved *ResolvedAutomation
+	if auto != nil {
+		if r, rErr := ResolveAutomation(ctx, v.k8sClient, auto, ResolveOptions{Now: now}); rErr == nil {
+			resolved = r
+		}
+	}
+
+	// Closed-loop regression actions BEFORE persisting final verification status so
+	// RevertPRURL and QuarantinedVersions are recorded atomically on AutomationRun.status.verification.
+	if state == faberv1beta1.VerificationStateFailed || state == faberv1beta1.VerificationStateReverted {
+		v.handlePostMergeRegression(ctx, run, auto, resolved, state, message, status, now)
+	}
+
 	if err := v.persistRunVerification(ctx, run, status); err != nil {
 		return nil, err
 	}
@@ -629,6 +678,7 @@ func (v *PostMergeVerifier) finalizeVerification(
 			if v.metrics != nil {
 				v.metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopePolicy, "post_merge_revert")
 			}
+			v.notifyPostMergeRegression(ctx, run, auto, resolved, state, message, status)
 		case faberv1beta1.VerificationStateFailed:
 			if err := applyAutomationTrustDemotion(
 				ctx,
@@ -645,10 +695,21 @@ func (v *PostMergeVerifier) finalizeVerification(
 			if v.metrics != nil {
 				v.metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopePolicy, "post_merge_failed")
 			}
+			v.notifyPostMergeRegression(ctx, run, auto, resolved, state, message, status)
 		}
 	}
 
 	if v.audit != nil {
+		details := map[string]any{
+			"runName": run.Name,
+			"state":   string(state),
+		}
+		if status.RevertPRURL != "" {
+			details["revertPrUrl"] = status.RevertPRURL
+		}
+		if len(status.QuarantinedVersions) > 0 {
+			details["quarantinedVersions"] = status.QuarantinedVersions
+		}
 		v.audit.Record(observability.AuditEvent{
 			EventType: "verification.completed",
 			Namespace: run.Namespace,
@@ -657,10 +718,8 @@ func (v *PostMergeVerifier) finalizeVerification(
 			Outcome:   string(state),
 			Reason:    truncateTo(message, 512),
 			CommitSHA: status.CommitSHA,
-			Details: map[string]any{
-				"runName": run.Name,
-				"state":   string(state),
-			},
+			PRURL:     status.RevertPRURL,
+			Details:   details,
 		})
 	}
 	return status, nil
@@ -954,4 +1013,716 @@ func actionNamesFromRun(run *faberv1beta1.AutomationRun) []string {
 		}
 	}
 	return names
+}
+
+var (
+	verifyFluxHelmReleaseGVKs = []schema.GroupVersionKind{
+		{Group: "helm.toolkit.fluxcd.io", Version: "v2", Kind: "HelmReleaseList"},
+		{Group: "helm.toolkit.fluxcd.io", Version: "v2beta2", Kind: "HelmReleaseList"},
+	}
+	verifyFluxKustomizationGVK = schema.GroupVersionKind{
+		Group:   "kustomize.toolkit.fluxcd.io",
+		Version: "v1",
+		Kind:    "KustomizationList",
+	}
+)
+
+type verificationReleaseTarget struct {
+	Namespace string
+	Name      string
+}
+
+func preserveVerificationMetadata(dst, prev *faberv1beta1.VerificationStatus) {
+	if dst == nil || prev == nil {
+		return
+	}
+	if prev.AITLGatekeeper != nil && dst.AITLGatekeeper == nil {
+		dst.AITLGatekeeper = prev.AITLGatekeeper.DeepCopy()
+	}
+	if dst.RevertPRURL == "" && strings.TrimSpace(prev.RevertPRURL) != "" {
+		dst.RevertPRURL = strings.TrimSpace(prev.RevertPRURL)
+	}
+	if len(dst.QuarantinedVersions) == 0 && len(prev.QuarantinedVersions) > 0 {
+		dst.QuarantinedVersions = append([]string(nil), prev.QuarantinedVersions...)
+	}
+}
+
+func extractUpgradeVerificationTargets(run *faberv1beta1.AutomationRun, wl ownership.WorkloadRef, hasWL bool) []verificationReleaseTarget {
+	seen := make(map[string]struct{})
+	var targets []verificationReleaseTarget
+	add := func(ns, name string) {
+		n := strings.TrimSpace(name)
+		if n == "" {
+			return
+		}
+		namespace := strings.TrimSpace(ns)
+		key := strings.ToLower(namespace + "/" + n)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		targets = append(targets, verificationReleaseTarget{Namespace: namespace, Name: n})
+	}
+	addRef := func(ref string) {
+		trimmed := strings.TrimSpace(ref)
+		if trimmed == "" {
+			return
+		}
+		if ns, name, ok := strings.Cut(trimmed, "/"); ok {
+			add(ns, name)
+			return
+		}
+		add("", trimmed)
+	}
+
+	if hasWL {
+		add(wl.Namespace, wl.Name)
+	}
+	if run != nil && run.Spec.Input != nil {
+		if upIn, ok := upgrades.ParseRunInput(run.Spec.Input.Raw); ok && upIn != nil {
+			if upIn.FanOut != nil {
+				for _, rel := range upIn.FanOut.AffectedReleases {
+					addRef(rel)
+				}
+			}
+			for _, ch := range upIn.Changes {
+				for _, rel := range ch.Dependency.AffectedReleases {
+					addRef(rel)
+				}
+				if ch.Dependency.WorkloadName != "" {
+					ns := ""
+					if ch.Dependency.Metadata != nil {
+						ns = strings.TrimSpace(ch.Dependency.Metadata["namespace"])
+					}
+					if ns == "" {
+						ns = strings.TrimSpace(upIn.PreflightSignals.WorkloadNamespace)
+					}
+					if strings.Contains(ch.Dependency.WorkloadName, "/") {
+						addRef(ch.Dependency.WorkloadName)
+					} else {
+						add(ns, ch.Dependency.WorkloadName)
+					}
+				}
+			}
+			if upIn.PreflightSignals.Workload != "" {
+				add(upIn.PreflightSignals.WorkloadNamespace, upIn.PreflightSignals.Workload)
+			}
+		}
+	}
+
+	sort.Slice(targets, func(i, j int) bool {
+		if targets[i].Namespace != targets[j].Namespace {
+			return targets[i].Namespace < targets[j].Namespace
+		}
+		return targets[i].Name < targets[j].Name
+	})
+	return targets
+}
+
+// checkFluxAndUpgradeTargetsHealth verifies Flux HelmRelease/Kustomization readiness,
+// pod readiness, and zero new CrashLoop/OOM warning events across the target workload
+// AND all affectedReleases for shared-chart fan-out upgrades.
+func (v *PostMergeVerifier) checkFluxAndUpgradeTargetsHealth(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+	wl ownership.WorkloadRef,
+	hasWL bool,
+	windowStart time.Time,
+) (bool, string, error) {
+	targets := extractUpgradeVerificationTargets(run, wl, hasWL)
+	if len(targets) == 0 {
+		return true, "", nil
+	}
+
+	reader := v.apiReader
+	if reader == nil {
+		reader = v.k8sClient
+	}
+
+	for _, target := range targets {
+		// 1. Flux HelmRelease and Kustomization readiness.
+		if reader != nil {
+			if ok, msg := checkFluxResourcesForTarget(ctx, reader, target); !ok {
+				return false, msg, nil
+			}
+		}
+
+		// 2. Pod readiness (CrashLoopBackOff, ImagePullBackOff, OOMKilled, Failed, unready).
+		if ok, msg, err := v.checkTargetPodsHealth(ctx, target); err != nil {
+			return false, "", err
+		} else if !ok {
+			return false, msg, nil
+		}
+
+		// 3. Zero new CrashLoop/OOM Kubernetes Warning events during verification window.
+		if ok, msg, err := v.checkTargetWarningEvents(ctx, target, windowStart); err != nil {
+			return false, "", err
+		} else if !ok {
+			return false, msg, nil
+		}
+	}
+
+	return true, "", nil
+}
+
+func checkFluxResourcesForTarget(ctx context.Context, reader client.Reader, target verificationReleaseTarget) (bool, string) {
+	var listOpts []client.ListOption
+	if target.Namespace != "" {
+		listOpts = append(listOpts, client.InNamespace(target.Namespace))
+	}
+
+	checkGVK := func(gvk schema.GroupVersionKind, kindLabel string) (bool, string, bool) {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(gvk)
+		if err := reader.List(ctx, list, listOpts...); err != nil {
+			// Gracefully skip if Flux CRDs are not installed or forbidden.
+			return true, "", false
+		}
+		for i := range list.Items {
+			u := &list.Items[i]
+			if !strings.EqualFold(u.GetName(), target.Name) {
+				continue
+			}
+			if target.Namespace != "" && !strings.EqualFold(u.GetNamespace(), target.Namespace) {
+				continue
+			}
+			if ready, reason, msg := extractFluxConditionStatus(u); !ready {
+				detail := strings.TrimSpace(msg)
+				if detail == "" {
+					detail = strings.TrimSpace(reason)
+				}
+				return false, fmt.Sprintf("Flux %s %s/%s Ready=False (%s): %s", kindLabel, u.GetNamespace(), u.GetName(), reason, detail), true
+			}
+		}
+		return true, "", len(list.Items) > 0
+	}
+
+	for _, gvk := range verifyFluxHelmReleaseGVKs {
+		ok, msg, foundAny := checkGVK(gvk, "HelmRelease")
+		if !ok {
+			return false, msg
+		}
+		if foundAny {
+			break
+		}
+	}
+	if ok, msg, _ := checkGVK(verifyFluxKustomizationGVK, "Kustomization"); !ok {
+		return false, msg
+	}
+	return true, ""
+}
+
+func extractFluxConditionStatus(u *unstructured.Unstructured) (ready bool, reason, message string) {
+	conditions, found, err := unstructured.NestedSlice(u.Object, "status", "conditions")
+	if err != nil || !found {
+		return true, "", ""
+	}
+	for _, raw := range conditions {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		cType, typeOK := m["type"].(string)
+		if !typeOK || !strings.EqualFold(strings.TrimSpace(cType), "Ready") {
+			continue
+		}
+		cStatus, statusOK := m["status"].(string)
+		if statusOK && strings.EqualFold(strings.TrimSpace(cStatus), "False") {
+			var r, msg string
+			if v, ok := m["reason"].(string); ok {
+				r = v
+			}
+			if v, ok := m["message"].(string); ok {
+				msg = v
+			}
+			return false, strings.TrimSpace(r), strings.TrimSpace(msg)
+		}
+	}
+	return true, "", ""
+}
+
+func (v *PostMergeVerifier) checkTargetPodsHealth(ctx context.Context, target verificationReleaseTarget) (bool, string, error) {
+	var pods []corev1.Pod
+	switch {
+	case v.clientset != nil:
+		list, err := v.clientset.CoreV1().Pods(target.Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return true, "", nil
+			}
+			return false, "", err
+		}
+		pods = list.Items
+	case v.k8sClient != nil:
+		var podList corev1.PodList
+		var opts []client.ListOption
+		if target.Namespace != "" {
+			opts = append(opts, client.InNamespace(target.Namespace))
+		}
+		if err := v.k8sClient.List(ctx, &podList, opts...); err != nil {
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+				return true, "", nil
+			}
+			return false, "", err
+		}
+		pods = podList.Items
+	default:
+		return true, "", nil
+	}
+
+	for i := range pods {
+		p := &pods[i]
+		if !podMatchesVerificationTarget(p, target) {
+			continue
+		}
+		if ok, msg, err := evaluatePodHealth(p); err != nil || !ok {
+			return ok, msg, err
+		}
+	}
+	return true, "", nil
+}
+
+func podMatchesVerificationTarget(pod *corev1.Pod, target verificationReleaseTarget) bool {
+	if pod == nil || strings.TrimSpace(target.Name) == "" {
+		return false
+	}
+	if target.Namespace != "" && !strings.EqualFold(pod.Namespace, target.Namespace) {
+		return false
+	}
+	want := strings.ToLower(strings.TrimSpace(target.Name))
+	for _, key := range []string{
+		"app.kubernetes.io/name",
+		"app.kubernetes.io/instance",
+		"app",
+		"helm.toolkit.fluxcd.io/name",
+		"kustomize.toolkit.fluxcd.io/name",
+	} {
+		if val := strings.ToLower(strings.TrimSpace(pod.Labels[key])); val != "" && val == want {
+			return true
+		}
+	}
+	podName := strings.ToLower(strings.TrimSpace(pod.Name))
+	return podName == want || strings.HasPrefix(podName, want+"-")
+}
+
+func (v *PostMergeVerifier) checkTargetWarningEvents(
+	ctx context.Context,
+	target verificationReleaseTarget,
+	windowStart time.Time,
+) (bool, string, error) {
+	if v.clientset == nil {
+		return true, "", nil
+	}
+	evList, err := v.clientset.CoreV1().Events(target.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, "", nil
+		}
+		return false, "", err
+	}
+	want := strings.ToLower(strings.TrimSpace(target.Name))
+	for i := range evList.Items {
+		ev := &evList.Items[i]
+		if !strings.EqualFold(ev.Type, corev1.EventTypeWarning) {
+			continue
+		}
+		evTime := eventTimestamp(ev)
+		if !windowStart.IsZero() && !evTime.IsZero() && evTime.Before(windowStart) {
+			continue
+		}
+		objName := strings.ToLower(strings.TrimSpace(ev.InvolvedObject.Name))
+		if objName != want && !strings.HasPrefix(objName, want+"-") {
+			continue
+		}
+		switch strings.TrimSpace(ev.Reason) {
+		case "BackOff", "CrashLoopBackOff", "OOMKilling", "OOMKilled", "ImagePullBackOff", "ErrImagePull":
+			return false, fmt.Sprintf("post-merge Warning event %s on %s/%s: %s",
+				ev.Reason, ev.Namespace, ev.InvolvedObject.Name, strings.TrimSpace(ev.Message)), nil
+		}
+	}
+	return true, "", nil
+}
+
+func eventTimestamp(ev *corev1.Event) time.Time {
+	if ev == nil {
+		return time.Time{}
+	}
+	if !ev.EventTime.IsZero() {
+		return ev.EventTime.UTC()
+	}
+	if !ev.LastTimestamp.IsZero() {
+		return ev.LastTimestamp.UTC()
+	}
+	if !ev.CreationTimestamp.IsZero() {
+		return ev.CreationTimestamp.UTC()
+	}
+	return time.Time{}
+}
+
+func (v *PostMergeVerifier) handlePostMergeRegression(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+	auto *faberv1beta1.Automation,
+	resolved *ResolvedAutomation,
+	state faberv1beta1.VerificationState,
+	message string,
+	status *faberv1beta1.VerificationStatus,
+	now time.Time,
+) {
+	if run == nil {
+		return
+	}
+	var upgradeIn *upgrades.RunInput
+	if run.Spec.Input != nil {
+		if parsed, ok := upgrades.ParseRunInput(run.Spec.Input.Raw); ok {
+			upgradeIn = parsed
+		}
+	}
+
+	// 1. Automatically quarantine every upgraded package+version in this run.
+	quarantined := v.quarantineUpgradeVersions(ctx, run, resolved, upgradeIn, message, now)
+	if len(quarantined) > 0 {
+		status.QuarantinedVersions = quarantined
+	}
+
+	// 2. Automatically open an idempotent revert PR when verification fails on a merged PR.
+	if state == faberv1beta1.VerificationStateFailed && run.Status.PR != nil && run.Status.PR.Number > 0 {
+		v.openIdempotentRevertPR(ctx, run, auto, resolved, message, status)
+	}
+
+	// 3. Automatically record a redacted Bronze operational memory observation.
+	v.recordRegressionBronzeMemory(ctx, run, auto, upgradeIn, status, message)
+}
+
+func (v *PostMergeVerifier) quarantineUpgradeVersions(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+	resolved *ResolvedAutomation,
+	upgradeIn *upgrades.RunInput,
+	reason string,
+	now time.Time,
+) []string {
+	if v.store == nil || run == nil || upgradeIn == nil {
+		return nil
+	}
+	repoSlug := strings.TrimSpace(upgradeIn.Repo)
+	if repoSlug == "" && resolved != nil && resolved.PrimaryRepo != nil {
+		ef := resolved.PrimaryRepo.Spec.EffectiveForge()
+		if ef.Owner != "" && ef.Repo != "" {
+			repoSlug = ef.Owner + "/" + ef.Repo
+		}
+	}
+	if repoSlug == "" {
+		repoSlug = run.Spec.AutomationRef.Name
+	}
+
+	type pkgVer struct {
+		pkg string
+		ver string
+	}
+	seen := make(map[string]struct{})
+	var items []pkgVer
+	addItem := func(pkg, ver string) {
+		p := strings.TrimSpace(pkg)
+		verTrim := strings.TrimSpace(ver)
+		if p == "" || verTrim == "" {
+			return
+		}
+		k := p + "@" + verTrim
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		items = append(items, pkgVer{pkg: p, ver: verTrim})
+	}
+
+	for _, ch := range upgradeIn.Changes {
+		pkg := strings.TrimSpace(ch.Dependency.PackageName)
+		if pkg == "" {
+			pkg = strings.TrimSpace(upgradeIn.PackageName)
+		}
+		ver := strings.TrimSpace(ch.NewVersion)
+		if ver == "" {
+			ver = strings.TrimSpace(ch.NewDigest)
+		}
+		addItem(pkg, ver)
+		if ch.NewDigest != "" && ch.NewDigest != ver {
+			addItem(pkg, ch.NewDigest)
+		}
+	}
+
+	runID := resolveRunID(run)
+	var recorded []string
+	for _, it := range items {
+		q := store.VersionQuarantine{
+			TenantNamespace: run.Namespace,
+			Repo:            repoSlug,
+			PackageName:     it.pkg,
+			Version:         it.ver,
+			Reason:          truncateTo(reason, 512),
+			RunID:           runID,
+			CreatedAt:       now,
+		}
+		if err := v.store.AddVersionQuarantine(ctx, &q); err != nil {
+			v.logger.Warn("auto-quarantine upgraded version failed",
+				slog.String("run", run.Name),
+				slog.String("package", it.pkg),
+				slog.String("version", it.ver),
+				slog.Any("error", err),
+			)
+			continue
+		}
+		recorded = append(recorded, it.pkg+"@"+it.ver)
+		if v.audit != nil {
+			v.audit.Record(observability.AuditEvent{
+				EventType: observability.AuditEventUpgradeQuarantined,
+				Namespace: run.Namespace,
+				Policy:    run.Spec.AutomationRef.Name,
+				RunID:     runID,
+				Actor:     "faber-post-merge-verifier",
+				Outcome:   "quarantined",
+				Reason:    truncateTo(reason, 512),
+				Details: map[string]any{
+					"repo":        repoSlug,
+					"packageName": it.pkg,
+					"version":     it.ver,
+					"automatic":   true,
+				},
+			})
+		}
+	}
+	sort.Strings(recorded)
+	return recorded
+}
+
+func (v *PostMergeVerifier) openIdempotentRevertPR(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+	auto *faberv1beta1.Automation,
+	resolved *ResolvedAutomation,
+	message string,
+	status *faberv1beta1.VerificationStatus,
+) {
+	if run == nil || run.Status.PR == nil || run.Status.PR.Number <= 0 {
+		return
+	}
+	if existing := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationRevertPRURL]); existing != "" {
+		status.RevertPRURL = existing
+		return
+	}
+	if existing := strings.TrimSpace(status.RevertPRURL); existing != "" {
+		return
+	}
+
+	var repo *faberv1beta1.Repository
+	if resolved != nil {
+		repo = resolved.PrimaryRepo
+	}
+	if repo == nil && auto != nil && len(auto.Spec.RepositoryRefs) > 0 && v.k8sClient != nil {
+		var loaded faberv1beta1.Repository
+		if err := v.k8sClient.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Spec.RepositoryRefs[0].Name}, &loaded); err == nil {
+			repo = &loaded
+		}
+	}
+	if repo == nil {
+		return
+	}
+
+	var (
+		drv forge.Forge
+		err error
+	)
+	switch {
+	case v.forgeFactory != nil:
+		drv, err = v.forgeFactory(ctx, repo)
+	case forge.HasCredentials(repo):
+		drv, err = forge.NewFromRepository(ctx, v.k8sClient, repo, v.httpClient, v.metrics, v.now)
+	default:
+		return
+	}
+	if err != nil {
+		v.logger.Warn("init forge client for auto-revert PR failed",
+			slog.String("run", run.Name),
+			slog.Any("error", err),
+		)
+		return
+	}
+	fc, ok := forge.AsClient(drv)
+	if !ok {
+		return
+	}
+
+	policyName := run.Spec.AutomationRef.Name
+	if auto != nil && auto.Name != "" {
+		policyName = auto.Name
+	}
+	revRes, revErr := fc.CreateRevertPR(ctx, forge.RevertPRRequest{
+		PRNumber:            int(run.Status.PR.Number),
+		MergeCommitSHA:      commitSHAFromRun(run),
+		Reason:              message,
+		FailureLogs:         message,
+		QuarantinedVersions: append([]string(nil), status.QuarantinedVersions...),
+		RunID:               resolveRunID(run),
+		PolicyName:          policyName,
+		Attribution:         ResolveAttribution(v.attribution, repo),
+	})
+	if revErr != nil {
+		v.logger.Warn("auto-revert PR creation failed",
+			slog.String("run", run.Name),
+			slog.Int("pr", int(run.Status.PR.Number)),
+			slog.Any("error", revErr),
+		)
+		return
+	}
+	if revRes == nil {
+		return
+	}
+
+	status.RevertPRURL = truncateTo(strings.TrimSpace(revRes.URL), 512)
+	if status.RevertPRURL != "" && v.k8sClient != nil {
+		base := run.DeepCopy()
+		if run.Annotations == nil {
+			run.Annotations = map[string]string{}
+		}
+		run.Annotations[faberv1beta1.AnnotationRevertPRURL] = status.RevertPRURL
+		if patchErr := v.k8sClient.Patch(ctx, run, client.MergeFrom(base)); patchErr != nil {
+			v.logger.Warn("patch revert PR URL annotation failed", slog.Any("error", patchErr))
+		}
+	}
+
+	if v.audit != nil {
+		v.audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventUpgradeAutoReverted,
+			Namespace: run.Namespace,
+			Policy:    policyName,
+			RunID:     resolveRunID(run),
+			Actor:     "faber-post-merge-verifier",
+			Outcome:   "revert_pr_opened",
+			Reason:    truncateTo(message, 512),
+			CommitSHA: revRes.CommitSHA,
+			PRURL:     status.RevertPRURL,
+			Details: map[string]any{
+				"revertedPrNumber":    run.Status.PR.Number,
+				"revertPrNumber":      revRes.Number,
+				"revertBranch":        revRes.Branch,
+				"deduplicated":        revRes.Deduplicated,
+				"quarantinedVersions": status.QuarantinedVersions,
+			},
+		})
+	}
+}
+
+func (v *PostMergeVerifier) recordRegressionBronzeMemory(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+	auto *faberv1beta1.Automation,
+	upgradeIn *upgrades.RunInput,
+	status *faberv1beta1.VerificationStatus,
+	failureLogs string,
+) {
+	if run == nil || auto == nil {
+		return
+	}
+	memSvc := v.memoryService
+	if memSvc == nil {
+		if !v.memoryEnabled || v.store == nil {
+			return
+		}
+		var err error
+		memSvc, err = memory.NewService(memory.ServiceConfig{
+			Store:  v.store,
+			Audit:  v.audit,
+			Logger: v.logger,
+			Now:    v.now,
+		})
+		if err != nil {
+			return
+		}
+	}
+
+	runID := resolveRunID(run)
+	var parts []string
+	if len(status.QuarantinedVersions) > 0 {
+		parts = append(parts, "quarantined="+strings.Join(status.QuarantinedVersions, ", "))
+	} else if upgradeIn != nil && strings.TrimSpace(upgradeIn.PackageName) != "" {
+		parts = append(parts, "package="+strings.TrimSpace(upgradeIn.PackageName))
+	}
+	if status.RevertPRURL != "" {
+		parts = append(parts, "revertPR="+status.RevertPRURL)
+	}
+	if logs := strings.TrimSpace(failureLogs); logs != "" {
+		parts = append(parts, "failure="+logs)
+	}
+
+	summary := fmt.Sprintf("Post-merge regression in %s (run %s)", auto.Name, run.Name)
+	if len(status.QuarantinedVersions) > 0 {
+		summary = fmt.Sprintf("Post-merge regression for %s", strings.Join(status.QuarantinedVersions, ", "))
+	}
+	content := strings.Join(parts, " | ")
+	if content == "" {
+		content = summary
+	}
+
+	if _, err := memSvc.RecordBronze(ctx, memory.RecordInput{
+		TenantNamespace: auto.Namespace,
+		AutomationName:  auto.Name,
+		Source:          memory.SourceDeadEnd,
+		Summary:         summary,
+		Content:         content,
+		OriginRunID:     runID,
+	}); err != nil {
+		v.logger.Warn("record Bronze regression memory failed",
+			slog.String("run", run.Name),
+			slog.Any("error", err),
+		)
+	}
+}
+
+func (v *PostMergeVerifier) notifyPostMergeRegression(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+	auto *faberv1beta1.Automation,
+	resolved *ResolvedAutomation,
+	state faberv1beta1.VerificationState,
+	message string,
+	status *faberv1beta1.VerificationStatus,
+) {
+	if v.notifier == nil || auto == nil || run == nil {
+		return
+	}
+	var connectors []faberv1beta1.Connector
+	if resolved != nil {
+		connectors = resolved.Connectors
+	}
+	details := map[string]any{
+		"verificationState": string(state),
+		"trustDemotedTo":    string(faberv1beta1.TrustLevelHITL),
+		"commitSha":         status.CommitSHA,
+	}
+	if status.RevertPRURL != "" {
+		details["revertPrUrl"] = status.RevertPRURL
+	}
+	if len(status.QuarantinedVersions) > 0 {
+		details["quarantinedVersions"] = status.QuarantinedVersions
+	}
+
+	summary := fmt.Sprintf("Post-merge regression on %s (%s): %s. Trust demoted to HITL.", auto.Name, state, truncateTo(message, 256))
+	if status.RevertPRURL != "" {
+		summary = fmt.Sprintf("%s Revert PR: %s", summary, status.RevertPRURL)
+	}
+	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := v.notifier.NotifyEvent(notifyCtx, auto, connectors, notify.Notification{
+		Event:   notify.EventFailed,
+		Policy:  auto.Name,
+		RunID:   resolveRunID(run),
+		RunName: run.Name,
+		Summary: summary,
+		Details: details,
+	}); err != nil {
+		v.logger.Warn("post-merge regression notification failed",
+			slog.String("run", run.Name),
+			slog.Any("error", err),
+		)
+	}
 }

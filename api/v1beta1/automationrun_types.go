@@ -78,8 +78,20 @@ const (
 	// AnnotationTriggerName records the playbook trigger name that created this AutomationRun.
 	AnnotationTriggerName = "faberops.dev/trigger-name"
 
+	// AnnotationRevertPRURL records the idempotent auto-revert pull request URL opened
+	// by PostMergeVerifier on post-merge regression.
+	AnnotationRevertPRURL = "faberops.dev/revert-pr-url"
+
 	// TriggerSourcePRFeedback identifies a bounded follow-up run triggered by PR review feedback.
 	TriggerSourcePRFeedback = "pr_feedback"
+
+	// AITLGatekeeperDecisionApprove indicates the cross-vendor AITL verifier and all
+	// deterministic Go hard-guards approved merging the pull request.
+	AITLGatekeeperDecisionApprove = "APPROVE"
+
+	// AITLGatekeeperDecisionEscalateHITL indicates the AITL gatekeeper failed closed
+	// to human-in-the-loop approval.
+	AITLGatekeeperDecisionEscalateHITL = "ESCALATE_HITL"
 )
 
 // RunPhase represents the lifecycle phase of an AutomationRun.
@@ -225,6 +237,58 @@ type EvidenceStatus struct {
 	RecordedAt *metav1.Time `json:"recordedAt,omitempty"`
 }
 
+// AITLGatekeeperStatus records the structured verdict of the independent
+// cross-vendor AITL pull request gatekeeper and deterministic Go hard-guards.
+type AITLGatekeeperStatus struct {
+	// Decision is the final gatekeeper decision after applying deterministic Go hard-guards (APPROVE or ESCALATE_HITL).
+	// +kubebuilder:validation:Enum=APPROVE;ESCALATE_HITL
+	// +optional
+	Decision string `json:"decision,omitempty"`
+
+	// ModelDecision is the raw decision returned by the independent cross-vendor verifier model before Go hard-guards.
+	// +kubebuilder:validation:Enum=APPROVE;ESCALATE_HITL
+	// +optional
+	ModelDecision string `json:"modelDecision,omitempty"`
+
+	// RiskScore is the verifier risk score (0 to 5).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=5
+	// +optional
+	RiskScore *int32 `json:"riskScore,omitempty"`
+
+	// DestructiveChanges reports whether the verifier or deterministic diff inspection detected destructive mutations.
+	// +optional
+	DestructiveChanges bool `json:"destructiveChanges,omitempty"`
+
+	// AuthorModel records the author model identifier (empty for deterministic fast-path runs).
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	AuthorModel string `json:"authorModel,omitempty"`
+
+	// VerifierModel records the independent cross-vendor verifier model identifier.
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	VerifierModel string `json:"verifierModel,omitempty"`
+
+	// GuardFailure identifies the deterministic Go hard-guard that forced escalation to HITL, if any.
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	GuardFailure string `json:"guardFailure,omitempty"`
+
+	// Rationale holds the concise verifier rationale or hard-guard explanation.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Rationale string `json:"rationale,omitempty"`
+
+	// Merged reports whether the gatekeeper merged or enabled auto-merge on the pull request.
+	// +optional
+	Merged bool `json:"merged,omitempty"`
+
+	// EvaluatedAt records when the AITL gatekeeper evaluated the pull request.
+	// +optional
+	EvaluatedAt *metav1.Time `json:"evaluatedAt,omitempty"`
+}
+
 // VerificationStatus records post-merge or post-action recovery verification used
 // exclusively for evidence-gated trust promotion and automatic demotion.
 type VerificationStatus struct {
@@ -244,6 +308,22 @@ type VerificationStatus struct {
 	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	CommitSHA string `json:"commitSha,omitempty"`
+
+	// RevertPRURL records the URL of an automated revert pull request opened on post-merge regression.
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	RevertPRURL string `json:"revertPrUrl,omitempty"`
+
+	// QuarantinedVersions lists package@version entries automatically quarantined on post-merge regression.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +optional
+	QuarantinedVersions []string `json:"quarantinedVersions,omitempty"`
+
+	// AITLGatekeeper records the independent cross-vendor AITL PR gatekeeper outcome, when evaluated.
+	// +optional
+	AITLGatekeeper *AITLGatekeeperStatus `json:"aitlGatekeeper,omitempty"`
 }
 
 // TrustDecisionStatus records the deterministic output of the canonical trust formula

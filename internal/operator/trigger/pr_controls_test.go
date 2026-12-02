@@ -93,6 +93,19 @@ func (s *stubPRForgeClient) CheckCollaboratorPermission(_ context.Context, usern
 	}
 	return forge.CollaboratorPermissionNone, nil
 }
+func (s *stubPRForgeClient) GetPRChecks(_ context.Context, prNumber int, headSHA string) (*forge.PRChecksResult, error) {
+	return &forge.PRChecksResult{
+		PRNumber: int32(prNumber), // #nosec G115 -- test PR number
+		HeadSHA:  headSHA,
+		State:    forge.PRCheckStatePassing,
+	}, nil
+}
+func (s *stubPRForgeClient) CreateRevertPR(_ context.Context, req forge.RevertPRRequest) (*forge.RevertPRResult, error) {
+	return &forge.RevertPRResult{
+		Number: int32(req.PRNumber) + 100, // #nosec G115 -- test PR number
+		Branch: "faber/revert-pr",
+	}, nil
+}
 
 func setupPRWebhookTest(
 	t *testing.T,

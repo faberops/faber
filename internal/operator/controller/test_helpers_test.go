@@ -300,6 +300,15 @@ type fakeForgeClient struct {
 	repoBundle    *sandbox.RepoBundle
 	bundleErr     error
 	autoMergeReqs []forge.AutoMergeRequest
+	mergeCalls    []forge.AutoMergeRequest
+	revertCalls   []forge.RevertPRRequest
+	prInfo        *forge.PRInfo
+	prInfoErr     error
+	prChecks      *forge.PRChecksResult
+	prChecksErr   error
+	revertResult  *forge.RevertPRResult
+	revertErr     error
+	mergeErr      error
 }
 
 func (f *fakeForgeClient) Provider() faberv1beta1.ForgeProvider {
@@ -343,8 +352,24 @@ func (f *fakeForgeClient) SyncPullRequest(_ context.Context, req forge.SyncPRReq
 	}, nil
 }
 
-func (f *fakeForgeClient) GetPullRequestInfo(context.Context, int) (*forge.PRInfo, error) {
-	return &forge.PRInfo{State: faberv1beta1.PullRequestStateOpen}, nil
+func (f *fakeForgeClient) GetPullRequestInfo(_ context.Context, _ int) (*forge.PRInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prInfoErr != nil {
+		return nil, f.prInfoErr
+	}
+	if f.prInfo != nil {
+		cp := *f.prInfo
+		return &cp, nil
+	}
+	headSHA := "deadbeef1234"
+	if f.syncResult != nil && f.syncResult.Status != nil && f.syncResult.Status.CommitSHA != "" {
+		headSHA = f.syncResult.Status.CommitSHA
+	}
+	return &forge.PRInfo{
+		State:   faberv1beta1.PullRequestStateOpen,
+		HeadSHA: headSHA,
+	}, nil
 }
 
 func (f *fakeForgeClient) ListPullRequestReviews(context.Context, int) ([]forge.PRReviewFeedback, error) {
@@ -403,7 +428,20 @@ func (f *fakeForgeClient) MergePR(_ context.Context, req forge.AutoMergeRequest)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.autoMergeReqs = append(f.autoMergeReqs, req)
-	return &forge.AutoMergeResult{Merged: true}, nil
+	f.mergeCalls = append(f.mergeCalls, req)
+	if f.mergeErr != nil {
+		return nil, f.mergeErr
+	}
+	sha := req.ExpectedHead
+	if sha == "" {
+		sha = "deadbeef1234"
+	}
+	return &forge.AutoMergeResult{
+		PRNumber:    int32(req.PRNumber), // #nosec G115 -- test PR number
+		Merged:      true,
+		MergeMethod: req.MergeMethod,
+		CommitSHA:   sha,
+	}, nil
 }
 
 func (f *fakeForgeClient) CreatePRReview(_ context.Context, req forge.PRReviewRequest) (*forge.PRReviewResult, error) {
@@ -428,6 +466,51 @@ func (f *fakeForgeClient) CheckCollaboratorPermission(_ context.Context, _ strin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return forge.CollaboratorPermissionWrite, nil
+}
+
+func (f *fakeForgeClient) GetPRChecks(_ context.Context, prNumber int, headSHA string) (*forge.PRChecksResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prChecksErr != nil {
+		return nil, f.prChecksErr
+	}
+	if f.prChecks != nil {
+		cp := *f.prChecks
+		return &cp, nil
+	}
+	return &forge.PRChecksResult{
+		PRNumber: int32(prNumber), // #nosec G115 -- test PR number
+		HeadSHA:  headSHA,
+		State:    forge.PRCheckStatePassing,
+		Checks: []forge.PRCheckSummary{
+			{Name: "ci/test", State: forge.PRCheckStatePassing, Conclusion: "success"},
+		},
+		Summary: "passing (1 passing, 0 pending, 0 failing)",
+	}, nil
+}
+
+func (f *fakeForgeClient) CreateRevertPR(_ context.Context, req forge.RevertPRRequest) (*forge.RevertPRResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revertCalls = append(f.revertCalls, req)
+	if f.revertErr != nil {
+		return nil, f.revertErr
+	}
+	if f.revertResult != nil {
+		cp := *f.revertResult
+		return &cp, nil
+	}
+	branch := req.Branch
+	if branch == "" {
+		branch = fmt.Sprintf("faber/revert-pr-%d", req.PRNumber)
+	}
+	return &forge.RevertPRResult{
+		Number:    int32(req.PRNumber) + 100, // #nosec G115 -- test PR number
+		URL:       fmt.Sprintf("https://github.com/faberops/home-ops/pull/%d", req.PRNumber+100),
+		Branch:    branch,
+		CommitSHA: "rev12345678",
+		Verified:  true,
+	}, nil
 }
 
 type fakeEventNotifier struct {

@@ -135,6 +135,22 @@ func (s *stubForgeClient) CheckCollaboratorPermission(_ context.Context, _ strin
 	return forge.CollaboratorPermissionNone, nil
 }
 
+func (s *stubForgeClient) GetPRChecks(_ context.Context, prNumber int, headSHA string) (*forge.PRChecksResult, error) {
+	return &forge.PRChecksResult{
+		PRNumber: int32(prNumber), // #nosec G115 -- test PR number
+		HeadSHA:  headSHA,
+		State:    forge.PRCheckStatePassing,
+	}, nil
+}
+
+func (s *stubForgeClient) CreateRevertPR(_ context.Context, req forge.RevertPRRequest) (*forge.RevertPRResult, error) {
+	return &forge.RevertPRResult{
+		Number: int32(req.PRNumber) + 100, // #nosec G115 -- test PR number
+		URL:    "https://github.com/faberops/demo/pull/188",
+		Branch: "faber/revert-pr-88",
+	}, nil
+}
+
 func boolPtr(v bool) *bool { return &v }
 
 func passingEvidence() (*faberv1beta1.EvidenceStatus, *effective.EvidenceInput) {

@@ -225,6 +225,14 @@ spec:
                         type: string
                       maxItems: 32
                       type: array
+                    maxRiskScoreForApprove:
+                      description: |-
+                        MaxRiskScoreForApprove caps the cross-vendor AITL gatekeeper risk score (0 to 5)
+                        allowed to approve and merge a pull request. Defaults to 1 when omitted. Explicit 0 is preserved.
+                      format: int32
+                      maximum: 5
+                      minimum: 0
+                      type: integer
                     name:
                       description: Name uniquely identifies this action within the
                         Playbook.

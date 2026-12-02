@@ -543,7 +543,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	//    can execute without waking any LLM client.
 	upgradeInput, isUpgradeRun := upgrades.ParseRunInput(inputRaw)
 
-	sandboxProvider, err := r.resolveSandboxProvider(execCtx, repo, &auto, pb, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
+	sandboxProvider, upstreamSummary, err := r.resolveSandboxProvider(execCtx, repo, &auto, pb, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
 	if err != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
@@ -974,8 +974,9 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, nil
 		}
 
-		// Independent second-model verifier stage for Tier 1 diffs.
-		if verifierModel := strings.TrimSpace(eff.Model.Verifier); verifierModel != "" && !fastPathCompleted && eng != nil {
+		// Independent second-model verifier stage for Tier 1 diffs (skipped when the
+		// post-PR cross-vendor AITL PR gatekeeper owns verification for AITL open_pr).
+		if verifierModel := strings.TrimSpace(eff.Model.Verifier); verifierModel != "" && !fastPathCompleted && eng != nil && !r.automationTargetsAITLOpenPR(resolved, now) {
 			if r.wasCancelled(ctx, execCtx, &run, runID) {
 				return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), actualTier, storeRun)
 			}
@@ -1129,14 +1130,21 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), actualTier, storeRun)
 	}
 
+	if tier1Res != nil && strings.TrimSpace(upstreamSummary) != "" && strings.TrimSpace(tier1Res.UpstreamDiffSummary) == "" {
+		tier1Res.UpstreamDiffSummary = upstreamSummary
+	}
+
 	routeExec := r.resolveRouteExecutor(tier1Cfg.enabled, logger)
 	matchedRoutes, matchErr := EvaluateMatchingRoutes(routeExec.CEL, pb, res.Output)
 	if matchErr != nil {
 		return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "RouteFailed", matchErr)
 	}
 
+	aitlOpenPRRoute, hasAITLOpenPR := r.findAITLOpenPRRoute(resolved, matchedRoutes, now)
+
 	// Run independent AITL verifier when any matched route evaluates to AITL
-	// or review_pr and a Tier 1 verifier did not already run.
+	// or review_pr and a Tier 1 verifier did not already run (open_pr under AITL
+	// runs the dedicated post-PR cross-vendor AITL PR gatekeeper below).
 	verifierRan := tier1Res != nil && strings.TrimSpace(tier1Res.VerifierModel) != ""
 	verifierApproved := verifierRan
 	verifierReason := ""
@@ -1145,7 +1153,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		verifierReason = tier1Res.VerifierSummary
 		verifierModel = tier1Res.VerifierModel
 	}
-	if !verifierRan && !run.Spec.DryRun && (r.anyMatchedRouteUsesAITL(resolved, matchedRoutes, now) || hasMatchedReviewPRRoute(matchedRoutes)) {
+	if !verifierRan && !run.Spec.DryRun && ((!hasAITLOpenPR && r.anyMatchedRouteUsesAITL(resolved, matchedRoutes, now)) || hasMatchedReviewPRRoute(matchedRoutes)) {
 		if aitlVerifierModel := strings.TrimSpace(eff.Model.Verifier); aitlVerifierModel != "" && eng != nil {
 			if r.wasCancelled(ctx, execCtx, &run, runID) {
 				return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), actualTier, storeRun)
@@ -1214,20 +1222,21 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	dispatchOpts := routeDispatchOptions{
-		Resolved:         resolved,
-		Run:              &run,
-		RunID:            runID,
-		Output:           res.Output,
-		Tier1:            tier1Res,
-		EvidenceInput:    evidenceInput,
-		MatchedRoutes:    matchedRoutes,
-		RouteExec:        routeExec,
-		VerifierRan:      verifierRan,
-		VerifierApproved: verifierApproved,
-		VerifierReason:   verifierReason,
-		VerifierModel:    verifierModel,
-		NextSeq:          nextSeq,
-		Logger:           logger,
+		Resolved:             resolved,
+		Run:                  &run,
+		RunID:                runID,
+		Output:               res.Output,
+		Tier1:                tier1Res,
+		EvidenceInput:        evidenceInput,
+		MatchedRoutes:        matchedRoutes,
+		RouteExec:            routeExec,
+		VerifierRan:          verifierRan,
+		VerifierApproved:     verifierApproved,
+		VerifierReason:       verifierReason,
+		VerifierModel:        verifierModel,
+		DeferAITLOpenPRMerge: hasAITLOpenPR && !run.Spec.DryRun,
+		NextSeq:              nextSeq,
+		Logger:               logger,
 	}
 
 	// Check whether any matched route requires human approval under HITL.
@@ -1241,6 +1250,43 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 
 	if err := r.executeMatchedRoutes(execCtx, dispatchOpts); err != nil {
 		return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "RouteFailed", err)
+	}
+
+	// Phase 3 Independent Cross-Vendor AITL PR Gatekeeper:
+	// After opening the real PR under effective trust AITL, check CI status + head SHA,
+	// invoke Model B with ONLY hard artifacts, enforce all 6 Go hard-guards, and either
+	// merge into PostMergeVerifier or fail closed to HITL (WaitingApproval).
+	if hasAITLOpenPR && !run.Spec.DryRun && run.Status.PR != nil && run.Status.PR.Number > 0 && run.Status.PR.State == faberv1beta1.PullRequestStateOpen {
+		escalatedToHITL, gateErr := r.executeAITLPRGatekeeper(
+			execCtx,
+			resolved,
+			&run,
+			storeRun,
+			runID,
+			aitlOpenPRRoute,
+			tier1Res,
+			evidenceInput,
+			assembled,
+			upgradeInput,
+			fastPathCompleted,
+			eng,
+			nextSeq,
+			logger,
+		)
+		if gateErr != nil {
+			return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "AITLGatekeeperFailed", gateErr)
+		}
+		if escalatedToHITL {
+			if run.Status.PR != nil {
+				storeRun.PRURL = run.Status.PR.URL
+				storeRun.PRNumber = int(run.Status.PR.Number)
+				storeRun.PRBranch = run.Status.PR.Branch
+				storeRun.PRCommitSHA = run.Status.PR.CommitSHA
+				storeRun.PRVerified = run.Status.PR.Verified
+				storeRun.PRState = string(run.Status.PR.State)
+			}
+			return r.pauseForApproval(ctx, resolved, &run, storeRun, runID, res.Output, tier1Res, evidenceInput, matchedRoutes, now, nextSeq)
+		}
 	}
 
 	// Close stale open PRs when a follow-up run resolves to noop with zero diff.

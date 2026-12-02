@@ -245,9 +245,22 @@ AutomationRunStatus holds compact execution metadata kept strictly under 64 KiB 
 | `status.usage.outputTokens` | `integer (int64)` | no | - | - | OutputTokens is the total output token count across all LLM turns. |
 | `status.usage.reasoningTokens` | `integer (int64)` | no | - | - | ReasoningTokens is the reasoning token count reported by reasoning models. |
 | `status.verification` | `object` | no | - | - | Verification records post-merge or post-action recovery verification state. |
+| `status.verification.aitlGatekeeper` | `object` | no | - | - | AITLGatekeeper records the independent cross-vendor AITL PR gatekeeper outcome, when evaluated. |
+| `status.verification.aitlGatekeeper.authorModel` | `string` | no | - | maxLength: `256` | AuthorModel records the author model identifier (empty for deterministic fast-path runs). |
+| `status.verification.aitlGatekeeper.decision` | `string` | no | - | enum: `"APPROVE"`, `"ESCALATE_HITL"` | Decision is the final gatekeeper decision after applying deterministic Go hard-guards (APPROVE or ESCALATE_HITL). |
+| `status.verification.aitlGatekeeper.destructiveChanges` | `boolean` | no | - | - | DestructiveChanges reports whether the verifier or deterministic diff inspection detected destructive mutations. |
+| `status.verification.aitlGatekeeper.evaluatedAt` | `string (date-time)` | no | - | - | EvaluatedAt records when the AITL gatekeeper evaluated the pull request. |
+| `status.verification.aitlGatekeeper.guardFailure` | `string` | no | - | maxLength: `256` | GuardFailure identifies the deterministic Go hard-guard that forced escalation to HITL, if any. |
+| `status.verification.aitlGatekeeper.merged` | `boolean` | no | - | - | Merged reports whether the gatekeeper merged or enabled auto-merge on the pull request. |
+| `status.verification.aitlGatekeeper.modelDecision` | `string` | no | - | enum: `"APPROVE"`, `"ESCALATE_HITL"` | ModelDecision is the raw decision returned by the independent cross-vendor verifier model before Go hard-guards. |
+| `status.verification.aitlGatekeeper.rationale` | `string` | no | - | maxLength: `1024` | Rationale holds the concise verifier rationale or hard-guard explanation. |
+| `status.verification.aitlGatekeeper.riskScore` | `integer (int32)` | no | - | min: `0`, max: `5` | RiskScore is the verifier risk score (0 to 5). |
+| `status.verification.aitlGatekeeper.verifierModel` | `string` | no | - | maxLength: `256` | VerifierModel records the independent cross-vendor verifier model identifier. |
 | `status.verification.checkedAt` | `string (date-time)` | no | - | - | CheckedAt records when verification was last evaluated. |
 | `status.verification.commitSha` | `string` | no | - | maxLength: `128` | CommitSHA records the merged or reverted commit SHA verified by the controller. |
 | `status.verification.message` | `string` | no | - | maxLength: `1024` | Message holds a compact human-readable verification summary or failure reason. |
+| `status.verification.quarantinedVersions` | `[]string` | no | - | maxItems: `64` | QuarantinedVersions lists package@version entries automatically quarantined on post-merge regression. |
+| `status.verification.revertPrUrl` | `string` | no | - | maxLength: `512` | RevertPRURL records the URL of an automated revert pull request opened on post-merge regression. |
 | `status.verification.state` | `string` | yes | - | enum: `"Pending"`, `"Verified"`, `"Reverted"`, `"Failed"`, `"Skipped"` | State is the current verification outcome (Pending, Verified, Reverted, Failed, or Skipped). |
 
 ## Connector
@@ -374,6 +387,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.actions[].k8sOperations` | `[]string` | no | - | maxItems: `16`, item enum: `"rollout-restart"`, `"scale"`, `"delete-pod"`, `"cordon"`, `"annotate"` | K8sOperations restricts executable Kubernetes operations when Kind is k8s_action. |
 | `spec.actions[].kind` | `string` | yes | - | enum: `"open_pr"`, `"push_to_pr"`, `"comment_on_pr"`, `"review_pr"`, `"create_issue"`, `"k8s_action"`, `"notify"`, `"webhook"` | Kind selects the action execution driver. |
 | `spec.actions[].labels` | `[]string` | no | - | maxItems: `32` | Labels attaches forge labels to pull requests or issues created by this action. |
+| `spec.actions[].maxRiskScoreForApprove` | `integer (int32)` | no | - | min: `0`, max: `5` | MaxRiskScoreForApprove caps the cross-vendor AITL gatekeeper risk score (0 to 5) allowed to approve and merge a pull request. Defaults to 1 when omitted. Explicit 0 is preserved. |
 | `spec.actions[].name` | `string` | yes | - | minLength: `1`, maxLength: `128` | Name uniquely identifies this action within the Playbook. |
 | `spec.actions[].reviewPR` | `object` | no | - | - | ReviewPR declares the review contract when Kind is review_pr. |
 | `spec.actions[].reviewPR.allowApprove` | `boolean` | no | `false` | - | AllowApprove allows the review to approve the pull request. Defaults to false. The approval is still gated by TrustPolicy and is never applied on destructive, CRD or PVC diffs. |

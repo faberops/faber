@@ -355,23 +355,91 @@ func (r *AutomationRunReconciler) anyMatchedRouteUsesAITL(
 	return false
 }
 
+func (r *AutomationRunReconciler) automationTargetsAITLOpenPR(
+	resolved *ResolvedAutomation,
+	now time.Time,
+) bool {
+	if resolved == nil || resolved.Automation == nil || resolved.Playbook == nil {
+		return false
+	}
+	pbVerified := resolved.Playbook.Status.VerificationState.IsVerified()
+	for _, act := range resolved.Playbook.Spec.Actions {
+		if act.Kind != faberv1beta1.ActionKindOpenPR || !act.AutoMerge {
+			continue
+		}
+		var targetKinds []string
+		if act.BlastRadius != nil {
+			targetKinds = act.BlastRadius.Kinds
+		}
+		dec := trust.Evaluate(trust.Input{
+			Now:              now,
+			Requested:        resolved.Automation.Spec.Trust,
+			PlaybookCeiling:  act.Ceiling,
+			PlaybookVerified: pbVerified,
+			ActionKind:       act.Kind,
+			TargetKinds:      targetKinds,
+			TrustPolicy:      resolved.TrustPolicy,
+			EarnedLevel:      resolveActionEarnedTrust(resolved.Automation, act.Name),
+		})
+		if dec.Effective == faberv1beta1.TrustLevelAITL {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *AutomationRunReconciler) findAITLOpenPRRoute(
+	resolved *ResolvedAutomation,
+	matchedRoutes []MatchedPlaybookRoute,
+	now time.Time,
+) (MatchedPlaybookRoute, bool) {
+	if resolved == nil || resolved.Automation == nil || resolved.Playbook == nil {
+		return MatchedPlaybookRoute{}, false
+	}
+	pbVerified := resolved.Playbook.Status.VerificationState.IsVerified()
+	for _, m := range matchedRoutes {
+		if m.Action.Kind != faberv1beta1.ActionKindOpenPR || !m.Action.AutoMerge {
+			continue
+		}
+		var targetKinds []string
+		if m.Action.BlastRadius != nil {
+			targetKinds = m.Action.BlastRadius.Kinds
+		}
+		dec := trust.Evaluate(trust.Input{
+			Now:              now,
+			Requested:        resolved.Automation.Spec.Trust,
+			PlaybookCeiling:  m.Action.Ceiling,
+			PlaybookVerified: pbVerified,
+			ActionKind:       m.Action.Kind,
+			TargetKinds:      targetKinds,
+			TrustPolicy:      resolved.TrustPolicy,
+			EarnedLevel:      resolveActionEarnedTrust(resolved.Automation, m.Action.Name),
+		})
+		if dec.Effective == faberv1beta1.TrustLevelAITL {
+			return m, true
+		}
+	}
+	return MatchedPlaybookRoute{}, false
+}
+
 type routeDispatchOptions struct {
-	Resolved         *ResolvedAutomation
-	Run              *faberv1beta1.AutomationRun
-	RunID            string
-	Output           []byte
-	Tier1            *Tier1ExecutionResult
-	EvidenceInput    *effective.EvidenceInput
-	MatchedRoutes    []MatchedPlaybookRoute
-	RouteExec        *RouteExecutor
-	HumanApproved    bool
-	HumanRejected    bool
-	VerifierRan      bool
-	VerifierApproved bool
-	VerifierReason   string
-	VerifierModel    string
-	NextSeq          func() int
-	Logger           *slog.Logger
+	Resolved             *ResolvedAutomation
+	Run                  *faberv1beta1.AutomationRun
+	RunID                string
+	Output               []byte
+	Tier1                *Tier1ExecutionResult
+	EvidenceInput        *effective.EvidenceInput
+	MatchedRoutes        []MatchedPlaybookRoute
+	RouteExec            *RouteExecutor
+	HumanApproved        bool
+	HumanRejected        bool
+	VerifierRan          bool
+	VerifierApproved     bool
+	VerifierReason       string
+	VerifierModel        string
+	DeferAITLOpenPRMerge bool
+	NextSeq              func() int
+	Logger               *slog.Logger
 }
 
 // evaluateRoutesApprovalNeed checks whether any matched Playbook route evaluates
@@ -522,6 +590,21 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 		dispReq, err := r.buildActionDispatchRequest(ctx, m, opts, true)
 		if err != nil {
 			return fmt.Errorf("route %q build request: %w", m.Route.Name, err)
+		}
+		if opts.DeferAITLOpenPRMerge && m.Action.Kind == faberv1beta1.ActionKindOpenPR && !opts.HumanApproved {
+			if dispReq.Action != nil {
+				actNoMerge := *dispReq.Action
+				actNoMerge.AutoMerge = false
+				dispReq.Action = &actNoMerge
+			}
+			// Under Phase 3, AITL always opens the real PR first (still gated by sandbox
+			// validation, diff policy, and sealed SHA-256 verdict digest), then runs the
+			// independent cross-vendor AITL PR gatekeeper after PR creation and CI checks.
+			dispReq.VerifierRan = true
+			dispReq.VerifierApproved = true
+			if strings.TrimSpace(dispReq.VerifierReason) == "" {
+				dispReq.VerifierReason = "deferred to post-PR cross-vendor AITL gatekeeper"
+			}
 		}
 
 		var fc forge.Client
@@ -1652,4 +1735,12 @@ func (a *prSinkForgeAdapter) SetCommitStatus(context.Context, forge.CommitStatus
 
 func (a *prSinkForgeAdapter) CheckCollaboratorPermission(context.Context, string) (forge.CollaboratorPermission, error) {
 	return forge.CollaboratorPermissionNone, errors.New("prSinkForgeAdapter: CheckCollaboratorPermission requires a forge.Client")
+}
+
+func (a *prSinkForgeAdapter) GetPRChecks(context.Context, int, string) (*forge.PRChecksResult, error) {
+	return nil, errors.New("prSinkForgeAdapter: GetPRChecks requires a forge.Client")
+}
+
+func (a *prSinkForgeAdapter) CreateRevertPR(context.Context, forge.RevertPRRequest) (*forge.RevertPRResult, error) {
+	return nil, errors.New("prSinkForgeAdapter: CreateRevertPR requires a forge.Client")
 }

@@ -96,6 +96,31 @@ type CommitStatusRequest = forgetypes.CommitStatusRequest
 // CommitStatusResult describes a published commit status.
 type CommitStatusResult = forgetypes.CommitStatusResult
 
+// PRCheckState represents the normalized aggregate CI check status for a PR head commit.
+type PRCheckState = forgetypes.PRCheckState
+
+const (
+	// PRCheckStatePassing indicates all reported checks and commit statuses passed.
+	PRCheckStatePassing = forgetypes.PRCheckStatePassing
+	// PRCheckStatePending indicates one or more checks are queued or in progress and none failed.
+	PRCheckStatePending = forgetypes.PRCheckStatePending
+	// PRCheckStateFailing indicates at least one check or commit status failed, errored, or was cancelled.
+	PRCheckStateFailing = forgetypes.PRCheckStateFailing
+)
+
+// PRCheckSummary describes one individual CI check run, pipeline job, or commit status.
+type PRCheckSummary = forgetypes.PRCheckSummary
+
+// PRChecksResult summarizes the aggregate CI status and individual check summaries
+// for a pull or merge request head commit SHA.
+type PRChecksResult = forgetypes.PRChecksResult
+
+// RevertPRRequest specifies an idempotent revert pull or merge request reversing a merged PR.
+type RevertPRRequest = forgetypes.RevertPRRequest
+
+// RevertPRResult describes the created or deduplicated revert pull or merge request.
+type RevertPRResult = forgetypes.RevertPRResult
+
 // CommitStatusState enumerates the commit status states published by a review.
 type CommitStatusState = forgetypes.CommitStatusState
 
@@ -163,6 +188,8 @@ type Client interface {
 	CreatePRReview(ctx context.Context, req PRReviewRequest) (*PRReviewResult, error)
 	SetCommitStatus(ctx context.Context, req CommitStatusRequest) (*CommitStatusResult, error)
 	CheckCollaboratorPermission(ctx context.Context, username string) (CollaboratorPermission, error)
+	GetPRChecks(ctx context.Context, prNumber int, headSHA string) (*PRChecksResult, error)
+	CreateRevertPR(ctx context.Context, req RevertPRRequest) (*RevertPRResult, error)
 }
 
 // FileReader is an optional capability implemented by forge drivers that can fetch
