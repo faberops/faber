@@ -24,6 +24,7 @@ COPY internal/operator/ ./internal/operator/
 COPY internal/observability/ ./internal/observability/
 COPY internal/store/ ./internal/store/
 COPY internal/ui/*.go ./internal/ui/
+COPY internal/upgrades/ ./internal/upgrades/
 
 ARG TARGETOS
 ARG TARGETARCH
