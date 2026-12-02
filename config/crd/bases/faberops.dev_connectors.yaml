@@ -134,6 +134,7 @@ spec:
                 - hubble
                 - tetragon
                 - oci
+                - datasource
                 type: string
               url:
                 description: URL is the endpoint address for this connector.

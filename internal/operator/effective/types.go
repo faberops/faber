@@ -115,6 +115,7 @@ const (
 	ConnectorTypeHubble       ConnectorType = "hubble"
 	ConnectorTypeTetragon     ConnectorType = "tetragon"
 	ConnectorTypeOCI          ConnectorType = "oci"
+	ConnectorTypeDatasource   ConnectorType = "datasource"
 )
 
 // ConnectorCapability describes what an automation may do over a connector.

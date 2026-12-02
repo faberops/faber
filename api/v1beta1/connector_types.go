@@ -5,7 +5,7 @@ import (
 )
 
 // ConnectorType classifies a typed external or in-cluster endpoint managed by a Connector.
-// +kubebuilder:validation:Enum=llm;prometheus;loki;victorialogs;alertmanager;grafana;pagerduty;slack;matrix;webhook;mcp;hubble;tetragon;oci
+// +kubebuilder:validation:Enum=llm;prometheus;loki;victorialogs;alertmanager;grafana;pagerduty;slack;matrix;webhook;mcp;hubble;tetragon;oci;datasource
 type ConnectorType string
 
 const (
@@ -37,6 +37,9 @@ const (
 	ConnectorTypeTetragon ConnectorType = "tetragon"
 	// ConnectorTypeOCI connects to an OCI container or artifact registry or package mirror.
 	ConnectorTypeOCI ConnectorType = "oci"
+	// ConnectorTypeDatasource connects to a read-only upstream version or metadata datasource
+	// (such as github-releases, helm-index, grafana-dashboards, or talos-factory).
+	ConnectorTypeDatasource ConnectorType = "datasource"
 )
 
 // IsValid reports whether t is a supported ConnectorType.
@@ -55,7 +58,8 @@ func (t ConnectorType) IsValid() bool {
 		ConnectorTypeMCP,
 		ConnectorTypeHubble,
 		ConnectorTypeTetragon,
-		ConnectorTypeOCI:
+		ConnectorTypeOCI,
+		ConnectorTypeDatasource:
 		return true
 	default:
 		return false
@@ -131,6 +135,8 @@ func (s ConnectorSpec) EffectiveCapabilities() []ConnectorCapability {
 		return []ConnectorCapability{ConnectorCapabilityTrigger, ConnectorCapabilityRead}
 	case ConnectorTypeWebhook:
 		return []ConnectorCapability{ConnectorCapabilityNotify, ConnectorCapabilityTrigger}
+	case ConnectorTypeDatasource, ConnectorTypeOCI:
+		return []ConnectorCapability{ConnectorCapabilityRead}
 	default:
 		return []ConnectorCapability{ConnectorCapabilityRead}
 	}

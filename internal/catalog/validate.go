@@ -572,7 +572,7 @@ func validateCrossPackReferences(bundles []*PackBundle, out *RepoValidationResul
 		byID[b.Pack.ID()] = b
 		if b.Pack.Metadata.Category == CategoryConnectors && b.Pack.Spec.Connector != nil {
 			ct := b.Pack.Spec.Connector.Type
-			if prev, dup := connectorTypes[ct]; dup {
+			if prev, dup := connectorTypes[ct]; dup && ct != string(faberv1beta1.ConnectorTypeDatasource) {
 				out.Errors = append(out.Errors, ValidationIssue{
 					Code:    "CONNECTOR_TYPE_DUPLICATE",
 					Path:    b.Path,
@@ -1213,7 +1213,7 @@ func isPlaceholderConnectorURL(u string) bool {
 		return true
 	case host == "example.com", strings.HasSuffix(host, ".example.com"):
 		return true
-	case host == "slack.com", host == "hooks.slack.com", host == "events.pagerduty.com", host == "api.anthropic.com", host == "api.openai.com":
+	case host == "slack.com", host == "hooks.slack.com", host == "events.pagerduty.com", host == "api.anthropic.com", host == "api.openai.com", host == "api.github.com", host == "grafana.com", host == "factory.talos.dev":
 		return true
 	}
 	return false

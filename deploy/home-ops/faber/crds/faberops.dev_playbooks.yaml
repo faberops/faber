@@ -322,6 +322,7 @@ spec:
                                   - hubble
                                   - tetragon
                                   - oci
+                                  - datasource
                                   type: string
                                 passWhen:
                                   description: PassWhen is a CEL boolean expression
@@ -630,6 +631,7 @@ spec:
                           - hubble
                           - tetragon
                           - oci
+                          - datasource
                           type: string
                         passWhen:
                           description: PassWhen is a CEL boolean expression evaluating
@@ -777,6 +779,7 @@ spec:
                       - hubble
                       - tetragon
                       - oci
+                      - datasource
                       type: string
                     maxItems: 16
                     type: array
@@ -979,6 +982,7 @@ spec:
                           - hubble
                           - tetragon
                           - oci
+                          - datasource
                           type: string
                         interval:
                           description: Interval sets how frequently polling connectors
@@ -1032,6 +1036,157 @@ spec:
                           type: string
                       required:
                       - schedule
+                      type: object
+                    dependencyScan:
+                      description: DependencyScan schedules periodic zero-cost dependency
+                        scanning and upgrade planning.
+                      properties:
+                        canaryCount:
+                          default: 1
+                          description: |-
+                            CanaryCount sets how many affected releases enter Wave 1 when fan-out splitting triggers.
+                            Zero disables the canary wave.
+                          format: int32
+                          maximum: 50
+                          minimum: 0
+                          type: integer
+                        fanOutThreshold:
+                          default: 3
+                          description: |-
+                            FanOutThreshold sets the affected release count at or above which shared chart updates
+                            split into canary and bulk rollout waves. Zero disables fan-out splitting.
+                          format: int32
+                          maximum: 100
+                          minimum: 0
+                          type: integer
+                        groups:
+                          description: Groups combines related packages into lockstep
+                            upgrade units.
+                          items:
+                            description: DependencyGroup combines related packages
+                              into a single lockstep upgrade unit.
+                            properties:
+                              matchPackages:
+                                description: MatchPackages lists exact package names
+                                  or glob patterns belonging to this group.
+                                items:
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                                maxItems: 64
+                                type: array
+                              minimumGroupSize:
+                                default: 1
+                                description: |-
+                                  MinimumGroupSize requires at least this many group members to have eligible updates
+                                  before opening a lockstep upgrade pull request. Zero disables the threshold.
+                                format: int32
+                                maximum: 64
+                                minimum: 0
+                                type: integer
+                              name:
+                                description: Name uniquely identifies this lockstep
+                                  dependency group.
+                                maxLength: 128
+                                minLength: 1
+                                type: string
+                              patterns:
+                                description: Patterns lists Go regular expressions
+                                  matching package names belonging to this group.
+                                items:
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                                maxItems: 32
+                                type: array
+                            required:
+                            - name
+                            type: object
+                            x-kubernetes-validations:
+                            - message: dependency group must specify at least one
+                                matchPackages or patterns entry
+                              rule: (has(self.matchPackages) && size(self.matchPackages)
+                                > 0) || (has(self.patterns) && size(self.patterns)
+                                > 0)
+                          maxItems: 64
+                          type: array
+                        ignorePatterns:
+                          description: IgnorePatterns lists Go regular expressions
+                            excluding matching packages from upgrades.
+                          items:
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                        interval:
+                          default: 6h
+                          description: Interval sets how frequently the repository
+                            is scanned for dependency updates. Defaults to 6h.
+                          type: string
+                        managers:
+                          description: Managers restricts scanning to the listed extractors.
+                            Empty enables all managers.
+                          items:
+                            description: DependencyManager identifies a deterministic
+                              zero-cost dependency extractor.
+                            enum:
+                            - flux-oci
+                            - flux-helm
+                            - helm-chart
+                            - k8s-image
+                            - dockerfile
+                            - github-actions
+                            - inline-annotations
+                            - mise
+                            - aqua
+                            - grafana-dashboard
+                            - talos
+                            type: string
+                          maxItems: 16
+                          type: array
+                        maxConcurrentPRs:
+                          default: 10
+                          description: MaxConcurrentPRs caps the maximum number of
+                            open upgrade pull requests at once. Zero means unlimited.
+                          format: int32
+                          maximum: 200
+                          minimum: 0
+                          type: integer
+                        minimumReleaseAge:
+                          description: MinimumReleaseAge defines default and per-update-type
+                            soak windows before proposing updates.
+                          properties:
+                            default:
+                              description: Default is the fallback soak duration when
+                                no update-type override is configured.
+                              type: string
+                            digest:
+                              description: Digest overrides the soak duration for
+                                digest-only updates.
+                              type: string
+                            major:
+                              description: Major overrides the soak duration for major
+                                version updates.
+                              type: string
+                            minor:
+                              description: Minor overrides the soak duration for minor
+                                version updates.
+                              type: string
+                            patch:
+                              description: Patch overrides the soak duration for patch
+                                version updates.
+                              type: string
+                          type: object
+                        protectedPaths:
+                          description: ProtectedPaths lists repository path globs
+                            whose updates require escalation and human review.
+                          items:
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
                       type: object
                     kubernetes:
                       description: Kubernetes watches cluster objects for condition
@@ -1208,10 +1363,11 @@ spec:
                       type: object
                   type: object
                   x-kubernetes-validations:
-                  - message: at least one trigger type (cron, webhook, kubernetes,
-                      or connector) must be configured
-                    rule: has(self.cron) || has(self.webhook) || has(self.kubernetes)
-                      || has(self.connector)
+                  - message: exactly one trigger type (cron, webhook, kubernetes,
+                      connector, or dependencyScan) must be configured
+                    rule: '(has(self.cron) ? 1 : 0) + (has(self.webhook) ? 1 : 0)
+                      + (has(self.kubernetes) ? 1 : 0) + (has(self.connector) ? 1
+                      : 0) + (has(self.dependencyScan) ? 1 : 0) == 1'
                 maxItems: 16
                 type: array
               version:

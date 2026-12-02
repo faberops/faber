@@ -601,6 +601,7 @@ type Store interface {
 	LearningStore
 	FleetStore
 	MemoryStore
+	UpgradeStore
 	MaintenanceStore
 	Ping(ctx context.Context) error
 	Close() error

@@ -211,8 +211,251 @@ type ConnectorTrigger struct {
 	MinMatches int32 `json:"minMatches,omitempty"`
 }
 
+// DependencyManager identifies a deterministic zero-cost dependency extractor.
+// +kubebuilder:validation:Enum=flux-oci;flux-helm;helm-chart;k8s-image;dockerfile;github-actions;inline-annotations;mise;aqua;grafana-dashboard;talos
+type DependencyManager string
+
+const (
+	// DependencyManagerFluxOCI extracts Flux OCIRepository tag, semver, and digest pins.
+	DependencyManagerFluxOCI DependencyManager = "flux-oci"
+	// DependencyManagerFluxHelm extracts Flux HelmRelease chart references paired with HelmRepository sources.
+	DependencyManagerFluxHelm DependencyManager = "flux-helm"
+	// DependencyManagerHelmChart extracts Helm Chart.yaml versions and chart dependencies.
+	DependencyManagerHelmChart DependencyManager = "helm-chart"
+	// DependencyManagerK8sImage extracts container images from HelmRelease values and Kubernetes workloads.
+	DependencyManagerK8sImage DependencyManager = "k8s-image"
+	// DependencyManagerDockerfile extracts base images from Dockerfile FROM instructions.
+	DependencyManagerDockerfile DependencyManager = "dockerfile"
+	// DependencyManagerGitHubActions extracts SHA-pinned GitHub Actions workflow references.
+	DependencyManagerGitHubActions DependencyManager = "github-actions"
+	// DependencyManagerInlineAnnotations extracts inline renovate and faber annotation comments.
+	DependencyManagerInlineAnnotations DependencyManager = "inline-annotations"
+	// DependencyManagerMise extracts pinned tool versions from mise.toml files.
+	DependencyManagerMise DependencyManager = "mise"
+	// DependencyManagerAqua extracts pinned tool packages from aqua YAML manifests.
+	DependencyManagerAqua DependencyManager = "aqua"
+	// DependencyManagerGrafanaDashboard extracts Grafana dashboard gnetId and revision pins.
+	DependencyManagerGrafanaDashboard DependencyManager = "grafana-dashboard"
+	// DependencyManagerTalos extracts Talos Linux and Kubernetes version references.
+	DependencyManagerTalos DependencyManager = "talos"
+)
+
+// AllDependencyManagers returns all supported DependencyManager values in deterministic order.
+func AllDependencyManagers() []DependencyManager {
+	return []DependencyManager{
+		DependencyManagerFluxOCI,
+		DependencyManagerFluxHelm,
+		DependencyManagerHelmChart,
+		DependencyManagerK8sImage,
+		DependencyManagerDockerfile,
+		DependencyManagerGitHubActions,
+		DependencyManagerInlineAnnotations,
+		DependencyManagerMise,
+		DependencyManagerAqua,
+		DependencyManagerGrafanaDashboard,
+		DependencyManagerTalos,
+	}
+}
+
+// MinimumReleaseAgeConfig defines default and per-update-type soak windows before
+// proposing a newly observed release for upgrade.
+type MinimumReleaseAgeConfig struct {
+	// Default is the fallback soak duration when no update-type override is configured.
+	// +optional
+	Default *metav1.Duration `json:"default,omitempty"`
+
+	// Digest overrides the soak duration for digest-only updates.
+	// +optional
+	Digest *metav1.Duration `json:"digest,omitempty"`
+
+	// Patch overrides the soak duration for patch version updates.
+	// +optional
+	Patch *metav1.Duration `json:"patch,omitempty"`
+
+	// Minor overrides the soak duration for minor version updates.
+	// +optional
+	Minor *metav1.Duration `json:"minor,omitempty"`
+
+	// Major overrides the soak duration for major version updates.
+	// +optional
+	Major *metav1.Duration `json:"major,omitempty"`
+}
+
+// EffectiveForUpdateType returns the configured soak duration for updateType
+// (digest, patch, minor, or major), falling back to Default or zero when unset.
+func (c *MinimumReleaseAgeConfig) EffectiveForUpdateType(updateType string) time.Duration {
+	if c == nil {
+		return 0
+	}
+	switch strings.ToLower(strings.TrimSpace(updateType)) {
+	case "digest":
+		if c.Digest != nil {
+			return c.Digest.Duration
+		}
+	case "patch":
+		if c.Patch != nil {
+			return c.Patch.Duration
+		}
+	case "minor":
+		if c.Minor != nil {
+			return c.Minor.Duration
+		}
+	case "major":
+		if c.Major != nil {
+			return c.Major.Duration
+		}
+	}
+	if c.Default != nil {
+		return c.Default.Duration
+	}
+	return 0
+}
+
+// DefaultDependencyGroupMinimumSize is the default minimum member count for a lockstep group.
+const DefaultDependencyGroupMinimumSize int32 = 1
+
+// DependencyGroup combines related packages into a single lockstep upgrade unit.
+// +kubebuilder:validation:XValidation:rule="(has(self.matchPackages) && size(self.matchPackages) > 0) || (has(self.patterns) && size(self.patterns) > 0)",message="dependency group must specify at least one matchPackages or patterns entry"
+type DependencyGroup struct {
+	// Name uniquely identifies this lockstep dependency group.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Name string `json:"name"`
+
+	// MatchPackages lists exact package names or glob patterns belonging to this group.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +optional
+	MatchPackages []string `json:"matchPackages,omitempty"`
+
+	// Patterns lists Go regular expressions matching package names belonging to this group.
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +optional
+	Patterns []string `json:"patterns,omitempty"`
+
+	// MinimumGroupSize requires at least this many group members to have eligible updates
+	// before opening a lockstep upgrade pull request. Zero disables the threshold.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=64
+	// +optional
+	MinimumGroupSize *int32 `json:"minimumGroupSize,omitempty"`
+}
+
+// EffectiveMinimumGroupSize returns MinimumGroupSize (0 disables the threshold) or
+// DefaultDependencyGroupMinimumSize when nil.
+func (g DependencyGroup) EffectiveMinimumGroupSize() int32 {
+	if g.MinimumGroupSize == nil {
+		return DefaultDependencyGroupMinimumSize
+	}
+	return *g.MinimumGroupSize
+}
+
+// Default constants for DependencyScanTrigger fields when omitted.
+const (
+	DefaultDependencyScanInterval       = 6 * time.Hour
+	DefaultMaxConcurrentPRs       int32 = 10
+	DefaultFanOutThreshold        int32 = 3
+	DefaultCanaryCount            int32 = 1
+)
+
+// DependencyScanTrigger schedules periodic zero-cost dependency scanning and deterministic
+// soak, lockstep, and fan-out upgrade planning.
+type DependencyScanTrigger struct {
+	// Interval sets how frequently the repository is scanned for dependency updates. Defaults to 6h.
+	// +kubebuilder:default="6h"
+	// +optional
+	Interval *metav1.Duration `json:"interval,omitempty"`
+
+	// Managers restricts scanning to the listed extractors. Empty enables all managers.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	Managers []DependencyManager `json:"managers,omitempty"`
+
+	// MinimumReleaseAge defines default and per-update-type soak windows before proposing updates.
+	// +optional
+	MinimumReleaseAge *MinimumReleaseAgeConfig `json:"minimumReleaseAge,omitempty"`
+
+	// Groups combines related packages into lockstep upgrade units.
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	Groups []DependencyGroup `json:"groups,omitempty"`
+
+	// ProtectedPaths lists repository path globs whose updates require escalation and human review.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +optional
+	ProtectedPaths []string `json:"protectedPaths,omitempty"`
+
+	// IgnorePatterns lists Go regular expressions excluding matching packages from upgrades.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +optional
+	IgnorePatterns []string `json:"ignorePatterns,omitempty"`
+
+	// MaxConcurrentPRs caps the maximum number of open upgrade pull requests at once. Zero means unlimited.
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=200
+	// +optional
+	MaxConcurrentPRs *int32 `json:"maxConcurrentPRs,omitempty"`
+
+	// FanOutThreshold sets the affected release count at or above which shared chart updates
+	// split into canary and bulk rollout waves. Zero disables fan-out splitting.
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	FanOutThreshold *int32 `json:"fanOutThreshold,omitempty"`
+
+	// CanaryCount sets how many affected releases enter Wave 1 when fan-out splitting triggers.
+	// Zero disables the canary wave.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=50
+	// +optional
+	CanaryCount *int32 `json:"canaryCount,omitempty"`
+}
+
+// EffectiveInterval returns the configured scan interval or DefaultDependencyScanInterval when nil.
+func (t *DependencyScanTrigger) EffectiveInterval() time.Duration {
+	if t == nil || t.Interval == nil || t.Interval.Duration <= 0 {
+		return DefaultDependencyScanInterval
+	}
+	return t.Interval.Duration
+}
+
+// EffectiveMaxConcurrentPRs returns the configured open PR cap (0 means unlimited) or DefaultMaxConcurrentPRs when nil.
+func (t *DependencyScanTrigger) EffectiveMaxConcurrentPRs() int32 {
+	if t == nil || t.MaxConcurrentPRs == nil {
+		return DefaultMaxConcurrentPRs
+	}
+	return *t.MaxConcurrentPRs
+}
+
+// EffectiveFanOutThreshold returns the configured fan-out wave threshold (0 disables splitting) or DefaultFanOutThreshold when nil.
+func (t *DependencyScanTrigger) EffectiveFanOutThreshold() int32 {
+	if t == nil || t.FanOutThreshold == nil {
+		return DefaultFanOutThreshold
+	}
+	return *t.FanOutThreshold
+}
+
+// EffectiveCanaryCount returns the configured Wave 1 canary count (0 disables canary wave) or DefaultCanaryCount when nil.
+func (t *DependencyScanTrigger) EffectiveCanaryCount() int32 {
+	if t == nil || t.CanaryCount == nil {
+		return DefaultCanaryCount
+	}
+	return *t.CanaryCount
+}
+
 // PlaybookTrigger defines one event source declared by a Playbook.
-// +kubebuilder:validation:XValidation:rule="has(self.cron) || has(self.webhook) || has(self.kubernetes) || has(self.connector)",message="at least one trigger type (cron, webhook, kubernetes, or connector) must be configured"
+// +kubebuilder:validation:XValidation:rule="(has(self.cron) ? 1 : 0) + (has(self.webhook) ? 1 : 0) + (has(self.kubernetes) ? 1 : 0) + (has(self.connector) ? 1 : 0) + (has(self.dependencyScan) ? 1 : 0) == 1",message="exactly one trigger type (cron, webhook, kubernetes, connector, or dependencyScan) must be configured"
 type PlaybookTrigger struct {
 	// Name uniquely identifies this trigger within the playbook.
 	// +kubebuilder:validation:MaxLength=128
@@ -234,6 +477,10 @@ type PlaybookTrigger struct {
 	// Connector triggers runs from a typed telemetry, alert, or eBPF Connector.
 	// +optional
 	Connector *ConnectorTrigger `json:"connector,omitempty"`
+
+	// DependencyScan schedules periodic zero-cost dependency scanning and upgrade planning.
+	// +optional
+	DependencyScan *DependencyScanTrigger `json:"dependencyScan,omitempty"`
 }
 
 // K8sPreCheck evaluates a deterministic CEL predicate against Kubernetes objects.

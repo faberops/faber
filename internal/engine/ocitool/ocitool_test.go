@@ -681,3 +681,69 @@ func mustWriteTest(t *testing.T, w http.ResponseWriter, body string) {
 		t.Errorf("write mock response: %v", err)
 	}
 }
+
+func TestFetchImageConfigMultiArchAndAllowlist(t *testing.T) {
+	t.Parallel()
+
+	armDigest := "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	cfgDigest := "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/org/svc/manifests/v2.0.0":
+			w.Header().Set("Content-Type", mediaTypeOCIImageIndex)
+			w.Header().Set("Docker-Content-Digest", "sha256:3333333333333333333333333333333333333333333333333333333333333333")
+			mustWriteTest(t, w, `{
+				"mediaType":"application/vnd.oci.image.index.v1+json",
+				"annotations":{"org.opencontainers.image.source":"https://github.com/org/svc"},
+				"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"`+armDigest+`","platform":{"os":"linux","architecture":"arm64"}}]
+			}`)
+		case "/v2/org/svc/manifests/" + armDigest:
+			w.Header().Set("Content-Type", mediaTypeOCIImageManifest)
+			mustWriteTest(t, w, `{
+				"mediaType":"application/vnd.oci.image.manifest.v1+json",
+				"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"`+cfgDigest+`","size":100}
+			}`)
+		case "/v2/org/svc/blobs/" + cfgDigest:
+			mustWriteTest(t, w, `{
+				"created":"2026-12-01T12:00:00Z",
+				"config":{
+					"Env":["MODE=prod"],
+					"Cmd":["serve"],
+					"Entrypoint":["/usr/local/bin/svc"],
+					"ExposedPorts":{"8080/tcp":{}},
+					"User":"65532",
+					"Volumes":{"/var/lib/svc":{}}
+				}
+			}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	host := mustHost(t, srv.URL)
+	cl, err := NewClient(Config{
+		AllowedRegistries:              []string{host},
+		AllowPrivateNetworksForTesting: true,
+		UsePlainHTTPForTesting:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	got, err := cl.FetchImageConfig(context.Background(), FetchImageConfigRequest{
+		Reference:    host + "/org/svc:v2.0.0",
+		OS:           "linux",
+		Architecture: "arm64",
+	})
+	if err != nil {
+		t.Fatalf("FetchImageConfig: %v", err)
+	}
+	if got.SourceURL != "https://github.com/org/svc" || got.User != "65532" || len(got.Env) != 1 || got.Env[0] != "MODE=prod" {
+		t.Fatalf("unexpected ImageConfigResult: %+v", got)
+	}
+	if _, err := cl.FetchImageConfig(context.Background(), FetchImageConfigRequest{Reference: "unlisted.example.com/org/svc:v1"}); !errors.Is(err, ErrRegistryNotAllowed) {
+		t.Fatalf("expected ErrRegistryNotAllowed, got %v", err)
+	}
+}

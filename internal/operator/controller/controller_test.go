@@ -385,3 +385,66 @@ func (s *stubRBACChecker) Check(_ context.Context, _ RBACCheckRequest) (bool, st
 }
 
 var _ = apiextensionsv1.JSON{}
+
+func TestConnectorReconcilerDatasourceValidation(t *testing.T) {
+	sc := newTestScheme(t)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	ns := "faber-ds-test"
+
+	validConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "github-releases", Namespace: ns, Generation: 1},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:   faberv1beta1.ConnectorTypeDatasource,
+			URL:    "https://api.github.com",
+			Config: map[string]string{"kind": "github-releases"},
+		},
+	}
+	badKindConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad-kind", Namespace: ns, Generation: 1},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:   faberv1beta1.ConnectorTypeDatasource,
+			URL:    "https://api.github.com",
+			Config: map[string]string{"kind": "unsupported-ds"},
+		},
+	}
+	badSchemeConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad-scheme", Namespace: ns, Generation: 1},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type: faberv1beta1.ConnectorTypeDatasource,
+			URL:  "grpc://factory.talos.dev:443",
+		},
+	}
+
+	cl := newFakeClient(t, sc, validConn, badKindConn, badSchemeConn)
+	rec := &ConnectorReconciler{Client: cl, Scheme: sc, Now: fixedClock(now)}
+
+	for _, name := range []string{validConn.Name, badKindConn.Name, badSchemeConn.Name} {
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{
+			NamespacedName: types.NamespacedName{Namespace: ns, Name: name},
+		}); err != nil {
+			t.Fatalf("reconcile %s: %v", name, err)
+		}
+	}
+
+	var gotValid, gotBadKind, gotBadScheme faberv1beta1.Connector
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: validConn.Name}, &gotValid); err != nil {
+		t.Fatalf("get validConn: %v", err)
+	}
+	if !gotValid.Status.Ready || gotValid.Status.ResolvedHost != "api.github.com" {
+		t.Fatalf("expected valid datasource connector ready, got %+v", gotValid.Status)
+	}
+
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: badKindConn.Name}, &gotBadKind); err != nil {
+		t.Fatalf("get badKindConn: %v", err)
+	}
+	if gotBadKind.Status.Ready {
+		t.Fatalf("expected datasource connector with unsupported kind to be not ready")
+	}
+
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: badSchemeConn.Name}, &gotBadScheme); err != nil {
+		t.Fatalf("get badSchemeConn: %v", err)
+	}
+	if gotBadScheme.Status.Ready {
+		t.Fatalf("expected datasource connector with grpc:// URL to be not ready")
+	}
+}

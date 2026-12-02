@@ -208,6 +208,7 @@ func TestConnectorCRDValidation(t *testing.T) {
 		ConnectorTypeHubble,
 		ConnectorTypeTetragon,
 		ConnectorTypeOCI,
+		ConnectorTypeDatasource,
 	}
 
 	for _, ct := range allTypes {
@@ -266,6 +267,9 @@ func TestConnectorCRDValidation(t *testing.T) {
 
 	if caps := (ConnectorSpec{Type: ConnectorTypeMatrix}).EffectiveCapabilities(); len(caps) != 1 || caps[0] != ConnectorCapabilityNotify {
 		t.Fatalf("EffectiveCapabilities(matrix) = %v, want [notify]", caps)
+	}
+	if caps := (ConnectorSpec{Type: ConnectorTypeDatasource}).EffectiveCapabilities(); len(caps) != 1 || caps[0] != ConnectorCapabilityRead {
+		t.Fatalf("EffectiveCapabilities(datasource) = %v, want [read]", caps)
 	}
 }
 
@@ -1452,5 +1456,208 @@ func mustInt64Value(t *testing.T, raw any) int64 {
 	default:
 		t.Fatalf("expected numeric value, got %T (%#v)", raw, raw)
 		return 0
+	}
+}
+
+func TestPlaybookDependencyScanTriggerValidationAndZeroDefaults(t *testing.T) {
+	t.Parallel()
+
+	v := loadV1Beta1CRDValidators(t)["Playbook"]
+	ctx := context.Background()
+
+	// 1. Valid dependencyScan trigger with all fields and explicit zeros preserved.
+	zero := int32(0)
+	pbZero := Playbook{
+		TypeMeta:   metav1.TypeMeta{APIVersion: GroupVersion.String(), Kind: "Playbook"},
+		ObjectMeta: metav1.ObjectMeta{Name: "dep-scan-zero", Namespace: "faber"},
+		Spec: PlaybookSpec{
+			Prompt: "Plan and validate dependency upgrades.",
+			Triggers: []PlaybookTrigger{
+				{
+					Name: "scan",
+					DependencyScan: &DependencyScanTrigger{
+						Interval: &metav1.Duration{Duration: 2 * time.Hour},
+						Managers: AllDependencyManagers(),
+						MinimumReleaseAge: &MinimumReleaseAgeConfig{
+							Default: &metav1.Duration{Duration: 72 * time.Hour},
+							Digest:  &metav1.Duration{Duration: 24 * time.Hour},
+							Patch:   &metav1.Duration{Duration: 72 * time.Hour},
+							Minor:   &metav1.Duration{Duration: 168 * time.Hour},
+							Major:   &metav1.Duration{Duration: 336 * time.Hour},
+						},
+						Groups: []DependencyGroup{
+							{
+								Name:             "kubernetes",
+								MatchPackages:    []string{"registry.k8s.io/kube-*"},
+								Patterns:         []string{`^siderolabs/`},
+								MinimumGroupSize: &zero,
+							},
+						},
+						ProtectedPaths:   []string{"kubernetes/bootstrap/**"},
+						IgnorePatterns:   []string{`^internal/`},
+						MaxConcurrentPRs: &zero,
+						FanOutThreshold:  &zero,
+						CanaryCount:      &zero,
+					},
+				},
+			},
+		},
+	}
+
+	rawZero, err := sigsyaml.Marshal(&pbZero)
+	if err != nil {
+		t.Fatalf("marshal pbZero: %v", err)
+	}
+	var objZero map[string]any
+	if err := sigsyaml.Unmarshal(rawZero, &objZero); err != nil {
+		t.Fatalf("unmarshal pbZero: %v", err)
+	}
+	if errs := v.validate(ctx, objZero, nil); len(errs) > 0 {
+		t.Fatalf("valid dependencyScan Playbook failed CRD validation: %v", errs)
+	}
+
+	defaultedZero := runtime.DeepCopyJSON(objZero)
+	schemadefaulting.Default(defaultedZero, v.structural)
+	specZero := mustNestedMap(t, defaultedZero, "spec")
+	depScanZero := mustNestedMap(t, mustFirstSliceMap(t, specZero, "triggers"), "dependencyScan")
+	if got := mustInt64Value(t, depScanZero["maxConcurrentPRs"]); got != 0 {
+		t.Fatalf("explicit maxConcurrentPRs=0 overwritten: got %d, want 0", got)
+	}
+	if got := mustInt64Value(t, depScanZero["fanOutThreshold"]); got != 0 {
+		t.Fatalf("explicit fanOutThreshold=0 overwritten: got %d, want 0", got)
+	}
+	if got := mustInt64Value(t, depScanZero["canaryCount"]); got != 0 {
+		t.Fatalf("explicit canaryCount=0 overwritten: got %d, want 0", got)
+	}
+	groupZero := mustFirstSliceMap(t, depScanZero, "groups")
+	if got := mustInt64Value(t, groupZero["minimumGroupSize"]); got != 0 {
+		t.Fatalf("explicit minimumGroupSize=0 overwritten: got %d, want 0", got)
+	}
+
+	dsZero := pbZero.Spec.Triggers[0].DependencyScan
+	if dsZero.EffectiveMaxConcurrentPRs() != 0 || dsZero.EffectiveFanOutThreshold() != 0 || dsZero.EffectiveCanaryCount() != 0 {
+		t.Fatalf("Effective* helpers did not preserve explicit 0s")
+	}
+	if dsZero.Groups[0].EffectiveMinimumGroupSize() != 0 {
+		t.Fatalf("EffectiveMinimumGroupSize did not preserve explicit 0")
+	}
+	if got := dsZero.MinimumReleaseAge.EffectiveForUpdateType("digest"); got != 24*time.Hour {
+		t.Fatalf("EffectiveForUpdateType(digest) = %v, want 24h", got)
+	}
+	if got := dsZero.MinimumReleaseAge.EffectiveForUpdateType("unknown"); got != 72*time.Hour {
+		t.Fatalf("EffectiveForUpdateType(unknown) = %v, want 72h default", got)
+	}
+
+	// 2. Omitted pointers receive kubebuilder defaults.
+	pbDef := Playbook{
+		TypeMeta:   metav1.TypeMeta{APIVersion: GroupVersion.String(), Kind: "Playbook"},
+		ObjectMeta: metav1.ObjectMeta{Name: "dep-scan-def", Namespace: "faber"},
+		Spec: PlaybookSpec{
+			Prompt: "Plan dependency upgrades.",
+			Triggers: []PlaybookTrigger{
+				{
+					Name: "scan",
+					DependencyScan: &DependencyScanTrigger{
+						Groups: []DependencyGroup{
+							{Name: "flux", MatchPackages: []string{"ghcr.io/controlplaneio-fluxcd/*"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	rawDef, err := sigsyaml.Marshal(&pbDef)
+	if err != nil {
+		t.Fatalf("marshal pbDef: %v", err)
+	}
+	var objDef map[string]any
+	if err := sigsyaml.Unmarshal(rawDef, &objDef); err != nil {
+		t.Fatalf("unmarshal pbDef: %v", err)
+	}
+	if errs := v.validate(ctx, objDef, nil); len(errs) > 0 {
+		t.Fatalf("pbDef failed CRD validation: %v", errs)
+	}
+	defaultedDef := runtime.DeepCopyJSON(objDef)
+	schemadefaulting.Default(defaultedDef, v.structural)
+	depScanDef := mustNestedMap(t, mustFirstSliceMap(t, mustNestedMap(t, defaultedDef, "spec"), "triggers"), "dependencyScan")
+	if got := mustInt64Value(t, depScanDef["maxConcurrentPRs"]); got != int64(DefaultMaxConcurrentPRs) {
+		t.Fatalf("default maxConcurrentPRs = %d, want %d", got, DefaultMaxConcurrentPRs)
+	}
+	if got := mustInt64Value(t, depScanDef["fanOutThreshold"]); got != int64(DefaultFanOutThreshold) {
+		t.Fatalf("default fanOutThreshold = %d, want %d", got, DefaultFanOutThreshold)
+	}
+	if got := mustInt64Value(t, depScanDef["canaryCount"]); got != int64(DefaultCanaryCount) {
+		t.Fatalf("default canaryCount = %d, want %d", got, DefaultCanaryCount)
+	}
+	if got := depScanDef["interval"]; got != "6h" {
+		t.Fatalf("default interval = %v, want 6h", got)
+	}
+	dsDef := pbDef.Spec.Triggers[0].DependencyScan
+	if dsDef.EffectiveInterval() != DefaultDependencyScanInterval ||
+		dsDef.EffectiveMaxConcurrentPRs() != DefaultMaxConcurrentPRs ||
+		dsDef.EffectiveFanOutThreshold() != DefaultFanOutThreshold ||
+		dsDef.EffectiveCanaryCount() != DefaultCanaryCount ||
+		dsDef.Groups[0].EffectiveMinimumGroupSize() != DefaultDependencyGroupMinimumSize {
+		t.Fatalf("Effective* defaults mismatch")
+	}
+
+	// 3. Invalid cases: multiple trigger sources, empty trigger, unknown manager, empty group.
+	invalidCases := []struct {
+		name     string
+		triggers []any
+	}{
+		{
+			name:     "empty trigger",
+			triggers: []any{map[string]any{"name": "empty"}},
+		},
+		{
+			name: "two trigger sources set",
+			triggers: []any{
+				map[string]any{
+					"name":           "both",
+					"cron":           map[string]any{"schedule": "0 * * * *"},
+					"dependencyScan": map[string]any{},
+				},
+			},
+		},
+		{
+			name: "unknown dependency manager",
+			triggers: []any{
+				map[string]any{
+					"dependencyScan": map[string]any{
+						"managers": []any{"unknown-manager"},
+					},
+				},
+			},
+		},
+		{
+			name: "group without matchPackages or patterns",
+			triggers: []any{
+				map[string]any{
+					"dependencyScan": map[string]any{
+						"groups": []any{
+							map[string]any{"name": "empty-group"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := map[string]any{
+				"apiVersion": GroupVersion.String(),
+				"kind":       "Playbook",
+				"metadata":   map[string]any{"name": "bad-dep-pb", "namespace": "faber"},
+				"spec": map[string]any{
+					"prompt":   "test",
+					"triggers": tc.triggers,
+				},
+			}
+			if errs := v.validate(ctx, obj, nil); len(errs) == 0 {
+				t.Fatalf("expected invalid Playbook (%s) to fail CRD validation", tc.name)
+			}
+		})
 	}
 }

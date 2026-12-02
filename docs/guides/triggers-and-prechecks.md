@@ -14,7 +14,7 @@ To keep LLM spend at `$0.00` when systems are healthy, attach deterministic `spe
 | Metric threshold | `spec.triggers[].connector` (`prometheus`) | Poll Prometheus or VictoriaMetrics with PromQL, CEL `condition`, and `forDuration` |
 | Kubernetes watch | `spec.triggers[].kubernetes` | Watch any CRD or core resource with CEL `match` and 3-layer storm guards |
 | Cron schedule | `spec.triggers[].cron` | Scheduled audits and hygiene runs with timezone and `concurrencyPolicy` |
-| HTTP feed poll | `spec.triggers[].httpPoll` | Watch JSON feeds or release APIs with ETag `304` and persistent cursors |
+| Dependency scan | `spec.triggers[].dependencyScan` | Zero-cost GitOps and Kubernetes dependency scanning with soak windows, lockstep groups, and fan-out rollout waves |
 | Webhook and CloudEvents | `spec.triggers[].webhook` (`cloudEvent: true`) | Push signed `dev.faberops.app.incident` CloudEvents v1.0 payloads over HTTP |
 
 See the [CRD API Reference](../reference/api.md#playbook) for full schema and CEL validation details.
@@ -61,6 +61,57 @@ Log and connector triggers support `signaturePack`, expanding into safe Go RE2 p
 | `redis-readonly-failover` | Redis `READONLY` replica write errors, `CLUSTERDOWN`, `MASTERDOWN` |
 | `soft-oom-heap` | Node.js, Java, and Python heap exhaustion prior to kernel OOMKill |
 | `dns-wedged` | `no such host`, port 53 `i/o timeout`, `EAI_AGAIN` |
+
+## Dependency Scan Triggers and Datasource Connectors
+
+Faber supports deterministic zero-cost dependency scanning via `Playbook.spec.triggers[].dependencyScan` paired with read-only `type: oci` and `type: datasource` Connectors.
+
+Declare read-only upstream datasources (`github-releases`, `github-tags`, `helm-index`, `grafana-dashboards`, or `talos-factory`) as `Connector` resources so every outbound version lookup stays visible in the cluster egress inventory and benefits from conditional ETag (`304 Not Modified`) caching:
+
+```yaml
+apiVersion: faberops.dev/v1beta1
+kind: Connector
+metadata:
+  name: github-releases
+  namespace: faber
+spec:
+  type: datasource
+  url: https://api.github.com
+  capabilities:
+    - read
+  config:
+    kind: github-releases
+```
+
+Configure `spec.triggers[].dependencyScan` on a `Playbook` to select extractors (`flux-oci`, `flux-helm`, `helm-chart`, `k8s-image`, `dockerfile`, `github-actions`, `inline-annotations`, `mise`, `aqua`, `grafana-dashboard`, `talos`), soak windows (`minimumReleaseAge`), lockstep `groups`, `protectedPaths`, `ignorePatterns`, `maxConcurrentPRs`, and shared-chart fan-out rollout controls (`fanOutThreshold` and `canaryCount`):
+
+```yaml
+triggers:
+  - name: nightly-dependency-scan
+    dependencyScan:
+      interval: 6h
+      managers:
+        - flux-oci
+        - flux-helm
+        - k8s-image
+        - github-actions
+        - inline-annotations
+      minimumReleaseAge:
+        default: 72h
+        digest: 72h
+        patch: 72h
+        minor: 168h
+      groups:
+        - name: flux-operator
+          matchPackages:
+            - "ghcr.io/controlplaneio-fluxcd/*"
+          minimumGroupSize: 2
+      protectedPaths:
+        - "kubernetes/bootstrap/**"
+      maxConcurrentPRs: 10
+      fanOutThreshold: 3
+      canaryCount: 1
+```
 
 ## Zero-Cost Deterministic Pre-Checks (`spec.preChecks`)
 

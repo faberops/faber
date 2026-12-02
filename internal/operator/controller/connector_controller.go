@@ -112,6 +112,17 @@ func (r *ConnectorReconciler) validateConnector(ctx context.Context, conn *faber
 		if roomID == "" {
 			return host, errors.New("matrix connector requires spec.config.roomId")
 		}
+	case faberv1beta1.ConnectorTypeDatasource:
+		if err := validateHTTPURL(conn.Spec.URL); err != nil {
+			return host, fmt.Errorf("spec.url: datasource connector: %w", err)
+		}
+		if conn.Spec.Config != nil {
+			if kind := strings.TrimSpace(conn.Spec.Config["kind"]); kind != "" {
+				if err := validateDatasourceKind(kind); err != nil {
+					return host, fmt.Errorf("spec.config.kind: %w", err)
+				}
+			}
+		}
 	}
 	return host, nil
 }
@@ -171,6 +182,15 @@ func validateModelProtocol(protocol string) error {
 		return nil
 	default:
 		return fmt.Errorf("unsupported model protocol %q", protocol)
+	}
+}
+
+func validateDatasourceKind(kind string) error {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "", "github-releases", "github-tags", "helm-index", "grafana-dashboards", "talos-factory":
+		return nil
+	default:
+		return fmt.Errorf("unsupported datasource kind %q", kind)
 	}
 }
 

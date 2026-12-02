@@ -289,7 +289,7 @@ ConnectorSpec defines a typed external or in-cluster endpoint, its credential re
 | `spec.secretRef` | `object` | no | - | - | SecretRef references a same-namespace Secret key holding authentication credentials. |
 | `spec.secretRef.key` | `string` | yes | - | minLength: `1`, maxLength: `253` | Key within the Secret data map. |
 | `spec.secretRef.name` | `string` | yes | - | minLength: `1`, maxLength: `253` | Name of the Secret in the same namespace. |
-| `spec.type` | `string` | yes | - | enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"` | Type selects the connector protocol and integration driver. |
+| `spec.type` | `string` | yes | - | enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"`, `"datasource"` | Type selects the connector protocol and integration driver. |
 | `spec.url` | `string` | yes | - | minLength: `1`, maxLength: `2048` | URL is the endpoint address for this connector. |
 
 ### Connector Status
@@ -344,7 +344,8 @@ Playbook declares reusable investigation and remediation content together with i
 | `spec.preChecks[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes preChecks must not inspect core v1 Secret resources |
 | `spec.requires.k8sReadScopes[]` | `self.resources.all(r, r.lowerAscii() != 'secrets' && r.lowerAscii() != 'secret')` | k8sReadScopes must not request access to Secrets |
 | `spec.requires.k8sReadScopes[]` | `!has(self.verbs) \|\| self.verbs.all(v, v in ['get', 'list', 'watch'])` | k8sReadScopes verbs may only include get, list, or watch |
-| `spec.triggers[]` | `has(self.cron) \|\| has(self.webhook) \|\| has(self.kubernetes) \|\| has(self.connector)` | at least one trigger type (cron, webhook, kubernetes, or connector) must be configured |
+| `spec.triggers[]` | `(has(self.cron) ? 1 : 0) + (has(self.webhook) ? 1 : 0) + (has(self.kubernetes) ? 1 : 0) + (has(self.connector) ? 1 : 0) + (has(self.dependencyScan) ? 1 : 0) == 1` | exactly one trigger type (cron, webhook, kubernetes, connector, or dependencyScan) must be configured |
+| `spec.triggers[].dependencyScan.groups[]` | `(has(self.matchPackages) && size(self.matchPackages) > 0) \|\| (has(self.patterns) && size(self.patterns) > 0)` | dependency group must specify at least one matchPackages or patterns entry |
 | `spec.triggers[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes triggers must not watch core v1 Secret resources |
 
 ### Playbook Spec
@@ -386,7 +387,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.actions[].rollback.postCheck.connector` | `object` | no | - | - | Connector checks telemetry or endpoint health through a typed Connector. |
 | `spec.actions[].rollback.postCheck.connector.connectorRef` | `object` | no | - | - | ConnectorRef optionally selects a specific Connector in the same namespace. |
 | `spec.actions[].rollback.postCheck.connector.connectorRef.name` | `string` | yes | - | minLength: `1`, maxLength: `253` | Name of the referenced object in the same namespace. |
-| `spec.actions[].rollback.postCheck.connector.connectorType` | `string` | yes | - | enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"` | ConnectorType identifies the connector driver type used for the check. |
+| `spec.actions[].rollback.postCheck.connector.connectorType` | `string` | yes | - | enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"`, `"datasource"` | ConnectorType identifies the connector driver type used for the check. |
 | `spec.actions[].rollback.postCheck.connector.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
 | `spec.actions[].rollback.postCheck.connector.query` | `string` | yes | - | minLength: `1`, maxLength: `4096` | Query holds the connector-specific query or path evaluated by the check. |
 | `spec.actions[].rollback.postCheck.kubernetes` | `object` | no | - | - | Kubernetes checks cluster objects with a deterministic CEL expression. |
@@ -429,7 +430,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.preChecks[].connector` | `object` | no | - | - | Connector checks telemetry or endpoint health through a typed Connector. |
 | `spec.preChecks[].connector.connectorRef` | `object` | no | - | - | ConnectorRef optionally selects a specific Connector in the same namespace. |
 | `spec.preChecks[].connector.connectorRef.name` | `string` | yes | - | minLength: `1`, maxLength: `253` | Name of the referenced object in the same namespace. |
-| `spec.preChecks[].connector.connectorType` | `string` | yes | - | enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"` | ConnectorType identifies the connector driver type used for the check. |
+| `spec.preChecks[].connector.connectorType` | `string` | yes | - | enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"`, `"datasource"` | ConnectorType identifies the connector driver type used for the check. |
 | `spec.preChecks[].connector.passWhen` | `string` | yes | - | minLength: `1`, maxLength: `2048` | PassWhen is a CEL boolean expression evaluating true when state is healthy or recovered. |
 | `spec.preChecks[].connector.query` | `string` | yes | - | minLength: `1`, maxLength: `4096` | Query holds the connector-specific query or path evaluated by the check. |
 | `spec.preChecks[].kubernetes` | `object` | no | - | - | Kubernetes checks cluster objects with a deterministic CEL expression. |
@@ -446,7 +447,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.preChecks[].name` | `string` | yes | - | minLength: `1`, maxLength: `128` | Name uniquely identifies this pre-check within the playbook. |
 | `spec.prompt` | `string` | yes | - | minLength: `1`, maxLength: `32768` | Prompt is the main investigation and remediation task prompt template. |
 | `spec.requires` | `object` | no | - | - | Requires declares external connector types, Kubernetes read scopes, and validator capabilities. |
-| `spec.requires.connectors` | `[]string` | no | - | maxItems: `16`, item enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"` | Connectors lists ConnectorType values required by this Playbook. |
+| `spec.requires.connectors` | `[]string` | no | - | maxItems: `16`, item enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"`, `"datasource"` | Connectors lists ConnectorType values required by this Playbook. |
 | `spec.requires.k8sReadScopes` | `[]object` | no | - | maxItems: `32` | K8sReadScopes lists read-only Kubernetes API scopes required for investigation. |
 | `spec.requires.k8sReadScopes[].apiGroups` | `[]string` | no | - | maxItems: `16` | APIGroups lists Kubernetes API groups to inspect (empty string denotes core v1). |
 | `spec.requires.k8sReadScopes[].resources` | `[]string` | yes | - | minItems: `1`, maxItems: `32` | Resources lists Kubernetes resource plural names to inspect (for example pods, deployments, events). |
@@ -470,7 +471,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.triggers[].connector.condition` | `string` | no | - | maxLength: `2048` | Condition is an optional CEL boolean expression evaluated against polled results or incoming events. |
 | `spec.triggers[].connector.connectorRef` | `object` | no | - | - | ConnectorRef optionally pins a specific same-namespace Connector rather than the namespace default. |
 | `spec.triggers[].connector.connectorRef.name` | `string` | yes | - | minLength: `1`, maxLength: `253` | Name of the referenced object in the same namespace. |
-| `spec.triggers[].connector.connectorType` | `string` | yes | - | enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"` | ConnectorType identifies the connector driver type (for example alertmanager, prometheus, loki, hubble, tetragon). |
+| `spec.triggers[].connector.connectorType` | `string` | yes | - | enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"`, `"datasource"` | ConnectorType identifies the connector driver type (for example alertmanager, prometheus, loki, hubble, tetragon). |
 | `spec.triggers[].connector.interval` | `string` | no | - | - | Interval sets how frequently polling connectors are queried. |
 | `spec.triggers[].connector.minMatches` | `integer (int32)` | no | `1` | min: `1` | MinMatches sets the minimum matching entries required within Window to trigger a run. |
 | `spec.triggers[].connector.query` | `string` | no | - | maxLength: `4096` | Query is an optional LogsQL, LogQL, PromQL, or flow filter expression. |
@@ -480,6 +481,25 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.triggers[].cron.concurrencyPolicy` | `string` | no | `"Forbid"` | enum: `"Allow"`, `"Forbid"`, `"Replace"` | ConcurrencyPolicy specifies how to treat concurrent executions of the cron trigger. |
 | `spec.triggers[].cron.schedule` | `string` | yes | - | minLength: `1`, maxLength: `128` | Schedule is a standard 5-field cron expression. |
 | `spec.triggers[].cron.timeZone` | `string` | no | - | maxLength: `64` | TimeZone is an optional IANA time zone name (for example Europe/Warsaw). |
+| `spec.triggers[].dependencyScan` | `object` | no | - | - | DependencyScan schedules periodic zero-cost dependency scanning and upgrade planning. |
+| `spec.triggers[].dependencyScan.canaryCount` | `integer (int32)` | no | `1` | min: `0`, max: `50` | CanaryCount sets how many affected releases enter Wave 1 when fan-out splitting triggers. Zero disables the canary wave. |
+| `spec.triggers[].dependencyScan.fanOutThreshold` | `integer (int32)` | no | `3` | min: `0`, max: `100` | FanOutThreshold sets the affected release count at or above which shared chart updates split into canary and bulk rollout waves. Zero disables fan-out splitting. |
+| `spec.triggers[].dependencyScan.groups` | `[]object` | no | - | maxItems: `64` | Groups combines related packages into lockstep upgrade units. |
+| `spec.triggers[].dependencyScan.groups[].matchPackages` | `[]string` | no | - | maxItems: `64` | MatchPackages lists exact package names or glob patterns belonging to this group. |
+| `spec.triggers[].dependencyScan.groups[].minimumGroupSize` | `integer (int32)` | no | `1` | min: `0`, max: `64` | MinimumGroupSize requires at least this many group members to have eligible updates before opening a lockstep upgrade pull request. Zero disables the threshold. |
+| `spec.triggers[].dependencyScan.groups[].name` | `string` | yes | - | minLength: `1`, maxLength: `128` | Name uniquely identifies this lockstep dependency group. |
+| `spec.triggers[].dependencyScan.groups[].patterns` | `[]string` | no | - | maxItems: `32` | Patterns lists Go regular expressions matching package names belonging to this group. |
+| `spec.triggers[].dependencyScan.ignorePatterns` | `[]string` | no | - | maxItems: `64` | IgnorePatterns lists Go regular expressions excluding matching packages from upgrades. |
+| `spec.triggers[].dependencyScan.interval` | `string` | no | `"6h"` | - | Interval sets how frequently the repository is scanned for dependency updates. Defaults to 6h. |
+| `spec.triggers[].dependencyScan.managers` | `[]string` | no | - | maxItems: `16`, item enum: `"flux-oci"`, `"flux-helm"`, `"helm-chart"`, `"k8s-image"`, `"dockerfile"`, `"github-actions"`, `"inline-annotations"`, `"mise"`, `"aqua"`, `"grafana-dashboard"`, `"talos"` | Managers restricts scanning to the listed extractors. Empty enables all managers. |
+| `spec.triggers[].dependencyScan.maxConcurrentPRs` | `integer (int32)` | no | `10` | min: `0`, max: `200` | MaxConcurrentPRs caps the maximum number of open upgrade pull requests at once. Zero means unlimited. |
+| `spec.triggers[].dependencyScan.minimumReleaseAge` | `object` | no | - | - | MinimumReleaseAge defines default and per-update-type soak windows before proposing updates. |
+| `spec.triggers[].dependencyScan.minimumReleaseAge.default` | `string` | no | - | - | Default is the fallback soak duration when no update-type override is configured. |
+| `spec.triggers[].dependencyScan.minimumReleaseAge.digest` | `string` | no | - | - | Digest overrides the soak duration for digest-only updates. |
+| `spec.triggers[].dependencyScan.minimumReleaseAge.major` | `string` | no | - | - | Major overrides the soak duration for major version updates. |
+| `spec.triggers[].dependencyScan.minimumReleaseAge.minor` | `string` | no | - | - | Minor overrides the soak duration for minor version updates. |
+| `spec.triggers[].dependencyScan.minimumReleaseAge.patch` | `string` | no | - | - | Patch overrides the soak duration for patch version updates. |
+| `spec.triggers[].dependencyScan.protectedPaths` | `[]string` | no | - | maxItems: `64` | ProtectedPaths lists repository path globs whose updates require escalation and human review. |
 | `spec.triggers[].kubernetes` | `object` | no | - | - | Kubernetes watches cluster objects for condition transitions. |
 | `spec.triggers[].kubernetes.apiVersion` | `string` | yes | - | minLength: `1`, maxLength: `128` | APIVersion is the watched resource apiVersion (for example kustomize.toolkit.fluxcd.io/v1). |
 | `spec.triggers[].kubernetes.input` | `string` | no | - | maxLength: `2048` | Input is an optional CEL expression building run input JSON from the watched object. |
