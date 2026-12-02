@@ -1,21 +1,25 @@
 # Tier 0 Quickstart (2 Minutes, Zero Git)
 
-Deploy Faber in read-only Tier 0 mode in under two minutes with zero Git forge credentials and zero sandboxes. Tier 0 runs bounded investigation and triage against your cluster using a namespace-default `ModelProfile` and a built-in policy preset.
+Deploy Faber in read-only Tier 0 mode in under two minutes with zero Git forge credentials and zero sandboxes. Tier 0 runs bounded investigation and triage against your cluster using `faberops.dev/v1beta1` resources: a namespace-default LLM `Connector`, a `Playbook` plus `Automation` bound in `Observe` trust, and an optional `TrustPolicy` ceiling.
+
+Tier 0 never writes to Kubernetes workloads or Git repositories. It produces structured briefs, evidence, and Shadow Scorecard metrics without sandbox patch generation.
 
 ## Prerequisites
 
 - A Kubernetes cluster (`>= 1.28`) with `kubectl` and `helm` (`>= 3.12`)
 - An OpenAI-compatible or Anthropic-compatible LLM API key (or an in-cluster LiteLLM proxy)
+- `faberctl` installed locally (`go install github.com/faberops/faber/cmd/faberctl@latest`)
 
 ## 1. Install Faber with Helm
 
-Install the Cosign-signed OCI Helm chart into namespace `faber`. Pass optional read-only RBAC rules if you want `cert-and-secret-watch` to inspect `cert-manager` Certificates and ExternalSecrets:
+Install the Cosign-signed OCI Helm chart into namespace `faber`. Optionally enable the standalone Proba web console (`proba.enabled=true`):
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
   --version 2.0.2 \
   --namespace faber \
-  --create-namespace
+  --create-namespace \
+  --set proba.enabled=true
 ```
 
 Verify the controller is ready:
@@ -24,125 +28,155 @@ Verify the controller is ready:
 kubectl -n faber rollout status deploy/faber
 ```
 
-## 2. Create Your LLM Secret and Default `ModelProfile`
+## 2. Scaffold Tier 0 Manifests with `faberctl init --tier0-only`
 
-Store your API key in a Kubernetes Secret in the `faber` namespace:
+Generate a clean `faberops.dev/v1beta1` Tier 0 bundle with zero Git forge or sandbox manifests. Pass `--offline` if you want to skip live cluster discovery:
+
+```bash
+faberctl init \
+  --tier0-only \
+  --namespace faber \
+  --model-provider openai \
+  --out-dir ./faber-tier0
+```
+
+`faberctl init --tier0-only` writes three files into `./faber-tier0`:
+
+- `connector-llm.yaml`: a namespace-default `Connector` (`spec.type: llm`, `spec.default: true`) referencing the `faber-llm` Secret
+- `cert-and-secret-watch.yaml`: the read-only `Playbook` and `Automation` (`spec.trust: Observe`) that audits `cert-manager` Certificates and ExternalSecrets without reading Kubernetes `Secret` payloads
+- `kustomization.yaml`: a Kustomize entrypoint listing both manifests
+
+Create your LLM API key Secret in namespace `faber`:
 
 ```bash
 kubectl -n faber create secret generic faber-llm \
   --from-literal=apiKey="$OPENAI_API_KEY"
 ```
 
-Create a `ModelProfile` with `spec.default: true`. At most one `ModelProfile` per namespace may set `spec.default: true`, and every `MaintenancePolicy` in that namespace automatically inherits it without repeating `spec.model.profileRef`:
+Review the generated `Connector`, `Playbook`, and `Automation` manifests:
 
 ```yaml
-apiVersion: faberops.dev/v1alpha1
-kind: ModelProfile
+apiVersion: faberops.dev/v1beta1
+kind: Connector
 metadata:
-  name: default-model
+  name: default-llm
   namespace: faber
 spec:
+  type: llm
+  url: https://api.openai.com/v1
   default: true
-  endpoint:
-    baseUrl: https://api.openai.com/v1
+  capabilities:
+    - read
+  secretRef:
+    name: faber-llm
+    key: apiKey
+  config:
     protocol: openai
-    apiKeySecretRef:
-      name: faber-llm
-      key: apiKey
-  primary: gpt-5-mini
-  defaultLimits:
-    maxSteps: 15
-    maxCostUsd: "0.10"
-    timeout: 3m
-```
-
-Apply the profile:
-
-```bash
-kubectl apply -f model-profile.yaml
-```
-
-## 3. Apply the Built-In `cert-and-secret-watch` Preset
-
-Create a minimal `MaintenancePolicy` selecting the compiled-in `cert-and-secret-watch` Tier 0 preset. Because `default-model` has `spec.default: true`, you do not need `spec.model` or `spec.repositoryRef`:
-
-```yaml
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
+    defaultModel: gpt-5-mini
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
 metadata:
   name: cert-and-secret-watch
   namespace: faber
 spec:
-  preset: cert-and-secret-watch
+  playbookRef:
+    name: cert-and-secret-watch
+  trust: Observe
+  overrides:
+    modelConnectorRef:
+      name: default-llm
+```
+
+Apply the generated bundle:
+
+```bash
+kubectl apply -k ./faber-tier0
+```
+
+## 3. Optional: Pin a Namespace `TrustPolicy` Ceiling
+
+When no `TrustPolicy` exists, Faber defaults to a `HITL` ceiling and respects each `Automation`'s `spec.trust: Observe`. During a read-only pilot, you can also apply a namespace-wide `TrustPolicy` with `defaultCeiling: Observe` so no `Automation` in `faber` can escalate past observation:
+
+```yaml
+apiVersion: faberops.dev/v1beta1
+kind: TrustPolicy
+metadata:
+  name: pilot-observe-only
+  namespace: faber
+spec:
+  defaultCeiling: Observe
 ```
 
 Apply the policy:
 
 ```bash
-kubectl apply -f cert-and-secret-watch.yaml
+kubectl apply -f trustpolicy-pilot.yaml
 ```
 
-Faber never reads Kubernetes `Secret` values. The preset inspects only `cert-manager.io` `Certificate` and `external-secrets.io` `ExternalSecret` status metadata.
+## 4. Grant Read-Only RBAC for `cert-and-secret-watch`
 
-## 4. Check `SelfSubjectAccessReview` RBAC Pre-Flight
-
-On reconciliation, Faber automatically runs Kubernetes `SelfSubjectAccessReview` checks for every Kubernetes watch trigger and read-only tool scope required by the policy.
-
-Check the policy status:
-
-```bash
-kubectl -n faber get maintenancepolicy cert-and-secret-watch -o yaml
-```
-
-If your cluster does not yet grant read-only access to `certificates` or `externalsecrets`, Faber sets the `Ready=False` status condition with `reason: MissingRBAC` and prints the exact Helm values snippet needed:
+On reconciliation, Faber runs Kubernetes `SelfSubjectAccessReview` checks for every read scope required by the `Playbook`. If your cluster has not yet granted read-only access to `cert-manager` or `external-secrets.io` resources, `faberctl doctor` and the `Automation` status report `MissingRBAC`. Grant those read-only scopes in `values-rbac.yaml`:
 
 ```yaml
 rbac:
   extraClusterRules:
-    - apiGroups:
-        - external-secrets.io
-      resources:
-        - externalsecrets
-      verbs:
-        - get
-        - list
-    - apiGroups:
-        - cert-manager.io
-      resources:
-        - certificates
-      verbs:
-        - get
-        - list
+    - apiGroups: ["external-secrets.io"]
+      resources: ["externalsecrets", "clustersecretstores"]
+      verbs: ["get", "list"]
+    - apiGroups: ["cert-manager.io"]
+      resources: ["certificates", "certificaterequests", "clusterissuers"]
+      verbs: ["get", "list"]
+    - apiGroups: [""]
+      resources: ["events"]
+      verbs: ["get", "list"]
 ```
 
-Apply those values with `helm upgrade` and Faber automatically clears `MissingRBAC` and marks the policy `Ready=True`:
+Apply those values with `helm upgrade`:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
   --version 2.0.2 \
   --namespace faber \
-  -f rbac-values.yaml
+  --set proba.enabled=true \
+  -f values-rbac.yaml
 ```
 
 You can also inspect required RBAC locally at any time with `faberctl pack inspect cert-and-secret-watch`.
 
-## 5. Trigger a Dry Run and Open the Embedded Web GUI
+## 5. Run Pre-Flight Checks, Stream Events, and Review the Scorecard
 
-Port-forward the embedded Web GUI and HTTP API (single binary, zero extra pods):
+`faberctl` talks to the controller HTTP API using `--server` or `FABER_SERVER` (plus `FABER_TOKEN` if authentication is enabled). Port-forward the controller API in one terminal:
 
 ```bash
 kubectl -n faber port-forward svc/faber 8080:8080
 ```
 
-Open `http://127.0.0.1:8080` in your browser, or trigger a run from `faberctl`:
+In another terminal, point `faberctl` at the local API and run `doctor`, `observe`, and `scorecard`:
 
 ```bash
-faberctl --server http://127.0.0.1:8080 runs trigger cert-and-secret-watch --dry-run
-faberctl --server http://127.0.0.1:8080 runs list --limit 10
+export FABER_SERVER=http://127.0.0.1:8080
+
+# Verify API reachability, CRD health, and controller RBAC
+faberctl doctor --namespace faber
+
+# Stream live AutomationRun events (observe streams events and does not change trust mode)
+faberctl observe --namespace faber
+
+# Inspect the 7-day Shadow Scorecard
+faberctl scorecard --days 7 --namespace faber
+```
+
+To trigger a dry run on demand or open the Proba web console:
+
+```bash
+faberctl runs trigger cert-and-secret-watch --dry-run
+faberctl proba --namespace faber
 ```
 
 ## Next Steps
 
+- Understand the single trust formula, `TrustPolicy` ceilings, and Shadow Scorecard v2 in [Actions, Trust Gradient, and Safety Controls](../guides/actions-and-trust.md).
+- Inspect runs, evidence digests, and scorecards in the browser with the [Proba Web Console](../guides/proba.md).
 - Graduate to automated, sandbox-validated GitOps Pull Requests in [Tier 1 Quickstart](quickstart-tier1.md).
-- Explore all 5 built-in presets with `faberctl pack list` or the [CLI Reference](../reference/cli.md).
-- Configure Prometheus metrics, alerts, and the bundled Grafana dashboard in [Observability](../guides/observability.md).
+- Explore all built-in playbooks and CLI flags in the [CLI Reference](../reference/cli.md) and [CRD API Reference](../reference/api.md).
