@@ -366,7 +366,7 @@ func renderHelmRBACDelta(read, write []RBACRule) string {
 	var b strings.Builder
 	b.WriteString("rbac:\n")
 	if len(read) > 0 {
-		b.WriteString("  extraRules:\n")
+		b.WriteString("  extraClusterRules:\n")
 		writeHelmRBACList(&b, read)
 	}
 	if len(write) > 0 {

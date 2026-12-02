@@ -36,6 +36,39 @@ type CronTrigger struct {
 	ConcurrencyPolicy CronConcurrencyPolicy `json:"concurrencyPolicy,omitempty"`
 }
 
+// PRTriggerControls configures how a webhook trigger reacts to pull request events.
+type PRTriggerControls struct {
+	// Settle debounces burst pushes and rebases before a run starts. Defaults to 15m.
+	// +kubebuilder:default="15m"
+	// +optional
+	Settle *metav1.Duration `json:"settle,omitempty"`
+
+	// MaxRunsPerPR caps how many runs a single pull request may start. Zero means unlimited.
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=50
+	// +optional
+	MaxRunsPerPR int32 `json:"maxRunsPerPR,omitempty"`
+
+	// CommentCommands lists comment commands that may trigger a run on demand
+	// (for example "@faber review" or "@faber fix").
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:Pattern=`^@[a-z0-9-]+ [a-z0-9-]+$`
+	// +optional
+	CommentCommands []string `json:"commentCommands,omitempty"`
+
+	// PostSkippedStatus posts a skipped commit status when a pull request is excluded
+	// by a pre-check so branch protection checks stay clear.
+	// +optional
+	PostSkippedStatus bool `json:"postSkippedStatus,omitempty"`
+
+	// CommitStatusContext is the commit status context used for review statuses. Defaults to faber/review.
+	// +kubebuilder:default="faber/review"
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	CommitStatusContext string `json:"commitStatusContext,omitempty"`
+}
+
 // WebhookTrigger accepts HTTP webhooks or CloudEvents routed through a Connector or path.
 type WebhookTrigger struct {
 	// Path is the HTTP path suffix handled by the operator webhook server.
@@ -60,6 +93,11 @@ type WebhookTrigger struct {
 	// +kubebuilder:validation:MaxLength=2048
 	// +optional
 	Input string `json:"input,omitempty"`
+
+	// PullRequest configures pull request trigger controls such as settle window,
+	// run cap per pull request, and comment commands.
+	// +optional
+	PullRequest *PRTriggerControls `json:"pullRequest,omitempty"`
 }
 
 // KubernetesTrigger watches Kubernetes resources for condition transitions.
@@ -340,9 +378,48 @@ type ActionRollback struct {
 	OnFailure PostCheckFailureAction `json:"onFailure,omitempty"`
 }
 
+// ReviewPRConfig declares the contract of a review_pr action.
+// The approval and change request flags are only representable in this phase.
+// They stay gated by TrustPolicy and are never applied on destructive, CRD or PVC diffs.
+type ReviewPRConfig struct {
+	// CommitStatusContext is the commit status context used for the review verdict. Defaults to faber/review.
+	// +kubebuilder:default="faber/review"
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	CommitStatusContext string `json:"commitStatusContext,omitempty"`
+
+	// PostSkippedStatus posts a skipped commit status when a pull request is excluded
+	// by a pre-check so branch protection checks stay clear. Defaults to true.
+	// +kubebuilder:default=true
+	// +optional
+	PostSkippedStatus *bool `json:"postSkippedStatus,omitempty"`
+
+	// MaxRiskScoreForApprove is the highest risk score that may still be approved.
+	// The score range is 0 to 5. Defaults to 1.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=5
+	// +optional
+	MaxRiskScoreForApprove int32 `json:"maxRiskScoreForApprove,omitempty"`
+
+	// AllowRequestChanges allows the review to request changes. Defaults to false.
+	// The request is still gated by TrustPolicy.
+	// +kubebuilder:default=false
+	// +optional
+	AllowRequestChanges *bool `json:"allowRequestChanges,omitempty"`
+
+	// AllowApprove allows the review to approve the pull request. Defaults to false.
+	// The approval is still gated by TrustPolicy and is never applied on destructive,
+	// CRD or PVC diffs.
+	// +kubebuilder:default=false
+	// +optional
+	AllowApprove *bool `json:"allowApprove,omitempty"`
+}
+
 // PlaybookAction declares one typed action and its machine-enforced safety contract.
 // +kubebuilder:validation:XValidation:rule="self.kind != 'k8s_action' || has(self.rollback)",message="rollback contract is required when action kind is k8s_action"
 // +kubebuilder:validation:XValidation:rule="!(self.kind == 'k8s_action' && self.ceiling == 'Auto' && has(self.k8sOperations) && self.k8sOperations.exists(op, op == 'delete-pod' || op == 'cordon'))",message="ceiling Auto is forbidden for destructive k8sOperations (delete-pod or cordon)"
+// +kubebuilder:validation:XValidation:rule="!has(self.reviewPR) || self.kind == 'review_pr'",message="reviewPR configuration is only allowed when action kind is review_pr"
 type PlaybookAction struct {
 	// Name uniquely identifies this action within the Playbook.
 	// +kubebuilder:validation:MinLength=1
@@ -394,6 +471,10 @@ type PlaybookAction struct {
 	// DedupeByTitle skips creating duplicate issues with the same title.
 	// +optional
 	DedupeByTitle bool `json:"dedupeByTitle,omitempty"`
+
+	// ReviewPR declares the review contract when Kind is review_pr.
+	// +optional
+	ReviewPR *ReviewPRConfig `json:"reviewPR,omitempty"`
 }
 
 // PlaybookRoute maps a CEL condition over structured LLM output to a declared PlaybookAction.
@@ -500,6 +581,36 @@ type PlaybookSource struct {
 	Tier string `json:"tier,omitempty"`
 }
 
+// EvidenceFetchConfig configures controller side read-only upstream evidence fetching.
+// The fetch runs on the controller, never inside the sandbox, and the collected files are
+// mounted read-only into /workspace/.faber-context/release-notes.md before the sandbox starts.
+// +kubebuilder:validation:XValidation:rule="!has(self.timeout) || duration(self.timeout) <= duration('30s')",message="evidence timeout must not exceed 30s"
+type EvidenceFetchConfig struct {
+	// FetchReleaseNotes enables fetching upstream release notes for the detected version bump.
+	// +optional
+	FetchReleaseNotes bool `json:"fetchReleaseNotes,omitempty"`
+
+	// AllowedHosts lists the hosts the controller may read from. Defaults to api.github.com.
+	// +kubebuilder:default={"api.github.com"}
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	// +optional
+	AllowedHosts []string `json:"allowedHosts,omitempty"`
+
+	// MaxBytes caps the number of bytes read from one upstream response. Defaults to 65536.
+	// +kubebuilder:default=65536
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=262144
+	// +optional
+	MaxBytes int64 `json:"maxBytes,omitempty"`
+
+	// Timeout bounds one upstream fetch. Defaults to 10s and must not exceed 30s.
+	// +kubebuilder:default="10s"
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+}
+
 // PlaybookSpec defines reusable investigation and remediation content together with
 // its machine-enforced safety contract.
 type PlaybookSpec struct {
@@ -568,6 +679,10 @@ type PlaybookSpec struct {
 	// Limits defines default governor caps inherited by Automations referencing this Playbook.
 	// +optional
 	Limits *RunLimits `json:"limits,omitempty"`
+
+	// Evidence configures optional controller side read-only upstream evidence fetching.
+	// +optional
+	Evidence *EvidenceFetchConfig `json:"evidence,omitempty"`
 }
 
 // PlaybookVerificationState reports whether a Playbook signature or local fixture suite passed verification.

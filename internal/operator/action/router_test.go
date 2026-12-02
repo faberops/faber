@@ -116,6 +116,25 @@ func (s *stubForgeClient) MergePR(_ context.Context, req forge.AutoMergeRequest)
 	}, nil
 }
 
+func (s *stubForgeClient) CreatePRReview(_ context.Context, req forge.PRReviewRequest) (*forge.PRReviewResult, error) {
+	return &forge.PRReviewResult{
+		ID:    801,
+		URL:   "https://github.com/faberops/demo/pull/88#pullrequestreview-801",
+		Event: req.Event,
+	}, nil
+}
+
+func (s *stubForgeClient) SetCommitStatus(_ context.Context, req forge.CommitStatusRequest) (*forge.CommitStatusResult, error) {
+	return &forge.CommitStatusResult{
+		ID:    901,
+		State: req.State,
+	}, nil
+}
+
+func (s *stubForgeClient) CheckCollaboratorPermission(_ context.Context, _ string) (forge.CollaboratorPermission, error) {
+	return forge.CollaboratorPermissionNone, nil
+}
+
 func boolPtr(v bool) *bool { return &v }
 
 func passingEvidence() (*faberv1beta1.EvidenceStatus, *effective.EvidenceInput) {

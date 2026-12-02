@@ -628,6 +628,290 @@ func TestPlaybookCRDValidation(t *testing.T) {
 	}
 }
 
+func TestPlaybookReviewPRAndEvidenceValidation(t *testing.T) {
+	t.Parallel()
+
+	v := loadV1Beta1CRDValidators(t)["Playbook"]
+	ctx := context.Background()
+
+	valid := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Playbook",
+		"metadata":   map[string]any{"name": "pr-change-reviewer", "namespace": "faber"},
+		"spec": map[string]any{
+			"prompt": "Review the pull request diff.",
+			"triggers": []any{
+				map[string]any{
+					"name": "pr-events",
+					"webhook": map[string]any{
+						"path": "/hooks/pr",
+						"pullRequest": map[string]any{
+							"settle":              "15m",
+							"maxRunsPerPR":        int64(3),
+							"commentCommands":     []any{"@faber review", "@faber fix"},
+							"postSkippedStatus":   true,
+							"commitStatusContext": "faber/review",
+						},
+					},
+				},
+			},
+			"actions": []any{
+				map[string]any{
+					"name":    "review",
+					"kind":    "review_pr",
+					"ceiling": "HITL",
+					"reviewPR": map[string]any{
+						"commitStatusContext":    "faber/review",
+						"postSkippedStatus":      true,
+						"maxRiskScoreForApprove": int64(1),
+						"allowRequestChanges":    true,
+						"allowApprove":           false,
+					},
+				},
+			},
+			"evidence": map[string]any{
+				"fetchReleaseNotes": true,
+				"allowedHosts":      []any{"api.github.com"},
+				"maxBytes":          int64(65536),
+				"timeout":           "10s",
+			},
+		},
+	}
+	if errs := v.validate(ctx, valid, nil); len(errs) > 0 {
+		t.Fatalf("valid review_pr Playbook failed validation: %v", errs)
+	}
+
+	invalidCases := []struct {
+		name string
+		spec map[string]any
+	}{
+		{
+			name: "reviewPR on a non review_pr action",
+			spec: map[string]any{
+				"prompt": "test",
+				"actions": []any{
+					map[string]any{
+						"name":     "bad",
+						"kind":     "open_pr",
+						"ceiling":  "HITL",
+						"reviewPR": map[string]any{"commitStatusContext": "faber/review"},
+					},
+				},
+			},
+		},
+		{
+			name: "maxRiskScoreForApprove above the risk range",
+			spec: map[string]any{
+				"prompt": "test",
+				"actions": []any{
+					map[string]any{
+						"name":     "bad",
+						"kind":     "review_pr",
+						"ceiling":  "HITL",
+						"reviewPR": map[string]any{"maxRiskScoreForApprove": int64(6)},
+					},
+				},
+			},
+		},
+		{
+			name: "comment command with an invalid pattern",
+			spec: map[string]any{
+				"prompt": "test",
+				"triggers": []any{
+					map[string]any{
+						"webhook": map[string]any{
+							"path": "/hooks/pr",
+							"pullRequest": map[string]any{
+								"commentCommands": []any{"review please"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "maxRunsPerPR above the cap",
+			spec: map[string]any{
+				"prompt": "test",
+				"triggers": []any{
+					map[string]any{
+						"webhook": map[string]any{
+							"path": "/hooks/pr",
+							"pullRequest": map[string]any{
+								"maxRunsPerPR": int64(51),
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "evidence timeout above 30s",
+			spec: map[string]any{
+				"prompt": "test",
+				"evidence": map[string]any{
+					"fetchReleaseNotes": true,
+					"timeout":           "45s",
+				},
+			},
+		},
+		{
+			name: "evidence maxBytes above the cap",
+			spec: map[string]any{
+				"prompt": "test",
+				"evidence": map[string]any{
+					"fetchReleaseNotes": true,
+					"maxBytes":          int64(524288),
+				},
+			},
+		},
+		{
+			name: "evidence allowedHosts above the cap",
+			spec: map[string]any{
+				"prompt": "test",
+				"evidence": map[string]any{
+					"fetchReleaseNotes": true,
+					"allowedHosts": []any{
+						"a.example.com", "b.example.com", "c.example.com", "d.example.com",
+						"e.example.com", "f.example.com", "g.example.com", "h.example.com",
+						"i.example.com",
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := map[string]any{
+				"apiVersion": GroupVersion.String(),
+				"kind":       "Playbook",
+				"metadata":   map[string]any{"name": "bad-review-pb", "namespace": "faber"},
+				"spec":       tc.spec,
+			}
+			if errs := v.validate(ctx, obj, nil); len(errs) == 0 {
+				t.Fatalf("expected invalid Playbook (%s) to fail validation", tc.name)
+			}
+		})
+	}
+}
+
+func TestPlaybookReviewDefaultsAreApplied(t *testing.T) {
+	t.Parallel()
+
+	v := loadV1Beta1CRDValidators(t)["Playbook"]
+
+	obj := map[string]any{
+		"apiVersion": GroupVersion.String(),
+		"kind":       "Playbook",
+		"metadata":   map[string]any{"name": "review-defaults", "namespace": "faber"},
+		"spec": map[string]any{
+			"prompt": "Review the pull request diff.",
+			"triggers": []any{
+				map[string]any{
+					"webhook": map[string]any{
+						"path":        "/hooks/pr",
+						"pullRequest": map[string]any{},
+					},
+				},
+			},
+			"actions": []any{
+				map[string]any{
+					"name":     "review",
+					"kind":     "review_pr",
+					"ceiling":  "HITL",
+					"reviewPR": map[string]any{},
+				},
+			},
+			"evidence": map[string]any{},
+		},
+	}
+
+	defaulted := runtime.DeepCopyJSON(obj)
+	schemadefaulting.Default(defaulted, v.structural)
+
+	spec, ok := defaulted["spec"].(map[string]any)
+	if !ok {
+		t.Fatal("defaulted Playbook spec is not a map")
+	}
+	actions, ok := spec["actions"].([]any)
+	if !ok || len(actions) != 1 {
+		t.Fatalf("defaulted Playbook actions missing: %+v", spec["actions"])
+	}
+	action, ok := actions[0].(map[string]any)
+	if !ok {
+		t.Fatal("defaulted Playbook action is not a map")
+	}
+	reviewPR, ok := action["reviewPR"].(map[string]any)
+	if !ok {
+		t.Fatalf("defaulted reviewPR config missing: %+v", action)
+	}
+	if reviewPR["commitStatusContext"] != "faber/review" {
+		t.Fatalf("reviewPR.commitStatusContext default = %v, want faber/review", reviewPR["commitStatusContext"])
+	}
+	if reviewPR["maxRiskScoreForApprove"] != int64(1) {
+		t.Fatalf("reviewPR.maxRiskScoreForApprove default = %v, want 1", reviewPR["maxRiskScoreForApprove"])
+	}
+	if reviewPR["postSkippedStatus"] != true {
+		t.Fatalf("reviewPR.postSkippedStatus default = %v, want true", reviewPR["postSkippedStatus"])
+	}
+	if reviewPR["allowApprove"] != false || reviewPR["allowRequestChanges"] != false {
+		t.Fatalf("reviewPR approval defaults = %v / %v, want false / false", reviewPR["allowApprove"], reviewPR["allowRequestChanges"])
+	}
+
+	triggers, ok := spec["triggers"].([]any)
+	if !ok || len(triggers) != 1 {
+		t.Fatalf("defaulted Playbook triggers missing: %+v", spec["triggers"])
+	}
+	trigger, ok := triggers[0].(map[string]any)
+	if !ok {
+		t.Fatal("defaulted Playbook trigger is not a map")
+	}
+	webhook, ok := trigger["webhook"].(map[string]any)
+	if !ok {
+		t.Fatal("defaulted Playbook webhook trigger is not a map")
+	}
+	controls, ok := webhook["pullRequest"].(map[string]any)
+	if !ok {
+		t.Fatalf("defaulted pullRequest controls missing: %+v", webhook)
+	}
+	if controls["settle"] != "15m" {
+		t.Fatalf("pullRequest.settle default = %v, want 15m", controls["settle"])
+	}
+	if controls["maxRunsPerPR"] != int64(3) {
+		t.Fatalf("pullRequest.maxRunsPerPR default = %v, want 3", controls["maxRunsPerPR"])
+	}
+	if controls["commitStatusContext"] != "faber/review" {
+		t.Fatalf("pullRequest.commitStatusContext default = %v, want faber/review", controls["commitStatusContext"])
+	}
+
+	evidence, ok := spec["evidence"].(map[string]any)
+	if !ok {
+		t.Fatalf("defaulted evidence config missing: %+v", spec["evidence"])
+	}
+	if evidence["maxBytes"] != int64(65536) {
+		t.Fatalf("evidence.maxBytes default = %v, want 65536", evidence["maxBytes"])
+	}
+	if evidence["timeout"] != "10s" {
+		t.Fatalf("evidence.timeout default = %v, want 10s", evidence["timeout"])
+	}
+	hosts, ok := evidence["allowedHosts"].([]any)
+	if !ok || len(hosts) != 1 || hosts[0] != "api.github.com" {
+		t.Fatalf("evidence.allowedHosts default = %v, want [api.github.com]", evidence["allowedHosts"])
+	}
+}
+
+func TestActionKindReviewPRIsValid(t *testing.T) {
+	t.Parallel()
+
+	if !ActionKindReviewPR.IsValid() {
+		t.Fatal("ActionKindReviewPR must be a valid ActionKind")
+	}
+	if ActionKindReviewPR != "review_pr" {
+		t.Fatalf("ActionKindReviewPR = %q, want review_pr", ActionKindReviewPR)
+	}
+}
+
 func TestAutomationCRDValidation(t *testing.T) {
 	t.Parallel()
 
@@ -784,6 +1068,7 @@ func TestTrustPolicyAndTargetClusterCRDValidation(t *testing.T) {
 			"actionCeilings": []any{
 				map[string]any{"actionKind": "open_pr", "ceiling": "AITL"},
 				map[string]any{"actionKind": "k8s_action", "ceiling": "HITL"},
+				map[string]any{"actionKind": "review_pr", "ceiling": "HITL"},
 			},
 			"promotion": map[string]any{
 				"minVerified":  int64(15),

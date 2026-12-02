@@ -45,6 +45,281 @@ type Attribution struct {
 	Email   string
 }
 
+// ErrUnsupported marks a forge operation that the target provider cannot perform.
+var ErrUnsupported = errors.New("forge: operation is not supported by this provider")
+
+// UnsupportedError describes a forge operation that the target provider cannot perform.
+type UnsupportedError struct {
+	// Provider names the forge provider that rejected the operation.
+	Provider string
+	// Operation names the unsupported operation.
+	Operation string
+}
+
+// Error implements the error interface.
+func (e *UnsupportedError) Error() string {
+	return fmt.Sprintf("forge: %s does not support %s", e.Provider, e.Operation)
+}
+
+// Is reports whether the target is ErrUnsupported.
+func (e *UnsupportedError) Is(target error) bool {
+	return target == ErrUnsupported
+}
+
+// NewUnsupportedError builds an UnsupportedError for a provider and operation.
+func NewUnsupportedError(provider, operation string) error {
+	return &UnsupportedError{Provider: provider, Operation: operation}
+}
+
+// ReviewEvent enumerates the review events a review_pr action may request.
+// Approval and change request events stay gated by TrustPolicy.
+type ReviewEvent string
+
+const (
+	// ReviewEventComment posts the review without changing the merge decision.
+	ReviewEventComment ReviewEvent = "COMMENT"
+	// ReviewEventRequestChanges asks the author to update the pull request.
+	ReviewEventRequestChanges ReviewEvent = "REQUEST_CHANGES"
+	// ReviewEventApprove approves the pull request. TrustPolicy gates this event.
+	ReviewEventApprove ReviewEvent = "APPROVE"
+)
+
+const (
+	// ReviewSideLeft anchors an inline comment to the removed side of a diff.
+	ReviewSideLeft = "LEFT"
+	// ReviewSideRight anchors an inline comment to the added side of a diff.
+	ReviewSideRight = "RIGHT"
+)
+
+// CommitStatusState enumerates the commit status states published by a review.
+type CommitStatusState string
+
+const (
+	// CommitStatusStatePending marks a review that is still running.
+	CommitStatusStatePending CommitStatusState = "pending"
+	// CommitStatusStateSuccess marks a review that found no blocking issue.
+	CommitStatusStateSuccess CommitStatusState = "success"
+	// CommitStatusStateFailure marks a review that found a blocking issue.
+	CommitStatusStateFailure CommitStatusState = "failure"
+	// CommitStatusStateError marks a review that could not be completed.
+	CommitStatusStateError CommitStatusState = "error"
+)
+
+// CollaboratorPermission enumerates the repository permission levels a user may hold.
+type CollaboratorPermission string
+
+const (
+	// CollaboratorPermissionNone means the user has no repository access.
+	CollaboratorPermissionNone CollaboratorPermission = "none"
+	// CollaboratorPermissionRead means the user may read repository content.
+	CollaboratorPermissionRead CollaboratorPermission = "read"
+	// CollaboratorPermissionTriage means the user may triage issues and pull requests.
+	CollaboratorPermissionTriage CollaboratorPermission = "triage"
+	// CollaboratorPermissionWrite means the user may push to repository branches.
+	CollaboratorPermissionWrite CollaboratorPermission = "write"
+	// CollaboratorPermissionMaintain means the user may manage the repository.
+	CollaboratorPermissionMaintain CollaboratorPermission = "maintain"
+	// CollaboratorPermissionAdmin means the user has full repository control.
+	CollaboratorPermissionAdmin CollaboratorPermission = "admin"
+)
+
+// PRReviewComment describes one inline comment anchored to a diff line.
+type PRReviewComment struct {
+	// Path is the repository relative file path the comment anchors to.
+	Path string
+	// Line is the 1-based diff line the comment anchors to.
+	Line int
+	// Side is the diff side the comment anchors to (LEFT or RIGHT). Defaults to RIGHT.
+	Side string
+	// Body is the markdown body of the comment.
+	Body string
+	// Suggestion holds an optional replacement snippet rendered as a suggestion block.
+	Suggestion string
+}
+
+// PRReviewRequest describes a structured pull request review to publish.
+type PRReviewRequest struct {
+	// PRNumber is the pull or merge request number.
+	PRNumber int
+	// CommitSHA is the reviewed head commit SHA.
+	CommitSHA string
+	// Body is the markdown summary of the review.
+	Body string
+	// Event selects the review event. Defaults to COMMENT.
+	Event ReviewEvent
+	// Comments holds the inline comments of the review.
+	Comments []PRReviewComment
+}
+
+// PRReviewResult describes a published pull request review.
+type PRReviewResult struct {
+	// ID is the forge review identifier.
+	ID int64
+	// URL is the HTML URL of the published review.
+	URL string
+	// Event is the review event that was published.
+	Event ReviewEvent
+}
+
+// CommitStatusRequest describes a commit status to publish for a reviewed commit.
+type CommitStatusRequest struct {
+	// SHA is the commit SHA the status belongs to.
+	SHA string
+	// Context is the status context name, for example faber/review.
+	Context string
+	// State is the published status state.
+	State CommitStatusState
+	// Description is the short status description. It is truncated to 140 characters.
+	Description string
+	// TargetURL optionally links the status to a detail page.
+	TargetURL string
+}
+
+// CommitStatusResult describes a published commit status.
+type CommitStatusResult struct {
+	// ID is the forge status identifier.
+	ID int64
+	// URL is the HTML URL of the published status.
+	URL string
+	// State is the published status state.
+	State CommitStatusState
+}
+
+// MaxCommitStatusDescriptionLength caps a commit status description at 140 characters.
+const MaxCommitStatusDescriptionLength = 140
+
+// TruncateCommitStatusDescription trims a commit status description to the
+// maximum length accepted by the forge providers.
+func TruncateCommitStatusDescription(description string) string {
+	trimmed := strings.TrimSpace(description)
+	if len(trimmed) <= MaxCommitStatusDescriptionLength {
+		return trimmed
+	}
+	return strings.TrimSpace(trimmed[:MaxCommitStatusDescriptionLength])
+}
+
+// ValidateReviewEvent rejects unknown review events.
+func ValidateReviewEvent(event ReviewEvent) error {
+	switch event {
+	case ReviewEventComment, ReviewEventRequestChanges, ReviewEventApprove:
+		return nil
+	default:
+		return fmt.Errorf("forge: unknown review event %q", string(event))
+	}
+}
+
+// NormalizeReviewEvent validates a review event and defaults an empty event to COMMENT.
+func NormalizeReviewEvent(event ReviewEvent) (ReviewEvent, error) {
+	if strings.TrimSpace(string(event)) == "" {
+		return ReviewEventComment, nil
+	}
+	normalized := ReviewEvent(strings.ToUpper(strings.TrimSpace(string(event))))
+	if err := ValidateReviewEvent(normalized); err != nil {
+		return "", err
+	}
+	return normalized, nil
+}
+
+// NormalizeReviewSide validates a diff side and defaults an empty side to RIGHT.
+func NormalizeReviewSide(side string) (string, error) {
+	normalized := strings.ToUpper(strings.TrimSpace(side))
+	if normalized == "" {
+		return ReviewSideRight, nil
+	}
+	switch normalized {
+	case ReviewSideLeft, ReviewSideRight:
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("forge: unknown review side %q", side)
+	}
+}
+
+// RenderReviewCommentBody renders a comment body and appends a fenced suggestion
+// block when the comment carries a suggestion.
+func RenderReviewCommentBody(comment PRReviewComment) string {
+	body := strings.TrimRight(strings.TrimSpace(comment.Body), "\n")
+	suggestion := strings.TrimSpace(comment.Suggestion)
+	if suggestion == "" {
+		return body
+	}
+	if body == "" {
+		return "```suggestion\n" + suggestion + "\n```"
+	}
+	return body + "\n\n```suggestion\n" + suggestion + "\n```"
+}
+
+// ValidatePRReviewRequest rejects malformed pull request review requests.
+func ValidatePRReviewRequest(req PRReviewRequest) error {
+	if req.PRNumber <= 0 {
+		return errors.New("forge: pull request number must be positive")
+	}
+	if strings.TrimSpace(req.CommitSHA) == "" {
+		return errors.New("forge: review commit sha is required")
+	}
+	if _, err := NormalizeReviewEvent(req.Event); err != nil {
+		return err
+	}
+	for i := range req.Comments {
+		comment := req.Comments[i]
+		if strings.TrimSpace(comment.Path) == "" {
+			return fmt.Errorf("forge: review comment %d is missing a path", i)
+		}
+		if comment.Line < 1 {
+			return fmt.Errorf("forge: review comment %d has invalid line %d", i, comment.Line)
+		}
+		if _, err := NormalizeReviewSide(comment.Side); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateCommitStatusRequest rejects malformed commit status requests.
+func ValidateCommitStatusRequest(req CommitStatusRequest) error {
+	if strings.TrimSpace(req.SHA) == "" {
+		return errors.New("forge: commit status sha is required")
+	}
+	if strings.TrimSpace(req.Context) == "" {
+		return errors.New("forge: commit status context is required")
+	}
+	switch req.State {
+	case CommitStatusStatePending, CommitStatusStateSuccess, CommitStatusStateFailure, CommitStatusStateError:
+		return nil
+	default:
+		return fmt.Errorf("forge: unknown commit status state %q", string(req.State))
+	}
+}
+
+// ParseCollaboratorPermission maps a provider permission string onto a
+// CollaboratorPermission. Unknown values fail closed to none.
+func ParseCollaboratorPermission(raw string) CollaboratorPermission {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "admin":
+		return CollaboratorPermissionAdmin
+	case "maintain":
+		return CollaboratorPermissionMaintain
+	case "write":
+		return CollaboratorPermissionWrite
+	case "triage":
+		return CollaboratorPermissionTriage
+	case "read":
+		return CollaboratorPermissionRead
+	default:
+		return CollaboratorPermissionNone
+	}
+}
+
+// CanTriggerCommand reports whether a permission level may trigger a command
+// driven run. Only write, maintain and admin qualify. Unknown levels fail closed.
+func CanTriggerCommand(p CollaboratorPermission) bool {
+	switch p {
+	case CollaboratorPermissionWrite, CollaboratorPermissionMaintain, CollaboratorPermissionAdmin:
+		return true
+	default:
+		return false
+	}
+}
+
 // PRInfo holds the current state, author and head/base metadata of a pull or merge request.
 type PRInfo struct {
 	State   faberv1beta1.PullRequestState

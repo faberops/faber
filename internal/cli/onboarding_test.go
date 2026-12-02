@@ -81,7 +81,7 @@ func TestPackListInspectAndRender(t *testing.T) {
 	if auto.Namespace != "ops" || auto.Spec.PlaybookRef == nil || auto.Spec.PlaybookRef.Name != "cert-and-secret-watch" {
 		t.Fatalf("unexpected Automation: %+v", auto)
 	}
-	if !strings.Contains(errBuf.String(), "extraRules:") {
+	if !strings.Contains(errBuf.String(), "extraClusterRules:") {
 		t.Fatalf("expected required Helm RBAC on stderr, got:\n%s", errBuf.String())
 	}
 
@@ -143,7 +143,7 @@ func TestInitTier0OfflineAndClusterProbe(t *testing.T) {
 	if llmConn.Spec.Type != faberv1beta1.ConnectorTypeLLM || !llmConn.Spec.Default {
 		t.Fatalf("unexpected llm connector: %+v", llmConn.Spec)
 	}
-	if !strings.Contains(out.String(), "extraRules:") {
+	if !strings.Contains(out.String(), "extraClusterRules:") {
 		t.Fatalf("expected RBAC snippet in output:\n%s", out.String())
 	}
 

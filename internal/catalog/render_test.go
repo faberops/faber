@@ -2,11 +2,79 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
+
+func TestBuildRBACDeltaEmitsOnlyChartBackedHelmKeys(t *testing.T) {
+	t.Parallel()
+
+	delta := BuildRBACDelta(PackRequiredRBAC{
+		Read: []RBACRule{{
+			APIGroups: []string{"cert-manager.io"},
+			Resources: []string{"certificates"},
+			Verbs:     []string{"get", "list"},
+		}},
+		Write: []RBACRule{{
+			APIGroups: []string{""},
+			Resources: []string{"pods"},
+			Verbs:     []string{"delete"},
+		}},
+	})
+	if delta.HelmRBACValues == "" {
+		t.Fatal("expected rendered Helm RBAC values")
+	}
+
+	var rendered struct {
+		RBAC map[string]any `yaml:"rbac"`
+	}
+	if err := yaml.Unmarshal([]byte(delta.HelmRBACValues), &rendered); err != nil {
+		t.Fatalf("parse rendered Helm RBAC values: %v\n%s", err, delta.HelmRBACValues)
+	}
+	if len(rendered.RBAC) == 0 {
+		t.Fatalf("rendered Helm RBAC values carry no rbac section:\n%s", delta.HelmRBACValues)
+	}
+
+	schemaRaw, err := os.ReadFile(filepath.Join("..", "..", "charts", "faber", "values.schema.json"))
+	if err != nil {
+		t.Fatalf("read charts/faber/values.schema.json: %v", err)
+	}
+	var schema struct {
+		Properties struct {
+			RBAC struct {
+				Properties map[string]json.RawMessage `json:"properties"`
+			} `json:"rbac"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(schemaRaw, &schema); err != nil {
+		t.Fatalf("decode charts/faber/values.schema.json: %v", err)
+	}
+
+	valuesRaw, err := os.ReadFile(filepath.Join("..", "..", "charts", "faber", "values.yaml"))
+	if err != nil {
+		t.Fatalf("read charts/faber/values.yaml: %v", err)
+	}
+	var values struct {
+		RBAC map[string]any `yaml:"rbac"`
+	}
+	if err := yaml.Unmarshal(valuesRaw, &values); err != nil {
+		t.Fatalf("decode charts/faber/values.yaml: %v", err)
+	}
+
+	for key := range rendered.RBAC {
+		if _, ok := schema.Properties.RBAC.Properties[key]; !ok {
+			t.Errorf("rendered rbac key %q is missing from charts/faber/values.schema.json", key)
+		}
+		if _, ok := values.RBAC[key]; !ok {
+			t.Errorf("rendered rbac key %q is missing from charts/faber/values.yaml", key)
+		}
+	}
+}
 
 func TestRenderPackSubstitutionProvenanceAndRBAC(t *testing.T) {
 	t.Parallel()
@@ -82,8 +150,8 @@ func TestRenderPackSubstitutionProvenanceAndRBAC(t *testing.T) {
 	if len(res.RBACDelta.Read) != 1 || len(res.RBACDelta.Write) != 1 {
 		t.Fatalf("unexpected RBACDelta counts: read=%d write=%d", len(res.RBACDelta.Read), len(res.RBACDelta.Write))
 	}
-	if !strings.Contains(res.RBACDelta.HelmRBACValues, "extraRules:") || !strings.Contains(res.RBACDelta.HelmRBACValues, "writeRules:") {
-		t.Fatalf("expected both extraRules and writeRules in HelmRBACValues:\n%s", res.RBACDelta.HelmRBACValues)
+	if !strings.Contains(res.RBACDelta.HelmRBACValues, "extraClusterRules:") || !strings.Contains(res.RBACDelta.HelmRBACValues, "writeRules:") {
+		t.Fatalf("expected both extraClusterRules and writeRules in HelmRBACValues:\n%s", res.RBACDelta.HelmRBACValues)
 	}
 
 	prov, err := ParseProvenance(res.YAML)

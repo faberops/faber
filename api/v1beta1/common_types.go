@@ -66,7 +66,7 @@ func ParseTrustLevel(raw string) TrustLevel {
 }
 
 // ActionKind enumerates typed post-run actions declared in a Playbook.
-// +kubebuilder:validation:Enum=open_pr;push_to_pr;comment_on_pr;create_issue;k8s_action;notify;webhook
+// +kubebuilder:validation:Enum=open_pr;push_to_pr;comment_on_pr;review_pr;create_issue;k8s_action;notify;webhook
 type ActionKind string
 
 const (
@@ -76,6 +76,9 @@ const (
 	ActionKindPushToPR ActionKind = "push_to_pr"
 	// ActionKindCommentOnPR posts a diagnostic comment on an existing pull request.
 	ActionKindCommentOnPR ActionKind = "comment_on_pr"
+	// ActionKindReviewPR posts a structured pull request review and a commit status.
+	// Approval and change requests stay gated by TrustPolicy.
+	ActionKindReviewPR ActionKind = "review_pr"
 	// ActionKindCreateIssue creates a deduplicated issue in a bound Repository forge.
 	ActionKindCreateIssue ActionKind = "create_issue"
 	// ActionKindK8sAction performs a blast-radius-bounded Kubernetes write operation.
@@ -92,6 +95,7 @@ func (k ActionKind) IsValid() bool {
 	case ActionKindOpenPR,
 		ActionKindPushToPR,
 		ActionKindCommentOnPR,
+		ActionKindReviewPR,
 		ActionKindCreateIssue,
 		ActionKindK8sAction,
 		ActionKindNotify,

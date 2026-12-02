@@ -210,6 +210,7 @@ spec:
                       - open_pr
                       - push_to_pr
                       - comment_on_pr
+                      - review_pr
                       - create_issue
                       - k8s_action
                       - notify
@@ -230,6 +231,45 @@ spec:
                       maxLength: 128
                       minLength: 1
                       type: string
+                    reviewPR:
+                      description: ReviewPR declares the review contract when Kind
+                        is review_pr.
+                      properties:
+                        allowApprove:
+                          default: false
+                          description: |-
+                            AllowApprove allows the review to approve the pull request. Defaults to false.
+                            The approval is still gated by TrustPolicy and is never applied on destructive,
+                            CRD or PVC diffs.
+                          type: boolean
+                        allowRequestChanges:
+                          default: false
+                          description: |-
+                            AllowRequestChanges allows the review to request changes. Defaults to false.
+                            The request is still gated by TrustPolicy.
+                          type: boolean
+                        commitStatusContext:
+                          default: faber/review
+                          description: CommitStatusContext is the commit status context
+                            used for the review verdict. Defaults to faber/review.
+                          maxLength: 128
+                          type: string
+                        maxRiskScoreForApprove:
+                          default: 1
+                          description: |-
+                            MaxRiskScoreForApprove is the highest risk score that may still be approved.
+                            The score range is 0 to 5. Defaults to 1.
+                          format: int32
+                          maximum: 5
+                          minimum: 0
+                          type: integer
+                        postSkippedStatus:
+                          default: true
+                          description: |-
+                            PostSkippedStatus posts a skipped commit status when a pull request is excluded
+                            by a pre-check so branch protection checks stay clear. Defaults to true.
+                          type: boolean
+                      type: object
                     rollback:
                       description: Rollback defines snapshot and post-check recovery
                         requirements. Required for k8s_action.
@@ -430,6 +470,9 @@ spec:
                     rule: '!(self.kind == ''k8s_action'' && self.ceiling == ''Auto''
                       && has(self.k8sOperations) && self.k8sOperations.exists(op,
                       op == ''delete-pod'' || op == ''cordon''))'
+                  - message: reviewPR configuration is only allowed when action kind
+                      is review_pr
+                    rule: '!has(self.reviewPR) || self.kind == ''review_pr'''
                 maxItems: 32
                 type: array
               description:
@@ -437,6 +480,42 @@ spec:
                   and resolves.
                 maxLength: 1024
                 type: string
+              evidence:
+                description: Evidence configures optional controller side read-only
+                  upstream evidence fetching.
+                properties:
+                  allowedHosts:
+                    default:
+                    - api.github.com
+                    description: AllowedHosts lists the hosts the controller may read
+                      from. Defaults to api.github.com.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxItems: 8
+                    type: array
+                  fetchReleaseNotes:
+                    description: FetchReleaseNotes enables fetching upstream release
+                      notes for the detected version bump.
+                    type: boolean
+                  maxBytes:
+                    default: 65536
+                    description: MaxBytes caps the number of bytes read from one upstream
+                      response. Defaults to 65536.
+                    format: int64
+                    maximum: 262144
+                    minimum: 1
+                    type: integer
+                  timeout:
+                    default: 10s
+                    description: Timeout bounds one upstream fetch. Defaults to 10s
+                      and must not exceed 30s.
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: evidence timeout must not exceed 30s
+                  rule: '!has(self.timeout) || duration(self.timeout) <= duration(''30s'')'
               fixturesDigest:
                 description: FixturesDigest records the SHA-256 digest of the offline
                   evaluation fixture suite for this Playbook.
@@ -1084,6 +1163,45 @@ spec:
                           maxLength: 256
                           minLength: 1
                           type: string
+                        pullRequest:
+                          description: |-
+                            PullRequest configures pull request trigger controls such as settle window,
+                            run cap per pull request, and comment commands.
+                          properties:
+                            commentCommands:
+                              description: |-
+                                CommentCommands lists comment commands that may trigger a run on demand
+                                (for example "@faber review" or "@faber fix").
+                              items:
+                                pattern: ^@[a-z0-9-]+ [a-z0-9-]+$
+                                type: string
+                              maxItems: 8
+                              type: array
+                            commitStatusContext:
+                              default: faber/review
+                              description: CommitStatusContext is the commit status
+                                context used for review statuses. Defaults to faber/review.
+                              maxLength: 128
+                              type: string
+                            maxRunsPerPR:
+                              default: 3
+                              description: MaxRunsPerPR caps how many runs a single
+                                pull request may start. Zero means unlimited.
+                              format: int32
+                              maximum: 50
+                              minimum: 0
+                              type: integer
+                            postSkippedStatus:
+                              description: |-
+                                PostSkippedStatus posts a skipped commit status when a pull request is excluded
+                                by a pre-check so branch protection checks stay clear.
+                              type: boolean
+                            settle:
+                              default: 15m
+                              description: Settle debounces burst pushes and rebases
+                                before a run starts. Defaults to 15m.
+                              type: string
+                          type: object
                       required:
                       - path
                       type: object

@@ -69,6 +69,74 @@ type AutoMergeRequest = forgetypes.AutoMergeRequest
 // AutoMergeResult summarizes the result of EnableAutoMerge or MergePR.
 type AutoMergeResult = forgetypes.AutoMergeResult
 
+// PRReviewRequest describes a structured pull request review to publish.
+type PRReviewRequest = forgetypes.PRReviewRequest
+
+// PRReviewComment describes one inline comment anchored to a diff line.
+type PRReviewComment = forgetypes.PRReviewComment
+
+// PRReviewResult describes a published pull request review.
+type PRReviewResult = forgetypes.PRReviewResult
+
+// ReviewEvent enumerates the review events a review_pr action may request.
+type ReviewEvent = forgetypes.ReviewEvent
+
+const (
+	// ReviewEventComment posts the review without changing the merge decision.
+	ReviewEventComment = forgetypes.ReviewEventComment
+	// ReviewEventRequestChanges asks the author to update the pull request.
+	ReviewEventRequestChanges = forgetypes.ReviewEventRequestChanges
+	// ReviewEventApprove approves the pull request. TrustPolicy gates this event.
+	ReviewEventApprove = forgetypes.ReviewEventApprove
+)
+
+// CommitStatusRequest describes a commit status to publish for a reviewed commit.
+type CommitStatusRequest = forgetypes.CommitStatusRequest
+
+// CommitStatusResult describes a published commit status.
+type CommitStatusResult = forgetypes.CommitStatusResult
+
+// CommitStatusState enumerates the commit status states published by a review.
+type CommitStatusState = forgetypes.CommitStatusState
+
+const (
+	// CommitStatusStatePending marks a review that is still running.
+	CommitStatusStatePending = forgetypes.CommitStatusStatePending
+	// CommitStatusStateSuccess marks a review that found no blocking issue.
+	CommitStatusStateSuccess = forgetypes.CommitStatusStateSuccess
+	// CommitStatusStateFailure marks a review that found a blocking issue.
+	CommitStatusStateFailure = forgetypes.CommitStatusStateFailure
+	// CommitStatusStateError marks a review that could not be completed.
+	CommitStatusStateError = forgetypes.CommitStatusStateError
+)
+
+// CollaboratorPermission enumerates the repository permission levels a user may hold.
+type CollaboratorPermission = forgetypes.CollaboratorPermission
+
+const (
+	// CollaboratorPermissionNone means the user has no repository access.
+	CollaboratorPermissionNone = forgetypes.CollaboratorPermissionNone
+	// CollaboratorPermissionRead means the user may read repository content.
+	CollaboratorPermissionRead = forgetypes.CollaboratorPermissionRead
+	// CollaboratorPermissionTriage means the user may triage issues and pull requests.
+	CollaboratorPermissionTriage = forgetypes.CollaboratorPermissionTriage
+	// CollaboratorPermissionWrite means the user may push to repository branches.
+	CollaboratorPermissionWrite = forgetypes.CollaboratorPermissionWrite
+	// CollaboratorPermissionMaintain means the user may manage the repository.
+	CollaboratorPermissionMaintain = forgetypes.CollaboratorPermissionMaintain
+	// CollaboratorPermissionAdmin means the user has full repository control.
+	CollaboratorPermissionAdmin = forgetypes.CollaboratorPermissionAdmin
+)
+
+// ErrUnsupported marks a forge operation that the target provider cannot perform.
+var ErrUnsupported = forgetypes.ErrUnsupported
+
+// CanTriggerCommand reports whether a permission level may trigger a command
+// driven run. Only write, maintain and admin qualify. Unknown levels fail closed.
+func CanTriggerCommand(p CollaboratorPermission) bool {
+	return forgetypes.CanTriggerCommand(p)
+}
+
 // Forge defines the unified Git hosting operations used by the controller,
 // Tier 1 sandbox bundle loader, PR sink, feedback syncer and stale PR cleanup.
 type Forge interface {
@@ -83,7 +151,8 @@ type Forge interface {
 
 // Client extends Forge with v1.4.0 write action operations (issue creation,
 // PR commenting, author-guarded push-to-PR, auto-merge and direct merge) implemented
-// across GitHub, GitLab, Gitea and Forgejo.
+// across GitHub, GitLab, Gitea and Forgejo, plus the v2.1 review primitives
+// (structured pull request reviews, commit statuses and collaborator permissions).
 type Client interface {
 	Forge
 	CreateIssue(ctx context.Context, req CreateIssueRequest) (*IssueResult, error)
@@ -91,6 +160,9 @@ type Client interface {
 	PushToPR(ctx context.Context, req PushToPRRequest) (*PRResult, error)
 	EnableAutoMerge(ctx context.Context, req AutoMergeRequest) (*AutoMergeResult, error)
 	MergePR(ctx context.Context, req AutoMergeRequest) (*AutoMergeResult, error)
+	CreatePRReview(ctx context.Context, req PRReviewRequest) (*PRReviewResult, error)
+	SetCommitStatus(ctx context.Context, req CommitStatusRequest) (*CommitStatusResult, error)
+	CheckCollaboratorPermission(ctx context.Context, username string) (CollaboratorPermission, error)
 }
 
 // FileReader is an optional capability implemented by forge drivers that can fetch

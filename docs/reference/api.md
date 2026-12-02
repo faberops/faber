@@ -176,7 +176,7 @@ AutomationRunStatus holds compact execution metadata kept strictly under 64 KiB 
 | `status.actionResults` | `[]object` | no | - | maxItems: `32` | ActionResults holds compact execution outcomes for routed actions triggered by this run. |
 | `status.actionResults[].actionName` | `string` | yes | - | minLength: `1`, maxLength: `128` | ActionName identifies the PlaybookAction executed. |
 | `status.actionResults[].executedAt` | `string (date-time)` | no | - | - | ExecutedAt records when the action finished executing. |
-| `status.actionResults[].kind` | `string` | yes | - | enum: `"open_pr"`, `"push_to_pr"`, `"comment_on_pr"`, `"create_issue"`, `"k8s_action"`, `"notify"`, `"webhook"` | Kind is the ActionKind executed. |
+| `status.actionResults[].kind` | `string` | yes | - | enum: `"open_pr"`, `"push_to_pr"`, `"comment_on_pr"`, `"review_pr"`, `"create_issue"`, `"k8s_action"`, `"notify"`, `"webhook"` | Kind is the ActionKind executed. |
 | `status.actionResults[].message` | `string` | no | - | maxLength: `1024` | Message holds a compact human-readable status or error message. |
 | `status.actionResults[].status` | `string` | yes | - | enum: `"succeeded"`, `"failed"`, `"skipped"`, `"blocked"`, `"pending_approval"`, `"observe"` | Status summarizes the outcome (succeeded, failed, skipped, blocked, pending_approval, or observe). |
 | `status.actionResults[].target` | `string` | no | - | maxLength: `512` | Target identifies the affected resource, pull request, issue, or connector. |
@@ -334,10 +334,12 @@ Playbook declares reusable investigation and remediation content together with i
 | --- | --- | --- |
 | `spec.actions[]` | `self.kind != 'k8s_action' \|\| has(self.rollback)` | rollback contract is required when action kind is k8s_action |
 | `spec.actions[]` | `!(self.kind == 'k8s_action' && self.ceiling == 'Auto' && has(self.k8sOperations) && self.k8sOperations.exists(op, op == 'delete-pod' \|\| op == 'cordon'))` | ceiling Auto is forbidden for destructive k8sOperations (delete-pod or cordon) |
+| `spec.actions[]` | `!has(self.reviewPR) \|\| self.kind == 'review_pr'` | reviewPR configuration is only allowed when action kind is review_pr |
 | `spec.actions[].blastRadius` | `!has(self.kinds) \|\| self.kinds.all(k, !(k.lowerAscii() in ['secret', 'secrets', 'role', 'roles', 'clusterrole', 'clusterroles', 'rolebinding', 'rolebindings', 'clusterrolebinding', 'clusterrolebindings', 'customresourcedefinition', 'customresourcedefinitions', 'persistentvolumeclaim', 'persistentvolumeclaims', 'networkpolicy', 'networkpolicies', 'validatingwebhookconfiguration', 'mutatingwebhookconfiguration', 'nodepool', 'nodepools']))` | blastRadius.kinds must not include sensitive controller-refused kinds |
 | `spec.actions[].blastRadius` | `!has(self.minReplicas) \|\| !has(self.maxReplicas) \|\| self.minReplicas <= self.maxReplicas` | minReplicas must be less than or equal to maxReplicas |
 | `spec.actions[].rollback.postCheck` | `(has(self.kubernetes) ? 1 : 0) + (has(self.connector) ? 1 : 0) == 1` | exactly one of kubernetes or connector must be configured on a preCheck |
 | `spec.actions[].rollback.postCheck.kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes preChecks must not inspect core v1 Secret resources |
+| `spec.evidence` | `!has(self.timeout) \|\| duration(self.timeout) <= duration('30s')` | evidence timeout must not exceed 30s |
 | `spec.preChecks[]` | `(has(self.kubernetes) ? 1 : 0) + (has(self.connector) ? 1 : 0) == 1` | exactly one of kubernetes or connector must be configured on a preCheck |
 | `spec.preChecks[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes preChecks must not inspect core v1 Secret resources |
 | `spec.requires.k8sReadScopes[]` | `self.resources.all(r, r.lowerAscii() != 'secrets' && r.lowerAscii() != 'secret')` | k8sReadScopes must not request access to Secrets |
@@ -369,9 +371,15 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.actions[].dedupeByTitle` | `boolean` | no | - | - | DedupeByTitle skips creating duplicate issues with the same title. |
 | `spec.actions[].draft` | `boolean` | no | - | - | Draft opens newly created pull requests as drafts when true. |
 | `spec.actions[].k8sOperations` | `[]string` | no | - | maxItems: `16`, item enum: `"rollout-restart"`, `"scale"`, `"delete-pod"`, `"cordon"`, `"annotate"` | K8sOperations restricts executable Kubernetes operations when Kind is k8s_action. |
-| `spec.actions[].kind` | `string` | yes | - | enum: `"open_pr"`, `"push_to_pr"`, `"comment_on_pr"`, `"create_issue"`, `"k8s_action"`, `"notify"`, `"webhook"` | Kind selects the action execution driver. |
+| `spec.actions[].kind` | `string` | yes | - | enum: `"open_pr"`, `"push_to_pr"`, `"comment_on_pr"`, `"review_pr"`, `"create_issue"`, `"k8s_action"`, `"notify"`, `"webhook"` | Kind selects the action execution driver. |
 | `spec.actions[].labels` | `[]string` | no | - | maxItems: `32` | Labels attaches forge labels to pull requests or issues created by this action. |
 | `spec.actions[].name` | `string` | yes | - | minLength: `1`, maxLength: `128` | Name uniquely identifies this action within the Playbook. |
+| `spec.actions[].reviewPR` | `object` | no | - | - | ReviewPR declares the review contract when Kind is review_pr. |
+| `spec.actions[].reviewPR.allowApprove` | `boolean` | no | `false` | - | AllowApprove allows the review to approve the pull request. Defaults to false. The approval is still gated by TrustPolicy and is never applied on destructive, CRD or PVC diffs. |
+| `spec.actions[].reviewPR.allowRequestChanges` | `boolean` | no | `false` | - | AllowRequestChanges allows the review to request changes. Defaults to false. The request is still gated by TrustPolicy. |
+| `spec.actions[].reviewPR.commitStatusContext` | `string` | no | `"faber/review"` | maxLength: `128` | CommitStatusContext is the commit status context used for the review verdict. Defaults to faber/review. |
+| `spec.actions[].reviewPR.maxRiskScoreForApprove` | `integer (int32)` | no | `1` | min: `0`, max: `5` | MaxRiskScoreForApprove is the highest risk score that may still be approved. The score range is 0 to 5. Defaults to 1. |
+| `spec.actions[].reviewPR.postSkippedStatus` | `boolean` | no | `true` | - | PostSkippedStatus posts a skipped commit status when a pull request is excluded by a pre-check so branch protection checks stay clear. Defaults to true. |
 | `spec.actions[].rollback` | `object` | no | - | - | Rollback defines snapshot and post-check recovery requirements. Required for k8s_action. |
 | `spec.actions[].rollback.onFailure` | `string` | no | `"rollback_and_demote"` | enum: `"rollback_and_demote"`, `"rollback"`, `"alert"` | OnFailure selects the automated response when verification fails. Defaults to rollback_and_demote. |
 | `spec.actions[].rollback.postCheck` | `object` | no | - | - | PostCheck optionally overrides the Playbook preChecks used to confirm recovery. |
@@ -398,6 +406,11 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.actions[].rollback.snapshot` | `boolean` | no | `true` | - | Snapshot captures a pre-mutation resource snapshot before executing a k8s_action. |
 | `spec.actions[].rollback.verificationWindow` | `string` | no | - | - | VerificationWindow sets how long to watch for post-merge or post-action regression (defaults to 24h). |
 | `spec.description` | `string` | no | - | maxLength: `1024` | Description summarizes what this Playbook investigates and resolves. |
+| `spec.evidence` | `object` | no | - | - | Evidence configures optional controller side read-only upstream evidence fetching. |
+| `spec.evidence.allowedHosts` | `[]string` | no | `["api.github.com"]` | maxItems: `8` | AllowedHosts lists the hosts the controller may read from. Defaults to api.github.com. |
+| `spec.evidence.fetchReleaseNotes` | `boolean` | no | - | - | FetchReleaseNotes enables fetching upstream release notes for the detected version bump. |
+| `spec.evidence.maxBytes` | `integer (int64)` | no | `65536` | min: `1`, max: `262144` | MaxBytes caps the number of bytes read from one upstream response. Defaults to 65536. |
+| `spec.evidence.timeout` | `string` | no | `"10s"` | - | Timeout bounds one upstream fetch. Defaults to 10s and must not exceed 30s. |
 | `spec.fixturesDigest` | `string` | no | - | pattern: `^(sha256:[0-9a-f]{64})?$`, maxLength: `128` | FixturesDigest records the SHA-256 digest of the offline evaluation fixture suite for this Playbook. |
 | `spec.inputSchema` | `any (raw JSON)` | no | - | - | InputSchema optionally validates structured trigger input JSON before spending tokens. |
 | `spec.limits` | `object` | no | - | - | Limits defines default governor caps inherited by Automations referencing this Playbook. |
@@ -487,6 +500,12 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.triggers[].webhook.input` | `string` | no | - | maxLength: `2048` | Input is an optional CEL expression transforming the incoming event into run input JSON. |
 | `spec.triggers[].webhook.match` | `string` | no | - | maxLength: `2048` | Match is an optional CEL boolean expression filtering incoming events. |
 | `spec.triggers[].webhook.path` | `string` | yes | - | minLength: `1`, maxLength: `256` | Path is the HTTP path suffix handled by the operator webhook server. |
+| `spec.triggers[].webhook.pullRequest` | `object` | no | - | - | PullRequest configures pull request trigger controls such as settle window, run cap per pull request, and comment commands. |
+| `spec.triggers[].webhook.pullRequest.commentCommands` | `[]string` | no | - | maxItems: `8` | CommentCommands lists comment commands that may trigger a run on demand (for example "@faber review" or "@faber fix"). |
+| `spec.triggers[].webhook.pullRequest.commitStatusContext` | `string` | no | `"faber/review"` | maxLength: `128` | CommitStatusContext is the commit status context used for review statuses. Defaults to faber/review. |
+| `spec.triggers[].webhook.pullRequest.maxRunsPerPR` | `integer (int32)` | no | `3` | min: `0`, max: `50` | MaxRunsPerPR caps how many runs a single pull request may start. Zero means unlimited. |
+| `spec.triggers[].webhook.pullRequest.postSkippedStatus` | `boolean` | no | - | - | PostSkippedStatus posts a skipped commit status when a pull request is excluded by a pre-check so branch protection checks stay clear. |
+| `spec.triggers[].webhook.pullRequest.settle` | `string` | no | `"15m"` | - | Settle debounces burst pushes and rebases before a run starts. Defaults to 15m. |
 | `spec.version` | `string` | no | - | maxLength: `64` | Version is the semantic version of this Playbook content. |
 
 ### Playbook Status
@@ -737,7 +756,7 @@ TrustPolicySpec defines RBAC-separated security governance for Automations in a 
 | Field | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
 | `spec.actionCeilings` | `[]object` | no | - | maxItems: `32` | ActionCeilings sets explicit autonomy ceilings per action kind and optional workload list. |
-| `spec.actionCeilings[].actionKind` | `string` | yes | - | enum: `"open_pr"`, `"push_to_pr"`, `"comment_on_pr"`, `"create_issue"`, `"k8s_action"`, `"notify"`, `"webhook"` | ActionKind selects the Playbook action kind governed by this ceiling rule. |
+| `spec.actionCeilings[].actionKind` | `string` | yes | - | enum: `"open_pr"`, `"push_to_pr"`, `"comment_on_pr"`, `"review_pr"`, `"create_issue"`, `"k8s_action"`, `"notify"`, `"webhook"` | ActionKind selects the Playbook action kind governed by this ceiling rule. |
 | `spec.actionCeilings[].ceiling` | `string` | yes | - | enum: `"Observe"`, `"HITL"`, `"AITL"`, `"Auto"` | Ceiling sets the maximum permitted TrustLevel for matching actions. |
 | `spec.actionCeilings[].workloads` | `[]string` | no | - | maxItems: `64` | Workloads optionally narrows this ceiling rule to matching workload names. |
 | `spec.approvers` | `object` | no | - | - | Approvers configures verified actors, groups, and quorum rules for HITL approvals. |

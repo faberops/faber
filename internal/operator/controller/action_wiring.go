@@ -1251,3 +1251,15 @@ func (a *prSinkForgeAdapter) EnableAutoMerge(context.Context, forge.AutoMergeReq
 func (a *prSinkForgeAdapter) MergePR(context.Context, forge.AutoMergeRequest) (*forge.AutoMergeResult, error) {
 	return nil, errors.New("prSinkForgeAdapter: MergePR requires a forge.Client")
 }
+
+func (a *prSinkForgeAdapter) CreatePRReview(context.Context, forge.PRReviewRequest) (*forge.PRReviewResult, error) {
+	return nil, errors.New("prSinkForgeAdapter: CreatePRReview requires a forge.Client")
+}
+
+func (a *prSinkForgeAdapter) SetCommitStatus(context.Context, forge.CommitStatusRequest) (*forge.CommitStatusResult, error) {
+	return nil, errors.New("prSinkForgeAdapter: SetCommitStatus requires a forge.Client")
+}
+
+func (a *prSinkForgeAdapter) CheckCollaboratorPermission(context.Context, string) (forge.CollaboratorPermission, error) {
+	return forge.CollaboratorPermissionNone, errors.New("prSinkForgeAdapter: CheckCollaboratorPermission requires a forge.Client")
+}

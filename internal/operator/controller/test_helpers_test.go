@@ -399,6 +399,28 @@ func (f *fakeForgeClient) MergePR(_ context.Context, req forge.AutoMergeRequest)
 	return &forge.AutoMergeResult{Merged: true}, nil
 }
 
+func (f *fakeForgeClient) CreatePRReview(_ context.Context, req forge.PRReviewRequest) (*forge.PRReviewResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &forge.PRReviewResult{
+		ID:    501,
+		URL:   fmt.Sprintf("https://github.com/faberops/home-ops/pull/%d#pullrequestreview-501", req.PRNumber),
+		Event: req.Event,
+	}, nil
+}
+
+func (f *fakeForgeClient) SetCommitStatus(_ context.Context, req forge.CommitStatusRequest) (*forge.CommitStatusResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &forge.CommitStatusResult{ID: 601, State: req.State}, nil
+}
+
+func (f *fakeForgeClient) CheckCollaboratorPermission(_ context.Context, _ string) (forge.CollaboratorPermission, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return forge.CollaboratorPermissionWrite, nil
+}
+
 type fakeEventNotifier struct {
 	mu     sync.Mutex
 	events []notify.Notification
