@@ -390,3 +390,133 @@ func mustURLHost(t *testing.T, raw string) string {
 	}
 	return u.Host
 }
+
+func TestGitHubReleasesResponseTooLargeFallbackAndPyPIClient(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st := openTestUpgradeStore(t)
+	pubTime := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+	// 1. Test per_page=25 default, per_page=10 retry, and /releases/latest + tags?per_page=30 fallback.
+	var seenQueries []string
+	oversized := `[{"tag_name":"v1.0.0","body":"` + strings.Repeat("A", 4096) + `"}]`
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenQueries = append(seenQueries, r.URL.RequestURI())
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/heavy/retry10/releases":
+			if r.URL.Query().Get("per_page") == "25" {
+				mustWrite(t, w, oversized)
+				return
+			}
+			mustEncodeJSON(t, w, []map[string]any{
+				{"tag_name": "v4.45.1", "name": "v4.45.1", "published_at": pubTime.Format(time.RFC3339), "html_url": "https://github.com/heavy/retry10/releases/tag/v4.45.1"},
+			})
+		case "/repos/heavy/latest/releases":
+			// Both per_page=25 and per_page=10 exceed MaxResponseBytes.
+			mustWrite(t, w, oversized)
+		case "/repos/heavy/latest/releases/latest":
+			mustEncodeJSON(t, w, map[string]any{
+				"tag_name":     "v4.46.0",
+				"name":         "Release 4.46.0",
+				"body":         "Compact release notes",
+				"published_at": pubTime.Format(time.RFC3339),
+				"html_url":     "https://github.com/heavy/latest/releases/tag/v4.46.0",
+			})
+		case "/repos/heavy/latest/tags":
+			mustEncodeJSON(t, w, []map[string]any{
+				{"name": "v4.46.0", "commit": map[string]any{"sha": "1111111111111111111111111111111111111111"}},
+				{"name": "v4.45.9", "commit": map[string]any{"sha": "2222222222222222222222222222222222222222"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghSrv.Close()
+
+	ghCli, err := NewGitHubReleasesClient(ghSrv.URL, HTTPConfig{
+		AllowedHosts:                   []string{mustURLHost(t, ghSrv.URL)},
+		MaxResponseBytes:               1024, // force ErrResponseTooLarge on 4 KiB payloads
+		Cache:                          st,
+		AllowPrivateNetworksForTesting: true,
+		UsePlainHTTPForTesting:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewGitHubReleasesClient: %v", err)
+	}
+
+	rels10, err := ghCli.ListReleases(ctx, PackageQuery{PackageName: "heavy/retry10"})
+	if err != nil || len(rels10) != 1 || rels10[0].Version != "v4.45.1" {
+		t.Fatalf("retry per_page=10 failed: rels=%+v err=%v", rels10, err)
+	}
+
+	relsLatest, err := ghCli.ListReleases(ctx, PackageQuery{PackageName: "heavy/latest"})
+	if err != nil || len(relsLatest) != 2 || relsLatest[0].Version != "v4.46.0" || relsLatest[0].PublishedAt == nil || relsLatest[1].Version != "v4.45.9" {
+		t.Fatalf("fallback /releases/latest + tags failed: rels=%+v err=%v", relsLatest, err)
+	}
+
+	wantOrder := []string{
+		"/repos/heavy/retry10/releases?per_page=25",
+		"/repos/heavy/retry10/releases?per_page=10",
+		"/repos/heavy/latest/releases?per_page=25",
+		"/repos/heavy/latest/releases?per_page=10",
+		"/repos/heavy/latest/releases/latest",
+		"/repos/heavy/latest/tags?per_page=30",
+	}
+	if len(seenQueries) != len(wantOrder) {
+		t.Fatalf("unexpected GitHub fallback request sequence:\ngot:  %v\nwant: %v", seenQueries, wantOrder)
+	}
+	for i := range wantOrder {
+		if seenQueries[i] != wantOrder[i] {
+			t.Fatalf("request[%d] = %q, want %q (all=%v)", i, seenQueries[i], wantOrder[i], seenQueries)
+		}
+	}
+
+	// 2. Test lightweight read-only PyPI client (ETag caching + yanked filtering).
+	var pypiHits atomic.Int32
+	pypiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pypiHits.Add(1)
+		if r.URL.Path != "/pypi/requests/json" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("If-None-Match") == `"pypi-etag"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"pypi-etag"`)
+		w.Header().Set("Content-Type", "application/json")
+		mustWrite(t, w, `{
+			"info": {
+				"version": "2.32.3",
+				"project_urls": {"Source": "https://github.com/psf/requests"}
+			},
+			"releases": {
+				"2.32.2": [{"upload_time_iso_8601": "2026-11-01T10:00:00Z", "yanked": false}],
+				"2.32.3": [{"upload_time_iso_8601": "2026-12-01T10:00:00Z", "yanked": false}],
+				"2.32.4": [{"upload_time_iso_8601": "2026-12-02T10:00:00Z", "yanked": true}]
+			}
+		}`)
+	}))
+	defer pypiSrv.Close()
+
+	pypiCli, err := NewPyPIClient(pypiSrv.URL, HTTPConfig{
+		AllowedHosts:                   []string{mustURLHost(t, pypiSrv.URL)},
+		Cache:                          st,
+		AllowPrivateNetworksForTesting: true,
+		UsePlainHTTPForTesting:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewPyPIClient: %v", err)
+	}
+	pypiRels, err := pypiCli.ListReleases(ctx, PackageQuery{PackageName: "requests"})
+	if err != nil || len(pypiRels) != 2 || pypiRels[1].Version != "2.32.3" || pypiRels[1].SourceURL != "https://github.com/psf/requests" || pypiRels[1].PublishedAt == nil {
+		t.Fatalf("PyPI ListReleases = (%+v, %v)", pypiRels, err)
+	}
+	pypiRels2, err := pypiCli.ListReleases(ctx, PackageQuery{PackageName: "requests"})
+	if err != nil || len(pypiRels2) != 2 || pypiHits.Load() != 2 {
+		t.Fatalf("PyPI ETag 304 cache hit failed: rels=%+v err=%v hits=%d", pypiRels2, err, pypiHits.Load())
+	}
+}

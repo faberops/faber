@@ -188,8 +188,13 @@ func extractInlineAnnotations(rel string, data []byte, enabled map[faberv1beta1.
 		}
 
 		mgr := faberv1beta1.DependencyManagerInlineAnnotations
-		if ds == "grafana-dashboards" {
+		switch ds {
+		case "grafana-dashboards":
 			mgr = faberv1beta1.DependencyManagerGrafanaDashboard
+		case "talos-factory":
+			if enabled[faberv1beta1.DependencyManagerTalos] {
+				mgr = faberv1beta1.DependencyManagerTalos
+			}
 		}
 		if !enabled[mgr] && !enabled[faberv1beta1.DependencyManagerInlineAnnotations] {
 			continue
@@ -272,15 +277,7 @@ func parseAnnotationAttrs(raw string) map[string]string {
 }
 
 func normalizeAnnotationDatasource(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	switch s {
-	case "custom.grafana-dashboards", "grafana-dashboards":
-		return "grafana-dashboards"
-	case "github-releases", "github-tags", "docker", "oci", "helm", "helm-index", "talos-factory":
-		return s
-	default:
-		return s
-	}
+	return NormalizeDatasource(raw)
 }
 
 func extractVersionFromTargetLine(line, versioning string) (version, digest string) {

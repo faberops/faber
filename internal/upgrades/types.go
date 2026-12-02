@@ -3,8 +3,29 @@
 package upgrades
 
 import (
+	"strings"
+
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
+
+// NormalizeDatasource canonicalizes Renovate and Faber datasource identifiers,
+// stripping supported custom.* prefixes (such as custom.talos-factory and
+// custom.grafana-dashboards).
+func NormalizeDatasource(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "custom.grafana-dashboards", "grafana-dashboards":
+		return "grafana-dashboards"
+	case "custom.talos-factory", "talos-factory":
+		return "talos-factory"
+	case "pypi":
+		return "pypi"
+	case "github-releases", "github-tags", "github-actions", "docker", "oci", "helm", "helm-index":
+		return s
+	default:
+		return s
+	}
+}
 
 // UpdateType classifies the semantic magnitude of a dependency update.
 type UpdateType string

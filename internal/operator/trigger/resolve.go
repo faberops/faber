@@ -77,15 +77,29 @@ func ResolveAutomationObject(
 	if auto == nil {
 		return nil, errors.New("trigger: automation is nil")
 	}
-	if pb == nil && auto.Spec.PlaybookRef != nil && strings.TrimSpace(auto.Spec.PlaybookRef.Name) != "" && reader != nil {
-		var fetched faberv1beta1.Playbook
-		if err := reader.Get(ctx, types.NamespacedName{
-			Namespace: auto.Namespace,
-			Name:      strings.TrimSpace(auto.Spec.PlaybookRef.Name),
-		}, &fetched); err != nil {
-			return nil, fmt.Errorf("trigger: load playbook %s/%s: %w", auto.Namespace, auto.Spec.PlaybookRef.Name, err)
+	if pb == nil && reader != nil {
+		if auto.Spec.PlaybookRef != nil && strings.TrimSpace(auto.Spec.PlaybookRef.Name) != "" {
+			var fetched faberv1beta1.Playbook
+			if err := reader.Get(ctx, types.NamespacedName{
+				Namespace: auto.Namespace,
+				Name:      strings.TrimSpace(auto.Spec.PlaybookRef.Name),
+			}, &fetched); err != nil {
+				return nil, fmt.Errorf("trigger: load playbook %s/%s: %w", auto.Namespace, auto.Spec.PlaybookRef.Name, err)
+			}
+			pb = &fetched
+		} else if auto.Spec.Playbook != nil && strings.TrimSpace(auto.Spec.Playbook.OCI) != "" {
+			targetOCI := strings.TrimSpace(auto.Spec.Playbook.OCI)
+			var list faberv1beta1.PlaybookList
+			if err := reader.List(ctx, &list, client.InNamespace(auto.Namespace)); err == nil {
+				for i := range list.Items {
+					cand := &list.Items[i]
+					if cand.Spec.Source != nil && strings.TrimSpace(cand.Spec.Source.OCI) == targetOCI {
+						pb = cand.DeepCopy()
+						break
+					}
+				}
+			}
 		}
-		pb = &fetched
 	}
 
 	var pbLimits *faberv1beta1.RunLimits

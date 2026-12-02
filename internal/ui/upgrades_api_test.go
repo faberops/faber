@@ -286,3 +286,201 @@ func TestUpgradesAPICRUDRBACReadOnlyAndAudit(t *testing.T) {
 		t.Fatalf("UIDisabled GET /api/v1/upgrades = %d, want 403", disRec.Code)
 	}
 }
+
+func TestUpgradesAPIRestartProofSoakAndPreflightView(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	readyAt := now.Add(48 * time.Hour)
+
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "upgrades-restart.db")})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	}()
+
+	// 1. Persisted soaking observation with full v2.3.1 metadata.
+	if _, err := st.RecordPackageObservation(context.Background(), &store.PackageObservation{
+		TenantNamespace: "faber",
+		Repo:            "acme/gitops",
+		Manager:         "k8s-image",
+		PackageName:     "ghcr.io/acme/soaking-app",
+		Version:         "1.2.4",
+		FirstSeenAt:     now.Add(-24 * time.Hour),
+		Metadata: &store.PackageObservationMetadata{
+			AutomationName: "gitops-dependency-upgrader",
+			CurrentVersion: "1.2.3",
+			UpdateType:     "patch",
+			SoakReadyAt:    &readyAt,
+			ClusterHealth:  "healthy",
+		},
+	}); err != nil {
+		t.Fatalf("seed soaking obs: %v", err)
+	}
+
+	// 2. Legacy v2.3.0 observation without metadata_json (must still compute soaking from
+	//    first_seen_at + Automation DependencyScanTrigger.MinimumReleaseAge).
+	if _, err := st.RecordPackageObservation(context.Background(), &store.PackageObservation{
+		TenantNamespace: "faber",
+		Repo:            "acme/gitops",
+		Manager:         "k8s-image",
+		PackageName:     "ghcr.io/acme/legacy-soaking",
+		Version:         "2.0.1",
+		FirstSeenAt:     now.Add(-24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("seed legacy obs: %v", err)
+	}
+
+	// 3. Deferred observation (unhealthy workload).
+	if _, err := st.RecordPackageObservation(context.Background(), &store.PackageObservation{
+		TenantNamespace: "faber",
+		Repo:            "acme/gitops",
+		Manager:         "k8s-image",
+		PackageName:     "ghcr.io/acme/unhealthy-app",
+		Version:         "3.1.1",
+		FirstSeenAt:     now.Add(-96 * time.Hour),
+		Metadata: &store.PackageObservationMetadata{
+			AutomationName:    "gitops-dependency-upgrader",
+			CurrentVersion:    "3.1.0",
+			UpdateType:        "patch",
+			ClusterHealth:     "unhealthy",
+			PreflightDeferred: true,
+			PreflightReason:   "unhealthy pod default/unhealthy-app (CrashLoopBackOff)",
+		},
+	}); err != nil {
+		t.Fatalf("seed deferred obs: %v", err)
+	}
+
+	// 4. Externally exposed soak-bypassed observation.
+	if _, err := st.RecordPackageObservation(context.Background(), &store.PackageObservation{
+		TenantNamespace: "faber",
+		Repo:            "acme/gitops",
+		Manager:         "k8s-image",
+		PackageName:     "ghcr.io/acme/plex-next",
+		Version:         "1.43.1",
+		FirstSeenAt:     now.Add(-1 * time.Hour),
+		Metadata: &store.PackageObservationMetadata{
+			AutomationName:    "gitops-dependency-upgrader",
+			CurrentVersion:    "1.43.0",
+			UpdateType:        "patch",
+			ClusterHealth:     "healthy",
+			ExternallyExposed: true,
+			BypassSoak:        true,
+			BypassSoakReason:  "external_exposure",
+		},
+	}); err != nil {
+		t.Fatalf("seed bypassed obs: %v", err)
+	}
+
+	sch := runtime.NewScheme()
+	if err := faberv1beta1.AddToScheme(sch); err != nil {
+		t.Fatalf("add faber scheme: %v", err)
+	}
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops-dependency-upgrader", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Source: &faberv1beta1.PlaybookSource{
+				OCI: "ghcr.io/faberops/catalog/playbooks/gitops-dependency-upgrader:2",
+			},
+			Triggers: []faberv1beta1.PlaybookTrigger{
+				{
+					Name: "dependency-scan",
+					DependencyScan: &faberv1beta1.DependencyScanTrigger{
+						MinimumReleaseAge: &faberv1beta1.MinimumReleaseAgeConfig{
+							Default: &metav1.Duration{Duration: 72 * time.Hour},
+						},
+					},
+				},
+			},
+		},
+	}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops-dependency-upgrader", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			Playbook: &faberv1beta1.AutomationPlaybookSource{
+				OCI: "ghcr.io/faberops/catalog/playbooks/gitops-dependency-upgrader:2",
+			},
+		},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(sch).WithObjects(pb, auto).Build()
+
+	// Simulate fresh controller restart: UpgradeTriggerer is nil (empty live snapMap).
+	currentNow := now
+	srv, err := NewServer(ServerConfig{
+		Store:            st,
+		K8sReader:        k8sClient,
+		K8sClient:        k8sClient,
+		WatchNamespaces:  []string{"faber"},
+		UpgradeTriggerer: nil,
+		Now:              func() time.Time { return currentNow },
+	})
+	if err != nil {
+		t.Fatalf("NewServer after restart: %v", err)
+	}
+
+	queryUpgrades := func(t *testing.T) UpgradesListResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/upgrades", nil)
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/upgrades = %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp UpgradesListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode upgrades response: %v", err)
+		}
+		return resp
+	}
+
+	resp := queryUpgrades(t)
+	byPkg := make(map[string]UpgradeObservationView, len(resp.Observations))
+	for _, o := range resp.Observations {
+		byPkg[o.PackageName] = o
+	}
+
+	soaking := byPkg["ghcr.io/acme/soaking-app"]
+	if soaking.SoakStatus != "soaking" || soaking.SoakRemainingSec != int64((48*time.Hour).Seconds()) ||
+		soaking.UpdateType != "patch" || soaking.CurrentVersion != "1.2.3" ||
+		soaking.ClusterHealth != "healthy" || soaking.AutomationName != "gitops-dependency-upgrader" ||
+		soaking.SoakReadyAt == nil || !soaking.SoakReadyAt.Equal(readyAt) {
+		t.Fatalf("persisted soaking observation regressed after restart: %+v", soaking)
+	}
+
+	legacy := byPkg["ghcr.io/acme/legacy-soaking"]
+	if legacy.SoakStatus != "soaking" || legacy.SoakRemainingSec != int64((48*time.Hour).Seconds()) {
+		t.Fatalf("legacy observation without metadata_json must still compute soaking after restart: %+v", legacy)
+	}
+
+	deferred := byPkg["ghcr.io/acme/unhealthy-app"]
+	if deferred.SoakStatus != "deferred" || deferred.ClusterHealth != "unhealthy" || deferred.PreflightReason == "" {
+		t.Fatalf("deferred observation regressed after restart: %+v", deferred)
+	}
+
+	bypassed := byPkg["ghcr.io/acme/plex-next"]
+	if bypassed.SoakStatus != "bypassed" || !bypassed.ExternallyExposed || !bypassed.BypassSoak || bypassed.ClusterHealth != "healthy" {
+		t.Fatalf("bypassed observation regressed after restart: %+v", bypassed)
+	}
+
+	if resp.Summary.Soaking != 2 || resp.Summary.Deferred != 1 || resp.Summary.Ready != 1 {
+		t.Fatalf("unexpected restart summary: %+v", resp.Summary)
+	}
+
+	// Advance clock past 72h soak window: soaking packages dynamically flip to ready!
+	currentNow = now.Add(49 * time.Hour)
+	afterSoak := queryUpgrades(t)
+	afterByPkg := make(map[string]UpgradeObservationView, len(afterSoak.Observations))
+	for _, o := range afterSoak.Observations {
+		afterByPkg[o.PackageName] = o
+	}
+	if afterByPkg["ghcr.io/acme/soaking-app"].SoakStatus != "ready" || afterByPkg["ghcr.io/acme/soaking-app"].SoakRemainingSec != 0 {
+		t.Fatalf("expected soaking-app ready after soak expiry, got %+v", afterByPkg["ghcr.io/acme/soaking-app"])
+	}
+	if afterByPkg["ghcr.io/acme/legacy-soaking"].SoakStatus != "ready" || afterByPkg["ghcr.io/acme/legacy-soaking"].SoakRemainingSec != 0 {
+		t.Fatalf("expected legacy-soaking ready after soak expiry, got %+v", afterByPkg["ghcr.io/acme/legacy-soaking"])
+	}
+}

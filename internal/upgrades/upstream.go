@@ -137,7 +137,7 @@ func ResolveUpstreamRepo(dep Dependency, ociCfg *ocitool.ImageConfigResult) (own
 			return o, r, true
 		}
 	}
-	switch strings.ToLower(strings.TrimSpace(dep.Datasource)) {
+	switch NormalizeDatasource(dep.Datasource) {
 	case "github-releases", "github-tags", "github-actions":
 		if o, r, found := parseGitHubRepoSlug(dep.PackageName); found {
 			return o, r, true

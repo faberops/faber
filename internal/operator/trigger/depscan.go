@@ -36,6 +36,10 @@ const (
 	defaultDependencyScanTimeout = 2 * time.Minute
 )
 
+// errUnsupportedDatasource signals an optional or unconfigured datasource that
+// dependencyScan should skip cleanly at Debug level without failing the scan.
+var errUnsupportedDatasource = errors.New("trigger: unsupported upgrade datasource")
+
 // RepoFileTreeReader reads repository files read-only at ref (default branch when empty).
 // Injectable for offline unit and integration testing.
 type RepoFileTreeReader interface {
@@ -468,11 +472,22 @@ func (p *DependencyScanPoller) ScanOnce(
 	)
 
 	for _, dep := range deps {
-		cacheKey := fmt.Sprintf("%s|%s|%s|%s", dep.Datasource, dep.RegistryURL, dep.PackageName, dep.CurrentValue)
+		normDS := upgrades.NormalizeDatasource(dep.Datasource)
+		cacheKey := fmt.Sprintf("%s|%s|%s|%s", normDS, dep.RegistryURL, dep.PackageName, dep.CurrentValue)
 		dsRes, cached := dsCache[cacheKey]
 		if !cached {
 			resolvedDS, dsErr := p.resolveDatasource(ctx, namespace, auto, dep)
 			if dsErr != nil {
+				if errors.Is(dsErr, errUnsupportedDatasource) {
+					p.logger.Debug("dependencyScan skipping unsupported or unconfigured datasource",
+						slog.String("automation", automationName),
+						slog.String("package", dep.PackageName),
+						slog.String("datasource", dep.Datasource),
+						slog.Any("reason", dsErr),
+					)
+					dsCache[cacheKey] = DatasourceResolution{}
+					continue
+				}
 				p.logger.Warn("dependencyScan datasource lookup failed",
 					slog.String("automation", automationName),
 					slog.String("package", dep.PackageName),
@@ -491,29 +506,6 @@ func (p *DependencyScanPoller) ScanOnce(
 		}
 		res.CandidatesFound++
 
-		// Record observation for minimumReleaseAge soak tracking.
-		if p.upgradeStore != nil {
-			obsVer := newVer
-			if obsVer == "" {
-				obsVer = dep.CurrentValue
-			}
-			if _, obsErr := p.upgradeStore.RecordPackageObservation(ctx, &store.PackageObservation{
-				TenantNamespace:    namespace,
-				Repo:               repoSlug,
-				Manager:            string(dep.Manager),
-				PackageName:        dep.PackageName,
-				Version:            obsVer,
-				Digest:             newDig,
-				FirstSeenAt:        now,
-				ReleasePublishedAt: pubAt,
-			}); obsErr != nil {
-				p.logger.Warn("dependencyScan record package observation failed",
-					slog.String("package", dep.PackageName),
-					slog.Any("error", obsErr),
-				)
-			}
-		}
-
 		pf := EvaluateClusterPreflight(ctx, p.preflightReader, preflightSnap, dep, resolved.Namespaces)
 		candKey := candidateLookupKey(dep, newVer, newDig)
 		preflightByCand[candKey] = pf
@@ -522,7 +514,64 @@ func (p *DependencyScanPoller) ScanOnce(
 		}
 
 		updateType := upgrades.ClassifyUpdate(dep.CurrentValue, dep.CurrentDigest, newVer, newDig, dep.Versioning)
-		p.recordPackageSnapshot(PackageScanSnapshot{
+		soakReq := spec.MinimumReleaseAge.EffectiveForUpdateType(string(updateType))
+
+		// Record observation and persisted scan/preflight metadata for restart-proof
+		// minimumReleaseAge soak tracking and /api/v1/upgrades rendering.
+		var initialReadyAt *time.Time
+		if p.upgradeStore != nil {
+			obsVer := newVer
+			if obsVer == "" {
+				obsVer = dep.CurrentValue
+			}
+			obsMeta := buildObservationMetadata(automationName, dep.CurrentValue, updateType, pf, nil)
+			storedObs, obsErr := p.upgradeStore.RecordPackageObservation(ctx, &store.PackageObservation{
+				TenantNamespace:    namespace,
+				Repo:               repoSlug,
+				Manager:            string(dep.Manager),
+				PackageName:        dep.PackageName,
+				Version:            obsVer,
+				Digest:             newDig,
+				FirstSeenAt:        now,
+				ReleasePublishedAt: pubAt,
+				Metadata:           obsMeta,
+			})
+			if obsErr != nil {
+				p.logger.Warn("dependencyScan record package observation failed",
+					slog.String("package", dep.PackageName),
+					slog.Any("error", obsErr),
+				)
+			} else if storedObs != nil && soakReq > 0 && !pf.BypassSoak {
+				observedAt := storedObs.FirstSeenAt.UTC()
+				if storedObs.ReleasePublishedAt != nil && !storedObs.ReleasePublishedAt.IsZero() {
+					observedAt = storedObs.ReleasePublishedAt.UTC()
+				}
+				ready := observedAt.Add(soakReq)
+				if now.Before(ready) {
+					initialReadyAt = &ready
+					obsMeta.SoakReadyAt = &ready
+					if _, updErr := p.upgradeStore.RecordPackageObservation(ctx, &store.PackageObservation{
+						TenantNamespace:    namespace,
+						Repo:               repoSlug,
+						Manager:            string(dep.Manager),
+						PackageName:        dep.PackageName,
+						Version:            obsVer,
+						Digest:             newDig,
+						FirstSeenAt:        storedObs.FirstSeenAt,
+						ReleasePublishedAt: storedObs.ReleasePublishedAt,
+						UpdatedAt:          now,
+						Metadata:           obsMeta,
+					}); updErr != nil {
+						p.logger.Warn("dependencyScan persist observation soak metadata failed",
+							slog.String("package", dep.PackageName),
+							slog.Any("error", updErr),
+						)
+					}
+				}
+			}
+		}
+
+		snap := PackageScanSnapshot{
 			TenantNamespace: namespace,
 			AutomationName:  automationName,
 			Repo:            repoSlug,
@@ -531,10 +580,15 @@ func (p *DependencyScanPoller) ScanOnce(
 			CurrentVersion:  dep.CurrentValue,
 			TargetVersion:   firstNonEmpty(newVer, newDig),
 			UpdateType:      updateType,
-			SoakRequired:    spec.MinimumReleaseAge.EffectiveForUpdateType(string(updateType)),
+			SoakRequired:    soakReq,
+			ReadyAt:         initialReadyAt,
 			Preflight:       pf,
 			ScannedAt:       now,
-		})
+		}
+		if initialReadyAt != nil && now.Before(*initialReadyAt) {
+			snap.SoakRemaining = initialReadyAt.Sub(now)
+		}
+		p.recordPackageSnapshot(snap)
 
 		if pf.Deferred {
 			res.PreflightDeferred = append(res.PreflightDeferred, PreflightDeferredCandidate{
@@ -571,9 +625,9 @@ func (p *DependencyScanPoller) ScanOnce(
 	}
 	res.Plan = planRes
 
-	// Update soak remaining info on snapshots for soaking candidates.
+	// Update soak remaining info on snapshots and persisted observations for soaking candidates.
 	for _, sk := range planRes.Soaking {
-		readyAt := sk.ReadyAt
+		readyAt := sk.ReadyAt.UTC()
 		pf := preflightByCand[candidateLookupKey(sk.Candidate.Dependency, sk.Candidate.NewVersion, sk.Candidate.NewDigest)]
 		p.recordPackageSnapshot(PackageScanSnapshot{
 			TenantNamespace: namespace,
@@ -590,6 +644,26 @@ func (p *DependencyScanPoller) ScanOnce(
 			Preflight:       pf,
 			ScannedAt:       now,
 		})
+		if p.upgradeStore != nil {
+			obsVer := firstNonEmpty(sk.Candidate.NewVersion, sk.Candidate.NewDigest, sk.Candidate.Dependency.CurrentValue)
+			if _, obsErr := p.upgradeStore.RecordPackageObservation(ctx, &store.PackageObservation{
+				TenantNamespace:    namespace,
+				Repo:               repoSlug,
+				Manager:            string(sk.Candidate.Dependency.Manager),
+				PackageName:        sk.Candidate.Dependency.PackageName,
+				Version:            obsVer,
+				Digest:             strings.TrimSpace(sk.Candidate.NewDigest),
+				FirstSeenAt:        now,
+				ReleasePublishedAt: sk.Candidate.ReleasePublishedAt,
+				UpdatedAt:          now,
+				Metadata:           buildObservationMetadata(automationName, sk.Candidate.Dependency.CurrentValue, sk.UpdateType, pf, &readyAt),
+			}); obsErr != nil {
+				p.logger.Warn("dependencyScan update soaking observation metadata failed",
+					slog.String("package", sk.Candidate.Dependency.PackageName),
+					slog.Any("error", obsErr),
+				)
+			}
+		}
 	}
 
 	// Sort planned upgrades incorporating pre-flight priority boost (CVE > HTTPRoute > default)
@@ -937,7 +1011,7 @@ func (p *DependencyScanPoller) defaultResolveDatasource(
 	auto *faberv1beta1.Automation,
 	dep upgrades.Dependency,
 ) (DatasourceResolution, error) {
-	ds := strings.ToLower(strings.TrimSpace(dep.Datasource))
+	ds := upgrades.NormalizeDatasource(dep.Datasource)
 	switch ds {
 	case "oci", "docker":
 		return p.resolveOCIDatasource(ctx, namespace, auto, dep)
@@ -949,8 +1023,10 @@ func (p *DependencyScanPoller) defaultResolveDatasource(
 		return p.resolveGrafanaDatasource(ctx, namespace, auto, dep)
 	case "talos-factory":
 		return p.resolveTalosDatasource(ctx, namespace, auto, dep)
+	case "pypi":
+		return p.resolvePyPIDatasource(ctx, namespace, auto, dep)
 	default:
-		return DatasourceResolution{}, fmt.Errorf("trigger: unsupported upgrade datasource %q", dep.Datasource)
+		return DatasourceResolution{}, fmt.Errorf("%w: %q", errUnsupportedDatasource, dep.Datasource)
 	}
 }
 
@@ -1183,6 +1259,46 @@ func (p *DependencyScanPoller) resolveTalosDatasource(
 	return DatasourceResolution{Releases: releases}, nil
 }
 
+func (p *DependencyScanPoller) resolvePyPIDatasource(
+	ctx context.Context,
+	namespace string,
+	auto *faberv1beta1.Automation,
+	dep upgrades.Dependency,
+) (DatasourceResolution, error) {
+	conn := p.findExactDatasourceConnector(ctx, namespace, auto, "pypi")
+	if conn == nil {
+		return DatasourceResolution{}, fmt.Errorf("%w: %q (no datasource connector with kind=pypi configured)", errUnsupportedDatasource, dep.Datasource)
+	}
+	baseURL := datasource.DefaultPyPIBaseURL
+	var token string
+	if strings.TrimSpace(conn.Spec.URL) != "" {
+		baseURL = strings.TrimSpace(conn.Spec.URL)
+	}
+	if conn.Spec.SecretRef != nil {
+		if tok, secErr := resolveSecretValue(ctx, p.emitter.secretReader(), namespace, conn.Spec.SecretRef); secErr == nil {
+			token = tok
+		}
+	}
+	cli, err := datasource.NewPyPIClient(baseURL, datasource.HTTPConfig{
+		Cache:                          p.upgradeStore,
+		Token:                          token,
+		Now:                            p.now,
+		AllowPrivateNetworksForTesting: p.allowPrivate,
+		UsePlainHTTPForTesting:         p.allowPrivate,
+	})
+	if err != nil {
+		return DatasourceResolution{}, err
+	}
+	releases, err := cli.ListReleases(ctx, datasource.PackageQuery{
+		PackageName:    dep.PackageName,
+		CurrentVersion: dep.CurrentValue,
+	})
+	if err != nil {
+		return DatasourceResolution{}, err
+	}
+	return DatasourceResolution{Releases: releases}, nil
+}
+
 func (p *DependencyScanPoller) listNamespaceConnectors(
 	ctx context.Context,
 	namespace string,
@@ -1230,21 +1346,41 @@ func (p *DependencyScanPoller) findDatasourceConnector(
 	auto *faberv1beta1.Automation,
 	kind string,
 ) *faberv1beta1.Connector {
+	return p.lookupDatasourceConnector(ctx, namespace, auto, kind, true)
+}
+
+func (p *DependencyScanPoller) findExactDatasourceConnector(
+	ctx context.Context,
+	namespace string,
+	auto *faberv1beta1.Automation,
+	kind string,
+) *faberv1beta1.Connector {
+	return p.lookupDatasourceConnector(ctx, namespace, auto, kind, false)
+}
+
+func (p *DependencyScanPoller) lookupDatasourceConnector(
+	ctx context.Context,
+	namespace string,
+	auto *faberv1beta1.Automation,
+	kind string,
+	allowUntypedFallback bool,
+) *faberv1beta1.Connector {
 	conns, err := p.listNamespaceConnectors(ctx, namespace, faberv1beta1.ConnectorTypeDatasource, auto)
 	if err != nil {
 		return nil
 	}
+	normKind := upgrades.NormalizeDatasource(kind)
 	var fallback *faberv1beta1.Connector
 	for i := range conns {
 		c := &conns[i]
 		cfgKind := ""
 		if c.Spec.Config != nil {
-			cfgKind = strings.ToLower(strings.TrimSpace(c.Spec.Config["kind"]))
+			cfgKind = upgrades.NormalizeDatasource(c.Spec.Config["kind"])
 		}
-		if cfgKind == kind || (kind == "github-actions" && (cfgKind == "github-tags" || cfgKind == "github-releases")) {
+		if cfgKind == normKind || (normKind == "github-actions" && (cfgKind == "github-tags" || cfgKind == "github-releases")) {
 			return c
 		}
-		if fallback == nil && cfgKind == "" {
+		if allowUntypedFallback && fallback == nil && cfgKind == "" {
 			fallback = c
 		}
 	}
@@ -1306,6 +1442,36 @@ func (p *DependencyScanPoller) countOpenUpgradeRuns(ctx context.Context, namespa
 		}
 	}
 	return count
+}
+
+func buildObservationMetadata(
+	automationName, currentVersion string,
+	updateType upgrades.UpdateType,
+	pf upgrades.PreflightSignals,
+	soakReadyAt *time.Time,
+) *store.PackageObservationMetadata {
+	health := "healthy"
+	if !pf.Healthy {
+		health = "unhealthy"
+	}
+	var readyCopy *time.Time
+	if soakReadyAt != nil && !soakReadyAt.IsZero() {
+		t := soakReadyAt.UTC()
+		readyCopy = &t
+	}
+	return &store.PackageObservationMetadata{
+		AutomationName:    strings.TrimSpace(automationName),
+		CurrentVersion:    strings.TrimSpace(currentVersion),
+		UpdateType:        string(updateType),
+		SoakReadyAt:       readyCopy,
+		ClusterHealth:     health,
+		PreflightDeferred: pf.Deferred,
+		PreflightReason:   strings.TrimSpace(pf.DeferReason),
+		ExternallyExposed: pf.ExternallyExposed,
+		ActiveCVEs:        append([]string(nil), pf.ActiveCVEs...),
+		BypassSoak:        pf.BypassSoak,
+		BypassSoakReason:  strings.TrimSpace(pf.BypassSoakReason),
+	}
 }
 
 func (p *DependencyScanPoller) recordPackageSnapshot(snap PackageScanSnapshot) {

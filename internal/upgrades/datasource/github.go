@@ -13,6 +13,13 @@ import (
 // DefaultGitHubAPIBaseURL is the default GitHub REST API root.
 const DefaultGitHubAPIBaseURL = "https://api.github.com"
 
+const (
+	defaultGitHubReleasesPerPage  = 25
+	fallbackGitHubReleasesPerPage = 10
+	defaultGitHubTagsPerPage      = 100
+	fallbackGitHubTagsPerPage     = 30
+)
+
 // GitHubCompareFile represents one changed file returned by GitHub's compare API.
 type GitHubCompareFile struct {
 	Filename  string `json:"filename"`
@@ -95,55 +102,134 @@ func (c *GitHubClient) ListReleases(ctx context.Context, pkg PackageQuery) ([]Re
 	return c.ListGitHubReleases(ctx, owner, repo)
 }
 
+type githubReleasePayload struct {
+	TagName     string `json:"tag_name"`
+	Name        string `json:"name"`
+	Body        string `json:"body"`
+	HTMLURL     string `json:"html_url"`
+	Draft       bool   `json:"draft"`
+	Prerelease  bool   `json:"prerelease"`
+	PublishedAt string `json:"published_at"`
+}
+
+func (item githubReleasePayload) toRelease() (Release, bool) {
+	tag := strings.TrimSpace(item.TagName)
+	if item.Draft || tag == "" {
+		return Release{}, false
+	}
+	var pub *time.Time
+	if ts := parseTimestamp(item.PublishedAt); !ts.IsZero() {
+		pub = &ts
+	}
+	return Release{
+		Version:     tag,
+		PublishedAt: pub,
+		Prerelease:  item.Prerelease,
+		SourceURL:   strings.TrimSpace(item.HTMLURL),
+		Title:       strings.TrimSpace(item.Name),
+		Body:        item.Body,
+	}, true
+}
+
 // ListGitHubReleases lists non-draft GitHub releases for owner/repo with ETag caching.
+// It requests per_page=25 by default and automatically falls back on ErrResponseTooLarge
+// to per_page=10, then /releases/latest (supplemented with tags?per_page=30), and finally
+// tags?per_page=30 so release-heavy repositories never fail discovery on the 4 MiB response cap.
 func (c *GitHubClient) ListGitHubReleases(ctx context.Context, owner, repo string) ([]Release, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=100",
-		c.baseURL, url.PathEscape(owner), url.PathEscape(repo))
-	cacheKey := fmt.Sprintf("github-releases:%s/%s", strings.ToLower(owner), strings.ToLower(repo))
+	for _, perPage := range []int{defaultGitHubReleasesPerPage, fallbackGitHubReleasesPerPage} {
+		rels, err := c.fetchGitHubReleasesPage(ctx, owner, repo, perPage)
+		if err == nil {
+			return rels, nil
+		}
+		if !errors.Is(err, ErrResponseTooLarge) {
+			return nil, err
+		}
+	}
+
+	// Both paginated release listings exceeded MaxResponseBytes: fall back to /releases/latest
+	// and supplement with tags?per_page=30 when available.
+	latest, latestErr := c.fetchLatestGitHubRelease(ctx, owner, repo)
+	tags, tagsErr := c.listTagsWithPerPage(ctx, owner, repo, fallbackGitHubTagsPerPage)
+	if latestErr != nil {
+		if tagsErr == nil {
+			return tags, nil
+		}
+		return nil, latestErr
+	}
+
+	out := make([]Release, 0, len(latest)+len(tags))
+	seen := make(map[string]struct{}, len(latest)+len(tags))
+	for _, rel := range latest {
+		out = append(out, rel)
+		seen[rel.Version] = struct{}{}
+	}
+	if tagsErr == nil {
+		for _, t := range tags {
+			if _, exists := seen[t.Version]; !exists {
+				seen[t.Version] = struct{}{}
+				out = append(out, t)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (c *GitHubClient) fetchGitHubReleasesPage(ctx context.Context, owner, repo string, perPage int) ([]Release, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=%d",
+		c.baseURL, url.PathEscape(owner), url.PathEscape(repo), perPage)
+	cacheKey := fmt.Sprintf("github-releases:%s/%s:%d", strings.ToLower(owner), strings.ToLower(repo), perPage)
 
 	body, _, err := c.fetcher.FetchCached(ctx, cacheKey, endpoint, "application/vnd.github+json")
 	if err != nil {
 		return nil, err
 	}
 
-	var raw []struct {
-		TagName     string `json:"tag_name"`
-		Name        string `json:"name"`
-		Body        string `json:"body"`
-		HTMLURL     string `json:"html_url"`
-		Draft       bool   `json:"draft"`
-		Prerelease  bool   `json:"prerelease"`
-		PublishedAt string `json:"published_at"`
-	}
+	var raw []githubReleasePayload
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("datasource: decode github releases for %s/%s: %w", owner, repo, err)
 	}
 	out := make([]Release, 0, len(raw))
 	for _, item := range raw {
-		if item.Draft || strings.TrimSpace(item.TagName) == "" {
-			continue
+		if rel, ok := item.toRelease(); ok {
+			out = append(out, rel)
 		}
-		var pub *time.Time
-		if ts := parseTimestamp(item.PublishedAt); !ts.IsZero() {
-			pub = &ts
-		}
-		out = append(out, Release{
-			Version:     strings.TrimSpace(item.TagName),
-			PublishedAt: pub,
-			Prerelease:  item.Prerelease,
-			SourceURL:   strings.TrimSpace(item.HTMLURL),
-			Title:       strings.TrimSpace(item.Name),
-			Body:        item.Body,
-		})
 	}
 	return out, nil
 }
 
+func (c *GitHubClient) fetchLatestGitHubRelease(ctx context.Context, owner, repo string) ([]Release, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/releases/latest",
+		c.baseURL, url.PathEscape(owner), url.PathEscape(repo))
+	cacheKey := fmt.Sprintf("github-releases-latest:%s/%s", strings.ToLower(owner), strings.ToLower(repo))
+
+	body, _, err := c.fetcher.FetchCached(ctx, cacheKey, endpoint, "application/vnd.github+json")
+	if err != nil {
+		return nil, err
+	}
+
+	var raw githubReleasePayload
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("datasource: decode latest github release for %s/%s: %w", owner, repo, err)
+	}
+	if rel, ok := raw.toRelease(); ok {
+		return []Release{rel}, nil
+	}
+	return nil, nil
+}
+
 // ListTags lists GitHub tags and their commit SHAs for owner/repo with ETag caching.
 func (c *GitHubClient) ListTags(ctx context.Context, owner, repo string) ([]Release, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/tags?per_page=100",
-		c.baseURL, url.PathEscape(owner), url.PathEscape(repo))
-	cacheKey := fmt.Sprintf("github-tags:%s/%s", strings.ToLower(owner), strings.ToLower(repo))
+	rels, err := c.listTagsWithPerPage(ctx, owner, repo, defaultGitHubTagsPerPage)
+	if err != nil && errors.Is(err, ErrResponseTooLarge) {
+		return c.listTagsWithPerPage(ctx, owner, repo, fallbackGitHubTagsPerPage)
+	}
+	return rels, err
+}
+
+func (c *GitHubClient) listTagsWithPerPage(ctx context.Context, owner, repo string, perPage int) ([]Release, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/tags?per_page=%d",
+		c.baseURL, url.PathEscape(owner), url.PathEscape(repo), perPage)
+	cacheKey := fmt.Sprintf("github-tags:%s/%s:%d", strings.ToLower(owner), strings.ToLower(repo), perPage)
 
 	body, _, err := c.fetcher.FetchCached(ctx, cacheKey, endpoint, "application/vnd.github+json")
 	if err != nil {

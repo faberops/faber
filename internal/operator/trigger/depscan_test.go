@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -562,5 +563,193 @@ func TestVerifiedUpgradePRSuppressesDuplicateWebhookReviewAndAllowsHumanPush(t *
 	code4, resp4 := sendPR(t, 79, "dddddddddddddddddddddddddddddddddddddddd", "Fix deployment", "alice")
 	if code4 != http.StatusCreated || resp4["status"] != "accepted" {
 		t.Fatalf("expected human PR to trigger review (201 accepted), got code=%d resp=%+v", code4, resp4)
+	}
+}
+
+func TestDependencyScanCustomDatasourcesPyPIAndGracefulUnsupportedSkip(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "depscan-ds.db")})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	}()
+
+	talosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/versions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, werr := w.Write([]byte(`["v1.9.1","v1.9.2"]`)); werr != nil {
+			t.Errorf("write talos mock: %v", werr)
+		}
+	}))
+	defer talosSrv.Close()
+
+	grafSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/dashboards/1860/revisions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, werr := w.Write([]byte(`{"items":[{"revision":37,"createdAt":"2026-11-01T00:00:00Z"},{"revision":38,"createdAt":"2026-12-02T14:00:00Z"}]}`)); werr != nil {
+			t.Errorf("write grafana mock: %v", werr)
+		}
+	}))
+	defer grafSrv.Close()
+
+	pypiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/pypi/requests/json" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, werr := w.Write([]byte(`{"info":{"version":"2.32.3"},"releases":{"2.32.2":[{"upload_time_iso_8601":"2026-11-01T00:00:00Z"}],"2.32.3":[{"upload_time_iso_8601":"2026-12-02T14:00:00Z"}]}}`)); werr != nil {
+			t.Errorf("write pypi mock: %v", werr)
+		}
+	}))
+	defer pypiSrv.Close()
+
+	sch := newDepScanTestScheme(t)
+	repoObj := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops", Namespace: "faber"},
+		Spec: faberv1beta1.RepositorySpec{
+			URL: "https://github.com/acme/gitops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "acme",
+				Repo:          "gitops",
+				DefaultBranch: "main",
+			},
+		},
+	}
+	pbObj := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "dep-upgrader", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Triggers: []faberv1beta1.PlaybookTrigger{
+				{
+					Name: "scan-1h",
+					DependencyScan: &faberv1beta1.DependencyScanTrigger{
+						Interval: &metav1.Duration{Duration: time.Hour},
+						MinimumReleaseAge: &faberv1beta1.MinimumReleaseAgeConfig{
+							Default: &metav1.Duration{Duration: 72 * time.Hour},
+						},
+					},
+				},
+			},
+		},
+	}
+	talosConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "ds-talos", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:   faberv1beta1.ConnectorTypeDatasource,
+			URL:    talosSrv.URL,
+			Config: map[string]string{"kind": "talos-factory"},
+		},
+	}
+	grafConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "ds-grafana", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:   faberv1beta1.ConnectorTypeDatasource,
+			URL:    grafSrv.URL,
+			Config: map[string]string{"kind": "grafana-dashboards"},
+		},
+	}
+	autoObj := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops-upgrades", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "dep-upgrader"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "gitops"}},
+			ConnectorRefs:  []faberv1beta1.LocalObjectRef{{Name: "ds-talos"}, {Name: "ds-grafana"}},
+		},
+	}
+
+	repoFiles := map[string][]byte{
+		"scripts/versions.yaml": []byte(`# renovate: datasource=custom.talos-factory depName=siderolabs/talos
+talos_version: v1.9.1
+# faber: datasource=custom.grafana-dashboards depName=1860
+dashboard_rev: 37
+# renovate: datasource=pypi depName=requests
+requests_version: 2.32.2
+# renovate: datasource=rubygems depName=rails
+rails_version: 7.2.0
+`),
+	}
+
+	// Case 1: Without a pypi connector, custom.talos-factory + custom.grafana-dashboards resolve,
+	// while pypi and rubygems are skipped at Debug without warning spam or scan failure.
+	var warnLogs bytes.Buffer
+	warnLogger := slog.New(slog.NewTextHandler(&warnLogs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(sch).
+		WithObjects(repoObj, pbObj, autoObj, talosConn, grafConn).
+		Build()
+
+	poller, err := NewDependencyScanPoller(DependencyScanPollerConfig{
+		K8sClient:       k8sClient,
+		PreflightReader: k8sClient,
+		UpgradeStore:    st,
+		RepoFileReader: RepoFileTreeReaderFunc(func(context.Context, *faberv1beta1.Repository, string) (map[string][]byte, error) {
+			return repoFiles, nil
+		}),
+		Logger:                         warnLogger,
+		Now:                            func() time.Time { return now },
+		AllowPrivateNetworksForTesting: true,
+	})
+	if err != nil {
+		t.Fatalf("NewDependencyScanPoller: %v", err)
+	}
+
+	scanRes, err := poller.ScanOnce(context.Background(), "faber", "gitops-upgrades", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce without pypi connector: %v", err)
+	}
+	if scanRes.CandidatesFound != 2 {
+		t.Fatalf("CandidatesFound = %d, want 2 (talos + grafana); warnLogs=%s", scanRes.CandidatesFound, warnLogs.String())
+	}
+	if warnLogs.Len() > 0 {
+		t.Fatalf("expected 0 Warn/Error logs for unconfigured pypi and unsupported rubygems, got:\n%s", warnLogs.String())
+	}
+
+	// Verify persisted observations carry restart-proof soak + preflight metadata!
+	obsList, err := st.ListPackageObservations(context.Background(), store.PackageObservationFilter{TenantNamespace: "faber"})
+	if err != nil || len(obsList) != 2 {
+		t.Fatalf("ListPackageObservations = (%d, %v), want 2", len(obsList), err)
+	}
+	for _, obs := range obsList {
+		if obs.Metadata == nil || obs.Metadata.AutomationName != "gitops-upgrades" || obs.Metadata.UpdateType != "patch" ||
+			obs.Metadata.ClusterHealth != "healthy" || obs.Metadata.SoakReadyAt == nil || !now.Before(*obs.Metadata.SoakReadyAt) {
+			t.Fatalf("expected persisted soaking metadata on %s, got %+v", obs.PackageName, obs.Metadata)
+		}
+	}
+
+	// Case 2: With a kind=pypi datasource connector, pypi resolves cleanly too!
+	pypiConn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "ds-pypi", Namespace: "faber"},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:   faberv1beta1.ConnectorTypeDatasource,
+			URL:    pypiSrv.URL,
+			Config: map[string]string{"kind": "pypi"},
+		},
+	}
+	if err := k8sClient.Create(context.Background(), pypiConn); err != nil {
+		t.Fatalf("create pypi connector: %v", err)
+	}
+	scanRes2, err := poller.ScanOnce(context.Background(), "faber", "gitops-upgrades", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce with pypi connector: %v", err)
+	}
+	if scanRes2.CandidatesFound != 3 {
+		t.Fatalf("CandidatesFound with pypi connector = %d, want 3 (talos + grafana + pypi)", scanRes2.CandidatesFound)
+	}
+	if warnLogs.Len() > 0 {
+		t.Fatalf("expected 0 Warn/Error logs with pypi enabled and rubygems skipped, got:\n%s", warnLogs.String())
 	}
 }

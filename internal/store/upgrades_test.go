@@ -168,6 +168,77 @@ func runUpgradeStoreContractTests(t *testing.T, newStore func(t *testing.T) Stor
 		if !fetched.FirstSeenAt.Equal(tEarlier) {
 			t.Fatalf("GetPackageObservation first_seen_at = %v, want %v", fetched.FirstSeenAt, tEarlier)
 		}
+
+		// Record scan metadata, then verify nil-metadata updates preserve it and explicit updates replace it.
+		readyAt := t1.Add(48 * time.Hour)
+		withMeta, err := st.RecordPackageObservation(ctx, &PackageObservation{
+			TenantNamespace: "team-a",
+			Repo:            "org/gitops",
+			Manager:         "flux-oci",
+			PackageName:     "ghcr.io/org/chart",
+			Version:         "1.2.3",
+			FirstSeenAt:     t1,
+			UpdatedAt:       t1.Add(2 * time.Minute),
+			Metadata: &PackageObservationMetadata{
+				AutomationName:    "gitops-upgrades",
+				CurrentVersion:    "1.2.2",
+				UpdateType:        "patch",
+				SoakReadyAt:       &readyAt,
+				ClusterHealth:     "healthy",
+				ExternallyExposed: true,
+				ActiveCVEs:        []string{"CVE-2026-12345"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RecordPackageObservation with metadata: %v", err)
+		}
+		if withMeta.Metadata == nil || withMeta.Metadata.CurrentVersion != "1.2.2" || withMeta.Metadata.UpdateType != "patch" ||
+			withMeta.Metadata.ClusterHealth != "healthy" || withMeta.Metadata.AutomationName != "gitops-upgrades" ||
+			withMeta.Metadata.SoakReadyAt == nil || !withMeta.Metadata.SoakReadyAt.Equal(readyAt) {
+			t.Fatalf("unexpected persisted observation metadata: %+v", withMeta.Metadata)
+		}
+
+		// A planner-style call without Metadata must preserve the previously persisted metadata.
+		preserved, err := st.RecordPackageObservation(ctx, &PackageObservation{
+			TenantNamespace: "team-a",
+			Repo:            "org/gitops",
+			Manager:         "flux-oci",
+			PackageName:     "ghcr.io/org/chart",
+			Version:         "1.2.3",
+			FirstSeenAt:     t1,
+			UpdatedAt:       t1.Add(3 * time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("RecordPackageObservation nil metadata: %v", err)
+		}
+		if preserved.Metadata == nil || preserved.Metadata.UpdateType != "patch" || preserved.Metadata.SoakReadyAt == nil || !preserved.Metadata.SoakReadyAt.Equal(readyAt) {
+			t.Fatalf("expected existing metadata preserved on nil update, got %+v", preserved.Metadata)
+		}
+
+		// A fresh scan with updated Metadata replaces previous values cleanly.
+		replaced, err := st.RecordPackageObservation(ctx, &PackageObservation{
+			TenantNamespace: "team-a",
+			Repo:            "org/gitops",
+			Manager:         "flux-oci",
+			PackageName:     "ghcr.io/org/chart",
+			Version:         "1.2.3",
+			FirstSeenAt:     t1,
+			UpdatedAt:       t1.Add(4 * time.Minute),
+			Metadata: &PackageObservationMetadata{
+				AutomationName:    "gitops-upgrades",
+				CurrentVersion:    "1.2.2",
+				UpdateType:        "patch",
+				ClusterHealth:     "unhealthy",
+				PreflightDeferred: true,
+				PreflightReason:   "unhealthy pod",
+			},
+		})
+		if err != nil {
+			t.Fatalf("RecordPackageObservation replace metadata: %v", err)
+		}
+		if replaced.Metadata == nil || replaced.Metadata.ClusterHealth != "unhealthy" || !replaced.Metadata.PreflightDeferred || replaced.Metadata.SoakReadyAt != nil {
+			t.Fatalf("expected metadata replaced cleanly, got %+v", replaced.Metadata)
+		}
 	})
 
 	t.Run("VersionQuarantinesExpiryRemovalAndTenantIsolation", func(t *testing.T) {

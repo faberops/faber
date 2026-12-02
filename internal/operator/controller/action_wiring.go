@@ -756,6 +756,9 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 				"message":        dispRes.Status.Message,
 				"effectiveTrust": dispRes.TrustDecision.Formula.Effective,
 			}
+			if opts.Tier1 != nil && strings.TrimSpace(opts.Tier1.RenderedDiffSummary) != "" {
+				stepPayload["renderedDiffSummary"] = opts.Tier1.RenderedDiffSummary
+			}
 			if impersonatedActor != "" {
 				stepPayload["impersonatedActor"] = impersonatedActor
 			}

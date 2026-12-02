@@ -18,6 +18,7 @@ func scanPostgresPackageObservation(scanner interface{ Scan(...any) error }) (Pa
 		firstSeen   time.Time
 		publishedNT sql.NullTime
 		updatedAt   time.Time
+		metaJSON    string
 	)
 	if err := scanner.Scan(
 		&obs.TenantNamespace,
@@ -29,6 +30,7 @@ func scanPostgresPackageObservation(scanner interface{ Scan(...any) error }) (Pa
 		&firstSeen,
 		&publishedNT,
 		&updatedAt,
+		&metaJSON,
 	); err != nil {
 		return PackageObservation{}, err
 	}
@@ -37,6 +39,11 @@ func scanPostgresPackageObservation(scanner interface{ Scan(...any) error }) (Pa
 	if publishedNT.Valid {
 		pub := publishedNT.Time.UTC()
 		obs.ReleasePublishedAt = &pub
+	}
+	if meta, err := decodePackageObservationMetadata(metaJSON); err != nil {
+		return PackageObservation{}, err
+	} else {
+		obs.Metadata = meta
 	}
 	return obs, nil
 }
@@ -86,19 +93,24 @@ func (s *PostgresStore) RecordPackageObservation(ctx context.Context, obs *Packa
 	if obs.ReleasePublishedAt != nil && !obs.ReleasePublishedAt.IsZero() {
 		published = sql.NullTime{Time: obs.ReleasePublishedAt.UTC().Truncate(time.Microsecond), Valid: true}
 	}
+	metaJSON, err := encodePackageObservationMetadata(obs.Metadata)
+	if err != nil {
+		return nil, err
+	}
 
 	row := s.pool.QueryRow(ctx, `
 INSERT INTO package_observations (
     tenant_namespace, repo, manager, package_name, version, digest,
-    first_seen_at, release_published_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    first_seen_at, release_published_at, updated_at, metadata_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 ON CONFLICT (tenant_namespace, repo, manager, package_name, version) DO UPDATE SET
     digest = CASE WHEN EXCLUDED.digest <> '' THEN EXCLUDED.digest ELSE package_observations.digest END,
     first_seen_at = LEAST(package_observations.first_seen_at, EXCLUDED.first_seen_at),
     release_published_at = COALESCE(EXCLUDED.release_published_at, package_observations.release_published_at),
-    updated_at = EXCLUDED.updated_at
+    updated_at = EXCLUDED.updated_at,
+    metadata_json = CASE WHEN EXCLUDED.metadata_json <> '' THEN EXCLUDED.metadata_json ELSE package_observations.metadata_json END
 RETURNING tenant_namespace, repo, manager, package_name, version, digest,
-          first_seen_at, release_published_at, updated_at`,
+          first_seen_at, release_published_at, updated_at, metadata_json`,
 		obs.TenantNamespace,
 		obs.Repo,
 		obs.Manager,
@@ -108,6 +120,7 @@ RETURNING tenant_namespace, repo, manager, package_name, version, digest,
 		firstSeen,
 		published,
 		updatedAt,
+		metaJSON,
 	)
 	stored, err := scanPostgresPackageObservation(row)
 	if err != nil {
@@ -125,7 +138,7 @@ func (s *PostgresStore) GetPackageObservation(ctx context.Context, tenantNamespa
 	}
 	row := s.pool.QueryRow(ctx, `
 SELECT tenant_namespace, repo, manager, package_name, version, digest,
-       first_seen_at, release_published_at, updated_at
+       first_seen_at, release_published_at, updated_at, metadata_json
 FROM package_observations
 WHERE tenant_namespace = $1 AND repo = $2 AND manager = $3 AND package_name = $4 AND version = $5`,
 		tenantNamespace,
@@ -157,7 +170,7 @@ func (s *PostgresStore) ListPackageObservations(ctx context.Context, filter Pack
 
 	rows, err := s.pool.Query(ctx, `
 SELECT tenant_namespace, repo, manager, package_name, version, digest,
-       first_seen_at, release_published_at, updated_at
+       first_seen_at, release_published_at, updated_at, metadata_json
 FROM package_observations
 WHERE tenant_namespace = $1
   AND ($2 = '' OR repo = $2)

@@ -17,6 +17,7 @@ func scanSQLitePackageObservation(scanner interface{ Scan(...any) error }) (Pack
 		firstRaw    string
 		publishedNS sql.NullString
 		updatedRaw  string
+		metaJSON    string
 	)
 	if err := scanner.Scan(
 		&obs.TenantNamespace,
@@ -28,6 +29,7 @@ func scanSQLitePackageObservation(scanner interface{ Scan(...any) error }) (Pack
 		&firstRaw,
 		&publishedNS,
 		&updatedRaw,
+		&metaJSON,
 	); err != nil {
 		return PackageObservation{}, err
 	}
@@ -47,6 +49,11 @@ func scanSQLitePackageObservation(scanner interface{ Scan(...any) error }) (Pack
 			return PackageObservation{}, fmt.Errorf("store: parse observation release_published_at: %w", err)
 		}
 		obs.ReleasePublishedAt = &pub
+	}
+	if meta, err := decodePackageObservationMetadata(metaJSON); err != nil {
+		return PackageObservation{}, err
+	} else {
+		obs.Metadata = meta
 	}
 	return obs, nil
 }
@@ -103,19 +110,24 @@ func (s *SQLiteStore) RecordPackageObservation(ctx context.Context, obs *Package
 	if obs.ReleasePublishedAt != nil && !obs.ReleasePublishedAt.IsZero() {
 		published = sql.NullString{String: formatTime(obs.ReleasePublishedAt.UTC()), Valid: true}
 	}
+	metaJSON, err := encodePackageObservationMetadata(obs.Metadata)
+	if err != nil {
+		return nil, err
+	}
 
 	row := s.db.QueryRowContext(ctx, `
 INSERT INTO package_observations (
     tenant_namespace, repo, manager, package_name, version, digest,
-    first_seen_at, release_published_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    first_seen_at, release_published_at, updated_at, metadata_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (tenant_namespace, repo, manager, package_name, version) DO UPDATE SET
     digest = CASE WHEN excluded.digest <> '' THEN excluded.digest ELSE package_observations.digest END,
     first_seen_at = CASE WHEN excluded.first_seen_at < package_observations.first_seen_at THEN excluded.first_seen_at ELSE package_observations.first_seen_at END,
     release_published_at = COALESCE(excluded.release_published_at, package_observations.release_published_at),
-    updated_at = excluded.updated_at
+    updated_at = excluded.updated_at,
+    metadata_json = CASE WHEN excluded.metadata_json <> '' THEN excluded.metadata_json ELSE package_observations.metadata_json END
 RETURNING tenant_namespace, repo, manager, package_name, version, digest,
-          first_seen_at, release_published_at, updated_at`,
+          first_seen_at, release_published_at, updated_at, metadata_json`,
 		obs.TenantNamespace,
 		obs.Repo,
 		obs.Manager,
@@ -125,6 +137,7 @@ RETURNING tenant_namespace, repo, manager, package_name, version, digest,
 		formatTime(firstSeen),
 		published,
 		formatTime(updatedAt),
+		metaJSON,
 	)
 	stored, err := scanSQLitePackageObservation(row)
 	if err != nil {
@@ -142,7 +155,7 @@ func (s *SQLiteStore) GetPackageObservation(ctx context.Context, tenantNamespace
 	}
 	row := s.db.QueryRowContext(ctx, `
 SELECT tenant_namespace, repo, manager, package_name, version, digest,
-       first_seen_at, release_published_at, updated_at
+       first_seen_at, release_published_at, updated_at, metadata_json
 FROM package_observations
 WHERE tenant_namespace = ? AND repo = ? AND manager = ? AND package_name = ? AND version = ?`,
 		tenantNamespace,
@@ -174,7 +187,7 @@ func (s *SQLiteStore) ListPackageObservations(ctx context.Context, filter Packag
 
 	rows, err := s.db.QueryContext(ctx, `
 SELECT tenant_namespace, repo, manager, package_name, version, digest,
-       first_seen_at, release_published_at, updated_at
+       first_seen_at, release_published_at, updated_at, metadata_json
 FROM package_observations
 WHERE tenant_namespace = ?
   AND (? = '' OR repo = ?)

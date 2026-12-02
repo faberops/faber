@@ -636,3 +636,127 @@ func TestFanOutTriageAndImpactMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestUpgradeFastPathObserveModeZeroLLMAndBypassSoak(t *testing.T) {
+	t.Parallel()
+
+	manifest := "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: plex-next\nspec:\n  values:\n    controllers:\n      plex:\n        containers:\n          app:\n            image:\n              repository: ghcr.io/home-operations/plex\n              tag: 1.43.0\n"
+	deps, err := upgrades.ExtractRepository(map[string][]byte{
+		"kubernetes/apps/media/plex-next/app/helmrelease.yaml": []byte(manifest),
+	}, upgrades.ScanOptions{})
+	if err != nil || len(deps) != 1 {
+		t.Fatalf("ExtractRepository got %d deps, err=%v", len(deps), err)
+	}
+
+	// Simulate an externally exposed k8s-image patch with BypassSoak=true running in Observe mode,
+	// even if FastPathEligible was not pre-populated and validation logs print unchanged PVC manifests.
+	runIn := upgrades.RunInput{
+		Repo:             "acme/gitops",
+		Key:              "ghcr.io/home-operations/plex@1.43.1",
+		Kind:             upgrades.UpgradeKindSingle,
+		PackageName:      "ghcr.io/home-operations/plex",
+		UpdateType:       upgrades.UpdateTypePatch,
+		FastPathEligible: false,
+		SoakBypassed:     true,
+		BypassSoakReason: "external_exposure",
+		Changes: []upgrades.VersionChange{
+			{Dependency: deps[0], NewVersion: "1.43.1"},
+		},
+		PreflightSignals: upgrades.PreflightSignals{
+			Healthy:           true,
+			ExternallyExposed: true,
+			BypassSoak:        true,
+			BypassSoakReason:  "external_exposure",
+		},
+	}
+
+	sch, llmConn, repo, pb, auto, run := makeUpgradeTestObjects(t, faberv1beta1.TrustLevelObserve, runIn)
+	// Match gitops-dependency-upgrader route condition (checking destructive & injectionDetected).
+	pb.Spec.Routes[0].When = `output.action == "open_pr" && (!has(output.destructive) || !output.destructive) && (!has(output.injectionDetected) || !output.injectionDetected)`
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(sch).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}, &faberv1beta1.Automation{}).
+		WithObjects(llmConn, repo, pb, auto, run).
+		Build()
+
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "observe-fastpath.db")})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	}()
+
+	llmMock := &countingMockLLM{}
+	prSink := &recordingUpgradePRSink{}
+	sbProv := &fakeUpgradeSandboxProvider{
+		baseFiles: map[string][]byte{
+			"kubernetes/apps/media/plex-next/app/helmrelease.yaml": []byte(manifest),
+		},
+		validateFn: func(_ int32, _ map[string][]byte, cmds []string) *sandbox.ValidationResult {
+			cmd := "flate && kubeconform"
+			if len(cmds) > 0 {
+				cmd = cmds[0]
+			}
+			// Simulate rendered chart/validator output mentioning an unchanged PVC & ClusterRole
+			// to ensure inspectFastPathRenderedDiff does not falsely escalate.
+			return &sandbox.ValidationResult{
+				Passed:   true,
+				Commands: []sandbox.ValidationCommandResult{{Command: cmd, ExitCode: 0, Duration: "12ms"}},
+				Log:      "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: plex-config\n---\nkind: ClusterRole\nkubeconform summary: 12 valid",
+			}
+		},
+	}
+
+	reconciler := &AutomationRunReconciler{
+		Client:          k8sClient,
+		Scheme:          sch,
+		Store:           st,
+		SandboxProvider: sbProv,
+		RouteExecutor:   &RouteExecutor{K8sClient: k8sClient, PRSink: prSink},
+		LLMClientFactory: func(llm.ClientConfig) (llm.Client, error) {
+			return llmMock, nil
+		},
+	}
+
+	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "faber", Name: "upgrade-run-1"},
+	}); err != nil {
+		t.Fatalf("Reconcile Observe fast path: %v", err)
+	}
+
+	// Must complete cleanly at $0 with strictly 0 LLM calls and 0 PRs opened!
+	if gotCalls := llmMock.calls.Load(); gotCalls != 0 {
+		t.Fatalf("expected 0 LLM calls on Observe fast path, got %d", gotCalls)
+	}
+	if len(prSink.reqs) != 0 {
+		t.Fatalf("expected 0 PR writes in Observe mode, got %d", len(prSink.reqs))
+	}
+
+	var updated faberv1beta1.AutomationRun
+	if err := k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "faber", Name: "upgrade-run-1"}, &updated); err != nil {
+		t.Fatalf("get updated run: %v", err)
+	}
+	if updated.Status.Phase != faberv1beta1.RunPhaseSucceeded {
+		t.Fatalf("expected Succeeded in Observe mode, got %s (err=%q)", updated.Status.Phase, updated.Status.Error)
+	}
+	if updated.Status.Steps != 0 {
+		t.Fatalf("expected 0 LLM steps, got %d", updated.Status.Steps)
+	}
+	if updated.Status.Evidence == nil || updated.Status.Evidence.VerdictDigest == "" || updated.Status.Evidence.DiffFiles != 1 {
+		t.Fatalf("expected sealed status.evidence on Observe fast path, got %+v", updated.Status.Evidence)
+	}
+	if updated.Status.TrustDecision == nil || updated.Status.TrustDecision.Effective != faberv1beta1.TrustLevelObserve {
+		t.Fatalf("expected Observe trust decision, got %+v", updated.Status.TrustDecision)
+	}
+	if len(updated.Status.ActionResults) != 1 || updated.Status.ActionResults[0].Status != "observe" {
+		t.Fatalf("expected observe action result, got %+v", updated.Status.ActionResults)
+	}
+	if updated.Status.Output == nil || !strings.Contains(string(updated.Status.Output.Raw), `"upgradeMode":"fast_path"`) ||
+		!strings.Contains(string(updated.Status.Output.Raw), `"renderedDiffSummary"`) {
+		t.Fatalf("expected fast-path rendered diff summary in status.output, got %+v", updated.Status.Output)
+	}
+}

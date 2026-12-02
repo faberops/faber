@@ -354,3 +354,49 @@ func TestVersionClassificationAndDockerFlavorMatching(t *testing.T) {
 		t.Fatalf("ExtractVersionValue JS named group = (%q, %v), want (v2.3.4, true)", extracted, ok)
 	}
 }
+
+func TestCustomDatasourceNormalizationAndUpstreamResolution(t *testing.T) {
+	t.Parallel()
+
+	files := map[string][]byte{
+		"talos/talenv.yaml": []byte(`# renovate: datasource=custom.talos-factory depName=siderolabs/talos
+talosVersion: v1.9.1
+# renovate: datasource=custom.grafana-dashboards depName=1860
+dashboardRevision: 37
+`),
+	}
+	deps, err := ExtractRepository(files, ScanOptions{
+		Managers: []faberv1beta1.DependencyManager{
+			faberv1beta1.DependencyManagerInlineAnnotations,
+			faberv1beta1.DependencyManagerGrafanaDashboard,
+			faberv1beta1.DependencyManagerTalos,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExtractRepository: %v", err)
+	}
+
+	var talosDep, grafDep *Dependency
+	for i := range deps {
+		switch deps[i].PackageName {
+		case "siderolabs/talos":
+			talosDep = &deps[i]
+		case "1860":
+			grafDep = &deps[i]
+		}
+	}
+	if talosDep == nil || talosDep.Datasource != "talos-factory" || talosDep.CurrentValue != "v1.9.1" {
+		t.Fatalf("expected custom.talos-factory normalized to talos-factory, got %+v (all=%+v)", talosDep, deps)
+	}
+	if grafDep == nil || grafDep.Datasource != "grafana-dashboards" || grafDep.CurrentValue != "37" {
+		t.Fatalf("expected custom.grafana-dashboards normalized to grafana-dashboards, got %+v (all=%+v)", grafDep, deps)
+	}
+
+	owner, repo, ok := ResolveUpstreamRepo(Dependency{
+		Datasource:  "custom.talos-factory",
+		PackageName: "siderolabs/talos",
+	}, nil)
+	if !ok || owner != "siderolabs" || repo != "talos" {
+		t.Fatalf("ResolveUpstreamRepo(custom.talos-factory) = (%q, %q, %v), want (siderolabs, talos, true)", owner, repo, ok)
+	}
+}

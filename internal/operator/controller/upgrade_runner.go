@@ -262,7 +262,7 @@ func isFastPathUpgradeEligible(in *upgrades.RunInput) bool {
 	if in == nil || len(in.Changes) == 0 {
 		return false
 	}
-	if !in.FastPathEligible || in.ProtectedPath || isFanOutUpgrade(in) {
+	if in.ProtectedPath || isFanOutUpgrade(in) || in.PreflightSignals.Deferred {
 		return false
 	}
 	if in.UpdateType == upgrades.UpdateTypeMajor {
@@ -275,7 +275,13 @@ func isFastPathUpgradeEligible(in *upgrades.RunInput) bool {
 			return false
 		}
 	}
-	return true
+	// Routine non-breaking digest/patch upgrades always execute the $0 deterministic
+	// fast path first (including externally exposed soak-bypassed updates and Observe
+	// trust runs), even if FastPathEligible was not explicitly pre-populated on input.
+	if in.UpdateType == upgrades.UpdateTypeDigest || in.UpdateType == upgrades.UpdateTypePatch {
+		return true
+	}
+	return in.FastPathEligible
 }
 
 // inspectFastPathRenderedDiff inspects extracted diffs and rendered validation logs
@@ -289,16 +295,11 @@ func inspectFastPathRenderedDiff(diff *sandbox.DiffResult, validation *sandbox.V
 		return false, "unexpected_file_deletion", fmt.Sprintf("Fast path detected %d deleted file(s).", len(diff.Deletions))
 	}
 
-	combined := diff.UnifiedDiff
-	if validation != nil && strings.TrimSpace(validation.Log) != "" {
-		combined += "\n" + validation.Log
-	}
-
 	type breakRule struct {
 		reason  string
 		markers []string
 	}
-	rules := []breakRule{
+	diffMutationRules := []breakRule{
 		{
 			reason:  "crd_change_detected",
 			markers: []string{"kind: CustomResourceDefinition", "apiextensions.k8s.io/v1"},
@@ -316,27 +317,53 @@ func inspectFastPathRenderedDiff(diff *sandbox.DiffResult, validation *sandbox.V
 			markers: []string{"BREAKING CHANGE", "removed API", "will be destroyed", "deletion detected"},
 		},
 	}
+	validationLogErrorRules := []breakRule{
+		{
+			reason:  "pvc_or_selector_mutation_detected",
+			markers: []string{"spec.selector is immutable"},
+		},
+		{
+			reason:  "destructive_rendered_diff_detected",
+			markers: []string{"BREAKING CHANGE", "removed API", "will be destroyed", "deletion detected"},
+		},
+	}
 
-	// Only inspect added/removed diff lines or explicit validation warnings.
+	// Only inspect added/removed lines for structural resource mutations so normal
+	// rendered manifests or validator summaries mentioning unchanged PVCs, CRDs,
+	// or ClusterRoles never trigger false-positive fast-path escalations.
 	var changedLines strings.Builder
-	for _, line := range strings.Split(combined, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") ||
-			strings.Contains(trimmed, "immutable") || strings.Contains(trimmed, "BREAKING") ||
-			strings.Contains(trimmed, "removed API") || strings.Contains(trimmed, "ClusterRole") ||
-			strings.Contains(trimmed, "CustomResourceDefinition") || strings.Contains(trimmed, "PersistentVolumeClaim") {
+	collectDiffLines := func(raw string) {
+		for _, line := range strings.Split(raw, "\n") {
 			if strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") {
 				continue
 			}
-			changedLines.WriteString(line)
-			changedLines.WriteByte('\n')
+			if strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") {
+				changedLines.WriteString(line)
+				changedLines.WriteByte('\n')
+			}
 		}
 	}
-	checkText := changedLines.String()
-	for _, rule := range rules {
+	collectDiffLines(diff.UnifiedDiff)
+	valLog := ""
+	if validation != nil && strings.TrimSpace(validation.Log) != "" {
+		valLog = validation.Log
+		collectDiffLines(valLog)
+	}
+
+	checkDiffText := changedLines.String()
+	for _, rule := range diffMutationRules {
 		for _, m := range rule.markers {
-			if strings.Contains(checkText, m) {
+			if strings.Contains(checkDiffText, m) {
 				return false, rule.reason, fmt.Sprintf("Detected %s (%s) in rendered diff.", rule.reason, m)
+			}
+		}
+	}
+	if valLog != "" {
+		for _, rule := range validationLogErrorRules {
+			for _, m := range rule.markers {
+				if strings.Contains(valLog, m) {
+					return false, rule.reason, fmt.Sprintf("Detected %s (%s) in validation output.", rule.reason, m)
+				}
 			}
 		}
 	}
@@ -401,8 +428,17 @@ func (r *AutomationRunReconciler) tryFastPathUpgrade(
 		origFiles[filePath] = data
 	}
 
-	// 2. Apply deterministic surgical span patches.
+	// 2. Apply deterministic surgical span patches (refreshing spans from live
+	//    sandbox bytes once if line offsets drifted between scan and run).
 	patches, patchErr := upgrades.BuildFilePatches(origFiles, upgradeIn.Changes)
+	if patchErr != nil || len(patches) == 0 {
+		if refreshed, ok := refreshChangesSpansFromFiles(origFiles, upgradeIn.Changes); ok {
+			if retryPatches, retryErr := upgrades.BuildFilePatches(origFiles, refreshed); retryErr == nil && len(retryPatches) > 0 {
+				patches = retryPatches
+				patchErr = nil
+			}
+		}
+	}
 	if patchErr != nil || len(patches) == 0 {
 		closeWithOutcome("escalated")
 		reason := "fast_path_patch_failed"
@@ -520,10 +556,35 @@ func (r *AutomationRunReconciler) tryFastPathUpgrade(
 	})
 
 	prTitle, prSummary := buildFastPathPRTitleAndSummary(upgradeIn, patches, renderedSummary)
+	changedPaths := make([]string, 0, len(patches))
+	for _, p := range patches {
+		changedPaths = append(changedPaths, p.File)
+	}
+	targetPath := ""
+	if len(changedPaths) > 0 {
+		targetPath = changedPaths[0]
+	}
+	fromVer, toVer := "", ""
+	if len(upgradeIn.Changes) > 0 {
+		ch := upgradeIn.Changes[0]
+		fromVer = ch.Dependency.CurrentValue
+		toVer = ch.NewVersion
+		if toVer == "" || toVer == fromVer {
+			fromVer = ch.Dependency.CurrentDigest
+			toVer = ch.NewDigest
+		}
+	}
 	outputBytes, err := json.Marshal(map[string]any{
 		"action":              "open_pr",
 		"title":               prTitle,
+		"prTitle":             prTitle,
 		"summary":             prSummary,
+		"targetPath":          targetPath,
+		"fromVersion":         fromVer,
+		"toVersion":           toVer,
+		"changedPaths":        changedPaths,
+		"destructive":         false,
+		"injectionDetected":   false,
 		"upgradeMode":         "fast_path",
 		"llmCalls":            0,
 		"packageName":         upgradeIn.PackageName,
@@ -612,6 +673,35 @@ func buildFastPathPRTitleAndSummary(in *upgrades.RunInput, patches []upgrades.Fi
 		}
 	}
 	return title, b.String()
+}
+
+func refreshChangesSpansFromFiles(files map[string][]byte, changes []upgrades.VersionChange) ([]upgrades.VersionChange, bool) {
+	extracted, err := upgrades.ExtractRepository(files, upgrades.ScanOptions{})
+	if err != nil || len(extracted) == 0 {
+		return nil, false
+	}
+	refreshed := make([]upgrades.VersionChange, len(changes))
+	matchedAny := false
+	for i, ch := range changes {
+		refreshed[i] = ch
+		for _, dep := range extracted {
+			if dep.File != ch.Dependency.File || !strings.EqualFold(dep.PackageName, ch.Dependency.PackageName) {
+				continue
+			}
+			if ch.Dependency.Manager != "" && dep.Manager != ch.Dependency.Manager {
+				continue
+			}
+			if ch.Dependency.CurrentValue != "" && dep.CurrentValue != ch.Dependency.CurrentValue {
+				continue
+			}
+			refreshed[i].Dependency.Line = dep.Line
+			refreshed[i].Dependency.VersionSpan = dep.VersionSpan
+			refreshed[i].Dependency.DigestSpan = dep.DigestSpan
+			matchedAny = true
+			break
+		}
+	}
+	return refreshed, matchedAny
 }
 
 func shortDigest(d string) string {

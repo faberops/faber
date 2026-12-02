@@ -187,7 +187,7 @@ func validateModelProtocol(protocol string) error {
 
 func validateDatasourceKind(kind string) error {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "", "github-releases", "github-tags", "helm-index", "grafana-dashboards", "talos-factory":
+	case "", "github-releases", "github-tags", "helm-index", "grafana-dashboards", "custom.grafana-dashboards", "talos-factory", "custom.talos-factory", "pypi":
 		return nil
 	default:
 		return fmt.Errorf("unsupported datasource kind %q", kind)

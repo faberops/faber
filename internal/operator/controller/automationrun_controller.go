@@ -578,7 +578,8 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		eng       *runner.Runner
 		runGov    *governor.Governor
 	)
-	if !fastPathCompleted || strings.TrimSpace(eff.Model.Verifier) != "" {
+	needLLMClient := !fastPathCompleted || (strings.TrimSpace(eff.Model.Verifier) != "" && auto.Spec.Trust != faberv1beta1.TrustLevelObserve)
+	if needLLMClient {
 		llmClient, llmErr := r.buildLLMClient(execCtx, auto.Namespace, resolved.LLMConnector)
 		if llmErr != nil {
 			if !fastPathCompleted {

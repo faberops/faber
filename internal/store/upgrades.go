@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -12,18 +14,35 @@ const (
 	maxUpgradeListLimit     = 1000
 )
 
+// PackageObservationMetadata persists the latest scan soak and cluster pre-flight
+// metadata alongside a PackageObservation so /api/v1/upgrades survives restarts.
+type PackageObservationMetadata struct {
+	AutomationName    string     `json:"automationName,omitempty"`
+	CurrentVersion    string     `json:"currentVersion,omitempty"`
+	UpdateType        string     `json:"updateType,omitempty"`
+	SoakReadyAt       *time.Time `json:"soakReadyAt,omitempty"`
+	ClusterHealth     string     `json:"clusterHealth,omitempty"`
+	PreflightDeferred bool       `json:"preflightDeferred,omitempty"`
+	PreflightReason   string     `json:"preflightReason,omitempty"`
+	ExternallyExposed bool       `json:"externallyExposed,omitempty"`
+	ActiveCVEs        []string   `json:"activeCves,omitempty"`
+	BypassSoak        bool       `json:"bypassSoak,omitempty"`
+	BypassSoakReason  string     `json:"bypassSoakReason,omitempty"`
+}
+
 // PackageObservation records when a package version or digest was first observed
 // for accurate minimumReleaseAge soak enforcement, partitioned by TenantNamespace.
 type PackageObservation struct {
-	TenantNamespace    string     `json:"tenantNamespace"`
-	Repo               string     `json:"repo"`
-	Manager            string     `json:"manager"`
-	PackageName        string     `json:"packageName"`
-	Version            string     `json:"version"`
-	Digest             string     `json:"digest,omitempty"`
-	FirstSeenAt        time.Time  `json:"firstSeenAt"`
-	ReleasePublishedAt *time.Time `json:"releasePublishedAt,omitempty"`
-	UpdatedAt          time.Time  `json:"updatedAt"`
+	TenantNamespace    string                      `json:"tenantNamespace"`
+	Repo               string                      `json:"repo"`
+	Manager            string                      `json:"manager"`
+	PackageName        string                      `json:"packageName"`
+	Version            string                      `json:"version"`
+	Digest             string                      `json:"digest,omitempty"`
+	FirstSeenAt        time.Time                   `json:"firstSeenAt"`
+	ReleasePublishedAt *time.Time                  `json:"releasePublishedAt,omitempty"`
+	UpdatedAt          time.Time                   `json:"updatedAt"`
+	Metadata           *PackageObservationMetadata `json:"metadata,omitempty"`
 }
 
 // PackageObservationFilter restricts ListPackageObservations queries.
@@ -173,4 +192,54 @@ func clampUpgradeListLimit(limit int) int {
 		return maxUpgradeListLimit
 	}
 	return limit
+}
+
+func encodePackageObservationMetadata(meta *PackageObservationMetadata) (string, error) {
+	if meta == nil {
+		return "", nil
+	}
+	clean := PackageObservationMetadata{
+		AutomationName:    strings.TrimSpace(meta.AutomationName),
+		CurrentVersion:    strings.TrimSpace(meta.CurrentVersion),
+		UpdateType:        strings.TrimSpace(meta.UpdateType),
+		ClusterHealth:     strings.TrimSpace(meta.ClusterHealth),
+		PreflightDeferred: meta.PreflightDeferred,
+		PreflightReason:   strings.TrimSpace(meta.PreflightReason),
+		ExternallyExposed: meta.ExternallyExposed,
+		BypassSoak:        meta.BypassSoak,
+		BypassSoakReason:  strings.TrimSpace(meta.BypassSoakReason),
+	}
+	if meta.SoakReadyAt != nil && !meta.SoakReadyAt.IsZero() {
+		t := meta.SoakReadyAt.UTC()
+		clean.SoakReadyAt = &t
+	}
+	if len(meta.ActiveCVEs) > 0 {
+		clean.ActiveCVEs = make([]string, 0, len(meta.ActiveCVEs))
+		for _, cve := range meta.ActiveCVEs {
+			if trimmed := strings.TrimSpace(cve); trimmed != "" {
+				clean.ActiveCVEs = append(clean.ActiveCVEs, trimmed)
+			}
+		}
+	}
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		return "", fmt.Errorf("store: marshal package observation metadata: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodePackageObservationMetadata(raw string) (*PackageObservationMetadata, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var meta PackageObservationMetadata
+	if err := json.Unmarshal([]byte(trimmed), &meta); err != nil {
+		return nil, fmt.Errorf("store: decode package observation metadata: %w", err)
+	}
+	if meta.SoakReadyAt != nil {
+		t := meta.SoakReadyAt.UTC()
+		meta.SoakReadyAt = &t
+	}
+	return &meta, nil
 }

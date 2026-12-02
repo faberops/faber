@@ -147,14 +147,16 @@ func ScanFiles(files map[string][]byte, opts ScanOptions) ([]Dependency, error) 
 		if enabled[faberv1beta1.DependencyManagerAqua] && isAquaFile(p) {
 			deps = append(deps, extractAquaFile(p, data)...)
 		}
-		if enabled[faberv1beta1.DependencyManagerInlineAnnotations] || enabled[faberv1beta1.DependencyManagerGrafanaDashboard] {
+		if enabled[faberv1beta1.DependencyManagerInlineAnnotations] || enabled[faberv1beta1.DependencyManagerGrafanaDashboard] || enabled[faberv1beta1.DependencyManagerTalos] {
 			annDeps := extractInlineAnnotations(p, data, enabled)
 			deps = append(deps, annDeps...)
 		}
 	}
 
-	// Enrich dependencies with shared OCIRepository consumer lists and directory-level env keys.
+	// Enrich dependencies with canonical datasources, shared OCIRepository consumer lists,
+	// and directory-level env keys.
 	for i := range deps {
+		deps[i].Datasource = NormalizeDatasource(deps[i].Datasource)
 		if deps[i].Manager == faberv1beta1.DependencyManagerFluxOCI && deps[i].SharedSourceRef != "" {
 			if consumers := idx.ociConsumers[deps[i].SharedSourceRef]; len(consumers) > 0 {
 				deps[i].AffectedReleases = uniqueSortedStrings(consumers)

@@ -176,9 +176,14 @@ func (s *Server) handleListUpgrades(w http.ResponseWriter, r *http.Request) {
 			for _, sn := range s.upgradeTriggerer.PackageHealthSnapshots(ns) {
 				k := fmt.Sprintf("%s|%s|%s|%s", sn.TenantNamespace, sn.Repo, sn.Manager, sn.PackageName)
 				snapMap[k] = sn
+				if tv := strings.TrimSpace(sn.TargetVersion); tv != "" {
+					snapMap[k+"|"+tv] = sn
+				}
 			}
 		}
 	}
+
+	minAgeLookup := s.loadUpgradeSoakAgeLookup(r.Context(), queryNamespaces)
 
 	observations := make([]UpgradeObservationView, 0)
 	quarantines := make([]store.VersionQuarantine, 0)
@@ -197,7 +202,7 @@ func (s *Server) handleListUpgrades(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, obs := range obsList {
-			view := buildUpgradeObservationView(obs, snapMap, now)
+			view := buildUpgradeObservationView(obs, snapMap, minAgeLookup, now)
 			observations = append(observations, view)
 		}
 
@@ -577,9 +582,108 @@ func (s *Server) resolveUpgradeQueryNamespaces(ctx context.Context, targetNS []s
 	return out
 }
 
+type upgradeSoakAgeLookup struct {
+	byAuto      map[string]*faberv1beta1.MinimumReleaseAgeConfig // key: ns/automationName
+	byNamespace map[string]*faberv1beta1.MinimumReleaseAgeConfig // key: ns (fallback)
+}
+
+func (l *upgradeSoakAgeLookup) resolve(namespace, automationName string) *faberv1beta1.MinimumReleaseAgeConfig {
+	if l == nil {
+		return nil
+	}
+	ns := strings.TrimSpace(namespace)
+	auto := strings.TrimSpace(automationName)
+	if ns != "" && auto != "" {
+		if cfg, ok := l.byAuto[ns+"/"+auto]; ok && cfg != nil {
+			return cfg
+		}
+	}
+	if ns != "" {
+		if cfg, ok := l.byNamespace[ns]; ok && cfg != nil {
+			return cfg
+		}
+	}
+	return nil
+}
+
+func (s *Server) loadUpgradeSoakAgeLookup(ctx context.Context, namespaces []string) *upgradeSoakAgeLookup {
+	lookup := &upgradeSoakAgeLookup{
+		byAuto:      make(map[string]*faberv1beta1.MinimumReleaseAgeConfig),
+		byNamespace: make(map[string]*faberv1beta1.MinimumReleaseAgeConfig),
+	}
+	if s.k8sReader == nil {
+		return lookup
+	}
+
+	for _, ns := range namespaces {
+		var pbList faberv1beta1.PlaybookList
+		pbByName := make(map[string]*faberv1beta1.Playbook)
+		pbByOCI := make(map[string]*faberv1beta1.Playbook)
+		if err := s.k8sReader.List(ctx, &pbList, listOptionsForNamespace(ns)...); err == nil {
+			sort.Slice(pbList.Items, func(i, j int) bool {
+				return pbList.Items[i].Name < pbList.Items[j].Name
+			})
+			for i := range pbList.Items {
+				pb := &pbList.Items[i]
+				pbByName[pb.Name] = pb
+				if pb.Spec.Source != nil && strings.TrimSpace(pb.Spec.Source.OCI) != "" {
+					pbByOCI[strings.TrimSpace(pb.Spec.Source.OCI)] = pb
+				}
+				if _, hasNS := lookup.byNamespace[ns]; !hasNS {
+					if cfg := extractPlaybookMinimumReleaseAge(pb); cfg != nil {
+						lookup.byNamespace[ns] = cfg
+					}
+				}
+			}
+		}
+
+		var autoList faberv1beta1.AutomationList
+		if err := s.k8sReader.List(ctx, &autoList, listOptionsForNamespace(ns)...); err == nil {
+			sort.Slice(autoList.Items, func(i, j int) bool {
+				return autoList.Items[i].Name < autoList.Items[j].Name
+			})
+			for i := range autoList.Items {
+				auto := &autoList.Items[i]
+				var pb *faberv1beta1.Playbook
+				if auto.Spec.PlaybookRef != nil && strings.TrimSpace(auto.Spec.PlaybookRef.Name) != "" {
+					pb = pbByName[strings.TrimSpace(auto.Spec.PlaybookRef.Name)]
+				} else if auto.Spec.Playbook != nil && strings.TrimSpace(auto.Spec.Playbook.OCI) != "" {
+					pb = pbByOCI[strings.TrimSpace(auto.Spec.Playbook.OCI)]
+				}
+				cfg := extractPlaybookMinimumReleaseAge(pb)
+				if cfg != nil {
+					lookup.byAuto[ns+"/"+auto.Name] = cfg
+					if !auto.Spec.Suspended {
+						lookup.byNamespace[ns] = cfg
+					}
+				}
+			}
+		}
+	}
+	return lookup
+}
+
+func extractPlaybookMinimumReleaseAge(pb *faberv1beta1.Playbook) *faberv1beta1.MinimumReleaseAgeConfig {
+	if pb == nil {
+		return nil
+	}
+	for _, trig := range pb.Spec.Triggers {
+		if trig.DependencyScan != nil {
+			if trig.DependencyScan.MinimumReleaseAge != nil {
+				return trig.DependencyScan.MinimumReleaseAge.DeepCopy()
+			}
+			// Return a non-nil empty config so EffectiveForUpdateType applies the
+			// canonical default soak duration (72h) for dependencyScan triggers.
+			return &faberv1beta1.MinimumReleaseAgeConfig{}
+		}
+	}
+	return nil
+}
+
 func buildUpgradeObservationView(
 	obs store.PackageObservation,
 	snapMap map[string]trigger.PackageScanSnapshot,
+	minAgeLookup *upgradeSoakAgeLookup,
 	now time.Time,
 ) UpgradeObservationView {
 	view := UpgradeObservationView{
@@ -596,8 +700,18 @@ func buildUpgradeObservationView(
 		ClusterHealth:      "unknown",
 	}
 
-	k := fmt.Sprintf("%s|%s|%s|%s", obs.TenantNamespace, obs.Repo, obs.Manager, obs.PackageName)
-	if sn, ok := snapMap[k]; ok {
+	baseKey := fmt.Sprintf("%s|%s|%s|%s", obs.TenantNamespace, obs.Repo, obs.Manager, obs.PackageName)
+	sn, ok := snapMap[baseKey+"|"+obs.Version]
+	if !ok && obs.Digest != "" {
+		sn, ok = snapMap[baseKey+"|"+obs.Digest]
+	}
+	if !ok {
+		if cand, exists := snapMap[baseKey]; exists &&
+			(cand.TargetVersion == "" || cand.TargetVersion == obs.Version || cand.TargetVersion == obs.Digest) {
+			sn, ok = cand, true
+		}
+	}
+	if ok {
 		view.CurrentVersion = sn.CurrentVersion
 		view.UpdateType = string(sn.UpdateType)
 		view.AutomationName = sn.AutomationName
@@ -625,6 +739,60 @@ func buildUpgradeObservationView(
 			view.SoakStatus = "soaking"
 			view.SoakRemainingSec = int64(sn.SoakRemaining.Seconds())
 		}
+		return view
+	}
+
+	// Fallback after controller restart when live in-memory scan snapshots are empty:
+	// reconstruct pre-flight fields from persisted metadata and recompute soakStatus
+	// and soakRemainingSeconds dynamically against now.
+	var effectiveReadyAt *time.Time
+	if obs.Metadata != nil {
+		view.CurrentVersion = obs.Metadata.CurrentVersion
+		view.UpdateType = obs.Metadata.UpdateType
+		view.AutomationName = obs.Metadata.AutomationName
+		view.ExternallyExposed = obs.Metadata.ExternallyExposed
+		view.ActiveCVEs = append([]string(nil), obs.Metadata.ActiveCVEs...)
+		view.BypassSoak = obs.Metadata.BypassSoak
+		view.BypassSoakReason = obs.Metadata.BypassSoakReason
+		view.PreflightReason = obs.Metadata.PreflightReason
+		if obs.Metadata.ClusterHealth != "" {
+			view.ClusterHealth = obs.Metadata.ClusterHealth
+		}
+		if obs.Metadata.SoakReadyAt != nil && !obs.Metadata.SoakReadyAt.IsZero() {
+			t := obs.Metadata.SoakReadyAt.UTC()
+			effectiveReadyAt = &t
+		}
+	}
+
+	// Also support legacy observations (persisted before v2.3.1 metadata_json) by
+	// computing readyAt from release_published_at / first_seen_at + Automation MinimumReleaseAge.
+	if effectiveReadyAt == nil && (obs.Metadata == nil || (!obs.Metadata.BypassSoak && !obs.Metadata.PreflightDeferred)) {
+		if minAgeCfg := minAgeLookup.resolve(obs.TenantNamespace, view.AutomationName); minAgeCfg != nil {
+			if requiredAge := minAgeCfg.EffectiveForUpdateType(view.UpdateType); requiredAge > 0 {
+				observedAt := obs.FirstSeenAt.UTC()
+				if obs.ReleasePublishedAt != nil && !obs.ReleasePublishedAt.IsZero() {
+					observedAt = obs.ReleasePublishedAt.UTC()
+				}
+				if !observedAt.IsZero() {
+					ready := observedAt.Add(requiredAge)
+					effectiveReadyAt = &ready
+				}
+			}
+		}
+	}
+
+	switch {
+	case obs.Metadata != nil && obs.Metadata.PreflightDeferred:
+		view.SoakStatus = "deferred"
+	case obs.Metadata != nil && obs.Metadata.BypassSoak:
+		view.SoakStatus = "bypassed"
+	case effectiveReadyAt != nil && now.Before(*effectiveReadyAt):
+		view.SoakStatus = "soaking"
+		view.SoakRemainingSec = int64(effectiveReadyAt.Sub(now).Seconds())
+		readyCopy := effectiveReadyAt.UTC()
+		view.SoakReadyAt = &readyCopy
+	default:
+		view.SoakStatus = "ready"
 	}
 	return view
 }
