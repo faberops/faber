@@ -77,6 +77,7 @@ func (r *AutomationRunReconciler) evaluateRunPreChecks(
 	ctx context.Context,
 	auto *faberv1beta1.Automation,
 	pb *faberv1beta1.Playbook,
+	repo *faberv1beta1.Repository,
 	run *faberv1beta1.AutomationRun,
 	storeRun *store.Run,
 	runID string,
@@ -135,12 +136,14 @@ func (r *AutomationRunReconciler) evaluateRunPreChecks(
 	}
 
 	// Deterministic healthy short-circuit: $0.00 cost and 0 LLM tokens.
+	skippedStatusPosted := r.postPreCheckSkippedCommitStatus(ctx, pb, repo, run, logger)
 	finishedAt := nowFn().UTC()
 	finishedMeta := metav1.NewTime(finishedAt)
 	outputBytes, marshalErr := json.Marshal(map[string]any{
-		"action":         "noop",
-		"preCheckPassed": true,
-		"summary":        pcRes.Summary,
+		"action":              "noop",
+		"preCheckPassed":      true,
+		"skippedStatusPosted": skippedStatusPosted,
+		"summary":             pcRes.Summary,
 	})
 	if marshalErr != nil {
 		outputBytes = []byte(`{"action":"noop","preCheckPassed":true}`)
@@ -365,6 +368,7 @@ type routeDispatchOptions struct {
 	VerifierRan      bool
 	VerifierApproved bool
 	VerifierReason   string
+	VerifierModel    string
 	NextSeq          func() int
 	Logger           *slog.Logger
 }
@@ -388,7 +392,9 @@ func (r *AutomationRunReconciler) evaluateRoutesApprovalNeed(
 	now := nowFn().UTC()
 
 	for _, m := range opts.MatchedRoutes {
-		if m.Action.Kind == action.ActionKindNoop || m.Action.Kind == faberv1beta1.ActionKindNotify {
+		if m.Action.Kind == action.ActionKindNoop ||
+			m.Action.Kind == faberv1beta1.ActionKindNotify ||
+			m.Action.Kind == faberv1beta1.ActionKindReviewPR {
 			continue
 		}
 		dispReq, err := r.buildActionDispatchRequest(ctx, m, opts, false)
@@ -669,6 +675,16 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 			if impersonatedActor != "" {
 				stepPayload["impersonatedActor"] = impersonatedActor
 			}
+			if dispRes.ReviewResult != nil {
+				stepPayload["reviewEvent"] = string(dispRes.ReviewResult.EffectiveEvent)
+				stepPayload["riskScore"] = dispRes.ReviewResult.RiskScore
+				stepPayload["commitStatusContext"] = dispRes.ReviewResult.CommitStatusContext
+				stepPayload["commitStatusState"] = string(dispRes.ReviewResult.CommitStatusState)
+				if dispRes.ReviewResult.DowngradedFrom != "" {
+					stepPayload["downgradedFrom"] = string(dispRes.ReviewResult.DowngradedFrom)
+					stepPayload["downgradeReason"] = dispRes.ReviewResult.DowngradeReason
+				}
+			}
 			appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
 				RunID:       opts.RunID,
 				Seq:         seq,
@@ -707,6 +723,7 @@ func needsForgeClientForAction(kind faberv1beta1.ActionKind) bool {
 	case faberv1beta1.ActionKindOpenPR,
 		faberv1beta1.ActionKindCommentOnPR,
 		faberv1beta1.ActionKindPushToPR,
+		faberv1beta1.ActionKindReviewPR,
 		faberv1beta1.ActionKindCreateIssue:
 		return true
 	default:
@@ -858,6 +875,9 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 			p.Diff = opts.Tier1.Diff
 		}
 		req.PushToPR = p
+
+	case faberv1beta1.ActionKindReviewPR:
+		req.ReviewPR = buildReviewPRActionRequest(actCopy, outputMap, inputMap, opts, summary, ResolveAttribution(r.Attribution, repo))
 
 	case faberv1beta1.ActionKindCreateIssue:
 		issueTitle := firstNonEmptyString(
@@ -1094,6 +1114,11 @@ func extractPRNumber(outputMap, inputMap map[string]any, run *faberv1beta1.Autom
 	if n := extractIntFromMap(inputMap, "prNumber", "pr_number", "pullRequestNumber"); n > 0 {
 		return n
 	}
+	if prMap, ok := inputMap["pr"].(map[string]any); ok && prMap != nil {
+		if n := extractIntFromMap(prMap, "number", "prNumber"); n > 0 {
+			return n
+		}
+	}
 	if run != nil && run.Annotations != nil {
 		if raw := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationPRNumber]); raw != "" {
 			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
@@ -1102,6 +1127,349 @@ func extractPRNumber(outputMap, inputMap map[string]any, run *faberv1beta1.Autom
 		}
 	}
 	return 0
+}
+
+func extractPRHeadSHA(outputMap, inputMap map[string]any, run *faberv1beta1.AutomationRun) string {
+	if sha := firstNonEmptyString(
+		stringFromMap(outputMap, "commitSHA"),
+		stringFromMap(outputMap, "commitSha"),
+		stringFromMap(outputMap, "headSHA"),
+		stringFromMap(outputMap, "headSha"),
+	); sha != "" {
+		return sha
+	}
+	if sha := firstNonEmptyString(
+		stringFromMap(inputMap, "headSHA"),
+		stringFromMap(inputMap, "headSha"),
+		stringFromMap(inputMap, "commitSHA"),
+		stringFromMap(inputMap, "commitSha"),
+	); sha != "" {
+		return sha
+	}
+	if prMap, ok := inputMap["pr"].(map[string]any); ok && prMap != nil {
+		if sha := firstNonEmptyString(
+			stringFromMap(prMap, "headSHA"),
+			stringFromMap(prMap, "headSha"),
+			stringFromMap(prMap, "head_sha"),
+		); sha != "" {
+			return sha
+		}
+	}
+	if run != nil && run.Annotations != nil {
+		if sha := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationPRHeadSHA]); sha != "" {
+			return sha
+		}
+	}
+	return ""
+}
+
+func buildReviewPRActionRequest(
+	act faberv1beta1.PlaybookAction,
+	outputMap, inputMap map[string]any,
+	opts routeDispatchOptions,
+	summary string,
+	attribution *forge.Attribution,
+) *action.ReviewPRActionRequest {
+	prNum := extractPRNumber(outputMap, inputMap, opts.Run)
+	commitSHA := extractPRHeadSHA(outputMap, inputMap, opts.Run)
+
+	verdictRaw := firstNonEmptyString(
+		stringFromMap(outputMap, "verdict"),
+		stringFromMap(outputMap, "reviewEvent"),
+		stringFromMap(outputMap, "review_event"),
+		stringFromMap(outputMap, "event"),
+	)
+	riskScore, riskSet := extractRiskScore(outputMap)
+
+	reviewSummary := firstNonEmptyString(
+		stringFromMap(outputMap, "reviewBody"),
+		stringFromMap(outputMap, "body"),
+		summary,
+		stringFromMap(outputMap, "summary"),
+	)
+	comments := extractReviewComments(outputMap)
+
+	changedPaths := extractStringSliceFromMaps(outputMap, "changedPaths", "changed_paths", "paths")
+	changedPaths = append(changedPaths, extractStringSliceFromMaps(inputMap, "changedPaths", "changed_paths", "paths")...)
+	if prMap, ok := inputMap["pr"].(map[string]any); ok && prMap != nil {
+		changedPaths = append(changedPaths, extractStringSliceFromMaps(prMap, "paths", "files")...)
+	}
+
+	changedKinds := extractStringSliceFromMaps(outputMap, "changedKinds", "changed_kinds", "kinds")
+	if prMap, ok := inputMap["pr"].(map[string]any); ok && prMap != nil {
+		changedKinds = append(changedKinds, extractStringSliceFromMaps(prMap, "kinds")...)
+	}
+
+	destructive := extractBoolFromMap(outputMap, "destructive", "destructiveDiff", "destructive_diff")
+	destructiveReason := firstNonEmptyString(
+		stringFromMap(outputMap, "destructiveReason"),
+		stringFromMap(outputMap, "destructive_reason"),
+	)
+
+	unifiedDiff := firstNonEmptyString(
+		stringFromMap(outputMap, "unifiedDiff"),
+		stringFromMap(inputMap, "unifiedDiff"),
+		stringFromMap(inputMap, "diff"),
+	)
+	if opts.Tier1 != nil && opts.Tier1.Diff != nil {
+		if unifiedDiff == "" {
+			unifiedDiff = opts.Tier1.Diff.UnifiedDiff
+		}
+		for _, a := range opts.Tier1.Diff.Additions {
+			changedPaths = append(changedPaths, a.Path)
+		}
+		for _, d := range opts.Tier1.Diff.Deletions {
+			changedPaths = append(changedPaths, d.Path)
+		}
+	}
+
+	verifierModel := strings.TrimSpace(opts.VerifierModel)
+	if verifierModel == "" && opts.Tier1 != nil {
+		verifierModel = strings.TrimSpace(opts.Tier1.VerifierModel)
+	}
+	verifierSummary := strings.TrimSpace(opts.VerifierReason)
+	if verifierSummary == "" && opts.Tier1 != nil {
+		verifierSummary = strings.TrimSpace(opts.Tier1.VerifierSummary)
+	}
+
+	var statusCtx string
+	if act.ReviewPR != nil {
+		statusCtx = act.ReviewPR.EffectiveCommitStatusContext()
+	}
+
+	return &action.ReviewPRActionRequest{
+		PRNumber:            prNum,
+		CommitSHA:           commitSHA,
+		Summary:             reviewSummary,
+		RequestedEvent:      forge.ReviewEvent(verdictRaw),
+		RiskScore:           riskScore,
+		RiskScoreSet:        riskSet,
+		Comments:            comments,
+		CommitStatusContext: statusCtx,
+		Attribution:         attribution,
+		ChangedPaths:        changedPaths,
+		ChangedKinds:        changedKinds,
+		UnifiedDiff:         unifiedDiff,
+		DestructiveDiff:     destructive,
+		DestructiveReason:   destructiveReason,
+		VerifierModel:       verifierModel,
+		VerifierSummary:     verifierSummary,
+		VerifierRan:         opts.VerifierRan,
+		VerifierApproved:    opts.VerifierApproved,
+	}
+}
+
+func extractRiskScore(m map[string]any) (int32, bool) {
+	if m == nil {
+		return 0, false
+	}
+	for _, key := range []string{"riskScore", "risk_score", "risk"} {
+		raw, ok := m[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch tv := raw.(type) {
+		case float64:
+			return int32(tv), true
+		case int:
+			return int32(tv), true // #nosec G115 -- clamped to 0..5 by evaluateReviewPolicy
+		case int32:
+			return tv, true
+		case int64:
+			return int32(tv), true // #nosec G115 -- clamped to 0..5 by evaluateReviewPolicy
+		case string:
+			if parsed, err := strconv.ParseInt(strings.TrimSpace(tv), 10, 32); err == nil {
+				return int32(parsed), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func extractReviewComments(m map[string]any) []forge.PRReviewComment {
+	if m == nil {
+		return nil
+	}
+	var rawList []any
+	for _, key := range []string{"comments", "inlineComments", "inline_comments"} {
+		if list, ok := m[key].([]any); ok && len(list) > 0 {
+			rawList = list
+			break
+		}
+	}
+	if len(rawList) == 0 {
+		return nil
+	}
+	out := make([]forge.PRReviewComment, 0, len(rawList))
+	for _, item := range rawList {
+		cm, ok := item.(map[string]any)
+		if !ok || cm == nil {
+			continue
+		}
+		p := firstNonEmptyString(stringFromMap(cm, "path"), stringFromMap(cm, "file"))
+		line := extractIntFromMap(cm, "line", "endLine", "end_line")
+		body := firstNonEmptyString(stringFromMap(cm, "body"), stringFromMap(cm, "message"), stringFromMap(cm, "comment"))
+		suggestion := stringFromMap(cm, "suggestion")
+		side := stringFromMap(cm, "side")
+		if p == "" || line < 1 || (body == "" && suggestion == "") {
+			continue
+		}
+		out = append(out, forge.PRReviewComment{
+			Path:       p,
+			Line:       line,
+			Side:       side,
+			Body:       body,
+			Suggestion: suggestion,
+		})
+	}
+	return out
+}
+
+func extractStringSliceFromMaps(m map[string]any, keys ...string) []string {
+	if m == nil {
+		return nil
+	}
+	var out []string
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch tv := raw.(type) {
+		case []string:
+			for _, s := range tv {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		case []any:
+			for _, item := range tv {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					out = append(out, strings.TrimSpace(s))
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractBoolFromMap(m map[string]any, keys ...string) bool {
+	if m == nil {
+		return false
+	}
+	for _, k := range keys {
+		if v, ok := m[k].(bool); ok && v {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *AutomationRunReconciler) postPreCheckSkippedCommitStatus(
+	ctx context.Context,
+	pb *faberv1beta1.Playbook,
+	repo *faberv1beta1.Repository,
+	run *faberv1beta1.AutomationRun,
+	logger *slog.Logger,
+) bool {
+	if pb == nil || repo == nil || run == nil {
+		return false
+	}
+	postSkipped, statusCtx := resolvePreCheckSkippedStatusConfig(pb)
+	if !postSkipped {
+		return false
+	}
+	var inputMap map[string]any
+	if run.Spec.Input != nil {
+		inputMap = parseJSONMap(run.Spec.Input.Raw)
+	}
+	headSHA := extractPRHeadSHA(nil, inputMap, run)
+	prNum := extractPRNumber(nil, inputMap, run)
+	if headSHA == "" && prNum <= 0 {
+		return false
+	}
+	drv, err := r.buildForge(ctx, repo)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("unable to post preCheck skipped commit status: forge init failed", slog.Any("error", err))
+		}
+		return false
+	}
+	fc, ok := forge.AsClient(drv)
+	if !ok {
+		return false
+	}
+	if headSHA == "" && prNum > 0 {
+		if info, infoErr := fc.GetPullRequestInfo(ctx, prNum); infoErr == nil && info != nil {
+			headSHA = strings.TrimSpace(info.HeadSHA)
+		}
+	}
+	if headSHA == "" {
+		return false
+	}
+	if _, err := fc.SetCommitStatus(ctx, forge.CommitStatusRequest{
+		SHA:         headSHA,
+		Context:     statusCtx,
+		State:       forge.CommitStatusStateSuccess,
+		Description: "skipped",
+	}); err != nil {
+		if logger != nil {
+			logger.Warn("failed to post preCheck skipped commit status",
+				slog.String("context", statusCtx),
+				slog.Any("error", err),
+			)
+		}
+		return false
+	}
+	return true
+}
+
+func resolvePreCheckSkippedStatusConfig(pb *faberv1beta1.Playbook) (enabled bool, statusCtx string) {
+	if pb == nil {
+		return false, faberv1beta1.DefaultCommitStatusContext
+	}
+	statusCtx = faberv1beta1.DefaultCommitStatusContext
+	for i := range pb.Spec.Actions {
+		act := &pb.Spec.Actions[i]
+		if act.Kind == faberv1beta1.ActionKindReviewPR {
+			if act.ReviewPR != nil {
+				statusCtx = act.ReviewPR.EffectiveCommitStatusContext()
+				if act.ReviewPR.EffectivePostSkippedStatus() {
+					return true, statusCtx
+				}
+			} else {
+				return true, statusCtx
+			}
+		}
+	}
+	for i := range pb.Spec.Triggers {
+		trig := &pb.Spec.Triggers[i]
+		if trig.Webhook != nil && trig.Webhook.PullRequest != nil && trig.Webhook.PullRequest.PostSkippedStatus {
+			return true, trig.Webhook.PullRequest.EffectiveCommitStatusContext()
+		}
+	}
+	return false, statusCtx
+}
+
+func hasReviewPRPlaybookAction(pb *faberv1beta1.Playbook) bool {
+	if pb == nil {
+		return false
+	}
+	for i := range pb.Spec.Actions {
+		if pb.Spec.Actions[i].Kind == faberv1beta1.ActionKindReviewPR {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMatchedReviewPRRoute(routes []MatchedPlaybookRoute) bool {
+	for i := range routes {
+		if routes[i].Action.Kind == faberv1beta1.ActionKindReviewPR {
+			return true
+		}
+	}
+	return false
 }
 
 func extractK8sActionRequest(outputMap map[string]any, defaultNamespace string) (*action.K8sActionRequest, error) {

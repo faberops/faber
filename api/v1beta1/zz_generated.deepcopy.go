@@ -1089,6 +1089,11 @@ func (in *PRTriggerControls) DeepCopyInto(out *PRTriggerControls) {
 		*out = new(v1.Duration)
 		**out = **in
 	}
+	if in.MaxRunsPerPR != nil {
+		in, out := &in.MaxRunsPerPR, &out.MaxRunsPerPR
+		*out = new(int32)
+		**out = **in
+	}
 	if in.CommentCommands != nil {
 		in, out := &in.CommentCommands, &out.CommentCommands
 		*out = make([]string, len(*in))
@@ -1834,6 +1839,11 @@ func (in *ReviewPRConfig) DeepCopyInto(out *ReviewPRConfig) {
 	if in.PostSkippedStatus != nil {
 		in, out := &in.PostSkippedStatus, &out.PostSkippedStatus
 		*out = new(bool)
+		**out = **in
+	}
+	if in.MaxRiskScoreForApprove != nil {
+		in, out := &in.MaxRiskScoreForApprove, &out.MaxRiskScoreForApprove
+		*out = new(int32)
 		**out = **in
 	}
 	if in.AllowRequestChanges != nil {

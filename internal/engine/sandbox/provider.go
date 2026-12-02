@@ -255,6 +255,21 @@ func (p *AgentSandboxProvider) Acquire(ctx context.Context, runID string) (runne
 		}
 	}
 
+	if len(prepared.ContextTarGz) > 0 {
+		if err := client.ExtractTar(ctx, sess.workspaceDir, prepared.ContextTarGz); err != nil {
+			if closeErr := sess.Close(context.WithoutCancel(ctx)); closeErr != nil {
+				p.cfg.Logger.Warn("close sandbox after context archive inject failure", slog.Any("error", closeErr))
+			}
+			return nil, fmt.Errorf("sandbox: inject read-only context archive: %w", err)
+		}
+		if err := sess.lockReadOnlyContextDir(ctx); err != nil {
+			if closeErr := sess.Close(context.WithoutCancel(ctx)); closeErr != nil {
+				p.cfg.Logger.Warn("close sandbox after context lock failure", slog.Any("error", closeErr))
+			}
+			return nil, fmt.Errorf("sandbox: protect read-only context directory: %w", err)
+		}
+	}
+
 	p.cfg.Logger.Info("tier1 sandbox claim ready",
 		slog.String("run_id", runID),
 		slog.String("policy", p.cfg.PolicyName),
@@ -629,6 +644,9 @@ func (s *Session) populateDiffFromListing(ctx context.Context, symlinkSet map[st
 			})
 			continue
 		}
+		if rel == FaberContextDir || strings.HasPrefix(rel, FaberContextDir+"/") {
+			continue
+		}
 		if e.Type != "file" {
 			continue
 		}
@@ -772,6 +790,25 @@ func (s *Session) initOfflineGit(ctx context.Context, hasGitDir bool, bundle *Re
 	}
 	if res.ExitCode != 0 {
 		return fmt.Errorf("git init exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	return nil
+}
+
+// lockReadOnlyContextDir adds .faber-context/ to offline git excludes and removes
+// write permissions on mounted controller-fetched evidence files.
+func (s *Session) lockReadOnlyContextDir(ctx context.Context) error {
+	script := "if [ -d .git/info ]; then grep -qxF '.faber-context/' .git/info/exclude 2>/dev/null || printf '.faber-context/\\n' >> .git/info/exclude; fi\n" +
+		"if [ -d .faber-context ]; then find .faber-context -type f -exec chmod 0444 {} + && chmod 0555 .faber-context; fi\n"
+	res, err := s.client.Exec(ctx, ExecRequest{
+		Command: []string{"sh", "-c", script},
+		Cwd:     s.processCwd(""),
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("lock read-only context dir exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 	return nil
 }

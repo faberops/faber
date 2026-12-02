@@ -122,6 +122,7 @@ type DispatchRequest struct {
 	AutoMerge   *forge.AutoMergeRequest
 	CommentOnPR *forge.CommentOnPRRequest
 	PushToPR    *forge.PushToPRRequest
+	ReviewPR    *ReviewPRActionRequest
 	CreateIssue *forge.CreateIssueRequest
 	Webhook     *WebhookActionRequest
 	K8sAction   *K8sActionRequest
@@ -145,6 +146,7 @@ type DispatchResult struct {
 	IssueResult     *forge.IssueResult
 	CommentResult   *forge.CommentResult
 	PushResult      *forge.PRResult
+	ReviewResult    *ReviewPRActionResult
 	WebhookResult   *WebhookActionResult
 	K8sResult       *K8sActionResult
 	PostCheck       *PostCheckOutcome
@@ -262,6 +264,10 @@ func (r *Router) Dispatch(ctx context.Context, req DispatchRequest) (*DispatchRe
 			Target:     strings.TrimSpace(req.Target),
 			ExecutedAt: &ts,
 		},
+	}
+
+	if actionKind == faberv1beta1.ActionKindReviewPR {
+		return r.dispatchReviewPR(ctx, req, decision, res)
 	}
 
 	switch decision.Outcome {
@@ -672,6 +678,8 @@ func normalizeActionKind(raw faberv1beta1.ActionKind) faberv1beta1.ActionKind {
 		return faberv1beta1.ActionKindCommentOnPR
 	case "push_to_pr", "pushtopr":
 		return faberv1beta1.ActionKindPushToPR
+	case "review_pr", "reviewpr":
+		return faberv1beta1.ActionKindReviewPR
 	case "create_issue", "createissue":
 		return faberv1beta1.ActionKindCreateIssue
 	case "webhook":
@@ -708,6 +716,10 @@ func collectPlannedTargets(
 	case faberv1beta1.ActionKindPushToPR:
 		if req.PushToPR != nil {
 			targets = append(targets, fmt.Sprintf("pr#%d", req.PushToPR.PRNumber))
+		}
+	case faberv1beta1.ActionKindReviewPR:
+		if req.ReviewPR != nil && req.ReviewPR.PRNumber > 0 {
+			targets = append(targets, fmt.Sprintf("pr#%d", req.ReviewPR.PRNumber))
 		}
 	case faberv1beta1.ActionKindCommentOnPR:
 		if req.CommentOnPR != nil {

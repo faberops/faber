@@ -454,7 +454,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.requires.validator` | `object` | no | - | - | Validator specifies sandbox validation requirements for mutating playbooks. |
 | `spec.requires.validator.profiles` | `[]string` | no | - | maxItems: `16`, item enum: `"kubeconform"`, `"helm-template"`, `"kustomize-build"`, `"kyverno"`, `"conftest"`, `"opentofu"` | Profiles lists deterministic validation profiles expected by this Playbook. |
 | `spec.requires.validator.required` | `boolean` | no | `true` | - | Required indicates whether a sandbox validator must run before any mutating action. |
-| `spec.requires.validator.variant` | `string` | no | - | enum: `"base"`, `"security"`, `"iac"` | Variant selects the sandbox image variant (base, security, or iac). |
+| `spec.requires.validator.variant` | `string` | no | - | enum: `"base"`, `"security"`, `"iac"`, `"gitops"` | Variant selects the sandbox image variant (base, security, iac, or gitops). |
 | `spec.routes` | `[]object` | no | - | maxItems: `32` | Routes maps CEL predicates over structured output to declared actions. |
 | `spec.routes[].action` | `string` | yes | - | minLength: `1`, maxLength: `128` | Action references the Name of a PlaybookAction declared in spec.actions. |
 | `spec.routes[].name` | `string` | yes | - | minLength: `1`, maxLength: `128` | Name uniquely identifies this route within the Playbook. |

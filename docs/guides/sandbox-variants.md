@@ -11,14 +11,17 @@ Every sandbox image runs `sandboxd` (`kubernetes-sigs/agent-sandbox`) as non-roo
 | `base` (default) | `ghcr.io/faberops/faber-sandbox` | `faber-validator` | Offline `kubeconform` (K8s `v1.34.12` + 8 GitOps CRD schemas), `helm`, `kustomize`, `flate`, `yq`, `git` | Flux, Argo CD, Helm, and Kustomize manifest fixes |
 | `security` | `ghcr.io/faberops/faber-sandbox-security` | `faber-validator-security` | Offline `trivy` (`config` misconfiguration scanner), `kyverno` CLI, `pluto`, offline `kubeconform`, `yq`, `git` | Misconfiguration hardening, Kyverno policy checks, deprecated API upgrades |
 | `iac` | `ghcr.io/faberops/faber-sandbox-iac` | `faber-validator-iac` | OpenTofu (`tofu`), `tflint`, `git` | Terraform and OpenTofu formatting, syntax validation, and linting |
+| `gitops` | `ghcr.io/faberops/faber-sandbox-gitops` | `faber-validator-gitops` | `flate`, offline `kubeconform` (K8s `v1.34.12` + 8 GitOps CRD schemas), `pluto`, `yq`, `rg`, `fd`, `git` | GitOps PR review diffs, Flux and Helm rendering, deprecated API detection, and fast repo search |
 
 In `faber-sandbox-security`, the container environment sets `HOME=/tmp`, `TRIVY_CACHE_DIR=/tmp/trivy-cache`, `TRIVY_SKIP_CHECK_UPDATE=true`, `TRIVY_SKIP_VERSION_CHECK=true`, and `TRIVY_DISABLE_TELEMETRY=true` so `trivy config` runs cleanly with a read-only root filesystem and zero internet access.
 
 In `faber-sandbox-iac`, `tofu` and `tflint` run completely offline inside `/workspace`. Commands that require downloading remote provider binaries (`tofu init` against a public registry) will fail as expected because egress is blocked. Use local formatting, static checks, or pre-vendored module layouts.
 
+In `faber-sandbox-gitops`, the container runs as non-root UID/GID `65532` with `HOME=/tmp`, `XDG_CACHE_HOME=/tmp/cache`, `XDG_CONFIG_HOME=/tmp/config`, `XDG_DATA_HOME=/tmp/data`, read-only root filesystem support, and `egress: []`. It combines `flate`, offline `kubeconform`, `pluto`, `yq`, `rg`, and `fd` for deterministic GitOps manifest rendering and PR change reviews without network access or secrets. When a `Playbook` enables `spec.evidence.fetchReleaseNotes`, the controller fetches allowlisted upstream release notes on the control plane and mounts them read-only at `/workspace/.faber-context/release-notes.md` before the sandbox starts.
+
 ## Enabling Variants in Helm
 
-Both variants are opt-in and disabled by default. Variant `SandboxTemplate` and zero-replica `SandboxWarmPool` resources render only when both `sandbox.enabled=true` and `sandbox.variants.<name>.enabled=true` are set.
+All variants are opt-in and disabled by default. Variant `SandboxTemplate` and zero-replica `SandboxWarmPool` resources render only when both `sandbox.enabled=true` and `sandbox.variants.<name>.enabled=true` are set.
 
 Enable the security variant alongside the base sandbox:
 
@@ -60,6 +63,12 @@ sandbox:
       templateName: faber-validator-iac
       image:
         repository: ghcr.io/faberops/faber-sandbox-iac
+        digest: ""
+    gitops:
+      enabled: true
+      templateName: faber-validator-gitops
+      image:
+        repository: ghcr.io/faberops/faber-sandbox-gitops
         digest: ""
 ```
 
@@ -110,6 +119,29 @@ metadata:
 spec:
   sandbox:
     variant: iac
+```
+
+### GitOps Diff Validator (`gitops`)
+
+Select the `gitops` variant on a `Playbook` via `spec.requires.validator.variant: gitops` (or point `Repository.spec.validator.sandboxTemplateRef.name` to `faber-validator-gitops`):
+
+```yaml
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
+metadata:
+  name: pr-change-reviewer
+  namespace: faber
+spec:
+  requires:
+    validator:
+      required: true
+      variant: gitops
+  evidence:
+    fetchReleaseNotes: true
+    allowedHosts:
+      - api.github.com
+    maxBytes: 65536
+    timeout: 10s
 ```
 
 ### Using a Custom `SandboxTemplate`
@@ -168,10 +200,11 @@ When a Tier 1 `MaintenancePolicy` has `spec.tools.sandbox.enabled: true`, Faber 
 
 1. Explicit `MaintenancePolicy.spec.tools.sandbox.templateRef`
 2. Explicit `ToolProfile.spec.sandbox.templateRef` (if multiple `ToolProfile` objects set `spec.sandbox`, the last referenced profile wins)
-3. Default template name derived from `ToolProfile.spec.sandbox.variant`:
+3. Default template name derived from the selected variant (`spec.requires.validator.variant` or `ToolProfile.spec.sandbox.variant`):
    - `base` resolves to `faber-validator`
    - `security` resolves to `faber-validator-security`
    - `iac` resolves to `faber-validator-iac`
+   - `gitops` resolves to `faber-validator-gitops`
 4. Fallback `GitOpsRepository.spec.validation.sandboxTemplateRef`
 
 If you rename a variant template via `sandbox.variants.security.templateName` in Helm, set `ToolProfile.spec.sandbox.templateRef.name` to match that custom name.

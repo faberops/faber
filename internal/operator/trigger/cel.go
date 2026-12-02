@@ -42,6 +42,7 @@ func NewCELEvaluator() (*CELEvaluator, error) {
 	eventEnv, err := cel.NewEnv(
 		cel.Variable("event", cel.DynType),
 		cel.Variable("headers", cel.MapType(cel.StringType, cel.StringType)),
+		cel.Variable("pr", cel.DynType),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("trigger: init cel event env: %w", err)
@@ -164,6 +165,7 @@ func (e *CELEvaluator) EvalMatch(expr string, event map[string]any, headers map[
 	val, _, err := prg.Eval(map[string]any{
 		"event":   event,
 		"headers": headers,
+		"pr":      prContextFromEvent(event),
 	})
 	if err != nil {
 		return false, fmt.Errorf("trigger: eval match cel: %w", err)
@@ -197,6 +199,7 @@ func (e *CELEvaluator) EvalInput(expr string, event map[string]any, headers map[
 	val, _, err := prg.Eval(map[string]any{
 		"event":   event,
 		"headers": headers,
+		"pr":      prContextFromEvent(event),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("trigger: eval input cel: %w", err)
@@ -207,6 +210,15 @@ func (e *CELEvaluator) EvalInput(expr string, event map[string]any, headers map[
 		return nil, fmt.Errorf("trigger: marshal transformed input: %w", err)
 	}
 	return json.RawMessage(raw), nil
+}
+
+func prContextFromEvent(event map[string]any) map[string]any {
+	if event != nil {
+		if prMap, ok := event["pr"].(map[string]any); ok && prMap != nil {
+			return prMap
+		}
+	}
+	return map[string]any{}
 }
 
 // EvalDedupeKey evaluates a policy dedupeKey expression against the run input map.

@@ -345,7 +345,7 @@ var signatureSources = map[string]bool{
 }
 
 var validatorVariants = map[string]bool{
-	"base": true, "security": true, "iac": true, "byo": true,
+	"base": true, "security": true, "iac": true, "gitops": true, "byo": true,
 }
 
 var playbookManifestKinds = map[string]bool{

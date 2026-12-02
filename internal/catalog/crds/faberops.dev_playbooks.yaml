@@ -856,11 +856,12 @@ spec:
                         type: boolean
                       variant:
                         description: Variant selects the sandbox image variant (base,
-                          security, or iac).
+                          security, iac, or gitops).
                         enum:
                         - base
                         - security
                         - iac
+                        - gitops
                         type: string
                     type: object
                 type: object

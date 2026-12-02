@@ -79,6 +79,37 @@ REST API endpoints:
 
 For `HITL` checkpoints, teams can approve or reject directly inside Slack in addition to Proba and `faberctl`. Faber verifies Slack HMAC-SHA256 signatures with a 5-minute replay window on both the admin and dedicated webhook ports (`--webhook-bind-address`), records verified actor votes atomically in the backing store (`RecordApprovalVote`), and enforces `TrustPolicy` `minApprovals` and `requireDistinctApprover` quorum rules.
 
+## PR Reviews (`review_pr`), PR Trigger Controls, and `@faber fix`
+
+Faber supports structured pull request reviews and collaborator-triggered fix runs inside the same 7-CRD model and HITL-first `TrustPolicy` boundary.
+
+### PR Trigger Controls (`spec.triggers[].webhook.pullRequest`)
+
+Configure pull request trigger controls on a `Playbook` webhook trigger to coalesce noisy push bursts, bound token spend, and keep branch protection checks green at zero LLM cost:
+
+- **Settle debounce (`settle`)**: Debounces rapid pushes and rebases on the same pull request (default `15m`). When another push lands before the settle deadline, Faber coalesces it into the pending run, updates the head commit SHA and input payload, and extends the settle deadline so only the latest commit is reviewed.
+- **Per-PR run cap (`maxRunsPerPR`)**: Caps automatic runs per pull request. Omitting the field defaults to `3`. Setting `maxRunsPerPR: 0` explicitly allows unlimited runs. Authorized comment commands bypass this cap.
+- **Collaborator-verified comment commands (`commentCommands`)**: Supports explicit on-demand triggers such as `@faber review` and `@faber fix`. Before creating a run, Faber checks the commenter's repository permission through the forge API and fails closed unless the user holds `write`, `maintain`, or `admin` access. External or read-only commenters are rejected with HTTP 403.
+- **Zero-cost skipped commit status (`postSkippedStatus` and `commitStatusContext`)**: When a pull request is excluded at `$0` by webhook CEL `match` rules (over `pr.labels`, `pr.paths`, `pr.headRef`, `pr.baseRef`, `pr.isFork`, `pr.author`) or short-circuited by deterministic `preChecks`, Faber posts a `success` commit status with description `skipped` on the configured context (default `faber/review`) without invoking any LLM.
+
+### Structured `review_pr` Action and HITL-First Gating
+
+The `review_pr` action parses a structured verdict (`COMMENT`, `REQUEST_CHANGES`, or `APPROVE`), risk score (`0` to `5`), inline diff comments (`path`, `line`, `side`, `body`, optional `suggestion`), and optional cross-vendor AITL verifier results, then publishes both an inline pull request review and a commit status (`faber/review`).
+
+Review events follow strict HITL-first gating:
+
+- **Observe and HITL**: Always post non-blocking `COMMENT` reviews plus the commit status. Any requested `REQUEST_CHANGES` or `APPROVE` verdict is downgraded to `COMMENT` unless an explicit human approval is recorded under `HITL`.
+- **AITL and Auto**: `REQUEST_CHANGES` requires `reviewPR.allowRequestChanges: true` and `TrustPolicy` authorization. `APPROVE` requires `reviewPR.allowApprove: true`, a risk score at or below `reviewPR.maxRiskScoreForApprove` (default `1`), a passing independent cross-vendor verifier under `AITL`, and a sealed `AutomationRun.status.evidence` verdict digest.
+- **Hard destructive-diff ban**: Faber never posts `APPROVE` on diffs touching CustomResourceDefinitions, PersistentVolumeClaims, StatefulSet `volumeClaimTemplates`, Secrets, RBAC resources, NetworkPolicies, admission webhooks, NodePools, or protected infrastructure paths (`talos/`, `.github/workflows/`, `flux/`), regardless of `TrustPolicy` level.
+
+### Collaborator-Triggered Fixes (`@faber fix`)
+
+When an authorized collaborator comments `@faber fix` on a pull request, Faber bypasses settle debounce and `maxRunsPerPR`, checks out the pull request head branch into an ephemeral zero-egress Tier 1 sandbox, validates the generated diff offline, and routes the fix through `push_to_pr` under `HITL` approval and `allowedAuthors` checks.
+
+### Controller-Side Read-Only Release Notes (`spec.evidence`)
+
+When `Playbook.spec.evidence.fetchReleaseNotes` is enabled, the controller performs a bounded, read-only HTTPS GET against `allowedHosts` (default `api.github.com`), refuses redirects to untrusted hosts, strips authentication headers on cross-origin redirects, parses JSON cleanly before bounding the rendered markdown to `maxBytes` (default `65536`), and mounts the result read-only at `/workspace/.faber-context/release-notes.md`. The Tier 1 gVisor sandbox remains strictly zero-egress (`egress: []`) and zero-secret, and `.faber-context/` is excluded from diff extraction so mounted evidence never leaks into proposed PR diffs.
+
 ## Change Freezes and Opt-In `k8s_action`
 
 Declare recurring freeze windows on `TrustPolicy.spec.changeFreeze.windows` (`downgrade_to_hitl`, `observe_only`, or `block`). Overnight windows (`startHour > endHour`) automatically evaluate against the previous weekday after midnight.

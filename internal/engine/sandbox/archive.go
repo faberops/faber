@@ -15,6 +15,9 @@ import (
 const (
 	maxArchiveEntries = 50000
 	maxArchiveBytes   = 128 * 1024 * 1024 // 128 MiB uncompressed cap
+	// FaberContextDir is the workspace-relative directory for controller-mounted
+	// read-only evidence files (for example /workspace/.faber-context/release-notes.md).
+	FaberContextDir = ".faber-context"
 )
 
 // CommitHistoryEntry represents one recent repository commit injected into the
@@ -42,14 +45,20 @@ type RepoBundle struct {
 	// RecentCommits provides historical commits (newest or oldest first) for
 	// offline Layer 2 git log inspection.
 	RecentCommits []CommitHistoryEntry
+	// ReadOnlyContextFiles supplies operator-fetched read-only evidence files
+	// mounted under /workspace/.faber-context/ (for example release-notes.md).
+	// They are extracted with 0444 permissions and excluded from diff extraction
+	// and offline git commits so they never leak into proposed PR diffs.
+	ReadOnlyContextFiles map[string][]byte
 }
 
 // PreparedBundle holds the normalized tar.gz ready for PUT /v1/files/workspace?extract=tar
 // plus the operator-side baseline file map for diffing and protected-pod checks.
 type PreparedBundle struct {
-	TarGz     []byte
-	BaseFiles map[string][]byte
-	HasGitDir bool
+	TarGz        []byte
+	ContextTarGz []byte
+	BaseFiles    map[string][]byte
+	HasGitDir    bool
 }
 
 // PrepareRepoBundle unpacks and validates a RepoBundle, strips GitHub's single
@@ -82,27 +91,49 @@ func PrepareRepoBundle(bundle *RepoBundle) (*PreparedBundle, error) {
 			}
 			rawFiles[clean] = append([]byte(nil), content...)
 		}
-	default:
-		return &PreparedBundle{BaseFiles: map[string][]byte{}}, nil
 	}
 
-	tarGz, err := packTarGz(rawFiles)
-	if err != nil {
-		return nil, err
+	var tarGz []byte
+	if len(rawFiles) > 0 {
+		var err error
+		tarGz, err = packTarGz(rawFiles)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var contextTarGz []byte
+	if len(bundle.ReadOnlyContextFiles) > 0 {
+		ctxFiles := make(map[string][]byte, len(bundle.ReadOnlyContextFiles))
+		for rel, content := range bundle.ReadOnlyContextFiles {
+			trimmed := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rel), "/"), "./")
+			trimmed = strings.TrimPrefix(trimmed, FaberContextDir+"/")
+			clean, err := sanitizeRepoRelPath(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("sandbox: invalid read-only context file path %q: %w", rel, err)
+			}
+			ctxFiles[FaberContextDir+"/"+clean] = append([]byte(nil), content...)
+		}
+		var err error
+		contextTarGz, err = packTarGzWithMode(ctxFiles, 0o444)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	baseFiles := make(map[string][]byte, len(rawFiles))
 	for k, v := range rawFiles {
-		if k == ".git" || strings.HasPrefix(k, ".git/") {
+		if k == ".git" || strings.HasPrefix(k, ".git/") || k == FaberContextDir || strings.HasPrefix(k, FaberContextDir+"/") {
 			continue
 		}
 		baseFiles[k] = v
 	}
 
 	return &PreparedBundle{
-		TarGz:     tarGz,
-		BaseFiles: baseFiles,
-		HasGitDir: hasGitDir,
+		TarGz:        tarGz,
+		ContextTarGz: contextTarGz,
+		BaseFiles:    baseFiles,
+		HasGitDir:    hasGitDir,
 	}, nil
 }
 
@@ -208,6 +239,10 @@ func detectSingleRootPrefix(entries []archiveEntry) string {
 
 // packTarGz creates a deterministic gzip-compressed tar archive from files.
 func packTarGz(files map[string][]byte) ([]byte, error) {
+	return packTarGzWithMode(files, 0o644)
+}
+
+func packTarGzWithMode(files map[string][]byte, mode int64) ([]byte, error) {
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
@@ -222,7 +257,7 @@ func packTarGz(files map[string][]byte) ([]byte, error) {
 		data := files[k]
 		hdr := &tar.Header{
 			Name:     k,
-			Mode:     0o644,
+			Mode:     mode,
 			Size:     int64(len(data)),
 			Typeflag: tar.TypeReg,
 		}

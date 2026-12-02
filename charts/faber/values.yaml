@@ -388,6 +388,14 @@ sandbox:
         tag: ""
         digest: ""
         pullPolicy: IfNotPresent
+    gitops:
+      enabled: false
+      templateName: faber-validator-gitops
+      image:
+        repository: ghcr.io/faberops/faber-sandbox-gitops
+        tag: ""
+        digest: ""
+        pullPolicy: IfNotPresent
 
 # Optional vendored kubernetes-sigs/agent-sandbox subchart (v1.0.12, chart 0.1.5).
 # Set agentSandbox.enabled=true alongside sandbox.enabled=true for a one-command Tier 1 install.

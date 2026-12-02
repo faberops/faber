@@ -291,6 +291,9 @@ type fakeForgeClient struct {
 	commentCalls  []forge.CommentOnPRRequest
 	issueCalls    []forge.CreateIssueRequest
 	pushCalls     []forge.PushToPRRequest
+	reviewCalls   []forge.PRReviewRequest
+	statusCalls   []forge.CommitStatusRequest
+	fetchedRefs   []string
 	syncResult    *forge.SyncPRResult
 	syncErr       error
 	closeErr      error
@@ -303,12 +306,16 @@ func (f *fakeForgeClient) Provider() faberv1beta1.ForgeProvider {
 	return faberv1beta1.ForgeProviderGitHub
 }
 
-func (f *fakeForgeClient) FetchRepoBundle(context.Context, string, []string) (*sandbox.RepoBundle, error) {
+func (f *fakeForgeClient) FetchRepoBundle(_ context.Context, ref string, _ []string) (*sandbox.RepoBundle, error) {
+	f.mu.Lock()
+	f.fetchedRefs = append(f.fetchedRefs, ref)
+	f.mu.Unlock()
 	if f.bundleErr != nil {
 		return nil, f.bundleErr
 	}
 	if f.repoBundle != nil {
-		return f.repoBundle, nil
+		cp := *f.repoBundle
+		return &cp, nil
 	}
 	return &sandbox.RepoBundle{}, nil
 }
@@ -402,6 +409,7 @@ func (f *fakeForgeClient) MergePR(_ context.Context, req forge.AutoMergeRequest)
 func (f *fakeForgeClient) CreatePRReview(_ context.Context, req forge.PRReviewRequest) (*forge.PRReviewResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reviewCalls = append(f.reviewCalls, req)
 	return &forge.PRReviewResult{
 		ID:    501,
 		URL:   fmt.Sprintf("https://github.com/faberops/home-ops/pull/%d#pullrequestreview-501", req.PRNumber),
@@ -412,6 +420,7 @@ func (f *fakeForgeClient) CreatePRReview(_ context.Context, req forge.PRReviewRe
 func (f *fakeForgeClient) SetCommitStatus(_ context.Context, req forge.CommitStatusRequest) (*forge.CommitStatusResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.statusCalls = append(f.statusCalls, req)
 	return &forge.CommitStatusResult{ID: 601, State: req.State}, nil
 }
 

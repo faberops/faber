@@ -1282,3 +1282,175 @@ func TestConfigSamplesValidAgainstCRDSchemas(t *testing.T) {
 		}
 	}
 }
+
+func TestPRTriggerControlsAndReviewPRPointerDefaults(t *testing.T) {
+	t.Parallel()
+
+	validators := loadV1Beta1CRDValidators(t)
+	ctx := context.Background()
+
+	// 1. Explicit 0 on MaxRunsPerPR must survive JSON marshaling and CRD defaulting (0 = unlimited).
+	zero := int32(0)
+	pbZero := Playbook{
+		TypeMeta:   metav1.TypeMeta{APIVersion: GroupVersion.String(), Kind: "Playbook"},
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-review-unlimited", Namespace: "faber"},
+		Spec: PlaybookSpec{
+			Prompt: "Review PR changes.",
+			Triggers: []PlaybookTrigger{
+				{
+					Name: "pr-webhook",
+					Webhook: &WebhookTrigger{
+						Path: "/github/pr",
+						PullRequest: &PRTriggerControls{
+							MaxRunsPerPR: &zero,
+						},
+					},
+				},
+			},
+			Actions: []PlaybookAction{
+				{
+					Name:    "review",
+					Kind:    ActionKindReviewPR,
+					Ceiling: TrustLevelHITL,
+					ReviewPR: &ReviewPRConfig{
+						MaxRiskScoreForApprove: &zero,
+					},
+				},
+			},
+			Requires: &PlaybookRequirements{
+				Validator: &PlaybookValidatorRequirement{
+					Variant: "gitops",
+				},
+			},
+		},
+	}
+
+	rawZero, err := sigsyaml.Marshal(&pbZero)
+	if err != nil {
+		t.Fatalf("marshal pbZero: %v", err)
+	}
+	var objZero map[string]any
+	if err := sigsyaml.Unmarshal(rawZero, &objZero); err != nil {
+		t.Fatalf("unmarshal pbZero map: %v", err)
+	}
+	if errs := validators["Playbook"].validate(ctx, objZero, nil); len(errs) > 0 {
+		t.Fatalf("pbZero failed CRD validation: %v", errs)
+	}
+	defaultedZero := runtime.DeepCopyJSON(objZero)
+	schemadefaulting.Default(defaultedZero, validators["Playbook"].structural)
+	specZero, ok := defaultedZero["spec"].(map[string]any)
+	if !ok {
+		t.Fatal("defaultedZero spec is not a map")
+	}
+	prCtrlZero := mustNestedMap(t, mustFirstSliceMap(t, specZero, "triggers"), "webhook", "pullRequest")
+	if got := mustInt64Value(t, prCtrlZero["maxRunsPerPR"]); got != 0 {
+		t.Fatalf("explicit maxRunsPerPR=0 was overwritten by defaulting: got %d, want 0", got)
+	}
+	revZero := mustNestedMap(t, mustFirstSliceMap(t, specZero, "actions"), "reviewPR")
+	if got := mustInt64Value(t, revZero["maxRiskScoreForApprove"]); got != 0 {
+		t.Fatalf("explicit maxRiskScoreForApprove=0 was overwritten by defaulting: got %d, want 0", got)
+	}
+
+	if got := pbZero.Spec.Triggers[0].Webhook.PullRequest.EffectiveMaxRunsPerPR(); got != 0 {
+		t.Fatalf("EffectiveMaxRunsPerPR() with &0 = %d, want 0", got)
+	}
+	if got := pbZero.Spec.Actions[0].ReviewPR.EffectiveMaxRiskScoreForApprove(); got != 0 {
+		t.Fatalf("EffectiveMaxRiskScoreForApprove() with &0 = %d, want 0", got)
+	}
+
+	// 2. Omitted (nil) MaxRunsPerPR defaults to 3 and MaxRiskScoreForApprove defaults to 1.
+	pbDefault := Playbook{
+		TypeMeta:   metav1.TypeMeta{APIVersion: GroupVersion.String(), Kind: "Playbook"},
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-review-default", Namespace: "faber"},
+		Spec: PlaybookSpec{
+			Prompt: "Review PR changes.",
+			Triggers: []PlaybookTrigger{
+				{
+					Name: "pr-webhook",
+					Webhook: &WebhookTrigger{
+						Path:        "/github/pr",
+						PullRequest: &PRTriggerControls{},
+					},
+				},
+			},
+			Actions: []PlaybookAction{
+				{
+					Name:     "review",
+					Kind:     ActionKindReviewPR,
+					Ceiling:  TrustLevelHITL,
+					ReviewPR: &ReviewPRConfig{},
+				},
+			},
+		},
+	}
+	rawDef, err := sigsyaml.Marshal(&pbDefault)
+	if err != nil {
+		t.Fatalf("marshal pbDefault: %v", err)
+	}
+	var objDef map[string]any
+	if err := sigsyaml.Unmarshal(rawDef, &objDef); err != nil {
+		t.Fatalf("unmarshal pbDefault map: %v", err)
+	}
+	if errs := validators["Playbook"].validate(ctx, objDef, nil); len(errs) > 0 {
+		t.Fatalf("pbDefault failed CRD validation: %v", errs)
+	}
+	defaultedDef := runtime.DeepCopyJSON(objDef)
+	schemadefaulting.Default(defaultedDef, validators["Playbook"].structural)
+	specDef := mustNestedMap(t, defaultedDef, "spec")
+	prCtrlDef := mustNestedMap(t, mustFirstSliceMap(t, specDef, "triggers"), "webhook", "pullRequest")
+	if got := mustInt64Value(t, prCtrlDef["maxRunsPerPR"]); got != 3 {
+		t.Fatalf("nil maxRunsPerPR defaulted to %d, want 3", got)
+	}
+	revDef := mustNestedMap(t, mustFirstSliceMap(t, specDef, "actions"), "reviewPR")
+	if got := mustInt64Value(t, revDef["maxRiskScoreForApprove"]); got != 1 {
+		t.Fatalf("nil maxRiskScoreForApprove defaulted to %d, want 1", got)
+	}
+
+	if got := pbDefault.Spec.Triggers[0].Webhook.PullRequest.EffectiveMaxRunsPerPR(); got != 3 {
+		t.Fatalf("EffectiveMaxRunsPerPR() with nil = %d, want 3", got)
+	}
+	if got := pbDefault.Spec.Actions[0].ReviewPR.EffectiveMaxRiskScoreForApprove(); got != 1 {
+		t.Fatalf("EffectiveMaxRiskScoreForApprove() with nil = %d, want 1", got)
+	}
+}
+
+func mustNestedMap(t *testing.T, root map[string]any, keys ...string) map[string]any {
+	t.Helper()
+	cur := root
+	for _, k := range keys {
+		next, ok := cur[k].(map[string]any)
+		if !ok {
+			t.Fatalf("expected nested map at key %q, got %#v", k, cur[k])
+		}
+		cur = next
+	}
+	return cur
+}
+
+func mustFirstSliceMap(t *testing.T, root map[string]any, key string) map[string]any {
+	t.Helper()
+	list, ok := root[key].([]any)
+	if !ok || len(list) == 0 {
+		t.Fatalf("expected non-empty slice at key %q, got %#v", key, root[key])
+	}
+	first, ok := list[0].(map[string]any)
+	if !ok {
+		t.Fatalf("expected map element at %s[0], got %#v", key, list[0])
+	}
+	return first
+}
+
+func mustInt64Value(t *testing.T, raw any) int64 {
+	t.Helper()
+	switch v := raw.(type) {
+	case int64:
+		return v
+	case float64:
+		return int64(v)
+	case int:
+		return int64(v)
+	default:
+		t.Fatalf("expected numeric value, got %T (%#v)", raw, raw)
+		return 0
+	}
+}

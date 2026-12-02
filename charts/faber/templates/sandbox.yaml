@@ -112,7 +112,7 @@ spec:
   sandboxTemplateRef:
     name: {{ .Values.sandbox.name }}
 {{- $variants := (.Values.sandbox.variants | default dict) }}
-{{- range $variantKey := (list "security" "iac") }}
+{{- range $variantKey := (list "security" "iac" "gitops") }}
 {{- $variant := (index $variants $variantKey | default dict) }}
 {{- if $variant.enabled }}
 {{- $variantImg := ($variant.image | default dict) }}

@@ -10,6 +10,8 @@ WRAPPER="${REPO_ROOT}/sandbox-image/kubeconform-offline.sh"
 SECURITY_DOCKERFILE="${REPO_ROOT}/sandbox-image/security/Dockerfile"
 SECURITY_WRAPPER="${REPO_ROOT}/sandbox-image/security/kubeconform-offline.sh"
 IAC_DOCKERFILE="${REPO_ROOT}/sandbox-image/iac/Dockerfile"
+GITOPS_DOCKERFILE="${REPO_ROOT}/sandbox-image/gitops/Dockerfile"
+GITOPS_WRAPPER="${REPO_ROOT}/sandbox-image/gitops/kubeconform-offline.sh"
 README="${REPO_ROOT}/README.md"
 AGENT_SANDBOX_CHART_YAML="${REPO_ROOT}/charts/faber/charts/agent-sandbox/Chart.yaml"
 CHART_VALUES="${REPO_ROOT}/charts/faber/values.yaml"
@@ -246,6 +248,54 @@ for iac_line in \
   fi
 done
 echo "OK: sandbox-image/iac/Dockerfile pinned tools and offline IaC invariants validated"
+
+# Verify specialized GitOps diff sandbox variant Dockerfile.
+[ -f "${GITOPS_DOCKERFILE}" ] || fail "missing ${GITOPS_DOCKERFILE}"
+[ -f "${GITOPS_WRAPPER}" ] || fail "missing ${GITOPS_WRAPPER}"
+[ -x "${GITOPS_WRAPPER}" ] || fail "${GITOPS_WRAPPER} must be executable (chmod +x)"
+if ! cmp -s "${WRAPPER}" "${GITOPS_WRAPPER}"; then
+  fail "sandbox-image/gitops/kubeconform-offline.sh drifted from sandbox-image/kubeconform-offline.sh"
+fi
+
+check_semver_arg_in "${GITOPS_DOCKERFILE}" "sandbox-image/gitops/Dockerfile" "GO_VERSION" '^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+check_semver_arg_in "${GITOPS_DOCKERFILE}" "sandbox-image/gitops/Dockerfile" "AGENT_SANDBOX_VERSION" '^v[0-9]+\.[0-9]+\.[0-9]+$'
+check_semver_arg_in "${GITOPS_DOCKERFILE}" "sandbox-image/gitops/Dockerfile" "FLATE_VERSION" '^v[0-9]+\.[0-9]+\.[0-9]+$'
+check_semver_arg_in "${GITOPS_DOCKERFILE}" "sandbox-image/gitops/Dockerfile" "KUBECONFORM_VERSION" '^v[0-9]+\.[0-9]+\.[0-9]+$'
+check_semver_arg_in "${GITOPS_DOCKERFILE}" "sandbox-image/gitops/Dockerfile" "K8S_SCHEMA_VERSION" '^v[0-9]+\.[0-9]+\.[0-9]+$'
+check_semver_arg_in "${GITOPS_DOCKERFILE}" "sandbox-image/gitops/Dockerfile" "PLUTO_VERSION" '^v[0-9]+\.[0-9]+\.[0-9]+$'
+check_semver_arg_in "${GITOPS_DOCKERFILE}" "sandbox-image/gitops/Dockerfile" "YQ_VERSION" '^v[0-9]+\.[0-9]+\.[0-9]+$'
+check_semver_arg_in "${GITOPS_DOCKERFILE}" "sandbox-image/gitops/Dockerfile" "RG_VERSION" '^[0-9]+\.[0-9]+\.[0-9]+$'
+check_semver_arg_in "${GITOPS_DOCKERFILE}" "sandbox-image/gitops/Dockerfile" "FD_VERSION" '^v[0-9]+\.[0-9]+\.[0-9]+$'
+
+GITOPS_AGENT_SANDBOX_VERSION="$(extract_arg_from "${GITOPS_DOCKERFILE}" "AGENT_SANDBOX_VERSION")"
+if [ "${GITOPS_AGENT_SANDBOX_VERSION}" != "${AGENT_SANDBOX_VERSION}" ]; then
+  fail "sandbox-image/gitops/Dockerfile AGENT_SANDBOX_VERSION=${GITOPS_AGENT_SANDBOX_VERSION} does not match base ${AGENT_SANDBOX_VERSION}"
+fi
+GITOPS_K8S_SCHEMA_VERSION="$(extract_arg_from "${GITOPS_DOCKERFILE}" "K8S_SCHEMA_VERSION")"
+if [ "${GITOPS_K8S_SCHEMA_VERSION}" != "${K8S_SCHEMA_VERSION}" ]; then
+  fail "sandbox-image/gitops/Dockerfile K8S_SCHEMA_VERSION=${GITOPS_K8S_SCHEMA_VERSION} does not match base ${K8S_SCHEMA_VERSION}"
+fi
+
+for gitops_line in \
+  "agent-sandbox ${AGENT_SANDBOX_VERSION}" \
+  "https://github.com/kubernetes-sigs/agent-sandbox.git" \
+  "github.com/home-operations/flate/cmd/flate@\${FLATE_VERSION}" \
+  "https://github.com/FairwindsOps/pluto/releases/download/\${PLUTO_VERSION}/pluto_\${PLUTO_VERSION#v}_linux_\${TARGETARCH}.tar.gz" \
+  "https://github.com/BurntSushi/ripgrep/releases/download/\${RG_VERSION}/ripgrep-\${RG_VERSION}-\${MUSL_ARCH}.tar.gz" \
+  "https://github.com/sharkdp/fd/releases/download/\${FD_VERSION}/fd-\${FD_VERSION}-\${MUSL_ARCH}.tar.gz" \
+  "https://github.com/yannh/kubernetes-json-schema.git" \
+  "https://k8s-schemas.home-operations.com/\${rel}" \
+  "USER 65532:65532" \
+  "ENV HOME=/tmp" \
+  "git config --system safe.directory /workspace" \
+  "COPY --from=tools-builder /out/kubeconform /usr/local/libexec/kubeconform" \
+  "COPY --from=schemas /out/schemas /usr/local/share/kubeconform-schemas" \
+  "COPY --chmod=0755 kubeconform-offline.sh /usr/local/bin/kubeconform"; do
+  if ! grep -Fq "${gitops_line}" "${GITOPS_DOCKERFILE}"; then
+    fail "sandbox-image/gitops/Dockerfile missing required line: ${gitops_line}"
+  fi
+done
+echo "OK: sandbox-image/gitops/Dockerfile pinned tools and offline GitOps invariants validated"
 
 # Verify README documents offline kubeconform schemas consistently.
 if [ -f "${README}" ] && ! grep -Fq "offline \`kubeconform\`" "${README}"; then

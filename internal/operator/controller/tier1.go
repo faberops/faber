@@ -110,6 +110,18 @@ func resolveTier1Config(repo *faberv1beta1.Repository, auto *faberv1beta1.Automa
 			cfg.timeout = repo.Spec.Validator.Timeout.Duration
 		}
 	}
+	if cfg.templateName == "" && pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil {
+		switch strings.ToLower(strings.TrimSpace(pb.Spec.Requires.Validator.Variant)) {
+		case "base":
+			cfg.templateName = "faber-validator"
+		case "security":
+			cfg.templateName = "faber-validator-security"
+		case "iac":
+			cfg.templateName = "faber-validator-iac"
+		case "gitops":
+			cfg.templateName = "faber-validator-gitops"
+		}
+	}
 	cfg.validationCommands = ResolveValidationCommands(repo, pb)
 	return cfg
 }
@@ -321,15 +333,19 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 		historyPaths := extractHistoryPaths(inputRaw)
 
 		bundleStart := time.Now()
-		if fbBranch := extractPRFeedbackBranch(repo, run, inputRaw); fbBranch != "" {
-			fetched, branchErr := drv.FetchRepoBundle(ctx, fbBranch, historyPaths)
+		targetRef := extractPRFeedbackBranch(repo, run, inputRaw)
+		if targetRef == "" {
+			targetRef = extractPRHeadRef(run, inputRaw)
+		}
+		if targetRef != "" {
+			fetched, branchErr := drv.FetchRepoBundle(ctx, targetRef, historyPaths)
 			if branchErr == nil {
 				bundle = fetched
-				branch = fbBranch
+				branch = targetRef
 			} else if logger != nil {
-				logger.Warn("fetch PR feedback branch bundle failed, falling back to default branch",
+				logger.Warn("fetch PR head ref bundle failed, falling back to default branch",
 					slog.String("run_id", runID),
-					slog.String("branch", fbBranch),
+					slog.String("ref", targetRef),
 					slog.String("default_branch", branch),
 					slog.Any("error", branchErr),
 				)
@@ -355,6 +371,18 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 		})
 		if errBundle != nil {
 			return nil, fmt.Errorf("fetch repository bundle: %w", errBundle)
+		}
+	}
+
+	if pb != nil && pb.Spec.Evidence != nil && pb.Spec.Evidence.FetchReleaseNotes {
+		if rnMarkdown := r.collectReleaseNotesEvidence(ctx, repo, pb.Spec.Evidence, inputRaw, auto.Name, runID, nextSeq, logger); len(rnMarkdown) > 0 {
+			if bundle == nil {
+				bundle = &sandbox.RepoBundle{}
+			}
+			if bundle.ReadOnlyContextFiles == nil {
+				bundle.ReadOnlyContextFiles = map[string][]byte{}
+			}
+			bundle.ReadOnlyContextFiles["release-notes.md"] = rnMarkdown
 		}
 	}
 
@@ -421,6 +449,186 @@ func extractPRFeedbackBranch(repo *faberv1beta1.Repository, run *faberv1beta1.Au
 		return ""
 	}
 	return branch
+}
+
+// extractPRHeadRef resolves a pull request head branch or commit SHA for PR review
+// and @faber fix runs so the Tier 1 sandbox checks out the PR head revision.
+func extractPRHeadRef(run *faberv1beta1.AutomationRun, inputRaw []byte) string {
+	if run != nil && run.Annotations != nil {
+		if ref := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationPRHeadRef]); ref != "" {
+			return ref
+		}
+		if sha := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationPRHeadSHA]); sha != "" {
+			return sha
+		}
+	}
+	if len(inputRaw) == 0 {
+		return ""
+	}
+	inputMap := parseJSONMap(inputRaw)
+	if ref := firstNonEmptyString(
+		stringFromMap(inputMap, "headRef"),
+		stringFromMap(inputMap, "head_ref"),
+		stringFromMap(inputMap, "headSHA"),
+		stringFromMap(inputMap, "head_sha"),
+	); ref != "" {
+		return ref
+	}
+	if prMap, ok := inputMap["pr"].(map[string]any); ok && prMap != nil {
+		return firstNonEmptyString(
+			stringFromMap(prMap, "headRef"),
+			stringFromMap(prMap, "head_ref"),
+			stringFromMap(prMap, "headSHA"),
+			stringFromMap(prMap, "head_sha"),
+		)
+	}
+	return ""
+}
+
+// collectReleaseNotesEvidence runs a bounded controller-side read-only fetch of
+// upstream release notes and returns markdown bytes ready for read-only mount at
+// /workspace/.faber-context/release-notes.md. Never exposes credentials or network
+// egress to the sandbox.
+func (r *AutomationRunReconciler) collectReleaseNotesEvidence(
+	ctx context.Context,
+	repo *faberv1beta1.Repository,
+	cfg *faberv1beta1.EvidenceFetchConfig,
+	inputRaw []byte,
+	automationName, runID string,
+	nextSeq func() int,
+	logger *slog.Logger,
+) []byte {
+	req, ok := extractReleaseNotesRequest(repo, cfg, inputRaw)
+	if !ok {
+		return nil
+	}
+
+	start := time.Now()
+	var (
+		notes *forge.ReleaseNotes
+		err   error
+	)
+	if r.ReleaseNotesFetcher != nil {
+		notes, err = r.ReleaseNotesFetcher(ctx, req)
+	} else {
+		notes, err = forge.FetchReleaseNotes(ctx, r.HTTPClient, req)
+	}
+	dur := time.Since(start)
+
+	if err != nil {
+		notes = &forge.ReleaseNotes{
+			Owner:    req.Owner,
+			Repo:     req.Repo,
+			FromTag:  req.FromTag,
+			ToTag:    req.ToTag,
+			MaxBytes: req.MaxBytes,
+			Degraded: true,
+			Reason:   err.Error(),
+		}
+	}
+	if notes == nil {
+		return nil
+	}
+
+	md := notes.Markdown()
+	appendStepAndPublish(ctx, r.Store, logger, automationName, &store.RunStep{
+		RunID: runID,
+		Seq:   nextSeq(),
+		Kind:  store.StepKindPreCheck,
+		Name:  "fetch_release_notes",
+		PayloadJSON: marshalJSONOrEmpty(map[string]any{
+			"owner":      notes.Owner,
+			"repo":       notes.Repo,
+			"fromTag":    notes.FromTag,
+			"toTag":      notes.ToTag,
+			"releases":   len(notes.Releases),
+			"truncated":  notes.Truncated,
+			"degraded":   notes.Degraded,
+			"reason":     notes.Reason,
+			"mountPath":  forge.ReleaseNotesMountPath,
+			"bytes":      len(md),
+			"durationMs": dur.Milliseconds(),
+		}),
+		DurationMs: dur.Milliseconds(),
+	})
+	return []byte(md)
+}
+
+func extractReleaseNotesRequest(
+	repo *faberv1beta1.Repository,
+	cfg *faberv1beta1.EvidenceFetchConfig,
+	inputRaw []byte,
+) (forge.ReleaseNotesRequest, bool) {
+	inputMap := parseJSONMap(inputRaw)
+
+	var (
+		owner   string
+		upRepo  string
+		fromTag string
+		toTag   string
+		baseURL string
+	)
+	readFrom := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		if owner == "" {
+			owner = firstNonEmptyString(stringFromMap(m, "owner"), stringFromMap(m, "upstreamOwner"), stringFromMap(m, "releaseOwner"))
+		}
+		if upRepo == "" {
+			upRepo = firstNonEmptyString(stringFromMap(m, "repo"), stringFromMap(m, "upstreamRepo"), stringFromMap(m, "releaseRepo"))
+		}
+		if fromTag == "" {
+			fromTag = firstNonEmptyString(stringFromMap(m, "fromTag"), stringFromMap(m, "from_tag"), stringFromMap(m, "fromVersion"), stringFromMap(m, "currentVersion"))
+		}
+		if toTag == "" {
+			toTag = firstNonEmptyString(stringFromMap(m, "toTag"), stringFromMap(m, "to_tag"), stringFromMap(m, "toVersion"), stringFromMap(m, "newVersion"))
+		}
+		if baseURL == "" {
+			baseURL = firstNonEmptyString(stringFromMap(m, "baseURL"), stringFromMap(m, "baseUrl"), stringFromMap(m, "apiBaseURL"))
+		}
+	}
+
+	if rnMap, ok := inputMap["releaseNotes"].(map[string]any); ok {
+		readFrom(rnMap)
+	}
+	if upMap, ok := inputMap["upstream"].(map[string]any); ok {
+		readFrom(upMap)
+	}
+	readFrom(inputMap)
+
+	if (owner == "" || upRepo == "") && (fromTag != "" || toTag != "") && repo != nil {
+		ef := repo.Spec.EffectiveForge()
+		if owner == "" {
+			owner = ef.Owner
+		}
+		if upRepo == "" {
+			upRepo = ef.Repo
+		}
+	}
+	if owner == "" || upRepo == "" {
+		return forge.ReleaseNotesRequest{}, false
+	}
+
+	req := forge.ReleaseNotesRequest{
+		Owner:   owner,
+		Repo:    upRepo,
+		FromTag: fromTag,
+		ToTag:   toTag,
+		BaseURL: baseURL,
+	}
+	if cfg != nil {
+		if len(cfg.AllowedHosts) > 0 {
+			req.AllowedHosts = append([]string(nil), cfg.AllowedHosts...)
+		}
+		if cfg.MaxBytes > 0 {
+			req.MaxBytes = cfg.MaxBytes
+		}
+		if cfg.Timeout != nil && cfg.Timeout.Duration > 0 {
+			req.Timeout = cfg.Timeout.Duration
+		}
+	}
+	return req, true
 }
 
 func extractHistoryPaths(inputRaw []byte) []string {

@@ -70,6 +70,7 @@ type WebhookHandlerConfig struct {
 	CEL                     *CELEvaluator
 	Correlator              EventCorrelator
 	SlackInteractiveHandler http.Handler
+	ForgeFactory            PRForgeFactory
 	Logger                  *slog.Logger
 	Now                     func() time.Time
 }
@@ -90,6 +91,7 @@ type WebhookHandler struct {
 	cel                     *CELEvaluator
 	correlator              EventCorrelator
 	slackInteractiveHandler http.Handler
+	forgeFactory            PRForgeFactory
 	logger                  *slog.Logger
 	now                     func() time.Time
 
@@ -134,6 +136,7 @@ func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
 		cel:                     celEval,
 		correlator:              cfg.Correlator,
 		slackInteractiveHandler: cfg.SlackInteractiveHandler,
+		forgeFactory:            cfg.ForgeFactory,
 		logger:                  logger,
 		now:                     nowFn,
 		routesByPath:            make(map[string]webhookRoute),
@@ -290,15 +293,48 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	flatHeaders := flattenHeaders(r.Header)
-	matched, err := h.cel.EvalMatch(route.spec.Match, eventMap, flatHeaders)
-	if err != nil {
-		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
-		return
+	var prEv parsedPREvent
+	if route.spec.PullRequest != nil {
+		prEv = parsePRWebhookEvent(r.Header, eventMap, route.spec.PullRequest)
+		if prEv.IsPREvent {
+			if prEv.IsCommentEvent {
+				if !prEv.IsCommentCommand {
+					h.writeJSON(w, http.StatusAccepted, map[string]string{
+						"status": "ignored",
+						"reason": "no_matching_command",
+					})
+					return
+				}
+				if denyCode, denyBody := h.verifyPRCommentCommand(r.Context(), auto, route, &prEv); denyCode != 0 {
+					h.writeJSON(w, denyCode, denyBody)
+					return
+				}
+			}
+			eventMap["pr"] = prEv.toCELMap()
+		}
 	}
-	if !matched {
-		h.writeJSON(w, http.StatusAccepted, map[string]string{"status": "ignored", "reason": "match_false"})
-		return
+
+	flatHeaders := flattenHeaders(r.Header)
+	if !prEv.IsCommentCommand {
+		matched, err := h.cel.EvalMatch(route.spec.Match, eventMap, flatHeaders)
+		if err != nil {
+			h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+			return
+		}
+		if !matched {
+			if route.spec.PullRequest != nil && prEv.IsPREvent && route.spec.PullRequest.PostSkippedStatus {
+				posted := h.postPRSkippedCommitStatus(r.Context(), auto, route.spec.PullRequest, prEv)
+				h.writeJSON(w, http.StatusAccepted, map[string]any{
+					"status":       "skipped",
+					"reason":       "match_false",
+					"statusPosted": posted,
+					"context":      route.spec.PullRequest.EffectiveCommitStatusContext(),
+				})
+				return
+			}
+			h.writeJSON(w, http.StatusAccepted, map[string]string{"status": "ignored", "reason": "match_false"})
+			return
+		}
 	}
 
 	inputJSON, err := h.cel.EvalInput(route.spec.Input, eventMap, flatHeaders)
@@ -311,11 +347,20 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := json.Unmarshal(inputJSON, &inputMap); err != nil {
 		inputMap = map[string]any{}
 	}
+	if route.spec.PullRequest != nil && prEv.IsPREvent {
+		enriched, enrichErr := enrichPRRunInput(inputMap, prEv)
+		if enrichErr == nil {
+			inputJSON = enriched
+		}
+	}
 
 	dedupeKey, err := h.cel.EvalDedupeKey(resolved.DedupeKey, inputMap)
 	if err != nil {
 		h.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
+	}
+	if dedupeKey == "" && route.spec.PullRequest != nil && prEv.IsPREvent && prEv.Number > 0 {
+		dedupeKey = fmt.Sprintf("pr-%d", prEv.Number)
 	}
 	if dedupeKey == "" {
 		dedupeKey = firstNonEmpty(
@@ -352,7 +397,69 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h.queueGate.Lock()
 
-	if dedupeKey != "" {
+	if route.spec.PullRequest != nil && prEv.IsPREvent && prEv.Number > 0 {
+		if !prEv.IsCommentCommand {
+			settleDur := route.spec.PullRequest.EffectiveSettle()
+			if settleDur > 0 {
+				coalescedName, settleUntil, coalesced, err := h.coalesceSettlingPRRun(r.Context(), auto, prEv, dedupeKey, inputJSON, settleDur)
+				if err != nil {
+					h.queueGate.Unlock()
+					h.logger.Error("coalesce settling PR run failed", slog.Any("error", err))
+					h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to coalesce settling PR run"})
+					return
+				}
+				if coalesced {
+					h.queueGate.Unlock()
+					h.writeJSON(w, http.StatusAccepted, map[string]string{
+						"status":      "coalesced",
+						"runName":     coalescedName,
+						"dedupeKey":   dedupeKey,
+						"headSHA":     prEv.HeadSHA,
+						"settleUntil": settleUntil.UTC().Format(time.RFC3339),
+					})
+					return
+				}
+			}
+
+			maxRuns := route.spec.PullRequest.EffectiveMaxRunsPerPR()
+			if maxRuns > 0 {
+				prRunCount, err := h.countRunsForPR(r.Context(), auto, prEv.Number, dedupeKey)
+				if err != nil {
+					h.queueGate.Unlock()
+					h.logger.Error("count runs for PR failed", slog.Any("error", err))
+					h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check maxRunsPerPR"})
+					return
+				}
+				if prRunCount >= int(maxRuns) {
+					h.queueGate.Unlock()
+					if h.audit != nil {
+						h.audit.Record(observability.AuditEvent{
+							EventType: observability.AuditEventTriggerDropped,
+							Namespace: auto.Namespace,
+							Policy:    auto.Name,
+							Actor:     triggerSource,
+							Outcome:   "dropped",
+							Reason:    "max_runs_per_pr_reached",
+							Details: map[string]any{
+								"trigger":      route.triggerName,
+								"prNumber":     prEv.Number,
+								"runs":         prRunCount,
+								"maxRunsPerPR": maxRuns,
+							},
+						})
+					}
+					h.writeJSON(w, http.StatusAccepted, map[string]any{
+						"status":       "skipped",
+						"reason":       "max_runs_per_pr_reached",
+						"prNumber":     prEv.Number,
+						"runs":         prRunCount,
+						"maxRunsPerPR": maxRuns,
+					})
+					return
+				}
+			}
+		}
+	} else if dedupeKey != "" {
 		coalescedName, err := h.findSettlingRun(r.Context(), resolved, dedupeKey)
 		if err != nil {
 			h.queueGate.Unlock()
@@ -432,9 +539,29 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var annotations map[string]string
+	setAnnotation := func(k, v string) {
+		if strings.TrimSpace(v) == "" {
+			return
+		}
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[k] = v
+	}
 	if hasDepthHeader {
-		annotations = map[string]string{
-			AnnotationTriggerDepth: strconv.Itoa(incomingDepth),
+		setAnnotation(AnnotationTriggerDepth, strconv.Itoa(incomingDepth))
+	}
+	if route.spec.PullRequest != nil && prEv.IsPREvent {
+		if prEv.Number > 0 {
+			setAnnotation(faberv1beta1.AnnotationPRNumber, strconv.Itoa(prEv.Number))
+		}
+		setAnnotation(faberv1beta1.AnnotationPRHeadSHA, prEv.HeadSHA)
+		setAnnotation(faberv1beta1.AnnotationPRHeadRef, prEv.HeadRef)
+		if prEv.IsCommentCommand {
+			setAnnotation(faberv1beta1.AnnotationPRCommand, prEv.MatchedCommand)
+			setAnnotation(faberv1beta1.AnnotationPRCommandActor, prEv.Commenter)
+		} else if settleDur := route.spec.PullRequest.EffectiveSettle(); settleDur > 0 {
+			setAnnotation(faberv1beta1.AnnotationPRSettleUntil, h.now().UTC().Add(settleDur).Format(time.RFC3339Nano))
 		}
 	}
 

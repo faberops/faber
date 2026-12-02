@@ -85,7 +85,7 @@ check-docs:
 helm-check: check-dashboards
 	$(HELM) lint charts/faber --strict
 	$(HELM) lint charts/faber --strict --set agentSandbox.enabled=true --set sandbox.enabled=true
-	$(HELM) lint charts/faber --strict --set sandbox.enabled=true --set sandbox.variants.security.enabled=true --set sandbox.variants.iac.enabled=true
+	$(HELM) lint charts/faber --strict --set sandbox.enabled=true --set sandbox.variants.security.enabled=true --set sandbox.variants.iac.enabled=true --set sandbox.variants.gitops.enabled=true
 	$(HELM) lint charts/faber --strict --set webhook.separatePort=true --set webhook.httpRoute.enabled=true
 	$(HELM) lint charts/faber --strict --set acl.validatingAdmissionPolicy.enabled=true
 	$(HELM) lint charts/faber --strict --set auth.trustedProxy.userHeader=Remote-User --set auth.trustedProxy.groupsHeader=Remote-Groups
@@ -145,11 +145,14 @@ helm-check: check-dashboards
 		--set sandbox.runtimeClassName=gvisor \
 		--set sandbox.variants.security.enabled=true \
 		--set sandbox.variants.iac.enabled=true \
+		--set sandbox.variants.gitops.enabled=true \
 		-s templates/sandbox.yaml)"; \
 	sec_tpl="$$(awk 'BEGIN{RS="---"} /kind: SandboxTemplate\n/ && /name: faber-validator-security\n/' <<< "$$out")"; \
 	sec_pool="$$(awk 'BEGIN{RS="---"} /kind: SandboxWarmPool\n/ && /name: faber-validator-security\n/' <<< "$$out")"; \
 	iac_tpl="$$(awk 'BEGIN{RS="---"} /kind: SandboxTemplate\n/ && /name: faber-validator-iac\n/' <<< "$$out")"; \
 	iac_pool="$$(awk 'BEGIN{RS="---"} /kind: SandboxWarmPool\n/ && /name: faber-validator-iac\n/' <<< "$$out")"; \
+	gitops_tpl="$$(awk 'BEGIN{RS="---"} /kind: SandboxTemplate\n/ && /name: faber-validator-gitops\n/' <<< "$$out")"; \
+	gitops_pool="$$(awk 'BEGIN{RS="---"} /kind: SandboxWarmPool\n/ && /name: faber-validator-gitops\n/' <<< "$$out")"; \
 	grep -Fq 'name: faber-validator-security' <<< "$$sec_tpl"; \
 	grep -Fq 'ghcr.io/faberops/faber-sandbox-security:' <<< "$$sec_tpl"; \
 	grep -Fq 'automountServiceAccountToken: false' <<< "$$sec_tpl"; \
@@ -167,7 +170,16 @@ helm-check: check-dashboards
 	grep -Fq 'readOnlyRootFilesystem: true' <<< "$$iac_tpl"; \
 	grep -Fq 'runtimeClassName: gvisor' <<< "$$iac_tpl"; \
 	grep -Fq 'name: faber-validator-iac' <<< "$$iac_pool"; \
-	grep -Fq 'replicas: 0' <<< "$$iac_pool"
+	grep -Fq 'replicas: 0' <<< "$$iac_pool"; \
+	grep -Fq 'name: faber-validator-gitops' <<< "$$gitops_tpl"; \
+	grep -Fq 'ghcr.io/faberops/faber-sandbox-gitops:' <<< "$$gitops_tpl"; \
+	grep -Fq 'automountServiceAccountToken: false' <<< "$$gitops_tpl"; \
+	grep -Fq 'egress: []' <<< "$$gitops_tpl"; \
+	grep -Fq 'runAsUser: 65532' <<< "$$gitops_tpl"; \
+	grep -Fq 'readOnlyRootFilesystem: true' <<< "$$gitops_tpl"; \
+	grep -Fq 'runtimeClassName: gvisor' <<< "$$gitops_tpl"; \
+	grep -Fq 'name: faber-validator-gitops' <<< "$$gitops_pool"; \
+	grep -Fq 'replicas: 0' <<< "$$gitops_pool"
 	@out="$$($(HELM) template faber charts/faber --namespace faber \
 		--set agentSandbox.enabled=true \
 		--set sandbox.enabled=true \

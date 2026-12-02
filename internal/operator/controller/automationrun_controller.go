@@ -92,6 +92,7 @@ type AutomationRunReconciler struct {
 	SandboxEndpointResolver     sandbox.EndpointResolver
 	DiffEvaluator               *gitopspolicy.Evaluator
 	ForgeFactory                forge.Factory
+	ReleaseNotesFetcher         func(ctx context.Context, req forge.ReleaseNotesRequest) (*forge.ReleaseNotes, error)
 	Attribution                 *forge.Attribution
 	RouteExecutor               *RouteExecutor
 	PreCheckEvaluator           *precheck.Evaluator
@@ -258,11 +259,10 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 
-	// 1b. Enforce settleWindow for reactive event triggers, then re-evaluate
-	//     the live Kubernetes trigger condition after settleWindow elapses.
-	if eff.Limits.SettleWindow > 0 && isReactiveEventTrigger(run.Spec.TriggerSource) {
-		settleUntil := run.CreationTimestamp.Add(eff.Limits.SettleWindow)
-		if !run.CreationTimestamp.IsZero() && now.Before(settleUntil) {
+	// 1b. Enforce PR settle debounce (AnnotationPRSettleUntil) or reactive
+	//     settleWindow, unless bypassed by an explicit authorized PR comment command.
+	if !hasPRCommandAnnotation(&run) {
+		if prSettleUntil, ok := parsePRSettleUntil(&run); ok && now.Before(prSettleUntil) {
 			if run.Status.Phase != faberv1beta1.RunPhaseSettling {
 				run.Status.ObservedGeneration = run.Generation
 				run.Status.Phase = faberv1beta1.RunPhaseSettling
@@ -274,21 +274,45 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 					Status:             metav1.ConditionFalse,
 					ObservedGeneration: run.Generation,
 					Reason:             "Settling",
-					Message:            fmt.Sprintf("waiting for settleWindow until %s", settleUntil.UTC().Format(time.RFC3339)),
+					Message:            fmt.Sprintf("waiting for PR settle debounce until %s", prSettleUntil.UTC().Format(time.RFC3339)),
 				})
 				if err := r.updateRunStatus(ctx, &run); err != nil {
 					return ctrl.Result{}, err
 				}
 			}
-			return ctrl.Result{RequeueAfter: requeueDelayUntil(settleUntil, now)}, nil
+			return ctrl.Result{RequeueAfter: requeueDelayUntil(prSettleUntil, now)}, nil
 		}
 
-		cleared, err := r.checkPostSettleCondition(ctx, &auto, pb, &run, preRunID, now)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if cleared {
-			return ctrl.Result{}, nil
+		if eff.Limits.SettleWindow > 0 && isReactiveEventTrigger(run.Spec.TriggerSource) {
+			settleUntil := run.CreationTimestamp.Add(eff.Limits.SettleWindow)
+			if !run.CreationTimestamp.IsZero() && now.Before(settleUntil) {
+				if run.Status.Phase != faberv1beta1.RunPhaseSettling {
+					run.Status.ObservedGeneration = run.Generation
+					run.Status.Phase = faberv1beta1.RunPhaseSettling
+					if preRunID != "" && run.Status.TranscriptRef == "" {
+						run.Status.TranscriptRef = preRunID
+					}
+					meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+						Type:               conditionTypeReady,
+						Status:             metav1.ConditionFalse,
+						ObservedGeneration: run.Generation,
+						Reason:             "Settling",
+						Message:            fmt.Sprintf("waiting for settleWindow until %s", settleUntil.UTC().Format(time.RFC3339)),
+					})
+					if err := r.updateRunStatus(ctx, &run); err != nil {
+						return ctrl.Result{}, err
+					}
+				}
+				return ctrl.Result{RequeueAfter: requeueDelayUntil(settleUntil, now)}, nil
+			}
+
+			cleared, err := r.checkPostSettleCondition(ctx, &auto, pb, &run, preRunID, now)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if cleared {
+				return ctrl.Result{}, nil
+			}
 		}
 	}
 
@@ -475,7 +499,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// 4b. Deterministic $0.00 PreCheck before waking any LLM loop.
-	preCheckShortCircuited, preCheckEvidence, preCheckErr := r.evaluateRunPreChecks(execCtx, &auto, pb, &run, storeRun, runID, now, nextSeq, logger)
+	preCheckShortCircuited, preCheckEvidence, preCheckErr := r.evaluateRunPreChecks(execCtx, &auto, pb, repo, &run, storeRun, runID, now, nextSeq, logger)
 	if preCheckErr != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
@@ -618,7 +642,8 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			SandboxClass:     tier1Cfg.sandboxClass,
 			ValidatorCommand: strings.Join(tier1Cfg.validationCommands, " && "),
 		}
-		if captured.HasChanges() {
+		shouldValidate := captured.HasChanges() || (hasReviewPRPlaybookAction(pb) && len(tier1Cfg.validationCommands) > 0)
+		if shouldValidate {
 			valRes, valErr := t1Sess.RunValidation(hookCtx, tier1Cfg.validationCommands)
 			if valErr != nil {
 				t1Sess.SetOutcome("validation_error")
@@ -781,7 +806,8 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		evidenceStatus *faberv1beta1.EvidenceStatus
 	)
 
-	if tier1Res.HasChanges() {
+	switch {
+	case tier1Res.HasChanges():
 		diffEval := r.DiffEvaluator
 		if diffEval == nil {
 			diffEval = gitopspolicy.NewEvaluator(r.Metrics)
@@ -1021,7 +1047,19 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			tier1Res.VerifierModel = verRes.Model
 			run.Status.Phase = faberv1beta1.RunPhaseSucceeded
 		}
-	} else {
+	case tier1Res != nil && tier1Res.Validation != nil && hasReviewPRPlaybookAction(pb):
+		secretScanPassed = !outputContainsSecretPattern(res.Output)
+		evidenceInput, evidenceStatus = buildTier1Evidence(
+			inputsDigest,
+			modelDigest,
+			sandboxClaimName,
+			egressHosts,
+			tier1Res,
+			secretScanPassed,
+			nowFn().UTC(),
+		)
+		run.Status.Evidence = evidenceStatus
+	default:
 		// Tier 0 (no sandbox diff): seal operator-level deterministic evidence
 		// only when sandbox validation was NOT required; otherwise fail closed
 		// by leaving ValidatorExitCode unset so mutating writes are blocked.
@@ -1049,14 +1087,16 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// Run independent AITL verifier when any matched route evaluates to AITL
-	// and a Tier 1 verifier did not already run.
+	// or review_pr and a Tier 1 verifier did not already run.
 	verifierRan := tier1Res != nil && strings.TrimSpace(tier1Res.VerifierModel) != ""
 	verifierApproved := verifierRan
 	verifierReason := ""
+	verifierModel := ""
 	if tier1Res != nil {
 		verifierReason = tier1Res.VerifierSummary
+		verifierModel = tier1Res.VerifierModel
 	}
-	if !verifierRan && !run.Spec.DryRun && r.anyMatchedRouteUsesAITL(resolved, matchedRoutes, now) {
+	if !verifierRan && !run.Spec.DryRun && (r.anyMatchedRouteUsesAITL(resolved, matchedRoutes, now) || hasMatchedReviewPRRoute(matchedRoutes)) {
 		if aitlVerifierModel := strings.TrimSpace(eff.Model.Verifier); aitlVerifierModel != "" {
 			if r.wasCancelled(ctx, execCtx, &run, runID) {
 				return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), actualTier, storeRun)
@@ -1106,12 +1146,16 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 				run.Status.Usage.CostUSD = formatUSD(storeRun.CostUSD)
 			}
 			verifierRan = true
+			verifierModel = aitlVerifierModel
 			if verErr != nil {
 				verifierApproved = false
 				verifierReason = verErr.Error()
 			} else if verRes != nil {
 				verifierApproved = verRes.Approved
 				verifierReason = verRes.Summary
+				if verRes.Model != "" {
+					verifierModel = verRes.Model
+				}
 				if !verRes.Approved {
 					verifierReason = formatVerifierRejection(verRes)
 				}
@@ -1132,6 +1176,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		VerifierRan:      verifierRan,
 		VerifierApproved: verifierApproved,
 		VerifierReason:   verifierReason,
+		VerifierModel:    verifierModel,
 		NextSeq:          nextSeq,
 		Logger:           logger,
 	}
@@ -1874,7 +1919,9 @@ func (r *AutomationRunReconciler) skipIfOpenPRExists(
 	if r.Store == nil || auto == nil || repo == nil || run == nil {
 		return false, nil
 	}
-	if run.Spec.DryRun || isInteractiveTrigger(run.Spec.TriggerSource) || strings.EqualFold(strings.TrimSpace(run.Spec.TriggerSource), faberv1beta1.TriggerSourcePRFeedback) {
+	if run.Spec.DryRun || isInteractiveTrigger(run.Spec.TriggerSource) ||
+		strings.EqualFold(strings.TrimSpace(run.Spec.TriggerSource), faberv1beta1.TriggerSourcePRFeedback) ||
+		hasPRCommandAnnotation(run) {
 		return false, nil
 	}
 	if strings.TrimSpace(dedupeKey) == "" {
@@ -1931,7 +1978,7 @@ func (r *AutomationRunReconciler) isCooledDown(
 	dedupeKey, runID string,
 	now time.Time,
 ) (bool, error) {
-	if strings.TrimSpace(dedupeKey) == "" || limits.Cooldown <= 0 {
+	if hasPRCommandAnnotation(run) || strings.TrimSpace(dedupeKey) == "" || limits.Cooldown <= 0 {
 		return false, nil
 	}
 	cutoff := now.Add(-limits.Cooldown)
@@ -2019,6 +2066,30 @@ func hasCancelAnnotation(run *faberv1beta1.AutomationRun) bool {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationCancelRequested]), "true")
+}
+
+func hasPRCommandAnnotation(run *faberv1beta1.AutomationRun) bool {
+	if run == nil || run.Annotations == nil {
+		return false
+	}
+	return strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationPRCommand]) != ""
+}
+
+func parsePRSettleUntil(run *faberv1beta1.AutomationRun) (time.Time, bool) {
+	if run == nil || run.Annotations == nil {
+		return time.Time{}, false
+	}
+	raw := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationPRSettleUntil])
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts.UTC(), true
+	}
+	if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+		return ts.UTC(), true
+	}
+	return time.Time{}, false
 }
 
 func (r *AutomationRunReconciler) isCancellationRequested(run *faberv1beta1.AutomationRun, runID string) bool {

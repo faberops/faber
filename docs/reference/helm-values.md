@@ -328,6 +328,12 @@ To preserve chart-first upgrade compatibility, `--catalog-source`, `--catalog-re
 | `sandbox.variants.iac.image.tag` | `""` | IaC sandbox image tag override (defaults to chart `appVersion`). |
 | `sandbox.variants.iac.image.digest` | `""` | Optional immutable image digest for the IaC sandbox image (for example `sha256:<hex>`). |
 | `sandbox.variants.iac.image.pullPolicy` | `IfNotPresent` | Image pull policy for the IaC sandbox container. |
+| `sandbox.variants.gitops.enabled` | `false` | Deploy the opt-in zero-egress GitOps diff validator `SandboxTemplate` and zero-replica `SandboxWarmPool` (`flate`, offline `kubeconform`, `pluto`, `yq`, `rg`, `fd`). Rendered only when `sandbox.enabled` is also `true`. See [Specialized Sandbox Variants](../guides/sandbox-variants.md). |
+| `sandbox.variants.gitops.templateName` | `faber-validator-gitops` | Name of the GitOps diff variant `SandboxTemplate` and `SandboxWarmPool`. |
+| `sandbox.variants.gitops.image.repository` | `ghcr.io/faberops/faber-sandbox-gitops` | Zero-egress GitOps diff validator sandbox image repository. |
+| `sandbox.variants.gitops.image.tag` | `""` | GitOps diff sandbox image tag override (defaults to chart `appVersion`). |
+| `sandbox.variants.gitops.image.digest` | `""` | Optional immutable image digest for the GitOps diff sandbox image (for example `sha256:<hex>`). |
+| `sandbox.variants.gitops.image.pullPolicy` | `IfNotPresent` | Image pull policy for the GitOps diff sandbox container. |
 
 ## Agent Sandbox Subchart (`agentSandbox.*`)
 

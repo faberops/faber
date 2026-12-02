@@ -35,8 +35,23 @@ const (
 	// processed by a pr_feedback follow-up AutomationRun so the same review never triggers twice.
 	AnnotationPRFeedbackWatermark = "faberops.dev/pr-feedback-watermark"
 
-	// AnnotationPRNumber records the target forge pull request number on a pr_feedback run.
+	// AnnotationPRNumber records the target forge pull request number on a pr_feedback or PR review run.
 	AnnotationPRNumber = "faberops.dev/pr-number"
+
+	// AnnotationPRHeadSHA records the reviewed or targeted pull request head commit SHA.
+	AnnotationPRHeadSHA = "faberops.dev/pr-head-sha"
+
+	// AnnotationPRHeadRef records the pull request head branch ref.
+	AnnotationPRHeadRef = "faberops.dev/pr-head-ref"
+
+	// AnnotationPRSettleUntil records the RFC3339Nano timestamp until which a PR trigger run debounces.
+	AnnotationPRSettleUntil = "faberops.dev/pr-settle-until"
+
+	// AnnotationPRCommand records an explicit pull request comment command (for example "@faber review" or "@faber fix").
+	AnnotationPRCommand = "faberops.dev/pr-command"
+
+	// AnnotationPRCommandActor records the verified collaborator login who issued AnnotationPRCommand.
+	AnnotationPRCommandActor = "faberops.dev/pr-command-actor"
 
 	// AnnotationPRReviewIDs records the comma-separated forge review IDs handled by a pr_feedback run.
 	AnnotationPRReviewIDs = "faberops.dev/pr-review-ids"

@@ -1,6 +1,9 @@
 package v1beta1
 
 import (
+	"strings"
+	"time"
+
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -48,7 +51,7 @@ type PRTriggerControls struct {
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=50
 	// +optional
-	MaxRunsPerPR int32 `json:"maxRunsPerPR,omitempty"`
+	MaxRunsPerPR *int32 `json:"maxRunsPerPR,omitempty"`
 
 	// CommentCommands lists comment commands that may trigger a run on demand
 	// (for example "@faber review" or "@faber fix").
@@ -67,6 +70,39 @@ type PRTriggerControls struct {
 	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	CommitStatusContext string `json:"commitStatusContext,omitempty"`
+}
+
+// DefaultPRSettleDuration is the default debounce window for PR webhook triggers.
+const DefaultPRSettleDuration = 15 * time.Minute
+
+// DefaultMaxRunsPerPR is the default run cap per pull request when MaxRunsPerPR is nil.
+const DefaultMaxRunsPerPR int32 = 3
+
+// DefaultCommitStatusContext is the default GitHub/forge commit status context for PR reviews.
+const DefaultCommitStatusContext = "faber/review"
+
+// EffectiveSettle returns the configured settle duration or DefaultPRSettleDuration when nil.
+func (c *PRTriggerControls) EffectiveSettle() time.Duration {
+	if c == nil || c.Settle == nil {
+		return DefaultPRSettleDuration
+	}
+	return c.Settle.Duration
+}
+
+// EffectiveMaxRunsPerPR returns the configured run cap per PR (0 means unlimited) or DefaultMaxRunsPerPR when nil.
+func (c *PRTriggerControls) EffectiveMaxRunsPerPR() int32 {
+	if c == nil || c.MaxRunsPerPR == nil {
+		return DefaultMaxRunsPerPR
+	}
+	return *c.MaxRunsPerPR
+}
+
+// EffectiveCommitStatusContext returns the configured commit status context or DefaultCommitStatusContext.
+func (c *PRTriggerControls) EffectiveCommitStatusContext() string {
+	if c == nil || strings.TrimSpace(c.CommitStatusContext) == "" {
+		return DefaultCommitStatusContext
+	}
+	return strings.TrimSpace(c.CommitStatusContext)
 }
 
 // WebhookTrigger accepts HTTP webhooks or CloudEvents routed through a Connector or path.
@@ -400,7 +436,7 @@ type ReviewPRConfig struct {
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=5
 	// +optional
-	MaxRiskScoreForApprove int32 `json:"maxRiskScoreForApprove,omitempty"`
+	MaxRiskScoreForApprove *int32 `json:"maxRiskScoreForApprove,omitempty"`
 
 	// AllowRequestChanges allows the review to request changes. Defaults to false.
 	// The request is still gated by TrustPolicy.
@@ -414,6 +450,46 @@ type ReviewPRConfig struct {
 	// +kubebuilder:default=false
 	// +optional
 	AllowApprove *bool `json:"allowApprove,omitempty"`
+}
+
+// EffectiveCommitStatusContext returns the configured commit status context or DefaultCommitStatusContext.
+func (c *ReviewPRConfig) EffectiveCommitStatusContext() string {
+	if c == nil || strings.TrimSpace(c.CommitStatusContext) == "" {
+		return DefaultCommitStatusContext
+	}
+	return strings.TrimSpace(c.CommitStatusContext)
+}
+
+// EffectivePostSkippedStatus reports whether skipped commit statuses are enabled (defaults to true).
+func (c *ReviewPRConfig) EffectivePostSkippedStatus() bool {
+	if c == nil || c.PostSkippedStatus == nil {
+		return true
+	}
+	return *c.PostSkippedStatus
+}
+
+// EffectiveMaxRiskScoreForApprove returns the configured approval risk ceiling or 1 when nil.
+func (c *ReviewPRConfig) EffectiveMaxRiskScoreForApprove() int32 {
+	if c == nil || c.MaxRiskScoreForApprove == nil {
+		return 1
+	}
+	return *c.MaxRiskScoreForApprove
+}
+
+// EffectiveAllowRequestChanges reports whether REQUEST_CHANGES is enabled on the playbook action (defaults to false).
+func (c *ReviewPRConfig) EffectiveAllowRequestChanges() bool {
+	if c == nil || c.AllowRequestChanges == nil {
+		return false
+	}
+	return *c.AllowRequestChanges
+}
+
+// EffectiveAllowApprove reports whether APPROVE is enabled on the playbook action (defaults to false).
+func (c *ReviewPRConfig) EffectiveAllowApprove() bool {
+	if c == nil || c.AllowApprove == nil {
+		return false
+	}
+	return *c.AllowApprove
 }
 
 // PlaybookAction declares one typed action and its machine-enforced safety contract.
@@ -533,8 +609,8 @@ type PlaybookValidatorRequirement struct {
 	// +optional
 	Required *bool `json:"required,omitempty"`
 
-	// Variant selects the sandbox image variant (base, security, or iac).
-	// +kubebuilder:validation:Enum=base;security;iac
+	// Variant selects the sandbox image variant (base, security, iac, or gitops).
+	// +kubebuilder:validation:Enum=base;security;iac;gitops
 	// +optional
 	Variant string `json:"variant,omitempty"`
 

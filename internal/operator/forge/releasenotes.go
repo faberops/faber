@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -18,12 +19,17 @@ const (
 	DefaultReleaseNotesHosts = "api.github.com"
 	// DefaultReleaseNotesAPIBaseURL is the default GitHub REST API root.
 	DefaultReleaseNotesAPIBaseURL = "https://api.github.com"
-	// DefaultReleaseNotesMaxBytes caps one upstream response at 64 KiB.
+	// DefaultReleaseNotesMaxBytes caps rendered release notes markdown at 64 KiB.
 	DefaultReleaseNotesMaxBytes int64 = 65536
+	// maxReleaseNotesRawResponseBytes caps one raw upstream JSON response at 4 MiB
+	// so JSON decoding succeeds cleanly before markdown output is bounded to MaxBytes.
+	maxReleaseNotesRawResponseBytes int64 = 4 * 1024 * 1024
 	// DefaultReleaseNotesTimeout bounds one upstream fetch at 10s.
 	DefaultReleaseNotesTimeout = 10 * time.Second
 	// MaxReleaseNotesTimeout caps the configured upstream fetch timeout at 30s.
 	MaxReleaseNotesTimeout = 30 * time.Second
+	// maxReleaseNotesRedirects bounds HTTP redirect chains during upstream fetches.
+	maxReleaseNotesRedirects = 5
 	// releaseNotesPageSize is the number of releases fetched per page.
 	releaseNotesPageSize = 100
 	// releaseNotesMaxPages caps the pagination depth of the release listing.
@@ -47,7 +53,7 @@ type ReleaseNotesRequest struct {
 	ToTag string
 	// AllowedHosts lists the hosts the fetch may reach. Defaults to api.github.com.
 	AllowedHosts []string
-	// MaxBytes caps the number of bytes read from one response. Defaults to 65536.
+	// MaxBytes caps the rendered markdown output in bytes. Defaults to 65536.
 	MaxBytes int64
 	// Timeout bounds the fetch. Defaults to 10s.
 	Timeout time.Duration
@@ -87,7 +93,9 @@ type ReleaseNotes struct {
 	Commits int
 	// Files counts the changed files between FromTag and ToTag when known.
 	Files int
-	// Truncated reports that the upstream response exceeded the byte cap.
+	// MaxBytes bounds the rendered markdown output when positive.
+	MaxBytes int64
+	// Truncated reports that the rendered markdown exceeded MaxBytes or a raw response hit the hard cap.
 	Truncated bool
 	// Degraded reports that the fetch did not complete normally.
 	Degraded bool
@@ -96,8 +104,20 @@ type ReleaseNotes struct {
 }
 
 // Markdown renders the release notes as markdown for a read-only evidence file.
-// The rendered document states that the upstream text is untrusted.
+// The rendered document states that the upstream text is untrusted and stays
+// strictly within MaxBytes when MaxBytes is positive.
 func (n *ReleaseNotes) Markdown() string {
+	rendered := n.renderMarkdown(n.Truncated)
+	if n.MaxBytes <= 0 || int64(len(rendered)) <= n.MaxBytes {
+		return rendered
+	}
+	if !n.Truncated {
+		rendered = n.renderMarkdown(true)
+	}
+	return truncateUTF8Bytes(rendered, n.MaxBytes)
+}
+
+func (n *ReleaseNotes) renderMarkdown(truncated bool) string {
 	var b strings.Builder
 	owner := n.Owner
 	repo := n.Repo
@@ -114,8 +134,8 @@ func (n *ReleaseNotes) Markdown() string {
 	} else {
 		b.WriteString("Fetch status: complete\n\n")
 	}
-	if n.Truncated {
-		b.WriteString("The upstream response was truncated at the configured byte cap.\n\n")
+	if truncated {
+		b.WriteString("The release notes output was truncated at the configured byte cap.\n\n")
 	}
 	if n.Commits > 0 || n.Files > 0 {
 		fmt.Fprintf(&b, "Change summary: %d commits, %d changed files\n\n", n.Commits, n.Files)
@@ -142,6 +162,20 @@ func (n *ReleaseNotes) Markdown() string {
 	return b.String()
 }
 
+func truncateUTF8Bytes(s string, maxBytes int64) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if int64(len(s)) <= maxBytes {
+		return s
+	}
+	limit := int(maxBytes)
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
+}
+
 func fallbackTag(tag string) string {
 	if strings.TrimSpace(tag) == "" {
 		return "none"
@@ -150,11 +184,12 @@ func fallbackTag(tag string) string {
 }
 
 // FetchReleaseNotes fetches upstream release notes read-only on the controller.
-// The fetch only issues GET requests, refuses hosts outside the allowlist, applies
-// the configured timeout, caps the read size and never sends an Authorization
-// header unless an explicit token was provided. A degraded fetch (timeout, missing
-// release list or upstream error) returns a ReleaseNotes with Degraded set so the
-// run continues without evidence.
+// The fetch only issues GET requests, refuses initial and redirect hosts outside
+// the allowlist, strips auth headers on cross-origin redirects, applies the
+// configured timeout, parses JSON cleanly before bounding rendered markdown to
+// MaxBytes, and never sends an Authorization header unless an explicit token was
+// provided. A degraded fetch (timeout, missing release list or upstream error)
+// returns a ReleaseNotes with Degraded set so the run continues without evidence.
 func FetchReleaseNotes(ctx context.Context, httpClient *http.Client, req ReleaseNotesRequest) (*ReleaseNotes, error) {
 	owner := strings.TrimSpace(req.Owner)
 	repo := strings.TrimSpace(req.Repo)
@@ -191,24 +226,26 @@ func FetchReleaseNotes(ctx context.Context, httpClient *http.Client, req Release
 		timeout = MaxReleaseNotesTimeout
 	}
 
-	client := httpClient
-	if client == nil {
-		client = &http.Client{}
-	}
+	client := buildSafeReleaseNotesHTTPClient(httpClient, allowedHosts)
 
 	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	notes := &ReleaseNotes{
-		Owner:   owner,
-		Repo:    repo,
-		FromTag: strings.TrimSpace(req.FromTag),
-		ToTag:   strings.TrimSpace(req.ToTag),
+		Owner:    owner,
+		Repo:     repo,
+		FromTag:  strings.TrimSpace(req.FromTag),
+		ToTag:    strings.TrimSpace(req.ToTag),
+		MaxBytes: maxBytes,
 	}
 
-	releases, truncated, err := fetchReleaseList(fetchCtx, client, baseURL, owner, repo, req.Token, maxBytes)
-	notes.Truncated = truncated
+	rawLimit := max(maxReleaseNotesRawResponseBytes, maxBytes)
+	releases, rawTruncated, err := fetchReleaseList(fetchCtx, client, baseURL, owner, repo, req.Token, rawLimit)
 	if err != nil {
+		if errors.Is(err, ErrHostNotAllowed) {
+			return nil, err
+		}
+		notes.Truncated = rawTruncated
 		notes.Degraded = true
 		notes.Reason = err.Error()
 		return notes, nil
@@ -222,11 +259,14 @@ func FetchReleaseNotes(ctx context.Context, httpClient *http.Client, req Release
 	}
 
 	if notes.FromTag != "" && notes.ToTag != "" {
-		commits, files, compareErr := fetchCompareSummary(fetchCtx, client, baseURL, owner, repo, notes.FromTag, notes.ToTag, req.Token, maxBytes)
+		commits, files, compareErr := fetchCompareSummary(fetchCtx, client, baseURL, owner, repo, notes.FromTag, notes.ToTag, req.Token, rawLimit)
 		if compareErr != nil {
+			if errors.Is(compareErr, ErrHostNotAllowed) {
+				return nil, compareErr
+			}
 			notes.Degraded = true
 			if notes.Reason != "" {
-				notes.Reason = notes.Reason + "; " + compareErr.Error()
+				notes.Reason = notes.Reason + ", " + compareErr.Error()
 			} else {
 				notes.Reason = compareErr.Error()
 			}
@@ -236,12 +276,58 @@ func FetchReleaseNotes(ctx context.Context, httpClient *http.Client, req Release
 		}
 	}
 
+	// Bound the rendered markdown cleanly AFTER JSON decoding and tag selection.
+	fullMarkdown := notes.renderMarkdown(rawTruncated)
+	if rawTruncated || int64(len(fullMarkdown)) > maxBytes {
+		notes.Truncated = true
+	}
+
 	return notes, nil
 }
 
+// buildSafeReleaseNotesHTTPClient clones baseClient and enforces strict redirect
+// host allowlisting, HTTPS downgrade refusal, and cross-origin auth header stripping.
+func buildSafeReleaseNotesHTTPClient(baseClient *http.Client, allowedHosts []string) *http.Client {
+	cloned := &http.Client{}
+	if baseClient != nil {
+		*cloned = *baseClient
+	}
+	allowedCopy := append([]string(nil), allowedHosts...)
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxReleaseNotesRedirects {
+			return fmt.Errorf("forge: stopped after %d redirects", maxReleaseNotesRedirects)
+		}
+		if req.URL == nil || strings.TrimSpace(req.URL.Host) == "" {
+			return fmt.Errorf("%w: redirect target has empty host", ErrHostNotAllowed)
+		}
+		if !hostAllowed(req.URL.Host, allowedCopy) {
+			return fmt.Errorf("%w: redirect target %q is not in %v", ErrHostNotAllowed, req.URL.Host, allowedCopy)
+		}
+		if len(via) > 0 && via[0].URL != nil {
+			orig := via[0].URL
+			if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("%w: refusing https downgrade redirect to %q", ErrHostNotAllowed, req.URL.Scheme)
+			}
+			sameOrigin := strings.EqualFold(orig.Scheme, req.URL.Scheme) && strings.EqualFold(orig.Host, req.URL.Host)
+			if !sameOrigin {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("Proxy-Authorization")
+			}
+		}
+		return nil
+	}
+	return cloned
+}
+
 // hostAllowed reports whether host matches one of the allowed hosts.
+// An allowlist entry with an explicit port must match both host and port.
+// A bare hostname entry matches that hostname on any port.
 func hostAllowed(host string, allowed []string) bool {
 	normalizedHost := strings.ToLower(strings.TrimSpace(host))
+	if normalizedHost == "" {
+		return false
+	}
 	normalizedHostname := normalizedHost
 	if h, _, splitErr := net.SplitHostPort(normalizedHost); splitErr == nil {
 		normalizedHostname = h
@@ -254,11 +340,11 @@ func hostAllowed(host string, allowed []string) bool {
 		if entry == normalizedHost {
 			return true
 		}
-		entryHostname := entry
-		if h, _, splitErr := net.SplitHostPort(entry); splitErr == nil {
-			entryHostname = h
+		if _, _, splitErr := net.SplitHostPort(entry); splitErr == nil {
+			// Entry pinned a specific port, so only an exact host:port match qualifies.
+			continue
 		}
-		if entryHostname == normalizedHostname {
+		if entry == normalizedHostname {
 			return true
 		}
 	}
@@ -266,8 +352,8 @@ func hostAllowed(host string, allowed []string) bool {
 }
 
 // fetchReleaseList reads the upstream release list and returns the releases with
-// the truncation flag.
-func fetchReleaseList(ctx context.Context, client *http.Client, baseURL, owner, repo, token string, maxBytes int64) ([]ReleaseNote, bool, error) {
+// the raw-cap truncation flag.
+func fetchReleaseList(ctx context.Context, client *http.Client, baseURL, owner, repo, token string, rawMaxBytes int64) ([]ReleaseNote, bool, error) {
 	var out []ReleaseNote
 	truncated := false
 	for page := 1; page <= releaseNotesMaxPages; page++ {
@@ -278,7 +364,7 @@ func fetchReleaseList(ctx context.Context, client *http.Client, baseURL, owner, 
 			releaseNotesPageSize,
 			page,
 		)
-		body, pageTruncated, err := fetchReadOnly(ctx, client, endpoint, token, maxBytes)
+		body, pageTruncated, err := fetchReadOnly(ctx, client, endpoint, token, rawMaxBytes)
 		if pageTruncated {
 			truncated = true
 		}
@@ -345,7 +431,7 @@ func selectReleases(releases []ReleaseNote, fromTag, toTag string) ([]ReleaseNot
 }
 
 // fetchCompareSummary reads the commit and file counts between two tags.
-func fetchCompareSummary(ctx context.Context, client *http.Client, baseURL, owner, repo, fromTag, toTag, token string, maxBytes int64) (int, int, error) {
+func fetchCompareSummary(ctx context.Context, client *http.Client, baseURL, owner, repo, fromTag, toTag, token string, rawMaxBytes int64) (int, int, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s",
 		strings.TrimRight(baseURL, "/"),
 		url.PathEscape(owner),
@@ -353,7 +439,7 @@ func fetchCompareSummary(ctx context.Context, client *http.Client, baseURL, owne
 		url.PathEscape(fromTag),
 		url.PathEscape(toTag),
 	)
-	body, _, err := fetchReadOnly(ctx, client, endpoint, token, maxBytes)
+	body, _, err := fetchReadOnly(ctx, client, endpoint, token, rawMaxBytes)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -369,8 +455,8 @@ func fetchCompareSummary(ctx context.Context, client *http.Client, baseURL, owne
 	return parsed.AheadBy, len(parsed.Files), nil
 }
 
-// fetchReadOnly issues one GET request and reads at most maxBytes bytes.
-func fetchReadOnly(ctx context.Context, client *http.Client, endpoint, token string, maxBytes int64) ([]byte, bool, error) {
+// fetchReadOnly issues one GET request and reads at most rawMaxBytes bytes.
+func fetchReadOnly(ctx context.Context, client *http.Client, endpoint, token string, rawMaxBytes int64) (body []byte, truncated bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("forge: build release notes request: %w", err)
@@ -400,12 +486,12 @@ func fetchReadOnly(ctx context.Context, client *http.Client, endpoint, token str
 		return nil, false, fmt.Errorf("forge: upstream release list returned HTTP %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	body, err = io.ReadAll(io.LimitReader(resp.Body, rawMaxBytes+1))
 	if err != nil {
 		return nil, false, fmt.Errorf("forge: read release notes response: %w", err)
 	}
-	if int64(len(body)) > maxBytes {
-		return body[:maxBytes], true, nil
+	if int64(len(body)) > rawMaxBytes {
+		return body[:rawMaxBytes], true, nil
 	}
 	return body, false, nil
 }
