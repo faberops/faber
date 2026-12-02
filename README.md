@@ -45,7 +45,7 @@ Try Faber safely on any Kubernetes cluster with zero write permissions. See the 
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.0.2 \
+  --version 2.0.3 \
   --namespace faber \
   --create-namespace \
   --set proba.enabled=true
@@ -97,7 +97,7 @@ Upgrade to sandboxed edits and Pull or Merge Requests when ready. See the full [
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.0.2 \
+  --version 2.0.3 \
   --namespace faber \
   --set agentSandbox.enabled=true \
   --set sandbox.enabled=true
