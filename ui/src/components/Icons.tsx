@@ -23,10 +23,10 @@ function Svg({ children, size = 16, className }: { children: ReactNode; size?: n
 export function BrandMark() {
   return (
     <svg width="18" height="18" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-      <rect width="32" height="32" rx="7" fill="#005D69" />
-      <path d="M14 11h6l-2 2h-4v-2ZM14 19h4l-2 2h-2v-2Z" fill="#004752" />
-      <path d="M10 25V11l4-4h10l-4 4h-6v14h-4Z" fill="#FFFDF8" />
-      <path d="M8 15h14l-4 4H8v-4Z" fill="#FFFDF8" />
+      <rect width="32" height="32" rx="7" fill="#2563EB" />
+      <path d="M14 11h6l-2 2h-4v-2ZM14 19h4l-2 2h-2v-2Z" fill="#1D4ED8" />
+      <path d="M10 25V11l4-4h10l-4 4h-6v14h-4Z" fill="#FFFFFF" />
+      <path d="M8 15h14l-4 4H8v-4Z" fill="#FFFFFF" />
     </svg>
   );
 }
