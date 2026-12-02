@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction } from '../src/decisionGuard.ts';
+import {
+  buildUpgradesSummary,
+  clusterHealthMeta,
+  filterActiveRuns,
+  filterObservations,
+  filterQuarantines,
+  formatQuarantineExpiry,
+  formatSoakRemaining,
+  isObservationQuarantined,
+  observationKey,
+  soakStatusMeta,
+  updateTypeTone,
+} from '../src/upgradesModel.ts';
 import { buildHash, parseRoute } from '../src/urlState.ts';
 
 test('P1-1: approve/reject is blocked on any non-runs view', () => {
@@ -83,4 +96,134 @@ test('P1-8: unified hash URL state parses, serializes, and migrates legacy ?run=
   assert.equal(res.route.view, 'repositories');
   assert.equal(res.route.row, 'faber/home-ops');
   assert.equal(buildHash(res.route), '#/repositories?row=faber%2Fhome-ops');
+
+  const upg = parseRoute('#/upgrades?row=q-8f2a1c');
+  assert.equal(upg.route.view, 'upgrades');
+  assert.equal(upg.route.row, 'q-8f2a1c');
+  assert.equal(buildHash(upg.route), '#/upgrades?row=q-8f2a1c');
+});
+
+test('Upgrades: soak countdown and quarantine expiry formatting', () => {
+  const now = Date.parse('2026-12-02T12:00:00Z');
+  assert.equal(formatSoakRemaining(0, undefined, now), 'Ready now');
+  assert.equal(formatSoakRemaining(45, undefined, now), '45s left');
+  assert.equal(formatSoakRemaining(900, undefined, now), '15m left');
+  assert.equal(formatSoakRemaining(3600 * 5 + 1200, undefined, now), '5h 20m left');
+  assert.equal(formatSoakRemaining(3600 * 52, undefined, now), '2d 4h left');
+  assert.equal(formatSoakRemaining(10, '2026-12-02T14:30:00Z', now), '2h 30m left');
+
+  assert.equal(formatQuarantineExpiry(undefined, now), 'No expiry');
+  assert.equal(formatQuarantineExpiry('2026-12-02T11:59:00Z', now), 'Expired');
+  assert.equal(formatQuarantineExpiry('2026-12-02T12:25:00Z', now), 'In 25m');
+  assert.equal(formatQuarantineExpiry('2026-12-02T20:00:00Z', now), 'In 8h');
+  assert.equal(formatQuarantineExpiry('2026-12-16T12:00:00Z', now), 'In 14d');
+});
+
+test('Upgrades: status tones, filtering, quarantine matching, and summary counts', () => {
+  assert.deepEqual(soakStatusMeta('soaking'), ['Soaking', 'blue']);
+  assert.deepEqual(soakStatusMeta('ready'), ['Ready', 'ok']);
+  assert.deepEqual(soakStatusMeta('bypassed'), ['Bypassed', 'warn']);
+  assert.deepEqual(soakStatusMeta('deferred'), ['Deferred', 'fail']);
+  assert.deepEqual(clusterHealthMeta('healthy'), ['Healthy', 'ok']);
+  assert.deepEqual(clusterHealthMeta('unhealthy'), ['Unhealthy', 'fail']);
+  assert.equal(updateTypeTone('major'), 'warn');
+  assert.equal(updateTypeTone('minor'), 'blue');
+  assert.equal(updateTypeTone('patch'), 'dim');
+
+  const observations = [
+    {
+      tenantNamespace: 'platform',
+      repo: 'acme/platform-gitops',
+      manager: 'helm',
+      packageName: 'cert-manager',
+      currentVersion: '1.17.1',
+      version: '1.17.2',
+      updateType: 'patch',
+      firstSeenAt: '2026-12-01T12:00:00Z',
+      updatedAt: '2026-12-02T12:00:00Z',
+      soakStatus: 'soaking',
+      soakRemainingSeconds: 3600,
+      clusterHealth: 'healthy',
+    },
+    {
+      tenantNamespace: 'edge',
+      repo: 'acme/edge-services',
+      manager: 'docker',
+      packageName: 'envoyproxy/envoy',
+      currentVersion: 'v1.33.0',
+      version: 'v1.33.2',
+      updateType: 'patch',
+      firstSeenAt: '2026-12-02T10:00:00Z',
+      updatedAt: '2026-12-02T12:00:00Z',
+      soakStatus: 'bypassed',
+      soakRemainingSeconds: 0,
+      clusterHealth: 'healthy',
+      externallyExposed: true,
+      activeCves: ['CVE-2026-21409'],
+      bypassSoak: true,
+      bypassSoakReason: 'External ingress workload with active CVE',
+    },
+    {
+      tenantNamespace: 'checkout',
+      repo: 'acme/platform-gitops',
+      manager: 'helm',
+      packageName: 'redis',
+      currentVersion: '20.1.0',
+      version: '20.2.0',
+      updateType: 'minor',
+      firstSeenAt: '2026-12-01T00:00:00Z',
+      updatedAt: '2026-12-02T12:00:00Z',
+      soakStatus: 'deferred',
+      soakRemainingSeconds: 0,
+      clusterHealth: 'unhealthy',
+      preflightReason: 'Pod CrashLoopBackOff',
+    },
+  ];
+  const activeRuns = [
+    {
+      runId: 'frun-upg-914',
+      name: 'frun-upg-914',
+      namespace: 'platform',
+      automation: 'platform-dependency-upgrades',
+      repo: 'acme/platform-gitops',
+      packageName: 'cert-manager',
+      phase: 'WaitingApproval',
+      prUrl: 'https://github.com/acme/platform-gitops/pull/412',
+      prNumber: 412,
+      prState: 'open',
+      verdictDigest: 'sha256:6b8e3f2a9c4d',
+      startedAt: '2026-12-02T11:50:00Z',
+    },
+  ];
+  const quarantines = [
+    {
+      id: 'q-1',
+      tenantNamespace: 'platform',
+      repo: 'acme/platform-gitops',
+      packageName: 'cert-manager',
+      version: '1.17.2',
+      reason: 'Canary alert',
+      createdAt: '2026-12-02T11:00:00Z',
+    },
+  ];
+
+  assert.equal(observationKey(observations[0]), 'platform/acme/platform-gitops/helm/cert-manager@1.17.2');
+  assert.equal(isObservationQuarantined(observations[0], quarantines), true);
+  assert.equal(isObservationQuarantined(observations[2], quarantines), false);
+  assert.equal(filterObservations(observations, 'CVE-2026-21409', 'all').length, 1);
+  assert.equal(filterObservations(observations, '', 'deferred').length, 1);
+  assert.equal(filterActiveRuns(activeRuns, '412').length, 1);
+  assert.equal(filterActiveRuns(activeRuns, 'cert-manager').length, 1);
+  assert.equal(filterActiveRuns(activeRuns, 'nonexistent').length, 0);
+  assert.equal(filterQuarantines(quarantines, 'canary').length, 1);
+
+  assert.deepEqual(buildUpgradesSummary(observations, activeRuns, quarantines), {
+    observations: 3,
+    soaking: 1,
+    ready: 1,
+    deferred: 1,
+    activeRuns: 1,
+    openPrs: 1,
+    quarantines: 1,
+  });
 });

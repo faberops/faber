@@ -1,6 +1,7 @@
 export type ViewKey =
   | 'runs'
   | 'automations'
+  | 'upgrades'
   | 'scorecard'
   | 'memory'
   | 'audit'
@@ -29,6 +30,7 @@ export interface RouteState {
 const VALID_VIEWS = new Set<string>([
   'runs',
   'automations',
+  'upgrades',
   'scorecard',
   'memory',
   'audit',

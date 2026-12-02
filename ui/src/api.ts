@@ -18,6 +18,12 @@ import type {
   Scorecard,
   TargetCluster,
   TrustPolicy,
+  UpgradeQuarantineDeleteResponse,
+  UpgradeQuarantineRequest,
+  UpgradesListResponse,
+  UpgradeTriggerRequest,
+  UpgradeTriggerResponse,
+  VersionQuarantine,
   WhoAmI,
 } from './types';
 
@@ -102,6 +108,15 @@ export interface AuditQuery {
   limit?: number;
 }
 
+export interface UpgradesQuery {
+  namespace?: string;
+  repo?: string;
+  package?: string;
+  manager?: string;
+  includeExpired?: boolean;
+  limit?: number;
+}
+
 export const api = {
   health: (signal?: AbortSignal) => getJSON<Health>('/api/v1/health', signal),
   whoami: (signal?: AbortSignal) => getJSON<WhoAmI>('/api/v1/whoami', signal),
@@ -183,6 +198,25 @@ export const api = {
         { headers: { Accept: 'application/x-ndjson' } },
       )
     ).text(),
+
+  upgrades: (opts: UpgradesQuery = {}, signal?: AbortSignal) =>
+    getJSON<UpgradesListResponse>(
+      `/api/v1/upgrades${queryString({
+        namespace: opts.namespace,
+        repo: opts.repo,
+        package: opts.package,
+        manager: opts.manager,
+        includeExpired: opts.includeExpired ? 'true' : undefined,
+        limit: opts.limit ?? 200,
+      })}`,
+      signal,
+    ),
+  quarantineUpgrade: (req: UpgradeQuarantineRequest) =>
+    postJSON<VersionQuarantine>('/api/v1/upgrades/quarantine', req),
+  unquarantineUpgrade: (id: string) =>
+    deleteJSON<UpgradeQuarantineDeleteResponse>(`/api/v1/upgrades/quarantine/${encodeURIComponent(id)}`),
+  triggerUpgrade: (req: UpgradeTriggerRequest) =>
+    postJSON<UpgradeTriggerResponse>('/api/v1/upgrades/trigger', req),
 };
 
 /** Returns the latest git_diff artifact metadata for a run, if any. */

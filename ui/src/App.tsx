@@ -3,7 +3,15 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent a
 import { api, APIError, latestDiffArtifact, loadDiff } from './api';
 import { Copy, PhaseBadge, TrustLabel } from './components/Badge';
 import { DetailSheet, type SelectedResource } from './components/DetailSheet';
-import { DiffDialog, MobileNavDrawer, PauseDialog, ShortcutDialog, type NavGroup } from './components/Dialogs';
+import {
+  DiffDialog,
+  MobileNavDrawer,
+  PauseDialog,
+  QuarantineDialog,
+  ShortcutDialog,
+  type NavGroup,
+  type QuarantineDialogTarget,
+} from './components/Dialogs';
 import { BrandMark, MenuIcon, MoonIcon, NavIcon, SearchIcon, SunIcon } from './components/Icons';
 import { Inspector } from './components/Inspector';
 import { Palette, type Command } from './components/Palette';
@@ -11,7 +19,17 @@ import { Tabs } from './components/Tabs';
 import { ToastRegion, type ToastItem } from './components/Toast';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction, type ArmState } from './decisionGuard';
 import { absTime, ago, changeBadge, phase, runProposal, target, usd } from './format';
-import type { Health, Overview, Pause, Run, RunDetail, WhoAmI } from './types';
+import type {
+  Health,
+  Overview,
+  Pause,
+  Run,
+  RunDetail,
+  UpgradeObservation,
+  UpgradeQuarantineRequest,
+  VersionQuarantine,
+  WhoAmI,
+} from './types';
 import {
   commitRoute,
   parseRoute,
@@ -34,6 +52,7 @@ import {
   TargetClustersView,
   TrustPoliciesView,
 } from './views/Resources';
+import { UpgradesView } from './views/Upgrades';
 
 export interface Boot {
   route: RouteState;
@@ -51,6 +70,7 @@ export interface Boot {
 const VIEW_TITLES: Record<ViewKey, string> = {
   runs: 'Runs',
   automations: 'Automations',
+  upgrades: 'Upgrades',
   scorecard: 'Scorecard',
   memory: 'Memory',
   audit: 'Audit',
@@ -152,6 +172,8 @@ export function App({ boot }: { boot: Boot }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pauseOpen, setPauseOpen] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
+  const [quarantineTarget, setQuarantineTarget] = useState<QuarantineDialogTarget | null>(null);
+  const [quarantineBusy, setQuarantineBusy] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -208,6 +230,7 @@ export function App({ boot }: { boot: Boot }) {
         items: [
           { key: 'runs', label: 'Runs' },
           { key: 'automations', label: 'Automations' },
+          { key: 'upgrades', label: 'Upgrades' },
         ],
       },
       {
@@ -636,6 +659,67 @@ export function App({ boot }: { boot: Boot }) {
     [updateRoute, showToast],
   );
 
+  const handleTriggerUpgrade = useCallback(
+    async (obs: UpgradeObservation) => {
+      try {
+        const res = await api.triggerUpgrade({
+          namespace: obs.tenantNamespace,
+          automation: obs.automationName || undefined,
+          repo: obs.repo,
+          packageName: obs.packageName,
+          targetVersion: obs.version,
+        });
+        invalidateCache('upgrades');
+        setResourceRev((r) => r + 1);
+        await refreshRuns();
+        showToast(
+          'ok',
+          `Triggered ${obs.packageName} ${obs.version}`,
+          res.runName ? `Run ${res.runName} started` : 'Immediate upgrade run queued',
+        );
+      } catch (e) {
+        showToast('fail', `Could not trigger ${obs.packageName}`, e instanceof Error ? e.message : String(e));
+      }
+    },
+    [refreshRuns, showToast],
+  );
+
+  const handleQuarantineUpgrade = useCallback(
+    async (req: UpgradeQuarantineRequest) => {
+      setQuarantineBusy(true);
+      try {
+        await api.quarantineUpgrade(req);
+        setQuarantineTarget(null);
+        invalidateCache('upgrades');
+        setResourceRev((r) => r + 1);
+        showToast('ok', `Quarantined ${req.packageName} ${req.version}`, req.reason || 'Version blocked from auto-upgrade');
+      } catch (e) {
+        showToast('fail', `Could not quarantine ${req.packageName}`, e instanceof Error ? e.message : String(e));
+      } finally {
+        setQuarantineBusy(false);
+      }
+    },
+    [showToast],
+  );
+
+  const handleUnquarantineUpgrade = useCallback(
+    async (q: VersionQuarantine) => {
+      try {
+        await api.unquarantineUpgrade(q.id);
+        invalidateCache('upgrades');
+        if (selectedResource?.kind === 'upgrade-quarantine' && selectedResource.item.id === q.id) {
+          setSelectedResource(null);
+          updateRoute({ row: null }, 'replace');
+        }
+        setResourceRev((r) => r + 1);
+        showToast('ok', `Unquarantined ${q.packageName} ${q.version}`, 'Version eligible for upgrade again');
+      } catch (e) {
+        showToast('fail', `Could not unquarantine ${q.packageName}`, e instanceof Error ? e.message : String(e));
+      }
+    },
+    [selectedResource, updateRoute, showToast],
+  );
+
   const toggleTheme = useCallback(() => {
     const next = theme === 'dark' ? 'light' : 'dark';
     applyTheme(next);
@@ -660,7 +744,7 @@ export function App({ boot }: { boot: Boot }) {
         setPaletteOpen((o) => !o);
         return;
       }
-      if (paletteOpen || pauseOpen || diffOpen || shortcutsOpen || mobileNavOpen) return;
+      if (paletteOpen || pauseOpen || quarantineTarget !== null || diffOpen || shortcutsOpen || mobileNavOpen) return;
 
       if (e.key === 'Escape') {
         if (arm) {
@@ -728,6 +812,7 @@ export function App({ boot }: { boot: Boot }) {
   }, [
     paletteOpen,
     pauseOpen,
+    quarantineTarget,
     diffOpen,
     shortcutsOpen,
     mobileNavOpen,
@@ -1096,6 +1181,10 @@ export function App({ boot }: { boot: Boot }) {
                 onSelectRow={onSelectResourceRow}
                 onSyncSelected={onSyncSelectedResource}
                 onOpenRun={(id) => navigateView('runs', { run: id })}
+                onTriggerUpgrade={handleTriggerUpgrade}
+                onOpenQuarantineDialog={(target) => setQuarantineTarget(target)}
+                onUnquarantineUpgrade={handleUnquarantineUpgrade}
+                readOnly={readOnly}
                 now={now}
                 rev={resourceRev}
               />
@@ -1143,6 +1232,17 @@ export function App({ boot }: { boot: Boot }) {
               onTriggerAutomation={handleTriggerAutomation}
               onPromoteMemory={handlePromoteMemory}
               onDeleteMemory={handleDeleteMemory}
+              onTriggerUpgrade={handleTriggerUpgrade}
+              onOpenQuarantineDialog={(obs) =>
+                setQuarantineTarget({
+                  namespace: obs.tenantNamespace,
+                  repo: obs.repo,
+                  packageName: obs.packageName,
+                  version: obs.version,
+                  locked: true,
+                })
+              }
+              onUnquarantineUpgrade={handleUnquarantineUpgrade}
               now={now}
             />
           ) : null}
@@ -1156,6 +1256,15 @@ export function App({ boot }: { boot: Boot }) {
           readOnly={readOnly}
           busy={pauseBusy}
           onConfirm={(pVal, reason) => void handlePauseConfirm(pVal, reason)}
+        />
+        <QuarantineDialog
+          open={quarantineTarget !== null}
+          onOpenChange={(open) => {
+            if (!open) setQuarantineTarget(null);
+          }}
+          target={quarantineTarget}
+          busy={quarantineBusy}
+          onSubmit={handleQuarantineUpgrade}
         />
         <DiffDialog
           open={diffOpen}
@@ -1192,12 +1301,18 @@ function ResourceViewSwitch(p: {
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
   onOpenRun: (runId: string) => void;
+  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void>;
+  onOpenQuarantineDialog: (target: QuarantineDialogTarget) => void;
+  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void>;
+  readOnly: boolean;
   now: number;
   rev: number;
 }) {
   switch (p.view) {
     case 'automations':
       return <AutomationsView {...p} />;
+    case 'upgrades':
+      return <UpgradesView {...p} />;
     case 'scorecard':
       return <ScorecardView />;
     case 'memory':

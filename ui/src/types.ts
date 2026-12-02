@@ -319,3 +319,109 @@ export interface List<T> {
   items: T[];
   count: number;
 }
+
+export type UpgradeSoakStatus = 'soaking' | 'ready' | 'deferred' | 'bypassed';
+export type UpgradeClusterHealth = 'healthy' | 'unhealthy' | 'unknown';
+
+export interface UpgradeObservation {
+  tenantNamespace: string;
+  repo: string;
+  manager: string;
+  packageName: string;
+  currentVersion?: string;
+  version: string;
+  digest?: string;
+  updateType?: string;
+  firstSeenAt: string;
+  releasePublishedAt?: string;
+  updatedAt: string;
+  soakStatus: UpgradeSoakStatus | string;
+  soakRemainingSeconds: number;
+  soakReadyAt?: string;
+  clusterHealth: UpgradeClusterHealth | string;
+  preflightReason?: string;
+  externallyExposed?: boolean;
+  activeCves?: string[];
+  bypassSoak?: boolean;
+  bypassSoakReason?: string;
+  automationName?: string;
+}
+
+export interface UpgradeActiveRun {
+  runId: string;
+  name: string;
+  namespace: string;
+  automation: string;
+  repo?: string;
+  packageName?: string;
+  updateType?: string;
+  phase: string;
+  prUrl?: string;
+  prNumber?: number;
+  prState?: string;
+  prBranch?: string;
+  verdictDigest?: string;
+  startedAt: string;
+}
+
+export interface VersionQuarantine {
+  id: string;
+  tenantNamespace: string;
+  repo: string;
+  packageName: string;
+  version: string;
+  reason?: string;
+  runId?: string;
+  createdAt: string;
+  expiresAt?: string;
+}
+
+export interface UpgradesSummary {
+  observations: number;
+  soaking: number;
+  ready: number;
+  deferred: number;
+  activeRuns: number;
+  openPrs: number;
+  quarantines: number;
+}
+
+export interface UpgradesListResponse {
+  observations: UpgradeObservation[];
+  activeRuns: UpgradeActiveRun[];
+  quarantines: VersionQuarantine[];
+  summary: UpgradesSummary;
+}
+
+export interface UpgradeQuarantineRequest {
+  namespace?: string;
+  repo: string;
+  packageName: string;
+  version: string;
+  reason?: string;
+  runId?: string;
+  ttl?: string;
+  expiresAt?: string;
+}
+
+export interface UpgradeQuarantineDeleteResponse {
+  status: string;
+  id: string;
+}
+
+export interface UpgradeTriggerRequest {
+  namespace?: string;
+  automation?: string;
+  repo?: string;
+  packageName: string;
+  targetVersion?: string;
+}
+
+export interface UpgradeTriggerResponse {
+  status: string;
+  namespace: string;
+  automation: string;
+  runName: string;
+  packageName: string;
+  targetVersion?: string;
+}

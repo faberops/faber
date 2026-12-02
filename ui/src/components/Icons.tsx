@@ -45,6 +45,14 @@ export function NavIcon({ view }: { view: ViewKey }) {
           <path d="M8.8 2L3.5 9h4.2l-.5 5 5.3-7H8.3l.5-5z" />
         </Svg>
       );
+    case 'upgrades':
+      return (
+        <Svg>
+          <path d="M8 12V3.5" />
+          <path d="M4.5 7L8 3.5 11.5 7" />
+          <path d="M3 13.5h10" />
+        </Svg>
+      );
     case 'scorecard':
       return (
         <Svg>

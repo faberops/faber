@@ -34,12 +34,14 @@ function fixtureJSON(name) {
   return JSON.parse(fixtureText(name));
 }
 
-// Mutable overlay state for interactive testing (pause, approve/reject/cancel, memory, audit, triggered runs).
+// Mutable overlay state for interactive testing (pause, approve/reject/cancel, memory, audit, upgrades, triggered runs).
 let pauseState = null;
 const runOverrides = new Map();
 const extraRuns = [];
 let memoryState = null;
 let auditState = null;
+let upgradesState = null;
+let readOnlyOverride = null;
 const sseClients = new Set();
 
 function broadcastSSE(payload) {
@@ -95,6 +97,47 @@ function getMemoryState() {
 function getAuditState() {
   if (!auditState) auditState = fixtureJSON('audit.json');
   return auditState;
+}
+
+function getUpgradesState() {
+  if (!upgradesState) upgradesState = fixtureJSON('upgrades.json');
+  return upgradesState;
+}
+
+function parseGoDurationMs(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const m = raw.trim().match(/^(\d+)(s|m|h)$/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const mult = m[2] === 's' ? 1000 : m[2] === 'm' ? 60_000 : 3_600_000;
+  return n * mult;
+}
+
+function recomputeUpgradesSummary(st) {
+  const summary = {
+    observations: st.observations.length,
+    soaking: 0,
+    ready: 0,
+    deferred: 0,
+    activeRuns: st.activeRuns.length,
+    openPrs: 0,
+    quarantines: st.quarantines.length,
+  };
+  for (const obs of st.observations) {
+    if (obs.soakStatus === 'soaking') summary.soaking++;
+    else if (obs.soakStatus === 'deferred') summary.deferred++;
+    else summary.ready++;
+  }
+  for (const run of st.activeRuns) {
+    if (String(run.prState || '').toLowerCase() === 'open') summary.openPrs++;
+  }
+  return summary;
+}
+
+function isReadOnly() {
+  if (readOnlyOverride !== null) return readOnlyOverride;
+  return Boolean(fixtureJSON('whoami.json').uiReadOnly);
 }
 
 function appendAudit(ev) {
@@ -225,10 +268,216 @@ const server = http.createServer(async (req, res) => {
     extraRuns.length = 0;
     memoryState = null;
     auditState = null;
+    upgradesState = null;
+    readOnlyOverride = null;
     return send(res, 200, 'application/json', '{"ok":true}');
   }
 
+  if (p === '/api/v1/_test/readonly' && req.method === 'POST') {
+    const body = await readBody(req);
+    readOnlyOverride = Boolean(body.readOnly);
+    return send(res, 200, 'application/json', JSON.stringify({ uiReadOnly: readOnlyOverride }));
+  }
+
   if (p.startsWith('/api/')) {
+    if (p === '/api/v1/whoami' && req.method === 'GET') {
+      const data = fixtureJSON('whoami.json');
+      if (readOnlyOverride !== null) data.uiReadOnly = readOnlyOverride;
+      return send(res, 200, 'application/json', JSON.stringify(data));
+    }
+
+    if (p === '/api/v1/upgrades' && req.method === 'GET') {
+      const st = getUpgradesState();
+      const nsFilter = (url.searchParams.get('namespace') || '').trim();
+      const repoFilter = (url.searchParams.get('repo') || '').trim().toLowerCase();
+      const pkgFilter = (url.searchParams.get('package') || '').trim().toLowerCase();
+      const mgrFilter = (url.searchParams.get('manager') || '').trim().toLowerCase();
+      const includeExpired = url.searchParams.get('includeExpired') === 'true';
+      const limit = Number(url.searchParams.get('limit') || 200);
+      const nowMs = Date.now();
+
+      let observations = st.observations.filter((o) => {
+        if (nsFilter && o.tenantNamespace !== nsFilter) return false;
+        if (repoFilter && o.repo.toLowerCase() !== repoFilter) return false;
+        if (pkgFilter && o.packageName.toLowerCase() !== pkgFilter) return false;
+        if (mgrFilter && o.manager.toLowerCase() !== mgrFilter) return false;
+        return true;
+      });
+      let activeRuns = st.activeRuns.filter((r) => {
+        if (nsFilter && r.namespace !== nsFilter) return false;
+        if (repoFilter && (r.repo || '').toLowerCase() !== repoFilter) return false;
+        if (pkgFilter && (r.packageName || '').toLowerCase() !== pkgFilter) return false;
+        return true;
+      });
+      let quarantines = st.quarantines.filter((q) => {
+        if (nsFilter && q.tenantNamespace !== nsFilter) return false;
+        if (repoFilter && q.repo.toLowerCase() !== repoFilter) return false;
+        if (pkgFilter && q.packageName.toLowerCase() !== pkgFilter) return false;
+        if (!includeExpired && q.expiresAt && Date.parse(q.expiresAt) <= nowMs) return false;
+        return true;
+      });
+      observations = observations.slice(0, limit);
+      activeRuns = activeRuns.slice(0, limit);
+      quarantines = quarantines.slice(0, limit);
+      const summary = recomputeUpgradesSummary({ observations, activeRuns, quarantines });
+      return send(res, 200, 'application/json', JSON.stringify({ observations, activeRuns, quarantines, summary }));
+    }
+
+    if (p === '/api/v1/upgrades/quarantine' && req.method === 'POST') {
+      if (isReadOnly()) {
+        return send(res, 403, 'application/json', '{"error":"ui is in read-only mode"}');
+      }
+      const body = await readBody(req);
+      const repo = String(body.repo || '').trim();
+      const packageName = String(body.packageName || '').trim();
+      const version = String(body.version || '').trim();
+      if (!repo) return send(res, 400, 'application/json', '{"error":"repo is required"}');
+      if (!packageName) return send(res, 400, 'application/json', '{"error":"packageName is required"}');
+      if (!version) return send(res, 400, 'application/json', '{"error":"version is required"}');
+
+      const nowMs = Date.now();
+      let expiresAt;
+      if (body.expiresAt) {
+        expiresAt = new Date(body.expiresAt).toISOString();
+      } else if (body.ttl) {
+        const durMs = parseGoDurationMs(String(body.ttl));
+        if (!durMs) {
+          return send(res, 400, 'application/json', '{"error":"ttl must be a positive Go duration"}');
+        }
+        expiresAt = new Date(nowMs + durMs).toISOString();
+      }
+
+      const st = getUpgradesState();
+      const created = {
+        id: `q-${Math.random().toString(16).slice(2, 8)}`,
+        tenantNamespace: String(body.namespace || '').trim() || 'platform',
+        repo,
+        packageName,
+        version,
+        reason: String(body.reason || '').trim() || undefined,
+        runId: String(body.runId || '').trim() || undefined,
+        createdAt: new Date(nowMs).toISOString(),
+        ...(expiresAt ? { expiresAt } : {}),
+      };
+      st.quarantines.unshift(created);
+      appendAudit({
+        eventType: 'upgrade.quarantined',
+        namespace: created.tenantNamespace,
+        runId: created.runId,
+        actor: 'operator@faberops.dev',
+        outcome: 'quarantined',
+        reason: created.reason || `Quarantined ${packageName} ${version}`,
+        details: { id: created.id, repo, packageName, version },
+      });
+      return send(res, 201, 'application/json', JSON.stringify(created));
+    }
+
+    const qDel = p.match(/^\/api\/v1\/upgrades\/quarantine\/([^/]+)$/);
+    if (qDel && req.method === 'DELETE') {
+      if (isReadOnly()) {
+        return send(res, 403, 'application/json', '{"error":"ui is in read-only mode"}');
+      }
+      const id = decodeURIComponent(qDel[1]);
+      const st = getUpgradesState();
+      const idx = st.quarantines.findIndex((q) => q.id === id);
+      if (idx < 0) return send(res, 404, 'application/json', '{"error":"version quarantine not found"}');
+      const [removed] = st.quarantines.splice(idx, 1);
+      appendAudit({
+        eventType: 'upgrade.unquarantined',
+        namespace: removed.tenantNamespace,
+        actor: 'operator@faberops.dev',
+        outcome: 'deleted',
+        details: { id: removed.id, repo: removed.repo, packageName: removed.packageName, version: removed.version },
+      });
+      return send(res, 200, 'application/json', JSON.stringify({ status: 'deleted', id: removed.id }));
+    }
+
+    if (p === '/api/v1/upgrades/trigger' && req.method === 'POST') {
+      if (isReadOnly()) {
+        return send(res, 403, 'application/json', '{"error":"ui is in read-only mode"}');
+      }
+      const body = await readBody(req);
+      const packageName = String(body.packageName || '').trim();
+      if (!packageName) return send(res, 400, 'application/json', '{"error":"packageName is required"}');
+      const ns = String(body.namespace || '').trim() || 'platform';
+      const automation = String(body.automation || '').trim() || 'platform-dependency-upgrades';
+      const repo = String(body.repo || '').trim() || 'acme/platform-gitops';
+      const targetVersion = String(body.targetVersion || '').trim();
+      const runName = `frun-upg-${Math.random().toString(16).slice(2, 6)}`;
+      const nowIso = new Date().toISOString();
+
+      const st = getUpgradesState();
+      const matchedObs = st.observations.find(
+        (o) =>
+          o.packageName.toLowerCase() === packageName.toLowerCase() &&
+          (!repo || o.repo.toLowerCase() === repo.toLowerCase()),
+      );
+      if (matchedObs) {
+        matchedObs.soakStatus = 'bypassed';
+        matchedObs.soakRemainingSeconds = 0;
+        matchedObs.soakReadyAt = undefined;
+        matchedObs.bypassSoak = true;
+        matchedObs.bypassSoakReason = 'Manual trigger from Proba';
+      }
+
+      const activeRun = {
+        runId: runName,
+        name: runName,
+        namespace: ns,
+        automation,
+        repo,
+        packageName,
+        updateType: matchedObs?.updateType || 'patch',
+        phase: 'Running',
+        prBranch: `agent/${automation}/${packageName.replace(/[^a-z0-9-]/gi, '-')}-${targetVersion || 'latest'}`,
+        startedAt: nowIso,
+      };
+      st.activeRuns.unshift(activeRun);
+
+      extraRuns.unshift({
+        id: runName,
+        namespace: ns,
+        name: runName,
+        policyName: automation,
+        repoName: repo,
+        targetPath: packageName,
+        rootCause: `Immediate upgrade triggered for ${packageName}${targetVersion ? ` to ${targetVersion}` : ''}`,
+        triggerSource: 'dependencyScan',
+        phase: 'Running',
+        tier: 1,
+        dryRun: false,
+        modelPrimary: 'deepseek-v4.1-flash',
+        steps: 2,
+        costUsd: 0.0012,
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        trustDecision: { effective: 'HITL', requested: 'HITL', reason: 'Manual upgrade trigger' },
+      });
+
+      appendAudit({
+        eventType: 'upgrade.triggered',
+        namespace: ns,
+        policy: automation,
+        runId: runName,
+        actor: 'operator@faberops.dev',
+        outcome: 'triggered',
+        details: { repo, packageName, targetVersion, runName },
+      });
+      broadcastSSE({ runId: runName, type: 'run.updated' });
+      return send(
+        res,
+        201,
+        'application/json',
+        JSON.stringify({
+          status: 'triggered',
+          namespace: ns,
+          automation,
+          runName,
+          packageName,
+          ...(targetVersion ? { targetVersion } : {}),
+        }),
+      );
+    }
     if (p === '/api/v1/system/pause') {
       if (req.method === 'POST') {
         const body = await readBody(req);
@@ -453,29 +702,99 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, 'application/json', JSON.stringify(data));
       }
       const summary = getAllRuns().find((r) => r.id === id);
-      if (!summary) return send(res, 404, 'application/json', '{"error":"run not found"}');
-      return send(
-        res,
-        200,
-        'application/json',
-        JSON.stringify({
-          run: summary,
-          steps: [
-            {
-              id: `${id}-s1`,
-              seq: 1,
-              kind: 'pre_check',
-              payloadJson: JSON.stringify({ summary: summary.rootCause || 'Trigger pre-check evaluated' }),
-              durationMs: 8,
-              costUsd: 0,
-            },
-          ],
-          artifacts: [],
-          evidence: summary.evidence,
-          trustDecision: summary.trustDecision,
-          verification: summary.verification,
-        }),
-      );
+      if (summary) {
+        return send(
+          res,
+          200,
+          'application/json',
+          JSON.stringify({
+            run: summary,
+            steps: [
+              {
+                id: `${id}-s1`,
+                seq: 1,
+                kind: 'pre_check',
+                payloadJson: JSON.stringify({ summary: summary.rootCause || 'Trigger pre-check evaluated' }),
+                durationMs: 8,
+                costUsd: 0,
+              },
+            ],
+            artifacts: [],
+            evidence: summary.evidence,
+            trustDecision: summary.trustDecision,
+            verification: summary.verification,
+          }),
+        );
+      }
+      const upgRun = getUpgradesState().activeRuns.find((r) => r.runId === id || r.name === id);
+      if (upgRun) {
+        const synthesized = {
+          id: upgRun.runId,
+          namespace: upgRun.namespace,
+          name: upgRun.name,
+          policyName: upgRun.automation,
+          repoName: upgRun.repo || 'acme/platform-gitops',
+          targetPath: upgRun.packageName || 'dependencies',
+          rootCause: `Upgrade ${upgRun.packageName || upgRun.name} in ${upgRun.repo || 'repository'}`,
+          triggerSource: 'dependencyScan',
+          phase: upgRun.phase,
+          tier: 1,
+          dryRun: false,
+          modelPrimary: 'deepseek-v4.1-flash',
+          steps: 5,
+          costUsd: 0.0018,
+          prUrl: upgRun.prUrl,
+          prNumber: upgRun.prNumber,
+          prState: upgRun.prState,
+          startedAt: upgRun.startedAt,
+          updatedAt: upgRun.startedAt,
+          trustDecision: { effective: 'HITL', requested: 'HITL', reason: 'Dependency upgrade policy' },
+          evidence: upgRun.verdictDigest
+            ? {
+                verdictDigest: upgRun.verdictDigest,
+                sandboxClass: 'gvisor',
+                egressHosts: [],
+                validatorCommand: 'kubeconform -strict',
+                validatorExitCode: 0,
+                dryRunPassed: true,
+                diffFiles: 1,
+                diffLines: 4,
+                secretScanPassed: true,
+                recordedAt: upgRun.startedAt,
+              }
+            : undefined,
+        };
+        return send(
+          res,
+          200,
+          'application/json',
+          JSON.stringify({
+            run: synthesized,
+            steps: [
+              {
+                id: `${id}-s1`,
+                seq: 1,
+                kind: 'pre_check',
+                payloadJson: JSON.stringify({ summary: 'Cluster health pre-flight passed before upgrade run' }),
+                durationMs: 14,
+                costUsd: 0,
+              },
+              {
+                id: `${id}-s2`,
+                seq: 2,
+                kind: 'sandbox_validate',
+                payloadJson: JSON.stringify({ summary: 'Offline kubeconform validation passed with exit code 0' }),
+                durationMs: 420,
+                costUsd: 0,
+              },
+            ],
+            artifacts: [],
+            evidence: synthesized.evidence,
+            trustDecision: synthesized.trustDecision,
+          }),
+        );
+      }
+      return send(res, 404, 'application/json', '{"error":"run not found"}');
     }
 
     const art = p.match(/^\/api\/v1\/artifacts\/([\w-]+)$/);

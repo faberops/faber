@@ -1,7 +1,7 @@
 import { Dialog } from '@base-ui/react/dialog';
 import { useEffect, useState, type ReactNode } from 'react';
 import { parseUnifiedDiff } from '../format';
-import type { Pause } from '../types';
+import type { Pause, UpgradeQuarantineRequest } from '../types';
 import type { ViewKey } from '../urlState';
 import { Copy } from './Badge';
 import { BrandMark, CloseIcon, MoonIcon, NavIcon, SunIcon } from './Icons';
@@ -237,6 +237,181 @@ export function ShortcutDialog(props: { open: boolean; onOpenChange: (open: bool
                 </div>
               ))}
             </dl>
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+export interface QuarantineDialogTarget {
+  namespace?: string;
+  repo: string;
+  packageName: string;
+  version: string;
+  locked?: boolean;
+}
+
+const QUARANTINE_TTLS = [
+  { value: '', label: 'No expiry (manual hold)' },
+  { value: '24h', label: '24 hours' },
+  { value: '72h', label: '3 days (72h)' },
+  { value: '168h', label: '7 days (168h)' },
+  { value: '720h', label: '30 days (720h)' },
+];
+
+export function QuarantineDialog(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  target: QuarantineDialogTarget | null;
+  busy: boolean;
+  onSubmit: (req: UpgradeQuarantineRequest) => Promise<void>;
+}) {
+  const [repo, setRepo] = useState('');
+  const [packageName, setPackageName] = useState('');
+  const [version, setVersion] = useState('');
+  const [reason, setReason] = useState('');
+  const [ttl, setTtl] = useState('168h');
+
+  useEffect(() => {
+    if (props.open) {
+      setRepo(props.target?.repo ?? '');
+      setPackageName(props.target?.packageName ?? '');
+      setVersion(props.target?.version ?? '');
+      setReason('');
+      setTtl('168h');
+    }
+  }, [props.open, props.target]);
+
+  const locked = Boolean(props.target?.locked);
+  const canSubmit = !props.busy && repo.trim().length > 0 && packageName.trim().length > 0 && version.trim().length > 0;
+
+  return (
+    <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="dlg-backdrop" />
+        <Dialog.Popup className="dlg" aria-label="Quarantine package version">
+          <div className="dlg-head">
+            <Dialog.Title className="dlg-title">Quarantine version</Dialog.Title>
+            <Dialog.Close className="icon-btn" aria-label="Close quarantine dialog">
+              <CloseIcon />
+            </Dialog.Close>
+          </div>
+          <div className="dlg-body">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!canSubmit) return;
+                void props.onSubmit({
+                  namespace: props.target?.namespace || undefined,
+                  repo: repo.trim(),
+                  packageName: packageName.trim(),
+                  version: version.trim(),
+                  reason: reason.trim() || undefined,
+                  ttl: ttl || undefined,
+                });
+              }}
+            >
+              <p className="dlg-desc">
+                Block this package version from automatic upgrade runs until expiry or manual removal.
+              </p>
+
+              {locked ? (
+                <div className="upg-dlg-summary">
+                  <div className="kv">
+                    <span className="k">Package</span>
+                    <span className="v mono">{packageName}</span>
+                    <span className="k">Version</span>
+                    <span className="v mono">{version}</span>
+                    <span className="k">Repository</span>
+                    <span className="v mono">{repo}</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="upg-dlg-fields">
+                  <div>
+                    <label className="field-label" htmlFor="q-repo">
+                      Repository (required)
+                    </label>
+                    <input
+                      id="q-repo"
+                      autoFocus
+                      className="text-input mono"
+                      value={repo}
+                      onChange={(e) => setRepo(e.target.value)}
+                      placeholder="acme/platform-gitops"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label" htmlFor="q-pkg">
+                      Package name (required)
+                    </label>
+                    <input
+                      id="q-pkg"
+                      className="text-input mono"
+                      value={packageName}
+                      onChange={(e) => setPackageName(e.target.value)}
+                      placeholder="cert-manager"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label" htmlFor="q-ver">
+                      Version (required)
+                    </label>
+                    <input
+                      id="q-ver"
+                      className="text-input mono"
+                      value={version}
+                      onChange={(e) => setVersion(e.target.value)}
+                      placeholder="1.17.2"
+                      required
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="upg-dlg-fields">
+                <div>
+                  <label className="field-label" htmlFor="q-reason">
+                    Reason (optional)
+                  </label>
+                  <input
+                    id="q-reason"
+                    autoFocus={locked}
+                    className="text-input"
+                    value={reason}
+                    onChange={(e) => setReason(e.target.value)}
+                    placeholder="Regression observed in staging canary"
+                  />
+                </div>
+                <div>
+                  <label className="field-label" htmlFor="q-ttl">
+                    Duration
+                  </label>
+                  <select
+                    id="q-ttl"
+                    className="text-input"
+                    value={ttl}
+                    onChange={(e) => setTtl(e.target.value)}
+                  >
+                    {QUARANTINE_TTLS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="dlg-actions">
+                <Dialog.Close className="btn">Cancel</Dialog.Close>
+                <button type="submit" className="btn-primary btn-sm-h" disabled={!canSubmit}>
+                  {props.busy ? 'Quarantining' : 'Quarantine version'}
+                </button>
+              </div>
+            </form>
           </div>
         </Dialog.Popup>
       </Dialog.Portal>

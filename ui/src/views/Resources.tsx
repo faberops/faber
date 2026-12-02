@@ -3,6 +3,7 @@ import { api } from '../api';
 import { Badge, Ready, TrustLabel } from '../components/Badge';
 import type { SelectedResource } from '../components/DetailSheet';
 import { absTime, ago, host, usd } from '../format';
+import { invalidateUpgradesCache, preloadUpgrades } from './Upgrades';
 import type {
   AuditEvent,
   Automation,
@@ -51,12 +52,20 @@ function settle<K extends LoaderKey>(key: K): Promise<Load<Loaded<K>>> {
 
 /** Loads a view's data into the cache. Used before the first render. */
 export async function preload(key: string): Promise<void> {
+  if (key === 'upgrades') {
+    await preloadUpgrades();
+    return;
+  }
   if (!(key in loaders)) return;
   const k = key as LoaderKey;
   cache.set(k, await settle(k));
 }
 
-export function invalidateCache(key: LoaderKey) {
+export function invalidateCache(key: LoaderKey | 'upgrades') {
+  if (key === 'upgrades') {
+    invalidateUpgradesCache();
+    return;
+  }
   cache.delete(key);
 }
 

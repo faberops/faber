@@ -1,6 +1,14 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
-import { absTime, ago, host, usd } from '../format';
+import { absTime, ago, host, shortDigest, usd } from '../format';
+import {
+  clusterHealthMeta,
+  formatQuarantineExpiry,
+  formatSoakRemaining,
+  observationKey,
+  soakStatusMeta,
+  updateTypeTone,
+} from '../upgradesModel';
 import type {
   AuditEvent,
   Automation,
@@ -13,6 +21,8 @@ import type {
   Run,
   TargetCluster,
   TrustPolicy,
+  UpgradeObservation,
+  VersionQuarantine,
 } from '../types';
 import { Badge, Copy, PhaseBadge, Ready, TrustLabel } from './Badge';
 import { BackIcon, CloseIcon } from './Icons';
@@ -26,7 +36,9 @@ export type SelectedResource =
   | { kind: 'targetclusters'; item: TargetCluster }
   | { kind: 'fleet'; item: FleetCluster }
   | { kind: 'memory'; item: MemoryEntry }
-  | { kind: 'audit'; item: AuditEvent };
+  | { kind: 'audit'; item: AuditEvent }
+  | { kind: 'upgrade-observation'; item: UpgradeObservation; quarantined: boolean }
+  | { kind: 'upgrade-quarantine'; item: VersionQuarantine };
 
 export interface DetailSheetProps {
   resource: SelectedResource;
@@ -38,6 +50,9 @@ export interface DetailSheetProps {
   onTriggerAutomation: (ns: string, name: string) => Promise<void>;
   onPromoteMemory: (id: string) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
+  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void>;
+  onOpenQuarantineDialog: (obs: UpgradeObservation) => void;
+  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void>;
   now: number;
 }
 
@@ -61,7 +76,11 @@ export function DetailSheet(p: DetailSheetProps) {
           ? resource.item.id
           : resource.kind === 'audit'
             ? `${resource.item.timestamp}-${resource.item.eventType}`
-            : `${resource.item.namespace}/${resource.item.name}`;
+            : resource.kind === 'upgrade-observation'
+              ? observationKey(resource.item)
+              : resource.kind === 'upgrade-quarantine'
+                ? resource.item.id
+                : `${resource.item.namespace}/${resource.item.name}`;
 
   useEffect(() => {
     setConfirmAction(null);
@@ -93,7 +112,25 @@ export function DetailSheet(p: DetailSheetProps) {
           ? resource.item.id
           : resource.kind === 'audit'
             ? resource.item.eventType
-            : resource.item.name;
+            : resource.kind === 'upgrade-observation'
+              ? resource.item.packageName
+              : resource.kind === 'upgrade-quarantine'
+                ? `${resource.item.packageName} ${resource.item.version}`
+                : resource.item.name;
+
+  const headerKindLabel =
+    resource.kind === 'upgrade-observation'
+      ? 'upgrade observation'
+      : resource.kind === 'upgrade-quarantine'
+        ? 'version quarantine'
+        : resource.kind;
+
+  const headerNamespace =
+    'namespace' in resource.item && resource.item.namespace
+      ? resource.item.namespace
+      : 'tenantNamespace' in resource.item && resource.item.tenantNamespace
+        ? resource.item.tenantNamespace
+        : '';
 
   const relatedRuns =
     resource.kind === 'automations'
@@ -118,11 +155,11 @@ export function DetailSheet(p: DetailSheetProps) {
           </button>
         </div>
         <div className="parts">
-          <span className="ink2">{resource.kind}</span>
-          {'namespace' in resource.item && resource.item.namespace ? (
+          <span className="ink2">{headerKindLabel}</span>
+          {headerNamespace ? (
             <>
               <span className="sep" aria-hidden="true">/</span>
-              <span className="ink2">{resource.item.namespace}</span>
+              <span className="ink2">{headerNamespace}</span>
             </>
           ) : null}
         </div>
@@ -657,6 +694,245 @@ export function DetailSheet(p: DetailSheetProps) {
               ) : null}
             </>
           ) : null}
+
+          {resource.kind === 'upgrade-observation' ? (() => {
+            const obs = resource.item;
+            const [soakLabel, soakTone] = soakStatusMeta(obs.soakStatus);
+            const [healthLabel, healthTone] = clusterHealthMeta(obs.clusterHealth);
+            const triggerCmd = `faberctl upgrades trigger --package ${obs.packageName} --version ${obs.version} --repo ${obs.repo}`;
+            const quarantineCmd = `faberctl upgrades quarantine --package ${obs.packageName} --version ${obs.version} --repo ${obs.repo}`;
+            return (
+              <>
+                <div className="insp-sec">
+                  <h3>
+                    <span>Package update</span>
+                    <Badge tone={soakTone}>{soakLabel}</Badge>
+                  </h3>
+                  <div className="kv">
+                    <span className="k">Package</span>
+                    <span className="v mono">{obs.packageName}</span>
+                    <span className="k">Version</span>
+                    <span className="v mono">
+                      {obs.currentVersion ? `${obs.currentVersion} -> ${obs.version}` : obs.version}
+                    </span>
+                    <span className="k">Update type</span>
+                    <span className="v">
+                      <Badge tone={updateTypeTone(obs.updateType)}>{obs.updateType || 'unknown'}</Badge>
+                    </span>
+                    <span className="k">Repository</span>
+                    <span className="v mono">{obs.repo}</span>
+                    <span className="k">Manager</span>
+                    <span className="v">{obs.manager}</span>
+                    <span className="k">Namespace</span>
+                    <span className="v">{obs.tenantNamespace}</span>
+                    {obs.automationName ? (
+                      <>
+                        <span className="k">Automation</span>
+                        <span className="v mono">{obs.automationName}</span>
+                      </>
+                    ) : null}
+                    {obs.digest ? (
+                      <>
+                        <span className="k">Digest</span>
+                        <span className="v digest">
+                          <span className="mono">{shortDigest(obs.digest)}</span>
+                          <Copy text={obs.digest} label="package digest" />
+                        </span>
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="insp-sec mt-4">
+                  <h3>
+                    <span>Soak and pre-flight</span>
+                    <Badge tone={healthTone}>{healthLabel}</Badge>
+                  </h3>
+                  <div className="kv">
+                    <span className="k">Soak status</span>
+                    <span className="v">
+                      {soakLabel}
+                      {obs.soakStatus === 'soaking'
+                        ? ` (${formatSoakRemaining(obs.soakRemainingSeconds, obs.soakReadyAt, p.now)})`
+                        : ''}
+                    </span>
+                    {obs.soakReadyAt ? (
+                      <>
+                        <span className="k">Soak ready</span>
+                        <span className="v">{absTime(obs.soakReadyAt)}</span>
+                      </>
+                    ) : null}
+                    <span className="k">First seen</span>
+                    <span className="v">{absTime(obs.firstSeenAt)} ({ago(obs.firstSeenAt, p.now)})</span>
+                    {obs.releasePublishedAt ? (
+                      <>
+                        <span className="k">Published</span>
+                        <span className="v">{absTime(obs.releasePublishedAt)} ({ago(obs.releasePublishedAt, p.now)})</span>
+                      </>
+                    ) : null}
+                    <span className="k">External exposure</span>
+                    <span className="v">
+                      {obs.externallyExposed ? <Badge tone="warn">Externally exposed</Badge> : 'Internal only'}
+                    </span>
+                    {obs.bypassSoak ? (
+                      <>
+                        <span className="k">Soak bypass</span>
+                        <span className="v">{obs.bypassSoakReason || 'Bypassed'}</span>
+                      </>
+                    ) : null}
+                    {obs.preflightReason ? (
+                      <>
+                        <span className="k">Defer reason</span>
+                        <span className="v">{obs.preflightReason}</span>
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+
+                {obs.activeCves && obs.activeCves.length > 0 ? (
+                  <div className="insp-sec mt-4">
+                    <h3>
+                      <span>Active CVEs</span>
+                      <Badge tone="fail">{obs.activeCves.length}</Badge>
+                    </h3>
+                    <div className="upg-cve-list">
+                      {obs.activeCves.map((cve) => (
+                        <span key={cve} className="badge b-fail mono">{cve}</span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="insp-sec mt-4">
+                  <h3><span>Actions</span></h3>
+                  {p.readOnly ? (
+                    <>
+                      <p className="ink2 text-[12px] mb-2">
+                        Proba is in read-only mode. Run upgrade actions from the CLI instead.
+                      </p>
+                      <div className="upg-cmd-stack">
+                        <div className="cmd-row">
+                          <code className="mono">{triggerCmd}</code>
+                          <Copy text={triggerCmd} label="trigger command" />
+                        </div>
+                        <div className="cmd-row">
+                          <code className="mono">{quarantineCmd}</code>
+                          <Copy text={quarantineCmd} label="quarantine command" />
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="sheet-actions">
+                      <button
+                        type="button"
+                        className="btn-primary btn-sm-h"
+                        disabled={actionBusy}
+                        onClick={async () => {
+                          setActionBusy(true);
+                          try {
+                            await p.onTriggerUpgrade(obs);
+                          } finally {
+                            setActionBusy(false);
+                          }
+                        }}
+                      >
+                        {actionBusy ? 'Triggering' : 'Trigger now'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={actionBusy || resource.quarantined}
+                        onClick={() => p.onOpenQuarantineDialog(obs)}
+                      >
+                        {resource.quarantined ? 'Already quarantined' : 'Quarantine'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
+            );
+          })() : null}
+
+          {resource.kind === 'upgrade-quarantine' ? (() => {
+            const q = resource.item;
+            const unqCmd = `faberctl upgrades unquarantine ${q.id}`;
+            return (
+              <>
+                <div className="insp-sec">
+                  <h3>
+                    <span>Quarantined version</span>
+                    <Badge tone="warn">Blocked</Badge>
+                  </h3>
+                  <div className="kv">
+                    <span className="k">ID</span>
+                    <span className="v mono">{q.id}</span>
+                    <span className="k">Package</span>
+                    <span className="v mono">{q.packageName}</span>
+                    <span className="k">Version</span>
+                    <span className="v mono">{q.version}</span>
+                    <span className="k">Repository</span>
+                    <span className="v mono">{q.repo}</span>
+                    <span className="k">Namespace</span>
+                    <span className="v">{q.tenantNamespace}</span>
+                    <span className="k">Created</span>
+                    <span className="v">{absTime(q.createdAt)} ({ago(q.createdAt, p.now)})</span>
+                    <span className="k">Expires</span>
+                    <span className="v">
+                      {q.expiresAt ? `${absTime(q.expiresAt)} (${formatQuarantineExpiry(q.expiresAt, p.now)})` : 'No expiry'}
+                    </span>
+                    {q.runId ? (
+                      <>
+                        <span className="k">Source run</span>
+                        <span className="v">
+                          <button type="button" className="link mono" onClick={() => p.onOpenRun(q.runId!)}>
+                            {q.runId}
+                          </button>
+                        </span>
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="insp-sec mt-4">
+                  <h3><span>Reason</span></h3>
+                  <div className="content-box">{q.reason || 'No reason recorded.'}</div>
+                </div>
+
+                <div className="insp-sec mt-4">
+                  <h3><span>Actions</span></h3>
+                  {p.readOnly ? (
+                    <>
+                      <p className="ink2 text-[12px] mb-2">
+                        Proba is in read-only mode. Remove this quarantine from the CLI instead.
+                      </p>
+                      <div className="cmd-row">
+                        <code className="mono">{unqCmd}</code>
+                        <Copy text={unqCmd} label="unquarantine command" />
+                      </div>
+                    </>
+                  ) : (
+                    <div className="sheet-actions">
+                      <button
+                        type="button"
+                        className="btn-danger btn-sm"
+                        disabled={actionBusy}
+                        onClick={async () => {
+                          setActionBusy(true);
+                          try {
+                            await p.onUnquarantineUpgrade(q);
+                          } finally {
+                            setActionBusy(false);
+                          }
+                        }}
+                      >
+                        {actionBusy ? 'Removing' : 'Unquarantine'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
+            );
+          })() : null}
 
           {relatedRuns.length > 0 ? (
             <div className="insp-sec mt-5">
