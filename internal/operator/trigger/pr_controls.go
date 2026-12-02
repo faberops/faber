@@ -17,6 +17,7 @@ import (
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/upgrades"
 )
 
 // PRForgeFactory builds a forge.Client for repository-scoped PR trigger operations
@@ -40,6 +41,7 @@ type parsedPREvent struct {
 	IsFork           bool
 	Draft            bool
 	Title            string
+	Body             string
 	Action           string
 	Labels           []string
 	Paths            []string
@@ -68,21 +70,25 @@ func (p parsedPREvent) toCELMap() map[string]any {
 	if paths == nil {
 		paths = []string{}
 	}
+	verifiedRun, verifiedDigest, hasVerifiedMarker := upgrades.ParseVerifiedRunMarker(p.Body)
 	return map[string]any{
-		"number":    p.Number,
-		"headSHA":   p.HeadSHA,
-		"headRef":   p.HeadRef,
-		"baseRef":   p.BaseRef,
-		"author":    p.Author,
-		"isFork":    p.IsFork,
-		"draft":     p.Draft,
-		"title":     p.Title,
-		"labels":    labels,
-		"paths":     paths,
-		"action":    p.Action,
-		"command":   p.MatchedCommand,
-		"commenter": p.Commenter,
-		"mode":      p.mode(),
+		"number":            p.Number,
+		"headSHA":           p.HeadSHA,
+		"headRef":           p.HeadRef,
+		"baseRef":           p.BaseRef,
+		"author":            p.Author,
+		"isFork":            p.IsFork,
+		"draft":             p.Draft,
+		"title":             p.Title,
+		"labels":            labels,
+		"paths":             paths,
+		"action":            p.Action,
+		"command":           p.MatchedCommand,
+		"commenter":         p.Commenter,
+		"mode":              p.mode(),
+		"hasVerifiedMarker": hasVerifiedMarker,
+		"verifiedRun":       verifiedRun,
+		"verifiedDigest":    verifiedDigest,
 	}
 }
 
@@ -145,6 +151,7 @@ func parseGitHubStylePullRequest(eventMap map[string]any, action string) parsedP
 		Action:    action,
 		Number:    extractPositiveInt(prMap["number"]),
 		Title:     mapStringField(prMap, "title"),
+		Body:      mapStringField(prMap, "body"),
 		Draft:     mapBoolField(prMap, "draft"),
 		Labels:    extractLabelNames(prMap["labels"]),
 		Paths:     extractStringSliceField(eventMap, "paths", "changed_files", "files"),
@@ -238,6 +245,7 @@ func parseGitLabMergeRequest(eventMap map[string]any) parsedPREvent {
 		HeadRef:   mapStringField(attrs, "source_branch"),
 		BaseRef:   mapStringField(attrs, "target_branch"),
 		Title:     mapStringField(attrs, "title"),
+		Body:      mapStringField(attrs, "description"),
 		Draft:     mapBoolField(attrs, "work_in_progress") || mapBoolField(attrs, "draft"),
 		Labels:    extractLabelNames(eventMap["labels"]),
 		Paths:     extractStringSliceField(eventMap, "paths", "files"),
@@ -297,6 +305,7 @@ func parseNormalizedPRMap(prMap map[string]any, action string) parsedPREvent {
 		IsFork:    mapBoolField(prMap, "isFork") || mapBoolField(prMap, "is_fork"),
 		Draft:     mapBoolField(prMap, "draft"),
 		Title:     mapStringField(prMap, "title"),
+		Body:      mapStringField(prMap, "body"),
 		Labels:    extractLabelNames(prMap["labels"]),
 		Paths:     extractStringSliceField(prMap, "paths", "files"),
 	}
@@ -575,6 +584,83 @@ func (h *WebhookHandler) verifyPRCommentCommand(
 		}
 	}
 	return 0, nil
+}
+
+// checkVerifiedUpgradePRSuppression detects Faber's own atomic upgrade pull
+// requests stamped with <!-- faber-verified-run: <run-name> digest=<sha256> -->
+// and verifies that the referenced AutomationRun's verdict digest AND recorded
+// PR head commit SHA match the incoming PR's current HeadSHA. Subsequent human
+// pushes on top of a Faber PR have a different HeadSHA and are NOT suppressed.
+// Human PRs, Renovate/Dependabot PRs, external agent PRs, or forged markers
+// fail closed and are NOT suppressed.
+func (h *WebhookHandler) checkVerifiedUpgradePRSuppression(
+	ctx context.Context,
+	auto *faberv1beta1.Automation,
+	prEv *parsedPREvent,
+) (suppressed bool, runName string, verdictDigest string) {
+	if auto == nil || prEv == nil || !prEv.IsPREvent || prEv.IsCommentCommand {
+		return false, "", ""
+	}
+	if strings.TrimSpace(prEv.HeadSHA) == "" {
+		return false, "", ""
+	}
+
+	body := prEv.Body
+	if body == "" && hasLabelFold(prEv.Labels, upgrades.VerifiedUpgradeLabel) && prEv.Number > 0 {
+		if fc, err := h.resolvePrimaryRepoForge(ctx, auto); err == nil && fc != nil {
+			if info, infoErr := fc.GetPullRequestInfo(ctx, prEv.Number); infoErr == nil && info != nil {
+				body = info.Body
+				prEv.Body = info.Body
+			}
+		}
+	}
+
+	rn, digest, ok := upgrades.ParseVerifiedRunMarker(body)
+	if !ok {
+		return false, "", ""
+	}
+
+	headSHA := strings.TrimSpace(prEv.HeadSHA)
+
+	// 1. Verify against live AutomationRun in the same namespace.
+	if h.k8sClient != nil {
+		var run faberv1beta1.AutomationRun
+		if err := h.k8sClient.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: rn}, &run); err == nil {
+			if run.Status.Evidence != nil && run.Status.PR != nil {
+				storedDigest := upgrades.NormalizeDigestHex(run.Status.Evidence.VerdictDigest)
+				storedSHA := strings.TrimSpace(run.Status.PR.CommitSHA)
+				if storedDigest != "" && storedDigest == digest && storedSHA != "" && strings.EqualFold(storedSHA, headSHA) {
+					return true, rn, run.Status.Evidence.VerdictDigest
+				}
+			}
+			// Run exists in cluster, but either digest or head SHA does not match
+			// (for example a human pushed a follow-up commit). Do not suppress!
+			return false, "", ""
+		}
+	}
+
+	// 2. Fallback: verify against store.Run if the AutomationRun CR was pruned by retention.
+	if h.store != nil {
+		if stRun, err := h.store.GetRun(ctx, rn); err == nil && stRun != nil {
+			if stRun.Namespace == auto.Namespace &&
+				strings.TrimSpace(stRun.PRCommitSHA) != "" &&
+				strings.EqualFold(strings.TrimSpace(stRun.PRCommitSHA), headSHA) &&
+				strings.Contains(strings.ToLower(stRun.OutputJSON), digest) {
+				return true, rn, "sha256:" + digest
+			}
+		}
+	}
+
+	return false, "", ""
+}
+
+func hasLabelFold(labels []string, target string) bool {
+	for _, l := range labels {
+		if strings.EqualFold(strings.TrimSpace(l), target) {
+			return true
+		}
+	}
+	return false
 }
 
 // postPRSkippedCommitStatus emits a success commit status ("skipped") when a PR

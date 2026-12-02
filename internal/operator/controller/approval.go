@@ -61,6 +61,8 @@ type RunCheckpoint struct {
 	VerifierModel        string                       `json:"verifierModel,omitempty"`
 	SandboxClass         string                       `json:"sandboxClass,omitempty"`
 	ValidatorCommand     string                       `json:"validatorCommand,omitempty"`
+	RenderedDiffSummary  string                       `json:"renderedDiffSummary,omitempty"`
+	FanOutImpactMatrix   string                       `json:"fanOutImpactMatrix,omitempty"`
 	Evidence             *faberv1beta1.EvidenceStatus `json:"evidence,omitempty"`
 	EvidenceInput        *effective.EvidenceInput     `json:"evidenceInput,omitempty"`
 	MatchedRouteNames    []string                     `json:"matchedRouteNames,omitempty"`
@@ -235,6 +237,8 @@ func (r *AutomationRunReconciler) pauseForApproval(
 		payload.VerifierModel = tier1Res.VerifierModel
 		payload.SandboxClass = tier1Res.SandboxClass
 		payload.ValidatorCommand = tier1Res.ValidatorCommand
+		payload.RenderedDiffSummary = tier1Res.RenderedDiffSummary
+		payload.FanOutImpactMatrix = tier1Res.FanOutImpactMatrix
 	}
 
 	blob, err := json.Marshal(payload)
@@ -698,6 +702,8 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 			VerifierModel:        payload.VerifierModel,
 			SandboxClass:         payload.SandboxClass,
 			ValidatorCommand:     payload.ValidatorCommand,
+			RenderedDiffSummary:  payload.RenderedDiffSummary,
+			FanOutImpactMatrix:   payload.FanOutImpactMatrix,
 		}
 	}
 

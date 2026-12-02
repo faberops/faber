@@ -327,4 +327,32 @@ func runUpgradeStoreContractTests(t *testing.T, newStore func(t *testing.T) Stor
 			t.Fatalf("unexpected upserted entry: %+v", got2)
 		}
 	})
+
+	t.Run("quarantine_get_and_remove_by_id", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+		q := &VersionQuarantine{
+			TenantNamespace: "team-id",
+			Repo:            "acme/gitops",
+			PackageName:     "ghcr.io/acme/api",
+			Version:         "2.0.0",
+			Reason:          "crashloop",
+		}
+		if err := st.AddVersionQuarantine(ctx, q); err != nil {
+			t.Fatalf("AddVersionQuarantine: %v", err)
+		}
+		got, err := st.GetVersionQuarantine(ctx, q.ID)
+		if err != nil {
+			t.Fatalf("GetVersionQuarantine: %v", err)
+		}
+		if got.ID != q.ID || got.TenantNamespace != "team-id" || got.Version != "2.0.0" {
+			t.Fatalf("unexpected GetVersionQuarantine: %+v", got)
+		}
+		if err := st.RemoveVersionQuarantineByID(ctx, q.ID); err != nil {
+			t.Fatalf("RemoveVersionQuarantineByID: %v", err)
+		}
+		if _, err := st.GetVersionQuarantine(ctx, q.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound after delete, got %v", err)
+		}
+	})
 }

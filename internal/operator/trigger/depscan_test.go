@@ -1,0 +1,566 @@
+package trigger
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/store"
+	"github.com/faberops/faber/internal/upgrades"
+	"github.com/faberops/faber/internal/upgrades/datasource"
+)
+
+func newDepScanTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	sch := runtime.NewScheme()
+	if err := corev1.AddToScheme(sch); err != nil {
+		t.Fatalf("add corev1 scheme: %v", err)
+	}
+	if err := networkingv1.AddToScheme(sch); err != nil {
+		t.Fatalf("add networkingv1 scheme: %v", err)
+	}
+	if err := faberv1beta1.AddToScheme(sch); err != nil {
+		t.Fatalf("add faber scheme: %v", err)
+	}
+	return sch
+}
+
+func makeUnstructured(gvk schema.GroupVersionKind, ns, name string, labels map[string]string, body map[string]any) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{Object: body}
+	u.SetGroupVersionKind(gvk)
+	u.SetNamespace(ns)
+	u.SetName(name)
+	if len(labels) > 0 {
+		u.SetLabels(labels)
+	}
+	return u
+}
+
+func TestDependencyScanPollerClusterPreflightAndSoakBypass(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "depscan.db")})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	}()
+
+	sch := newDepScanTestScheme(t)
+
+	repoObj := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops", Namespace: "faber"},
+		Spec: faberv1beta1.RepositorySpec{
+			URL: "https://github.com/acme/gitops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "acme",
+				Repo:          "gitops",
+				DefaultBranch: "main",
+			},
+		},
+	}
+
+	pbObj := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "dep-upgrader", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Triggers: []faberv1beta1.PlaybookTrigger{
+				{
+					Name: "scan-6h",
+					DependencyScan: &faberv1beta1.DependencyScanTrigger{
+						Interval: &metav1.Duration{Duration: 6 * time.Hour},
+						MinimumReleaseAge: &faberv1beta1.MinimumReleaseAgeConfig{
+							Default: &metav1.Duration{Duration: 72 * time.Hour},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	autoObj := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops-upgrades", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "dep-upgrader"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "gitops"}},
+		},
+	}
+
+	// 1. Unhealthy Flux HelmRelease for "broken-app".
+	brokenHR := makeUnstructured(
+		schema.GroupVersionKind{Group: "helm.toolkit.fluxcd.io", Version: "v2", Kind: "HelmRelease"},
+		"default", "broken-app", nil,
+		map[string]any{
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{
+						"type":    "Ready",
+						"status":  "False",
+						"reason":  "UpgradeFailed",
+						"message": "values schema error",
+					},
+				},
+			},
+		},
+	)
+
+	// 2. CrashLooping Pod for "crash-app".
+	crashPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "crash-app-6f98c-abcde",
+			Namespace: "default",
+			Labels:    map[string]string{"app.kubernetes.io/name": "crash-app"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app", Image: "ghcr.io/acme/crash-app:1.0.0"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:  "app",
+					Ready: false,
+					State: corev1.ContainerState{
+						Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"},
+					},
+				},
+			},
+		},
+	}
+
+	// 3. Externally exposed HTTPRoute for "public-web".
+	extRoute := makeUnstructured(
+		schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRoute"},
+		"default", "public-web", nil,
+		map[string]any{
+			"spec": map[string]any{
+				"hostnames": []any{"app.example.com"},
+				"parentRefs": []any{
+					map[string]any{"name": "envoy-external"},
+				},
+				"rules": []any{
+					map[string]any{
+						"backendRefs": []any{
+							map[string]any{"name": "public-web"},
+						},
+					},
+				},
+			},
+		},
+	)
+
+	// 4. Trivy VulnerabilityReport with active CRITICAL CVE for "cve-api".
+	trivyRep := makeUnstructured(
+		schema.GroupVersionKind{Group: "aquasecurity.github.io", Version: "v1alpha1", Kind: "VulnerabilityReport"},
+		"default", "replicaset-cve-api-app",
+		map[string]string{
+			"trivy-operator.resource.name":  "cve-api",
+			"trivy-operator.container.name": "app",
+		},
+		map[string]any{
+			"report": map[string]any{
+				"registry": map[string]any{"server": "ghcr.io"},
+				"artifact": map[string]any{"repository": "acme/cve-api"},
+				"summary": map[string]any{
+					"criticalCount": int64(1),
+					"highCount":     int64(2),
+				},
+				"vulnerabilities": []any{
+					map[string]any{
+						"vulnerabilityID": "CVE-2026-99999",
+						"severity":        "CRITICAL",
+					},
+				},
+			},
+		},
+	)
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(sch).
+		WithObjects(repoObj, pbObj, autoObj, brokenHR, crashPod, extRoute, trivyRep).
+		Build()
+
+	repoFiles := map[string][]byte{
+		"kubernetes/apps/default/broken-app/app/helmrelease.yaml": []byte(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: broken-app
+  namespace: default
+spec:
+  values:
+    controllers:
+      broken-app:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/acme/broken-app
+              tag: 1.0.0
+`),
+		"kubernetes/apps/default/crash-app/app/helmrelease.yaml": []byte(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: crash-app
+  namespace: default
+spec:
+  values:
+    controllers:
+      crash-app:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/acme/crash-app
+              tag: 1.0.0
+`),
+		"kubernetes/apps/default/public-web/app/helmrelease.yaml": []byte(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: public-web
+  namespace: default
+spec:
+  values:
+    controllers:
+      public-web:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/acme/public-web
+              tag: 1.2.0
+            env:
+              APP_PORT: "8080"
+`),
+		"kubernetes/apps/default/cve-api/app/helmrelease.yaml": []byte(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: cve-api
+  namespace: default
+spec:
+  values:
+    controllers:
+      cve-api:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/acme/cve-api
+              tag: 2.0.0
+`),
+		"kubernetes/apps/default/internal-worker/app/helmrelease.yaml": []byte(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: internal-worker
+  namespace: default
+spec:
+  values:
+    controllers:
+      internal-worker:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/acme/internal-worker
+              tag: 3.1.0
+`),
+	}
+
+	recentPub := now.Add(-2 * time.Hour)
+	poller, err := NewDependencyScanPoller(DependencyScanPollerConfig{
+		K8sClient: k8sClient,
+		Store:     st,
+		RepoFileReader: RepoFileTreeReaderFunc(func(_ context.Context, _ *faberv1beta1.Repository, _ string) (map[string][]byte, error) {
+			return repoFiles, nil
+		}),
+		DatasourceResolver: DatasourceResolverFunc(func(_ context.Context, _ string, _ *faberv1beta1.Automation, dep upgrades.Dependency) (DatasourceResolution, error) {
+			switch dep.PackageName {
+			case "ghcr.io/acme/broken-app":
+				return DatasourceResolution{Releases: []datasource.Release{{Version: "1.0.1", PublishedAt: &recentPub}}}, nil
+			case "ghcr.io/acme/crash-app":
+				return DatasourceResolution{Releases: []datasource.Release{{Version: "1.0.1", PublishedAt: &recentPub}}}, nil
+			case "ghcr.io/acme/public-web":
+				return DatasourceResolution{
+					Releases:  []datasource.Release{{Version: "1.2.1", PublishedAt: &recentPub, SourceURL: "https://github.com/acme/public-web"}},
+					SourceURL: "https://github.com/acme/public-web",
+				}, nil
+			case "ghcr.io/acme/cve-api":
+				return DatasourceResolution{Releases: []datasource.Release{{Version: "2.0.1", PublishedAt: &recentPub}}}, nil
+			case "ghcr.io/acme/internal-worker":
+				return DatasourceResolution{Releases: []datasource.Release{{Version: "3.1.1", PublishedAt: &recentPub}}}, nil
+			default:
+				return DatasourceResolution{}, nil
+			}
+		}),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewDependencyScanPoller: %v", err)
+	}
+	if !poller.NeedLeaderElection() {
+		t.Fatal("expected NeedLeaderElection() == true")
+	}
+
+	res, err := poller.ScanOnce(context.Background(), "faber", "gitops-upgrades", "scan-6h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+
+	// Unhealthy broken-app (Flux Ready=False) and crash-app (CrashLoopBackOff) must be deferred.
+	if len(res.PreflightDeferred) != 2 {
+		t.Fatalf("PreflightDeferred = %d, want 2: %+v", len(res.PreflightDeferred), res.PreflightDeferred)
+	}
+	deferredReasons := make(map[string]string)
+	for _, d := range res.PreflightDeferred {
+		deferredReasons[d.Dependency.PackageName] = d.Signals.DeferReason
+	}
+	if !strings.Contains(deferredReasons["ghcr.io/acme/broken-app"], "helmrelease") {
+		t.Fatalf("expected flux helmrelease defer reason for broken-app, got %q", deferredReasons["ghcr.io/acme/broken-app"])
+	}
+	if !strings.Contains(deferredReasons["ghcr.io/acme/crash-app"], "CrashLoopBackOff") {
+		t.Fatalf("expected CrashLoopBackOff defer reason for crash-app, got %q", deferredReasons["ghcr.io/acme/crash-app"])
+	}
+
+	// internal-worker is healthy and not exposed/CVE -> must remain soaking (72h minimumReleaseAge).
+	if res.Plan == nil || len(res.Plan.Soaking) != 1 || res.Plan.Soaking[0].Candidate.Dependency.PackageName != "ghcr.io/acme/internal-worker" {
+		t.Fatalf("expected internal-worker to soak, got %+v", res.Plan)
+	}
+
+	// public-web (HTTPRoute) and cve-api (Trivy CRITICAL CVE) bypass soak and create AutomationRuns!
+	if len(res.CreatedRuns) != 2 {
+		t.Fatalf("CreatedRuns = %v, want 2 (cve-api and public-web)", res.CreatedRuns)
+	}
+
+	var runList faberv1beta1.AutomationRunList
+	if err := k8sClient.List(context.Background(), &runList); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(runList.Items) != 2 {
+		t.Fatalf("AutomationRun count = %d, want 2", len(runList.Items))
+	}
+
+	byPkg := make(map[string]*upgrades.RunInput)
+	for i := range runList.Items {
+		r := &runList.Items[i]
+		if r.Spec.TriggerSource != TriggerSourceDependencyScan {
+			t.Fatalf("run %s TriggerSource = %q, want %q", r.Name, r.Spec.TriggerSource, TriggerSourceDependencyScan)
+		}
+		if r.Spec.Input == nil {
+			t.Fatalf("run %s missing Spec.Input", r.Name)
+		}
+		in, ok := upgrades.ParseRunInput(r.Spec.Input.Raw)
+		if !ok {
+			t.Fatalf("run %s failed ParseRunInput: %s", r.Name, string(r.Spec.Input.Raw))
+		}
+		byPkg[in.PackageName] = in
+	}
+
+	cveIn := byPkg["ghcr.io/acme/cve-api"]
+	if cveIn == nil || !cveIn.SoakBypassed || !strings.Contains(cveIn.BypassSoakReason, "active_cve") || len(cveIn.PreflightSignals.ActiveCVEs) == 0 {
+		t.Fatalf("unexpected cve-api RunInput: %+v", cveIn)
+	}
+	if !cveIn.FastPathEligible {
+		t.Fatalf("expected cve-api patch bump to be fastPathEligible, got %+v", cveIn)
+	}
+
+	webIn := byPkg["ghcr.io/acme/public-web"]
+	if webIn == nil || !webIn.SoakBypassed || !webIn.PreflightSignals.ExternallyExposed || !strings.Contains(webIn.BypassSoakReason, "external_exposure") {
+		t.Fatalf("unexpected public-web RunInput: %+v", webIn)
+	}
+	if len(webIn.DeployedEnvKeys) == 0 || webIn.DeployedEnvKeys[0] != "APP_PORT" {
+		t.Fatalf("expected deployedEnvKeys [APP_PORT], got %v", webIn.DeployedEnvKeys)
+	}
+	if len(webIn.UpstreamRepoHints) == 0 || webIn.UpstreamRepoHints[0] != "https://github.com/acme/public-web" {
+		t.Fatalf("expected upstreamRepoHints, got %v", webIn.UpstreamRepoHints)
+	}
+
+	// Verify TriggerCursor persisted.
+	cur, err := st.GetTriggerCursor(context.Background(), DependencyScanCursorStorageKey("faber", "gitops-upgrades", "scan-6h"))
+	if err != nil || cur == nil || cur.Cursor == "" {
+		t.Fatalf("expected persisted TriggerCursor, got cur=%+v err=%v", cur, err)
+	}
+
+	// Verify package observations were recorded in UpgradeStore.
+	obsList, err := st.ListPackageObservations(context.Background(), store.PackageObservationFilter{
+		TenantNamespace: "faber",
+		Repo:            "acme/gitops",
+	})
+	if err != nil || len(obsList) != 5 {
+		t.Fatalf("expected 5 recorded package observations, got %d (err=%v)", len(obsList), err)
+	}
+
+	// Verify TriggerPackageNow bypasses soak for internal-worker immediately.
+	manualRun, err := poller.TriggerPackageNow(context.Background(), "faber", "gitops-upgrades", "acme/gitops", "ghcr.io/acme/internal-worker", "3.1.1")
+	if err != nil {
+		t.Fatalf("TriggerPackageNow: %v", err)
+	}
+	manualIn, ok := upgrades.ParseRunInput(manualRun.Spec.Input.Raw)
+	if !ok || !manualIn.ManualTrigger || !manualIn.SoakBypassed || manualIn.PackageName != "ghcr.io/acme/internal-worker" {
+		t.Fatalf("unexpected manual trigger RunInput: %+v", manualIn)
+	}
+}
+
+func TestVerifiedUpgradePRSuppressesDuplicateWebhookReviewAndAllowsHumanPush(t *testing.T) {
+	t.Parallel()
+
+	sch := newDepScanTestScheme(t)
+	now := time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC)
+
+	repoObj := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops", Namespace: "faber"},
+		Spec: faberv1beta1.RepositorySpec{
+			URL: "https://github.com/acme/gitops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "acme",
+				Repo:          "gitops",
+				DefaultBranch: "main",
+			},
+		},
+	}
+
+	pbObj := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-change-reviewer", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Triggers: []faberv1beta1.PlaybookTrigger{
+				{
+					Name: "pr-webhook",
+					Webhook: &faberv1beta1.WebhookTrigger{
+						Path: "/webhooks/github-pr",
+						PullRequest: &faberv1beta1.PRTriggerControls{
+							PostSkippedStatus:   true,
+							CommitStatusContext: "faber/review",
+							CommentCommands:     []string{"@faber review"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	autoObj := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-reviewer", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "pr-change-reviewer"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "gitops"}},
+		},
+	}
+
+	const verifiedSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const verifiedDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	upgradeRun := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-run-99", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "gitops-upgrades"},
+		},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseSucceeded,
+			Evidence: &faberv1beta1.EvidenceStatus{
+				VerdictDigest: verifiedDigest,
+			},
+			PR: &faberv1beta1.PullRequestStatus{
+				Number:    77,
+				CommitSHA: verifiedSHA,
+				State:     faberv1beta1.PullRequestStateOpen,
+			},
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(sch).
+		WithObjects(repoObj, pbObj, autoObj, upgradeRun).
+		Build()
+
+	mockForge := &stubPRForgeClient{
+		perms: map[string]forge.CollaboratorPermission{
+			"alice": forge.CollaboratorPermissionWrite,
+		},
+	}
+
+	handler, err := NewWebhookHandler(WebhookHandlerConfig{
+		K8sClient: k8sClient,
+		ForgeFactory: func(context.Context, *faberv1beta1.Repository) (forge.Client, error) {
+			return mockForge, nil
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookHandler: %v", err)
+	}
+	handler.SyncAutomation(context.Background(), autoObj, pbObj)
+
+	marker := upgrades.FormatVerifiedRunMarker("upgrade-run-99", verifiedDigest)
+
+	sendPR := func(t *testing.T, prNum int, sha, body, author string) (int, map[string]any) {
+		t.Helper()
+		payload := map[string]any{
+			"action": "synchronize",
+			"pull_request": map[string]any{
+				"number": prNum,
+				"title":  "chore(deps): update demo",
+				"body":   body,
+				"user":   map[string]any{"login": author},
+				"labels": []any{map[string]any{"name": upgrades.VerifiedUpgradeLabel}},
+				"head":   map[string]any{"sha": sha, "ref": "agent/gitops-upgrades/demo"},
+				"base":   map[string]any{"ref": "main"},
+			},
+		}
+		raw, merr := json.Marshal(payload)
+		if merr != nil {
+			t.Fatalf("marshal PR payload: %v", merr)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/github-pr", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-GitHub-Event", "pull_request")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		var resp map[string]any
+		if uerr := json.Unmarshal(rr.Body.Bytes(), &resp); uerr != nil {
+			t.Fatalf("unmarshal webhook response: %v (%s)", uerr, rr.Body.String())
+		}
+		return rr.Code, resp
+	}
+
+	// 1. Faber verified upgrade PR at matching HeadSHA -> suppressed at $0 + skipped commit status posted!
+	code, resp := sendPR(t, 77, verifiedSHA, "Automated upgrade\n\n"+marker, "faberops-bot")
+	if code != http.StatusAccepted || resp["status"] != "skipped" || resp["reason"] != "faber_verified_upgrade" {
+		t.Fatalf("expected faber_verified_upgrade skip, got code=%d resp=%+v", code, resp)
+	}
+	if resp["statusPosted"] != true || len(mockForge.statusCalls) != 1 {
+		t.Fatalf("expected skipped commit status posted, got resp=%+v statuses=%+v", resp, mockForge.statusCalls)
+	}
+
+	// 2. Subsequent human push on top of Faber PR (new HeadSHA) -> MUST NOT skip!
+	code2, resp2 := sendPR(t, 77, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "Automated upgrade\n\n"+marker, "faberops-bot")
+	if code2 != http.StatusCreated || resp2["status"] != "accepted" {
+		t.Fatalf("expected human follow-up commit to trigger review (201 accepted), got code=%d resp=%+v", code2, resp2)
+	}
+
+	// 3. Forged verified-run marker in a Renovate/human PR -> fails closed, MUST NOT skip!
+	forgedMarker := upgrades.FormatVerifiedRunMarker("upgrade-run-99", "deadbeefdeadbeefdeadbeefdeadbeef")
+	code3, resp3 := sendPR(t, 78, "cccccccccccccccccccccccccccccccccccccccc", "Renovate bump\n"+forgedMarker, "renovate[bot]")
+	if code3 != http.StatusCreated || resp3["status"] != "accepted" {
+		t.Fatalf("expected forged marker / Renovate PR to trigger review (201 accepted), got code=%d resp=%+v", code3, resp3)
+	}
+
+	// 4. Normal human PR without marker -> triggers review.
+	code4, resp4 := sendPR(t, 79, "dddddddddddddddddddddddddddddddddddddddd", "Fix deployment", "alice")
+	if code4 != http.StatusCreated || resp4["status"] != "accepted" {
+		t.Fatalf("expected human PR to trigger review (201 accepted), got code=%d resp=%+v", code4, resp4)
+	}
+}

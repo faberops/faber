@@ -329,6 +329,7 @@ type PRInfo struct {
 	Author  string
 	NodeID  string
 	HTMLURL string
+	Body    string
 }
 
 // MergeMethod selects the merge strategy used by EnableAutoMerge and MergePR.
@@ -428,26 +429,30 @@ type PRReviewFeedback struct {
 // SyncPRRequest carries a validated diff, validation summary and run metadata to
 // create or update a single open pull or merge request on a deterministic branch.
 type SyncPRRequest struct {
-	Owner           string
-	Repo            string
-	DefaultBranch   string
-	BranchPrefix    string
-	PolicyName      string
-	DedupeKey       string
-	RunID           string
-	DryRun          bool
-	Draft           bool
-	Labels          []string
-	Title           string
-	Summary         string
-	RootCause       string
-	Lesson          string
-	SuggestedRule   string
-	VerifierSummary string
-	VerifierModel   string
-	Diff            *sandbox.DiffResult
-	Validation      *sandbox.ValidationResult
-	Attribution     *Attribution
+	Owner               string
+	Repo                string
+	DefaultBranch       string
+	BranchPrefix        string
+	PolicyName          string
+	DedupeKey           string
+	RunID               string
+	DryRun              bool
+	Draft               bool
+	Labels              []string
+	Title               string
+	Summary             string
+	RootCause           string
+	Lesson              string
+	SuggestedRule       string
+	VerifierSummary     string
+	VerifierModel       string
+	VerifiedRunName     string
+	VerdictDigest       string
+	RenderedDiffSummary string
+	FanOutImpactMatrix  string
+	Diff                *sandbox.DiffResult
+	Validation          *sandbox.ValidationResult
+	Attribution         *Attribution
 }
 
 // SyncPRResult returns the updated PullRequestStatus and Prometheus action label.
@@ -585,8 +590,23 @@ func BuildPRBody(req SyncPRRequest) string {
 	if req.RunID != "" {
 		fmt.Fprintf(&b, "- Run ID: `%s`\n", req.RunID)
 	}
+	if strings.TrimSpace(req.VerdictDigest) != "" {
+		fmt.Fprintf(&b, "- Verdict digest: `%s`\n", strings.TrimSpace(req.VerdictDigest))
+	}
 	if strings.TrimSpace(req.RootCause) != "" {
 		fmt.Fprintf(&b, "- Root cause: %s\n", strings.TrimSpace(req.RootCause))
+	}
+
+	if strings.TrimSpace(req.RenderedDiffSummary) != "" {
+		b.WriteString("\n## Rendered Diff Summary\n\n")
+		b.WriteString(strings.TrimSpace(req.RenderedDiffSummary))
+		b.WriteString("\n")
+	}
+
+	if strings.TrimSpace(req.FanOutImpactMatrix) != "" {
+		b.WriteString("\n## Per-App Impact Matrix\n\n")
+		b.WriteString(strings.TrimSpace(req.FanOutImpactMatrix))
+		b.WriteString("\n")
 	}
 
 	if req.Diff != nil {
@@ -634,6 +654,12 @@ func BuildPRBody(req SyncPRRequest) string {
 		b.WriteString("\n")
 		b.WriteString(PRFooterAttribution)
 		b.WriteString("\n")
+	}
+
+	if rn := strings.TrimSpace(req.VerifiedRunName); rn != "" {
+		if dg := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.VerdictDigest)), "sha256:"); dg != "" {
+			fmt.Fprintf(&b, "\n<!-- faber-verified-run: %s digest=%s -->\n", rn, dg)
+		}
 	}
 
 	return b.String()

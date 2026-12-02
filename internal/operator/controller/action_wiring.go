@@ -29,6 +29,7 @@ import (
 	"github.com/faberops/faber/internal/operator/precheck"
 	"github.com/faberops/faber/internal/operator/trust"
 	"github.com/faberops/faber/internal/store"
+	"github.com/faberops/faber/internal/upgrades"
 )
 
 const (
@@ -846,6 +847,23 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 			syncReq.VerifierModel = opts.Tier1.VerifierModel
 			syncReq.Diff = opts.Tier1.Diff
 			syncReq.Validation = opts.Tier1.Validation
+			syncReq.RenderedDiffSummary = opts.Tier1.RenderedDiffSummary
+			syncReq.FanOutImpactMatrix = opts.Tier1.FanOutImpactMatrix
+		}
+		if opts.Run != nil && opts.Run.Status.Evidence != nil {
+			syncReq.VerdictDigest = strings.TrimSpace(opts.Run.Status.Evidence.VerdictDigest)
+		}
+		if opts.Run != nil && opts.Run.Spec.Input != nil {
+			if _, isUpgrade := upgrades.ParseRunInput(opts.Run.Spec.Input.Raw); isUpgrade {
+				syncReq.VerifiedRunName = firstNonEmptyString(opts.Run.Name, opts.RunID)
+				syncReq.Labels = appendUniqueString(syncReq.Labels, upgrades.VerifiedUpgradeLabel)
+			}
+		}
+		if syncReq.RenderedDiffSummary == "" {
+			syncReq.RenderedDiffSummary = stringFromMap(outputMap, "renderedDiffSummary")
+		}
+		if syncReq.FanOutImpactMatrix == "" {
+			syncReq.FanOutImpactMatrix = stringFromMap(outputMap, "fanOutImpactMatrix")
 		}
 		req.OpenPR = syncReq
 
@@ -1559,12 +1577,16 @@ func (a *prSinkForgeAdapter) FetchRepoBundle(context.Context, string, []string) 
 
 func (a *prSinkForgeAdapter) SyncPullRequest(ctx context.Context, req forge.SyncPRRequest) (*forge.SyncPRResult, error) {
 	sinkReq := PRSinkRequest{
-		Repository: a.repo,
-		Automation: a.auto,
-		Run:        a.run,
-		Output:     json.RawMessage(a.raw),
-		Draft:      req.Draft,
-		Labels:     append([]string(nil), req.Labels...),
+		Repository:          a.repo,
+		Automation:          a.auto,
+		Run:                 a.run,
+		Output:              json.RawMessage(a.raw),
+		Draft:               req.Draft,
+		Labels:              append([]string(nil), req.Labels...),
+		VerifiedRunName:     req.VerifiedRunName,
+		VerdictDigest:       req.VerdictDigest,
+		RenderedDiffSummary: req.RenderedDiffSummary,
+		FanOutImpactMatrix:  req.FanOutImpactMatrix,
 	}
 	if a.tier1 != nil {
 		sinkReq.Diff = a.tier1.Diff

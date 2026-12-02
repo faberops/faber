@@ -453,6 +453,27 @@ func (s *Session) SetOutcome(outcome string) {
 	}
 }
 
+// ReadWorkspaceFile reads raw bytes of a repository-relative file inside the sandbox workspace.
+func (s *Session) ReadWorkspaceFile(ctx context.Context, relPath string) ([]byte, error) {
+	rel, err := sanitizeRepoRelPath(relPath)
+	if err != nil {
+		return nil, err
+	}
+	return s.client.ReadFile(ctx, s.workspacePath(rel))
+}
+
+// WriteWorkspaceFile writes raw bytes to a repository-relative file inside the sandbox workspace.
+func (s *Session) WriteWorkspaceFile(ctx context.Context, relPath string, content []byte) error {
+	rel, err := sanitizeRepoRelPath(relPath)
+	if err != nil {
+		return err
+	}
+	if rel == FaberContextDir || strings.HasPrefix(rel, FaberContextDir+"/") {
+		return errors.New("sandbox: .faber-context is read-only")
+	}
+	return s.client.WriteFile(ctx, s.workspacePath(rel), content)
+}
+
 // Close closes the sandboxd transport, deletes the v1beta1 SandboxClaim and records
 // faber_sandbox_duration_seconds. Close is idempotent and always attempts claim deletion.
 func (s *Session) Close(ctx context.Context) error {

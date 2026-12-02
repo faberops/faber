@@ -230,6 +230,26 @@ RETURNING id, tenant_namespace, repo, package_name, version, reason, run_id, cre
 	return nil
 }
 
+// GetVersionQuarantine fetches one version quarantine by ID in PostgreSQL, returning ErrNotFound when absent.
+func (s *PostgresStore) GetVersionQuarantine(ctx context.Context, id string) (*VersionQuarantine, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, errors.New("store: get version quarantine requires id")
+	}
+	row := s.pool.QueryRow(ctx, `
+SELECT id, tenant_namespace, repo, package_name, version, reason, run_id, created_at, expires_at
+FROM version_quarantines
+WHERE id = $1`, id)
+	q, err := scanPostgresVersionQuarantine(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get version quarantine: %w", err)
+	}
+	return &q, nil
+}
+
 // RemoveVersionQuarantine deletes a version quarantine in PostgreSQL, returning ErrNotFound when absent.
 func (s *PostgresStore) RemoveVersionQuarantine(ctx context.Context, tenantNamespace, repo, packageName, version string) error {
 	tenantNamespace = strings.TrimSpace(tenantNamespace)
@@ -246,6 +266,22 @@ WHERE tenant_namespace = $1 AND repo = $2 AND package_name = $3 AND version = $4
 	)
 	if err != nil {
 		return fmt.Errorf("store: remove version quarantine: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RemoveVersionQuarantineByID deletes a version quarantine by ID in PostgreSQL, returning ErrNotFound when absent.
+func (s *PostgresStore) RemoveVersionQuarantineByID(ctx context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("store: remove version quarantine requires id")
+	}
+	tag, err := s.pool.Exec(ctx, `DELETE FROM version_quarantines WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("store: remove version quarantine by id: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound

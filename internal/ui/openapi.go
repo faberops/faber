@@ -482,6 +482,64 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 				},
 			},
 		},
+		"/api/v1/upgrades": map[string]any{
+			"get": map[string]any{
+				"operationId": "listUpgrades",
+				"summary":     "List soaking dependency observations, active upgrade runs, and version quarantines",
+				"tags":        []string{"Upgrades"},
+				"parameters": []map[string]any{
+					queryParam("namespace", "Filter by tenant namespace", "string"),
+					queryParam("repo", "Filter by repository slug or name", "string"),
+					queryParam("package", "Filter by package name", "string"),
+					queryParam("manager", "Filter by dependency manager", "string"),
+					queryParam("includeExpired", "Include expired version quarantines", "boolean"),
+					queryParam("limit", "Maximum rows per collection (1 to 1000)", "integer"),
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Upgrades queue, active runs, and quarantines", map[string]any{"type": "object"}),
+					"400": jsonResponse("Invalid query parameter", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/upgrades/quarantine": map[string]any{
+			"post": map[string]any{
+				"operationId": "addUpgradeQuarantine",
+				"summary":     "Quarantine a package version so dependency scans skip proposing it",
+				"tags":        []string{"Upgrades"},
+				"responses": map[string]any{
+					"201": jsonResponse("Version quarantine created", map[string]any{"type": "object"}),
+					"400": jsonResponse("Invalid request body", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"403": jsonResponse("Mutation forbidden", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/upgrades/quarantine/{id}": map[string]any{
+			"delete": map[string]any{
+				"operationId": "deleteUpgradeQuarantine",
+				"summary":     "Remove a version quarantine entry by ID",
+				"tags":        []string{"Upgrades"},
+				"parameters": []map[string]any{
+					pathParam("id", "Version quarantine UUID"),
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Version quarantine deleted", map[string]any{"type": "object"}),
+					"403": jsonResponse("Mutation forbidden", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Version quarantine not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/upgrades/trigger": map[string]any{
+			"post": map[string]any{
+				"operationId": "triggerUpgrade",
+				"summary":     "Trigger an immediate soak-bypassing upgrade run for a package",
+				"tags":        []string{"Upgrades"},
+				"responses": map[string]any{
+					"201": jsonResponse("Upgrade run triggered", map[string]any{"type": "object"}),
+					"400": jsonResponse("Invalid request body", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"403": jsonResponse("Mutation forbidden", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
 		"/api/v1/system/pause": map[string]any{
 			"get": map[string]any{
 				"operationId": "getSystemPauseState",

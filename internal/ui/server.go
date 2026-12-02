@@ -80,6 +80,7 @@ type ServerConfig struct {
 	UIReadOnly       bool
 	LearningEnabled  bool
 	LearningProposer LearningProposer
+	UpgradeTriggerer UpgradeTriggerer
 	MemoryEnabled    bool
 	FleetRole        fleet.Role
 	FleetHub         *fleet.HubService
@@ -188,6 +189,7 @@ type Server struct {
 	uiReadOnly        bool
 	learningEnabled   bool
 	learningProposer  LearningProposer
+	upgradeTriggerer  UpgradeTriggerer
 	memoryEnabled     bool
 	now               func() time.Time
 	logger            *slog.Logger
@@ -290,6 +292,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		uiReadOnly:        cfg.UIReadOnly,
 		learningEnabled:   learningEnabled,
 		learningProposer:  cfg.LearningProposer,
+		upgradeTriggerer:  cfg.UpgradeTriggerer,
 		memoryEnabled:     cfg.MemoryEnabled,
 		now:               nowFn,
 		logger:            logger,
@@ -407,6 +410,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/memory", s.handleListMemory)
 	s.mux.HandleFunc("POST /api/v1/memory/{id}/promote", s.handlePromoteMemory)
 	s.mux.HandleFunc("DELETE /api/v1/memory/{id}", s.handleDeleteMemory)
+	s.mux.HandleFunc("GET /api/v1/upgrades", s.handleListUpgrades)
+	s.mux.HandleFunc("POST /api/v1/upgrades/quarantine", s.handleAddUpgradeQuarantine)
+	s.mux.HandleFunc("DELETE /api/v1/upgrades/quarantine/{id}", s.handleDeleteUpgradeQuarantine)
+	s.mux.HandleFunc("POST /api/v1/upgrades/trigger", s.handleTriggerUpgrade)
 	s.mux.HandleFunc("GET /api/v1/system/pause", s.handleGetSystemPause)
 	s.mux.HandleFunc("POST /api/v1/system/pause", s.handleSetSystemPause)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEventsSSE)

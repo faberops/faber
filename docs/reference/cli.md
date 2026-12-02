@@ -34,6 +34,7 @@ Commands:
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
   learning              Inspect active learning signals and propose rules pull requests
   memory                List, search, and cascading-forget operational memory entries
+  upgrades              List soaking upgrades, quarantine versions, and trigger immediate upgrades
   pack                  List, inspect, and render built-in policy presets
   catalog               Search, inspect, install, diff, upgrade, validate, test, build, and publish catalog packs
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
@@ -81,6 +82,7 @@ Global flags are accepted before or after any subcommand.
 | [`faberctl scorecard`](#faberctl-scorecard) | Display or export the rolling Shadow Mode scorecard of verified precision, time to brief, pre-check skip rate, model spend, and estimated savings. |
 | [`faberctl learning`](#faberctl-learning) | Inspect active learning feedback signals and trigger rules pull request proposals. |
 | [`faberctl memory`](#faberctl-memory) | List, full-text search, and cascading-forget tenant-partitioned operational memory entries. |
+| [`faberctl upgrades`](#faberctl-upgrades) | Inspect soaking dependency observations, active upgrade runs, and version quarantines, quarantine or unquarantine versions, and trigger immediate soak-bypassing upgrades. |
 | [`faberctl pack`](#faberctl-pack) | List, inspect, and render compiled-in Catalog playbooks locally without contacting a cluster. |
 | [`faberctl catalog`](#faberctl-catalog) | Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `signatures`, `validators`). |
 | [`faberctl init`](#faberctl-init) | Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tier 1 clusters. |
@@ -510,6 +512,72 @@ Perform a cascading forget of a memory entry, its reinforcements, derived childr
 **Synopsis**: `faberctl memory forget <id> [flags]`
 
 Accepts global flags only.
+
+## `faberctl upgrades`
+
+Inspect soaking dependency observations, active upgrade runs, and version quarantines, quarantine or unquarantine versions, and trigger immediate soak-bypassing upgrades.
+
+```text
+Usage: faberctl upgrades <subcommand> [args] [flags]
+
+Subcommands:
+  list [--namespace <ns>] [--repo <repo>] [--package <pkg>] [--manager <mgr>] [--include-expired] [--limit <n>]
+  quarantine --repo <repo> --package <pkg> --version <ver> [--namespace <ns>] [--reason <text>] [--ttl <duration>]
+  unquarantine <id>
+  trigger --package <pkg> [--version <ver>] [--automation <name>] [--repo <repo>] [--namespace <ns>]
+```
+
+### `faberctl upgrades list`
+
+List soaking dependency observations, active upgrade runs, and version quarantines.
+
+**Synopsis**: `faberctl upgrades list [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--include-expired` | `bool` | `false` | Include expired version quarantines |
+| `--limit` | `int` | - | Maximum items per section (1 to 1000) |
+| `--manager` | `string` | - | Filter by dependency manager |
+| `--namespace` | `string` | - | Filter by tenant namespace |
+| `--package` | `string` | - | Filter by package name |
+| `--repo` | `string` | - | Filter by repository slug or name |
+
+### `faberctl upgrades quarantine`
+
+Record a version quarantine so dependency scans skip proposing the version.
+
+**Synopsis**: `faberctl upgrades quarantine --repo <repo> --package <pkg> --version <ver> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--namespace` | `string` | - | Target tenant namespace |
+| `--package` | `string` | - | Package name to quarantine (required) |
+| `--reason` | `string` | - | Operator reason for quarantining this version |
+| `--repo` | `string` | - | Repository slug or name (required) |
+| `--ttl` | `string` | - | Optional expiration duration (for example 168h) |
+| `--version` | `string` | - | Version or digest to quarantine (required) |
+
+### `faberctl upgrades unquarantine`
+
+Remove a version quarantine entry by ID.
+
+**Synopsis**: `faberctl upgrades unquarantine <id> [flags]`
+
+Accepts global flags only.
+
+### `faberctl upgrades trigger`
+
+Trigger an immediate soak-bypassing upgrade run for a package.
+
+**Synopsis**: `faberctl upgrades trigger --package <pkg> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--automation` | `string` | - | Target Automation name (optional when auto-discoverable) |
+| `--namespace` | `string` | - | Target tenant namespace |
+| `--package` | `string` | - | Package name to upgrade immediately (required) |
+| `--repo` | `string` | - | Repository slug or name |
+| `--version` | `string` | - | Optional target version to pin |
 
 ## `faberctl pack`
 

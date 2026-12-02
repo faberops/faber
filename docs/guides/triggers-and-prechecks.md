@@ -113,6 +113,30 @@ triggers:
       canaryCount: 1
 ```
 
+### Cluster-Aware Pre-Flight and Two-Tier Execution
+
+Before opening any upgrade run, the dependency scan poller runs a zero-cost cluster pre-flight pass over live target cluster resources:
+
+- **Unhealthy workload deferral**: Candidates whose Flux `HelmRelease` or `Kustomization` reports `Ready=False`, or whose backing Pods are in `CrashLoopBackOff`, `ImagePullBackOff`, `OOMKilled`, or `Failed` states, are deferred with a clear pre-flight reason instead of piling pull requests onto broken apps.
+- **Exposure and CVE soak bypass**: Container image updates exposed via external Gateway API `HTTPRoute` or Kubernetes `Ingress` resources, or flagged by active Trivy `VulnerabilityReport` Critical or High CVEs, receive a priority boost and bypass `minimumReleaseAge` automatically.
+
+Each planned upgrade executes atomically inside one `AutomationRun`:
+
+1. **Zero-cost fast path (`0` LLM calls)**: Eligible digest and patch updates outside protected paths apply deterministic surgical patches inside the zero-egress sandbox, run offline validation (`flate` and `kubeconform`), verify zero CRD, PVC, RBAC, or destructive breaks, seal a SHA-256 verdict digest, and route straight to `open_pr` under the Automation `TrustPolicy` (`HITL` by default).
+2. **Seamless escalation and fan-out triage**: When fast-path validation fails, or when an update is a chart bump, major version, protected path, or shared-chart fan-out, Faber escalates inside the same `AutomationRun`. The controller mounts read-only multi-version changelogs, filtered upstream source diffs, and OCI image config diffs at `/workspace/.faber-context/upstream-diff.md`, triages affected apps into `Zero-diff / clean`, `Migration needed`, and `Protected / stateful`, passes only failing apps to the model in gVisor, re-validates offline, and opens one verified pull request with a per-app impact matrix.
+3. **Verified-run duplicate review suppression**: Faber stamps its atomic upgrade pull requests with the `faber-verified-upgrade` label and footer `<!-- faber-verified-run: <run-name> digest=<sha256> -->`. PR review webhooks verify both the verdict digest and recorded head commit SHA against the owning `AutomationRun` and skip duplicate re-reviews at `$0.00` (posting a `skipped` commit status when configured), while still reviewing human pull requests, external bot pull requests, and subsequent human commits pushed onto a Faber pull request.
+
+### Upgrades REST API and `faberctl upgrades`
+
+Inspect soaking observations, active upgrade runs, and version quarantines via the tenant-scoped REST API or CLI:
+
+- `GET /api/v1/upgrades` or `faberctl upgrades list`
+- `POST /api/v1/upgrades/quarantine` or `faberctl upgrades quarantine --repo <repo> --package <pkg> --version <ver>`
+- `DELETE /api/v1/upgrades/quarantine/{id}` or `faberctl upgrades unquarantine <id>`
+- `POST /api/v1/upgrades/trigger` or `faberctl upgrades trigger --package <pkg>`
+
+Mutating upgrade endpoints enforce controller RBAC, record immutable audit log events, refuse UI mutations under `--ui-read-only`, and honor `--ui-enabled=false`.
+
 ## Zero-Cost Deterministic Pre-Checks (`spec.preChecks`)
 
 Attach `spec.preChecks` to evaluate Kubernetes state, Prometheus queries, Connector checks, or HTTP endpoints (`statusCode` CEL variable) at `$0.00` before waking an LLM:

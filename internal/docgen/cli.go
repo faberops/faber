@@ -302,6 +302,33 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
+		Name:        "upgrades",
+		Description: "Inspect soaking dependency observations, active upgrade runs, and version quarantines, quarantine or unquarantine versions, and trigger immediate soak-bypassing upgrades.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"upgrades", "list"},
+				Synopsis:    "faberctl upgrades list [flags]",
+				Description: "List soaking dependency observations, active upgrade runs, and version quarantines.",
+			},
+			{
+				Path:        []string{"upgrades", "quarantine"},
+				Synopsis:    "faberctl upgrades quarantine --repo <repo> --package <pkg> --version <ver> [flags]",
+				Description: "Record a version quarantine so dependency scans skip proposing the version.",
+			},
+			{
+				Path:        []string{"upgrades", "unquarantine"},
+				Synopsis:    "faberctl upgrades unquarantine <id> [flags]",
+				Description: "Remove a version quarantine entry by ID.",
+			},
+			{
+				Path:        []string{"upgrades", "trigger"},
+				Synopsis:    "faberctl upgrades trigger --package <pkg> [flags]",
+				Description: "Trigger an immediate soak-bypassing upgrade run for a package.",
+			},
+		},
+	},
+	{
 		Name:        "pack",
 		Description: "List, inspect, and render compiled-in Catalog playbooks locally without contacting a cluster.",
 		HasSubcmds:  true,

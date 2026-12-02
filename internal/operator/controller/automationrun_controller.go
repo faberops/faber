@@ -49,6 +49,7 @@ import (
 	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/operator/trust"
 	"github.com/faberops/faber/internal/store"
+	"github.com/faberops/faber/internal/upgrades"
 )
 
 const (
@@ -93,6 +94,7 @@ type AutomationRunReconciler struct {
 	DiffEvaluator               *gitopspolicy.Evaluator
 	ForgeFactory                forge.Factory
 	ReleaseNotesFetcher         func(ctx context.Context, req forge.ReleaseNotesRequest) (*forge.ReleaseNotes, error)
+	UpstreamBriefBuilder        UpstreamBriefBuilder
 	Attribution                 *forge.Attribution
 	RouteExecutor               *RouteExecutor
 	PreCheckEvaluator           *precheck.Evaluator
@@ -537,13 +539,70 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		})
 	}
 
-	// 5. Build LLM client, three-layer context, and scoped tools.
-	llmClient, err := r.buildLLMClient(execCtx, auto.Namespace, resolved.LLMConnector)
+	// 5. Resolve sandbox provider first so deterministic $0 fast-path upgrades
+	//    can execute without waking any LLM client.
+	upgradeInput, isUpgradeRun := upgrades.ParseRunInput(inputRaw)
+
+	sandboxProvider, err := r.resolveSandboxProvider(execCtx, repo, &auto, pb, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
 	if err != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
 		}
 		return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, err)
+	}
+
+	var (
+		tier1Res          *Tier1ExecutionResult
+		res               *runner.RunResult
+		runErr            error
+		fastPathCompleted bool
+		escalationNote    string
+		fanOutMatrix      string
+	)
+
+	if isUpgradeRun && sandboxProvider != nil && isFastPathUpgradeEligible(upgradeInput) {
+		var fastErr error
+		fastPathCompleted, res, tier1Res, escalationNote, fastErr = r.tryFastPathUpgrade(
+			execCtx, sandboxProvider, upgradeInput, &auto, runID, tier1Cfg, nextSeq, logger,
+		)
+		if fastErr != nil {
+			if r.wasCancelled(ctx, execCtx, &run, runID) {
+				return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+			}
+			return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, fastErr)
+		}
+	}
+
+	var (
+		assembled *gitopscontext.AssembledContext
+		eng       *runner.Runner
+		runGov    *governor.Governor
+	)
+	if !fastPathCompleted || strings.TrimSpace(eff.Model.Verifier) != "" {
+		llmClient, llmErr := r.buildLLMClient(execCtx, auto.Namespace, resolved.LLMConnector)
+		if llmErr != nil {
+			if !fastPathCompleted {
+				if r.wasCancelled(ctx, execCtx, &run, runID) {
+					return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+				}
+				return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, llmErr)
+			}
+		} else {
+			limitsSpec := limitsSpecFromEffective(eff.Limits)
+			govCfg, govErr := governor.ConfigFromLimits(limitsSpec)
+			if govErr != nil {
+				return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, fmt.Errorf("build run governor: %w", govErr))
+			}
+			runGov = governor.New(govCfg)
+			compactionCfg := r.effectiveCompactionConfig()
+			eng = &runner.Runner{
+				LLM:        llmClient,
+				Store:      r.Store,
+				Metrics:    r.Metrics,
+				Logger:     logger,
+				Compaction: compactionCfg,
+			}
+		}
 	}
 
 	asm := r.Assembler
@@ -557,7 +616,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			Logger:          logger,
 		}
 	}
-	assembled, err := asm.Assemble(execCtx, gitopscontext.AssembleRequest{
+	assembled, err = asm.Assemble(execCtx, gitopscontext.AssembleRequest{
 		Repository: repo,
 		Automation: &auto,
 		Playbook:   pb,
@@ -576,154 +635,144 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		assembled.UserMessage += ownershipPrompt
 	}
 
-	tools, err := r.buildTools(execCtx, &auto, pb, resolved.Connectors, resolved.TargetClusters)
-	if err != nil {
-		if r.wasCancelled(ctx, execCtx, &run, runID) {
-			return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+	if !fastPathCompleted {
+		if isUpgradeRun {
+			triagePrompt, matrix := r.runEscalatedFanOutTriage(execCtx, pb, upgradeInput, auto.Name, runID, escalationNote, nextSeq, logger)
+			assembled.UserMessage += triagePrompt
+			fanOutMatrix = matrix
 		}
-		return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, err)
-	}
 
-	var inputSchema []byte
-	if pb.Spec.InputSchema != nil {
-		inputSchema = pb.Spec.InputSchema.Raw
-	}
-	outputSchema := eff.OutputSchema
-
-	sandboxProvider, err := r.resolveSandboxProvider(execCtx, repo, &auto, pb, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
-	if err != nil {
-		if r.wasCancelled(ctx, execCtx, &run, runID) {
-			return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+		tools, toolsErr := r.buildTools(execCtx, &auto, pb, resolved.Connectors, resolved.TargetClusters)
+		if toolsErr != nil {
+			if r.wasCancelled(ctx, execCtx, &run, runID) {
+				return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+			}
+			return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, toolsErr)
 		}
-		return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, err)
-	}
 
-	var tier1Res *Tier1ExecutionResult
-	beforeSandboxClose := func(hookCtx context.Context, sess runner.SandboxSession, _ *runner.RunResult) error {
-		t1Sess, ok := sess.(sandbox.Tier1Session)
-		if !ok {
+		var inputSchema []byte
+		if pb.Spec.InputSchema != nil {
+			inputSchema = pb.Spec.InputSchema.Raw
+		}
+		outputSchema := eff.OutputSchema
+
+		beforeSandboxClose := func(hookCtx context.Context, sess runner.SandboxSession, _ *runner.RunResult) error {
+			t1Sess, ok := sess.(sandbox.Tier1Session)
+			if !ok {
+				return nil
+			}
+			extractStart := time.Now()
+			diff, diffErr := t1Sess.ExtractDiff(hookCtx)
+			extractDur := time.Since(extractStart)
+			if r.Metrics != nil {
+				r.Metrics.ObserveExtractDiffDuration(auto.Name, extractDur)
+			}
+			filesChanged := 0
+			linesChanged := 0
+			if diff != nil {
+				filesChanged = diff.ChangedFiles
+				linesChanged = diff.ChangedLines
+			}
+			extractPayload := map[string]any{
+				"filesChanged": filesChanged,
+				"linesChanged": linesChanged,
+				"durationMs":   extractDur.Milliseconds(),
+			}
+			if diffErr != nil {
+				extractPayload["error"] = diffErr.Error()
+			}
+			appendStepAndPublish(hookCtx, r.Store, logger, auto.Name, &store.RunStep{
+				RunID:       runID,
+				Seq:         nextSeq(),
+				Kind:        store.StepKindExtractDiff,
+				Name:        "extract_diff",
+				PayloadJSON: marshalJSONOrEmpty(extractPayload),
+				DurationMs:  extractDur.Milliseconds(),
+			})
+			if diffErr != nil {
+				t1Sess.SetOutcome("diff_failed")
+				return fmt.Errorf("extract sandbox diff: %w", diffErr)
+			}
+
+			captured := &Tier1ExecutionResult{
+				Diff:               diff,
+				SandboxClass:       tier1Cfg.sandboxClass,
+				ValidatorCommand:   strings.Join(tier1Cfg.validationCommands, " && "),
+				FanOutImpactMatrix: fanOutMatrix,
+			}
+			shouldValidate := captured.HasChanges() || (hasReviewPRPlaybookAction(pb) && len(tier1Cfg.validationCommands) > 0)
+			if shouldValidate {
+				valRes, valErr := t1Sess.RunValidation(hookCtx, tier1Cfg.validationCommands)
+				if valErr != nil {
+					t1Sess.SetOutcome("validation_error")
+					return fmt.Errorf("run sandbox validation: %w", valErr)
+				}
+				captured.Validation = valRes
+				if !valRes.Passed {
+					t1Sess.SetOutcome("validation_failed")
+				}
+
+				if r.Store != nil && runID != "" {
+					if diff.UnifiedDiff != "" {
+						diffArt := &store.Artifact{
+							RunID:       runID,
+							Kind:        store.ArtifactKindGitDiff,
+							ContentType: "text/x-diff",
+							Body:        []byte(diff.UnifiedDiff),
+						}
+						if putErr := r.Store.PutArtifact(hookCtx, diffArt); putErr != nil {
+							logger.Warn("store git_diff artifact failed", slog.Any("error", putErr))
+						} else {
+							captured.DiffArtifactID = diffArt.ID
+						}
+					}
+					if valRes != nil && valRes.Log != "" {
+						valArt := &store.Artifact{
+							RunID:       runID,
+							Kind:        store.ArtifactKindValidationLog,
+							ContentType: "text/plain",
+							Body:        []byte(valRes.Log),
+						}
+						if putErr := r.Store.PutArtifact(hookCtx, valArt); putErr != nil {
+							logger.Warn("store validation_log artifact failed", slog.Any("error", putErr))
+						} else {
+							captured.ValidationArtifactID = valArt.ID
+						}
+					}
+				}
+			}
+			if isUpgradeRun {
+				_, _, captured.RenderedDiffSummary = inspectFastPathRenderedDiff(diff, captured.Validation)
+			}
+			tier1Res = captured
 			return nil
 		}
-		extractStart := time.Now()
-		diff, diffErr := t1Sess.ExtractDiff(hookCtx)
-		extractDur := time.Since(extractStart)
-		if r.Metrics != nil {
-			r.Metrics.ObserveExtractDiffDuration(auto.Name, extractDur)
-		}
-		filesChanged := 0
-		linesChanged := 0
-		if diff != nil {
-			filesChanged = diff.ChangedFiles
-			linesChanged = diff.ChangedLines
-		}
-		extractPayload := map[string]any{
-			"filesChanged": filesChanged,
-			"linesChanged": linesChanged,
-			"durationMs":   extractDur.Milliseconds(),
-		}
-		if diffErr != nil {
-			extractPayload["error"] = diffErr.Error()
-		}
-		appendStepAndPublish(hookCtx, r.Store, logger, auto.Name, &store.RunStep{
-			RunID:       runID,
-			Seq:         nextSeq(),
-			Kind:        store.StepKindExtractDiff,
-			Name:        "extract_diff",
-			PayloadJSON: marshalJSONOrEmpty(extractPayload),
-			DurationMs:  extractDur.Milliseconds(),
+
+		limitsSpec := limitsSpecFromEffective(eff.Limits)
+		compactionCfg := r.effectiveCompactionConfig()
+		res, runErr = eng.Run(execCtx, runner.RunRequest{
+			RunID:              runID,
+			PolicyName:         auto.Name,
+			DedupeKey:          run.Spec.DedupeKey,
+			Model:              eff.Model.Primary,
+			FallbackModel:      eff.Model.Fallback,
+			MaxOutputTokens:    int(eff.Model.MaxOutputTokens),
+			ReasoningEffort:    eff.Model.ReasoningEffort,
+			RepoStandards:      assembled.RepoStandards,
+			SystemPrompt:       assembled.SystemPrompt,
+			UserMessage:        assembled.UserMessage,
+			InputJSON:          inputRaw,
+			InputSchema:        inputSchema,
+			OutputSchema:       outputSchema,
+			Limits:             limitsSpec,
+			Governor:           runGov,
+			Compaction:         &compactionCfg,
+			Tools:              tools,
+			Sandbox:            sandboxProvider,
+			BeforeSandboxClose: beforeSandboxClose,
+			NextSeq:            nextSeq,
 		})
-		if diffErr != nil {
-			t1Sess.SetOutcome("diff_failed")
-			return fmt.Errorf("extract sandbox diff: %w", diffErr)
-		}
-
-		captured := &Tier1ExecutionResult{
-			Diff:             diff,
-			SandboxClass:     tier1Cfg.sandboxClass,
-			ValidatorCommand: strings.Join(tier1Cfg.validationCommands, " && "),
-		}
-		shouldValidate := captured.HasChanges() || (hasReviewPRPlaybookAction(pb) && len(tier1Cfg.validationCommands) > 0)
-		if shouldValidate {
-			valRes, valErr := t1Sess.RunValidation(hookCtx, tier1Cfg.validationCommands)
-			if valErr != nil {
-				t1Sess.SetOutcome("validation_error")
-				return fmt.Errorf("run sandbox validation: %w", valErr)
-			}
-			captured.Validation = valRes
-			if !valRes.Passed {
-				t1Sess.SetOutcome("validation_failed")
-			}
-
-			if r.Store != nil && runID != "" {
-				if diff.UnifiedDiff != "" {
-					diffArt := &store.Artifact{
-						RunID:       runID,
-						Kind:        store.ArtifactKindGitDiff,
-						ContentType: "text/x-diff",
-						Body:        []byte(diff.UnifiedDiff),
-					}
-					if putErr := r.Store.PutArtifact(hookCtx, diffArt); putErr != nil {
-						logger.Warn("store git_diff artifact failed", slog.Any("error", putErr))
-					} else {
-						captured.DiffArtifactID = diffArt.ID
-					}
-				}
-				if valRes != nil && valRes.Log != "" {
-					valArt := &store.Artifact{
-						RunID:       runID,
-						Kind:        store.ArtifactKindValidationLog,
-						ContentType: "text/plain",
-						Body:        []byte(valRes.Log),
-					}
-					if putErr := r.Store.PutArtifact(hookCtx, valArt); putErr != nil {
-						logger.Warn("store validation_log artifact failed", slog.Any("error", putErr))
-					} else {
-						captured.ValidationArtifactID = valArt.ID
-					}
-				}
-			}
-		}
-		tier1Res = captured
-		return nil
 	}
-
-	limitsSpec := limitsSpecFromEffective(eff.Limits)
-	govCfg, govErr := governor.ConfigFromLimits(limitsSpec)
-	if govErr != nil {
-		return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, fmt.Errorf("build run governor: %w", govErr))
-	}
-	runGov := governor.New(govCfg)
-
-	compactionCfg := r.effectiveCompactionConfig()
-	eng := &runner.Runner{
-		LLM:        llmClient,
-		Store:      r.Store,
-		Metrics:    r.Metrics,
-		Logger:     logger,
-		Compaction: compactionCfg,
-	}
-	res, runErr := eng.Run(execCtx, runner.RunRequest{
-		RunID:              runID,
-		PolicyName:         auto.Name,
-		DedupeKey:          run.Spec.DedupeKey,
-		Model:              eff.Model.Primary,
-		FallbackModel:      eff.Model.Fallback,
-		MaxOutputTokens:    int(eff.Model.MaxOutputTokens),
-		ReasoningEffort:    eff.Model.ReasoningEffort,
-		RepoStandards:      assembled.RepoStandards,
-		SystemPrompt:       assembled.SystemPrompt,
-		UserMessage:        assembled.UserMessage,
-		InputJSON:          inputRaw,
-		InputSchema:        inputSchema,
-		OutputSchema:       outputSchema,
-		Limits:             limitsSpec,
-		Governor:           runGov,
-		Compaction:         &compactionCfg,
-		Tools:              tools,
-		Sandbox:            sandboxProvider,
-		BeforeSandboxClose: beforeSandboxClose,
-		NextSeq:            nextSeq,
-	})
 
 	finishedAt := nowFn().UTC()
 	finishedMeta := metav1.NewTime(finishedAt)
@@ -926,7 +975,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		}
 
 		// Independent second-model verifier stage for Tier 1 diffs.
-		if verifierModel := strings.TrimSpace(eff.Model.Verifier); verifierModel != "" {
+		if verifierModel := strings.TrimSpace(eff.Model.Verifier); verifierModel != "" && !fastPathCompleted && eng != nil {
 			if r.wasCancelled(ctx, execCtx, &run, runID) {
 				return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), actualTier, storeRun)
 			}
@@ -1097,7 +1146,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		verifierModel = tier1Res.VerifierModel
 	}
 	if !verifierRan && !run.Spec.DryRun && (r.anyMatchedRouteUsesAITL(resolved, matchedRoutes, now) || hasMatchedReviewPRRoute(matchedRoutes)) {
-		if aitlVerifierModel := strings.TrimSpace(eff.Model.Verifier); aitlVerifierModel != "" {
+		if aitlVerifierModel := strings.TrimSpace(eff.Model.Verifier); aitlVerifierModel != "" && eng != nil {
 			if r.wasCancelled(ctx, execCtx, &run, runID) {
 				return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), actualTier, storeRun)
 			}

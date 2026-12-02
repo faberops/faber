@@ -39,6 +39,7 @@ type AutomationReconciler struct {
 	LogQuery                *trigger.LogQueryManager
 	MetricQuery             *trigger.MetricQueryManager
 	HTTPPoll                *trigger.HTTPPollManager
+	DependencyScan          *trigger.DependencyScanPoller
 	RBACChecker             RBACChecker
 	Store                   store.Store
 	WatchNamespaces         []string
@@ -75,6 +76,9 @@ func (r *AutomationReconciler) removeAutomationTriggers(namespace, name string) 
 	}
 	if r.HTTPPoll != nil {
 		r.HTTPPoll.RemoveAutomation(namespace, name)
+	}
+	if r.DependencyScan != nil {
+		r.DependencyScan.RemoveAutomation(namespace, name)
 	}
 }
 
@@ -140,6 +144,11 @@ func (r *AutomationReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		if r.HTTPPoll != nil && valErr == nil {
 			if err := r.HTTPPoll.SyncAutomation(ctx, &auto, pb); err != nil {
+				valErr = err
+			}
+		}
+		if r.DependencyScan != nil && valErr == nil {
+			if err := r.DependencyScan.SyncAutomation(ctx, &auto, pb); err != nil {
 				valErr = err
 			}
 		}

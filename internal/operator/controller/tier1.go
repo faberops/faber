@@ -19,6 +19,7 @@ import (
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/store"
+	"github.com/faberops/faber/internal/upgrades"
 )
 
 // SandboxBuildRequest carries resolved Tier 1 sandbox provisioning parameters.
@@ -50,6 +51,8 @@ type Tier1ExecutionResult struct {
 	VerifierModel        string
 	SandboxClass         string
 	ValidatorCommand     string
+	RenderedDiffSummary  string
+	FanOutImpactMatrix   string
 }
 
 // HasChanges reports whether the sandbox produced any file additions, deletions, or symlinks.
@@ -215,26 +218,30 @@ func (s *ForgePRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*f
 	ef := req.Repository.Spec.EffectiveForge()
 	title, summary, rootCause, lesson, suggestedRule := parsePROutputFields(req.Output)
 	syncReq := forge.SyncPRRequest{
-		Owner:           ef.Owner,
-		Repo:            ef.Repo,
-		DefaultBranch:   ef.DefaultBranch,
-		BranchPrefix:    ef.BranchPrefix,
-		PolicyName:      req.Automation.Name,
-		DedupeKey:       req.Run.Spec.DedupeKey,
-		RunID:           resolveRunID(req.Run),
-		DryRun:          req.Run.Spec.DryRun,
-		Draft:           req.Draft,
-		Labels:          append([]string(nil), req.Labels...),
-		Title:           title,
-		Summary:         summary,
-		RootCause:       rootCause,
-		Lesson:          lesson,
-		SuggestedRule:   suggestedRule,
-		VerifierSummary: req.VerifierSummary,
-		VerifierModel:   req.VerifierModel,
-		Diff:            req.Diff,
-		Validation:      req.Validation,
-		Attribution:     ResolveAttribution(s.Attribution, req.Repository),
+		Owner:               ef.Owner,
+		Repo:                ef.Repo,
+		DefaultBranch:       ef.DefaultBranch,
+		BranchPrefix:        ef.BranchPrefix,
+		PolicyName:          req.Automation.Name,
+		DedupeKey:           req.Run.Spec.DedupeKey,
+		RunID:               resolveRunID(req.Run),
+		DryRun:              req.Run.Spec.DryRun,
+		Draft:               req.Draft,
+		Labels:              append([]string(nil), req.Labels...),
+		Title:               title,
+		Summary:             summary,
+		RootCause:           rootCause,
+		Lesson:              lesson,
+		SuggestedRule:       suggestedRule,
+		VerifierSummary:     req.VerifierSummary,
+		VerifierModel:       req.VerifierModel,
+		VerifiedRunName:     req.VerifiedRunName,
+		VerdictDigest:       req.VerdictDigest,
+		RenderedDiffSummary: req.RenderedDiffSummary,
+		FanOutImpactMatrix:  req.FanOutImpactMatrix,
+		Diff:                req.Diff,
+		Validation:          req.Validation,
+		Attribution:         ResolveAttribution(s.Attribution, req.Repository),
 	}
 	res, err := drv.SyncPullRequest(ctx, syncReq)
 	if err != nil {
@@ -383,6 +390,18 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 				bundle.ReadOnlyContextFiles = map[string][]byte{}
 			}
 			bundle.ReadOnlyContextFiles["release-notes.md"] = rnMarkdown
+		}
+	}
+
+	if upgradeIn, isUpgrade := upgrades.ParseRunInput(inputRaw); isUpgrade {
+		if upMarkdown := r.collectUpstreamDiffEvidence(ctx, repo, auto, pb, upgradeIn, runID, nextSeq, logger); len(upMarkdown) > 0 {
+			if bundle == nil {
+				bundle = &sandbox.RepoBundle{}
+			}
+			if bundle.ReadOnlyContextFiles == nil {
+				bundle.ReadOnlyContextFiles = map[string][]byte{}
+			}
+			bundle.ReadOnlyContextFiles["upstream-diff.md"] = upMarkdown
 		}
 	}
 

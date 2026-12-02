@@ -252,6 +252,26 @@ RETURNING id, tenant_namespace, repo, package_name, version, reason, run_id, cre
 	return nil
 }
 
+// GetVersionQuarantine fetches one version quarantine by ID in SQLite, returning ErrNotFound when absent.
+func (s *SQLiteStore) GetVersionQuarantine(ctx context.Context, id string) (*VersionQuarantine, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, errors.New("store: get version quarantine requires id")
+	}
+	row := s.db.QueryRowContext(ctx, `
+SELECT id, tenant_namespace, repo, package_name, version, reason, run_id, created_at, expires_at
+FROM version_quarantines
+WHERE id = ?`, id)
+	q, err := scanSQLiteVersionQuarantine(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get version quarantine: %w", err)
+	}
+	return &q, nil
+}
+
 // RemoveVersionQuarantine deletes a version quarantine in SQLite, returning ErrNotFound when absent.
 func (s *SQLiteStore) RemoveVersionQuarantine(ctx context.Context, tenantNamespace, repo, packageName, version string) error {
 	tenantNamespace = strings.TrimSpace(tenantNamespace)
@@ -272,6 +292,26 @@ WHERE tenant_namespace = ? AND repo = ? AND package_name = ? AND version = ?`,
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("store: remove version quarantine rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RemoveVersionQuarantineByID deletes a version quarantine by ID in SQLite, returning ErrNotFound when absent.
+func (s *SQLiteStore) RemoveVersionQuarantineByID(ctx context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("store: remove version quarantine requires id")
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM version_quarantines WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("store: remove version quarantine by id: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: remove version quarantine by id rows affected: %w", err)
 	}
 	if affected == 0 {
 		return ErrNotFound

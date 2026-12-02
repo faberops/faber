@@ -353,6 +353,20 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("init http poll manager: %w", err)
 	}
+	depScanPoller, err := trigger.NewDependencyScanPoller(trigger.DependencyScanPollerConfig{
+		K8sClient:  mgr.GetClient(),
+		APIReader:  mgr.GetAPIReader(),
+		QueueGate:  queueGate,
+		Store:      st,
+		Metrics:    metrics,
+		Audit:      auditLogger,
+		CEL:        celEval,
+		Correlator: correlator,
+		Logger:     logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init dependency scan poller: %w", err)
+	}
 
 	defaultAttribution := &forge.Attribution{
 		Enabled: cfg.attribution,
@@ -466,6 +480,7 @@ func run(args []string) error {
 		UIReadOnly:       cfg.uiReadOnly,
 		LearningEnabled:  cfg.learningEnabled,
 		LearningProposer: learningSvc,
+		UpgradeTriggerer: depScanPoller,
 		MemoryEnabled:    cfg.memoryEnabled,
 		FleetRole:        cfg.fleetRole,
 		FleetHub:         fleetHub,
@@ -533,6 +548,7 @@ func run(args []string) error {
 		LogQuery:                logQueryMgr,
 		MetricQuery:             metricQueryMgr,
 		HTTPPoll:                httpPollMgr,
+		DependencyScan:          depScanPoller,
 		RBACChecker:             controller.NewClientsetRBACChecker(clientset),
 		Store:                   st,
 		WatchNamespaces:         cfg.watchNamespaces,
@@ -670,6 +686,9 @@ func run(args []string) error {
 	}
 	if err := mgr.Add(httpPollMgr); err != nil {
 		return fmt.Errorf("register http poll manager: %w", err)
+	}
+	if err := mgr.Add(depScanPoller); err != nil {
+		return fmt.Errorf("register dependency scan poller: %w", err)
 	}
 	if err := mgr.Add(learningSweeper); err != nil {
 		return fmt.Errorf("register active learning sweeper: %w", err)

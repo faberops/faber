@@ -54,6 +54,10 @@ type PRSinkRequest struct {
 	Labels               []string
 	VerifierSummary      string
 	VerifierModel        string
+	VerifiedRunName      string
+	VerdictDigest        string
+	RenderedDiffSummary  string
+	FanOutImpactMatrix   string
 	Diff                 *sandbox.DiffResult
 	Validation           *sandbox.ValidationResult
 	DiffArtifactID       string

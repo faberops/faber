@@ -315,6 +315,41 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	flatHeaders := flattenHeaders(r.Header)
+	if route.spec.PullRequest != nil && prEv.IsPREvent && !prEv.IsCommentCommand {
+		if suppressed, verifiedRun, verifiedDigest := h.checkVerifiedUpgradePRSuppression(r.Context(), auto, &prEv); suppressed {
+			posted := false
+			if route.spec.PullRequest.PostSkippedStatus {
+				posted = h.postPRSkippedCommitStatus(r.Context(), auto, route.spec.PullRequest, prEv)
+			}
+			if h.audit != nil {
+				h.audit.Record(observability.AuditEvent{
+					EventType: observability.AuditEventTriggerDropped,
+					Namespace: auto.Namespace,
+					Policy:    auto.Name,
+					Actor:     triggerSource,
+					Outcome:   "skipped",
+					Reason:    "faber_verified_upgrade",
+					CommitSHA: prEv.HeadSHA,
+					Details: map[string]any{
+						"trigger":       route.triggerName,
+						"prNumber":      prEv.Number,
+						"verifiedRun":   verifiedRun,
+						"verdictDigest": verifiedDigest,
+						"statusPosted":  posted,
+					},
+				})
+			}
+			h.writeJSON(w, http.StatusAccepted, map[string]any{
+				"status":        "skipped",
+				"reason":        "faber_verified_upgrade",
+				"runName":       verifiedRun,
+				"verdictDigest": verifiedDigest,
+				"statusPosted":  posted,
+				"context":       route.spec.PullRequest.EffectiveCommitStatusContext(),
+			})
+			return
+		}
+	}
 	if !prEv.IsCommentCommand {
 		matched, err := h.cel.EvalMatch(route.spec.Match, eventMap, flatHeaders)
 		if err != nil {

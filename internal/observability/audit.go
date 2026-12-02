@@ -39,6 +39,9 @@ const (
 	AuditEventFleetCommandExecuted  = "fleet.command.executed"
 	AuditEventMemoryPromoted        = "memory.promoted"
 	AuditEventMemoryDeleted         = "memory.deleted"
+	AuditEventUpgradeQuarantined    = "upgrade.quarantined"
+	AuditEventUpgradeUnquarantined  = "upgrade.unquarantined"
+	AuditEventUpgradeTriggered      = "upgrade.triggered"
 )
 
 // AuditEvent is one immutable structured governance and lifecycle audit record.

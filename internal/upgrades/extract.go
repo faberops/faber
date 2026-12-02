@@ -99,6 +99,12 @@ func ScanDir(ctx context.Context, root string, opts ScanOptions) (deps []Depende
 	return ScanFiles(files, opts)
 }
 
+// ExtractRepository runs all enabled deterministic dependency extractors over a
+// repository file map keyed by slash-normalized repository-relative paths.
+func ExtractRepository(files map[string][]byte, opts ScanOptions) ([]Dependency, error) {
+	return ScanFiles(files, opts)
+}
+
 // ScanFiles runs all enabled deterministic extractors over an in-memory file map
 // keyed by slash-normalized repository-relative paths.
 func ScanFiles(files map[string][]byte, opts ScanOptions) ([]Dependency, error) {

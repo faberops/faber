@@ -134,6 +134,8 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runLearning(ctx, subArgs, &gcfg, opts)
 	case "memory":
 		return runMemory(ctx, subArgs, &gcfg, opts)
+	case "upgrades":
+		return runUpgrades(ctx, subArgs, &gcfg, opts)
 	case "pack":
 		return runPack(ctx, subArgs, &gcfg, opts)
 	case "catalog":
@@ -1381,6 +1383,7 @@ Commands:
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
   learning              Inspect active learning signals and propose rules pull requests
   memory                List, search, and cascading-forget operational memory entries
+  upgrades              List soaking upgrades, quarantine versions, and trigger immediate upgrades
   pack                  List, inspect, and render built-in policy presets
   catalog               Search, inspect, install, diff, upgrade, validate, test, build, and publish catalog packs
   init                  Scaffold GitOps onboarding manifests and Helm install snippet

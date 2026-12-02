@@ -229,26 +229,30 @@ func (d *Driver) SyncPullRequest(ctx context.Context, req forgetypes.SyncPRReque
 	}
 
 	res, err := d.client.SyncPullRequest(ctx, SyncPRRequest{
-		Owner:           owner,
-		Repo:            repo,
-		DefaultBranch:   defaultBranch,
-		BranchPrefix:    branchPrefix,
-		PolicyName:      req.PolicyName,
-		DedupeKey:       req.DedupeKey,
-		RunID:           req.RunID,
-		DryRun:          req.DryRun,
-		Draft:           req.Draft,
-		Labels:          append([]string(nil), req.Labels...),
-		Title:           req.Title,
-		Summary:         req.Summary,
-		RootCause:       req.RootCause,
-		Lesson:          req.Lesson,
-		SuggestedRule:   req.SuggestedRule,
-		VerifierSummary: req.VerifierSummary,
-		VerifierModel:   req.VerifierModel,
-		Diff:            req.Diff,
-		Validation:      req.Validation,
-		Attribution:     attr,
+		Owner:               owner,
+		Repo:                repo,
+		DefaultBranch:       defaultBranch,
+		BranchPrefix:        branchPrefix,
+		PolicyName:          req.PolicyName,
+		DedupeKey:           req.DedupeKey,
+		RunID:               req.RunID,
+		DryRun:              req.DryRun,
+		Draft:               req.Draft,
+		Labels:              append([]string(nil), req.Labels...),
+		Title:               req.Title,
+		Summary:             req.Summary,
+		RootCause:           req.RootCause,
+		Lesson:              req.Lesson,
+		SuggestedRule:       req.SuggestedRule,
+		VerifierSummary:     req.VerifierSummary,
+		VerifierModel:       req.VerifierModel,
+		VerifiedRunName:     req.VerifiedRunName,
+		VerdictDigest:       req.VerdictDigest,
+		RenderedDiffSummary: req.RenderedDiffSummary,
+		FanOutImpactMatrix:  req.FanOutImpactMatrix,
+		Diff:                req.Diff,
+		Validation:          req.Validation,
+		Attribution:         attr,
 	})
 	if err != nil {
 		return nil, forgetypes.SanitizeError(err)
@@ -277,6 +281,7 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (*forgety
 		Author:  info.Author,
 		NodeID:  info.NodeID,
 		HTMLURL: info.HTMLURL,
+		Body:    info.Body,
 	}, nil
 }
 

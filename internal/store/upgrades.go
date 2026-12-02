@@ -82,8 +82,12 @@ type UpgradeStore interface {
 
 	// AddVersionQuarantine records or updates a version quarantine scoped to TenantNamespace.
 	AddVersionQuarantine(ctx context.Context, q *VersionQuarantine) error
+	// GetVersionQuarantine fetches one version quarantine by its unique ID, returning ErrNotFound when absent.
+	GetVersionQuarantine(ctx context.Context, id string) (*VersionQuarantine, error)
 	// RemoveVersionQuarantine deletes a version quarantine, returning ErrNotFound when absent.
 	RemoveVersionQuarantine(ctx context.Context, tenantNamespace, repo, packageName, version string) error
+	// RemoveVersionQuarantineByID deletes a version quarantine by its unique ID, returning ErrNotFound when absent.
+	RemoveVersionQuarantineByID(ctx context.Context, id string) error
 	// IsVersionQuarantined reports whether an active (non-expired) quarantine matches.
 	IsVersionQuarantined(ctx context.Context, tenantNamespace, repo, packageName, version string, now time.Time) (bool, *VersionQuarantine, error)
 	// ListVersionQuarantines lists quarantines scoped to filter.TenantNamespace.
