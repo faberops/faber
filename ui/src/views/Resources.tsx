@@ -436,7 +436,9 @@ export function ScorecardView() {
         : 'No data';
 
   const byPolicy = card.byPolicy ?? [];
-  const headline = `${safeInt(card.shadowRuns)} shadow runs proposed ${safeInt(card.proposedActions)} actions in ${days} days for ${usd(spend)}`;
+  const shadowN = safeInt(card.shadowRuns);
+  const proposedN = safeInt(card.proposedActions);
+  const headline = `${shadowN} shadow ${shadowN === 1 ? 'run' : 'runs'} proposed ${proposedN} ${proposedN === 1 ? 'action' : 'actions'} in ${days} days for ${usd(spend)}`;
 
   return (
     <>
@@ -635,11 +637,19 @@ export function CatalogView(p: ResourceViewProps) {
                   selectedKey={p.selectedRowKey}
                   onSelect={(item, key) => p.onSelectRow(key, { kind: 'catalog', item })}
                   cols={[
-                    { head: 'Pack', priority: true, cell: (r) => <span className="mono">{r.id}</span> },
+                    {
+                      head: 'Pack',
+                      priority: true,
+                      cell: (r) => (
+                        <div className="cat-pack-cell">
+                          <span className="mono">{r.id}</span>
+                          <span className="cat-mobile-desc ink2">{r.description || r.title}</span>
+                        </div>
+                      ),
+                    },
                     { head: 'Category', cell: (r) => <Badge tone="dim">{r.category}</Badge> },
                     {
                       head: 'Summary',
-                      priority: true,
                       cell: (r) => (
                         <span className="cell-trunc" data-allow-clip title={r.description || r.title}>
                           {r.description || r.title}

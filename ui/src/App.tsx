@@ -1566,13 +1566,18 @@ function RunsPane(p: {
                   <PhaseBadge phase={r.phase} />
                 </div>
                 <div className="rm-line2">
-                  <span className="mono">{r.name}</span>
-                  <span className="sep" aria-hidden="true">/</span>
-                  <span className="ink2" data-allow-clip>{target(r)}</span>
-                  <span className="rm-age ink2" title={absTime(r.startedAt)}>
+                  <span className="mono rm-name" data-allow-clip>
+                    {r.name}
+                  </span>
+                  <span className="rm-age ink2 nw" title={absTime(r.startedAt)}>
                     {ago(r.startedAt, p.now)}
                   </span>
                 </div>
+                {target(r) ? (
+                  <div className="rm-target ink2 mono" data-allow-clip>
+                    {target(r)}
+                  </div>
+                ) : null}
               </li>
             ))}
           </ul>
