@@ -98,6 +98,8 @@ type UpgradeStore interface {
 	GetPackageObservation(ctx context.Context, tenantNamespace, repo, manager, packageName, version string) (*PackageObservation, error)
 	// ListPackageObservations returns package observations scoped to filter.TenantNamespace.
 	ListPackageObservations(ctx context.Context, filter PackageObservationFilter) ([]PackageObservation, error)
+	// DeletePackageObservation deletes one package observation, returning ErrNotFound when absent.
+	DeletePackageObservation(ctx context.Context, tenantNamespace, repo, manager, packageName, version string) error
 
 	// AddVersionQuarantine records or updates a version quarantine scoped to TenantNamespace.
 	AddVersionQuarantine(ctx context.Context, q *VersionQuarantine) error

@@ -407,6 +407,21 @@ func (r *AutomationRunReconciler) tryFastPathUpgrade(
 		}
 	}
 
+	// 0. Fail closed out of fast path if any digest-pinned version bump is missing
+	//    its resolved target digest (avoiding a mismatched tag@old-digest write).
+	for _, ch := range upgradeIn.Changes {
+		newVer := strings.TrimSpace(ch.NewVersion)
+		newDig := strings.TrimSpace(ch.NewDigest)
+		if ch.Dependency.CurrentDigest != "" && ch.Dependency.DigestSpan != nil &&
+			newVer != "" && newVer != ch.Dependency.CurrentValue && newDig == "" {
+			closeWithOutcome("escalated")
+			note := fmt.Sprintf("Fast path skipped: %s is digest-pinned (%s) but target %s has no resolved digest; escalating to AI path.",
+				ch.Dependency.PackageName, ch.Dependency.CurrentDigest, newVer)
+			r.recordUpgradeEscalationStep(ctx, auto.Name, runID, nextSeq, "fast_path_missing_digest", note, start, logger)
+			return false, nil, nil, note, nil
+		}
+	}
+
 	// 1. Read original target files from sandbox workspace.
 	origFiles := make(map[string][]byte, len(upgradeIn.Changes))
 	for _, ch := range upgradeIn.Changes {

@@ -375,6 +375,39 @@ func TestResolveValidationCommandsProfilesAndInvalidRejection(t *testing.T) {
 	}
 }
 
+func TestResolveValidationCommandsRepoCommandOverridesPlaybookProfiles(t *testing.T) {
+	pb := &faberv1beta1.Playbook{
+		Spec: faberv1beta1.PlaybookSpec{
+			Requires: &faberv1beta1.PlaybookRequirements{
+				Validator: &faberv1beta1.PlaybookValidatorRequirement{
+					Profiles: []faberv1beta1.ValidatorProfile{faberv1beta1.ValidatorProfileKubeconform},
+				},
+			},
+			Limits: &faberv1beta1.RunLimits{
+				Timeout: &metav1.Duration{Duration: 8 * time.Minute},
+			},
+		},
+	}
+	repo := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+		Spec: faberv1beta1.RepositorySpec{
+			Validator: &faberv1beta1.RepositoryValidator{
+				Command: []string{"kubeconform -strict -ignore-missing-schemas kubernetes/apps"},
+			},
+		},
+	}
+
+	cmds := ResolveValidationCommands(repo, pb)
+	if len(cmds) != 1 || cmds[0] != "kubeconform -strict -ignore-missing-schemas kubernetes/apps" {
+		t.Fatalf("expected repo validator command to override playbook profile, got %v", cmds)
+	}
+
+	cfg := resolveTier1Config(repo, nil, pb)
+	if cfg.timeout != 10*time.Minute {
+		t.Fatalf("resolveTier1Config timeout = %s, want 10m (8m limit + 2m grace)", cfg.timeout)
+	}
+}
+
 type stubRBACChecker struct {
 	allowed bool
 	reason  string

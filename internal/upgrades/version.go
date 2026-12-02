@@ -359,6 +359,7 @@ func FindLatestCandidate(current, versioning, extractPattern string, candidates 
 		return "", false
 	}
 	allowPrerelease := len(curParsed.prerelease) > 0
+	enforceSegmentPrecision := scheme != "integer" && scheme != "revision" && len(curParsed.parts) >= 2
 
 	var (
 		bestRaw    string
@@ -374,6 +375,9 @@ func FindLatestCandidate(current, versioning, extractPattern string, candidates 
 		if !pOK {
 			continue
 		}
+		if enforceSegmentPrecision && len(parsed.parts) != len(curParsed.parts) {
+			continue
+		}
 		if len(parsed.prerelease) > 0 && !allowPrerelease {
 			continue
 		}
@@ -383,10 +387,16 @@ func FindLatestCandidate(current, versioning, extractPattern string, candidates 
 		if compareParsedVersions(parsed, curParsed) <= 0 {
 			continue
 		}
-		if !found || compareParsedVersions(parsed, bestParsed) > 0 {
+		if !found {
 			bestRaw = strings.TrimSpace(cand)
 			bestParsed = parsed
 			found = true
+			continue
+		}
+		cmpBest := compareParsedVersions(parsed, bestParsed)
+		if cmpBest > 0 || (cmpBest == 0 && parsed.hasVPrefix == curParsed.hasVPrefix && bestParsed.hasVPrefix != curParsed.hasVPrefix) {
+			bestRaw = strings.TrimSpace(cand)
+			bestParsed = parsed
 		}
 	}
 	return bestRaw, found

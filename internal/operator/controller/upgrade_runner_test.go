@@ -760,3 +760,107 @@ func TestUpgradeFastPathObserveModeZeroLLMAndBypassSoak(t *testing.T) {
 		t.Fatalf("expected fast-path rendered diff summary in status.output, got %+v", updated.Status.Output)
 	}
 }
+
+func TestUpgradeFastPathEscalatesWhenPinnedImageMissingNewDigest(t *testing.T) {
+	t.Parallel()
+
+	const manifestPath = "kubernetes/apps/media/plex/app/helmrelease.yaml"
+	const originalManifest = `apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: plex
+  namespace: media
+spec:
+  values:
+    controllers:
+      plex:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/home-operations/plex-next
+              tag: 1.43.5.11079@sha256:4f9aa7fd981d03eca29a98e29159b5273ed411f4a61ec8c70a57c11343355d04
+`
+	deps, err := upgrades.ExtractRepository(map[string][]byte{manifestPath: []byte(originalManifest)}, upgrades.ScanOptions{})
+	if err != nil || len(deps) != 1 {
+		t.Fatalf("ExtractRepository = (%d, %v), want 1", len(deps), err)
+	}
+
+	upgradeIn := upgrades.RunInput{
+		Repo:             "janpuc/home-ops",
+		Key:              "plex-next-missing-digest",
+		Kind:             upgrades.UpgradeKindSingle,
+		PackageName:      deps[0].PackageName,
+		UpdateType:       upgrades.UpdateTypePatch,
+		FastPathEligible: true,
+		Changes: []upgrades.VersionChange{{
+			Dependency: deps[0],
+			NewVersion: "1.43.6.11212",
+			NewDigest:  "", // intentionally empty on a digest-pinned image
+		}},
+	}
+	sch, llmConn, repo, pb, auto, run := makeUpgradeTestObjects(t, faberv1beta1.TrustLevelObserve, upgradeIn)
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(sch).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}, &faberv1beta1.Automation{}).
+		WithObjects(llmConn, repo, pb, auto, run).
+		Build()
+
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "missing-digest.db")})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	}()
+
+	llmMock := &countingMockLLM{
+		fn: func(_ int32, _ llm.Request) (*llm.Response, error) {
+			return &llm.Response{
+				Model: "test-model",
+				ToolCalls: []llm.ToolCall{{
+					ID:   "call-submit",
+					Name: "submit_result",
+					Arguments: json.RawMessage(`{
+						"action": "noop",
+						"summary": "Escalated cleanly because NewDigest was empty"
+					}`),
+				}},
+			}, nil
+		},
+	}
+	var validatedFastPath atomic.Bool
+	sbProv := &fakeUpgradeSandboxProvider{
+		baseFiles: map[string][]byte{manifestPath: []byte(originalManifest)},
+		validateFn: func(attempt int32, _ map[string][]byte, _ []string) *sandbox.ValidationResult {
+			if attempt == 1 {
+				validatedFastPath.Store(true)
+			}
+			return &sandbox.ValidationResult{Passed: true}
+		},
+	}
+	reconciler := &AutomationRunReconciler{
+		Client:          k8sClient,
+		Scheme:          sch,
+		Store:           st,
+		SandboxProvider: sbProv,
+		RouteExecutor:   &RouteExecutor{K8sClient: k8sClient},
+		LLMClientFactory: func(llm.ClientConfig) (llm.Client, error) {
+			return llmMock, nil
+		},
+	}
+
+	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "faber", Name: "upgrade-run-1"},
+	}); err != nil {
+		t.Fatalf("Reconcile missing-digest escalation: %v", err)
+	}
+
+	if gotCalls := llmMock.calls.Load(); gotCalls != 1 {
+		t.Fatalf("expected escalation to 1 LLM call when pinned image misses NewDigest, got %d", gotCalls)
+	}
+	if validatedFastPath.Load() {
+		t.Fatal("expected fast path to bail before writing or validating mismatched tag@old-digest")
+	}
+}

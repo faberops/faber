@@ -114,6 +114,22 @@ func resolveTier1Config(repo *faberv1beta1.Repository, auto *faberv1beta1.Automa
 			cfg.timeout = repo.Spec.Validator.Timeout.Duration
 		}
 	}
+	// Ensure SandboxClaim shutdownTime always outlives the run's execution timeout
+	// so long multi-step runs never lose their sandbox pod mid-turn.
+	var runTimeout time.Duration
+	if pb != nil && pb.Spec.Limits != nil && pb.Spec.Limits.Timeout != nil && pb.Spec.Limits.Timeout.Duration > 0 {
+		runTimeout = pb.Spec.Limits.Timeout.Duration
+	}
+	if auto != nil && auto.Spec.Overrides != nil && auto.Spec.Overrides.Limits != nil &&
+		auto.Spec.Overrides.Limits.Timeout != nil && auto.Spec.Overrides.Limits.Timeout.Duration > 0 {
+		runTimeout = auto.Spec.Overrides.Limits.Timeout.Duration
+	}
+	if runTimeout > 0 {
+		minSandboxTimeout := runTimeout + 2*time.Minute
+		if minSandboxTimeout > cfg.timeout {
+			cfg.timeout = minSandboxTimeout
+		}
+	}
 	if cfg.templateName == "" && pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil {
 		switch strings.ToLower(strings.TrimSpace(pb.Spec.Requires.Validator.Variant)) {
 		case "base":
@@ -151,9 +167,11 @@ func ExpandValidatorProfile(profile faberv1beta1.ValidatorProfile) ([]string, bo
 	}
 }
 
-// ResolveValidationCommands expands ValidatorProfiles from the Playbook and
-// Repository, appends explicit Repository.spec.validator.command entries, and
-// deduplicates while preserving order.
+// ResolveValidationCommands returns the deduplicated offline validation commands
+// for a run. When the Repository explicitly declares validator.profiles or
+// validator.command, the repository configuration overrides the Playbook's
+// default validator.profiles so repo-scoped validators are not broken by
+// unscoped root commands. Otherwise Playbook profiles apply as fallback.
 func ResolveValidationCommands(repo *faberv1beta1.Repository, pb *faberv1beta1.Playbook) []string {
 	var out []string
 	appendUnique := func(cmd string) {
@@ -172,14 +190,17 @@ func ResolveValidationCommands(repo *faberv1beta1.Repository, pb *faberv1beta1.P
 			}
 		}
 	}
-	if pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil {
-		expandProfiles(pb.Spec.Requires.Validator.Profiles)
-	}
-	if repo != nil && repo.Spec.Validator != nil {
+	repoOverrides := repo != nil && repo.Spec.Validator != nil &&
+		(len(repo.Spec.Validator.Profiles) > 0 || len(repo.Spec.Validator.Command) > 0)
+	if repoOverrides {
 		expandProfiles(repo.Spec.Validator.Profiles)
 		for _, c := range repo.Spec.Validator.Command {
 			appendUnique(c)
 		}
+		return out
+	}
+	if pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil {
+		expandProfiles(pb.Spec.Requires.Validator.Profiles)
 	}
 	return out
 }

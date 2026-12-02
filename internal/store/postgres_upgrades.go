@@ -199,6 +199,30 @@ LIMIT $5`,
 	return out, nil
 }
 
+// DeletePackageObservation removes one package observation in PostgreSQL.
+func (s *PostgresStore) DeletePackageObservation(ctx context.Context, tenantNamespace, repo, manager, packageName, version string) error {
+	tenant := strings.TrimSpace(tenantNamespace)
+	if tenant == "" {
+		return errors.New("store: delete package observation requires tenant_namespace")
+	}
+	tag, err := s.pool.Exec(ctx, `
+DELETE FROM package_observations
+WHERE tenant_namespace = $1 AND repo = $2 AND manager = $3 AND package_name = $4 AND version = $5`,
+		tenant,
+		strings.TrimSpace(repo),
+		strings.TrimSpace(manager),
+		strings.TrimSpace(packageName),
+		strings.TrimSpace(version),
+	)
+	if err != nil {
+		return fmt.Errorf("store: delete package observation: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // AddVersionQuarantine records or updates a version quarantine in PostgreSQL.
 func (s *PostgresStore) AddVersionQuarantine(ctx context.Context, q *VersionQuarantine) error {
 	if err := validateVersionQuarantine(q); err != nil {

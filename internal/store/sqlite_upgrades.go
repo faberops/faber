@@ -221,6 +221,34 @@ LIMIT ?`,
 	return out, nil
 }
 
+// DeletePackageObservation removes one package observation in SQLite.
+func (s *SQLiteStore) DeletePackageObservation(ctx context.Context, tenantNamespace, repo, manager, packageName, version string) error {
+	tenant := strings.TrimSpace(tenantNamespace)
+	if tenant == "" {
+		return errors.New("store: delete package observation requires tenant_namespace")
+	}
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM package_observations
+WHERE tenant_namespace = ? AND repo = ? AND manager = ? AND package_name = ? AND version = ?`,
+		tenant,
+		strings.TrimSpace(repo),
+		strings.TrimSpace(manager),
+		strings.TrimSpace(packageName),
+		strings.TrimSpace(version),
+	)
+	if err != nil {
+		return fmt.Errorf("store: delete package observation: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: delete package observation rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // AddVersionQuarantine records or updates a version quarantine in SQLite.
 func (s *SQLiteStore) AddVersionQuarantine(ctx context.Context, q *VersionQuarantine) error {
 	if err := validateVersionQuarantine(q); err != nil {

@@ -34,6 +34,7 @@ const TriggerSourceDependencyScan = "dependency_scan"
 
 const (
 	defaultDependencyScanTimeout = 2 * time.Minute
+	defaultFailedUpgradeCooldown = 6 * time.Hour
 )
 
 // errUnsupportedDatasource signals an optional or unconfigured datasource that
@@ -130,6 +131,7 @@ type DependencyScanPollerConfig struct {
 	ForgeFactory                   forge.Factory
 	RepoFileReader                 RepoFileTreeReader
 	DatasourceResolver             DatasourceResolver
+	FailedUpgradeCooldown          time.Duration
 	HTTPClient                     *http.Client
 	AllowPrivateNetworksForTesting bool
 	Logger                         *slog.Logger
@@ -160,9 +162,10 @@ type DependencyScanPoller struct {
 	cursorStore     store.TriggerCursorStore
 	upgradeStore    store.UpgradeStore
 	forgeFactory    forge.Factory
-	repoFileReader  RepoFileTreeReader
-	dsResolver      DatasourceResolver
-	httpClient      *http.Client
+	repoFileReader        RepoFileTreeReader
+	dsResolver            DatasourceResolver
+	failedUpgradeCooldown time.Duration
+	httpClient            *http.Client
 	allowPrivate    bool
 	logger          *slog.Logger
 	now             func() time.Time
@@ -216,13 +219,19 @@ func NewDependencyScanPoller(cfg DependencyScanPollerConfig) (*DependencyScanPol
 		}
 	}
 
+	failedCooldown := cfg.FailedUpgradeCooldown
+	if failedCooldown <= 0 {
+		failedCooldown = defaultFailedUpgradeCooldown
+	}
+
 	p := &DependencyScanPoller{
-		emitter:         emitter,
-		preflightReader: preflightReader,
-		cursorStore:     cursorStore,
-		upgradeStore:    upgradeStore,
-		forgeFactory:    cfg.ForgeFactory,
-		repoFileReader:  cfg.RepoFileReader,
+		emitter:               emitter,
+		preflightReader:       preflightReader,
+		cursorStore:           cursorStore,
+		upgradeStore:          upgradeStore,
+		forgeFactory:          cfg.ForgeFactory,
+		repoFileReader:        cfg.RepoFileReader,
+		failedUpgradeCooldown: failedCooldown,
 		dsResolver:      cfg.DatasourceResolver,
 		httpClient:      cfg.HTTPClient,
 		allowPrivate:    cfg.AllowPrivateNetworksForTesting,
@@ -463,8 +472,11 @@ func (p *DependencyScanPoller) ScanOnce(
 		ScannedAt:     now,
 	}
 
-	// Deduplicate upstream datasource queries within one scan pass.
+	// Deduplicate upstream datasource queries and OCI target digest lookups within one scan pass.
 	dsCache := make(map[string]DatasourceResolution)
+	targetDigestCache := make(map[string]string)
+	activeObsKeys := make(map[string]struct{})
+	failedLookupPkgs := make(map[string]struct{})
 	var (
 		candidates      []upgrades.UpdateCandidate
 		preflightByCand = make(map[string]upgrades.PreflightSignals)
@@ -488,6 +500,7 @@ func (p *DependencyScanPoller) ScanOnce(
 					dsCache[cacheKey] = DatasourceResolution{}
 					continue
 				}
+				failedLookupPkgs[string(dep.Manager)+"|"+dep.PackageName] = struct{}{}
 				p.logger.Warn("dependencyScan datasource lookup failed",
 					slog.String("automation", automationName),
 					slog.String("package", dep.PackageName),
@@ -504,16 +517,43 @@ func (p *DependencyScanPoller) ScanOnce(
 		if !ok {
 			continue
 		}
+		// Resolve the target tag's OCI digest for dual-pinned image tags so fast-path
+		// and AI runs never write a new tag paired with the old @sha256 digest.
+		if newVer != "" && newDig == "" && dep.CurrentDigest != "" && (normDS == "oci" || normDS == "docker") {
+			targetRef := strings.TrimPrefix(strings.TrimSpace(dep.PackageName), "oci://") + ":" + strings.TrimSpace(newVer)
+			if cachedDig, hit := targetDigestCache[targetRef]; hit {
+				newDig = cachedDig
+			} else if p.dsResolver == nil {
+				if resolvedDig, digErr := p.resolveOCIDigestForRef(ctx, namespace, auto, targetRef); digErr == nil && resolvedDig != "" {
+					newDig = resolvedDig
+					targetDigestCache[targetRef] = resolvedDig
+				} else if digErr != nil {
+					p.logger.Warn("dependencyScan target OCI digest lookup failed",
+						slog.String("automation", automationName),
+						slog.String("ref", targetRef),
+						slog.Any("error", digErr),
+					)
+				}
+			}
+		}
 		res.CandidatesFound++
 
+		updateType := upgrades.ClassifyUpdate(dep.CurrentValue, dep.CurrentDigest, newVer, newDig, dep.Versioning)
 		pf := EvaluateClusterPreflight(ctx, p.preflightReader, preflightSnap, dep, resolved.Namespaces)
+		// Only bypass soak on external_exposure for patch/digest updates. Active CVEs
+		// continue to bypass soak for any update type.
+		if pf.BypassSoak && len(pf.ActiveCVEs) == 0 && pf.ExternallyExposed &&
+			updateType != upgrades.UpdateTypePatch && updateType != upgrades.UpdateTypeDigest {
+			pf.BypassSoak = false
+			pf.BypassSoakReason = ""
+		}
+
 		candKey := candidateLookupKey(dep, newVer, newDig)
 		preflightByCand[candKey] = pf
 		if srcURL != "" {
 			sourceByCand[candKey] = srcURL
 		}
 
-		updateType := upgrades.ClassifyUpdate(dep.CurrentValue, dep.CurrentDigest, newVer, newDig, dep.Versioning)
 		soakReq := spec.MinimumReleaseAge.EffectiveForUpdateType(string(updateType))
 
 		// Record observation and persisted scan/preflight metadata for restart-proof
@@ -524,6 +564,7 @@ func (p *DependencyScanPoller) ScanOnce(
 			if obsVer == "" {
 				obsVer = dep.CurrentValue
 			}
+			activeObsKeys[string(dep.Manager)+"|"+dep.PackageName+"|"+obsVer] = struct{}{}
 			obsMeta := buildObservationMetadata(automationName, dep.CurrentValue, updateType, pf, nil)
 			storedObs, obsErr := p.upgradeStore.RecordPackageObservation(ctx, &store.PackageObservation{
 				TenantNamespace:    namespace,
@@ -679,6 +720,14 @@ func (p *DependencyScanPoller) ScanOnce(
 	})
 
 	for _, proposal := range planned {
+		if p.isFailedUpgradeCoolingDown(ctx, namespace, automationName, proposal.Key, now) {
+			p.logger.Info("dependencyScan suppressing recently failed upgrade during cooldown",
+				slog.String("automation", automationName),
+				slog.String("upgrade_key", proposal.Key),
+				slog.Duration("cooldown", p.failedUpgradeCooldown),
+			)
+			continue
+		}
 		pf := aggregatePlannedPreflight(proposal, preflightByCand)
 		runInput := buildUpgradeRunInput(repoSlug, proposal, spec, pf, sourceByCand, false)
 		inputMap := upgrades.BuildRunInputMap(runInput)
@@ -705,6 +754,7 @@ func (p *DependencyScanPoller) ScanOnce(
 		}
 	}
 
+	p.pruneStaleObservations(ctx, namespace, repoSlug, activeObsKeys, failedLookupPkgs)
 	p.persistScanCursor(ctx, namespace, automationName, triggerName, res)
 	return res, nil
 }
@@ -1030,15 +1080,14 @@ func (p *DependencyScanPoller) defaultResolveDatasource(
 	}
 }
 
-func (p *DependencyScanPoller) resolveOCIDatasource(
+func (p *DependencyScanPoller) newOCIDatasourceClient(
 	ctx context.Context,
 	namespace string,
 	auto *faberv1beta1.Automation,
-	dep upgrades.Dependency,
-) (DatasourceResolution, error) {
+) (*datasource.OCIClient, error) {
 	conns, err := p.listNamespaceConnectors(ctx, namespace, faberv1beta1.ConnectorTypeOCI, auto)
 	if err != nil || len(conns) == 0 {
-		return DatasourceResolution{}, fmt.Errorf("trigger: no oci Connector available in namespace %q", namespace)
+		return nil, fmt.Errorf("trigger: no oci Connector available in namespace %q", namespace)
 	}
 	var allowed []string
 	creds := make(map[string]ocitool.RegistryCredentials)
@@ -1066,9 +1115,35 @@ func (p *DependencyScanPoller) resolveOCIDatasource(
 		UsePlainHTTPForTesting:         p.allowPrivate,
 	})
 	if err != nil {
-		return DatasourceResolution{}, err
+		return nil, err
 	}
-	dsCli, err := datasource.NewOCIClient(ociCli)
+	return datasource.NewOCIClient(ociCli)
+}
+
+func (p *DependencyScanPoller) resolveOCIDigestForRef(
+	ctx context.Context,
+	namespace string,
+	auto *faberv1beta1.Automation,
+	ref string,
+) (string, error) {
+	dsCli, err := p.newOCIDatasourceClient(ctx, namespace, auto)
+	if err != nil {
+		return "", err
+	}
+	digRes, err := dsCli.ResolveDigest(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(digRes.Digest), nil
+}
+
+func (p *DependencyScanPoller) resolveOCIDatasource(
+	ctx context.Context,
+	namespace string,
+	auto *faberv1beta1.Automation,
+	dep upgrades.Dependency,
+) (DatasourceResolution, error) {
+	dsCli, err := p.newOCIDatasourceClient(ctx, namespace, auto)
 	if err != nil {
 		return DatasourceResolution{}, err
 	}
@@ -1420,6 +1495,126 @@ func selectBestUpgradeCandidate(
 	}
 
 	return "", "", nil, "", false
+}
+
+func (p *DependencyScanPoller) isFailedUpgradeCoolingDown(
+	ctx context.Context,
+	namespace, automationName, upgradeKey string,
+	now time.Time,
+) bool {
+	if p.failedUpgradeCooldown <= 0 || strings.TrimSpace(upgradeKey) == "" {
+		return false
+	}
+	cutoff := now.UTC().Add(-p.failedUpgradeCooldown)
+	var list faberv1beta1.AutomationRunList
+	if err := p.emitter.k8sClient.List(ctx, &list, client.InNamespace(namespace)); err == nil {
+		for i := range list.Items {
+			r := &list.Items[i]
+			if r.Spec.AutomationRef.Name != automationName {
+				continue
+			}
+			if r.Status.Phase != faberv1beta1.RunPhaseFailed {
+				continue
+			}
+			ts := r.CreationTimestamp.Time
+			if r.Status.FinishedAt != nil && !r.Status.FinishedAt.IsZero() {
+				ts = r.Status.FinishedAt.Time
+			}
+			if ts.IsZero() || ts.Before(cutoff) {
+				continue
+			}
+			if r.Spec.Input != nil {
+				if in, ok := upgrades.ParseRunInput(r.Spec.Input.Raw); ok && in.Key == upgradeKey {
+					return true
+				}
+			}
+			if r.Spec.DedupeKey == "upgrade/"+upgradeKey ||
+				r.Spec.DedupeKey == "upgrade-"+sanitizeUpgradeDedupeSegment(upgradeKey) {
+				return true
+			}
+		}
+	}
+	if p.emitter.store != nil {
+		for _, dk := range []string{"upgrade/" + upgradeKey, "upgrade-" + sanitizeUpgradeDedupeSegment(upgradeKey)} {
+			recs, err := p.emitter.store.ListRecentByDedupeKey(ctx, automationName, dk, 5)
+			if err != nil {
+				continue
+			}
+			for _, rec := range recs {
+				if !strings.EqualFold(rec.Phase, string(faberv1beta1.RunPhaseFailed)) {
+					continue
+				}
+				if !rec.FinishedAt.IsZero() && !rec.FinishedAt.Before(cutoff) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (p *DependencyScanPoller) pruneStaleObservations(
+	ctx context.Context,
+	namespace, repoSlug string,
+	activeObsKeys map[string]struct{},
+	failedLookupPkgs map[string]struct{},
+) {
+	if p.upgradeStore != nil {
+		existing, err := p.upgradeStore.ListPackageObservations(ctx, store.PackageObservationFilter{
+			TenantNamespace: namespace,
+			Repo:            repoSlug,
+			Limit:           1000,
+		})
+		if err != nil {
+			p.logger.Warn("dependencyScan list observations for prune failed",
+				slog.String("repo", repoSlug),
+				slog.Any("error", err),
+			)
+		} else {
+			for _, obs := range existing {
+				fullKey := obs.Manager + "|" + obs.PackageName + "|" + obs.Version
+				pkgKey := obs.Manager + "|" + obs.PackageName
+				if _, active := activeObsKeys[fullKey]; active {
+					continue
+				}
+				if _, failed := failedLookupPkgs[pkgKey]; failed {
+					continue
+				}
+				if delErr := p.upgradeStore.DeletePackageObservation(
+					ctx, obs.TenantNamespace, obs.Repo, obs.Manager, obs.PackageName, obs.Version,
+				); delErr != nil && !errors.Is(delErr, store.ErrNotFound) {
+					p.logger.Warn("dependencyScan prune stale observation failed",
+						slog.String("package", obs.PackageName),
+						slog.String("version", obs.Version),
+						slog.Any("error", delErr),
+					)
+				}
+			}
+		}
+	}
+	// Also prune in-memory snapshots for packages with no active pending update.
+	activePkgs := make(map[string]struct{}, len(activeObsKeys))
+	for fullKey := range activeObsKeys {
+		parts := strings.SplitN(fullKey, "|", 3)
+		if len(parts) >= 2 {
+			activePkgs[parts[0]+"|"+parts[1]] = struct{}{}
+		}
+	}
+	p.snapMu.Lock()
+	for k, snap := range p.snapshots {
+		if snap.TenantNamespace != namespace || snap.Repo != repoSlug {
+			continue
+		}
+		pkgKey := snap.Manager + "|" + snap.PackageName
+		if _, active := activePkgs[pkgKey]; active {
+			continue
+		}
+		if _, failed := failedLookupPkgs[pkgKey]; failed {
+			continue
+		}
+		delete(p.snapshots, k)
+	}
+	p.snapMu.Unlock()
 }
 
 func (p *DependencyScanPoller) countOpenUpgradeRuns(ctx context.Context, namespace, automationName string) int {

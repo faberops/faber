@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
@@ -751,5 +752,203 @@ rails_version: 7.2.0
 	}
 	if warnLogs.Len() > 0 {
 		t.Fatalf("expected 0 Warn/Error logs with pypi enabled and rubygems skipped, got:\n%s", warnLogs.String())
+	}
+}
+
+func TestDependencyScanSoakScopeFailureCooldownAndObservationPruning(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC)
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "depscan-v232.db")})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	}()
+	sch := newDepScanTestScheme(t)
+
+	repoObj := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops", Namespace: "faber"},
+		Spec: faberv1beta1.RepositorySpec{
+			URL: "https://github.com/acme/gitops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "acme",
+				Repo:          "gitops",
+				DefaultBranch: "main",
+			},
+		},
+	}
+	pbObj := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops-dependency-upgrader", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Version: "2.2.0",
+			Triggers: []faberv1beta1.PlaybookTrigger{{
+				Name: "scan-1h",
+				DependencyScan: &faberv1beta1.DependencyScanTrigger{
+					Interval: &metav1.Duration{Duration: time.Hour},
+					Managers: []faberv1beta1.DependencyManager{faberv1beta1.DependencyManagerK8sImage},
+					MinimumReleaseAge: &faberv1beta1.MinimumReleaseAgeConfig{
+						Patch: &metav1.Duration{Duration: 72 * time.Hour},
+						Minor: &metav1.Duration{Duration: 168 * time.Hour},
+					},
+				},
+			}},
+			Prompt: "upgrade",
+		},
+	}
+	autoObj := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops-upgrades", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "gitops-dependency-upgrader"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "gitops"}},
+			Trust:          faberv1beta1.TrustLevelObserve,
+		},
+	}
+	// External HTTPRoute exposing BOTH minor-app and patch-app.
+	extRoute := makeUnstructured(
+		schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRoute"},
+		"default", "public-routes",
+		nil,
+		map[string]any{
+			"spec": map[string]any{
+				"parentRefs": []any{map[string]any{"name": "envoy-external"}},
+				"rules": []any{
+					map[string]any{
+						"backendRefs": []any{
+							map[string]any{"name": "minor-app"},
+							map[string]any{"name": "patch-app"},
+						},
+					},
+				},
+			},
+		},
+	)
+
+	// Pre-seed a stale orphan observation that no longer has an update.
+	if _, err := st.RecordPackageObservation(context.Background(), &store.PackageObservation{
+		TenantNamespace: "faber",
+		Repo:            "acme/gitops",
+		Manager:         "flux-oci",
+		PackageName:     "ghcr.io/faberops/charts/faber",
+		Version:         "2.3.0",
+		FirstSeenAt:     now.Add(-4 * time.Hour),
+		UpdatedAt:       now.Add(-4 * time.Hour),
+	}); err != nil {
+		t.Fatalf("seed stale observation: %v", err)
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(sch).
+		WithObjects(repoObj, pbObj, autoObj, extRoute).
+		Build()
+
+	repoFiles := map[string][]byte{
+		"kubernetes/apps/default/minor-app/app/helmrelease.yaml": []byte(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: minor-app
+  namespace: default
+spec:
+  values:
+    controllers:
+      minor-app:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/acme/minor-app
+              tag: 1.23.0
+`),
+		"kubernetes/apps/default/patch-app/app/helmrelease.yaml": []byte(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: patch-app
+  namespace: default
+spec:
+  values:
+    controllers:
+      patch-app:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/acme/patch-app
+              tag: 1.43.5
+`),
+	}
+	recentPub := now.Add(-1 * time.Hour)
+	curNow := now
+	poller, err := NewDependencyScanPoller(DependencyScanPollerConfig{
+		K8sClient:             k8sClient,
+		Store:                 st,
+		FailedUpgradeCooldown: 6 * time.Hour,
+		RepoFileReader: RepoFileTreeReaderFunc(func(_ context.Context, _ *faberv1beta1.Repository, _ string) (map[string][]byte, error) {
+			return repoFiles, nil
+		}),
+		DatasourceResolver: DatasourceResolverFunc(func(_ context.Context, _ string, _ *faberv1beta1.Automation, dep upgrades.Dependency) (DatasourceResolution, error) {
+			switch dep.PackageName {
+			case "ghcr.io/acme/minor-app":
+				return DatasourceResolution{Releases: []datasource.Release{{Version: "1.24.0", PublishedAt: &recentPub}}}, nil
+			case "ghcr.io/acme/patch-app":
+				return DatasourceResolution{Releases: []datasource.Release{{Version: "1.43.6", PublishedAt: &recentPub}}}, nil
+			default:
+				return DatasourceResolution{}, nil
+			}
+		}),
+		Now: func() time.Time { return curNow },
+	})
+	if err != nil {
+		t.Fatalf("NewDependencyScanPoller: %v", err)
+	}
+
+	// Scan 1: patch-app bypasses soak via external_exposure and creates 1 run;
+	// minor-app does NOT bypass soak despite external_exposure; stale faber 2.3.0 is pruned.
+	res1, err := poller.ScanOnce(context.Background(), "faber", "gitops-upgrades", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce 1: %v", err)
+	}
+	if len(res1.CreatedRuns) != 1 {
+		t.Fatalf("expected 1 created run (patch-app only, minor-app must soak), got %v", res1.CreatedRuns)
+	}
+	if res1.Plan == nil || len(res1.Plan.Soaking) != 1 || res1.Plan.Soaking[0].Candidate.Dependency.PackageName != "ghcr.io/acme/minor-app" {
+		t.Fatalf("expected minor-app to soak despite external exposure, got %+v", res1.Plan)
+	}
+	obsAfter1, err := st.ListPackageObservations(context.Background(), store.PackageObservationFilter{TenantNamespace: "faber", Repo: "acme/gitops"})
+	if err != nil || len(obsAfter1) != 2 {
+		t.Fatalf("expected stale observation pruned leaving 2 active observations, got %d (err=%v)", len(obsAfter1), err)
+	}
+
+	// Mark patch-app's run as Failed at now+5m.
+	var failedRun faberv1beta1.AutomationRun
+	if err := k8sClient.Get(context.Background(), client.ObjectKey{Namespace: "faber", Name: res1.CreatedRuns[0]}, &failedRun); err != nil {
+		t.Fatalf("get created run: %v", err)
+	}
+	failedRun.Status.Phase = faberv1beta1.RunPhaseFailed
+	fin := metav1.NewTime(now.Add(5 * time.Minute))
+	failedRun.Status.FinishedAt = &fin
+	if err := k8sClient.Update(context.Background(), &failedRun); err != nil {
+		t.Fatalf("update failed run status: %v", err)
+	}
+
+	// Scan 2 at +1h (within 6h cooldown): must NOT re-create a run for patch-app.
+	curNow = now.Add(1 * time.Hour)
+	res2, err := poller.ScanOnce(context.Background(), "faber", "gitops-upgrades", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce 2: %v", err)
+	}
+	if len(res2.CreatedRuns) != 0 {
+		t.Fatalf("expected failed upgrade suppressed during cooldown, got %v", res2.CreatedRuns)
+	}
+
+	// Scan 3 at +7h (past 6h cooldown): retries cleanly.
+	curNow = now.Add(7 * time.Hour)
+	res3, err := poller.ScanOnce(context.Background(), "faber", "gitops-upgrades", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce 3: %v", err)
+	}
+	if len(res3.CreatedRuns) != 1 {
+		t.Fatalf("expected failed upgrade retried after cooldown, got %v", res3.CreatedRuns)
 	}
 }

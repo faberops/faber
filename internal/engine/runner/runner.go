@@ -439,6 +439,8 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 	}
 
 	// Multi-step ReAct loop with tools + forced submit_result tool.
+	const maxConsecutiveSandboxUnavailable = 3
+	consecutiveSandboxUnavailable := 0
 	for {
 		if compactionCfg.Enabled {
 			var didCompact bool
@@ -595,6 +597,20 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 			if governor.IsGovernorError(toolErr) {
 				r.publishEvent(ctx, req, "run.failed", map[string]any{"error": toolErr.Error()})
 				return res, toolErr
+			}
+
+			if strings.HasPrefix(tc.Name, "sandbox_") {
+				if (toolErr != nil || toolOut.IsError) && isSandboxUnavailableError(inlineContent) {
+					consecutiveSandboxUnavailable++
+					if consecutiveSandboxUnavailable >= maxConsecutiveSandboxUnavailable {
+						sbErr := fmt.Errorf("sandbox unavailable after %d consecutive transport errors: %s",
+							consecutiveSandboxUnavailable, singleLineSnippet(inlineContent, 200))
+						r.publishEvent(ctx, req, "run.failed", map[string]any{"error": sbErr.Error()})
+						return res, sbErr
+					}
+				} else {
+					consecutiveSandboxUnavailable = 0
+				}
 			}
 
 			messages = append(messages, llm.Message{
@@ -795,6 +811,22 @@ func resolveGovernorConfig(req RunRequest) (governor.Config, error) {
 		return *req.GovernorConfig, nil
 	}
 	return governor.ConfigFromLimits(req.Limits)
+}
+
+func isSandboxUnavailableError(out string) bool {
+	lower := strings.ToLower(out)
+	for _, needle := range []string{
+		"code = unavailable",
+		"produced zero addresses",
+		"no such host",
+		"connection refused",
+		"error while dialing",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func mustJSON(v any) string {

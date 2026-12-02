@@ -10,20 +10,21 @@ import (
 const (
 	// DefaultCompactionMaxMessages is the default message count threshold used
 	// when CompactionConfig.Enabled is true and no explicit threshold is configured.
-	DefaultCompactionMaxMessages = 16
+	DefaultCompactionMaxMessages = 36
 	// DefaultCompactionMaxEstimatedTokens is the default estimated token threshold
 	// used when CompactionConfig.Enabled is true and no explicit threshold is configured.
-	DefaultCompactionMaxEstimatedTokens = 12000
+	DefaultCompactionMaxEstimatedTokens = 32000
 	// DefaultCompactionKeepRecentTurns is the default number of recent conversation
 	// turns preserved verbatim at the tail during a compaction batch.
-	DefaultCompactionKeepRecentTurns = 4
+	DefaultCompactionKeepRecentTurns = 6
 	// DefaultCompactionMaxSummaryBytes bounds the deterministic summary message
 	// produced by one compaction batch.
-	DefaultCompactionMaxSummaryBytes = 4096
+	DefaultCompactionMaxSummaryBytes = 6144
 
 	compactionSummaryHeaderPrefix = "[compacted tool history:"
-	maxToolSnippetBytes           = 160
-	maxAssistantSnippetBytes      = 120
+	maxToolSnippetBytes           = 180
+	maxToolCallArgSnippetBytes    = 140
+	maxAssistantSnippetBytes      = 140
 )
 
 // CompactionConfig configures batch compaction of older tool-result turns in
@@ -243,6 +244,18 @@ func buildCompactedSummary(candidates []conversationTurn, maxSummaryBytes int) (
 			case llm.RoleAssistant:
 				if note := singleLineSnippet(m.Content, maxAssistantSnippetBytes); note != "" {
 					lines = append(lines, fmt.Sprintf("- assistant: %s", note))
+				}
+				for _, tc := range m.ToolCalls {
+					callName := strings.TrimSpace(tc.Name)
+					if callName == "" {
+						continue
+					}
+					argSnippet := singleLineSnippet(string(tc.Arguments), maxToolCallArgSnippetBytes)
+					if argSnippet != "" {
+						lines = append(lines, fmt.Sprintf("- call %s: %s", callName, argSnippet))
+					} else {
+						lines = append(lines, fmt.Sprintf("- call %s", callName))
+					}
 				}
 			case llm.RoleTool:
 				compactedToolResults++

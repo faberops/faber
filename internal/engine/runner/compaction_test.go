@@ -272,3 +272,65 @@ func TestRunnerBatchCompactionPreservesSystemToolsAndPrefixStability(t *testing.
 		t.Fatalf("run.compacted events = %d, want 1", compactedEvents)
 	}
 }
+
+func TestCompactSummaryIncludesToolCallArgsAndRunnerFailsFastOnDeadSandbox(t *testing.T) {
+	t.Parallel()
+
+	msgs := buildToolTurnMessages(5, 600)
+	compacted, didCompact, _ := CompactMessages(msgs, CompactionConfig{
+		Enabled:            true,
+		MaxMessages:        6,
+		MaxEstimatedTokens: 100000,
+		KeepRecentTurns:    2,
+		MaxSummaryBytes:    2048,
+	})
+	if !didCompact {
+		t.Fatal("expected compaction to trigger")
+	}
+	if !strings.Contains(compacted[1].Content, `- call k8s_logs: {"pod":"jellyfin"}`) {
+		t.Fatalf("expected compacted summary to preserve tool call arguments, got:\n%s", compacted[1].Content)
+	}
+
+	// Verify runner aborts cleanly after 3 consecutive sandbox transport failures
+	// instead of burning the entire step budget.
+	mock := &recordingLLMClient{
+		responses: make([]*llm.Response, 0, 10),
+	}
+	for i := 1; i <= 10; i++ {
+		mock.responses = append(mock.responses, &llm.Response{
+			Model: "test-model",
+			ToolCalls: []llm.ToolCall{{
+				ID:        fmt.Sprintf("sb-%d", i),
+				Name:      "sandbox_run_cmd",
+				Arguments: json.RawMessage(fmt.Sprintf(`{"command":"echo alive %d"}`, i)),
+			}},
+		})
+	}
+	deadTool := FuncTool{
+		Def: llm.ToolDefinition{Name: "sandbox_run_cmd", Parameters: json.RawMessage(`{"type":"object"}`)},
+		Fn: func(_ context.Context, _ json.RawMessage) (ToolOutput, error) {
+			return ToolOutput{
+				IsError: true,
+				Content: `sandbox: start process "sh": rpc error: code = Unavailable desc = name resolver error: produced zero addresses`,
+			}, nil
+		},
+	}
+
+	r := &Runner{LLM: mock}
+	res, err := r.Run(context.Background(), RunRequest{
+		RunID:        "run-dead-sandbox",
+		PolicyName:   "gitops-dependency-upgrader",
+		Model:        "test-model",
+		SystemPrompt: "test",
+		UserMessage:  "upgrade",
+		OutputSchema: []byte(`{"type":"object","required":["action"],"properties":{"action":{"type":"string"}}}`),
+		Tools:        []Tool{deadTool},
+		Limits:       governor.LimitsSpec{MaxSteps: 10},
+	})
+	if err == nil || !strings.Contains(err.Error(), "sandbox unavailable after 3 consecutive transport errors") {
+		t.Fatalf("expected fast-fail sandbox unavailable error, got err=%v", err)
+	}
+	if res == nil || res.Steps != 3 {
+		t.Fatalf("expected runner to stop at step 3, got res=%+v", res)
+	}
+}

@@ -239,6 +239,16 @@ func runUpgradeStoreContractTests(t *testing.T, newStore func(t *testing.T) Stor
 		if replaced.Metadata == nil || replaced.Metadata.ClusterHealth != "unhealthy" || !replaced.Metadata.PreflightDeferred || replaced.Metadata.SoakReadyAt != nil {
 			t.Fatalf("expected metadata replaced cleanly, got %+v", replaced.Metadata)
 		}
+
+		if err := st.DeletePackageObservation(ctx, "team-a", "org/gitops", "flux-oci", "ghcr.io/org/chart", "1.2.3"); err != nil {
+			t.Fatalf("DeletePackageObservation: %v", err)
+		}
+		if _, err := st.GetPackageObservation(ctx, "team-a", "org/gitops", "flux-oci", "ghcr.io/org/chart", "1.2.3"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound after delete, got %v", err)
+		}
+		if err := st.DeletePackageObservation(ctx, "team-a", "org/gitops", "flux-oci", "ghcr.io/org/chart", "1.2.3"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound deleting absent observation, got %v", err)
+		}
 	})
 
 	t.Run("VersionQuarantinesExpiryRemovalAndTenantIsolation", func(t *testing.T) {

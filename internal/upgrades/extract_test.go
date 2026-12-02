@@ -400,3 +400,75 @@ dashboardRevision: 37
 		t.Fatalf("ResolveUpstreamRepo(custom.talos-factory) = (%q, %q, %v), want (siderolabs, talos, true)", owner, repo, ok)
 	}
 }
+
+func TestFindLatestCandidateRejectsMismatchedSegmentPrecision(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		current    string
+		versioning string
+		candidates []string
+		want       string
+		wantOK     bool
+	}{
+		{
+			name:       "atuin rejects 7-digit git build tag",
+			current:    "18.24.4",
+			versioning: "docker",
+			candidates: []string{"18.24.4", "7019697", "18.25.0"},
+			want:       "18.25.0",
+			wantOK:     true,
+		},
+		{
+			name:       "jellyfin rejects YYYYMMDDNN date tag",
+			current:    "10.11.11",
+			versioning: "docker",
+			candidates: []string{"10.11.11", "2024091605"},
+			want:       "",
+			wantOK:     false,
+		},
+		{
+			name:       "radarr 4-part pin rejects 3-part floating tag",
+			current:    "7.0.1.10859",
+			versioning: "docker",
+			candidates: []string{"7.0.1.10859", "7.0.2"},
+			want:       "",
+			wantOK:     false,
+		},
+		{
+			name:       "plex-next 4-part pin selects 4-part over 3-part",
+			current:    "1.43.5.11079",
+			versioning: "docker",
+			candidates: []string{"1.43.5.11079", "1.43.6", "1.43.6.11212"},
+			want:       "1.43.6.11212",
+			wantOK:     true,
+		},
+		{
+			name:       "unpackerr 3-part v-prefix rejects 2-part and prefers v-prefix on tie",
+			current:    "v1.0.1",
+			versioning: "docker",
+			candidates: []string{"v1.0.1", "1.1", "1.1.0", "v1.1.0"},
+			want:       "v1.1.0",
+			wantOK:     true,
+		},
+		{
+			name:       "manga-maid 3-part rejects 2-part floating tag",
+			current:    "2.2.1",
+			versioning: "docker",
+			candidates: []string{"2.2.1", "2.4"},
+			want:       "",
+			wantOK:     false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := FindLatestCandidate(tc.current, tc.versioning, "", tc.candidates)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("FindLatestCandidate(%q, %q, %v) = (%q, %v), want (%q, %v)",
+					tc.current, tc.versioning, tc.candidates, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
