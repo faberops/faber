@@ -599,3 +599,34 @@ func TestRouterDefaultsAndRouteDispatch(t *testing.T) {
 		t.Errorf("nonexistent failed = %v, want 1", got)
 	}
 }
+
+func TestRouterIgnoresNonNotifyConnectorsInEventAndDefaultRoute(t *testing.T) {
+	router, err := NewRouter(RouterConfig{})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	nonNotifyConns := []faberv1beta1.Connector{
+		{ObjectMeta: metav1.ObjectMeta{Name: "oci-registry-k8s", Namespace: "faber"}, Spec: faberv1beta1.ConnectorSpec{Type: faberv1beta1.ConnectorTypeOCI, URL: "https://registry.k8s.io"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "prometheus", Namespace: "faber"}, Spec: faberv1beta1.ConnectorSpec{Type: faberv1beta1.ConnectorTypePrometheus, URL: "http://prom:9090"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "prometheus-mcp", Namespace: "faber"}, Spec: faberv1beta1.ConnectorSpec{Type: faberv1beta1.ConnectorTypeMCP, URL: "http://prom-mcp:8080"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "datasource-github-releases", Namespace: "faber"}, Spec: faberv1beta1.ConnectorSpec{Type: faberv1beta1.ConnectorTypeDatasource, URL: "https://api.github.com"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "default-llm", Namespace: "faber"}, Spec: faberv1beta1.ConnectorSpec{Type: faberv1beta1.ConnectorTypeLLM, URL: "http://litellm:4000"}},
+	}
+
+	if err := router.NotifyEvent(context.Background(), nil, nonNotifyConns, Notification{
+		Event:   EventWaitingApproval,
+		Policy:  "gitops-dependency-upgrader",
+		RunID:   "run-hitl-1",
+		Summary: "Awaiting HITL approval",
+	}); err != nil {
+		t.Fatalf("expected non-notify connectors to be skipped without error, got: %v", err)
+	}
+
+	if err := router.NotifyRoute(context.Background(), nonNotifyConns, "", "notify-owners", Notification{
+		Policy:  "gitops-dependency-upgrader",
+		RunID:   "run-hitl-1",
+		Summary: "Default notify fan-out",
+	}); err != nil {
+		t.Fatalf("expected empty-target NotifyRoute to skip non-notify connectors without error, got: %v", err)
+	}
+}

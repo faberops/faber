@@ -177,6 +177,9 @@ func (r *Router) NotifyEvent(ctx context.Context, auto *faberv1beta1.Automation,
 	}
 
 	for _, conn := range resolved {
+		if !slices.Contains(conn.Spec.EffectiveCapabilities(), faberv1beta1.ConnectorCapabilityNotify) {
+			continue
+		}
 		if !connectorSubscribesEvent(conn, msg.Event) {
 			continue
 		}
@@ -277,6 +280,9 @@ func (r *Router) NotifyRoute(
 	var errs []error
 	matched := 0
 	for _, conn := range connectors {
+		if !slices.Contains(conn.Spec.EffectiveCapabilities(), faberv1beta1.ConnectorCapabilityNotify) {
+			continue
+		}
 		if !connectorSubscribesEvent(conn, EventNotify) {
 			continue
 		}
