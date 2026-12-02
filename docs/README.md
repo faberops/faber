@@ -4,7 +4,7 @@ Faber (`faberops.dev/v1beta1`, maintained by FaberOps) is an autonomous reliabil
 
 ## Getting Started
 
-- [5-Minute kind Demo](guides/five-minute-demo.md): Repeatable local `kind` setup running Faber and Proba in Shadow Mode with a synthetic incident and Shadow Scorecard v2.
+- [5-Minute kind Demo](guides/five-minute-demo.md): Repeatable local `kind` setup running Faber and Proba in Shadow Mode with a synthetic incident and Shadow Scorecard.
 - [Tier 0 Quickstart](getting-started/quickstart-tier0.md): 2-minute read-only cluster audit with no Git forge or sandbox required.
 - [Tier 1 Quickstart](getting-started/quickstart-tier1.md): Sandboxed manifest, infrastructure, and application code Pull or Merge Requests.
 - [Upgrading](getting-started/upgrading.md): Chart-first upgrades and clean v2.0.0 deployment.
@@ -16,11 +16,11 @@ Faber (`faberops.dev/v1beta1`, maintained by FaberOps) is an autonomous reliabil
 
 ## Guides
 
-- [FaberOps Catalogs (Catalog v2)](guides/catalogs.md): 4 domain categories (`playbooks`, `connectors`, `signatures`, `validators`), machine-enforced safety contracts, 5 mandatory offline eval kinds, `faberctl catalog`, Flux `OCIRepository` + Cosign verification, and Proba Catalog view.
+- [FaberOps Catalogs](guides/catalogs.md): 4 domain categories (`playbooks`, `connectors`, `signatures`, `validators`), machine-enforced safety contracts, 5 mandatory offline eval kinds, `faberctl catalog`, Flux `OCIRepository` + Cosign verification, and Proba Catalog view.
 - [Operational Memory](guides/memory.md): Zero-extra-pod SQLite FTS5 and PostgreSQL `tsvector` memory, Gold/Silver/Bronze quarantine, PII and secret redaction, `/faber remember`, `faberctl memory`, and AST isolation from trust promotion.
 - [Proba Web Console](guides/proba.md): Standalone `ghcr.io/faberops/proba` console, `faberctl proba`, zero cluster secrets, unprivileged nginx SSE proxy, and controller-only egress.
 - [Triggers and Zero-Cost Pre-Checks](guides/triggers-and-prechecks.md): Normalized Alertmanager, Grafana, and PagerDuty envelopes, Cilium Hubble and Tetragon eBPF Connectors, log/metric/HTTP triggers, curated signature packs, CloudEvents v1.0 webhooks, and `$0` deterministic `preChecks`.
-- [Actions, Trust Gradient, and Safety Controls](guides/actions-and-trust.md): Single trust formula, `TrustPolicy`, Evidence Verdict Digest Gate, `PostMergeVerifier`, Shadow Scorecard v2 with Markdown/JSON export, change freezes, opt-in `K8sAction`, rollback, and global kill switch.
+- [Actions, Trust Gradient, and Safety Controls](guides/actions-and-trust.md): Single trust formula, `TrustPolicy`, Evidence Verdict Digest Gate, `PostMergeVerifier`, Shadow Scorecard with Markdown/JSON export, change freezes, opt-in `K8sAction`, rollback, and global kill switch.
 - [Active Learning and Cross-Service Incident Correlation](guides/active-learning-and-correlation.md): Closed-loop `.faber/rules.md` learning from PR feedback and HITL rejections, `faberctl learning`, and short-window cross-service correlation.
 - [Specialized Zero-Egress Sandbox Variants](guides/sandbox-variants.md): Base `faber-sandbox`, `faber-sandbox-security` (`trivy`, `kyverno`, `pluto`, `kubeconform`), `faber-sandbox-iac` (Terraform and OpenTofu with `tofu`, `tflint`), and BYO application validator containers.
 - [Starlark Code Mode and Built-In Read-Only Tools](guides/codemode.md): Hermetic Starlark `run_script`, `batch([call(fn, args)])`, `help()`, and read-only Kubernetes, MCP, and OCI registry tools.
@@ -35,7 +35,7 @@ Faber (`faberops.dev/v1beta1`, maintained by FaberOps) is an autonomous reliabil
 
 ## Architecture Decision Records
 
-- [ADR 0001: `faberops.dev/v1beta1` Seven-CRD Model and Runtime Contracts](adr/0001-v1beta1-seven-crd-model.md): Locked v2.0.0 design covering the 7 `v1beta1` CRDs, single trust formula, `status.evidence` and `status.verification`, Ownership resolver, slim FTS5 Gold/Silver/Bronze memory, and Catalog v2 categories.
+- [ADR 0001: `faberops.dev/v1beta1` Seven-CRD Model and Runtime Contracts](adr/0001-v1beta1-seven-crd-model.md): Locked v2.0.0 design covering the 7 `v1beta1` CRDs, single trust formula, `status.evidence` and `status.verification`, Ownership resolver, slim FTS5 Gold/Silver/Bronze memory, and Catalog categories.
 
 ## Reference
 

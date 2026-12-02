@@ -1,6 +1,6 @@
 # Actions, Trust Gradient, and Safety Controls
 
-Faber is built so platform and security teams never have to grant autonomous write access on day one. Every action is governed by one deterministic trust formula, a cryptographic evidence verdict gate, post-merge verification, Shadow Scorecard v2, change freezes, and an instant global kill switch.
+Faber is built so platform and security teams never have to grant autonomous write access on day one. Every action is governed by one deterministic trust formula, a cryptographic evidence verdict gate, post-merge verification, Shadow Scorecard, change freezes, and an instant global kill switch.
 
 ## Single Trust Formula and `TrustPolicy` (`ftp`)
 
@@ -48,9 +48,9 @@ A leader-elected `PostMergeVerifier` controller watches merged PRs and completed
 - **Evidence-gated promotion**: `EvaluatePromotion` reads only verified `VerificationOutcome` records (never operational memory) to evaluate graduation eligibility.
 - **Automatic demotion**: Any `postCheck` failure or PR revert (detected by `PRFeedbackSyncer.OnPRRevert`) immediately triggers `EvaluateDemotion`, rolling back reversible snapshots and demoting the action back to `HITL`.
 
-## Shadow Scorecard v2 and Executive Export
+## Shadow Scorecard and Executive Export
 
-Run Automations in `Observe` trust (Shadow Mode) to measure precision, speed, and cost savings before enabling writes. Shadow Scorecard v2 surfaces:
+Run Automations in `Observe` trust (Shadow Mode) to measure precision, speed, and cost savings before enabling writes. Shadow Scorecard surfaces:
 
 - **Verified precision**: Post-merge verified outcomes divided by verified runs
 - **Median time to brief**: Seconds from trigger to completed brief compared against a 15-minute (900s) human acknowledgement baseline

@@ -303,13 +303,13 @@ var cliCommandTree = []cliGroupSpec{
 	},
 	{
 		Name:        "pack",
-		Description: "List, inspect, and render compiled-in Catalog v2 playbooks locally without contacting a cluster.",
+		Description: "List, inspect, and render compiled-in Catalog playbooks locally without contacting a cluster.",
 		HasSubcmds:  true,
 		Leaves: []cliLeafSpec{
 			{
 				Path:        []string{"pack", "list"},
 				Synopsis:    "faberctl pack list [flags]",
-				Description: "List all built-in Catalog v2 playbooks, tiers, categories, and extra RBAC requirements.",
+				Description: "List all built-in Catalog playbooks, tiers, categories, and extra RBAC requirements.",
 			},
 			{
 				Path:        []string{"pack", "inspect"},
@@ -319,24 +319,24 @@ var cliCommandTree = []cliGroupSpec{
 			{
 				Path:        []string{"pack", "render"},
 				Synopsis:    "faberctl pack render <name> [flags]",
-				Description: "Render Playbook and Automation YAML for a built-in Catalog v2 playbook.",
+				Description: "Render Playbook and Automation YAML for a built-in Catalog playbook.",
 			},
 		},
 	},
 	{
 		Name:        "catalog",
-		Description: "Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog v2 packs (`playbooks`, `connectors`, `signatures`, `validators`).",
+		Description: "Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `signatures`, `validators`).",
 		HasSubcmds:  true,
 		Leaves: []cliLeafSpec{
 			{
 				Path:        []string{"catalog", "search"},
 				Synopsis:    "faberctl catalog search [query] [flags]",
-				Description: "Search merged embedded, local, and OCI Catalog v2 packs by query, category, tag, tier, or source.",
+				Description: "Search merged embedded, local, and OCI Catalog packs by query, category, tag, tier, or source.",
 			},
 			{
 				Path:        []string{"catalog", "inspect"},
 				Synopsis:    "faberctl catalog inspect <category>/<name> [flags]",
-				Description: "Show full Catalog v2 pack metadata, safety contract, parameters, required RBAC, required secrets, and template preview.",
+				Description: "Show full Catalog pack metadata, safety contract, parameters, required RBAC, required secrets, and template preview.",
 			},
 			{
 				Path:        []string{"catalog", "install"},
@@ -356,22 +356,22 @@ var cliCommandTree = []cliGroupSpec{
 			{
 				Path:        []string{"catalog", "init"},
 				Synopsis:    "faberctl catalog init <dir> [flags]",
-				Description: "Scaffold a new Catalog v2 repository with sample playbooks, 5 eval fixtures, and validation workflow.",
+				Description: "Scaffold a new Catalog repository with sample playbooks, 5 eval fixtures, and validation workflow.",
 			},
 			{
 				Path:        []string{"catalog", "validate"},
 				Synopsis:    "faberctl catalog validate <path> [flags]",
-				Description: "Validate a Catalog v2 pack or catalog repository against embedded `faberops.dev/v1beta1` CRD schemas, safety contracts, RBAC rules, and secret hygiene.",
+				Description: "Validate a Catalog pack or catalog repository against embedded `faberops.dev/v1beta1` CRD schemas, safety contracts, RBAC rules, and secret hygiene.",
 			},
 			{
 				Path:        []string{"catalog", "test"},
 				Synopsis:    "faberctl catalog test <path> [flags]",
-				Description: "Validate a Catalog v2 pack or repository and execute all offline eval fixtures under `evals/`.",
+				Description: "Validate a Catalog pack or repository and execute all offline eval fixtures under `evals/`.",
 			},
 			{
 				Path:        []string{"catalog", "build"},
 				Synopsis:    "faberctl catalog build <dir> [flags]",
-				Description: "Build a deterministic Catalog v2 `index.json` manifest (in place or to `--out-dir`) from all packs in a catalog repository.",
+				Description: "Build a deterministic Catalog `index.json` manifest (in place or to `--out-dir`) from all packs in a catalog repository.",
 			},
 			{
 				Path:        []string{"catalog", "publish"},

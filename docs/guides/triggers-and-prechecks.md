@@ -2,7 +2,7 @@
 
 In `faberops.dev/v1beta1`, every external signal source is declared once as a typed **`Connector`** (`fconn`) and referenced from `Playbook.spec.triggers[]` and `Playbook.spec.preChecks[]`. This gives security teams a single egress inventory (`kubectl get fconn`) and keeps credentials out of playbooks.
 
-To keep LLM spend at `$0.00` when systems are healthy, attach deterministic `spec.preChecks` to a `Playbook`. Faber evaluates pre-checks first and short-circuits healthy triggers before calling the model, tracking the exact skip rate in Shadow Scorecard v2.
+To keep LLM spend at `$0.00` when systems are healthy, attach deterministic `spec.preChecks` to a `Playbook`. Faber evaluates pre-checks first and short-circuits healthy triggers before calling the model, tracking the exact skip rate in Shadow Scorecard.
 
 ## Trigger Types Overview
 
@@ -47,7 +47,7 @@ spec:
 
 ## Curated Failure-Signature Packs
 
-Log and connector triggers support `signaturePack`, expanding into safe Go RE2 patterns and backend query fragments aligned with Catalog v2 `signatures/` packs:
+Log and connector triggers support `signaturePack`, expanding into safe Go RE2 patterns and backend query fragments aligned with Catalog `signatures/` packs:
 
 | Pack Name | Failure Mode Detected |
 | --- | --- |
@@ -79,7 +79,7 @@ preChecks:
       passWhen: 'count > 0 && items.all(d, has(d.status.availableReplicas) && d.status.availableReplicas == d.spec.replicas)'
 ```
 
-When every pre-check passes, the run completes immediately with `0` LLM steps and `$0.00` spend, and is recorded in Shadow Scorecard v2's pre-check skip rate.
+When every pre-check passes, the run completes immediately with `0` LLM steps and `$0.00` spend, and is recorded in Shadow Scorecard's pre-check skip rate.
 
 ## Application CloudEvents (`dev.faberops.app.incident`)
 

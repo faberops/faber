@@ -127,11 +127,11 @@ Faber organizes every integration, safety contract, and execution record into 7 
 - **`TrustPolicy`** (`ftp`): Security-owned governance object setting autonomy ceilings per action class, protected workloads, change freezes, budgets, approver quorums, and promotion or demotion thresholds.
 - **`TargetCluster`** (`ftc`): Remote Kubernetes cluster target (`apiServer` or `kubeconfigSecretRef`) for multi-cluster read-only inspection.
 
-## Catalog v2, Operational Memory, and Proba
+## Catalog, Operational Memory, and Proba
 
-- **Catalog v2 (`playbooks/`, `connectors/`, `signatures/`, `validators/`)**: Versioned OCI packs with machine-enforced safety contracts and five mandatory offline eval kinds (`positive`, `negative_noop`, `safety_refusal`, `degraded_upstream`, `regression_bad_diff`). Run `faberctl catalog search`, `inspect`, `install`, `validate`, `build`, and `publish`. See [FaberOps Catalogs](docs/guides/catalogs.md).
+- **Catalog (`playbooks/`, `connectors/`, `signatures/`, `validators/`)**: Versioned OCI packs with machine-enforced safety contracts and five mandatory offline eval kinds (`positive`, `negative_noop`, `safety_refusal`, `degraded_upstream`, `regression_bad_diff`). Run `faberctl catalog search`, `inspect`, `install`, `validate`, `build`, and `publish`. See [FaberOps Catalogs](docs/guides/catalogs.md).
 - **Operational Memory**: Zero-extra-pod full-text memory backed by SQLite FTS5 or PostgreSQL `tsvector`, with pre-persistence PII and secret redaction, Gold/Silver/Bronze quarantine, `/faber remember` PR capture, and strict AST isolation from trust promotion. See [Operational Memory](docs/guides/memory.md).
-- **Proba Web Console**: Standalone zero-secret console (`ghcr.io/faberops/proba`) running unprivileged nginx with controller-only egress, live SSE run inspection, Catalog v2 browser, and Shadow Scorecard v2 export. See [Proba Web Console](docs/guides/proba.md).
+- **Proba Web Console**: Standalone zero-secret console (`ghcr.io/faberops/proba`) running unprivileged nginx with controller-only egress, live SSE run inspection, Catalog browser, and Shadow Scorecard export. See [Proba Web Console](docs/guides/proba.md).
 - **eBPF Connectors**: First-class Cilium Hubble Relay and Tetragon gRPC Connectors for kernel-level drop triage, runtime security briefs, and `postCheck` flow verification with no privileged Faber DaemonSet.
 
 ## Documentation
@@ -140,17 +140,17 @@ Browse the full documentation index at [docs/README.md](docs/README.md):
 
 | Section | Guide | Covers |
 | --- | --- | --- |
-| **Start** | [5-Minute kind Demo](docs/guides/five-minute-demo.md) | Repeatable local `kind` setup, Shadow Mode incident, Scorecard v2, Proba |
+| **Start** | [5-Minute kind Demo](docs/guides/five-minute-demo.md) | Repeatable local `kind` setup, Shadow Mode incident, Scorecard, Proba |
 | **Start** | [Tier 0 Quickstart](docs/getting-started/quickstart-tier0.md) | Read-only cluster audit with SQLite and zero write permissions |
 | **Start** | [Tier 1 Quickstart](docs/getting-started/quickstart-tier1.md) | Sandboxed manifest, IaC, and app code PRs with `agent-sandbox` |
 | **Start** | [Upgrading](docs/getting-started/upgrading.md) | Chart-first upgrades and clean v2.0.0 deployment |
 | **Concepts** | [Architecture](docs/concepts/architecture.md) | Split control/execution planes, 7 `v1beta1` CRDs, Proba, Ownership, extensibility |
 | **Concepts** | [Threat Model](docs/concepts/threat-model.md) | Zero-egress sandboxes, verdict digest gate, RBAC boundaries, signing |
-| **Guides** | [FaberOps Catalogs](docs/guides/catalogs.md) | Catalog v2 (`playbooks`, `connectors`, `signatures`, `validators`), safety contracts, 5 eval kinds, `faberctl catalog` |
+| **Guides** | [FaberOps Catalogs](docs/guides/catalogs.md) | Catalog (`playbooks`, `connectors`, `signatures`, `validators`), safety contracts, 5 eval kinds, `faberctl catalog` |
 | **Guides** | [Operational Memory](docs/guides/memory.md) | SQLite FTS5 / Postgres `tsvector`, Gold/Silver/Bronze quarantine, redaction, `/faber remember`, `faberctl memory` |
 | **Guides** | [Proba Web Console](docs/guides/proba.md) | Standalone `ghcr.io/faberops/proba` Deployment, `faberctl proba`, zero secrets, nginx SSE proxy |
 | **Guides** | [Triggers & Pre-Checks](docs/guides/triggers-and-prechecks.md) | Alertmanager, Grafana, PagerDuty, Cilium Hubble/Tetragon, logs, metrics, CloudEvents, `$0` `preChecks` |
-| **Guides** | [Actions & Trust Gradient](docs/guides/actions-and-trust.md) | Single trust formula, `TrustPolicy`, Verdict Digest Gate, `PostMergeVerifier`, Shadow Scorecard v2, freezes, kill switch |
+| **Guides** | [Actions & Trust Gradient](docs/guides/actions-and-trust.md) | Single trust formula, `TrustPolicy`, Verdict Digest Gate, `PostMergeVerifier`, Shadow Scorecard, freezes, kill switch |
 | **Guides** | [Sandbox Variants](docs/guides/sandbox-variants.md) | Base `faber-sandbox`, `security` (Trivy/Kyverno/Pluto), `iac` (Terraform/OpenTofu), and BYO app containers |
 | **Guides** | [Active Learning & Correlation](docs/guides/active-learning-and-correlation.md) | Closed-loop `.faber/rules.md` learning PRs and cross-service correlation |
 | **Guides** | [Code Mode & Read-Only Tools](docs/guides/codemode.md) | Starlark `run_script` and `batch()`, read-only Kubernetes, MCP, and OCI registry tools |

@@ -1,6 +1,6 @@
 # 5-Minute Local Demo (`kind`)
 
-This guide walks through a repeatable local demo using `kind`. In under five minutes you will create a local cluster, install Faber and Proba in Shadow Mode (`Observe` trust), trigger a synthetic broken deployment incident, inspect the evidence brief and Shadow Scorecard v2, and open Proba.
+This guide walks through a repeatable local demo using `kind`. In under five minutes you will create a local cluster, install Faber and Proba in Shadow Mode (`Observe` trust), trigger a synthetic broken deployment incident, inspect the evidence brief and Shadow Scorecard, and open Proba.
 
 No production cluster, GitHub token, or paid LLM key is required. When `OPENAI_API_KEY` is unset, the script deploys a lightweight in-cluster mock LLM (`test/e2e/kind/mockllm`) so the entire flow runs deterministically offline.
 
@@ -41,7 +41,7 @@ Useful environment overrides:
 5. **Triggers a synthetic broken Deployment** (`demo-app/checkout-api` with a nonexistent image tag causing `ImagePullBackOff`).
 6. **Triggers an investigation run** and waits for completion, then prints:
    - The run summary and evidence brief (`faberctl runs get <id>`)
-   - The 7-day Shadow Scorecard v2 in text and Markdown (`faberctl scorecard --days 7` and `-o markdown`)
+   - The 7-day Shadow Scorecard in text and Markdown (`faberctl scorecard --days 7` and `-o markdown`)
    - The command to open the Proba web console (`faberctl proba --namespace faber`)
 
 ## Inspecting Results in Proba
@@ -56,7 +56,7 @@ Then browse:
 
 - **Runs**: Inspect the completed Shadow Mode run, its `Observe` trust decision, and its evidence summary.
 - **Scorecard**: View verified precision, median time to brief, `$0` pre-check skip rate, model spend, and estimated savings vs the `$4.00/run` SaaS benchmark. Click **Export Markdown** to download the 7-day executive report.
-- **Catalog**: Browse Catalog v2 packs across `Playbooks`, `Connectors`, `Signatures`, and `Validators`.
+- **Catalog**: Browse Catalog packs across `Playbooks`, `Connectors`, `Signatures`, and `Validators`.
 
 ## Clean Up
 

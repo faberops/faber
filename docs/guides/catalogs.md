@@ -1,6 +1,6 @@
-# FaberOps Catalogs (Catalog v2)
+# FaberOps Catalogs
 
-Faber decouples operational automation packs from operator releases using versioned, OCI-distributed **FaberOps Catalog v2** repositories (`catalog.faberops.dev/v2`, targeting `faberops.dev/v1beta1`). You can search, inspect, install, diff, upgrade, initialize, validate, test, build, and publish packs across four domain categories (`playbooks`, `connectors`, `signatures`, and `validators`) via `faberctl catalog`, the Proba Catalog view, or declarative GitOps workflows.
+Faber decouples operational automation packs from operator releases using versioned, OCI-distributed **FaberOps Catalog** repositories (`catalog.faberops.dev/v2`, targeting `faberops.dev/v1beta1`). You can search, inspect, install, diff, upgrade, initialize, validate, test, build, and publish packs across four domain categories (`playbooks`, `connectors`, `signatures`, and `validators`) via `faberctl catalog`, the Proba Catalog view, or declarative GitOps workflows.
 
 ## Three-Tier Distribution Model
 
@@ -10,9 +10,9 @@ Faber decouples operational automation packs from operator releases using versio
 
 By default, Faber serves only Embedded Core and makes zero outbound registry calls until you configure `catalog.sources` or pass `--source` to `faberctl catalog`.
 
-## Four Catalog v2 Categories
+## Four Catalog Categories
 
-Catalog v2 maps directly onto the 7 `faberops.dev/v1beta1` CRDs:
+Catalog maps directly onto the 7 `faberops.dev/v1beta1` CRDs:
 
 | Category | Ships | Purpose |
 | --- | --- | --- |
@@ -49,7 +49,7 @@ See the [`faberctl` CLI Reference](../reference/cli.md#faberctl-catalog) for com
 # Search Embedded Core offline
 faberctl catalog search
 
-# Search Catalog v2 by category or maturity tier
+# Search Catalog by category or maturity tier
 faberctl catalog search oom \
   --source oci://ghcr.io/faberops/catalog:v2 \
   --category playbooks \
@@ -80,7 +80,7 @@ Every rendered file records provenance comments (`# faber-catalog: ...`) and res
 faberctl catalog diff ./kubernetes/apps/faber/playbooks --source oci://ghcr.io/faberops/catalog:v2
 faberctl catalog upgrade ./kubernetes/apps/faber/playbooks --source oci://ghcr.io/faberops/catalog:v2 --dry-run
 
-# Scaffold a new private Catalog v2 repository
+# Scaffold a new private Catalog repository
 faberctl catalog init ./acme-catalog --name acme-catalog
 
 # Validate all packs against v1beta1 CRD schemas, CEL, safety contracts, and 5 eval kinds
@@ -99,7 +99,7 @@ FABER_CATALOG_TOKEN="$OCI_TOKEN" faberctl catalog publish ./acme-catalog oci://r
 
 ## Flux `OCIRepository` and Cosign Verification
 
-Verify official Catalog v2 artifacts with Cosign before mirroring or pinning:
+Verify official Catalog artifacts with Cosign before mirroring or pinning:
 
 ```bash
 cosign verify \
@@ -120,4 +120,4 @@ catalog:
   registryAuthExistingSecret: faber-catalog-auth
 ```
 
-Once configured, `GET /api/v1/catalog` and the Proba **Catalog** view display merged Embedded Core and external Catalog v2 packs grouped by `Playbooks`, `Connectors`, `Signatures`, and `Validators` with safety contracts, maturity tiers, and provenance digests.
+Once configured, `GET /api/v1/catalog` and the Proba **Catalog** view display merged Embedded Core and external Catalog packs grouped by `Playbooks`, `Connectors`, `Signatures`, and `Validators` with safety contracts, maturity tiers, and provenance digests.

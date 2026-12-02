@@ -176,7 +176,7 @@ faberctl proba --namespace faber
 
 ## Next Steps
 
-- Understand the single trust formula, `TrustPolicy` ceilings, and Shadow Scorecard v2 in [Actions, Trust Gradient, and Safety Controls](../guides/actions-and-trust.md).
+- Understand the single trust formula, `TrustPolicy` ceilings, and Shadow Scorecard in [Actions, Trust Gradient, and Safety Controls](../guides/actions-and-trust.md).
 - Inspect runs, evidence digests, and scorecards in the browser with the [Proba Web Console](../guides/proba.md).
 - Graduate to automated, sandbox-validated GitOps Pull Requests in [Tier 1 Quickstart](quickstart-tier1.md).
 - Explore all built-in playbooks and CLI flags in the [CLI Reference](../reference/cli.md) and [CRD API Reference](../reference/api.md).

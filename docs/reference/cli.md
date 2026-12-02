@@ -81,8 +81,8 @@ Global flags are accepted before or after any subcommand.
 | [`faberctl scorecard`](#faberctl-scorecard) | Display or export the rolling Shadow Mode scorecard of verified precision, time to brief, pre-check skip rate, model spend, and estimated savings. |
 | [`faberctl learning`](#faberctl-learning) | Inspect active learning feedback signals and trigger rules pull request proposals. |
 | [`faberctl memory`](#faberctl-memory) | List, full-text search, and cascading-forget tenant-partitioned operational memory entries. |
-| [`faberctl pack`](#faberctl-pack) | List, inspect, and render compiled-in Catalog v2 playbooks locally without contacting a cluster. |
-| [`faberctl catalog`](#faberctl-catalog) | Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog v2 packs (`playbooks`, `connectors`, `signatures`, `validators`). |
+| [`faberctl pack`](#faberctl-pack) | List, inspect, and render compiled-in Catalog playbooks locally without contacting a cluster. |
+| [`faberctl catalog`](#faberctl-catalog) | Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `signatures`, `validators`). |
 | [`faberctl init`](#faberctl-init) | Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tier 1 clusters. |
 
 ## `faberctl version`
@@ -513,7 +513,7 @@ Accepts global flags only.
 
 ## `faberctl pack`
 
-List, inspect, and render compiled-in Catalog v2 playbooks locally without contacting a cluster.
+List, inspect, and render compiled-in Catalog playbooks locally without contacting a cluster.
 
 ```text
 Usage: faberctl pack <subcommand> [args] [flags]
@@ -530,7 +530,7 @@ Subcommands:
 
 ### `faberctl pack list`
 
-List all built-in Catalog v2 playbooks, tiers, categories, and extra RBAC requirements.
+List all built-in Catalog playbooks, tiers, categories, and extra RBAC requirements.
 
 **Synopsis**: `faberctl pack list [flags]`
 
@@ -546,7 +546,7 @@ Accepts global flags only.
 
 ### `faberctl pack render`
 
-Render Playbook and Automation YAML for a built-in Catalog v2 playbook.
+Render Playbook and Automation YAML for a built-in Catalog playbook.
 
 **Synopsis**: `faberctl pack render <name> [flags]`
 
@@ -560,7 +560,7 @@ Render Playbook and Automation YAML for a built-in Catalog v2 playbook.
 
 ## `faberctl catalog`
 
-Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog v2 packs (`playbooks`, `connectors`, `signatures`, `validators`).
+Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `signatures`, `validators`).
 
 ```text
 Usage: faberctl catalog <subcommand> [args] [flags]
@@ -580,7 +580,7 @@ Subcommands:
 
 ### `faberctl catalog search`
 
-Search merged embedded, local, and OCI Catalog v2 packs by query, category, tag, tier, or source.
+Search merged embedded, local, and OCI Catalog packs by query, category, tag, tier, or source.
 
 **Synopsis**: `faberctl catalog search [query] [flags]`
 
@@ -593,7 +593,7 @@ Search merged embedded, local, and OCI Catalog v2 packs by query, category, tag,
 
 ### `faberctl catalog inspect`
 
-Show full Catalog v2 pack metadata, safety contract, parameters, required RBAC, required secrets, and template preview.
+Show full Catalog pack metadata, safety contract, parameters, required RBAC, required secrets, and template preview.
 
 **Synopsis**: `faberctl catalog inspect <category>/<name> [flags]`
 
@@ -638,7 +638,7 @@ Upgrade outdated catalog-pinned YAML files in place while preserving saved rende
 
 ### `faberctl catalog init`
 
-Scaffold a new Catalog v2 repository with sample playbooks, 5 eval fixtures, and validation workflow.
+Scaffold a new Catalog repository with sample playbooks, 5 eval fixtures, and validation workflow.
 
 **Synopsis**: `faberctl catalog init <dir> [flags]`
 
@@ -648,7 +648,7 @@ Scaffold a new Catalog v2 repository with sample playbooks, 5 eval fixtures, and
 
 ### `faberctl catalog validate`
 
-Validate a Catalog v2 pack or catalog repository against embedded `faberops.dev/v1beta1` CRD schemas, safety contracts, RBAC rules, and secret hygiene.
+Validate a Catalog pack or catalog repository against embedded `faberops.dev/v1beta1` CRD schemas, safety contracts, RBAC rules, and secret hygiene.
 
 **Synopsis**: `faberctl catalog validate <path> [flags]`
 
@@ -656,7 +656,7 @@ Accepts global flags only.
 
 ### `faberctl catalog test`
 
-Validate a Catalog v2 pack or repository and execute all offline eval fixtures under `evals/`.
+Validate a Catalog pack or repository and execute all offline eval fixtures under `evals/`.
 
 **Synopsis**: `faberctl catalog test <path> [flags]`
 
@@ -664,7 +664,7 @@ Accepts global flags only.
 
 ### `faberctl catalog build`
 
-Build a deterministic Catalog v2 `index.json` manifest (in place or to `--out-dir`) from all packs in a catalog repository.
+Build a deterministic Catalog `index.json` manifest (in place or to `--out-dir`) from all packs in a catalog repository.
 
 **Synopsis**: `faberctl catalog build <dir> [flags]`
 

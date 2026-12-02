@@ -67,8 +67,8 @@ Proba organizes operational state into compact, real-time views backed by `/api/
 
 - **Runs**: Live run timeline, effective trust decision, SHA-256 `status.evidence` verdict digest, sandbox validation logs, extracted unified diffs, post-merge `status.verification`, and `WaitingApproval` approve or reject controls.
 - **Automations**: Active `Automation` bindings, linked `Playbook`, effective trust level, model, and suspension state.
-- **Scorecard**: Shadow Scorecard v2 displaying verified precision, median time to brief vs the 15-minute human acknowledgement baseline, `$0` pre-check skip rate, model spend, cost per run, estimated savings vs the `$4.00/run` SaaS benchmark, and one-click **Export Markdown** and **Export JSON** buttons.
-- **Catalog**: Catalog v2 browser across all four categories (`Playbooks`, `Connectors`, `Signatures`, and `Validators`) with live category filters, maturity tiers, safety contracts, and source provenance.
+- **Scorecard**: Shadow Scorecard displaying verified precision, median time to brief vs the 15-minute human acknowledgement baseline, `$0` pre-check skip rate, model spend, cost per run, estimated savings vs the `$4.00/run` SaaS benchmark, and one-click **Export Markdown** and **Export JSON** buttons.
+- **Catalog**: Catalog browser across all four categories (`Playbooks`, `Connectors`, `Signatures`, and `Validators`) with live category filters, maturity tiers, safety contracts, and source provenance.
 - **Connectors**: Complete `Connector` (`fconn`) egress inventory showing resolved hosts, capabilities, and readiness.
 - **Repositories**: Configured `Repository` (`frepo`) forge targets, validator images, and sync status.
 - **TrustPolicies**: Security-owned `TrustPolicy` (`ftp`) ceilings, protected workloads, and active freeze status.
