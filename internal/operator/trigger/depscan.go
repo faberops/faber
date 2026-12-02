@@ -157,18 +157,18 @@ type depScanAutomationState struct {
 // signals, plans deterministic soak/lockstep/fan-out upgrades, and creates
 // deduplicated AutomationRuns.
 type DependencyScanPoller struct {
-	emitter         *triggerRunEmitter
-	preflightReader client.Reader
-	cursorStore     store.TriggerCursorStore
-	upgradeStore    store.UpgradeStore
-	forgeFactory    forge.Factory
+	emitter               *triggerRunEmitter
+	preflightReader       client.Reader
+	cursorStore           store.TriggerCursorStore
+	upgradeStore          store.UpgradeStore
+	forgeFactory          forge.Factory
 	repoFileReader        RepoFileTreeReader
 	dsResolver            DatasourceResolver
 	failedUpgradeCooldown time.Duration
 	httpClient            *http.Client
-	allowPrivate    bool
-	logger          *slog.Logger
-	now             func() time.Time
+	allowPrivate          bool
+	logger                *slog.Logger
+	now                   func() time.Time
 
 	mu          sync.Mutex
 	runCtx      context.Context
@@ -232,13 +232,13 @@ func NewDependencyScanPoller(cfg DependencyScanPollerConfig) (*DependencyScanPol
 		forgeFactory:          cfg.ForgeFactory,
 		repoFileReader:        cfg.RepoFileReader,
 		failedUpgradeCooldown: failedCooldown,
-		dsResolver:      cfg.DatasourceResolver,
-		httpClient:      cfg.HTTPClient,
-		allowPrivate:    cfg.AllowPrivateNetworksForTesting,
-		logger:          emitter.logger,
-		now:             emitter.now,
-		automations:     make(map[string]*depScanAutomationState),
-		snapshots:       make(map[string]PackageScanSnapshot),
+		dsResolver:            cfg.DatasourceResolver,
+		httpClient:            cfg.HTTPClient,
+		allowPrivate:          cfg.AllowPrivateNetworksForTesting,
+		logger:                emitter.logger,
+		now:                   emitter.now,
+		automations:           make(map[string]*depScanAutomationState),
+		snapshots:             make(map[string]PackageScanSnapshot),
 	}
 	return p, nil
 }
