@@ -1813,16 +1813,26 @@ func (p *DependencyScanPoller) supersedeWaitingApprovalRun(
 				slog.Any("error", err),
 			)
 		}
-		payload, _ := json.Marshal(map[string]any{
+		payload, marshalErr := json.Marshal(map[string]any{
 			"phase":  string(faberv1beta1.RunPhaseCancelled),
 			"reason": msg,
 		})
-		_, _ = p.fullStore.Publish(ctx, store.RunEvent{
+		if marshalErr != nil {
+			p.logger.Warn("dependencyScan marshal superseded event payload failed",
+				slog.String("run_id", runID),
+				slog.Any("error", marshalErr),
+			)
+		} else if _, pubErr := p.fullStore.Publish(ctx, store.RunEvent{
 			RunID:       runID,
 			PolicyName:  run.Spec.AutomationRef.Name,
 			Type:        "run.cancelled",
 			PayloadJSON: string(payload),
-		})
+		}); pubErr != nil {
+			p.logger.Warn("dependencyScan publish superseded run.cancelled event failed",
+				slog.String("run_id", runID),
+				slog.Any("error", pubErr),
+			)
+		}
 	}
 
 	p.logger.Info("dependencyScan superseded stale WaitingApproval upgrade run",

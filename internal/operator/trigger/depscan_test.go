@@ -964,7 +964,11 @@ func TestDependencyScanActiveGateDedupeAndSupersede(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.OpenSQLite: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	})
 
 	repo := &faberv1beta1.Repository{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "home-ops"},
@@ -1007,13 +1011,16 @@ func TestDependencyScanActiveGateDedupeAndSupersede(t *testing.T) {
 
 	// Pre-seed a manual WaitingApproval run with a custom #hitl-demo-1 suffix for 1.43.6.
 	manualRunID := "run-manual-1436"
-	manualInput, _ := json.Marshal(upgrades.BuildRunInputMap(upgrades.RunInput{
+	manualInput, err := json.Marshal(upgrades.BuildRunInputMap(upgrades.RunInput{
 		Repo:        "acme/home-ops",
 		Key:         "kubernetes/apps/media/plex/app/helmrelease.yaml:ghcr.io/home-operations/plex-next@1.43.6",
 		Kind:        upgrades.UpgradeKindSingle,
 		PackageName: "ghcr.io/home-operations/plex-next",
 		UpdateType:  upgrades.UpdateTypePatch,
 	}))
+	if err != nil {
+		t.Fatalf("json.Marshal manualInput: %v", err)
+	}
 	manualRun := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "faber",
