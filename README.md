@@ -35,13 +35,20 @@ Start in Shadow Mode (`Observe` trust) with zero write permissions in five minut
 
 ## 5-Minute Local Demo (`kind`)
 
-Spin up a local `kind` cluster, install Faber and Proba in Shadow Mode, trigger a synthetic broken deployment incident, print the Shadow Scorecard and evidence brief, and open Proba:
+Try Faber and Proba locally with no repository clone and no local image builds. Create a `kind` cluster, install the signed OCI chart in Shadow Mode (`Observe` trust), and open Proba at `http://127.0.0.1:8081`:
 
 ```bash
-./scripts/demo-5min-kind.sh
+kind create cluster --name faber-demo --wait 90s
+helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
+  --version 2.3.6 \
+  --namespace faber \
+  --create-namespace \
+  --set proba.enabled=true \
+  --wait
+kubectl -n faber port-forward svc/faber-proba 8081:80
 ```
 
-See the full walkthrough in [5-Minute kind Demo](docs/guides/five-minute-demo.md).
+See the full zero-clone walkthrough (including an inline offline mock LLM with no API key required and a synthetic `ImagePullBackOff` incident) in [5-Minute kind Demo](docs/guides/five-minute-demo.md).
 
 ## Quickstart: Tier 0 Read-Only to Tier 1 Sandboxed PRs
 
