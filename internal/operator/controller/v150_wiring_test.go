@@ -46,6 +46,20 @@ func TestResolveTier1ConfigAndSuggestedRuleLearningCapture(t *testing.T) {
 	if optOut := resolveTier1Config(repo, auto, pbNoSandbox); optOut.enabled {
 		t.Fatalf("expected requires.validator.required=false to disable Tier 1 sandbox, got %+v", optOut)
 	}
+	repoGeneric := repo.DeepCopy()
+	repoGeneric.Spec.Validator.SandboxTemplateRef = &faberv1beta1.ObjectRef{Name: "faber-validator"}
+	pbSec := pb.DeepCopy()
+	pbSec.Spec.Requires = &faberv1beta1.PlaybookRequirements{
+		Validator: &faberv1beta1.PlaybookValidatorRequirement{Variant: "security"},
+	}
+	if secCfg := resolveTier1Config(repoGeneric, auto, pbSec); secCfg.templateName != "faber-validator-security" {
+		t.Fatalf("expected specialized Playbook variant to override generic faber-validator, got %q", secCfg.templateName)
+	}
+	repoCustom := repo.DeepCopy()
+	repoCustom.Spec.Validator.SandboxTemplateRef = &faberv1beta1.ObjectRef{Name: "custom-org-validator"}
+	if customCfg := resolveTier1Config(repoCustom, auto, pbSec); customCfg.templateName != "custom-org-validator" {
+		t.Fatalf("expected custom Repository templateRef to win over variant, got %q", customCfg.templateName)
+	}
 
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-learn", UID: "uid-learn"},

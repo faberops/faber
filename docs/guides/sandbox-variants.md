@@ -168,12 +168,13 @@ commands:
 
 When a `Repository` enables `spec.validator` or a `Playbook` sets `spec.requires.validator.required: true`, Faber selects the `SandboxTemplate` in this order (highest precedence first):
 
-1. Explicit `Repository.spec.validator.sandboxTemplateRef`
+1. Explicit custom `Repository.spec.validator.sandboxTemplateRef` (any name other than the generic `faber-validator` default)
 2. Default template name derived from `Playbook.spec.requires.validator.variant`:
    - `base` resolves to `faber-validator`
    - `security` resolves to `faber-validator-security`
    - `iac` resolves to `faber-validator-iac`
    - `gitops` resolves to `faber-validator-gitops`
+3. Fallback `Repository.spec.validator.sandboxTemplateRef` (`faber-validator`)
 
 If you rename a variant template via `sandbox.variants.security.templateName` in Helm, set `Repository.spec.validator.sandboxTemplateRef.name` to match that custom name.
 

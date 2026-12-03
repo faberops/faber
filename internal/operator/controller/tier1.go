@@ -130,16 +130,26 @@ func resolveTier1Config(repo *faberv1beta1.Repository, auto *faberv1beta1.Automa
 			cfg.timeout = minSandboxTimeout
 		}
 	}
-	if cfg.templateName == "" && pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil {
-		switch strings.ToLower(strings.TrimSpace(pb.Spec.Requires.Validator.Variant)) {
+	if pb != nil && pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil {
+		variant := strings.ToLower(strings.TrimSpace(pb.Spec.Requires.Validator.Variant))
+		isGenericRepoTemplate := cfg.templateName == "" || cfg.templateName == "faber-validator"
+		switch variant {
 		case "base":
-			cfg.templateName = "faber-validator"
+			if cfg.templateName == "" {
+				cfg.templateName = "faber-validator"
+			}
 		case "security":
-			cfg.templateName = "faber-validator-security"
+			if isGenericRepoTemplate {
+				cfg.templateName = "faber-validator-security"
+			}
 		case "iac":
-			cfg.templateName = "faber-validator-iac"
+			if isGenericRepoTemplate {
+				cfg.templateName = "faber-validator-iac"
+			}
 		case "gitops":
-			cfg.templateName = "faber-validator-gitops"
+			if isGenericRepoTemplate {
+				cfg.templateName = "faber-validator-gitops"
+			}
 		}
 	}
 	cfg.validationCommands = ResolveValidationCommands(repo, pb)
