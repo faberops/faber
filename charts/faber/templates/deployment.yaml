@@ -293,13 +293,26 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
-          {{- if eq .Values.store.driver "sqlite" }}
+          {{- $needsDataMount := eq .Values.store.driver "sqlite" }}
+          {{- $auditLogDir := "" }}
+          {{- if .Values.controller.auditLogPath }}
+          {{- $auditLogDir = dir .Values.controller.auditLogPath }}
+          {{- end }}
+          {{- $needsAuditMount := and (ne $auditLogDir "") (ne $auditLogDir ".") (or (not $needsDataMount) (ne $auditLogDir (include "faber.sqliteDir" .))) }}
+          {{- if or $needsDataMount $needsAuditMount }}
           volumeMounts:
+            {{- if $needsDataMount }}
             - name: data
               mountPath: {{ include "faber.sqliteDir" . }}
+            {{- end }}
+            {{- if $needsAuditMount }}
+            - name: audit-log
+              mountPath: {{ $auditLogDir }}
+            {{- end }}
           {{- end }}
-      {{- if eq .Values.store.driver "sqlite" }}
+      {{- if or $needsDataMount $needsAuditMount }}
       volumes:
+        {{- if $needsDataMount }}
         - name: data
           {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:
@@ -307,6 +320,11 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- end }}
+        {{- if $needsAuditMount }}
+        - name: audit-log
+          emptyDir: {}
+        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

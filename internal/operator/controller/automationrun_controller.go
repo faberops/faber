@@ -116,6 +116,7 @@ type AutomationRunReconciler struct {
 	GlobalCircuitAlertCooldown  time.Duration
 	MaxConcurrentReconciles     int
 	CancelPollInterval          time.Duration
+	StartupSweepDone            <-chan struct{}
 	Logger                      *slog.Logger
 	Now                         func() time.Time
 
@@ -173,6 +174,14 @@ func (r *AutomationRunReconciler) DemoteAutomationTrustOnPRRevert(
 }
 
 func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.StartupSweepDone != nil {
+		select {
+		case <-r.StartupSweepDone:
+		case <-ctx.Done():
+			return ctrl.Result{}, ctx.Err()
+		}
+	}
+
 	var run faberv1beta1.AutomationRun
 	if err := r.Get(ctx, req.NamespacedName, &run); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -1595,7 +1604,25 @@ func (r *AutomationRunReconciler) updateRunStatus(ctx context.Context, run *fabe
 			run.Status.Output = nil
 		}
 	}
-	return r.Status().Update(ctx, run)
+	desired := *run.Status.DeepCopy()
+	err := r.Status().Update(ctx, run)
+	for attempt := 0; attempt < 3 && apierrors.IsConflict(err); attempt++ {
+		if r.Client == nil || run.Namespace == "" || run.Name == "" {
+			break
+		}
+		var latest faberv1beta1.AutomationRun
+		if getErr := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &latest); getErr != nil {
+			return err
+		}
+		latest.Status = *desired.DeepCopy()
+		err = r.Status().Update(ctx, &latest)
+		if err == nil {
+			run.ResourceVersion = latest.ResourceVersion
+			run.Status = latest.Status
+			return nil
+		}
+	}
+	return err
 }
 
 func (r *AutomationRunReconciler) cancelRun(

@@ -810,15 +810,20 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 			stRun.PRVerified = run.Status.PR.Verified
 			stRun.PRState = string(run.Status.PR.State)
 		}
-		if err := r.updateRunStatus(ctx, run); err != nil {
-			return err
-		}
 	}
 
+	// Persist terminal store state before updating the CR status so a transient
+	// status conflict never causes the reconciler to re-execute side effects.
 	stRun.Phase = string(faberv1beta1.RunPhaseSucceeded)
 	stRun.Error = ""
 	stRun.FinishedAt = &finishedAt
 	r.persistStoreRun(ctx, stRun)
+
+	if run != nil {
+		if err := r.updateRunStatus(ctx, run); err != nil {
+			return err
+		}
+	}
 
 	r.publishLifecycleEvent(ctx, cp.RunID, auto.Name, store.EventRunApproved, map[string]any{
 		"phase":     stRun.Phase,
@@ -858,6 +863,12 @@ func (r *AutomationRunReconciler) failApprovedResume(
 		finishedAt = r.Now().UTC()
 	}
 	finishedMeta := metav1.NewTime(finishedAt)
+	if stRun != nil {
+		stRun.Phase = string(faberv1beta1.RunPhaseFailed)
+		stRun.Error = err.Error()
+		stRun.FinishedAt = &finishedAt
+		r.persistStoreRun(ctx, stRun)
+	}
 	if run != nil {
 		run.Status.ObservedGeneration = run.Generation
 		run.Status.Phase = faberv1beta1.RunPhaseFailed
@@ -874,12 +885,6 @@ func (r *AutomationRunReconciler) failApprovedResume(
 		if uerr := r.updateRunStatus(ctx, run); uerr != nil {
 			return uerr
 		}
-	}
-	if stRun != nil {
-		stRun.Phase = string(faberv1beta1.RunPhaseFailed)
-		stRun.Error = err.Error()
-		stRun.FinishedAt = &finishedAt
-		r.persistStoreRun(ctx, stRun)
 	}
 	r.publishLifecycleEvent(ctx, cp.RunID, cp.PolicyName, "run.updated", map[string]any{
 		"phase": string(faberv1beta1.RunPhaseFailed),
@@ -937,25 +942,6 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 		msg = "approval expired without human decision"
 	}
 
-	if run != nil {
-		hydrateStatusFromCheckpoint(run, payload, cp)
-		run.Status.ObservedGeneration = run.Generation
-		run.Status.Phase = faberv1beta1.RunPhaseCancelled
-		run.Status.FinishedAt = &finishedMeta
-		run.Status.Error = truncateStatusText(msg)
-		run.Status.Approval = buildApprovalStatus(cp)
-		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
-			Type:               conditionTypeReady,
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: run.Generation,
-			Reason:             reason,
-			Message:            run.Status.Error,
-		})
-		if err := r.updateRunStatus(ctx, run); err != nil {
-			return err
-		}
-	}
-
 	if stRun == nil {
 		stRun = &store.Run{
 			ID:         cp.RunID,
@@ -984,6 +970,25 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 		r.recordHITLRejectionMemory(ctx, cp.PolicyNamespace, cp.PolicyName, cp.RunID, cp.DecidedBy, cp.Comment, r.logger())
 	}
 	r.persistStoreRun(ctx, stRun)
+
+	if run != nil {
+		hydrateStatusFromCheckpoint(run, payload, cp)
+		run.Status.ObservedGeneration = run.Generation
+		run.Status.Phase = faberv1beta1.RunPhaseCancelled
+		run.Status.FinishedAt = &finishedMeta
+		run.Status.Error = truncateStatusText(msg)
+		run.Status.Approval = buildApprovalStatus(cp)
+		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: run.Generation,
+			Reason:             reason,
+			Message:            run.Status.Error,
+		})
+		if err := r.updateRunStatus(ctx, run); err != nil {
+			return err
+		}
+	}
 
 	nextSeq := payload.Steps + 1
 	if r.Store != nil {

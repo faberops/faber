@@ -541,7 +541,8 @@ func (s *Server) processApprovalDecision(
 				"requiredApprovals": cp.RequiredApprovals,
 			},
 		})
-		s.syncCRApprovalStatus(ctx, run, cp)
+		// Only patch approval annotations once quorum is met so the reconciler owns
+		// the final status transition without a concurrent 409 status conflict.
 		s.patchCRApprovalAnnotations(ctx, run, decision, actor, comment)
 
 		return &ApprovalDecisionResponse{

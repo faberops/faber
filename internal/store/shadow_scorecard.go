@@ -242,18 +242,20 @@ func buildShadowScorecard(since, now time.Time, rows []shadowRunRow, stepShadowC
 			out.PreCheckSkippedTriggers++
 		}
 
-		// Evaluate post-merge / verification precision.
+		// Evaluate post-merge / verification precision. Negative outcomes take
+		// precedence over commit signature verification (r.PRVerified).
+		prState := strings.TrimSpace(r.PRState)
 		switch {
-		case r.PRVerified:
+		case strings.EqualFold(parsed.verificationState, "Failed") || strings.EqualFold(parsed.verificationState, "Reverted"):
 			out.VerifiedRuns++
-			out.VerifiedOutcomes++
+		case strings.EqualFold(prState, "reverted") || strings.EqualFold(prState, "closed"):
+			out.VerifiedRuns++
 		case strings.EqualFold(parsed.verificationState, "Verified"):
 			out.VerifiedRuns++
 			out.VerifiedOutcomes++
-		case strings.EqualFold(parsed.verificationState, "Failed") || strings.EqualFold(parsed.verificationState, "Reverted"):
+		case r.PRVerified && (strings.EqualFold(prState, "merged") || prState == ""):
 			out.VerifiedRuns++
-		case strings.EqualFold(strings.TrimSpace(r.PRState), "reverted") || strings.EqualFold(strings.TrimSpace(r.PRState), "closed"):
-			out.VerifiedRuns++
+			out.VerifiedOutcomes++
 		}
 
 		// Record time-to-brief durations for completed runs.

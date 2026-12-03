@@ -1026,3 +1026,96 @@ func TestSyncPullRequestAttributionGraphQLCommitAndPRBody(t *testing.T) {
 		t.Fatalf("disabled PR body unexpectedly included footer:\n%s", prBodies[2])
 	}
 }
+
+func TestSyncPullRequestSkipsEmptyCommitWhenBranchMatchesDiff(t *testing.T) {
+	t.Parallel()
+
+	_, pemBytes := generateTestRSAKey(t, false)
+	var gqlCommits int
+	wantContent := []byte("image: ghcr.io/plexinc/pms-docker:1.43.6\n")
+	encodedContent := base64.StdEncoding.EncodeToString(wantContent)
+
+	writeBody := func(w http.ResponseWriter, body string) {
+		if _, wErr := w.Write([]byte(body)); wErr != nil {
+			t.Errorf("write mock response: %v", wErr)
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app/installations/99/access_tokens", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		writeBody(w, `{"token":"ghs_idemp_tok","expires_at":"2099-01-01T00:00:00Z"}`)
+	})
+	mux.HandleFunc("/repos/janpuc/home-ops/git/ref/heads/main", func(w http.ResponseWriter, _ *http.Request) {
+		writeBody(w, `{"object":{"sha":"base000"}}`)
+	})
+	mux.HandleFunc("/repos/janpuc/home-ops/git/ref/heads/", func(w http.ResponseWriter, _ *http.Request) {
+		writeBody(w, `{"object":{"sha":"head111"}}`)
+	})
+	mux.HandleFunc("/repos/janpuc/home-ops/contents/kubernetes/apps/media/plex.yaml", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ref") != "head111" {
+			http.NotFound(w, r)
+			return
+		}
+		writeBody(w, `{"type":"file","encoding":"base64","content":"`+encodedContent+`"}`)
+	})
+	mux.HandleFunc("/repos/janpuc/home-ops/contents/kubernetes/apps/media/old.yaml", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/repos/janpuc/home-ops/commits/head111", func(w http.ResponseWriter, _ *http.Request) {
+		writeBody(w, `{"commit":{"verification":{"verified":true}}}`)
+	})
+	mux.HandleFunc("/graphql", func(w http.ResponseWriter, _ *http.Request) {
+		gqlCommits++
+		writeBody(w, `{"data":{"createCommitOnBranch":{"commit":{"oid":"head222","signature":{"isValid":true,"state":"VALID"}}}}}`)
+	})
+	mux.HandleFunc("/repos/janpuc/home-ops/pulls", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeBody(w, `[{"number":2055,"html_url":"https://github.com/janpuc/home-ops/pull/2055","state":"open"}]`)
+			return
+		}
+		http.Error(w, "unexpected create", http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/repos/janpuc/home-ops/pulls/2055", func(w http.ResponseWriter, _ *http.Request) {
+		writeBody(w, `{"number":2055,"html_url":"https://github.com/janpuc/home-ops/pull/2055","state":"open"}`)
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	client, err := github.NewClient(github.ClientConfig{
+		AppID:          12345,
+		InstallationID: 99,
+		PrivateKeyPEM:  pemBytes,
+		APIBaseURL:     srv.URL,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	res, err := client.SyncPullRequest(context.Background(), github.SyncPRRequest{
+		Owner:         "janpuc",
+		Repo:          "home-ops",
+		DefaultBranch: "main",
+		BranchPrefix:  "agent/",
+		PolicyName:    "gitops-dependency-upgrader",
+		DedupeKey:     "upgrade/plex-next",
+		RunID:         "run-retry-1",
+		Title:         "chore(deps): update plex-next to 1.43.6",
+		Summary:       "Retry must not write an empty second commit.",
+		Diff: &sandbox.DiffResult{
+			Additions: []sandbox.FileChange{{Path: "kubernetes/apps/media/plex.yaml", Content: wantContent}},
+			Deletions: []sandbox.FileChange{{Path: "kubernetes/apps/media/old.yaml", IsDeleted: true}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncPullRequest: %v", err)
+	}
+	if gqlCommits != 0 {
+		t.Fatalf("expected 0 GraphQL commits when branch already matches diff, got %d", gqlCommits)
+	}
+	if res.Status.CommitSHA != "head111" || !res.Status.Verified || res.Status.Number != 2055 {
+		t.Fatalf("unexpected idempotent PR status: %+v", res.Status)
+	}
+}

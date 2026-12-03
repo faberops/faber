@@ -1,12 +1,12 @@
 # Specialized Zero-Egress Sandbox Variants
 
-Faber keeps its default Tier 1 sandbox image lean so day-one manifest validation stays fast and light. When your policies also validate security posture, policy-as-code, deprecated Kubernetes APIs, or OpenTofu infrastructure code, you can enable specialized zero-egress sandbox variants per `ToolProfile` without bloating the base image.
+Faber keeps its default Tier 1 sandbox image lean so day-one manifest validation stays fast and light. When your playbooks also validate security posture, policy-as-code, deprecated Kubernetes APIs, or OpenTofu infrastructure code, you can enable specialized zero-egress sandbox variants per `Playbook` or `Repository` without bloating the base image.
 
 ## Sandbox Images Compared
 
 Every sandbox image runs `sandboxd` (`kubernetes-sigs/agent-sandbox`) as non-root UID/GID `65532` on a read-only root filesystem with `automountServiceAccountToken: false`, `networkPolicy.egress: []`, and zero secrets mounted. All variants inherit `sandbox.runtimeClassName` (set to `gvisor` on clusters with gVisor) and `sandbox.warmPoolReplicas` (default `0` for zero idle RAM).
 
-| Variant (`spec.sandbox.variant`) | Image | Default `SandboxTemplate` | Bundled Offline Tools | Best For |
+| Variant (`spec.requires.validator.variant`) | Image | Default `SandboxTemplate` | Bundled Offline Tools | Best For |
 | --- | --- | --- | --- | --- |
 | `base` (default) | `ghcr.io/faberops/faber-sandbox` | `faber-validator` | Offline `kubeconform` (K8s `v1.34.12` + 8 GitOps CRD schemas), `helm`, `kustomize`, `flate`, `yq`, `git` | Flux, Argo CD, Helm, and Kustomize manifest fixes |
 | `security` | `ghcr.io/faberops/faber-sandbox-security` | `faber-validator-security` | Offline `trivy` (`config` misconfiguration scanner), `kyverno` CLI, `pluto`, offline `kubeconform`, `yq`, `git` | Misconfiguration hardening, Kyverno policy checks, deprecated API upgrades |
@@ -72,53 +72,42 @@ sandbox:
         digest: ""
 ```
 
-## Binding a Variant from a `ToolProfile`
+## Selecting a Variant from a `Playbook` or `Repository`
 
-Select a variant once on a reusable `ToolProfile` via `spec.sandbox.variant`, then reference that profile from any Tier 1 `MaintenancePolicy`.
+Declare the required sandbox variant on a `Playbook` via `spec.requires.validator.variant`, or point a `Repository` directly to a template with `spec.validator.sandboxTemplateRef`.
 
-### Security Scanner `ToolProfile`
+### Security Scanner `Playbook` (`security`)
 
 ```yaml
-apiVersion: faberops.dev/v1alpha1
-kind: ToolProfile
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
-  name: security-sandbox-tools
+  name: pqc-tls-migrator
   namespace: faber
 spec:
-  sandbox:
-    variant: security
-  kubernetes:
-    - apiGroups:
-        - ""
-      resources:
-        - pods
-        - events
-      verbs:
-        - get
-        - list
-    - apiGroups:
-        - apps
-      resources:
-        - deployments
-        - statefulsets
-      verbs:
-        - get
-        - list
+  requires:
+    validator:
+      required: true
+      variant: security
+      profiles:
+        - kubeconform
 ```
 
-See `config/samples/security-sandbox-tool-profile.yaml` for the checked-in sample manifest.
-
-### IaC Validator `ToolProfile`
+### IaC Validator `Playbook` (`iac`)
 
 ```yaml
-apiVersion: faberops.dev/v1alpha1
-kind: ToolProfile
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
 metadata:
-  name: iac-sandbox-tools
+  name: opentofu-drift-fixer
   namespace: faber
 spec:
-  sandbox:
-    variant: iac
+  requires:
+    validator:
+      required: true
+      variant: iac
+      profiles:
+        - opentofu
 ```
 
 ### GitOps Diff Validator (`gitops`)
@@ -146,68 +135,47 @@ spec:
 
 ### Using a Custom `SandboxTemplate`
 
-If you build your own zero-egress `SandboxTemplate` (for example with custom corporate schemas or internal CLI tools), point directly to it with `spec.sandbox.templateRef`:
+If you build your own zero-egress `SandboxTemplate` (for example with custom corporate schemas or internal CLI tools), point a `Repository` directly to it with `spec.validator.sandboxTemplateRef`:
 
 ```yaml
-apiVersion: faberops.dev/v1alpha1
-kind: ToolProfile
+apiVersion: faberops.dev/v1beta1
+kind: Repository
 metadata:
-  name: custom-sandbox-tools
+  name: home-ops
   namespace: faber
 spec:
-  sandbox:
-    templateRef:
+  validator:
+    mode: image
+    sandboxTemplateRef:
       name: custom-org-validator
+    commands:
+      - "trivy config --severity HIGH,CRITICAL --exit-code 1 kubernetes/apps"
+      - "pluto detect-files -d kubernetes/apps"
+      - "kubeconform -strict -summary kubernetes/apps"
 ```
 
-Cross-namespace `templateRef` references are denied by default unless `--allow-cross-namespace-refs=true` is set on the controller.
+Cross-namespace `sandboxTemplateRef` references are denied by default unless `--allow-cross-namespace-refs=true` is set on the controller.
 
-## Referencing the `ToolProfile` in a Tier 1 Policy
-
-Attach the `ToolProfile` to `spec.tools.profileRefs`, enable the sandbox, and configure the offline validation commands you want the operator to run before extracting the diff:
+For IaC repositories using the `iac` variant, typical offline validation commands are:
 
 ```yaml
-apiVersion: faberops.dev/v1alpha1
-kind: MaintenancePolicy
-metadata:
-  name: manifest-security-hardening
-  namespace: faber
-spec:
-  repositoryRef:
-    name: home-ops
-  tools:
-    profileRefs:
-      - name: security-sandbox-tools
-    sandbox:
-      enabled: true
-      validationCommands:
-        - "trivy config --severity HIGH,CRITICAL --exit-code 1 kubernetes/apps"
-        - "pluto detect-files -d kubernetes/apps"
-        - "kubeconform -strict -summary kubernetes/apps"
-```
-
-For IaC repositories bound to `iac-sandbox-tools`, typical offline validation commands are:
-
-```yaml
-validationCommands:
+commands:
   - "tofu fmt -check -recursive"
   - "tflint --recursive"
 ```
 
 ## Template Resolution Precedence
 
-When a Tier 1 `MaintenancePolicy` has `spec.tools.sandbox.enabled: true`, Faber selects the `SandboxTemplate` in this exact order (highest precedence first):
+When a `Repository` enables `spec.validator` or a `Playbook` sets `spec.requires.validator.required: true`, Faber selects the `SandboxTemplate` in this order (highest precedence first):
 
-1. Explicit `MaintenancePolicy.spec.tools.sandbox.templateRef`
-2. Explicit `ToolProfile.spec.sandbox.templateRef` (if multiple `ToolProfile` objects set `spec.sandbox`, the last referenced profile wins)
-3. Default template name derived from the selected variant (`spec.requires.validator.variant` or `ToolProfile.spec.sandbox.variant`):
+1. Explicit `Repository.spec.validator.sandboxTemplateRef`
+2. Default template name derived from `Playbook.spec.requires.validator.variant`:
    - `base` resolves to `faber-validator`
    - `security` resolves to `faber-validator-security`
    - `iac` resolves to `faber-validator-iac`
    - `gitops` resolves to `faber-validator-gitops`
-4. Fallback `GitOpsRepository.spec.validation.sandboxTemplateRef`
 
-If you rename a variant template via `sandbox.variants.security.templateName` in Helm, set `ToolProfile.spec.sandbox.templateRef.name` to match that custom name.
+If you rename a variant template via `sandbox.variants.security.templateName` in Helm, set `Repository.spec.validator.sandboxTemplateRef.name` to match that custom name.
 
 ## Related Documentation
 

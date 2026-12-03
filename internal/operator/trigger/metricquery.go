@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -189,6 +190,10 @@ func (m *MetricQueryManager) replaceAutomationEntries(namespace, automationName 
 
 	m.mu.Lock()
 	prev := m.automations[key]
+	if prev != nil && reflect.DeepEqual(prev.entries, entries) {
+		m.mu.Unlock()
+		return
+	}
 	if prev != nil && prev.cancel != nil {
 		prev.cancel()
 	}

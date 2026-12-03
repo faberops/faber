@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -51,6 +52,8 @@ type OrphanRunSweeper struct {
 	orphanAge        time.Duration
 	now              func() time.Time
 	logger           *slog.Logger
+	startupDone      chan struct{}
+	startupDoneOnce  sync.Once
 }
 
 // NewOrphanRunSweeper constructs a manager.Runnable orphan run sweeper.
@@ -83,7 +86,20 @@ func NewOrphanRunSweeper(cfg OrphanRunSweeperConfig) (*OrphanRunSweeper, error) 
 		orphanAge:        orphanAge,
 		now:              nowFn,
 		logger:           logger,
+		startupDone:      make(chan struct{}),
 	}, nil
+}
+
+// StartupDone returns a channel that closes once the initial startup orphan
+// sweep completes (or the sweeper exits early on context cancellation).
+func (s *OrphanRunSweeper) StartupDone() <-chan struct{} {
+	return s.startupDone
+}
+
+func (s *OrphanRunSweeper) markStartupDone() {
+	s.startupDoneOnce.Do(func() {
+		close(s.startupDone)
+	})
 }
 
 // NeedLeaderElection restricts orphan sweeping to the active leader replica.
@@ -94,6 +110,7 @@ func (s *OrphanRunSweeper) NeedLeaderElection() bool {
 // Start waits for cache sync, runs an initial startup pass, and repeats on
 // interval until ctx is cancelled.
 func (s *OrphanRunSweeper) Start(ctx context.Context) error {
+	defer s.markStartupDone()
 	if s.waitForCacheSync != nil {
 		if !s.waitForCacheSync(ctx) {
 			return nil
@@ -102,6 +119,7 @@ func (s *OrphanRunSweeper) Start(ctx context.Context) error {
 	if err := s.SweepOnce(ctx, true); err != nil && ctx.Err() == nil {
 		s.logger.Warn("initial orphan run sweep failed", slog.Any("error", err))
 	}
+	s.markStartupDone()
 
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()

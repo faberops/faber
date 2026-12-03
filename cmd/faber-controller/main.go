@@ -740,6 +740,7 @@ func run(args []string) error {
 		if err != nil {
 			return fmt.Errorf("init orphan run sweeper: %w", err)
 		}
+		reconciler.StartupSweepDone = orphanSweeper.StartupDone()
 		if err := mgr.Add(orphanSweeper); err != nil {
 			return fmt.Errorf("register orphan run sweeper: %w", err)
 		}

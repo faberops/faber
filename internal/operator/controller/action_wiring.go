@@ -907,9 +907,17 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 		}
 
 	case faberv1beta1.ActionKindOpenPR:
+		branchDedupeKey := opts.Run.Spec.DedupeKey
+		var isUpgrade bool
+		if opts.Run != nil && opts.Run.Spec.Input != nil {
+			if upgradeIn, ok := upgrades.ParseRunInput(opts.Run.Spec.Input.Raw); ok {
+				isUpgrade = true
+				branchDedupeKey = upgrades.BranchDedupeKey(upgradeIn, branchDedupeKey)
+			}
+		}
 		syncReq := &forge.SyncPRRequest{
 			PolicyName:    auto.Name,
-			DedupeKey:     opts.Run.Spec.DedupeKey,
+			DedupeKey:     branchDedupeKey,
 			RunID:         opts.RunID,
 			DryRun:        opts.Run.Spec.DryRun,
 			Draft:         actCopy.Draft,
@@ -939,11 +947,9 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 		if opts.Run != nil && opts.Run.Status.Evidence != nil {
 			syncReq.VerdictDigest = strings.TrimSpace(opts.Run.Status.Evidence.VerdictDigest)
 		}
-		if opts.Run != nil && opts.Run.Spec.Input != nil {
-			if _, isUpgrade := upgrades.ParseRunInput(opts.Run.Spec.Input.Raw); isUpgrade {
-				syncReq.VerifiedRunName = firstNonEmptyString(opts.Run.Name, opts.RunID)
-				syncReq.Labels = appendUniqueString(syncReq.Labels, upgrades.VerifiedUpgradeLabel)
-			}
+		if isUpgrade {
+			syncReq.VerifiedRunName = firstNonEmptyString(opts.Run.Name, opts.RunID)
+			syncReq.Labels = appendUniqueString(syncReq.Labels, upgrades.VerifiedUpgradeLabel)
 		}
 		if syncReq.RenderedDiffSummary == "" {
 			syncReq.RenderedDiffSummary = stringFromMap(outputMap, "renderedDiffSummary")

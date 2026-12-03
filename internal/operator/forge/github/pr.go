@@ -3,6 +3,7 @@ package github
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -202,20 +203,28 @@ func (c *Client) SyncPullRequest(ctx context.Context, req SyncPRRequest) (*SyncP
 		title = title[:120]
 	}
 
-	commitRes, err := c.CreateCommitOnBranch(ctx, token, CreateCommitRequest{
-		Owner:           req.Owner,
-		Repo:            req.Repo,
-		Branch:          branch,
-		DefaultBranch:   defaultBranch,
-		ExpectedHeadOID: headOID,
-		Headline:        title,
-		Body:            buildCommitBody(req),
-		Additions:       req.Diff.Additions,
-		Deletions:       req.Diff.Deletions,
-	})
-	if err != nil {
-		c.recordPRMetric(req.PolicyName, observability.PRActionFailed, false)
-		return nil, err
+	var commitRes *CommitResult
+	if branchExists && c.branchMatchesDiff(ctx, token, req.Owner, req.Repo, headOID, req.Diff) {
+		commitRes = &CommitResult{
+			OID:      headOID,
+			Verified: c.isCommitVerified(ctx, token, req.Owner, req.Repo, headOID),
+		}
+	} else {
+		commitRes, err = c.CreateCommitOnBranch(ctx, token, CreateCommitRequest{
+			Owner:           req.Owner,
+			Repo:            req.Repo,
+			Branch:          branch,
+			DefaultBranch:   defaultBranch,
+			ExpectedHeadOID: headOID,
+			Headline:        title,
+			Body:            buildCommitBody(req),
+			Additions:       req.Diff.Additions,
+			Deletions:       req.Diff.Deletions,
+		})
+		if err != nil {
+			c.recordPRMetric(req.PolicyName, observability.PRActionFailed, false)
+			return nil, err
+		}
 	}
 
 	prBody := BuildPRBody(req)
@@ -271,6 +280,136 @@ type githubPR struct {
 	Number  int32  `json:"number"`
 	HTMLURL string `json:"html_url"`
 	State   string `json:"state"`
+}
+
+// branchMatchesDiff reports true when every addition in diff already exists at
+// ref with identical byte content and every deletion is already absent at ref.
+// Any lookup failure returns false so SyncPullRequest falls back to committing.
+func (c *Client) branchMatchesDiff(ctx context.Context, token, owner, repo, ref string, diff *sandbox.DiffResult) bool {
+	if diff == nil || strings.TrimSpace(ref) == "" {
+		return false
+	}
+	if len(diff.Additions) == 0 && len(diff.Deletions) == 0 {
+		return true
+	}
+	for _, add := range diff.Additions {
+		content, exists, ok := c.fetchFileContentAtRef(ctx, token, owner, repo, ref, add.Path)
+		if !ok || !exists || !bytes.Equal(content, add.Content) {
+			return false
+		}
+	}
+	for _, del := range diff.Deletions {
+		_, exists, ok := c.fetchFileContentAtRef(ctx, token, owner, repo, ref, del.Path)
+		if !ok || exists {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) fetchFileContentAtRef(ctx context.Context, token, owner, repo, ref, filePath string) (content []byte, exists bool, ok bool) {
+	cleaned := strings.TrimPrefix(strings.TrimSpace(filePath), "/")
+	if cleaned == "" {
+		return nil, false, false
+	}
+	q := url.Values{}
+	q.Set("ref", ref)
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/contents/%s?%s",
+		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), escapeBranchPath(cleaned), q.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, false, false
+	}
+	c.setTokenHeaders(req, token)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, false, false
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			ok = false
+		}
+	}()
+
+	if resp.StatusCode == http.StatusNotFound {
+		if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 8*1024)); copyErr != nil {
+			return nil, false, false
+		}
+		return nil, false, true
+	}
+	if resp.StatusCode != http.StatusOK {
+		if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 8*1024)); copyErr != nil {
+			return nil, false, false
+		}
+		return nil, false, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, false, false
+	}
+	var parsed struct {
+		Type     string `json:"type"`
+		Encoding string `json:"encoding"`
+		Content  string `json:"content"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, false, false
+	}
+	if parsed.Type != "" && parsed.Type != "file" {
+		return nil, false, false
+	}
+	if !strings.EqualFold(strings.TrimSpace(parsed.Encoding), "base64") {
+		return nil, false, false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(parsed.Content)
+	if err != nil {
+		return nil, false, false
+	}
+	return decoded, true, true
+}
+
+func (c *Client) isCommitVerified(ctx context.Context, token, owner, repo, commitSHA string) (verified bool) {
+	if strings.TrimSpace(commitSHA) == "" {
+		return false
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/commits/%s",
+		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(commitSHA))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return false
+	}
+	c.setTokenHeaders(req, token)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			verified = false
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 8*1024)); copyErr != nil {
+			return false
+		}
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return false
+	}
+	var parsed struct {
+		Commit struct {
+			Verification struct {
+				Verified bool `json:"verified"`
+			} `json:"verification"`
+		} `json:"commit"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return false
+	}
+	return parsed.Commit.Verification.Verified
 }
 
 func (c *Client) findOpenPR(ctx context.Context, token, owner, repo, branch, base string) (pr *githubPR, err error) {

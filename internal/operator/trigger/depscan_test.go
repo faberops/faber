@@ -1180,3 +1180,69 @@ spec:
 		t.Fatalf("expected 0 created runs when open PR already exists for 1.43.7, got %v", res5.CreatedRuns)
 	}
 }
+
+func TestDependencyScanInitialDelayAndIdempotentSync(t *testing.T) {
+	t.Parallel()
+
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: t.TempDir() + "/cursor.db"})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite store: %v", closeErr)
+		}
+	})
+
+	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	p := &DependencyScanPoller{
+		cursorStore: st,
+		now:         func() time.Time { return now },
+		automations: make(map[string]*depScanAutomationState),
+	}
+
+	// No persisted cursor -> full interval.
+	if got := p.initialScanDelay(context.Background(), "faber", "upgrader", "scan-1h", time.Hour); got != time.Hour {
+		t.Fatalf("no cursor delay = %v, want 1h", got)
+	}
+
+	// Cursor updated 20m ago -> 40m remaining.
+	key := DependencyScanCursorStorageKey("faber", "upgrader", "scan-1h")
+	if err := st.UpsertTriggerCursor(context.Background(), store.TriggerCursor{
+		Key:       key,
+		Cursor:    `{}`,
+		UpdatedAt: now.Add(-20 * time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertTriggerCursor fresh: %v", err)
+	}
+	if got := p.initialScanDelay(context.Background(), "faber", "upgrader", "scan-1h", time.Hour); got != 40*time.Minute {
+		t.Fatalf("fresh cursor delay = %v, want 40m", got)
+	}
+
+	// Cursor updated 90m ago -> overdue (0 delay).
+	if err := st.UpsertTriggerCursor(context.Background(), store.TriggerCursor{
+		Key:       key,
+		Cursor:    `{}`,
+		UpdatedAt: now.Add(-90 * time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertTriggerCursor overdue: %v", err)
+	}
+	if got := p.initialScanDelay(context.Background(), "faber", "upgrader", "scan-1h", time.Hour); got != 0 {
+		t.Fatalf("overdue cursor delay = %v, want 0", got)
+	}
+
+	// replaceAutomationEntries must keep the existing state when entries are unchanged.
+	entries := []depScanTriggerEntry{{
+		triggerName: "scan-1h",
+		spec:        &faberv1beta1.DependencyScanTrigger{Interval: &metav1.Duration{Duration: time.Hour}},
+	}}
+	p.replaceAutomationEntries("faber", "upgrader", entries)
+	firstState := p.automations["faber/upgrader"]
+	p.replaceAutomationEntries("faber", "upgrader", []depScanTriggerEntry{{
+		triggerName: "scan-1h",
+		spec:        &faberv1beta1.DependencyScanTrigger{Interval: &metav1.Duration{Duration: time.Hour}},
+	}})
+	if p.automations["faber/upgrader"] != firstState {
+		t.Fatal("replaceAutomationEntries recreated state even though trigger entries were unchanged")
+	}
+}

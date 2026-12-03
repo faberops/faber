@@ -212,3 +212,42 @@ func TestShadowScorecardCountsObserveActionSteps(t *testing.T) {
 		t.Fatalf("unexpected ByPolicy: %+v", card.ByPolicy)
 	}
 }
+
+func TestShadowScorecardSignedRevertedPRCountsAsFailure(t *testing.T) {
+	t.Parallel()
+
+	st, err := OpenSQLite(context.Background(), SQLiteOptions{Path: t.TempDir() + "/scorecard-reverted.db"})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite store: %v", closeErr)
+		}
+	})
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	fin := now.Add(-10 * time.Minute)
+
+	// GitHub App commits always have PRVerified=true; reverted/closed PRs must
+	// still count against VerifiedPrecision, and open PRs must not inflate it.
+	runs := []*Run{
+		{ID: "merged-signed", Namespace: "faber", Name: "r1", PolicyName: "p1", Phase: "Succeeded", PRVerified: true, PRState: "merged", StartedAt: now.Add(-30 * time.Minute), FinishedAt: &fin, UpdatedAt: fin},
+		{ID: "reverted-signed", Namespace: "faber", Name: "r2", PolicyName: "p1", Phase: "Succeeded", PRVerified: true, PRState: "reverted", StartedAt: now.Add(-20 * time.Minute), FinishedAt: &fin, UpdatedAt: fin},
+		{ID: "open-signed", Namespace: "faber", Name: "r3", PolicyName: "p1", Phase: "Succeeded", PRVerified: true, PRState: "open", StartedAt: now.Add(-15 * time.Minute), FinishedAt: &fin, UpdatedAt: fin},
+	}
+	for _, r := range runs {
+		if err := st.CreateRun(ctx, r); err != nil {
+			t.Fatalf("CreateRun %s: %v", r.ID, err)
+		}
+	}
+
+	card, err := st.GetShadowScorecard(ctx, now.Add(-24*time.Hour), nil)
+	if err != nil {
+		t.Fatalf("GetShadowScorecard: %v", err)
+	}
+	if card.VerifiedRuns != 2 || card.VerifiedOutcomes != 1 || math.Abs(card.VerifiedPrecision-0.5) > 1e-6 {
+		t.Fatalf("got VerifiedRuns=%d VerifiedOutcomes=%d Precision=%f, want 2/1/0.5", card.VerifiedRuns, card.VerifiedOutcomes, card.VerifiedPrecision)
+	}
+}

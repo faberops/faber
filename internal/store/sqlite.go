@@ -1924,34 +1924,54 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 	stepShadowCounts := make(map[string]int)
 	preCheckSkipped := make(map[string]bool)
 	if len(runIDSet) > 0 {
-		stepRows, stepErr := s.db.QueryContext(ctx, `SELECT run_id, kind, name, payload_json FROM run_steps WHERE kind IN (?, ?)`, string(StepKindAction), string(StepKindPreCheck))
-		if stepErr != nil {
-			return ShadowScorecard{}, fmt.Errorf("store: query shadow scorecard steps: %w", stepErr)
+		runIDs := make([]string, 0, len(runIDSet))
+		for id := range runIDSet {
+			runIDs = append(runIDs, id)
 		}
-		defer func() {
-			err = errors.Join(err, stepRows.Close())
-		}()
-		for stepRows.Next() {
-			var runID, kind, name, payloadJSON string
-			if scanErr := stepRows.Scan(&runID, &kind, &name, &payloadJSON); scanErr != nil {
-				return ShadowScorecard{}, fmt.Errorf("store: scan shadow scorecard step: %w", scanErr)
+		const batchSize = 400
+		for start := 0; start < len(runIDs); start += batchSize {
+			end := min(start+batchSize, len(runIDs))
+			batch := runIDs[start:end]
+			placeholders := make([]string, len(batch))
+			stepArgs := make([]any, 0, 2+len(batch))
+			stepArgs = append(stepArgs, string(StepKindAction), string(StepKindPreCheck))
+			for i, id := range batch {
+				placeholders[i] = "?"
+				stepArgs = append(stepArgs, id)
 			}
-			if _, ok := runIDSet[runID]; !ok {
-				continue
+			var stepQuery strings.Builder
+			stepQuery.WriteString(`SELECT run_id, kind, name, payload_json FROM run_steps WHERE kind IN (?, ?) AND run_id IN (`)
+			stepQuery.WriteString(strings.Join(placeholders, ","))
+			stepQuery.WriteString(`)`)
+			stepRows, stepErr := s.db.QueryContext(ctx, stepQuery.String(), stepArgs...)
+			if stepErr != nil {
+				return ShadowScorecard{}, fmt.Errorf("store: query shadow scorecard steps: %w", stepErr)
 			}
-			switch StepKind(kind) {
-			case StepKindAction:
-				if isShadowActionStep(payloadJSON) {
-					stepShadowCounts[runID]++
+			for stepRows.Next() {
+				var runID, kind, name, payloadJSON string
+				if scanErr := stepRows.Scan(&runID, &kind, &name, &payloadJSON); scanErr != nil {
+					closeErr := stepRows.Close()
+					return ShadowScorecard{}, errors.Join(fmt.Errorf("store: scan shadow scorecard step: %w", scanErr), closeErr)
 				}
-			case StepKindPreCheck:
-				if isPreCheckSkipStep(name, payloadJSON) {
-					preCheckSkipped[runID] = true
+				switch StepKind(kind) {
+				case StepKindAction:
+					if isShadowActionStep(payloadJSON) {
+						stepShadowCounts[runID]++
+					}
+				case StepKindPreCheck:
+					if isPreCheckSkipStep(name, payloadJSON) {
+						preCheckSkipped[runID] = true
+					}
 				}
 			}
-		}
-		if iterErr := stepRows.Err(); iterErr != nil {
-			return ShadowScorecard{}, fmt.Errorf("store: iterate shadow scorecard steps: %w", iterErr)
+			iterErr := stepRows.Err()
+			closeErr := stepRows.Close()
+			if iterErr != nil {
+				return ShadowScorecard{}, fmt.Errorf("store: iterate shadow scorecard steps: %w", iterErr)
+			}
+			if closeErr != nil {
+				return ShadowScorecard{}, fmt.Errorf("store: close shadow scorecard steps: %w", closeErr)
+			}
 		}
 	}
 

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.10
 # Multi-arch offline validator sandbox image for Faber Tier 1 gVisor pods.
 # Bundles sandboxd (agent-sandbox v1.0.12), git, flate, helm, kustomize, kubeconform and yq.
-# Runs strictly as non-root uid/gid 1000 with zero credentials and zero network egress.
+# Runs strictly as non-root uid/gid 65532 with read-only root filesystem, zero credentials, and zero network egress.
 
 ARG GO_VERSION=1.27
 ARG AGENT_SANDBOX_VERSION=v1.0.12
@@ -176,10 +176,10 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
       ca-certificates \
       git \
     && git config --system safe.directory /workspace \
-    && groupadd --gid 1000 faber \
-    && useradd --uid 1000 --gid 1000 --home-dir /home/faber --create-home --shell /bin/sh faber \
+    && groupadd --gid 65532 faber \
+    && useradd --uid 65532 --gid 65532 --home-dir /home/faber --create-home --shell /bin/sh faber \
     && mkdir -p /workspace /usr/local/libexec /usr/local/share/kubeconform-schemas \
-    && chown -R 1000:1000 /workspace /home/faber
+    && chown -R 65532:65532 /workspace /home/faber
 
 COPY --from=sandboxd-builder /out/sandboxd /usr/local/bin/sandboxd
 COPY --from=tools-builder /out/flate /usr/local/bin/flate
@@ -190,14 +190,17 @@ COPY --from=tools-builder /out/yq /usr/local/bin/yq
 COPY --from=schemas /out/schemas /usr/local/share/kubeconform-schemas
 COPY --chmod=0755 kubeconform-offline.sh /usr/local/bin/kubeconform
 
-USER 1000:1000
+USER 65532:65532
 WORKDIR /workspace
 
-ENV HOME=/home/faber \
+ENV HOME=/tmp \
     GIT_TERMINAL_PROMPT=0 \
     HELM_CACHE_HOME=/tmp/helm-cache \
     HELM_CONFIG_HOME=/tmp/helm-config \
-    HELM_DATA_HOME=/tmp/helm-data
+    HELM_DATA_HOME=/tmp/helm-data \
+    XDG_CACHE_HOME=/tmp/cache \
+    XDG_CONFIG_HOME=/tmp/config \
+    XDG_DATA_HOME=/tmp/data
 
 EXPOSE 8080 9090
 

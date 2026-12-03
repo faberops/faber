@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -328,6 +329,10 @@ func (p *DependencyScanPoller) replaceAutomationEntries(namespace, automationNam
 
 	p.mu.Lock()
 	prev := p.automations[key]
+	if prev != nil && reflect.DeepEqual(prev.entries, entries) {
+		p.mu.Unlock()
+		return
+	}
 	if prev != nil && prev.cancel != nil {
 		prev.cancel()
 	}
@@ -373,6 +378,35 @@ func (p *DependencyScanPoller) pollLoop(ctx context.Context, namespace, automati
 	if interval <= 0 {
 		interval = faberv1beta1.DefaultDependencyScanInterval
 	}
+
+	runScan := func() {
+		scanTimeout := min(max(defaultDependencyScanTimeout, interval/2), 10*time.Minute)
+		scanCtx, cancel := context.WithTimeout(ctx, scanTimeout)
+		_, err := p.ScanOnce(scanCtx, namespace, automationName, entry.triggerName, entry.spec)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			p.logger.Warn("dependencyScan failed",
+				slog.String("automation", automationName),
+				slog.String("trigger", entry.triggerName),
+				slog.Any("error", err),
+			)
+		}
+	}
+
+	firstDelay := p.initialScanDelay(ctx, namespace, automationName, entry.triggerName, interval)
+	if firstDelay > 0 {
+		timer := time.NewTimer(firstDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	} else if ctx.Err() != nil {
+		return
+	}
+	runScan()
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -381,19 +415,28 @@ func (p *DependencyScanPoller) pollLoop(ctx context.Context, namespace, automati
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			scanTimeout := min(max(defaultDependencyScanTimeout, interval/2), 10*time.Minute)
-			scanCtx, cancel := context.WithTimeout(ctx, scanTimeout)
-			_, err := p.ScanOnce(scanCtx, namespace, automationName, entry.triggerName, entry.spec)
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				p.logger.Warn("dependencyScan failed",
-					slog.String("automation", automationName),
-					slog.String("trigger", entry.triggerName),
-					slog.Any("error", err),
-				)
-			}
+			runScan()
 		}
 	}
+}
+
+func (p *DependencyScanPoller) initialScanDelay(ctx context.Context, namespace, automationName, triggerName string, interval time.Duration) time.Duration {
+	if p.cursorStore == nil {
+		return interval
+	}
+	cur, err := p.cursorStore.GetTriggerCursor(ctx, DependencyScanCursorStorageKey(namespace, automationName, triggerName))
+	if err != nil || cur == nil || cur.UpdatedAt.IsZero() {
+		return interval
+	}
+	now := p.now().UTC()
+	elapsed := now.Sub(cur.UpdatedAt.UTC())
+	if elapsed < 0 {
+		return interval
+	}
+	if elapsed >= interval {
+		return 0
+	}
+	return interval - elapsed
 }
 
 // DependencyScanCursorStorageKey returns the deterministic store.TriggerCursor key
