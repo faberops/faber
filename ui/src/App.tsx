@@ -91,6 +91,62 @@ const PHASE_FILTERS: { key: PhaseFilter; label: string; fullLabel?: string }[] =
   { key: 'done', label: 'Succeeded' },
 ];
 
+const RUNS_PAGE_SIZE = 200;
+const RUNS_MAX_PAGE_LIMIT = 500;
+
+const SSE_EVENT_TYPES = [
+  'run.created',
+  'run.started',
+  'run.step',
+  'run.updated',
+  'run.compacted',
+  'run.verifying',
+  'verifier.completed',
+  'run.waiting_approval',
+  'run.approved',
+  'run.rejected',
+  'run.approval_expired',
+  'run.completed',
+  'run.succeeded',
+  'run.failed',
+  'run.skipped',
+  'run.cancelled',
+  'pr.feedback_received',
+  'pr.state_changed',
+] as const;
+
+async function fetchRunPages(
+  targetCount: number,
+  since: string | undefined,
+  signal?: AbortSignal,
+): Promise<{ items: Run[]; hasMore: boolean }> {
+  const desired = Math.max(RUNS_PAGE_SIZE, targetCount);
+  const items: Run[] = [];
+  const seen = new Set<string>();
+  let offset = 0;
+  let hasMore = false;
+
+  while (offset < desired) {
+    const chunkLimit = Math.min(desired - offset, RUNS_MAX_PAGE_LIMIT);
+    const res = await api.runs({ limit: chunkLimit, offset, since }, signal);
+    const page = res.items ?? [];
+    for (const run of page) {
+      if (!seen.has(run.id)) {
+        seen.add(run.id);
+        items.push(run);
+      }
+    }
+    if (page.length < chunkLimit) {
+      hasMore = false;
+      break;
+    }
+    offset += page.length;
+    hasMore = true;
+  }
+
+  return { items, hasMore };
+}
+
 type SortField = 'started' | 'cost';
 type SortDir = 'desc' | 'asc';
 
@@ -131,10 +187,14 @@ function applyTheme(mode: 'light' | 'dark') {
   } catch {
     // Storage is optional.
   }
-  const u = new URL(location.href);
-  if (u.searchParams.has('mode')) {
-    u.searchParams.set('mode', mode);
-    history.replaceState(null, '', u);
+  try {
+    const u = new URL(location.href);
+    if (u.searchParams.has('mode')) {
+      u.searchParams.set('mode', mode);
+      history.replaceState(null, '', u);
+    }
+  } catch {
+    // Location URL update is optional.
   }
 }
 
@@ -153,8 +213,8 @@ export function App({ boot }: { boot: Boot }) {
   });
 
   const [runs, setRuns] = useState<Run[]>(boot.runs);
-  const [runLimit, setRunLimit] = useState<number>(200);
-  const [hasMoreRuns, setHasMoreRuns] = useState<boolean>(boot.runs.length >= 200);
+  const [hasMoreRuns, setHasMoreRuns] = useState<boolean>(boot.runs.length >= RUNS_PAGE_SIZE);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [overview, setOverview] = useState<Overview | null>(boot.overview);
   const [pause, setPause] = useState<Pause | null>(boot.pause);
   const [health, setHealth] = useState<Health | null>(boot.health);
@@ -207,10 +267,41 @@ export function App({ boot }: { boot: Boot }) {
   const rowRefs = useRef(new Map<string, HTMLElement>());
   const searchRef = useRef<HTMLInputElement>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const refreshSeqRef = useRef(0);
+  const loadedTargetRef = useRef<number>(Math.max(RUNS_PAGE_SIZE, boot.runs.length));
   const toastTimerRef = useRef<number>(0);
   const armTimerRef = useRef<number>(0);
   const flashTimerRef = useRef<number>(0);
   const toastSeq = useRef(0);
+
+  const runsRef = useRef(runs);
+  runsRef.current = runs;
+  const healthRef = useRef(health);
+  healthRef.current = health;
+  const whoamiRef = useRef(whoami);
+  whoamiRef.current = whoami;
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
+  const detailErrorRef = useRef(detailError);
+  detailErrorRef.current = detailError;
+  const loadingDetailRef = useRef(loadingDetail);
+  loadingDetailRef.current = loadingDetail;
+  const routeViewRef = useRef(route.view);
+  routeViewRef.current = route.view;
+  const routeRunRef = useRef(route.run);
+  routeRunRef.current = route.run;
+  const isNarrowRef = useRef(isNarrow);
+  isNarrowRef.current = isNarrow;
+
+  useEffect(() => {
+    return () => {
+      detailAbortRef.current?.abort();
+      refreshAbortRef.current?.abort();
+      loadMoreAbortRef.current?.abort();
+    };
+  }, []);
 
   const readOnly = whoami?.uiReadOnly ?? false;
   const shortcutK = useMemo(() => (isApplePlatform() ? '⌘K' : 'Ctrl K'), []);
@@ -291,6 +382,9 @@ export function App({ boot }: { boot: Boot }) {
     detailAbortRef.current?.abort();
     const ac = new AbortController();
     detailAbortRef.current = ac;
+    if (detailRef.current && detailRef.current.run.id !== id && detailRef.current.run.name !== id) {
+      setDiff(null);
+    }
     setLoadingDetail(true);
     setDetailError(null);
     try {
@@ -312,7 +406,7 @@ export function App({ boot }: { boot: Boot }) {
     } finally {
       if (!ac.signal.aborted) setLoadingDetail(false);
     }
-  }, [showToast, updateRoute]);
+  }, [updateRoute]);
 
   // Listen to Back/Forward navigation (P1-8).
   useEffect(() => {
@@ -337,59 +431,121 @@ export function App({ boot }: { boot: Boot }) {
   }, [loadDetail]);
 
   const refreshRuns = useCallback(
-    async (overrideWindow?: WindowKey, overrideLimit?: number) => {
+    async (overrideWindow?: WindowKey, overrideTarget?: number) => {
+      refreshAbortRef.current?.abort();
+      loadMoreAbortRef.current?.abort();
+      const ac = new AbortController();
+      refreshAbortRef.current = ac;
+      const seq = ++refreshSeqRef.current;
+
       const w = overrideWindow ?? route.window;
-      const lim = overrideLimit ?? runLimit;
+      const targetCount = overrideTarget ?? loadedTargetRef.current;
       const since = w === 'all' ? undefined : w;
       try {
         const [r, o, p, h, who] = await Promise.all([
-          api.runs({ limit: lim, since }),
-          api.overview(),
-          api.pause(),
-          health ? Promise.resolve(health) : api.health().catch(() => null),
-          whoami ? Promise.resolve(whoami) : api.whoami().catch(() => null),
+          fetchRunPages(targetCount, since, ac.signal),
+          api.overview(ac.signal),
+          api.pause(ac.signal),
+          healthRef.current ? Promise.resolve(healthRef.current) : api.health(ac.signal).catch(() => null),
+          whoamiRef.current ? Promise.resolve(whoamiRef.current) : api.whoami(ac.signal).catch(() => null),
         ]);
-        const list = r.items ?? [];
+        if (ac.signal.aborted || refreshSeqRef.current !== seq) return;
+        const list = r.items;
         setRuns(list);
-        setHasMoreRuns(list.length >= lim);
+        setHasMoreRuns(r.hasMore);
+        setLoadingMore(false);
         setOverview(o);
         setPause(p);
         if (h) setHealth(h);
         if (who) setWhoami(who);
         setError('');
         setLastUpdatedAt(new Date().toISOString());
+
+        // Recover selected run detail after a boot timeout or initial empty load.
+        if (routeViewRef.current === 'runs') {
+          const activeRunId = routeRunRef.current;
+          if (activeRunId) {
+            if (
+              !detailRef.current &&
+              !loadingDetailRef.current &&
+              (!detailErrorRef.current || detailErrorRef.current.retryable)
+            ) {
+              void loadDetail(activeRunId);
+            }
+          } else if (!isNarrowRef.current && list.length > 0) {
+            const firstId = list.find((item) => item.phase === 'WaitingApproval')?.id ?? list[0]?.id ?? null;
+            if (firstId) {
+              updateRoute({ run: firstId }, 'replace');
+              void loadDetail(firstId);
+            }
+          }
+        }
       } catch (e) {
+        if (ac.signal.aborted || refreshSeqRef.current !== seq) return;
         setError(e instanceof Error ? e.message : String(e));
       }
     },
-    [route.window, runLimit, health, whoami],
+    [route.window, loadDetail, updateRoute],
   );
 
-  // Refetch runs whenever window or limit changes (P1-7).
+  const loadMoreRuns = useCallback(async () => {
+    if (loadingMore || !hasMoreRuns) return;
+    loadMoreAbortRef.current?.abort();
+    const ac = new AbortController();
+    loadMoreAbortRef.current = ac;
+    setLoadingMore(true);
+    const offset = runsRef.current.length;
+    const since = route.window === 'all' ? undefined : route.window;
+    try {
+      const res = await api.runs({ limit: RUNS_PAGE_SIZE, offset, since }, ac.signal);
+      if (ac.signal.aborted) return;
+      const page = res.items ?? [];
+      setRuns((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        const appended = page.filter((item) => !seen.has(item.id));
+        return appended.length > 0 ? [...prev, ...appended] : prev;
+      });
+      loadedTargetRef.current = Math.max(loadedTargetRef.current, offset + RUNS_PAGE_SIZE);
+      setHasMoreRuns(page.length >= RUNS_PAGE_SIZE);
+    } catch (e) {
+      if (ac.signal.aborted) return;
+      showToast('fail', 'Could not load more runs', describeAPIError(e).message);
+    } finally {
+      if (!ac.signal.aborted) setLoadingMore(false);
+    }
+  }, [loadingMore, hasMoreRuns, route.window, showToast]);
+
+  // Refetch runs whenever window changes (P1-7).
   const firstWindowMount = useRef(true);
   useEffect(() => {
     if (firstWindowMount.current) {
       firstWindowMount.current = false;
       return;
     }
-    void refreshRuns(route.window, runLimit);
-  }, [route.window, runLimit, refreshRuns]);
+    loadedTargetRef.current = RUNS_PAGE_SIZE;
+    void refreshRuns(route.window, RUNS_PAGE_SIZE);
+  }, [route.window, refreshRuns]);
 
   // Retry boot with backoff if initial load failed and there is no data (P1-10).
   useEffect(() => {
     if (!error || runs.length > 0) return;
+    let cancelled = false;
     let attempt = 0;
     let timer = 0;
     const schedule = () => {
+      if (cancelled) return;
       const delay = Math.min(3000 * 2 ** attempt, 15_000);
       attempt++;
       timer = window.setTimeout(async () => {
         await refreshRuns();
-        schedule();
+        if (!cancelled) schedule();
       }, delay);
     };
     schedule();
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [error, runs.length, refreshRuns]);
 
   // Poll every 15s while SSE is down (P1-10).
@@ -401,43 +557,63 @@ export function App({ boot }: { boot: Boot }) {
     return () => window.clearInterval(id);
   }, [liveState, refreshRuns]);
 
-  // SSE stream with row flash on update (P1-10, P2-11).
-  const routeRunRef = useRef(route.run);
-  routeRunRef.current = route.run;
+  // SSE stream with named event listeners and row flash on update (P1-10, P2-11).
   const refreshRunsRef = useRef(refreshRuns);
   refreshRunsRef.current = refreshRuns;
   useEffect(() => {
     if (typeof EventSource === 'undefined') return;
     let es: EventSource | null = null;
     let timer = 0;
+    let pendingDetailRunId: string | null = null;
+
+    const onEvent = (evt: Event) => {
+      const m = evt as MessageEvent<string>;
+      let runId = '';
+      try {
+        runId = (JSON.parse(m.data) as { runId?: string }).runId ?? '';
+      } catch {
+        return;
+      }
+      if (runId) {
+        setFlashedRunId(runId);
+        window.clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = window.setTimeout(() => setFlashedRunId(null), 1200);
+        if (runId === routeRunRef.current) {
+          pendingDetailRunId = runId;
+        }
+      }
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const detailId = pendingDetailRunId;
+        pendingDetailRunId = null;
+        void refreshRunsRef.current();
+        if (detailId && detailId === routeRunRef.current) {
+          void loadDetail(detailId);
+        }
+      }, 350);
+    };
+
     const start = () => {
       es = new EventSource('/api/v1/events');
       es.onopen = () => setLiveState('live');
       es.onerror = () => setLiveState('reconnecting');
-      es.onmessage = (m) => {
-        let runId = '';
-        try {
-          runId = (JSON.parse(m.data) as { runId?: string }).runId ?? '';
-        } catch {
-          return;
-        }
-        if (runId) {
-          setFlashedRunId(runId);
-          window.clearTimeout(flashTimerRef.current);
-          flashTimerRef.current = window.setTimeout(() => setFlashedRunId(null), 1200);
-        }
-        window.clearTimeout(timer);
-        timer = window.setTimeout(() => {
-          void refreshRunsRef.current();
-          if (runId && runId === routeRunRef.current) void loadDetail(runId);
-        }, 350);
-      };
+      es.onmessage = onEvent;
+      for (const evType of SSE_EVENT_TYPES) {
+        es.addEventListener(evType, onEvent);
+      }
     };
     if (document.readyState === 'complete') start();
     else addEventListener('load', start, { once: true });
     return () => {
-      es?.close();
+      if (es) {
+        es.onmessage = null;
+        for (const evType of SSE_EVENT_TYPES) {
+          es.removeEventListener(evType, onEvent);
+        }
+        es.close();
+      }
       window.clearTimeout(timer);
+      window.clearTimeout(flashTimerRef.current);
       removeEventListener('load', start);
     };
   }, [loadDetail]);
@@ -474,8 +650,9 @@ export function App({ boot }: { boot: Boot }) {
   const policyOptions = useMemo(() => {
     const s = new Set<string>();
     for (const r of runs) s.add(r.policyName);
+    if (route.policy) s.add(route.policy);
     return [...s].sort();
-  }, [runs]);
+  }, [runs, route.policy]);
 
   const baseFilteredRuns = useMemo(() => {
     const needle = route.q.trim().toLowerCase();
@@ -764,6 +941,13 @@ export function App({ boot }: { boot: Boot }) {
     [visibleRuns, route.run, selectRun],
   );
 
+  const matchedDetailForRoute = useMemo(() => {
+    if (!detail) return null;
+    if (!route.run) return detail;
+    return detail.run.id === route.run || detail.run.name === route.run ? detail : null;
+  }, [detail, route.run]);
+  const matchedDiffForRoute = matchedDetailForRoute ? diff : null;
+
   // Global keyboard shortcuts (P0-7, P1-1, P1-7, P2-5).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -816,7 +1000,7 @@ export function App({ boot }: { boot: Boot }) {
         e.preventDefault();
         const tabMap: Record<string, InspectorTab> = { '1': 'change', '2': 'evidence', '3': 'trace' };
         updateRoute({ tab: tabMap[e.key] }, 'replace');
-      } else if (route.view === 'runs' && e.key.toLowerCase() === 'x' && diff) {
+      } else if (route.view === 'runs' && e.key.toLowerCase() === 'x' && matchedDiffForRoute) {
         e.preventDefault();
         setDiffOpen(true);
       } else if (e.key.toLowerCase() === 'a') {
@@ -849,7 +1033,7 @@ export function App({ boot }: { boot: Boot }) {
     route.view,
     route.run,
     selectedResource,
-    diff,
+    matchedDiffForRoute,
     decisionCtx,
     moveRun,
     handleApproveStep,
@@ -1190,6 +1374,7 @@ export function App({ boot }: { boot: Boot }) {
                 selected={route.run}
                 flashedRunId={flashedRunId}
                 hasMore={hasMoreRuns}
+                loadingMore={loadingMore}
                 searchRef={searchRef}
                 rowRefs={rowRefs.current}
                 now={now}
@@ -1200,7 +1385,7 @@ export function App({ boot }: { boot: Boot }) {
                 onClearFilters={() => updateRoute({ phase: 'all', q: '', policy: '' }, 'replace')}
                 onSort={handleSort}
                 onSelect={(id) => selectRun(id, 'push')}
-                onLoadMore={() => setRunLimit((n) => n + 200)}
+                onLoadMore={() => void loadMoreRuns()}
               />
             ) : (
               <ResourceViewSwitch
@@ -1222,6 +1407,7 @@ export function App({ boot }: { boot: Boot }) {
           {/* Contextual right pane: Run inspector on Runs, DetailSheet on resource views when row selected */}
           {hasRunInspector ? (
             <Inspector
+              selectedRunId={route.run}
               selectedRun={selectedRunObj}
               detail={detail}
               detailError={detailError}
@@ -1307,9 +1493,9 @@ export function App({ boot }: { boot: Boot }) {
         <DiffDialog
           open={diffOpen}
           onOpenChange={setDiffOpen}
-          runName={selectedRunObj?.name ?? detail?.run.name ?? 'run'}
-          diff={diff}
-          artifactId={detail ? (latestDiffArtifact(detail)?.id ?? null) : null}
+          runName={selectedRunObj?.name ?? matchedDetailForRoute?.run.name ?? 'run'}
+          diff={matchedDiffForRoute}
+          artifactId={matchedDetailForRoute ? (latestDiffArtifact(matchedDetailForRoute)?.id ?? null) : null}
         />
         <ShortcutDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
         <MobileNavDrawer
@@ -1389,6 +1575,7 @@ function RunsPane(p: {
   selected: string | null;
   flashedRunId: string | null;
   hasMore: boolean;
+  loadingMore: boolean;
   searchRef: React.RefObject<HTMLInputElement | null>;
   rowRefs: Map<string, HTMLElement>;
   now: number;
@@ -1623,8 +1810,8 @@ function RunsPane(p: {
           {p.hasMore ? (
             <div className="load-more-bar">
               <span className="muted">Showing {p.runs.length} runs</span>
-              <button type="button" className="btn btn-sm" onClick={p.onLoadMore}>
-                Load more
+              <button type="button" className="btn btn-sm" disabled={p.loadingMore} onClick={p.onLoadMore}>
+                {p.loadingMore ? 'Loading' : 'Load more'}
               </button>
             </div>
           ) : null}

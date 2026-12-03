@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles.css';
 import { api, describeAPIError, loadDiff } from './api';
 import { App, type Boot } from './App';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { commitRoute, parseRoute, type RouteState } from './urlState';
 import { preload } from './views/Resources';
 import type { Run } from './types';
@@ -110,6 +111,8 @@ const [boot] = await Promise.all([Promise.race([loadBoot(), timeout]), fontsRead
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App boot={boot} />
+    <ErrorBoundary>
+      <App boot={boot} />
+    </ErrorBoundary>
   </StrictMode>,
 );

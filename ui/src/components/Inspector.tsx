@@ -10,6 +10,7 @@ import {
   ms,
   parseUnifiedDiff,
   runProposal,
+  safeHttpUrl,
   shortDigest,
   target,
   until,
@@ -30,6 +31,7 @@ export interface DetailError {
 }
 
 export interface InspectorProps {
+  selectedRunId?: string | null;
   selectedRun: Run | null;
   detail: RunDetail | null;
   detailError?: DetailError | null;
@@ -160,9 +162,51 @@ function TraceStep({
 
 function evidenceVerdict(ev?: Evidence): [string, 'ok' | 'warn' | 'fail' | 'dim'] {
   if (!ev || !ev.verdictDigest) return ['No sandbox verdict', 'dim'];
-  if (ev.dryRunPassed === false || ev.secretScanPassed === false || (ev.validatorExitCode ?? 0) !== 0) return ['Fail', 'fail'];
-  if (ev.dryRunPassed === undefined) return ['Partial', 'warn'];
-  return ['Pass', 'ok'];
+  if (
+    ev.dryRunPassed === false ||
+    ev.secretScanPassed === false ||
+    (ev.validatorExitCode !== undefined && ev.validatorExitCode !== 0)
+  ) {
+    return ['Fail', 'fail'];
+  }
+  if (ev.validatorCommand && ev.validatorExitCode === undefined) return ['Partial', 'warn'];
+  const hasPassingCheck =
+    ev.dryRunPassed === true || ev.secretScanPassed === true || ev.validatorExitCode === 0;
+  if (!hasPassingCheck) return ['Partial', 'warn'];
+  return ['Verified', 'ok'];
+}
+
+function skippedFooterLabel(run: Run, steps: RunStep[]): string {
+  const fromError = run.error?.trim();
+  if (fromError) return `Skipped: ${fromError}`;
+  if (run.outputJson) {
+    try {
+      const out = JSON.parse(run.outputJson) as Record<string, unknown>;
+      const reason =
+        (typeof out.reason === 'string' && out.reason.trim()) ||
+        (typeof out.summary === 'string' && out.summary.trim()) ||
+        '';
+      if (reason) return `Skipped: ${reason}`;
+    } catch {
+      // Ignore malformed JSON.
+    }
+  }
+  const preCheckStep = steps.find((s) => s.kind === 'pre_check');
+  if (preCheckStep?.payloadJson) {
+    try {
+      const payload = JSON.parse(preCheckStep.payloadJson) as Record<string, unknown>;
+      const reason =
+        (typeof payload.reason === 'string' && payload.reason.trim()) ||
+        (typeof payload.summary === 'string' && payload.summary.trim()) ||
+        '';
+      if (reason) return `Skipped: ${reason}`;
+    } catch {
+      // Ignore malformed JSON.
+    }
+  }
+  const fromRootCause = run.rootCause?.trim();
+  if (fromRootCause) return `Skipped: ${fromRootCause}`;
+  return 'Skipped';
 }
 
 function TrustSummary({ td }: { td?: TrustDecision }) {
@@ -189,15 +233,20 @@ function trustSentence(td?: TrustDecision): string {
 function DiffPanel({
   run,
   text,
+  loading,
   artifactId,
   onExpand,
 }: {
   run: Run;
   text: string | null;
+  loading: boolean;
   artifactId: string | null;
   onExpand: () => void;
 }) {
   if (text === null) {
+    if (loading) {
+      return <p className="empty-inline">Loading diff.</p>;
+    }
     if (run.trustDecision?.effective === 'Observe') {
       return <p className="empty-inline">Observe run, findings only.</p>;
     }
@@ -205,12 +254,17 @@ function DiffPanel({
       return <p className="empty-inline">Failed before a diff was produced.</p>;
     }
     if (run.prUrl) {
+      const prHref = safeHttpUrl(run.prUrl);
       return (
         <p className="empty-inline">
           Diff not stored, open the{' '}
-          <a className="link" href={run.prUrl} target="_blank" rel="noreferrer">
-            pull request #{run.prNumber}
-          </a>
+          {prHref ? (
+            <a className="link" href={prHref} target="_blank" rel="noreferrer">
+              pull request #{run.prNumber}
+            </a>
+          ) : (
+            <span>pull request #{run.prNumber}</span>
+          )}
           .
         </p>
       );
@@ -273,8 +327,16 @@ function DiffPanel({
 export function Inspector(p: InspectorProps) {
   const d = p.detail;
   // Swap header immediately to list run data so header and highlighted row never disagree (P1-6).
-  const matchedDetail = d && p.selectedRun && d.run.id === p.selectedRun.id ? d : null;
-  const run = p.selectedRun ?? d?.run ?? null;
+  const matchedDetail =
+    d &&
+    (p.selectedRun
+      ? d.run.id === p.selectedRun.id
+      : p.selectedRunId
+        ? d.run.id === p.selectedRunId || d.run.name === p.selectedRunId
+        : true)
+      ? d
+      : null;
+  const run = p.selectedRun ?? matchedDetail?.run ?? null;
   const ev = matchedDetail?.evidence ?? run?.evidence;
   const td = matchedDetail?.trustDecision ?? run?.trustDecision;
   const ver = matchedDetail?.verification ?? run?.verification;
@@ -283,8 +345,22 @@ export function Inspector(p: InspectorProps) {
   const [verdictLabel, verdictTone] = evidenceVerdict(ev);
   const waiting = isWaiting(run ?? undefined);
   const running = isRunning(run ?? undefined);
-  const parsedDiff = useMemo(() => (p.diff ? parseUnifiedDiff(p.diff) : null), [p.diff]);
+  const matchedDiff = matchedDetail ? p.diff : null;
+  const parsedDiff = useMemo(() => (matchedDiff ? parseUnifiedDiff(matchedDiff) : null), [matchedDiff]);
   const diffArt = matchedDetail ? latestDiffArtifact(matchedDetail) : null;
+  const prHref = safeHttpUrl(run?.prUrl);
+  const validatorTone: 'ok' | 'fail' | 'dim' = ev?.validatorCommand
+    ? ev.validatorExitCode === 0
+      ? 'ok'
+      : ev.validatorExitCode !== undefined
+        ? 'fail'
+        : 'dim'
+    : 'dim';
+  const validatorLabel = ev?.validatorCommand
+    ? ev.validatorExitCode !== undefined
+      ? `Validator exit ${ev.validatorExitCode}`
+      : 'Validator recorded'
+    : 'Validator not run';
 
   const [rejectReason, setRejectReason] = useState('');
   const [cancelArmed, setCancelArmed] = useState(false);
@@ -443,9 +519,13 @@ export function Inspector(p: InspectorProps) {
                       <div className="outcome-row">
                         <span className="k">Pull request</span>
                         <span className="v">
-                          <a className="link" href={run.prUrl} target="_blank" rel="noreferrer">
-                            #{run.prNumber}
-                          </a>
+                          {prHref ? (
+                            <a className="link" href={prHref} target="_blank" rel="noreferrer">
+                              #{run.prNumber}
+                            </a>
+                          ) : (
+                            <span>#{run.prNumber}</span>
+                          )}
                           {run.prState ? <span className="ink2"> ({run.prState})</span> : null}
                         </span>
                       </div>
@@ -491,9 +571,9 @@ export function Inspector(p: InspectorProps) {
                         <span className={`dot ${ev?.egressHosts && ev.egressHosts.length === 0 ? 'ok' : 'dim'}`} aria-hidden="true" />
                         {egressLabel || 'Egress not recorded'}
                       </span>
-                      <span className={`ev-check ${ev?.validatorCommand ? (ev.validatorExitCode === 0 ? 'ok' : 'fail') : 'dim'}`}>
-                        <span className={`dot ${ev?.validatorCommand ? (ev.validatorExitCode === 0 ? 'ok' : 'fail') : 'dim'}`} aria-hidden="true" />
-                        {ev?.validatorCommand ? `Validator exit ${ev.validatorExitCode ?? 0}` : 'Validator not run'}
+                      <span className={`ev-check ${validatorTone}`}>
+                        <span className={`dot ${validatorTone}`} aria-hidden="true" />
+                        {validatorLabel}
                       </span>
                     </div>
                   </div>
@@ -526,15 +606,18 @@ export function Inspector(p: InspectorProps) {
                   <div className="insp-sec insp-diff-sec">
                     <h3>
                       <span>Proposed diff</span>
-                      {run.prUrl ? (
-                        <a className="link aside" href={run.prUrl} target="_blank" rel="noreferrer">
+                      {prHref ? (
+                        <a className="link aside" href={prHref} target="_blank" rel="noreferrer">
                           Pull request #{run.prNumber}
                         </a>
+                      ) : run.prUrl ? (
+                        <span className="aside ink2">Pull request #{run.prNumber}</span>
                       ) : null}
                     </h3>
                     <DiffPanel
                       run={run}
-                      text={p.diff}
+                      text={matchedDiff}
+                      loading={p.loading && !matchedDetail}
                       artifactId={diffArt?.id ?? null}
                       onExpand={p.onExpandDiff}
                     />
@@ -610,7 +693,11 @@ export function Inspector(p: InspectorProps) {
                   <span className="v">{egressLabel || <span className="muted">Not recorded</span>}</span>
                   <span className="k">Validator</span>
                   <span className="v mono">
-                    {ev?.validatorCommand ? `${ev.validatorCommand} (exit ${ev.validatorExitCode ?? 0})` : <span className="muted">Not run</span>}
+                    {ev?.validatorCommand
+                      ? ev.validatorExitCode !== undefined
+                        ? `${ev.validatorCommand} (exit ${ev.validatorExitCode})`
+                        : ev.validatorCommand
+                      : <span className="muted">Not run</span>}
                   </span>
                   <span className="k">Diff size</span>
                   <span className="v mono">
@@ -877,13 +964,17 @@ export function Inspector(p: InspectorProps) {
                       : run.phase === 'Cancelled'
                         ? 'Cancelled'
                         : run.phase === 'Skipped'
-                          ? 'Skipped at pre-check'
+                          ? skippedFooterLabel(run, steps)
                           : run.phase}
               </span>
-              {run.prUrl ? (
-                <a className="link" href={run.prUrl} target="_blank" rel="noreferrer">
+              {prHref ? (
+                <a className="link" href={prHref} target="_blank" rel="noreferrer">
                   PR #{run.prNumber} ({run.prState || 'open'})
                 </a>
+              ) : run.prUrl ? (
+                <span className="ink2">
+                  PR #{run.prNumber} ({run.prState || 'open'})
+                </span>
               ) : null}
               {ver ? (
                 <Badge tone={ver.state === 'Verified' ? 'ok' : ver.state === 'Failed' || ver.state === 'Reverted' ? 'fail' : 'dim'}>

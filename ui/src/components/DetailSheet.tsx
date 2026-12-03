@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, describeAPIError } from '../api';
-import { absTime, ago, host, shortDigest, usd } from '../format';
+import { absTime, ago, host, safeHttpUrl, safeUrlPath, shortDigest, usd } from '../format';
 import {
   clusterHealthMeta,
   formatQuarantineExpiry,
@@ -136,9 +136,9 @@ export function DetailSheet(p: DetailSheetProps) {
 
   const relatedRuns =
     resource.kind === 'automations'
-      ? p.runs.filter((r) => r.policyName === resource.item.name).slice(0, 6)
+      ? p.runs.filter((r) => r.namespace === resource.item.namespace && r.policyName === resource.item.name).slice(0, 6)
       : resource.kind === 'repositories'
-        ? p.runs.filter((r) => r.repoName === resource.item.name).slice(0, 6)
+        ? p.runs.filter((r) => r.namespace === resource.item.namespace && r.repoName === resource.item.name).slice(0, 6)
         : [];
 
   return (
@@ -408,13 +408,17 @@ export function DetailSheet(p: DetailSheetProps) {
                 <span className="v">{resource.item.forge.provider ?? 'Unknown'}</span>
                 <span className="k">Web URL</span>
                 <span className="v">
-                  {resource.item.forge.webUrl ? (
-                    <a className="link mono" href={resource.item.forge.webUrl} target="_blank" rel="noreferrer">
-                      {resource.item.forge.webUrl}
-                    </a>
-                  ) : (
-                    <span className="mono">{resource.item.spec.url}</span>
-                  )}
+                  {(() => {
+                    const webHref = safeHttpUrl(resource.item.forge.webUrl);
+                    if (webHref) {
+                      return (
+                        <a className="link mono" href={webHref} target="_blank" rel="noreferrer">
+                          {resource.item.forge.webUrl}
+                        </a>
+                      );
+                    }
+                    return <span className="mono">{resource.item.forge.webUrl || resource.item.spec.url}</span>;
+                  })()}
                 </span>
                 <span className="k">Validator</span>
                 <span className="v mono">{resource.item.spec.validator?.image ?? 'Default'}</span>
@@ -672,16 +676,24 @@ export function DetailSheet(p: DetailSheetProps) {
                       <span className="v mono">{resource.item.commitSha}</span>
                     </>
                   ) : null}
-                  {resource.item.prUrl ? (
-                    <>
-                      <span className="k">Pull request</span>
-                      <span className="v">
-                        <a className="link" href={resource.item.prUrl} target="_blank" rel="noreferrer">
-                          {host(resource.item.prUrl)}{new URL(resource.item.prUrl).pathname}
-                        </a>
-                      </span>
-                    </>
-                  ) : null}
+                  {resource.item.prUrl ? (() => {
+                    const prHref = safeHttpUrl(resource.item.prUrl);
+                    const prLabel = `${host(resource.item.prUrl)}${safeUrlPath(resource.item.prUrl)}`;
+                    return (
+                      <>
+                        <span className="k">Pull request</span>
+                        <span className="v">
+                          {prHref ? (
+                            <a className="link" href={prHref} target="_blank" rel="noreferrer">
+                              {prLabel}
+                            </a>
+                          ) : (
+                            <span className="mono">{resource.item.prUrl}</span>
+                          )}
+                        </span>
+                      </>
+                    );
+                  })() : null}
                   {resource.item.costUsd !== undefined && resource.item.costUsd > 0 ? (
                     <>
                       <span className="k">Cost</span>

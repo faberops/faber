@@ -1,0 +1,39 @@
+#!/bin/sh
+# Sourced by nginx /docker-entrypoint.sh before 20-envsubst-on-templates.sh.
+# Extracts cluster DNS resolvers from /etc/resolv.conf and normalizes the
+# upstream URL so nginx resolves FABER_API_UPSTREAM at request time.
+
+if [ -z "${FABER_DNS_RESOLVER:-}" ]; then
+  _faber_resolvers=$(
+    awk '
+      /^[[:space:]]*nameserver[[:space:]]+/ {
+        ns = $2
+        sub(/\r$/, "", ns)
+        sub(/%.*/, "", ns)
+        if (ns == "" || seen[ns]++) next
+        if (index(ns, ":") > 0 && substr(ns, 1, 1) != "[") {
+          ns = "[" ns "]"
+        }
+        out = (out == "" ? ns : out " " ns)
+      }
+      END { print out }
+    ' /etc/resolv.conf 2>/dev/null || true
+  )
+  FABER_DNS_RESOLVER="${_faber_resolvers:-127.0.0.11}"
+  unset _faber_resolvers
+  export FABER_DNS_RESOLVER
+fi
+
+# Strip any trailing slash so proxy_pass with a variable keeps the full request URI.
+FABER_API_UPSTREAM="${FABER_API_UPSTREAM:-http://faber:8080}"
+while [ "${FABER_API_UPSTREAM%/}" != "${FABER_API_UPSTREAM}" ]; do
+  FABER_API_UPSTREAM="${FABER_API_UPSTREAM%/}"
+done
+export FABER_API_UPSTREAM
+
+if [ -z "${FABER_API_HOST:-}" ]; then
+  _faber_host="${FABER_API_UPSTREAM#*://}"
+  FABER_API_HOST="${_faber_host%%/*}"
+  unset _faber_host
+  export FABER_API_HOST
+fi

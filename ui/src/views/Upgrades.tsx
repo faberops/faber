@@ -4,7 +4,7 @@ import { Badge, Copy, PhaseBadge } from '../components/Badge';
 import type { SelectedResource } from '../components/DetailSheet';
 import type { QuarantineDialogTarget } from '../components/Dialogs';
 import { Tabs } from '../components/Tabs';
-import { absTime, ago, shortDigest } from '../format';
+import { absTime, ago, safeHttpUrl, shortDigest } from '../format';
 import type { UpgradeActiveRun, UpgradeObservation, UpgradesListResponse, VersionQuarantine } from '../types';
 import {
   clusterHealthMeta,
@@ -92,7 +92,10 @@ export function UpgradesView(p: UpgradesViewProps) {
 
   // Sync selected row in DetailSheet when deep-linked or refreshed.
   useEffect(() => {
-    if (!data || !p.selectedRowKey) return;
+    if (!data || !p.selectedRowKey) {
+      p.onSyncSelected(null);
+      return;
+    }
     const matchedObs = data.observations.find((o) => observationKey(o) === p.selectedRowKey);
     if (matchedObs) {
       p.onSyncSelected({
@@ -105,7 +108,9 @@ export function UpgradesView(p: UpgradesViewProps) {
     const matchedQ = data.quarantines.find((q) => q.id === p.selectedRowKey);
     if (matchedQ) {
       p.onSyncSelected({ kind: 'upgrade-quarantine', item: matchedQ });
+      return;
     }
+    p.onSyncSelected(null);
   }, [data, p.selectedRowKey, p.onSyncSelected]);
 
   const observations = data?.observations ?? [];
@@ -657,32 +662,41 @@ export function UpgradesView(p: UpgradesViewProps) {
                           <PhaseBadge phase={run.phase} />
                         </td>
                         <td>
-                          {run.prUrl ? (
-                            <span className="upg-inline-meta" onClick={(e) => e.stopPropagation()}>
-                              <a
-                                className="link mono"
-                                href={run.prUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                title={run.prBranch ? `Branch ${run.prBranch}` : run.prUrl}
-                              >
-                                {run.prNumber ? `#${run.prNumber}` : 'Pull request'}
-                              </a>
-                              {run.prState ? (
-                                <Badge
-                                  tone={
-                                    run.prState.toLowerCase() === 'open'
-                                      ? 'blue'
-                                      : run.prState.toLowerCase() === 'merged'
-                                        ? 'ok'
-                                        : 'dim'
-                                  }
-                                >
-                                  {run.prState}
-                                </Badge>
-                              ) : null}
-                            </span>
-                          ) : (
+                          {run.prUrl ? (() => {
+                            const prHref = safeHttpUrl(run.prUrl);
+                            return (
+                              <span className="upg-inline-meta" onClick={(e) => e.stopPropagation()}>
+                                {prHref ? (
+                                  <a
+                                    className="link mono"
+                                    href={prHref}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    title={run.prBranch ? `Branch ${run.prBranch}` : run.prUrl}
+                                  >
+                                    {run.prNumber ? `#${run.prNumber}` : 'Pull request'}
+                                  </a>
+                                ) : (
+                                  <span className="mono ink2" title={run.prBranch ? `Branch ${run.prBranch}` : run.prUrl}>
+                                    {run.prNumber ? `#${run.prNumber}` : 'Pull request'}
+                                  </span>
+                                )}
+                                {run.prState ? (
+                                  <Badge
+                                    tone={
+                                      run.prState.toLowerCase() === 'open'
+                                        ? 'blue'
+                                        : run.prState.toLowerCase() === 'merged'
+                                          ? 'ok'
+                                          : 'dim'
+                                    }
+                                  >
+                                    {run.prState}
+                                  </Badge>
+                                ) : null}
+                              </span>
+                            );
+                          })() : (
                             <span className="muted">Pending PR</span>
                           )}
                         </td>
@@ -740,11 +754,16 @@ export function UpgradesView(p: UpgradesViewProps) {
                         <span className="rm-age">{ago(run.startedAt, p.now)}</span>
                       </div>
                       <div className="upg-mc-badges" onClick={(e) => e.stopPropagation()}>
-                        {run.prUrl ? (
-                          <a className="link mono" href={run.prUrl} target="_blank" rel="noreferrer">
-                            {run.prNumber ? `PR #${run.prNumber}` : 'Open PR'}
-                          </a>
-                        ) : (
+                        {run.prUrl ? (() => {
+                          const prHref = safeHttpUrl(run.prUrl);
+                          return prHref ? (
+                            <a className="link mono" href={prHref} target="_blank" rel="noreferrer">
+                              {run.prNumber ? `PR #${run.prNumber}` : 'Open PR'}
+                            </a>
+                          ) : (
+                            <span className="mono ink2">{run.prNumber ? `PR #${run.prNumber}` : 'Open PR'}</span>
+                          );
+                        })() : (
                           <span className="muted">Pending PR</span>
                         )}
                         {run.verdictDigest ? (

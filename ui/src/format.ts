@@ -89,6 +89,7 @@ const phaseMap: Record<string, [string, Tone]> = {
   ApprovalExpired: ['Approval expired', 'warn'],
   Skipped: ['Skipped', 'dim'],
   Pending: ['Queued', 'dim'],
+  Settling: ['Settling', 'blue'],
   Verifying: ['Verifying', 'blue'],
   Running: ['Running', 'blue'],
 };
@@ -117,6 +118,30 @@ export function host(url?: string): string {
     return new URL(url).host;
   } catch {
     return url;
+  }
+}
+
+export function safeUrlPath(raw?: string): string {
+  if (!raw) return '';
+  try {
+    return new URL(raw).pathname;
+  } catch {
+    return '';
+  }
+}
+
+export function safeHttpUrl(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -305,9 +330,7 @@ export function changeBadge(ev?: Evidence, parsed?: ParsedDiff | null): string {
     return `+${parsed.totalAdds} -${parsed.totalDels}`;
   }
   if (ev && ev.diffLines && ev.diffLines > 0) {
-    const half = Math.ceil(ev.diffLines / 2);
-    const other = ev.diffLines - half;
-    return other > 0 ? `+${half} -${other}` : `${ev.diffLines} lines`;
+    return `${ev.diffLines} ${ev.diffLines === 1 ? 'line' : 'lines'}`;
   }
   return '';
 }

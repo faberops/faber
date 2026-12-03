@@ -30,6 +30,8 @@ FROM nginxinc/nginx-unprivileged:${NGINX_VERSION}-alpine
 ENV FABER_API_UPSTREAM=http://faber:8080 \
     NGINX_ENVSUBST_FILTER=^FABER_
 
+COPY --chmod=0755 nginx/15-faber-resolver.envsh /docker-entrypoint.d/15-faber-resolver.envsh
+COPY nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY nginx/default.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /src/dist/ /usr/share/nginx/html/
 

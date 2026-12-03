@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { api } from '../api';
 import { Badge, Ready, TrustLabel } from '../components/Badge';
 import type { SelectedResource } from '../components/DetailSheet';
-import { absTime, ago, host, usd } from '../format';
+import { absTime, ago, host, safeHttpUrl, safeUrlPath, usd } from '../format';
 import { invalidateUpgradesCache, preloadUpgrades } from './Upgrades';
 import type {
   AuditEvent,
@@ -73,22 +73,31 @@ function useLoad<K extends LoaderKey>(key: K, rev = 0): Load<Loaded<K>> & { relo
   const [s, set] = useState<Load<Loaded<K>>>(
     () => (cache.get(key) as Load<Loaded<K>> | undefined) ?? { state: 'loading' },
   );
+  const mountedRef = useRef(true);
+  const seqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const reload = useCallback(() => {
+    const seq = ++seqRef.current;
+    set({ state: 'loading' });
     void settle(key).then((next) => {
       cache.set(key, next);
-      set(next);
+      if (mountedRef.current && seqRef.current === seq) set(next);
     });
   }, [key]);
 
   useEffect(() => {
-    let live = true;
+    const seq = ++seqRef.current;
     void settle(key).then((next) => {
       cache.set(key, next);
-      if (live) set(next);
+      if (mountedRef.current && seqRef.current === seq) set(next);
     });
-    return () => {
-      live = false;
-    };
   }, [key, rev]);
 
   return { ...s, reload };
@@ -364,20 +373,38 @@ export function ScorecardView() {
   const [days, setDays] = useState<number>(7);
   const [customLoad, setCustomLoad] = useState<Load<Scorecard> | null>(null);
   const [exportErr, setExportErr] = useState<string | null>(null);
+  const reqAbortRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef(0);
 
-  const s = days === 7 && customLoad === null ? initial : (customLoad ?? initial);
+  useEffect(() => () => reqAbortRef.current?.abort(), []);
 
-  function selectWindow(nextDays: number) {
+  const s = days === 7 ? initial : (customLoad ?? initial);
+
+  function selectWindow(nextDays: number, forceReload = false) {
+    reqAbortRef.current?.abort();
+    reqAbortRef.current = null;
+    const seq = ++reqSeqRef.current;
     setDays(nextDays);
     setExportErr(null);
     if (nextDays === 7) {
       setCustomLoad(null);
+      if (forceReload || initial.state === 'error') {
+        initial.reload();
+      }
       return;
     }
+    const ac = new AbortController();
+    reqAbortRef.current = ac;
     setCustomLoad({ state: 'loading' });
-    void api.scorecard(nextDays).then(
-      (data) => setCustomLoad({ state: 'ok', data }),
-      (e: unknown) => setCustomLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) }),
+    void api.scorecard(nextDays, ac.signal).then(
+      (data) => {
+        if (ac.signal.aborted || reqSeqRef.current !== seq) return;
+        setCustomLoad({ state: 'ok', data });
+      },
+      (e: unknown) => {
+        if (ac.signal.aborted || reqSeqRef.current !== seq) return;
+        setCustomLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
+      },
     );
   }
 
@@ -402,7 +429,7 @@ export function ScorecardView() {
       <div className="error-panel" role="alert">
         <strong>Cannot reach faber-controller</strong>
         <p>{s.error}</p>
-        <button type="button" className="btn" onClick={() => selectWindow(days)}>
+        <button type="button" className="btn" onClick={() => selectWindow(days, true)}>
           Retry
         </button>
       </div>
@@ -788,21 +815,24 @@ export function RepositoriesView(p: ResourceViewProps) {
                 { head: 'Forge', cell: (r) => <span className="ink2">{r.forge.provider ?? 'Unknown'}</span> },
                 {
                   head: 'URL',
-                  cell: (r) =>
-                    r.forge.webUrl ? (
-                      <a
-                        className="link"
-                        href={r.forge.webUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {host(r.forge.webUrl)}
-                        {new URL(r.forge.webUrl).pathname}
-                      </a>
-                    ) : (
-                      <span className="ink2">{r.spec.url}</span>
-                    ),
+                  cell: (r) => {
+                    const webHref = safeHttpUrl(r.forge.webUrl);
+                    if (webHref) {
+                      return (
+                        <a
+                          className="link"
+                          href={webHref}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {host(r.forge.webUrl)}
+                          {safeUrlPath(r.forge.webUrl)}
+                        </a>
+                      );
+                    }
+                    return <span className="ink2">{r.forge.webUrl || r.spec.url}</span>;
+                  },
                 },
                 { head: 'Validator', cell: (r) => <span className="ink2">{r.spec.validator?.image ?? 'Default'}</span> },
                 { head: 'Head', cell: (r) => <span className="mono ink2">{r.status.defaultBranchSha?.slice(0, 7) ?? 'None'}</span> },
@@ -1021,6 +1051,15 @@ export function MemoryView(p: ResourceViewProps) {
     const cached = cache.get('memory') as Load<{ enabled: boolean; entries: MemoryEntry[] }> | undefined;
     return cached ?? { state: 'loading' };
   });
+  const [knownAutomations, setKnownAutomations] = useState<string[]>(() => {
+    const cached = cache.get('memory') as Load<{ enabled: boolean; entries: MemoryEntry[] }> | undefined;
+    if (cached?.state !== 'ok') return [];
+    const set = new Set<string>();
+    for (const entry of cached.data.entries) {
+      if (entry.automationName) set.add(entry.automationName);
+    }
+    return [...set].sort();
+  });
 
   const fetchMemory = useCallback(() => {
     const ac = new AbortController();
@@ -1035,6 +1074,17 @@ export function MemoryView(p: ResourceViewProps) {
       )
       .then((data) => {
         if (!q && tier === 'all' && !automation) cache.set('memory', { state: 'ok', data });
+        setKnownAutomations((prev) => {
+          const set = new Set(prev);
+          let changed = false;
+          for (const entry of data.entries) {
+            if (entry.automationName && !set.has(entry.automationName)) {
+              set.add(entry.automationName);
+              changed = true;
+            }
+          }
+          return changed ? [...set].sort() : prev;
+        });
         setLoad({ state: 'ok', data });
       })
       .catch((e: unknown) => {
@@ -1050,12 +1100,15 @@ export function MemoryView(p: ResourceViewProps) {
   useSyncSelectedRow(entries, p.selectedRowKey, (r) => r.id, (item) => ({ kind: 'memory', item }), p.onSyncSelected);
 
   const automations = useMemo(() => {
-    const set = new Set<string>();
+    const set = new Set<string>(knownAutomations);
     for (const e of entries ?? []) {
       if (e.automationName) set.add(e.automationName);
     }
+    if (automation) set.add(automation);
     return [...set].sort();
-  }, [entries]);
+  }, [knownAutomations, entries, automation]);
+
+  const memoryEnabled = load.state !== 'ok' || load.data.enabled;
 
   return (
     <>
@@ -1074,7 +1127,7 @@ export function MemoryView(p: ResourceViewProps) {
             </button>
           ))}
         </div>
-        {automations.length > 0 ? (
+        {memoryEnabled ? (
           <select
             className="select-input"
             aria-label="Filter memory by automation"
@@ -1193,6 +1246,33 @@ const AUDIT_WINDOWS = [
   { id: 'all', label: 'All' },
 ] as const;
 
+const KNOWN_AUDIT_EVENT_TYPES = [
+  'aitl.gatekeeper',
+  'approval.decided',
+  'approval.requested',
+  'authz.denied',
+  'circuit_breaker.tripped',
+  'diff_gate.evaluated',
+  'fleet.command.executed',
+  'fleet.command.queued',
+  'k8s_action.executed',
+  'learning.proposed',
+  'memory.deleted',
+  'memory.promoted',
+  'pr.closed',
+  'pr.synced',
+  'system.paused',
+  'system.resumed',
+  'trigger.accepted',
+  'trigger.dropped',
+  'upgrade.auto_reverted',
+  'upgrade.quarantined',
+  'upgrade.triggered',
+  'upgrade.unquarantined',
+  'verification.completed',
+  'verifier.completed',
+] as const;
+
 const auditKey = (r: AuditEvent) => `${r.timestamp}-${r.eventType}-${r.runId ?? ''}`;
 
 export function AuditView(p: ResourceViewProps) {
@@ -1203,6 +1283,11 @@ export function AuditView(p: ResourceViewProps) {
   const [load, setLoad] = useState<Load<AuditEvent[]>>(() => {
     const cached = cache.get('audit') as Load<AuditEvent[]> | undefined;
     return cached ?? { state: 'loading' };
+  });
+  const [observedEventTypes, setObservedEventTypes] = useState<string[]>(() => {
+    const cached = cache.get('audit') as Load<AuditEvent[]> | undefined;
+    if (cached?.state !== 'ok') return [];
+    return [...new Set(cached.data.map((e) => e.eventType))];
   });
 
   const fetchAudit = useCallback(() => {
@@ -1219,6 +1304,17 @@ export function AuditView(p: ResourceViewProps) {
       .then((res) => {
         const list = res.items ?? [];
         if (since === '7d' && !eventType) cache.set('audit', { state: 'ok', data: list });
+        setObservedEventTypes((prev) => {
+          const set = new Set(prev);
+          let changed = false;
+          for (const e of list) {
+            if (e.eventType && !set.has(e.eventType)) {
+              set.add(e.eventType);
+              changed = true;
+            }
+          }
+          return changed ? [...set] : prev;
+        });
         setLoad({ state: 'ok', data: list });
       })
       .catch((e: unknown) => {
@@ -1234,10 +1330,14 @@ export function AuditView(p: ResourceViewProps) {
   useSyncSelectedRow(data, p.selectedRowKey, auditKey, (item) => ({ kind: 'audit', item }), p.onSyncSelected);
 
   const eventTypes = useMemo(() => {
-    const set = new Set<string>();
-    for (const e of data ?? []) set.add(e.eventType);
+    const set = new Set<string>(KNOWN_AUDIT_EVENT_TYPES);
+    for (const et of observedEventTypes) set.add(et);
+    for (const e of data ?? []) {
+      if (e.eventType) set.add(e.eventType);
+    }
+    if (eventType) set.add(eventType);
     return [...set].sort();
-  }, [data]);
+  }, [observedEventTypes, data, eventType]);
 
   async function handleDownloadJSONL() {
     setDlErr('');
