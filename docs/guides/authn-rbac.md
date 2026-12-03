@@ -64,7 +64,7 @@ Set `rbac.namespaced=true` in Helm to render a single namespace-scoped `Role` an
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.3.5 \
+  --version 2.3.6 \
   --namespace team-a \
   --create-namespace \
   --set rbac.namespaced=true
@@ -91,7 +91,7 @@ A shared platform controller can watch a fixed subset of namespaces without watc
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.3.5 \
+  --version 2.3.6 \
   --namespace faber \
   --set 'controller.watchNamespaces={team-a,team-b}'
 ```
