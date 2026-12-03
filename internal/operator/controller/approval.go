@@ -305,13 +305,13 @@ func (r *AutomationRunReconciler) pauseForApproval(
 		Reason:             "WaitingApproval",
 		Message:            fmt.Sprintf("paused awaiting human approval until %s", expiresAt.Format(time.RFC3339)),
 	})
-	if err := r.updateRunStatus(ctx, run); err != nil {
-		return ctrl.Result{}, err
-	}
-
 	storeRun.Phase = string(faberv1beta1.RunPhaseWaitingApproval)
 	storeRun.FinishedAt = nil
 	r.persistStoreRun(ctx, storeRun)
+
+	if err := r.updateRunStatus(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	r.publishLifecycleEvent(ctx, runID, auto.Name, store.EventRunWaitingApproval, map[string]any{
 		"phase":         string(faberv1beta1.RunPhaseWaitingApproval),
