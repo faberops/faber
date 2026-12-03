@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"cel.dev/cel-go/cel"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -127,6 +128,7 @@ type K8sObjectLister interface {
 // PostCheckRunnerConfig configures a PostCheckRunner.
 type PostCheckRunnerConfig struct {
 	DynamicClient                  dynamic.Interface
+	RESTMapper                     meta.RESTMapper
 	Clientset                      kubernetes.Interface
 	K8sLister                      K8sObjectLister
 	HTTPClient                     *http.Client
@@ -178,7 +180,10 @@ func NewPostCheckRunner(cfg PostCheckRunnerConfig) (*PostCheckRunner, error) {
 	lister := cfg.K8sLister
 	if lister == nil {
 		if cfg.DynamicClient != nil {
-			lister = &dynamicK8sLister{client: cfg.DynamicClient}
+			lister = &dynamicK8sLister{
+				client:     cfg.DynamicClient,
+				restMapper: cfg.RESTMapper,
+			}
 		} else if cfg.Clientset != nil {
 			lister = &clientsetK8sLister{cs: cfg.Clientset}
 		}
@@ -652,22 +657,62 @@ func waitWithContext(ctx context.Context, d time.Duration) error {
 }
 
 type dynamicK8sLister struct {
-	client dynamic.Interface
+	client     dynamic.Interface
+	restMapper meta.RESTMapper
+}
+
+func (l *dynamicK8sLister) resolveGVR(apiVersion, kind string) (schema.GroupVersionResource, bool, error) {
+	gv, err := schema.ParseGroupVersion(strings.TrimSpace(apiVersion))
+	if err != nil {
+		return schema.GroupVersionResource{}, false, fmt.Errorf("invalid apiVersion %q: %w", apiVersion, err)
+	}
+	trimmedKind := strings.TrimSpace(kind)
+	if trimmedKind == "" {
+		return schema.GroupVersionResource{}, false, errors.New("kind is required")
+	}
+	gk := schema.GroupKind{Group: gv.Group, Kind: trimmedKind}
+	if l.restMapper != nil {
+		if mapping, mapErr := l.restMapper.RESTMapping(gk, gv.Version); mapErr == nil {
+			return mapping.Resource, mapping.Scope.Name() == meta.RESTScopeNameNamespace, nil
+		}
+	}
+	switch strings.ToLower(gv.String() + "/" + gk.Kind) {
+	case "v1/pod":
+		return schema.GroupVersionResource{Version: "v1", Resource: "pods"}, true, nil
+	case "v1/service":
+		return schema.GroupVersionResource{Version: "v1", Resource: "services"}, true, nil
+	case "v1/configmap":
+		return schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, true, nil
+	case "v1/persistentvolumeclaim":
+		return schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumeclaims"}, true, nil
+	case "v1/node":
+		return schema.GroupVersionResource{Version: "v1", Resource: "nodes"}, false, nil
+	case "apps/v1/deployment":
+		return schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}, true, nil
+	case "apps/v1/statefulset":
+		return schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "statefulsets"}, true, nil
+	case "apps/v1/daemonset":
+		return schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "daemonsets"}, true, nil
+	case "apps/v1/replicaset":
+		return schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "replicasets"}, true, nil
+	case "batch/v1/job":
+		return schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}, true, nil
+	case "batch/v1/cronjob":
+		return schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "cronjobs"}, true, nil
+	case "networking.k8s.io/v1/ingress":
+		return schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"}, true, nil
+	}
+	plural, _ := meta.UnsafeGuessKindToResource(gv.WithKind(gk.Kind))
+	if plural.Resource == "" {
+		return schema.GroupVersionResource{}, false, fmt.Errorf("cannot resolve GVR for %s %s", apiVersion, kind)
+	}
+	return plural, true, nil
 }
 
 func (l *dynamicK8sLister) ListObjects(ctx context.Context, apiVersion, kind, namespace string, selector *metav1.LabelSelector) ([]map[string]any, error) {
-	gv, err := schema.ParseGroupVersion(apiVersion)
-	if err != nil {
-		return nil, fmt.Errorf("invalid apiVersion %q: %w", apiVersion, err)
-	}
-	meta, err := resolveK8sResourceMeta(kind)
+	gvr, namespaced, err := l.resolveGVR(apiVersion, kind)
 	if err != nil {
 		return nil, err
-	}
-	gvr := schema.GroupVersionResource{
-		Group:    gv.Group,
-		Version:  gv.Version,
-		Resource: meta.resource,
 	}
 	listOpts := metav1.ListOptions{}
 	if selector != nil {
@@ -679,7 +724,7 @@ func (l *dynamicK8sLister) ListObjects(ctx context.Context, apiVersion, kind, na
 	}
 
 	var list *unstructured.UnstructuredList
-	if meta.namespaced && strings.TrimSpace(namespace) != "" {
+	if namespaced && strings.TrimSpace(namespace) != "" {
 		list, err = l.client.Resource(gvr).Namespace(strings.TrimSpace(namespace)).List(ctx, listOpts)
 	} else {
 		list, err = l.client.Resource(gvr).List(ctx, listOpts)

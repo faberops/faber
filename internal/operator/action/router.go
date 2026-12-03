@@ -341,7 +341,13 @@ func (r *Router) Dispatch(ctx context.Context, req DispatchRequest) (*DispatchRe
 	doneTS := metav1.NewTime(r.now().UTC())
 	res.Status.ExecutedAt = &doneTS
 
-	if req.PostCheck != nil && req.PostCheck.Enabled && r.postCheck != nil {
+	runSyncPostCheck := req.PostCheck != nil && req.PostCheck.Enabled && r.postCheck != nil
+	if runSyncPostCheck && actionKind == faberv1beta1.ActionKindOpenPR && (res.AutoMergeResult == nil || !res.AutoMergeResult.Enabled) {
+		// Unmerged PRs have not changed cluster state yet; PostMergeVerifier
+		// runs post-merge verification asynchronously once the PR is merged.
+		runSyncPostCheck = false
+	}
+	if runSyncPostCheck {
 		pcOutcome, pcErr := r.postCheck.Run(ctx, req.PostCheck, PostCheckRunOptions{
 			HTTPAuthToken:       req.PostCheckHTTPAuthToken,
 			PrometheusAuthToken: req.PostCheckPrometheusAuthToken,

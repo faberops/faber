@@ -849,6 +849,7 @@ func (r *AutomationRunReconciler) resolvePostCheckRunner() (*action.PostCheckRun
 	}
 	return action.NewPostCheckRunner(action.PostCheckRunnerConfig{
 		DynamicClient:                  r.DynamicClient,
+		RESTMapper:                     r.RESTMapper,
 		Clientset:                      r.Clientset,
 		HTTPClient:                     r.HTTPClient,
 		AllowPrivateNetworksForTesting: r.AllowPrivateToolsForTesting,

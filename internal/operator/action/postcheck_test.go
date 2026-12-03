@@ -11,7 +11,12 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
@@ -242,5 +247,82 @@ func TestPostCheckRegressionTriggersRollbackAndDemotion(t *testing.T) {
 	}
 	if secretOutcome.Passed || !strings.Contains(secretOutcome.Message, "Secret") {
 		t.Fatalf("expected Secret denial in outcome, got %+v", secretOutcome)
+	}
+}
+
+func TestPostCheckSupportsCustomResourceKindsViaDynamicClient(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	certGVR := schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
+	certObj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "cert-manager.io/v1",
+			"kind":       "Certificate",
+			"metadata": map[string]any{
+				"name":      "wildcard-tls",
+				"namespace": "network",
+			},
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{
+						"type":   "Ready",
+						"status": "True",
+					},
+				},
+			},
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{certGVR: "CertificateList"},
+		certObj,
+	)
+
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "cert-manager.io", Version: "v1"}})
+	mapper.AddSpecific(
+		schema.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "Certificate"},
+		certGVR,
+		schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificate"},
+		meta.RESTScopeNamespace,
+	)
+
+	for _, tc := range []struct {
+		name       string
+		restMapper meta.RESTMapper
+	}{
+		{name: "with_rest_mapper", restMapper: mapper},
+		{name: "without_rest_mapper_fallback", restMapper: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runner, err := NewPostCheckRunner(PostCheckRunnerConfig{
+				DynamicClient: dyn,
+				RESTMapper:    tc.restMapper,
+				PollInterval:  10 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("NewPostCheckRunner: %v", err)
+			}
+			outcome, err := runner.Run(ctx, &PostCheckConfig{
+				Enabled: true,
+				Timeout: 100 * time.Millisecond,
+				Kubernetes: &faberv1beta1.K8sPreCheck{
+					APIVersion: "cert-manager.io/v1",
+					Kind:       "Certificate",
+					Namespace:  "network",
+					PassWhen:   `count > 0 && items.all(c, c.status.conditions.exists(cond, cond.type == "Ready" && cond.status == "True"))`,
+				},
+				OnFailure: faberv1beta1.PostCheckFailureAlert,
+			}, PostCheckRunOptions{})
+			if err != nil {
+				t.Fatalf("PostCheckRunner.Run(Certificate): %v", err)
+			}
+			if !outcome.Passed || outcome.Status != PostCheckStatusPassed {
+				t.Fatalf("expected Certificate postCheck pass, got %+v", outcome)
+			}
+		})
 	}
 }

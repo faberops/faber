@@ -830,7 +830,17 @@ export function Inspector(p: InspectorProps) {
       {/* P1-3 State-specific footer: no disabled Approve or Reject buttons */}
       {run ? (
         <footer className="insp-foot">
-          {waiting ? (
+          {waiting && matchedDetail?.approval?.state && matchedDetail.approval.state !== 'Pending' ? (
+            <div className="foot-outcome">
+              <span>
+                {matchedDetail.approval.state === 'Approved'
+                  ? `Approved${matchedDetail.approval.decidedBy ? ` by ${matchedDetail.approval.decidedBy}` : ''}, resuming run`
+                  : matchedDetail.approval.state === 'Rejected'
+                    ? `Rejected${matchedDetail.approval.decidedBy ? ` by ${matchedDetail.approval.decidedBy}` : ''}, finalising`
+                    : `Approval ${matchedDetail.approval.state.toLowerCase()}`}
+              </span>
+            </div>
+          ) : waiting ? (
             <>
               <div className="trust-note-sentence">
                 <span>{trustSentence(td)}</span>

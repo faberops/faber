@@ -3,6 +3,7 @@ export interface DecisionContext {
   selectedId: string | null;
   detailRunId: string | null;
   detailPhase: string | null;
+  approvalState?: string | null;
   loadingDetail: boolean;
   readOnly: boolean;
   busy: boolean;
@@ -11,13 +12,15 @@ export interface DecisionContext {
 /**
  * Pure guard enforcing P1-1 safety rules:
  * decisions only execute on the Runs view when the loaded detail strictly
- * matches the currently highlighted row and is not loading or busy.
+ * matches the currently highlighted row, is still Pending approval, and is
+ * not loading or busy.
  */
 export function canDecideRun(ctx: DecisionContext): boolean {
   if (ctx.view !== 'runs') return false;
   if (ctx.readOnly || ctx.busy || ctx.loadingDetail) return false;
   if (!ctx.selectedId || !ctx.detailRunId) return false;
   if (ctx.selectedId !== ctx.detailRunId) return false;
+  if (ctx.approvalState && ctx.approvalState !== 'Pending') return false;
   return ctx.detailPhase === 'WaitingApproval';
 }
 

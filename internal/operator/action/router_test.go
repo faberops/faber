@@ -518,6 +518,30 @@ func TestActionRouterObserveFreezeRollbackAndAutoDemotion(t *testing.T) {
 		t.Fatalf("expected RevertPR rollback on postCheck failure, got %d", revertPRCalls.Load())
 	}
 
+	// 4b. open_pr without AutoMerge must NOT run synchronous PostCheck (unmerged PR
+	// is verified asynchronously by PostMergeVerifier after merge).
+	unmergedRes, err := router.Dispatch(ctx, DispatchRequest{
+		ActionName:       "open-pr-hitl",
+		Action:           &faberv1beta1.PlaybookAction{Name: "open-pr-hitl", Kind: faberv1beta1.ActionKindOpenPR, Ceiling: faberv1beta1.TrustLevelHITL, AutoMerge: false},
+		RequestedTrust:   faberv1beta1.TrustLevelHITL,
+		HumanApproved:    true,
+		PlaybookVerified: true,
+		TrustPolicy:      autoPolicy,
+		EarnedTrust:      faberv1beta1.TrustLevelHITL,
+		Evidence:         evPR,
+		PostCheck:        postCheckCfg,
+		OpenPR:           &forge.SyncPRRequest{PolicyName: "pol", DedupeKey: "k-hitl"},
+	})
+	if err != nil {
+		t.Fatalf("Dispatch(open_pr HITL): %v", err)
+	}
+	if unmergedRes.PostCheck != nil {
+		t.Fatalf("expected nil PostCheck for unmerged HITL open_pr, got %+v", unmergedRes.PostCheck)
+	}
+	if revertPRCalls.Load() != 1 {
+		t.Fatalf("expected no extra RevertPR call for unmerged HITL open_pr, got %d", revertPRCalls.Load())
+	}
+
 	// 5. comment_on_pr, push_to_pr, create_issue, webhook, notify, noop.
 	evCommon, _ := passingEvidence()
 	if _, err := router.Dispatch(ctx, DispatchRequest{

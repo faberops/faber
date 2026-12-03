@@ -706,11 +706,12 @@ export function App({ boot }: { boot: Boot }) {
       selectedId: route.run,
       detailRunId: detail?.run.id ?? null,
       detailPhase: detail?.run.phase ?? null,
+      approvalState: detail?.approval?.state ?? null,
       loadingDetail,
       readOnly,
       busy,
     }),
-    [route.view, route.run, detail?.run.id, detail?.run.phase, loadingDetail, readOnly, busy],
+    [route.view, route.run, detail?.run.id, detail?.run.phase, detail?.approval?.state, loadingDetail, readOnly, busy],
   );
   const canDecide = canDecideRun(decisionCtx);
   const armedApprove = isArmedFor(arm, route.run);
@@ -723,8 +724,24 @@ export function App({ boot }: { boot: Boot }) {
       setArm(null);
       setRejectOpen(false);
       try {
-        if (approve) await api.approve(targetRun.id);
-        else await api.reject(targetRun.id, comment);
+        const res = approve ? await api.approve(targetRun.id) : await api.reject(targetRun.id, comment);
+        const decidedState = res.pendingQuorum ? 'Pending' : res.state || (approve ? 'Approved' : 'Rejected');
+        const decidedValue = res.decision || (approve ? 'approved' : 'rejected');
+        setDetail((prev) =>
+          prev && prev.run.id === targetRun.id
+            ? {
+                ...prev,
+                approval: {
+                  required: prev.approval?.required ?? true,
+                  expiresAt: prev.approval?.expiresAt ?? '',
+                  requiredApprovals: prev.approval?.requiredApprovals,
+                  state: decidedState,
+                  decision: decidedValue,
+                  decidedBy: res.decidedBy ?? prev.approval?.decidedBy,
+                },
+              }
+            : prev,
+        );
         showToast(
           'ok',
           `${approve ? 'Approved' : 'Rejected'} ${targetRun.name}`,
@@ -737,17 +754,23 @@ export function App({ boot }: { boot: Boot }) {
         } else {
           await loadDetail(targetRun.id);
           if (approve) {
-            // Follow-up refresh so the opened PR link and Succeeded phase appear promptly even if SSE lags.
-            window.setTimeout(() => {
-              void refreshRunsRef.current();
-              if (routeRunRef.current === targetRun.id) void loadDetail(targetRun.id);
-            }, 2500);
+            // Follow-up refreshes so the opened PR link and Succeeded phase appear promptly even if SSE lags.
+            for (const delay of [1500, 4500]) {
+              window.setTimeout(() => {
+                void refreshRunsRef.current();
+                if (routeRunRef.current === targetRun.id) void loadDetail(targetRun.id);
+              }, delay);
+            }
           }
         }
       } catch (e) {
         const info = describeAPIError(e);
         if (e instanceof APIError && (e.status === 404 || e.status === 409)) {
           await Promise.all([refreshRuns(), loadDetail(targetRun.id)]);
+          if (e.status === 409 && /already been recorded/i.test(info.message)) {
+            showToast('info', `${targetRun.name} already decided`, 'Refreshed latest run state');
+            return;
+          }
         } else {
           await refreshRuns();
         }

@@ -543,6 +543,18 @@ func (s *Server) processApprovalDecision(
 		})
 		s.syncCRApprovalStatus(ctx, run, cp)
 		s.patchCRApprovalAnnotations(ctx, run, decision, actor, comment)
+		if _, pubErr := s.store.Publish(ctx, store.RunEvent{
+			RunID:      cp.RunID,
+			PolicyName: run.PolicyName,
+			Type:       "run.updated",
+			PayloadJSON: marshalJSONOrEmpty(map[string]any{
+				"phase":         run.Phase,
+				"approvalState": approvalStateString(cp.Decision),
+				"decidedBy":     cp.DecidedBy,
+			}),
+		}); pubErr != nil {
+			s.logger.Warn("publish approval decision SSE event failed", slog.String("run_id", cp.RunID), slog.Any("error", pubErr))
+		}
 
 		return &ApprovalDecisionResponse{
 			RunID:             cp.RunID,
@@ -598,6 +610,18 @@ func (s *Server) processApprovalDecision(
 		},
 	})
 	s.patchCRApprovalAnnotations(ctx, run, decision, actor, comment)
+	if _, pubErr := s.store.Publish(ctx, store.RunEvent{
+		RunID:      cp.RunID,
+		PolicyName: run.PolicyName,
+		Type:       "run.updated",
+		PayloadJSON: marshalJSONOrEmpty(map[string]any{
+			"phase":         run.Phase,
+			"approvalState": approvalStateString(cp.Decision),
+			"decidedBy":     cp.DecidedBy,
+		}),
+	}); pubErr != nil {
+		s.logger.Warn("publish rejection decision SSE event failed", slog.String("run_id", cp.RunID), slog.Any("error", pubErr))
+	}
 
 	return &ApprovalDecisionResponse{
 		RunID:             cp.RunID,

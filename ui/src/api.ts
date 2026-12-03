@@ -209,9 +209,16 @@ export const api = {
   run: (id: string, signal?: AbortSignal) => getJSON<RunDetail>(`/api/v1/runs/${encodeURIComponent(id)}`, signal),
   artifactText: async (id: string, signal?: AbortSignal) =>
     (await request(`/api/v1/artifacts/${encodeURIComponent(id)}`, { signal })).text(),
-  approve: (id: string) => postJSON<unknown>(`/api/v1/runs/${encodeURIComponent(id)}/approve`, {}),
+  approve: (id: string) =>
+    postJSON<{ runId?: string; decision?: string; state?: string; decidedBy?: string; pendingQuorum?: boolean }>(
+      `/api/v1/runs/${encodeURIComponent(id)}/approve`,
+      {},
+    ),
   reject: (id: string, comment?: string) =>
-    postJSON<unknown>(`/api/v1/runs/${encodeURIComponent(id)}/reject`, comment ? { comment } : {}),
+    postJSON<{ runId?: string; decision?: string; state?: string; decidedBy?: string; pendingQuorum?: boolean }>(
+      `/api/v1/runs/${encodeURIComponent(id)}/reject`,
+      comment ? { comment } : {},
+    ),
   cancel: (id: string) => postJSON<unknown>(`/api/v1/runs/${encodeURIComponent(id)}/cancel`, {}),
 
   automations: (signal?: AbortSignal) => getJSON<List<Automation>>('/api/v1/automations', signal),
