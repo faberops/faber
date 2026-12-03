@@ -1,0 +1,62 @@
+services:
+  faber:
+    image: ghcr.io/faberops/faber-standalone:v2.3.9
+    build:
+      context: ../..
+      dockerfile: Dockerfile.standalone
+    user: "65532:65532"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command:
+      - --config
+      - /etc/faber/faber.yaml
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./faber.yaml:/etc/faber/faber.yaml:ro
+      - ./faber.d:/etc/faber/faber.d:ro
+      - faber-data:/data
+    tmpfs:
+      - /tmp
+    mem_limit: 128m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/faber-standalone", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  proba:
+    image: ghcr.io/faberops/proba:v2.3.9
+    depends_on:
+      faber:
+        condition: service_healthy
+    environment:
+      FABER_API_UPSTREAM: http://faber:8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /etc/nginx/conf.d
+    mem_limit: 64m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/v1/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  faber-data:

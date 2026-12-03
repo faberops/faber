@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1.10
+# Multi-arch build for faber-standalone (linux/amd64 and linux/arm64).
+# Runs Faber from YAML settings files (faber.yaml + faber.d/*.yaml) with zero
+# Kubernetes cluster required.
+# Stage 1 builds a static CGO_ENABLED=0 Go binary.
+# Stage 2 packages the binary on distroless nonroot (uid/gid 65532) with CA certs.
+
+ARG GO_VERSION=1.27
+ARG VERSION=dev
+
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS go-builder
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
+    go mod download
+
+COPY api/ ./api/
+COPY cmd/faber-standalone/ ./cmd/faber-standalone/
+COPY internal/catalog/ ./internal/catalog/
+COPY internal/connector/ ./internal/connector/
+COPY internal/engine/ ./internal/engine/
+COPY internal/operator/ ./internal/operator/
+COPY internal/observability/ ./internal/observability/
+COPY internal/standalone/ ./internal/standalone/
+COPY internal/store/ ./internal/store/
+COPY internal/ui/*.go ./internal/ui/
+COPY internal/upgrades/ ./internal/upgrades/
+
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION
+
+RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=gobuild,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION}" \
+    -o /out/faber-standalone \
+    ./cmd/faber-standalone
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+USER 65532:65532
+
+COPY --from=go-builder /out/faber-standalone /faber-standalone
+
+# 8080: HTTP JSON API, SSE stream, and webhooks
+# 8082: Optional dedicated webhook ingest listener
+EXPOSE 8080 8082
+
+ENTRYPOINT ["/faber-standalone"]
+CMD ["--config", "/etc/faber/faber.yaml"]

@@ -1,0 +1,140 @@
+# Standalone Faber settings file (no Kubernetes cluster required).
+# Copy to faber.yaml, populate .env, and run: docker compose up -d
+#
+# Validate before starting:
+#   faber-standalone --validate --config ./faber.yaml
+
+namespace: faber
+
+server:
+  apiAddr: ":8080"
+  # Optional dedicated ingest-only webhook port:
+  # webhookAddr: ":8082"
+  publicUrl: "http://localhost:8080"
+  logLevel: "info"
+  uiReadOnly: false
+
+store:
+  driver: sqlite
+  sqlitePath: /data/faber.db
+  # To use PostgreSQL instead of SQLite:
+  # driver: postgres
+  # postgresDsnEnv: FABER_POSTGRES_DSN
+
+memory:
+  enabled: true
+  learningEnabled: true
+
+catalog:
+  refreshInterval: 15m
+  # Optional OCI catalog sources:
+  # sources:
+  #   - oci://ghcr.io/faberops/catalog:latest
+
+# Optional external Kubernetes cluster inspection (omit for pure Git/Webhook/Cron/HTTP mode):
+# kubernetes:
+#   kubeconfig: /etc/faber/kubeconfig
+
+# Named secrets resolved from environment variables or Docker secret files (/run/secrets/*).
+# Never commit plaintext credentials into faber.yaml.
+secrets: {}
+  # example-webhook:
+  #   fromEnv:
+  #     secret: WEBHOOK_SIGNING_SECRET
+  # example-file-secret:
+  #   fromFile:
+  #     apiKey: /run/secrets/openai_api_key
+
+connectors:
+  # Default OpenAI-compatible LLM connector.
+  # Supports OpenAI, LiteLLM, OpenRouter, Ollama, or Anthropic (protocol: anthropic).
+  - name: default-llm
+    type: llm
+    default: true
+    url: https://api.openai.com/v1
+    apiKeyEnv: OPENAI_API_KEY
+    config:
+      protocol: openai
+      defaultModel: gpt-5-mini
+
+  # Optional outbound webhook connector for HITL escalations or ChatOps alerts:
+  # - name: ops-webhook
+  #   type: webhook
+  #   url: https://hooks.example.com/faber
+  #   tokenEnv: WEBHOOK_SIGNING_SECRET
+
+# Optional Git repositories (GitHub, GitLab, Gitea, or Forgejo):
+repositories: []
+  # - name: infra-repo
+  #   provider: github
+  #   owner: your-org
+  #   repo: infra
+  #   defaultBranch: main
+  #   tokenEnv: GITHUB_TOKEN
+  #   guardrails:
+  #     maxChangedFiles: 10
+  #     maxChangedLines: 250
+
+trustPolicies:
+  - name: default-hitl-ceiling
+    defaultTrust: HITL
+    budget:
+      maxActionsPerHour: 10
+      maxActionsPerDay: 50
+      maxCostUsdPerDay: "10.00"
+    approvers:
+      minVotes: 1
+
+playbooks:
+  - name: service-health-triage
+    spec:
+      version: "1.0.0"
+      description: "Read-only incident and service alert triage."
+      prompt: |
+        Investigate the incoming event payload and produce a concise JSON brief
+        with keys: action ("noop" or "escalate"), severity ("low", "medium", "high"),
+        summary, and recommendedNextSteps.
+      triggers:
+        - name: incoming-alert
+          webhook:
+            path: /webhooks/alerts
+      actions:
+        - name: send-brief
+          kind: notify
+          ceiling: Observe
+      routes:
+        - name: observe-brief
+          when: "true"
+          action: noop
+
+  - name: scheduled-digest
+    spec:
+      version: "1.0.0"
+      description: "Periodic operational digest gated by HITL approval before external dispatch."
+      prompt: |
+        Summarize recent operational inputs and return JSON with keys:
+        action ("noop"), summary, and highlights.
+      triggers:
+        - name: daily-digest
+          cron:
+            schedule: "0 9 * * 1-5"
+            timeZone: "UTC"
+      routes:
+        - name: complete
+          when: "true"
+          action: noop
+
+automations:
+  - name: service-health-triage
+    playbook: service-health-triage
+    trust: Observe
+
+  - name: daily-ops-digest
+    playbook: scheduled-digest
+    trust: HITL
+
+# Drop raw Kubernetes CRD YAML files (Playbook, Automation, Connector, Repository, TrustPolicy)
+# straight from faberops/catalog into ./faber.d/ and reload with SIGHUP or container restart.
+include:
+  - ./faber.d/*.yaml
+  - ./faber.d/*.yml

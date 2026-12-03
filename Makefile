@@ -6,6 +6,8 @@ BINARY := $(BIN_DIR)/faber-controller
 CMD_PKG := ./cmd/faber-controller
 FABERCTL_BINARY := $(BIN_DIR)/faberctl
 FABERCTL_PKG := ./cmd/faberctl
+STANDALONE_BINARY := $(BIN_DIR)/faber-standalone
+STANDALONE_PKG := ./cmd/faber-standalone
 
 CONTROLLER_GEN ?= controller-gen
 GOLANGCI_LINT ?= golangci-lint
@@ -16,9 +18,9 @@ UI_WEB_DIR := ui
 API_DOC_OUT ?= docs/reference/api.md
 CLI_DOC_OUT ?= docs/reference/cli.md
 
-.PHONY: all ui-typecheck ui-build build build-faberctl build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas gen-docs sync-version bump-version check-docs helm-check eval vet fmt test test-race lint tidy clean
+.PHONY: all ui-typecheck ui-build build build-faberctl build-standalone build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas gen-docs sync-version bump-version check-docs helm-check eval vet fmt test test-race lint tidy clean
 
-all: generate manifests sync-crds ui-build check-sandbox-schemas check-docs vet test-race eval lint helm-check build build-faberctl
+all: generate manifests sync-crds ui-build check-sandbox-schemas check-docs vet test-race eval lint helm-check build build-faberctl build-standalone
 
 ui-typecheck:
 	cd $(UI_WEB_DIR) && $(PNPM) run typecheck
@@ -33,6 +35,10 @@ build:
 build-faberctl:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 $(GO) build -trimpath -o $(FABERCTL_BINARY) $(FABERCTL_PKG)
+
+build-standalone:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 $(GO) build -trimpath -o $(STANDALONE_BINARY) $(STANDALONE_PKG)
 
 build-linux-arm64:
 	@mkdir -p $(BIN_DIR)
