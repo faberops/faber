@@ -1614,6 +1614,11 @@ func (r *AutomationRunReconciler) updateRunStatus(ctx context.Context, run *fabe
 		if getErr := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &latest); getErr != nil {
 			return err
 		}
+		if latest.Status.Phase.IsTerminal() && !desired.Phase.IsTerminal() {
+			run.ResourceVersion = latest.ResourceVersion
+			run.Status = latest.Status
+			return nil
+		}
 		latest.Status = *desired.DeepCopy()
 		err = r.Status().Update(ctx, &latest)
 		if err == nil {

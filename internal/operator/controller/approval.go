@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -1134,7 +1135,21 @@ func (r *AutomationRunReconciler) syncPendingApprovalStatus(ctx context.Context,
 	if run == nil || cp == nil || r.Client == nil {
 		return
 	}
-	run.Status.Approval = buildApprovalStatus(cp)
+	desiredApproval := buildApprovalStatus(cp)
+	if run.Status.Phase == faberv1beta1.RunPhaseWaitingApproval && reflect.DeepEqual(run.Status.Approval, desiredApproval) {
+		return
+	}
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.Phase = faberv1beta1.RunPhaseWaitingApproval
+	run.Status.FinishedAt = nil
+	run.Status.Approval = desiredApproval
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeReady,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: run.Generation,
+		Reason:             "WaitingApproval",
+		Message:            fmt.Sprintf("paused awaiting human approval until %s", cp.ExpiresAt.UTC().Format(time.RFC3339)),
+	})
 	if err := r.updateRunStatus(ctx, run); err != nil && !apierrors.IsNotFound(err) {
 		r.logger().Warn("sync pending multi-approval CR status failed",
 			slog.String("run_id", cp.RunID),

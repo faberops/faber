@@ -9,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
@@ -452,5 +453,47 @@ func TestDryRunSkipsApprovalPauseAndDefenseInDepthDiffGateOnResume(t *testing.T)
 	}
 	if gotBad.Status.Phase != faberv1beta1.RunPhaseFailed || len(fc.prCalls) != 0 {
 		t.Fatalf("expected Failed and 0 PR calls when resume diff gate denies talos/**, got phase=%s prCalls=%d", gotBad.Status.Phase, len(fc.prCalls))
+	}
+}
+
+func TestSyncPendingApprovalStatusPromotesStaleVerifyingToWaitingApproval(t *testing.T) {
+	t.Parallel()
+
+	scheme := newTestScheme(t)
+	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	run := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "stale-verifying-run",
+			Namespace: "faber",
+		},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "e2e-manifest-fix"},
+		},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseVerifying,
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&faberv1beta1.AutomationRun{}).WithObjects(run).Build()
+	rec := &AutomationRunReconciler{Client: cl}
+	cp := &store.Checkpoint{
+		RunID:             "run-stale-verifying",
+		PolicyNamespace:   "faber",
+		PolicyName:        "e2e-manifest-fix",
+		Decision:          store.ApprovalDecisionPending,
+		RequiredApprovals: 1,
+		ExpiresAt:         now.Add(24 * time.Hour),
+	}
+
+	rec.syncPendingApprovalStatus(context.Background(), run, cp)
+
+	var got faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "faber", Name: "stale-verifying-run"}, &got); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if got.Status.Phase != faberv1beta1.RunPhaseWaitingApproval {
+		t.Fatalf("phase = %s, want WaitingApproval", got.Status.Phase)
+	}
+	if got.Status.Approval == nil || got.Status.Approval.State != faberv1beta1.ApprovalStatePending {
+		t.Fatalf("unexpected approval status: %+v", got.Status.Approval)
 	}
 }
