@@ -1009,6 +1009,10 @@ func (s *Server) startPolicyRun(
 	modelPrimary := s.resolveEffectiveModelPrimary(ctx, auto)
 
 	now := s.now().UTC()
+	initialTrust := string(auto.Spec.Trust)
+	if dryRun {
+		initialTrust = string(faberv1beta1.TrustLevelObserve)
+	}
 	storeRun := &store.Run{
 		ID:            runID,
 		Namespace:     auto.Namespace,
@@ -1020,6 +1024,7 @@ func (s *Server) startPolicyRun(
 		Phase:         string(faberv1beta1.RunPhasePending),
 		Tier:          plannedTier,
 		DryRun:        dryRun,
+		TrustDecision: initialTrust,
 		InputJSON:     string(inputBytes),
 		ModelPrimary:  modelPrimary,
 		StartedAt:     now,

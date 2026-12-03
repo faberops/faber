@@ -224,6 +224,11 @@ export const api = {
   automations: (signal?: AbortSignal) => getJSON<List<Automation>>('/api/v1/automations', signal),
   triggerAutomation: (namespace: string, name: string) =>
     postJSON<{ runId?: string }>(`/api/v1/policies/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/run`, {}),
+  resetCircuit: (name: string, namespace?: string) =>
+    postJSON<{ reset: boolean; automation: string; namespace: string; wasOpen: boolean }>(
+      `/api/v1/automations/${encodeURIComponent(name)}/circuit/reset${queryString({ namespace })}`,
+      {},
+    ),
 
   connectors: (signal?: AbortSignal) => getJSON<List<Connector>>('/api/v1/connectors', signal),
   repositories: (signal?: AbortSignal) => getJSON<List<Repository>>('/api/v1/repositories', signal),

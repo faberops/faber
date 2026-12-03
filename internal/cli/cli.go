@@ -128,6 +128,8 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runPauseOrResume(ctx, subArgs, &gcfg, opts, true)
 	case "resume":
 		return runPauseOrResume(ctx, subArgs, &gcfg, opts, false)
+	case "circuit":
+		return runCircuit(ctx, subArgs, &gcfg, opts)
 	case "scorecard":
 		return runScorecard(ctx, subArgs, &gcfg, opts)
 	case "learning":
@@ -956,6 +958,76 @@ func runPauseOrResume(ctx context.Context, args []string, gcfg *globalConfig, op
 	return formatSystemPauseState(opts.Stdout, state)
 }
 
+func runCircuit(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	if len(args) == 0 {
+		printCircuitUsage(opts.Stderr)
+		return errors.New("circuit subcommand is required (reset)")
+	}
+	action := args[0]
+	rest := args[1:]
+
+	switch action {
+	case "-h", "--help", "help":
+		printCircuitUsage(opts.Stdout)
+		return nil
+	case "reset":
+		return runCircuitReset(ctx, rest, gcfg, opts)
+	default:
+		printCircuitUsage(opts.Stderr)
+		return fmt.Errorf("unknown circuit subcommand %q", action)
+	}
+}
+
+func runCircuitReset(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	var leading string
+	rem := args
+	if len(rem) > 0 && !strings.HasPrefix(rem[0], "-") {
+		leading = rem[0]
+		rem = rem[1:]
+	}
+
+	fs := flag.NewFlagSet("faberctl circuit reset", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	var namespace string
+	fs.StringVar(&namespace, "namespace", "", "Namespace of the Automation resource")
+
+	if err := fs.Parse(rem); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+
+	var targets []string
+	if strings.TrimSpace(leading) != "" {
+		targets = append(targets, strings.TrimSpace(leading))
+	}
+	for _, arg := range fs.Args() {
+		if trimmed := strings.TrimSpace(arg); trimmed != "" {
+			targets = append(targets, trimmed)
+		}
+	}
+	if len(targets) != 1 {
+		return errors.New("circuit reset requires <automation>")
+	}
+
+	client, err := newAPIClient(gcfg, opts, 0)
+	if err != nil {
+		return err
+	}
+	resp, raw, err := client.ResetCircuit(ctx, targets[0], namespace)
+	if err != nil {
+		return err
+	}
+	if gcfg.jsonOutput {
+		return writeRawJSON(opts.Stdout, raw)
+	}
+	return formatCircuitReset(opts.Stdout, resp)
+}
+
 func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
 	fs := flag.NewFlagSet("faberctl scorecard", flag.ContinueOnError)
 	fs.SetOutput(opts.Stderr)
@@ -1380,6 +1452,7 @@ Commands:
   audit                 Export immutable governance audit logs
   pause                 Pause all runs via the global kill switch (--all)
   resume                Resume runs via the global kill switch (--all)
+  circuit               Reset an open Automation circuit breaker
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
   learning              Inspect active learning signals and propose rules pull requests
   memory                List, search, and cascading-forget operational memory entries
@@ -1434,6 +1507,14 @@ Subcommands:
 
 func printAuditUsage(w io.Writer) {
 	writeUsage(w, `Usage: faberctl audit export [--policy <name>] [--namespace <ns>] [--type <eventType>] [--since <RFC3339|duration>] [--limit <n>] [--format jsonl|table]
+`)
+}
+
+func printCircuitUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl circuit <subcommand> [args] [flags]
+
+Subcommands:
+  reset <automation> [--namespace <ns>]
 `)
 }
 

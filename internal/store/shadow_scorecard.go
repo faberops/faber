@@ -10,21 +10,26 @@ import (
 )
 
 type shadowRunRow struct {
-	ID         string
-	Namespace  string
-	PolicyName string
-	DryRun     bool
-	OutputJSON string
-	CostUSD    float64
-	Steps      int
-	PRVerified bool
-	PRState    string
-	StartedAt  time.Time
-	FinishedAt *time.Time
+	ID            string
+	Namespace     string
+	PolicyName    string
+	DryRun        bool
+	TrustDecision string
+	OutputJSON    string
+	CostUSD       float64
+	Steps         int
+	PRVerified    bool
+	PRState       string
+	StartedAt     time.Time
+	FinishedAt    *time.Time
 }
 
 type shadowOutputPayload struct {
 	ShadowMode           bool                     `json:"shadowMode"`
+	Observe              bool                     `json:"observe"`
+	EffectiveTrust       string                   `json:"effectiveTrust"`
+	Trust                string                   `json:"trust"`
+	TrustDecision        json.RawMessage          `json:"trustDecision"`
 	HasChanges           bool                     `json:"hasChanges"`
 	PreCheckPassed       bool                     `json:"preCheckPassed"`
 	PreCheckShortCircuit bool                     `json:"preCheckShortCircuited"`
@@ -45,9 +50,14 @@ type shadowPlanPayload struct {
 }
 
 type shadowActionPayload struct {
-	Status  string `json:"status"`
-	Shadow  bool   `json:"shadow"`
-	Observe bool   `json:"observe"`
+	Status         string `json:"status"`
+	Shadow         bool   `json:"shadow"`
+	Observe        bool   `json:"observe"`
+	EffectiveTrust string `json:"effectiveTrust"`
+}
+
+func isObserveTrustValue(v string) bool {
+	return strings.EqualFold(strings.TrimSpace(v), "observe")
 }
 
 func isShadowActionValue(shadow, observe bool, status string) bool {
@@ -119,8 +129,23 @@ func inspectShadowOutput(outputJSON string) parsedShadowOutput {
 		return res
 	}
 
-	if parsed.ShadowMode {
+	if parsed.ShadowMode || parsed.Observe || isObserveTrustValue(parsed.EffectiveTrust) || isObserveTrustValue(parsed.Trust) {
 		res.isShadow = true
+	}
+	if !res.isShadow && len(parsed.TrustDecision) > 0 {
+		var trustStr string
+		if err := json.Unmarshal(parsed.TrustDecision, &trustStr); err == nil {
+			if isObserveTrustValue(trustStr) {
+				res.isShadow = true
+			}
+		} else {
+			var trustObj struct {
+				Effective string `json:"effective"`
+			}
+			if err := json.Unmarshal(parsed.TrustDecision, &trustObj); err == nil && isObserveTrustValue(trustObj.Effective) {
+				res.isShadow = true
+			}
+		}
 	}
 	res.hasChanges = parsed.HasChanges
 	if parsed.PreCheckPassed || parsed.PreCheckShortCircuit {
@@ -185,6 +210,18 @@ func isShadowActionStep(payloadJSON string) bool {
 	return isShadowActionValue(parsed.Shadow, parsed.Observe, parsed.Status)
 }
 
+func isObserveTrustStep(payloadJSON string) bool {
+	trimmed := strings.TrimSpace(payloadJSON)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	var parsed shadowActionPayload
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return false
+	}
+	return isObserveTrustValue(parsed.EffectiveTrust)
+}
+
 func isPreCheckSkipStep(stepName, payloadJSON string) bool {
 	if strings.EqualFold(strings.TrimSpace(stepName), "ownership_resolve") {
 		return false
@@ -214,7 +251,7 @@ func computeMedianFloat64(values []float64) float64 {
 	return (cp[mid-1] + cp[mid]) / 2.0
 }
 
-func buildShadowScorecard(since, now time.Time, rows []shadowRunRow, stepShadowCounts map[string]int, preCheckSkipped map[string]bool) ShadowScorecard {
+func buildShadowScorecard(since, now time.Time, rows []shadowRunRow, stepShadowCounts map[string]int, stepObserveRuns map[string]bool, preCheckSkipped map[string]bool) ShadowScorecard {
 	out := ShadowScorecard{
 		WindowDays:              computeWindowDays(since, now),
 		SaaSBenchmarkPerRunUSD:  DefaultSaaSBenchmarkPerRunUSD,
@@ -268,7 +305,8 @@ func buildShadowScorecard(since, now time.Time, rows []shadowRunRow, stepShadowC
 		}
 
 		stepCount := stepShadowCounts[r.ID]
-		isShadow := r.DryRun || parsed.isShadow || stepCount > 0
+		isObserve := isObserveTrustValue(r.TrustDecision) || stepObserveRuns[r.ID]
+		isShadow := r.DryRun || isObserve || parsed.isShadow || stepCount > 0
 		if !isShadow {
 			continue
 		}

@@ -476,6 +476,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		Phase:         string(faberv1beta1.RunPhaseRunning),
 		Tier:          plannedTier,
 		DryRun:        run.Spec.DryRun,
+		TrustDecision: resolveStoreRunTrustDecision(&auto, resolved, &run),
 		InputJSON:     string(inputRaw),
 		ModelPrimary:  modelPrimary,
 		StartedAt:     now,
@@ -1324,6 +1325,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		Message:            "automation run completed successfully",
 	})
 	storeRun.Phase = string(faberv1beta1.RunPhaseSucceeded)
+	storeRun.TrustDecision = resolveStoreRunTrustDecision(&auto, resolved, &run)
 	storeRun.FinishedAt = &finishedAt
 
 	r.persistStoreRun(ctx, storeRun)
@@ -1346,6 +1348,22 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	}
 	r.markCompletedKey(execKey)
 	return ctrl.Result{}, nil
+}
+
+func resolveStoreRunTrustDecision(auto *faberv1beta1.Automation, resolved *ResolvedAutomation, run *faberv1beta1.AutomationRun) string {
+	if run != nil && run.Status.TrustDecision != nil && run.Status.TrustDecision.Effective != "" {
+		return string(run.Status.TrustDecision.Effective)
+	}
+	if run != nil && run.Spec.DryRun {
+		return string(faberv1beta1.TrustLevelObserve)
+	}
+	if resolved != nil && resolved.TrustPolicy != nil && (resolved.TrustPolicy.Spec.KillSwitch || resolved.TrustPolicy.Spec.DefaultCeiling == faberv1beta1.TrustLevelObserve) {
+		return string(faberv1beta1.TrustLevelObserve)
+	}
+	if auto != nil && auto.Spec.Trust != "" {
+		return string(auto.Spec.Trust)
+	}
+	return ""
 }
 
 func (r *AutomationRunReconciler) effectiveCompactionConfig() runner.CompactionConfig {

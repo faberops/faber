@@ -531,6 +531,21 @@ func formatSystemPauseState(w io.Writer, state *SystemPauseState) error {
 	return err
 }
 
+func formatCircuitReset(w io.Writer, resp *ResetCircuitResponse) error {
+	if resp == nil {
+		return nil
+	}
+	previous := "CLOSED"
+	if resp.WasOpen {
+		previous = "OPEN"
+	}
+	return fprintf(w, "Circuit Breaker Reset: %s/%s (was %s, now CLOSED)\n",
+		emptyDash(resp.Namespace),
+		emptyDash(resp.Automation),
+		previous,
+	)
+}
+
 func formatScorecard(w io.Writer, card *ShadowScorecard) error {
 	if card == nil {
 		return nil

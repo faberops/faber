@@ -130,6 +130,7 @@ type Run struct {
 	Phase           string     `json:"phase"`
 	Tier            int        `json:"tier"`
 	DryRun          bool       `json:"dryRun"`
+	TrustDecision   string     `json:"effectiveTrust,omitempty"`
 	InputJSON       string     `json:"inputJson,omitempty"`
 	OutputJSON      string     `json:"outputJson,omitempty"`
 	ModelPrimary    string     `json:"modelPrimary,omitempty"`

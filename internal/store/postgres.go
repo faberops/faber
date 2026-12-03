@@ -303,22 +303,22 @@ func (s *PostgresStore) CreateRun(ctx context.Context, run *Run) error {
 	const q = `
 INSERT INTO runs (
 	id, namespace, name, policy_name, repo_name, dedupe_key, target_path, root_cause,
-	trigger_source, phase, tier, dry_run, input_json, output_json,
+	trigger_source, phase, tier, dry_run, trust_decision, input_json, output_json,
 	model_primary, model_verifier, steps,
 	input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd,
 	pr_url, pr_number, pr_branch, pr_commit_sha, pr_verified, pr_state,
 	lesson, suggested_rule, error, started_at, finished_at, updated_at
 ) VALUES (
 	$1, $2, $3, $4, $5, $6, $7, $8,
-	$9, $10, $11, $12, $13, $14,
-	$15, $16, $17,
-	$18, $19, $20, $21, $22,
-	$23, $24, $25, $26, $27, $28,
-	$29, $30, $31, $32, $33, $34
+	$9, $10, $11, $12, $13, $14, $15,
+	$16, $17, $18,
+	$19, $20, $21, $22, $23,
+	$24, $25, $26, $27, $28, $29,
+	$30, $31, $32, $33, $34, $35
 )`
 	_, err := s.pool.Exec(ctx, q,
 		run.ID, run.Namespace, run.Name, run.PolicyName, run.RepoName, run.DedupeKey, run.TargetPath, run.RootCause,
-		run.TriggerSource, run.Phase, run.Tier, run.DryRun, run.InputJSON, run.OutputJSON,
+		run.TriggerSource, run.Phase, run.Tier, run.DryRun, run.TrustDecision, run.InputJSON, run.OutputJSON,
 		run.ModelPrimary, run.ModelVerifier, run.Steps,
 		run.InputTokens, run.CachedTokens, run.OutputTokens, run.ReasoningTokens, run.CostUSD,
 		run.PRURL, run.PRNumber, run.PRBranch, run.PRCommitSHA, run.PRVerified, run.PRState,
@@ -345,28 +345,29 @@ UPDATE runs SET
 	phase = $4,
 	tier = $5,
 	dry_run = $6,
-	input_json = $7,
-	output_json = $8,
-	model_primary = $9,
-	model_verifier = $10,
-	steps = $11,
-	input_tokens = $12,
-	cached_tokens = $13,
-	output_tokens = $14,
-	reasoning_tokens = $15,
-	cost_usd = $16,
-	pr_url = $17,
-	pr_number = $18,
-	pr_branch = $19,
-	pr_commit_sha = $20,
-	pr_verified = $21,
-	pr_state = $22,
-	lesson = $23,
-	suggested_rule = $24,
-	error = $25,
-	finished_at = $26,
-	updated_at = $27
-WHERE id = $28`
+	trust_decision = $7,
+	input_json = $8,
+	output_json = $9,
+	model_primary = $10,
+	model_verifier = $11,
+	steps = $12,
+	input_tokens = $13,
+	cached_tokens = $14,
+	output_tokens = $15,
+	reasoning_tokens = $16,
+	cost_usd = $17,
+	pr_url = $18,
+	pr_number = $19,
+	pr_branch = $20,
+	pr_commit_sha = $21,
+	pr_verified = $22,
+	pr_state = $23,
+	lesson = $24,
+	suggested_rule = $25,
+	error = $26,
+	finished_at = $27,
+	updated_at = $28
+WHERE id = $29`
 	tag, err := s.pool.Exec(ctx, q,
 		run.DedupeKey,
 		run.TargetPath,
@@ -374,6 +375,7 @@ WHERE id = $28`
 		run.Phase,
 		run.Tier,
 		run.DryRun,
+		run.TrustDecision,
 		run.InputJSON,
 		run.OutputJSON,
 		run.ModelPrimary,
@@ -1830,7 +1832,7 @@ func (s *PostgresStore) GetShadowScorecard(ctx context.Context, since time.Time,
 	}
 
 	var b strings.Builder
-	b.WriteString(`SELECT id, namespace, policy_name, dry_run, output_json, cost_usd, steps, pr_verified, pr_state, started_at, finished_at FROM runs`)
+	b.WriteString(`SELECT id, namespace, policy_name, dry_run, trust_decision, output_json, cost_usd, steps, pr_verified, pr_state, started_at, finished_at FROM runs`)
 	if len(clauses) > 0 {
 		b.WriteString(` WHERE `)
 		b.WriteString(strings.Join(clauses, " AND "))
@@ -1847,7 +1849,7 @@ func (s *PostgresStore) GetShadowScorecard(ctx context.Context, since time.Time,
 	for rows.Next() {
 		var r shadowRunRow
 		if scanErr := rows.Scan(
-			&r.ID, &r.Namespace, &r.PolicyName, &r.DryRun, &r.OutputJSON,
+			&r.ID, &r.Namespace, &r.PolicyName, &r.DryRun, &r.TrustDecision, &r.OutputJSON,
 			&r.CostUSD, &r.Steps, &r.PRVerified, &r.PRState, &r.StartedAt, &r.FinishedAt,
 		); scanErr != nil {
 			return ShadowScorecard{}, fmt.Errorf("store: scan shadow scorecard run: %w", scanErr)
@@ -1860,6 +1862,7 @@ func (s *PostgresStore) GetShadowScorecard(ctx context.Context, since time.Time,
 	}
 
 	stepShadowCounts := make(map[string]int)
+	stepObserveRuns := make(map[string]bool)
 	preCheckSkipped := make(map[string]bool)
 	if len(runIDs) > 0 {
 		stepRows, stepErr := s.pool.Query(ctx,
@@ -1879,6 +1882,8 @@ func (s *PostgresStore) GetShadowScorecard(ctx context.Context, since time.Time,
 			case StepKindAction:
 				if isShadowActionStep(payloadJSON) {
 					stepShadowCounts[runID]++
+				} else if isObserveTrustStep(payloadJSON) {
+					stepObserveRuns[runID] = true
 				}
 			case StepKindPreCheck:
 				if isPreCheckSkipStep(name, payloadJSON) {
@@ -1891,7 +1896,7 @@ func (s *PostgresStore) GetShadowScorecard(ctx context.Context, since time.Time,
 		}
 	}
 
-	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts, preCheckSkipped), nil
+	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts, stepObserveRuns, preCheckSkipped), nil
 }
 
 // RecordLearningSignal persists an active learning signal idempotently by Fingerprint.
@@ -2530,7 +2535,7 @@ func scanPGRun(row rowScanner) (*Run, error) {
 	)
 	err := row.Scan(
 		&r.ID, &r.Namespace, &r.Name, &r.PolicyName, &r.RepoName, &r.DedupeKey, &r.TargetPath, &r.RootCause,
-		&r.TriggerSource, &r.Phase, &r.Tier, &r.DryRun, &r.InputJSON, &r.OutputJSON,
+		&r.TriggerSource, &r.Phase, &r.Tier, &r.DryRun, &r.TrustDecision, &r.InputJSON, &r.OutputJSON,
 		&r.ModelPrimary, &r.ModelVerifier, &r.Steps,
 		&r.InputTokens, &r.CachedTokens, &r.OutputTokens, &r.ReasoningTokens, &r.CostUSD,
 		&r.PRURL, &r.PRNumber, &r.PRBranch, &r.PRCommitSHA, &r.PRVerified, &r.PRState,

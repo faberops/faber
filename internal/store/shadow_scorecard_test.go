@@ -251,3 +251,152 @@ func TestShadowScorecardSignedRevertedPRCountsAsFailure(t *testing.T) {
 		t.Fatalf("got VerifiedRuns=%d VerifiedOutcomes=%d Precision=%f, want 2/1/0.5", card.VerifiedRuns, card.VerifiedOutcomes, card.VerifiedPrecision)
 	}
 }
+
+func TestShadowScorecardCountsObserveTrustRunsWithoutDoubleCounting(t *testing.T) {
+	t.Parallel()
+
+	st, err := OpenSQLite(context.Background(), SQLiteOptions{Path: t.TempDir() + "/scorecard-observe-trust.db"})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite store: %v", closeErr)
+		}
+	})
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	fin := now.Add(-15 * time.Minute)
+
+	runs := []*Run{
+		{
+			// Observe trust run with dryRun=false and no action steps (e.g. noop / brief-only run).
+			ID:            "obs-trust-col",
+			Namespace:     "faber",
+			Name:          "obs-1",
+			PolicyName:    "cert-watch",
+			Phase:         "Succeeded",
+			DryRun:        false,
+			TrustDecision: "Observe",
+			Steps:         2,
+			CostUSD:       0.04,
+			OutputJSON:    `{"action":"noop","summary":"certificates healthy"}`,
+			StartedAt:     now.Add(-40 * time.Minute),
+			FinishedAt:    &fin,
+			UpdatedAt:     fin,
+		},
+		{
+			// Observe trust run with dryRun=false, empty TrustDecision column (legacy row),
+			// and an action step carrying effectiveTrust=Observe on a read-only notify route.
+			ID:         "obs-step-trust",
+			Namespace:  "faber",
+			Name:       "obs-2",
+			PolicyName: "cert-watch",
+			Phase:      "Succeeded",
+			DryRun:     false,
+			Steps:      2,
+			CostUSD:    0.03,
+			OutputJSON: `{"action":"notify","summary":"sent digest"}`,
+			StartedAt:  now.Add(-30 * time.Minute),
+			FinishedAt: &fin,
+			UpdatedAt:  fin,
+		},
+		{
+			// Combined dryRun=true + TrustDecision="Observe" + shadowMode output + observe step:
+			// must count exactly once (zero double-counting).
+			ID:            "obs-combined-no-double",
+			Namespace:     "faber",
+			Name:          "obs-3",
+			PolicyName:    "flux-drift",
+			Phase:         "Succeeded",
+			DryRun:        true,
+			TrustDecision: "Observe",
+			Steps:         3,
+			CostUSD:       0.05,
+			OutputJSON:    `{"shadowMode":true,"trustDecision":{"effective":"Observe"}}`,
+			StartedAt:     now.Add(-20 * time.Minute),
+			FinishedAt:    &fin,
+			UpdatedAt:     fin,
+		},
+		{
+			// Live HITL run with dryRun=false must NOT be counted in ShadowRuns or TotalCostUSD.
+			ID:            "live-hitl",
+			Namespace:     "faber",
+			Name:          "live-1",
+			PolicyName:    "pqc-migrator",
+			Phase:         "Succeeded",
+			DryRun:        false,
+			TrustDecision: "HITL",
+			Steps:         4,
+			CostUSD:       0.10,
+			OutputJSON:    `{"action":"open_pr","summary":"opened PR"}`,
+			StartedAt:     now.Add(-10 * time.Minute),
+			FinishedAt:    &fin,
+			UpdatedAt:     fin,
+		},
+	}
+	for _, r := range runs {
+		if err := st.CreateRun(ctx, r); err != nil {
+			t.Fatalf("CreateRun %s: %v", r.ID, err)
+		}
+	}
+
+	if err := st.AppendStep(ctx, &RunStep{
+		RunID:       "obs-step-trust",
+		Seq:         1,
+		Kind:        StepKindAction,
+		Name:        "notify-brief",
+		PayloadJSON: `{"routeName":"notify-brief","kind":"notify","status":"succeeded","observe":false,"effectiveTrust":"Observe"}`,
+	}); err != nil {
+		t.Fatalf("AppendStep obs-step-trust: %v", err)
+	}
+	if err := st.AppendStep(ctx, &RunStep{
+		RunID:       "obs-combined-no-double",
+		Seq:         1,
+		Kind:        StepKindAction,
+		Name:        "open-pr",
+		PayloadJSON: `{"routeName":"open-pr","kind":"open_pr","status":"observe","observe":true,"effectiveTrust":"Observe"}`,
+	}); err != nil {
+		t.Fatalf("AppendStep obs-combined-no-double: %v", err)
+	}
+
+	// Verify TrustDecision round-trips through GetRun.
+	gotRun, err := st.GetRun(ctx, "obs-trust-col")
+	if err != nil {
+		t.Fatalf("GetRun obs-trust-col: %v", err)
+	}
+	if gotRun.TrustDecision != "Observe" {
+		t.Fatalf("GetRun TrustDecision = %q, want Observe", gotRun.TrustDecision)
+	}
+
+	card, err := st.GetShadowScorecard(ctx, now.Add(-24*time.Hour), nil)
+	if err != nil {
+		t.Fatalf("GetShadowScorecard: %v", err)
+	}
+	if card.TotalRuns != 4 {
+		t.Fatalf("TotalRuns = %d, want 4", card.TotalRuns)
+	}
+	if card.ShadowRuns != 3 {
+		t.Fatalf("ShadowRuns = %d, want 3", card.ShadowRuns)
+	}
+	if card.ProposedActions != 1 {
+		t.Fatalf("ProposedActions = %d, want 1", card.ProposedActions)
+	}
+	// Shadow cost = 0.04 + 0.03 + 0.05 = 0.12; total model spend = 0.22.
+	if math.Abs(card.TotalCostUSD-0.12) > 1e-6 {
+		t.Fatalf("TotalCostUSD = %f, want 0.12", card.TotalCostUSD)
+	}
+	if math.Abs(card.ModelSpendUSD-0.22) > 1e-6 {
+		t.Fatalf("ModelSpendUSD = %f, want 0.22", card.ModelSpendUSD)
+	}
+	if len(card.ByPolicy) != 2 {
+		t.Fatalf("ByPolicy len = %d, want 2: %+v", len(card.ByPolicy), card.ByPolicy)
+	}
+	if card.ByPolicy[0].PolicyName != "cert-watch" || card.ByPolicy[0].Runs != 2 || card.ByPolicy[0].ProposedActions != 0 || math.Abs(card.ByPolicy[0].CostUSD-0.07) > 1e-6 {
+		t.Fatalf("unexpected ByPolicy[0]: %+v", card.ByPolicy[0])
+	}
+	if card.ByPolicy[1].PolicyName != "flux-drift" || card.ByPolicy[1].Runs != 1 || card.ByPolicy[1].ProposedActions != 1 || math.Abs(card.ByPolicy[1].CostUSD-0.05) > 1e-6 {
+		t.Fatalf("unexpected ByPolicy[1]: %+v", card.ByPolicy[1])
+	}
+}

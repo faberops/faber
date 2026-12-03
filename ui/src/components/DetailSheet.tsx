@@ -49,6 +49,7 @@ export interface DetailSheetProps {
   onOpenRun: (runId: string) => void;
   onViewPolicyRuns: (policyName: string) => void;
   onTriggerAutomation: (ns: string, name: string) => Promise<void>;
+  onResetCircuit: (ns: string, name: string) => Promise<void>;
   onPromoteMemory: (id: string) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
   onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void>;
@@ -187,78 +188,111 @@ export function DetailSheet(p: DetailSheetProps) {
 
       <div className="insp-body">
         <div key={itemKey} className="insp-fade">
-          {resource.kind === 'automations' ? (
-            <>
-              <div className="insp-sec">
-                <h3><span>Automation</span></h3>
-                <div className="kv">
-                  <span className="k">Namespace</span>
-                  <span className="v">{resource.item.namespace}</span>
-                  <span className="k">Playbook</span>
-                  <span className="v mono">{resource.item.spec.playbookRef?.name ?? 'inline'}</span>
-                  <span className="k">Requested trust</span>
-                  <span className="v"><TrustLabel level={resource.item.spec.trust ?? 'Observe'} /></span>
-                  <span className="k">Effective trust</span>
-                  <span className="v"><TrustLabel level={resource.item.status.trustDecision ?? resource.item.spec.trust ?? 'Observe'} /></span>
-                  <span className="k">Model</span>
-                  <span className="v">{resource.item.effectiveModel ?? 'Default'}</span>
-                  <span className="k">State</span>
-                  <span className="v">
-                    {resource.item.spec.suspended ? <Badge tone="dim">Suspended</Badge> : <Ready ready={resource.item.status.ready} />}
-                  </span>
-                  <span className="k">Last run</span>
-                  <span className="v">
-                    {resource.item.status.lastRunName ? (
-                      <button
-                        type="button"
-                        className="link mono"
-                        onClick={() => p.onOpenRun(resource.item.status.lastRunName!)}
-                      >
-                        {resource.item.status.lastRunName}
-                      </button>
-                    ) : (
-                      <span className="muted">None</span>
-                    )}
-                  </span>
-                </div>
-              </div>
-
-              <div className="sheet-actions">
-                <button type="button" className="btn" onClick={() => p.onViewPolicyRuns(resource.item.name)}>
-                  View runs
-                </button>
-                {!p.readOnly ? (
-                  confirmAction === 'run-now' ? (
-                    <div className="foot-confirm-pair">
-                      <button type="button" className="btn btn-sm-h" onClick={() => setConfirmAction(null)}>
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-primary btn-sm-h"
-                        disabled={actionBusy}
-                        onClick={async () => {
-                          setActionBusy(true);
-                          try {
-                            await p.onTriggerAutomation(resource.item.namespace, resource.item.name);
-                            setConfirmAction(null);
-                          } finally {
-                            setActionBusy(false);
-                          }
-                        }}
-                      >
-                        {actionBusy ? 'Starting' : 'Confirm run now'}
-                      </button>
+          {resource.kind === 'automations' ? (() => {
+            const circuitCond = resource.item.status.conditions?.find((c) => c.type === 'CircuitOpen');
+            const circuitOpen = circuitCond?.status === 'True';
+            return (
+              <>
+                <div className="insp-sec">
+                  <h3><span>Automation</span></h3>
+                  <div className="kv">
+                    <span className="k">Namespace</span>
+                    <span className="v">{resource.item.namespace}</span>
+                    <span className="k">Playbook</span>
+                    <span className="v mono">{resource.item.spec.playbookRef?.name ?? 'inline'}</span>
+                    <span className="k">Requested trust</span>
+                    <span className="v"><TrustLabel level={resource.item.spec.trust ?? 'Observe'} /></span>
+                    <span className="k">Effective trust</span>
+                    <span className="v"><TrustLabel level={resource.item.status.trustDecision ?? resource.item.spec.trust ?? 'Observe'} /></span>
+                    <span className="k">Model</span>
+                    <span className="v">{resource.item.effectiveModel ?? 'Default'}</span>
+                    <span className="k">State</span>
+                    <span className="v">
+                      {resource.item.spec.suspended ? <Badge tone="dim">Suspended</Badge> : <Ready ready={resource.item.status.ready} />}
+                    </span>
+                    {circuitOpen ? (
+                      <>
+                        <span className="k">Circuit breaker</span>
+                        <span className="v"><Badge tone="fail">Open</Badge></span>
+                      </>
+                    ) : null}
+                    <span className="k">Last run</span>
+                    <span className="v">
+                      {resource.item.status.lastRunName ? (
+                        <button
+                          type="button"
+                          className="link mono"
+                          onClick={() => p.onOpenRun(resource.item.status.lastRunName!)}
+                        >
+                          {resource.item.status.lastRunName}
+                        </button>
+                      ) : (
+                        <span className="muted">None</span>
+                      )}
+                    </span>
+                  </div>
+                  {circuitOpen && circuitCond?.message ? (
+                    <div className="failure-block mt-3" role="alert">
+                      <h3>Circuit breaker open</h3>
+                      <p>{circuitCond.message}</p>
                     </div>
-                  ) : (
-                    <button type="button" className="btn-primary btn-sm-h" onClick={() => setConfirmAction('run-now')}>
-                      Run now
+                  ) : null}
+                </div>
+
+                <div className="sheet-actions">
+                  <button type="button" className="btn" onClick={() => p.onViewPolicyRuns(resource.item.name)}>
+                    View runs
+                  </button>
+                  {circuitOpen && !p.readOnly ? (
+                    <button
+                      type="button"
+                      className="btn-danger btn-sm"
+                      disabled={actionBusy}
+                      onClick={async () => {
+                        setActionBusy(true);
+                        try {
+                          await p.onResetCircuit(resource.item.namespace, resource.item.name);
+                        } finally {
+                          setActionBusy(false);
+                        }
+                      }}
+                    >
+                      {actionBusy ? 'Resetting circuit' : 'Reset circuit'}
                     </button>
-                  )
-                ) : null}
-              </div>
-            </>
-          ) : null}
+                  ) : null}
+                  {!p.readOnly ? (
+                    confirmAction === 'run-now' ? (
+                      <div className="foot-confirm-pair">
+                        <button type="button" className="btn btn-sm-h" onClick={() => setConfirmAction(null)}>
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-primary btn-sm-h"
+                          disabled={actionBusy}
+                          onClick={async () => {
+                            setActionBusy(true);
+                            try {
+                              await p.onTriggerAutomation(resource.item.namespace, resource.item.name);
+                              setConfirmAction(null);
+                            } finally {
+                              setActionBusy(false);
+                            }
+                          }}
+                        >
+                          {actionBusy ? 'Starting' : 'Confirm run now'}
+                        </button>
+                      </div>
+                    ) : (
+                      <button type="button" className="btn-primary btn-sm-h" onClick={() => setConfirmAction('run-now')}>
+                        Run now
+                      </button>
+                    )
+                  ) : null}
+                </div>
+              </>
+            );
+          })() : null}
 
           {resource.kind === 'catalog' ? (
             <>

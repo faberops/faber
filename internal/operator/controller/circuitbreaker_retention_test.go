@@ -180,6 +180,99 @@ func TestPerAutomationConsecutiveFailureCircuitBreakerAndRecovery(t *testing.T) 
 	}
 }
 
+func TestPerAutomationCircuitBreakerManualResetUnblocksDuringCooldown(t *testing.T) {
+	sc := newTestScheme(t)
+	ns := "ops"
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	for i := range 2 {
+		fin := now.Add(-time.Duration(6-i) * time.Minute)
+		if err := st.CreateRun(context.Background(), &store.Run{
+			ID:         "reset-fail-" + string(rune('a'+i)),
+			Namespace:  ns,
+			Name:       "reset-fail-run-" + string(rune('a'+i)),
+			PolicyName: "auto-cb-reset",
+			Phase:      string(faberv1beta1.RunPhaseFailed),
+			StartedAt:  fin.Add(-time.Second),
+			FinishedAt: &fin,
+		}); err != nil {
+			t.Fatalf("seed fail run: %v", err)
+		}
+	}
+
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "pb-cb-reset"},
+		Spec:       faberv1beta1.PlaybookSpec{Prompt: "Check."},
+	}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "auto-cb-reset"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: pb.Name},
+			Parameters: map[string]string{
+				"maxConsecutiveFailures": "2",
+				"circuitOpenCooldown":    "30m",
+			},
+		},
+	}
+	runBlocked := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-cb-reset-blocked", UID: "uid-cb-reset-blocked"},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name}, TriggerSource: "cron"},
+	}
+	runAfterReset := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "run-cb-reset-ok", UID: "uid-cb-reset-ok"},
+		Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name}, TriggerSource: "manual"},
+	}
+
+	cl := newFakeClient(t, sc, makeLLMKeySecret(ns, "llm-secret"), makeDefaultLLMConnector(ns), pb, auto, runBlocked, runAfterReset)
+	currentNow := now
+	rec := &AutomationRunReconciler{
+		Client:           cl,
+		Scheme:           sc,
+		Store:            st,
+		LLMClientFactory: staticLLMFactory(&scriptLLMClient{}),
+		Now:              func() time.Time { return currentNow },
+	}
+
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: runBlocked.Name}}); err != nil {
+		t.Fatalf("reconcile blocked: %v", err)
+	}
+	var gotAuto faberv1beta1.Automation
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: auto.Name}, &gotAuto); err != nil {
+		t.Fatalf("get auto: %v", err)
+	}
+	if !isAutomationCircuitConditionOpen(&gotAuto) {
+		t.Fatalf("expected CircuitOpen=True before manual reset")
+	}
+
+	// Simulate manual reset at now + 1m (well inside the 30m cooldown).
+	resetAt := now.Add(time.Minute)
+	meta.SetStatusCondition(&gotAuto.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeCircuitOpen,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: gotAuto.Generation,
+		Reason:             reasonCircuitManualReset,
+		Message:            "automation circuit breaker reset by operator",
+		LastTransitionTime: metav1.NewTime(resetAt),
+	})
+	if err := cl.Status().Update(context.Background(), &gotAuto); err != nil {
+		t.Fatalf("status update manual reset: %v", err)
+	}
+
+	// Triggering a run 1 minute after reset (still inside original 30m cooldown) must succeed.
+	currentNow = now.Add(2 * time.Minute)
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: runAfterReset.Name}}); err != nil {
+		t.Fatalf("reconcile after reset: %v", err)
+	}
+	var gotRun faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: runAfterReset.Name}, &gotRun); err != nil {
+		t.Fatalf("get runAfterReset: %v", err)
+	}
+	if gotRun.Status.Phase != faberv1beta1.RunPhaseSucceeded {
+		t.Fatalf("expected run after manual reset to succeed, got phase=%s err=%q", gotRun.Status.Phase, gotRun.Status.Error)
+	}
+}
+
 func TestStoreRetentionRunnerPrunesCompactsAndLogs(t *testing.T) {
 	st := newTestStore(t)
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)

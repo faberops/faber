@@ -31,6 +31,7 @@ Commands:
   audit                 Export immutable governance audit logs
   pause                 Pause all runs via the global kill switch (--all)
   resume                Resume runs via the global kill switch (--all)
+  circuit               Reset an open Automation circuit breaker
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
   learning              Inspect active learning signals and propose rules pull requests
   memory                List, search, and cascading-forget operational memory entries
@@ -79,6 +80,7 @@ Global flags are accepted before or after any subcommand.
 | [`faberctl audit`](#faberctl-audit) | Export immutable governance audit events. |
 | [`faberctl pause`](#faberctl-pause) | Pause all remediation runs via the global operator kill switch. |
 | [`faberctl resume`](#faberctl-resume) | Resume remediation runs after pausing the global operator kill switch. |
+| [`faberctl circuit`](#faberctl-circuit) | Reset an open per-Automation circuit breaker. |
 | [`faberctl scorecard`](#faberctl-scorecard) | Display or export the rolling Shadow Mode scorecard of verified precision, time to brief, pre-check skip rate, model spend, and estimated savings. |
 | [`faberctl learning`](#faberctl-learning) | Inspect active learning feedback signals and trigger rules pull request proposals. |
 | [`faberctl memory`](#faberctl-memory) | List, full-text search, and cascading-forget tenant-partitioned operational memory entries. |
@@ -415,6 +417,27 @@ Resume remediation runs after pausing the global operator kill switch.
 | --- | --- | --- | --- |
 | `--all` | `bool` | `false` | Apply global kill switch across all policies and namespaces |
 | `--reason` | `string` | - | Optional operator reason recorded in the audit log |
+
+## `faberctl circuit`
+
+Reset an open per-Automation circuit breaker.
+
+```text
+Usage: faberctl circuit <subcommand> [args] [flags]
+
+Subcommands:
+  reset <automation> [--namespace <ns>]
+```
+
+### `faberctl circuit reset`
+
+Clear an open CircuitOpen condition on an Automation so new runs can execute immediately.
+
+**Synopsis**: `faberctl circuit reset <automation> [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--namespace` | `string` | - | Namespace of the Automation resource |
 
 ## `faberctl scorecard`
 

@@ -393,6 +393,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/catalog/render", s.handleRenderCatalogPack)
 	s.mux.HandleFunc("POST /api/v1/policies/{name}/runs", s.handleTriggerPolicyRun)
 	s.mux.HandleFunc("POST /api/v1/policies/{namespace}/{name}/run", s.handleTriggerPolicyRun)
+	s.mux.HandleFunc("POST /api/v1/policies/{name}/circuit/reset", s.handleResetCircuit)
+	s.mux.HandleFunc("POST /api/v1/automations/{name}/circuit/reset", s.handleResetCircuit)
 	s.mux.HandleFunc("GET /api/v1/clusters", s.handleListClusters)
 	s.mux.HandleFunc("POST /api/v1/fleet/ingest", s.handleFleetIngest)
 	s.mux.HandleFunc("POST /api/v1/fleet/commands/{id}/ack", s.handleFleetCommandAck)

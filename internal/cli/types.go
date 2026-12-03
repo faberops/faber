@@ -454,6 +454,14 @@ type SystemPauseRequest struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// ResetCircuitResponse is returned by POST /api/v1/policies/{name}/circuit/reset.
+type ResetCircuitResponse struct {
+	Reset      bool   `json:"reset"`
+	Automation string `json:"automation"`
+	Namespace  string `json:"namespace"`
+	WasOpen    bool   `json:"wasOpen"`
+}
+
 // PolicyShadowSummary aggregates Shadow Mode runs, proposed actions and cost for one policy.
 type PolicyShadowSummary struct {
 	PolicyName      string  `json:"policyName"`

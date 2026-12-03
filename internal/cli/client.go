@@ -686,6 +686,28 @@ func (c *Client) SetSystemPause(ctx context.Context, req SystemPauseRequest) (*S
 	return &out, json.RawMessage(raw), nil
 }
 
+// ResetCircuit calls POST /api/v1/policies/{name}/circuit/reset to clear an open circuit breaker.
+func (c *Client) ResetCircuit(ctx context.Context, automation, namespace string) (*ResetCircuitResponse, json.RawMessage, error) {
+	name := strings.TrimSpace(automation)
+	if name == "" {
+		return nil, nil, errors.New("automation name is required")
+	}
+	q := url.Values{}
+	if ns := strings.TrimSpace(namespace); ns != "" {
+		q.Set("namespace", ns)
+	}
+	path := "/api/v1/policies/" + url.PathEscape(name) + "/circuit/reset"
+	raw, err := c.doJSON(ctx, http.MethodPost, path, q, struct{}{})
+	if err != nil {
+		return nil, nil, err
+	}
+	var out ResetCircuitResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode circuit reset response: %w", err)
+	}
+	return &out, json.RawMessage(raw), nil
+}
+
 // GetScorecard calls GET /api/v1/scorecard with an optional day window and namespace filter.
 func (c *Client) GetScorecard(ctx context.Context, days int, namespace string) (*ShadowScorecard, json.RawMessage, error) {
 	q := url.Values{}

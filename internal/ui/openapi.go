@@ -330,6 +330,56 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 				},
 			},
 		},
+		"/api/v1/policies/{name}/circuit/reset": map[string]any{
+			"post": map[string]any{
+				"operationId": "resetPolicyCircuit",
+				"summary":     "Reset an open Automation circuit breaker",
+				"tags":        []string{"Policies"},
+				"parameters": []map[string]any{
+					pathParam("name", "Automation name"),
+					queryParam("namespace", "Optional Automation namespace", "string"),
+				},
+				"requestBody": map[string]any{
+					"required": false,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/ResetCircuitRequest"},
+						},
+					},
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Circuit breaker reset", map[string]any{"$ref": "#/components/schemas/ResetCircuitResponse"}),
+					"403": jsonResponse("Forbidden in read-only mode or missing permission", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Automation not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"409": jsonResponse("Automation name ambiguous across namespaces", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
+		"/api/v1/automations/{name}/circuit/reset": map[string]any{
+			"post": map[string]any{
+				"operationId": "resetAutomationCircuit",
+				"summary":     "Reset an open Automation circuit breaker",
+				"tags":        []string{"Policies"},
+				"parameters": []map[string]any{
+					pathParam("name", "Automation name"),
+					queryParam("namespace", "Optional Automation namespace", "string"),
+				},
+				"requestBody": map[string]any{
+					"required": false,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/ResetCircuitRequest"},
+						},
+					},
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Circuit breaker reset", map[string]any{"$ref": "#/components/schemas/ResetCircuitResponse"}),
+					"403": jsonResponse("Forbidden in read-only mode or missing permission", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Automation not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"409": jsonResponse("Automation name ambiguous across namespaces", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
 		"/api/v1/repositories": map[string]any{
 			"get": map[string]any{
 				"operationId": "listRepositories",
@@ -936,6 +986,22 @@ func openAPIComponentSchemas() map[string]any {
 				"count": map[string]any{"type": "integer"},
 			},
 			"required": []string{"items", "count"},
+		},
+		"ResetCircuitRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"namespace": map[string]any{"type": "string"},
+			},
+		},
+		"ResetCircuitResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"reset":      map[string]any{"type": "boolean"},
+				"automation": map[string]any{"type": "string"},
+				"namespace":  map[string]any{"type": "string"},
+				"wasOpen":    map[string]any{"type": "boolean"},
+			},
+			"required": []string{"reset", "automation", "namespace", "wasOpen"},
 		},
 		"ConnectorView": map[string]any{
 			"type": "object",

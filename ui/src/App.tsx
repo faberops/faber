@@ -893,6 +893,24 @@ export function App({ boot }: { boot: Boot }) {
     [refreshRuns, navigateView, showToast],
   );
 
+  const handleResetCircuit = useCallback(
+    async (ns: string, name: string) => {
+      try {
+        const res = await api.resetCircuit(name, ns);
+        invalidateCache('automations');
+        setResourceRev((r) => r + 1);
+        showToast(
+          'ok',
+          `Reset circuit for ${name}`,
+          res.wasOpen ? 'Circuit breaker closed' : 'Circuit breaker was already closed',
+        );
+      } catch (e) {
+        showToast('fail', `Could not reset circuit for ${name}`, describeAPIError(e).message);
+      }
+    },
+    [showToast],
+  );
+
   const handlePromoteMemory = useCallback(
     async (id: string) => {
       try {
@@ -1528,6 +1546,7 @@ export function App({ boot }: { boot: Boot }) {
               onOpenRun={(id) => navigateView('runs', { run: id })}
               onViewPolicyRuns={(policyName) => navigateView('runs', { policy: policyName, phase: 'all', q: '' })}
               onTriggerAutomation={handleTriggerAutomation}
+              onResetCircuit={handleResetCircuit}
               onPromoteMemory={handlePromoteMemory}
               onDeleteMemory={handleDeleteMemory}
               onTriggerUpgrade={handleTriggerUpgrade}

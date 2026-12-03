@@ -24,6 +24,7 @@ import (
 const (
 	conditionTypeCircuitOpen        = "CircuitOpen"
 	reasonCircuitOpen               = "CircuitOpen"
+	reasonCircuitManualReset        = "ManualReset"
 	reasonNamespaceCostCapExceeded  = "NamespaceCostCapExceeded"
 	defaultCircuitBreakerWindow     = 24 * time.Hour
 	defaultGlobalCircuitAlertCool   = 15 * time.Minute
@@ -212,6 +213,14 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 		return false, noopRelease, fmt.Errorf("controller: list recent runs for circuit breaker: %w", err)
 	}
 
+	var resetCutoff time.Time
+	if cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen); cond != nil &&
+		cond.Status == metav1.ConditionFalse &&
+		cond.Reason == reasonCircuitManualReset &&
+		!cond.LastTransitionTime.IsZero() {
+		resetCutoff = cond.LastTransitionTime.UTC()
+	}
+
 	consecutiveFailures := 0
 	var lastFailureAt time.Time
 	for i := range recentRuns {
@@ -222,11 +231,14 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 		phase := faberv1beta1.RunPhase(rec.Phase)
 		switch phase {
 		case faberv1beta1.RunPhaseFailed:
-			consecutiveFailures++
 			ts := rec.StartedAt
 			if rec.FinishedAt != nil && !rec.FinishedAt.IsZero() {
 				ts = *rec.FinishedAt
 			}
+			if !resetCutoff.IsZero() && !ts.After(resetCutoff) {
+				continue
+			}
+			consecutiveFailures++
 			if lastFailureAt.IsZero() || ts.After(lastFailureAt) {
 				lastFailureAt = ts
 			}

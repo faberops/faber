@@ -243,14 +243,14 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run *Run) error {
 	const q = `
 INSERT INTO runs (
 	id, namespace, name, policy_name, repo_name, dedupe_key, target_path, root_cause,
-	trigger_source, phase, tier, dry_run, input_json, output_json,
+	trigger_source, phase, tier, dry_run, trust_decision, input_json, output_json,
 	model_primary, model_verifier, steps,
 	input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd,
 	pr_url, pr_number, pr_branch, pr_commit_sha, pr_verified, pr_state,
 	lesson, suggested_rule, error, started_at, finished_at, updated_at
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?,
 	?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
@@ -258,7 +258,7 @@ INSERT INTO runs (
 )`
 	_, err := s.db.ExecContext(ctx, q,
 		run.ID, run.Namespace, run.Name, run.PolicyName, run.RepoName, run.DedupeKey, run.TargetPath, run.RootCause,
-		run.TriggerSource, run.Phase, run.Tier, boolToInt(run.DryRun), run.InputJSON, run.OutputJSON,
+		run.TriggerSource, run.Phase, run.Tier, boolToInt(run.DryRun), run.TrustDecision, run.InputJSON, run.OutputJSON,
 		run.ModelPrimary, run.ModelVerifier, run.Steps,
 		run.InputTokens, run.CachedTokens, run.OutputTokens, run.ReasoningTokens, run.CostUSD,
 		run.PRURL, run.PRNumber, run.PRBranch, run.PRCommitSHA, boolToInt(run.PRVerified), run.PRState,
@@ -285,6 +285,7 @@ UPDATE runs SET
 	phase = ?,
 	tier = ?,
 	dry_run = ?,
+	trust_decision = ?,
 	input_json = ?,
 	output_json = ?,
 	model_primary = ?,
@@ -314,6 +315,7 @@ WHERE id = ?`
 		run.Phase,
 		run.Tier,
 		boolToInt(run.DryRun),
+		run.TrustDecision,
 		run.InputJSON,
 		run.OutputJSON,
 		run.ModelPrimary,
@@ -352,7 +354,7 @@ WHERE id = ?`
 
 const runSelectColumns = `
 	id, namespace, name, policy_name, repo_name, dedupe_key, target_path, root_cause,
-	trigger_source, phase, tier, dry_run, input_json, output_json,
+	trigger_source, phase, tier, dry_run, trust_decision, input_json, output_json,
 	model_primary, model_verifier, steps,
 	input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd,
 	pr_url, pr_number, pr_branch, pr_commit_sha, pr_verified, pr_state,
@@ -1721,7 +1723,7 @@ func scanRun(row rowScanner) (*Run, error) {
 	)
 	err := row.Scan(
 		&r.ID, &r.Namespace, &r.Name, &r.PolicyName, &r.RepoName, &r.DedupeKey, &r.TargetPath, &r.RootCause,
-		&r.TriggerSource, &r.Phase, &r.Tier, &dryRun, &r.InputJSON, &r.OutputJSON,
+		&r.TriggerSource, &r.Phase, &r.Tier, &dryRun, &r.TrustDecision, &r.InputJSON, &r.OutputJSON,
 		&r.ModelPrimary, &r.ModelVerifier, &r.Steps,
 		&r.InputTokens, &r.CachedTokens, &r.OutputTokens, &r.ReasoningTokens, &r.CostUSD,
 		&r.PRURL, &r.PRNumber, &r.PRBranch, &r.PRCommitSHA, &prVerified, &r.PRState,
@@ -1862,7 +1864,7 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 		queryBuilder strings.Builder
 		args         []any
 	)
-	queryBuilder.WriteString(`SELECT id, namespace, policy_name, dry_run, output_json, cost_usd, steps, pr_verified, pr_state, started_at, finished_at FROM runs`)
+	queryBuilder.WriteString(`SELECT id, namespace, policy_name, dry_run, trust_decision, output_json, cost_usd, steps, pr_verified, pr_state, started_at, finished_at FROM runs`)
 	if len(nsFilter) > 0 {
 		placeholders := make([]string, len(nsFilter))
 		for i, ns := range nsFilter {
@@ -1894,7 +1896,7 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 			finishedAtRaw sql.NullString
 		)
 		if scanErr := rows.Scan(
-			&r.ID, &r.Namespace, &r.PolicyName, &dryRunInt, &r.OutputJSON,
+			&r.ID, &r.Namespace, &r.PolicyName, &dryRunInt, &r.TrustDecision, &r.OutputJSON,
 			&r.CostUSD, &r.Steps, &prVerifiedInt, &r.PRState, &startedAtRaw, &finishedAtRaw,
 		); scanErr != nil {
 			return ShadowScorecard{}, fmt.Errorf("store: scan shadow scorecard run: %w", scanErr)
@@ -1922,6 +1924,7 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 	}
 
 	stepShadowCounts := make(map[string]int)
+	stepObserveRuns := make(map[string]bool)
 	preCheckSkipped := make(map[string]bool)
 	if len(runIDSet) > 0 {
 		runIDs := make([]string, 0, len(runIDSet))
@@ -1957,6 +1960,8 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 				case StepKindAction:
 					if isShadowActionStep(payloadJSON) {
 						stepShadowCounts[runID]++
+					} else if isObserveTrustStep(payloadJSON) {
+						stepObserveRuns[runID] = true
 					}
 				case StepKindPreCheck:
 					if isPreCheckSkipStep(name, payloadJSON) {
@@ -1975,7 +1980,7 @@ func (s *SQLiteStore) GetShadowScorecard(ctx context.Context, since time.Time, n
 		}
 	}
 
-	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts, preCheckSkipped), nil
+	return buildShadowScorecard(since, time.Now().UTC(), matchedRows, stepShadowCounts, stepObserveRuns, preCheckSkipped), nil
 }
 
 // RecordLearningSignal persists an active learning signal idempotently by Fingerprint.

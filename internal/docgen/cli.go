@@ -251,6 +251,18 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
+		Name:        "circuit",
+		Description: "Reset an open per-Automation circuit breaker.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"circuit", "reset"},
+				Synopsis:    "faberctl circuit reset <automation> [flags]",
+				Description: "Clear an open CircuitOpen condition on an Automation so new runs can execute immediately.",
+			},
+		},
+	},
+	{
 		Name:        "scorecard",
 		Description: "Display or export the rolling Shadow Mode scorecard of verified precision, time to brief, pre-check skip rate, model spend, and estimated savings.",
 		HasSubcmds:  false,
