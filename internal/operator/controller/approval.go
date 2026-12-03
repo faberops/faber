@@ -1136,7 +1136,35 @@ func (r *AutomationRunReconciler) syncPendingApprovalStatus(ctx context.Context,
 		return
 	}
 	desiredApproval := buildApprovalStatus(cp)
-	if run.Status.Phase == faberv1beta1.RunPhaseWaitingApproval && reflect.DeepEqual(run.Status.Approval, desiredApproval) {
+	hydrated := false
+	if len(cp.CheckpointBlob) > 0 {
+		var payload RunCheckpoint
+		if err := json.Unmarshal(cp.CheckpointBlob, &payload); err == nil {
+			if run.Status.Steps == 0 && payload.Steps > 0 {
+				run.Status.Steps = int32(payload.Steps) // #nosec G115 -- bounded by maxSteps
+				hydrated = true
+			}
+			if run.Status.Usage == nil && (payload.Usage.InputTokens > 0 || payload.Usage.OutputTokens > 0 || payload.Usage.CostUSD > 0) {
+				run.Status.Usage = &faberv1beta1.TokenUsage{
+					InputTokens:     payload.Usage.InputTokens,
+					CachedTokens:    payload.Usage.CachedTokens,
+					OutputTokens:    payload.Usage.OutputTokens,
+					ReasoningTokens: payload.Usage.ReasoningTokens,
+					CostUSD:         formatUSD(payload.Usage.CostUSD),
+				}
+				hydrated = true
+			}
+			if run.Status.Output == nil && len(payload.Output) > 0 {
+				run.Status.Output = &apiextensionsv1.JSON{Raw: append([]byte(nil), payload.Output...)}
+				hydrated = true
+			}
+			if run.Status.Evidence == nil && payload.Evidence != nil {
+				run.Status.Evidence = payload.Evidence.DeepCopy()
+				hydrated = true
+			}
+		}
+	}
+	if !hydrated && run.Status.Phase == faberv1beta1.RunPhaseWaitingApproval && reflect.DeepEqual(run.Status.Approval, desiredApproval) {
 		return
 	}
 	run.Status.ObservedGeneration = run.Generation

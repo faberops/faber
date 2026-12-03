@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -495,5 +496,65 @@ func TestSyncPendingApprovalStatusPromotesStaleVerifyingToWaitingApproval(t *tes
 	}
 	if got.Status.Approval == nil || got.Status.Approval.State != faberv1beta1.ApprovalStatePending {
 		t.Fatalf("unexpected approval status: %+v", got.Status.Approval)
+	}
+}
+
+func TestSyncPendingApprovalStatusHydratesFromCheckpoint(t *testing.T) {
+	scheme := newTestScheme(t)
+	now := time.Date(2026, 12, 3, 19, 42, 31, 0, time.UTC)
+	run := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "raced-pending-run", Namespace: "faber", Generation: 1},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "e2e-v140-k8s-action-rollback"},
+		},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseRunning,
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&faberv1beta1.AutomationRun{}).WithObjects(run).Build()
+	rec := &AutomationRunReconciler{Client: cl}
+	blob, err := json.Marshal(RunCheckpoint{
+		Steps:  2,
+		Output: json.RawMessage(`{"action":"k8s_action","summary":"restart error-app"}`),
+		Usage: CheckpointUsage{
+			InputTokens:  120,
+			OutputTokens: 35,
+			CostUSD:      0.0012,
+		},
+		Evidence: &faberv1beta1.EvidenceStatus{VerdictDigest: "sha256:deadbeef"},
+	})
+	if err != nil {
+		t.Fatalf("marshal checkpoint: %v", err)
+	}
+	cp := &store.Checkpoint{
+		RunID:             "run-raced-pending",
+		PolicyNamespace:   "faber",
+		PolicyName:        "e2e-v140-k8s-action-rollback",
+		CheckpointBlob:    blob,
+		Decision:          store.ApprovalDecisionPending,
+		RequiredApprovals: 1,
+		ExpiresAt:         now.Add(24 * time.Hour),
+	}
+
+	rec.syncPendingApprovalStatus(context.Background(), run, cp)
+
+	var got faberv1beta1.AutomationRun
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "faber", Name: "raced-pending-run"}, &got); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if got.Status.Phase != faberv1beta1.RunPhaseWaitingApproval {
+		t.Fatalf("phase = %s, want WaitingApproval", got.Status.Phase)
+	}
+	if got.Status.Steps != 2 {
+		t.Fatalf("steps = %d, want 2", got.Status.Steps)
+	}
+	if got.Status.Usage == nil || got.Status.Usage.CostUSD == "" || got.Status.Usage.InputTokens != 120 {
+		t.Fatalf("expected hydrated usage, got %+v", got.Status.Usage)
+	}
+	if got.Status.Output == nil || !strings.Contains(string(got.Status.Output.Raw), "restart error-app") {
+		t.Fatalf("expected hydrated output, got %+v", got.Status.Output)
+	}
+	if got.Status.Evidence == nil || got.Status.Evidence.VerdictDigest != "sha256:deadbeef" {
+		t.Fatalf("expected hydrated evidence, got %+v", got.Status.Evidence)
 	}
 }
