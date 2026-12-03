@@ -1,14 +1,14 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
-import { api, loadDiff } from './api';
+import { api, describeAPIError, loadDiff } from './api';
 import { App, type Boot } from './App';
 import { commitRoute, parseRoute, type RouteState } from './urlState';
 import { preload } from './views/Resources';
 import type { Run } from './types';
 
 function pickInitialRun(runs: Run[], route: RouteState): Run | undefined {
-  if (route.run) return runs.find((r) => r.id === route.run);
+  if (route.run) return runs.find((r) => r.id === route.run || r.name === route.run);
   // Below 1024px the inspector is an explicit sheet opened by tapping a row (P2-2).
   if (typeof window !== 'undefined' && window.innerWidth < 1024) return undefined;
   return runs.find((r) => r.phase === 'WaitingApproval') ?? runs[0];
@@ -30,13 +30,14 @@ async function loadBoot(): Promise<Boot> {
     pause: null,
     runs: [],
     detail: null,
+    detailError: null,
     diff: null,
     error: '',
     lastUpdatedAt: null,
   };
   const soft = <T,>(p: Promise<T>) =>
     p.catch((e: unknown) => {
-      if (!boot.error) boot.error = e instanceof Error ? e.message : String(e);
+      if (!boot.error) boot.error = describeAPIError(e).message;
       return null;
     });
 
@@ -60,9 +61,20 @@ async function loadBoot(): Promise<Boot> {
 
   if (route.view === 'runs') {
     const first = pickInitialRun(boot.runs, route);
-    if (first) {
-      boot.detail = await soft(api.run(first.id));
-      if (boot.detail) boot.diff = await loadDiff(boot.detail).catch(() => null);
+    const targetId = first?.id ?? route.run;
+    if (targetId) {
+      try {
+        boot.detail = await api.run(targetId);
+        if (boot.detail) {
+          boot.diff = await loadDiff(boot.detail).catch(() => null);
+          if (boot.detail.run.id && boot.detail.run.id !== boot.route.run) {
+            boot.route = { ...boot.route, run: boot.detail.run.id };
+            commitRoute(boot.route, 'replace');
+          }
+        }
+      } catch (e) {
+        boot.detailError = { ...describeAPIError(e), runId: targetId };
+      }
     }
   }
   return boot;
@@ -80,6 +92,7 @@ const timeout = new Promise<Boot>((resolve) =>
         pause: null,
         runs: [],
         detail: null,
+        detailError: null,
         diff: null,
         error: 'faber-controller did not answer within 2.5s',
         lastUpdatedAt: null,

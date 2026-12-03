@@ -4,10 +4,12 @@ import (
 	"context"
 	"testing"
 
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/upgrades"
 )
 
 func TestResolveAttributionAndForgePRSinkWiring(t *testing.T) {
@@ -51,5 +53,51 @@ func TestResolveAttributionAndForgePRSinkWiring(t *testing.T) {
 	}
 	if len(fc.prCalls) != 1 || fc.prCalls[0].Attribution == nil || fc.prCalls[0].Attribution.Email != "noreply@faberops.dev" {
 		t.Fatalf("expected ForgePRSink to forward attribution, got %+v", fc.prCalls)
+	}
+}
+
+func TestForgePRSinkUsesPackageSlotBranchKeyForUpgrades(t *testing.T) {
+	repo := makeTestRepository("ops", "home-ops")
+	fc := &fakeForgeClient{}
+	sink := &ForgePRSink{
+		ForgeFactory: func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) { return fc, nil },
+	}
+	mkRun := func(name, version, suffix string) *faberv1beta1.AutomationRun {
+		key := "kubernetes/apps/media/plex/app/helmrelease.yaml:ghcr.io/home-operations/plex-next@" + version
+		raw := `{"upgrade":{"key":"` + key + `","kind":"single","packageName":"ghcr.io/home-operations/plex-next","updateType":"patch"}}`
+		return &faberv1beta1.AutomationRun{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: name},
+			Spec: faberv1beta1.AutomationRunSpec{
+				DedupeKey: "upgrade/" + key + suffix,
+				Input:     &apiextensionsv1.JSON{Raw: []byte(raw)},
+			},
+		}
+	}
+
+	auto := &faberv1beta1.Automation{ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "gitops-dependency-upgrader"}}
+	for _, run := range []*faberv1beta1.AutomationRun{
+		mkRun("run-1", "1.43.6", "#hitl-demo-1"),
+		mkRun("run-2", "1.43.7", ""),
+	} {
+		if _, err := sink.OpenOrUpdatePR(context.Background(), PRSinkRequest{
+			Repository: repo,
+			Automation: auto,
+			Run:        run,
+			Output:     []byte(`{"title":"Update plex","summary":"bump tag"}`),
+			Diff:       validSampleDiff(),
+		}); err != nil {
+			t.Fatalf("OpenOrUpdatePR(%s): %v", run.Name, err)
+		}
+	}
+
+	want := "upgrade/kubernetes/apps/media/plex/app/helmrelease.yaml:ghcr.io/home-operations/plex-next"
+	if len(fc.prCalls) != 2 {
+		t.Fatalf("expected 2 PR sync calls, got %d", len(fc.prCalls))
+	}
+	if fc.prCalls[0].DedupeKey != want || fc.prCalls[1].DedupeKey != want {
+		t.Fatalf("expected package-slot branch key %q for both versions, got %q and %q", want, fc.prCalls[0].DedupeKey, fc.prCalls[1].DedupeKey)
+	}
+	if got := upgrades.PackageSlotKey("package.json:@types/node@22.1.0"); got != "package.json:@types/node" {
+		t.Fatalf("expected scoped package slot preserved, got %q", got)
 	}
 }

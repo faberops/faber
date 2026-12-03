@@ -211,7 +211,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	run, err := s.store.GetRun(r.Context(), id)
+	run, err := s.lookupRunByIDOrName(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
 		return
@@ -282,7 +282,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 
 	cancelledActive := false
 	if s.canceller != nil {
-		cancelledActive = s.canceller.Cancel(id)
+		cancelledActive = s.canceller.Cancel(run.ID)
 	}
 
 	phase := run.Phase
@@ -337,7 +337,7 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	run, err := s.store.GetRun(r.Context(), id)
+	run, err := s.lookupRunByIDOrName(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
 		return

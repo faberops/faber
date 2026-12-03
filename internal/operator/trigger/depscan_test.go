@@ -14,6 +14,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -950,5 +951,225 @@ spec:
 	}
 	if len(res3.CreatedRuns) != 1 {
 		t.Fatalf("expected failed upgrade retried after cooldown, got %v", res3.CreatedRuns)
+	}
+}
+
+func TestDependencyScanActiveGateDedupeAndSupersede(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+	oldPub := now.Add(-72 * time.Hour)
+
+	scheme := newDepScanTestScheme(t)
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "depscan-dedupe.db")})
+	if err != nil {
+		t.Fatalf("store.OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	repo := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "home-ops"},
+		Spec: faberv1beta1.RepositorySpec{
+			URL: "https://github.com/acme/home-ops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "acme",
+				Repo:          "home-ops",
+				DefaultBranch: "main",
+			},
+		},
+	}
+	maxPRs := int32(5)
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "gitops-dependency-upgrader"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Version: "2.2.1",
+			Triggers: []faberv1beta1.PlaybookTrigger{
+				{
+					Name: "scan-1h",
+					DependencyScan: &faberv1beta1.DependencyScanTrigger{
+						Interval:         &metav1.Duration{Duration: time.Hour},
+						Managers:         []faberv1beta1.DependencyManager{faberv1beta1.DependencyManagerK8sImage},
+						MaxConcurrentPRs: &maxPRs,
+					},
+				},
+			},
+			Prompt: "upgrade",
+		},
+	}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "gitops-dependency-upgrader"},
+		Spec: faberv1beta1.AutomationSpec{
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "gitops-dependency-upgrader"},
+			Trust:          faberv1beta1.TrustLevelHITL,
+		},
+	}
+
+	// Pre-seed a manual WaitingApproval run with a custom #hitl-demo-1 suffix for 1.43.6.
+	manualRunID := "run-manual-1436"
+	manualInput, _ := json.Marshal(upgrades.BuildRunInputMap(upgrades.RunInput{
+		Repo:        "acme/home-ops",
+		Key:         "kubernetes/apps/media/plex/app/helmrelease.yaml:ghcr.io/home-operations/plex-next@1.43.6",
+		Kind:        upgrades.UpgradeKindSingle,
+		PackageName: "ghcr.io/home-operations/plex-next",
+		UpdateType:  upgrades.UpdateTypePatch,
+	}))
+	manualRun := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "faber",
+			Name:      "gitops-dependency-upgrader-plex-hitl-1",
+			Annotations: map[string]string{
+				faberv1beta1.AnnotationRunID: manualRunID,
+			},
+		},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "gitops-dependency-upgrader"},
+			DedupeKey:     "upgrade/kubernetes/apps/media/plex/app/helmrelease.yaml:ghcr.io/home-operations/plex-next@1.43.6#hitl-demo-1",
+			Input:         &apiextensionsv1.JSON{Raw: manualInput},
+		},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase:         faberv1beta1.RunPhaseWaitingApproval,
+			TranscriptRef: manualRunID,
+			Approval: &faberv1beta1.ApprovalStatus{
+				Required: true,
+				State:    faberv1beta1.ApprovalStatePending,
+			},
+		},
+	}
+	if err := st.CreateRun(context.Background(), &store.Run{
+		ID:         manualRunID,
+		Namespace:  "faber",
+		Name:       manualRun.Name,
+		PolicyName: auto.Name,
+		RepoName:   repo.Name,
+		DedupeKey:  manualRun.Spec.DedupeKey,
+		Phase:      string(faberv1beta1.RunPhaseWaitingApproval),
+		StartedAt:  now.Add(-2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := st.SaveCheckpoint(context.Background(), &store.Checkpoint{
+		RunID:           manualRunID,
+		PolicyNamespace: "faber",
+		PolicyName:      auto.Name,
+		RepoName:        repo.Name,
+		Decision:        store.ApprovalDecisionPending,
+		ExpiresAt:       now.Add(22 * time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(repo, pb, auto, manualRun).Build()
+	repoFiles := map[string][]byte{
+		"kubernetes/apps/media/plex/app/helmrelease.yaml": []byte(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: plex
+  namespace: media
+spec:
+  values:
+    controllers:
+      plex:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/home-operations/plex-next
+              tag: 1.43.5
+`),
+	}
+
+	latestVersion := "1.43.6"
+	poller, err := NewDependencyScanPoller(DependencyScanPollerConfig{
+		K8sClient: k8sClient,
+		Store:     st,
+		RepoFileReader: RepoFileTreeReaderFunc(func(_ context.Context, _ *faberv1beta1.Repository, _ string) (map[string][]byte, error) {
+			return repoFiles, nil
+		}),
+		DatasourceResolver: DatasourceResolverFunc(func(_ context.Context, _ string, _ *faberv1beta1.Automation, _ upgrades.Dependency) (DatasourceResolution, error) {
+			return DatasourceResolution{Releases: []datasource.Release{{Version: latestVersion, PublishedAt: &oldPub}}}, nil
+		}),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewDependencyScanPoller: %v", err)
+	}
+
+	// 1. Same target version already WaitingApproval (even with #hitl-demo-1 suffix) -> skipped.
+	res1, err := poller.ScanOnce(context.Background(), "faber", "gitops-dependency-upgrader", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce 1: %v", err)
+	}
+	if len(res1.CreatedRuns) != 0 {
+		t.Fatalf("expected 0 created runs when same version is already WaitingApproval, got %v", res1.CreatedRuns)
+	}
+
+	// 2. Newer version 1.43.7 arrives -> stale 1.43.6 WaitingApproval run is superseded + 1 new run emitted.
+	latestVersion = "1.43.7"
+	res2, err := poller.ScanOnce(context.Background(), "faber", "gitops-dependency-upgrader", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce 2: %v", err)
+	}
+	if len(res2.CreatedRuns) != 1 {
+		t.Fatalf("expected 1 created run for newer version 1.43.7, got %v", res2.CreatedRuns)
+	}
+
+	var updatedManual faberv1beta1.AutomationRun
+	if err := k8sClient.Get(context.Background(), client.ObjectKey{Namespace: "faber", Name: manualRun.Name}, &updatedManual); err != nil {
+		t.Fatalf("get superseded run: %v", err)
+	}
+	if updatedManual.Status.Phase != faberv1beta1.RunPhaseCancelled {
+		t.Fatalf("expected superseded run phase Cancelled, got %s", updatedManual.Status.Phase)
+	}
+	if !strings.Contains(updatedManual.Status.Error, "superseded by") {
+		t.Fatalf("expected superseded error reason, got %q", updatedManual.Status.Error)
+	}
+	cp, err := st.GetCheckpoint(context.Background(), manualRunID)
+	if err != nil {
+		t.Fatalf("GetCheckpoint: %v", err)
+	}
+	if cp.Decision != store.ApprovalDecisionExpired {
+		t.Fatalf("expected superseded checkpoint decision expired, got %s", cp.Decision)
+	}
+
+	// 3. Another scan while the 1.43.7 run is still Pending -> suppressed (no duplicate).
+	res3, err := poller.ScanOnce(context.Background(), "faber", "gitops-dependency-upgrader", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce 3: %v", err)
+	}
+	if len(res3.CreatedRuns) != 0 {
+		t.Fatalf("expected 0 created runs while 1.43.7 is still Pending, got %v", res3.CreatedRuns)
+	}
+
+	// 4. Newer version 1.43.8 arrives while 1.43.7 is Running -> deferred until in-flight run finishes.
+	var run1437 faberv1beta1.AutomationRun
+	if err := k8sClient.Get(context.Background(), client.ObjectKey{Namespace: "faber", Name: res2.CreatedRuns[0]}, &run1437); err != nil {
+		t.Fatalf("get 1.43.7 run: %v", err)
+	}
+	run1437.Status.Phase = faberv1beta1.RunPhaseRunning
+	if err := k8sClient.Update(context.Background(), &run1437); err != nil {
+		t.Fatalf("update 1.43.7 run to Running: %v", err)
+	}
+	latestVersion = "1.43.8"
+	res4, err := poller.ScanOnce(context.Background(), "faber", "gitops-dependency-upgrader", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce 4: %v", err)
+	}
+	if len(res4.CreatedRuns) != 0 {
+		t.Fatalf("expected 0 created runs while prior version is Running, got %v", res4.CreatedRuns)
+	}
+
+	// 5. Same version 1.43.7 Succeeded with an open PR -> skipped.
+	run1437.Status.Phase = faberv1beta1.RunPhaseSucceeded
+	run1437.Status.PR = &faberv1beta1.PullRequestStatus{Number: 99, State: faberv1beta1.PullRequestStateOpen}
+	if err := k8sClient.Update(context.Background(), &run1437); err != nil {
+		t.Fatalf("update 1.43.7 run to Succeeded with open PR: %v", err)
+	}
+	latestVersion = "1.43.7"
+	res5, err := poller.ScanOnce(context.Background(), "faber", "gitops-dependency-upgrader", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce 5: %v", err)
+	}
+	if len(res5.CreatedRuns) != 0 {
+		t.Fatalf("expected 0 created runs when open PR already exists for 1.43.7, got %v", res5.CreatedRuns)
 	}
 }

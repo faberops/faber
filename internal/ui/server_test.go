@@ -955,3 +955,73 @@ func TestConnectorsPlaybooksAndEffectiveNotificationsAPI(t *testing.T) {
 		t.Fatalf("expected redacted Slack webhook URL, got %q", byName["chat"].URL)
 	}
 }
+
+func TestHandleGetRunResolvesByCRNameFallback(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "faber-name-lookup.db")})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite store: %v", closeErr)
+		}
+	}()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	runID := "10f3000a-1111-2222-3333-444455556666"
+	crName := "gitops-dependency-upgrader-manual-v232"
+	if err := st.CreateRun(ctx, &store.Run{
+		ID:         runID,
+		Namespace:  "faber",
+		Name:       crName,
+		PolicyName: "gitops-dependency-upgrader",
+		RepoName:   "home-ops",
+		Phase:      string(faberv1beta1.RunPhaseSucceeded),
+		StartedAt:  now,
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := st.AppendStep(ctx, &store.RunStep{
+		ID:        "step-1",
+		RunID:     runID,
+		Seq:       1,
+		Kind:      store.StepKindPreCheck,
+		Name:      "fast_path",
+		CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("AppendStep: %v", err)
+	}
+
+	srv, err := NewServer(ServerConfig{Store: st})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Lookup by CR name succeeds and returns steps bound to the UUID.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+crName, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET by CR name status = %d, want 200, body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Run   store.Run       `json:"run"`
+		Steps []store.RunStep `json:"steps"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal run detail: %v", err)
+	}
+	if payload.Run.ID != runID || payload.Run.Name != crName {
+		t.Fatalf("unexpected run payload: %+v", payload.Run)
+	}
+	if len(payload.Steps) != 1 || payload.Steps[0].ID != "step-1" {
+		t.Fatalf("expected steps loaded via canonical run UUID, got %+v", payload.Steps)
+	}
+
+	// Unknown ID or name still returns 404.
+	rec404 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/api/v1/runs/does-not-exist", nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("GET unknown run status = %d, want 404", rec404.Code)
+	}
+}

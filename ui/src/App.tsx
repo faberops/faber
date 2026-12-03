@@ -1,6 +1,6 @@
 import { Tooltip } from '@base-ui/react/tooltip';
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyEvent } from 'react';
-import { api, APIError, latestDiffArtifact, loadDiff } from './api';
+import { api, APIError, describeAPIError, latestDiffArtifact, loadDiff } from './api';
 import { Copy, PhaseBadge, TrustLabel } from './components/Badge';
 import { DetailSheet, type SelectedResource } from './components/DetailSheet';
 import {
@@ -13,7 +13,7 @@ import {
   type QuarantineDialogTarget,
 } from './components/Dialogs';
 import { BrandMark, MenuIcon, MoonIcon, NavIcon, SearchIcon, SunIcon } from './components/Icons';
-import { Inspector } from './components/Inspector';
+import { Inspector, type DetailError } from './components/Inspector';
 import { Palette, type Command } from './components/Palette';
 import { Tabs } from './components/Tabs';
 import { ToastRegion, type ToastItem } from './components/Toast';
@@ -62,6 +62,7 @@ export interface Boot {
   pause: Pause | null;
   runs: Run[];
   detail: RunDetail | null;
+  detailError: DetailError | null;
   diff: string | null;
   error: string;
   lastUpdatedAt: string | null;
@@ -160,6 +161,7 @@ export function App({ boot }: { boot: Boot }) {
   const [whoami, setWhoami] = useState<WhoAmI | null>(boot.whoami);
 
   const [detail, setDetail] = useState<RunDetail | null>(boot.detail);
+  const [detailError, setDetailError] = useState<DetailError | null>(boot.detailError);
   const [diff, setDiff] = useState<string | null>(boot.diff);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
@@ -274,7 +276,10 @@ export function App({ boot }: { boot: Boot }) {
   }, []);
 
   // Live elapsed tick every 1s when viewing a Running run.
-  const selectedRunObj = useMemo(() => runs.find((r) => r.id === route.run) ?? null, [runs, route.run]);
+  const selectedRunObj = useMemo(
+    () => runs.find((r) => r.id === route.run || r.name === route.run) ?? null,
+    [runs, route.run],
+  );
   useEffect(() => {
     if (route.view !== 'runs' || selectedRunObj?.phase !== 'Running') return;
     const id = window.setInterval(() => setNow(Date.now()), 1000);
@@ -287,19 +292,27 @@ export function App({ boot }: { boot: Boot }) {
     const ac = new AbortController();
     detailAbortRef.current = ac;
     setLoadingDetail(true);
+    setDetailError(null);
     try {
       const d = await api.run(id, ac.signal);
       const text = await loadDiff(d, ac.signal).catch(() => null);
       if (ac.signal.aborted) return;
       setDetail(d);
+      setDetailError(null);
       setDiff(text);
+      if (d.run.id && d.run.id !== id) {
+        updateRoute({ run: d.run.id }, 'replace');
+      }
     } catch (e) {
       if (ac.signal.aborted) return;
-      showToast('fail', 'Could not load run detail', e instanceof APIError ? e.message : String(e), () => void loadDetail(id));
+      const info = describeAPIError(e);
+      setDetail(null);
+      setDiff(null);
+      setDetailError({ ...info, runId: id });
     } finally {
       if (!ac.signal.aborted) setLoadingDetail(false);
     }
-  }, [showToast]);
+  }, [showToast, updateRoute]);
 
   // Listen to Back/Forward navigation (P1-8).
   useEffect(() => {
@@ -551,12 +564,17 @@ export function App({ boot }: { boot: Boot }) {
           await loadDetail(targetRun.id);
         }
       } catch (e) {
-        await refreshRuns();
+        const info = describeAPIError(e);
+        if (e instanceof APIError && (e.status === 404 || e.status === 409)) {
+          await Promise.all([refreshRuns(), loadDetail(targetRun.id)]);
+        } else {
+          await refreshRuns();
+        }
         showToast(
           'fail',
           `Could not ${approve ? 'approve' : 'reject'} ${targetRun.name}`,
-          e instanceof Error ? e.message : String(e),
-          () => void commitDecision(approve, comment),
+          info.message,
+          info.retryable ? () => void commitDecision(approve, comment) : undefined,
         );
       } finally {
         setBusy(false);
@@ -587,8 +605,14 @@ export function App({ boot }: { boot: Boot }) {
         showToast('ok', `Cancelled ${runId}`, 'Execution halted');
         await Promise.all([refreshRuns(), loadDetail(runId)]);
       } catch (e) {
-        await refreshRuns();
-        showToast('fail', `Could not cancel ${runId}`, e instanceof Error ? e.message : String(e));
+        const info = describeAPIError(e);
+        await Promise.all([refreshRuns(), loadDetail(runId)]);
+        showToast(
+          'fail',
+          `Could not cancel ${runId}`,
+          info.message,
+          info.retryable ? () => void handleCancelRun(runId) : undefined,
+        );
       } finally {
         setBusy(false);
       }
@@ -605,7 +629,7 @@ export function App({ boot }: { boot: Boot }) {
         setPauseOpen(false);
         showToast('ok', paused ? 'Autonomy paused' : 'Autonomy resumed', reason || undefined);
       } catch (e) {
-        showToast('fail', paused ? 'Could not pause autonomy' : 'Could not resume autonomy', e instanceof Error ? e.message : String(e));
+        showToast('fail', paused ? 'Could not pause autonomy' : 'Could not resume autonomy', describeAPIError(e).message);
       } finally {
         setPauseBusy(false);
       }
@@ -623,7 +647,7 @@ export function App({ boot }: { boot: Boot }) {
           navigateView('runs', { run: res.runId });
         }
       } catch (e) {
-        showToast('fail', `Could not start ${name}`, e instanceof Error ? e.message : String(e));
+        showToast('fail', `Could not start ${name}`, describeAPIError(e).message);
       }
     },
     [refreshRuns, navigateView, showToast],
@@ -678,7 +702,7 @@ export function App({ boot }: { boot: Boot }) {
           res.runName ? `Run ${res.runName} started` : 'Immediate upgrade run queued',
         );
       } catch (e) {
-        showToast('fail', `Could not trigger ${obs.packageName}`, e instanceof Error ? e.message : String(e));
+        showToast('fail', `Could not trigger ${obs.packageName}`, describeAPIError(e).message);
       }
     },
     [refreshRuns, showToast],
@@ -694,7 +718,7 @@ export function App({ boot }: { boot: Boot }) {
         setResourceRev((r) => r + 1);
         showToast('ok', `Quarantined ${req.packageName} ${req.version}`, req.reason || 'Version blocked from auto-upgrade');
       } catch (e) {
-        showToast('fail', `Could not quarantine ${req.packageName}`, e instanceof Error ? e.message : String(e));
+        showToast('fail', `Could not quarantine ${req.packageName}`, describeAPIError(e).message);
       } finally {
         setQuarantineBusy(false);
       }
@@ -1196,6 +1220,7 @@ export function App({ boot }: { boot: Boot }) {
             <Inspector
               selectedRun={selectedRunObj}
               detail={detail}
+              detailError={detailError}
               diff={diff}
               loading={loadingDetail}
               readOnly={readOnly}
@@ -1213,6 +1238,14 @@ export function App({ boot }: { boot: Boot }) {
               onRejectSubmit={(comment) => void commitDecision(false, comment)}
               onCancelRun={(id) => void handleCancelRun(id)}
               onExpandDiff={() => setDiffOpen(true)}
+              onRetryDetail={route.run ? () => void loadDetail(route.run!) : undefined}
+              onClearSelection={() => {
+                setDetailError(null);
+                const fallbackId = isNarrow ? null : (runs.find((r) => r.phase === 'WaitingApproval')?.id ?? runs[0]?.id ?? null);
+                updateRoute({ run: fallbackId }, 'replace');
+                if (fallbackId) void loadDetail(fallbackId);
+              }}
+              clearSelectionLabel={isNarrow ? 'Back to runs' : 'Show latest run'}
               onCloseSheet={hasMobileRunSheet ? () => updateRoute({ run: null }, 'push') : undefined}
               now={now}
             />

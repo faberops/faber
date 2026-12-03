@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { APIError, defaultStatusMessage, describeAPIError, isRetryableStatus } from '../src/api.ts';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction } from '../src/decisionGuard.ts';
 import {
   buildUpgradesSummary,
@@ -240,4 +241,27 @@ test('Upgrades: status tones, filtering, quarantine matching, and summary counts
     display: 'home-operations/flate',
     registry: '',
   });
+});
+
+test('API error classification separates 404/409 from retryable network/5xx errors', () => {
+  assert.equal(isRetryableStatus(404), false);
+  assert.equal(isRetryableStatus(403), false);
+  assert.equal(isRetryableStatus(409), false);
+  assert.equal(isRetryableStatus(0), true);
+  assert.equal(isRetryableStatus(429), true);
+  assert.equal(isRetryableStatus(502), true);
+  assert.equal(isRetryableStatus(503), true);
+
+  const notFound = describeAPIError(new APIError(404, 'run not found'));
+  assert.equal(notFound.status, 404);
+  assert.equal(notFound.retryable, false);
+  assert.equal(notFound.message, 'run not found');
+
+  const gateway = defaultStatusMessage(502, 'Bad Gateway');
+  assert.match(gateway, /temporarily unavailable \(HTTP 502\)/);
+
+  const network = describeAPIError(new TypeError('Failed to fetch'));
+  assert.equal(network.status, 0);
+  assert.equal(network.retryable, true);
+  assert.match(network.message, /Could not reach the Faber controller/);
 });

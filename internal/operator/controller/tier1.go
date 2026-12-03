@@ -239,13 +239,19 @@ func (s *ForgePRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*f
 
 	ef := req.Repository.Spec.EffectiveForge()
 	title, summary, rootCause, lesson, suggestedRule := parsePROutputFields(req.Output)
+	branchDedupeKey := req.Run.Spec.DedupeKey
+	if req.Run.Spec.Input != nil {
+		if in, ok := upgrades.ParseRunInput(req.Run.Spec.Input.Raw); ok {
+			branchDedupeKey = upgrades.BranchDedupeKey(in, branchDedupeKey)
+		}
+	}
 	syncReq := forge.SyncPRRequest{
 		Owner:               ef.Owner,
 		Repo:                ef.Repo,
 		DefaultBranch:       ef.DefaultBranch,
 		BranchPrefix:        ef.BranchPrefix,
 		PolicyName:          req.Automation.Name,
-		DedupeKey:           req.Run.Spec.DedupeKey,
+		DedupeKey:           branchDedupeKey,
 		RunID:               resolveRunID(req.Run),
 		DryRun:              req.Run.Spec.DryRun,
 		Draft:               req.Draft,

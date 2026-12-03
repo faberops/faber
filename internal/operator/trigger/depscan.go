@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -159,6 +160,7 @@ type depScanAutomationState struct {
 type DependencyScanPoller struct {
 	emitter               *triggerRunEmitter
 	preflightReader       client.Reader
+	fullStore             store.Store
 	cursorStore           store.TriggerCursorStore
 	upgradeStore          store.UpgradeStore
 	forgeFactory          forge.Factory
@@ -227,6 +229,7 @@ func NewDependencyScanPoller(cfg DependencyScanPollerConfig) (*DependencyScanPol
 	p := &DependencyScanPoller{
 		emitter:               emitter,
 		preflightReader:       preflightReader,
+		fullStore:             cfg.Store,
 		cursorStore:           cursorStore,
 		upgradeStore:          upgradeStore,
 		forgeFactory:          cfg.ForgeFactory,
@@ -720,6 +723,9 @@ func (p *DependencyScanPoller) ScanOnce(
 	})
 
 	for _, proposal := range planned {
+		if p.reconcileExistingUpgradeGate(ctx, namespace, automationName, proposal, now) {
+			continue
+		}
 		if p.isFailedUpgradeCoolingDown(ctx, namespace, automationName, proposal.Key, now) {
 			p.logger.Info("dependencyScan suppressing recently failed upgrade during cooldown",
 				slog.String("automation", automationName),
@@ -1622,21 +1628,208 @@ func (p *DependencyScanPoller) countOpenUpgradeRuns(ctx context.Context, namespa
 	if err := p.emitter.k8sClient.List(ctx, &list, client.InNamespace(namespace)); err != nil {
 		return 0
 	}
-	count := 0
+	seenSlots := make(map[string]struct{})
 	for i := range list.Items {
 		r := &list.Items[i]
 		if r.Spec.AutomationRef.Name != automationName {
 			continue
 		}
-		if !r.Status.Phase.IsTerminal() {
-			count++
+		open := !r.Status.Phase.IsTerminal() || (r.Status.PR != nil && r.Status.PR.State == faberv1beta1.PullRequestStateOpen)
+		if !open {
 			continue
 		}
-		if r.Status.PR != nil && r.Status.PR.State == faberv1beta1.PullRequestStateOpen {
-			count++
+		_, slot := extractRunUpgradeKeyAndSlot(r)
+		if slot == "" {
+			slot = "run:" + r.Name
+		}
+		seenSlots[slot] = struct{}{}
+	}
+	return len(seenSlots)
+}
+
+func extractRunUpgradeKeyAndSlot(r *faberv1beta1.AutomationRun) (key, slot string) {
+	if r == nil {
+		return "", ""
+	}
+	if r.Spec.Input != nil {
+		if in, ok := upgrades.ParseRunInput(r.Spec.Input.Raw); ok && strings.TrimSpace(in.Key) != "" {
+			k := upgrades.NormalizeUpgradeKey(in.Key)
+			return k, upgrades.PackageSlotKey(k)
 		}
 	}
-	return count
+	dk := strings.TrimSpace(r.Spec.DedupeKey)
+	if strings.HasPrefix(dk, "upgrade/") {
+		k := upgrades.NormalizeUpgradeKey(dk)
+		return k, upgrades.PackageSlotKey(k)
+	}
+	return "", ""
+}
+
+// reconcileExistingUpgradeGate enforces a single active gate per package slot:
+//   - Same slot + same target version with an active run or open PR -> skip.
+//   - Same slot + older target version in WaitingApproval -> cancel the stale
+//     gate as superseded and let the newer version emit cleanly.
+//   - Same slot + older target version still Pending/Settling/Running -> skip
+//     this tick so two sandboxes never collide on the same package.
+func (p *DependencyScanPoller) reconcileExistingUpgradeGate(
+	ctx context.Context,
+	namespace, automationName string,
+	proposal upgrades.PlannedUpgrade,
+	now time.Time,
+) bool {
+	proposalKey := upgrades.NormalizeUpgradeKey(proposal.Key)
+	proposalSlot := upgrades.PackageSlotKey(proposalKey)
+	if proposalKey == "" || proposalSlot == "" {
+		return false
+	}
+	var list faberv1beta1.AutomationRunList
+	if err := p.emitter.k8sClient.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return false
+	}
+
+	var staleWaiting []*faberv1beta1.AutomationRun
+	for i := range list.Items {
+		r := &list.Items[i]
+		if r.Spec.AutomationRef.Name != automationName {
+			continue
+		}
+		rKey, rSlot := extractRunUpgradeKeyAndSlot(r)
+		if rSlot == "" || rSlot != proposalSlot {
+			continue
+		}
+		hasOpenPR := r.Status.PR != nil && r.Status.PR.State == faberv1beta1.PullRequestStateOpen
+		if rKey == proposalKey {
+			if !r.Status.Phase.IsTerminal() || hasOpenPR {
+				p.logger.Info("dependencyScan skipping upgrade with existing active run or open PR",
+					slog.String("automation", automationName),
+					slog.String("upgrade_key", proposal.Key),
+					slog.String("existing_run", r.Name),
+					slog.String("existing_phase", string(r.Status.Phase)),
+				)
+				return true
+			}
+			continue
+		}
+		if r.Status.Phase == faberv1beta1.RunPhaseWaitingApproval {
+			staleWaiting = append(staleWaiting, r)
+			continue
+		}
+		if !r.Status.Phase.IsTerminal() {
+			p.logger.Info("dependencyScan deferring newer upgrade while prior run is in flight",
+				slog.String("automation", automationName),
+				slog.String("upgrade_key", proposal.Key),
+				slog.String("active_run", r.Name),
+				slog.String("active_phase", string(r.Status.Phase)),
+			)
+			return true
+		}
+	}
+
+	for _, stale := range staleWaiting {
+		p.supersedeWaitingApprovalRun(ctx, stale, proposal.Key, now)
+	}
+	return false
+}
+
+func (p *DependencyScanPoller) supersedeWaitingApprovalRun(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+	supersededBy string,
+	now time.Time,
+) {
+	if run == nil {
+		return
+	}
+	msg := "superseded by " + supersededBy
+	nowUTC := now.UTC()
+	nowMeta := metav1.NewTime(nowUTC)
+
+	orig := run.DeepCopy()
+	if run.Annotations == nil {
+		run.Annotations = map[string]string{}
+	}
+	run.Annotations[faberv1beta1.AnnotationCancelRequested] = "true"
+	if err := p.emitter.k8sClient.Patch(ctx, run, client.MergeFrom(orig)); err != nil {
+		p.logger.Warn("dependencyScan annotate superseded run failed",
+			slog.String("run", run.Name),
+			slog.Any("error", err),
+		)
+	}
+
+	run.Status.Phase = faberv1beta1.RunPhaseCancelled
+	run.Status.Error = msg
+	run.Status.FinishedAt = &nowMeta
+	if run.Status.Approval != nil {
+		run.Status.Approval.State = faberv1beta1.ApprovalStateExpired
+	}
+	if err := p.emitter.k8sClient.Status().Update(ctx, run); err != nil {
+		// Fake clients without status subresource may only support plain Update.
+		if updErr := p.emitter.k8sClient.Update(ctx, run); updErr != nil {
+			p.logger.Warn("dependencyScan mark superseded run cancelled failed",
+				slog.String("run", run.Name),
+				slog.Any("error", err),
+			)
+		}
+	}
+
+	runID := strings.TrimSpace(run.Status.TranscriptRef)
+	if runID == "" && run.Annotations != nil {
+		runID = strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationRunID])
+	}
+	if runID == "" {
+		runID = strings.TrimSpace(string(run.UID))
+	}
+	if p.emitter.store != nil {
+		var stRun *store.Run
+		if runID != "" {
+			if r, err := p.emitter.store.GetRun(ctx, runID); err == nil {
+				stRun = r
+			}
+		}
+		if stRun == nil {
+			if r, err := p.emitter.store.GetRunByNamespacedName(ctx, run.Namespace, run.Name); err == nil {
+				stRun = r
+				runID = r.ID
+			}
+		}
+		if stRun != nil {
+			stRun.Phase = string(faberv1beta1.RunPhaseCancelled)
+			stRun.Error = msg
+			stRun.FinishedAt = &nowUTC
+			if err := p.emitter.store.UpdateRun(ctx, stRun); err != nil {
+				p.logger.Warn("dependencyScan update superseded store run failed",
+					slog.String("run_id", stRun.ID),
+					slog.Any("error", err),
+				)
+			}
+		}
+	}
+
+	if p.fullStore != nil && runID != "" {
+		if _, err := p.fullStore.DecideCheckpoint(ctx, runID, store.ApprovalDecisionExpired, "system", msg, nowUTC); err != nil &&
+			!errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrConflict) {
+			p.logger.Warn("dependencyScan expire superseded approval checkpoint failed",
+				slog.String("run_id", runID),
+				slog.Any("error", err),
+			)
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"phase":  string(faberv1beta1.RunPhaseCancelled),
+			"reason": msg,
+		})
+		_, _ = p.fullStore.Publish(ctx, store.RunEvent{
+			RunID:       runID,
+			PolicyName:  run.Spec.AutomationRef.Name,
+			Type:        "run.cancelled",
+			PayloadJSON: string(payload),
+		})
+	}
+
+	p.logger.Info("dependencyScan superseded stale WaitingApproval upgrade run",
+		slog.String("automation", run.Spec.AutomationRef.Name),
+		slog.String("superseded_run", run.Name),
+		slog.String("superseded_by", supersededBy),
+	)
 }
 
 func buildObservationMetadata(

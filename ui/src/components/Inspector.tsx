@@ -22,9 +22,17 @@ import { Badge, Copy, Pass, PhaseBadge, TrustLabel } from './Badge';
 import { BackIcon, ExpandIcon } from './Icons';
 import { Tabs } from './Tabs';
 
+export interface DetailError {
+  status: number;
+  message: string;
+  runId: string;
+  retryable: boolean;
+}
+
 export interface InspectorProps {
   selectedRun: Run | null;
   detail: RunDetail | null;
+  detailError?: DetailError | null;
   diff: string | null;
   loading: boolean;
   readOnly: boolean;
@@ -39,6 +47,9 @@ export interface InspectorProps {
   onRejectSubmit: (comment: string) => void;
   onCancelRun: (runId: string) => void;
   onExpandDiff: () => void;
+  onRetryDetail?: () => void;
+  onClearSelection?: () => void;
+  clearSelectionLabel?: string;
   onCloseSheet?: () => void;
   now: number;
 }
@@ -319,9 +330,11 @@ export function Inspector(p: InspectorProps) {
                 <span>Runs</span>
               </button>
             ) : null}
-            <h2 className="insp-id mono">{run ? run.name : 'No run selected'}</h2>
+            <h2 className="insp-id mono">
+              {run ? run.name : p.detailError ? p.detailError.runId : 'No run selected'}
+            </h2>
           </div>
-          {run ? <PhaseBadge phase={run.phase} /> : null}
+          {run ? <PhaseBadge phase={run.phase} /> : p.detailError ? <Badge tone="fail">{p.detailError.status === 404 ? 'Not found' : 'Error'}</Badge> : null}
         </div>
         <div className="parts">
           {run ? (
@@ -334,6 +347,10 @@ export function Inspector(p: InspectorProps) {
               <span className="sep" aria-hidden="true">/</span>
               <span className="mono" title="Model cost">{usd(run.costUsd)}</span>
             </>
+          ) : p.detailError ? (
+            <span className="muted">
+              {p.detailError.status === 404 ? 'Run is unavailable' : 'Could not load run detail'}
+            </span>
           ) : (
             <span className="muted">Select a run with j and k or a click</span>
           )}
@@ -367,6 +384,19 @@ export function Inspector(p: InspectorProps) {
       >
         {run ? (
           <div key={`${run.id}-${p.tab}`} className="insp-fade">
+            {p.detailError ? (
+              <div className="failure-block insp-inline-err" role="alert">
+                <h3>Could not load full run detail</h3>
+                <p>{p.detailError.message}</p>
+                {p.detailError.retryable && p.onRetryDetail ? (
+                  <div className="insp-error-actions">
+                    <button type="button" className="btn btn-sm" onClick={p.onRetryDetail}>
+                      Retry
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {p.tab === 'change' ? (
               <div className="insp-change">
                 {/* P0-3 Lead block */}
@@ -674,6 +704,27 @@ export function Inspector(p: InspectorProps) {
                 )}
               </div>
             ) : null}
+          </div>
+        ) : p.detailError ? (
+          <div className="insp-error" role="alert">
+            <h3>{p.detailError.status === 404 ? 'Run not found' : 'Could not load run detail'}</h3>
+            <p>
+              {p.detailError.status === 404
+                ? `Run "${p.detailError.runId}" is no longer available or was pruned from history.`
+                : p.detailError.message}
+            </p>
+            <div className="insp-error-actions">
+              {p.detailError.retryable && p.onRetryDetail ? (
+                <button type="button" className="btn-primary btn-sm-h" onClick={p.onRetryDetail}>
+                  Retry
+                </button>
+              ) : null}
+              {p.onClearSelection ? (
+                <button type="button" className="btn btn-sm-h" onClick={p.onClearSelection}>
+                  {p.clearSelectionLabel ?? 'Back to runs'}
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : (
           <div className="empty" style={{ padding: 0 }}>

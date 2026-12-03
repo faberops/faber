@@ -218,3 +218,44 @@ func ParseVerifiedRunMarker(body string) (runName, digest string, ok bool) {
 	}
 	return rn, dg, true
 }
+
+// NormalizeUpgradeKey normalizes an upgrade key or dedupe key by stripping any
+// leading "upgrade/" prefix and any trailing "#..." manual dedupe suffix.
+func NormalizeUpgradeKey(raw string) string {
+	k := strings.TrimSpace(raw)
+	if k == "" {
+		return ""
+	}
+	k = strings.TrimPrefix(k, "upgrade/")
+	if idx := strings.IndexByte(k, '#'); idx >= 0 {
+		k = k[:idx]
+	}
+	return strings.TrimSpace(k)
+}
+
+// PackageSlotKey extracts the stable package or group slot from an upgrade key
+// by removing any target version or digest suffix ("@<version>") and any manual
+// "#..." suffix while preserving lockstep "group:" keys and scoped package names
+// such as "@types/node".
+func PackageSlotKey(upgradeKey string) string {
+	k := NormalizeUpgradeKey(upgradeKey)
+	if k == "" || strings.HasPrefix(k, "group:") {
+		return k
+	}
+	if at := strings.LastIndexByte(k, '@'); at > 0 && k[at-1] != ':' && k[at-1] != '/' {
+		return k[:at]
+	}
+	return k
+}
+
+// BranchDedupeKey returns the package-scoped dedupe key used for deterministic
+// PR branch naming on upgrade runs so newer versions of the same package update
+// an open PR in place instead of opening a duplicate conflicting PR.
+func BranchDedupeKey(in *RunInput, fallback string) string {
+	if in != nil {
+		if slot := PackageSlotKey(in.Key); slot != "" {
+			return "upgrade/" + slot
+		}
+	}
+	return fallback
+}

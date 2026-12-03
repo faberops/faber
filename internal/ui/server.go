@@ -934,9 +934,39 @@ func (s *Server) joinRunRecords(ctx context.Context, runs []store.Run) []RunList
 	return items
 }
 
+// lookupRunByIDOrName resolves a run by its UUID primary key first, falling back
+// to matching a Kubernetes AutomationRun CR name (or "namespace/name") when a
+// caller such as an Automation status link passes the CR name.
+func (s *Server) lookupRunByIDOrName(ctx context.Context, idOrName string) (*store.Run, error) {
+	key := strings.TrimSpace(idOrName)
+	if key == "" {
+		return nil, store.ErrNotFound
+	}
+	run, err := s.store.GetRun(ctx, key)
+	if err == nil || !errors.Is(err, store.ErrNotFound) {
+		return run, err
+	}
+	if ns, name, hasSlash := strings.Cut(key, "/"); hasSlash && ns != "" && name != "" {
+		if byNN, nnErr := s.store.GetRunByNamespacedName(ctx, ns, name); nnErr == nil {
+			return byNN, nil
+		}
+	}
+	runs, listErr := s.store.ListRuns(ctx, store.RunFilter{Limit: 500})
+	if listErr != nil {
+		return nil, listErr
+	}
+	for i := range runs {
+		if runs[i].Name == key || (runs[i].Namespace != "" && runs[i].Namespace+"/"+runs[i].Name == key) {
+			matched := runs[i]
+			return &matched, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	run, err := s.store.GetRun(r.Context(), id)
+	id := strings.TrimSpace(r.PathValue("id"))
+	run, err := s.lookupRunByIDOrName(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		if code, msg := s.auth.authorizeRead(r.Context(), "get", "automationruns", "", ""); code != 0 {
 			s.writeJSON(w, code, map[string]string{"error": msg})
@@ -954,18 +984,19 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
-	steps, err := s.store.ListSteps(r.Context(), id)
+	runID := run.ID
+	steps, err := s.store.ListSteps(r.Context(), runID)
 	if err != nil {
-		s.logger.Error("list steps failed", slog.String("run_id", id), slog.Any("error", err))
+		s.logger.Error("list steps failed", slog.String("run_id", runID), slog.Any("error", err))
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch steps"})
 		return
 	}
 	if steps == nil {
 		steps = []store.RunStep{}
 	}
-	artifacts, err := s.store.ListArtifacts(r.Context(), id)
+	artifacts, err := s.store.ListArtifacts(r.Context(), runID)
 	if err != nil {
-		s.logger.Error("list artifacts failed", slog.String("run_id", id), slog.Any("error", err))
+		s.logger.Error("list artifacts failed", slog.String("run_id", runID), slog.Any("error", err))
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch artifacts"})
 		return
 	}
@@ -993,13 +1024,13 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 				payload["actionResults"] = cr.Status.ActionResults
 			}
 		} else if !apierrors.IsNotFound(crErr) {
-			s.logger.Warn("load AutomationRun record for run detail failed", slog.String("run_id", id), slog.Any("error", crErr))
+			s.logger.Warn("load AutomationRun record for run detail failed", slog.String("run_id", runID), slog.Any("error", crErr))
 		}
 	}
-	if cp, cpErr := s.store.GetCheckpoint(r.Context(), id); cpErr == nil {
+	if cp, cpErr := s.store.GetCheckpoint(r.Context(), runID); cpErr == nil {
 		payload["approval"] = buildRunApprovalView(cp)
 	} else if !errors.Is(cpErr, store.ErrNotFound) {
-		s.logger.Warn("load approval checkpoint for run detail failed", slog.String("run_id", id), slog.Any("error", cpErr))
+		s.logger.Warn("load approval checkpoint for run detail failed", slog.String("run_id", runID), slog.Any("error", cpErr))
 	}
 	s.writeJSON(w, http.StatusOK, payload)
 }

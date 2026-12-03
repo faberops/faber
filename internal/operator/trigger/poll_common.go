@@ -434,6 +434,21 @@ func (e *triggerRunEmitter) emitRun(
 	defer e.queueGate.Unlock()
 
 	if dedupeKey != "" {
+		activeName, err := e.findActiveRun(ctx, resolved, dedupeKey)
+		if err != nil {
+			return nil, false, fmt.Errorf("trigger: check active runs: %w", err)
+		}
+		if activeName != "" {
+			e.logger.Debug("suppressing duplicate trigger while active run exists",
+				slog.String("automation", auto.Name),
+				slog.String("trigger", triggerName),
+				slog.String("trigger_source", triggerSource),
+				slog.String("dedupe_key", dedupeKey),
+				slog.String("active_run", activeName),
+			)
+			return nil, false, nil
+		}
+
 		coalescedName, err := e.findSettlingRun(ctx, resolved, dedupeKey)
 		if err != nil {
 			return nil, false, fmt.Errorf("trigger: check settling runs: %w", err)
@@ -522,6 +537,23 @@ func (e *triggerRunEmitter) emitRun(
 		},
 	})
 	return run, true, nil
+}
+
+func (e *triggerRunEmitter) findActiveRun(ctx context.Context, resolved *ResolvedAutomation, dedupeKey string) (string, error) {
+	var list faberv1beta1.AutomationRunList
+	if err := e.k8sClient.List(ctx, &list, client.InNamespace(resolved.Automation.Namespace)); err != nil {
+		return "", err
+	}
+	for i := range list.Items {
+		r := &list.Items[i]
+		if r.Spec.AutomationRef.Name != resolved.Automation.Name || r.Spec.DedupeKey != dedupeKey {
+			continue
+		}
+		if !r.Status.Phase.IsTerminal() {
+			return r.Name, nil
+		}
+	}
+	return "", nil
 }
 
 func (e *triggerRunEmitter) findSettlingRun(ctx context.Context, resolved *ResolvedAutomation, dedupeKey string) (string, error) {
