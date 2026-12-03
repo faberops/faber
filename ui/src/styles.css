@@ -1410,9 +1410,25 @@
   .cat-toolbar-meta {
     display: inline-flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
     font-size: 12px;
     flex: none;
+  }
+  .cat-sort-select {
+    min-height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: var(--bg-1);
+    color: var(--ink);
+    font-size: 12px;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .cat-sort-select:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .cat-eco-bar {
     display: flex;

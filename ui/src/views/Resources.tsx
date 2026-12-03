@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, 
 import { api } from '../api';
 import {
   CATALOG_ECOSYSTEMS,
+  CATALOG_SORTS,
   categoryLabel,
   countCatalogEcosystems,
   filterCatalogPacks,
+  normalizeCatalogSort,
   normalizeEcosystem,
   primaryEcosystemLabel,
+  sortCatalogPacks,
 } from '../catalogModel';
 import { Badge, Ready, TrustLabel } from '../components/Badge';
 import type { SelectedResource } from '../components/DetailSheet';
@@ -677,9 +680,11 @@ export function CatalogView(p: ResourceViewProps) {
   const load = useLoad('catalog', p.rev);
   const category = p.route.cat || 'all';
   const ecosystem = normalizeEcosystem(p.route.eco);
+  const sort = normalizeCatalogSort(p.route.sort);
   const q = p.route.q;
   const setCategory = (cat: string) => p.onUpdateRoute({ cat }, 'replace');
   const setEcosystem = (eco: string) => p.onUpdateRoute({ eco }, 'replace');
+  const setSort = (next: string) => p.onUpdateRoute({ sort: next }, 'replace');
   const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, (r) => r.id, (item) => ({ kind: 'catalog', item }), p.onSyncSelected);
@@ -716,8 +721,12 @@ export function CatalogView(p: ResourceViewProps) {
           const visibleEcosystems = CATALOG_ECOSYSTEMS.filter(
             (e) => e.key === 'all' || e.key === ecosystem || ecoCounts[e.key] > 0,
           );
-          const filtered = filterCatalogPacks(rows, { category, ecosystem, query: q });
-          const hasActiveFilter = category !== 'all' || ecosystem !== 'all' || q.trim().length > 0;
+          const filtered = sortCatalogPacks(
+            filterCatalogPacks(rows, { category, ecosystem, query: q }),
+            sort,
+          );
+          const hasActiveFilter =
+            category !== 'all' || ecosystem !== 'all' || sort !== 'recommended' || q.trim().length > 0;
           return (
             <>
               <div className="view-toolbar cat-toolbar" aria-label="Catalog filters">
@@ -733,6 +742,20 @@ export function CatalogView(p: ResourceViewProps) {
                     </div>
                   </div>
                   <div className="cat-toolbar-meta">
+                    <label className="sr-only" htmlFor="proba-catalog-sort">Sort catalog packs</label>
+                    <select
+                      id="proba-catalog-sort"
+                      className="cat-sort-select"
+                      aria-label="Sort catalog packs"
+                      value={sort}
+                      onChange={(e) => setSort(e.target.value)}
+                    >
+                      {CATALOG_SORTS.map((s) => (
+                        <option key={s.key} value={s.key}>
+                          Sort: {s.label}
+                        </option>
+                      ))}
+                    </select>
                     <span className="muted mono nw" role="status">
                       {filtered.length} of {rows.length} {rows.length === 1 ? 'pack' : 'packs'}
                     </span>
@@ -740,7 +763,7 @@ export function CatalogView(p: ResourceViewProps) {
                       <button
                         type="button"
                         className="btn btn-xs"
-                        onClick={() => p.onUpdateRoute({ cat: 'all', eco: 'all', q: '' }, 'replace')}
+                        onClick={() => p.onUpdateRoute({ cat: 'all', eco: 'all', sort: 'recommended', q: '' }, 'replace')}
                       >
                         Reset
                       </button>

@@ -30,6 +30,7 @@ export interface RouteState {
   row: string | null;
   cat: string;
   eco: string;
+  sort: string;
   tier: string;
   auto: string;
   utab: UpgradesTabKey;
@@ -61,6 +62,7 @@ const VALID_UTABS = new Set<string>(['queue', 'prs', 'quarantines']);
 const VALID_SOAKS = new Set<string>(['all', 'soaking', 'ready', 'bypassed', 'deferred']);
 const VALID_TIERS = new Set<string>(['all', 'gold', 'silver', 'bronze']);
 const VALID_ECOS = new Set<string>(['all', 'aws', 'azure', 'gke', 'alibaba', 'hetzner', 'gitops']);
+const VALID_SORTS = new Set<string>(['recommended', 'name-asc', 'name-desc', 'ecosystem', 'trust', 'category']);
 const VALID_AUDIT_WINDOWS = new Set<string>(['24h', '7d', '30d', 'all']);
 
 export function parseRoute(hash: string, search = ''): { route: RouteState; hadLegacyRun: boolean } {
@@ -80,6 +82,7 @@ export function parseRoute(hash: string, search = ''): { route: RouteState; hadL
   const soakRaw = hashParams.get('soak') || 'all';
   const tierRaw = hashParams.get('tier') || 'all';
   const ecoRaw = hashParams.get('eco') || 'all';
+  const sortRaw = hashParams.get('sort') || 'recommended';
   const sinceRaw = hashParams.get('since') || '7d';
   const daysRaw = Number(hashParams.get('days') || '7');
 
@@ -95,6 +98,7 @@ export function parseRoute(hash: string, search = ''): { route: RouteState; hadL
       row: hashParams.get('row') || null,
       cat: hashParams.get('cat') || 'all',
       eco: VALID_ECOS.has(ecoRaw) ? ecoRaw : 'all',
+      sort: VALID_SORTS.has(sortRaw) ? sortRaw : 'recommended',
       tier: VALID_TIERS.has(tierRaw) ? tierRaw : 'all',
       auto: hashParams.get('auto') || '',
       utab: (VALID_UTABS.has(utabRaw) ? utabRaw : 'queue') as UpgradesTabKey,
@@ -122,6 +126,7 @@ export function buildHash(route: RouteState): string {
     if (route.view === 'catalog') {
       if (route.cat && route.cat !== 'all') p.set('cat', route.cat);
       if (route.eco && route.eco !== 'all') p.set('eco', route.eco);
+      if (route.sort && route.sort !== 'recommended') p.set('sort', route.sort);
     } else if (route.view === 'memory') {
       if (route.tier && route.tier !== 'all') p.set('tier', route.tier);
       if (route.auto) p.set('auto', route.auto);

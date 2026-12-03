@@ -1,6 +1,29 @@
 import type { CatalogEntry } from './types';
 
 export type CatalogEcosystemKey = 'all' | 'aws' | 'azure' | 'gke' | 'alibaba' | 'hetzner' | 'gitops';
+export type CatalogSortKey = 'recommended' | 'name-asc' | 'name-desc' | 'ecosystem' | 'trust' | 'category';
+
+export interface CatalogSortMeta {
+  key: CatalogSortKey;
+  label: string;
+}
+
+export const CATALOG_SORTS: readonly CatalogSortMeta[] = [
+  { key: 'recommended', label: 'Recommended' },
+  { key: 'name-asc', label: 'Name (A to Z)' },
+  { key: 'name-desc', label: 'Name (Z to A)' },
+  { key: 'ecosystem', label: 'Cloud / ecosystem' },
+  { key: 'trust', label: 'Trust level' },
+  { key: 'category', label: 'Category' },
+] as const;
+
+const VALID_SORTS = new Set<string>(CATALOG_SORTS.map((s) => s.key));
+
+export function normalizeCatalogSort(raw?: string | null): CatalogSortKey {
+  if (!raw) return 'recommended';
+  const k = raw.trim().toLowerCase();
+  return (VALID_SORTS.has(k) ? k : 'recommended') as CatalogSortKey;
+}
 
 export interface CatalogEcosystemMeta {
   key: CatalogEcosystemKey;
@@ -29,28 +52,28 @@ export function normalizeEcosystem(raw?: string | null): CatalogEcosystemKey {
 const CLOUD_PATTERNS: { key: Exclude<CatalogEcosystemKey, 'all' | 'gitops'>; re: RegExp }[] = [
   {
     key: 'aws',
-    re: /\b(aws|eks|ec2|ebs|efs|rds|ecr|iam|karpenter|cloudwatch|alb|route53|fargate|irsa)\b/i,
+    re: /\b(aws|eks|ec2|ebs|efs|rds|ecr|iam|karpenter|cloudwatch|alb|route53|fargate|irsa|gp3|s3|sqs)\b/i,
   },
   {
     key: 'azure',
-    re: /\b(azure|aks|acr|keyvault|entra|azwi|cosmosdb|appgw|agic|azurefile|azuredisk)\b/i,
+    re: /\b(azure|aks|keyvault|entra|azwi|cosmosdb|appgw|agic|agfc|aso|azurefile|azuredisk)\b/i,
   },
   {
     key: 'gke',
-    re: /\b(gke|gcp|google|cloudsql|autopilot|binauth|config-connector|dataplane-v2|gmp|gke-workload-identity)\b/i,
+    re: /\b(gke|gcp|google|cloudsql|autopilot|binauth|config-connector|dataplane-v2|gmp|configsync|gkebackup|tau-t2a)\b/i,
   },
   {
     key: 'alibaba',
-    re: /\b(alibaba|aliyun|alicloud|ack|oss|sls|arms|terway|ram|rrsa|acr-cn)\b/i,
+    re: /\b(alibaba|aliyun|alicloud|ack|oss|sls|arms|terway|ram|rrsa|eci|acr-cn)\b/i,
   },
   {
     key: 'hetzner',
-    re: /\b(hetzner|hcloud|scaleway|ovh|ovhcloud|ionos|exoscale|stackit|eu-sovereign|sovereign)\b/i,
+    re: /\b(hetzner|hcloud|hccm|scaleway|kapsule|kosmos|ovh|ovhcloud|mks|digitalocean|doks|civo|oracle|oke|cloudflare|cloudflared|ionos|exoscale|stackit|eu-sovereign|sovereign|multicloud)\b/i,
   },
 ];
 
 const GITOPS_PLATFORM_RE =
-  /\b(gitops|flux|argocd|argo|helm|kustomize|renovate|terraform|opentofu|iac|kubeconform|kubernetes|k8s|cilium|hubble|tetragon|cert-manager|prometheus|alertmanager|grafana|loki|victorialogs|cnpg|postgres|pqc|tls|talos|kyverno|trivy|pluto|slack|pagerduty|matrix|webhook|mcp|llm|oci|external-secrets)\b/i;
+  /\b(gitops|flux|argocd|argo|helm|kustomize|renovate|terraform|opentofu|iac|kubeconform|kubernetes|k8s|cilium|hubble|tetragon|cert-manager|prometheus|alertmanager|grafana|loki|victorialogs|cnpg|postgres|pqc|tls|talos|kyverno|trivy|pluto|slack|pagerduty|matrix|webhook|mcp|llm|oci|external-secrets|crossplane|istio|strimzi|kafka|redis|valkey|vllm|keda)\b/i;
 
 function packHaystack(entry: CatalogEntry): string {
   return [
@@ -123,6 +146,86 @@ export function filterCatalogPacks(
     if (opts.ecosystem !== 'all' && !packEcosystems(r).includes(opts.ecosystem)) return false;
     if (!needle) return true;
     return packHaystack(r).includes(needle);
+  });
+}
+
+const FLAGSHIP_ORDER = new Map<string, number>([
+  ['alert-triage', 1],
+  ['failed-rollout-revert', 2],
+  ['oomkill-rightsizer', 3],
+  ['pqc-tls-migrator', 4],
+  ['pqc-readiness-audit', 5],
+  ['gitops-dependency-upgrader', 6],
+  ['flux-failure-fixer', 7],
+  ['argocd-sync-fixer', 8],
+  ['image-cve-patch', 9],
+  ['pr-change-reviewer', 10],
+  ['cert-secret-expiry', 11],
+  ['hubble-drop-triage', 12],
+  ['ops-hygiene', 13],
+]);
+
+const CATEGORY_ORDER: Record<string, number> = {
+  playbooks: 0,
+  connectors: 1,
+  signatures: 2,
+  validators: 3,
+};
+
+const ECOSYSTEM_ORDER: Record<string, number> = {
+  gitops: 0,
+  gke: 1,
+  aws: 2,
+  azure: 3,
+  hetzner: 4,
+  alibaba: 5,
+};
+
+const TRUST_ORDER: Record<string, number> = {
+  observe: 0,
+  hitl: 1,
+  aitl: 2,
+  auto: 3,
+};
+
+function recommendedRank(entry: CatalogEntry): number {
+  const catRank = (CATEGORY_ORDER[entry.category] ?? 9) * 1000;
+  const flagship = FLAGSHIP_ORDER.get(entry.name);
+  if (flagship !== undefined) return catRank + flagship;
+  const eco = packEcosystems(entry)[0] ?? 'gitops';
+  return catRank + 100 + (ECOSYSTEM_ORDER[eco] ?? 9) * 50;
+}
+
+function trustRank(entry: CatalogEntry): number {
+  const raw = (entry.defaultTrustMode ?? '').trim().toLowerCase();
+  return raw in TRUST_ORDER ? TRUST_ORDER[raw] : 9;
+}
+
+export function sortCatalogPacks(rows: CatalogEntry[], sort: CatalogSortKey): CatalogEntry[] {
+  return [...rows].sort((a, b) => {
+    const nameA = (a.title || a.name || a.id).toLowerCase();
+    const nameB = (b.title || b.name || b.id).toLowerCase();
+    switch (sort) {
+      case 'name-asc':
+        return nameA.localeCompare(nameB) || a.id.localeCompare(b.id);
+      case 'name-desc':
+        return nameB.localeCompare(nameA) || b.id.localeCompare(a.id);
+      case 'ecosystem': {
+        const ea = ECOSYSTEM_ORDER[packEcosystems(a)[0] ?? 'gitops'] ?? 9;
+        const eb = ECOSYSTEM_ORDER[packEcosystems(b)[0] ?? 'gitops'] ?? 9;
+        return ea - eb || nameA.localeCompare(nameB);
+      }
+      case 'trust':
+        return trustRank(a) - trustRank(b) || nameA.localeCompare(nameB);
+      case 'category': {
+        const ca = CATEGORY_ORDER[a.category] ?? 9;
+        const cb = CATEGORY_ORDER[b.category] ?? 9;
+        return ca - cb || nameA.localeCompare(nameB);
+      }
+      case 'recommended':
+      default:
+        return recommendedRank(a) - recommendedRank(b) || nameA.localeCompare(nameB);
+    }
   });
 }
 

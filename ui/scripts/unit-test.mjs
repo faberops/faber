@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { APIError, defaultStatusMessage, describeAPIError, isRetryableStatus } from '../src/api.ts';
-import { countCatalogEcosystems, filterCatalogPacks, packEcosystems } from '../src/catalogModel.ts';
+import { countCatalogEcosystems, filterCatalogPacks, packEcosystems, sortCatalogPacks } from '../src/catalogModel.ts';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction } from '../src/decisionGuard.ts';
 import { runProposal } from '../src/format.ts';
 import {
@@ -291,13 +291,17 @@ test('runProposal falls back to upgrade dedupeKey for cancelled or early runs', 
 });
 
 test('URL state syncs non-runs filters and preserves backward compatibility', () => {
-  const cat = parseRoute('#/catalog?cat=playbooks&eco=gke&q=autopilot&row=playbooks%2Fgke-autopilot-rightsizer');
+  const cat = parseRoute('#/catalog?cat=playbooks&eco=gke&sort=name-desc&q=autopilot&row=playbooks%2Fgke-autopilot-rightsizer');
   assert.equal(cat.route.view, 'catalog');
   assert.equal(cat.route.cat, 'playbooks');
   assert.equal(cat.route.eco, 'gke');
+  assert.equal(cat.route.sort, 'name-desc');
   assert.equal(cat.route.q, 'autopilot');
   assert.equal(cat.route.row, 'playbooks/gke-autopilot-rightsizer');
-  assert.equal(buildHash(cat.route), '#/catalog?row=playbooks%2Fgke-autopilot-rightsizer&q=autopilot&cat=playbooks&eco=gke');
+  assert.equal(
+    buildHash(cat.route),
+    '#/catalog?row=playbooks%2Fgke-autopilot-rightsizer&q=autopilot&cat=playbooks&eco=gke&sort=name-desc',
+  );
 
   const mem = parseRoute('#/memory?tier=bronze&auto=pvc-capacity-guard&q=resize');
   assert.equal(mem.route.tier, 'bronze');
@@ -344,4 +348,18 @@ test('Catalog ecosystem classification and multi-cloud filtering scale cleanly',
   assert.equal(filterCatalogPacks(packs, { category: 'all', ecosystem: 'hetzner', query: '' }).length, 1);
   assert.equal(filterCatalogPacks(packs, { category: 'playbooks', ecosystem: 'all', query: 'terway' }).length, 1);
   assert.equal(filterCatalogPacks(packs, { category: 'validators', ecosystem: 'aws', query: '' }).length, 0);
+
+  const byAsc = sortCatalogPacks(packs, 'name-asc').map((p) => p.name);
+  assert.equal(byAsc[0], 'alibaba-ack-terway');
+  const byDesc = sortCatalogPacks(packs, 'name-desc').map((p) => p.name);
+  assert.equal(byDesc[0], 'k8s-kubeconform');
+  const byRec = sortCatalogPacks(
+    [
+      ...packs,
+      { id: 'playbooks/alert-triage', name: 'alert-triage', category: 'playbooks', version: '2.0.0', title: 'Alert Triage', description: 'Triage alerts', tags: ['kubernetes'], tier: 'verified', defaultTrustMode: 'Observe' },
+    ],
+    'recommended',
+  ).map((p) => p.name);
+  assert.equal(byRec[0], 'alert-triage');
+  assert.equal(byRec[1], 'gke-autopilot');
 });
