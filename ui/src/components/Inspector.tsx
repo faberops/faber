@@ -259,7 +259,7 @@ function DiffPanel({
         <p className="empty-inline">
           Diff not stored, open the{' '}
           {prHref ? (
-            <a className="link" href={prHref} target="_blank" rel="noreferrer">
+            <a className="link" href={prHref} target="_blank" rel="noopener noreferrer">
               pull request #{run.prNumber}
             </a>
           ) : (
@@ -312,7 +312,7 @@ function DiffPanel({
                 className="link"
                 href={`/api/v1/artifacts/${encodeURIComponent(artifactId)}`}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
               >
                 Open full artifact
               </a>
@@ -520,7 +520,7 @@ export function Inspector(p: InspectorProps) {
                         <span className="k">Pull request</span>
                         <span className="v">
                           {prHref ? (
-                            <a className="link" href={prHref} target="_blank" rel="noreferrer">
+                            <a className="link" href={prHref} target="_blank" rel="noopener noreferrer">
                               #{run.prNumber}
                             </a>
                           ) : (
@@ -607,7 +607,7 @@ export function Inspector(p: InspectorProps) {
                     <h3>
                       <span>Proposed diff</span>
                       {prHref ? (
-                        <a className="link aside" href={prHref} target="_blank" rel="noreferrer">
+                        <a className="link aside" href={prHref} target="_blank" rel="noopener noreferrer">
                           Pull request #{run.prNumber}
                         </a>
                       ) : run.prUrl ? (
@@ -940,7 +940,7 @@ export function Inspector(p: InspectorProps) {
                 <span className="ink2">Run in progress ({elapsed(run.startedAt, p.now)} elapsed)</span>
                 {cancelArmed ? (
                   <div className="foot-confirm-pair">
-                    <button type="button" className="btn btn-sm" onClick={() => setCancelArmed(false)}>
+                    <button type="button" className="btn btn-sm" disabled={p.busy} onClick={() => setCancelArmed(false)}>
                       Keep running
                     </button>
                     <button
@@ -952,7 +952,7 @@ export function Inspector(p: InspectorProps) {
                         p.onCancelRun(run.id);
                       }}
                     >
-                      Confirm cancel
+                      {p.busy ? 'Cancelling' : 'Confirm cancel'}
                     </button>
                   </div>
                 ) : (
@@ -978,7 +978,7 @@ export function Inspector(p: InspectorProps) {
                           : run.phase}
               </span>
               {prHref ? (
-                <a className="link" href={prHref} target="_blank" rel="noreferrer">
+                <a className="link" href={prHref} target="_blank" rel="noopener noreferrer">
                   PR #{run.prNumber} ({run.prState || 'open'})
                 </a>
               ) : run.prUrl ? (

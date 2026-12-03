@@ -215,6 +215,8 @@ export interface CatalogEntry {
   version: string;
   title: string;
   description: string;
+  tags?: string[];
+  profiles?: string[];
   tier: string;
   defaultTrustMode?: string;
   safety?: CatalogSafety;

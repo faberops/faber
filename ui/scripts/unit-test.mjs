@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { APIError, defaultStatusMessage, describeAPIError, isRetryableStatus } from '../src/api.ts';
+import { countCatalogEcosystems, filterCatalogPacks, packEcosystems } from '../src/catalogModel.ts';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction } from '../src/decisionGuard.ts';
 import { runProposal } from '../src/format.ts';
 import {
@@ -287,4 +288,60 @@ test('runProposal falls back to upgrade dedupeKey for cancelled or early runs', 
     updatedAt: '2026-12-03T00:24:00Z',
   });
   assert.equal(title, 'Update home-operations/plex-next to 1.43.6.11212');
+});
+
+test('URL state syncs non-runs filters and preserves backward compatibility', () => {
+  const cat = parseRoute('#/catalog?cat=playbooks&eco=gke&q=autopilot&row=playbooks%2Fgke-autopilot-rightsizer');
+  assert.equal(cat.route.view, 'catalog');
+  assert.equal(cat.route.cat, 'playbooks');
+  assert.equal(cat.route.eco, 'gke');
+  assert.equal(cat.route.q, 'autopilot');
+  assert.equal(cat.route.row, 'playbooks/gke-autopilot-rightsizer');
+  assert.equal(buildHash(cat.route), '#/catalog?row=playbooks%2Fgke-autopilot-rightsizer&q=autopilot&cat=playbooks&eco=gke');
+
+  const mem = parseRoute('#/memory?tier=bronze&auto=pvc-capacity-guard&q=resize');
+  assert.equal(mem.route.tier, 'bronze');
+  assert.equal(mem.route.auto, 'pvc-capacity-guard');
+  assert.equal(buildHash(mem.route), '#/memory?q=resize&tier=bronze&auto=pvc-capacity-guard');
+
+  const sc = parseRoute('#/scorecard?days=30');
+  assert.equal(sc.route.days, 30);
+  assert.equal(buildHash(sc.route), '#/scorecard?days=30');
+
+  const upg = parseRoute('#/upgrades?utab=quarantines&soak=deferred&q=redis');
+  assert.equal(upg.route.utab, 'quarantines');
+  assert.equal(upg.route.soak, 'deferred');
+  assert.equal(buildHash(upg.route), '#/upgrades?q=redis&utab=quarantines&soak=deferred');
+});
+
+test('Catalog ecosystem classification and multi-cloud filtering scale cleanly', () => {
+  const packs = [
+    { id: 'playbooks/aws-eks-karpenter-drift', name: 'aws-eks-karpenter-drift', category: 'playbooks', version: '2.0.0', title: 'AWS EKS Karpenter', description: 'Reconcile EKS nodes via GitOps', tags: ['aws', 'eks', 'gitops'], tier: 'verified' },
+    { id: 'playbooks/azure-aks-workload-identity', name: 'azure-aks-workload-identity', category: 'playbooks', version: '2.0.0', title: 'Azure AKS Workload Identity', description: 'Repair Entra bindings', tags: ['azure', 'aks'], tier: 'verified' },
+    { id: 'playbooks/gke-autopilot', name: 'gke-autopilot', category: 'playbooks', version: '2.0.0', title: 'GKE Autopilot', description: 'Rightsize Autopilot pods', tags: ['gke', 'gcp'], tier: 'verified' },
+    { id: 'playbooks/alibaba-ack-terway', name: 'alibaba-ack-terway', category: 'playbooks', version: '2.0.0', title: 'Alibaba ACK Terway', description: 'Triage ENI exhaustion', tags: ['alibaba', 'ack'], tier: 'verified' },
+    { id: 'playbooks/hetzner-hcloud-csi', name: 'hetzner-hcloud-csi', category: 'playbooks', version: '2.0.0', title: 'Hetzner CSI', description: 'Resize EU sovereign volumes', tags: ['hetzner', 'hcloud'], tier: 'verified' },
+    { id: 'validators/k8s-kubeconform', name: 'k8s-kubeconform', category: 'validators', version: '2.0.0', title: 'Kubeconform', description: 'Offline Kubernetes schema validation', tags: ['gitops', 'kubeconform'], tier: 'verified' },
+  ];
+
+  assert.ok(packEcosystems(packs[0]).includes('aws'));
+  assert.ok(packEcosystems(packs[0]).includes('gitops'));
+  assert.deepEqual(packEcosystems(packs[1]), ['azure']);
+  assert.deepEqual(packEcosystems(packs[2]), ['gke']);
+  assert.deepEqual(packEcosystems(packs[3]), ['alibaba']);
+  assert.deepEqual(packEcosystems(packs[4]), ['hetzner']);
+  assert.deepEqual(packEcosystems(packs[5]), ['gitops']);
+
+  const counts = countCatalogEcosystems(packs, 'all');
+  assert.equal(counts.all, 6);
+  assert.equal(counts.aws, 1);
+  assert.equal(counts.azure, 1);
+  assert.equal(counts.gke, 1);
+  assert.equal(counts.alibaba, 1);
+  assert.equal(counts.hetzner, 1);
+  assert.equal(counts.gitops, 2);
+
+  assert.equal(filterCatalogPacks(packs, { category: 'all', ecosystem: 'hetzner', query: '' }).length, 1);
+  assert.equal(filterCatalogPacks(packs, { category: 'playbooks', ecosystem: 'all', query: 'terway' }).length, 1);
+  assert.equal(filterCatalogPacks(packs, { category: 'validators', ecosystem: 'aws', query: '' }).length, 0);
 });

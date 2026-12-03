@@ -7,6 +7,7 @@
       "version": "2.0.0",
       "title": "Raise memory limits after repeated OOM kills",
       "description": "Reads container working set memory from Prometheus and opens a bounded HelmRelease patch when OOM kills repeat.",
+      "tags": ["gitops", "kubernetes", "oom", "memory"],
       "tier": "verified",
       "defaultTrustMode": "HITL",
       "safety": {
@@ -24,6 +25,7 @@
       "version": "2.0.0",
       "title": "Renew certificates and secrets before expiry",
       "description": "Detects expiring TLS secrets and updates cert-manager issuer annotations or certificate spec via GitOps.",
+      "tags": ["gitops", "tls", "cert-manager"],
       "tier": "verified",
       "defaultTrustMode": "HITL",
       "safety": {
@@ -41,6 +43,7 @@
       "version": "2.0.0",
       "title": "Explain a CrashLoopBackOff with logs and events",
       "description": "Correlates pod events, previous container logs and recent rollouts into a read-only root cause brief.",
+      "tags": ["kubernetes", "triage", "readonly"],
       "tier": "verified",
       "defaultTrustMode": "Observe",
       "safety": {
@@ -58,6 +61,7 @@
       "version": "2.0.0",
       "title": "Pin drifting image tags to immutable digests",
       "description": "Resolves mutable container image tags to OCI digests and opens a validated pull request.",
+      "tags": ["gitops", "oci", "supply-chain"],
       "tier": "verified",
       "defaultTrustMode": "AITL",
       "safety": {
@@ -69,12 +73,132 @@
       "source": "embedded"
     },
     {
+      "id": "playbooks/aws-eks-karpenter-drift",
+      "name": "aws-eks-karpenter-drift",
+      "category": "playbooks",
+      "version": "2.0.0",
+      "title": "Reconcile AWS EKS Karpenter NodePool drift and AMI pins",
+      "description": "Detects drifted EKS NodePool requirements and outdated Bottlerocket AMI selectors and opens a GitOps PR.",
+      "tags": ["aws", "eks", "karpenter", "gitops"],
+      "tier": "verified",
+      "defaultTrustMode": "HITL",
+      "safety": {
+        "ceiling": "AITL",
+        "defaultTrust": "HITL",
+        "rollbackStrategy": "git-revert"
+      },
+      "source": "embedded"
+    },
+    {
+      "id": "playbooks/aws-iam-irsa-audit",
+      "name": "aws-iam-irsa-audit",
+      "category": "playbooks",
+      "version": "2.0.0",
+      "title": "Audit overly permissive AWS IRSA role bindings",
+      "description": "Inspects EKS ServiceAccount IAM role annotations and proposes least-privilege OpenTofu policy diffs.",
+      "tags": ["aws", "eks", "iam", "irsa", "opentofu"],
+      "tier": "verified",
+      "defaultTrustMode": "Observe",
+      "safety": {
+        "ceiling": "HITL",
+        "defaultTrust": "Observe",
+        "rollbackStrategy": "git-revert"
+      },
+      "source": "embedded"
+    },
+    {
+      "id": "playbooks/azure-aks-workload-identity",
+      "name": "azure-aks-workload-identity",
+      "category": "playbooks",
+      "version": "2.0.0",
+      "title": "Repair Azure AKS Workload Identity and Key Vault bindings",
+      "description": "Diagnoses broken Entra ID federated credentials and SecretProviderClass mappings on AKS clusters.",
+      "tags": ["azure", "aks", "entra", "keyvault"],
+      "tier": "verified",
+      "defaultTrustMode": "HITL",
+      "safety": {
+        "ceiling": "HITL",
+        "defaultTrust": "HITL",
+        "rollbackStrategy": "git-revert"
+      },
+      "source": "embedded"
+    },
+    {
+      "id": "playbooks/gke-autopilot-rightsizer",
+      "name": "gke-autopilot-rightsizer",
+      "category": "playbooks",
+      "version": "2.0.0",
+      "title": "Rightsize GKE Autopilot compute class requests",
+      "description": "Aligns pod CPU and memory ratios to GKE Autopilot minimum billing increments without eviction loops.",
+      "tags": ["gke", "gcp", "autopilot", "gitops"],
+      "tier": "verified",
+      "defaultTrustMode": "HITL",
+      "safety": {
+        "ceiling": "AITL",
+        "defaultTrust": "HITL",
+        "rollbackStrategy": "git-revert"
+      },
+      "source": "embedded"
+    },
+    {
+      "id": "playbooks/gke-gateway-hardening",
+      "name": "gke-gateway-hardening",
+      "category": "playbooks",
+      "version": "2.0.0",
+      "title": "Harden GKE Gateway API backend policies and TLS",
+      "description": "Validates GCPBackendPolicy health checks, Cloud Armor attachments and TLS 1.3 profiles in GitOps repos.",
+      "tags": ["gke", "gcp", "gateway-api", "tls"],
+      "tier": "verified",
+      "defaultTrustMode": "HITL",
+      "safety": {
+        "ceiling": "HITL",
+        "defaultTrust": "HITL",
+        "rollbackStrategy": "git-revert"
+      },
+      "source": "embedded"
+    },
+    {
+      "id": "playbooks/alibaba-ack-terway-eni",
+      "name": "alibaba-ack-terway-eni",
+      "category": "playbooks",
+      "version": "2.0.0",
+      "title": "Triage Alibaba Cloud ACK Terway ENI exhaustion",
+      "description": "Correlates Terway IPAM allocation failures with vSwitch CIDR utilization and proposes node pool adjustments.",
+      "tags": ["alibaba", "aliyun", "ack", "terway"],
+      "tier": "verified",
+      "defaultTrustMode": "Observe",
+      "safety": {
+        "ceiling": "HITL",
+        "defaultTrust": "Observe",
+        "rollbackStrategy": "git-revert"
+      },
+      "source": "embedded"
+    },
+    {
+      "id": "playbooks/hetzner-hcloud-csi-resize",
+      "name": "hetzner-hcloud-csi-resize",
+      "category": "playbooks",
+      "version": "2.0.0",
+      "title": "Expand Hetzner Cloud CSI volumes before saturation",
+      "description": "Detects hcloud-volumes PVC fill pressure on EU sovereign Talos clusters and opens a bounded PVC patch.",
+      "tags": ["hetzner", "hcloud", "eu-sovereign", "talos", "gitops"],
+      "tier": "verified",
+      "defaultTrustMode": "HITL",
+      "safety": {
+        "ceiling": "AITL",
+        "defaultTrust": "HITL",
+        "rollbackStrategy": "git-revert"
+      },
+      "source": "embedded"
+    },
+    {
       "id": "connectors/prometheus-mcp",
       "name": "prometheus-mcp",
       "category": "connectors",
       "version": "2.0.0",
       "title": "Prometheus MCP read-only metrics connector",
       "description": "Exposes PromQL instant and range queries to Playbooks over in-cluster HTTP MCP.",
+      "tags": ["prometheus", "metrics", "mcp"],
       "tier": "verified",
       "connectorType": "prometheus",
       "priority": "core",
@@ -88,6 +212,7 @@
       "version": "2.0.0",
       "title": "Alertmanager webhook trigger connector",
       "description": "Receives Alertmanager firing payloads and maps alert labels to Automation triggers.",
+      "tags": ["alertmanager", "webhook", "alerts"],
       "tier": "verified",
       "connectorType": "webhook",
       "priority": "core",
@@ -101,8 +226,21 @@
       "version": "2.0.0",
       "title": "Repeated container OOMKill signature",
       "description": "Zero-cost pre-check verifying exit code 137 repeats at least twice in 60 minutes before calling a model.",
+      "tags": ["kubernetes", "oom", "pre-check"],
       "tier": "verified",
       "signatureSources": ["alertmanager", "kubernetes-events"],
+      "source": "embedded"
+    },
+    {
+      "id": "signatures/gke-autopilot-eviction",
+      "name": "gke-autopilot-eviction",
+      "category": "signatures",
+      "version": "2.0.0",
+      "title": "GKE Autopilot ephemeral storage and memory eviction signature",
+      "description": "Filters GKE Autopilot eviction events to trigger rightsizing only on sustained workload pressure.",
+      "tags": ["gke", "gcp", "autopilot"],
+      "tier": "verified",
+      "signatureSources": ["kubernetes-events"],
       "source": "embedded"
     },
     {
@@ -112,24 +250,38 @@
       "version": "2.0.0",
       "title": "Offline Kubernetes and CRD schema validator",
       "description": "Runs kubeconform and helm template inside a zero-egress gVisor sandbox with bundled CRD schemas.",
+      "tags": ["gitops", "kubeconform", "helm"],
       "tier": "verified",
       "validatorVariant": "k8s",
       "validatorImage": "ghcr.io/faberops/faber-sandbox:v2.0.1",
       "source": "embedded"
+    },
+    {
+      "id": "validators/iac-opentofu-terraform",
+      "name": "iac-opentofu-terraform",
+      "category": "validators",
+      "version": "2.0.0",
+      "title": "Offline OpenTofu and Terraform IaC validator",
+      "description": "Validates OpenTofu and HashiCorp Terraform module syntax and policy checks inside an air-gapped sandbox.",
+      "tags": ["iac", "opentofu", "terraform", "gitops"],
+      "tier": "verified",
+      "validatorVariant": "iac",
+      "validatorImage": "ghcr.io/faberops/faber-sandbox-iac:v2.0.1",
+      "source": "embedded"
     }
   ],
-  "count": 8,
+  "count": 17,
   "categories": {
-    "playbooks": 4,
+    "playbooks": 11,
     "connectors": 2,
-    "signatures": 1,
-    "validators": 1
+    "signatures": 2,
+    "validators": 2
   },
   "sources": [
     {
       "name": "embedded",
       "kind": "embedded",
-      "packs": 8,
+      "packs": 17,
       "ready": true
     }
   ]

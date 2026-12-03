@@ -17,5 +17,5 @@
   }
   document.documentElement.dataset.theme = mode;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', mode === 'dark' ? '#08090C' : '#F6F7F9');
+  if (meta) meta.setAttribute('content', mode === 'dark' ? '#0B0C0F' : '#F7F7F5');
 })();

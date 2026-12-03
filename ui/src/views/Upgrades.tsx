@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { api } from '../api';
 import { Badge, Copy, PhaseBadge } from '../components/Badge';
 import type { SelectedResource } from '../components/DetailSheet';
 import type { QuarantineDialogTarget } from '../components/Dialogs';
 import { Tabs } from '../components/Tabs';
 import { absTime, ago, safeHttpUrl, shortDigest } from '../format';
-import type { UpgradeActiveRun, UpgradeObservation, UpgradesListResponse, VersionQuarantine } from '../types';
+import type { UpgradeObservation, UpgradesListResponse, VersionQuarantine } from '../types';
+import type { RouteState, UpgradesTabKey } from '../urlState';
 import {
   clusterHealthMeta,
   filterActiveRuns,
@@ -22,12 +23,12 @@ import {
 } from '../upgradesModel';
 
 type Load<T> = { state: 'loading' } | { state: 'error'; error: string } | { state: 'ok'; data: T };
-export type UpgradesTab = 'queue' | 'prs' | 'quarantines';
+export type UpgradesTab = UpgradesTabKey;
 
 let cachedUpgrades: Load<UpgradesListResponse> | undefined;
 
-function settleUpgrades(): Promise<Load<UpgradesListResponse>> {
-  return api.upgrades().then(
+function settleUpgrades(signal?: AbortSignal): Promise<Load<UpgradesListResponse>> {
+  return api.upgrades({}, signal).then(
     (data) => ({ state: 'ok', data }) as const,
     (e: unknown) => ({ state: 'error', error: e instanceof Error ? e.message : String(e) }) as const,
   );
@@ -42,6 +43,10 @@ export function invalidateUpgradesCache(): void {
   cachedUpgrades = undefined;
 }
 
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && Boolean(target.closest('button, a, input, select, textarea'));
+}
+
 const QUEUE_FILTERS: { key: UpgradeQueueFilter; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'soaking', label: 'Soaking' },
@@ -51,6 +56,8 @@ const QUEUE_FILTERS: { key: UpgradeQueueFilter; label: string }[] = [
 ];
 
 export interface UpgradesViewProps {
+  route: RouteState;
+  onUpdateRoute: (patch: Partial<RouteState>, mode?: 'push' | 'replace') => void;
   selectedRowKey: string | null;
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
@@ -65,28 +72,39 @@ export interface UpgradesViewProps {
 
 export function UpgradesView(p: UpgradesViewProps) {
   const [load, setLoad] = useState<Load<UpgradesListResponse>>(() => cachedUpgrades ?? { state: 'loading' });
-  const [tab, setTab] = useState<UpgradesTab>('queue');
-  const [query, setQuery] = useState('');
-  const [queueFilter, setQueueFilter] = useState<UpgradeQueueFilter>('all');
+  const tab: UpgradesTab = p.route.utab || 'queue';
+  const query = p.route.q;
+  const queueFilter = (p.route.soak || 'all') as UpgradeQueueFilter;
+  const setTab = (utab: UpgradesTab) => p.onUpdateRoute({ utab }, 'replace');
+  const setQuery = (q: string) => p.onUpdateRoute({ q }, 'replace');
+  const setQueueFilter = (soak: UpgradeQueueFilter) => p.onUpdateRoute({ soak }, 'replace');
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const seqRef = useRef(0);
 
-  const reload = useCallback(() => {
-    void settleUpgrades().then((next) => {
+  const runFetch = useCallback((showSkeleton: boolean) => {
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    const seq = ++seqRef.current;
+    if (showSkeleton) setLoad({ state: 'loading' });
+    void settleUpgrades(ac.signal).then((next) => {
+      if (ac.signal.aborted || seqRef.current !== seq) return;
       cachedUpgrades = next;
       setLoad(next);
     });
   }, []);
 
+  const reload = useCallback(() => {
+    runFetch(true);
+  }, [runFetch]);
+
   useEffect(() => {
-    let live = true;
-    void settleUpgrades().then((next) => {
-      cachedUpgrades = next;
-      if (live) setLoad(next);
-    });
+    runFetch(!cachedUpgrades);
     return () => {
-      live = false;
+      abortRef.current?.abort();
     };
-  }, [p.rev]);
+  }, [p.rev, runFetch]);
 
   const data = load.state === 'ok' ? load.data : null;
 
@@ -155,25 +173,9 @@ export function UpgradesView(p: UpgradesViewProps) {
     }
   };
 
-  const onObsRowKey = (e: KeyboardEvent<HTMLElement>, obs: UpgradeObservation, quarantined: boolean) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      p.onSelectRow(observationKey(obs), { kind: 'upgrade-observation', item: obs, quarantined });
-    }
-  };
-
-  const onRunRowKey = (e: KeyboardEvent<HTMLElement>, run: UpgradeActiveRun) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      p.onOpenRun(run.runId);
-    }
-  };
-
-  const onQuarantineRowKey = (e: KeyboardEvent<HTMLElement>, q: VersionQuarantine) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      p.onSelectRow(q.id, { kind: 'upgrade-quarantine', item: q });
-    }
+  const onRowPointerClick = (e: MouseEvent<HTMLTableRowElement>, fn: () => void) => {
+    if (isInteractiveTarget(e.target)) return;
+    fn();
   };
 
   if (load.state === 'loading') {
@@ -353,30 +355,39 @@ export function UpgradesView(p: UpgradesViewProps) {
                       return (
                         <tr
                           key={rowKey}
-                          tabIndex={0}
-                          aria-selected={p.selectedRowKey === rowKey}
-                          onClick={() =>
-                            p.onSelectRow(rowKey, { kind: 'upgrade-observation', item: obs, quarantined })
+                          data-selected={p.selectedRowKey === rowKey ? 'true' : undefined}
+                          onClick={(e) =>
+                            onRowPointerClick(e, () =>
+                              p.onSelectRow(rowKey, { kind: 'upgrade-observation', item: obs, quarantined }),
+                            )
                           }
-                          onKeyDown={(e) => onObsRowKey(e, obs, quarantined)}
                         >
                           <td>
-                            <div className="upg-cell-stack">
-                              {(() => {
-                                const parts = splitPackageName(obs.packageName);
-                                const subParts = [parts.registry, obs.repo, obs.manager].filter(Boolean).join(' / ');
-                                return (
-                                  <>
-                                    <span className="mono upg-pkg" data-allow-clip title={obs.packageName}>
-                                      {parts.display}
-                                    </span>
-                                    <span className="upg-sub-line ink2" data-allow-clip title={subParts}>
-                                      {subParts}
-                                    </span>
-                                  </>
-                                );
-                              })()}
-                            </div>
+                            <button
+                              type="button"
+                              className="row-select-btn"
+                              aria-pressed={p.selectedRowKey === rowKey}
+                              onClick={() =>
+                                p.onSelectRow(rowKey, { kind: 'upgrade-observation', item: obs, quarantined })
+                              }
+                            >
+                              <div className="upg-cell-stack">
+                                {(() => {
+                                  const parts = splitPackageName(obs.packageName);
+                                  const subParts = [parts.registry, obs.repo, obs.manager].filter(Boolean).join(' / ');
+                                  return (
+                                    <>
+                                      <span className="mono upg-pkg" data-allow-clip title={obs.packageName}>
+                                        {parts.display}
+                                      </span>
+                                      <span className="upg-sub-line ink2" data-allow-clip title={subParts}>
+                                        {subParts}
+                                      </span>
+                                    </>
+                                  );
+                                })()}
+                              </div>
+                            </button>
                           </td>
                           <td>
                             <div className="upg-cell-stack">
@@ -495,51 +506,55 @@ export function UpgradesView(p: UpgradesViewProps) {
                     return (
                       <li
                         key={rowKey}
-                        tabIndex={0}
                         className={`upg-mobile-card${p.selectedRowKey === rowKey ? ' is-selected' : ''}`}
-                        onClick={() =>
-                          p.onSelectRow(rowKey, { kind: 'upgrade-observation', item: obs, quarantined })
-                        }
-                        onKeyDown={(e) => onObsRowKey(e, obs, quarantined)}
                       >
-                        <div className="upg-mc-head">
-                          <span className="mono upg-mc-title" data-allow-clip title={obs.packageName}>
-                            {splitPackageName(obs.packageName).display}
-                          </span>
-                          <Badge tone={soakTone}>{soakLabel}</Badge>
-                        </div>
-                        <div className="upg-mc-sub ink2">
-                          <span className="mono">
-                            {obs.currentVersion ? `${obs.currentVersion} -> ${obs.version}` : obs.version}
-                          </span>
-                          {splitPackageName(obs.packageName).registry ? (
-                            <>
-                              <span className="sep" aria-hidden="true">/</span>
-                              <span>{splitPackageName(obs.packageName).registry}</span>
-                            </>
-                          ) : null}
-                          <span className="sep" aria-hidden="true">/</span>
-                          <span>{obs.repo}</span>
-                        </div>
-                        <div className="upg-mc-badges">
-                          {obs.updateType ? <Badge tone={updateTypeTone(obs.updateType)}>{obs.updateType}</Badge> : null}
-                          <Badge tone={healthTone}>{healthLabel}</Badge>
-                          {obs.soakStatus === 'soaking' ? (
-                            <span className="mono ink2 text-[11.5px]">
-                              {formatSoakRemaining(obs.soakRemainingSeconds, obs.soakReadyAt, p.now)}
+                        <button
+                          type="button"
+                          className="upg-mc-select"
+                          aria-pressed={p.selectedRowKey === rowKey}
+                          onClick={() =>
+                            p.onSelectRow(rowKey, { kind: 'upgrade-observation', item: obs, quarantined })
+                          }
+                        >
+                          <div className="upg-mc-head">
+                            <span className="mono upg-mc-title" data-allow-clip title={obs.packageName}>
+                              {splitPackageName(obs.packageName).display}
                             </span>
+                            <Badge tone={soakTone}>{soakLabel}</Badge>
+                          </div>
+                          <div className="upg-mc-sub ink2">
+                            <span className="mono">
+                              {obs.currentVersion ? `${obs.currentVersion} -> ${obs.version}` : obs.version}
+                            </span>
+                            {splitPackageName(obs.packageName).registry ? (
+                              <>
+                                <span className="sep" aria-hidden="true">/</span>
+                                <span>{splitPackageName(obs.packageName).registry}</span>
+                              </>
+                            ) : null}
+                            <span className="sep" aria-hidden="true">/</span>
+                            <span>{obs.repo}</span>
+                          </div>
+                          <div className="upg-mc-badges">
+                            {obs.updateType ? <Badge tone={updateTypeTone(obs.updateType)}>{obs.updateType}</Badge> : null}
+                            <Badge tone={healthTone}>{healthLabel}</Badge>
+                            {obs.soakStatus === 'soaking' ? (
+                              <span className="mono ink2 text-[11.5px]">
+                                {formatSoakRemaining(obs.soakRemainingSeconds, obs.soakReadyAt, p.now)}
+                              </span>
+                            ) : null}
+                            {cves.length > 0 ? (
+                              <Badge tone="fail">{cves.length === 1 ? cves[0] : `${cves.length} CVEs`}</Badge>
+                            ) : null}
+                            {obs.externallyExposed ? <Badge tone="warn">Exposed</Badge> : null}
+                            {quarantined ? <Badge tone="dim">Quarantined</Badge> : null}
+                          </div>
+                          {obs.preflightReason ? <p className="upg-mc-note upg-reason-fail">{obs.preflightReason}</p> : null}
+                          {obs.bypassSoak && obs.bypassSoakReason ? (
+                            <p className="upg-mc-note ink2">{obs.bypassSoakReason}</p>
                           ) : null}
-                          {cves.length > 0 ? (
-                            <Badge tone="fail">{cves.length === 1 ? cves[0] : `${cves.length} CVEs`}</Badge>
-                          ) : null}
-                          {obs.externallyExposed ? <Badge tone="warn">Exposed</Badge> : null}
-                          {quarantined ? <Badge tone="dim">Quarantined</Badge> : null}
-                        </div>
-                        {obs.preflightReason ? <p className="upg-mc-note upg-reason-fail">{obs.preflightReason}</p> : null}
-                        {obs.bypassSoak && obs.bypassSoakReason ? (
-                          <p className="upg-mc-note ink2">{obs.bypassSoakReason}</p>
-                        ) : null}
-                        <div className="upg-mobile-actions" onClick={(e) => e.stopPropagation()}>
+                        </button>
+                        <div className="upg-mobile-actions">
                           <button
                             type="button"
                             className="btn btn-xs"
@@ -631,9 +646,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                     {filteredRuns.map((run) => (
                       <tr
                         key={run.runId}
-                        tabIndex={0}
-                        onClick={() => p.onOpenRun(run.runId)}
-                        onKeyDown={(e) => onRunRowKey(e, run)}
+                        onClick={(e) => onRowPointerClick(e, () => p.onOpenRun(run.runId))}
                       >
                         <td>
                           <div className="upg-cell-stack">
@@ -650,10 +663,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                           <button
                             type="button"
                             className="link mono"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              p.onOpenRun(run.runId);
-                            }}
+                            onClick={() => p.onOpenRun(run.runId)}
                           >
                             {run.name}
                           </button>
@@ -665,13 +675,13 @@ export function UpgradesView(p: UpgradesViewProps) {
                           {run.prUrl ? (() => {
                             const prHref = safeHttpUrl(run.prUrl);
                             return (
-                              <span className="upg-inline-meta" onClick={(e) => e.stopPropagation()}>
+                              <span className="upg-inline-meta">
                                 {prHref ? (
                                   <a
                                     className="link mono"
                                     href={prHref}
                                     target="_blank"
-                                    rel="noreferrer"
+                                    rel="noopener noreferrer"
                                     title={run.prBranch ? `Branch ${run.prBranch}` : run.prUrl}
                                   >
                                     {run.prNumber ? `#${run.prNumber}` : 'Pull request'}
@@ -702,7 +712,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                         </td>
                         <td>
                           {run.verdictDigest ? (
-                            <span className="upg-inline-meta" onClick={(e) => e.stopPropagation()}>
+                            <span className="upg-inline-meta">
                               <span className="mono ink2" title={run.verdictDigest}>
                                 {shortDigest(run.verdictDigest)}
                               </span>
@@ -719,10 +729,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                           <button
                             type="button"
                             className="btn btn-xs"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              p.onOpenRun(run.runId);
-                            }}
+                            onClick={() => p.onOpenRun(run.runId)}
                           >
                             Inspect
                           </button>
@@ -734,30 +741,30 @@ export function UpgradesView(p: UpgradesViewProps) {
 
                 <ul className="upg-mobile-list" aria-label="Active upgrade pull requests">
                   {filteredRuns.map((run) => (
-                    <li
-                      key={run.runId}
-                      tabIndex={0}
-                      className="upg-mobile-card"
-                      onClick={() => p.onOpenRun(run.runId)}
-                      onKeyDown={(e) => onRunRowKey(e, run)}
-                    >
-                      <div className="upg-mc-head">
-                        <span className="mono upg-mc-title" data-allow-clip title={run.packageName || run.name}>
-                          {run.packageName || run.name}
-                        </span>
-                        <PhaseBadge phase={run.phase} />
-                      </div>
-                      <div className="upg-mc-sub ink2">
-                        <span className="mono">{run.name}</span>
-                        <span className="sep" aria-hidden="true">/</span>
-                        <span>{run.repo || run.automation}</span>
-                        <span className="rm-age">{ago(run.startedAt, p.now)}</span>
-                      </div>
-                      <div className="upg-mc-badges" onClick={(e) => e.stopPropagation()}>
+                    <li key={run.runId} className="upg-mobile-card">
+                      <button
+                        type="button"
+                        className="upg-mc-select"
+                        onClick={() => p.onOpenRun(run.runId)}
+                      >
+                        <div className="upg-mc-head">
+                          <span className="mono upg-mc-title" data-allow-clip title={run.packageName || run.name}>
+                            {run.packageName || run.name}
+                          </span>
+                          <PhaseBadge phase={run.phase} />
+                        </div>
+                        <div className="upg-mc-sub ink2">
+                          <span className="mono">{run.name}</span>
+                          <span className="sep" aria-hidden="true">/</span>
+                          <span>{run.repo || run.automation}</span>
+                          <span className="rm-age" title={absTime(run.startedAt)}>{ago(run.startedAt, p.now)}</span>
+                        </div>
+                      </button>
+                      <div className="upg-mc-badges">
                         {run.prUrl ? (() => {
                           const prHref = safeHttpUrl(run.prUrl);
                           return prHref ? (
-                            <a className="link mono" href={prHref} target="_blank" rel="noreferrer">
+                            <a className="link mono" href={prHref} target="_blank" rel="noopener noreferrer">
                               {run.prNumber ? `PR #${run.prNumber}` : 'Open PR'}
                             </a>
                           ) : (
@@ -773,7 +780,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                           </span>
                         ) : null}
                       </div>
-                      <div className="upg-mobile-actions" onClick={(e) => e.stopPropagation()}>
+                      <div className="upg-mobile-actions">
                         <button type="button" className="btn btn-xs" onClick={() => p.onOpenRun(run.runId)}>
                           Open Run Inspector
                         </button>
@@ -848,20 +855,29 @@ export function UpgradesView(p: UpgradesViewProps) {
                       return (
                         <tr
                           key={q.id}
-                          tabIndex={0}
-                          aria-selected={p.selectedRowKey === q.id}
-                          onClick={() => p.onSelectRow(q.id, { kind: 'upgrade-quarantine', item: q })}
-                          onKeyDown={(e) => onQuarantineRowKey(e, q)}
+                          data-selected={p.selectedRowKey === q.id ? 'true' : undefined}
+                          onClick={(e) =>
+                            onRowPointerClick(e, () =>
+                              p.onSelectRow(q.id, { kind: 'upgrade-quarantine', item: q }),
+                            )
+                          }
                         >
                           <td>
-                            <div className="upg-cell-stack">
-                              <span className="mono upg-pkg" data-allow-clip title={q.packageName}>
-                                {q.packageName}
-                              </span>
-                              <span className="upg-sub-line ink2" data-allow-clip title={q.repo}>
-                                {q.repo}
-                              </span>
-                            </div>
+                            <button
+                              type="button"
+                              className="row-select-btn"
+                              aria-pressed={p.selectedRowKey === q.id}
+                              onClick={() => p.onSelectRow(q.id, { kind: 'upgrade-quarantine', item: q })}
+                            >
+                              <div className="upg-cell-stack">
+                                <span className="mono upg-pkg" data-allow-clip title={q.packageName}>
+                                  {q.packageName}
+                                </span>
+                                <span className="upg-sub-line ink2" data-allow-clip title={q.repo}>
+                                  {q.repo}
+                                </span>
+                              </div>
+                            </button>
                           </td>
                           <td className="mono">{q.version}</td>
                           <td>
@@ -926,24 +942,28 @@ export function UpgradesView(p: UpgradesViewProps) {
                     return (
                       <li
                         key={q.id}
-                        tabIndex={0}
                         className={`upg-mobile-card${p.selectedRowKey === q.id ? ' is-selected' : ''}`}
-                        onClick={() => p.onSelectRow(q.id, { kind: 'upgrade-quarantine', item: q })}
-                        onKeyDown={(e) => onQuarantineRowKey(e, q)}
                       >
-                        <div className="upg-mc-head">
-                          <span className="mono upg-mc-title" data-allow-clip title={q.packageName}>
-                            {q.packageName}
-                          </span>
-                          <Badge tone="warn">{q.version}</Badge>
-                        </div>
-                        <div className="upg-mc-sub ink2">
-                          <span>{q.repo}</span>
-                          <span className="sep" aria-hidden="true">/</span>
-                          <span>{formatQuarantineExpiry(q.expiresAt, p.now)}</span>
-                        </div>
-                        <p className="upg-mc-note ink2">{q.reason || 'No reason recorded.'}</p>
-                        <div className="upg-mobile-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="upg-mc-select"
+                          aria-pressed={p.selectedRowKey === q.id}
+                          onClick={() => p.onSelectRow(q.id, { kind: 'upgrade-quarantine', item: q })}
+                        >
+                          <div className="upg-mc-head">
+                            <span className="mono upg-mc-title" data-allow-clip title={q.packageName}>
+                              {q.packageName}
+                            </span>
+                            <Badge tone="warn">{q.version}</Badge>
+                          </div>
+                          <div className="upg-mc-sub ink2">
+                            <span>{q.repo}</span>
+                            <span className="sep" aria-hidden="true">/</span>
+                            <span>{formatQuarantineExpiry(q.expiresAt, p.now)}</span>
+                          </div>
+                          <p className="upg-mc-note ink2">{q.reason || 'No reason recorded.'}</p>
+                        </button>
+                        <div className="upg-mobile-actions">
                           <button
                             type="button"
                             className="btn btn-xs"

@@ -31,7 +31,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     return (
       <div className="error-boundary" role="alert">
         <div className="error-boundary-card">
-          <div className="error-boundary-eyebrow mono">Proba console</div>
+          <div className="error-boundary-eyebrow">Proba console</div>
           <h1>Something went wrong</h1>
           <p className="error-boundary-copy">
             The console hit an unexpected rendering error. Reload the page to recover.

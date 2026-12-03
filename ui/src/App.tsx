@@ -371,6 +371,25 @@ export function App({ boot }: { boot: Boot }) {
     () => runs.find((r) => r.id === route.run || r.name === route.run) ?? null,
     [runs, route.run],
   );
+
+  // Update document.title dynamically per view and active selection.
+  useEffect(() => {
+    const viewTitle = VIEW_TITLES[route.view] ?? 'Runs';
+    let prefix = '';
+    if (route.view === 'runs' && selectedRunObj?.name) {
+      prefix = selectedRunObj.name;
+    } else if (route.view !== 'runs' && selectedResource) {
+      if (selectedResource.kind === 'catalog') prefix = selectedResource.item.name;
+      else if (selectedResource.kind === 'fleet') prefix = selectedResource.item.displayName || selectedResource.item.clusterId;
+      else if (selectedResource.kind === 'memory') prefix = selectedResource.item.id;
+      else if (selectedResource.kind === 'audit') prefix = selectedResource.item.eventType;
+      else if (selectedResource.kind === 'upgrade-observation') prefix = selectedResource.item.packageName;
+      else if (selectedResource.kind === 'upgrade-quarantine') prefix = `${selectedResource.item.packageName} ${selectedResource.item.version}`;
+      else prefix = selectedResource.item.name;
+    }
+    document.title = prefix ? `${prefix} - ${viewTitle} - Proba` : `${viewTitle} - Proba`;
+  }, [route.view, selectedRunObj?.name, selectedResource]);
+
   useEffect(() => {
     if (route.view !== 'runs' || selectedRunObj?.phase !== 'Running') return;
     const id = window.setInterval(() => setNow(Date.now()), 1000);
@@ -638,7 +657,24 @@ export function App({ boot }: { boot: Boot }) {
         v === 'runs'
           ? (extra?.run ?? route.run ?? (window.innerWidth >= 1024 ? (runs.find((r) => r.phase === 'WaitingApproval')?.id ?? runs[0]?.id ?? null) : null))
           : null;
-      updateRoute({ view: v, row: null, ...extra, run: nextRun }, 'push');
+      updateRoute(
+        {
+          view: v,
+          row: null,
+          q: '',
+          cat: 'all',
+          eco: 'all',
+          tier: 'all',
+          auto: '',
+          utab: 'queue',
+          soak: 'all',
+          since: '7d',
+          event: '',
+          ...extra,
+          run: nextRun,
+        },
+        'push',
+      );
       if (v === 'runs' && nextRun) {
         void loadDetail(nextRun);
       }
@@ -1011,7 +1047,9 @@ export function App({ boot }: { boot: Boot }) {
         if (route.view === 'runs' && searchRef.current) {
           searchRef.current.focus();
         } else {
-          setPaletteOpen(true);
+          const activeSearch = document.querySelector<HTMLInputElement>('#main-content input.filter-input');
+          if (activeSearch) activeSearch.focus();
+          else setPaletteOpen(true);
         }
       } else if (e.key === 'j' && route.view === 'runs') {
         e.preventDefault();
@@ -1200,6 +1238,17 @@ export function App({ boot }: { boot: Boot }) {
   return (
     <Tooltip.Provider delay={200}>
       <div className={`shell${rightOpen ? '' : ' shell-no-insp'}${hasMobileRunSheet || hasDetailSheet ? ' mobile-sheet-open' : ''}`}>
+        <a
+          href="#main-content"
+          className="skip-link"
+          onClick={(e) => {
+            e.preventDefault();
+            const targetEl = document.getElementById('main-content');
+            targetEl?.focus();
+          }}
+        >
+          Skip to content
+        </a>
         {/* Left rail (desktop 200px, tablet 56px icon rail, hidden below 1024px in favor of top mobile bar + drawer) */}
         <aside className="rail" aria-label="Proba navigation">
           <div className="rail-top">
@@ -1304,7 +1353,7 @@ export function App({ boot }: { boot: Boot }) {
         </aside>
 
         <main>
-          <section className="center" aria-labelledby="view-title">
+          <section id="main-content" tabIndex={-1} className="center" aria-labelledby="view-title">
             {/* P0-9 Global pause banner visible on every view when paused */}
             {isPaused ? (
               <div className="pause-banner" role="alert">
@@ -1413,6 +1462,8 @@ export function App({ boot }: { boot: Boot }) {
             ) : (
               <ResourceViewSwitch
                 view={route.view}
+                route={route}
+                onUpdateRoute={updateRoute}
                 selectedRowKey={route.row}
                 onSelectRow={onSelectResourceRow}
                 onSyncSelected={onSyncSelectedResource}
@@ -1544,6 +1595,8 @@ export function App({ boot }: { boot: Boot }) {
 
 function ResourceViewSwitch(p: {
   view: Exclude<ViewKey, 'runs'>;
+  route: RouteState;
+  onUpdateRoute: (patch: Partial<RouteState>, mode?: 'push' | 'replace') => void;
   selectedRowKey: string | null;
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
@@ -1561,7 +1614,7 @@ function ResourceViewSwitch(p: {
     case 'upgrades':
       return <UpgradesView {...p} />;
     case 'scorecard':
-      return <ScorecardView />;
+      return <ScorecardView route={p.route} onUpdateRoute={p.onUpdateRoute} />;
     case 'memory':
       return <MemoryView {...p} />;
     case 'audit':

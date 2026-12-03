@@ -1,10 +1,31 @@
 import { Dialog } from '@base-ui/react/dialog';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { parseUnifiedDiff } from '../format';
 import type { Pause, UpgradeQuarantineRequest } from '../types';
 import type { ViewKey } from '../urlState';
 import { Copy } from './Badge';
 import { BrandMark, CloseIcon, MoonIcon, NavIcon, SunIcon } from './Icons';
+
+export function useDialogFocusRestore(open: boolean) {
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      const active = document.activeElement;
+      prevFocusRef.current = active instanceof HTMLElement ? active : null;
+    } else if (!open && wasOpenRef.current) {
+      const target = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (target && target.isConnected) {
+        window.requestAnimationFrame(() => {
+          if (target.isConnected) target.focus();
+        });
+      }
+    }
+    wasOpenRef.current = open;
+  }, [open]);
+}
 
 export function PauseDialog(props: {
   open: boolean;
@@ -14,21 +35,28 @@ export function PauseDialog(props: {
   busy: boolean;
   onConfirm: (paused: boolean, reason: string) => void;
 }) {
+  useDialogFocusRestore(props.open);
   const isPaused = Boolean(props.pause?.paused);
   const [reason, setReason] = useState('');
+  const [touched, setTouched] = useState(false);
 
   useEffect(() => {
-    if (props.open) setReason('');
+    if (props.open) {
+      setReason('');
+      setTouched(false);
+    }
   }, [props.open]);
 
   const targetPaused = !isPaused;
-  const canSubmit = !props.busy && (!targetPaused || reason.trim().length > 0);
+  const reasonMissing = targetPaused && reason.trim().length === 0;
+  const showReasonError = touched && reasonMissing;
+  const canSubmit = !props.busy && !reasonMissing;
 
   return (
     <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <Dialog.Portal>
         <Dialog.Backdrop className="dlg-backdrop" />
-        <Dialog.Popup className="dlg" aria-label={targetPaused ? 'Pause all automation' : 'Resume automation'}>
+        <Dialog.Popup className="dlg" aria-modal="true">
           <div className="dlg-head">
             <Dialog.Title className="dlg-title">
               {props.readOnly
@@ -61,8 +89,10 @@ export function PauseDialog(props: {
               </>
             ) : targetPaused ? (
               <form
+                noValidate
                 onSubmit={(e) => {
                   e.preventDefault();
+                  setTouched(true);
                   if (canSubmit) props.onConfirm(true, reason.trim());
                 }}
               >
@@ -77,12 +107,22 @@ export function PauseDialog(props: {
                   autoFocus
                   className="text-input"
                   value={reason}
-                  onChange={(e) => setReason(e.target.value)}
+                  onChange={(e) => {
+                    setReason(e.target.value);
+                    if (!touched) setTouched(true);
+                  }}
                   placeholder="Maintenance window or active incident"
+                  aria-invalid={showReasonError || undefined}
+                  aria-describedby={showReasonError ? 'pause-reason-error' : undefined}
                   required
                 />
+                {showReasonError ? (
+                  <p id="pause-reason-error" className="field-error" role="alert">
+                    Enter a reason before pausing automation.
+                  </p>
+                ) : null}
                 <div className="dlg-actions">
-                  <Dialog.Close className="btn btn-sm-h">Cancel</Dialog.Close>
+                  <Dialog.Close className="btn btn-sm-h" disabled={props.busy}>Cancel</Dialog.Close>
                   <button type="submit" className="btn-danger-solid btn-sm-h" disabled={!canSubmit}>
                     {props.busy ? 'Pausing' : 'Pause automation'}
                   </button>
@@ -133,12 +173,13 @@ export function DiffDialog(props: {
   diff: string | null;
   artifactId?: string | null;
 }) {
+  useDialogFocusRestore(props.open);
   const parsed = props.diff ? parseUnifiedDiff(props.diff) : null;
   return (
     <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <Dialog.Portal>
         <Dialog.Backdrop className="dlg-backdrop" />
-        <Dialog.Popup className="dlg dlg-diff" aria-label={`Expanded diff for ${props.runName}`}>
+        <Dialog.Popup className="dlg dlg-diff" aria-modal="true">
           <div className="dlg-head">
             <div className="dlg-head-l">
               <Dialog.Title className="dlg-title mono">{props.runName} diff</Dialog.Title>
@@ -184,7 +225,7 @@ export function DiffDialog(props: {
                         className="link"
                         href={`/api/v1/artifacts/${encodeURIComponent(props.artifactId)}`}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                       >
                         Open full artifact
                       </a>
@@ -204,7 +245,7 @@ export function DiffDialog(props: {
 
 const SHORTCUTS: [string, string][] = [
   ['Cmd/Ctrl K', 'Open command palette'],
-  ['/', 'Focus search filter on Runs'],
+  ['/', 'Focus search filter on the current view'],
   ['j / k', 'Select next or previous run'],
   ['1 / 2 / 3', 'Switch inspector tab (Change, Evidence, Trace)'],
   ['x', 'Expand proposed diff'],
@@ -215,11 +256,12 @@ const SHORTCUTS: [string, string][] = [
 ];
 
 export function ShortcutDialog(props: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  useDialogFocusRestore(props.open);
   return (
     <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <Dialog.Portal>
         <Dialog.Backdrop className="dlg-backdrop" />
-        <Dialog.Popup className="dlg dlg-sm" aria-label="Keyboard shortcuts">
+        <Dialog.Popup className="dlg dlg-sm" aria-modal="true">
           <div className="dlg-head">
             <Dialog.Title className="dlg-title">Keyboard shortcuts</Dialog.Title>
             <Dialog.Close className="icon-btn" aria-label="Close shortcuts">
@@ -267,11 +309,13 @@ export function QuarantineDialog(props: {
   busy: boolean;
   onSubmit: (req: UpgradeQuarantineRequest) => Promise<void>;
 }) {
+  useDialogFocusRestore(props.open);
   const [repo, setRepo] = useState('');
   const [packageName, setPackageName] = useState('');
   const [version, setVersion] = useState('');
   const [reason, setReason] = useState('');
   const [ttl, setTtl] = useState('168h');
+  const [submitted, setSubmitted] = useState(false);
 
   useEffect(() => {
     if (props.open) {
@@ -280,17 +324,21 @@ export function QuarantineDialog(props: {
       setVersion(props.target?.version ?? '');
       setReason('');
       setTtl('168h');
+      setSubmitted(false);
     }
   }, [props.open, props.target]);
 
   const locked = Boolean(props.target?.locked);
+  const repoErr = submitted && !locked && repo.trim().length === 0;
+  const pkgErr = submitted && !locked && packageName.trim().length === 0;
+  const verErr = submitted && !locked && version.trim().length === 0;
   const canSubmit = !props.busy && repo.trim().length > 0 && packageName.trim().length > 0 && version.trim().length > 0;
 
   return (
     <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <Dialog.Portal>
         <Dialog.Backdrop className="dlg-backdrop" />
-        <Dialog.Popup className="dlg" aria-label="Quarantine package version">
+        <Dialog.Popup className="dlg" aria-modal="true">
           <div className="dlg-head">
             <Dialog.Title className="dlg-title">Quarantine version</Dialog.Title>
             <Dialog.Close className="icon-btn" aria-label="Close quarantine dialog">
@@ -299,8 +347,10 @@ export function QuarantineDialog(props: {
           </div>
           <div className="dlg-body">
             <form
+              noValidate
               onSubmit={(e) => {
                 e.preventDefault();
+                setSubmitted(true);
                 if (!canSubmit) return;
                 void props.onSubmit({
                   namespace: props.target?.namespace || undefined,
@@ -340,8 +390,15 @@ export function QuarantineDialog(props: {
                       value={repo}
                       onChange={(e) => setRepo(e.target.value)}
                       placeholder="acme/platform-gitops"
+                      aria-invalid={repoErr || undefined}
+                      aria-describedby={repoErr ? 'q-repo-err' : undefined}
                       required
                     />
+                    {repoErr ? (
+                      <p id="q-repo-err" className="field-error" role="alert">
+                        Repository is required.
+                      </p>
+                    ) : null}
                   </div>
                   <div>
                     <label className="field-label" htmlFor="q-pkg">
@@ -353,8 +410,15 @@ export function QuarantineDialog(props: {
                       value={packageName}
                       onChange={(e) => setPackageName(e.target.value)}
                       placeholder="cert-manager"
+                      aria-invalid={pkgErr || undefined}
+                      aria-describedby={pkgErr ? 'q-pkg-err' : undefined}
                       required
                     />
+                    {pkgErr ? (
+                      <p id="q-pkg-err" className="field-error" role="alert">
+                        Package name is required.
+                      </p>
+                    ) : null}
                   </div>
                   <div>
                     <label className="field-label" htmlFor="q-ver">
@@ -366,8 +430,15 @@ export function QuarantineDialog(props: {
                       value={version}
                       onChange={(e) => setVersion(e.target.value)}
                       placeholder="1.17.2"
+                      aria-invalid={verErr || undefined}
+                      aria-describedby={verErr ? 'q-ver-err' : undefined}
                       required
                     />
+                    {verErr ? (
+                      <p id="q-ver-err" className="field-error" role="alert">
+                        Version is required.
+                      </p>
+                    ) : null}
                   </div>
                 </div>
               )}
@@ -440,16 +511,17 @@ export function MobileNavDrawer(props: {
   version: string;
   footerExtra?: ReactNode;
 }) {
+  useDialogFocusRestore(props.open);
   return (
     <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <Dialog.Portal>
         <Dialog.Backdrop className="dlg-backdrop" />
-        <Dialog.Popup className="drawer" aria-label="Navigation menu">
+        <Dialog.Popup className="drawer" aria-modal="true">
           <div className="drawer-head">
-            <span className="brand-name">
+            <Dialog.Title className="brand-name">
               <BrandMark />
-              Proba
-            </span>
+              <span>Proba</span>
+            </Dialog.Title>
             <Dialog.Close className="icon-btn" aria-label="Close navigation menu">
               <CloseIcon />
             </Dialog.Close>

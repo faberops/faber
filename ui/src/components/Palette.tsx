@@ -1,6 +1,7 @@
 import { Dialog } from '@base-ui/react/dialog';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { PhaseBadge } from './Badge';
+import { useDialogFocusRestore } from './Dialogs';
 
 export type CommandGroup = 'Actions' | 'Views' | 'Runs';
 
@@ -17,6 +18,7 @@ const GROUP_ORDER: CommandGroup[] = ['Actions', 'Views', 'Runs'];
 
 /** Cmd or Ctrl+K palette. Type to filter, arrows to move, Enter to run, Esc to close. */
 export function Palette(props: { open: boolean; onOpenChange: (open: boolean) => void; commands: Command[] }) {
+  useDialogFocusRestore(props.open);
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   const itemRefs = useRef(new Map<number, HTMLLIElement>());
@@ -89,7 +91,7 @@ export function Palette(props: { open: boolean; onOpenChange: (open: boolean) =>
     <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <Dialog.Portal>
         <Dialog.Backdrop className="pal-backdrop" />
-        <Dialog.Popup className="pal" aria-label="Command palette">
+        <Dialog.Popup className="pal" aria-modal="true">
           <Dialog.Title className="sr-only">Command palette</Dialog.Title>
           <input
             autoFocus

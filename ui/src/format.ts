@@ -172,7 +172,7 @@ function proposalFromRunPayload(run: Run): string {
       if (typeof out.summary === 'string' && out.summary.trim()) {
         const firstLine = out.summary.trim().split(/\r?\n/)[0].trim();
         if (firstLine) {
-          return firstLine.length > 140 ? `${firstLine.slice(0, 137)}...` : firstLine;
+          return firstLine.length > 140 ? firstLine.slice(0, 140).trimEnd() : firstLine;
         }
       }
     } catch {

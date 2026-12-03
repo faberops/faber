@@ -1,8 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { api } from '../api';
+import {
+  CATALOG_ECOSYSTEMS,
+  categoryLabel,
+  countCatalogEcosystems,
+  filterCatalogPacks,
+  normalizeEcosystem,
+  primaryEcosystemLabel,
+} from '../catalogModel';
 import { Badge, Ready, TrustLabel } from '../components/Badge';
 import type { SelectedResource } from '../components/DetailSheet';
 import { absTime, ago, host, safeHttpUrl, safeUrlPath, usd } from '../format';
+import type { RouteState } from '../urlState';
 import { invalidateUpgradesCache, preloadUpgrades } from './Upgrades';
 import type {
   AuditEvent,
@@ -19,6 +28,8 @@ interface Column<T> {
   head: string;
   num?: boolean;
   priority?: boolean;
+  hideWhenInspector?: boolean;
+  primary?: boolean;
   cell: (row: T) => ReactNode;
 }
 
@@ -27,24 +38,24 @@ type Load<T> = { state: 'loading' } | { state: 'error'; error: string } | { stat
 const items = <T,>(p: Promise<{ items: T[] }>) => p.then((r) => r.items ?? []);
 
 const loaders = {
-  automations: () => items<Automation>(api.automations()),
-  scorecard: () => api.scorecard(7),
-  memory: () => api.memory(),
-  audit: () => items<AuditEvent>(api.audit({ limit: 200 })),
-  catalog: () => items<CatalogEntry>(api.catalog()),
-  connectors: () => items<Connector>(api.connectors()),
-  repositories: () => items<Repository>(api.repositories()),
-  trustpolicies: () => items<TrustPolicy>(api.trustPolicies()),
-  targetclusters: () => api.clusters(),
-  fleet: () => api.fleetClusters(),
+  automations: (signal?: AbortSignal) => items<Automation>(api.automations(signal)),
+  scorecard: (signal?: AbortSignal) => api.scorecard(7, signal),
+  memory: (signal?: AbortSignal) => api.memory({}, signal),
+  audit: (signal?: AbortSignal) => items<AuditEvent>(api.audit({ limit: 200 }, signal)),
+  catalog: (signal?: AbortSignal) => items<CatalogEntry>(api.catalog(signal)),
+  connectors: (signal?: AbortSignal) => items<Connector>(api.connectors(signal)),
+  repositories: (signal?: AbortSignal) => items<Repository>(api.repositories(signal)),
+  trustpolicies: (signal?: AbortSignal) => items<TrustPolicy>(api.trustPolicies(signal)),
+  targetclusters: (signal?: AbortSignal) => api.clusters(signal),
+  fleet: (signal?: AbortSignal) => api.fleetClusters(signal),
 };
 type LoaderKey = keyof typeof loaders;
 type Loaded<K extends LoaderKey> = Awaited<ReturnType<(typeof loaders)[K]>>;
 
 const cache = new Map<LoaderKey, Load<unknown>>();
 
-function settle<K extends LoaderKey>(key: K): Promise<Load<Loaded<K>>> {
-  return (loaders[key]() as Promise<Loaded<K>>).then(
+function settle<K extends LoaderKey>(key: K, signal?: AbortSignal): Promise<Load<Loaded<K>>> {
+  return (loaders[key](signal) as Promise<Loaded<K>>).then(
     (data) => ({ state: 'ok', data }) as const,
     (e: unknown) => ({ state: 'error', error: e instanceof Error ? e.message : String(e) }) as const,
   );
@@ -75,30 +86,39 @@ function useLoad<K extends LoaderKey>(key: K, rev = 0): Load<Loaded<K>> & { relo
   );
   const mountedRef = useRef(true);
   const seqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      abortRef.current?.abort();
     };
   }, []);
 
+  const runFetch = useCallback(
+    (showSkeleton: boolean) => {
+      abortRef.current?.abort();
+      const ac = new AbortController();
+      abortRef.current = ac;
+      const seq = ++seqRef.current;
+      if (showSkeleton) set({ state: 'loading' });
+      void settle(key, ac.signal).then((next) => {
+        if (ac.signal.aborted) return;
+        cache.set(key, next);
+        if (mountedRef.current && seqRef.current === seq) set(next);
+      });
+    },
+    [key],
+  );
+
   const reload = useCallback(() => {
-    const seq = ++seqRef.current;
-    set({ state: 'loading' });
-    void settle(key).then((next) => {
-      cache.set(key, next);
-      if (mountedRef.current && seqRef.current === seq) set(next);
-    });
-  }, [key]);
+    runFetch(true);
+  }, [runFetch]);
 
   useEffect(() => {
-    const seq = ++seqRef.current;
-    void settle(key).then((next) => {
-      cache.set(key, next);
-      if (mountedRef.current && seqRef.current === seq) set(next);
-    });
-  }, [key, rev]);
+    runFetch(!cache.has(key));
+  }, [key, rev, runFetch]);
 
   return { ...s, reload };
 }
@@ -149,30 +169,55 @@ function ViewHeader(props: {
   );
 }
 
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && Boolean(target.closest('button, a, input, select, textarea'));
+}
+
 function Table<T>(props: {
   rows: T[];
   cols: Column<T>[];
   rowKey: (r: T) => string;
   label: string;
+  className?: string;
   selectedKey?: string | null;
   onSelect?: (r: T, key: string) => void;
 }) {
-  const onKey = (e: KeyboardEvent<HTMLTableRowElement>, r: T, key: string) => {
-    if (!props.onSelect) return;
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      props.onSelect(r, key);
+  const btnRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const primaryColIdx = useMemo(() => {
+    const explicit = props.cols.findIndex((c) => c.primary);
+    return explicit >= 0 ? explicit : 0;
+  }, [props.cols]);
+
+  const onPrimaryKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (e.key === 'ArrowDown' || e.key === 'j') {
+      const next = btnRefs.current[Math.min(idx + 1, props.rows.length - 1)];
+      if (next && idx + 1 < props.rows.length) {
+        e.preventDefault();
+        next.focus();
+      }
+    } else if (e.key === 'ArrowUp' || e.key === 'k') {
+      const prev = btnRefs.current[Math.max(idx - 1, 0)];
+      if (prev && idx > 0) {
+        e.preventDefault();
+        prev.focus();
+      }
     }
   };
+
+  const onRowClick = (e: MouseEvent<HTMLTableRowElement>, r: T, key: string) => {
+    if (!props.onSelect || isInteractiveTarget(e.target)) return;
+    props.onSelect(r, key);
+  };
+
   return (
     <div className="table-wrap">
-      <table className={`tbl${props.onSelect ? ' rows' : ''}`} aria-label={props.label}>
+      <table className={`tbl${props.onSelect ? ' rows' : ''}${props.className ? ` ${props.className}` : ''}`} aria-label={props.label}>
         <thead>
           <tr>
             {props.cols.map((c) => (
               <th
                 key={c.head}
-                className={`${c.num ? 'num ' : ''}${c.priority ? '' : 'col-sec'}`.trim() || undefined}
+                className={`${c.num ? 'num ' : ''}${c.priority ? '' : 'col-sec '}${c.hideWhenInspector ? 'col-opt' : ''}`.trim() || undefined}
                 scope="col"
               >
                 {c.head}
@@ -181,25 +226,39 @@ function Table<T>(props: {
           </tr>
         </thead>
         <tbody>
-          {props.rows.map((r) => {
+          {props.rows.map((r, rowIdx) => {
             const key = props.rowKey(r);
             const selected = props.selectedKey === key;
             return (
               <tr
                 key={key}
-                tabIndex={props.onSelect ? 0 : undefined}
-                aria-selected={props.onSelect ? selected : undefined}
-                onClick={() => props.onSelect?.(r, key)}
-                onKeyDown={(e) => onKey(e, r, key)}
+                data-selected={props.onSelect && selected ? 'true' : undefined}
+                onClick={props.onSelect ? (e) => onRowClick(e, r, key) : undefined}
               >
-                {props.cols.map((c) => (
-                  <td
-                    key={c.head}
-                    className={`${c.num ? 'num ' : ''}${c.priority ? '' : 'col-sec'}`.trim() || undefined}
-                  >
-                    {c.cell(r)}
-                  </td>
-                ))}
+                {props.cols.map((c, colIdx) => {
+                  const content = c.cell(r);
+                  const cls = `${c.num ? 'num ' : ''}${c.priority ? '' : 'col-sec '}${c.hideWhenInspector ? 'col-opt' : ''}`.trim() || undefined;
+                  return (
+                    <td key={c.head} className={cls}>
+                      {props.onSelect && colIdx === primaryColIdx ? (
+                        <button
+                          ref={(el) => {
+                            btnRefs.current[rowIdx] = el;
+                          }}
+                          type="button"
+                          className="row-select-btn"
+                          aria-pressed={selected}
+                          onClick={() => props.onSelect?.(r, key)}
+                          onKeyDown={(e) => onPrimaryKeyDown(e, rowIdx)}
+                        >
+                          {content}
+                        </button>
+                      ) : (
+                        content
+                      )}
+                    </td>
+                  );
+                })}
               </tr>
             );
           })}
@@ -232,6 +291,8 @@ function Body<T>(props: {
 const nsName = (r: { namespace: string; name: string }) => `${r.namespace}/${r.name}`;
 
 export interface ResourceViewProps {
+  route: RouteState;
+  onUpdateRoute: (patch: Partial<RouteState>, mode?: 'push' | 'replace') => void;
   selectedRowKey: string | null;
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
@@ -259,7 +320,8 @@ function useSyncSelectedRow<T>(
 
 export function AutomationsView(p: ResourceViewProps) {
   const load = useLoad('automations', p.rev);
-  const [q, setQ] = useState('');
+  const q = p.route.q;
+  const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'automations', item }), p.onSyncSelected);
 
@@ -368,31 +430,25 @@ function safeInt(v?: number): number {
   return v !== undefined && v !== null && Number.isFinite(v) ? v : 0;
 }
 
-export function ScorecardView() {
+export function ScorecardView(p: {
+  route: RouteState;
+  onUpdateRoute: (patch: Partial<RouteState>, mode?: 'push' | 'replace') => void;
+}) {
   const initial = useLoad('scorecard');
-  const [days, setDays] = useState<number>(7);
+  const days = p.route.days;
   const [customLoad, setCustomLoad] = useState<Load<Scorecard> | null>(null);
   const [exportErr, setExportErr] = useState<string | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
   const reqAbortRef = useRef<AbortController | null>(null);
   const reqSeqRef = useRef(0);
 
   useEffect(() => () => reqAbortRef.current?.abort(), []);
 
-  const s = days === 7 ? initial : (customLoad ?? initial);
-
-  function selectWindow(nextDays: number, forceReload = false) {
+  const fetchCustomWindow = useCallback((nextDays: number) => {
     reqAbortRef.current?.abort();
     reqAbortRef.current = null;
     const seq = ++reqSeqRef.current;
-    setDays(nextDays);
     setExportErr(null);
-    if (nextDays === 7) {
-      setCustomLoad(null);
-      if (forceReload || initial.state === 'error') {
-        initial.reload();
-      }
-      return;
-    }
     const ac = new AbortController();
     reqAbortRef.current = ac;
     setCustomLoad({ state: 'loading' });
@@ -406,15 +462,43 @@ export function ScorecardView() {
         setCustomLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
       },
     );
+  }, []);
+
+  useEffect(() => {
+    if (days === 7) {
+      reqAbortRef.current?.abort();
+      setCustomLoad(null);
+      return;
+    }
+    fetchCustomWindow(days);
+  }, [days, fetchCustomWindow]);
+
+  const s = days === 7 ? initial : (customLoad ?? initial);
+
+  function selectWindow(nextDays: 7 | 30, forceReload = false) {
+    setExportErr(null);
+    if (nextDays !== days) {
+      p.onUpdateRoute({ days: nextDays }, 'replace');
+      return;
+    }
+    if (nextDays === 7) {
+      if (forceReload || initial.state === 'error') initial.reload();
+    } else {
+      fetchCustomWindow(nextDays);
+    }
   }
 
   async function handleExportMarkdown() {
+    if (exportBusy) return;
+    setExportBusy(true);
     setExportErr(null);
     try {
       const md = await api.scorecardMarkdown(days);
       downloadBlob(`faber-scorecard-${days}d.md`, md, 'text/markdown;charset=utf-8');
     } catch (e: unknown) {
       setExportErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExportBusy(false);
     }
   }
 
@@ -471,16 +555,16 @@ export function ScorecardView() {
     <>
       <div className="view-toolbar" aria-label="Scorecard controls">
         <div className="seg" role="group" aria-label="Scorecard window">
-          {[7, 30].map((w) => (
+          {([7, 30] as const).map((w) => (
             <button key={w} type="button" aria-pressed={days === w} onClick={() => selectWindow(w)}>
               {w} days
             </button>
           ))}
         </div>
         <div className="view-toolbar-actions">
-          {exportErr ? <span className="ink2">{exportErr}</span> : null}
-          <button type="button" className="btn" onClick={() => void handleExportMarkdown()}>
-            Export Markdown
+          {exportErr ? <span className="ink2" role="alert">{exportErr}</span> : null}
+          <button type="button" className="btn" disabled={exportBusy} onClick={() => void handleExportMarkdown()}>
+            {exportBusy ? 'Exporting' : 'Export Markdown'}
           </button>
           <button type="button" className="btn" onClick={() => handleExportJSON(card)}>
             Export JSON
@@ -591,8 +675,12 @@ function catalogDetailSummary(r: CatalogEntry): string {
 
 export function CatalogView(p: ResourceViewProps) {
   const load = useLoad('catalog', p.rev);
-  const [category, setCategory] = useState<string>('all');
-  const [q, setQ] = useState('');
+  const category = p.route.cat || 'all';
+  const ecosystem = normalizeEcosystem(p.route.eco);
+  const q = p.route.q;
+  const setCategory = (cat: string) => p.onUpdateRoute({ cat }, 'replace');
+  const setEcosystem = (eco: string) => p.onUpdateRoute({ eco }, 'replace');
+  const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, (r) => r.id, (item) => ({ kind: 'catalog', item }), p.onSyncSelected);
 
@@ -603,7 +691,7 @@ export function CatalogView(p: ResourceViewProps) {
         count={data?.length}
         query={q}
         onQueryChange={setQ}
-        placeholder="Filter catalog packs"
+        placeholder="Search packs (/)"
       />
       <Body load={load} empty={<strong>The catalog is empty</strong>}>
         {(rows) => {
@@ -624,23 +712,57 @@ export function CatalogView(p: ResourceViewProps) {
               count: counts.get(id) ?? 0,
             })),
           ];
-          const needle = q.trim().toLowerCase();
-          const filtered = rows.filter((r) => {
-            if (category !== 'all' && r.category !== category) return false;
-            if (!needle) return true;
-            return `${r.id} ${r.title} ${r.description} ${r.category}`.toLowerCase().includes(needle);
-          });
+          const ecoCounts = countCatalogEcosystems(rows, category, q);
+          const visibleEcosystems = CATALOG_ECOSYSTEMS.filter(
+            (e) => e.key === 'all' || e.key === ecosystem || ecoCounts[e.key] > 0,
+          );
+          const filtered = filterCatalogPacks(rows, { category, ecosystem, query: q });
+          const hasActiveFilter = category !== 'all' || ecosystem !== 'all' || q.trim().length > 0;
           return (
             <>
-              <div className="view-toolbar" aria-label="Catalog category filter">
-                <div className="seg" role="group" aria-label="Catalog categories">
-                  {tabs.map((c) => (
-                    <button key={c.id} type="button" aria-pressed={category === c.id} onClick={() => setCategory(c.id)}>
-                      <span>{c.label}</span>
-                      <span className="seg-count mono">{c.count}</span>
-                    </button>
-                  ))}
+              <div className="view-toolbar cat-toolbar" aria-label="Catalog filters">
+                <div className="cat-toolbar-row">
+                  <div className="scroll-x">
+                    <div className="seg" role="group" aria-label="Catalog categories">
+                      {tabs.map((c) => (
+                        <button key={c.id} type="button" aria-pressed={category === c.id} onClick={() => setCategory(c.id)}>
+                          <span>{c.label}</span>
+                          <span className="seg-count mono">{c.count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="cat-toolbar-meta">
+                    <span className="muted mono nw" role="status">
+                      {filtered.length} of {rows.length} {rows.length === 1 ? 'pack' : 'packs'}
+                    </span>
+                    {hasActiveFilter ? (
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => p.onUpdateRoute({ cat: 'all', eco: 'all', q: '' }, 'replace')}
+                      >
+                        Reset
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
+                {visibleEcosystems.length > 2 ? (
+                  <div className="cat-eco-bar" role="group" aria-label="Filter catalog by cloud or ecosystem">
+                    {visibleEcosystems.map((eco) => (
+                      <button
+                        key={eco.key}
+                        type="button"
+                        className="eco-chip"
+                        aria-pressed={ecosystem === eco.key}
+                        onClick={() => setEcosystem(eco.key)}
+                      >
+                        <span>{eco.label}</span>
+                        <span className="eco-count mono">{ecoCounts[eco.key]}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
               </div>
               {filtered.length === 0 ? (
                 <div className="empty">
@@ -648,10 +770,7 @@ export function CatalogView(p: ResourceViewProps) {
                   <button
                     type="button"
                     className="btn mt-2"
-                    onClick={() => {
-                      setCategory('all');
-                      setQ('');
-                    }}
+                    onClick={() => p.onUpdateRoute({ cat: 'all', eco: 'all', q: '' }, 'replace')}
                   >
                     Clear filters
                   </button>
@@ -659,6 +778,7 @@ export function CatalogView(p: ResourceViewProps) {
               ) : (
                 <Table
                   label="Catalog packs"
+                  className="catalog-table"
                   rows={filtered}
                   rowKey={(r) => r.id}
                   selectedKey={p.selectedRowKey}
@@ -669,24 +789,37 @@ export function CatalogView(p: ResourceViewProps) {
                       priority: true,
                       cell: (r) => (
                         <div className="cat-pack-cell">
-                          <span className="mono">{r.id}</span>
-                          <span className="cat-mobile-desc ink2">{r.description || r.title}</span>
+                          <span className="cat-pack-head">
+                            <span className="mono cat-pack-id" data-allow-clip title={r.id}>
+                              {r.id}
+                            </span>
+                            <span className="cat-mobile-cat">
+                              <Badge tone="dim">{categoryLabel(r.category)}</Badge>
+                            </span>
+                          </span>
+                          <span className="cat-pack-sub ink2" data-allow-clip title={r.description || r.title}>
+                            {r.description || r.title}
+                          </span>
                         </div>
                       ),
                     },
-                    { head: 'Category', cell: (r) => <Badge tone="dim">{r.category}</Badge> },
+                    { head: 'Category', cell: (r) => <Badge tone="dim">{categoryLabel(r.category)}</Badge> },
                     {
-                      head: 'Summary',
+                      head: 'Ecosystem',
+                      hideWhenInspector: true,
+                      cell: (r) => <span className="ink2 nw">{primaryEcosystemLabel(r)}</span>,
+                    },
+                    {
+                      head: 'Contract',
+                      hideWhenInspector: true,
                       cell: (r) => (
-                        <span className="cell-trunc" data-allow-clip title={r.description || r.title}>
-                          {r.description || r.title}
+                        <span className="ink2 cell-contract" data-allow-clip title={catalogDetailSummary(r)}>
+                          {catalogDetailSummary(r)}
                         </span>
                       ),
                     },
-                    { head: 'Tier', cell: (r) => <span className="ink2">{r.tier}</span> },
-                    { head: 'Contract', cell: (r) => <span className="ink2">{catalogDetailSummary(r)}</span> },
-                    { head: 'Version', cell: (r) => <span className="mono ink2">{r.version}</span> },
-                    { head: 'Source', cell: (r) => <span className="ink2">{r.source ?? 'embedded'}</span> },
+                    { head: 'Tier', hideWhenInspector: true, cell: (r) => <span className="ink2">{r.tier}</span> },
+                    { head: 'Version', num: true, cell: (r) => <span className="mono ink2 nw">{r.version}</span> },
                   ]}
                 />
               )}
@@ -700,7 +833,8 @@ export function CatalogView(p: ResourceViewProps) {
 
 export function ConnectorsView(p: ResourceViewProps) {
   const load = useLoad('connectors', p.rev);
-  const [q, setQ] = useState('');
+  const q = p.route.q;
+  const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'connectors', item }), p.onSyncSelected);
 
@@ -776,7 +910,8 @@ export function ConnectorsView(p: ResourceViewProps) {
 
 export function RepositoriesView(p: ResourceViewProps) {
   const load = useLoad('repositories', p.rev);
-  const [q, setQ] = useState('');
+  const q = p.route.q;
+  const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'repositories', item }), p.onSyncSelected);
 
@@ -823,7 +958,7 @@ export function RepositoriesView(p: ResourceViewProps) {
                           className="link"
                           href={webHref}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           onClick={(e) => e.stopPropagation()}
                         >
                           {host(r.forge.webUrl)}
@@ -856,7 +991,8 @@ export function RepositoriesView(p: ResourceViewProps) {
 
 export function TrustPoliciesView(p: ResourceViewProps) {
   const load = useLoad('trustpolicies', p.rev);
-  const [q, setQ] = useState('');
+  const q = p.route.q;
+  const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'trustpolicies', item }), p.onSyncSelected);
 
@@ -914,7 +1050,8 @@ export function TrustPoliciesView(p: ResourceViewProps) {
 
 export function TargetClustersView(p: ResourceViewProps) {
   const load = useLoad('targetclusters', p.rev);
-  const [q, setQ] = useState('');
+  const q = p.route.q;
+  const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'targetclusters', item }), p.onSyncSelected);
 
@@ -972,7 +1109,8 @@ export function TargetClustersView(p: ResourceViewProps) {
 
 export function FleetView(p: ResourceViewProps) {
   const load = useLoad('fleet', p.rev);
-  const [q, setQ] = useState('');
+  const q = p.route.q;
+  const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, (r) => r.clusterId, (item) => ({ kind: 'fleet', item }), p.onSyncSelected);
 
@@ -1044,12 +1182,25 @@ const MEMORY_TIERS = [
 ] as const;
 
 export function MemoryView(p: ResourceViewProps) {
-  const [q, setQ] = useState('');
-  const [tier, setTier] = useState<string>('all');
-  const [automation, setAutomation] = useState<string>('');
+  const q = p.route.q;
+  const tier = p.route.tier || 'all';
+  const automation = p.route.auto || '';
+  const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
+  const setTier = (next: string) => p.onUpdateRoute({ tier: next }, 'replace');
+  const setAutomation = (next: string) => p.onUpdateRoute({ auto: next }, 'replace');
+
   const [load, setLoad] = useState<Load<{ enabled: boolean; entries: MemoryEntry[] }>>(() => {
     const cached = cache.get('memory') as Load<{ enabled: boolean; entries: MemoryEntry[] }> | undefined;
     return cached ?? { state: 'loading' };
+  });
+  const [tierCounts, setTierCounts] = useState<Record<string, number>>(() => {
+    const cached = cache.get('memory') as Load<{ enabled: boolean; entries: MemoryEntry[] }> | undefined;
+    const c: Record<string, number> = { all: 0, gold: 0, silver: 0, bronze: 0 };
+    if (cached?.state === 'ok') {
+      c.all = cached.data.entries.length;
+      for (const e of cached.data.entries) c[e.tier] = (c[e.tier] ?? 0) + 1;
+    }
+    return c;
   });
   const [knownAutomations, setKnownAutomations] = useState<string[]>(() => {
     const cached = cache.get('memory') as Load<{ enabled: boolean; entries: MemoryEntry[] }> | undefined;
@@ -1060,41 +1211,58 @@ export function MemoryView(p: ResourceViewProps) {
     }
     return [...set].sort();
   });
+  const abortRef = useRef<AbortController | null>(null);
+  const seqRef = useRef(0);
 
-  const fetchMemory = useCallback(() => {
-    const ac = new AbortController();
-    void api
-      .memory(
-        {
-          q: q.trim() || undefined,
-          tier: tier === 'all' ? undefined : tier,
-          automation: automation || undefined,
-        },
-        ac.signal,
-      )
-      .then((data) => {
-        if (!q && tier === 'all' && !automation) cache.set('memory', { state: 'ok', data });
-        setKnownAutomations((prev) => {
-          const set = new Set(prev);
-          let changed = false;
-          for (const entry of data.entries) {
-            if (entry.automationName && !set.has(entry.automationName)) {
-              set.add(entry.automationName);
-              changed = true;
-            }
+  const fetchMemory = useCallback(
+    (resetLoading = false) => {
+      abortRef.current?.abort();
+      const ac = new AbortController();
+      abortRef.current = ac;
+      const seq = ++seqRef.current;
+      if (resetLoading) setLoad({ state: 'loading' });
+      void api
+        .memory(
+          {
+            q: q.trim() || undefined,
+            tier: tier === 'all' ? undefined : tier,
+            automation: automation || undefined,
+          },
+          ac.signal,
+        )
+        .then((data) => {
+          if (ac.signal.aborted || seqRef.current !== seq) return;
+          if (!q && tier === 'all' && !automation) {
+            cache.set('memory', { state: 'ok', data });
           }
-          return changed ? [...set].sort() : prev;
+          if (tier === 'all') {
+            const c: Record<string, number> = { all: data.entries.length, gold: 0, silver: 0, bronze: 0 };
+            for (const e of data.entries) c[e.tier] = (c[e.tier] ?? 0) + 1;
+            setTierCounts(c);
+          }
+          setKnownAutomations((prev) => {
+            const set = new Set(prev);
+            let changed = false;
+            for (const entry of data.entries) {
+              if (entry.automationName && !set.has(entry.automationName)) {
+                set.add(entry.automationName);
+                changed = true;
+              }
+            }
+            return changed ? [...set].sort() : prev;
+          });
+          setLoad({ state: 'ok', data });
+        })
+        .catch((e: unknown) => {
+          if (ac.signal.aborted || seqRef.current !== seq) return;
+          setLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
         });
-        setLoad({ state: 'ok', data });
-      })
-      .catch((e: unknown) => {
-        if (ac.signal.aborted) return;
-        setLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
-      });
-    return () => ac.abort();
-  }, [q, tier, automation, p.rev]);
+      return () => ac.abort();
+    },
+    [q, tier, automation, p.rev],
+  );
 
-  useEffect(() => fetchMemory(), [fetchMemory]);
+  useEffect(() => fetchMemory(false), [fetchMemory]);
 
   const entries = load.state === 'ok' ? load.data.entries : null;
   useSyncSelectedRow(entries, p.selectedRowKey, (r) => r.id, (item) => ({ kind: 'memory', item }), p.onSyncSelected);
@@ -1117,13 +1285,14 @@ export function MemoryView(p: ResourceViewProps) {
         count={entries?.length}
         query={q}
         onQueryChange={setQ}
-        placeholder="Search memory"
+        placeholder="Search memory (/)"
       />
       <div className="view-toolbar" aria-label="Memory filters">
         <div className="seg" role="group" aria-label="Memory tier">
           {MEMORY_TIERS.map((t) => (
             <button key={t.id} type="button" aria-pressed={tier === t.id} onClick={() => setTier(t.id)}>
-              {t.label}
+              <span>{t.label}</span>
+              <span className="seg-count mono">{tierCounts[t.id] ?? 0}</span>
             </button>
           ))}
         </div>
@@ -1150,7 +1319,7 @@ export function MemoryView(p: ResourceViewProps) {
         <div className="error-panel" role="alert">
           <strong>Cannot reach faber-controller</strong>
           <p>{load.error}</p>
-          <button type="button" className="btn" onClick={() => fetchMemory()}>
+          <button type="button" className="btn" onClick={() => fetchMemory(true)}>
             Retry
           </button>
         </div>
@@ -1166,11 +1335,7 @@ export function MemoryView(p: ResourceViewProps) {
             <button
               type="button"
               className="btn mt-2"
-              onClick={() => {
-                setQ('');
-                setTier('all');
-                setAutomation('');
-              }}
+              onClick={() => p.onUpdateRoute({ q: '', tier: 'all', auto: '' }, 'replace')}
             >
               Clear filters
             </button>
@@ -1198,16 +1363,18 @@ export function MemoryView(p: ResourceViewProps) {
             {
               head: 'Summary',
               priority: true,
+              primary: true,
               cell: (r) => (
                 <span className="cell-trunc" data-allow-clip title={r.summary}>
                   {r.summary}
                 </span>
               ),
             },
-            { head: 'Automation', cell: (r) => <span className="ink2">{r.automationName || 'Global'}</span> },
-            { head: 'Reinforcements', num: true, cell: (r) => <span className="mono">{r.reinforcementCount}</span> },
+            { head: 'Automation', hideWhenInspector: true, cell: (r) => <span className="ink2">{r.automationName || 'Global'}</span> },
+            { head: 'Reinforcements', num: true, hideWhenInspector: true, cell: (r) => <span className="mono">{r.reinforcementCount}</span> },
             {
               head: 'Verified run',
+              hideWhenInspector: true,
               cell: (r) =>
                 r.verifiedRunId ? (
                   <button
@@ -1227,7 +1394,7 @@ export function MemoryView(p: ResourceViewProps) {
             {
               head: 'Updated',
               cell: (r) => (
-                <span className="ink2" title={absTime(r.updatedAt)}>
+                <span className="ink2 nw" title={absTime(r.updatedAt)}>
                   {ago(r.updatedAt, p.now)}
                 </span>
               ),
@@ -1276,10 +1443,15 @@ const KNOWN_AUDIT_EVENT_TYPES = [
 const auditKey = (r: AuditEvent) => `${r.timestamp}-${r.eventType}-${r.runId ?? ''}`;
 
 export function AuditView(p: ResourceViewProps) {
-  const [since, setSince] = useState<string>('7d');
-  const [eventType, setEventType] = useState<string>('');
-  const [q, setQ] = useState('');
+  const since = p.route.since || '7d';
+  const eventType = p.route.event || '';
+  const q = p.route.q;
+  const setSince = (next: RouteState['since']) => p.onUpdateRoute({ since: next }, 'replace');
+  const setEventType = (next: string) => p.onUpdateRoute({ event: next }, 'replace');
+  const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
+
   const [dlErr, setDlErr] = useState('');
+  const [dlBusy, setDlBusy] = useState(false);
   const [load, setLoad] = useState<Load<AuditEvent[]>>(() => {
     const cached = cache.get('audit') as Load<AuditEvent[]> | undefined;
     return cached ?? { state: 'loading' };
@@ -1289,42 +1461,52 @@ export function AuditView(p: ResourceViewProps) {
     if (cached?.state !== 'ok') return [];
     return [...new Set(cached.data.map((e) => e.eventType))];
   });
+  const abortRef = useRef<AbortController | null>(null);
+  const seqRef = useRef(0);
 
-  const fetchAudit = useCallback(() => {
-    const ac = new AbortController();
-    void api
-      .audit(
-        {
-          since: since === 'all' ? undefined : since,
-          eventType: eventType || undefined,
-          limit: 200,
-        },
-        ac.signal,
-      )
-      .then((res) => {
-        const list = res.items ?? [];
-        if (since === '7d' && !eventType) cache.set('audit', { state: 'ok', data: list });
-        setObservedEventTypes((prev) => {
-          const set = new Set(prev);
-          let changed = false;
-          for (const e of list) {
-            if (e.eventType && !set.has(e.eventType)) {
-              set.add(e.eventType);
-              changed = true;
+  const fetchAudit = useCallback(
+    (resetLoading = false) => {
+      abortRef.current?.abort();
+      const ac = new AbortController();
+      abortRef.current = ac;
+      const seq = ++seqRef.current;
+      if (resetLoading) setLoad({ state: 'loading' });
+      void api
+        .audit(
+          {
+            since: since === 'all' ? undefined : since,
+            eventType: eventType || undefined,
+            limit: 200,
+          },
+          ac.signal,
+        )
+        .then((res) => {
+          if (ac.signal.aborted || seqRef.current !== seq) return;
+          const list = res.items ?? [];
+          if (since === '7d' && !eventType) cache.set('audit', { state: 'ok', data: list });
+          setObservedEventTypes((prev) => {
+            const set = new Set(prev);
+            let changed = false;
+            for (const e of list) {
+              if (e.eventType && !set.has(e.eventType)) {
+                set.add(e.eventType);
+                changed = true;
+              }
             }
-          }
-          return changed ? [...set] : prev;
+            return changed ? [...set] : prev;
+          });
+          setLoad({ state: 'ok', data: list });
+        })
+        .catch((e: unknown) => {
+          if (ac.signal.aborted || seqRef.current !== seq) return;
+          setLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
         });
-        setLoad({ state: 'ok', data: list });
-      })
-      .catch((e: unknown) => {
-        if (ac.signal.aborted) return;
-        setLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
-      });
-    return () => ac.abort();
-  }, [since, eventType, p.rev]);
+      return () => ac.abort();
+    },
+    [since, eventType, p.rev],
+  );
 
-  useEffect(() => fetchAudit(), [fetchAudit]);
+  useEffect(() => fetchAudit(false), [fetchAudit]);
 
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, auditKey, (item) => ({ kind: 'audit', item }), p.onSyncSelected);
@@ -1340,6 +1522,8 @@ export function AuditView(p: ResourceViewProps) {
   }, [observedEventTypes, data, eventType]);
 
   async function handleDownloadJSONL() {
+    if (dlBusy) return;
+    setDlBusy(true);
     setDlErr('');
     try {
       const txt = await api.auditJSONL({
@@ -1350,6 +1534,8 @@ export function AuditView(p: ResourceViewProps) {
       downloadBlob(`faber-audit-${since}.jsonl`, txt, 'application/x-ndjson;charset=utf-8');
     } catch (e: unknown) {
       setDlErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDlBusy(false);
     }
   }
 
@@ -1360,10 +1546,10 @@ export function AuditView(p: ResourceViewProps) {
         count={data?.length}
         query={q}
         onQueryChange={setQ}
-        placeholder="Filter audit log"
+        placeholder="Filter audit log (/)"
         right={
-          <button type="button" className="btn" onClick={() => void handleDownloadJSONL()}>
-            Download JSONL
+          <button type="button" className="btn" disabled={dlBusy} onClick={() => void handleDownloadJSONL()}>
+            {dlBusy ? 'Downloading' : 'Download JSONL'}
           </button>
         }
       />
@@ -1376,7 +1562,7 @@ export function AuditView(p: ResourceViewProps) {
           ))}
         </div>
         <div className="view-toolbar-actions">
-          {dlErr ? <span className="ink2">{dlErr}</span> : null}
+          {dlErr ? <span className="ink2" role="alert">{dlErr}</span> : null}
           <select
             className="select-input"
             aria-label="Filter by event type"
@@ -1399,7 +1585,7 @@ export function AuditView(p: ResourceViewProps) {
         <div className="error-panel" role="alert">
           <strong>Cannot reach faber-controller</strong>
           <p>{load.error}</p>
-          <button type="button" className="btn" onClick={() => fetchAudit()}>
+          <button type="button" className="btn" onClick={() => fetchAudit(true)}>
             Retry
           </button>
         </div>
@@ -1420,11 +1606,7 @@ export function AuditView(p: ResourceViewProps) {
                 <button
                   type="button"
                   className="btn mt-2"
-                  onClick={() => {
-                    setSince('all');
-                    setEventType('');
-                    setQ('');
-                  }}
+                  onClick={() => p.onUpdateRoute({ since: 'all', event: '', q: '' }, 'replace')}
                 >
                   Clear filters
                 </button>
@@ -1447,8 +1629,8 @@ export function AuditView(p: ResourceViewProps) {
                     </span>
                   ),
                 },
-                { head: 'Event', priority: true, cell: (r) => <span className="mono">{r.eventType}</span> },
-                { head: 'Actor', cell: (r) => <span className="ink2">{r.actor || 'System'}</span> },
+                { head: 'Event', priority: true, primary: true, cell: (r) => <span className="mono">{r.eventType}</span> },
+                { head: 'Actor', hideWhenInspector: true, cell: (r) => <span className="ink2">{r.actor || 'System'}</span> },
                 {
                   head: 'Outcome',
                   priority: true,
@@ -1473,6 +1655,7 @@ export function AuditView(p: ResourceViewProps) {
                 },
                 {
                   head: 'Run',
+                  hideWhenInspector: true,
                   cell: (r) =>
                     r.runId ? (
                       <button
@@ -1491,6 +1674,7 @@ export function AuditView(p: ResourceViewProps) {
                 },
                 {
                   head: 'Reason',
+                  hideWhenInspector: true,
                   cell: (r) => (
                     <span className="cell-trunc" data-allow-clip title={r.reason || ''}>
                       {r.reason || <span className="muted">None</span>}

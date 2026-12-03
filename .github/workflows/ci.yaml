@@ -81,6 +81,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run typecheck
           pnpm run build
+          node --test scripts/unit-test.mjs
 
   crd-and-helm:
     name: CRD parity and Helm chart

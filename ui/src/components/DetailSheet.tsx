@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, describeAPIError } from '../api';
+import { categoryLabel } from '../catalogModel';
 import { absTime, ago, host, safeHttpUrl, safeUrlPath, shortDigest, usd } from '../format';
 import {
   clusterHealthMeta,
@@ -67,6 +68,8 @@ export function DetailSheet(p: DetailSheetProps) {
   const [renderedYaml, setRenderedYaml] = useState<string | null>(null);
   const [renderBusy, setRenderBusy] = useState(false);
   const [renderError, setRenderError] = useState<string | null>(null);
+  const renderSeqRef = useRef(0);
+  const backBtnRef = useRef<HTMLButtonElement>(null);
 
   const itemKey =
     resource.kind === 'catalog'
@@ -84,9 +87,17 @@ export function DetailSheet(p: DetailSheetProps) {
                 : `${resource.item.namespace}/${resource.item.name}`;
 
   useEffect(() => {
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      window.requestAnimationFrame(() => backBtnRef.current?.focus());
+    }
+  }, [itemKey]);
+
+  useEffect(() => {
+    renderSeqRef.current++;
     setConfirmAction(null);
     setRenderedYaml(null);
     setRenderError(null);
+    setRenderBusy(false);
     setPackDetail(null);
     if (resource.kind !== 'catalog') return;
     const ac = new AbortController();
@@ -94,10 +105,10 @@ export function DetailSheet(p: DetailSheetProps) {
     void api
       .catalogPack(resource.item.category, resource.item.name, ac.signal)
       .then((d) => {
-        setPackDetail(d);
+        if (!ac.signal.aborted) setPackDetail(d);
       })
       .catch(() => {
-        setPackDetail(null);
+        if (!ac.signal.aborted) setPackDetail(null);
       })
       .finally(() => {
         if (!ac.signal.aborted) setPackLoading(false);
@@ -120,12 +131,19 @@ export function DetailSheet(p: DetailSheetProps) {
                 ? `${resource.item.packageName} ${resource.item.version}`
                 : resource.item.name;
 
-  const headerKindLabel =
-    resource.kind === 'upgrade-observation'
-      ? 'upgrade observation'
-      : resource.kind === 'upgrade-quarantine'
-        ? 'version quarantine'
-        : resource.kind;
+  const headerKindLabel: Record<SelectedResource['kind'], string> = {
+    automations: 'Automation',
+    catalog: 'Catalog pack',
+    connectors: 'Connector',
+    repositories: 'Repository',
+    trustpolicies: 'Trust policy',
+    targetclusters: 'Target cluster',
+    fleet: 'Fleet cluster',
+    memory: 'Operational memory',
+    audit: 'Audit event',
+    'upgrade-observation': 'Upgrade observation',
+    'upgrade-quarantine': 'Version quarantine',
+  };
 
   const headerNamespace =
     'namespace' in resource.item && resource.item.namespace
@@ -146,7 +164,7 @@ export function DetailSheet(p: DetailSheetProps) {
       <header className="insp-head">
         <div className="insp-r1">
           <div className="insp-r1-l">
-            <button type="button" className="sheet-back" onClick={p.onClose} aria-label="Back to list">
+            <button ref={backBtnRef} type="button" className="sheet-back" onClick={p.onClose} aria-label="Back to list">
               <BackIcon />
               <span>Back</span>
             </button>
@@ -157,7 +175,7 @@ export function DetailSheet(p: DetailSheetProps) {
           </button>
         </div>
         <div className="parts">
-          <span className="ink2">{headerKindLabel}</span>
+          <span className="ink2">{headerKindLabel[resource.kind]}</span>
           {headerNamespace ? (
             <>
               <span className="sep" aria-hidden="true">/</span>
@@ -251,7 +269,7 @@ export function DetailSheet(p: DetailSheetProps) {
               <div className="insp-sec mt-4">
                 <h3>
                   <span>Pack details</span>
-                  <Badge tone="dim">{resource.item.category}</Badge>
+                  <Badge tone="dim">{categoryLabel(resource.item.category)}</Badge>
                 </h3>
                 <div className="kv">
                   <span className="k">ID</span>
@@ -287,6 +305,13 @@ export function DetailSheet(p: DetailSheetProps) {
                     </>
                   ) : null}
                 </div>
+                {((packDetail?.tags && packDetail.tags.length > 0) || (resource.item.tags && resource.item.tags.length > 0)) ? (
+                  <div className="pack-tags" aria-label="Pack tags">
+                    {(packDetail?.tags?.length ? packDetail.tags : resource.item.tags ?? []).map((t) => (
+                      <Badge key={t} tone="dim">{t}</Badge>
+                    ))}
+                  </div>
+                ) : null}
               </div>
 
               <div className="insp-sec mt-4">
@@ -297,7 +322,7 @@ export function DetailSheet(p: DetailSheetProps) {
                 </div>
               </div>
 
-              {packLoading ? <p className="muted text-[12px] mt-3">Loading pack schema</p> : null}
+              {packLoading ? <p className="muted text-[12px] mt-3" role="status">Loading pack schema</p> : null}
 
               <div className="sheet-actions mt-4">
                 <button
@@ -305,6 +330,7 @@ export function DetailSheet(p: DetailSheetProps) {
                   className="btn"
                   disabled={renderBusy}
                   onClick={async () => {
+                    const seq = ++renderSeqRef.current;
                     setRenderBusy(true);
                     setRenderError(null);
                     try {
@@ -313,11 +339,11 @@ export function DetailSheet(p: DetailSheetProps) {
                         name: resource.item.name,
                         namespace: 'faber',
                       });
-                      setRenderedYaml(res.yaml);
+                      if (renderSeqRef.current === seq) setRenderedYaml(res.yaml);
                     } catch (e) {
-                      setRenderError(describeAPIError(e).message);
+                      if (renderSeqRef.current === seq) setRenderError(describeAPIError(e).message);
                     } finally {
-                      setRenderBusy(false);
+                      if (renderSeqRef.current === seq) setRenderBusy(false);
                     }
                   }}
                 >
@@ -412,7 +438,7 @@ export function DetailSheet(p: DetailSheetProps) {
                     const webHref = safeHttpUrl(resource.item.forge.webUrl);
                     if (webHref) {
                       return (
-                        <a className="link mono" href={webHref} target="_blank" rel="noreferrer">
+                        <a className="link mono" href={webHref} target="_blank" rel="noopener noreferrer">
                           {resource.item.forge.webUrl}
                         </a>
                       );
@@ -521,7 +547,7 @@ export function DetailSheet(p: DetailSheetProps) {
                 <h3>
                   <span>Operational memory</span>
                   <Badge tone={resource.item.tier === 'gold' ? 'ok' : resource.item.tier === 'silver' ? 'blue' : 'warn'}>
-                    {resource.item.tier}
+                    {resource.item.tier.charAt(0).toUpperCase() + resource.item.tier.slice(1)}
                   </Badge>
                 </h3>
                 <div className="kv">
@@ -560,7 +586,7 @@ export function DetailSheet(p: DetailSheetProps) {
                   {resource.item.tier !== 'gold' ? (
                     confirmAction === 'promote' ? (
                       <div className="foot-confirm-pair">
-                        <button type="button" className="btn btn-sm-h" onClick={() => setConfirmAction(null)}>Cancel</button>
+                        <button type="button" className="btn btn-sm-h" disabled={actionBusy} onClick={() => setConfirmAction(null)}>Cancel</button>
                         <button
                           type="button"
                           className="btn-primary btn-sm-h"
@@ -575,7 +601,7 @@ export function DetailSheet(p: DetailSheetProps) {
                             }
                           }}
                         >
-                          Confirm promote
+                          {actionBusy ? 'Promoting' : 'Confirm promote'}
                         </button>
                       </div>
                     ) : (
@@ -586,7 +612,7 @@ export function DetailSheet(p: DetailSheetProps) {
                   ) : null}
                   {confirmAction === 'delete' ? (
                     <div className="foot-confirm-pair">
-                      <button type="button" className="btn btn-sm-h" onClick={() => setConfirmAction(null)}>Cancel</button>
+                      <button type="button" className="btn btn-sm-h" disabled={actionBusy} onClick={() => setConfirmAction(null)}>Cancel</button>
                       <button
                         type="button"
                         className="btn-danger-solid btn-sm-h"
@@ -601,7 +627,7 @@ export function DetailSheet(p: DetailSheetProps) {
                           }
                         }}
                       >
-                        Confirm delete
+                        {actionBusy ? 'Deleting' : 'Confirm delete'}
                       </button>
                     </div>
                   ) : (
@@ -684,7 +710,7 @@ export function DetailSheet(p: DetailSheetProps) {
                         <span className="k">Pull request</span>
                         <span className="v">
                           {prHref ? (
-                            <a className="link" href={prHref} target="_blank" rel="noreferrer">
+                            <a className="link" href={prHref} target="_blank" rel="noopener noreferrer">
                               {prLabel}
                             </a>
                           ) : (
