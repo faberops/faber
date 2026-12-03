@@ -122,7 +122,7 @@ jobs:
       - uses: ./local/action
 `),
 		"scripts/tools.yaml": []byte(`# renovate: datasource=github-releases depName=fluxcd/flux2
-flux_version: v2.4.0
+flux_version: v2.4.1
 # faber: datasource=custom.grafana-dashboards depName=15757
 dashboard_revision: 42
 `),
@@ -223,7 +223,7 @@ nodes:
 
 	// Verify inline # renovate: and # faber: annotations.
 	annDep := findDep(faberv1beta1.DependencyManagerInlineAnnotations, "fluxcd/flux2")
-	if annDep == nil || annDep.CurrentValue != "v2.4.0" || annDep.Datasource != "github-releases" {
+	if annDep == nil || annDep.CurrentValue != "v2.4.1" || annDep.Datasource != "github-releases" {
 		t.Fatalf("missing or wrong inline renovate dep: %+v", annDep)
 	}
 	faberGraf := findDep(faberv1beta1.DependencyManagerGrafanaDashboard, "15757")

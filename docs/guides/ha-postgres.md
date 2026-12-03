@@ -55,7 +55,7 @@ kubectl -n faber create secret generic faber-postgres \
   --from-literal=dsn='postgres://faber:CHANGE_ME@postgres-rw.db.svc.cluster.local:5432/faber?sslmode=require'
 
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.0 \
+  --version 2.4.1 \
   --namespace faber \
   --set replicaCount=2 \
   --set store.driver=postgres \
