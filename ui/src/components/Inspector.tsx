@@ -43,6 +43,7 @@ export interface InspectorProps {
   tab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
   onApproveClick: () => void;
+  onCancelApproveArm: () => void;
   onRejectOpenChange: (open: boolean) => void;
   onRejectSubmit: (comment: string) => void;
   onCancelRun: (runId: string) => void;
@@ -179,10 +180,10 @@ function TrustSummary({ td }: { td?: TrustDecision }) {
 function trustSentence(td?: TrustDecision): string {
   const eff = td?.effective ?? 'HITL';
   if (td?.requested && td.requested !== eff) {
-    const capper = td.reason || td.blockedBy || 'a TrustPolicy';
-    return `Human approval required. The Automation asked for ${td.requested} and ${capper} caps it at ${eff}.`;
+    const capper = td.blockedBy || 'a TrustPolicy';
+    return `Approval required. Automation requested ${td.requested}, capped at ${eff} by ${capper}.`;
   }
-  return `Human approval required under ${eff} trust${td?.reason ? ` (${td.reason})` : ''}.`;
+  return `Approval required under ${eff} trust.`;
 }
 
 function DiffPanel({
@@ -422,10 +423,15 @@ export function Inspector(p: InspectorProps) {
                   </dl>
                 </div>
 
-                {/* P0-3 / P1-4 Failure block */}
+                {/* P0-3 / P1-4 Failure or cancellation reason block */}
                 {run.phase === 'Failed' && run.error ? (
                   <div className="failure-block" role="alert">
                     <h3>Failure</h3>
+                    <p>{run.error}</p>
+                  </div>
+                ) : run.phase === 'Cancelled' && run.error ? (
+                  <div className="cancel-reason-block">
+                    <h3>Cancellation reason</h3>
                     <p>{run.error}</p>
                   </div>
                 ) : null}
@@ -775,28 +781,44 @@ export function Inspector(p: InspectorProps) {
                     }}
                   />
                   <div className="reject-actions">
-                    <button type="button" className="btn" onClick={() => p.onRejectOpenChange(false)}>
+                    <button type="button" className="btn btn-sm-h" onClick={() => p.onRejectOpenChange(false)}>
                       Cancel
                     </button>
-                    <button type="submit" className="btn-danger-solid" disabled={p.busy}>
+                    <button type="submit" className="btn-danger-solid btn-sm-h" disabled={p.busy}>
                       {p.busy ? 'Rejecting' : 'Confirm reject'}
                     </button>
                   </div>
                 </form>
+              ) : p.armedApprove ? (
+                <div className="actions actions-confirm">
+                  <button
+                    type="button"
+                    className="btn-primary is-armed"
+                    disabled={!p.canDecide}
+                    onClick={p.onApproveClick}
+                  >
+                    <span className="btn-label">{p.busy ? 'Approving' : 'Confirm approve'}</span>
+                    <span className="kbd">Enter</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ height: 36 }}
+                    onClick={p.onCancelApproveArm}
+                  >
+                    Cancel <span className="kbd">Esc</span>
+                  </button>
+                </div>
               ) : (
                 <div className="actions">
                   <button
                     type="button"
-                    className={`btn-primary${p.armedApprove ? ' is-armed' : ''}`}
+                    className="btn-primary"
                     disabled={!p.canDecide}
                     onClick={p.onApproveClick}
                   >
-                    {p.busy
-                      ? 'Approving'
-                      : p.armedApprove
-                        ? `Confirm approve ${run.name}`
-                        : 'Approve'}
-                    <span className="kbd">{p.armedApprove ? 'Enter' : 'A'}</span>
+                    <span className="btn-label">{p.busy ? 'Approving' : 'Approve'}</span>
+                    <span className="kbd">A</span>
                   </button>
                   <button
                     type="button"
@@ -804,7 +826,8 @@ export function Inspector(p: InspectorProps) {
                     disabled={!p.canDecide}
                     onClick={() => p.onRejectOpenChange(true)}
                   >
-                    Reject <span className="kbd">R</span>
+                    <span className="btn-label">Reject</span>
+                    <span className="kbd">R</span>
                   </button>
                 </div>
               )}

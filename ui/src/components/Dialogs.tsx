@@ -82,8 +82,8 @@ export function PauseDialog(props: {
                   required
                 />
                 <div className="dlg-actions">
-                  <Dialog.Close className="btn">Cancel</Dialog.Close>
-                  <button type="submit" className="btn-danger-solid" disabled={!canSubmit}>
+                  <Dialog.Close className="btn btn-sm-h">Cancel</Dialog.Close>
+                  <button type="submit" className="btn-danger-solid btn-sm-h" disabled={!canSubmit}>
                     {props.busy ? 'Pausing' : 'Pause automation'}
                   </button>
                 </div>
@@ -112,7 +112,7 @@ export function PauseDialog(props: {
                   placeholder="Incident resolved"
                 />
                 <div className="dlg-actions">
-                  <Dialog.Close className="btn">Cancel</Dialog.Close>
+                  <Dialog.Close className="btn btn-sm-h">Cancel</Dialog.Close>
                   <button type="submit" className="btn-primary btn-sm-h" disabled={props.busy}>
                     {props.busy ? 'Resuming' : 'Resume automation'}
                   </button>
@@ -406,7 +406,7 @@ export function QuarantineDialog(props: {
               </div>
 
               <div className="dlg-actions">
-                <Dialog.Close className="btn">Cancel</Dialog.Close>
+                <Dialog.Close className="btn btn-sm-h">Cancel</Dialog.Close>
                 <button type="submit" className="btn-primary btn-sm-h" disabled={!canSubmit}>
                   {props.busy ? 'Quarantining' : 'Quarantine version'}
                 </button>

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api } from '../api';
+import { api, describeAPIError } from '../api';
 import { absTime, ago, host, shortDigest, usd } from '../format';
 import {
   clusterHealthMeta,
@@ -66,6 +66,7 @@ export function DetailSheet(p: DetailSheetProps) {
   const [packLoading, setPackLoading] = useState(false);
   const [renderedYaml, setRenderedYaml] = useState<string | null>(null);
   const [renderBusy, setRenderBusy] = useState(false);
+  const [renderError, setRenderError] = useState<string | null>(null);
 
   const itemKey =
     resource.kind === 'catalog'
@@ -85,6 +86,7 @@ export function DetailSheet(p: DetailSheetProps) {
   useEffect(() => {
     setConfirmAction(null);
     setRenderedYaml(null);
+    setRenderError(null);
     setPackDetail(null);
     if (resource.kind !== 'catalog') return;
     const ac = new AbortController();
@@ -210,7 +212,7 @@ export function DetailSheet(p: DetailSheetProps) {
                 {!p.readOnly ? (
                   confirmAction === 'run-now' ? (
                     <div className="foot-confirm-pair">
-                      <button type="button" className="btn" onClick={() => setConfirmAction(null)}>
+                      <button type="button" className="btn btn-sm-h" onClick={() => setConfirmAction(null)}>
                         Cancel
                       </button>
                       <button
@@ -304,6 +306,7 @@ export function DetailSheet(p: DetailSheetProps) {
                   disabled={renderBusy}
                   onClick={async () => {
                     setRenderBusy(true);
+                    setRenderError(null);
                     try {
                       const res = await api.catalogRender({
                         category: resource.item.category,
@@ -311,6 +314,8 @@ export function DetailSheet(p: DetailSheetProps) {
                         namespace: 'faber',
                       });
                       setRenderedYaml(res.yaml);
+                    } catch (e) {
+                      setRenderError(describeAPIError(e).message);
                     } finally {
                       setRenderBusy(false);
                     }
@@ -319,6 +324,12 @@ export function DetailSheet(p: DetailSheetProps) {
                   {renderBusy ? 'Rendering' : 'Preview manifest YAML'}
                 </button>
               </div>
+              {renderError ? (
+                <div className="failure-block mt-3" role="alert">
+                  <h3>Could not render manifest</h3>
+                  <p>{renderError}</p>
+                </div>
+              ) : null}
               {renderedYaml ? (
                 <div className="insp-sec mt-4">
                   <h3>
@@ -545,7 +556,7 @@ export function DetailSheet(p: DetailSheetProps) {
                   {resource.item.tier !== 'gold' ? (
                     confirmAction === 'promote' ? (
                       <div className="foot-confirm-pair">
-                        <button type="button" className="btn" onClick={() => setConfirmAction(null)}>Cancel</button>
+                        <button type="button" className="btn btn-sm-h" onClick={() => setConfirmAction(null)}>Cancel</button>
                         <button
                           type="button"
                           className="btn-primary btn-sm-h"
@@ -571,10 +582,10 @@ export function DetailSheet(p: DetailSheetProps) {
                   ) : null}
                   {confirmAction === 'delete' ? (
                     <div className="foot-confirm-pair">
-                      <button type="button" className="btn" onClick={() => setConfirmAction(null)}>Cancel</button>
+                      <button type="button" className="btn btn-sm-h" onClick={() => setConfirmAction(null)}>Cancel</button>
                       <button
                         type="button"
-                        className="btn-danger-solid"
+                        className="btn-danger-solid btn-sm-h"
                         disabled={actionBusy}
                         onClick={async () => {
                           setActionBusy(true);

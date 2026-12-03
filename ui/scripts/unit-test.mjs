@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { APIError, defaultStatusMessage, describeAPIError, isRetryableStatus } from '../src/api.ts';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction } from '../src/decisionGuard.ts';
+import { runProposal } from '../src/format.ts';
 import {
   buildUpgradesSummary,
   clusterHealthMeta,
@@ -264,4 +265,26 @@ test('API error classification separates 404/409 from retryable network/5xx erro
   assert.equal(network.status, 0);
   assert.equal(network.retryable, true);
   assert.match(network.message, /Could not reach the Faber controller/);
+});
+
+test('runProposal falls back to upgrade dedupeKey for cancelled or early runs', () => {
+  const title = runProposal({
+    id: 'run-1',
+    namespace: 'faber',
+    name: 'gitops-dependency-upgrader-4e5b74b458',
+    policyName: 'gitops-dependency-upgrader',
+    repoName: 'home-ops',
+    dedupeKey: 'upgrade/kubernetes/apps/media/plex/app/helmrelease.yaml:ghcr.io/home-operations/plex-next@1.43.6.11212#hitl-demo-1',
+    phase: 'Cancelled',
+    tier: 1,
+    dryRun: false,
+    steps: 0,
+    inputTokens: 0,
+    cachedTokens: 0,
+    outputTokens: 0,
+    costUsd: 0,
+    startedAt: '2026-12-03T00:23:00Z',
+    updatedAt: '2026-12-03T00:24:00Z',
+  });
+  assert.equal(title, 'Update home-operations/plex-next to 1.43.6.11212');
 });

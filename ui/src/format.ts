@@ -182,6 +182,22 @@ function proposalFromRunPayload(run: Run): string {
       /* ignore malformed JSON */
     }
   }
+  if (run.dedupeKey && run.dedupeKey.startsWith('upgrade/')) {
+    const raw = run.dedupeKey.slice('upgrade/'.length).split('#')[0];
+    const colon = raw.indexOf(':');
+    const pkgVer = colon >= 0 ? raw.slice(colon + 1) : raw;
+    const at = pkgVer.lastIndexOf('@');
+    const pkgRaw = at > 0 ? pkgVer.slice(0, at) : pkgVer;
+    const ver = at > 0 ? pkgVer.slice(at + 1) : '';
+    if (pkgRaw) {
+      const slash = pkgRaw.indexOf('/');
+      const shortPkg =
+        slash > 0 && (pkgRaw.slice(0, slash).includes('.') || pkgRaw.slice(0, slash).includes(':'))
+          ? pkgRaw.slice(slash + 1)
+          : pkgRaw;
+      return ver ? `Update ${shortPkg} to ${ver}` : `Update ${shortPkg}`;
+    }
+  }
   return '';
 }
 

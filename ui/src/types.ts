@@ -42,6 +42,7 @@ export interface Run {
   name: string;
   policyName: string;
   repoName: string;
+  dedupeKey?: string;
   targetPath?: string;
   rootCause?: string;
   inputJson?: string;

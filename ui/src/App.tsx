@@ -545,16 +545,13 @@ export function App({ boot }: { boot: Boot }) {
       setBusy(true);
       setArm(null);
       setRejectOpen(false);
-      // Optimistic row phase update (P1-2).
-      const optimisticPhase = approve ? 'Succeeded' : 'Rejected';
-      setRuns((prev) => prev.map((r) => (r.id === targetRun.id ? { ...r, phase: optimisticPhase } : r)));
       try {
         if (approve) await api.approve(targetRun.id);
         else await api.reject(targetRun.id, comment);
         showToast(
           'ok',
           `${approve ? 'Approved' : 'Rejected'} ${targetRun.name}`,
-          approve ? 'Opening pull request' : comment ? `Reason: ${comment}` : 'Decision recorded',
+          approve ? 'Resuming run to open pull request' : comment ? `Reason: ${comment}` : 'Decision recorded',
         );
         const nextWaiting = runs.find((r) => r.id !== targetRun.id && r.phase === 'WaitingApproval');
         await refreshRuns();
@@ -562,6 +559,13 @@ export function App({ boot }: { boot: Boot }) {
           selectRun(nextWaiting.id, 'push');
         } else {
           await loadDetail(targetRun.id);
+          if (approve) {
+            // Follow-up refresh so the opened PR link and Succeeded phase appear promptly even if SSE lags.
+            window.setTimeout(() => {
+              void refreshRunsRef.current();
+              if (routeRunRef.current === targetRun.id) void loadDetail(targetRun.id);
+            }, 2500);
+          }
         }
       } catch (e) {
         const info = describeAPIError(e);
@@ -1230,7 +1234,8 @@ export function App({ boot }: { boot: Boot }) {
               rejectOpen={rejectOpen}
               tab={route.tab}
               onTabChange={(tab) => updateRoute({ tab }, 'replace')}
-              onApproveClick={handleApproveStep}
+              onApproveClick={() => void commitDecision(true)}
+              onCancelApproveArm={() => setArm(null)}
               onRejectOpenChange={(open) => {
                 setArm(null);
                 setRejectOpen(open);
@@ -1552,8 +1557,12 @@ function RunsPane(p: {
                         </span>
                         <span className="run-cell-sub ink2" data-allow-clip title={`${r.policyName} / ${r.name}`}>
                           <span className="mono">{r.name}</span>
-                          <span className="sep" aria-hidden="true"> / </span>
-                          <span>{r.policyName}</span>
+                          {!r.name.startsWith(`${r.policyName}-`) ? (
+                            <>
+                              <span className="sep" aria-hidden="true"> / </span>
+                              <span>{r.policyName}</span>
+                            </>
+                          ) : null}
                         </span>
                       </div>
                     </td>
