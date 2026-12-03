@@ -24,7 +24,7 @@ Or on the command line:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.3.4 \
+  --version 2.3.5 \
   --namespace faber \
   --set memory.enabled=true
 ```
