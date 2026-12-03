@@ -299,7 +299,8 @@ networkPolicy:
     - 443
     - 6443
   # Optional CIDR allowlist for Kubernetes API server egress (for example ["10.128.0.2/32"]).
-  # When empty, allows kubeAPIServerPorts to 0.0.0.0/0 except link-local 169.254.0.0/16.
+  # Leave empty (default) for a destination-free port rule so Cilium clusters can reach
+  # in-cluster host/remote-node/kube-apiserver endpoints (Cilium ipBlock excludes node entities).
   kubeAPIServerCIDRs: []
   # Optional additional egress rules (for example, PostgreSQL namespace/port when store.driver is postgres).
   extraEgress: []

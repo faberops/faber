@@ -128,11 +128,12 @@ if "${HELM}" template faber "${CHART_DIR}" --namespace faber \
   exit 1
 fi
 
-echo "Checking networkPolicy Kubernetes API server egress supports GKE/EKS/AKS (443) and 6443..."
+echo "Checking networkPolicy Kubernetes API server egress supports Cilium, GKE/EKS/AKS (443) and 6443..."
 default_netpol="$("${HELM}" template faber "${CHART_DIR}" --namespace faber -s templates/networkpolicy.yaml)"
 grep -Fq 'port: 443' <<< "${default_netpol}"
 grep -Fq 'port: 6443' <<< "${default_netpol}"
-grep -Fq '169.254.0.0/16' <<< "${default_netpol}"
+# Default API server rule must be destination-free so Cilium matches host/remote-node/kube-apiserver entities.
+grep -Fq '    - ports:' <<< "${default_netpol}"
 
 pinned_netpol="$("${HELM}" template faber "${CHART_DIR}" --namespace faber \
   --set 'networkPolicy.kubeAPIServerCIDRs[0]=10.128.0.2/32' \

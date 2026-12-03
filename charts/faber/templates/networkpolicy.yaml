@@ -66,24 +66,26 @@ spec:
         - protocol: TCP
           port: 9090
     {{- if .Values.networkPolicy.kubeAPIServerPorts }}
-    # Kubernetes API server (supports 443 on GKE/EKS/AKS and 6443 on kubeadm/Talos/k3s/kind)
+    # Kubernetes API server (supports 443 on GKE/EKS/AKS and 6443 on kubeadm/Talos/k3s/kind).
+    # Keep destination-free by default because Cilium ipBlock rules exclude host/remote-node/kube-apiserver entities.
+    {{- if .Values.networkPolicy.kubeAPIServerCIDRs }}
     - to:
-        {{- if .Values.networkPolicy.kubeAPIServerCIDRs }}
         {{- range .Values.networkPolicy.kubeAPIServerCIDRs }}
         - ipBlock:
             cidr: {{ . | quote }}
-        {{- end }}
-        {{- else }}
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 169.254.0.0/16
         {{- end }}
       ports:
         {{- range .Values.networkPolicy.kubeAPIServerPorts }}
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+    {{- else }}
+    - ports:
+        {{- range .Values.networkPolicy.kubeAPIServerPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
     {{- end }}
     {{- if .Values.networkPolicy.allowPublicHTTPS }}
     # Public HTTPS (api.github.com and tarball redirects), blocking RFC1918 and CGNAT/tailnet
