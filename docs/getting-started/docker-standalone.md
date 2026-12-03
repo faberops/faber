@@ -119,7 +119,7 @@ If the updated YAML fails validation, `faber-standalone` logs the exact error an
 Build the minimal `distroless/static` non-root image (`65532:65532`) directly from the repository root:
 
 ```bash
-docker build -f Dockerfile.standalone -t ghcr.io/faberops/faber-standalone:v2.4.1 .
+docker build -f Dockerfile.standalone -t ghcr.io/faberops/faber-standalone:v2.4.2 .
 ```
 
 The binary supports four operational flags:
