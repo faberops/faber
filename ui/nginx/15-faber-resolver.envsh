@@ -29,11 +29,75 @@ FABER_API_UPSTREAM="${FABER_API_UPSTREAM:-http://faber:8080}"
 while [ "${FABER_API_UPSTREAM%/}" != "${FABER_API_UPSTREAM}" ]; do
   FABER_API_UPSTREAM="${FABER_API_UPSTREAM%/}"
 done
+
+# nginx resolver ignores /etc/resolv.conf search domains. Expand short Kubernetes
+# service hostnames (e.g. faber.faber.svc -> faber.faber.svc.cluster.local) using
+# the pod's configured search path when present.
+_faber_scheme="${FABER_API_UPSTREAM%%://*}"
+_faber_rest="${FABER_API_UPSTREAM#*://}"
+_faber_hostport="${_faber_rest%%/*}"
+_faber_path=""
+if [ "${_faber_rest}" != "${_faber_hostport}" ]; then
+  _faber_path="/${_faber_rest#*/}"
+fi
+_faber_host="${_faber_hostport%%:*}"
+_faber_port=""
+if [ "${_faber_hostport}" != "${_faber_host}" ]; then
+  _faber_port=":${_faber_hostport#*:}"
+fi
+
+if [ -n "${_faber_host}" ] && [ "${_faber_host#[}" = "${_faber_host}" ]; then
+  _faber_cluster_domain=$(
+    awk '
+      /^[[:space:]]*search[[:space:]]+/ {
+        for (i = 2; i <= NF; i++) {
+          d = $i
+          sub(/\r$/, "", d)
+          if (d ~ /^svc\..+/) {
+            sub(/^svc\./, "", d)
+            print d
+            exit
+          }
+        }
+      }
+    ' /etc/resolv.conf 2>/dev/null || true
+  )
+  _faber_ns_domain=$(
+    awk '
+      /^[[:space:]]*search[[:space:]]+/ {
+        for (i = 2; i <= NF; i++) {
+          d = $i
+          sub(/\r$/, "", d)
+          if (d ~ /^[^.]+\.svc\..+/) {
+            print d
+            exit
+          }
+        }
+      }
+    ' /etc/resolv.conf 2>/dev/null || true
+  )
+  case "${_faber_host}" in
+    *.svc)
+      if [ -n "${_faber_cluster_domain}" ]; then
+        _faber_host="${_faber_host}.${_faber_cluster_domain}"
+      fi
+      ;;
+    *.*)
+      ;;
+    *)
+      if [ -n "${_faber_ns_domain}" ]; then
+        _faber_host="${_faber_host}.${_faber_ns_domain}"
+      fi
+      ;;
+  esac
+  FABER_API_UPSTREAM="${_faber_scheme}://${_faber_host}${_faber_port}${_faber_path}"
+  unset _faber_cluster_domain _faber_ns_domain
+fi
+
 export FABER_API_UPSTREAM
 
 if [ -z "${FABER_API_HOST:-}" ]; then
-  _faber_host="${FABER_API_UPSTREAM#*://}"
-  FABER_API_HOST="${_faber_host%%/*}"
-  unset _faber_host
+  FABER_API_HOST="${_faber_host}${_faber_port}"
   export FABER_API_HOST
 fi
+unset _faber_scheme _faber_rest _faber_hostport _faber_path _faber_host _faber_port

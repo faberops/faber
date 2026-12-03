@@ -44,7 +44,7 @@ spec:
           imagePullPolicy: {{ $p.image.pullPolicy }}
           env:
             - name: FABER_API_UPSTREAM
-              value: "http://{{ include "faber.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.httpPort }}"
+              value: "http://{{ include "faber.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.httpPort }}"
           ports:
             - name: http
               containerPort: 8080

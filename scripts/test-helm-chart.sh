@@ -88,7 +88,7 @@ echo "Checking the Proba console renders with no token, no RBAC and a controller
 proba_out="$("${HELM}" template faber "${CHART_DIR}" --namespace faber -s templates/proba.yaml)"
 grep -Fq 'name: faber-proba' <<< "${proba_out}"
 grep -Fq 'automountServiceAccountToken: false' <<< "${proba_out}"
-grep -Fq 'value: "http://faber.faber.svc:8080"' <<< "${proba_out}"
+grep -Fq 'value: "http://faber.faber.svc.cluster.local:8080"' <<< "${proba_out}"
 grep -Fq 'readOnlyRootFilesystem: true' <<< "${proba_out}"
 assert_not_contains "secretKeyRef" "${proba_out}" "proba template"
 assert_not_contains "serviceAccountName" "${proba_out}" "proba template"
