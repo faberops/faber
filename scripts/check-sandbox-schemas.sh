@@ -153,7 +153,7 @@ echo "OK: ${#CRD_SCHEMAS[@]} pinned CRD schemas validated"
 
 # Verify Dockerfile runtime wiring matches kubeconform-offline.sh and security invariants.
 for dockerfile_line in \
-  "USER 1000:1000" \
+  "USER 65532:65532" \
   "git config --system safe.directory /workspace" \
   "COPY --from=tools-builder /out/kubeconform /usr/local/libexec/kubeconform" \
   "COPY --from=schemas /out/schemas /usr/local/share/kubeconform-schemas" \
