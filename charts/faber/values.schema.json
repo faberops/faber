@@ -403,6 +403,8 @@
         "defaultDenyNamespace": { "type": "boolean" },
         "llmNamespaces": { "type": "array", "items": { "type": "string" } },
         "llmPorts": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 65535 } },
+        "kubeAPIServerPorts": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 65535 } },
+        "kubeAPIServerCIDRs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "extraEgress": { "type": "array", "items": { "type": "object" } },
         "allowPublicHTTPS": { "type": "boolean" }
       }

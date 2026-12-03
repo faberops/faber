@@ -292,6 +292,15 @@ networkPolicy:
     - 4000
     - 8080
     - 8081
+  # TCP ports allowed for Kubernetes API server egress.
+  # Includes 443 for managed Kubernetes control planes (GKE, EKS, AKS) where
+  # kubernetes.default.svc DNATs to port 443, and 6443 for kubeadm, Talos, k3s, and kind.
+  kubeAPIServerPorts:
+    - 443
+    - 6443
+  # Optional CIDR allowlist for Kubernetes API server egress (for example ["10.128.0.2/32"]).
+  # When empty, allows kubeAPIServerPorts to 0.0.0.0/0 except link-local 169.254.0.0/16.
+  kubeAPIServerCIDRs: []
   # Optional additional egress rules (for example, PostgreSQL namespace/port when store.driver is postgres).
   extraEgress: []
   # Allow public HTTPS egress (for api.github.com) while blocking RFC1918, CGNAT/tailnet and link-local ranges.

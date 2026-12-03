@@ -258,6 +258,8 @@ To preserve chart-first upgrade compatibility, `--catalog-source`, `--catalog-re
 | `networkPolicy.defaultDenyNamespace` | `false` | Deploy a namespace-wide default-deny `NetworkPolicy`. |
 | `networkPolicy.llmNamespaces` | `["ai"]` | Namespaces hosting LiteLLM and HTTP MCP servers reachable by the controller. |
 | `networkPolicy.llmPorts` | `[4000, 8080, 8081]` | TCP ports allowed toward `networkPolicy.llmNamespaces`. |
+| `networkPolicy.kubeAPIServerPorts` | `[443, 6443]` | TCP ports allowed for Kubernetes API server egress (`443` for managed control planes such as GKE, EKS, and AKS where `kubernetes.default.svc` DNATs to `443`, and `6443` for kubeadm, Talos, k3s, and kind). |
+| `networkPolicy.kubeAPIServerCIDRs` | `[]` | Optional CIDR allowlist for Kubernetes API server egress (for example `["10.128.0.2/32"]`). When empty, permits `kubeAPIServerPorts` to `0.0.0.0/0` except link-local `169.254.0.0/16`. |
 | `networkPolicy.allowPublicHTTPS` | `true` | Allow public TCP `443` egress for Git forges while blocking RFC1918, CGNAT/tailnet, and link-local CIDRs. |
 | `networkPolicy.extraEgress` | `[]` | Additional egress rules (for example PostgreSQL TCP `5432` or OTLP TCP `4318`). |
 | `httpRoute.enabled` | `false` | Deploy a Gateway API `HTTPRoute`. |

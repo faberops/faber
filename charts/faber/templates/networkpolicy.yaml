@@ -65,10 +65,26 @@ spec:
           port: 8080
         - protocol: TCP
           port: 9090
-    # Kubernetes API server
-    - ports:
+    {{- if .Values.networkPolicy.kubeAPIServerPorts }}
+    # Kubernetes API server (supports 443 on GKE/EKS/AKS and 6443 on kubeadm/Talos/k3s/kind)
+    - to:
+        {{- if .Values.networkPolicy.kubeAPIServerCIDRs }}
+        {{- range .Values.networkPolicy.kubeAPIServerCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- else }}
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.kubeAPIServerPorts }}
         - protocol: TCP
-          port: 6443
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
     {{- if .Values.networkPolicy.allowPublicHTTPS }}
     # Public HTTPS (api.github.com and tarball redirects), blocking RFC1918 and CGNAT/tailnet
     - to:

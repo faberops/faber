@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -135,6 +136,9 @@ func (a *Assembler) Assemble(ctx context.Context, req AssembleRequest) (*Assembl
 				parts = append(parts, ap)
 			}
 		}
+		if paramBlock := formatAutomationParameters(req.Automation.Spec.Parameters); paramBlock != "" {
+			parts = append(parts, paramBlock)
+		}
 		sysPrompt = strings.Join(parts, "\n\n")
 	}
 
@@ -191,6 +195,48 @@ func (a *Assembler) resolveMemoryService() *memory.Service {
 		return nil
 	}
 	return svc
+}
+
+// reservedControllerParameterKeys lists Automation.spec.parameters keys
+// consumed directly by the Faber controller rather than the playbook prompt.
+var reservedControllerParameterKeys = map[string]struct{}{
+	"aitlMergeMode":          {},
+	"approvalTimeout":        {},
+	"circuitOpenCooldown":    {},
+	"impersonateActor":       {},
+	"maxConsecutiveFailures": {},
+	"maxRiskScoreForApprove": {},
+	"respondToPRFeedback":    {},
+	"verificationWindow":     {},
+}
+
+func formatAutomationParameters(params map[string]string) string {
+	if len(params) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(params))
+	for k, v := range params {
+		tk := strings.TrimSpace(k)
+		tv := strings.TrimSpace(v)
+		if tk == "" || tv == "" {
+			continue
+		}
+		if _, reserved := reservedControllerParameterKeys[tk]; reserved {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("## Automation Parameters\n")
+	b.WriteString("Use these operator-configured parameter defaults when executing this playbook:")
+	for _, k := range keys {
+		fmt.Fprintf(&b, "\n- %s: %s", strings.TrimSpace(k), strings.TrimSpace(params[k]))
+	}
+	return b.String()
 }
 
 func buildMemoryRecallQuery(req AssembleRequest) string {

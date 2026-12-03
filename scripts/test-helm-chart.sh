@@ -128,4 +128,21 @@ if "${HELM}" template faber "${CHART_DIR}" --namespace faber \
   exit 1
 fi
 
-echo "Helm chart catalog, Proba, and memory checks passed."
+echo "Checking networkPolicy Kubernetes API server egress supports GKE/EKS/AKS (443) and 6443..."
+default_netpol="$("${HELM}" template faber "${CHART_DIR}" --namespace faber -s templates/networkpolicy.yaml)"
+grep -Fq 'port: 443' <<< "${default_netpol}"
+grep -Fq 'port: 6443' <<< "${default_netpol}"
+grep -Fq '169.254.0.0/16' <<< "${default_netpol}"
+
+pinned_netpol="$("${HELM}" template faber "${CHART_DIR}" --namespace faber \
+  --set 'networkPolicy.kubeAPIServerCIDRs[0]=10.128.0.2/32' \
+  --set 'networkPolicy.kubeAPIServerPorts[0]=443' \
+  -s templates/networkpolicy.yaml)"
+grep -Fq 'cidr: "10.128.0.2/32"' <<< "${pinned_netpol}"
+if "${HELM}" template faber "${CHART_DIR}" --namespace faber \
+  --set 'networkPolicy.unknownField=bad' >/dev/null 2>&1; then
+  echo "FAIL: unknown networkPolicy field should fail values.schema.json validation" >&2
+  exit 1
+fi
+
+echo "Helm chart catalog, Proba, memory, and networkPolicy checks passed."

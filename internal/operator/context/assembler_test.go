@@ -272,3 +272,51 @@ func TestAssemblerFormatsPRReviewFeedback(t *testing.T) {
 		t.Errorf("UserMessage missing historical PR review feedback:\n%s", assembledHist.UserMessage)
 	}
 }
+
+func TestAssemblerInjectsAutomationParameters(t *testing.T) {
+	asm := &Assembler{}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "gke-autopilot-rightsizer", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "gke-autopilot-rightsizer"},
+			Parameters: map[string]string{
+				"headroomPercent":    "20",
+				"autopilotClass":     "general-purpose",
+				"verificationWindow": "15m",
+				"emptyVal":           "   ",
+			},
+		},
+	}
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "gke-autopilot-rightsizer", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Prompt: "Audit GKE Autopilot requests.",
+		},
+	}
+	run := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-params", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: "gke-autopilot-rightsizer"},
+			TriggerSource: "cron",
+		},
+	}
+
+	assembled, err := asm.Assemble(context.Background(), AssembleRequest{
+		Automation: auto,
+		Playbook:   pb,
+		Run:        run,
+	})
+	if err != nil {
+		t.Fatalf("Assemble failed: %v", err)
+	}
+	wantBlock := "## Automation Parameters\nUse these operator-configured parameter defaults when executing this playbook:\n- autopilotClass: general-purpose\n- headroomPercent: 20"
+	if !strings.Contains(assembled.SystemPrompt, wantBlock) {
+		t.Fatalf("SystemPrompt missing expected sorted parameter block:\n%s", assembled.SystemPrompt)
+	}
+	if strings.Contains(assembled.SystemPrompt, "verificationWindow") {
+		t.Fatalf("SystemPrompt should exclude controller-internal parameter keys:\n%s", assembled.SystemPrompt)
+	}
+	if strings.Contains(assembled.SystemPrompt, "emptyVal") {
+		t.Fatalf("SystemPrompt should exclude blank parameter values:\n%s", assembled.SystemPrompt)
+	}
+}
