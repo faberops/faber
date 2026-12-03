@@ -7,15 +7,23 @@
 </p>
 
 <p align="center">
-  <strong>Faber by FaberOps: Autonomous Reliability, Security, and Operations Operator</strong><br />
-  Kubernetes, infrastructure, and application code remediation with cryptographic verdicts, zero-egress sandboxes, and reviewable Pull Requests.
+  <strong>Faber by FaberOps: Open Source Operator for Reliability, Security and Operations</strong><br />
+  Kubernetes, infrastructure and application code automation with zero-egress gVisor sandboxes, SHA-256 verdict digests and human-reviewed Pull Requests.
+</p>
+
+<p align="center">
+  <a href="https://faberops.dev">Website and live Proba preview</a> ·
+  <a href="https://faberops.dev/pqc/">Post-quantum TLS guide</a> ·
+  <a href="https://faberops.dev/pilot/">7-day pilot</a> ·
+  <a href="https://faberops.dev/catalog/">Signed Catalog</a> ·
+  <a href="https://faberops.dev/docs/">Docs</a>
 </p>
 
 ---
 
 Faber (`faberops.dev/v1beta1`) is an autonomous reliability, security, and operations operator for **Kubernetes**, **infrastructure** (Terraform and OpenTofu), and **application code** (language-agnostic bring-your-own container validators across Java, C/C++, Rust, Go, Python, Node, and .NET).
 
-It ships as a single static `CGO_ENABLED=0` Go controller binary (~64Mi memory request), an optional decoupled web console (**Proba**, `ghcr.io/faberops/proba`), and the `faberctl` operator CLI. Faber diagnoses incidents within hard token and cost caps, validates fixes offline in zero-secret, zero-egress sandboxes, signs every sandbox outcome with a SHA-256 evidence verdict digest, and opens reviewable Pull or Merge Requests on GitHub, GitLab, Forgejo, and Gitea.
+It ships as a single static `CGO_ENABLED=0` Go controller binary (~64Mi memory request), an optional decoupled web console (**Proba**, `ghcr.io/faberops/proba`), and the `faberctl` operator CLI. Faber diagnoses incidents within hard token and cost caps, validates fixes offline in zero-secret, zero-egress sandboxes, binds every sandbox outcome with a SHA-256 evidence verdict digest, and opens reviewable Pull or Merge Requests on GitHub, GitLab, Forgejo, and Gitea.
 
 Start in Shadow Mode (`Observe` trust) with zero write permissions in five minutes, review the 7-day Shadow Scorecard, and raise trust ceilings only on verified evidence.
 
