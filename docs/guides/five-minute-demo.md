@@ -24,7 +24,7 @@ Install the Cosign-signed OCI Helm chart directly in Shadow Mode (Tier 0 read-on
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.3.8 \
+  --version 2.3.9 \
   --namespace faber \
   --create-namespace \
   --set proba.enabled=true \

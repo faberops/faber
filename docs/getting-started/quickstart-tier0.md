@@ -16,7 +16,7 @@ Install the Cosign-signed OCI Helm chart into namespace `faber`. Optionally enab
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.3.8 \
+  --version 2.3.9 \
   --namespace faber \
   --create-namespace \
   --set proba.enabled=true
@@ -136,7 +136,7 @@ Apply those values with `helm upgrade`:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.3.8 \
+  --version 2.3.9 \
   --namespace faber \
   --set proba.enabled=true \
   -f values-rbac.yaml
