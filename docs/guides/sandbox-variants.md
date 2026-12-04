@@ -176,7 +176,15 @@ When a `Repository` enables `spec.validator` or a `Playbook` sets `spec.requires
    - `gitops` resolves to `faber-validator-gitops`
 3. Fallback `Repository.spec.validator.sandboxTemplateRef` (`faber-validator`)
 
-If you rename a variant template via `sandbox.variants.security.templateName` in Helm, set `Repository.spec.validator.sandboxTemplateRef.name` to match that custom name.
+If you rename a variant template via `sandbox.variants.security.templateName` in Helm, set `sandbox.variants.<name>.templateName` or `Repository.spec.validator.sandboxTemplateRef.name` to match that custom name.
+
+## CNCF / NVIDIA OpenShell Sandbox Provider
+
+For playbooks that need scoped outbound access to package or module registries (such as `npm`, `PyPI`, `cargo`, `OpenTofu` providers, or private OCI registries) without mounting raw credentials inside the sandbox, Faber includes `sandbox.OpenShellProvider` (`internal/engine/sandbox/openshell.go`) built on the official Apache-2.0 CNCF/NVIDIA OpenShell Go SDK (`github.com/ai-openshell/sdk-go`).
+
+- **Default zero-egress parity**: When `EgressAllowlist` is empty, `BuildOpenShellPolicy` installs Landlock filesystem confinement scoped to `/workspace` and `/tmp` plus an explicit empty `NetworkPolicies` map (default-deny egress).
+- **Scoped egress and credential brokerage**: Adding hostnames to `EgressAllowlist` (for example `registry.npmjs.org` or `registry.terraform.io`) and attaching OpenShell `Providers` lets the OpenShell supervisor proxy approved requests and inject credentials outside the sandbox boundary so untrusted code never sees raw tokens.
+- **Identical `Tier1Session` contract**: `OpenShellProvider` returns the same `sandbox.Tier1Session` as `AgentSandboxProvider`, preserving read-only `/workspace/.faber-context/` enforcement, offline git history, operator-side diff extraction, symlink rejection, and `faber_sandbox_duration_seconds` metrics.
 
 ## Related Documentation
 
