@@ -414,7 +414,7 @@ func (p *AgentSandboxProvider) observeDuration(outcome string, dur time.Duration
 	}
 }
 
-// Session represents one active ephemeral gvisor sandbox bound to a RemediationRun.
+// Session represents one active ephemeral sandbox bound to an AutomationRun.
 type Session struct {
 	provider     *AgentSandboxProvider
 	runID        string
@@ -425,6 +425,12 @@ type Session struct {
 	client       SandboxClient
 	baseFiles    map[string][]byte
 	startedAt    time.Time
+
+	// Optional backend hooks used by non-AgentSandbox providers (for example OpenShell).
+	timeout   time.Duration
+	onExec    ExecObserver
+	onClose   func(ctx context.Context, outcome string, dur time.Duration) error
+	nowFn     func() time.Time
 
 	mu        sync.Mutex
 	outcome   string
@@ -502,6 +508,15 @@ func (s *Session) Close(ctx context.Context) error {
 				slog.String("outcome", outcome),
 				slog.Int64("duration_ms", dur.Milliseconds()),
 			)
+		} else if s.onClose != nil {
+			nowFn := s.nowFn
+			if nowFn == nil {
+				nowFn = time.Now
+			}
+			dur := nowFn().Sub(s.startedAt)
+			if err := s.onClose(ctx, outcome, dur); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		s.closeErr = errors.Join(errs...)
 	})
@@ -523,10 +538,16 @@ func (s *Session) RunValidation(ctx context.Context, commands []string) (*Valida
 		if cmdStr == "" {
 			continue
 		}
+		timeout := defaultSandboxTimeout
+		if s.provider != nil && s.provider.cfg.Timeout > 0 {
+			timeout = s.provider.cfg.Timeout
+		} else if s.timeout > 0 {
+			timeout = s.timeout
+		}
 		execRes, err := s.execAndRecord(ctx, ExecRequest{
 			Command: []string{"sh", "-c", cmdStr},
 			Cwd:     s.processCwd(""),
-			Timeout: s.provider.cfg.Timeout,
+			Timeout: timeout,
 		})
 		if err != nil {
 			res.Passed = false
@@ -838,12 +859,16 @@ func (s *Session) execAndRecord(ctx context.Context, req ExecRequest) (*ExecResu
 	start := time.Now()
 	res, err := s.client.Exec(ctx, req)
 	dur := time.Since(start)
-	if s.provider != nil && s.provider.cfg.OnExec != nil {
+	execObs := s.onExec
+	if execObs == nil && s.provider != nil {
+		execObs = s.provider.cfg.OnExec
+	}
+	if execObs != nil {
 		recRes := res
 		if recRes == nil && err != nil {
 			recRes = &ExecResult{ExitCode: -1, Stderr: err.Error(), Duration: dur}
 		}
-		s.provider.cfg.OnExec(ctx, req.Command, recRes, dur)
+		execObs(ctx, req.Command, recRes, dur)
 	}
 	return res, err
 }
