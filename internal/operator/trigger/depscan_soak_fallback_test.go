@@ -20,7 +20,11 @@ func TestSelectNewestMaturedFallbackPreventsSoakStarvation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
 
 	now := time.Date(2026, 12, 4, 21, 0, 0, 0, time.UTC)
 	pub201 := now.Add(-96 * time.Hour) // 4d old -> matured past 72h patch soak

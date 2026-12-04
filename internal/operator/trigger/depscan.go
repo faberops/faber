@@ -712,7 +712,6 @@ func (p *DependencyScanPoller) ScanOnce(
 				if fbSrc != "" {
 					srcURL = fbSrc
 				}
-				updateType = upgrades.ClassifyUpdate(dep.CurrentValue, dep.CurrentDigest, newVer, newDig, dep.Versioning)
 				candKey = candidateLookupKey(dep, newVer, newDig)
 				preflightByCand[candKey] = pf
 				if srcURL != "" {

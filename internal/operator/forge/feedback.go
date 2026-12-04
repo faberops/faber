@@ -514,9 +514,13 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 				}
 				switch prInfo.State {
 				case faberv1beta1.PullRequestStateClosed:
-					_, _ = s.store.DecideCheckpoint(ctx, run.ID, store.ApprovalDecisionRejected, "github:pr-closed", fmt.Sprintf("PR #%d closed without merge", run.PRNumber), nowFn().UTC())
+					if _, decErr := s.store.DecideCheckpoint(ctx, run.ID, store.ApprovalDecisionRejected, "github:pr-closed", fmt.Sprintf("PR #%d closed without merge", run.PRNumber), nowFn().UTC()); decErr != nil && !errors.Is(decErr, store.ErrConflict) && !errors.Is(decErr, store.ErrNotFound) {
+						s.logger.Warn("reject checkpoint on closed PR failed", slog.String("run_id", run.ID), slog.Any("error", decErr))
+					}
 				case faberv1beta1.PullRequestStateMerged:
-					_, _ = s.store.DecideCheckpoint(ctx, run.ID, store.ApprovalDecisionApproved, "github:pr-merged", fmt.Sprintf("PR #%d merged externally", run.PRNumber), nowFn().UTC())
+					if _, decErr := s.store.DecideCheckpoint(ctx, run.ID, store.ApprovalDecisionApproved, "github:pr-merged", fmt.Sprintf("PR #%d merged externally", run.PRNumber), nowFn().UTC()); decErr != nil && !errors.Is(decErr, store.ErrConflict) && !errors.Is(decErr, store.ErrNotFound) {
+						s.logger.Warn("approve checkpoint on merged PR failed", slog.String("run_id", run.ID), slog.Any("error", decErr))
+					}
 				}
 			}
 

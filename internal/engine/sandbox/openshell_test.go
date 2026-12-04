@@ -139,16 +139,22 @@ func TestOpenShellProviderFullLifecycle(t *testing.T) {
 	fc := openshellfake.NewClient()
 	rootDir := t.TempDir()
 	t.Cleanup(func() {
-		_ = filepath.Walk(rootDir, func(p string, info os.FileInfo, err error) error {
+		if walkErr := filepath.Walk(rootDir, func(p string, info os.FileInfo, err error) error {
 			if err == nil && info != nil {
 				if info.IsDir() {
-					_ = os.Chmod(p, 0o700)
+					if chErr := os.Chmod(p, 0o700); chErr != nil {
+						return chErr
+					}
 				} else {
-					_ = os.Chmod(p, 0o600)
+					if chErr := os.Chmod(p, 0o600); chErr != nil {
+						return chErr
+					}
 				}
 			}
 			return nil
-		})
+		}); walkErr != nil {
+			t.Errorf("cleanup chmod walk: %v", walkErr)
+		}
 	})
 	client := &localOpenShellClient{
 		Client:  fc,
@@ -217,19 +223,25 @@ func TestOpenShellProviderFullLifecycle(t *testing.T) {
 		}
 	}
 
-	writePayload, _ := json.Marshal(map[string]string{
+	writePayload, err := json.Marshal(map[string]string{
 		"path":    "kubernetes/app/deployment.yaml",
 		"content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n  labels:\n    pqc: enabled\n",
 	})
+	if err != nil {
+		t.Fatalf("marshal writePayload: %v", err)
+	}
 	if out, isErr, err := toolsByName[sandbox.ToolWriteFile](ctx, writePayload); err != nil || isErr {
 		t.Fatalf("sandbox_write_file failed: out=%q isErr=%v err=%v", out, isErr, err)
 	}
 
 	// Read-only .faber-context/ must reject writes.
-	badCtxWrite, _ := json.Marshal(map[string]string{
+	badCtxWrite, err := json.Marshal(map[string]string{
 		"path":    ".faber-context/events.json",
 		"content": "tampered",
 	})
+	if err != nil {
+		t.Fatalf("marshal badCtxWrite: %v", err)
+	}
 	if _, isErr, err := toolsByName[sandbox.ToolWriteFile](ctx, badCtxWrite); err == nil && !isErr {
 		t.Fatal("expected write to .faber-context/events.json to fail")
 	}

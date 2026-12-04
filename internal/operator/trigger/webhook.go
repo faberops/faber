@@ -169,14 +169,23 @@ func parsePRReviewApprovalWebhook(headers http.Header, eventMap map[string]any, 
 		return forge.PRApprovalEvent{}, false, false
 	}
 	action := strings.ToLower(strings.TrimSpace(mapStringField(eventMap, "action")))
-	reviewMap, _ := eventMap["review"].(map[string]any)
+	reviewMap, ok := eventMap["review"].(map[string]any)
+	if !ok || reviewMap == nil {
+		return forge.PRApprovalEvent{}, true, false
+	}
 	state := strings.ToUpper(strings.TrimSpace(mapStringField(reviewMap, "state")))
 	if action != "submitted" || state != "APPROVED" {
 		return forge.PRApprovalEvent{}, true, false
 	}
-	prMap, _ := eventMap["pull_request"].(map[string]any)
+	prMap, ok := eventMap["pull_request"].(map[string]any)
+	if !ok || prMap == nil {
+		return forge.PRApprovalEvent{}, true, false
+	}
 	prNumber := extractPositiveInt(prMap["number"])
-	headMap, _ := prMap["head"].(map[string]any)
+	var headMap map[string]any
+	if hm, ok := prMap["head"].(map[string]any); ok {
+		headMap = hm
+	}
 	headSHA := strings.TrimSpace(firstNonEmpty(
 		mapStringField(reviewMap, "commit_id"),
 		mapStringField(headMap, "sha"),

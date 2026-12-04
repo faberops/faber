@@ -58,7 +58,7 @@ func TestWebhookPullRequestReviewApprovalDispatchesCallback(t *testing.T) {
 	}
 	wh.SyncAutomation(context.Background(), auto, pb)
 
-	payload, _ := json.Marshal(map[string]any{
+	payload, err := json.Marshal(map[string]any{
 		"action": "submitted",
 		"review": map[string]any{
 			"state":     "approved",
@@ -75,6 +75,9 @@ func TestWebhookPullRequestReviewApprovalDispatchesCallback(t *testing.T) {
 			"owner": map[string]any{"login": "janpuc"},
 		},
 	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
 
 	req := httptest.NewRequest(http.MethodPost, "/webhooks/hooks/pr-review", bytes.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")

@@ -18,18 +18,18 @@ import (
 )
 
 type cliConfig struct {
-	fixtures     string
-	policyPath   string
-	repoPath     string
-	liveEndpoint string
-	protocol     string
-	awsRegion    string
-	model        string
+	fixtures              string
+	policyPath            string
+	repoPath              string
+	liveEndpoint          string
+	protocol              string
+	awsRegion             string
+	model                 string
 	apiKeyEnv             string
 	concurrency           int
 	ignoreFixtureMaxSteps bool
 	jsonOutput            bool
-	filter       string
+	filter                string
 }
 
 func main() {
@@ -103,12 +103,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 
 	report, err := eval.RunSuite(ctx, cases, eval.RunOptions{
-		Playbook:     pbOverride,
-		Automation:   autoOverride,
-		Repository:   repoOverride,
-		Model:        cfg.model,
-		LiveEndpoint: cfg.liveEndpoint,
-		Protocol:     proto,
+		Playbook:              pbOverride,
+		Automation:            autoOverride,
+		Repository:            repoOverride,
+		Model:                 cfg.model,
+		LiveEndpoint:          cfg.liveEndpoint,
+		Protocol:              proto,
 		AWSRegion:             cfg.awsRegion,
 		APIKey:                apiKey,
 		Concurrency:           cfg.concurrency,

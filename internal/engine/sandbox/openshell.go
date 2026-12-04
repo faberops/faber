@@ -273,17 +273,19 @@ func (p *OpenShellProvider) Acquire(ctx context.Context, runID string) (runner.S
 		sandboxName = sb.Name
 	}
 
-	cleanupOnErr := func() {
-		delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	cleanupOnErr := func(parentCtx context.Context) {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 15*time.Second)
 		defer cancel()
-		_, _ = p.client.Sandboxes().Delete(delCtx, p.cfg.Workspace, sandboxName)
+		if _, delErr := p.client.Sandboxes().Delete(delCtx, p.cfg.Workspace, sandboxName); delErr != nil {
+			p.cfg.Logger.Warn("openshell cleanup delete failed", slog.String("sandbox_name", sandboxName), slog.Any("error", delErr))
+		}
 	}
 
 	waitCtx, waitCancel := context.WithTimeout(ctx, p.cfg.ReadyTimeout)
 	_, err = p.client.Sandboxes().WaitReady(waitCtx, p.cfg.Workspace, sandboxName)
 	waitCancel()
 	if err != nil {
-		cleanupOnErr()
+		cleanupOnErr(ctx)
 		return nil, fmt.Errorf("sandbox(openshell): wait ready %q: %w", sandboxName, err)
 	}
 
@@ -295,7 +297,7 @@ func (p *OpenShellProvider) Acquire(ctx context.Context, runID string) (runner.S
 	}
 
 	if err := sbClient.ensureWorkspaceDir(ctx); err != nil {
-		cleanupOnErr()
+		cleanupOnErr(ctx)
 		return nil, fmt.Errorf("sandbox(openshell): prepare workspace dir: %w", err)
 	}
 
@@ -303,18 +305,18 @@ func (p *OpenShellProvider) Acquire(ctx context.Context, runID string) (runner.S
 	if p.cfg.RepoBundle != nil {
 		prepared, err = PrepareRepoBundle(p.cfg.RepoBundle)
 		if err != nil {
-			cleanupOnErr()
+			cleanupOnErr(ctx)
 			return nil, fmt.Errorf("sandbox(openshell): prepare repo bundle: %w", err)
 		}
 		if len(prepared.TarGz) > 0 {
 			if err := sbClient.ExtractTar(ctx, "", prepared.TarGz); err != nil {
-				cleanupOnErr()
+				cleanupOnErr(ctx)
 				return nil, fmt.Errorf("sandbox(openshell): extract repo archive: %w", err)
 			}
 		}
 		if len(prepared.ContextTarGz) > 0 {
 			if err := sbClient.ExtractTar(ctx, "", prepared.ContextTarGz); err != nil {
-				cleanupOnErr()
+				cleanupOnErr(ctx)
 				return nil, fmt.Errorf("sandbox(openshell): extract context archive: %w", err)
 			}
 		}
@@ -344,9 +346,13 @@ func (p *OpenShellProvider) Acquire(ctx context.Context, runID string) (runner.S
 		outcome:      "completed",
 		onClose: func(closeCtx context.Context, outcome string, dur time.Duration) error {
 			delCtx := closeCtx
-			if delCtx == nil || delCtx.Err() != nil {
+			if delCtx == nil {
 				var cancel context.CancelFunc
-				delCtx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
+				delCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				defer cancel()
+			} else if delCtx.Err() != nil {
+				var cancel context.CancelFunc
+				delCtx, cancel = context.WithTimeout(context.WithoutCancel(delCtx), 15*time.Second)
 				defer cancel()
 			}
 			_, delErr := p.client.Sandboxes().Delete(delCtx, p.cfg.Workspace, sandboxName)
@@ -366,12 +372,16 @@ func (p *OpenShellProvider) Acquire(ctx context.Context, runID string) (runner.S
 	}
 
 	if err := sess.initOfflineGit(ctx, hasGitDir, p.cfg.RepoBundle); err != nil {
-		_ = sess.Close(ctx)
+		if closeErr := sess.Close(ctx); closeErr != nil {
+			p.cfg.Logger.Warn("openshell close after git init failure", slog.Any("error", closeErr))
+		}
 		return nil, fmt.Errorf("sandbox(openshell): initialize offline git: %w", err)
 	}
 	if hasContextFiles {
 		if err := sess.lockReadOnlyContextDir(ctx); err != nil {
-			_ = sess.Close(ctx)
+			if closeErr := sess.Close(ctx); closeErr != nil {
+				p.cfg.Logger.Warn("openshell close after context lock failure", slog.Any("error", closeErr))
+			}
 			return nil, fmt.Errorf("sandbox(openshell): lock read-only context dir: %w", err)
 		}
 	}
@@ -553,7 +563,10 @@ done`,
 		if len(parts) != 3 {
 			continue
 		}
-		sz, _ := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+		var sz int64
+		if parsed, parseErr := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64); parseErr == nil {
+			sz = parsed
+		}
 		name := normalizeRelDiffPath(parts[2])
 		if name == "" || name == "." {
 			continue

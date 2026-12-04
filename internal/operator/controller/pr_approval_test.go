@@ -35,7 +35,11 @@ func setupHITLAutoMergeHarness(t *testing.T, prChecks *forge.PRChecksResult) (*A
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
 
 	llmConn := makeDefaultLLMConnector(ns)
 	repo := &faberv1beta1.Repository{
@@ -101,7 +105,7 @@ func setupHITLAutoMergeHarness(t *testing.T, prChecks *forge.PRChecksResult) (*A
 		},
 	}
 
-	upgradeInput, _ := json.Marshal(map[string]any{
+	upgradeInput, err := json.Marshal(map[string]any{
 		"upgradeKey":     "ghcr.io/home-operations/plex-next@1.43.7",
 		"packageName":    "ghcr.io/home-operations/plex-next",
 		"currentVersion": "1.43.6",
@@ -110,6 +114,9 @@ func setupHITLAutoMergeHarness(t *testing.T, prChecks *forge.PRChecksResult) (*A
 		"fastPath":       true,
 		"paths":          []string{"kubernetes/apps/media/plex/app/helmrelease.yaml"},
 	})
+	if err != nil {
+		t.Fatalf("marshal upgradeInput: %v", err)
+	}
 
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
@@ -182,7 +189,11 @@ func setupHITLAutoMergeHarness(t *testing.T, prChecks *forge.PRChecksResult) (*A
 	if err != nil {
 		t.Fatalf("NewAuditLogger: %v", err)
 	}
-	t.Cleanup(func() { _ = audit.Close() })
+	t.Cleanup(func() {
+		if err := audit.Close(); err != nil {
+			t.Errorf("close audit: %v", err)
+		}
+	})
 
 	llmClient := &scriptLLMClient{
 		responses: []*llm.Response{

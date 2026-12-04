@@ -427,10 +427,10 @@ type Session struct {
 	startedAt    time.Time
 
 	// Optional backend hooks used by non-AgentSandbox providers (for example OpenShell).
-	timeout   time.Duration
-	onExec    ExecObserver
-	onClose   func(ctx context.Context, outcome string, dur time.Duration) error
-	nowFn     func() time.Time
+	timeout time.Duration
+	onExec  ExecObserver
+	onClose func(ctx context.Context, outcome string, dur time.Duration) error
+	nowFn   func() time.Time
 
 	mu        sync.Mutex
 	outcome   string

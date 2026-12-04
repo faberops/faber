@@ -237,7 +237,13 @@ func (r *AutomationRunReconciler) HandlePRReviewApproval(ctx context.Context, ev
 	}
 
 	cp, err := r.Store.GetCheckpoint(ctx, matchedRun.ID)
-	if err != nil || cp == nil || cp.Decision != store.ApprovalDecisionPending {
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get checkpoint for run %s: %w", matchedRun.ID, err)
+	}
+	if cp == nil || cp.Decision != store.ApprovalDecisionPending {
 		return false, nil
 	}
 

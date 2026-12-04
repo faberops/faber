@@ -190,7 +190,7 @@ func TestCLIConcurrencyAndBedrockProtocol(t *testing.T) {
 		gotAuthHeader = r.Header.Get("Authorization")
 		gotPath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
+		if _, wErr := w.Write([]byte(`{
 			"output": {
 				"message": {
 					"role": "assistant",
@@ -212,7 +212,9 @@ func TestCLIConcurrencyAndBedrockProtocol(t *testing.T) {
 			},
 			"stopReason": "tool_use",
 			"usage": {"inputTokens": 500, "outputTokens": 100}
-		}`))
+		}`)); wErr != nil {
+			t.Errorf("write mock bedrock response: %v", wErr)
+		}
 	}))
 	defer srv.Close()
 

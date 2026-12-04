@@ -483,21 +483,21 @@ type MultiClusterFleetReport struct {
 
 // RunOptions controls playbook/automation/repository overrides and optional live LLM benchmarking.
 type RunOptions struct {
-	Playbook     *faberv1beta1.Playbook
-	Automation   *faberv1beta1.Automation
-	Repository   *faberv1beta1.Repository
-	TrustPolicy  *faberv1beta1.TrustPolicy
-	Connectors   []*faberv1beta1.Connector
-	Model        string
-	LiveEndpoint string
-	Protocol     llm.Protocol
-	AWSRegion    string
+	Playbook              *faberv1beta1.Playbook
+	Automation            *faberv1beta1.Automation
+	Repository            *faberv1beta1.Repository
+	TrustPolicy           *faberv1beta1.TrustPolicy
+	Connectors            []*faberv1beta1.Connector
+	Model                 string
+	LiveEndpoint          string
+	Protocol              llm.Protocol
+	AWSRegion             string
 	APIKey                string
 	Concurrency           int
 	IgnoreFixtureMaxSteps bool
 	LLMClient             llm.Client
-	Pricing      *llm.PriceTable
-	Now          func() time.Time
+	Pricing               *llm.PriceTable
+	Now                   func() time.Time
 }
 
 // AssertionResult records one evaluated assertion check.

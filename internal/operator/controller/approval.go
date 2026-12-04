@@ -53,30 +53,30 @@ type CheckpointUsage struct {
 // store.Checkpoint.CheckpointBlob when a run pauses for human approval after
 // sandbox teardown.
 type RunCheckpoint struct {
-	Output               json.RawMessage              `json:"output,omitempty"`
-	Diff                 *sandbox.DiffResult          `json:"diff,omitempty"`
-	Validation           *sandbox.ValidationResult    `json:"validation,omitempty"`
-	DiffArtifactID       string                       `json:"diffArtifactId,omitempty"`
-	ValidationArtifactID string                       `json:"validationArtifactId,omitempty"`
-	VerifierSummary      string                       `json:"verifierSummary,omitempty"`
-	VerifierModel        string                       `json:"verifierModel,omitempty"`
-	SandboxClass         string                       `json:"sandboxClass,omitempty"`
-	ValidatorCommand     string                       `json:"validatorCommand,omitempty"`
-	RenderedDiffSummary  string                       `json:"renderedDiffSummary,omitempty"`
-	FanOutImpactMatrix   string                       `json:"fanOutImpactMatrix,omitempty"`
-	Evidence             *faberv1beta1.EvidenceStatus `json:"evidence,omitempty"`
-	EvidenceInput        *effective.EvidenceInput     `json:"evidenceInput,omitempty"`
-	MatchedRouteNames    []string                     `json:"matchedRouteNames,omitempty"`
-	SuggestedRule        string                       `json:"suggestedRule,omitempty"`
-	Lesson               string                       `json:"lesson,omitempty"`
-	RootCause            string                       `json:"rootCause,omitempty"`
-	TargetPath           string                       `json:"targetPath,omitempty"`
-	Tier                 int                          `json:"tier"`
-	Steps                int                          `json:"steps"`
-	Usage                CheckpointUsage              `json:"usage"`
-	StartedAt            time.Time                    `json:"startedAt"`
-	ModelPrimary         string                       `json:"modelPrimary,omitempty"`
-	TriggeredBy          string                       `json:"triggeredBy,omitempty"`
+	Output               json.RawMessage                 `json:"output,omitempty"`
+	Diff                 *sandbox.DiffResult             `json:"diff,omitempty"`
+	Validation           *sandbox.ValidationResult       `json:"validation,omitempty"`
+	DiffArtifactID       string                          `json:"diffArtifactId,omitempty"`
+	ValidationArtifactID string                          `json:"validationArtifactId,omitempty"`
+	VerifierSummary      string                          `json:"verifierSummary,omitempty"`
+	VerifierModel        string                          `json:"verifierModel,omitempty"`
+	SandboxClass         string                          `json:"sandboxClass,omitempty"`
+	ValidatorCommand     string                          `json:"validatorCommand,omitempty"`
+	RenderedDiffSummary  string                          `json:"renderedDiffSummary,omitempty"`
+	FanOutImpactMatrix   string                          `json:"fanOutImpactMatrix,omitempty"`
+	Evidence             *faberv1beta1.EvidenceStatus    `json:"evidence,omitempty"`
+	EvidenceInput        *effective.EvidenceInput        `json:"evidenceInput,omitempty"`
+	MatchedRouteNames    []string                        `json:"matchedRouteNames,omitempty"`
+	SuggestedRule        string                          `json:"suggestedRule,omitempty"`
+	Lesson               string                          `json:"lesson,omitempty"`
+	RootCause            string                          `json:"rootCause,omitempty"`
+	TargetPath           string                          `json:"targetPath,omitempty"`
+	Tier                 int                             `json:"tier"`
+	Steps                int                             `json:"steps"`
+	Usage                CheckpointUsage                 `json:"usage"`
+	StartedAt            time.Time                       `json:"startedAt"`
+	ModelPrimary         string                          `json:"modelPrimary,omitempty"`
+	TriggeredBy          string                          `json:"triggeredBy,omitempty"`
 	PR                   *faberv1beta1.PullRequestStatus `json:"pr,omitempty"`
 }
 
