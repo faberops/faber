@@ -47,6 +47,7 @@ func DefaultPriceTable() *PriceTable {
 			"devstral-2-123b":       {InputPerMillion: 0.48, CachedInputPerMillion: 0.48, OutputPerMillion: 2.40},
 			"qwen3-coder-30b":       {InputPerMillion: 0.20, CachedInputPerMillion: 0.20, OutputPerMillion: 0.79},
 			"qwen3-235b":            {InputPerMillion: 0.29, CachedInputPerMillion: 0.29, OutputPerMillion: 1.16},
+			"qwen4-35b-a3b":         {InputPerMillion: 0.06, CachedInputPerMillion: 0.003, OutputPerMillion: 0.36},
 			"gpt-oss-120b":          {InputPerMillion: 0.20, CachedInputPerMillion: 0.20, OutputPerMillion: 0.79},
 			"glm-4.7-flash":         {InputPerMillion: 0.08, CachedInputPerMillion: 0.08, OutputPerMillion: 0.48},
 			"pixtral-large":         {InputPerMillion: 2.00, CachedInputPerMillion: 2.00, OutputPerMillion: 6.00},

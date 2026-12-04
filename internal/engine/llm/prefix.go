@@ -65,7 +65,7 @@ func IsReasoningModel(model string) bool {
 		"minimax-m2", "minimax-m3",
 		"claude-3-7", "claude-4", "claude-5",
 		"gemini-2.5", "gemini-3", "gemini-4",
-		"qwen3",
+		"qwen3", "qwen4",
 		"gpt-oss", "kimi-k3",
 	}
 	for _, p := range prefixes {

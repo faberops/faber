@@ -742,6 +742,9 @@ func TestBedrockPrefixStrippingReasoningAndPricing(t *testing.T) {
 	if !IsReasoningModel("us.deepseek.r1-v1:0") {
 		t.Error("expected us.deepseek.r1-v1:0 to be recognized as reasoning model")
 	}
+	if !IsReasoningModel("qwen4-35b-a3b") {
+		t.Error("expected qwen4-35b-a3b to be recognized as reasoning model")
+	}
 
 	pt := DefaultPriceTable()
 	priceLookups := []string{
@@ -761,6 +764,8 @@ func TestBedrockPrefixStrippingReasoningAndPricing(t *testing.T) {
 		"mistral.devstral-2-123b",
 		"qwen.qwen3-coder-30b-a3b-v1:0",
 		"qwen.qwen3-235b-a22b-2507-v1:0",
+		"qwen4-35b-a3b",
+		"qwen/qwen4-35b-a3b",
 		"openai.gpt-oss-120b-1:0",
 		"zai.glm-4.7-flash",
 		"minimax.minimax-m2.5",
