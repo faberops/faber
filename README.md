@@ -40,7 +40,7 @@ Try Faber and Proba locally with no repository clone and no local image builds. 
 ```bash
 kind create cluster --name faber-demo --wait 90s
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.3 \
+  --version 2.4.4 \
   --namespace faber \
   --create-namespace \
   --set proba.enabled=true \
@@ -60,7 +60,7 @@ Try Faber safely on any Kubernetes cluster with zero write permissions. See the 
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.3 \
+  --version 2.4.4 \
   --namespace faber \
   --create-namespace \
   --set proba.enabled=true
@@ -112,7 +112,7 @@ Upgrade to sandboxed edits and Pull or Merge Requests when ready. See the full [
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.3 \
+  --version 2.4.4 \
   --namespace faber \
   --set agentSandbox.enabled=true \
   --set sandbox.enabled=true
