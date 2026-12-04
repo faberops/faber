@@ -341,14 +341,14 @@ func ClassifyUpdate(currentVersion, currentDigest, newVersion, newDigest, versio
 	return UpdateTypePatch
 }
 
-// FindLatestCandidate selects the highest strictly newer candidate tag from candidates
-// compatible with current under versioning and extractPattern.
-// Prerelease candidates are skipped unless current itself is a prerelease.
-// Under docker versioning, only candidates with the exact same image flavor suffix match.
-func FindLatestCandidate(current, versioning, extractPattern string, candidates []string) (string, bool) {
+// RankNewerCandidates returns all compatible strictly newer candidate tags from
+// candidates sorted descending (newest first). Prerelease candidates are skipped
+// unless current itself is a prerelease. Under docker versioning, only candidates
+// with the exact same image flavor suffix match.
+func RankNewerCandidates(current, versioning, extractPattern string, candidates []string) []string {
 	curExtracted, ok := ExtractVersionValue(current, extractPattern)
 	if !ok {
-		return "", false
+		return nil
 	}
 	scheme := strings.ToLower(strings.TrimSpace(versioning))
 	if scheme == "" {
@@ -356,18 +356,26 @@ func FindLatestCandidate(current, versioning, extractPattern string, candidates 
 	}
 	curParsed, curOK := parseComparableVersion(curExtracted, scheme)
 	if !curOK {
-		return "", false
+		return nil
 	}
 	allowPrerelease := len(curParsed.prerelease) > 0
 	enforceSegmentPrecision := scheme != "integer" && scheme != "revision" && len(curParsed.parts) >= 2
 
-	var (
-		bestRaw    string
-		bestParsed parsedVersion
-		found      bool
-	)
+	type ranked struct {
+		raw    string
+		parsed parsedVersion
+	}
+	byOrder := make([]ranked, 0, len(candidates))
+	seen := make(map[string]struct{}, len(candidates))
 	for _, cand := range candidates {
-		ext, extOK := ExtractVersionValue(cand, extractPattern)
+		trimmed := strings.TrimSpace(cand)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		ext, extOK := ExtractVersionValue(trimmed, extractPattern)
 		if !extOK {
 			continue
 		}
@@ -387,17 +395,44 @@ func FindLatestCandidate(current, versioning, extractPattern string, candidates 
 		if compareParsedVersions(parsed, curParsed) <= 0 {
 			continue
 		}
-		if !found {
-			bestRaw = strings.TrimSpace(cand)
-			bestParsed = parsed
-			found = true
-			continue
-		}
-		cmpBest := compareParsedVersions(parsed, bestParsed)
-		if cmpBest > 0 || (cmpBest == 0 && parsed.hasVPrefix == curParsed.hasVPrefix && bestParsed.hasVPrefix != curParsed.hasVPrefix) {
-			bestRaw = strings.TrimSpace(cand)
-			bestParsed = parsed
-		}
+		seen[trimmed] = struct{}{}
+		byOrder = append(byOrder, ranked{raw: trimmed, parsed: parsed})
 	}
-	return bestRaw, found
+	if len(byOrder) == 0 {
+		return nil
+	}
+
+	// Insertion sort descending keeps code zero-dependency and deterministic.
+	for i := 1; i < len(byOrder); i++ {
+		cur := byOrder[i]
+		j := i - 1
+		for j >= 0 {
+			c := compareParsedVersions(cur.parsed, byOrder[j].parsed)
+			better := c > 0 || (c == 0 && cur.parsed.hasVPrefix == curParsed.hasVPrefix && byOrder[j].parsed.hasVPrefix != curParsed.hasVPrefix)
+			if !better {
+				break
+			}
+			byOrder[j+1] = byOrder[j]
+			j--
+		}
+		byOrder[j+1] = cur
+	}
+
+	out := make([]string, len(byOrder))
+	for i, item := range byOrder {
+		out[i] = item.raw
+	}
+	return out
+}
+
+// FindLatestCandidate selects the highest strictly newer candidate tag from candidates
+// compatible with current under versioning and extractPattern.
+// Prerelease candidates are skipped unless current itself is a prerelease.
+// Under docker versioning, only candidates with the exact same image flavor suffix match.
+func FindLatestCandidate(current, versioning, extractPattern string, candidates []string) (string, bool) {
+	ranked := RankNewerCandidates(current, versioning, extractPattern, candidates)
+	if len(ranked) == 0 {
+		return "", false
+	}
+	return ranked[0], true
 }

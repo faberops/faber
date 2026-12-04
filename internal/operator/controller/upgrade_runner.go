@@ -665,29 +665,54 @@ func buildFastPathPRTitleAndSummary(in *upgrades.RunInput, patches []upgrades.Fi
 	if pkgShort == "" || pkgShort == "." || pkgShort == "/" {
 		pkgShort = in.PackageName
 	}
+	commitPrefix := "chore(deps)"
+	switch in.UpdateType {
+	case upgrades.UpdateTypeMajor:
+		commitPrefix = "feat(deps)!"
+	case upgrades.UpdateTypeMinor:
+		commitPrefix = "feat(deps)"
+	case upgrades.UpdateTypePatch, upgrades.UpdateTypeDigest:
+		commitPrefix = "fix(deps)"
+	}
 	if fromVer != "" && toVer != "" {
-		title = fmt.Sprintf("chore(deps): update %s from %s to %s", pkgShort, fromVer, toVer)
+		title = fmt.Sprintf("%s: update %s (%s -> %s)", commitPrefix, pkgShort, fromVer, toVer)
 	} else {
-		title = fmt.Sprintf("chore(deps): update %s", pkgShort)
+		title = fmt.Sprintf("%s: update %s", commitPrefix, pkgShort)
+	}
+
+	changeCell := "`" + string(in.UpdateType) + "`"
+	if fromVer != "" && toVer != "" {
+		changeCell = fmt.Sprintf("`%s` -> `%s`", fromVer, toVer)
+	}
+	clusterCell := "Healthy"
+	if !in.PreflightSignals.Healthy && strings.TrimSpace(in.PreflightSignals.DeferReason) != "" {
+		clusterCell = "Degraded"
+	} else if in.PreflightSignals.ExternallyExposed {
+		clusterCell = "Healthy (exposed)"
+	}
+	soakCell := "Matured"
+	if in.SoakBypassed && in.BypassSoakReason != "" {
+		soakCell = fmt.Sprintf("Bypassed (`%s`)", in.BypassSoakReason)
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "Automated `%s` dependency update for `%s`", in.UpdateType, in.PackageName)
-	if fromVer != "" && toVer != "" {
-		fmt.Fprintf(&b, " (`%s` -> `%s`)", fromVer, toVer)
-	}
-	b.WriteString(".\n\n")
-	b.WriteString(renderedSummary)
-	if in.SoakBypassed && in.BypassSoakReason != "" {
-		fmt.Fprintf(&b, "\n\nSoak bypassed: `%s`.", in.BypassSoakReason)
+	b.WriteString("| Package | Change | Type | Cluster | Soak | Execution |\n")
+	b.WriteString("|---|---|---|---|---|---|\n")
+	fmt.Fprintf(&b, "| `%s` | %s | `%s` | %s | %s | `$0` deterministic (0 LLM calls) |\n",
+		in.PackageName, changeCell, in.UpdateType, clusterCell, soakCell)
+
+	if strings.TrimSpace(renderedSummary) != "" {
+		b.WriteString("\n")
+		b.WriteString(strings.TrimSpace(renderedSummary))
+		b.WriteString("\n")
 	}
 	if len(patches) > 0 {
-		b.WriteString("\n\nApplied deterministic patches:\n")
+		b.WriteString("\nPatched manifests:\n")
 		for _, p := range patches {
 			fmt.Fprintf(&b, "- `%s`: %s\n", p.File, p.Summary)
 		}
 	}
-	return title, b.String()
+	return title, strings.TrimSpace(b.String())
 }
 
 func refreshChangesSpansFromFiles(files map[string][]byte, changes []upgrades.VersionChange) ([]upgrades.VersionChange, bool) {

@@ -1030,6 +1030,19 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 		}
 
 	case faberv1beta1.ActionKindPushToPR:
+		if len(actCopy.AllowedAuthors) == 0 && auto != nil && auto.Spec.Parameters != nil {
+			if rawAuthors := strings.TrimSpace(auto.Spec.Parameters["allowedAuthors"]); rawAuthors != "" {
+				var parsed []string
+				for _, part := range strings.Split(rawAuthors, ",") {
+					if login := strings.TrimSpace(part); login != "" {
+						parsed = append(parsed, login)
+					}
+				}
+				if len(parsed) > 0 {
+					actCopy.AllowedAuthors = parsed
+				}
+			}
+		}
 		prNum := extractPRNumber(outputMap, inputMap, opts.Run)
 		p := &forge.PushToPRRequest{
 			PRNumber:    prNum,

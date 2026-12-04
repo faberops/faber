@@ -687,6 +687,40 @@ func (p *DependencyScanPoller) ScanOnce(
 			continue
 		}
 
+		// Prevent soak starvation on fast-releasing projects: if the newest
+		// release (for example 2.0.2) is still soaking, keep tracking 2.0.2
+		// in package_observations and fall back to the newest already-matured
+		// intermediate release (for example 2.0.1) so workloads do not remain
+		// stuck on 2.0.0 indefinitely.
+		if initialReadyAt != nil && now.Before(*initialReadyAt) && newVer != "" {
+			if fbVer, fbDig, fbPubAt, fbSrc, fbOK := p.selectNewestMaturedFallback(ctx, namespace, repoSlug, dep, dsRes, newVer, spec.MinimumReleaseAge, now); fbOK {
+				if fbDig == "" && dep.CurrentDigest != "" && (normDS == "oci" || normDS == "docker") {
+					targetRef := strings.TrimPrefix(strings.TrimSpace(dep.PackageName), "oci://") + ":" + strings.TrimSpace(fbVer)
+					if cachedDig, hit := targetDigestCache[targetRef]; hit {
+						fbDig = cachedDig
+					} else if p.dsResolver == nil {
+						if resolvedDig, digErr := p.resolveOCIDigestForRef(ctx, namespace, auto, targetRef); digErr == nil && resolvedDig != "" {
+							fbDig = resolvedDig
+							targetDigestCache[targetRef] = resolvedDig
+						}
+					}
+				}
+				activeObsKeys[string(dep.Manager)+"|"+dep.PackageName+"|"+fbVer] = struct{}{}
+				newVer = fbVer
+				newDig = fbDig
+				pubAt = fbPubAt
+				if fbSrc != "" {
+					srcURL = fbSrc
+				}
+				updateType = upgrades.ClassifyUpdate(dep.CurrentValue, dep.CurrentDigest, newVer, newDig, dep.Versioning)
+				candKey = candidateLookupKey(dep, newVer, newDig)
+				preflightByCand[candKey] = pf
+				if srcURL != "" {
+					sourceByCand[candKey] = srcURL
+				}
+			}
+		}
+
 		candidates = append(candidates, upgrades.UpdateCandidate{
 			Dependency:         dep,
 			NewVersion:         newVer,
@@ -1543,6 +1577,75 @@ func selectBestUpgradeCandidate(
 		}
 	}
 
+	return "", "", nil, "", false
+}
+
+// selectNewestMaturedFallback scans compatible releases strictly newer than
+// dep.CurrentValue and strictly older than skipNewest (descending) and returns
+// the newest candidate that is not quarantined and has already completed its
+// minimumReleaseAge soak timer.
+func (p *DependencyScanPoller) selectNewestMaturedFallback(
+	ctx context.Context,
+	namespace, repoSlug string,
+	dep upgrades.Dependency,
+	dsRes DatasourceResolution,
+	skipNewest string,
+	minAge *faberv1beta1.MinimumReleaseAgeConfig,
+	now time.Time,
+) (newVersion, newDigest string, publishedAt *time.Time, sourceURL string, ok bool) {
+	if len(dsRes.Releases) < 2 {
+		return "", "", nil, "", false
+	}
+	byVersion := make(map[string]datasource.Release, len(dsRes.Releases))
+	allVersions := make([]string, 0, len(dsRes.Releases))
+	for _, r := range dsRes.Releases {
+		v := strings.TrimSpace(r.Version)
+		if v == "" {
+			continue
+		}
+		if _, exists := byVersion[v]; !exists {
+			byVersion[v] = r
+			allVersions = append(allVersions, v)
+		}
+	}
+
+	ranked := upgrades.RankNewerCandidates(dep.CurrentValue, dep.Versioning, dep.ExtractVersion, allVersions)
+	for _, candVer := range ranked {
+		if strings.EqualFold(candVer, strings.TrimSpace(skipNewest)) {
+			continue
+		}
+		rel := byVersion[candVer]
+		if p.upgradeStore != nil {
+			if q, _, qErr := p.upgradeStore.IsVersionQuarantined(ctx, namespace, repoSlug, dep.PackageName, candVer, now); qErr == nil && q {
+				continue
+			}
+		}
+
+		updateType := upgrades.ClassifyUpdate(dep.CurrentValue, dep.CurrentDigest, candVer, rel.Digest, dep.Versioning)
+		requiredAge := minAge.EffectiveForUpdateType(string(updateType))
+
+		var observedAt time.Time
+		if rel.PublishedAt != nil && !rel.PublishedAt.IsZero() {
+			observedAt = rel.PublishedAt.UTC()
+		} else if p.upgradeStore != nil {
+			if existing, err := p.upgradeStore.GetPackageObservation(ctx, namespace, repoSlug, string(dep.Manager), dep.PackageName, candVer); err == nil && existing != nil {
+				if existing.ReleasePublishedAt != nil && !existing.ReleasePublishedAt.IsZero() {
+					observedAt = existing.ReleasePublishedAt.UTC()
+				} else if !existing.FirstSeenAt.IsZero() {
+					observedAt = existing.FirstSeenAt.UTC()
+				}
+			}
+		}
+		if observedAt.IsZero() {
+			continue
+		}
+		if requiredAge > 0 && now.Before(observedAt.Add(requiredAge)) {
+			continue
+		}
+
+		obsTS := observedAt
+		return candVer, rel.Digest, &obsTS, firstNonEmpty(rel.SourceURL, dsRes.SourceURL), true
+	}
 	return "", "", nil, "", false
 }
 

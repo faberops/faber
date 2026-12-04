@@ -310,9 +310,20 @@ func evaluateReviewPolicy(
 	}, nil
 }
 
+func riskTierLabel(score int32) string {
+	switch {
+	case score >= 4:
+		return "High risk"
+	case score >= 2:
+		return "Medium risk"
+	default:
+		return "Low risk"
+	}
+}
+
 func renderReviewPRBody(req ReviewPRActionRequest, out reviewPolicyOutcome) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "**Faber PR Review** (risk `%d/5`, verdict `%s`)\n\n", out.RiskScore, out.EffectiveEvent)
+	fmt.Fprintf(&b, "### Risk %d/5 (%s) | Verdict: `%s`\n\n", out.RiskScore, riskTierLabel(out.RiskScore), out.EffectiveEvent)
 
 	if summary := strings.TrimSpace(req.Summary); summary != "" {
 		b.WriteString(summary)
@@ -344,6 +355,8 @@ func renderReviewPRBody(req ReviewPRActionRequest, out reviewPolicyOutcome) stri
 		}
 		b.WriteString("\n\n")
 	}
+
+	b.WriteString("> Comment `@faber review` to re-run or `@faber fix <instruction>` to push a validated fix commit.\n\n")
 
 	if req.Attribution != nil && req.Attribution.Enabled {
 		b.WriteString(forgetypes.PRFooterAttribution)
