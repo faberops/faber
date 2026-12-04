@@ -291,9 +291,13 @@ func (c *BedrockClient) Generate(ctx context.Context, req Request) (resp *Respon
 		}
 		var tc *bedrockToolChoice
 		if syntheticStructuredTool != "" {
-			tc = &bedrockToolChoice{Tool: &bedrockToolChoiceTool{Name: syntheticStructuredTool}}
+			if bedrockSupportsNamedToolChoice(model) {
+				tc = &bedrockToolChoice{Tool: &bedrockToolChoiceTool{Name: syntheticStructuredTool}}
+			} else {
+				tc = &bedrockToolChoice{Any: &bedrockEmptyObj{}}
+			}
 		} else if req.ToolChoice != nil {
-			tc = buildBedrockToolChoice(req.ToolChoice)
+			tc = buildBedrockToolChoice(model, req.ToolChoice)
 		}
 		toolConfig = &bedrockToolConfig{
 			Tools:      wireTools,
@@ -431,6 +435,20 @@ func bedrockSupportsPromptCaching(model string) bool {
 		strings.HasPrefix(lower, "nova-")
 }
 
+// bedrockSupportsNamedToolChoice reports whether model accepts toolConfig.toolChoice.tool.
+// Mistral and Meta Llama models on Bedrock reject named toolChoice and accept auto/any instead.
+func bedrockSupportsNamedToolChoice(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(lower, "mistral") ||
+		strings.Contains(lower, "pixtral") ||
+		strings.Contains(lower, "mixtral") ||
+		strings.Contains(lower, "meta.llama") ||
+		strings.Contains(lower, "llama3") {
+		return false
+	}
+	return true
+}
+
 func buildBedrockMessages(history []Message) []bedrockMessage {
 	out := make([]bedrockMessage, 0, len(history))
 	appendTurn := func(role string, blocks []bedrockContentBlock) {
@@ -495,9 +513,12 @@ func buildBedrockMessages(history []Message) []bedrockMessage {
 	return out
 }
 
-func buildBedrockToolChoice(choice *ToolChoice) *bedrockToolChoice {
+func buildBedrockToolChoice(model string, choice *ToolChoice) *bedrockToolChoice {
 	switch strings.ToLower(strings.TrimSpace(choice.Mode)) {
 	case "tool":
+		if !bedrockSupportsNamedToolChoice(model) {
+			return &bedrockToolChoice{Any: &bedrockEmptyObj{}}
+		}
 		return &bedrockToolChoice{Tool: &bedrockToolChoiceTool{Name: choice.Name}}
 	case "required":
 		return &bedrockToolChoice{Any: &bedrockEmptyObj{}}

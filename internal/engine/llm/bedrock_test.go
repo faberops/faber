@@ -747,10 +747,35 @@ func TestBedrockPrefixStrippingReasoningAndPricing(t *testing.T) {
 		"meta.llama3-3-70b-instruct-v1:0",
 		"us.meta.llama3-2-90b-instruct-v1:0",
 		"us.deepseek.r1-v1:0",
+		"eu.amazon.nova-2-lite-v1:0",
+		"eu.mistral.pixtral-large-2502-v1:0",
+		"global.moonshotai.kimi-k3",
 	}
 	for _, model := range priceLookups {
 		if price, ok := pt.Lookup(model); !ok || price.InputPerMillion <= 0 || price.OutputPerMillion <= 0 {
 			t.Errorf("expected positive pricing for %q, got ok=%v price=%+v", model, ok, price)
+		}
+	}
+}
+
+func TestBedrockMistralAndLlamaDowngradeNamedToolChoice(t *testing.T) {
+	for _, model := range []string{
+		"eu.mistral.pixtral-large-2502-v1:0",
+		"mistral.mistral-large-2407-v1:0",
+		"eu.meta.llama3-2-3b-instruct-v1:0",
+	} {
+		tc := buildBedrockToolChoice(model, &ToolChoice{Mode: "tool", Name: "get_pod_status"})
+		if tc == nil || tc.Any == nil || tc.Tool != nil {
+			t.Errorf("buildBedrockToolChoice(%q) = %+v, want Any without Tool", model, tc)
+		}
+	}
+	for _, model := range []string{
+		"eu.amazon.nova-pro-v1:0",
+		"eu.anthropic.claude-haiku-4-5-20251001-v1:0",
+	} {
+		tc := buildBedrockToolChoice(model, &ToolChoice{Mode: "tool", Name: "get_pod_status"})
+		if tc == nil || tc.Tool == nil || tc.Tool.Name != "get_pod_status" {
+			t.Errorf("buildBedrockToolChoice(%q) = %+v, want named Tool get_pod_status", model, tc)
 		}
 	}
 }

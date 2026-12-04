@@ -33,9 +33,15 @@ func TestBedrockLiveConverseCrossVendor(t *testing.T) {
 		name  string
 		model string
 	}{
-		{name: "anthropic-claude-haiku-4-5", model: "eu.anthropic.claude-haiku-4-5-20251001-v1:0"},
+		{name: "mistral-pixtral-large", model: "eu.mistral.pixtral-large-2502-v1:0"},
 		{name: "amazon-nova-pro", model: "eu.amazon.nova-pro-v1:0"},
 		{name: "amazon-nova-lite", model: "eu.amazon.nova-lite-v1:0"},
+	}
+	if os.Getenv("FABER_BEDROCK_INCLUDE_ANTHROPIC") == "1" {
+		models = append(models, struct {
+			name  string
+			model string
+		}{name: "anthropic-claude-haiku-4-5", model: "eu.anthropic.claude-haiku-4-5-20251001-v1:0"})
 	}
 
 	for _, tc := range models {

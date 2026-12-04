@@ -149,7 +149,7 @@ func stripProviderPrefix(model string) string {
 			break
 		}
 	}
-	for _, vendor := range []string{"anthropic.", "amazon.", "meta.", "deepseek.", "mistral.", "cohere."} {
+	for _, vendor := range []string{"anthropic.", "amazon.", "meta.", "deepseek.", "mistral.", "cohere.", "moonshotai.", "openai.", "xai.", "zai."} {
 		if strings.HasPrefix(lower, vendor) && len(m) > len(vendor) {
 			rest := m[len(vendor):]
 			if vendor == "deepseek." && strings.HasPrefix(strings.ToLower(rest), "r1") {

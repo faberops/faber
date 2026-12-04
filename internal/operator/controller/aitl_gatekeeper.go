@@ -221,7 +221,7 @@ func ExtractModelVendor(model string) string {
 		return "zhipu"
 	case strings.Contains(name, "llama"):
 		return "meta"
-	case strings.Contains(name, "mistral") || strings.Contains(name, "mixtral") || strings.Contains(name, "codestral"):
+	case strings.Contains(name, "mistral") || strings.Contains(name, "mixtral") || strings.Contains(name, "codestral") || strings.Contains(name, "pixtral"):
 		return "mistral"
 	case strings.Contains(name, "grok"):
 		return "xai"
