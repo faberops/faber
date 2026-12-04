@@ -18,7 +18,8 @@ coverage.txt
 coverage.html
 assets/
 charts/
-config/
+config/*
+!config/crd/
 deploy/
 docs/
 examples/
