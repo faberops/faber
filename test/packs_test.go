@@ -295,16 +295,9 @@ func TestFluxFailureFixerCELRejectsTransientCascadeReasons(t *testing.T) {
 		t.Fatalf("NewCELEvaluator: %v", err)
 	}
 
-	deployBytes, err := os.ReadFile(filepath.Join("..", "deploy", "home-ops", "faber", "policies", "flux-failure-fixer.yaml"))
-	if err != nil {
-		t.Fatalf("read deploy flux-failure-fixer.yaml: %v", err)
-	}
 	sampleBytes, err := os.ReadFile(filepath.Join("..", "config", "samples", "flux-failure-fixer-policy.yaml"))
 	if err != nil {
 		t.Fatalf("read sample flux-failure-fixer-policy.yaml: %v", err)
-	}
-	if !bytes.Equal(deployBytes, sampleBytes) {
-		t.Fatal("deploy/home-ops/faber/policies/flux-failure-fixer.yaml and config/samples/flux-failure-fixer-policy.yaml must match")
 	}
 
 	packBytes, err := os.ReadFile(filepath.Join("..", "examples", "packs", "flux", "flux-failure-fixer.yaml"))
@@ -313,7 +306,7 @@ func TestFluxFailureFixerCELRejectsTransientCascadeReasons(t *testing.T) {
 	}
 
 	for name, raw := range map[string][]byte{
-		"deploy": deployBytes,
+		"sample": sampleBytes,
 		"pack":   packBytes,
 	} {
 		pb := loadPlaybookFromMultiDoc(t, raw)

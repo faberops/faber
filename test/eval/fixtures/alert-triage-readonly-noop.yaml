@@ -1,6 +1,6 @@
 name: alert-triage-readonly-noop
 description: Tier 0 read-only alert-triage investigates a firing Alertmanager webhook using mock K8s and MCP tools and produces a structured noop root-cause summary with zero repo changes
-policyPath: ../../../deploy/home-ops/faber/policies/alert-triage.yaml
+policyPath: ../../../config/samples/alert-triage-policy.yaml
 repositoryPath: ../../../config/samples/home-ops-repository.yaml
 triggerSource: webhook
 input:

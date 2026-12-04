@@ -3,7 +3,6 @@ package catalog
 import (
 	"bytes"
 	"context"
-	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,11 +32,11 @@ import (
 	sigsyaml "sigs.k8s.io/yaml"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	fabercrd "github.com/faberops/faber/config/crd"
 	"github.com/faberops/faber/internal/operator/trigger"
 )
 
-//go:embed crds/*.yaml
-var embeddedCRDFS embed.FS
+var embeddedCRDFS = fabercrd.BasesFS
 
 // ValidationIssue describes one concrete validation failure or warning.
 type ValidationIssue struct {
@@ -195,7 +194,7 @@ func compileCatalogCEL(expr string) error {
 
 func loadCRDValidators() (map[string]*compiledCRDValidator, error) {
 	crdValidatorsOnce.Do(func() {
-		entries, err := fs.ReadDir(embeddedCRDFS, "crds")
+		entries, err := fs.ReadDir(embeddedCRDFS, "bases")
 		if err != nil {
 			crdValidatorsErr = fmt.Errorf("catalog: read embedded CRD dir: %w", err)
 			return
@@ -205,7 +204,7 @@ func loadCRDValidators() (map[string]*compiledCRDValidator, error) {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
 				continue
 			}
-			raw, readErr := embeddedCRDFS.ReadFile("crds/" + entry.Name())
+			raw, readErr := embeddedCRDFS.ReadFile("bases/" + entry.Name())
 			if readErr != nil {
 				crdValidatorsErr = fmt.Errorf("catalog: read embedded CRD %s: %w", entry.Name(), readErr)
 				return

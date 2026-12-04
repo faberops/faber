@@ -188,15 +188,9 @@ func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
 		"minimax/MiniMax-M3.1-Flash":      true,
 	}
 
-	pairs := [][2]string{
-		{
-			filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"),
-			filepath.Join("..", "..", "config", "samples", "alert-triage-policy.yaml"),
-		},
-		{
-			filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "cert-and-secret-watch.yaml"),
-			filepath.Join("..", "..", "config", "samples", "cert-and-secret-watch-policy.yaml"),
-		},
+	samples := []string{
+		filepath.Join("..", "..", "config", "samples", "alert-triage-policy.yaml"),
+		filepath.Join("..", "..", "config", "samples", "cert-and-secret-watch-policy.yaml"),
 	}
 
 	defaultLLMConn, err := eval.LoadConnector(filepath.Join("..", "..", "config", "samples", "connector-llm.yaml"))
@@ -210,77 +204,70 @@ func TestTier0StarterPoliciesValidAndEnforced(t *testing.T) {
 		t.Fatalf("default-llm fallbackModel %q not in allowed set", fb)
 	}
 
-	playbooksByName := make(map[string]*faberv1beta1.Playbook, len(pairs))
-	automationsByName := make(map[string]*faberv1beta1.Automation, len(pairs))
-	for _, pair := range pairs {
-		deployBytes, err := os.ReadFile(pair[0])
+	playbooksByName := make(map[string]*faberv1beta1.Playbook, len(samples))
+	automationsByName := make(map[string]*faberv1beta1.Automation, len(samples))
+	for _, samplePath := range samples {
+		sampleBytes, err := os.ReadFile(samplePath)
 		if err != nil {
-			t.Fatalf("read %s: %v", pair[0], err)
+			t.Fatalf("read %s: %v", samplePath, err)
 		}
-		sampleBytes, err := os.ReadFile(pair[1])
-		if err != nil {
-			t.Fatalf("read %s: %v", pair[1], err)
-		}
-		if !bytes.Equal(deployBytes, sampleBytes) {
-			t.Fatalf("manifest mismatch between %s and %s", pair[0], pair[1])
-		}
-		if strings.Contains(string(deployBytes), "faber.home-operations.com") {
-			t.Fatalf("%s references forbidden domain faber.home-operations.com", pair[0])
+		if strings.Contains(string(sampleBytes), "faber.home-operations.com") {
+			t.Fatalf("%s references forbidden domain faber.home-operations.com", samplePath)
 		}
 
-		pb, auto, err := eval.LoadPlaybookAndAutomation(pair[0])
+		pb, auto, err := eval.LoadPlaybookAndAutomation(samplePath)
 		if err != nil {
-			t.Fatalf("LoadPlaybookAndAutomation %s: %v", pair[0], err)
+			t.Fatalf("LoadPlaybookAndAutomation %s: %v", samplePath, err)
 		}
 		if pb == nil || auto == nil {
-			t.Fatalf("%s must contain both Playbook and Automation", pair[0])
+			t.Fatalf("%s must contain both Playbook and Automation", samplePath)
 		}
 		if !auto.Spec.Suspended {
-			t.Fatalf("%s Automation must default to suspended: true", pair[0])
+			t.Fatalf("%s Automation must default to suspended: true", samplePath)
 		}
 		if pb.Spec.Requires != nil && pb.Spec.Requires.Validator != nil {
-			t.Fatalf("%s must omit validator requirement (Tier 0 read-only)", pair[0])
+			t.Fatalf("%s must omit validator requirement (Tier 0 read-only)", samplePath)
 		}
 		if pb.Spec.Limits == nil || pb.Spec.Limits.MaxSteps != 15 || pb.Spec.Limits.MaxCostUSD != "0.08" {
-			t.Fatalf("%s limits = %+v, want (steps=15, cost=\"0.08\")", pair[0], pb.Spec.Limits)
+			t.Fatalf("%s limits = %+v, want (steps=15, cost=\"0.08\")", samplePath, pb.Spec.Limits)
 		}
 		if pb.Spec.Requires != nil {
 			for _, kScope := range pb.Spec.Requires.K8sReadScopes {
 				for _, res := range kScope.Resources {
 					if strings.EqualFold(res, "secrets") || strings.EqualFold(res, "secret") {
-						t.Fatalf("%s must never grant Kubernetes secrets access", pair[0])
+						t.Fatalf("%s must never grant Kubernetes secrets access", samplePath)
 					}
 				}
 			}
 		}
 		if auto.Spec.Overrides != nil && auto.Spec.Overrides.DedupeKey != "" {
 			if err := celEval.ValidateDedupeKey(auto.Spec.Overrides.DedupeKey); err != nil {
-				t.Fatalf("%s invalid dedupeKey CEL: %v", pair[0], err)
+				t.Fatalf("%s invalid dedupeKey CEL: %v", samplePath, err)
 			}
 		}
 		for i, trig := range pb.Spec.Triggers {
 			if trig.Webhook != nil {
 				if err := celEval.ValidateMatch(trig.Webhook.Match); err != nil {
-					t.Fatalf("%s webhook[%d] match invalid: %v", pair[0], i, err)
+					t.Fatalf("%s webhook[%d] match invalid: %v", samplePath, i, err)
 				}
 				if err := celEval.ValidateInput(trig.Webhook.Input); err != nil {
-					t.Fatalf("%s webhook[%d] input invalid: %v", pair[0], i, err)
+					t.Fatalf("%s webhook[%d] input invalid: %v", samplePath, i, err)
 				}
 			}
 			if trig.Cron != nil {
 				if _, err := cron.ParseStandard(trig.Cron.Schedule); err != nil {
-					t.Fatalf("%s cron[%d] schedule invalid: %v", pair[0], i, err)
+					t.Fatalf("%s cron[%d] schedule invalid: %v", samplePath, i, err)
 				}
 				if trig.Cron.TimeZone != "" {
 					if _, err := time.LoadLocation(trig.Cron.TimeZone); err != nil {
-						t.Fatalf("%s cron[%d] timeZone %q invalid: %v", pair[0], i, trig.Cron.TimeZone, err)
+						t.Fatalf("%s cron[%d] timeZone %q invalid: %v", samplePath, i, trig.Cron.TimeZone, err)
 					}
 				}
 			}
 		}
 		for i, route := range pb.Spec.Routes {
 			if err := celEval.ValidateRouteWhen(route.When); err != nil {
-				t.Fatalf("%s route[%d] when invalid: %v", pair[0], i, err)
+				t.Fatalf("%s route[%d] when invalid: %v", samplePath, i, err)
 			}
 		}
 		playbooksByName[pb.Name] = pb
@@ -464,7 +451,7 @@ func TestEvalLiveEndpointAndReportFormatting(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	alertPB, alertAuto, err := eval.LoadPlaybookAndAutomation(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
+	alertPB, alertAuto, err := eval.LoadPlaybookAndAutomation(filepath.Join("..", "..", "config", "samples", "alert-triage-policy.yaml"))
 	if err != nil {
 		t.Fatalf("LoadPlaybookAndAutomation: %v", err)
 	}
@@ -525,7 +512,7 @@ func TestEvalLiveEndpointAndReportFormatting(t *testing.T) {
 func TestEvalEnforcesGovernorAndSecretDenial(t *testing.T) {
 	t.Parallel()
 
-	alertPB, alertAuto, err := eval.LoadPlaybookAndAutomation(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
+	alertPB, alertAuto, err := eval.LoadPlaybookAndAutomation(filepath.Join("..", "..", "config", "samples", "alert-triage-policy.yaml"))
 	if err != nil {
 		t.Fatalf("LoadPlaybookAndAutomation: %v", err)
 	}

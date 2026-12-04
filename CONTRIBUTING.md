@@ -47,7 +47,7 @@ golangci-lint run ./...
 
 - **Engine boundary**: `internal/engine/...` must never import `github.com/faberops/faber/internal/operator/...` or `github.com/faberops/faber/api/v1beta1`. This invariant is enforced automatically by `internal/engine/boundary_test.go`.
 - **Trust isolation**: `internal/operator/trust/...` must never import `internal/operator/memory` or `internal/store`. Promotion eligibility reads verified execution outcomes only, enforced by AST boundary tests.
-- **CRD parity**: Whenever `api/v1beta1` types change, run `make generate manifests sync-crds` so `config/crd/bases/`, `deploy/home-ops/faber/crds/`, `charts/faber/crds/`, and `internal/catalog/crds/` remain byte-for-byte identical.
+- **CRD parity**: Whenever `api/v1beta1` types change, run `make generate manifests sync-crds` so `config/crd/bases/` and `charts/faber/crds/` remain byte-for-byte identical.
 - **Standalone Proba web console**: Frontend code lives under top-level `ui/` and builds into the separate `ghcr.io/faberops/proba` container image via `ui/Dockerfile`. The controller binary and root `Dockerfile` stay completely Node-free and never embed static SPA assets. Run `pnpm --dir ui run typecheck` and `pnpm --dir ui run build` after frontend edits.
 - **PostgreSQL store contract tests**: Set `FABER_TEST_POSTGRES_DSN` against a disposable PostgreSQL instance to run the shared `storetest` suite against PostgreSQL as well as SQLite.
 - **GitHub Actions**: Pin every action to a full 40-character commit SHA with a version comment, keep top-level `permissions: {}`, and validate changes with `actionlint` and `zizmor .github/workflows/`.

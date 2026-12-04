@@ -18,7 +18,7 @@ func TestEmbeddedCRDParityWithConfigBases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read config/crd/bases: %v", err)
 	}
-	embeddedEntries, err := fs.ReadDir(embeddedCRDFS, "crds")
+	embeddedEntries, err := fs.ReadDir(embeddedCRDFS, "bases")
 	if err != nil {
 		t.Fatalf("read embedded crds: %v", err)
 	}
@@ -34,7 +34,7 @@ func TestEmbeddedCRDParityWithConfigBases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", entry.Name(), err)
 		}
-		got, err := fs.ReadFile(embeddedCRDFS, "crds/"+entry.Name())
+		got, err := fs.ReadFile(embeddedCRDFS, "bases/"+entry.Name())
 		if err != nil {
 			t.Fatalf("read embedded %s: %v", entry.Name(), err)
 		}

@@ -741,7 +741,7 @@ func TestStage4aVerifierRejectionBlocksPRMutation(t *testing.T) {
 }
 
 func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
-	// 1. Verify config/crd/bases/, deploy/home-ops/faber/crds/, and charts/faber/crds/ are identical and strictly faberops.dev.
+	// 1. Verify config/crd/bases/ and charts/faber/crds/ are identical and strictly faberops.dev.
 	crdFiles := []string{
 		"faberops.dev_automationruns.yaml",
 		"faberops.dev_automations.yaml",
@@ -755,13 +755,6 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 		src, err := os.ReadFile(filepath.Join("..", "config", "crd", "bases", f))
 		if err != nil {
 			t.Fatalf("read config CRD %s: %v", f, err)
-		}
-		dst, err := os.ReadFile(filepath.Join("..", "deploy", "home-ops", "faber", "crds", f))
-		if err != nil {
-			t.Fatalf("read deploy CRD %s: %v", f, err)
-		}
-		if !bytes.Equal(src, dst) {
-			t.Fatalf("CRD %s differs between config/crd/bases and deploy/home-ops/faber/crds", f)
 		}
 		chartDst, err := os.ReadFile(filepath.Join("..", "charts", "faber", "crds", f))
 		if err != nil {
@@ -787,34 +780,27 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 		t.Fatalf("default-llm verifierModel = %q, want minimax/MiniMax-M3.1-Flash", defaultLLM.Spec.Config["verifierModel"])
 	}
 
-	// 2. Verify policies match samples, are suspended: true, and all CEL expressions compile.
+	// 2. Verify sample policies are suspended: true and all CEL expressions compile.
 	celEval, err := trigger.NewCELEvaluator()
 	if err != nil {
 		t.Fatalf("NewCELEvaluator: %v", err)
 	}
-	policyPairs := [][2]string{
-		{"../deploy/home-ops/faber/policies/flux-failure-fixer.yaml", "../config/samples/flux-failure-fixer-policy.yaml"},
-		{"../deploy/home-ops/faber/policies/renovate-cochange-fixer.yaml", "../config/samples/renovate-cochange-fixer-policy.yaml"},
+	policyPaths := []string{
+		"../config/samples/flux-failure-fixer-policy.yaml",
+		"../config/samples/renovate-cochange-fixer-policy.yaml",
 	}
-	for _, pair := range policyPairs {
-		deployBytes, err := os.ReadFile(pair[0])
+	for _, policyPath := range policyPaths {
+		deployBytes, err := os.ReadFile(policyPath)
 		if err != nil {
-			t.Fatalf("read %s: %v", pair[0], err)
-		}
-		sampleBytes, err := os.ReadFile(pair[1])
-		if err != nil {
-			t.Fatalf("read %s: %v", pair[1], err)
-		}
-		if !bytes.Equal(deployBytes, sampleBytes) {
-			t.Fatalf("policy mismatch between %s and %s", pair[0], pair[1])
+			t.Fatalf("read %s: %v", policyPath, err)
 		}
 		if strings.Contains(string(deployBytes), "faber.home-operations.com") {
-			t.Fatalf("%s references forbidden domain faber.home-operations.com", pair[0])
+			t.Fatalf("%s references forbidden domain faber.home-operations.com", policyPath)
 		}
 
 		docs, err := splitYAMLDocuments(deployBytes)
 		if err != nil {
-			t.Fatalf("split YAML %s: %v", pair[0], err)
+			t.Fatalf("split YAML %s: %v", policyPath, err)
 		}
 		var (
 			pb   *faberv1beta1.Playbook
@@ -825,58 +811,58 @@ func TestStage4aCRDsPoliciesAndRBACManifests(t *testing.T) {
 				Kind string `json:"kind"`
 			}
 			if err := sigsyaml.Unmarshal(doc, &hdr); err != nil {
-				t.Fatalf("unmarshal hdr %s: %v", pair[0], err)
+				t.Fatalf("unmarshal hdr %s: %v", policyPath, err)
 			}
 			switch hdr.Kind {
 			case "Playbook":
 				var p faberv1beta1.Playbook
 				if err := sigsyaml.UnmarshalStrict(doc, &p); err != nil {
-					t.Fatalf("unmarshal Playbook %s: %v", pair[0], err)
+					t.Fatalf("unmarshal Playbook %s: %v", policyPath, err)
 				}
 				pb = &p
 			case "Automation":
 				var a faberv1beta1.Automation
 				if err := sigsyaml.UnmarshalStrict(doc, &a); err != nil {
-					t.Fatalf("unmarshal Automation %s: %v", pair[0], err)
+					t.Fatalf("unmarshal Automation %s: %v", policyPath, err)
 				}
 				auto = &a
 			}
 		}
 		if pb == nil || auto == nil {
-			t.Fatalf("%s must contain both Playbook and Automation", pair[0])
+			t.Fatalf("%s must contain both Playbook and Automation", policyPath)
 		}
 		if !auto.Spec.Suspended {
-			t.Fatalf("%s Automation must default to suspended: true", pair[0])
+			t.Fatalf("%s Automation must default to suspended: true", policyPath)
 		}
 		if auto.Spec.Overrides != nil && auto.Spec.Overrides.DedupeKey != "" {
 			if err := celEval.ValidateDedupeKey(auto.Spec.Overrides.DedupeKey); err != nil {
-				t.Fatalf("%s invalid dedupeKey CEL: %v", pair[0], err)
+				t.Fatalf("%s invalid dedupeKey CEL: %v", policyPath, err)
 			}
 		}
 		for i, trig := range pb.Spec.Triggers {
 			if trig.Kubernetes != nil {
 				if err := trigger.ValidateKubernetesTrigger(trig.Kubernetes, nil, celEval); err != nil {
-					t.Fatalf("%s trigger[%d] invalid: %v", pair[0], i, err)
+					t.Fatalf("%s trigger[%d] invalid: %v", policyPath, i, err)
 				}
 			}
 			if trig.Webhook != nil {
 				if err := celEval.ValidateMatch(trig.Webhook.Match); err != nil {
-					t.Fatalf("%s webhook[%d] match invalid: %v", pair[0], i, err)
+					t.Fatalf("%s webhook[%d] match invalid: %v", policyPath, i, err)
 				}
 				if err := celEval.ValidateInput(trig.Webhook.Input); err != nil {
-					t.Fatalf("%s webhook[%d] input invalid: %v", pair[0], i, err)
+					t.Fatalf("%s webhook[%d] input invalid: %v", policyPath, i, err)
 				}
 			}
 		}
 		for i, route := range pb.Spec.Routes {
 			if err := celEval.ValidateRouteWhen(route.When); err != nil {
-				t.Fatalf("%s route[%d] when invalid: %v", pair[0], i, err)
+				t.Fatalf("%s route[%d] when invalid: %v", policyPath, i, err)
 			}
 		}
 	}
 
 	// 3. Verify RBAC manifests include least-privilege Flux watch rules and never grant cluster-wide Secrets.
-	for _, rbacPath := range []string{"../config/rbac/role.yaml", "../deploy/home-ops/faber/rbac.yaml"} {
+	for _, rbacPath := range []string{"../config/rbac/role.yaml"} {
 		raw, err := os.ReadFile(rbacPath)
 		if err != nil {
 			t.Fatalf("read %s: %v", rbacPath, err)

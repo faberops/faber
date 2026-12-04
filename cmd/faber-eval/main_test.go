@@ -115,7 +115,7 @@ func TestCLIFilterAndErrorHandling(t *testing.T) {
 	// Failing assertion fixture returns non-nil error and prints FAIL details.
 	tmpDir := t.TempDir()
 	failFixture := filepath.Join(tmpDir, "fail-case.yaml")
-	polAbs, err := filepath.Abs(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
+	polAbs, err := filepath.Abs(filepath.Join("..", "..", "config", "samples", "alert-triage-policy.yaml"))
 	if err != nil {
 		t.Fatalf("abs policy path: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestCLIConcurrencyAndBedrockProtocol(t *testing.T) {
 	defer srv.Close()
 
 	tmpDir := t.TempDir()
-	polAbs, err := filepath.Abs(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
+	polAbs, err := filepath.Abs(filepath.Join("..", "..", "config", "samples", "alert-triage-policy.yaml"))
 	if err != nil {
 		t.Fatalf("abs policy path: %v", err)
 	}

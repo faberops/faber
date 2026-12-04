@@ -55,14 +55,10 @@ manifests:
 	$(CONTROLLER_GEN) crd rbac:roleName=faber-manager-role paths="./api/..." output:crd:artifacts:config=config/crd/bases
 
 sync-crds:
-	cp config/crd/bases/*.yaml deploy/home-ops/faber/crds/
 	cp config/crd/bases/*.yaml charts/faber/crds/
-	cp config/crd/bases/*.yaml internal/catalog/crds/
 
 check-crds:
-	diff -ru config/crd/bases deploy/home-ops/faber/crds
 	diff -ru config/crd/bases charts/faber/crds
-	diff -ru config/crd/bases internal/catalog/crds
 
 check-dashboards:
 	diff -u deploy/dashboards/faber.json charts/faber/dashboards/faber.json

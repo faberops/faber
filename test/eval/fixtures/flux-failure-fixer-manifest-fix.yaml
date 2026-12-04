@@ -1,6 +1,6 @@
 name: flux-failure-fixer-manifest-fix
 description: Tier 1 flux-failure-fixer diagnoses Ready=False Kustomization via mock K8s and VictoriaLogs MCP and patches a manifest under kubernetes/apps
-policyPath: ../../../deploy/home-ops/faber/policies/flux-failure-fixer.yaml
+policyPath: ../../../config/samples/flux-failure-fixer-policy.yaml
 repositoryPath: ../../../config/samples/home-ops-repository.yaml
 triggerSource: kubernetes
 input:
