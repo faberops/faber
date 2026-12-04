@@ -196,6 +196,14 @@ func ExtractModelVendor(model string) string {
 		prefix = strings.TrimSpace(p)
 		name = strings.TrimSpace(rest)
 	}
+	// Strip regional inference profile prefixes (for example eu., us., apac., global.)
+	// before matching model-family prefixes such as gpt-* or o3-*.
+	for _, regionPrefix := range []string{"eu.", "us.", "apac.", "global."} {
+		if strings.HasPrefix(name, regionPrefix) && len(name) > len(regionPrefix) {
+			name = strings.TrimSpace(name[len(regionPrefix):])
+			break
+		}
+	}
 
 	// First infer by canonical model family so proxied endpoints (litellm, openrouter,
 	// opencode-go, alibaba, bedrock, vertex, azure, claude-bridge, antigravity) cannot
