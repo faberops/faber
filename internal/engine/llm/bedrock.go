@@ -257,10 +257,7 @@ func (c *BedrockClient) Generate(ctx context.Context, req Request) (resp *Respon
 	sortedTools := SortTools(req.Tools)
 	syntheticStructuredTool := ""
 	if req.ResponseFormat != nil && len(req.ResponseFormat.Schema) > 0 && len(sortedTools) == 0 {
-		name := strings.TrimSpace(req.ResponseFormat.Name)
-		if name == "" {
-			name = "structured_output"
-		}
+		name := sanitizeBedrockToolName(req.ResponseFormat.Name)
 		syntheticStructuredTool = name
 		sortedTools = []ToolDefinition{{
 			Name:        name,
@@ -433,6 +430,36 @@ func bedrockSupportsPromptCaching(model string) bool {
 		strings.Contains(lower, "claude") ||
 		strings.Contains(lower, "amazon.nova") ||
 		strings.HasPrefix(lower, "nova-")
+}
+
+// sanitizeBedrockToolName normalizes a synthetic structured-output tool name to
+// [a-zA-Z0-9_] because Amazon Nova models fail with HTTP 424 on hyphenated tool names.
+func sanitizeBedrockToolName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "structured_output"
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			b.WriteByte(ch)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "structured_output"
+	}
+	if out[0] >= '0' && out[0] <= '9' {
+		out = "t_" + out
+	}
+	if len(out) > 64 {
+		out = out[:64]
+	}
+	return out
 }
 
 // bedrockSupportsNamedToolChoice reports whether model accepts toolConfig.toolChoice.tool.

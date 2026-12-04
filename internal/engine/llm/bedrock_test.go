@@ -779,3 +779,21 @@ func TestBedrockMistralAndLlamaDowngradeNamedToolChoice(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeBedrockToolName(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"bedrock-smoke_output", "bedrock_smoke_output"},
+		{"oomkill-rightsizer.v1", "oomkill_rightsizer_v1"},
+		{"", "structured_output"},
+		{"123-alert", "t_123_alert"},
+		{"valid_name_1", "valid_name_1"},
+	}
+	for _, tc := range cases {
+		if got := sanitizeBedrockToolName(tc.in); got != tc.want {
+			t.Errorf("sanitizeBedrockToolName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
