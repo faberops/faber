@@ -14,7 +14,7 @@ Faber uses additive CRD schema evolution and idempotent SQLite/PostgreSQL schema
 Verify the Cosign signature on the OCI Helm chart before extracting CRDs (see [SECURITY.md](../../SECURITY.md) for full Cosign verification flags):
 
 ```bash
-helm pull oci://ghcr.io/faberops/charts/faber --version 2.4.4 --untar --untardir /tmp/faber-chart
+helm pull oci://ghcr.io/faberops/charts/faber --version 2.4.5 --untar --untardir /tmp/faber-chart
 ```
 
 ### 1.2 Apply Updated CRDs First
@@ -43,7 +43,7 @@ Run `helm upgrade` while keeping your existing pinned image digests (or letting 
 
 ```bash
 helm upgrade faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.4 \
+  --version 2.4.5 \
   --namespace faber \
   -f values.yaml
 ```
@@ -57,13 +57,13 @@ Once CRDs and RBAC changes are reconciled, update `image.digest` and (if Tier 1 
 ```yaml
 image:
   repository: ghcr.io/faberops/faber-controller
-  tag: v2.4.4
+  tag: v2.4.5
   digest: "sha256:REPLACE_WITH_CONTROLLER_DIGEST"
 
 sandbox:
   image:
     repository: ghcr.io/faberops/faber-sandbox
-    tag: v2.4.4
+    tag: v2.4.5
     digest: "sha256:REPLACE_WITH_SANDBOX_DIGEST"
 ```
 
@@ -71,7 +71,7 @@ Apply the digest update and verify the rollout:
 
 ```bash
 helm upgrade faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.4 \
+  --version 2.4.5 \
   --namespace faber \
   -f values.yaml
 
