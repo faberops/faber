@@ -19,7 +19,7 @@ type PriceTable struct {
 }
 
 // DefaultPriceTable returns baseline fallback USD pricing per 1M tokens for
-// common models routed through LiteLLM, OpenAI and Anthropic.
+// common models routed through LiteLLM, OpenAI, Anthropic, and Amazon Bedrock.
 func DefaultPriceTable() *PriceTable {
 	return &PriceTable{
 		prices: map[string]ModelPrice{
@@ -27,13 +27,22 @@ func DefaultPriceTable() *PriceTable {
 			"deepseek-v4-pro":     {InputPerMillion: 0.55, CachedInputPerMillion: 0.14, OutputPerMillion: 2.19},
 			"deepseek-chat":       {InputPerMillion: 0.27, CachedInputPerMillion: 0.07, OutputPerMillion: 1.10},
 			"deepseek-reasoner":   {InputPerMillion: 0.55, CachedInputPerMillion: 0.14, OutputPerMillion: 2.19},
+			"deepseek-r1":         {InputPerMillion: 1.35, CachedInputPerMillion: 1.35, OutputPerMillion: 5.40},
 			"minimax-m3":          {InputPerMillion: 0.30, CachedInputPerMillion: 0.06, OutputPerMillion: 1.20},
 			"minimax-m2":          {InputPerMillion: 0.30, CachedInputPerMillion: 0.06, OutputPerMillion: 1.20},
 			"claude-sonnet":       {InputPerMillion: 3.00, CachedInputPerMillion: 0.30, OutputPerMillion: 15.00},
+			"claude-sonnet-4":     {InputPerMillion: 3.00, CachedInputPerMillion: 0.30, OutputPerMillion: 15.00},
 			"claude-haiku":        {InputPerMillion: 0.80, CachedInputPerMillion: 0.08, OutputPerMillion: 4.00},
+			"claude-haiku-4":      {InputPerMillion: 1.00, CachedInputPerMillion: 0.10, OutputPerMillion: 5.00},
 			"claude-opus":         {InputPerMillion: 15.00, CachedInputPerMillion: 1.50, OutputPerMillion: 75.00},
+			"claude-3-7-sonnet":   {InputPerMillion: 3.00, CachedInputPerMillion: 0.30, OutputPerMillion: 15.00},
 			"claude-3-5-sonnet":   {InputPerMillion: 3.00, CachedInputPerMillion: 0.30, OutputPerMillion: 15.00},
 			"claude-3-5-haiku":    {InputPerMillion: 0.80, CachedInputPerMillion: 0.08, OutputPerMillion: 4.00},
+			"nova-pro":            {InputPerMillion: 0.80, CachedInputPerMillion: 0.20, OutputPerMillion: 3.20},
+			"nova-lite":           {InputPerMillion: 0.06, CachedInputPerMillion: 0.015, OutputPerMillion: 0.24},
+			"nova-micro":          {InputPerMillion: 0.035, CachedInputPerMillion: 0.00875, OutputPerMillion: 0.14},
+			"llama3-3-70b":        {InputPerMillion: 0.72, CachedInputPerMillion: 0.72, OutputPerMillion: 0.72},
+			"llama3-2":            {InputPerMillion: 0.10, CachedInputPerMillion: 0.10, OutputPerMillion: 0.10},
 			"gpt-4o-mini":         {InputPerMillion: 0.15, CachedInputPerMillion: 0.075, OutputPerMillion: 0.60},
 			"gpt-4o":              {InputPerMillion: 2.50, CachedInputPerMillion: 1.25, OutputPerMillion: 10.00},
 			"gpt-5":               {InputPerMillion: 1.25, CachedInputPerMillion: 0.125, OutputPerMillion: 10.00},

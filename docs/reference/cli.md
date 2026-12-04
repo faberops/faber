@@ -783,7 +783,7 @@ Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tie
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--forge` | `string` | `"github"` | Git forge provider (github, gitlab, gitea, forgejo) |
-| `--model-provider` | `string` | `"openai"` | LLM API provider (openai, anthropic, custom) |
+| `--model-provider` | `string` | `"openai"` | LLM API provider (openai, anthropic, bedrock, custom) |
 | `--namespace` | `string` | `"faber"` | Target Kubernetes namespace |
 | `--offline` | `bool` | `false` | Skip live Kubernetes cluster probing and use flags only |
 | `--out-dir` | `string` | `"./faber-gitops"` | Output directory for generated GitOps manifests |

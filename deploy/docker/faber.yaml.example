@@ -47,7 +47,8 @@ secrets: {}
 
 connectors:
   # Default OpenAI-compatible LLM connector.
-  # Supports OpenAI, LiteLLM, OpenRouter, Ollama, or Anthropic (protocol: anthropic).
+  # Supports OpenAI, LiteLLM, OpenRouter, Ollama, Anthropic (protocol: anthropic),
+  # or native Amazon Bedrock Converse API (protocol: bedrock, using IAM env/Pod Identity or Bedrock API keys).
   - name: default-llm
     type: llm
     default: true
@@ -56,6 +57,16 @@ connectors:
     config:
       protocol: openai
       defaultModel: gpt-5-mini
+
+  # Example native Amazon Bedrock Converse connector (uses AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+  # or EKS Pod Identity when apiKeyEnv is omitted, or a Bedrock API key via apiKeyEnv):
+  # - name: bedrock-llm
+  #   type: llm
+  #   url: https://bedrock-runtime.eu-central-1.amazonaws.com
+  #   config:
+  #     protocol: bedrock
+  #     region: eu-central-1
+  #     defaultModel: eu.anthropic.claude-haiku-4-5-20251001-v1:0
 
   # Optional outbound webhook connector for HITL escalations or ChatOps alerts:
   # - name: ops-webhook

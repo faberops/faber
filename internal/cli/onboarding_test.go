@@ -202,4 +202,30 @@ func TestInitTier0OfflineAndClusterProbe(t *testing.T) {
 	if !strings.Contains(errBuf.String(), "continuing with offline defaults") {
 		t.Fatalf("expected offline fallback notice on stderr, got:\n%s", errBuf.String())
 	}
+
+	// 4. Amazon Bedrock model provider option generates valid Bedrock Connector YAML.
+	bedrockDir := filepath.Join(t.TempDir(), "bedrock")
+	out.Reset()
+	errBuf.Reset()
+	if err := Run(ctx, []string{
+		"init",
+		"--tier0-only",
+		"--offline",
+		"--namespace", "faber",
+		"--model-provider", "bedrock",
+		"--out-dir", bedrockDir,
+	}, Options{Stdout: &out, Stderr: &errBuf}); err != nil {
+		t.Fatalf("init --model-provider bedrock: %v", err)
+	}
+	bedrockBytes, err := os.ReadFile(filepath.Join(bedrockDir, "connector-llm.yaml"))
+	if err != nil {
+		t.Fatalf("read bedrock connector-llm.yaml: %v", err)
+	}
+	var bedrockConn faberv1beta1.Connector
+	if err := sigsyaml.UnmarshalStrict(bedrockBytes, &bedrockConn); err != nil {
+		t.Fatalf("UnmarshalStrict bedrock connector-llm.yaml: %v\n%s", err, string(bedrockBytes))
+	}
+	if bedrockConn.Spec.Config["protocol"] != "bedrock" || bedrockConn.Spec.Config["region"] == "" {
+		t.Fatalf("unexpected bedrock connector config: %+v", bedrockConn.Spec)
+	}
 }

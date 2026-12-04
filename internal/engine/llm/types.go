@@ -18,6 +18,8 @@ const (
 	ProtocolOpenAI Protocol = "openai"
 	// ProtocolAnthropic targets Anthropic Messages API endpoints.
 	ProtocolAnthropic Protocol = "anthropic"
+	// ProtocolBedrock targets Amazon Bedrock Converse API endpoints.
+	ProtocolBedrock Protocol = "bedrock"
 )
 
 // Role identifies the speaker role of a chat message.
@@ -137,27 +139,25 @@ type Client interface {
 	Generate(ctx context.Context, req Request) (*Response, error)
 }
 
-// ClientConfig configures an API-key LLM client.
+// ClientConfig configures an LLM provider client.
 type ClientConfig struct {
-	Protocol         Protocol
-	BaseURL          string
-	APIKey           string
-	HTTPClient       *http.Client
-	Pricing          *PriceTable
-	AnthropicVersion string
+	Protocol           Protocol
+	BaseURL            string
+	APIKey             string
+	AWSRegion          string
+	AWSAccessKeyID     string
+	AWSSecretAccessKey string
+	AWSSessionToken    string
+	HTTPClient         *http.Client
+	Pricing            *PriceTable
+	AnthropicVersion   string
 }
 
 const defaultHTTPTimeout = 2 * time.Minute
 
-// NewClient constructs an OpenAI-compatible or Anthropic-compatible LLM client
+// NewClient constructs an OpenAI, Anthropic, or Amazon Bedrock LLM client
 // wrapped with automatic fallback to req.FallbackModel on 429 and 5xx errors.
 func NewClient(cfg ClientConfig) (Client, error) {
-	if cfg.BaseURL == "" {
-		return nil, errors.New("llm: base URL is required")
-	}
-	if cfg.APIKey == "" {
-		return nil, errors.New("llm: API key is required")
-	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: defaultHTTPTimeout}
 	}
@@ -166,6 +166,21 @@ func NewClient(cfg ClientConfig) (Client, error) {
 	}
 
 	proto := Protocol(strings.ToLower(strings.TrimSpace(string(cfg.Protocol))))
+	switch proto {
+	case ProtocolBedrock, "aws-bedrock", "bedrock-converse":
+		if strings.TrimSpace(cfg.BaseURL) == "" && resolveBedrockRegion(cfg.AWSRegion, cfg.BaseURL) == "" {
+			return nil, errors.New("llm(bedrock): base URL or AWS region is required")
+		}
+		return NewFallbackClient(NewBedrockClient(cfg)), nil
+	}
+
+	if cfg.BaseURL == "" {
+		return nil, errors.New("llm: base URL is required")
+	}
+	if cfg.APIKey == "" {
+		return nil, errors.New("llm: API key is required")
+	}
+
 	var base Client
 	switch proto {
 	case "", ProtocolOpenAI, "openai-chat", "openai-responses":

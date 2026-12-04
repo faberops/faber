@@ -227,11 +227,14 @@ func ExtractModelVendor(model string) string {
 		return "xai"
 	case strings.Contains(name, "command-") || strings.Contains(name, "cohere"):
 		return "cohere"
+	case strings.HasPrefix(name, "amazon.") || strings.Contains(name, ".amazon.") ||
+		strings.Contains(name, "nova") || strings.Contains(name, "titan"):
+		return "amazon"
 	}
 
 	// Fallback to recognized direct provider prefix when model name is vendor-specific.
 	switch prefix {
-	case "openai", "anthropic", "google", "deepseek", "alibaba", "minimax", "mistral", "meta", "xai", "cohere", "moonshot", "zhipu":
+	case "openai", "anthropic", "google", "deepseek", "alibaba", "minimax", "mistral", "meta", "xai", "cohere", "moonshot", "zhipu", "amazon":
 		return prefix
 	case "claude-bridge":
 		return "anthropic"

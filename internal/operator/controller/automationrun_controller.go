@@ -1857,9 +1857,13 @@ func (r *AutomationRunReconciler) buildLLMClient(
 		}
 		apiKey = key
 	}
-	protocol := ""
+	var protocol, awsRegion string
 	if conn.Spec.Config != nil {
 		protocol = strings.TrimSpace(conn.Spec.Config["protocol"])
+		awsRegion = strings.TrimSpace(conn.Spec.Config["region"])
+		if awsRegion == "" {
+			awsRegion = strings.TrimSpace(conn.Spec.Config["awsRegion"])
+		}
 	}
 	factory := r.LLMClientFactory
 	if factory == nil {
@@ -1869,6 +1873,7 @@ func (r *AutomationRunReconciler) buildLLMClient(
 		Protocol:   llm.Protocol(protocol),
 		BaseURL:    strings.TrimSpace(conn.Spec.URL),
 		APIKey:     apiKey,
+		AWSRegion:  awsRegion,
 		HTTPClient: r.HTTPClient,
 	})
 }

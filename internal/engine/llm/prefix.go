@@ -137,8 +137,26 @@ func canonicalJSONBytes(raw json.RawMessage) []byte {
 }
 
 func stripProviderPrefix(model string) string {
-	if idx := strings.LastIndex(model, "/"); idx >= 0 && idx+1 < len(model) {
-		return model[idx+1:]
+	m := strings.TrimSpace(model)
+	if idx := strings.LastIndex(m, "/"); idx >= 0 && idx+1 < len(m) {
+		m = m[idx+1:]
 	}
-	return model
+	lower := strings.ToLower(m)
+	for _, profile := range []string{"eu.", "us.", "apac.", "global."} {
+		if strings.HasPrefix(lower, profile) && len(m) > len(profile) {
+			m = m[len(profile):]
+			lower = lower[len(profile):]
+			break
+		}
+	}
+	for _, vendor := range []string{"anthropic.", "amazon.", "meta.", "deepseek.", "mistral.", "cohere."} {
+		if strings.HasPrefix(lower, vendor) && len(m) > len(vendor) {
+			rest := m[len(vendor):]
+			if vendor == "deepseek." && strings.HasPrefix(strings.ToLower(rest), "r1") {
+				return "deepseek-" + rest
+			}
+			return rest
+		}
+	}
+	return m
 }

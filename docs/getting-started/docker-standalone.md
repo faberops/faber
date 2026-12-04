@@ -100,6 +100,8 @@ connectors:
 
 `apiKeyEnv`, `apiKeyFile`, `tokenEnv`, and `tokenFile` shorthands on connectors and repositories automatically synthesize internal secret references and fail fast at startup or `--validate` if the variable or file is missing.
 
+For native **Amazon Bedrock** (Converse API), set `config.protocol: bedrock`, `config.region: eu-central-1` (or your target AWS region), and `url: https://bedrock-runtime.eu-central-1.amazonaws.com`. Omit `apiKeyEnv` to sign requests automatically via IAM environment credentials (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) or container/EKS Pod Identity credentials, or pass a Bedrock API key via `apiKeyEnv`.
+
 ## 3. Dropping In Catalog Packs via `faber.d/`
 
 Standalone mode natively reads standard Kubernetes CRD YAML manifests (`kind: Playbook`, `kind: Automation`, `kind: Connector`, `kind: Repository`, `kind: TrustPolicy`) straight from `faber.d/*.yaml`, including multi-document `---` files from `faberops/catalog`.

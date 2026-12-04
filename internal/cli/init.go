@@ -63,7 +63,7 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 	fs.BoolVar(&tier0Only, "tier0-only", false, "Generate Tier 0 read-only manifests with zero Git forge or sandbox requirements")
 	fs.StringVar(&outDir, "out-dir", "./faber-gitops", "Output directory for generated GitOps manifests")
 	fs.StringVar(&namespace, "namespace", "faber", "Target Kubernetes namespace")
-	fs.StringVar(&modelProvider, "model-provider", "openai", "LLM API provider (openai, anthropic, custom)")
+	fs.StringVar(&modelProvider, "model-provider", "openai", "LLM API provider (openai, anthropic, bedrock, custom)")
 	fs.BoolVar(&offline, "offline", false, "Skip live Kubernetes cluster probing and use flags only")
 
 	if err := fs.Parse(args); err != nil {
@@ -92,9 +92,9 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 
 	modelProv := strings.ToLower(strings.TrimSpace(modelProvider))
 	switch modelProv {
-	case "openai", "anthropic", "custom":
+	case "openai", "anthropic", "bedrock", "custom":
 	default:
-		return fmt.Errorf("unsupported --model-provider %q (expected openai, anthropic, or custom)", modelProvider)
+		return fmt.Errorf("unsupported --model-provider %q (expected openai, anthropic, bedrock, or custom)", modelProvider)
 	}
 
 	var repoOwner, repoName, repoResourceName string
@@ -318,6 +318,28 @@ func selectRecommendedRecipes(caps *ClusterCapabilities, tier0Only, hasRepo bool
 }
 
 func renderLLMConnectorYAML(namespace, provider string) string {
+	if provider == "bedrock" {
+		return fmt.Sprintf(`apiVersion: faberops.dev/v1beta1
+kind: Connector
+metadata:
+  name: default-llm
+  namespace: %s
+spec:
+  type: llm
+  url: https://bedrock-runtime.us-east-1.amazonaws.com
+  default: true
+  capabilities:
+    - read
+  secretRef:
+    name: faber-llm
+    key: apiKey
+  config:
+    protocol: bedrock
+    region: us-east-1
+    defaultModel: us.anthropic.claude-sonnet-4-20250514-v1:0
+`, namespace)
+	}
+
 	var baseURL, protocol, defaultModel string
 	switch provider {
 	case "anthropic":
@@ -496,8 +518,13 @@ func formatInitResult(w io.Writer, res InitResult, modelProv string, forgeProv f
 	}
 
 	b.WriteString("\nNext steps:\n")
-	fmt.Fprintf(&b, "1. Create the LLM API key Secret (%s):\n", modelProv)
-	fmt.Fprintf(&b, "   kubectl -n %s create secret generic faber-llm --from-literal=apiKey=<YOUR_API_KEY>\n", res.Namespace)
+	if modelProv == "bedrock" {
+		fmt.Fprintf(&b, "1. Configure AWS Bedrock credentials (or remove spec.secretRef to use EKS Pod Identity):\n")
+		fmt.Fprintf(&b, "   kubectl -n %s create secret generic faber-llm --from-literal=apiKey=<BEDROCK_API_KEY_OR_ACCESS_KEY:SECRET_KEY>\n", res.Namespace)
+	} else {
+		fmt.Fprintf(&b, "1. Create the LLM API key Secret (%s):\n", modelProv)
+		fmt.Fprintf(&b, "   kubectl -n %s create secret generic faber-llm --from-literal=apiKey=<YOUR_API_KEY>\n", res.Namespace)
+	}
 	if hasRepo {
 		fmt.Fprintf(&b, "2. Create the %s API token Secret:\n", forgeProv.DisplayName())
 		fmt.Fprintf(&b, "   kubectl -n %s create secret generic faber-%s-token --from-literal=token=<YOUR_TOKEN>\n", res.Namespace, forgeProv)

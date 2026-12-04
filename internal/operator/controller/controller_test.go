@@ -481,3 +481,102 @@ func TestConnectorReconcilerDatasourceValidation(t *testing.T) {
 		t.Fatalf("expected datasource connector with grpc:// URL to be not ready")
 	}
 }
+
+func TestConnectorReconcilerBedrockProtocolAndBuildLLMClientRegion(t *testing.T) {
+	sc := newTestScheme(t)
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	ns := "faber-bedrock-test"
+
+	conns := []*faberv1beta1.Connector{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "bedrock-native", Namespace: ns, Generation: 1},
+			Spec: faberv1beta1.ConnectorSpec{
+				Type:   faberv1beta1.ConnectorTypeLLM,
+				URL:    "https://bedrock-runtime.eu-central-1.amazonaws.com",
+				Config: map[string]string{"protocol": "bedrock", "region": "eu-central-1"},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "bedrock-alias-1", Namespace: ns, Generation: 1},
+			Spec: faberv1beta1.ConnectorSpec{
+				Type:   faberv1beta1.ConnectorTypeLLM,
+				URL:    "https://bedrock-runtime.us-east-1.amazonaws.com",
+				Config: map[string]string{"protocol": "aws-bedrock", "awsRegion": "us-east-1"},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "bedrock-alias-2", Namespace: ns, Generation: 1},
+			Spec: faberv1beta1.ConnectorSpec{
+				Type:   faberv1beta1.ConnectorTypeLLM,
+				URL:    "https://bedrock-runtime.us-west-2.amazonaws.com",
+				Config: map[string]string{"protocol": "bedrock-converse", "region": "us-west-2"},
+			},
+		},
+	}
+
+	cl := newFakeClient(t, sc, conns[0], conns[1], conns[2])
+	connRec := &ConnectorReconciler{Client: cl, Scheme: sc, Now: fixedClock(now)}
+
+	for _, c := range conns {
+		if _, err := connRec.Reconcile(context.Background(), ctrl.Request{
+			NamespacedName: types.NamespacedName{Namespace: ns, Name: c.Name},
+		}); err != nil {
+			t.Fatalf("reconcile %s: %v", c.Name, err)
+		}
+		var got faberv1beta1.Connector
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: c.Name}, &got); err != nil {
+			t.Fatalf("get %s: %v", c.Name, err)
+		}
+		if !got.Status.Ready {
+			t.Fatalf("expected Bedrock connector %s to be Ready, got %+v", c.Name, got.Status)
+		}
+	}
+
+	// Verify buildLLMClient passes AWSRegion from config["region"] and config["awsRegion"].
+	var captured []llm.ClientConfig
+	runRec := &AutomationRunReconciler{
+		Client: cl,
+		LLMClientFactory: func(cfg llm.ClientConfig) (llm.Client, error) {
+			captured = append(captured, cfg)
+			return llm.NewClient(cfg)
+		},
+	}
+	if _, err := runRec.buildLLMClient(context.Background(), ns, conns[0]); err != nil {
+		t.Fatalf("buildLLMClient region: %v", err)
+	}
+	if _, err := runRec.buildLLMClient(context.Background(), ns, conns[1]); err != nil {
+		t.Fatalf("buildLLMClient awsRegion: %v", err)
+	}
+	if len(captured) != 2 {
+		t.Fatalf("expected 2 client configs, got %d", len(captured))
+	}
+	if captured[0].Protocol != llm.ProtocolBedrock || captured[0].AWSRegion != "eu-central-1" {
+		t.Errorf("unexpected config[0]: %+v", captured[0])
+	}
+	if captured[1].Protocol != llm.Protocol("aws-bedrock") || captured[1].AWSRegion != "us-east-1" {
+		t.Errorf("unexpected config[1]: %+v", captured[1])
+	}
+}
+
+func TestExtractModelVendorAmazonBedrock(t *testing.T) {
+	cases := []struct {
+		model string
+		want  string
+	}{
+		{"amazon.nova-pro-v1:0", "amazon"},
+		{"eu.amazon.nova-lite-v1:0", "amazon"},
+		{"us.amazon.nova-micro-v1:0", "amazon"},
+		{"amazon.titan-text-premier-v1:0", "amazon"},
+		{"bedrock/amazon.nova-pro-v1:0", "amazon"},
+		{"amazon/nova-pro", "amazon"},
+		{"us.amazon.future-model-v1:0", "amazon"},
+		{"eu.anthropic.claude-sonnet-4-20250514-v1:0", "anthropic"},
+		{"us.meta.llama3-3-70b-instruct-v1:0", "meta"},
+		{"us.deepseek.r1-v1:0", "deepseek"},
+	}
+	for _, tc := range cases {
+		if got := ExtractModelVendor(tc.model); got != tc.want {
+			t.Errorf("ExtractModelVendor(%q) = %q, want %q", tc.model, got, tc.want)
+		}
+	}
+}
