@@ -17,118 +17,47 @@ import (
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 )
 
 const (
-	defaultBranchPrefix = "agent/"
-	defaultBaseBranch   = "main"
-	reviewPageSize      = 100
-	maxReviewPages      = 5
+	defaultBaseBranch = forgetypes.DefaultBaseBranch
+	reviewPageSize    = 100
+	maxReviewPages    = 5
 	// DefaultAttributionName is the default Co-authored-by author name.
-	DefaultAttributionName = "FaberOps"
+	DefaultAttributionName = forgetypes.DefaultAttributionName
 	// DefaultAttributionEmail is the default Co-authored-by email address.
-	DefaultAttributionEmail = "noreply@faberops.dev"
+	DefaultAttributionEmail = forgetypes.DefaultAttributionEmail
 	// PRFooterAttribution is the markdown footer appended to PR descriptions when attribution is enabled.
-	PRFooterAttribution = "---\n*Automated by [FaberOps](https://faberops.dev)*"
+	PRFooterAttribution = forgetypes.PRFooterAttribution
 )
 
 // Attribution controls Co-authored-by commit trailers and PR footer attribution.
-type Attribution struct {
-	Enabled bool
-	Name    string
-	Email   string
-}
+type Attribution = forgetypes.Attribution
 
 // PRReviewFeedback represents a normalized GitHub pull request review or inline review comment.
-type PRReviewFeedback struct {
-	ReviewID      int64     `json:"reviewId"`
-	CommentID     int64     `json:"commentId,omitempty"`
-	Author        string    `json:"author,omitempty"`
-	State         string    `json:"state,omitempty"`
-	Path          string    `json:"path,omitempty"`
-	Line          int       `json:"line,omitempty"`
-	Body          string    `json:"body"`
-	SubmittedAt   time.Time `json:"submittedAt,omitempty"`
-	HeadCommitSHA string    `json:"headCommitSha,omitempty"`
-}
+type PRReviewFeedback = forgetypes.PRReviewFeedback
 
 // SyncPRRequest carries validated diff, validation summary and run metadata to
 // create or update a single GitHub-signed pull request for a target branch key.
-type SyncPRRequest struct {
-	Owner               string
-	Repo                string
-	DefaultBranch       string
-	BranchPrefix        string
-	PolicyName          string
-	DedupeKey           string
-	RunID               string
-	DryRun              bool
-	Draft               bool
-	Labels              []string
-	Title               string
-	Summary             string
-	RootCause           string
-	Lesson              string
-	SuggestedRule       string
-	VerifierSummary     string
-	VerifierModel       string
-	VerifiedRunName     string
-	VerdictDigest       string
-	RenderedDiffSummary string
-	FanOutImpactMatrix  string
-	Diff                *sandbox.DiffResult
-	Validation          *sandbox.ValidationResult
-	Attribution         *Attribution
-}
+type SyncPRRequest = forgetypes.SyncPRRequest
 
 // SyncPRResult returns the updated PullRequestStatus and Prometheus action label.
-type SyncPRResult struct {
-	Status *faberv1beta1.PullRequestStatus
-	Action observability.PRAction
-}
+type SyncPRResult = forgetypes.SyncPRResult
+
+// PullRequestInfo holds the current GitHub PR state and head metadata returned
+// by GetPullRequestInfo.
+type PullRequestInfo = forgetypes.PRInfo
 
 // DeterministicBranchName builds <branchPrefix><policy>/<sanitized-key> and
 // unconditionally refuses targeting defaultBranch, main or master.
 func DeterministicBranchName(branchPrefix, policyName, dedupeKey, defaultBranch string) (string, error) {
-	prefix := strings.TrimSpace(branchPrefix)
-	if prefix == "" {
-		prefix = defaultBranchPrefix
-	}
-	if !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
-	}
-	pol := sanitizeBranchSegment(policyName)
-	if pol == "" {
-		pol = "policy"
-	}
-	key := sanitizeBranchSegment(dedupeKey)
-	if key == "" {
-		key = "default"
-	}
-	branch := prefix + pol + "/" + key
-	if err := ValidateTargetBranch(branch, defaultBranch); err != nil {
-		return "", err
-	}
-	return branch, nil
+	return forgetypes.DeterministicBranchName(branchPrefix, policyName, dedupeKey, defaultBranch)
 }
 
 // ValidateTargetBranch unconditionally rejects empty, malformed or default branch targets.
 func ValidateTargetBranch(branch, defaultBranch string) error {
-	b := strings.TrimSpace(branch)
-	if b == "" {
-		return errors.New("github: target branch is empty")
-	}
-	base := strings.TrimSpace(defaultBranch)
-	if base == "" {
-		base = defaultBaseBranch
-	}
-	if strings.EqualFold(b, base) || strings.EqualFold(b, "main") || strings.EqualFold(b, "master") {
-		return fmt.Errorf("github: refusing to target default branch %q", b)
-	}
-	if strings.Contains(b, "..") || strings.HasPrefix(b, "/") || strings.HasSuffix(b, "/") || strings.HasPrefix(b, "refs/") {
-		return fmt.Errorf("github: invalid target branch name %q", b)
-	}
-	return nil
+	return forgetypes.ValidateTargetBranch(branch, defaultBranch)
 }
 
 // SyncPullRequest writes a single GitHub-signed commit via GraphQL createCommitOnBranch
@@ -904,184 +833,17 @@ func parseGitHubTimestamp(raw string) time.Time {
 // BuildPRBody renders a scannable upgrade/remediation brief, rendered diff
 // summary, collapsible offline validation output, and verifiable audit trail.
 func BuildPRBody(req SyncPRRequest) string {
-	var b strings.Builder
-	summary := fallbackText(req.Summary, "Automated GitOps update generated by Faber.")
-	b.WriteString(summary)
-	b.WriteString("\n")
-
-	renderedDiff := strings.TrimSpace(req.RenderedDiffSummary)
-	if renderedDiff != "" && !strings.Contains(summary, renderedDiff) {
-		b.WriteString("\n### Rendered Diff Impact\n\n")
-		b.WriteString(renderedDiff)
-		b.WriteString("\n")
-	}
-
-	if strings.TrimSpace(req.FanOutImpactMatrix) != "" {
-		b.WriteString("\n### Per-App Impact Matrix\n\n")
-		b.WriteString(strings.TrimSpace(req.FanOutImpactMatrix))
-		b.WriteString("\n")
-	}
-
-	if strings.TrimSpace(req.VerifierSummary) != "" {
-		b.WriteString("\n### Independent Verifier\n\n")
-		if strings.TrimSpace(req.VerifierModel) != "" {
-			fmt.Fprintf(&b, "- Model: `%s`\n", strings.TrimSpace(req.VerifierModel))
-		}
-		b.WriteString(strings.TrimSpace(req.VerifierSummary))
-		b.WriteString("\n")
-	}
-
-	if req.Validation != nil {
-		statusWord := "passed"
-		if !req.Validation.Passed {
-			statusWord = "failed"
-		}
-		fmt.Fprintf(&b, "\n<details>\n<summary>Offline sandbox validation: %s (%d check(s))</summary>\n\n", statusWord, len(req.Validation.Commands))
-		for _, cmd := range req.Validation.Commands {
-			fmt.Fprintf(&b, "- `%s`: exit %d (%s)\n", cmd.Command, cmd.ExitCode, fallbackText(cmd.Duration, "0s"))
-		}
-		b.WriteString("\n</details>\n")
-	}
-
-	if req.Diff != nil && (len(req.Diff.Additions) > 0 || len(req.Diff.Deletions) > 0) {
-		totalFiles := len(req.Diff.Additions) + len(req.Diff.Deletions)
-		fmt.Fprintf(&b, "\n<details>\n<summary>Changed files (%d)</summary>\n\n", totalFiles)
-		for _, a := range req.Diff.Additions {
-			status := "modified"
-			if a.IsNew {
-				status = "added"
-			}
-			fmt.Fprintf(&b, "- `%s` (%s)\n", a.Path, status)
-		}
-		for _, d := range req.Diff.Deletions {
-			fmt.Fprintf(&b, "- `%s` (deleted)\n", d.Path)
-		}
-		b.WriteString("\n</details>\n")
-	}
-
-	b.WriteString("\n<details>\n<summary>Verification & audit trail</summary>\n\n")
-	fmt.Fprintf(&b, "- Policy: `%s`\n", req.PolicyName)
-	if req.DedupeKey != "" {
-		fmt.Fprintf(&b, "- Dedupe key: `%s`\n", req.DedupeKey)
-	}
-	if req.RunID != "" {
-		fmt.Fprintf(&b, "- Run ID: `%s`\n", req.RunID)
-	}
-	if strings.TrimSpace(req.VerdictDigest) != "" {
-		fmt.Fprintf(&b, "- Verdict digest: `%s`\n", strings.TrimSpace(req.VerdictDigest))
-	}
-	if strings.TrimSpace(req.RootCause) != "" {
-		fmt.Fprintf(&b, "- Root cause: %s\n", strings.TrimSpace(req.RootCause))
-	}
-	b.WriteString("\n</details>\n")
-
-	if strings.TrimSpace(req.SuggestedRule) != "" {
-		b.WriteString("\n### Suggested Rule (Requires Human Approval)\n\n")
-		b.WriteString(strings.TrimSpace(req.SuggestedRule))
-		b.WriteString("\n")
-	}
-
-	b.WriteString("\n> Approve this PR to merge automatically once CI passes, or comment `@faber fix <instruction>` to push a follow-up fix commit.\n")
-
-	if rn := strings.TrimSpace(req.VerifiedRunName); rn != "" {
-		if dg := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.VerdictDigest)), "sha256:"); dg != "" {
-			fmt.Fprintf(&b, "\n<!-- faber-verified-run: %s digest=%s -->\n", rn, dg)
-		}
-	}
-
-	if req.Attribution != nil && req.Attribution.Enabled {
-		b.WriteString("\n")
-		b.WriteString(PRFooterAttribution)
-		b.WriteString("\n")
-	}
-
-	return b.String()
+	return forgetypes.BuildPRBody(req)
 }
 
 func buildCommitBody(req SyncPRRequest) string {
-	var parts []string
-	if strings.TrimSpace(req.Summary) != "" {
-		parts = append(parts, strings.TrimSpace(req.Summary))
-	}
-	if strings.TrimSpace(req.RootCause) != "" {
-		parts = append(parts, "Root cause: "+strings.TrimSpace(req.RootCause))
-	}
-	if req.PolicyName != "" {
-		parts = append(parts, "Policy: "+req.PolicyName)
-	}
-	if req.RunID != "" {
-		parts = append(parts, "Run: "+req.RunID)
-	}
-	return appendCoAuthoredBy(strings.Join(parts, "\n\n"), req.Attribution)
-}
-
-func appendCoAuthoredBy(body string, attr *Attribution) string {
-	if attr == nil || !attr.Enabled {
-		return body
-	}
-	name := sanitizeTrailerField(attr.Name, DefaultAttributionName)
-	email := sanitizeTrailerField(attr.Email, DefaultAttributionEmail)
-	trailer := fmt.Sprintf("Co-authored-by: %s <%s>", name, email)
-	for _, line := range strings.Split(body, "\n") {
-		if strings.EqualFold(strings.TrimSpace(line), trailer) {
-			return body
-		}
-	}
-	trimmed := strings.TrimRight(body, "\n")
-	if strings.TrimSpace(trimmed) == "" {
-		return trailer
-	}
-	return trimmed + "\n\n" + trailer
-}
-
-func sanitizeTrailerField(raw, fallback string) string {
-	cleaned := strings.NewReplacer("\r", " ", "\n", " ").Replace(raw)
-	cleaned = strings.TrimSpace(cleaned)
-	if cleaned == "" {
-		return fallback
-	}
-	return cleaned
+	return forgetypes.BuildCommitBody(req)
 }
 
 func (c *Client) recordPRMetric(policyName string, action observability.PRAction, verified bool) {
 	if c.metrics != nil && policyName != "" {
 		c.metrics.IncPR(policyName, action, verified)
 	}
-}
-
-func sanitizeBranchSegment(raw string) string {
-	var b strings.Builder
-	prevDash := false
-	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.':
-			b.WriteRune(r)
-			prevDash = false
-		default:
-			if !prevDash {
-				b.WriteByte('-')
-				prevDash = true
-			}
-		}
-	}
-	out := strings.Trim(b.String(), "-.")
-	if len(out) > 64 {
-		out = strings.TrimRight(out[:64], "-.")
-	}
-	return out
-}
-
-// PullRequestInfo holds the current GitHub PR state and head metadata returned
-// by GetPullRequestInfo.
-type PullRequestInfo struct {
-	State   faberv1beta1.PullRequestState
-	HeadSHA string
-	HeadRef string
-	BaseRef string
-	Author  string
-	NodeID  string
-	HTMLURL string
-	Body    string
 }
 
 // GetPullRequestInfo fetches the current GitHub pull request state along with
@@ -1169,8 +931,5 @@ func (c *Client) GetPullRequestInfo(ctx context.Context, token, owner, repo stri
 }
 
 func fallbackText(s, fallback string) string {
-	if strings.TrimSpace(s) == "" {
-		return fallback
-	}
-	return strings.TrimSpace(s)
+	return forgetypes.FallbackText(s, fallback)
 }

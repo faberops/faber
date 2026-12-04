@@ -202,65 +202,24 @@ func (d *Driver) FetchRepoBundle(ctx context.Context, ref string, commitPaths []
 // SyncPullRequest writes a GitHub-signed GraphQL createCommitOnBranch commit on
 // the deterministic branch and opens or updates the single open pull request.
 func (d *Driver) SyncPullRequest(ctx context.Context, req forgetypes.SyncPRRequest) (*forgetypes.SyncPRResult, error) {
-	owner := strings.TrimSpace(req.Owner)
-	if owner == "" {
-		owner = d.owner
+	syncReq := req
+	if strings.TrimSpace(syncReq.Owner) == "" {
+		syncReq.Owner = d.owner
 	}
-	repo := strings.TrimSpace(req.Repo)
-	if repo == "" {
-		repo = d.repo
+	if strings.TrimSpace(syncReq.Repo) == "" {
+		syncReq.Repo = d.repo
 	}
-	defaultBranch := strings.TrimSpace(req.DefaultBranch)
-	if defaultBranch == "" {
-		defaultBranch = d.defaultBranch
+	if strings.TrimSpace(syncReq.DefaultBranch) == "" {
+		syncReq.DefaultBranch = d.defaultBranch
 	}
-	branchPrefix := strings.TrimSpace(req.BranchPrefix)
-	if branchPrefix == "" {
-		branchPrefix = d.branchPrefix
+	if strings.TrimSpace(syncReq.BranchPrefix) == "" {
+		syncReq.BranchPrefix = d.branchPrefix
 	}
-
-	var attr *Attribution
-	if req.Attribution != nil {
-		attr = &Attribution{
-			Enabled: req.Attribution.Enabled,
-			Name:    req.Attribution.Name,
-			Email:   req.Attribution.Email,
-		}
-	}
-
-	res, err := d.client.SyncPullRequest(ctx, SyncPRRequest{
-		Owner:               owner,
-		Repo:                repo,
-		DefaultBranch:       defaultBranch,
-		BranchPrefix:        branchPrefix,
-		PolicyName:          req.PolicyName,
-		DedupeKey:           req.DedupeKey,
-		RunID:               req.RunID,
-		DryRun:              req.DryRun,
-		Draft:               req.Draft,
-		Labels:              append([]string(nil), req.Labels...),
-		Title:               req.Title,
-		Summary:             req.Summary,
-		RootCause:           req.RootCause,
-		Lesson:              req.Lesson,
-		SuggestedRule:       req.SuggestedRule,
-		VerifierSummary:     req.VerifierSummary,
-		VerifierModel:       req.VerifierModel,
-		VerifiedRunName:     req.VerifiedRunName,
-		VerdictDigest:       req.VerdictDigest,
-		RenderedDiffSummary: req.RenderedDiffSummary,
-		FanOutImpactMatrix:  req.FanOutImpactMatrix,
-		Diff:                req.Diff,
-		Validation:          req.Validation,
-		Attribution:         attr,
-	})
+	res, err := d.client.SyncPullRequest(ctx, syncReq)
 	if err != nil {
 		return nil, forgetypes.SanitizeError(err)
 	}
-	return &forgetypes.SyncPRResult{
-		Status: res.Status,
-		Action: res.Action,
-	}, nil
+	return res, nil
 }
 
 // GetPullRequestInfo fetches the current state and head metadata of a GitHub pull request.
@@ -273,16 +232,7 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (*forgety
 	if err != nil {
 		return nil, forgetypes.SanitizeError(err, token)
 	}
-	return &forgetypes.PRInfo{
-		State:   info.State,
-		HeadSHA: info.HeadSHA,
-		HeadRef: info.HeadRef,
-		BaseRef: info.BaseRef,
-		Author:  info.Author,
-		NodeID:  info.NodeID,
-		HTMLURL: info.HTMLURL,
-		Body:    info.Body,
-	}, nil
+	return &info, nil
 }
 
 // ListPullRequestReviews lists normalized top-level GitHub pull request reviews.
@@ -295,7 +245,7 @@ func (d *Driver) ListPullRequestReviews(ctx context.Context, prNumber int) ([]fo
 	if err != nil {
 		return nil, forgetypes.SanitizeError(err, token)
 	}
-	return convertFeedback(items), nil
+	return items, nil
 }
 
 // ListPullRequestReviewComments lists normalized inline GitHub pull request review comments.
@@ -308,7 +258,7 @@ func (d *Driver) ListPullRequestReviewComments(ctx context.Context, prNumber int
 	if err != nil {
 		return nil, forgetypes.SanitizeError(err, token)
 	}
-	return convertFeedback(items), nil
+	return items, nil
 }
 
 // ClosePullRequestWithComment posts an optional comment and closes the GitHub pull request.
@@ -341,25 +291,4 @@ func (d *Driver) getToken(ctx context.Context) (string, error) {
 	d.cachedToken = tok
 	d.tokenExpiresAt = exp
 	return tok, nil
-}
-
-func convertFeedback(in []PRReviewFeedback) []forgetypes.PRReviewFeedback {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]forgetypes.PRReviewFeedback, len(in))
-	for i, item := range in {
-		out[i] = forgetypes.PRReviewFeedback{
-			ReviewID:      item.ReviewID,
-			CommentID:     item.CommentID,
-			Author:        item.Author,
-			State:         item.State,
-			Path:          item.Path,
-			Line:          item.Line,
-			Body:          item.Body,
-			SubmittedAt:   item.SubmittedAt,
-			HeadCommitSHA: item.HeadCommitSHA,
-		}
-	}
-	return out
 }
