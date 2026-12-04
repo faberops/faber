@@ -309,6 +309,7 @@ type fakeForgeClient struct {
 	revertResult  *forge.RevertPRResult
 	revertErr     error
 	mergeErr      error
+	collabPerms   map[string]forge.CollaboratorPermission
 }
 
 func (f *fakeForgeClient) Provider() faberv1beta1.ForgeProvider {
@@ -462,9 +463,15 @@ func (f *fakeForgeClient) SetCommitStatus(_ context.Context, req forge.CommitSta
 	return &forge.CommitStatusResult{ID: 601, State: req.State}, nil
 }
 
-func (f *fakeForgeClient) CheckCollaboratorPermission(_ context.Context, _ string) (forge.CollaboratorPermission, error) {
+func (f *fakeForgeClient) CheckCollaboratorPermission(_ context.Context, username string) (forge.CollaboratorPermission, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.collabPerms != nil {
+		if p, ok := f.collabPerms[username]; ok {
+			return p, nil
+		}
+		return forge.CollaboratorPermissionNone, nil
+	}
 	return forge.CollaboratorPermissionWrite, nil
 }
 

@@ -77,6 +77,7 @@ type RunCheckpoint struct {
 	StartedAt            time.Time                    `json:"startedAt"`
 	ModelPrimary         string                       `json:"modelPrimary,omitempty"`
 	TriggeredBy          string                       `json:"triggeredBy,omitempty"`
+	PR                   *faberv1beta1.PullRequestStatus `json:"pr,omitempty"`
 }
 
 type resolvedApproverACL struct {
@@ -206,6 +207,10 @@ func (r *AutomationRunReconciler) pauseForApproval(
 	if run.Status.Evidence != nil {
 		evCopy = run.Status.Evidence.DeepCopy()
 	}
+	var prCopy *faberv1beta1.PullRequestStatus
+	if run.Status.PR != nil {
+		prCopy = run.Status.PR.DeepCopy()
+	}
 
 	payload := RunCheckpoint{
 		Output:            append([]byte(nil), output...),
@@ -228,6 +233,7 @@ func (r *AutomationRunReconciler) pauseForApproval(
 		StartedAt:    startedAt,
 		ModelPrimary: storeRun.ModelPrimary,
 		TriggeredBy:  strings.TrimSpace(run.Spec.Actor),
+		PR:           prCopy,
 	}
 	if tier1Res != nil {
 		payload.Diff = tier1Res.Diff
@@ -307,6 +313,14 @@ func (r *AutomationRunReconciler) pauseForApproval(
 	})
 	storeRun.Phase = string(faberv1beta1.RunPhaseWaitingApproval)
 	storeRun.FinishedAt = nil
+	if run.Status.PR != nil {
+		storeRun.PRURL = run.Status.PR.URL
+		storeRun.PRNumber = int(run.Status.PR.Number)
+		storeRun.PRBranch = run.Status.PR.Branch
+		storeRun.PRCommitSHA = run.Status.PR.CommitSHA
+		storeRun.PRVerified = run.Status.PR.Verified
+		storeRun.PRState = string(run.Status.PR.State)
+	}
 	r.persistStoreRun(ctx, storeRun)
 
 	if err := r.updateRunStatus(ctx, run); err != nil {
@@ -765,23 +779,29 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 	}
 	pendingRoutes := selectPendingRoutes(allMatched, payload.MatchedRouteNames)
 
-	if err := r.executeMatchedRoutes(ctx, routeDispatchOptions{
-		Resolved:         resolved,
-		Run:              run,
-		RunID:            cp.RunID,
-		Output:           payload.Output,
-		Tier1:            tier1Res,
-		EvidenceInput:    payload.EvidenceInput,
-		MatchedRoutes:    pendingRoutes,
-		RouteExec:        routeExec,
-		HumanApproved:    true,
-		VerifierRan:      tier1Res != nil && strings.TrimSpace(tier1Res.VerifierModel) != "",
-		VerifierApproved: tier1Res != nil && strings.TrimSpace(tier1Res.VerifierModel) != "",
-		VerifierReason:   payload.VerifierSummary,
-		NextSeq:          nextSeq,
-		Logger:           logger,
-	}); err != nil {
-		return r.failApprovedResume(ctx, run, &auto, resolved.Connectors, stRun, cp, startedAt, now, err)
+	remainingRoutes, handledOpenPR, mergeErr := r.maybeMergeAlreadyOpenPR(ctx, resolved, run, pendingRoutes, cp, now, logger)
+	if mergeErr != nil {
+		return r.failApprovedResume(ctx, run, &auto, resolved.Connectors, stRun, cp, startedAt, now, mergeErr)
+	}
+	if len(remainingRoutes) > 0 || !handledOpenPR {
+		if err := r.executeMatchedRoutes(ctx, routeDispatchOptions{
+			Resolved:         resolved,
+			Run:              run,
+			RunID:            cp.RunID,
+			Output:           payload.Output,
+			Tier1:            tier1Res,
+			EvidenceInput:    payload.EvidenceInput,
+			MatchedRoutes:    remainingRoutes,
+			RouteExec:        routeExec,
+			HumanApproved:    true,
+			VerifierRan:      tier1Res != nil && strings.TrimSpace(tier1Res.VerifierModel) != "",
+			VerifierApproved: tier1Res != nil && strings.TrimSpace(tier1Res.VerifierModel) != "",
+			VerifierReason:   payload.VerifierSummary,
+			NextSeq:          nextSeq,
+			Logger:           logger,
+		}); err != nil {
+			return r.failApprovedResume(ctx, run, &auto, resolved.Connectors, stRun, cp, startedAt, now, err)
+		}
 	}
 
 	finishedAt := now
@@ -1119,6 +1139,9 @@ func hydrateStatusFromCheckpoint(run *faberv1beta1.AutomationRun, payload *RunCh
 	}
 	if payload.Evidence != nil {
 		run.Status.Evidence = payload.Evidence.DeepCopy()
+	}
+	if payload.PR != nil && run.Status.PR == nil {
+		run.Status.PR = payload.PR.DeepCopy()
 	}
 	if run.Status.Usage == nil && (payload.Usage.InputTokens > 0 || payload.Usage.OutputTokens > 0 || payload.Usage.CostUSD > 0) {
 		run.Status.Usage = &faberv1beta1.TokenUsage{

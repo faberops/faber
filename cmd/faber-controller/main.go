@@ -693,6 +693,7 @@ func run(args []string) error {
 	if err := mgr.Add(learningSweeper); err != nil {
 		return fmt.Errorf("register active learning sweeper: %w", err)
 	}
+	webhookHandler.SetPRReviewApprovalHandler(reconciler.HandlePRReviewApproval)
 	if cfg.prSyncInterval > 0 {
 		prFeedbackSyncer, err := forge.NewPRFeedbackSyncer(forge.PRFeedbackSyncerConfig{
 			Store:           st,
@@ -702,6 +703,7 @@ func run(args []string) error {
 			LearningEnabled: cfg.learningEnabled,
 			MemoryEnabled:   cfg.memoryEnabled,
 			OnPRRevert:      reconciler.DemoteAutomationTrustOnPRRevert,
+			OnPRApproval:    reconciler.HandlePRReviewApproval,
 			Logger:          logger,
 		})
 		if err != nil {

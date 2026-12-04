@@ -422,6 +422,45 @@ func (r *AutomationRunReconciler) findAITLOpenPRRoute(
 	return MatchedPlaybookRoute{}, false
 }
 
+// findHITLAutoMergeOpenPRRoute returns the first matched open_pr route whose
+// action declares AutoMerge and evaluates to effective trust HITL. Under HITL
+// with AutoMerge, Faber opens the PR right away with full diff and risk proof
+// attached, pauses in WaitingApproval linked to that open PR, and merges the PR
+// once an authorized human approves it on the forge or in Proba.
+func (r *AutomationRunReconciler) findHITLAutoMergeOpenPRRoute(
+	resolved *ResolvedAutomation,
+	matchedRoutes []MatchedPlaybookRoute,
+	now time.Time,
+) (MatchedPlaybookRoute, bool) {
+	if resolved == nil || resolved.Automation == nil || resolved.Playbook == nil {
+		return MatchedPlaybookRoute{}, false
+	}
+	pbVerified := resolved.Playbook.Status.VerificationState.IsVerified()
+	for _, m := range matchedRoutes {
+		if m.Action.Kind != faberv1beta1.ActionKindOpenPR || !m.Action.AutoMerge {
+			continue
+		}
+		var targetKinds []string
+		if m.Action.BlastRadius != nil {
+			targetKinds = m.Action.BlastRadius.Kinds
+		}
+		dec := trust.Evaluate(trust.Input{
+			Now:              now,
+			Requested:        resolved.Automation.Spec.Trust,
+			PlaybookCeiling:  m.Action.Ceiling,
+			PlaybookVerified: pbVerified,
+			ActionKind:       m.Action.Kind,
+			TargetKinds:      targetKinds,
+			TrustPolicy:      resolved.TrustPolicy,
+			EarnedLevel:      resolveActionEarnedTrust(resolved.Automation, m.Action.Name),
+		})
+		if dec.Effective == faberv1beta1.TrustLevelHITL {
+			return m, true
+		}
+	}
+	return MatchedPlaybookRoute{}, false
+}
+
 type routeDispatchOptions struct {
 	Resolved             *ResolvedAutomation
 	Run                  *faberv1beta1.AutomationRun
@@ -438,6 +477,7 @@ type routeDispatchOptions struct {
 	VerifierReason       string
 	VerifierModel        string
 	DeferAITLOpenPRMerge bool
+	DeferHITLOpenPRMerge bool
 	NextSeq              func() int
 	Logger               *slog.Logger
 }
@@ -464,6 +504,11 @@ func (r *AutomationRunReconciler) evaluateRoutesApprovalNeed(
 		if m.Action.Kind == action.ActionKindNoop ||
 			m.Action.Kind == faberv1beta1.ActionKindNotify ||
 			m.Action.Kind == faberv1beta1.ActionKindReviewPR {
+			continue
+		}
+		// Under HITL with AutoMerge, open_pr opens the reviewable PR first and
+		// pauses for human approval before merging rather than blocking PR creation.
+		if opts.DeferHITLOpenPRMerge && m.Action.Kind == faberv1beta1.ActionKindOpenPR && m.Action.AutoMerge {
 			continue
 		}
 		dispReq, err := r.buildActionDispatchRequest(ctx, m, opts, false)
@@ -605,6 +650,16 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 			if strings.TrimSpace(dispReq.VerifierReason) == "" {
 				dispReq.VerifierReason = "deferred to post-PR cross-vendor AITL gatekeeper"
 			}
+		} else if opts.DeferHITLOpenPRMerge && m.Action.Kind == faberv1beta1.ActionKindOpenPR && m.Action.AutoMerge && !opts.HumanApproved {
+			if dispReq.Action != nil {
+				actNoMerge := *dispReq.Action
+				actNoMerge.AutoMerge = false
+				dispReq.Action = &actNoMerge
+			}
+			// Under PR-review HITL, opening the PR is non-destructive (branch-only)
+			// and still gated by sandbox validation, diff policy, and sealed digest.
+			// Merge remains gated on authorized human approval in WaitingApproval.
+			dispReq.HumanApproved = true
 		}
 
 		var fc forge.Client

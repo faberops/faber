@@ -1,0 +1,363 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/store"
+)
+
+const annotationPRApprovalWake = "faberops.dev/pr-approval-wake"
+
+// maybeMergeAlreadyOpenPR handles the PR-review HITL resume path where an
+// open_pr route with AutoMerge already opened the PR prior to WaitingApproval
+// (either directly under HITL or after AITL failed closed to HITL). On human
+// approval, Faber checks CI status and merges (or enables forge auto-merge
+// when CI is still pending) instead of re-opening the pull request.
+func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
+	ctx context.Context,
+	resolved *ResolvedAutomation,
+	run *faberv1beta1.AutomationRun,
+	pendingRoutes []MatchedPlaybookRoute,
+	cp *store.Checkpoint,
+	now time.Time,
+	logger *slog.Logger,
+) ([]MatchedPlaybookRoute, bool, error) {
+	if run == nil || run.Status.PR == nil || run.Status.PR.Number <= 0 {
+		return pendingRoutes, false, nil
+	}
+
+	var (
+		openPRRoute *MatchedPlaybookRoute
+		remaining   []MatchedPlaybookRoute
+	)
+	for i := range pendingRoutes {
+		m := pendingRoutes[i]
+		if openPRRoute == nil && m.Action.Kind == faberv1beta1.ActionKindOpenPR && m.Action.AutoMerge {
+			copyRoute := m
+			openPRRoute = &copyRoute
+			continue
+		}
+		remaining = append(remaining, m)
+	}
+	if openPRRoute == nil {
+		return pendingRoutes, false, nil
+	}
+
+	nowTS := metav1.NewTime(now)
+	pr := run.Status.PR
+	commitSHA := strings.TrimSpace(pr.CommitSHA)
+
+	// If the PR was already merged externally before the checkpoint resumed,
+	// record the completed state and hand off cleanly to PostMergeVerifier.
+	if pr.State == faberv1beta1.PullRequestStateMerged {
+		appendActionResultStatus(run, faberv1beta1.ActionResultStatus{
+			ActionName: openPRRoute.Action.Name,
+			Kind:       openPRRoute.Action.Kind,
+			Status:     "merged",
+			Target:     pr.URL,
+			Message:    fmt.Sprintf("pull request #%d already merged externally", pr.Number),
+			ExecutedAt: &nowTS,
+		})
+		markPostMergeVerificationPending(run, openPRRoute, commitSHA, &nowTS, fmt.Sprintf("PR #%d merged externally, awaiting post-merge verification", pr.Number))
+		return remaining, true, nil
+	}
+	if pr.State == faberv1beta1.PullRequestStateClosed {
+		return remaining, true, fmt.Errorf("pull request #%d was closed without merge", pr.Number)
+	}
+
+	repo := resolved.PrimaryRepo
+	if repo == nil {
+		return remaining, true, errors.New("repository is required to merge approved pull request")
+	}
+	drv, err := r.buildForge(ctx, repo)
+	if err != nil {
+		return remaining, true, fmt.Errorf("build forge for PR #%d merge: %w", pr.Number, err)
+	}
+	fc, ok := forge.AsClient(drv)
+	if !ok {
+		return remaining, true, fmt.Errorf("forge provider %q does not support PR merge operations", drv.Provider())
+	}
+
+	useAutoMerge := false
+	if commitSHA != "" {
+		checks, chkErr := fc.GetPRChecks(ctx, int(pr.Number), commitSHA)
+		if chkErr != nil && !errors.Is(chkErr, forge.ErrUnsupported) {
+			return remaining, true, fmt.Errorf("check CI status for PR #%d: %w", pr.Number, chkErr)
+		}
+		if checks != nil {
+			switch checks.State {
+			case forge.PRCheckStateFailing:
+				return remaining, true, fmt.Errorf("refusing to merge PR #%d because CI checks are failing (%s)", pr.Number, checks.Summary)
+			case forge.PRCheckStatePending:
+				useAutoMerge = true
+			}
+		}
+	}
+
+	mergeReq := forge.AutoMergeRequest{
+		PRNumber:     int(pr.Number),
+		MergeMethod:  forge.MergeMethodSquash,
+		ExpectedHead: commitSHA,
+	}
+	var (
+		mergeRes *forge.AutoMergeResult
+		mergeErr error
+	)
+	if useAutoMerge {
+		mergeRes, mergeErr = fc.EnableAutoMerge(ctx, mergeReq)
+	} else {
+		mergeRes, mergeErr = fc.MergePR(ctx, mergeReq)
+		if mergeErr != nil {
+			// Fall back to forge auto-merge when direct merge is gated by
+			// repository branch protection or merge queue rules.
+			if amRes, amErr := fc.EnableAutoMerge(ctx, mergeReq); amErr == nil {
+				mergeRes = amRes
+				mergeErr = nil
+				useAutoMerge = true
+			}
+		}
+	}
+	if mergeErr != nil {
+		return remaining, true, fmt.Errorf("merge approved PR #%d: %w", pr.Number, mergeErr)
+	}
+
+	statusLabel := "merged"
+	msg := fmt.Sprintf("pull request #%d merged after human approval by %s", pr.Number, cp.DecidedBy)
+	if mergeRes != nil && mergeRes.Merged {
+		pr.State = faberv1beta1.PullRequestStateMerged
+		if sha := strings.TrimSpace(mergeRes.CommitSHA); sha != "" {
+			pr.CommitSHA = sha
+			commitSHA = sha
+		}
+	} else if useAutoMerge || (mergeRes != nil && mergeRes.Enabled) {
+		statusLabel = "auto_merge_enabled"
+		msg = fmt.Sprintf("pull request #%d auto-merge enabled after human approval by %s", pr.Number, cp.DecidedBy)
+	}
+
+	appendActionResultStatus(run, faberv1beta1.ActionResultStatus{
+		ActionName: openPRRoute.Action.Name,
+		Kind:       openPRRoute.Action.Kind,
+		Status:     statusLabel,
+		Target:     pr.URL,
+		Message:    truncateTo(msg, 1024),
+		ExecutedAt: &nowTS,
+	})
+	markPostMergeVerificationPending(run, openPRRoute, commitSHA, &nowTS, fmt.Sprintf("human-approved PR #%d (%s), awaiting post-merge verification", pr.Number, statusLabel))
+
+	if logger != nil {
+		logger.Info("approved open pull request merged",
+			slog.Int("pr", int(pr.Number)),
+			slog.String("decided_by", cp.DecidedBy),
+			slog.String("status", statusLabel),
+		)
+	}
+	return remaining, true, nil
+}
+
+func markPostMergeVerificationPending(
+	run *faberv1beta1.AutomationRun,
+	openPRRoute *MatchedPlaybookRoute,
+	commitSHA string,
+	nowTS *metav1.Time,
+	message string,
+) {
+	if run == nil || openPRRoute == nil || openPRRoute.Action.Rollback == nil {
+		return
+	}
+	var existingGatekeeper *faberv1beta1.AITLGatekeeperStatus
+	if run.Status.Verification != nil {
+		existingGatekeeper = run.Status.Verification.AITLGatekeeper
+	}
+	run.Status.Verification = &faberv1beta1.VerificationStatus{
+		State:          faberv1beta1.VerificationStatePending,
+		CheckedAt:      nowTS,
+		CommitSHA:      commitSHA,
+		Message:        truncateTo(message, 1024),
+		AITLGatekeeper: existingGatekeeper,
+	}
+}
+
+// HandlePRReviewApproval processes a forge PR review approval (from either a
+// GitHub pull_request_review webhook or PRFeedbackSyncer polling). Only
+// repository collaborators with write, maintain, or admin permissions who also
+// satisfy any TrustPolicy.spec.approvers ACL may approve a WaitingApproval run.
+func (r *AutomationRunReconciler) HandlePRReviewApproval(ctx context.Context, ev forge.PRApprovalEvent) (bool, error) {
+	if r.Store == nil || r.Client == nil || ev.PRNumber <= 0 {
+		return false, nil
+	}
+	reviewer := strings.TrimSpace(ev.Reviewer)
+	if reviewer == "" {
+		return false, nil
+	}
+	if state := strings.ToUpper(strings.TrimSpace(ev.State)); state != "" && state != "APPROVED" {
+		return false, nil
+	}
+
+	filter := store.RunFilter{
+		Phase:   string(faberv1beta1.RunPhaseWaitingApproval),
+		PRState: string(faberv1beta1.PullRequestStateOpen),
+		Limit:   100,
+	}
+	if ns := strings.TrimSpace(ev.Namespace); ns != "" {
+		filter.Namespaces = []string{ns}
+	}
+	runs, err := r.Store.ListRuns(ctx, filter)
+	if err != nil {
+		return false, fmt.Errorf("list waiting approval runs: %w", err)
+	}
+
+	var matchedRun *store.Run
+	for i := range runs {
+		candidate := runs[i]
+		if candidate.PRNumber != ev.PRNumber {
+			continue
+		}
+		if headSHA := strings.TrimSpace(ev.HeadSHA); headSHA != "" && strings.TrimSpace(candidate.PRCommitSHA) != "" {
+			if !strings.EqualFold(headSHA, strings.TrimSpace(candidate.PRCommitSHA)) {
+				continue
+			}
+		}
+		matchedRun = &candidate
+		break
+	}
+	if matchedRun == nil {
+		return false, nil
+	}
+
+	cp, err := r.Store.GetCheckpoint(ctx, matchedRun.ID)
+	if err != nil || cp == nil || cp.Decision != store.ApprovalDecisionPending {
+		return false, nil
+	}
+
+	var repo faberv1beta1.Repository
+	if strings.TrimSpace(matchedRun.RepoName) == "" {
+		return false, nil
+	}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: matchedRun.Namespace, Name: matchedRun.RepoName}, &repo); err != nil {
+		return false, fmt.Errorf("load repository %s/%s: %w", matchedRun.Namespace, matchedRun.RepoName, err)
+	}
+	ef := repo.Spec.EffectiveForge()
+	if strings.TrimSpace(ev.RepoOwner) != "" && !strings.EqualFold(strings.TrimSpace(ev.RepoOwner), strings.TrimSpace(ef.Owner)) {
+		return false, nil
+	}
+	if strings.TrimSpace(ev.RepoName) != "" && !strings.EqualFold(strings.TrimSpace(ev.RepoName), strings.TrimSpace(ef.Repo)) {
+		return false, nil
+	}
+
+	// Enforce repository write/maintain/admin collaborator rights fail-closed.
+	drv, err := r.buildForge(ctx, &repo)
+	if err != nil {
+		return false, fmt.Errorf("build forge for collaborator check: %w", err)
+	}
+	fc, ok := forge.AsClient(drv)
+	if !ok {
+		return false, fmt.Errorf("forge provider %q does not support collaborator permission checks", drv.Provider())
+	}
+	perm, err := fc.CheckCollaboratorPermission(ctx, reviewer)
+	if err != nil {
+		return false, fmt.Errorf("check collaborator permission for %q: %w", reviewer, err)
+	}
+	if !forge.CanTriggerCommand(perm) {
+		r.logger().Warn("ignoring PR approval from unauthorized reviewer",
+			slog.Int("pr", ev.PRNumber),
+			slog.String("reviewer", reviewer),
+			slog.String("permission", string(perm)),
+		)
+		return false, nil
+	}
+
+	actor := "github:" + reviewer
+	acl := r.resolveAutomationApproverACL(ctx, matchedRun.Namespace, matchedRun.PolicyName)
+	if acl.hasSubjects() && !acl.allows(reviewer, nil) && !acl.allows(actor, nil) {
+		r.logger().Warn("ignoring PR approval blocked by TrustPolicy approver ACL",
+			slog.Int("pr", ev.PRNumber),
+			slog.String("reviewer", reviewer),
+			slog.String("automation", matchedRun.PolicyName),
+		)
+		return false, nil
+	}
+
+	nowFn := r.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+	comment := fmt.Sprintf("approved on PR #%d by %s (%s)", ev.PRNumber, reviewer, perm)
+	if body := strings.TrimSpace(ev.Body); body != "" {
+		comment = truncateTo(comment+": "+body, 512)
+	}
+
+	required := cp.RequiredApprovals
+	if int(acl.MinApprovals) > required {
+		required = int(acl.MinApprovals)
+	}
+	if required <= 1 {
+		if _, err := r.Store.DecideCheckpoint(ctx, matchedRun.ID, store.ApprovalDecisionApproved, actor, comment, now); err != nil {
+			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
+				return false, nil
+			}
+			return false, fmt.Errorf("decide checkpoint for PR #%d approval: %w", ev.PRNumber, err)
+		}
+	} else {
+		_, _, err := r.Store.RecordApprovalVote(ctx, matchedRun.ID, store.ApprovalVote{
+			Actor:     actor,
+			Comment:   comment,
+			DecidedAt: now,
+		}, required)
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrAlreadyVoted) || errors.Is(err, store.ErrNotFound) {
+				return false, nil
+			}
+			return false, fmt.Errorf("record approval vote for PR #%d: %w", ev.PRNumber, err)
+		}
+	}
+
+	if r.Audit != nil {
+		r.Audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventApprovalDecided,
+			Namespace: matchedRun.Namespace,
+			Policy:    matchedRun.PolicyName,
+			RunID:     matchedRun.ID,
+			Actor:     actor,
+			Outcome:   string(store.ApprovalDecisionApproved),
+			Reason:    comment,
+			Details: map[string]any{
+				"source":     "forge_pr_review",
+				"prNumber":   ev.PRNumber,
+				"permission": string(perm),
+			},
+		})
+	}
+
+	// Bump a lightweight annotation on the AutomationRun CR so controller-runtime
+	// immediately reconciles WaitingApproval and executes the merge.
+	if strings.TrimSpace(matchedRun.Name) != "" {
+		var runCR faberv1beta1.AutomationRun
+		if err := r.Get(ctx, types.NamespacedName{Namespace: matchedRun.Namespace, Name: matchedRun.Name}, &runCR); err == nil {
+			patch := client.MergeFrom(runCR.DeepCopy())
+			if runCR.Annotations == nil {
+				runCR.Annotations = make(map[string]string)
+			}
+			runCR.Annotations[annotationPRApprovalWake] = now.Format(time.RFC3339Nano)
+			if patchErr := r.Patch(ctx, &runCR, patch); patchErr != nil {
+				r.logger().Warn("wake patch after PR approval failed",
+					slog.String("run", runCR.Name),
+					slog.Any("error", patchErr),
+				)
+			}
+		}
+	}
+	return true, nil
+}

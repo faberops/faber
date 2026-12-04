@@ -28,6 +28,7 @@ import (
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/connector"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -73,6 +74,10 @@ type WebhookHandlerConfig struct {
 	ForgeFactory            PRForgeFactory
 	Logger                  *slog.Logger
 	Now                     func() time.Time
+	// OnPRReviewApproval is invoked when an authenticated pull_request_review
+	// webhook carries an APPROVED review so WaitingApproval HITL runs can merge
+	// immediately without waiting for PRFeedbackSyncer polling.
+	OnPRReviewApproval func(ctx context.Context, ev forge.PRApprovalEvent) (bool, error)
 }
 
 // WebhookHandler accepts HTTP webhooks and CloudEvents v1.0 (structured JSON
@@ -92,6 +97,7 @@ type WebhookHandler struct {
 	correlator              EventCorrelator
 	slackInteractiveHandler http.Handler
 	forgeFactory            PRForgeFactory
+	onPRReviewApproval      func(ctx context.Context, ev forge.PRApprovalEvent) (bool, error)
 	logger                  *slog.Logger
 	now                     func() time.Time
 
@@ -137,11 +143,74 @@ func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
 		correlator:              cfg.Correlator,
 		slackInteractiveHandler: cfg.SlackInteractiveHandler,
 		forgeFactory:            cfg.ForgeFactory,
+		onPRReviewApproval:      cfg.OnPRReviewApproval,
 		logger:                  logger,
 		now:                     nowFn,
 		routesByPath:            make(map[string]webhookRoute),
 		automationPaths:         make(map[string][]string),
 	}, nil
+}
+
+// SetPRReviewApprovalHandler registers a callback for authenticated forge
+// pull_request_review approval webhooks after handler construction.
+func (h *WebhookHandler) SetPRReviewApprovalHandler(fn func(ctx context.Context, ev forge.PRApprovalEvent) (bool, error)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onPRReviewApproval = fn
+}
+
+func parsePRReviewApprovalWebhook(headers http.Header, eventMap map[string]any, namespace string) (forge.PRApprovalEvent, bool, bool) {
+	ghEvent := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		headers.Get("X-GitHub-Event"),
+		headers.Get("X-Gitea-Event"),
+		headers.Get("X-Forgejo-Event"),
+	)))
+	if ghEvent != "pull_request_review" {
+		return forge.PRApprovalEvent{}, false, false
+	}
+	action := strings.ToLower(strings.TrimSpace(mapStringField(eventMap, "action")))
+	reviewMap, _ := eventMap["review"].(map[string]any)
+	state := strings.ToUpper(strings.TrimSpace(mapStringField(reviewMap, "state")))
+	if action != "submitted" || state != "APPROVED" {
+		return forge.PRApprovalEvent{}, true, false
+	}
+	prMap, _ := eventMap["pull_request"].(map[string]any)
+	prNumber := extractPositiveInt(prMap["number"])
+	headMap, _ := prMap["head"].(map[string]any)
+	headSHA := strings.TrimSpace(firstNonEmpty(
+		mapStringField(reviewMap, "commit_id"),
+		mapStringField(headMap, "sha"),
+	))
+	reviewer := ""
+	if userMap, ok := reviewMap["user"].(map[string]any); ok {
+		reviewer = strings.TrimSpace(firstNonEmpty(
+			mapStringField(userMap, "login"),
+			mapStringField(userMap, "username"),
+		))
+	}
+	var repoOwner, repoName string
+	if repoMap, ok := eventMap["repository"].(map[string]any); ok {
+		repoName = strings.TrimSpace(mapStringField(repoMap, "name"))
+		if ownerMap, ok := repoMap["owner"].(map[string]any); ok {
+			repoOwner = strings.TrimSpace(firstNonEmpty(
+				mapStringField(ownerMap, "login"),
+				mapStringField(ownerMap, "username"),
+			))
+		}
+	}
+	if prNumber <= 0 || reviewer == "" {
+		return forge.PRApprovalEvent{}, true, false
+	}
+	return forge.PRApprovalEvent{
+		Namespace: namespace,
+		RepoOwner: repoOwner,
+		RepoName:  repoName,
+		PRNumber:  prNumber,
+		HeadSHA:   headSHA,
+		Reviewer:  reviewer,
+		Body:      strings.TrimSpace(mapStringField(reviewMap, "body")),
+		State:     state,
+	}, true, true
 }
 
 // SyncAutomation updates the registered webhook routes for an Automation and its Playbook.
@@ -290,6 +359,49 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	eventMap, triggerSource, err := parseIncomingEventForConnector(connectorType, r.Header, body, route.spec.CloudEvent)
 	if err != nil {
 		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if revEv, isReviewEvent, isApproved := parsePRReviewApprovalWebhook(r.Header, eventMap, route.namespace); isReviewEvent {
+		if !isApproved {
+			h.writeJSON(w, http.StatusAccepted, map[string]string{
+				"status": "ignored",
+				"reason": "review_not_approved",
+			})
+			return
+		}
+		h.mu.RLock()
+		handler := h.onPRReviewApproval
+		h.mu.RUnlock()
+		if handler == nil {
+			h.writeJSON(w, http.StatusAccepted, map[string]string{
+				"status": "ignored",
+				"reason": "no_pr_approval_handler",
+			})
+			return
+		}
+		handled, appErr := handler(r.Context(), revEv)
+		if appErr != nil {
+			h.logger.Warn("pr review approval webhook failed",
+				slog.Int("pr", revEv.PRNumber),
+				slog.String("reviewer", revEv.Reviewer),
+				slog.Any("error", appErr),
+			)
+			h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to process pull request approval"})
+			return
+		}
+		if handled {
+			h.writeJSON(w, http.StatusOK, map[string]any{
+				"status":   "pr_approval_recorded",
+				"prNumber": revEv.PRNumber,
+				"reviewer": revEv.Reviewer,
+			})
+			return
+		}
+		h.writeJSON(w, http.StatusAccepted, map[string]string{
+			"status": "ignored",
+			"reason": "no_matching_waiting_run",
+		})
 		return
 	}
 

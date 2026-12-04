@@ -206,6 +206,71 @@ func SelectActionableFeedback(reviews, comments []PRReviewFeedback, headCommitSH
 	return selected
 }
 
+// PRApprovalEvent carries a forge pull request review approval event used to
+// approve a WaitingApproval HITL run directly from a pull request review.
+type PRApprovalEvent struct {
+	Namespace string
+	RepoOwner string
+	RepoName  string
+	PRNumber  int
+	HeadSHA   string
+	Reviewer  string
+	Body      string
+	State     string
+}
+
+// SelectApprovingReviewers returns the latest decisive APPROVED review per
+// reviewer on headCommitSHA. If a reviewer later submitted CHANGES_REQUESTED
+// on the same head commit, their earlier approval is superseded.
+func SelectApprovingReviewers(reviews []PRReviewFeedback, headCommitSHA string) []PRReviewFeedback {
+	headSHA := strings.TrimSpace(headCommitSHA)
+	matchesHead := func(itemSHA string) bool {
+		s := strings.TrimSpace(itemSHA)
+		if headSHA == "" || s == "" {
+			return true
+		}
+		return strings.EqualFold(s, headSHA)
+	}
+
+	latestByAuthor := make(map[string]PRReviewFeedback)
+	for _, r := range reviews {
+		state := strings.ToUpper(strings.TrimSpace(r.State))
+		if state != "APPROVED" && state != "CHANGES_REQUESTED" {
+			continue
+		}
+		if !matchesHead(r.HeadCommitSHA) {
+			continue
+		}
+		authorKey := strings.ToLower(strings.TrimSpace(r.Author))
+		if authorKey == "" {
+			continue
+		}
+		prev, ok := latestByAuthor[authorKey]
+		if !ok || r.SubmittedAt.After(prev.SubmittedAt) || (r.SubmittedAt.Equal(prev.SubmittedAt) && r.ReviewID > prev.ReviewID) {
+			cp := r
+			cp.State = state
+			if cp.HeadCommitSHA == "" {
+				cp.HeadCommitSHA = headSHA
+			}
+			latestByAuthor[authorKey] = cp
+		}
+	}
+
+	approved := make([]PRReviewFeedback, 0, len(latestByAuthor))
+	for _, r := range latestByAuthor {
+		if r.State == "APPROVED" {
+			approved = append(approved, r)
+		}
+	}
+	sort.Slice(approved, func(i, j int) bool {
+		if !approved[i].SubmittedAt.Equal(approved[j].SubmittedAt) {
+			return approved[i].SubmittedAt.Before(approved[j].SubmittedAt)
+		}
+		return approved[i].ReviewID < approved[j].ReviewID
+	})
+	return approved
+}
+
 // PRFeedbackSyncerConfig configures the forge-agnostic PRFeedbackSyncer.
 type PRFeedbackSyncerConfig struct {
 	Store           store.Store
@@ -221,6 +286,9 @@ type PRFeedbackSyncerConfig struct {
 	// OnPRRevert is invoked when a pull request is detected as reverted so the
 	// caller can automatically demote earned trust on Automation.status.trust[].
 	OnPRRevert func(ctx context.Context, namespace, automationName string, prNumber int, detail string) error
+	// OnPRApproval is invoked when an open pull request tied to a WaitingApproval
+	// run receives an APPROVED review on the current head SHA.
+	OnPRApproval func(ctx context.Context, ev PRApprovalEvent) (bool, error)
 }
 
 // PRFeedbackSyncer polls GitHub, GitLab, Forgejo and Gitea for stored runs whose
@@ -239,6 +307,7 @@ type PRFeedbackSyncer struct {
 	logger          *slog.Logger
 	now             func() time.Time
 	onPRRevert      func(ctx context.Context, namespace, automationName string, prNumber int, detail string) error
+	onPRApproval    func(ctx context.Context, ev PRApprovalEvent) (bool, error)
 }
 
 // NewPRFeedbackSyncer constructs a forge-agnostic PRFeedbackSyncer.
@@ -265,6 +334,7 @@ func NewPRFeedbackSyncer(cfg PRFeedbackSyncerConfig) (*PRFeedbackSyncer, error) 
 		logger:          logger,
 		now:             cfg.Now,
 		onPRRevert:      cfg.OnPRRevert,
+		onPRApproval:    cfg.OnPRApproval,
 	}, nil
 }
 
@@ -436,6 +506,19 @@ func (s *PRFeedbackSyncer) syncRepoGroup(ctx context.Context, key repoGroupKey, 
 
 			s.patchRunCRStatusBestEffort(ctx, run.Namespace, run.Name, prInfo.State)
 			s.publishPRStateChanged(ctx, &run, prevState, prInfo.State)
+
+			if run.Phase == string(faberv1beta1.RunPhaseWaitingApproval) {
+				nowFn := s.now
+				if nowFn == nil {
+					nowFn = time.Now
+				}
+				switch prInfo.State {
+				case faberv1beta1.PullRequestStateClosed:
+					_, _ = s.store.DecideCheckpoint(ctx, run.ID, store.ApprovalDecisionRejected, "github:pr-closed", fmt.Sprintf("PR #%d closed without merge", run.PRNumber), nowFn().UTC())
+				case faberv1beta1.PullRequestStateMerged:
+					_, _ = s.store.DecideCheckpoint(ctx, run.ID, store.ApprovalDecisionApproved, "github:pr-merged", fmt.Sprintf("PR #%d merged externally", run.PRNumber), nowFn().UTC())
+				}
+			}
 
 			if prInfo.State == faberv1beta1.PullRequestStateClosed && s.onPRRevert != nil && strings.TrimSpace(run.PolicyName) != "" {
 				if demErr := s.onPRRevert(ctx, run.Namespace, run.PolicyName, run.PRNumber, fmt.Sprintf("PR #%d closed without merge", run.PRNumber)); demErr != nil {
@@ -610,6 +693,33 @@ func (s *PRFeedbackSyncer) syncOpenPRFeedback(
 	}
 	if s.memoryEnabled && auto != nil && auto.Spec.Memory {
 		s.recordPRRememberMemory(ctx, auto, latestRun, prNumber, allFeedback)
+	}
+
+	if latestRun.Phase == string(faberv1beta1.RunPhaseWaitingApproval) && s.onPRApproval != nil {
+		approvers := SelectApprovingReviewers(reviews, headSHA)
+		for _, rev := range approvers {
+			handled, appErr := s.onPRApproval(ctx, PRApprovalEvent{
+				Namespace: latestRun.Namespace,
+				RepoOwner: ef.Owner,
+				RepoName:  ef.Repo,
+				PRNumber:  prNumber,
+				HeadSHA:   headSHA,
+				Reviewer:  strings.TrimSpace(rev.Author),
+				Body:      strings.TrimSpace(rev.Body),
+				State:     "APPROVED",
+			})
+			if appErr != nil {
+				s.logger.Warn("pr review approval handler failed",
+					slog.Int("pr", prNumber),
+					slog.String("reviewer", rev.Author),
+					slog.Any("error", appErr),
+				)
+				continue
+			}
+			if handled {
+				return nil, nil
+			}
+		}
 	}
 
 	actionable := SelectActionableFeedback(reviews, comments, headSHA)

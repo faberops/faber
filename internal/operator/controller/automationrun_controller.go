@@ -1152,6 +1152,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	aitlOpenPRRoute, hasAITLOpenPR := r.findAITLOpenPRRoute(resolved, matchedRoutes, now)
+	_, hasHITLOpenPR := r.findHITLAutoMergeOpenPRRoute(resolved, matchedRoutes, now)
 
 	// Run independent AITL verifier when any matched route evaluates to AITL
 	// or review_pr and a Tier 1 verifier did not already run (open_pr under AITL
@@ -1246,6 +1247,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		VerifierReason:       verifierReason,
 		VerifierModel:        verifierModel,
 		DeferAITLOpenPRMerge: hasAITLOpenPR && !run.Spec.DryRun,
+		DeferHITLOpenPRMerge: hasHITLOpenPR && !run.Spec.DryRun,
 		NextSeq:              nextSeq,
 		Logger:               logger,
 	}
@@ -1298,6 +1300,20 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			}
 			return r.pauseForApproval(ctx, resolved, &run, storeRun, runID, res.Output, tier1Res, evidenceInput, matchedRoutes, now, nextSeq)
 		}
+	}
+
+	// PR-review HITL: when open_pr has AutoMerge under HITL, the PR is now open
+	// with full diff and risk proof attached. Pause in WaitingApproval so an
+	// authorized human approval on the GitHub PR or in Proba triggers the merge
+	// and hands off to PostMergeVerifier.
+	if hasHITLOpenPR && !run.Spec.DryRun && run.Status.PR != nil && run.Status.PR.Number > 0 && run.Status.PR.State == faberv1beta1.PullRequestStateOpen {
+		storeRun.PRURL = run.Status.PR.URL
+		storeRun.PRNumber = int(run.Status.PR.Number)
+		storeRun.PRBranch = run.Status.PR.Branch
+		storeRun.PRCommitSHA = run.Status.PR.CommitSHA
+		storeRun.PRVerified = run.Status.PR.Verified
+		storeRun.PRState = string(run.Status.PR.State)
+		return r.pauseForApproval(ctx, resolved, &run, storeRun, runID, res.Output, tier1Res, evidenceInput, matchedRoutes, now, nextSeq)
 	}
 
 	// Close stale open PRs when a follow-up run resolves to noop with zero diff.
