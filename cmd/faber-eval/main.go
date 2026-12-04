@@ -23,9 +23,12 @@ type cliConfig struct {
 	repoPath     string
 	liveEndpoint string
 	protocol     string
+	awsRegion    string
 	model        string
-	apiKeyEnv    string
-	jsonOutput   bool
+	apiKeyEnv             string
+	concurrency           int
+	ignoreFixtureMaxSteps bool
+	jsonOutput            bool
 	filter       string
 }
 
@@ -78,17 +81,25 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	proto := llm.Protocol(strings.ToLower(strings.TrimSpace(cfg.protocol)))
+	isBedrock := proto == llm.ProtocolBedrock || proto == "aws-bedrock" || proto == "bedrock-converse"
+	if proto != "" && proto != llm.ProtocolOpenAI && proto != llm.ProtocolAnthropic && !isBedrock {
+		return fmt.Errorf("unsupported --protocol %q (want openai, anthropic, or bedrock)", cfg.protocol)
+	}
+
 	apiKey := ""
-	if strings.TrimSpace(cfg.liveEndpoint) != "" {
+	if isBedrock {
+		if envName := strings.TrimSpace(cfg.apiKeyEnv); envName != "" {
+			apiKey = strings.TrimSpace(os.Getenv(envName))
+		}
+		if apiKey == "" {
+			apiKey = strings.TrimSpace(os.Getenv("AWS_BEARER_TOKEN_BEDROCK"))
+		}
+	} else if strings.TrimSpace(cfg.liveEndpoint) != "" {
 		apiKey = resolveAPIKey(cfg.apiKeyEnv)
 		if apiKey == "" {
 			return fmt.Errorf("live mode requires an API key in %s (or LITELLM_API_KEY / OPENAI_API_KEY)", cfg.apiKeyEnv)
 		}
-	}
-
-	proto := llm.Protocol(strings.ToLower(strings.TrimSpace(cfg.protocol)))
-	if proto != "" && proto != llm.ProtocolOpenAI && proto != llm.ProtocolAnthropic {
-		return fmt.Errorf("unsupported --protocol %q (want openai or anthropic)", cfg.protocol)
 	}
 
 	report, err := eval.RunSuite(ctx, cases, eval.RunOptions{
@@ -98,7 +109,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		Model:        cfg.model,
 		LiveEndpoint: cfg.liveEndpoint,
 		Protocol:     proto,
-		APIKey:       apiKey,
+		AWSRegion:             cfg.awsRegion,
+		APIKey:                apiKey,
+		Concurrency:           cfg.concurrency,
+		IgnoreFixtureMaxSteps: cfg.ignoreFixtureMaxSteps,
 	})
 	if err != nil {
 		return err
@@ -129,9 +143,12 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.StringVar(&cfg.policyPath, "policy", "", "Optional Playbook/Automation YAML override applied to all cases")
 	fs.StringVar(&cfg.repoPath, "repository", "", "Optional Repository YAML override applied to all cases")
 	fs.StringVar(&cfg.liveEndpoint, "live-endpoint", "", "Optional live LLM API base URL (for example LiteLLM) for real model A/B runs")
-	fs.StringVar(&cfg.protocol, "protocol", "openai", "LLM API wire protocol for --live-endpoint (openai or anthropic)")
-	fs.StringVar(&cfg.model, "model", "", "Optional model identifier override (for example opencode-go/deepseek-v4.1-flash)")
+	fs.StringVar(&cfg.protocol, "protocol", "openai", "LLM API wire protocol for live mode (openai, anthropic, or bedrock)")
+	fs.StringVar(&cfg.awsRegion, "aws-region", "", "AWS region for --protocol bedrock (defaults to AWS_REGION or FABER_AWS_REGION)")
+	fs.StringVar(&cfg.model, "model", "", "Optional model identifier override (for example nvidia.nemotron-super-3-120b)")
 	fs.StringVar(&cfg.apiKeyEnv, "api-key-env", "FABER_EVAL_API_KEY", "Environment variable holding the API key for --live-endpoint")
+	fs.IntVar(&cfg.concurrency, "concurrency", 1, "Number of eval cases to execute concurrently")
+	fs.BoolVar(&cfg.ignoreFixtureMaxSteps, "ignore-fixture-max-steps", false, "Skip fixture-level scripted maxSteps assertions while still enforcing the Playbook spec.limits.maxSteps governor")
 	fs.BoolVar(&cfg.jsonOutput, "json", false, "Emit machine-readable JSON benchmark report")
 	fs.StringVar(&cfg.filter, "filter", "", "Optional case name substring filter")
 
@@ -140,6 +157,9 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	}
 	if strings.TrimSpace(cfg.fixtures) == "" {
 		return cliConfig{}, errors.New("--fixtures path is required")
+	}
+	if cfg.concurrency < 1 {
+		return cliConfig{}, errors.New("--concurrency must be >= 1")
 	}
 	return cfg, nil
 }

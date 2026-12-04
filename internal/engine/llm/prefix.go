@@ -66,6 +66,7 @@ func IsReasoningModel(model string) bool {
 		"claude-3-7", "claude-4", "claude-5",
 		"gemini-2.5", "gemini-3", "gemini-4",
 		"qwen3",
+		"gpt-oss", "kimi-k3",
 	}
 	for _, p := range prefixes {
 		if strings.HasPrefix(m, p) || strings.Contains(m, "/"+p) {
@@ -149,7 +150,7 @@ func stripProviderPrefix(model string) string {
 			break
 		}
 	}
-	for _, vendor := range []string{"anthropic.", "amazon.", "meta.", "deepseek.", "mistral.", "cohere.", "moonshotai.", "openai.", "xai.", "zai."} {
+	for _, vendor := range []string{"anthropic.", "amazon.", "meta.", "deepseek.", "mistral.", "cohere.", "moonshotai.", "openai.", "xai.", "zai.", "nvidia.", "qwen.", "minimax."} {
 		if strings.HasPrefix(lower, vendor) && len(m) > len(vendor) {
 			rest := m[len(vendor):]
 			if vendor == "deepseek." && strings.HasPrefix(strings.ToLower(rest), "r1") {

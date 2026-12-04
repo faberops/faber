@@ -491,8 +491,11 @@ type RunOptions struct {
 	Model        string
 	LiveEndpoint string
 	Protocol     llm.Protocol
-	APIKey       string
-	LLMClient    llm.Client
+	AWSRegion    string
+	APIKey                string
+	Concurrency           int
+	IgnoreFixtureMaxSteps bool
+	LLMClient             llm.Client
 	Pricing      *llm.PriceTable
 	Now          func() time.Time
 }

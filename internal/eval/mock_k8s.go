@@ -8,10 +8,16 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
@@ -262,7 +268,8 @@ func buildMockK8sEnv(scopes []k8stool.Scope, spec *MockK8sSpec) (*mockK8sEnv, er
 		}
 	}
 
-	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), gvrToListKind, dynObjects...)
+	rawDynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), gvrToListKind, dynObjects...)
+	dynClient := &safeDynamicClient{inner: rawDynClient, knownGVRs: gvrToListKind}
 	clientset := k8sfake.NewClientset(coreObjects...)
 	ctrlClient := ctrlfake.NewClientBuilder().WithScheme(dynScheme).WithObjects(ctrlObjects...).Build()
 
@@ -337,4 +344,126 @@ func convertEvalK8sScopes(in []K8sScope) []k8stool.Scope {
 		})
 	}
 	return out
+}
+
+// safeDynamicClient wraps client-go's fake dynamic client so listing an
+// unregistered GroupVersionResource (for example when a live LLM guesses v1
+// instead of v1alpha1) returns a NotFound error instead of panicking.
+type safeDynamicClient struct {
+	inner     dynamic.Interface
+	knownGVRs map[schema.GroupVersionResource]string
+}
+
+func (c *safeDynamicClient) Resource(resource schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return &safeNamespaceableResourceClient{
+		inner:     c.inner.Resource(resource),
+		gvr:       resource,
+		knownGVRs: c.knownGVRs,
+	}
+}
+
+type safeNamespaceableResourceClient struct {
+	inner     dynamic.NamespaceableResourceInterface
+	gvr       schema.GroupVersionResource
+	knownGVRs map[schema.GroupVersionResource]string
+}
+
+func (c *safeNamespaceableResourceClient) Namespace(ns string) dynamic.ResourceInterface {
+	return &safeResourceClient{
+		ResourceInterface: c.inner.Namespace(ns),
+		gvr:               c.gvr,
+		knownGVRs:         c.knownGVRs,
+	}
+}
+
+func (c *safeNamespaceableResourceClient) Create(ctx context.Context, obj *unstructured.Unstructured, options metav1.CreateOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	return c.inner.Create(ctx, obj, options, subresources...)
+}
+
+func (c *safeNamespaceableResourceClient) Update(ctx context.Context, obj *unstructured.Unstructured, options metav1.UpdateOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	return c.inner.Update(ctx, obj, options, subresources...)
+}
+
+func (c *safeNamespaceableResourceClient) UpdateStatus(ctx context.Context, obj *unstructured.Unstructured, options metav1.UpdateOptions) (*unstructured.Unstructured, error) {
+	return c.inner.UpdateStatus(ctx, obj, options)
+}
+
+func (c *safeNamespaceableResourceClient) Delete(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) error {
+	return c.inner.Delete(ctx, name, options, subresources...)
+}
+
+func (c *safeNamespaceableResourceClient) DeleteCollection(ctx context.Context, options metav1.DeleteOptions, listOptions metav1.ListOptions) error {
+	return c.inner.DeleteCollection(ctx, options, listOptions)
+}
+
+func (c *safeNamespaceableResourceClient) Get(ctx context.Context, name string, options metav1.GetOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	return c.inner.Get(ctx, name, options, subresources...)
+}
+
+func validateMockListOptions(opts metav1.ListOptions) error {
+	if sel := strings.TrimSpace(opts.LabelSelector); sel != "" {
+		if _, err := labels.Parse(sel); err != nil {
+			return apierrors.NewBadRequest(fmt.Sprintf("invalid labelSelector %q: %v", sel, err))
+		}
+	}
+	if sel := strings.TrimSpace(opts.FieldSelector); sel != "" {
+		if _, err := fields.ParseSelector(sel); err != nil {
+			return apierrors.NewBadRequest(fmt.Sprintf("invalid fieldSelector %q: %v", sel, err))
+		}
+	}
+	return nil
+}
+
+func (c *safeNamespaceableResourceClient) List(ctx context.Context, opts metav1.ListOptions) (res *unstructured.UnstructuredList, err error) {
+	if _, ok := c.knownGVRs[c.gvr]; !ok {
+		return nil, apierrors.NewNotFound(c.gvr.GroupResource(), c.gvr.String())
+	}
+	if err := validateMockListOptions(opts); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			res = nil
+			err = apierrors.NewBadRequest(fmt.Sprintf("mock k8s list failed: %v", r))
+		}
+	}()
+	return c.inner.List(ctx, opts)
+}
+
+func (c *safeNamespaceableResourceClient) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+	return c.inner.Watch(ctx, opts)
+}
+
+func (c *safeNamespaceableResourceClient) Patch(ctx context.Context, name string, pt types.PatchType, data []byte, options metav1.PatchOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	return c.inner.Patch(ctx, name, pt, data, options, subresources...)
+}
+
+func (c *safeNamespaceableResourceClient) Apply(ctx context.Context, name string, obj *unstructured.Unstructured, options metav1.ApplyOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	return c.inner.Apply(ctx, name, obj, options, subresources...)
+}
+
+func (c *safeNamespaceableResourceClient) ApplyStatus(ctx context.Context, name string, obj *unstructured.Unstructured, options metav1.ApplyOptions) (*unstructured.Unstructured, error) {
+	return c.inner.ApplyStatus(ctx, name, obj, options)
+}
+
+type safeResourceClient struct {
+	dynamic.ResourceInterface
+	gvr       schema.GroupVersionResource
+	knownGVRs map[schema.GroupVersionResource]string
+}
+
+func (c *safeResourceClient) List(ctx context.Context, opts metav1.ListOptions) (res *unstructured.UnstructuredList, err error) {
+	if _, ok := c.knownGVRs[c.gvr]; !ok {
+		return nil, apierrors.NewNotFound(c.gvr.GroupResource(), c.gvr.String())
+	}
+	if err := validateMockListOptions(opts); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			res = nil
+			err = apierrors.NewBadRequest(fmt.Sprintf("mock k8s list failed: %v", r))
+		}
+	}()
+	return c.ResourceInterface.List(ctx, opts)
 }

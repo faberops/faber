@@ -422,7 +422,7 @@ func runOwnershipACLEvalCase(
 		OwnershipACL: aclRep,
 		Output:       outBytes,
 	}
-	evaluateAssertions(c.Assertions, rep, nil)
+	evaluateAssertions(c.Assertions, rep, nil, false)
 	return rep, nil
 }
 
@@ -990,7 +990,7 @@ func runMultiClusterFleetEvalCase(
 		MultiClusterFleet: mcfRep,
 		Output:            outBytes,
 	}
-	evaluateAssertions(c.Assertions, rep, nil)
+	evaluateAssertions(c.Assertions, rep, nil, false)
 	return rep, nil
 }
 

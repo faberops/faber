@@ -205,7 +205,8 @@ func ExtractModelVendor(model string) string {
 		return "anthropic"
 	case strings.HasPrefix(name, "gpt-") || strings.HasPrefix(name, "gpt4") || strings.HasPrefix(name, "gpt5") || strings.HasPrefix(name, "gpt6") ||
 		strings.HasPrefix(name, "o1") || strings.HasPrefix(name, "o3") || strings.HasPrefix(name, "o4") ||
-		strings.Contains(name, "codex") || strings.Contains(name, "chatgpt"):
+		strings.HasPrefix(name, "openai.") || strings.Contains(name, ".openai.") ||
+		strings.Contains(name, "gpt-oss") || strings.Contains(name, "codex") || strings.Contains(name, "chatgpt"):
 		return "openai"
 	case strings.Contains(name, "gemini") || strings.Contains(name, "gemma"):
 		return "google"
@@ -221,8 +222,10 @@ func ExtractModelVendor(model string) string {
 		return "zhipu"
 	case strings.Contains(name, "llama"):
 		return "meta"
-	case strings.Contains(name, "mistral") || strings.Contains(name, "mixtral") || strings.Contains(name, "codestral") || strings.Contains(name, "pixtral"):
+	case strings.Contains(name, "mistral") || strings.Contains(name, "mixtral") || strings.Contains(name, "codestral") || strings.Contains(name, "pixtral") || strings.Contains(name, "devstral"):
 		return "mistral"
+	case strings.Contains(name, "nemotron") || strings.HasPrefix(name, "nvidia.") || strings.Contains(name, ".nvidia."):
+		return "nvidia"
 	case strings.Contains(name, "grok"):
 		return "xai"
 	case strings.Contains(name, "command-") || strings.Contains(name, "cohere"):
@@ -234,7 +237,7 @@ func ExtractModelVendor(model string) string {
 
 	// Fallback to recognized direct provider prefix when model name is vendor-specific.
 	switch prefix {
-	case "openai", "anthropic", "google", "deepseek", "alibaba", "minimax", "mistral", "meta", "xai", "cohere", "moonshot", "zhipu", "amazon":
+	case "openai", "anthropic", "google", "deepseek", "alibaba", "minimax", "mistral", "meta", "xai", "cohere", "moonshot", "zhipu", "amazon", "nvidia":
 		return prefix
 	case "claude-bridge":
 		return "anthropic"

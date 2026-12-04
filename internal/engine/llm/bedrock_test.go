@@ -721,6 +721,13 @@ func TestBedrockPrefixStrippingReasoningAndPricing(t *testing.T) {
 		{"us.deepseek.r1-v1:0", "deepseek-r1-v1:0"},
 		{"mistral.mistral-large-2407-v1:0", "mistral-large-2407-v1:0"},
 		{"cohere.command-r-plus-v1:0", "command-r-plus-v1:0"},
+		{"nvidia.nemotron-super-3-120b", "nemotron-super-3-120b"},
+		{"mistral.devstral-2-123b", "devstral-2-123b"},
+		{"qwen.qwen3-coder-30b-a3b-v1:0", "qwen3-coder-30b-a3b-v1:0"},
+		{"qwen.qwen3-235b-a22b-2507-v1:0", "qwen3-235b-a22b-2507-v1:0"},
+		{"openai.gpt-oss-120b-1:0", "gpt-oss-120b-1:0"},
+		{"zai.glm-4.7-flash", "glm-4.7-flash"},
+		{"minimax.minimax-m2.5", "minimax-m2.5"},
 		{"arn:aws:bedrock:eu-central-1:123456789012:inference-profile/eu.anthropic.claude-haiku-4-5-20251001-v1:0", "claude-haiku-4-5-20251001-v1:0"},
 	}
 	for _, tc := range prefixCases {
@@ -750,6 +757,13 @@ func TestBedrockPrefixStrippingReasoningAndPricing(t *testing.T) {
 		"eu.amazon.nova-2-lite-v1:0",
 		"eu.mistral.pixtral-large-2502-v1:0",
 		"global.moonshotai.kimi-k3",
+		"nvidia.nemotron-super-3-120b",
+		"mistral.devstral-2-123b",
+		"qwen.qwen3-coder-30b-a3b-v1:0",
+		"qwen.qwen3-235b-a22b-2507-v1:0",
+		"openai.gpt-oss-120b-1:0",
+		"zai.glm-4.7-flash",
+		"minimax.minimax-m2.5",
 	}
 	for _, model := range priceLookups {
 		if price, ok := pt.Lookup(model); !ok || price.InputPerMillion <= 0 || price.OutputPerMillion <= 0 {

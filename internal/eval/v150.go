@@ -542,7 +542,7 @@ func runLearningEvalCase(ctx context.Context, c Case, opts RunOptions, nowFn fun
 		Learning:    lrep,
 		Output:      outBytes,
 	}
-	evaluateAssertions(c.Assertions, rep, nil)
+	evaluateAssertions(c.Assertions, rep, nil, false)
 	return rep, nil
 }
 

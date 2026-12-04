@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -143,5 +145,113 @@ func TestCLIFilterAndErrorHandling(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "FAIL failing-assertion") {
 		t.Fatalf("expected FAIL details in stdout, got:\n%s", stdout.String())
+	}
+}
+
+func TestCLIConcurrencyAndBedrockProtocol(t *testing.T) {
+	fixturesDir := filepath.Join("..", "..", "test", "eval", "fixtures")
+
+	// Concurrency > 1 must preserve deterministic case ordering and pass all fixtures.
+	var seqOut, concOut, stderr bytes.Buffer
+	if err := run(context.Background(), []string{"--fixtures", fixturesDir, "--json"}, &seqOut, &stderr); err != nil {
+		t.Fatalf("sequential run failed: %v", err)
+	}
+	if err := run(context.Background(), []string{"--fixtures", fixturesDir, "--concurrency", "4", "--json"}, &concOut, &stderr); err != nil {
+		t.Fatalf("concurrent run failed: %v", err)
+	}
+	var seqRep, concRep eval.SuiteReport
+	if err := json.Unmarshal(seqOut.Bytes(), &seqRep); err != nil {
+		t.Fatalf("decode sequential report: %v", err)
+	}
+	if err := json.Unmarshal(concOut.Bytes(), &concRep); err != nil {
+		t.Fatalf("decode concurrent report: %v", err)
+	}
+	if len(seqRep.Cases) != len(concRep.Cases) || concRep.PassedCases != seqRep.PassedCases {
+		t.Fatalf("concurrent report mismatch: got %d/%d, want %d/%d", concRep.PassedCases, len(concRep.Cases), seqRep.PassedCases, len(seqRep.Cases))
+	}
+	for i := range seqRep.Cases {
+		if seqRep.Cases[i].Name != concRep.Cases[i].Name {
+			t.Fatalf("case[%d] order mismatch: got %q, want %q", i, concRep.Cases[i].Name, seqRep.Cases[i].Name)
+		}
+	}
+
+	// Invalid --concurrency < 1 returns error.
+	if err := run(context.Background(), []string{"--fixtures", fixturesDir, "--concurrency", "0"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Fatal("expected error for --concurrency 0")
+	}
+
+	// Native Bedrock protocol works with AWS SigV4 credentials (no OPENAI_API_KEY bleed).
+	t.Setenv("OPENAI_API_KEY", "sk-should-not-be-used-for-bedrock")
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+
+	var gotAuthHeader, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthHeader = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"output": {
+				"message": {
+					"role": "assistant",
+					"content": [{
+						"toolUse": {
+							"toolUseId": "tu_1",
+							"name": "submit_result",
+							"input": {
+								"severity": "info",
+								"rootCause": "healthy",
+								"affectedWorkloads": [],
+								"recommendedAction": "none",
+								"summary": "healthy",
+								"action": "noop"
+							}
+						}
+					}]
+				}
+			},
+			"stopReason": "tool_use",
+			"usage": {"inputTokens": 500, "outputTokens": 100}
+		}`))
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	polAbs, err := filepath.Abs(filepath.Join("..", "..", "deploy", "home-ops", "faber", "policies", "alert-triage.yaml"))
+	if err != nil {
+		t.Fatalf("abs policy path: %v", err)
+	}
+	bedrockFixture := filepath.Join(tmpDir, "bedrock-case.yaml")
+	body := "name: bedrock-live-mock\n" +
+		"policyPath: " + polAbs + "\n" +
+		"assertions:\n" +
+		"  expectedAction: noop\n"
+	if err := os.WriteFile(bedrockFixture, []byte(body), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	var bedrockOut, bedrockErr bytes.Buffer
+	if err := run(context.Background(), []string{
+		"--fixtures", bedrockFixture,
+		"--protocol", "bedrock",
+		"--aws-region", "eu-central-1",
+		"--live-endpoint", srv.URL,
+		"--model", "nvidia.nemotron-super-3-120b",
+		"--json",
+	}, &bedrockOut, &bedrockErr); err != nil {
+		t.Fatalf("bedrock CLI run failed: %v\nstdout:\n%s\nstderr:\n%s", err, bedrockOut.String(), bedrockErr.String())
+	}
+	if !strings.HasPrefix(gotAuthHeader, "AWS4-HMAC-SHA256 ") {
+		t.Fatalf("expected SigV4 Authorization header, got %q", gotAuthHeader)
+	}
+	if !strings.Contains(gotPath, "/model/nvidia.nemotron-super-3-120b/converse") {
+		t.Fatalf("unexpected Bedrock path: %q", gotPath)
+	}
+	var bedrockRep eval.SuiteReport
+	if err := json.Unmarshal(bedrockOut.Bytes(), &bedrockRep); err != nil {
+		t.Fatalf("decode bedrock report: %v", err)
+	}
+	if !bedrockRep.LiveMode || bedrockRep.PassedCases != 1 || bedrockRep.TotalCostUSD <= 0 {
+		t.Fatalf("unexpected bedrock report: liveMode=%v passed=%d cost=%f", bedrockRep.LiveMode, bedrockRep.PassedCases, bedrockRep.TotalCostUSD)
 	}
 }

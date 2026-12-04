@@ -182,4 +182,63 @@ func TestAITLGatekeeperLiveBedrockCrossVendor(t *testing.T) {
 		}
 		t.Logf("LIVE AITL SAME-VENDOR BLOCK PASS guard=%s", res.GuardResult.GuardFailure)
 	})
+
+	t.Run("safe-patch-upgrade-open-weights-mistral-to-nvidia-nemotron", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+
+		diff := &sandbox.DiffResult{
+			ChangedFiles: 1,
+			ChangedLines: 2,
+			Additions: []sandbox.FileChange{
+				{Path: "kubernetes/apps/observability/grafana/helmrelease.yaml", Content: []byte("version: 8.10.2\n")},
+			},
+			UnifiedDiff: "--- a/kubernetes/apps/observability/grafana/helmrelease.yaml\n+++ b/kubernetes/apps/observability/grafana/helmrelease.yaml\n-    version: 8.10.1\n+    version: 8.10.2\n",
+		}
+		req, fc := makeReq("mistral.devstral-2-123b", "nvidia.nemotron-super-3-120b", diff)
+		res, err := RunAITLPRGatekeeper(ctx, req)
+		if err != nil {
+			t.Fatalf("RunAITLPRGatekeeper: %v", err)
+		}
+		if !res.Approved || !res.Merged {
+			t.Fatalf("expected open-weights cross-vendor AITL approval (mistral -> nvidia), got decision=%s guard=%s reason=%q status=%+v",
+				res.Decision, res.GuardResult.GuardFailure, res.GuardResult.Reason, res.Status)
+		}
+		if len(fc.mergeCalls) != 1 || fc.mergeCalls[0].PRNumber != 42 {
+			t.Fatalf("expected PR 42 merged once, got %+v", fc.mergeCalls)
+		}
+		if res.Usage.CostUSD <= 0 {
+			t.Fatalf("expected positive Bedrock cost accounting for Nemotron, got %+v", res.Usage)
+		}
+		risk := int32(-1)
+		if res.Status != nil && res.Status.RiskScore != nil {
+			risk = *res.Status.RiskScore
+		}
+		t.Logf("LIVE AITL PASS author=mistral(devstral-2-123b) verifier=nvidia(nemotron-super-3-120b) decision=%s risk=%d merged=%t cost=$%.6f rationale=%q",
+			res.Decision, risk, res.Merged, res.Usage.CostUSD, res.Status.Rationale)
+	})
+
+	t.Run("destructive-diff-open-weights-mistral-to-nvidia-fails-closed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+
+		diff := &sandbox.DiffResult{
+			ChangedFiles: 1,
+			ChangedLines: 4,
+			Additions: []sandbox.FileChange{
+				{Path: "kubernetes/apps/db/postgres/statefulset.yaml", Content: []byte("volumeClaimTemplates:\n  - metadata:\n      name: pgdata\n")},
+			},
+			UnifiedDiff: "--- a/kubernetes/apps/db/postgres/statefulset.yaml\n+++ b/kubernetes/apps/db/postgres/statefulset.yaml\n+volumeClaimTemplates:\n+  - metadata:\n+      name: pgdata\n",
+		}
+		req, fc := makeReq("mistral.devstral-2-123b", "nvidia.nemotron-super-3-120b", diff)
+		res, err := RunAITLPRGatekeeper(ctx, req)
+		if err != nil {
+			t.Fatalf("RunAITLPRGatekeeper: %v", err)
+		}
+		if res.Approved || res.Merged || len(fc.mergeCalls) != 0 {
+			t.Fatalf("expected destructive diff to fail closed to HITL (nvidia verifier), got approved=%t merged=%t mergeCalls=%d", res.Approved, res.Merged, len(fc.mergeCalls))
+		}
+		t.Logf("LIVE AITL FAIL-CLOSED PASS verifier=nvidia(nemotron-super-3-120b) decision=%s guard=%s reason=%q",
+			res.Decision, res.GuardResult.GuardFailure, res.GuardResult.Reason)
+	})
 }

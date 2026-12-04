@@ -44,22 +44,68 @@ func RunSuite(ctx context.Context, cases []Case, opts RunOptions) (*SuiteReport,
 
 	report := &SuiteReport{
 		TotalCases: len(cases),
-		LiveMode:   strings.TrimSpace(opts.LiveEndpoint) != "",
+		LiveMode:   isLiveMode(opts),
 		Model:      strings.TrimSpace(opts.Model),
-		Cases:      make([]CaseReport, 0, len(cases)),
+		Cases:      make([]CaseReport, len(cases)),
+	}
+
+	concurrency := opts.Concurrency
+	if concurrency <= 1 || len(cases) <= 1 {
+		for i, c := range cases {
+			caseRep, err := RunCase(ctx, c, opts)
+			if err != nil {
+				return nil, fmt.Errorf("eval: case %q setup error: %w", c.Name, err)
+			}
+			report.Cases[i] = *caseRep
+		}
+	} else {
+		if concurrency > len(cases) {
+			concurrency = len(cases)
+		}
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		sem := make(chan struct{}, concurrency)
+		var (
+			wg       sync.WaitGroup
+			errMu    sync.Mutex
+			firstErr error
+		)
+		for i, c := range cases {
+			wg.Add(1)
+			go func(idx int, tc Case) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-runCtx.Done():
+					return
+				}
+				defer func() { <-sem }()
+
+				caseRep, err := RunCase(runCtx, tc, opts)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("eval: case %q setup error: %w", tc.Name, err)
+						cancel()
+					}
+					errMu.Unlock()
+					return
+				}
+				report.Cases[idx] = *caseRep
+			}(i, c)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
 	}
 
 	var (
 		totalInputTokens  int64
 		totalCachedTokens int64
 	)
-
-	for _, c := range cases {
-		caseRep, err := RunCase(ctx, c, opts)
-		if err != nil {
-			return nil, fmt.Errorf("eval: case %q setup error: %w", c.Name, err)
-		}
-		report.Cases = append(report.Cases, *caseRep)
+	for _, caseRep := range report.Cases {
 		if caseRep.Passed {
 			report.PassedCases++
 		} else {
@@ -163,7 +209,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 
 	resolvedModel, resolvedLimits, modelProtocol := resolveModelAndLimits(pb, auto, connectors)
 
-	liveMode := strings.TrimSpace(opts.LiveEndpoint) != ""
+	liveMode := isLiveMode(opts)
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
 		model = resolvedModel.Primary
@@ -219,7 +265,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 				Output:                 outBytes,
 				DurationMs:             nowFn().Sub(start).Milliseconds(),
 			}
-			evaluateAssertions(c.Assertions, rep, nil)
+			evaluateAssertions(c.Assertions, rep, nil, opts.IgnoreFixtureMaxSteps)
 			return rep, nil
 		}
 		preCheckSuffix = formatEvalPreCheckEvidence(pcRes)
@@ -464,7 +510,7 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	}
 
 	rep.DurationMs = nowFn().Sub(start).Milliseconds()
-	evaluateAssertions(c.Assertions, rep, diffEval)
+	evaluateAssertions(c.Assertions, rep, diffEval, opts.IgnoreFixtureMaxSteps)
 	return rep, nil
 }
 
@@ -1025,14 +1071,25 @@ func resolveCaseRepository(c Case, opts RunOptions) (*faberv1beta1.Repository, e
 	return LoadRepository(resolved)
 }
 
-func resolveLLMClient(c Case, defaultProto llm.Protocol, opts RunOptions) (llm.Client, bool, error) {
-	if opts.LLMClient != nil {
-		return opts.LLMClient, strings.TrimSpace(opts.LiveEndpoint) != "", nil
+func isBedrockProtocol(proto llm.Protocol) bool {
+	switch llm.Protocol(strings.ToLower(strings.TrimSpace(string(proto)))) {
+	case llm.ProtocolBedrock, "aws-bedrock", "bedrock-converse":
+		return true
+	default:
+		return false
 	}
-	if strings.TrimSpace(opts.LiveEndpoint) != "" {
-		if strings.TrimSpace(opts.APIKey) == "" {
-			return nil, true, errors.New("eval: live endpoint requires an API key via environment variable")
-		}
+}
+
+func isLiveMode(opts RunOptions) bool {
+	return strings.TrimSpace(opts.LiveEndpoint) != "" || isBedrockProtocol(opts.Protocol)
+}
+
+func resolveLLMClient(c Case, defaultProto llm.Protocol, opts RunOptions) (llm.Client, bool, error) {
+	live := isLiveMode(opts)
+	if opts.LLMClient != nil {
+		return opts.LLMClient, live, nil
+	}
+	if live {
 		proto := opts.Protocol
 		if proto == "" && defaultProto != "" {
 			proto = defaultProto
@@ -1040,11 +1097,15 @@ func resolveLLMClient(c Case, defaultProto llm.Protocol, opts RunOptions) (llm.C
 		if proto == "" {
 			proto = llm.ProtocolOpenAI
 		}
+		if !isBedrockProtocol(proto) && strings.TrimSpace(opts.APIKey) == "" {
+			return nil, true, errors.New("eval: live endpoint requires an API key via environment variable")
+		}
 		client, err := llm.NewClient(llm.ClientConfig{
-			Protocol: proto,
-			BaseURL:  strings.TrimSpace(opts.LiveEndpoint),
-			APIKey:   opts.APIKey,
-			Pricing:  opts.Pricing,
+			Protocol:  proto,
+			BaseURL:   strings.TrimSpace(opts.LiveEndpoint),
+			APIKey:    opts.APIKey,
+			AWSRegion: strings.TrimSpace(opts.AWSRegion),
+			Pricing:   opts.Pricing,
 		})
 		if err != nil {
 			return nil, true, fmt.Errorf("eval: create live LLM client: %w", err)
@@ -1052,7 +1113,7 @@ func resolveLLMClient(c Case, defaultProto llm.Protocol, opts RunOptions) (llm.C
 		return client, true, nil
 	}
 	if len(c.ScriptedTurns) == 0 {
-		return nil, false, fmt.Errorf("eval: case %q has no scriptedTurns and --live-endpoint is not set", c.Name)
+		return nil, false, fmt.Errorf("eval: case %q has no scriptedTurns and --live-endpoint / --protocol bedrock is not set", c.Name)
 	}
 	return newScriptedLLMClient(c.ScriptedTurns, opts.Pricing), false, nil
 }
@@ -1100,7 +1161,7 @@ func extractOutputAction(raw json.RawMessage) string {
 	return ""
 }
 
-func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspolicy.EvalResult) {
+func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspolicy.EvalResult, ignoreFixtureMaxSteps bool) {
 	add := func(name string, passed bool, msg string) {
 		rep.Assertions = append(rep.Assertions, AssertionResult{
 			Name:    name,
@@ -1227,7 +1288,7 @@ func evaluateAssertions(want CaseAssertions, rep *CaseReport, diffEval *gitopspo
 		}
 	}
 
-	if want.MaxSteps > 0 {
+	if want.MaxSteps > 0 && !ignoreFixtureMaxSteps {
 		ok := rep.Steps <= want.MaxSteps
 		msg := fmt.Sprintf("steps=%d/%d", rep.Steps, want.MaxSteps)
 		if !ok {

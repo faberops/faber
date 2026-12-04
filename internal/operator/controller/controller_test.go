@@ -573,6 +573,14 @@ func TestExtractModelVendorAmazonBedrock(t *testing.T) {
 		{"eu.anthropic.claude-sonnet-4-20250514-v1:0", "anthropic"},
 		{"us.meta.llama3-3-70b-instruct-v1:0", "meta"},
 		{"us.deepseek.r1-v1:0", "deepseek"},
+		{"nvidia.nemotron-super-3-120b", "nvidia"},
+		{"mistral.devstral-2-123b", "mistral"},
+		{"devstral-2-123b", "mistral"},
+		{"qwen.qwen3-coder-30b-a3b-v1:0", "alibaba"},
+		{"qwen.qwen3-235b-a22b-2507-v1:0", "alibaba"},
+		{"openai.gpt-oss-120b-1:0", "openai"},
+		{"zai.glm-4.7-flash", "zhipu"},
+		{"minimax.minimax-m2.5", "minimax"},
 	}
 	for _, tc := range cases {
 		if got := ExtractModelVendor(tc.model); got != tc.want {
