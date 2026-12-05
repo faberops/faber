@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -569,6 +570,8 @@ func (r *AutomationRunReconciler) reconcileWaitingApproval(
 	return ctrl.Result{}, nil
 }
 
+var errApprovalExecutionBusy = errors.New("controller: approval execution claim is busy")
+
 // FinalizeExpiredCheckpoint finalizes a checkpoint that has already been
 // transitioned to ApprovalDecisionExpired by ApprovalExpirySweeper.
 func (r *AutomationRunReconciler) FinalizeExpiredCheckpoint(
@@ -582,7 +585,7 @@ func (r *AutomationRunReconciler) FinalizeExpiredCheckpoint(
 	}
 	execKey := runExecutionKey(run, cp.RunID)
 	if !r.tryClaimExecution(execKey) {
-		return nil
+		return errApprovalExecutionBusy
 	}
 	defer r.releaseExecution(execKey)
 
@@ -1326,6 +1329,10 @@ type ApprovalExpirySweeper struct {
 	interval   time.Duration
 	now        func() time.Time
 	logger     *slog.Logger
+
+	sweepMu sync.Mutex
+	// Busy checkpoints are already expired in the store and won't be returned by the next expiry query.
+	busyCheckpoints []store.Checkpoint
 }
 
 // NewApprovalExpirySweeper constructs a manager.Runnable expiry sweeper.
@@ -1380,14 +1387,17 @@ func (s *ApprovalExpirySweeper) Start(ctx context.Context) error {
 	}
 }
 
-// SweepOnce expires all overdue pending checkpoints and finalizes each run cleanly.
+// SweepOnce finalizes overdue approvals and returns the number of newly expired checkpoints.
 func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
+	s.sweepMu.Lock()
+	defer s.sweepMu.Unlock()
+
 	now := s.now().UTC()
 	expired, err := s.store.ExpirePendingCheckpoints(ctx, now)
 	if err != nil {
 		return 0, err
 	}
-	if len(expired) == 0 {
+	if len(expired) == 0 && len(s.busyCheckpoints) == 0 {
 		return 0, nil
 	}
 
@@ -1405,7 +1415,7 @@ func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
 	for i := range expired {
 		cp := &expired[i]
 		auditLog := s.audit
-		if auditLog == nil && rec != nil {
+		if auditLog == nil {
 			auditLog = rec.Audit
 		}
 		auditLog.Record(observability.AuditEvent{
@@ -1417,6 +1427,13 @@ func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
 			Outcome:   string(cp.Decision),
 			Reason:    cp.Comment,
 		})
+	}
+
+	toFinalize := s.busyCheckpoints
+	s.busyCheckpoints = nil
+	toFinalize = append(toFinalize, expired...)
+	for i := range toFinalize {
+		cp := &toFinalize[i]
 		var cr *faberv1beta1.AutomationRun
 		if s.k8sClient != nil {
 			if stRun, getErr := s.store.GetRun(ctx, cp.RunID); getErr == nil && stRun.Namespace != "" && stRun.Name != "" {
@@ -1431,7 +1448,10 @@ func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
 				}
 			}
 		}
-		if finErr := rec.FinalizeExpiredCheckpoint(ctx, cr, cp, now); finErr != nil {
+		switch finErr := rec.FinalizeExpiredCheckpoint(ctx, cr, cp, now); {
+		case errors.Is(finErr, errApprovalExecutionBusy):
+			s.busyCheckpoints = append(s.busyCheckpoints, *cp)
+		case finErr != nil:
 			s.logger.Warn("finalize expired approval checkpoint failed",
 				slog.String("run_id", cp.RunID),
 				slog.Any("error", finErr),

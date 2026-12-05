@@ -228,12 +228,29 @@ func TestWaitingApprovalRejectRecordsLayer3LessonAndExpirySweeper(t *testing.T) 
 	if err != nil {
 		t.Fatalf("new sweeper: %v", err)
 	}
-	expiredCount, err := sweeper.SweepOnce(context.Background())
-	if err != nil || expiredCount != 1 {
-		t.Fatalf("expected 1 expired checkpoint, got %d (err=%v)", expiredCount, err)
+	// Simulate the pause reconcile still holding its claim after persisting WaitingApproval.
+	execKey := runExecutionKey(runExpire, "")
+	if !rec.tryClaimExecution(execKey) {
+		t.Fatal("could not claim expiration run")
+	}
+	for _, want := range []int{1, 0} {
+		if got, err := sweeper.SweepOnce(context.Background()); err != nil || got != want {
+			t.Fatalf("busy sweep: expected %d newly expired checkpoints, got %d (err=%v)", want, got, err)
+		}
 	}
 	var exp faberv1beta1.AutomationRun
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: runExpire.Name}, &exp); err != nil {
+	expKey := types.NamespacedName{Namespace: ns, Name: runExpire.Name}
+	if err := cl.Get(context.Background(), expKey, &exp); err != nil {
+		t.Fatalf("get busy run: %v", err)
+	}
+	if exp.Status.Phase != faberv1beta1.RunPhaseWaitingApproval {
+		t.Fatalf("expected run to wait while execution is claimed, got %s", exp.Status.Phase)
+	}
+	rec.releaseExecution(execKey)
+	if got, err := sweeper.SweepOnce(context.Background()); err != nil || got != 0 {
+		t.Fatalf("retry sweep: expected no newly expired checkpoints, got %d (err=%v)", got, err)
+	}
+	if err := cl.Get(context.Background(), expKey, &exp); err != nil {
 		t.Fatalf("get expired run: %v", err)
 	}
 	if exp.Status.Phase != faberv1beta1.RunPhaseCancelled || exp.Status.Approval == nil || exp.Status.Approval.State != faberv1beta1.ApprovalStateExpired {
