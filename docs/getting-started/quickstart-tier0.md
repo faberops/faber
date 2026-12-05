@@ -13,7 +13,7 @@ Start with a deterministic Pod check. It uses no model, Git credential, or Conne
 ```bash
 FABER_CONTEXT=$(kubectl config current-context)
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.6 \
+  --version 2.4.7 \
   --kube-context "$FABER_CONTEXT" \
   --namespace faber --create-namespace \
   --set proba.enabled=false --wait --timeout 180s

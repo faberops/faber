@@ -18,7 +18,7 @@ If you terminate authentication at an upstream reverse proxy instead of using na
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.6 \
+  --version 2.4.7 \
   --namespace faber \
   --set auth.trustedProxy.userHeader=Remote-User \
   --set auth.trustedProxy.groupsHeader=Remote-Groups
@@ -101,7 +101,7 @@ Operators can approve a paused run by annotating the `RemediationRun` CR directl
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.6 \
+  --version 2.4.7 \
   --namespace faber \
   --set acl.validatingAdmissionPolicy.enabled=true
 ```
