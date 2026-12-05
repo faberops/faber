@@ -882,13 +882,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		if repo != nil {
 			protectedWorkloads = append(protectedWorkloads, repo.Spec.Guardrails.ProtectedWorkloads...)
 		}
-		var firstBlastRadius *faberv1beta1.BlastRadius
-		for i := range pb.Spec.Actions {
-			if pb.Spec.Actions[i].Kind == faberv1beta1.ActionKindOpenPR || pb.Spec.Actions[i].Kind == faberv1beta1.ActionKindPushToPR {
-				firstBlastRadius = pb.Spec.Actions[i].BlastRadius
-				break
-			}
-		}
+		firstBlastRadius := gitopspolicy.BlastRadiusForActions(pb.Spec.Actions)
 		gateStart := time.Now()
 		evalRes := diffEval.Evaluate(gitopspolicy.EvalRequest{
 			PolicyName:         auto.Name,

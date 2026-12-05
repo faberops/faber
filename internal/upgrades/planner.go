@@ -12,6 +12,7 @@ import (
 	"github.com/bmatcuk/doublestar/v4"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	"github.com/faberops/faber/internal/operator/policy"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -25,6 +26,9 @@ const (
 	SkipReasonIgnored SkipReason = "ignored"
 	// SkipReasonQuarantined indicates the target version is actively quarantined in UpgradeStore.
 	SkipReasonQuarantined SkipReason = "quarantined"
+	// SkipReasonOutOfScope indicates the changed file is outside the owning
+	// Automation policy allowPaths and can never pass the hard diff gate.
+	SkipReasonOutOfScope SkipReason = "out_of_scope_path"
 )
 
 // UpgradeKind classifies the structure of a planned upgrade PR.
@@ -74,6 +78,13 @@ type PlanRequest struct {
 	Now             time.Time
 	OpenPRCount     int
 	Candidates      []UpdateCandidate
+	// AutomationName identifies the owning Automation for persisted observation metadata.
+	AutomationName string
+	// AllowPaths restricts proposed changes to repository path globs. It mirrors the
+	// hard diff policy gate allowPaths, so an empty list allows every path.
+	AllowPaths []string
+	// DenyPaths forbids repository path globs, mirroring the hard diff policy gate.
+	DenyPaths []string
 }
 
 // SkippedUpdate records a candidate excluded before planning.
@@ -168,6 +179,17 @@ func PlanUpgrades(ctx context.Context, req PlanRequest) (*PlanResult, error) {
 
 	for _, cand := range req.Candidates {
 		dep := cand.Dependency
+		// Drop changes the owning Automation is not allowed to make before they
+		// become an observation, a plan entry or an AutomationRun. The path scope
+		// uses the same matching as the hard diff policy gate.
+		if !policy.PathInScope(req.AllowPaths, req.DenyPaths, dep.File) {
+			result.Skipped = append(result.Skipped, SkippedUpdate{
+				Candidate: cand,
+				Reason:    SkipReasonOutOfScope,
+				Detail:    "file is outside the automation policy allowPaths",
+			})
+			continue
+		}
 		if matchesAnyRegex(ignoreRes, dep.PackageName) {
 			result.Skipped = append(result.Skipped, SkippedUpdate{
 				Candidate: cand,
@@ -211,13 +233,39 @@ func PlanUpgrades(ctx context.Context, req PlanRequest) (*PlanResult, error) {
 			}
 		}
 
-		// 2. Record earliest first_seen_at observation in UpgradeStore.
+		// 2. Resolve the observation anchor (earliest first_seen_at or upstream release date).
 		observedAt := now
 		if cand.ReleasePublishedAt != nil && !cand.ReleasePublishedAt.IsZero() {
 			observedAt = cand.ReleasePublishedAt.UTC()
 		}
+		var existing *store.PackageObservation
 		if req.Store != nil && strings.TrimSpace(req.TenantNamespace) != "" && strings.TrimSpace(req.Repo) != "" {
-			obs, err := req.Store.RecordPackageObservation(ctx, &store.PackageObservation{
+			obs, getErr := req.Store.GetPackageObservation(ctx, req.TenantNamespace, req.Repo, string(dep.Manager), dep.PackageName, targetVer)
+			if getErr != nil && !errors.Is(getErr, store.ErrNotFound) {
+				return nil, fmt.Errorf("upgrades: get observation for %s@%s: %w", dep.PackageName, targetVer, getErr)
+			}
+			if obs != nil {
+				existing = obs
+				if obs.ReleasePublishedAt != nil && !obs.ReleasePublishedAt.IsZero() {
+					observedAt = obs.ReleasePublishedAt.UTC()
+				} else {
+					observedAt = obs.FirstSeenAt.UTC()
+				}
+			}
+		}
+
+		// 3. Enforce minimumReleaseAge soak timer (unless explicitly bypassed for CVE/external exposure).
+		requiredAge := trig.MinimumReleaseAge.EffectiveForUpdateType(string(updateType))
+		var readyAt *time.Time
+		if !cand.BypassSoak {
+			deadline := observedAt.Add(requiredAge)
+			readyAt = &deadline
+		}
+
+		// 4. Persist the observation with the resolved soak deadline so an entry
+		// never claims to be ready without a known soakReadyAt.
+		if req.Store != nil && strings.TrimSpace(req.TenantNamespace) != "" && strings.TrimSpace(req.Repo) != "" {
+			if _, obsErr := req.Store.RecordPackageObservation(ctx, &store.PackageObservation{
 				TenantNamespace:    req.TenantNamespace,
 				Repo:               req.Repo,
 				Manager:            string(dep.Manager),
@@ -227,29 +275,22 @@ func PlanUpgrades(ctx context.Context, req PlanRequest) (*PlanResult, error) {
 				FirstSeenAt:        now,
 				ReleasePublishedAt: cand.ReleasePublishedAt,
 				UpdatedAt:          now,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("upgrades: record observation for %s@%s: %w", dep.PackageName, targetVer, err)
-			}
-			if obs.ReleasePublishedAt != nil && !obs.ReleasePublishedAt.IsZero() {
-				observedAt = obs.ReleasePublishedAt.UTC()
-			} else {
-				observedAt = obs.FirstSeenAt.UTC()
+				Metadata:           observationMetadata(existing, req.AutomationName, dep.CurrentValue, updateType, cand, readyAt),
+			}); obsErr != nil {
+				return nil, fmt.Errorf("upgrades: record observation for %s@%s: %w", dep.PackageName, targetVer, obsErr)
 			}
 		}
 
-		// 3. Enforce minimumReleaseAge soak timer (unless explicitly bypassed for CVE/external exposure).
-		requiredAge := trig.MinimumReleaseAge.EffectiveForUpdateType(string(updateType))
 		if requiredAge > 0 && !cand.BypassSoak {
-			readyAt := observedAt.Add(requiredAge)
-			if now.Before(readyAt) {
+			deadline := observedAt.Add(requiredAge)
+			if now.Before(deadline) {
 				result.Soaking = append(result.Soaking, SoakingUpdate{
 					Candidate:   cand,
 					UpdateType:  updateType,
 					RequiredAge: requiredAge,
 					ObservedAt:  observedAt,
-					ReadyAt:     readyAt,
-					Remaining:   readyAt.Sub(now),
+					ReadyAt:     deadline,
+					Remaining:   deadline.Sub(now),
 				})
 				continue
 			}
@@ -263,7 +304,7 @@ func PlanUpgrades(ctx context.Context, req PlanRequest) (*PlanResult, error) {
 		})
 	}
 
-	// 4. Partition eligible updates into lockstep groups vs ungrouped updates.
+	// 5. Partition eligible updates into lockstep groups vs ungrouped updates.
 	grouped := make(map[string][]eligibleItem)
 	groupOrder := make(map[string]compiledGroup)
 	var ungrouped []eligibleItem
@@ -312,7 +353,7 @@ func PlanUpgrades(ctx context.Context, req PlanRequest) (*PlanResult, error) {
 		allProposals = append(allProposals, buildLockstepUpgrade(name, items))
 	}
 
-	// 5. Evaluate shared-chart / shared-OCI fan-out vs standalone updates on ungrouped items.
+	// 6. Evaluate shared-chart / shared-OCI fan-out vs standalone updates on ungrouped items.
 	fanOutThreshold := int(trig.EffectiveFanOutThreshold())
 	canaryCount := int(trig.EffectiveCanaryCount())
 
@@ -362,7 +403,7 @@ func PlanUpgrades(ctx context.Context, req PlanRequest) (*PlanResult, error) {
 		}
 	}
 
-	// 6. Deterministic priority sort and MaxConcurrentPRs enforcement.
+	// 7. Deterministic priority sort and MaxConcurrentPRs enforcement.
 	sort.Slice(allProposals, func(i, j int) bool {
 		a, b := allProposals[i], allProposals[j]
 		if a.SoakBypassed != b.SoakBypassed {
@@ -390,6 +431,40 @@ func PlanUpgrades(ctx context.Context, req PlanRequest) (*PlanResult, error) {
 	}
 	result.Planned = allProposals
 	return result, nil
+}
+
+// observationMetadata merges the scan metadata of an existing observation with the
+// planner outcome so a persisted observation always carries the current version,
+// the update type and the resolved soak deadline.
+func observationMetadata(
+	existing *store.PackageObservation,
+	automationName, currentVersion string,
+	updateType UpdateType,
+	cand UpdateCandidate,
+	readyAt *time.Time,
+) *store.PackageObservationMetadata {
+	meta := &store.PackageObservationMetadata{}
+	if existing != nil && existing.Metadata != nil {
+		*meta = *existing.Metadata
+		meta.ActiveCVEs = append([]string(nil), existing.Metadata.ActiveCVEs...)
+	}
+	if trimmed := strings.TrimSpace(automationName); trimmed != "" {
+		meta.AutomationName = trimmed
+	}
+	if trimmed := strings.TrimSpace(currentVersion); trimmed != "" {
+		meta.CurrentVersion = trimmed
+	}
+	if updateType != UpdateTypeNone {
+		meta.UpdateType = string(updateType)
+	}
+	meta.SoakReadyAt = nil
+	if readyAt != nil && !readyAt.IsZero() {
+		t := readyAt.UTC()
+		meta.SoakReadyAt = &t
+	}
+	meta.BypassSoak = cand.BypassSoak
+	meta.BypassSoakReason = strings.TrimSpace(cand.BypassSoakReason)
+	return meta
 }
 
 func checkCandidateQuarantined(
