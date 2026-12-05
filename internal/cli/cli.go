@@ -30,6 +30,8 @@ type Options struct {
 	ClusterProbe     func(context.Context) (*ClusterCapabilities, error)
 	CatalogOCIOpts   *catalog.OCIOptions
 	KubectlApplyFunc func(ctx context.Context, yamlDoc string, namespace string) (string, error)
+	// Kubectl runs a pilot command with stdin. Nil executes kubectl.
+	Kubectl func(ctx context.Context, stdin string, args ...string) (string, error)
 	// KubeClient returns a Kubernetes client for status and doctor checks.
 	// Nil uses the current kubeconfig.
 	KubeClient func(ctx context.Context) (kubernetes.Interface, error)
@@ -108,6 +110,8 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return nil
 	case "version":
 		return runVersion(ctx, subArgs, &gcfg, opts)
+	case "pilot":
+		return runPilot(ctx, subArgs, &gcfg, opts)
 	case "status":
 		return runStatus(ctx, subArgs, &gcfg, opts)
 	case "doctor":
@@ -1451,6 +1455,7 @@ Global flags:
 
 Commands:
   version               Print CLI version and query /api/v1/health
+  pilot                 Run a read-only Pod readiness pilot
   status                Summarize controller, autonomy, sandbox, Connector and Automation health (--wait)
   doctor                Diagnose CRDs, RBAC, sandbox, Connectors and egress with fix hints
   observe               Stream live runs, verdicts and trust decisions

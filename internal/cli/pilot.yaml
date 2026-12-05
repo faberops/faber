@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pilot-ready
+  labels:
+    app: faber-pilot-smoke
+    app.kubernetes.io/managed-by: faberctl-pilot
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: ready
+      image: busybox:1.37.0
+      command: ["sleep", "3600"]
+---
+apiVersion: faberops.dev/v1beta1
+kind: Playbook
+metadata:
+  name: pilot-pod-readiness
+  labels:
+    app.kubernetes.io/managed-by: faberctl-pilot
+spec:
+  version: "1.0.0"
+  prompt: Report why the pilot Pod is not ready.
+  preChecks:
+    - name: pilot-pod-ready
+      kubernetes:
+        apiVersion: v1
+        kind: Pod
+        namespace: faber
+        labelSelector:
+          matchLabels:
+            app: faber-pilot-smoke
+        passWhen: 'count > 0 && items.all(p, has(p.status.conditions) && p.status.conditions.exists(c, c.type == "Ready" && c.status == "True"))'
+---
+apiVersion: faberops.dev/v1beta1
+kind: Automation
+metadata:
+  name: pilot-pod-readiness
+  labels:
+    app.kubernetes.io/managed-by: faberctl-pilot
+spec:
+  playbookRef:
+    name: pilot-pod-readiness
+  trust: Observe
