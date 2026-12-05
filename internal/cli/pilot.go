@@ -42,7 +42,12 @@ type pilotReport struct {
 }
 
 func runPilot(ctx context.Context, args []string, cfg *globalConfig, opts Options) error {
-	fs := flag.NewFlagSet("faberctl pilot", flag.ContinueOnError)
+	command := "pilot"
+	if len(args) > 0 && args[0] == "clean" {
+		command = "pilot clean"
+		args = args[1:]
+	}
+	fs := flag.NewFlagSet("faberctl "+command, flag.ContinueOnError)
 	fs.SetOutput(opts.Stderr)
 	registerGlobalFlags(fs, cfg)
 	var namespace, kubeContext string
@@ -56,12 +61,18 @@ func runPilot(ctx context.Context, args []string, cfg *globalConfig, opts Option
 	}
 	markTimeoutIfSet(fs, cfg)
 	if fs.NArg() != 0 {
-		return fmt.Errorf("pilot accepts no positional arguments, got %q", fs.Arg(0))
+		return fmt.Errorf("%s accepts no positional arguments, got %q", command, fs.Arg(0))
 	}
 	if problems := validation.IsDNS1123Label(namespace); len(problems) != 0 {
 		return fmt.Errorf("invalid --namespace %q: %s", namespace, strings.Join(problems, ", "))
 	}
 
+	if cfg.outputErr != nil {
+		return cfg.outputErr
+	}
+	if command == "pilot clean" {
+		return cleanPilot(ctx, opts, cfg, namespace, kubeContext)
+	}
 	return withController(ctx, cfg, opts, namespace, kubeContext, func(client *Client) error {
 		return executePilot(ctx, opts, cfg, client, namespace, kubeContext)
 	})
@@ -135,6 +146,25 @@ func ensurePilotResources(ctx context.Context, opts Options, namespace, kubeCont
 		}
 	}
 	return nil
+}
+
+func cleanPilot(ctx context.Context, opts Options, cfg *globalConfig, namespace, kubeContext string) error {
+	out, err := pilotKubectl(ctx, opts, namespace, kubeContext, "", "delete", "automations.faberops.dev,playbooks.faberops.dev,pods",
+		"--selector="+pilotManagedBy+"="+pilotManager, "--ignore-not-found", "--timeout="+pilotWait.String(), "-o", "name")
+	if err != nil {
+		return fmt.Errorf("clean pilot resources: %w", err)
+	}
+	deleted := strings.Fields(out)
+	if cfg.jsonOutput {
+		if deleted == nil {
+			deleted = []string{}
+		}
+		return writeJSON(opts.Stdout, map[string]any{"namespace": namespace, "deleted": deleted})
+	}
+	if len(deleted) == 0 {
+		return fprintf(opts.Stdout, "No pilot resources found in %s.\n", namespace)
+	}
+	return fprintf(opts.Stdout, "Deleted pilot resources in %s:\n%s\n", namespace, strings.Join(deleted, "\n"))
 }
 
 func pilotKubectl(ctx context.Context, opts Options, namespace, kubeContext, stdin string, args ...string) (string, error) {

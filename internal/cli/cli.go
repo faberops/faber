@@ -1455,7 +1455,7 @@ Global flags:
 
 Commands:
   version               Print CLI version and query /api/v1/health
-  pilot                 Run a read-only Pod readiness pilot
+  pilot [clean]         Run a read-only Pod readiness pilot or remove its resources
   status                Summarize controller, autonomy, sandbox, Connector and Automation health (--wait)
   doctor                Diagnose CRDs, RBAC, sandbox, Connectors and egress with fix hints
   observe               Stream live runs, verdicts and trust decisions

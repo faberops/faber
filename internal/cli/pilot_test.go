@@ -152,6 +152,32 @@ func testPilotRun(t *testing.T, jsonOutput bool) {
 	}
 }
 
+func TestPilotCleanSelectsOnlyManagedResources(t *testing.T) {
+	var out bytes.Buffer
+	called := false
+	err := Run(context.Background(), []string{"pilot", "clean", "--context", "isolated", "--namespace", "test-pilot"}, Options{
+		Stdout: &out, Stderr: &out,
+		EnvLookup: func(string) (string, bool) { return "", false },
+		PortForward: func(context.Context, PortForwardRequest, func(string) error) error {
+			t.Fatal("clean must not connect to the controller")
+			return nil
+		},
+		Kubectl: func(_ context.Context, stdin string, args ...string) (string, error) {
+			called = true
+			want := []string{"--namespace=test-pilot", "--context=isolated", "delete",
+				"automations.faberops.dev,playbooks.faberops.dev,pods",
+				"--selector=app.kubernetes.io/managed-by=faberctl-pilot", "--ignore-not-found", "--timeout=1m30s", "-o", "name"}
+			if stdin != "" || !reflect.DeepEqual(args, want) {
+				t.Fatalf("kubectl got stdin %q and args %v, want args %v", stdin, args, want)
+			}
+			return "pod/pilot-ready\n", nil
+		},
+	})
+	if err != nil || !called || out.String() != "Deleted pilot resources in test-pilot:\npod/pilot-ready\n" {
+		t.Fatalf("clean: called=%t, err=%v, output=%q", called, err, out.String())
+	}
+}
+
 func TestPilotRefusesUnmanagedResource(t *testing.T) {
 	err := ensurePilotResources(context.Background(), Options{
 		Kubectl: func(_ context.Context, _ string, args ...string) (string, error) {
