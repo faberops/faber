@@ -656,7 +656,7 @@ func (m *K8sWatchManager) handleEvent(
 	}
 	// Objects that are being deleted or suspended are not actionable. Triggering
 	// on them floods the queue with runs that can only be skipped again.
-	if ignoreWatchObject(obj) {
+	if ignoreWatchObject(eventType, obj) {
 		m.logger.Debug("k8s watch event ignored for deleting or suspended object",
 			slog.String("automation", automationName),
 			slog.String("trigger", watchSpec.triggerName),
@@ -1069,10 +1069,15 @@ func objectIdentity(u *unstructured.Unstructured) string {
 
 // ignoreWatchObject reports whether a watched object must not trigger a run.
 // Objects that are being deleted (metadata.deletionTimestamp) and objects that
-// are suspended (spec.suspend) are not actionable.
-func ignoreWatchObject(obj *unstructured.Unstructured) bool {
+// are suspended (spec.suspend) are not actionable. Deleted events are never
+// ignored, because their final object state usually carries a deletionTimestamp
+// and Automations may trigger on deletion itself.
+func ignoreWatchObject(eventType string, obj *unstructured.Unstructured) bool {
 	if obj == nil {
 		return true
+	}
+	if eventType == K8sEventDeleted {
+		return false
 	}
 	if obj.GetDeletionTimestamp() != nil {
 		return true
