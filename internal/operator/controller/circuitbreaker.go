@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	conditionTypeCircuitOpen        = "CircuitOpen"
+	conditionTypeCircuitOpen        = faberv1beta1.ConditionTypeCircuitOpen
 	reasonCircuitOpen               = "CircuitOpen"
 	reasonCircuitManualReset        = "ManualReset"
 	reasonNamespaceCostCapExceeded  = "NamespaceCostCapExceeded"

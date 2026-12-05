@@ -34,6 +34,11 @@ const (
 	K8sEventDeleted  = "Deleted"
 )
 
+// defaultK8sWatchObjectCooldown bounds how often one watched object may create
+// an AutomationRun when the Automation declares no explicit cooldown. It stops
+// delete and recreate cycles of the same object from flooding the queue.
+const defaultK8sWatchObjectCooldown = 10 * time.Minute
+
 // K8sWatchManagerConfig configures K8sWatchManager.
 type K8sWatchManagerConfig struct {
 	K8sClient       client.Client
@@ -198,6 +203,9 @@ type K8sWatchManager struct {
 	startOnce    sync.Once
 	automations  map[string]*activeAutomationWatches
 	matchedState map[transitionKey]bool
+	// objectCooldowns records the last time an object created a run for an
+	// Automation, keyed by automation and object identity.
+	objectCooldowns map[string]time.Time
 }
 
 // NewK8sWatchManager constructs a K8sWatchManager.
@@ -249,6 +257,7 @@ func NewK8sWatchManager(cfg K8sWatchManagerConfig) (*K8sWatchManager, error) {
 		startedCh:       make(chan struct{}),
 		automations:     make(map[string]*activeAutomationWatches),
 		matchedState:    make(map[transitionKey]bool),
+		objectCooldowns: make(map[string]time.Time),
 	}, nil
 }
 
@@ -410,6 +419,11 @@ func (m *K8sWatchManager) removeAutomationLocked(key string) {
 	for tk := range m.matchedState {
 		if tk.automationKey == key {
 			delete(m.matchedState, tk)
+		}
+	}
+	for cooldownKey := range m.objectCooldowns {
+		if strings.HasPrefix(cooldownKey, key+"|") {
+			delete(m.objectCooldowns, cooldownKey)
 		}
 	}
 }
@@ -640,6 +654,17 @@ func (m *K8sWatchManager) handleEvent(
 	if watchSpec.selector != nil && !watchSpec.selector.Matches(labels.Set(obj.GetLabels())) {
 		return
 	}
+	// Objects that are being deleted or suspended are not actionable. Triggering
+	// on them floods the queue with runs that can only be skipped again.
+	if ignoreWatchObject(obj) {
+		m.logger.Debug("k8s watch event ignored for deleting or suspended object",
+			slog.String("automation", automationName),
+			slog.String("trigger", watchSpec.triggerName),
+			slog.String("object", obj.GetNamespace()+"/"+obj.GetName()),
+			slog.Bool("suspended", objectSuspended(obj)),
+		)
+		return
+	}
 
 	var oldMap any
 	if oldObj != nil {
@@ -669,6 +694,15 @@ func (m *K8sWatchManager) handleEvent(
 	}
 
 	shouldFire := m.recordTransition(tk, eventType, matched)
+	if !matched {
+		// The object recovered, so a later regression may trigger the Automation
+		// again. A delete event keeps the cooldown, because the same object may
+		// be recreated under the same name.
+		if eventType != K8sEventDeleted {
+			m.clearObjectCooldown(automationKey, obj)
+		}
+		return
+	}
 	if !shouldFire {
 		return
 	}
@@ -726,6 +760,31 @@ func (m *K8sWatchManager) createRunForEvent(
 		return nil
 	}
 
+	// The controller skips runs while the per-automation circuit breaker is open.
+	// Creating them anyway only produces skipped AutomationRuns.
+	if automationCircuitOpen(auto) {
+		m.recordTriggerDrop(auto.Name, observability.TriggerDropReasonCircuitOpen,
+			slog.String("automation", auto.Name),
+			slog.String("trigger", watchSpec.triggerName),
+			slog.String("object", obj.GetNamespace()+"/"+obj.GetName()),
+		)
+		return nil
+	}
+
+	// One object may only create one run per cooldown window, so a delete and
+	// recreate cycle of the same object cannot flood the queue.
+	automationKey := namespace + "/" + auto.Name
+	objectCooldown := effectiveObjectCooldown(&resolved.Limits)
+	if m.objectCooldownActive(automationKey, obj, objectCooldown, m.now().UTC()) {
+		m.recordTriggerDrop(auto.Name, observability.TriggerDropReasonCooldown,
+			slog.String("automation", auto.Name),
+			slog.String("trigger", watchSpec.triggerName),
+			slog.String("object", obj.GetNamespace()+"/"+obj.GetName()),
+			slog.Duration("cooldown", objectCooldown),
+		)
+		return nil
+	}
+
 	inputJSON, err := m.cel.EvalInput(watchSpec.inputExpr, eventMap, nil)
 	if err != nil {
 		return fmt.Errorf("eval input cel: %w", err)
@@ -765,6 +824,7 @@ func (m *K8sWatchManager) createRunForEvent(
 		if submitErr := m.correlator.Submit(ctx, corrSpec, ev); submitErr != nil {
 			return fmt.Errorf("submit correlated k8s event: %w", submitErr)
 		}
+		m.recordObjectCooldown(automationKey, obj, m.now().UTC())
 		return nil
 	}
 
@@ -862,6 +922,7 @@ func (m *K8sWatchManager) createRunForEvent(
 		return fmt.Errorf("create automation run: %w", err)
 	}
 	m.queueGate.RecordCreated(run.Namespace, auto.Name, run.Name)
+	m.recordObjectCooldown(automationKey, obj, m.now().UTC())
 	m.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventTriggerAccepted,
 		Namespace: run.Namespace,
@@ -1004,4 +1065,106 @@ func objectIdentity(u *unstructured.Unstructured) string {
 		return uid
 	}
 	return u.GetNamespace() + "/" + u.GetName()
+}
+
+// ignoreWatchObject reports whether a watched object must not trigger a run.
+// Objects that are being deleted (metadata.deletionTimestamp) and objects that
+// are suspended (spec.suspend) are not actionable.
+func ignoreWatchObject(obj *unstructured.Unstructured) bool {
+	if obj == nil {
+		return true
+	}
+	if obj.GetDeletionTimestamp() != nil {
+		return true
+	}
+	return objectSuspended(obj)
+}
+
+// objectSuspended reports whether the watched object declares spec.suspend.
+func objectSuspended(obj *unstructured.Unstructured) bool {
+	if obj == nil {
+		return false
+	}
+	spec, ok := obj.Object["spec"].(map[string]any)
+	if !ok {
+		return false
+	}
+	suspend, ok := spec["suspend"].(bool)
+	return ok && suspend
+}
+
+// automationCircuitOpen reports whether the per-automation circuit breaker is
+// open. The controller publishes the breaker state as an Automation status
+// condition, so the trigger can avoid runs that would only be skipped again.
+func automationCircuitOpen(auto *faberv1beta1.Automation) bool {
+	if auto == nil {
+		return false
+	}
+	cond := meta.FindStatusCondition(auto.Status.Conditions, faberv1beta1.ConditionTypeCircuitOpen)
+	return cond != nil && cond.Status == metav1.ConditionTrue
+}
+
+// effectiveObjectCooldown returns the cooldown window that applies to one
+// watched object. The Automation cooldown wins, otherwise the default applies.
+func effectiveObjectCooldown(limits *faberv1beta1.RunLimits) time.Duration {
+	if limits != nil && limits.Cooldown != nil && limits.Cooldown.Duration > 0 {
+		return limits.Cooldown.Duration
+	}
+	return defaultK8sWatchObjectCooldown
+}
+
+// objectCooldownKey identifies one watched object inside one Automation.
+func objectCooldownKey(automationKey string, obj *unstructured.Unstructured) string {
+	if obj == nil {
+		return automationKey + "||"
+	}
+	return automationKey + "|" +
+		strings.TrimSpace(obj.GetKind()) + "|" +
+		strings.TrimSpace(obj.GetNamespace()) + "|" +
+		strings.TrimSpace(obj.GetName())
+}
+
+// objectCooldownActive reports whether the object already triggered the
+// Automation inside the cooldown window.
+func (m *K8sWatchManager) objectCooldownActive(automationKey string, obj *unstructured.Unstructured, cooldown time.Duration, now time.Time) bool {
+	if cooldown <= 0 {
+		return false
+	}
+	key := objectCooldownKey(automationKey, obj)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	last, ok := m.objectCooldowns[key]
+	if !ok {
+		return false
+	}
+	return now.Sub(last) < cooldown
+}
+
+// recordObjectCooldown stores the moment an object created a run.
+func (m *K8sWatchManager) recordObjectCooldown(automationKey string, obj *unstructured.Unstructured, now time.Time) {
+	key := objectCooldownKey(automationKey, obj)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.objectCooldowns[key] = now
+}
+
+// clearObjectCooldown forgets the cooldown of an object that recovered.
+func (m *K8sWatchManager) clearObjectCooldown(automationKey string, obj *unstructured.Unstructured) {
+	key := objectCooldownKey(automationKey, obj)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.objectCooldowns, key)
+}
+
+// recordTriggerDrop counts and logs a dropped k8s watch trigger.
+func (m *K8sWatchManager) recordTriggerDrop(policy, reason string, attrs ...slog.Attr) {
+	if m.metrics != nil {
+		m.metrics.IncTriggerDropped(policy, reason)
+	}
+	args := make([]any, 0, len(attrs)+1)
+	args = append(args, slog.String("reason", reason))
+	for _, attr := range attrs {
+		args = append(args, attr)
+	}
+	m.logger.Info("k8s watch trigger dropped", args...)
 }
