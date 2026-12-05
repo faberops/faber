@@ -100,8 +100,9 @@ spec:
                   Automation does not specify an explicit reference.
                 type: boolean
               secretRef:
-                description: SecretRef references a same-namespace Secret key holding
-                  authentication credentials.
+                description: |-
+                  SecretRef references a same-namespace Secret key holding authentication credentials.
+                  OpenAI-compatible endpoints that accept anonymous requests can omit this reference.
                 properties:
                   key:
                     description: Key within the Secret data map.

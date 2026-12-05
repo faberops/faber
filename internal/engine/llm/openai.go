@@ -202,7 +202,9 @@ func (c *OpenAIClient) Generate(ctx context.Context, req Request) (resp *Respons
 	if err != nil {
 		return nil, fmt.Errorf("llm(openai): create http request: %w", err)
 	}
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	httpResp, err := c.httpClient.Do(httpReq)

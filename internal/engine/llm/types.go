@@ -177,15 +177,14 @@ func NewClient(cfg ClientConfig) (Client, error) {
 	if cfg.BaseURL == "" {
 		return nil, errors.New("llm: base URL is required")
 	}
-	if cfg.APIKey == "" {
-		return nil, errors.New("llm: API key is required")
-	}
-
 	var base Client
 	switch proto {
 	case "", ProtocolOpenAI, "openai-chat", "openai-responses":
 		base = NewOpenAIClient(cfg)
 	case ProtocolAnthropic, "anthropic-messages":
+		if cfg.APIKey == "" {
+			return nil, errors.New("llm(anthropic): API key is required")
+		}
 		base = NewAnthropicClient(cfg)
 	default:
 		return nil, fmt.Errorf("llm: unsupported protocol %q", cfg.Protocol)

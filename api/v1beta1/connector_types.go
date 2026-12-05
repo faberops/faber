@@ -95,6 +95,7 @@ type ConnectorSpec struct {
 
 	// SecretRef references a same-namespace Secret key holding authentication credentials.
 	// +optional
+	// OpenAI-compatible endpoints that accept anonymous requests can omit this reference.
 	SecretRef *SecretKeyRef `json:"secretRef,omitempty"`
 
 	// Capabilities declares which operations (read, notify, write, trigger) this connector allows.

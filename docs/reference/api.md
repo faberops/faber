@@ -299,7 +299,7 @@ ConnectorSpec defines a typed external or in-cluster endpoint, its credential re
 | `spec.capabilities` | `[]string` | no | - | maxItems: `4`, item enum: `"read"`, `"notify"`, `"write"`, `"trigger"` | Capabilities declares which operations (read, notify, write, trigger) this connector allows. |
 | `spec.config` | `map[string]string` | no | - | - | Config holds optional non-secret type-specific key-value settings (for example protocol, defaultModel, roomId, hmacHeader, or tlsServerName). |
 | `spec.default` | `boolean` | no | - | - | Default marks this Connector as the namespace default for its Type when an Automation does not specify an explicit reference. |
-| `spec.secretRef` | `object` | no | - | - | SecretRef references a same-namespace Secret key holding authentication credentials. |
+| `spec.secretRef` | `object` | no | - | - | SecretRef references a same-namespace Secret key holding authentication credentials. OpenAI-compatible endpoints that accept anonymous requests can omit this reference. |
 | `spec.secretRef.key` | `string` | yes | - | minLength: `1`, maxLength: `253` | Key within the Secret data map. |
 | `spec.secretRef.name` | `string` | yes | - | minLength: `1`, maxLength: `253` | Name of the Secret in the same namespace. |
 | `spec.type` | `string` | yes | - | enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"`, `"datasource"` | Type selects the connector protocol and integration driver. |

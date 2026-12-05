@@ -35,6 +35,30 @@ func mustString(t *testing.T, v any) string {
 	return s
 }
 
+func TestOpenAIClientWithoutAPIKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := r.Header["Authorization"]; ok {
+			t.Error("anonymous endpoint received an Authorization header")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(`{"choices":[{"message":{"content":"mock result"},"finish_reason":"stop"}]}`)); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	}))
+	defer srv.Close()
+	client, err := NewClient(ClientConfig{Protocol: ProtocolOpenAI, BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Generate(context.Background(), Request{Model: "demo-model", Messages: []Message{{Role: RoleUser, Content: "Test"}}})
+	if err != nil || resp.Content != "mock result" {
+		t.Fatalf("Generate = %+v, %v", resp, err)
+	}
+	if _, err := NewClient(ClientConfig{Protocol: ProtocolAnthropic, BaseURL: srv.URL}); err == nil {
+		t.Fatal("expected Anthropic to require an API key")
+	}
+}
+
 func TestOpenAIClientPrefixCachingPricingAndTools(t *testing.T) {
 	var capturedAuth string
 	var capturedBody map[string]any
