@@ -2,7 +2,7 @@
 
 - **Status**: Accepted (locked for Faber v2.0.0, Wave 0 through Wave 4)
 - **Date**: 2026-12-01
-- **Applies to**: Faber operator, `faberctl`, Helm chart, and FaberOps Catalog v2
+- **Applies to**: Faber operator, `faberctl`, Helm chart, and the FaberOps Catalog
 
 ## Context
 
@@ -14,7 +14,7 @@ Faber v1 (`faberops.dev/v1alpha1`) grew organically to nine CustomResourceDefini
 4. **Missing trust primitives**: `RemediationRun` records `SandboxClaimName` without a cryptographically verifiable verdict digest or post-merge verification status, and autonomy promotion relies on a hardcoded recommendation streak rather than verified outcomes.
 5. **Narrow naming**: `GitOpsRepository`, `MaintenancePolicy`, and `RemediationRun` mislabel read-only incident triage, CVE response, IaC drift checks, and application code pull requests.
 
-To address these issues once cleanly, Faber v2 moves to `faberops.dev/v1beta1` behind an internal version-agnostic `EffectiveAutomation` seam (`internal/operator/effective`) so the controller runtime can transition from `v1alpha1` to `v1beta1` without rewriting `internal/engine`, `internal/store`, `internal/observability`, sandbox execution, or forge drivers.
+To address these issues once cleanly, Faber v2.0.0 moves to `faberops.dev/v1beta1` behind an internal version-agnostic `EffectiveAutomation` seam (`internal/operator/effective`) so the controller runtime can transition from `v1alpha1` to `v1beta1` without rewriting `internal/engine`, `internal/store`, `internal/observability`, sandbox execution, or forge drivers.
 
 ## Decision
 
@@ -80,7 +80,7 @@ Discovered URLs are matched against bound `Repository` objects in the owning nam
 
 ### 5. Slim Operational Memory (FTS5 and Gold/Silver/Bronze Quarantine)
 
-Faber v2 ships operational memory with zero extra pods, backed by SQLite FTS5 and PostgreSQL `tsvector` in `internal/store`, omitting embeddings and neural rerankers from v2.0.0 (deferred behind a single flag in v2.1):
+Faber v2.0.0 ships operational memory with zero extra pods, backed by SQLite FTS5 and PostgreSQL `tsvector` in `internal/store`, omitting embeddings and neural rerankers from v2.0.0 (deferred behind a single flag in v2.1):
 
 | Tier | Source | Allowed use |
 | --- | --- | --- |
@@ -96,9 +96,9 @@ Safety invariants for operational memory:
 - **PII hygiene and batch compaction**: The redactor strips both secrets and PII (emails and IPs from logs) with cascading forget support. Context compaction runs in batches on threshold crossings to preserve provider prompt caches.
 - **Minimal configuration**: Only `memory.enabled` in Helm values and `spec.memory: false` on `Automation` are exposed as knobs.
 
-### 6. Catalog v2 Categories and Safety Contracts
+### 6. Catalog Categories and Safety Contracts
 
-FaberOps Catalog v2 (`github.com/faberops/catalog`) aligns its four categories directly to the `v1beta1` domain model and preserves the four-tab Web GUI browser:
+The FaberOps Catalog (`github.com/faberops/catalog`) aligns its four categories directly to the `v1beta1` domain model and preserves the four-tab Web GUI browser:
 
 - `playbooks/`: Investigation and remediation playbooks (absorbing v1 recipes and action outputs).
 - `connectors/`: Typed external endpoints (LLM, Prometheus, Loki, VictoriaLogs, Alertmanager, Grafana Alerting, Slack with interactive approvals, Matrix, Webhook, MCP, and P1/P2 integrations).
@@ -118,6 +118,6 @@ Every pack `pack.yaml` declares a machine-enforced safety contract validated by 
 - **Wave 0 (this milestone)**: Rename `internal/gitops/` to `internal/operator/`, consolidate `internal/operator/github/` into `internal/operator/forge/github/`, introduce the version-agnostic `internal/operator/effective` seam with a `v1alpha1` adapter wired into `internal/operator/controller`, and lock this ADR while keeping 100% of `v1alpha1` CRDs, presets, evals, and `kind` E2E tests green.
 - **Wave 1 (`v2.0.0-alpha.1`)**: Introduce `api/v1beta1` types and CRDs, swap the `EffectiveAutomation` builder to `v1beta1`, ship `faberctl migrate`, retire `v1alpha1` kinds and presets, and land the single trust formula, `status.evidence` verdict gate, server-side dry-run, and batch compaction.
 - **Wave 2 (`v2.0.0-alpha.2`)**: Add `internal/connector` with a normalized alert envelope, Slack interactive approvals, Ownership resolver, per-automation actor impersonation, and post-merge `status.verification`.
-- **Wave 3 (`v2.0.0-beta.1`)**: Add slim FTS5 Gold/Silver/Bronze memory, Catalog v2 restructure with five-case eval CI enforcement, and live `home-ops` migration preserving SQLite run history.
+- **Wave 3 (`v2.0.0-beta.1`)**: Add slim FTS5 Gold/Silver/Bronze memory, Catalog restructure with five-case eval CI enforcement, and live `home-ops` migration preserving SQLite run history.
 - **Wave 4 (`v2.0.0` GA)**: Complete documentation refresh, Shadow Scorecard v2, and end-to-end verification on `kind`.
 - **Engine architecture boundary preserved**: `internal/engine/` remains decoupled from `internal/operator/` and `api/`, enforced mechanically by `TestEnginePackageBoundary` in `internal/engine/boundary_test.go`. (The earlier public Go SDK wrappers under `pkg/engine` and `pkg/trigger` were subsequently removed prior to `v2.0.0` GA so Faber extends declaratively via CRDs, BYO validator images, Starlark Code Mode, and Apache-2.0 OCI Catalogs.)
