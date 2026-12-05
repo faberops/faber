@@ -25,7 +25,7 @@ Or install directly with Helm:
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.8 \
+  --version 2.4.9 \
   --namespace faber \
   --create-namespace \
   --set proba.enabled=true

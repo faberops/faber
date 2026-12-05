@@ -1,6 +1,6 @@
 services:
   faber:
-    image: ghcr.io/faberops/faber-standalone:v2.4.8
+    image: ghcr.io/faberops/faber-standalone:v2.4.9
     build:
       context: ../..
       dockerfile: Dockerfile.standalone
@@ -32,7 +32,7 @@ services:
       start_period: 5s
 
   proba:
-    image: ghcr.io/faberops/proba:v2.4.8
+    image: ghcr.io/faberops/proba:v2.4.9
     depends_on:
       faber:
         condition: service_healthy

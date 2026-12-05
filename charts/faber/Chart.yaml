@@ -2,8 +2,8 @@ apiVersion: v2
 name: faber
 description: Self-maintaining GitOps operator for Kubernetes with checkpointed HITL approvals and isolated gVisor sandboxes
 type: application
-version: 2.4.8
-appVersion: "v2.4.8"
+version: 2.4.9
+appVersion: "v2.4.9"
 kubeVersion: ">=1.28.0-0"
 home: https://faberops.dev
 sources:
