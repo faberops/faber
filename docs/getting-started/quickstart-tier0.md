@@ -7,14 +7,13 @@ Start with a deterministic Pod check. It uses no model, Git credential, or Conne
 - A test Kubernetes cluster (1.28 or newer), such as a local `kind` cluster. Your active Kubernetes context must point to it and allow installation of cluster-scoped CRDs and RBAC.
 - `kubectl`, Helm 3.12 or newer, `curl`, and `jq`.
 - Access to public chart and image registries. No registry login is required for the public images.
-- A Faber build that supports pre-checks without a model Connector. The chart pin below follows the release metadata. If the Automation reports `no llm Connector bound`, the published build is older than that support and the smoke test below cannot run yet.
 
 ## Install Faber
 
 ```bash
 FABER_CONTEXT=$(kubectl config current-context)
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.5 \
+  --version 2.4.6 \
   --kube-context "$FABER_CONTEXT" \
   --namespace faber --create-namespace \
   --set proba.enabled=false --wait --timeout 180s
