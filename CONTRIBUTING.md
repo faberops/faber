@@ -33,6 +33,9 @@ make check-docs
 # Lint and smoke-test the Helm chart (SQLite and PostgreSQL HA presets)
 make helm-check
 
+# Report the Actions cache size of this repository and compare it with the limit
+make actions-cache-usage
+
 # Run offline evals
 make eval
 

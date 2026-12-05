@@ -22,7 +22,7 @@ UI_WEB_DIR := ui
 API_DOC_OUT ?= docs/reference/api.md
 CLI_DOC_OUT ?= docs/reference/cli.md
 
-.PHONY: all ui-typecheck ui-build build build-faberctl build-standalone build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas check-dockerfile gen-docs sync-version bump-version check-docs helm-check tool-versions eval vet fmt test test-race lint tidy clean
+.PHONY: all ui-typecheck ui-build build build-faberctl build-standalone build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas check-dockerfile gen-docs sync-version bump-version check-docs helm-check tool-versions eval vet fmt test test-race lint tidy clean actions-cache-usage
 
 all: generate manifests sync-crds ui-build check-sandbox-schemas check-docs vet test-race eval lint helm-check build build-faberctl build-standalone
 
@@ -76,6 +76,9 @@ check-sandbox-schemas:
 
 check-dockerfile:
 	GO="$(GO)" ./scripts/check-dockerfile-context.sh
+
+actions-cache-usage:
+	./scripts/actions-cache-usage.sh
 
 DOCGEN_SYNC_VERSION ?= true
 
