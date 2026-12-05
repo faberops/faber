@@ -1,13 +1,13 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -39,9 +39,10 @@ const (
 // controller requires.
 var faberCRDResources = []string{"automationruns", "automations", "connectors", "playbooks", "repositories", "targetclusters", "trustpolicies"}
 
-// PortForwardRequest describes the Proba service port-forward faberctl opens.
+// PortForwardRequest describes a service port-forward faberctl opens.
 type PortForwardRequest struct {
 	Kubectl    string
+	Context    string
 	Namespace  string
 	Service    string
 	LocalPort  int
@@ -147,9 +148,9 @@ func (r *HealthReport) failures() int {
 	return n
 }
 
-func defaultKubeClient(_ context.Context) (kubernetes.Interface, error) {
+func defaultKubeClient(kubeContext string) (kubernetes.Interface, error) {
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
-	clientCfg := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, &clientcmd.ConfigOverrides{})
+	clientCfg := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, &clientcmd.ConfigOverrides{CurrentContext: kubeContext})
 	restCfg, err := clientCfg.ClientConfig()
 	if err != nil {
 		return nil, err
@@ -158,11 +159,11 @@ func defaultKubeClient(_ context.Context) (kubernetes.Interface, error) {
 	return kubernetes.NewForConfig(restCfg)
 }
 
-func kubeClientFor(ctx context.Context, opts Options) (kubernetes.Interface, error) {
+func kubeClientFor(ctx context.Context, opts Options, kubeContext string) (kubernetes.Interface, error) {
 	if opts.KubeClient != nil {
 		return opts.KubeClient(ctx)
 	}
-	return defaultKubeClient(ctx)
+	return defaultKubeClient(kubeContext)
 }
 
 func apiUnreachableHint(server string) string {
@@ -177,11 +178,13 @@ func runStatus(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 	registerGlobalFlags(fs, gcfg)
 	var (
 		namespace    string
+		kubeContext  string
 		wait         bool
 		waitDuration time.Duration
 		interval     time.Duration
 	)
 	fs.StringVar(&namespace, "namespace", defaultFaberNamespace, "Namespace of the faber release for Kubernetes checks")
+	fs.StringVar(&kubeContext, "context", "", "Kubernetes context for the controller connection and checks")
 	fs.BoolVar(&wait, "wait", false, "Wait until the controller is healthy and every Connector is ready")
 	fs.DurationVar(&waitDuration, "wait-duration", 5*time.Minute, "Maximum time to wait with --wait")
 	fs.DurationVar(&interval, "interval", 2*time.Second, "Poll interval with --wait")
@@ -195,12 +198,13 @@ func runStatus(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 	if fs.NArg() > 0 {
 		return fmt.Errorf("status accepts no positional arguments, got %q", fs.Arg(0))
 	}
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
+	return withController(ctx, gcfg, opts, namespace, kubeContext, func(client *Client) error {
+		return reportStatus(ctx, client, opts, gcfg, namespace, kubeContext, wait, waitDuration, interval)
+	})
+}
 
-	report := collectStatus(ctx, client, opts, namespace)
+func reportStatus(ctx context.Context, client *Client, opts Options, gcfg *globalConfig, namespace, kubeContext string, wait bool, waitDuration, interval time.Duration) error {
+	report := collectStatus(ctx, client, opts, namespace, kubeContext)
 	if wait {
 		deadline := time.Now().Add(waitDuration)
 		for !statusReady(report) {
@@ -215,7 +219,7 @@ func runStatus(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 				return ctx.Err()
 			case <-time.After(interval):
 			}
-			report = collectStatus(ctx, client, opts, namespace)
+			report = collectStatus(ctx, client, opts, namespace, kubeContext)
 		}
 	}
 	if err := writeHealthReport(opts, gcfg, report, "Status"); err != nil {
@@ -238,7 +242,7 @@ func statusReady(r *HealthReport) bool {
 	return true
 }
 
-func collectStatus(ctx context.Context, client *Client, opts Options, namespace string) *HealthReport {
+func collectStatus(ctx context.Context, client *Client, opts Options, namespace, kubeContext string) *HealthReport {
 	report := &HealthReport{Server: client.BaseURL(), Level: LevelOK, CheckedAt: time.Now().UTC(), Autonomy: "UNKNOWN"}
 
 	health, err := client.Health(ctx)
@@ -254,7 +258,7 @@ func collectStatus(ctx context.Context, client *Client, opts Options, namespace 
 		return report
 	}
 
-	if kube, kerr := kubeClientFor(ctx, opts); kerr == nil {
+	if kube, kerr := kubeClientFor(ctx, opts, kubeContext); kerr == nil {
 		report.add(deploymentCheck(ctx, kube, namespace))
 		report.add(sandboxCheck(ctx, kube))
 	} else {
@@ -430,8 +434,9 @@ func runDoctor(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 	fs := flag.NewFlagSet("faberctl doctor", flag.ContinueOnError)
 	fs.SetOutput(opts.Stderr)
 	registerGlobalFlags(fs, gcfg)
-	var namespace, serviceAccount string
+	var namespace, serviceAccount, kubeContext string
 	fs.StringVar(&namespace, "namespace", defaultFaberNamespace, "Namespace of the faber release")
+	fs.StringVar(&kubeContext, "context", "", "Kubernetes context for the controller connection and checks")
 	fs.StringVar(&serviceAccount, "service-account", "faber", "Controller ServiceAccount name for RBAC checks")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -443,22 +448,19 @@ func runDoctor(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 	if fs.NArg() > 0 {
 		return fmt.Errorf("doctor accepts no positional arguments, got %q", fs.Arg(0))
 	}
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-
-	report := collectDoctor(ctx, client, opts, namespace, serviceAccount)
-	if err := writeHealthReport(opts, gcfg, report, "Doctor"); err != nil {
-		return err
-	}
-	if n := report.failures(); n > 0 {
-		return fmt.Errorf("doctor: %d of %d checks failing", n, len(report.Checks))
-	}
-	return nil
+	return withController(ctx, gcfg, opts, namespace, kubeContext, func(client *Client) error {
+		report := collectDoctor(ctx, client, opts, namespace, serviceAccount, kubeContext)
+		if err := writeHealthReport(opts, gcfg, report, "Doctor"); err != nil {
+			return err
+		}
+		if n := report.failures(); n > 0 {
+			return fmt.Errorf("doctor: %d of %d checks failing", n, len(report.Checks))
+		}
+		return nil
+	})
 }
 
-func collectDoctor(ctx context.Context, client *Client, opts Options, namespace, serviceAccount string) *HealthReport {
+func collectDoctor(ctx context.Context, client *Client, opts Options, namespace, serviceAccount, kubeContext string) *HealthReport {
 	report := &HealthReport{Server: client.BaseURL(), Level: LevelOK, CheckedAt: time.Now().UTC()}
 
 	apiUp := false
@@ -490,7 +492,7 @@ func collectDoctor(ctx context.Context, client *Client, opts Options, namespace,
 		}
 	}
 
-	kube, kerr := kubeClientFor(ctx, opts)
+	kube, kerr := kubeClientFor(ctx, opts, kubeContext)
 	if kerr != nil {
 		for _, name := range []string{"crds", "rbac", "sandbox", "egress"} {
 			report.add(HealthCheck{Name: name, Level: LevelSkip, Summary: "no Kubernetes access: " + kerr.Error(), Hint: "set KUBECONFIG to a context for the faber cluster"})
@@ -901,55 +903,119 @@ func runProba(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 	})
 }
 
+func withController(ctx context.Context, cfg *globalConfig, opts Options, namespace, kubeContext string, run func(*Client) error) error {
+	useClient := func(cfg *globalConfig) error {
+		client, err := newAPIClient(cfg, opts, 0)
+		if err != nil {
+			return err
+		}
+		return run(client)
+	}
+	if cfg.outputErr != nil {
+		return cfg.outputErr
+	}
+	if cfg.serverSet {
+		return useClient(cfg)
+	}
+	if namespace == "" {
+		namespace = defaultFaberNamespace
+	}
+	forward := opts.PortForward
+	if forward == nil {
+		forward = kubectlPortForward
+	}
+	forwardCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err := forward(forwardCtx, PortForwardRequest{
+		Kubectl: "kubectl", Context: kubeContext, Namespace: namespace, Service: "faber", RemotePort: 8080,
+	}, func(url string) error {
+		defer cancel()
+		local := *cfg
+		local.server = url
+		return useClient(&local)
+	})
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 func kubectlPortForward(ctx context.Context, req PortForwardRequest, ready func(string) error) error {
-	// #nosec G204 -- kubectl path, namespace, service and ports come from the operator's own faberctl flags
-	cmd := exec.CommandContext(ctx, req.Kubectl, "-n", req.Namespace, "port-forward", "--address", "127.0.0.1",
-		"svc/"+req.Service, fmt.Sprintf("%d:%d", req.LocalPort, req.RemotePort))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var args []string
+	if req.Context != "" {
+		args = append(args, "--context="+req.Context)
+	}
+	// An empty local port lets kubectl bind an available port atomically.
+	var localPort string
+	if req.LocalPort != 0 {
+		localPort = strconv.Itoa(req.LocalPort)
+	}
+	args = append(args, "-n", req.Namespace, "port-forward", "--address", "127.0.0.1",
+		"svc/"+req.Service, localPort+":"+strconv.Itoa(req.RemotePort))
+	// #nosec G204 -- kubectl path, context, namespace, service and ports come from the operator's own faberctl flags
+	cmd := exec.CommandContext(ctx, req.Kubectl, args...)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("read kubectl port-forward output: %w", err)
+	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start %s port-forward: %w", req.Kubectl, err)
 	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
 
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(req.LocalPort))
-	deadline := time.Now().Add(20 * time.Second)
-	dialer := net.Dialer{Timeout: 300 * time.Millisecond}
-	for {
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
-		if err == nil {
-			if cerr := conn.Close(); cerr != nil {
-				return fmt.Errorf("close port-forward probe: %w", cerr)
+	listening := make(chan string, 1)
+	exited := make(chan struct{})
+	var waitErr error
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			if addr, ok := strings.CutPrefix(scanner.Text(), "Forwarding from 127.0.0.1:"); ok {
+				port, _, ok := strings.Cut(addr, " -> ")
+				if p, err := strconv.Atoi(port); ok && err == nil && p > 0 && p <= 65535 {
+					select {
+					case listening <- "http://127.0.0.1:" + strconv.Itoa(p):
+					default:
+					}
+				}
 			}
-			break
 		}
-		select {
-		case werr := <-exited:
-			return fmt.Errorf("port-forward to svc/%s in %s exited: %w %s", req.Service, req.Namespace, werr, strings.TrimSpace(stderr.String()))
-		case <-ctx.Done():
+		waitErr = cmd.Wait()
+		close(exited)
+	}()
+	defer func() {
+		cancel()
+		<-exited
+	}()
+	exitError := func() error {
+		if ctx.Err() != nil {
 			return nil
-		case <-time.After(200 * time.Millisecond):
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("port-forward to svc/%s in %s not ready after 20s, is proba.enabled=true", req.Service, req.Namespace)
+		if waitErr == nil {
+			waitErr = errors.New("kubectl stopped forwarding")
 		}
+		return fmt.Errorf("port-forward to svc/%s in %s exited: %w %s", req.Service, req.Namespace, waitErr, strings.TrimSpace(stderr.String()))
 	}
-	if err := ready("http://" + addr); err != nil {
-		return err
+
+	select {
+	case url := <-listening:
+		if err := ready(url); err != nil {
+			return err
+		}
+	case <-exited:
+		return exitError()
+	case <-ctx.Done():
+		return nil
+	case <-time.After(20 * time.Second):
+		return fmt.Errorf("port-forward to svc/%s in %s not ready after 20s", req.Service, req.Namespace)
 	}
 	select {
 	case <-ctx.Done():
-		// The context kills kubectl, so its exit error is expected here.
-		if werr := <-exited; werr != nil && ctx.Err() == nil {
-			return werr
-		}
 		return nil
-	case werr := <-exited:
-		if werr != nil {
-			return fmt.Errorf("port-forward exited: %w %s", werr, strings.TrimSpace(stderr.String()))
-		}
-		return nil
+	case <-exited:
+		return exitError()
 	}
 }
 

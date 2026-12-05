@@ -33,7 +33,7 @@ type Options struct {
 	// KubeClient returns a Kubernetes client for status and doctor checks.
 	// Nil uses the current kubeconfig.
 	KubeClient func(ctx context.Context) (kubernetes.Interface, error)
-	// PortForward opens the Proba port-forward and calls ready with the local
+	// PortForward opens a Kubernetes service port-forward and calls ready with the local
 	// URL. Nil runs kubectl port-forward.
 	PortForward func(ctx context.Context, req PortForwardRequest, ready func(url string) error) error
 	// OpenURL opens a URL in a browser. Nil uses xdg-open or open.
@@ -42,6 +42,7 @@ type Options struct {
 
 type globalConfig struct {
 	server     string
+	serverSet  bool
 	token      string
 	tokenSet   bool
 	jsonOutput bool
@@ -66,10 +67,15 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		opts.Version = "dev"
 	}
 
+	server := envOrDefault(opts.EnvLookup, "FABER_SERVER", "")
 	gcfg := globalConfig{
-		server:  envOrDefault(opts.EnvLookup, "FABER_SERVER", DefaultServerURL),
-		token:   envOrDefault(opts.EnvLookup, "FABER_TOKEN", ""),
-		timeout: DefaultTimeout,
+		server:    server,
+		serverSet: server != "",
+		token:     envOrDefault(opts.EnvLookup, "FABER_TOKEN", ""),
+		timeout:   DefaultTimeout,
+	}
+	if !gcfg.serverSet {
+		gcfg.server = DefaultServerURL
 	}
 
 	topFS := flag.NewFlagSet("faberctl", flag.ContinueOnError)
@@ -174,6 +180,8 @@ func markTimeoutIfSet(fs *flag.FlagSet, cfg *globalConfig) {
 			cfg.timeoutSet = true
 		case "token":
 			cfg.tokenSet = true
+		case "server":
+			cfg.serverSet = true
 		}
 	})
 }
@@ -1034,11 +1042,13 @@ func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts O
 	registerGlobalFlags(fs, gcfg)
 
 	var (
-		days      int
-		namespace string
+		days        int
+		namespace   string
+		kubeContext string
 	)
 	fs.IntVar(&days, "days", 7, "Rolling lookback window in days (1 to 365)")
-	fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
+	fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace and forward to that namespace (default faber for the connection)")
+	fs.StringVar(&kubeContext, "context", "", "Kubernetes context for the controller connection")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -1058,10 +1068,12 @@ func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts O
 		return fmt.Errorf("--days must be between 1 and 365")
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
+	return withController(ctx, gcfg, opts, namespace, kubeContext, func(client *Client) error {
+		return writeScorecard(ctx, client, opts, gcfg, outFormat, days, namespace)
+	})
+}
+
+func writeScorecard(ctx context.Context, client *Client, opts Options, gcfg *globalConfig, outFormat string, days int, namespace string) error {
 	if gcfg.jsonOutput {
 		outFormat = "json"
 	}
