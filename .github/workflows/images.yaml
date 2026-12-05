@@ -41,49 +41,57 @@ jobs:
           AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
-          build_sandbox=false
-          build_sandbox_security=false
-          build_sandbox_iac=false
-          build_sandbox_gitops=false
-          if [ "${EVENT_NAME}" = "workflow_dispatch" ] || [[ "${REF}" == refs/tags/v* ]]; then
-            build_sandbox=true
-            build_sandbox_security=true
-            build_sandbox_iac=true
-            build_sandbox_gitops=true
-          elif [ -z "${BEFORE}" ] || [ "${BEFORE}" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            build_sandbox=true
-            build_sandbox_security=true
-            build_sandbox_iac=true
-            build_sandbox_gitops=true
-          else
-            if [ -n "$(git diff --name-only "${BEFORE}" "${AFTER}" -- sandbox-image/ ':!sandbox-image/security/**' ':!sandbox-image/iac/**' ':!sandbox-image/gitops/**')" ]; then
-              build_sandbox=true
-            fi
-            if [ -n "$(git diff --name-only "${BEFORE}" "${AFTER}" -- sandbox-image/security/)" ]; then
-              build_sandbox_security=true
-            fi
-            if [ -n "$(git diff --name-only "${BEFORE}" "${AFTER}" -- sandbox-image/iac/)" ]; then
-              build_sandbox_iac=true
-            fi
-            if [ -n "$(git diff --name-only "${BEFORE}" "${AFTER}" -- sandbox-image/gitops/)" ]; then
-              build_sandbox_gitops=true
-            fi
+          rebuild_all=false
+          if [[ "${EVENT_NAME}" == workflow_dispatch || "${REF}" == refs/tags/* ||
+                -z "${BEFORE}" || "${BEFORE}" == 0000000000000000000000000000000000000000 ]] ||
+              ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            rebuild_all=true
+          fi
+
+          changed() {
+            [[ "${rebuild_all}" == true ]] && return 0
+            local paths
+            paths=$(git diff --name-only "${BEFORE}" "${AFTER}" -- .github/workflows/images.yaml "$@") || exit "$?"
+            [[ -n "${paths}" ]]
+          }
+
+          images=()
+          add_image() {
+            images+=("$(jq -cn --arg name "$1" --arg dockerfile "$2" --arg context "$3" \
+              '{name:$name,dockerfile:$dockerfile,context:$context}')")
+          }
+
+          # Keep these shared inputs in sync with the COPY lines in both Go Dockerfiles.
+          go_inputs=(.dockerignore go.mod go.sum api/ config/crd/ internal/catalog/ internal/connector/
+            internal/engine/ internal/observability/ internal/operator/ internal/store/
+            ':(glob)internal/ui/*.go' internal/upgrades/)
+          if changed Dockerfile Dockerfile.dockerignore cmd/faber-controller/ "${go_inputs[@]}"; then
+            add_image faber-controller ./Dockerfile .
+          fi
+          if changed Dockerfile.standalone Dockerfile.standalone.dockerignore cmd/faber-standalone/ internal/standalone/ "${go_inputs[@]}"; then
+            add_image faber-standalone ./Dockerfile.standalone .
+          fi
+          if changed ui/Dockerfile ui/.dockerignore ui/Dockerfile.dockerignore ui/package.json ui/pnpm-lock.yaml \
+              ui/pnpm-workspace.yaml ui/index.html ui/tsconfig.json ui/vite.config.ts ui/public/ ui/src/ ui/nginx/; then
+            add_image proba ./ui/Dockerfile ./ui
+          fi
+          if changed sandbox-image/ ':!sandbox-image/security/**' ':!sandbox-image/iac/**' ':!sandbox-image/gitops/**'; then
+            add_image faber-sandbox ./sandbox-image/Dockerfile ./sandbox-image
           fi
 
           {
-            if [ "${build_sandbox}" = "true" ]; then
-              echo 'images=[{"name":"faber-controller","dockerfile":"./Dockerfile","context":"."},{"name":"faber-standalone","dockerfile":"./Dockerfile.standalone","context":"."},{"name":"proba","dockerfile":"./ui/Dockerfile","context":"./ui"},{"name":"faber-sandbox","dockerfile":"./sandbox-image/Dockerfile","context":"./sandbox-image"}]'
-            else
-              echo 'images=[{"name":"faber-controller","dockerfile":"./Dockerfile","context":"."},{"name":"faber-standalone","dockerfile":"./Dockerfile.standalone","context":"."},{"name":"proba","dockerfile":"./ui/Dockerfile","context":"./ui"}]'
-            fi
-            echo "build_sandbox_security=${build_sandbox_security}"
-            echo "build_sandbox_iac=${build_sandbox_iac}"
-            echo "build_sandbox_gitops=${build_sandbox_gitops}"
+            printf 'images=%s\n' "$(printf '%s\n' "${images[@]}" | jq -cs '.')"
+            for variant in security iac gitops; do
+              build=false
+              if changed "sandbox-image/${variant}/"; then build=true; fi
+              printf 'build_sandbox_%s=%s\n' "${variant}" "${build}"
+            done
           } >> "${GITHUB_OUTPUT}"
 
   build-and-push:
     name: Build and sign ${{ matrix.name }}
     needs: changes
+    if: needs.changes.outputs.images != '[]'
     runs-on: ubuntu-latest
     permissions:
       contents: read
