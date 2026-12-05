@@ -963,7 +963,7 @@ func runCatalogPublish(ctx context.Context, args []string, gcfg *globalConfig, o
 	if gcfg.tokenSet {
 		rawToken = strings.TrimSpace(gcfg.token)
 	} else {
-		rawToken = strings.TrimSpace(envOrDefault(opts.EnvLookup, "FABER_CATALOG_TOKEN", ""))
+		rawToken = envValue(opts.EnvLookup, "FABER_CATALOG_TOKEN")
 	}
 	auth := parseCLICatalogAuth(rawToken)
 
@@ -992,7 +992,7 @@ func runCatalogPublish(ctx context.Context, args []string, gcfg *globalConfig, o
 }
 
 func newCLICatalogManager(rawSources []string, opts Options) (*catalog.CatalogManager, string, error) {
-	rawToken := strings.TrimSpace(envOrDefault(opts.EnvLookup, "FABER_CATALOG_TOKEN", ""))
+	rawToken := envValue(opts.EnvLookup, "FABER_CATALOG_TOKEN")
 	auth := parseCLICatalogAuth(rawToken)
 
 	ociOpts := catalog.OCIOptions{Auth: auth}

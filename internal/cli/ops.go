@@ -990,8 +990,10 @@ func kubectlPortForward(ctx context.Context, req PortForwardRequest, ready func(
 		<-exited
 	}()
 	exitError := func() error {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return nil
+		default:
 		}
 		if waitErr == nil {
 			waitErr = errors.New("kubectl stopped forwarding")

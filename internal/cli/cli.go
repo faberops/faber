@@ -69,11 +69,11 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		opts.Version = "dev"
 	}
 
-	server := envOrDefault(opts.EnvLookup, "FABER_SERVER", "")
+	server := envValue(opts.EnvLookup, "FABER_SERVER")
 	gcfg := globalConfig{
 		server:    server,
 		serverSet: server != "",
-		token:     envOrDefault(opts.EnvLookup, "FABER_TOKEN", ""),
+		token:     envValue(opts.EnvLookup, "FABER_TOKEN"),
 		timeout:   DefaultTimeout,
 	}
 	if !gcfg.serverSet {
@@ -910,11 +910,11 @@ func requireSingleArg(label, leading string, remaining []string) (string, error)
 	return val, nil
 }
 
-func envOrDefault(lookup func(string) (string, bool), key, fallback string) string {
-	if v, ok := lookup(key); ok && strings.TrimSpace(v) != "" {
+func envValue(lookup func(string) (string, bool), key string) string {
+	if v, ok := lookup(key); ok {
 		return strings.TrimSpace(v)
 	}
-	return fallback
+	return ""
 }
 
 func writeUsage(w io.Writer, msg string) {
