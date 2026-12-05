@@ -80,6 +80,12 @@ func runPilot(ctx context.Context, args []string, cfg *globalConfig, opts Option
 	if command == "pilot clean" {
 		return cleanPilot(ctx, opts, cfg, namespace, kubeContext)
 	}
+	if !cfg.serverSet {
+		// Helm can return before the controller Pod is ready to port-forward.
+		if _, err := pilotKubectl(ctx, opts, namespace, kubeContext, "", "rollout", "status", "deployment/faber", "--timeout="+pilotWait.String()); err != nil {
+			return fmt.Errorf("wait for the Faber controller: %w", err)
+		}
+	}
 	return withController(ctx, cfg, opts, namespace, kubeContext, func(client *Client) error {
 		return executePilot(ctx, opts, cfg, client, namespace, kubeContext)
 	})
@@ -228,7 +234,11 @@ func writePilotReport(opts Options, cfg *globalConfig, report pilotReport) error
 		return writeJSON(opts.Stdout, report)
 	}
 	card := report.Scorecard
+	shadowRuns := "shadow runs"
+	if card.ShadowRuns == 1 {
+		shadowRuns = "shadow run"
+	}
 	return fprintf(opts.Stdout, "Checked Pod readiness: %s/%s\nResult: %s\nNo model was used.\nRun cost: $%.2f\n"+
-		"7-day scorecard: %d shadow runs, %.1f%% pre-check skip rate, $%.4f model spend\nNext: %s\n",
-		report.Namespace, report.Pod, report.Result, report.CostUSD, card.ShadowRuns, card.PreCheckSkipRate*100, card.ModelSpendUSD, report.NextStep)
+		"7-day scorecard: %d %s, %.1f%% pre-check skip rate, $%.4f model spend\nNext: %s\n",
+		report.Namespace, report.Pod, report.Result, report.CostUSD, card.ShadowRuns, shadowRuns, card.PreCheckSkipRate*100, card.ModelSpendUSD, report.NextStep)
 }

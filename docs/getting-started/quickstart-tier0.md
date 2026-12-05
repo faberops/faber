@@ -18,7 +18,7 @@ The installer puts `faberctl` in `~/.local/bin`. Make sure that directory is on 
 
 ## 3. Run the pilot
 
-Once the controller is running, check a test Pod. The pilot opens and closes its own connection to Faber. It creates its own test resources and does not change your workloads or Git.
+Check a test Pod. The pilot waits for Faber and opens and closes its own connection. It creates test resources without changing your workloads or Git.
 
 ```bash
 faberctl pilot
@@ -31,7 +31,7 @@ Checked Pod readiness: faber/pilot-ready
 Result: Ready (pre-check passed)
 No model was used.
 Run cost: $0.00
-7-day scorecard: 1 shadow runs, 100.0% pre-check skip rate, $0.0000 model spend
+7-day scorecard: 1 shadow run, 100.0% pre-check skip rate, $0.0000 model spend
 Next: faberctl scorecard --days 7
 ```
 

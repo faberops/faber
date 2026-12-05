@@ -85,14 +85,18 @@ func testPilotRun(t *testing.T, jsonOutput bool) {
 			return err
 		},
 		Kubectl: func(_ context.Context, stdin string, args ...string) (string, error) {
-			if !healthy.Load() || triggered.Load() {
-				t.Error("kubectl should run after the health check and before the trigger")
+			if args[2] != "rollout" && (!healthy.Load() || triggered.Load()) {
+				t.Error("pilot resources should be read or changed after the health check and before the trigger")
 			}
 			if !reflect.DeepEqual(args[:2], []string{"--namespace=test-pilot", "--context=isolated"}) {
 				t.Errorf("unscoped kubectl call: %v", args)
 			}
 			operations = append(operations, args[2])
 			switch args[2] {
+			case "rollout":
+				if healthy.Load() || !reflect.DeepEqual(args[3:], []string{"status", "deployment/faber", "--timeout=1m30s"}) {
+					t.Errorf("kubectl rollout: %v", args)
+				}
 			case "get":
 				if jsonOutput {
 					return "Kind/name faberctl-pilot", nil
@@ -117,7 +121,7 @@ func testPilotRun(t *testing.T, jsonOutput bool) {
 		t.Fatal(err)
 	}
 	if jsonOutput {
-		want := []string{"get", "get", "get", "wait", "wait"}
+		want := []string{"rollout", "get", "get", "get", "wait", "wait"}
 		if !reflect.DeepEqual(operations, want) {
 			t.Errorf("repeat operations = %v, want %v", operations, want)
 		}
@@ -129,7 +133,7 @@ func testPilotRun(t *testing.T, jsonOutput bool) {
 		return
 	}
 
-	wantOps := []string{"get", "get", "get", "create", "create", "create", "wait", "wait"}
+	wantOps := []string{"rollout", "get", "get", "get", "create", "create", "create", "wait", "wait"}
 	if !reflect.DeepEqual(operations, wantOps) {
 		t.Errorf("operations = %v, want %v", operations, wantOps)
 	}
@@ -146,7 +150,7 @@ func testPilotRun(t *testing.T, jsonOutput bool) {
 		t.Errorf("playbook pre-check did not use the target namespace: %s", created[1])
 	}
 	wantOutput := "Checked Pod readiness: test-pilot/pilot-ready\nResult: Ready (pre-check passed)\nNo model was used.\nRun cost: $0.00\n" +
-		"7-day scorecard: 1 shadow runs, 100.0% pre-check skip rate, $0.0000 model spend\nNext: faberctl scorecard --days 7\n"
+		"7-day scorecard: 1 shadow run, 100.0% pre-check skip rate, $0.0000 model spend\nNext: faberctl scorecard --days 7\n"
 	if out.String() != wantOutput {
 		t.Errorf("output = %q, want %q", out.String(), wantOutput)
 	}
