@@ -19,6 +19,7 @@ jobs:
     name: Detect changed images
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
     outputs:
       images: ${{ steps.detect.outputs.images }}
@@ -37,21 +38,27 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
-          BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          rebuild_all=false
-          if [[ "${EVENT_NAME}" == workflow_dispatch || "${REF}" == refs/tags/* ||
-                -z "${BEFORE}" || "${BEFORE}" == 0000000000000000000000000000000000000000 ]] ||
-              ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            rebuild_all=true
+          rebuild_all=true
+          if [[ "${EVENT_NAME}" == push && "${REF}" == refs/heads/main ]]; then
+            # A pending run may have been replaced, or the preceding run may have failed.
+            if baseline=$(gh run list --workflow images.yaml --branch main --event push --status success \
+                --limit 1 --json headSha --jq '.[0].headSha // empty') &&
+                [[ "${baseline}" =~ ^[0-9a-f]{40}$ ]] &&
+                git merge-base --is-ancestor "${baseline}" "${AFTER}" 2>/dev/null; then
+              rebuild_all=false
+            else
+              echo 'No successful main ancestor found; building all images.'
+            fi
           fi
 
           changed() {
             [[ "${rebuild_all}" == true ]] && return 0
             local paths
-            paths=$(git diff --name-only "${BEFORE}" "${AFTER}" -- .github/workflows/images.yaml "$@") || exit "$?"
+            paths=$(git diff --name-only "${baseline}" "${AFTER}" -- .github/workflows/images.yaml "$@") || exit "$?"
             [[ -n "${paths}" ]]
           }
 
