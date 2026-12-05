@@ -518,7 +518,7 @@ func GenerateCLI() (string, error) {
 				return "", fmt.Errorf("capture %s help: %w", group.Name, helpErr)
 			}
 			b.WriteString("```text\n")
-			b.WriteString(strings.TrimRight(groupHelp, "\n"))
+			b.WriteString(strings.ReplaceAll(strings.TrimRight(groupHelp, "\n"), "    \t", "        "))
 			b.WriteString("\n```\n\n")
 		}
 

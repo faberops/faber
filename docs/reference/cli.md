@@ -110,19 +110,19 @@ Usage: faberctl pilot [flags]
 
 Flags:
   -context string
-    	Kubernetes context for the controller connection and pilot resources
+        Kubernetes context for the controller connection and pilot resources
   -json
-    	Emit machine-readable JSON output
+        Emit machine-readable JSON output
   -namespace string
-    	Namespace of the faber release and pilot resources (default "faber")
+        Namespace of the faber release and pilot resources (default "faber")
   -o string
-    	Output format: text (alias table) or json
+        Output format: text (alias table) or json
   -server string
-    	Faber HTTP API base URL (env FABER_SERVER) (default "https://faber.example.com")
+        Faber HTTP API base URL (env FABER_SERVER) (default "https://faber.example.com")
   -timeout duration
-    	HTTP request timeout (default 30s)
+        HTTP request timeout (default 30s)
   -token string
-    	Optional Bearer token (env FABER_TOKEN)
+        Optional Bearer token (env FABER_TOKEN)
 
 Subcommands:
   clean [flags]    Delete the labeled pilot resources
