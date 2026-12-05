@@ -113,6 +113,23 @@ func (s *stage5aLLMStub) Generate(_ context.Context, req llm.Request) (*llm.Resp
 	}, nil
 }
 
+// waitForReconcile blocks until the reconcile of the given namespace/name key has
+// finished, so a later step never races an in-flight run.
+func waitForReconcile(t *testing.T, reconciled <-chan string, key string) {
+	t.Helper()
+	timeout := time.After(30 * time.Second)
+	for {
+		select {
+		case done := <-reconciled:
+			if done == key {
+				return
+			}
+		case <-timeout:
+			t.Fatalf("reconcile %s did not finish in time", key)
+		}
+	}
+}
+
 func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 	ctx, cancelAll := context.WithCancel(context.Background())
 	defer cancelAll()
@@ -297,6 +314,7 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 	defer unsubCreated()
 
 	var recWG sync.WaitGroup
+	reconciledCh := make(chan string, 16)
 	go func() {
 		for {
 			select {
@@ -324,6 +342,7 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 					}); err != nil && ctx.Err() == nil {
 						t.Errorf("initial Reconcile %s/%s: %v", ns, name, err)
 					}
+					reconciledCh <- ns + "/" + name
 				}(payload.Namespace, payload.Name)
 			}
 		}
@@ -489,6 +508,10 @@ func TestStage5aOfflineEndToEndHITLApprovals(t *testing.T) {
 	if inv3.StatusCode != http.StatusAccepted {
 		t.Fatalf("invoke3 status = %d, want 202", inv3.StatusCode)
 	}
+
+	// The expiry sweep finalizes a run only when no reconcile holds its execution
+	// key, so wait for the run3 reconcile to finish before the sweep.
+	waitForReconcile(t, reconciledCh, inv3Resp.Namespace+"/"+inv3Resp.RunName)
 
 	advanceClock(controller.DefaultApprovalTimeout + time.Minute)
 	expiredCount, err := sweeper.SweepOnce(ctx)
