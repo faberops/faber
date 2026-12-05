@@ -8,12 +8,14 @@
 
 <p align="center">
   <strong>Faber by FaberOps: Open Source Operator for Reliability, Security and Operations</strong><br />
-  Kubernetes, infrastructure and application code automation with zero-egress gVisor sandboxes, SHA-256 verdict digests and human-reviewed Pull Requests.
+  Kubernetes, infrastructure and application code automation with zero-egress gVisor and NVIDIA OpenShell sandboxes, SHA-256 verdict digests and human-reviewed Pull Requests.
 </p>
 
 <p align="center">
-  <a href="https://faberops.dev">Website and live Proba preview</a> ·
-  <a href="https://faberops.dev/pqc/">Post-quantum TLS guide</a> ·
+  <a href="https://faberops.dev">Website</a> ·
+  <a href="https://demo.faberops.dev">Live Proba demo</a> ·
+  <a href="https://faberops.dev/benchmarks/">Benchmarks</a> ·
+  <a href="https://faberops.dev/pqc/">Post-quantum TLS</a> ·
   <a href="https://faberops.dev/pilot/">7-day pilot</a> ·
   <a href="https://faberops.dev/catalog/">Signed Catalog</a> ·
   <a href="https://faberops.dev/docs/">Docs</a>
@@ -30,7 +32,7 @@ Start in Shadow Mode (`Observe` trust) with zero write permissions in five minut
 ## Three-Layer Safety Model
 
 1. **Read-only by default and zero-secret boundaries**: Default workload RBAC is strictly read-only, core `v1` `Secret` access is unconditionally blocked, and `$0` deterministic `preChecks` short-circuit healthy runs before waking an LLM. The standalone Proba web console holds zero cluster secrets and zero Kubernetes API access, talking only to `faber-controller` over `/api/v1` with optional `--ui-read-only` or `--ui-enabled=false` controls.
-2. **Zero-egress validation sandboxes**: Untrusted code edits and manifest, infrastructure, security, or application validation run inside ephemeral `kubernetes-sigs/agent-sandbox` pods with zero secrets, zero network egress, offline `kubeconform`, Trivy, Kyverno, Pluto, Terraform and OpenTofu (`tofu validate`, `tflint`), or your own BYO container validator image, with optional gVisor kernel isolation.
+2. **Zero-egress validation sandboxes**: Untrusted code edits and manifest, infrastructure, security, or application validation run inside ephemeral `kubernetes-sigs/agent-sandbox` pods (with optional gVisor kernel isolation) or native **NVIDIA OpenShell** sandboxes with zero secrets, zero network egress, offline `kubeconform`, Trivy, Kyverno, Pluto, Terraform and OpenTofu (`tofu validate`, `tflint`), or your own BYO container validator image.
 3. **Single trust formula, verdict digest gate, and kill switch**: Effective autonomy is computed by one deterministic formula `min(requested, playbookCeiling, trustPolicyCeiling, earnedLevel)` defaulting to `HITL`. Every mutating action requires a verified `status.evidence` SHA-256 verdict digest and passes server-side `dryRun=All` where applicable. Post-merge verification (`PostMergeVerifier`) records `status.verification`, drives evidence-gated promotion, auto-demotes on failure or revert, and stops immediately when you run `faberctl pause --all`.
 
 ## 5-Minute Local Demo (`kind`)
@@ -200,6 +202,16 @@ faberctl pause --all --reason "maintenance window"
 - **Offline evals**: Run `make eval` to replay golden fixtures offline through the real engine, governors, CEL router, and diff gates.
 - **Development**: See [CONTRIBUTING.md](CONTRIBUTING.md) and [examples/packs/README.md](examples/packs/README.md).
 
+## Ecosystem
+
+<p>
+  <a href="https://www.nvidia.com/en-us/startups/">
+    <img src="assets/nvidia-inception-program-badge.svg" alt="NVIDIA Inception Program" width="184" />
+  </a>
+</p>
+
+FaberOps is a member of **NVIDIA Inception**, supporting our work on sovereign open-weights inference, native NVIDIA OpenShell sandbox support, and reproducible Kubernetes ops evaluations ([288-run open-weights benchmark](https://faberops.dev/benchmarks/)).
+
 ## License and Commercial Licensing
 
 Faber is dual-licensed to support sustainable open-source maintenance alongside permissive community catalog adoption:
@@ -208,3 +220,7 @@ Faber is dual-licensed to support sustainable open-source maintenance alongside 
 - **Official FaberOps Catalog** (`faberops/catalog`): Licensed under the Apache License 2.0 (`Apache-2.0`) so teams can fork, customize, and publish Playbooks, Connectors, FailureSignatures, and Validators without AGPL-3.0 obligations.
 
 For enterprise licensing (AGPL-3.0 exemption, white-label and attribution-off defaults, and support SLAs), see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) or email [sales@faberops.dev](mailto:sales@faberops.dev).
+
+---
+
+<sub>Built in the EU. NVIDIA, the NVIDIA logo, and NVIDIA Inception are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries.</sub>
