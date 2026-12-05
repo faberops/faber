@@ -1339,7 +1339,7 @@ func (s *sqlStore) GetShadowScorecard(ctx context.Context, since time.Time, name
 		queryBuilder strings.Builder
 		args         []any
 	)
-	queryBuilder.WriteString(`SELECT id, namespace, policy_name, dry_run, trust_decision, output_json, cost_usd, steps, pr_verified, pr_state, started_at, finished_at FROM runs`)
+	queryBuilder.WriteString(`SELECT id, namespace, policy_name, phase, dry_run, trust_decision, output_json, cost_usd, steps, pr_verified, pr_state, started_at, finished_at FROM runs`)
 	if len(nsFilter) > 0 {
 		placeholders := make([]string, len(nsFilter))
 		for i, ns := range nsFilter {
@@ -1369,7 +1369,7 @@ func (s *sqlStore) GetShadowScorecard(ctx context.Context, since time.Time, name
 		startedDest, parseStarted := b.newTimeDest()
 		finishedDest, parseFinished := b.newNullTimeDest()
 		if scanErr := rows.Scan(
-			&r.ID, &r.Namespace, &r.PolicyName, dryRunDest, &r.TrustDecision, &r.OutputJSON,
+			&r.ID, &r.Namespace, &r.PolicyName, &r.Phase, dryRunDest, &r.TrustDecision, &r.OutputJSON,
 			&r.CostUSD, &r.Steps, prVerifiedDest, &r.PRState, startedDest, finishedDest,
 		); scanErr != nil {
 			return ShadowScorecard{}, fmt.Errorf("store: scan shadow scorecard run: %w", scanErr)

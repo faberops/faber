@@ -13,6 +13,7 @@ type shadowRunRow struct {
 	ID            string
 	Namespace     string
 	PolicyName    string
+	Phase         string
 	DryRun        bool
 	TrustDecision string
 	OutputJSON    string
@@ -111,6 +112,7 @@ func computeWindowDays(since, now time.Time) int {
 }
 
 type parsedShadowOutput struct {
+	hasResult         bool
 	isShadow          bool
 	proposed          int
 	hasChanges        bool
@@ -129,6 +131,7 @@ func inspectShadowOutput(outputJSON string) parsedShadowOutput {
 		return res
 	}
 
+	res.hasResult = strings.TrimSpace(trimmed[1:len(trimmed)-1]) != ""
 	if parsed.ShadowMode || parsed.Observe || isObserveTrustValue(parsed.EffectiveTrust) || isObserveTrustValue(parsed.Trust) {
 		res.isShadow = true
 	}
@@ -266,7 +269,8 @@ func buildShadowScorecard(since, now time.Time, rows []shadowRunRow, stepShadowC
 	byPolicy := make(map[policyKey]*PolicyShadowSummary)
 
 	var briefDurations []float64
-	var allCompletedDurations []float64
+	var briefCount int
+	var briefSpend float64
 
 	for _, r := range rows {
 		out.TotalRuns++
@@ -295,12 +299,11 @@ func buildShadowScorecard(since, now time.Time, rows []shadowRunRow, stepShadowC
 			out.VerifiedOutcomes++
 		}
 
-		// Record time-to-brief durations for completed runs.
-		if r.FinishedAt != nil && !r.StartedAt.IsZero() && !r.FinishedAt.Before(r.StartedAt) {
-			secs := r.FinishedAt.Sub(r.StartedAt).Seconds()
-			allCompletedDurations = append(allCompletedDurations, secs)
-			if !skippedByPreCheck {
-				briefDurations = append(briefDurations, secs)
+		if r.Phase == "Succeeded" && parsed.hasResult && !skippedByPreCheck && r.FinishedAt != nil {
+			briefCount++
+			briefSpend += r.CostUSD
+			if !r.StartedAt.IsZero() && !r.FinishedAt.Before(r.StartedAt) {
+				briefDurations = append(briefDurations, r.FinishedAt.Sub(r.StartedAt).Seconds())
 			}
 		}
 
@@ -339,25 +342,17 @@ func buildShadowScorecard(since, now time.Time, rows []shadowRunRow, stepShadowC
 
 	if out.TotalRuns > 0 {
 		out.CostPerRunUSD = out.ModelSpendUSD / float64(out.TotalRuns)
-		out.SaaSBenchmarkTotalUSD = float64(out.TotalRuns) * out.SaaSBenchmarkPerRunUSD
-		if savings := out.SaaSBenchmarkTotalUSD - out.ModelSpendUSD; savings > 0 {
-			out.EstimatedSavingsUSD = savings
-		}
 		out.PreCheckSkipRate = float64(out.PreCheckSkippedTriggers) / float64(out.TotalRuns)
 	}
+	out.SaaSBenchmarkTotalUSD = float64(briefCount) * out.SaaSBenchmarkPerRunUSD
+	out.EstimatedSavingsUSD = max(0, out.SaaSBenchmarkTotalUSD-briefSpend)
 	if out.VerifiedRuns > 0 {
 		out.VerifiedPrecision = float64(out.VerifiedOutcomes) / float64(out.VerifiedRuns)
 	}
 
-	durations := briefDurations
-	if len(durations) == 0 {
-		durations = allCompletedDurations
-	}
-	if len(durations) > 0 {
-		out.MedianTimeToBriefSeconds = computeMedianFloat64(durations)
-		if saved := out.HumanAckBaselineSeconds - out.MedianTimeToBriefSeconds; saved > 0 {
-			out.TimeSavedVsHumanSeconds = saved
-		}
+	if len(briefDurations) > 0 {
+		out.MedianTimeToBriefSeconds = computeMedianFloat64(briefDurations)
+		out.TimeSavedVsHumanSeconds = max(0, out.HumanAckBaselineSeconds-out.MedianTimeToBriefSeconds)
 	}
 
 	keys := make([]policyKey, 0, len(byPolicy))
@@ -389,12 +384,9 @@ func FormatShadowScorecardMarkdown(card ShadowScorecard) string {
 	}
 
 	ttbVal := "n/a"
-	if card.MedianTimeToBriefSeconds > 0 {
-		ttbVal = fmt.Sprintf("%.1fs (%.1fs faster than %.0fs human ack baseline)",
-			card.MedianTimeToBriefSeconds,
-			card.TimeSavedVsHumanSeconds,
-			card.HumanAckBaselineSeconds,
-		)
+	if card.MedianTimeToBriefSeconds > 0 || card.TimeSavedVsHumanSeconds > 0 {
+		ttbVal = fmt.Sprintf("%.1fs (vs %.0fs reference human acknowledgement baseline)",
+			card.MedianTimeToBriefSeconds, card.HumanAckBaselineSeconds)
 	}
 
 	skipVal := fmt.Sprintf("%.1f%% (%d/%d triggers skipped at $0)",
@@ -414,7 +406,7 @@ func FormatShadowScorecardMarkdown(card ShadowScorecard) string {
 	fmt.Fprintf(&b, "| Median Time to Brief | %s |\n", ttbVal)
 	fmt.Fprintf(&b, "| Deterministic $0 Pre-Check Skip Rate | %s |\n", skipVal)
 	fmt.Fprintf(&b, "| Model Spend | $%.4f ($%.4f/run) |\n", card.ModelSpendUSD, card.CostPerRunUSD)
-	fmt.Fprintf(&b, "| SaaS Benchmark ($%.2f/run) | $%.2f |\n", card.SaaSBenchmarkPerRunUSD, card.SaaSBenchmarkTotalUSD)
+	fmt.Fprintf(&b, "| Estimated SaaS Benchmark ($%.2f/completed brief) | $%.2f |\n", card.SaaSBenchmarkPerRunUSD, card.SaaSBenchmarkTotalUSD)
 	fmt.Fprintf(&b, "| Estimated Savings vs SaaS | $%.2f |\n\n", card.EstimatedSavingsUSD)
 
 	b.WriteString("## Shadow Breakdown by Automation\n\n")

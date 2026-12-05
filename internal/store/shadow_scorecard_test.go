@@ -8,6 +8,47 @@ import (
 	"time"
 )
 
+func TestShadowScorecardWithoutCompletedBriefs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := OpenSQLite(ctx, SQLiteOptions{Path: t.TempDir() + "/scorecard.db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	start := time.Now().UTC().Add(-time.Minute)
+	finish := start.Add(5 * time.Second)
+	for _, run := range []Run{
+		{ID: "failed", Phase: "Failed", CostUSD: 0.1},
+		{ID: "failed-with-output", Phase: "Failed", OutputJSON: `{"action":"notify","summary":"incomplete"}`},
+		{ID: "healthy", Phase: "Succeeded", OutputJSON: `{"action":"noop","preCheckPassed":true}`},
+	} {
+		run.Name, run.Namespace, run.PolicyName = run.ID, "faber", "health"
+		run.TrustDecision = "Observe"
+		run.StartedAt, run.FinishedAt = start, &finish
+		if err := st.CreateRun(ctx, &run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	card, err := st.GetShadowScorecard(ctx, start.Add(-7*24*time.Hour), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if card.TotalRuns != 3 || card.PreCheckSkippedTriggers != 1 || card.ModelSpendUSD != 0.1 {
+		t.Fatalf("want all triggers and actual spend recorded, got %+v", card)
+	}
+	if card.TimeSavedVsHumanSeconds != 0 || card.MedianTimeToBriefSeconds != 0 || card.EstimatedSavingsUSD != 0 || card.SaaSBenchmarkTotalUSD != 0 {
+		t.Fatalf("non-brief runs must not feed comparisons: %+v", card)
+	}
+	if md := FormatShadowScorecardMarkdown(card); !strings.Contains(md, "| Median Time to Brief | n/a |") || strings.Contains(md, "faster than") {
+		t.Fatalf("report must state that there is no brief timing: %s", md)
+	}
+}
+
 func TestShadowScorecardV2MetricsAndMarkdown(t *testing.T) {
 	t.Parallel()
 
@@ -38,6 +79,7 @@ func TestShadowScorecardV2MetricsAndMarkdown(t *testing.T) {
 		CostUSD:    0.05,
 		PRVerified: true,
 		PRState:    "merged",
+		OutputJSON: `{"action":"open_pr","summary":"proposed a fix"}`,
 		StartedAt:  now.Add(-2 * time.Hour),
 		FinishedAt: &f1,
 		UpdatedAt:  f1,
@@ -59,6 +101,7 @@ func TestShadowScorecardV2MetricsAndMarkdown(t *testing.T) {
 		CostUSD:    0.07,
 		PRVerified: false,
 		PRState:    "reverted",
+		OutputJSON: `{"action":"open_pr","summary":"proposed a fix"}`,
 		StartedAt:  now.Add(-90 * time.Minute),
 		FinishedAt: &f2,
 		UpdatedAt:  f2,
@@ -137,8 +180,8 @@ func TestShadowScorecardV2MetricsAndMarkdown(t *testing.T) {
 	if math.Abs(card.ModelSpendUSD-0.15) > 1e-6 || math.Abs(card.CostPerRunUSD-0.0375) > 1e-6 {
 		t.Fatalf("unexpected spend: model=%f perRun=%f", card.ModelSpendUSD, card.CostPerRunUSD)
 	}
-	// 4 runs * $4.00 = $16.00 benchmark, savings = $15.85.
-	if math.Abs(card.SaaSBenchmarkTotalUSD-16.0) > 1e-6 || math.Abs(card.EstimatedSavingsUSD-15.85) > 1e-6 {
+	// Only the 3 completed briefs contribute to the comparison.
+	if math.Abs(card.SaaSBenchmarkTotalUSD-12.0) > 1e-6 || math.Abs(card.EstimatedSavingsUSD-11.85) > 1e-6 {
 		t.Fatalf("unexpected SaaS savings: bench=%f savings=%f", card.SaaSBenchmarkTotalUSD, card.EstimatedSavingsUSD)
 	}
 
@@ -146,10 +189,10 @@ func TestShadowScorecardV2MetricsAndMarkdown(t *testing.T) {
 	for _, want := range []string{
 		"# Faber Shadow Scorecard (7-Day Executive Report)",
 		"50.0% (1/2 verified)",
-		"40.0s (860.0s faster than 900s human ack baseline)",
+		"40.0s (vs 900s reference human acknowledgement baseline)",
 		"25.0% (1/4 triggers skipped at $0)",
 		"$0.1500 ($0.0375/run)",
-		"$15.85",
+		"$11.85",
 		"`cert-watch`",
 	} {
 		if !strings.Contains(md, want) {

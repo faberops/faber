@@ -528,13 +528,12 @@ export function ScorecardView(p: {
   const precisionVal = verifiedRuns > 0 ? safePercent(card.verifiedPrecision) : 'No data';
   const precisionSub = verifiedRuns > 0 ? `${verifiedOutcomes} of ${verifiedRuns} verified outcomes` : 'No verified runs yet';
 
-  const ttbVal = safeSeconds(card.medianTimeToBriefSeconds);
+  const hasBriefTiming = card.medianTimeToBriefSeconds > 0 || card.timeSavedVsHumanSeconds > 0;
+  const ttbVal = hasBriefTiming ? safeSeconds(card.medianTimeToBriefSeconds) : 'No data';
   const humanBaseline = Number.isFinite(card.humanAckBaselineSeconds) && card.humanAckBaselineSeconds > 0 ? card.humanAckBaselineSeconds : 900;
-  const timeSaved = Number.isFinite(card.timeSavedVsHumanSeconds) ? card.timeSavedVsHumanSeconds : 0;
-  const ttbSub =
-    Number.isFinite(card.medianTimeToBriefSeconds) && card.medianTimeToBriefSeconds > 0
-      ? `${Math.round(timeSaved)}s faster than ${Math.round(humanBaseline / 60)}m human ack`
-      : `Baseline ${Math.round(humanBaseline / 60)}m human ack`;
+  const ttbSub = hasBriefTiming
+    ? `vs ${Math.round(humanBaseline / 60)}m reference human ack baseline`
+    : 'No completed brief timing';
 
   const skipVal = safeInt(card.totalRuns) > 0 ? safePercent(card.preCheckSkipRate) : 'No data';
   const skipSub = `${safeInt(card.preCheckSkippedTriggers)} of ${safeInt(card.totalRuns)} skipped at $0`;
@@ -596,9 +595,9 @@ export function ScorecardView(p: {
           <div className="s">{skipSub}</div>
         </div>
         <div className="metric">
-          <div className="l">Savings vs SaaS</div>
+          <div className="l">Estimated savings vs SaaS</div>
           <div className="v mono">{savingsVal}</div>
-          <div className="s">vs {usd(saasRate)} per run benchmark</div>
+          <div className="s">vs {usd(saasRate)} per completed brief</div>
         </div>
       </div>
 

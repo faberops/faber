@@ -564,7 +564,7 @@ func formatScorecard(w io.Writer, card *ShadowScorecard) error {
 		precisionStr = fmt.Sprintf("%.1f%% (%d/%d)", card.VerifiedPrecision*100.0, card.VerifiedOutcomes, card.VerifiedRuns)
 	}
 	ttbStr := "n/a"
-	if card.MedianTimeToBriefSeconds > 0 {
+	if card.MedianTimeToBriefSeconds > 0 || card.TimeSavedVsHumanSeconds > 0 {
 		baseline := card.HumanAckBaselineSeconds
 		if baseline <= 0 {
 			baseline = 900.0
@@ -581,7 +581,7 @@ func formatScorecard(w io.Writer, card *ShadowScorecard) error {
 		benchmark = 4.00
 	}
 	err = errors.Join(err, fprintf(w, "Verified Precision: %s  Median Time to Brief: %s\n", precisionStr, ttbStr))
-	err = errors.Join(err, fprintf(w, "Pre-Check Skip Rate: %s  Model Spend: $%.4f ($%.4f/run)  Savings vs $%.2f/run SaaS: $%.2f\n",
+	err = errors.Join(err, fprintf(w, "Pre-Check Skip Rate: %s  Model Spend: $%.4f ($%.4f/run)  Estimated Savings vs $%.2f/completed brief SaaS: $%.2f\n",
 		skipStr, spend, card.CostPerRunUSD, benchmark, card.EstimatedSavingsUSD,
 	))
 
