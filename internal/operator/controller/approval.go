@@ -362,7 +362,8 @@ func (r *AutomationRunReconciler) reconcileWaitingApproval(
 	now time.Time,
 ) (ctrl.Result, error) {
 	if !r.tryClaimExecution(execKey) {
-		return ctrl.Result{}, nil
+		// The sweeper can persist a terminal run without successfully updating the CR.
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	defer r.releaseExecution(execKey)
 
