@@ -310,10 +310,20 @@ func (s *failApprovalRunUpdateStore) UpdateRun(ctx context.Context, run *store.R
 	return s.Store.UpdateRun(ctx, run)
 }
 
-func TestApprovalExpiryReconcileRepairsCRStatusWriteFailure(t *testing.T) {
+type approvalRunUpdateHookStore struct {
+	store.Store
+	beforeUpdate func()
+}
+
+func (s *approvalRunUpdateHookStore) UpdateRun(ctx context.Context, run *store.Run) error {
+	s.beforeUpdate()
+	return s.Store.UpdateRun(ctx, run)
+}
+
+func TestApprovalExpiryReconcileRequeuesWhileSweeperHoldsClaim(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	st := newTestStore(t)
+	st := &approvalRunUpdateHookStore{Store: newTestStore(t)}
 	seedApprovalExpiry(t, st, now, "run-cr")
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "run-cr", UID: "run-cr-uid"},
@@ -334,11 +344,23 @@ func TestApprovalExpiryReconcileRepairsCRStatusWriteFailure(t *testing.T) {
 	}).Build()
 	audit := newApprovalExpiryAudit(t)
 	rec := &AutomationRunReconciler{Client: cl, Store: st, Now: fixedClock(now), Audit: audit}
+	key := client.ObjectKeyFromObject(run)
+	var busyResult ctrl.Result
+	st.beforeUpdate = func() {
+		// The sweeper has claimed execution but has not persisted the terminal run yet.
+		var err error
+		busyResult, err = rec.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		if err != nil {
+			t.Fatalf("reconcile during sweep: %v", err)
+		}
+	}
 	sweeper := newTestApprovalExpirySweeper(t, ApprovalExpirySweeperConfig{Store: st, K8sClient: cl, Reconciler: rec, Now: rec.Now})
 	if got, err := sweeper.SweepOnce(ctx); err != nil || got != 1 {
 		t.Fatalf("first sweep = (%d, %v), want (1, nil)", got, err)
 	}
-	key := client.ObjectKeyFromObject(run)
+	if busyResult.RequeueAfter != time.Second {
+		t.Fatalf("reconcile during sweep returned %+v, want a one-second requeue", busyResult)
+	}
 	var got faberv1beta1.AutomationRun
 	if err := cl.Get(ctx, key, &got); err != nil {
 		t.Fatal(err)
@@ -349,7 +371,7 @@ func TestApprovalExpiryReconcileRepairsCRStatusWriteFailure(t *testing.T) {
 	assertApprovalExpiryFinalized(t, st, audit)
 
 	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-		t.Fatalf("reconcile terminal store run: %v", err)
+		t.Fatalf("requeued reconcile of terminal store run: %v", err)
 	}
 	if err := cl.Get(ctx, key, &got); err != nil {
 		t.Fatal(err)
