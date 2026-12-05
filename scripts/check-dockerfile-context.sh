@@ -74,20 +74,68 @@ check_context() {
   return "$missing"
 }
 
+check_image_inputs() {
+  local entry=$1 dockerfile context paths copy_sources src pathspec missing=0
+  local -a watched inputs
+  dockerfile=$(jq -er '.dockerfile' <<< "$entry") || return 1
+  context=$(jq -er '.context' <<< "$entry") || return 1
+  paths=$(jq -er '.paths[]' <<< "$entry") || return 1
+  mapfile -t watched <<< "$paths"
+  git ls-files -z -- "${watched[@]}" | LC_ALL=C sort -zu > "$tmp/watched" || return 1
+
+  # Read local COPY sources from both shell and JSON forms, excluding COPY --from stages.
+  copy_sources=$(awk '
+    /^[[:space:]]*#/ { next }
+    {
+      instruction = instruction $0
+      if (sub(/\\[[:space:]]*$/, " ", instruction)) next
+      if (toupper(instruction) ~ /^[[:space:]]*COPY[[:space:]]+/) {
+        sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, "", instruction)
+        print instruction
+      }
+      instruction = ""
+    }
+  ' "$dockerfile" | jq -Rr '
+    capture("^(?<flags>(?:--\\S+\\s+)*)(?<args>.*)$")
+    | select(.flags | test("(^|\\s)--from=") | not)
+    | .args | if startswith("[") then fromjson else [scan("\\S+")] end | .[0:-1][]
+  ') || return 1
+
+  inputs=("${dockerfile#./}")
+  for src in "$context/.dockerignore" "$dockerfile.dockerignore"; do
+    if [[ -f $src ]]; then inputs+=("${src#./}"); fi
+  done
+  if [[ -n $copy_sources ]]; then
+    while IFS= read -r src; do
+      src=${src#/}
+      if [[ $context != . ]]; then src="${context#./}/${src#./}"; fi
+      inputs+=("${src:-.}")
+    done <<< "$copy_sources"
+  fi
+
+  for src in "${inputs[@]}"; do
+    pathspec=$src
+    if [[ $src == *[\*\?\[]* ]]; then pathspec=":(glob)$src"; fi
+    git ls-files -z -- "$pathspec" | LC_ALL=C sort -zu > "$tmp/source" || return 1
+    LC_ALL=C comm -z23 "$tmp/source" "$tmp/watched" > "$tmp/unwatched" || return 1
+    if [[ ! -s $tmp/source || -s $tmp/unwatched ]]; then
+      echo "$dockerfile: .github/image-inputs.json does not cover input $src" >&2
+      missing=1
+    fi
+  done
+  if ((missing == 0)); then
+    echo "$dockerfile: image change detection covers its COPY and Docker inputs"
+  fi
+  return "$missing"
+}
+
 result=0
+entries=$(jq -ce '.[]' .github/image-inputs.json)
+while IFS= read -r entry; do
+  check_image_inputs "$entry" || result=1
+done <<< "$entries"
+((result == 0)) || exit "$result"
+
 check_context Dockerfile faber-controller || result=1
 check_context Dockerfile.standalone faber-standalone || result=1
-
-# images.yaml rebuilds an image on main only when its inputs change, so every
-# COPY source of the Go Dockerfiles must appear in its change detection.
-while IFS= read -r src; do
-  if ! grep -qF -- "$src" .github/workflows/images.yaml; then
-    echo "images.yaml: change detection does not watch COPY source $src" >&2
-    result=1
-  fi
-done < <(awk '/^COPY[[:space:]]/ && !/--from=/ { for (i = 2; i < NF; i++) if ($i !~ /^--/) print $i }' \
-  Dockerfile Dockerfile.standalone | sort -u)
-if ((result == 0)); then
-  echo "images.yaml change detection covers the Go Dockerfile COPY sources"
-fi
 exit "$result"

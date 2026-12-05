@@ -1,0 +1,58 @@
+[
+  {
+    "name": "faber-controller",
+    "dockerfile": "./Dockerfile",
+    "context": ".",
+    "paths": [
+      "Dockerfile", "Dockerfile.dockerignore", ".dockerignore", "go.mod", "go.sum",
+      "api/", "cmd/faber-controller/", "config/crd/", "internal/catalog/", "internal/connector/",
+      "internal/engine/", "internal/observability/", "internal/operator/", "internal/store/",
+      ":(glob)internal/ui/*.go", "internal/upgrades/"
+    ]
+  },
+  {
+    "name": "faber-standalone",
+    "dockerfile": "./Dockerfile.standalone",
+    "context": ".",
+    "paths": [
+      "Dockerfile.standalone", "Dockerfile.standalone.dockerignore", ".dockerignore", "go.mod", "go.sum",
+      "api/", "cmd/faber-standalone/", "config/crd/", "internal/catalog/", "internal/connector/",
+      "internal/engine/", "internal/observability/", "internal/operator/", "internal/standalone/", "internal/store/",
+      ":(glob)internal/ui/*.go", "internal/upgrades/"
+    ]
+  },
+  {
+    "name": "proba",
+    "dockerfile": "./ui/Dockerfile",
+    "context": "./ui",
+    "paths": [
+      "ui/Dockerfile", "ui/.dockerignore", "ui/Dockerfile.dockerignore", "ui/package.json", "ui/pnpm-lock.yaml",
+      "ui/pnpm-workspace.yaml", "ui/index.html", "ui/tsconfig.json", "ui/vite.config.ts", "ui/public/",
+      "ui/src/", "ui/nginx/"
+    ]
+  },
+  {
+    "name": "faber-sandbox",
+    "dockerfile": "./sandbox-image/Dockerfile",
+    "context": "./sandbox-image",
+    "paths": ["sandbox-image/", ":!sandbox-image/security/**", ":!sandbox-image/iac/**", ":!sandbox-image/gitops/**"]
+  },
+  {
+    "variant": "security",
+    "dockerfile": "./sandbox-image/security/Dockerfile",
+    "context": "./sandbox-image/security",
+    "paths": ["sandbox-image/security/"]
+  },
+  {
+    "variant": "iac",
+    "dockerfile": "./sandbox-image/iac/Dockerfile",
+    "context": "./sandbox-image/iac",
+    "paths": ["sandbox-image/iac/"]
+  },
+  {
+    "variant": "gitops",
+    "dockerfile": "./sandbox-image/gitops/Dockerfile",
+    "context": "./sandbox-image/gitops",
+    "paths": ["sandbox-image/gitops/"]
+  }
+]
