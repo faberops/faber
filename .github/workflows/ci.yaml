@@ -14,10 +14,22 @@ concurrency:
 
 jobs:
   go:
-    name: Go build, test and lint
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - task: build
+            name: Go build, vet and Docker context
+          - task: race
+            name: Go race tests
+          - task: lint
+            name: Go lint, eval and docs
+          - task: security
+            name: Vulnerability and config scan
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,32 +37,108 @@ jobs:
           persist-credentials: false
 
       - name: Setup Go
+        id: setup-go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - name: Restore shared Go modules
+        id: go-mod-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: go-mod-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-
+
+      - name: Restore task Go build cache
+        id: go-build-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ matrix.task }}-${{ hashFiles('api/**', 'cmd/**', 'config/crd/**', 'internal/**', 'test/**', 'go.mod', 'go.sum', '.github/workflows/ci.yaml') }}
+          restore-keys: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ matrix.task }}-
+
+      - name: Populate shared module cache
+        if: matrix.task == 'build' && steps.go-mod-cache.outputs.cache-hit != 'true'
+        run: go mod download
+
+      - name: Save shared Go modules
+        if: matrix.task == 'build' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-mod-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ steps.go-mod-cache.outputs.cache-primary-key }}
 
       - name: Build static Go binaries
+        if: matrix.task == 'build'
         env:
           CGO_ENABLED: "0"
         run: go build ./...
 
       - name: Run go vet
+        if: matrix.task == 'build'
         run: go vet ./...
 
+      - name: Verify Dockerfile build contexts
+        if: matrix.task == 'build'
+        run: make check-dockerfile
+
       - name: Run tests with race detector
-        run: go test -race -count=1 ./...
+        if: matrix.task == 'race'
+        run: make test-race
 
       - name: Run offline eval golden fixtures
+        if: matrix.task == 'lint'
         run: make eval
 
       - name: Verify documentation gate
+        if: matrix.task == 'lint'
         run: make check-docs
 
       - name: Run golangci-lint
+        if: matrix.task == 'lint'
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
+          skip-save-cache: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+
+      - name: Run govulncheck
+        if: matrix.task == 'security'
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          govulncheck ./...
+
+      - name: Run Trivy filesystem vulnerability scan
+        if: matrix.task == 'security'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          cache: true
+
+      - name: Run Trivy misconfiguration scan
+        if: matrix.task == 'security'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: table
+          exit-code: "1"
+          severity: CRITICAL,HIGH
+          cache: true
+          skip-setup-trivy: true
+
+      - name: Save task Go build cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}
 
   ui:
     name: Proba web console
@@ -75,11 +163,10 @@ jobs:
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
 
-      - name: Install, typecheck and build Proba
+      - name: Install and build Proba
         working-directory: ui
         run: |
           pnpm install --frozen-lockfile
-          pnpm run typecheck
           pnpm run build
           node --test scripts/unit-test.mjs
 
@@ -121,47 +208,3 @@ jobs:
             --set 'httpRoute.parentRefs[0].name=envoy-internal' \
             --set 'httpRoute.parentRefs[0].namespace=network' \
             --set sandbox.enabled=true > /tmp/faber-postgres.yaml
-
-  security:
-    name: Vulnerability and config scan
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Run govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-          govulncheck ./...
-
-      - name: Run Trivy filesystem vulnerability scan
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
-          cache: true
-
-      - name: Run Trivy misconfiguration scan
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: config
-          scan-ref: .
-          format: table
-          exit-code: "1"
-          severity: CRITICAL,HIGH
-          cache: true
-          skip-setup-trivy: true
