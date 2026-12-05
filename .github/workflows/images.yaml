@@ -114,6 +114,8 @@ jobs:
       - name: Set up QEMU
         if: matrix.name == 'faber-sandbox'
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          cache-image: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -151,8 +153,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ github.ref_name }}
-          cache-from: type=gha,scope=${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/buildcache:${{ matrix.name }}
+          cache-to: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && format('type=registry,ref=ghcr.io/{0}/buildcache:{1},mode=max,image-manifest=true,oci-mediatypes=true', github.repository_owner, matrix.name) || '' }}
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -185,6 +187,8 @@ jobs:
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          cache-image: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -220,8 +224,8 @@ jobs:
           provenance: mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=faber-sandbox-security
-          cache-to: type=gha,mode=max,scope=faber-sandbox-security
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/buildcache:faber-sandbox-security
+          cache-to: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && format('type=registry,ref=ghcr.io/{0}/buildcache:{1},mode=max,image-manifest=true,oci-mediatypes=true', github.repository_owner, 'faber-sandbox-security') || '' }}
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -253,6 +257,8 @@ jobs:
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          cache-image: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -288,8 +294,8 @@ jobs:
           provenance: mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=faber-sandbox-iac
-          cache-to: type=gha,mode=max,scope=faber-sandbox-iac
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/buildcache:faber-sandbox-iac
+          cache-to: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && format('type=registry,ref=ghcr.io/{0}/buildcache:{1},mode=max,image-manifest=true,oci-mediatypes=true', github.repository_owner, 'faber-sandbox-iac') || '' }}
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -321,6 +327,8 @@ jobs:
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          cache-image: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -356,8 +364,8 @@ jobs:
           provenance: mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=faber-sandbox-gitops
-          cache-to: type=gha,mode=max,scope=faber-sandbox-gitops
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/buildcache:faber-sandbox-gitops
+          cache-to: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && format('type=registry,ref=ghcr.io/{0}/buildcache:{1},mode=max,image-manifest=true,oci-mediatypes=true', github.repository_owner, 'faber-sandbox-gitops') || '' }}
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
