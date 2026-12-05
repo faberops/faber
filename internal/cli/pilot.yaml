@@ -7,10 +7,27 @@ metadata:
     app.kubernetes.io/managed-by: faberctl-pilot
 spec:
   automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
   containers:
     - name: ready
       image: busybox:1.37.0
       command: ["sleep", "3600"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 5m
+          memory: 8Mi
+        limits:
+          memory: 16Mi
 ---
 apiVersion: faberops.dev/v1beta1
 kind: Playbook
