@@ -37,6 +37,8 @@ const (
 	// approval expiry sweeps.
 	DefaultApprovalSweepInterval = time.Minute
 
+	approvalFinalizationBatchSize = 100
+
 	annotationApprovedByLegacy = "faberops.dev/approved-by"
 )
 
@@ -364,7 +366,10 @@ func (r *AutomationRunReconciler) reconcileWaitingApproval(
 	}
 	defer r.releaseExecution(execKey)
 
-	if r.isAlreadyTerminalInStore(ctx, run, runID) {
+	if termRun, ok := r.findTerminalStoreRun(ctx, run, runID); ok {
+		if err := r.syncCRStatusFromStoreRun(ctx, run, termRun, nil); err != nil {
+			return ctrl.Result{}, err
+		}
 		r.markCompletedKey(execKey)
 		return ctrl.Result{}, nil
 	}
@@ -589,10 +594,6 @@ func (r *AutomationRunReconciler) FinalizeExpiredCheckpoint(
 	}
 	defer r.releaseExecution(execKey)
 
-	if run != nil && r.isAlreadyTerminalInStore(ctx, run, cp.RunID) {
-		r.markCompletedKey(execKey)
-		return nil
-	}
 	return r.finalizeDecidedCheckpoint(ctx, run, cp, now)
 }
 
@@ -605,6 +606,21 @@ func (r *AutomationRunReconciler) finalizeDecidedCheckpoint(
 	if cp == nil {
 		return errors.New("controller: nil checkpoint")
 	}
+	var stRun *store.Run
+	if r.Store != nil {
+		fetched, err := r.Store.GetRun(ctx, cp.RunID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("controller: load approval run %q: %w", cp.RunID, err)
+		}
+		stRun = fetched
+		if stRun != nil && faberv1beta1.RunPhase(stRun.Phase).IsTerminal() {
+			if run != nil && !run.Status.Phase.IsTerminal() {
+				return r.syncCRStatusFromStoreRun(ctx, run, stRun, cp)
+			}
+			return nil
+		}
+	}
+
 	var payload RunCheckpoint
 	if len(cp.CheckpointBlob) > 0 {
 		if err := json.Unmarshal(cp.CheckpointBlob, &payload); err != nil {
@@ -612,26 +628,12 @@ func (r *AutomationRunReconciler) finalizeDecidedCheckpoint(
 		}
 	}
 
-	var stRun *store.Run
-	if r.Store != nil {
-		if fetched, err := r.Store.GetRun(ctx, cp.RunID); err == nil {
-			stRun = fetched
-			if faberv1beta1.RunPhase(fetched.Phase).IsTerminal() {
-				if run != nil && !run.Status.Phase.IsTerminal() {
-					return r.syncCRStatusFromStoreRun(ctx, run, fetched, cp)
-				}
-				return nil
-			}
-		}
-	}
-
-	if r.Metrics != nil {
-		r.Metrics.DecWaitingApprovals(cp.PolicyName)
-		r.Metrics.IncApproval(cp.PolicyName, string(cp.Decision))
-	}
-
 	switch cp.Decision {
 	case store.ApprovalDecisionApproved:
+		if r.Metrics != nil {
+			r.Metrics.DecWaitingApprovals(cp.PolicyName)
+			r.Metrics.IncApproval(cp.PolicyName, string(cp.Decision))
+		}
 		return r.resumeApprovedCheckpoint(ctx, run, stRun, cp, &payload, now)
 	case store.ApprovalDecisionRejected, store.ApprovalDecisionExpired:
 		return r.finalizeRejectedOrExpiredCheckpoint(ctx, run, stRun, cp, &payload, now)
@@ -983,8 +985,17 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 	stRun.Phase = string(faberv1beta1.RunPhaseCancelled)
 	stRun.Error = msg
 	stRun.FinishedAt = &finishedAt
-	if cp.Decision == store.ApprovalDecisionRejected && strings.TrimSpace(cp.Comment) != "" {
+	hasRejectionFeedback := cp.Decision == store.ApprovalDecisionRejected && strings.TrimSpace(cp.Comment) != ""
+	if hasRejectionFeedback {
 		stRun.Lesson = fmt.Sprintf("Human reviewer (%s) rejected proposed changes: %s", cp.DecidedBy, strings.TrimSpace(cp.Comment))
+	}
+	if r.Store != nil {
+		if err := r.Store.UpdateRun(ctx, stRun); err != nil {
+			return fmt.Errorf("controller: persist final approval run %q: %w", cp.RunID, err)
+		}
+	}
+
+	if hasRejectionFeedback {
 		if cp.RepoName != "" && r.Client != nil {
 			var repo faberv1beta1.Repository
 			if err := r.Get(ctx, types.NamespacedName{Namespace: cp.PolicyNamespace, Name: cp.RepoName}, &repo); err == nil {
@@ -992,26 +1003,6 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 			}
 		}
 		r.recordHITLRejectionMemory(ctx, cp.PolicyNamespace, cp.PolicyName, cp.RunID, cp.DecidedBy, cp.Comment, r.logger())
-	}
-	r.persistStoreRun(ctx, stRun)
-
-	if run != nil {
-		hydrateStatusFromCheckpoint(run, payload, cp)
-		run.Status.ObservedGeneration = run.Generation
-		run.Status.Phase = faberv1beta1.RunPhaseCancelled
-		run.Status.FinishedAt = &finishedMeta
-		run.Status.Error = truncateStatusText(msg)
-		run.Status.Approval = buildApprovalStatus(cp)
-		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
-			Type:               conditionTypeReady,
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: run.Generation,
-			Reason:             reason,
-			Message:            run.Status.Error,
-		})
-		if err := r.updateRunStatus(ctx, run); err != nil {
-			return err
-		}
 	}
 
 	nextSeq := payload.Steps + 1
@@ -1039,7 +1030,28 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 		"comment":   cp.Comment,
 	})
 	if r.Metrics != nil {
+		r.Metrics.DecWaitingApprovals(cp.PolicyName)
+		r.Metrics.IncApproval(cp.PolicyName, string(cp.Decision))
 		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1beta1.RunPhaseCancelled), stRun.Tier, stRun.TriggerSource, finishedAt.Sub(startedAt), stRun.Steps)
+	}
+
+	if run != nil {
+		hydrateStatusFromCheckpoint(run, payload, cp)
+		run.Status.ObservedGeneration = run.Generation
+		run.Status.Phase = faberv1beta1.RunPhaseCancelled
+		run.Status.FinishedAt = &finishedMeta
+		run.Status.Error = truncateStatusText(msg)
+		run.Status.Approval = buildApprovalStatus(cp)
+		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: run.Generation,
+			Reason:             reason,
+			Message:            run.Status.Error,
+		})
+		if err := r.updateRunStatus(ctx, run); err != nil {
+			return err
+		}
 	}
 	r.markCompletedKey(runExecutionKey(run, cp.RunID))
 	return nil
@@ -1331,8 +1343,6 @@ type ApprovalExpirySweeper struct {
 	logger     *slog.Logger
 
 	sweepMu sync.Mutex
-	// Busy checkpoints are already expired in the store and won't be returned by the next expiry query.
-	busyCheckpoints []store.Checkpoint
 }
 
 // NewApprovalExpirySweeper constructs a manager.Runnable expiry sweeper.
@@ -1397,10 +1407,6 @@ func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if len(expired) == 0 && len(s.busyCheckpoints) == 0 {
-		return 0, nil
-	}
-
 	rec := s.reconciler
 	if rec == nil {
 		rec = &AutomationRunReconciler{
@@ -1412,12 +1418,13 @@ func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
 		}
 	}
 
+	auditLog := s.audit
+	if auditLog == nil {
+		auditLog = rec.Audit
+	}
+	// Only the pending-to-expired transition emits a decision audit event.
 	for i := range expired {
 		cp := &expired[i]
-		auditLog := s.audit
-		if auditLog == nil {
-			auditLog = rec.Audit
-		}
 		auditLog.Record(observability.AuditEvent{
 			EventType: observability.AuditEventApprovalDecided,
 			Namespace: cp.PolicyNamespace,
@@ -1429,14 +1436,20 @@ func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
 		})
 	}
 
-	toFinalize := s.busyCheckpoints
-	s.busyCheckpoints = nil
-	toFinalize = append(toFinalize, expired...)
+	toFinalize, err := s.store.ListExpiredCheckpointsForFinalization(ctx, approvalFinalizationBatchSize)
+	if err != nil {
+		return len(expired), err
+	}
 	for i := range toFinalize {
 		cp := &toFinalize[i]
 		var cr *faberv1beta1.AutomationRun
 		if s.k8sClient != nil {
-			if stRun, getErr := s.store.GetRun(ctx, cp.RunID); getErr == nil && stRun.Namespace != "" && stRun.Name != "" {
+			stRun, getErr := s.store.GetRun(ctx, cp.RunID)
+			if getErr != nil {
+				s.logger.Warn("fetch store run during expiry sweep failed", slog.String("run_id", cp.RunID), slog.Any("error", getErr))
+				continue
+			}
+			if stRun.Namespace != "" && stRun.Name != "" {
 				var fetched faberv1beta1.AutomationRun
 				if k8sErr := s.k8sClient.Get(ctx, types.NamespacedName{Namespace: stRun.Namespace, Name: stRun.Name}, &fetched); k8sErr == nil {
 					cr = &fetched
@@ -1445,13 +1458,11 @@ func (s *ApprovalExpirySweeper) SweepOnce(ctx context.Context) (int, error) {
 						slog.String("run_id", cp.RunID),
 						slog.Any("error", k8sErr),
 					)
+					continue
 				}
 			}
 		}
-		switch finErr := rec.FinalizeExpiredCheckpoint(ctx, cr, cp, now); {
-		case errors.Is(finErr, errApprovalExecutionBusy):
-			s.busyCheckpoints = append(s.busyCheckpoints, *cp)
-		case finErr != nil:
+		if finErr := rec.FinalizeExpiredCheckpoint(ctx, cr, cp, now); finErr != nil && !errors.Is(finErr, errApprovalExecutionBusy) {
 			s.logger.Warn("finalize expired approval checkpoint failed",
 				slog.String("run_id", cp.RunID),
 				slog.Any("error", finErr),

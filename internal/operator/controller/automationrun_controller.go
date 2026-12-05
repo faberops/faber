@@ -2564,6 +2564,13 @@ func (r *AutomationRunReconciler) syncCRStatusFromStoreRun(
 	if run == nil || stRun == nil {
 		return nil
 	}
+	if cp == nil && r.Store != nil {
+		var err error
+		cp, err = r.Store.GetCheckpoint(ctx, stRun.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("controller: load approval checkpoint %q for status repair: %w", stRun.ID, err)
+		}
+	}
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = faberv1beta1.RunPhase(stRun.Phase)
 	run.Status.Steps = int32(stRun.Steps) // #nosec G115 -- bounded by governor maxSteps

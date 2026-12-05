@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -10,11 +11,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
 	"github.com/faberops/faber/internal/engine/sandbox"
+	"github.com/faberops/faber/internal/observability"
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
 	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/store"
@@ -255,6 +259,168 @@ func TestWaitingApprovalRejectRecordsLayer3LessonAndExpirySweeper(t *testing.T) 
 	}
 	if exp.Status.Phase != faberv1beta1.RunPhaseCancelled || exp.Status.Approval == nil || exp.Status.Approval.State != faberv1beta1.ApprovalStateExpired {
 		t.Fatalf("expected Cancelled/Expired after sweep, got phase=%s approval=%+v", exp.Status.Phase, exp.Status.Approval)
+	}
+}
+
+func TestApprovalExpirySweeperRetriesStoreFailureWithoutCR(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		restart bool
+	}{{"next tick", false}, {"after restart", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+			st := &failApprovalRunUpdateStore{Store: newTestStore(t), failNextUpdate: true}
+			seedApprovalExpiry(t, st, now, "missing-cr")
+			audit := newApprovalExpiryAudit(t)
+			cfg := ApprovalExpirySweeperConfig{
+				Store: st, Audit: audit, Now: fixedClock(now), K8sClient: newFakeClient(t, newTestScheme(t)),
+			}
+			sweeper := newTestApprovalExpirySweeper(t, cfg)
+			if got, err := sweeper.SweepOnce(ctx); err != nil || got != 1 {
+				t.Fatalf("first sweep = (%d, %v), want (1, nil)", got, err)
+			}
+			stRun, err := st.GetRun(ctx, "expiring")
+			if err != nil || stRun.Phase != string(faberv1beta1.RunPhaseWaitingApproval) {
+				t.Fatalf("store run after failed finalization = (%+v, %v), want WaitingApproval", stRun, err)
+			}
+			if tc.restart {
+				sweeper = newTestApprovalExpirySweeper(t, cfg)
+			}
+			for range 2 {
+				if got, err := sweeper.SweepOnce(ctx); err != nil || got != 0 {
+					t.Fatalf("retry sweep = (%d, %v), want (0, nil)", got, err)
+				}
+			}
+			assertApprovalExpiryFinalized(t, st, audit)
+		})
+	}
+}
+
+type failApprovalRunUpdateStore struct {
+	store.Store
+	failNextUpdate bool
+}
+
+func (s *failApprovalRunUpdateStore) UpdateRun(ctx context.Context, run *store.Run) error {
+	if s.failNextUpdate {
+		s.failNextUpdate = false
+		return errors.New("injected store update failure")
+	}
+	return s.Store.UpdateRun(ctx, run)
+}
+
+func TestApprovalExpiryReconcileRepairsCRStatusWriteFailure(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	st := newTestStore(t)
+	seedApprovalExpiry(t, st, now, "run-cr")
+	run := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "run-cr", UID: "run-cr-uid"},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseWaitingApproval, TranscriptRef: "expiring",
+			Approval: &faberv1beta1.ApprovalStatus{State: faberv1beta1.ApprovalStatePending},
+		},
+	}
+	failStatus := true
+	cl := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithStatusSubresource(run).WithObjects(run).WithInterceptorFuncs(interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if name == "status" && failStatus {
+				failStatus = false
+				return errors.New("injected CR status write failure")
+			}
+			return cl.SubResource(name).Update(ctx, obj, opts...)
+		},
+	}).Build()
+	audit := newApprovalExpiryAudit(t)
+	rec := &AutomationRunReconciler{Client: cl, Store: st, Now: fixedClock(now), Audit: audit}
+	sweeper := newTestApprovalExpirySweeper(t, ApprovalExpirySweeperConfig{Store: st, K8sClient: cl, Reconciler: rec, Now: rec.Now})
+	if got, err := sweeper.SweepOnce(ctx); err != nil || got != 1 {
+		t.Fatalf("first sweep = (%d, %v), want (1, nil)", got, err)
+	}
+	key := client.ObjectKeyFromObject(run)
+	var got faberv1beta1.AutomationRun
+	if err := cl.Get(ctx, key, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != faberv1beta1.RunPhaseWaitingApproval {
+		t.Fatalf("CR phase after failed write = %s, want WaitingApproval", got.Status.Phase)
+	}
+	assertApprovalExpiryFinalized(t, st, audit)
+
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile terminal store run: %v", err)
+	}
+	if err := cl.Get(ctx, key, &got); err != nil {
+		t.Fatal(err)
+	}
+	approval := got.Status.Approval
+	if got.Status.Phase != faberv1beta1.RunPhaseCancelled || approval == nil ||
+		approval.State != faberv1beta1.ApprovalStateExpired || approval.DecidedBy != "system" ||
+		approval.DecidedAt == nil || !approval.DecidedAt.Time.Equal(now) {
+		t.Fatalf("repaired CR phase = %s, approval = %+v, want Cancelled/Expired by system at %s", got.Status.Phase, approval, now)
+	}
+	assertApprovalExpiryFinalized(t, st, audit)
+}
+
+func seedApprovalExpiry(t *testing.T, st store.Store, now time.Time, crName string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := st.CreateRun(ctx, &store.Run{
+		ID: "expiring", Namespace: "ops", Name: crName, PolicyName: "approval",
+		Phase: string(faberv1beta1.RunPhaseWaitingApproval), StartedAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCheckpoint(ctx, &store.Checkpoint{
+		RunID: "expiring", PolicyNamespace: "ops", PolicyName: "approval",
+		ExpiresAt: now.Add(-time.Minute), CreatedAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newTestApprovalExpirySweeper(t *testing.T, cfg ApprovalExpirySweeperConfig) *ApprovalExpirySweeper {
+	t.Helper()
+	sweeper, err := NewApprovalExpirySweeper(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sweeper
+}
+
+func newApprovalExpiryAudit(t *testing.T) *observability.AuditLogger {
+	t.Helper()
+	audit, err := observability.NewAuditLogger(observability.AuditLoggerConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return audit
+}
+
+func assertApprovalExpiryFinalized(t *testing.T, st store.Store, audit *observability.AuditLogger) {
+	t.Helper()
+	ctx := context.Background()
+	run, err := st.GetRun(ctx, "expiring")
+	if err != nil || run.Phase != string(faberv1beta1.RunPhaseCancelled) {
+		t.Fatalf("finalized store run = (%+v, %v), want Cancelled", run, err)
+	}
+	audits, err := audit.Query(observability.AuditQuery{EventType: observability.AuditEventApprovalDecided})
+	if err != nil || len(audits) != 1 || audits[0].Outcome != string(store.ApprovalDecisionExpired) {
+		t.Fatalf("approval decision audits = (%+v, %v), want one expiration", audits, err)
+	}
+	events, err := st.ListEvents(ctx, store.EventFilter{RunID: "expiring"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired := 0
+	for _, event := range events {
+		if event.Type == store.EventRunApprovalExpired {
+			expired++
+		}
+	}
+	if expired != 1 {
+		t.Fatalf("expiry lifecycle events = %d, want 1", expired)
 	}
 }
 

@@ -542,6 +542,9 @@ type CheckpointStore interface {
 	// ExpirePendingCheckpoints atomically marks overdue pending checkpoints as
 	// expired and returns the newly expired checkpoints.
 	ExpirePendingCheckpoints(ctx context.Context, now time.Time) ([]Checkpoint, error)
+	// ListExpiredCheckpointsForFinalization returns up to limit expired checkpoints
+	// with nonterminal runs, ordered oldest expiry first. Limit must be positive.
+	ListExpiredCheckpointsForFinalization(ctx context.Context, limit int) ([]Checkpoint, error)
 }
 
 // LearningStore persists active learning feedback signals and synthesized rules proposals.

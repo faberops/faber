@@ -877,6 +877,40 @@ func (s *sqlStore) ListPendingApprovals(ctx context.Context, policyName string) 
 	return out, nil
 }
 
+func (s *sqlStore) ListExpiredCheckpointsForFinalization(ctx context.Context, limit int) (out []Checkpoint, err error) {
+	if limit <= 0 {
+		return nil, errors.New("store: expired checkpoint limit must be positive")
+	}
+	b := s.b
+	const q = `SELECT ` + checkpointSelectColumns + `
+FROM run_checkpoints
+WHERE decision = ? AND EXISTS (
+	SELECT 1 FROM runs
+	WHERE runs.id = run_checkpoints.run_id
+	  AND phase NOT IN ('Succeeded', 'Failed', 'Skipped', 'Cancelled')
+)
+ORDER BY expires_at ASC, run_id ASC
+LIMIT ?`
+	rows, err := b.query(ctx, q, string(ApprovalDecisionExpired), limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list expired checkpoints for finalization: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+	for rows.Next() {
+		cp, scanErr := scanCheckpointWith(b, rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("store: scan expired checkpoint for finalization: %w", scanErr)
+		}
+		out = append(out, *cp)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, fmt.Errorf("store: iterate expired checkpoints for finalization: %w", iterErr)
+	}
+	return out, nil
+}
+
 func (s *sqlStore) ListEvents(ctx context.Context, filter EventFilter) (out []RunEvent, err error) {
 	b := s.b
 	var (
