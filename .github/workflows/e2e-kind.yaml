@@ -54,8 +54,7 @@ jobs:
           file: ./Dockerfile
           load: true
           tags: faber:e2e
-          cache-from: type=gha,scope=faber-controller
-          cache-to: type=gha,mode=max,scope=faber-controller
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/buildcache:faber-controller
 
       - name: Build faber-sandbox E2E image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -64,8 +63,7 @@ jobs:
           file: ./sandbox-image/Dockerfile
           load: true
           tags: faber-sandbox:e2e
-          cache-from: type=gha,scope=faber-sandbox
-          cache-to: type=gha,mode=max,scope=faber-sandbox
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/buildcache:faber-sandbox
 
       - name: Build mockllm E2E image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -74,8 +72,6 @@ jobs:
           file: ./test/e2e/kind/mockllm/Dockerfile
           load: true
           tags: faber-mockllm:e2e
-          cache-from: type=gha,scope=e2e-mockllm
-          cache-to: type=gha,mode=max,scope=e2e-mockllm
 
       - name: Create kind cluster
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
