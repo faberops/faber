@@ -162,11 +162,15 @@ type KubernetesTrigger struct {
 	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
 
 	// Match is an optional CEL boolean expression filtering watched object events.
+	// object (also event.object) is the watched Kubernetes object.
+	// event.type is "Added", "Modified", or "Deleted", and event.oldObject holds
+	// the previous object on modification or null otherwise. headers and pr are empty for watches.
 	// +kubebuilder:validation:MaxLength=2048
 	// +optional
 	Match string `json:"match,omitempty"`
 
-	// Input is an optional CEL expression building run input JSON from the watched object.
+	// Input is an optional CEL expression building run input JSON using the same bindings as match.
+	// If omitted, the event envelope is used as the run input.
 	// +kubebuilder:validation:MaxLength=2048
 	// +optional
 	Input string `json:"input,omitempty"`
@@ -893,6 +897,7 @@ type PlaybookValidatorRequirement struct {
 // capabilities required to execute a Playbook safely.
 type PlaybookRequirements struct {
 	// Connectors lists ConnectorType values required by this Playbook.
+	// The llm connector is only required when execution reaches a model call.
 	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	Connectors []ConnectorType `json:"connectors,omitempty"`

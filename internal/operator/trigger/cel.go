@@ -41,6 +41,7 @@ type CELEvaluator struct {
 func NewCELEvaluator() (*CELEvaluator, error) {
 	eventEnv, err := cel.NewEnv(
 		cel.Variable("event", cel.DynType),
+		cel.Variable("object", cel.DynType),
 		cel.Variable("headers", cel.MapType(cel.StringType, cel.StringType)),
 		cel.Variable("pr", cel.DynType),
 	)
@@ -162,11 +163,7 @@ func (e *CELEvaluator) EvalMatch(expr string, event map[string]any, headers map[
 	if headers == nil {
 		headers = map[string]string{}
 	}
-	val, _, err := prg.Eval(map[string]any{
-		"event":   event,
-		"headers": headers,
-		"pr":      prContextFromEvent(event),
-	})
+	val, _, err := prg.Eval(eventCELBindings(event, headers))
 	if err != nil {
 		return false, fmt.Errorf("trigger: eval match cel: %w", err)
 	}
@@ -196,11 +193,7 @@ func (e *CELEvaluator) EvalInput(expr string, event map[string]any, headers map[
 	if headers == nil {
 		headers = map[string]string{}
 	}
-	val, _, err := prg.Eval(map[string]any{
-		"event":   event,
-		"headers": headers,
-		"pr":      prContextFromEvent(event),
-	})
+	val, _, err := prg.Eval(eventCELBindings(event, headers))
 	if err != nil {
 		return nil, fmt.Errorf("trigger: eval input cel: %w", err)
 	}
@@ -210,6 +203,15 @@ func (e *CELEvaluator) EvalInput(expr string, event map[string]any, headers map[
 		return nil, fmt.Errorf("trigger: marshal transformed input: %w", err)
 	}
 	return json.RawMessage(raw), nil
+}
+
+func eventCELBindings(event map[string]any, headers map[string]string) map[string]any {
+	return map[string]any{
+		"event":   event,
+		"object":  event["object"],
+		"headers": headers,
+		"pr":      prContextFromEvent(event),
+	}
 }
 
 func prContextFromEvent(event map[string]any) map[string]any {

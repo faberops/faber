@@ -461,7 +461,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.preChecks[].name` | `string` | yes | - | minLength: `1`, maxLength: `128` | Name uniquely identifies this pre-check within the playbook. |
 | `spec.prompt` | `string` | yes | - | minLength: `1`, maxLength: `32768` | Prompt is the main investigation and remediation task prompt template. |
 | `spec.requires` | `object` | no | - | - | Requires declares external connector types, Kubernetes read scopes, and validator capabilities. |
-| `spec.requires.connectors` | `[]string` | no | - | maxItems: `16`, item enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"`, `"datasource"` | Connectors lists ConnectorType values required by this Playbook. |
+| `spec.requires.connectors` | `[]string` | no | - | maxItems: `16`, item enum: `"llm"`, `"prometheus"`, `"loki"`, `"victorialogs"`, `"alertmanager"`, `"grafana"`, `"pagerduty"`, `"slack"`, `"matrix"`, `"webhook"`, `"mcp"`, `"hubble"`, `"tetragon"`, `"oci"`, `"datasource"` | Connectors lists ConnectorType values required by this Playbook. The llm connector is only required when execution reaches a model call. |
 | `spec.requires.k8sReadScopes` | `[]object` | no | - | maxItems: `32` | K8sReadScopes lists read-only Kubernetes API scopes required for investigation. |
 | `spec.requires.k8sReadScopes[].apiGroups` | `[]string` | no | - | maxItems: `16` | APIGroups lists Kubernetes API groups to inspect (empty string denotes core v1). |
 | `spec.requires.k8sReadScopes[].resources` | `[]string` | yes | - | minItems: `1`, maxItems: `32` | Resources lists Kubernetes resource plural names to inspect (for example pods, deployments, events). |
@@ -516,7 +516,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.triggers[].dependencyScan.protectedPaths` | `[]string` | no | - | maxItems: `64` | ProtectedPaths lists repository path globs whose updates require escalation and human review. |
 | `spec.triggers[].kubernetes` | `object` | no | - | - | Kubernetes watches cluster objects for condition transitions. |
 | `spec.triggers[].kubernetes.apiVersion` | `string` | yes | - | minLength: `1`, maxLength: `128` | APIVersion is the watched resource apiVersion (for example kustomize.toolkit.fluxcd.io/v1). |
-| `spec.triggers[].kubernetes.input` | `string` | no | - | maxLength: `2048` | Input is an optional CEL expression building run input JSON from the watched object. |
+| `spec.triggers[].kubernetes.input` | `string` | no | - | maxLength: `2048` | Input is an optional CEL expression building run input JSON using the same bindings as match. If omitted, the event envelope is used as the run input. |
 | `spec.triggers[].kubernetes.kind` | `string` | yes | - | minLength: `1`, maxLength: `128` | Kind is the watched resource Kind (for example Kustomization or Pod). |
 | `spec.triggers[].kubernetes.labelSelector` | `object` | no | - | - | LabelSelector filters watched objects by labels. |
 | `spec.triggers[].kubernetes.labelSelector.matchExpressions` | `[]object` | no | - | - | matchExpressions is a list of label selector requirements. The requirements are ANDed. |
@@ -524,7 +524,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.triggers[].kubernetes.labelSelector.matchExpressions[].operator` | `string` | yes | - | - | operator represents a key's relationship to a set of values. Valid operators are In, NotIn, Exists and DoesNotExist. |
 | `spec.triggers[].kubernetes.labelSelector.matchExpressions[].values` | `[]string` | no | - | - | values is an array of string values. If the operator is In or NotIn, the values array must be non-empty. If the operator is Exists or DoesNotExist, the values array must be empty. This array is replaced during a strategic merge patch. |
 | `spec.triggers[].kubernetes.labelSelector.matchLabels` | `map[string]string` | no | - | - | matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed. |
-| `spec.triggers[].kubernetes.match` | `string` | no | - | maxLength: `2048` | Match is an optional CEL boolean expression filtering watched object events. |
+| `spec.triggers[].kubernetes.match` | `string` | no | - | maxLength: `2048` | Match is an optional CEL boolean expression filtering watched object events. object (also event.object) is the watched Kubernetes object. event.type is "Added", "Modified", or "Deleted", and event.oldObject holds the previous object on modification or null otherwise. headers and pr are empty for watches. |
 | `spec.triggers[].kubernetes.namespaces` | `[]string` | no | - | maxItems: `64` | Namespaces restricts the watch to specific namespaces. Empty watches permitted namespaces. |
 | `spec.triggers[].name` | `string` | no | - | maxLength: `128` | Name uniquely identifies this trigger within the playbook. |
 | `spec.triggers[].webhook` | `object` | no | - | - | Webhook accepts HTTP webhook or CloudEvent payloads. |

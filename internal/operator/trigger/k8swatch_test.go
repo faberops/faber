@@ -106,6 +106,35 @@ func waitForRunCount(t *testing.T, ctx context.Context, c client.Client, ns stri
 	return nil
 }
 
+func TestKubernetesTriggerCELPodWatcher(t *testing.T) {
+	celEval, err := NewCELEvaluator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := &faberv1beta1.KubernetesTrigger{
+		APIVersion: "v1",
+		Kind:       "Pod",
+		Match:      `has(object.status.containerStatuses) && object.status.containerStatuses.exists(c, has(c.state.waiting) && (c.state.waiting.reason == "ImagePullBackOff" || c.state.waiting.reason == "ErrImagePull"))`,
+		Input:      `{"pod": object.metadata.name, "eventType": event.type}`,
+	}
+	if err := ValidateKubernetesTrigger(spec, newTestRESTMapper(), celEval); err != nil {
+		t.Fatal(err)
+	}
+	obj := map[string]any{
+		"metadata": map[string]any{"name": "checkout-api"},
+		"status": map[string]any{"containerStatuses": []any{
+			map[string]any{"state": map[string]any{"waiting": map[string]any{"reason": "ErrImagePull"}}},
+		}},
+	}
+	event := map[string]any{"type": K8sEventModified, "object": obj}
+	if matched, err := celEval.EvalMatch(spec.Match, event, nil); err != nil || !matched {
+		t.Fatalf("match = %t, %v", matched, err)
+	}
+	if input, err := celEval.EvalInput(spec.Input, event, nil); err != nil || string(input) != `{"eventType":"Modified","pod":"checkout-api"}` {
+		t.Fatalf("input = %s, %v", input, err)
+	}
+}
+
 func TestK8sWatchManagerRejectsSecrets(t *testing.T) {
 	celEval, err := NewCELEvaluator()
 	if err != nil {

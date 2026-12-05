@@ -767,8 +767,9 @@ spec:
                   read scopes, and validator capabilities.
                 properties:
                   connectors:
-                    description: Connectors lists ConnectorType values required by
-                      this Playbook.
+                    description: |-
+                      Connectors lists ConnectorType values required by this Playbook.
+                      The llm connector is only required when execution reaches a model call.
                     items:
                       description: ConnectorType classifies a typed external or in-cluster
                         endpoint managed by a Connector.
@@ -1207,8 +1208,9 @@ spec:
                           minLength: 1
                           type: string
                         input:
-                          description: Input is an optional CEL expression building
-                            run input JSON from the watched object.
+                          description: |-
+                            Input is an optional CEL expression building run input JSON using the same bindings as match.
+                            If omitted, the event envelope is used as the run input.
                           maxLength: 2048
                           type: string
                         kind:
@@ -1264,8 +1266,11 @@ spec:
                           type: object
                           x-kubernetes-map-type: atomic
                         match:
-                          description: Match is an optional CEL boolean expression
-                            filtering watched object events.
+                          description: |-
+                            Match is an optional CEL boolean expression filtering watched object events.
+                            object (also event.object) is the watched Kubernetes object.
+                            event.type is "Added", "Modified", or "Deleted", and event.oldObject holds
+                            the previous object on modification or null otherwise. headers and pr are empty for watches.
                           maxLength: 2048
                           type: string
                         namespaces:
