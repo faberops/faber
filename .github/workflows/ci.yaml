@@ -96,11 +96,16 @@ jobs:
         if: matrix.task == 'lint'
         run: make check-docs
 
+      - name: Read pinned tool versions
+        if: matrix.task == 'lint'
+        id: tools
+        run: make --no-print-directory tool-versions >> "$GITHUB_OUTPUT"
+
       - name: Run golangci-lint
         if: matrix.task == 'lint'
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v2.15.0
+          version: ${{ steps.tools.outputs.golangci-lint }}
           skip-save-cache: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
       - name: Run govulncheck
@@ -181,12 +186,23 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Read pinned tool versions
+        id: tools
+        run: make --no-print-directory tool-versions >> "$GITHUB_OUTPUT"
+
       - name: Setup Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ steps.tools.outputs.helm }}
 
-      - name: Verify CRD parity across config and Helm chart
-        run: |
-          diff -ru config/crd/bases charts/faber/crds
+      - name: Verify generated CRDs and Helm chart parity
+        run: make check-crds
 
       - name: Verify Grafana dashboard parity
         run: make check-dashboards

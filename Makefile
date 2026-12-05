@@ -9,16 +9,20 @@ FABERCTL_PKG := ./cmd/faberctl
 STANDALONE_BINARY := $(BIN_DIR)/faber-standalone
 STANDALONE_PKG := ./cmd/faber-standalone
 
-CONTROLLER_GEN ?= controller-gen
-GOLANGCI_LINT ?= golangci-lint
+CONTROLLER_GEN_VERSION := v0.23.0
+GOLANGCI_LINT_VERSION := v2.15.0
+HELM_VERSION := v3.17.3
+
 GO ?= go
+CONTROLLER_GEN ?= $(GO) run sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_GEN_VERSION)
+GOLANGCI_LINT ?= golangci-lint
 PNPM ?= pnpm
 HELM ?= helm
 UI_WEB_DIR := ui
 API_DOC_OUT ?= docs/reference/api.md
 CLI_DOC_OUT ?= docs/reference/cli.md
 
-.PHONY: all ui-typecheck ui-build build build-faberctl build-standalone build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas check-dockerfile gen-docs sync-version bump-version check-docs helm-check eval vet fmt test test-race lint tidy clean
+.PHONY: all ui-typecheck ui-build build build-faberctl build-standalone build-linux-arm64 build-linux-amd64 generate manifests sync-crds check-crds check-dashboards check-sandbox-schemas check-dockerfile gen-docs sync-version bump-version check-docs helm-check tool-versions eval vet fmt test test-race lint tidy clean
 
 all: generate manifests sync-crds ui-build check-sandbox-schemas check-docs vet test-race eval lint helm-check build build-faberctl build-standalone
 
@@ -59,6 +63,9 @@ sync-crds:
 
 check-crds:
 	diff -ru config/crd/bases charts/faber/crds
+	@dir="$$(mktemp -d)"; trap 'rm -rf -- "$$dir"' EXIT; \
+	$(CONTROLLER_GEN) crd paths="./api/..." output:crd:artifacts:config="$$dir"; \
+	diff -ru config/crd/bases "$$dir"
 
 check-dashboards:
 	diff -u deploy/dashboards/faber.json charts/faber/dashboards/faber.json
@@ -87,7 +94,11 @@ bump-version:
 check-docs:
 	./scripts/check-docs.sh
 
+tool-versions:
+	@printf '%s\n' 'controller-gen=$(CONTROLLER_GEN_VERSION)' 'golangci-lint=$(GOLANGCI_LINT_VERSION)' 'helm=$(HELM_VERSION)'
+
 helm-check: check-dashboards
+	@test "$$($(HELM) version --template '{{.Version}}')" = '$(HELM_VERSION)' || { echo 'Helm $(HELM_VERSION) is required' >&2; exit 1; }
 	$(HELM) lint charts/faber --strict
 	$(HELM) lint charts/faber --strict --set agentSandbox.enabled=true --set sandbox.enabled=true
 	$(HELM) lint charts/faber --strict --set sandbox.enabled=true --set sandbox.variants.security.enabled=true --set sandbox.variants.iac.enabled=true --set sandbox.variants.gitops.enabled=true
@@ -421,6 +432,7 @@ test-race:
 	$(GO) test -race -count=1 ./...
 
 lint:
+	@test "v$$($(GOLANGCI_LINT) version --short)" = '$(GOLANGCI_LINT_VERSION)' || { echo 'golangci-lint $(GOLANGCI_LINT_VERSION) is required' >&2; exit 1; }
 	$(GOLANGCI_LINT) run ./...
 
 tidy:
