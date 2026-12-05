@@ -203,6 +203,11 @@ func resolveV1Beta1Connectors(
 	// 4. Satisfy Playbook.spec.requires.connectors using already selected connectors or namespace defaults.
 	if pb.Spec.Requires != nil {
 		for _, reqType := range pb.Spec.Requires.Connectors {
+			// The model binding was resolved above. Its absence is only an
+			// error if execution reaches a step that needs the model.
+			if reqType == faberv1beta1.ConnectorTypeLLM {
+				continue
+			}
 			hasType := false
 			for _, sel := range selected {
 				if sel.Spec.Type == reqType {
@@ -218,10 +223,6 @@ func resolveV1Beta1Connectors(
 				return nil, nil, fmt.Errorf("effective: playbook %q requires connector type %q, none bound or defaulted", pb.Name, reqType)
 			}
 			addConnector(defConn)
-			if reqType == faberv1beta1.ConnectorTypeLLM && llmConn == nil {
-				cp := defConn
-				llmConn = &cp
-			}
 		}
 	}
 

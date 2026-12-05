@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -276,18 +275,6 @@ func (r *AutomationReconciler) validateAutomation(
 	if resolved.Effective.DedupeKeyExpr != "" {
 		if err := celEval.ValidateDedupeKey(resolved.Effective.DedupeKeyExpr); err != nil {
 			return resolved, fmt.Errorf("spec.overrides.dedupeKey: %w", err)
-		}
-	}
-
-	if resolved.LLMConnector == nil {
-		return resolved, errors.New("no llm Connector bound via spec.overrides.modelConnectorRef, spec.connectorRefs, or namespace default")
-	}
-	if strings.TrimSpace(resolved.Effective.Model.Primary) == "" {
-		return resolved, errors.New("effective primary model is empty (set spec.overrides.model or llm Connector spec.config.model)")
-	}
-	if resolved.LLMConnector.Spec.SecretRef != nil {
-		if err := checkSecretKey(ctx, r.Client, auto.Namespace, *resolved.LLMConnector.Spec.SecretRef); err != nil {
-			return resolved, fmt.Errorf("llm Connector %q secretRef: %w", resolved.LLMConnector.Name, err)
 		}
 	}
 

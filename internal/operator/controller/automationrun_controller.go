@@ -590,6 +590,9 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	)
 	needLLMClient := !fastPathCompleted || (strings.TrimSpace(eff.Model.Verifier) != "" && auto.Spec.Trust != faberv1beta1.TrustLevelObserve)
 	if needLLMClient {
+		if !fastPathCompleted && resolved.LLMConnector != nil && strings.TrimSpace(eff.Model.Primary) == "" {
+			return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, errors.New("run requires a model, but the effective primary model is empty (set spec.overrides.model or llm Connector spec.config.model)"))
+		}
 		llmClient, llmErr := r.buildLLMClient(execCtx, auto.Namespace, resolved.LLMConnector)
 		if llmErr != nil {
 			if !fastPathCompleted {
@@ -1863,13 +1866,16 @@ func (r *AutomationRunReconciler) buildLLMClient(
 	conn *faberv1beta1.Connector,
 ) (llm.Client, error) {
 	if conn == nil {
-		return nil, errors.New("no llm Connector configured for Automation")
+		return nil, errors.New("run requires a model, but no llm Connector is bound to the Automation (set spec.overrides.modelConnectorRef, spec.connectorRefs, or a namespace default)")
 	}
 	var apiKey string
 	if conn.Spec.SecretRef != nil {
 		key, err := r.readSecretString(ctx, namespace, *conn.Spec.SecretRef)
 		if err != nil {
 			return nil, fmt.Errorf("read llm Connector %q API key: %w", conn.Name, err)
+		}
+		if key == "" {
+			return nil, fmt.Errorf("llm Connector %q API key from secretRef is blank", conn.Name)
 		}
 		apiKey = key
 	}
