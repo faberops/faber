@@ -77,4 +77,17 @@ check_context() {
 result=0
 check_context Dockerfile faber-controller || result=1
 check_context Dockerfile.standalone faber-standalone || result=1
+
+# images.yaml rebuilds an image on main only when its inputs change, so every
+# COPY source of the Go Dockerfiles must appear in its change detection.
+while IFS= read -r src; do
+  if ! grep -qF -- "$src" .github/workflows/images.yaml; then
+    echo "images.yaml: change detection does not watch COPY source $src" >&2
+    result=1
+  fi
+done < <(awk '/^COPY[[:space:]]/ && !/--from=/ { for (i = 2; i < NF; i++) if ($i !~ /^--/) print $i }' \
+  Dockerfile Dockerfile.standalone | sort -u)
+if ((result == 0)); then
+  echo "images.yaml change detection covers the Go Dockerfile COPY sources"
+fi
 exit "$result"
