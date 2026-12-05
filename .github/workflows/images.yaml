@@ -40,6 +40,7 @@ jobs:
           REF: ${{ github.ref }}
           AFTER: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           rebuild_all=true
