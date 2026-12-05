@@ -892,3 +892,325 @@ func TestK8sWatchManagerWatchNamespaceEnforcement(t *testing.T) {
 		t.Fatalf("Start returned error: %v", err)
 	}
 }
+
+func makeFailingKustomization(ns, name, uid string) *unstructured.Unstructured {
+	return makeFluxKustomization(ns, name, uid, "False", "reconcile failed", nil)
+}
+
+func TestK8sWatchManagerIgnoresDeletingAndSuspendedObjects(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scheme := newTriggerTestScheme(t)
+	pb, auto := makeAutoAndPlaybook("faber", "flux-failure-fixer", []faberv1beta1.PlaybookTrigger{
+		{
+			Name: "ks-failing",
+			Kubernetes: &faberv1beta1.KubernetesTrigger{
+				APIVersion: "kustomize.toolkit.fluxcd.io/v1",
+				Kind:       "Kustomization",
+				Namespaces: []string{"flux-system"},
+				Match:      `event.type in ["Added", "Modified"] && event.object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")`,
+				Input:      `{"namespace": event.object.metadata.namespace, "name": event.object.metadata.name}`,
+			},
+		},
+	}, &faberv1beta1.AutomationOverrides{
+		DedupeKey: `input.namespace + "/" + input.name`,
+	})
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pb, auto).
+		Build()
+
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			fluxKustomizationGVR: "KustomizationList",
+		},
+	)
+
+	mgr, err := NewK8sWatchManager(K8sWatchManagerConfig{
+		K8sClient:     k8sClient,
+		DynamicClient: dynClient,
+		RESTMapper:    newTestRESTMapper(),
+	})
+	if err != nil {
+		t.Fatalf("NewK8sWatchManager: %v", err)
+	}
+	if err := mgr.SyncAutomation(ctx, auto, pb); err != nil {
+		t.Fatalf("SyncAutomation: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer syncCancel()
+	if !mgr.WaitForSync(syncCtx) {
+		t.Fatal("WaitForSync timed out")
+	}
+
+	// Object with a deletionTimestamp: not actionable.
+	deleting := makeFailingKustomization("flux-system", "deleting-ks", "uid-deleting")
+	deleting.SetDeletionTimestamp(&metav1.Time{Time: time.Now().UTC()})
+	if _, err := dynClient.Resource(fluxKustomizationGVR).Namespace("flux-system").Create(ctx, deleting, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create deleting ks: %v", err)
+	}
+
+	// Suspended object: not actionable.
+	suspended := makeFailingKustomization("flux-system", "suspended-ks", "uid-suspended")
+	if err := unstructured.SetNestedField(suspended.Object, true, "spec", "suspend"); err != nil {
+		t.Fatalf("set spec.suspend: %v", err)
+	}
+	if _, err := dynClient.Resource(fluxKustomizationGVR).Namespace("flux-system").Create(ctx, suspended, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create suspended ks: %v", err)
+	}
+
+	time.Sleep(300 * time.Millisecond)
+	var list faberv1beta1.AutomationRunList
+	if err := k8sClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("expected no AutomationRun for deleting or suspended objects, got %d", len(list.Items))
+	}
+
+	// A healthy object proves the watch itself is live.
+	healthy := makeFluxKustomization("flux-system", "healthy-ks", "uid-healthy", "True", "applied", nil)
+	if _, err := dynClient.Resource(fluxKustomizationGVR).Namespace("flux-system").Create(ctx, healthy, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create healthy ks: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := k8sClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("expected no AutomationRun for healthy objects, got %d", len(list.Items))
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
+}
+
+func TestK8sWatchManagerObjectCooldownCreatesSingleRun(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scheme := newTriggerTestScheme(t)
+	pb, auto := makeAutoAndPlaybook("faber", "flux-failure-fixer", []faberv1beta1.PlaybookTrigger{
+		{
+			Name: "ks-failing",
+			Kubernetes: &faberv1beta1.KubernetesTrigger{
+				APIVersion: "kustomize.toolkit.fluxcd.io/v1",
+				Kind:       "Kustomization",
+				Namespaces: []string{"flux-system"},
+				Match:      `event.type in ["Added", "Modified"] && event.object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")`,
+				Input:      `{"namespace": event.object.metadata.namespace, "name": event.object.metadata.name}`,
+			},
+		},
+	}, &faberv1beta1.AutomationOverrides{
+		DedupeKey: `input.namespace + "/" + input.name`,
+	})
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pb, auto).
+		Build()
+
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			fluxKustomizationGVR: "KustomizationList",
+		},
+	)
+
+	metrics := observability.NewMetrics()
+	mgr, err := NewK8sWatchManager(K8sWatchManagerConfig{
+		K8sClient:     k8sClient,
+		DynamicClient: dynClient,
+		RESTMapper:    newTestRESTMapper(),
+		Metrics:       metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewK8sWatchManager: %v", err)
+	}
+	if err := mgr.SyncAutomation(ctx, auto, pb); err != nil {
+		t.Fatalf("SyncAutomation: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer syncCancel()
+	if !mgr.WaitForSync(syncCtx) {
+		t.Fatal("WaitForSync timed out")
+	}
+
+	first := makeFailingKustomization("flux-system", "app-alpha", "uid-alpha")
+	if _, err := dynClient.Resource(fluxKustomizationGVR).Namespace("flux-system").Create(ctx, first, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create ks: %v", err)
+	}
+	waitForRunCount(t, ctx, k8sClient, "faber", 1)
+
+	// The first run is finished, so only the object cooldown can suppress the
+	// run of the recreated object.
+	var firstRun faberv1beta1.AutomationRunList
+	if err := k8sClient.List(ctx, &firstRun, client.InNamespace("faber")); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	finished := metav1.NewTime(time.Now().UTC())
+	firstRun.Items[0].Status.Phase = faberv1beta1.RunPhaseSucceeded
+	firstRun.Items[0].Status.FinishedAt = &finished
+	if err := k8sClient.Status().Update(ctx, &firstRun.Items[0]); err != nil {
+		t.Fatalf("mark first run succeeded: %v", err)
+	}
+
+	// The same object is deleted and recreated with a new UID inside the cooldown
+	// window: the object cooldown must suppress the second run.
+	if err := dynClient.Resource(fluxKustomizationGVR).Namespace("flux-system").Delete(ctx, "app-alpha", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete ks: %v", err)
+	}
+	recreated := makeFailingKustomization("flux-system", "app-alpha", "uid-alpha-2")
+	if _, err := dynClient.Resource(fluxKustomizationGVR).Namespace("flux-system").Create(ctx, recreated, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("recreate ks: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		dropped := testutil.ToFloat64(metrics.TriggersDroppedTotal.WithLabelValues(
+			"flux-failure-fixer",
+			observability.TriggerDropReasonCooldown,
+		))
+		if dropped >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	var list faberv1beta1.AutomationRunList
+	if err := k8sClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(list.Items) != 1 {
+		t.Fatalf("expected exactly 1 AutomationRun inside the object cooldown, got %d", len(list.Items))
+	}
+	dropped := testutil.ToFloat64(metrics.TriggersDroppedTotal.WithLabelValues(
+		"flux-failure-fixer",
+		observability.TriggerDropReasonCooldown,
+	))
+	if dropped != 1 {
+		t.Fatalf("faber_triggers_dropped_total{cooldown} = %v, want 1", dropped)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
+}
+
+func TestK8sWatchManagerCircuitOpenCreatesNoRun(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scheme := newTriggerTestScheme(t)
+	pb, auto := makeAutoAndPlaybook("faber", "flux-failure-fixer", []faberv1beta1.PlaybookTrigger{
+		{
+			Name: "ks-failing",
+			Kubernetes: &faberv1beta1.KubernetesTrigger{
+				APIVersion: "kustomize.toolkit.fluxcd.io/v1",
+				Kind:       "Kustomization",
+				Namespaces: []string{"flux-system"},
+				Match:      `event.type in ["Added", "Modified"] && event.object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")`,
+				Input:      `{"namespace": event.object.metadata.namespace, "name": event.object.metadata.name}`,
+			},
+		},
+	}, &faberv1beta1.AutomationOverrides{
+		DedupeKey: `input.namespace + "/" + input.name`,
+	})
+	auto.Status.Conditions = []metav1.Condition{
+		{
+			Type:               faberv1beta1.ConditionTypeCircuitOpen,
+			Status:             metav1.ConditionTrue,
+			Reason:             "CircuitOpen",
+			Message:            "automation circuit breaker open after 5 consecutive failures",
+			LastTransitionTime: metav1.Now(),
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pb, auto).
+		Build()
+
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			fluxKustomizationGVR: "KustomizationList",
+		},
+	)
+
+	metrics := observability.NewMetrics()
+	mgr, err := NewK8sWatchManager(K8sWatchManagerConfig{
+		K8sClient:     k8sClient,
+		DynamicClient: dynClient,
+		RESTMapper:    newTestRESTMapper(),
+		Metrics:       metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewK8sWatchManager: %v", err)
+	}
+	if err := mgr.SyncAutomation(ctx, auto, pb); err != nil {
+		t.Fatalf("SyncAutomation: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer syncCancel()
+	if !mgr.WaitForSync(syncCtx) {
+		t.Fatal("WaitForSync timed out")
+	}
+
+	ks := makeFailingKustomization("flux-system", "app-alpha", "uid-alpha")
+	if _, err := dynClient.Resource(fluxKustomizationGVR).Namespace("flux-system").Create(ctx, ks, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create ks: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		dropped := testutil.ToFloat64(metrics.TriggersDroppedTotal.WithLabelValues(
+			"flux-failure-fixer",
+			observability.TriggerDropReasonCircuitOpen,
+		))
+		if dropped >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	var list faberv1beta1.AutomationRunList
+	if err := k8sClient.List(ctx, &list, client.InNamespace("faber")); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("expected no AutomationRun while the circuit breaker is open, got %d", len(list.Items))
+	}
+	dropped := testutil.ToFloat64(metrics.TriggersDroppedTotal.WithLabelValues(
+		"flux-failure-fixer",
+		observability.TriggerDropReasonCircuitOpen,
+	))
+	if dropped != 1 {
+		t.Fatalf("faber_triggers_dropped_total{circuit_open} = %v, want 1", dropped)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
+}

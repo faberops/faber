@@ -65,6 +65,11 @@ func ParseTrustLevel(raw string) TrustLevel {
 	}
 }
 
+// ConditionTypeCircuitOpen is the Automation status condition type the operator
+// publishes while the per-automation circuit breaker is open. Triggers use it to
+// avoid creating runs that the controller would only skip again.
+const ConditionTypeCircuitOpen = "CircuitOpen"
+
 // ActionKind enumerates typed post-run actions declared in a Playbook.
 // +kubebuilder:validation:Enum=open_pr;push_to_pr;comment_on_pr;review_pr;create_issue;k8s_action;notify;webhook
 type ActionKind string
