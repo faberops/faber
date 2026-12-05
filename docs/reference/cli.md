@@ -18,6 +18,7 @@ Global flags:
 
 Commands:
   version               Print CLI version and query /api/v1/health
+  pilot [clean]         Run a read-only Pod readiness pilot or remove its resources
   status                Summarize controller, autonomy, sandbox, Connector and Automation health (--wait)
   doctor                Diagnose CRDs, RBAC, sandbox, Connectors and egress with fix hints
   observe               Stream live runs, verdicts and trust decisions
@@ -46,6 +47,8 @@ Commands:
 
 Global flags are accepted before or after any subcommand.
 
+Without `--server` or `FABER_SERVER`, `pilot`, `scorecard`, `doctor` and `status` open a temporary kubectl port-forward to `svc/faber`. Pass `--context` to select the Kubernetes context and `--namespace` to select the controller namespace (default `faber`). Without `--namespace`, the scorecard includes all namespaces.
+
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--json` | `bool` | `false` | Emit machine-readable JSON output |
@@ -67,6 +70,7 @@ Global flags are accepted before or after any subcommand.
 | Command | Description |
 | --- | --- |
 | [`faberctl version`](#faberctl-version) | Print the `faberctl` version and query `/api/v1/health` on the configured Faber server. |
+| [`faberctl pilot`](#faberctl-pilot) | Run the bundled read-only Pod readiness pilot and show its scorecard summary. |
 | [`faberctl status`](#faberctl-status) | Summarize controller, autonomy, sandbox, Connector, Automation and run health, optionally waiting until ready with `--wait`. |
 | [`faberctl doctor`](#faberctl-doctor) | Diagnose API reachability, auth, `faberops.dev/v1beta1` CRDs, controller RBAC, agent-sandbox, Connectors and egress NetworkPolicies with actionable hints. |
 | [`faberctl observe`](#faberctl-observe) | Stream live run events, sandbox verdict digests and trust decisions from `/api/v1/events`, reconnecting from the last event ID. |
@@ -97,6 +101,51 @@ Print the `faberctl` version and query `/api/v1/health` on the configured Faber 
 
 Accepts global flags only.
 
+## `faberctl pilot`
+
+Run the bundled read-only Pod readiness pilot and show its scorecard summary.
+
+```text
+Usage: faberctl pilot [flags]
+
+Flags:
+  -context string
+    	Kubernetes context for the controller connection and pilot resources
+  -json
+    	Emit machine-readable JSON output
+  -namespace string
+    	Namespace of the faber release and pilot resources (default "faber")
+  -o string
+    	Output format: text (alias table) or json
+  -server string
+    	Faber HTTP API base URL (env FABER_SERVER) (default "https://faber.example.com")
+  -timeout duration
+    	HTTP request timeout (default 30s)
+  -token string
+    	Optional Bearer token (env FABER_TOKEN)
+
+Subcommands:
+  clean [flags]    Delete the labeled pilot resources
+```
+
+**Synopsis**: `faberctl pilot [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--context` | `string` | - | Kubernetes context for the controller connection and pilot resources |
+| `--namespace` | `string` | `"faber"` | Namespace of the faber release and pilot resources |
+
+### `faberctl pilot clean`
+
+Delete only labeled pilot Pods, Playbooks and Automations in the selected namespace. Does not connect to the controller API or delete the namespace.
+
+**Synopsis**: `faberctl pilot clean [flags]`
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--context` | `string` | - | Kubernetes context for the controller connection and pilot resources |
+| `--namespace` | `string` | `"faber"` | Namespace of the faber release and pilot resources |
+
 ## `faberctl status`
 
 Summarize controller, autonomy, sandbox, Connector, Automation and run health, optionally waiting until ready with `--wait`.
@@ -105,6 +154,7 @@ Summarize controller, autonomy, sandbox, Connector, Automation and run health, o
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--context` | `string` | - | Kubernetes context for the controller connection and checks |
 | `--interval` | `duration` | `2s` | Poll interval with --wait |
 | `--namespace` | `string` | `"faber"` | Namespace of the faber release for Kubernetes checks |
 | `--wait` | `bool` | `false` | Wait until the controller is healthy and every Connector is ready |
@@ -118,6 +168,7 @@ Diagnose API reachability, auth, `faberops.dev/v1beta1` CRDs, controller RBAC, a
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--context` | `string` | - | Kubernetes context for the controller connection and checks |
 | `--namespace` | `string` | `"faber"` | Namespace of the faber release |
 | `--service-account` | `string` | `"faber"` | Controller ServiceAccount name for RBAC checks |
 
@@ -447,8 +498,9 @@ Display or export the rolling Shadow Mode scorecard of verified precision, time 
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--context` | `string` | - | Kubernetes context for the controller connection |
 | `--days` | `int` | `7` | Rolling lookback window in days (1 to 365) |
-| `--namespace` | `string` | - | Filter by Kubernetes namespace |
+| `--namespace` | `string` | `faber for the connection` | Filter by Kubernetes namespace and forward to that namespace |
 
 ## `faberctl learning`
 

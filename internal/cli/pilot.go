@@ -53,6 +53,13 @@ func runPilot(ctx context.Context, args []string, cfg *globalConfig, opts Option
 	var namespace, kubeContext string
 	fs.StringVar(&namespace, "namespace", defaultFaberNamespace, "Namespace of the faber release and pilot resources")
 	fs.StringVar(&kubeContext, "context", "", "Kubernetes context for the controller connection and pilot resources")
+	if command == "pilot" {
+		fs.Usage = func() {
+			writeUsage(opts.Stderr, "Usage: faberctl pilot [flags]\n\nFlags:\n")
+			fs.PrintDefaults()
+			writeUsage(opts.Stderr, "\nSubcommands:\n  clean [flags]    Delete the labeled pilot resources\n")
+		}
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil

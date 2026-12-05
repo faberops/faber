@@ -65,6 +65,9 @@ func TestGenerateCLIDeterministic(t *testing.T) {
 	for _, expected := range []string{
 		"## `faberctl version`",
 		"## `faberctl overview`",
+		"## `faberctl pilot`",
+		"### `faberctl pilot clean`",
+		"temporary kubectl port-forward to `svc/faber`",
 		"### `faberctl runs trigger`",
 		"### `faberctl pack render`",
 		"## `faberctl catalog`",

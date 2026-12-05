@@ -45,6 +45,23 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
+		Name:        "pilot",
+		Description: "Run the bundled read-only Pod readiness pilot and show its scorecard summary.",
+		HasSubcmds:  true,
+		Leaves: []cliLeafSpec{
+			{
+				Path:        []string{"pilot"},
+				Synopsis:    "faberctl pilot [flags]",
+				Description: "Create missing pilot resources, wait for readiness, and trigger the check. Use `-o json` for a machine-readable report.",
+			},
+			{
+				Path:        []string{"pilot", "clean"},
+				Synopsis:    "faberctl pilot clean [flags]",
+				Description: "Delete only labeled pilot Pods, Playbooks and Automations in the selected namespace. Does not connect to the controller API or delete the namespace.",
+			},
+		},
+	},
+	{
 		Name:        "status",
 		Description: "Summarize controller, autonomy, sandbox, Connector, Automation and run health, optionally waiting until ready with `--wait`.",
 		HasSubcmds:  false,
@@ -471,6 +488,7 @@ func GenerateCLI() (string, error) {
 
 	b.WriteString("## Global Flags\n\n")
 	b.WriteString("Global flags are accepted before or after any subcommand.\n\n")
+	b.WriteString("Without `--server` or `FABER_SERVER`, `pilot`, `scorecard`, `doctor` and `status` open a temporary kubectl port-forward to `svc/faber`. Pass `--context` to select the Kubernetes context and `--namespace` to select the controller namespace (default `faber`). Without `--namespace`, the scorecard includes all namespaces.\n\n")
 	writeCLIFlagTable(&b, globalFlags)
 
 	b.WriteString("## Environment Variables\n\n")
@@ -520,7 +538,7 @@ func GenerateCLI() (string, error) {
 				}
 			}
 
-			if group.HasSubcmds {
+			if len(leaf.Path) > 1 {
 				fmt.Fprintf(&b, "### `faberctl %s`\n\n", strings.Join(leaf.Path, " "))
 				b.WriteString(leaf.Description)
 				b.WriteString("\n\n")
