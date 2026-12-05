@@ -56,8 +56,8 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ matrix.task }}-${{ hashFiles('api/**', 'cmd/**', 'config/crd/**', 'internal/**', 'test/**', 'go.mod', 'go.sum', '.github/workflows/ci.yaml') }}
-          restore-keys: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ matrix.task }}-
+          key: go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ matrix.task }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ matrix.task }}-
 
       - name: Populate shared module cache
         if: matrix.task == 'build' && steps.go-mod-cache.outputs.cache-hit != 'true'
@@ -139,7 +139,7 @@ jobs:
           skip-setup-trivy: true
 
       - name: Save task Go build cache
-        if: matrix.task != 'security' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-build-cache.outputs.cache-hit != 'true'
+        if: (matrix.task == 'build' || matrix.task == 'race') && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.cache/go-build
