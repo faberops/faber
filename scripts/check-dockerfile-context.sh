@@ -129,6 +129,15 @@ check_image_inputs() {
   return "$missing"
 }
 
+# Keep this set in sync with the matrix images and dedicated variant jobs in images.yaml.
+if ! jq -e 'type == "array" and (map([.name, .variant]) | sort) == ([
+  ["faber-controller", null], ["faber-standalone", null], ["proba", null], ["faber-sandbox", null],
+  [null, "security"], [null, "iac"], [null, "gitops"]
+] | sort)' .github/image-inputs.json >/dev/null; then
+  echo '.github/image-inputs.json must list faber-controller, faber-standalone, proba, faber-sandbox and the security, iac, and gitops variants exactly once each' >&2
+  exit 1
+fi
+
 result=0
 entries=$(jq -ce '.[]' .github/image-inputs.json)
 while IFS= read -r entry; do
