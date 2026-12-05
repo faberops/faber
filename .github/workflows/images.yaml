@@ -19,13 +19,13 @@ jobs:
     name: Detect changed images
     runs-on: ubuntu-latest
     permissions:
-      actions: read
+      actions: read # Find the last successful main image workflow run
       contents: read
     outputs:
       images: ${{ steps.detect.outputs.images }}
-      build_sandbox_security: ${{ steps.detect.outputs.build_sandbox_security }}
-      build_sandbox_iac: ${{ steps.detect.outputs.build_sandbox_iac }}
-      build_sandbox_gitops: ${{ steps.detect.outputs.build_sandbox_gitops }}
+      sandbox_security: ${{ steps.detect.outputs.sandbox_security }}
+      sandbox_iac: ${{ steps.detect.outputs.sandbox_iac }}
+      sandbox_gitops: ${{ steps.detect.outputs.sandbox_gitops }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,41 +58,27 @@ jobs:
           changed() {
             [[ "${rebuild_all}" == true ]] && return 0
             local paths
-            paths=$(git diff --name-only "${baseline}" "${AFTER}" -- .github/workflows/images.yaml "$@") || exit "$?"
+            paths=$(git diff --name-only "${baseline}" "${AFTER}" -- \
+              .github/workflows/images.yaml .github/image-inputs.json "$@") || exit "$?"
             [[ -n "${paths}" ]]
           }
 
           images=()
-          add_image() {
-            images+=("$(jq -cn --arg name "$1" --arg dockerfile "$2" --arg context "$3" \
-              '{name:$name,dockerfile:$dockerfile,context:$context}')")
-          }
-
-          # Keep these shared inputs in sync with the COPY lines in both Go Dockerfiles.
-          go_inputs=(.dockerignore go.mod go.sum api/ config/crd/ internal/catalog/ internal/connector/
-            internal/engine/ internal/observability/ internal/operator/ internal/store/
-            ':(glob)internal/ui/*.go' internal/upgrades/)
-          if changed Dockerfile Dockerfile.dockerignore cmd/faber-controller/ "${go_inputs[@]}"; then
-            add_image faber-controller ./Dockerfile .
-          fi
-          if changed Dockerfile.standalone Dockerfile.standalone.dockerignore cmd/faber-standalone/ internal/standalone/ "${go_inputs[@]}"; then
-            add_image faber-standalone ./Dockerfile.standalone .
-          fi
-          if changed ui/Dockerfile ui/.dockerignore ui/Dockerfile.dockerignore ui/package.json ui/pnpm-lock.yaml \
-              ui/pnpm-workspace.yaml ui/index.html ui/tsconfig.json ui/vite.config.ts ui/public/ ui/src/ ui/nginx/; then
-            add_image proba ./ui/Dockerfile ./ui
-          fi
-          if changed sandbox-image/ ':!sandbox-image/security/**' ':!sandbox-image/iac/**' ':!sandbox-image/gitops/**'; then
-            add_image faber-sandbox ./sandbox-image/Dockerfile ./sandbox-image
-          fi
-
+          entries=$(jq -ce '.[]' .github/image-inputs.json)
           {
+            while IFS= read -r entry; do
+              paths=$(jq -er '.paths[]' <<< "$entry")
+              mapfile -t watched <<< "$paths"
+              if ! changed "${watched[@]}"; then continue; fi
+              variant=$(jq -r '.variant // empty' <<< "$entry")
+              if [[ -n "$variant" ]]; then
+                image=$(jq -c '{dockerfile, context}' <<< "$entry")
+                printf 'sandbox_%s=%s\n' "$variant" "$image"
+              else
+                images+=("$(jq -c 'del(.paths)' <<< "$entry")")
+              fi
+            done <<< "$entries"
             printf 'images=%s\n' "$(printf '%s\n' "${images[@]}" | jq -cs '.')"
-            for variant in security iac gitops; do
-              build=false
-              if changed "sandbox-image/${variant}/"; then build=true; fi
-              printf 'build_sandbox_%s=%s\n' "${variant}" "${build}"
-            done
           } >> "${GITHUB_OUTPUT}"
 
   build-and-push:
@@ -174,7 +160,7 @@ jobs:
   build-sandbox-security:
     name: Build and sign faber-sandbox-security
     needs: changes
-    if: needs.changes.outputs.build_sandbox_security == 'true'
+    if: needs.changes.outputs.sandbox_security != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -216,8 +202,8 @@ jobs:
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: ./sandbox-image/security
-          file: ./sandbox-image/security/Dockerfile
+          context: ${{ fromJSON(needs.changes.outputs.sandbox_security).context }}
+          file: ${{ fromJSON(needs.changes.outputs.sandbox_security).dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: true
@@ -242,7 +228,7 @@ jobs:
   build-sandbox-iac:
     name: Build and sign faber-sandbox-iac
     needs: changes
-    if: needs.changes.outputs.build_sandbox_iac == 'true'
+    if: needs.changes.outputs.sandbox_iac != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -284,8 +270,8 @@ jobs:
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: ./sandbox-image/iac
-          file: ./sandbox-image/iac/Dockerfile
+          context: ${{ fromJSON(needs.changes.outputs.sandbox_iac).context }}
+          file: ${{ fromJSON(needs.changes.outputs.sandbox_iac).dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: true
@@ -310,7 +296,7 @@ jobs:
   build-sandbox-gitops:
     name: Build and sign faber-sandbox-gitops
     needs: changes
-    if: needs.changes.outputs.build_sandbox_gitops == 'true'
+    if: needs.changes.outputs.sandbox_gitops != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -352,8 +338,8 @@ jobs:
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: ./sandbox-image/gitops
-          file: ./sandbox-image/gitops/Dockerfile
+          context: ${{ fromJSON(needs.changes.outputs.sandbox_gitops).context }}
+          file: ${{ fromJSON(needs.changes.outputs.sandbox_gitops).dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: true
