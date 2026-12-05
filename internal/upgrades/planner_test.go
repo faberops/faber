@@ -277,3 +277,271 @@ func TestPlanUpgradesFanOutSharedOCIAndPerAppWavesAndConcurrencyCap(t *testing.T
 		t.Fatalf("missing expected fan-out strategies: atomic=%v canary=%v bulk=%v protected=%v", gotAtomic, gotCanary, gotBulk, gotProtected)
 	}
 }
+
+func TestPlanUpgradesDropsFilesOutsidePolicyAllowPaths(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	oldPub := now.Add(-10 * 24 * time.Hour)
+	allowPaths := []string{"kubernetes/apps/**", "deploy/**"}
+
+	tests := []struct {
+		name        string
+		file        string
+		pkg         string
+		wantPlanned bool
+	}{
+		{
+			name:        "in scope app file is kept",
+			file:        "kubernetes/apps/media/plex/app/helmrelease.yaml",
+			pkg:         "ghcr.io/home-operations/plex-next",
+			wantPlanned: true,
+		},
+		{
+			name:        "in scope deploy file is kept",
+			file:        "deploy/values.yaml",
+			pkg:         "ghcr.io/home-operations/deployed",
+			wantPlanned: true,
+		},
+		{
+			name: "kritika inline annotation is dropped",
+			file: ".kritika.yaml",
+			pkg:  "home-operations/flate",
+		},
+		{
+			name: "github workflow is dropped",
+			file: ".github/workflows/ci.yaml",
+			pkg:  "actions/checkout",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, openErr := store.Open(ctx, store.Config{
+				Driver:     store.DriverSQLite,
+				SQLitePath: filepath.Join(t.TempDir(), "planner.db"),
+			})
+			if openErr != nil {
+				t.Fatalf("open sqlite store: %v", openErr)
+			}
+			t.Cleanup(func() {
+				if closeErr := st.Close(); closeErr != nil {
+					t.Errorf("close sqlite store: %v", closeErr)
+				}
+			})
+			res, err := PlanUpgrades(ctx, PlanRequest{
+				TenantNamespace: "faber",
+				Repo:            "org/gitops",
+				Trigger: &faberv1beta1.DependencyScanTrigger{
+					MinimumReleaseAge: &faberv1beta1.MinimumReleaseAgeConfig{
+						Default: &metav1.Duration{Duration: 72 * time.Hour},
+					},
+				},
+				Store:      st,
+				Now:        now,
+				AllowPaths: allowPaths,
+				Candidates: []UpdateCandidate{
+					{
+						Dependency: Dependency{
+							File:         tc.file,
+							Manager:      faberv1beta1.DependencyManagerK8sImage,
+							PackageName:  tc.pkg,
+							CurrentValue: "1.0.0",
+						},
+						NewVersion:         "1.0.1",
+						ReleasePublishedAt: &oldPub,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("PlanUpgrades: %v", err)
+			}
+
+			if tc.wantPlanned {
+				if len(res.Planned) != 1 {
+					t.Fatalf("expected 1 planned upgrade for %s, got %d: %+v", tc.file, len(res.Planned), res.Planned)
+				}
+				return
+			}
+
+			if len(res.Planned) != 0 {
+				t.Fatalf("expected no planned upgrade for out of scope file %s, got %+v", tc.file, res.Planned)
+			}
+			if len(res.Skipped) != 1 || res.Skipped[0].Reason != SkipReasonOutOfScope {
+				t.Fatalf("expected 1 out of scope skip, got %+v", res.Skipped)
+			}
+			obs, listErr := st.ListPackageObservations(ctx, store.PackageObservationFilter{
+				TenantNamespace: "faber",
+				Repo:            "org/gitops",
+			})
+			if listErr != nil {
+				t.Fatalf("ListPackageObservations: %v", listErr)
+			}
+			if len(obs) != 0 {
+				t.Fatalf("out of scope dependency must not be stored as observation, got %+v", obs)
+			}
+		})
+	}
+}
+
+func TestPlanUpgradesTrimsMixedLockstepGroupToAllowedFiles(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	oldPub := now.Add(-10 * 24 * time.Hour)
+	trigger := &faberv1beta1.DependencyScanTrigger{
+		MinimumReleaseAge: &faberv1beta1.MinimumReleaseAgeConfig{
+			Default: &metav1.Duration{Duration: 72 * time.Hour},
+		},
+		Groups: []faberv1beta1.DependencyGroup{
+			{Name: "flux-operator", MatchPackages: []string{"ghcr.io/controlplaneio-fluxcd/*"}},
+		},
+	}
+
+	res, err := PlanUpgrades(ctx, PlanRequest{
+		TenantNamespace: "faber",
+		Repo:            "org/gitops",
+		Trigger:         trigger,
+		Now:             now,
+		AllowPaths:      []string{"kubernetes/apps/**"},
+		Candidates: []UpdateCandidate{
+			{
+				Dependency: Dependency{
+					File:         "kubernetes/apps/flux/operator/app/helmrelease.yaml",
+					Manager:      faberv1beta1.DependencyManagerFluxHelm,
+					PackageName:  "ghcr.io/controlplaneio-fluxcd/flux-operator",
+					CurrentValue: "0.10.0",
+				},
+				NewVersion:         "0.10.1",
+				ReleasePublishedAt: &oldPub,
+			},
+			{
+				Dependency: Dependency{
+					File:         ".github/workflows/flux.yaml",
+					Manager:      faberv1beta1.DependencyManagerFluxHelm,
+					PackageName:  "ghcr.io/controlplaneio-fluxcd/flux-instance",
+					CurrentValue: "0.10.0",
+				},
+				NewVersion:         "0.10.1",
+				ReleasePublishedAt: &oldPub,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanUpgrades: %v", err)
+	}
+
+	if len(res.Planned) != 1 {
+		t.Fatalf("expected 1 planned lockstep upgrade, got %+v", res.Planned)
+	}
+	planned := res.Planned[0]
+	if planned.Kind != UpgradeKindLockstep || planned.GroupName != "flux-operator" {
+		t.Fatalf("expected trimmed lockstep group, got %+v", planned)
+	}
+	if len(planned.Changes) != 1 {
+		t.Fatalf("expected lockstep group trimmed to 1 allowed change, got %+v", planned.Changes)
+	}
+	if planned.Changes[0].Dependency.File != "kubernetes/apps/flux/operator/app/helmrelease.yaml" {
+		t.Fatalf("expected the in scope file to survive, got %+v", planned.Changes[0].Dependency.File)
+	}
+}
+
+func TestPlanUpgradesDropsLockstepGroupWithNoAllowedFiles(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	oldPub := now.Add(-10 * 24 * time.Hour)
+
+	res, err := PlanUpgrades(ctx, PlanRequest{
+		TenantNamespace: "faber",
+		Repo:            "org/gitops",
+		Trigger: &faberv1beta1.DependencyScanTrigger{
+			MinimumReleaseAge: &faberv1beta1.MinimumReleaseAgeConfig{
+				Default: &metav1.Duration{Duration: 72 * time.Hour},
+			},
+			Groups: []faberv1beta1.DependencyGroup{
+				{Name: "flux-operator", MatchPackages: []string{"ghcr.io/controlplaneio-fluxcd/*"}},
+			},
+		},
+		Now:        now,
+		AllowPaths: []string{"kubernetes/apps/**"},
+		Candidates: []UpdateCandidate{
+			{
+				Dependency: Dependency{
+					File:         ".github/workflows/flux.yaml",
+					Manager:      faberv1beta1.DependencyManagerFluxHelm,
+					PackageName:  "ghcr.io/controlplaneio-fluxcd/flux-operator",
+					CurrentValue: "0.10.0",
+				},
+				NewVersion:         "0.10.1",
+				ReleasePublishedAt: &oldPub,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanUpgrades: %v", err)
+	}
+	if len(res.Planned) != 0 {
+		t.Fatalf("expected no planned upgrade when every group member is out of scope, got %+v", res.Planned)
+	}
+	if len(res.Skipped) != 1 || res.Skipped[0].Reason != SkipReasonOutOfScope {
+		t.Fatalf("expected 1 out of scope skip, got %+v", res.Skipped)
+	}
+}
+
+func TestPlanUpgradesPersistsSoakDeadlineInObservationMetadata(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st := openPlannerTestStore(t)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	oldPub := now.Add(-10 * 24 * time.Hour)
+
+	_, err := PlanUpgrades(ctx, PlanRequest{
+		TenantNamespace: "faber",
+		Repo:            "org/gitops",
+		Trigger: &faberv1beta1.DependencyScanTrigger{
+			MinimumReleaseAge: &faberv1beta1.MinimumReleaseAgeConfig{
+				Default: &metav1.Duration{Duration: 72 * time.Hour},
+			},
+		},
+		Store:          st,
+		Now:            now,
+		AutomationName: "gitops-dependency-upgrader",
+		Candidates: []UpdateCandidate{
+			{
+				Dependency: Dependency{
+					File:         "kubernetes/apps/media/plex/app/helmrelease.yaml",
+					Manager:      faberv1beta1.DependencyManagerK8sImage,
+					PackageName:  "ghcr.io/home-operations/plex-next",
+					CurrentValue: "1.43.5",
+				},
+				NewVersion:         "1.43.6",
+				ReleasePublishedAt: &oldPub,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanUpgrades: %v", err)
+	}
+
+	obs, err := st.GetPackageObservation(ctx, "faber", "org/gitops", string(faberv1beta1.DependencyManagerK8sImage), "ghcr.io/home-operations/plex-next", "1.43.6")
+	if err != nil {
+		t.Fatalf("GetPackageObservation: %v", err)
+	}
+	if obs.Metadata == nil {
+		t.Fatal("expected observation metadata to be persisted")
+	}
+	if obs.Metadata.CurrentVersion != "1.43.5" {
+		t.Fatalf("observation currentVersion = %q, want 1.43.5", obs.Metadata.CurrentVersion)
+	}
+	if obs.Metadata.AutomationName != "gitops-dependency-upgrader" {
+		t.Fatalf("observation automationName = %q, want gitops-dependency-upgrader", obs.Metadata.AutomationName)
+	}
+	if obs.Metadata.SoakReadyAt == nil {
+		t.Fatal("expected observation to carry a soakReadyAt so it is never reported ready without a deadline")
+	}
+}

@@ -88,6 +88,15 @@ const (
 	TriggerDropReasonConditionCleared = "condition_cleared"
 	TriggerDropReasonQueueFull        = "queue_full"
 	TriggerDropReasonOpenPRExists     = "open_pr_exists"
+	// TriggerDropReasonOutOfScopePath marks a dependency change dropped because
+	// its file is outside the owning Automation policy allowPaths.
+	TriggerDropReasonOutOfScopePath = "out_of_scope_path"
+	// TriggerDropReasonCircuitOpen marks a trigger dropped because the owning
+	// Automation circuit breaker is open.
+	TriggerDropReasonCircuitOpen = "circuit_open"
+	// TriggerDropReasonCooldown marks a trigger dropped because the same object
+	// triggered the Automation again inside the cooldown window.
+	TriggerDropReasonCooldown = "cooldown"
 )
 
 // Verifier verdict label values for faber_verifier_verdicts_total.

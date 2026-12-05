@@ -484,3 +484,107 @@ func TestUpgradesAPIRestartProofSoakAndPreflightView(t *testing.T) {
 		t.Fatalf("expected legacy-soaking ready after soak expiry, got %+v", afterByPkg["ghcr.io/acme/legacy-soaking"])
 	}
 }
+
+func TestUpgradesAPINeverReportsReadyWithoutSoakDeadline(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	maturedReadyAt := now.Add(-time.Hour)
+
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "upgrades-soakdeadline.db")})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	}()
+
+	// 1. Observation without a soak deadline and without a resolvable Automation
+	//    MinimumReleaseAge: it must not be reported as ready.
+	if _, err := st.RecordPackageObservation(context.Background(), &store.PackageObservation{
+		TenantNamespace: "faber",
+		Repo:            "acme/gitops",
+		Manager:         "k8s-image",
+		PackageName:     "ghcr.io/acme/no-deadline",
+		Version:         "1.2.4",
+		FirstSeenAt:     now.Add(-96 * time.Hour),
+		Metadata: &store.PackageObservationMetadata{
+			CurrentVersion: "1.2.3",
+			UpdateType:     "patch",
+		},
+	}); err != nil {
+		t.Fatalf("seed observation without deadline: %v", err)
+	}
+
+	// 2. Observation with a matured soak deadline: ready and still reporting it.
+	if _, err := st.RecordPackageObservation(context.Background(), &store.PackageObservation{
+		TenantNamespace: "faber",
+		Repo:            "acme/gitops",
+		Manager:         "k8s-image",
+		PackageName:     "ghcr.io/acme/matured",
+		Version:         "2.0.1",
+		FirstSeenAt:     now.Add(-96 * time.Hour),
+		Metadata: &store.PackageObservationMetadata{
+			AutomationName: "gitops-dependency-upgrader",
+			CurrentVersion: "2.0.0",
+			UpdateType:     "patch",
+			SoakReadyAt:    &maturedReadyAt,
+		},
+	}); err != nil {
+		t.Fatalf("seed matured observation: %v", err)
+	}
+
+	sch := runtime.NewScheme()
+	if err := faberv1beta1.AddToScheme(sch); err != nil {
+		t.Fatalf("add faber scheme: %v", err)
+	}
+	// No Automation or Playbook exists, so the MinimumReleaseAge of the owning
+	// Automation cannot be resolved for the observation without a deadline.
+	k8sClient := fake.NewClientBuilder().WithScheme(sch).Build()
+
+	srv, err := NewServer(ServerConfig{
+		Store:           st,
+		K8sReader:       k8sClient,
+		K8sClient:       k8sClient,
+		WatchNamespaces: []string{"faber"},
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/upgrades", nil)
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/upgrades = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp UpgradesListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode upgrades response: %v", err)
+	}
+
+	byPkg := make(map[string]UpgradeObservationView, len(resp.Observations))
+	for _, o := range resp.Observations {
+		byPkg[o.PackageName] = o
+	}
+
+	noDeadline := byPkg["ghcr.io/acme/no-deadline"]
+	if noDeadline.SoakStatus == "ready" {
+		t.Fatalf("observation without a soak deadline must not be reported as ready: %+v", noDeadline)
+	}
+	if noDeadline.SoakStatus != "unknown" {
+		t.Fatalf("expected soak status unknown, got %+v", noDeadline)
+	}
+
+	matured := byPkg["ghcr.io/acme/matured"]
+	if matured.SoakStatus != "ready" || matured.SoakReadyAt == nil || !matured.SoakReadyAt.Equal(maturedReadyAt) {
+		t.Fatalf("expected matured observation to be ready with its deadline, got %+v", matured)
+	}
+
+	if resp.Summary.Unknown != 1 || resp.Summary.Ready != 1 {
+		t.Fatalf("unexpected summary: %+v", resp.Summary)
+	}
+}

@@ -1246,3 +1246,271 @@ func TestDependencyScanInitialDelayAndIdempotentSync(t *testing.T) {
 		t.Fatal("replaceAutomationEntries recreated state even though trigger entries were unchanged")
 	}
 }
+
+func TestDependencyScanDropsDependenciesOutsidePolicyAllowPaths(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+	oldPub := now.Add(-10 * 24 * time.Hour)
+
+	scheme := newDepScanTestScheme(t)
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "depscan-scope.db")})
+	if err != nil {
+		t.Fatalf("store.OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	})
+
+	repo := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "home-ops"},
+		Spec: faberv1beta1.RepositorySpec{
+			URL: "https://github.com/acme/home-ops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "acme",
+				Repo:          "home-ops",
+				DefaultBranch: "main",
+			},
+			Guardrails: faberv1beta1.RepositoryGuardrails{
+				AllowPaths: []string{"kubernetes/apps/**"},
+			},
+		},
+	}
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "gitops-dependency-upgrader"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Version: "2.2.1",
+			Triggers: []faberv1beta1.PlaybookTrigger{
+				{
+					Name: "scan-1h",
+					DependencyScan: &faberv1beta1.DependencyScanTrigger{
+						Interval: &metav1.Duration{Duration: time.Hour},
+						MinimumReleaseAge: &faberv1beta1.MinimumReleaseAgeConfig{
+							Default: &metav1.Duration{Duration: 72 * time.Hour},
+						},
+					},
+				},
+			},
+			Actions: []faberv1beta1.PlaybookAction{
+				{
+					Name: "open-pr",
+					Kind: faberv1beta1.ActionKindOpenPR,
+					BlastRadius: &faberv1beta1.BlastRadius{
+						Paths: []string{"kubernetes/apps/**"},
+					},
+				},
+			},
+		},
+	}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "gitops-dependency-upgrader"},
+		Spec: faberv1beta1.AutomationSpec{
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "gitops-dependency-upgrader"},
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(repo, pb, auto).Build()
+	repoFiles := map[string][]byte{
+		".kritika.yaml": []byte(`# renovate: datasource=docker depName=home-operations/flate
+tag: v0.8.0
+`),
+		".github/workflows/ci.yaml": []byte(`jobs:
+  build:
+    steps:
+      - uses: actions/checkout@v4
+`),
+		"kubernetes/apps/media/plex/app/helmrelease.yaml": []byte(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: plex
+  namespace: media
+spec:
+  values:
+    controllers:
+      plex:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/home-operations/plex-next
+              tag: 1.43.5
+`),
+	}
+
+	var askedPackages []string
+	poller, err := NewDependencyScanPoller(DependencyScanPollerConfig{
+		K8sClient: k8sClient,
+		Store:     st,
+		RepoFileReader: RepoFileTreeReaderFunc(func(_ context.Context, _ *faberv1beta1.Repository, _ string) (map[string][]byte, error) {
+			return repoFiles, nil
+		}),
+		DatasourceResolver: DatasourceResolverFunc(func(_ context.Context, _ string, _ *faberv1beta1.Automation, dep upgrades.Dependency) (DatasourceResolution, error) {
+			askedPackages = append(askedPackages, dep.PackageName)
+			return DatasourceResolution{Releases: []datasource.Release{{Version: "1.43.6", PublishedAt: &oldPub}}}, nil
+		}),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewDependencyScanPoller: %v", err)
+	}
+
+	res, err := poller.ScanOnce(context.Background(), "faber", "gitops-dependency-upgrader", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+
+	if res.OutOfScopeSkipped != 2 {
+		t.Fatalf("OutOfScopeSkipped = %d, want 2: %+v", res.OutOfScopeSkipped, res)
+	}
+	for _, pkg := range askedPackages {
+		if pkg == "home-operations/flate" || pkg == "actions/checkout" {
+			t.Fatalf("out of scope package %q must not be resolved upstream", pkg)
+		}
+	}
+	if len(res.CreatedRuns) != 1 {
+		t.Fatalf("CreatedRuns = %v, want exactly the in scope plex upgrade", res.CreatedRuns)
+	}
+
+	obsList, err := st.ListPackageObservations(context.Background(), store.PackageObservationFilter{
+		TenantNamespace: "faber",
+		Repo:            "acme/home-ops",
+	})
+	if err != nil {
+		t.Fatalf("ListPackageObservations: %v", err)
+	}
+	if len(obsList) != 1 {
+		t.Fatalf("expected only the in scope observation, got %+v", obsList)
+	}
+	if obsList[0].PackageName != "ghcr.io/home-operations/plex-next" {
+		t.Fatalf("unexpected observation package %q", obsList[0].PackageName)
+	}
+}
+
+func TestDependencyScanSupersedesOlderTargetVersionObservation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+	maturedPub := now.Add(-96 * time.Hour)
+	soakingPub := now.Add(-2 * time.Hour)
+
+	scheme := newDepScanTestScheme(t)
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "depscan-supersede.db")})
+	if err != nil {
+		t.Fatalf("store.OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	})
+
+	repo := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "home-ops"},
+		Spec: faberv1beta1.RepositorySpec{
+			URL: "https://github.com/acme/home-ops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "acme",
+				Repo:          "home-ops",
+				DefaultBranch: "main",
+			},
+		},
+	}
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "gitops-dependency-upgrader"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Version: "2.2.1",
+			Triggers: []faberv1beta1.PlaybookTrigger{
+				{
+					Name: "scan-1h",
+					DependencyScan: &faberv1beta1.DependencyScanTrigger{
+						Interval: &metav1.Duration{Duration: time.Hour},
+						MinimumReleaseAge: &faberv1beta1.MinimumReleaseAgeConfig{
+							Default: &metav1.Duration{Duration: 72 * time.Hour},
+							Patch:   &metav1.Duration{Duration: 72 * time.Hour},
+						},
+					},
+				},
+			},
+		},
+	}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "gitops-dependency-upgrader"},
+		Spec: faberv1beta1.AutomationSpec{
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "gitops-dependency-upgrader"},
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(repo, pb, auto).Build()
+	repoFiles := map[string][]byte{
+		"kubernetes/apps/media/plex/app/helmrelease.yaml": []byte(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: plex
+  namespace: media
+spec:
+  values:
+    controllers:
+      plex:
+        containers:
+          app:
+            image:
+              repository: ghcr.io/home-operations/plex-next
+              tag: 1.43.5
+`),
+	}
+
+	poller, err := NewDependencyScanPoller(DependencyScanPollerConfig{
+		K8sClient: k8sClient,
+		Store:     st,
+		RepoFileReader: RepoFileTreeReaderFunc(func(_ context.Context, _ *faberv1beta1.Repository, _ string) (map[string][]byte, error) {
+			return repoFiles, nil
+		}),
+		DatasourceResolver: DatasourceResolverFunc(func(_ context.Context, _ string, _ *faberv1beta1.Automation, _ upgrades.Dependency) (DatasourceResolution, error) {
+			return DatasourceResolution{Releases: []datasource.Release{
+				{Version: "1.43.6", PublishedAt: &maturedPub},
+				{Version: "1.43.7", PublishedAt: &soakingPub},
+			}}, nil
+		}),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewDependencyScanPoller: %v", err)
+	}
+
+	res, err := poller.ScanOnce(context.Background(), "faber", "gitops-dependency-upgrader", "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	if len(res.CreatedRuns) != 1 {
+		t.Fatalf("CreatedRuns = %v, want the matured fallback upgrade", res.CreatedRuns)
+	}
+
+	obsList, err := st.ListPackageObservations(context.Background(), store.PackageObservationFilter{
+		TenantNamespace: "faber",
+		Repo:            "acme/home-ops",
+	})
+	if err != nil {
+		t.Fatalf("ListPackageObservations: %v", err)
+	}
+	if len(obsList) != 1 {
+		t.Fatalf("expected exactly one observation per package, got %+v", obsList)
+	}
+	obs := obsList[0]
+	if obs.Version != "1.43.7" {
+		t.Fatalf("observation version = %q, want the tracked newest target 1.43.7", obs.Version)
+	}
+	if obs.Metadata == nil {
+		t.Fatal("expected observation metadata")
+	}
+	if obs.Metadata.CurrentVersion != "1.43.5" {
+		t.Fatalf("observation currentVersion = %q, want 1.43.5", obs.Metadata.CurrentVersion)
+	}
+	if obs.Metadata.SoakReadyAt == nil {
+		t.Fatal("expected observation to carry a soakReadyAt")
+	}
+}

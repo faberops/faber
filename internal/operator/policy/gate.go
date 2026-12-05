@@ -18,6 +18,76 @@ const (
 	defaultMaxChangedLines = 500
 )
 
+// EffectiveAllowPatterns returns the repository path globs the hard diff gate
+// allows. Blast radius paths declared by the Playbook action take precedence
+// over the repository guardrail allowPaths, exactly as Evaluate enforces them.
+func EffectiveAllowPatterns(repo *faberv1beta1.Repository, blastRadius *faberv1beta1.BlastRadius) []string {
+	var allowPatterns []string
+	if repo != nil {
+		allowPatterns = append(allowPatterns, repo.Spec.Guardrails.AllowPaths...)
+	}
+	if blastRadius != nil && len(blastRadius.Paths) > 0 {
+		allowPatterns = blastRadius.Paths
+	}
+	return allowPatterns
+}
+
+// EffectiveDenyPatterns returns the repository path globs the hard diff gate forbids.
+// The default hard deny paths always apply, even without a bound Repository.
+func EffectiveDenyPatterns(repo *faberv1beta1.Repository) []string {
+	var guardrails faberv1beta1.RepositoryGuardrails
+	if repo != nil {
+		guardrails = repo.Spec.Guardrails
+	}
+	return guardrails.EffectiveDenyPaths()
+}
+
+// BlastRadiusForActions returns the blast radius the hard diff gate enforces
+// for the first git-mutating Playbook action (openPR or pushToPR).
+func BlastRadiusForActions(actions []faberv1beta1.PlaybookAction) *faberv1beta1.BlastRadius {
+	for i := range actions {
+		switch actions[i].Kind {
+		case faberv1beta1.ActionKindOpenPR, faberv1beta1.ActionKindPushToPR:
+			return actions[i].BlastRadius
+		}
+	}
+	return nil
+}
+
+// PathAllowed reports whether relPath matches at least one allow pattern.
+// An empty pattern list allows every path, matching the diff gate.
+func PathAllowed(patterns []string, relPath string) bool {
+	return matchesAnyGlob(patterns, relPath)
+}
+
+// PathDenied reports whether relPath matches a forbidden pattern. Invalid
+// patterns fail closed and are reported as denied, matching the diff gate.
+func PathDenied(patterns []string, relPath string) bool {
+	matched, _, err := checkDenyGlob(patterns, relPath)
+	if err != nil {
+		return true
+	}
+	return matched
+}
+
+// PathInScope reports whether a repository-relative path is permitted by the
+// effective allow and deny patterns using the same matching as the diff gate.
+// Callers that pre-filter proposed changes must use this helper so the scanner
+// and the hard diff gate can never disagree about a path.
+func PathInScope(allowPatterns, denyPatterns []string, relPath string) bool {
+	clean := strings.TrimSpace(relPath)
+	if clean == "" {
+		return len(allowPatterns) == 0
+	}
+	if PathDenied(denyPatterns, clean) {
+		return false
+	}
+	if len(allowPatterns) == 0 {
+		return true
+	}
+	return PathAllowed(allowPatterns, clean)
+}
+
 // EvalRequest supplies all inputs needed for the operator-side hard diff gate.
 type EvalRequest struct {
 	PolicyName         string
@@ -84,14 +154,8 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 		guardrails = req.Repository.Spec.Guardrails
 	}
 
-	denyPatterns := guardrails.EffectiveDenyPaths()
-	var allowPatterns []string
-	if len(guardrails.AllowPaths) > 0 {
-		allowPatterns = append(allowPatterns, guardrails.AllowPaths...)
-	}
-	if req.BlastRadius != nil && len(req.BlastRadius.Paths) > 0 {
-		allowPatterns = req.BlastRadius.Paths
-	}
+	denyPatterns := EffectiveDenyPatterns(req.Repository)
+	allowPatterns := EffectiveAllowPatterns(req.Repository, req.BlastRadius)
 
 	// 1. Symlink rejection across the sandbox workspace.
 	for _, sym := range req.Diff.Symlinks {
@@ -141,7 +205,7 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 			continue
 		}
 		if len(allowPatterns) > 0 {
-			if !matchesAnyGlob(allowPatterns, clean) {
+			if !PathAllowed(allowPatterns, clean) {
 				res.addViolation(Violation{
 					Reason:  observability.DenialReasonDeniedPath,
 					Path:    clean,

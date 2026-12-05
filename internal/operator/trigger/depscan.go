@@ -26,6 +26,7 @@ import (
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/policy"
 	"github.com/faberops/faber/internal/store"
 	"github.com/faberops/faber/internal/upgrades"
 	"github.com/faberops/faber/internal/upgrades/datasource"
@@ -110,6 +111,7 @@ type DependencyScanResult struct {
 	ScannedFiles      int                          `json:"scannedFiles"`
 	ExtractedDeps     int                          `json:"extractedDeps"`
 	CandidatesFound   int                          `json:"candidatesFound"`
+	OutOfScopeSkipped int                          `json:"outOfScopeSkipped,omitempty"`
 	PreflightDeferred []PreflightDeferredCandidate `json:"preflightDeferred,omitempty"`
 	Plan              *upgrades.PlanResult         `json:"plan,omitempty"`
 	CreatedRuns       []string                     `json:"createdRuns,omitempty"`
@@ -511,6 +513,12 @@ func (p *DependencyScanPoller) ScanOnce(
 	now := p.now().UTC()
 	preflightSnap := CollectClusterPreflightSnapshot(ctx, p.preflightReader, resolved.Namespaces)
 
+	// Effective path scope of the owning Automation. The scanner must never
+	// propose a change the hard diff policy gate would reject, so the scope is
+	// resolved with the same helpers the gate uses.
+	allowPaths := policy.EffectiveAllowPatterns(repo, policy.BlastRadiusForActions(resolved.Playbook.Spec.Actions))
+	denyPaths := policy.EffectiveDenyPatterns(repo)
+
 	res := &DependencyScanResult{
 		Repo:          repoSlug,
 		ScannedFiles:  len(files),
@@ -530,6 +538,20 @@ func (p *DependencyScanPoller) ScanOnce(
 	)
 
 	for _, dep := range deps {
+		// Drop dependencies whose file is outside the effective allowPaths of the
+		// owning Automation before they become an observation or an AutomationRun.
+		if !policy.PathInScope(allowPaths, denyPaths, dep.File) {
+			res.OutOfScopeSkipped++
+			p.logger.Debug("dependencyScan skipping dependency outside policy allowPaths",
+				slog.String("automation", automationName),
+				slog.String("package", dep.PackageName),
+				slog.String("file", dep.File),
+			)
+			if p.emitter.metrics != nil {
+				p.emitter.metrics.IncTriggerDropped(automationName, observability.TriggerDropReasonOutOfScopePath)
+			}
+			continue
+		}
 		normDS := upgrades.NormalizeDatasource(dep.Datasource)
 		cacheKey := fmt.Sprintf("%s|%s|%s|%s", normDS, dep.RegistryURL, dep.PackageName, dep.CurrentValue)
 		dsRes, cached := dsCache[cacheKey]
@@ -628,32 +650,33 @@ func (p *DependencyScanPoller) ScanOnce(
 					slog.String("package", dep.PackageName),
 					slog.Any("error", obsErr),
 				)
-			} else if storedObs != nil && soakReq > 0 && !pf.BypassSoak {
+			} else if storedObs != nil && !pf.BypassSoak {
 				observedAt := storedObs.FirstSeenAt.UTC()
 				if storedObs.ReleasePublishedAt != nil && !storedObs.ReleasePublishedAt.IsZero() {
 					observedAt = storedObs.ReleasePublishedAt.UTC()
 				}
 				ready := observedAt.Add(soakReq)
-				if now.Before(ready) {
-					initialReadyAt = &ready
-					obsMeta.SoakReadyAt = &ready
-					if _, updErr := p.upgradeStore.RecordPackageObservation(ctx, &store.PackageObservation{
-						TenantNamespace:    namespace,
-						Repo:               repoSlug,
-						Manager:            string(dep.Manager),
-						PackageName:        dep.PackageName,
-						Version:            obsVer,
-						Digest:             newDig,
-						FirstSeenAt:        storedObs.FirstSeenAt,
-						ReleasePublishedAt: storedObs.ReleasePublishedAt,
-						UpdatedAt:          now,
-						Metadata:           obsMeta,
-					}); updErr != nil {
-						p.logger.Warn("dependencyScan persist observation soak metadata failed",
-							slog.String("package", dep.PackageName),
-							slog.Any("error", updErr),
-						)
-					}
+				// The soak deadline is persisted even when the window already
+				// elapsed so an observation never claims to be ready without a
+				// known soakReadyAt.
+				initialReadyAt = &ready
+				obsMeta.SoakReadyAt = &ready
+				if _, updErr := p.upgradeStore.RecordPackageObservation(ctx, &store.PackageObservation{
+					TenantNamespace:    namespace,
+					Repo:               repoSlug,
+					Manager:            string(dep.Manager),
+					PackageName:        dep.PackageName,
+					Version:            obsVer,
+					Digest:             newDig,
+					FirstSeenAt:        storedObs.FirstSeenAt,
+					ReleasePublishedAt: storedObs.ReleasePublishedAt,
+					UpdatedAt:          now,
+					Metadata:           obsMeta,
+				}); updErr != nil {
+					p.logger.Warn("dependencyScan persist observation soak metadata failed",
+						slog.String("package", dep.PackageName),
+						slog.Any("error", updErr),
+					)
 				}
 			}
 		}
@@ -705,7 +728,10 @@ func (p *DependencyScanPoller) ScanOnce(
 						}
 					}
 				}
-				activeObsKeys[string(dep.Manager)+"|"+dep.PackageName+"|"+fbVer] = struct{}{}
+				// The matured fallback is an intermediate target, not the tracked
+				// target version. It is superseded by the newest version, so it is
+				// deliberately not kept as an active observation: keeping it left
+				// stale duplicate entries in /api/v1/upgrades.
 				newVer = fbVer
 				newDig = fbDig
 				pubAt = fbPubAt
@@ -731,6 +757,13 @@ func (p *DependencyScanPoller) ScanOnce(
 	}
 
 	openPRs := p.countOpenUpgradeRuns(ctx, namespace, automationName)
+	if res.OutOfScopeSkipped > 0 {
+		p.logger.Info("dependencyScan skipped dependencies outside policy allowPaths",
+			slog.String("automation", automationName),
+			slog.Int("skipped", res.OutOfScopeSkipped),
+			slog.Any("allow_paths", allowPaths),
+		)
+	}
 	planRes, err := upgrades.PlanUpgrades(ctx, upgrades.PlanRequest{
 		TenantNamespace: namespace,
 		Repo:            repoSlug,
@@ -739,6 +772,9 @@ func (p *DependencyScanPoller) ScanOnce(
 		Now:             now,
 		OpenPRCount:     openPRs,
 		Candidates:      candidates,
+		AutomationName:  automationName,
+		AllowPaths:      allowPaths,
+		DenyPaths:       denyPaths,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("trigger: dependencyScan plan %s: %w", repoSlug, err)

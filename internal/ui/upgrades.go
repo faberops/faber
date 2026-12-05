@@ -29,6 +29,10 @@ type UpgradeTriggerer interface {
 	PackageHealthSnapshots(namespace string) []trigger.PackageScanSnapshot
 }
 
+// soakStatusUnknown marks an observation whose soak deadline could not be
+// resolved. Such an entry must never be reported as ready.
+const soakStatusUnknown = "unknown"
+
 // UpgradeObservationView enriches a stored PackageObservation with live soak status
 // and cluster-aware pre-flight health signals for Proba and faberctl.
 type UpgradeObservationView struct {
@@ -83,6 +87,7 @@ type UpgradesSummary struct {
 	Soaking      int `json:"soaking"`
 	Ready        int `json:"ready"`
 	Deferred     int `json:"deferred"`
+	Unknown      int `json:"unknown"`
 	ActiveRuns   int `json:"activeRuns"`
 	OpenPRs      int `json:"openPrs"`
 	Quarantines  int `json:"quarantines"`
@@ -235,6 +240,8 @@ func (s *Server) handleListUpgrades(w http.ResponseWriter, r *http.Request) {
 			summary.Soaking++
 		case "deferred":
 			summary.Deferred++
+		case soakStatusUnknown:
+			summary.Unknown++
 		default:
 			summary.Ready++
 		}
@@ -696,7 +703,7 @@ func buildUpgradeObservationView(
 		FirstSeenAt:        obs.FirstSeenAt,
 		ReleasePublishedAt: obs.ReleasePublishedAt,
 		UpdatedAt:          obs.UpdatedAt,
-		SoakStatus:         "ready",
+		SoakStatus:         soakStatusUnknown,
 		ClusterHealth:      "unknown",
 	}
 
@@ -735,9 +742,18 @@ func buildUpgradeObservationView(
 			view.SoakRemainingSec = int64(sn.ReadyAt.Sub(now).Seconds())
 			readyCopy := sn.ReadyAt.UTC()
 			view.SoakReadyAt = &readyCopy
+		case sn.ReadyAt != nil:
+			// The soak window already elapsed, so the entry is ready and still
+			// reports the deadline it matured against.
+			view.SoakStatus = "ready"
+			readyCopy := sn.ReadyAt.UTC()
+			view.SoakReadyAt = &readyCopy
 		case sn.SoakRemaining > 0:
 			view.SoakStatus = "soaking"
 			view.SoakRemainingSec = int64(sn.SoakRemaining.Seconds())
+		default:
+			// No soak deadline is known, so the entry must not claim to be ready.
+			view.SoakStatus = soakStatusUnknown
 		}
 		return view
 	}
@@ -766,9 +782,15 @@ func buildUpgradeObservationView(
 
 	// Also support legacy observations (persisted before v2.3.1 metadata_json) by
 	// computing readyAt from release_published_at / first_seen_at + Automation MinimumReleaseAge.
+	var (
+		soakKnown    bool
+		soakRequired bool
+	)
 	if effectiveReadyAt == nil && (obs.Metadata == nil || (!obs.Metadata.BypassSoak && !obs.Metadata.PreflightDeferred)) {
 		if minAgeCfg := minAgeLookup.resolve(obs.TenantNamespace, view.AutomationName); minAgeCfg != nil {
+			soakKnown = true
 			if requiredAge := minAgeCfg.EffectiveForUpdateType(view.UpdateType); requiredAge > 0 {
+				soakRequired = true
 				observedAt := obs.FirstSeenAt.UTC()
 				if obs.ReleasePublishedAt != nil && !obs.ReleasePublishedAt.IsZero() {
 					observedAt = obs.ReleasePublishedAt.UTC()
@@ -791,8 +813,19 @@ func buildUpgradeObservationView(
 		view.SoakRemainingSec = int64(effectiveReadyAt.Sub(now).Seconds())
 		readyCopy := effectiveReadyAt.UTC()
 		view.SoakReadyAt = &readyCopy
-	default:
+	case effectiveReadyAt != nil:
 		view.SoakStatus = "ready"
+		readyCopy := effectiveReadyAt.UTC()
+		view.SoakReadyAt = &readyCopy
+	case !soakRequired && soakKnown:
+		// No soak applies to this entry, so it is ready as soon as it was seen.
+		view.SoakStatus = "ready"
+		seenCopy := obs.FirstSeenAt.UTC()
+		view.SoakReadyAt = &seenCopy
+	default:
+		// A soak applies but no deadline could be resolved, so the entry must not
+		// claim to be ready.
+		view.SoakStatus = soakStatusUnknown
 	}
 	return view
 }
