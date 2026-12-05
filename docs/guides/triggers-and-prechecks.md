@@ -2,7 +2,7 @@
 
 In `faberops.dev/v1beta1`, every external signal source is declared once as a typed **`Connector`** (`fconn`) and referenced from `Playbook.spec.triggers[]` and `Playbook.spec.preChecks[]`. This gives security teams a single egress inventory (`kubectl get fconn`) and keeps credentials out of playbooks.
 
-To keep LLM spend at `$0.00` when systems are healthy, attach deterministic `spec.preChecks` to a `Playbook`. Faber evaluates pre-checks first and short-circuits healthy triggers before calling the model, tracking the exact skip rate in Shadow Scorecard.
+To keep LLM spend at `$0.00` when systems are healthy, attach deterministic `spec.preChecks` to a `Playbook`. Faber evaluates pre-checks before calling the model. When all checks pass, the run succeeds at zero model cost without needing an LLM Connector. A run that needs investigation still requires a model. Shadow Scorecard tracks the skip rate.
 
 ## Trigger Types Overview
 
@@ -18,6 +18,33 @@ To keep LLM spend at `$0.00` when systems are healthy, attach deterministic `spe
 | Webhook and CloudEvents | `spec.triggers[].webhook` (`cloudEvent: true`) | Push signed `dev.faberops.app.incident` CloudEvents v1.0 payloads over HTTP |
 
 See the [CRD API Reference](../reference/api.md#playbook) for full schema and CEL validation details.
+
+## Kubernetes Watch CEL Variables
+
+`spec.triggers[].kubernetes.match` and `spec.triggers[].kubernetes.input` are CEL expressions over one watch event:
+
+| Variable | What it holds |
+| --- | --- |
+| `object` | The watched Kubernetes object. The same value as `event.object`. |
+| `event.type` | `Added`, `Modified` or `Deleted`. |
+| `event.object` | The watched Kubernetes object. |
+| `event.oldObject` | The previous object on a modification, otherwise null. |
+| `headers` | Empty for watches. Webhook triggers carry the request headers. |
+| `pr` | Empty for watches. Webhook triggers carry the pull request context. |
+
+`match` returns a boolean and filters events. `input` returns the run input JSON. When `input` is omitted, the event envelope becomes the run input.
+
+```yaml
+triggers:
+  - name: broken-pod
+    kubernetes:
+      apiVersion: v1
+      kind: Pod
+      namespaces:
+        - demo-app
+      match: 'has(object.status.containerStatuses) && object.status.containerStatuses.exists(c, has(c.state.waiting) && (c.state.waiting.reason == "ImagePullBackOff" || c.state.waiting.reason == "ErrImagePull"))'
+      input: '{"pod": object.metadata.name, "eventType": event.type}'
+```
 
 ## Normalized Alert Connectors (Alertmanager, Grafana, PagerDuty)
 

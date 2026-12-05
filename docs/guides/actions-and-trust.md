@@ -77,12 +77,12 @@ A leader-elected `PostMergeVerifier` controller watches merged pull requests and
 
 ## Shadow Scorecard and Executive Export
 
-Run Automations in `Observe` trust (Shadow Mode) to measure precision, speed, and cost savings before enabling writes. Shadow Scorecard surfaces:
+Run Automations in `Observe` trust (Shadow Mode) to collect evidence before enabling writes. The Shadow Scorecard reports:
 
 - **Verified precision**: Post-merge verified outcomes divided by verified runs
-- **Median time to brief**: Seconds from trigger to completed brief compared against a 15-minute (900s) human acknowledgement baseline
-- **Deterministic `$0` pre-check skip rate**: Triggers short-circuited at `$0.00` before waking an LLM
-- **Model spend and SaaS benchmark savings**: Total spend, cost per run, and estimated savings vs a `$4.00/run` SaaS AI SRE benchmark
+- **Median time to brief**: Time to a successful run with structured output, excluding pre-check skips. The 900-second human acknowledgement baseline is a reference, not a measured time saving.
+- **Deterministic `$0` pre-check skip rate**: Share of triggers that ended without a model call because the checks passed.
+- **Model spend and estimated SaaS savings**: Spend includes all runs. The savings estimate compares only completed briefs and their spend against a `$4.00` benchmark per brief. Failed runs and skips do not contribute to the comparison.
 
 Export a 7-day executive report from the CLI, REST API, or Proba **Scorecard** view:
 

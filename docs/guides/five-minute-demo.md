@@ -1,8 +1,8 @@
 # 5-Minute Local Demo (`kind`)
 
-This guide walks through a repeatable local demo using `kind` with **no repository clone, no Go toolchain, and no local image builds**. In under five minutes you will create a local cluster, install the signed Faber and Proba OCI Helm chart in Shadow Mode (`Observe` trust), trigger a synthetic broken pod incident, inspect the evidence brief and Shadow Scorecard, and open Proba in your browser.
+This local demo shows a synthetic broken Pod incident in Shadow Mode (`Observe` trust) and where its brief and scorecard appear in Proba. For a first check without a model, start with the [Tier 0 quickstart](../getting-started/quickstart-tier0.md).
 
-No production cluster, GitHub token, or paid LLM key is required. You can point Faber at any OpenAI-compatible API key, or deploy the 25-line offline mock LLM below so the entire flow runs deterministically with zero external calls.
+No production cluster or Git credential is needed. Use your own OpenAI-compatible endpoint or the offline mock. The mock returns a fixed brief and does not diagnose the Pod. It needs a Faber build that accepts an OpenAI-compatible Connector without a `secretRef`. On an older build the run fails with `llm: API key is required`.
 
 ## Prerequisites
 
@@ -65,13 +65,9 @@ EOF
 
 ### Option B: No API Key (Deterministic Offline Mock LLM)
 
-Run a minimal Python stdlib mock responder in namespace `faber` so you can test the full controller, evidence pipeline, and Proba console with zero API spend:
+Run a minimal Python mock responder in namespace `faber`. It accepts anonymous requests. No Secret or model account is required.
 
 ```bash
-kubectl -n faber create secret generic faber-demo-llm \
-  --from-literal=apiKey="demo-offline-key" \
-  --dry-run=client -o yaml | kubectl apply -f -
-
 kubectl -n faber apply -f - <<'EOF'
 apiVersion: v1
 kind: ConfigMap
@@ -181,9 +177,6 @@ spec:
   url: http://mock-llm.faber.svc.cluster.local:8080/v1
   capabilities:
     - read
-  secretRef:
-    name: faber-demo-llm
-    key: apiKey
   config:
     protocol: openai
     model: demo-model
@@ -194,7 +187,7 @@ kubectl -n faber rollout status deployment/mock-llm --timeout=90s
 
 ## Step 4: Apply a Read-Only `Playbook`, `Automation`, and Broken Pod
 
-Apply a Shadow Mode `Playbook` and `Automation` (`trust: Observe`), then deploy a broken pod in `demo-app`:
+Apply a Shadow Mode `Playbook` and `Automation` (`trust: Observe`). Wait for the watcher to be ready before creating the broken Pod in `demo-app`.
 
 ```bash
 kubectl create namespace demo-app --dry-run=client -o yaml | kubectl apply -f -
@@ -246,6 +239,8 @@ spec:
   trust: Observe
 EOF
 
+kubectl -n faber wait --for=condition=Ready automation/broken-pod-triage --timeout=90s
+
 kubectl -n demo-app apply -f - <<'EOF'
 apiVersion: apps/v1
 kind: Deployment
@@ -278,7 +273,7 @@ Port-forward the Proba web console and open `http://127.0.0.1:8081` in your brow
 kubectl -n faber port-forward svc/faber-proba 8081:80
 ```
 
-You can also trigger an immediate run or pull the 7-day Markdown Shadow Scorecard directly from the API (in a second terminal):
+You can also trigger an immediate run or pull the 7-day Markdown Shadow Scorecard from the API in a second terminal. If you already port-forwarded the controller API in the quickstart, use that address instead.
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8081/api/v1/policies/broken-pod-triage/runs \
@@ -291,7 +286,7 @@ curl -sS "http://127.0.0.1:8081/api/v1/scorecard?days=7&format=markdown"
 Inside Proba (`http://127.0.0.1:8081`), browse:
 
 - **Runs**: Inspect the completed Shadow Mode run, its `Observe` trust decision, and its evidence summary.
-- **Scorecard**: View verified precision, median time to brief, `$0` pre-check skip rate, model spend, and estimated savings vs the `$4.00/run` SaaS benchmark. Click **Export Markdown** to download the 7-day executive report.
+- **Scorecard**: View verified precision, median time to brief, `$0` pre-check skip rate, model spend, and estimated savings against a `$4.00` per completed brief SaaS benchmark. Click **Export Markdown** to download the 7-day executive report.
 - **Catalog**: Browse Catalog packs across `Playbooks`, `Connectors`, `Signatures`, and `Validators`.
 
 ## Clean Up
