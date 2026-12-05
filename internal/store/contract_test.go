@@ -541,6 +541,55 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 	})
 
+	t.Run("ListExpiredCheckpointsForFinalization", func(t *testing.T) {
+		ctx := context.Background()
+		st := newStore(t)
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		for _, tc := range []struct {
+			id, phase string
+			decision  ApprovalDecision
+			expires   time.Time
+		}{
+			{"pending", "WaitingApproval", ApprovalDecisionPending, now},
+			{"rejected", "WaitingApproval", ApprovalDecisionRejected, now},
+			{"succeeded", "Succeeded", ApprovalDecisionExpired, now},
+			{"failed", "Failed", ApprovalDecisionExpired, now},
+			{"skipped", "Skipped", ApprovalDecisionExpired, now},
+			{"cancelled", "Cancelled", ApprovalDecisionExpired, now},
+			{"older", "WaitingApproval", ApprovalDecisionExpired, now.Add(time.Minute)},
+			{"a-tied", "WaitingApproval", ApprovalDecisionExpired, now.Add(2 * time.Minute)},
+			{"b-tied", "Running", ApprovalDecisionExpired, now.Add(2 * time.Minute)},
+		} {
+			if err := st.CreateRun(ctx, &Run{
+				ID: tc.id, Namespace: "ops", Name: tc.id, PolicyName: "approval", Phase: tc.phase, StartedAt: now,
+			}); err != nil {
+				t.Fatalf("CreateRun(%q): %v", tc.id, err)
+			}
+			if err := st.SaveCheckpoint(ctx, &Checkpoint{
+				RunID: tc.id, PolicyNamespace: "ops", PolicyName: "approval", Decision: tc.decision, ExpiresAt: tc.expires,
+				CheckpointBlob: []byte(`{"step":1}`),
+			}); err != nil {
+				t.Fatalf("SaveCheckpoint(%q): %v", tc.id, err)
+			}
+		}
+
+		for _, limit := range []int{2, 10} {
+			got, err := st.ListExpiredCheckpointsForFinalization(ctx, limit)
+			if err != nil {
+				t.Fatalf("ListExpiredCheckpointsForFinalization(%d): %v", limit, err)
+			}
+			want := []string{"older", "a-tied", "b-tied"}[:min(limit, 3)]
+			if len(got) != len(want) {
+				t.Fatalf("ListExpiredCheckpointsForFinalization(%d) returned %d rows, want %d", limit, len(got), len(want))
+			}
+			for i, cp := range got {
+				if cp.RunID != want[i] || cp.Decision != ApprovalDecisionExpired || string(cp.CheckpointBlob) != `{"step":1}` {
+					t.Fatalf("checkpoint %d = %+v, want expired %q with payload", i, cp, want[i])
+				}
+			}
+		}
+	})
+
 	t.Run("OverviewStats", func(t *testing.T) {
 		ctx := context.Background()
 		st := newStore(t)
