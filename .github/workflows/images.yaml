@@ -19,7 +19,7 @@ jobs:
     name: Detect changed images
     runs-on: ubuntu-latest
     permissions:
-      actions: read # Find the last successful main image workflow run
+      actions: read # Inspect the preceding main image workflow run
       contents: read
     outputs:
       images: ${{ steps.detect.outputs.images }}
@@ -39,20 +39,29 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           AFTER: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           rebuild_all=true
           if [[ "${EVENT_NAME}" == push && "${REF}" == refs/heads/main ]]; then
-            # A pending run may have been replaced, or the preceding run may have failed.
-            if baseline=$(gh run list --workflow images.yaml --branch main --event push --status success \
-                --limit 1 --json headSha --jq '.[0].headSha // empty') &&
+            # Older successes are not safe after a failed, replaced, or ongoing publishing attempt.
+            # If creation timestamps tie, the preceding run cannot be identified reliably.
+            if baseline=$(gh run list --workflow images.yaml --branch main --limit 20 \
+                --json databaseId,createdAt,status,conclusion,headSha |
+                jq -er --arg run_id "$RUN_ID" '
+                  (.[] | select((.databaseId | tostring) == $run_id) | .createdAt) as $created
+                  | select($created != null and ([.[] | select(.createdAt == $created)] | length) == 1)
+                  | map(select(.createdAt < $created and (.databaseId | tostring) != $run_id))
+                  | group_by(.createdAt) | last | select(length == 1) | .[0]
+                  | select(.status == "completed" and .conclusion == "success") | .headSha
+                ') &&
                 [[ "${baseline}" =~ ^[0-9a-f]{40}$ ]] &&
                 git merge-base --is-ancestor "${baseline}" "${AFTER}" 2>/dev/null; then
               rebuild_all=false
             else
-              echo 'No successful main ancestor found; building all images.'
+              echo 'The preceding main run is not a successful ancestor; building all images.'
             fi
           fi
 
