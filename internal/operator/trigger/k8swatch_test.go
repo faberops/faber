@@ -1214,3 +1214,35 @@ func TestK8sWatchManagerCircuitOpenCreatesNoRun(t *testing.T) {
 		t.Fatalf("Start returned error: %v", err)
 	}
 }
+
+func TestIgnoreWatchObjectKeepsDeletedEvents(t *testing.T) {
+	deleting := makeFailingKustomization("flux-system", "deleting-ks", "uid-deleting")
+	deleting.SetDeletionTimestamp(&metav1.Time{Time: time.Now().UTC()})
+	suspended := makeFailingKustomization("flux-system", "suspended-ks", "uid-suspended")
+	if err := unstructured.SetNestedField(suspended.Object, true, "spec", "suspend"); err != nil {
+		t.Fatalf("set spec.suspend: %v", err)
+	}
+	healthy := makeFailingKustomization("flux-system", "live-ks", "uid-live")
+
+	cases := []struct {
+		name      string
+		eventType string
+		obj       *unstructured.Unstructured
+		want      bool
+	}{
+		{"nil object", K8sEventModified, nil, true},
+		{"deleting modified", K8sEventModified, deleting, true},
+		{"deleting added", K8sEventAdded, deleting, true},
+		{"deleting deleted", K8sEventDeleted, deleting, false},
+		{"suspended modified", K8sEventModified, suspended, true},
+		{"suspended deleted", K8sEventDeleted, suspended, false},
+		{"live modified", K8sEventModified, healthy, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ignoreWatchObject(tc.eventType, tc.obj); got != tc.want {
+				t.Fatalf("ignoreWatchObject(%q) = %v, want %v", tc.eventType, got, tc.want)
+			}
+		})
+	}
+}
