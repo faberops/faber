@@ -23,9 +23,13 @@ var (
 	chartTopAppVerRE    = regexp.MustCompile(`(?m)^appVersion:\s*.*$`)
 	faberImageRepoRE    = regexp.MustCompile(`^\s*repository:\s*ghcr\.io/faberops/faber(?:-[a-z0-9-]+)?\s*$`)
 	yamlImageTagLineRE  = regexp.MustCompile(`^(\s*tag:\s*["']?)(v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(["']?\s*)$`)
-	faberImageRefTagRE  = regexp.MustCompile(`(ghcr\.io/faberops/faber(?:-[a-z0-9-]+)?:)(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)`)
+	imageRefTagRE       = regexp.MustCompile(`(ghcr\.io/faberops/(?:faber(?:-[a-z0-9-]+)?|proba):)(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)`)
 	versionFlagAssignRE = regexp.MustCompile(`(--version(?:=|\s+))(v?)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)`)
 )
+
+// composeRelativePath is the Docker Compose file whose Faber and Proba image
+// tags are version pins like the ones in the docs.
+const composeRelativePath = "deploy/docker/docker-compose.yml"
 
 // ReadChartVersion reads the authoritative chart version and appVersion from Chart.yaml.
 func ReadChartVersion(chartYAMLPath string) (ChartVersionInfo, error) {
@@ -101,7 +105,9 @@ func BumpChartVersion(chartYAMLPath, rawVersion string) (info ChartVersionInfo, 
 
 // SyncVersions updates all Faber Helm chart --version flags, Faber container
 // image tag lines, and ghcr.io/faberops/faber*:vX.Y.Z image refs across
-// README.md and docs/**/*.md to match charts/faber/Chart.yaml.
+// README.md and docs/**/*.md, and the ghcr.io/faberops/faber* and
+// ghcr.io/faberops/proba image refs in deploy/docker/docker-compose.yml, to
+// match charts/faber/Chart.yaml.
 // It returns the repo-relative paths of files that were modified.
 func SyncVersions(repoRoot string) (changed []string, retErr error) {
 	chartPath := filepath.Join(repoRoot, "charts", "faber", "Chart.yaml")
@@ -141,7 +147,39 @@ func SyncVersions(repoRoot string) (changed []string, retErr error) {
 		}
 		changed = append(changed, rel)
 	}
+
+	composeChanged, err := syncComposeImageRefs(root, info)
+	if err != nil {
+		return nil, fmt.Errorf("sync versions: %w", err)
+	}
+	if composeChanged {
+		changed = append(changed, composeRelativePath)
+	}
 	return changed, nil
+}
+
+// syncComposeImageRefs rewrites the Faber and Proba image refs in
+// deploy/docker/docker-compose.yml. A repository without that file is left alone.
+func syncComposeImageRefs(root *os.Root, info ChartVersionInfo) (bool, error) {
+	raw, err := root.ReadFile(composeRelativePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read %s: %w", composeRelativePath, err)
+	}
+	updated := replaceImageRefTags(string(raw), info.AppVersion)
+	if updated == string(raw) {
+		return false, nil
+	}
+	if err := root.WriteFile(composeRelativePath, []byte(updated), 0o600); err != nil {
+		return false, fmt.Errorf("write %s: %w", composeRelativePath, err)
+	}
+	return true, nil
+}
+
+func replaceImageRefTags(content, appVersion string) string {
+	return imageRefTagRE.ReplaceAllString(content, "${1}"+appVersion)
 }
 
 func isCatalogVersionContext(lines []string, idx int) bool {
@@ -179,7 +217,7 @@ func syncMarkdownVersions(content string, info ChartVersionInfo) string {
 				line = m[1] + targetTag + m[3]
 			}
 		}
-		line = faberImageRefTagRE.ReplaceAllString(line, "${1}"+info.AppVersion)
+		line = replaceImageRefTags(line, info.AppVersion)
 		lines[i] = line
 	}
 	return strings.Join(lines, "\n")

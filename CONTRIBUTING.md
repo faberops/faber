@@ -26,7 +26,8 @@ make generate manifests sync-crds
 # Verify CRD parity across config/, deploy/, charts/, and internal/catalog/
 make check-crds
 
-# Regenerate and verify API/CLI reference docs, Helm values parity, links, and prose hygiene
+# Regenerate and verify API/CLI reference docs, Helm values parity, links, prose hygiene,
+# and version pins in docs and deploy/docker/docker-compose.yml
 make gen-docs
 make check-docs
 

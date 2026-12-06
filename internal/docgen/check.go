@@ -60,8 +60,9 @@ func DiscoverMarkdownFiles(repoRoot string) ([]string, error) {
 	return files, nil
 }
 
-// CheckAll runs Helm values parity, chart version parity, relative markdown link
-// checks, and naming/prose hygiene checks across README.md and docs/**/*.md.
+// CheckAll runs Helm values parity, chart version parity (including the image refs
+// in deploy/docker/docker-compose.yml), relative markdown link checks, and
+// naming/prose hygiene checks across README.md and docs/**/*.md.
 func CheckAll(repoRoot string) []string {
 	mdFiles, err := DiscoverMarkdownFiles(repoRoot)
 	if err != nil {
@@ -155,7 +156,8 @@ func collectYAMLPaths(node *yaml.Node, prefix string, out *[]string) {
 
 // CheckVersionParity verifies that every Faber Helm chart --version flag, Faber
 // image tag line, and ghcr.io/faberops/faber*:vX.Y.Z reference across mdFiles
-// matches the version and appVersion declared in charts/faber/Chart.yaml.
+// matches the version and appVersion declared in charts/faber/Chart.yaml. It
+// also checks the Faber and Proba image refs in deploy/docker/docker-compose.yml.
 func CheckVersionParity(chartYAMLPath, repoRoot string, mdFiles []string) []string {
 	info, err := ReadChartVersion(chartYAMLPath)
 	if err != nil {
@@ -194,13 +196,39 @@ func CheckVersionParity(chartYAMLPath, repoRoot string, mdFiles []string) []stri
 					}
 				}
 			}
-			for _, m := range faberImageRefTagRE.FindAllStringSubmatch(line, -1) {
-				if m[2] != expectedApp {
-					issues = append(issues, fmt.Sprintf("version parity: %s:%d has image ref tag %s, expected %s (from charts/faber/Chart.yaml)",
-						relPath(repoRoot, path), idx+1, m[2], expectedApp))
-				}
-			}
+			issues = append(issues, imageRefParityIssues(relPath(repoRoot, path), idx+1, line, expectedApp)...)
 		}
+	}
+	issues = append(issues, composeVersionParity(repoRoot, expectedApp)...)
+	return issues
+}
+
+// imageRefParityIssues reports ghcr.io/faberops image refs on one line whose
+// tag does not match expectedApp. lineNo is 1-based.
+func imageRefParityIssues(rel string, lineNo int, line, expectedApp string) []string {
+	var issues []string
+	for _, m := range imageRefTagRE.FindAllStringSubmatch(line, -1) {
+		if m[2] != expectedApp {
+			issues = append(issues, fmt.Sprintf("version parity: %s:%d has image ref tag %s, expected %s (from charts/faber/Chart.yaml)",
+				rel, lineNo, m[2], expectedApp))
+		}
+	}
+	return issues
+}
+
+// composeVersionParity checks the image refs in deploy/docker/docker-compose.yml
+// against the chart appVersion. A repository without that file passes.
+func composeVersionParity(repoRoot, expectedApp string) []string {
+	raw, err := os.ReadFile(filepath.Join(repoRoot, composeRelativePath)) // #nosec G304 -- repo-controlled Compose file path
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return []string{fmt.Sprintf("version parity: read %s: %v", composeRelativePath, err)}
+	}
+	var issues []string
+	for idx, line := range strings.Split(string(raw), "\n") {
+		issues = append(issues, imageRefParityIssues(composeRelativePath, idx+1, line, expectedApp)...)
 	}
 	return issues
 }

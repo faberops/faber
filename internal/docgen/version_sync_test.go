@@ -146,3 +146,90 @@ func TestBumpChartVersionAndSyncVersions(t *testing.T) {
 		t.Fatalf("expected 0 parity issues after sync, got %v", issues)
 	}
 }
+
+func TestSyncVersionsUpdatesDockerCompose(t *testing.T) {
+	dir := t.TempDir()
+	chartDir := filepath.Join(dir, "charts", "faber")
+	composeDir := filepath.Join(dir, "deploy", "docker")
+	for _, d := range []string{chartDir, composeDir, filepath.Join(dir, "docs")} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	chartYAML := strings.Join([]string{
+		"apiVersion: v2",
+		"name: faber",
+		"version: 1.6.0",
+		`appVersion: "v1.6.0"`,
+	}, "\n") + "\n"
+	chartPath := filepath.Join(chartDir, "Chart.yaml")
+	if err := os.WriteFile(chartPath, []byte(chartYAML), 0o600); err != nil {
+		t.Fatalf("write Chart.yaml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Faber\n"), 0o600); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+
+	composeContent := strings.Join([]string{
+		"services:",
+		"  faber:",
+		"    image: ghcr.io/faberops/faber-standalone:v1.5.0",
+		"  proba:",
+		"    image: ghcr.io/faberops/proba:v1.5.0",
+		"  cache:",
+		"    image: docker.io/library/redis:7.2.0",
+	}, "\n") + "\n"
+	composePath := filepath.Join(composeDir, "docker-compose.yml")
+	if err := os.WriteFile(composePath, []byte(composeContent), 0o600); err != nil {
+		t.Fatalf("write docker-compose.yml: %v", err)
+	}
+
+	// A stale Compose file must fail the version parity check.
+	mdFiles, err := DiscoverMarkdownFiles(dir)
+	if err != nil {
+		t.Fatalf("DiscoverMarkdownFiles: %v", err)
+	}
+	issues := CheckVersionParity(chartPath, dir, mdFiles)
+	if len(issues) != 2 {
+		t.Fatalf("expected 2 stale Compose image issues before sync, got %d: %v", len(issues), issues)
+	}
+	for _, issue := range issues {
+		if !strings.Contains(issue, "deploy/docker/docker-compose.yml") {
+			t.Fatalf("expected a Compose issue, got %q", issue)
+		}
+	}
+
+	changed, err := SyncVersions(dir)
+	if err != nil {
+		t.Fatalf("SyncVersions: %v", err)
+	}
+	if len(changed) != 1 || changed[0] != "deploy/docker/docker-compose.yml" {
+		t.Fatalf("expected only the Compose file to change, got %v", changed)
+	}
+
+	composeAfter, err := os.ReadFile(composePath)
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	for _, want := range []string{
+		"ghcr.io/faberops/faber-standalone:v1.6.0",
+		"ghcr.io/faberops/proba:v1.6.0",
+		"docker.io/library/redis:7.2.0",
+	} {
+		if !strings.Contains(string(composeAfter), want) {
+			t.Fatalf("docker-compose.yml missing %q:\n%s", want, string(composeAfter))
+		}
+	}
+
+	if issues := CheckVersionParity(chartPath, dir, mdFiles); len(issues) != 0 {
+		t.Fatalf("expected 0 parity issues after sync, got %v", issues)
+	}
+	changedAgain, err := SyncVersions(dir)
+	if err != nil {
+		t.Fatalf("second SyncVersions: %v", err)
+	}
+	if len(changedAgain) != 0 {
+		t.Fatalf("expected idempotent SyncVersions, got changes: %v", changedAgain)
+	}
+}
