@@ -233,3 +233,93 @@ func TestSyncVersionsUpdatesDockerCompose(t *testing.T) {
 		t.Fatalf("expected idempotent SyncVersions, got changes: %v", changedAgain)
 	}
 }
+
+// writeVersionRepo writes a minimal repository with chart appVersion v1.6.0,
+// the given README.md and, when compose is not empty, the Compose file.
+func writeVersionRepo(t *testing.T, readme, compose string) (dir, chartPath string) {
+	t.Helper()
+	dir = t.TempDir()
+	chartDir := filepath.Join(dir, "charts", "faber")
+	composeDir := filepath.Join(dir, "deploy", "docker")
+	for _, d := range []string{chartDir, composeDir, filepath.Join(dir, "docs")} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	chartPath = filepath.Join(chartDir, "Chart.yaml")
+	chartYAML := "apiVersion: v2\nname: faber\nversion: 1.6.0\nappVersion: \"v1.6.0\"\n"
+	if err := os.WriteFile(chartPath, []byte(chartYAML), 0o600); err != nil {
+		t.Fatalf("write Chart.yaml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte(readme), 0o600); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	if compose != "" {
+		if err := os.WriteFile(filepath.Join(composeDir, "docker-compose.yml"), []byte(compose), 0o600); err != nil {
+			t.Fatalf("write docker-compose.yml: %v", err)
+		}
+	}
+	return dir, chartPath
+}
+
+func TestComposeImageTagsMustMatchExactly(t *testing.T) {
+	cases := []struct {
+		name  string
+		image string
+		want  string
+	}{
+		{"no v prefix", "ghcr.io/faberops/faber-standalone:1.6.0", "image: ghcr.io/faberops/faber-standalone:v1.6.0\n"},
+		{"latest", "ghcr.io/faberops/proba:latest", "image: ghcr.io/faberops/proba:v1.6.0\n"},
+		{"no tag", "ghcr.io/faberops/proba", "image: ghcr.io/faberops/proba:v1.6.0\n"},
+		{"suffix after version", "ghcr.io/faberops/faber-standalone:v1.6.0_debug", "image: ghcr.io/faberops/faber-standalone:v1.6.0\n"},
+		{"quoted prerelease", `"ghcr.io/faberops/proba:v1.6.0-rc.1"`, `image: "ghcr.io/faberops/proba:v1.6.0"` + "\n"},
+		{"digest", "ghcr.io/faberops/proba:v1.6.0@sha256:0123456789abcdef", "image: ghcr.io/faberops/proba:v1.6.0\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			compose := "services:\n  app:\n    image: " + tc.image + "\n"
+			dir, chartPath := writeVersionRepo(t, "# Faber\n", compose)
+			mdFiles, err := DiscoverMarkdownFiles(dir)
+			if err != nil {
+				t.Fatalf("DiscoverMarkdownFiles: %v", err)
+			}
+			issues := CheckVersionParity(chartPath, dir, mdFiles)
+			if len(issues) != 1 || !strings.Contains(issues[0], "deploy/docker/docker-compose.yml:3") {
+				t.Fatalf("expected 1 Compose issue for %s, got %v", tc.image, issues)
+			}
+
+			if _, err := SyncVersions(dir); err != nil {
+				t.Fatalf("SyncVersions: %v", err)
+			}
+			after, err := os.ReadFile(filepath.Join(dir, "deploy", "docker", "docker-compose.yml"))
+			if err != nil {
+				t.Fatalf("read docker-compose.yml: %v", err)
+			}
+			if !strings.HasSuffix(string(after), "    "+tc.want) {
+				t.Fatalf("expected Compose line %q, got:\n%s", tc.want, after)
+			}
+			if issues := CheckVersionParity(chartPath, dir, mdFiles); len(issues) != 0 {
+				t.Fatalf("expected 0 parity issues after sync, got %v", issues)
+			}
+		})
+	}
+}
+
+func TestSyncVersionsLeavesProbaPinsInMarkdown(t *testing.T) {
+	readme := "# Faber\n\n    docker pull ghcr.io/faberops/proba:v1.2.0\n"
+	dir, chartPath := writeVersionRepo(t, readme, "")
+	mdFiles, err := DiscoverMarkdownFiles(dir)
+	if err != nil {
+		t.Fatalf("DiscoverMarkdownFiles: %v", err)
+	}
+	if issues := CheckVersionParity(chartPath, dir, mdFiles); len(issues) != 0 {
+		t.Fatalf("expected Proba pin in Markdown to pass the check, got %v", issues)
+	}
+	changed, err := SyncVersions(dir)
+	if err != nil {
+		t.Fatalf("SyncVersions: %v", err)
+	}
+	if len(changed) != 0 {
+		t.Fatalf("expected no changes, got %v", changed)
+	}
+}
