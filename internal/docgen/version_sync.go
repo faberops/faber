@@ -23,9 +23,14 @@ var (
 	chartTopAppVerRE    = regexp.MustCompile(`(?m)^appVersion:\s*.*$`)
 	faberImageRepoRE    = regexp.MustCompile(`^\s*repository:\s*ghcr\.io/faberops/faber(?:-[a-z0-9-]+)?\s*$`)
 	yamlImageTagLineRE  = regexp.MustCompile(`^(\s*tag:\s*["']?)(v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(["']?\s*)$`)
-	imageRefTagRE       = regexp.MustCompile(`(ghcr\.io/faberops/(?:faber(?:-[a-z0-9-]+)?|proba):)(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)`)
+	faberImageRefTagRE  = regexp.MustCompile(`(ghcr\.io/faberops/faber(?:-[a-z0-9-]+)?:)(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)`)
 	versionFlagAssignRE = regexp.MustCompile(`(--version(?:=|\s+))(v?)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)`)
 )
+
+// composeImageLineRE splits a Compose image line for a Faber or Proba image into
+// the prefix, the image name, everything after the name (tag and digest), and
+// the rest of the line.
+var composeImageLineRE = regexp.MustCompile(`^(\s*image:\s*["']?)(ghcr\.io/faberops/(?:faber(?:-[a-z0-9-]+)?|proba))([:@][^\s"'#]*)?(["']?(?:\s.*)?)$`)
 
 // composeRelativePath is the Docker Compose file whose Faber and Proba image
 // tags are version pins like the ones in the docs.
@@ -168,7 +173,13 @@ func syncComposeImageRefs(root *os.Root, info ChartVersionInfo) (bool, error) {
 		}
 		return false, fmt.Errorf("read %s: %w", composeRelativePath, err)
 	}
-	updated := replaceImageRefTags(string(raw), info.AppVersion)
+	lines := strings.Split(string(raw), "\n")
+	for i, line := range lines {
+		if m := composeImageLineRE.FindStringSubmatch(line); m != nil {
+			lines[i] = m[1] + m[2] + ":" + info.AppVersion + m[4]
+		}
+	}
+	updated := strings.Join(lines, "\n")
 	if updated == string(raw) {
 		return false, nil
 	}
@@ -176,10 +187,6 @@ func syncComposeImageRefs(root *os.Root, info ChartVersionInfo) (bool, error) {
 		return false, fmt.Errorf("write %s: %w", composeRelativePath, err)
 	}
 	return true, nil
-}
-
-func replaceImageRefTags(content, appVersion string) string {
-	return imageRefTagRE.ReplaceAllString(content, "${1}"+appVersion)
 }
 
 func isCatalogVersionContext(lines []string, idx int) bool {
@@ -217,7 +224,7 @@ func syncMarkdownVersions(content string, info ChartVersionInfo) string {
 				line = m[1] + targetTag + m[3]
 			}
 		}
-		line = replaceImageRefTags(line, info.AppVersion)
+		line = faberImageRefTagRE.ReplaceAllString(line, "${1}"+info.AppVersion)
 		lines[i] = line
 	}
 	return strings.Join(lines, "\n")

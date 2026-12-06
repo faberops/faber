@@ -196,28 +196,21 @@ func CheckVersionParity(chartYAMLPath, repoRoot string, mdFiles []string) []stri
 					}
 				}
 			}
-			issues = append(issues, imageRefParityIssues(relPath(repoRoot, path), idx+1, line, expectedApp)...)
+			for _, m := range faberImageRefTagRE.FindAllStringSubmatch(line, -1) {
+				if m[2] != expectedApp {
+					issues = append(issues, fmt.Sprintf("version parity: %s:%d has image ref tag %s, expected %s (from charts/faber/Chart.yaml)",
+						relPath(repoRoot, path), idx+1, m[2], expectedApp))
+				}
+			}
 		}
 	}
 	issues = append(issues, composeVersionParity(repoRoot, expectedApp)...)
 	return issues
 }
 
-// imageRefParityIssues reports ghcr.io/faberops image refs on one line whose
-// tag does not match expectedApp. lineNo is 1-based.
-func imageRefParityIssues(rel string, lineNo int, line, expectedApp string) []string {
-	var issues []string
-	for _, m := range imageRefTagRE.FindAllStringSubmatch(line, -1) {
-		if m[2] != expectedApp {
-			issues = append(issues, fmt.Sprintf("version parity: %s:%d has image ref tag %s, expected %s (from charts/faber/Chart.yaml)",
-				rel, lineNo, m[2], expectedApp))
-		}
-	}
-	return issues
-}
-
-// composeVersionParity checks the image refs in deploy/docker/docker-compose.yml
-// against the chart appVersion. A repository without that file passes.
+// composeVersionParity checks that every Faber and Proba image in
+// deploy/docker/docker-compose.yml is tagged exactly with the chart appVersion,
+// with no digest. A repository without that file passes.
 func composeVersionParity(repoRoot, expectedApp string) []string {
 	raw, err := os.ReadFile(filepath.Join(repoRoot, composeRelativePath)) // #nosec G304 -- repo-controlled Compose file path
 	if err != nil {
@@ -228,7 +221,16 @@ func composeVersionParity(repoRoot, expectedApp string) []string {
 	}
 	var issues []string
 	for idx, line := range strings.Split(string(raw), "\n") {
-		issues = append(issues, imageRefParityIssues(composeRelativePath, idx+1, line, expectedApp)...)
+		m := composeImageLineRE.FindStringSubmatch(line)
+		if m == nil || m[3] == ":"+expectedApp {
+			continue
+		}
+		got := strings.TrimPrefix(m[3], ":")
+		if got == "" {
+			got = "(none)"
+		}
+		issues = append(issues, fmt.Sprintf("version parity: %s:%d has image ref tag %s, expected %s (from charts/faber/Chart.yaml)",
+			composeRelativePath, idx+1, got, expectedApp))
 	}
 	return issues
 }
