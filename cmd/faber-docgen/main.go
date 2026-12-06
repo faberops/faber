@@ -57,7 +57,7 @@ func runGenerate(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&apiOut, "api-out", filepath.Join("docs", "reference", "api.md"), "Output path for generated CRD API reference")
 	fs.StringVar(&cliOut, "cli-out", filepath.Join("docs", "reference", "cli.md"), "Output path for generated faberctl CLI reference")
 	fs.StringVar(&repoRoot, "repo-root", ".", "Repository root directory for automatic version sync")
-	fs.BoolVar(&syncVersion, "sync-version", false, "Sync Faber version pins in README.md and docs/ from charts/faber/Chart.yaml")
+	fs.BoolVar(&syncVersion, "sync-version", false, "Sync Faber version pins in README.md, docs/ and deploy/docker/docker-compose.yml from charts/faber/Chart.yaml")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -95,7 +95,7 @@ func runGenerate(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			if len(changed) > 0 {
-				writef(stdout, "Synced versions in %d doc file(s)\n", len(changed))
+				writef(stdout, "Synced versions in %d file(s)\n", len(changed))
 			}
 		}
 	}
@@ -124,7 +124,7 @@ func runSyncVersion(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if len(changed) == 0 {
-		writef(stdout, "OK: all documentation version pins already match charts/faber/Chart.yaml.\n")
+		writef(stdout, "OK: all version pins already match charts/faber/Chart.yaml.\n")
 		return 0
 	}
 	for _, file := range changed {
@@ -167,7 +167,7 @@ func runBumpVersion(args []string, stdout, stderr io.Writer) int {
 		writef(stderr, "faber-docgen: %v\n", err)
 		return 1
 	}
-	writef(stdout, "Bumped charts/faber/Chart.yaml to version %s (appVersion %s) and synced %d doc file(s).\n",
+	writef(stdout, "Bumped charts/faber/Chart.yaml to version %s (appVersion %s) and synced %d file(s).\n",
 		info.Version, info.AppVersion, len(changed))
 	return 0
 }
@@ -216,9 +216,9 @@ func printUsage(w io.Writer) {
 	writef(w, `Usage: faber-docgen <generate|check|sync-version|bump-version> [flags]
 
 Subcommands:
-  generate      Generate docs/reference/api.md and docs/reference/cli.md and sync doc versions
+  generate      Generate docs/reference/api.md and docs/reference/cli.md and sync version pins
   check         Verify Helm values parity, version parity, relative links, and prose hygiene
-  sync-version  Sync Faber version pins in README.md and docs/ from charts/faber/Chart.yaml
-  bump-version  Update charts/faber/Chart.yaml to --version X.Y.Z and sync all docs
+  sync-version  Sync version pins in README.md, docs/ and deploy/docker/docker-compose.yml
+  bump-version  Update charts/faber/Chart.yaml to --version X.Y.Z and sync all version pins
 `)
 }
