@@ -208,7 +208,7 @@ func CheckVersionParity(chartYAMLPath, repoRoot string, mdFiles []string) []stri
 	return issues
 }
 
-// composeVersionParity checks that every Faber and Proba image in
+// composeVersionParity checks that every Faber and Proba service image in
 // deploy/docker/docker-compose.yml is tagged exactly with the chart appVersion,
 // with no digest. A repository without that file passes.
 func composeVersionParity(repoRoot, expectedApp string) []string {
@@ -219,18 +219,21 @@ func composeVersionParity(repoRoot, expectedApp string) []string {
 		}
 		return []string{fmt.Sprintf("version parity: read %s: %v", composeRelativePath, err)}
 	}
+	images, err := composeImages(raw)
+	if err != nil {
+		return []string{fmt.Sprintf("version parity: parse %s: %v", composeRelativePath, err)}
+	}
 	var issues []string
-	for idx, line := range strings.Split(string(raw), "\n") {
-		m := composeImageLineRE.FindStringSubmatch(line)
-		if m == nil || m[3] == ":"+expectedApp {
+	for _, img := range images {
+		if img.ref == ":"+expectedApp {
 			continue
 		}
-		got := strings.TrimPrefix(m[3], ":")
+		got := strings.TrimPrefix(img.ref, ":")
 		if got == "" {
 			got = "(none)"
 		}
 		issues = append(issues, fmt.Sprintf("version parity: %s:%d has image ref tag %s, expected %s (from charts/faber/Chart.yaml)",
-			composeRelativePath, idx+1, got, expectedApp))
+			composeRelativePath, img.node.Line, got, expectedApp))
 	}
 	return issues
 }
