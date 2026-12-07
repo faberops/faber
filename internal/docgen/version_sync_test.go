@@ -323,3 +323,79 @@ func TestSyncVersionsLeavesProbaPinsInMarkdown(t *testing.T) {
 		t.Fatalf("expected no changes, got %v", changed)
 	}
 }
+
+func TestComposeImageKeySpellings(t *testing.T) {
+	cases := []struct {
+		name    string
+		compose string
+		want    string
+	}{
+		{"space before colon", "services:\n  app:\n    image : ghcr.io/faberops/proba:v1.5.0\n", "    image : ghcr.io/faberops/proba:v1.6.0\n"},
+		{"double-quoted key", "services:\n  app:\n    \"image\": ghcr.io/faberops/proba:v1.5.0\n", "    \"image\": ghcr.io/faberops/proba:v1.6.0\n"},
+		{"single-quoted value", "services:\n  app:\n    'image': 'ghcr.io/faberops/proba:v1.5.0' # pinned\n", "    'image': 'ghcr.io/faberops/proba:v1.6.0' # pinned\n"},
+		{"flow mapping", "services:\n  app: {image: ghcr.io/faberops/faber-standalone:v1.5.0, read_only: true}\n", "  app: {image: ghcr.io/faberops/faber-standalone:v1.6.0, read_only: true}\n"},
+		{"anchor and merge key", "x-base: &base\n  image: ghcr.io/faberops/proba:v1.5.0\nservices:\n  app:\n    <<: *base\n", "  image: ghcr.io/faberops/proba:v1.6.0\nservices:\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, chartPath := writeVersionRepo(t, "# Faber\n", tc.compose)
+			mdFiles, err := DiscoverMarkdownFiles(dir)
+			if err != nil {
+				t.Fatalf("DiscoverMarkdownFiles: %v", err)
+			}
+			if issues := CheckVersionParity(chartPath, dir, mdFiles); len(issues) != 1 {
+				t.Fatalf("expected 1 stale Compose issue, got %v", issues)
+			}
+			if _, err := SyncVersions(dir); err != nil {
+				t.Fatalf("SyncVersions: %v", err)
+			}
+			after, err := os.ReadFile(filepath.Join(dir, "deploy", "docker", "docker-compose.yml"))
+			if err != nil {
+				t.Fatalf("read docker-compose.yml: %v", err)
+			}
+			if !strings.Contains(string(after), tc.want) {
+				t.Fatalf("expected %q in:\n%s", tc.want, after)
+			}
+			if issues := CheckVersionParity(chartPath, dir, mdFiles); len(issues) != 0 {
+				t.Fatalf("expected 0 parity issues after sync, got %v", issues)
+			}
+		})
+	}
+}
+
+func TestSyncVersionsLeavesComposeScriptsAlone(t *testing.T) {
+	compose := strings.Join([]string{
+		"services:",
+		"  faber:",
+		"    image: ghcr.io/faberops/faber-standalone:v1.6.0",
+		"  migrate:",
+		"    image: docker.io/library/alpine:3.20",
+		"    command: |",
+		"      echo image: ghcr.io/faberops/faber-standalone:v1.0.0",
+		"      image: ghcr.io/faberops/proba:v1.0.0",
+		"    environment:",
+		"      image: ghcr.io/faberops/proba:v1.0.0",
+	}, "\n") + "\n"
+	dir, chartPath := writeVersionRepo(t, "# Faber\n", compose)
+	mdFiles, err := DiscoverMarkdownFiles(dir)
+	if err != nil {
+		t.Fatalf("DiscoverMarkdownFiles: %v", err)
+	}
+	if issues := CheckVersionParity(chartPath, dir, mdFiles); len(issues) != 0 {
+		t.Fatalf("expected text outside service image fields to pass the check, got %v", issues)
+	}
+	changed, err := SyncVersions(dir)
+	if err != nil {
+		t.Fatalf("SyncVersions: %v", err)
+	}
+	if len(changed) != 0 {
+		t.Fatalf("expected no changes, got %v", changed)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "deploy", "docker", "docker-compose.yml"))
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	if string(after) != compose {
+		t.Fatalf("Compose file changed:\n%s", after)
+	}
+}
