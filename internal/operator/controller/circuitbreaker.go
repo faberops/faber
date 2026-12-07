@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/governor"
@@ -116,7 +117,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 						"capUsd24h":   r.GlobalMaxCostUSD24h,
 					},
 				})
-				r.setAutomationCircuitCondition(ctx, auto, true, reasonGlobalCostCapExceeded, msg)
+				r.openSpendCapCircuits(ctx, "", reasonGlobalCostCapExceeded, msg)
 				if r.shouldSendCircuitAlert("global", now) {
 					r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopeGlobal, observability.CircuitBreakerReasonSpendCap24h, msg, map[string]any{
 						"spentUsd24h": spent,
@@ -162,7 +163,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 						"capUsd24h":   r.NamespaceMaxCostUSD24h,
 					},
 				})
-				r.setAutomationCircuitCondition(ctx, auto, true, reasonNamespaceCostCapExceeded, msg)
+				r.openSpendCapCircuits(ctx, run.Namespace, reasonNamespaceCostCapExceeded, msg)
 				if r.shouldSendCircuitAlert("namespace/"+run.Namespace, now) {
 					r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopeNamespace, observability.CircuitBreakerReasonSpendCap24h, msg, map[string]any{
 						"namespace":   run.Namespace,
@@ -304,9 +305,33 @@ doneCounting:
 	return false, releaseSpend, nil
 }
 
+// openSpendCapCircuits publishes CircuitOpen on every Automation a spend cap
+// blocks: all Automations for the global cap, or those in namespace for the
+// namespace cap. An Automation whose breaker is already open keeps its reason.
+func (r *AutomationRunReconciler) openSpendCapCircuits(ctx context.Context, namespace, reason, message string) {
+	if r.Client == nil {
+		return
+	}
+	var list faberv1beta1.AutomationList
+	var opts []client.ListOption
+	if namespace != "" {
+		opts = append(opts, client.InNamespace(namespace))
+	}
+	if err := r.List(ctx, &list, opts...); err != nil {
+		r.logger().Warn("list Automations for spend cap circuit breaker failed", slog.Any("error", err))
+		return
+	}
+	for i := range list.Items {
+		if isAutomationCircuitConditionOpen(&list.Items[i]) {
+			continue
+		}
+		r.setAutomationCircuitCondition(ctx, &list.Items[i], true, reason, message)
+	}
+}
+
 // recheckSpendCapCircuit closes a CircuitOpen condition that a spend cap
-// published once the rolling 24h spend leaves room for another run. While the
-// cap still holds it returns the delay until the next check, otherwise zero.
+// published once both caps leave room for another run. While a cap still
+// holds it returns the delay until the next check, otherwise zero.
 func (r *AutomationReconciler) recheckSpendCapCircuit(
 	ctx context.Context,
 	auto *faberv1beta1.Automation,
@@ -317,23 +342,10 @@ func (r *AutomationReconciler) recheckSpendCapCircuit(
 	if cond == nil || cond.Status != metav1.ConditionTrue || r.Store == nil {
 		return 0
 	}
-	since := now.Add(-defaultCircuitBreakerWindow)
-	var capUSD, spent float64
-	var err error
-	switch cond.Reason {
-	case reasonGlobalCostCapExceeded:
-		capUSD = r.GlobalMaxCostUSD24h
-		if capUSD > 0 {
-			spent, err = r.Store.SumCostSince(ctx, since)
-		}
-	case reasonNamespaceCostCapExceeded:
-		capUSD = r.NamespaceMaxCostUSD24h
-		if capUSD > 0 {
-			spent, err = r.Store.SumCostSinceByNamespace(ctx, auto.Namespace, since)
-		}
-	default:
+	if cond.Reason != reasonGlobalCostCapExceeded && cond.Reason != reasonNamespaceCostCapExceeded {
 		return 0
 	}
+	reason, message, err := r.blockingSpendCap(ctx, auto.Namespace, reserveUSD, now)
 	if err != nil {
 		if r.Logger != nil {
 			r.Logger.Warn("recheck spend cap circuit breaker failed",
@@ -341,17 +353,66 @@ func (r *AutomationReconciler) recheckSpendCapCircuit(
 		}
 		return spendCapRecheckInterval
 	}
-	if capUSD > 0 && (spent >= capUSD || spent+reserveUSD > capUSD) {
-		return spendCapRecheckInterval
+	status := metav1.ConditionTrue
+	if reason == "" {
+		status = metav1.ConditionFalse
+		reason = reasonSpendCapRecovered
+		message = "24h LLM spend is below the cap"
 	}
-	meta.SetStatusCondition(&auto.Status.Conditions, metav1.Condition{
-		Type:               conditionTypeCircuitOpen,
-		Status:             metav1.ConditionFalse,
-		ObservedGeneration: auto.Generation,
-		Reason:             reasonSpendCapRecovered,
-		Message:            "24h LLM spend is below the cap",
-	})
-	return 0
+	if reason != cond.Reason {
+		meta.SetStatusCondition(&auto.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeCircuitOpen,
+			Status:             status,
+			ObservedGeneration: auto.Generation,
+			Reason:             reason,
+			Message:            message,
+		})
+	}
+	if status == metav1.ConditionFalse {
+		return 0
+	}
+	return spendCapRecheckInterval
+}
+
+// blockingSpendCap returns the reason and message of the first configured
+// spend cap that leaves no room for a run in namespace, or an empty reason
+// when every configured cap does.
+func (r *AutomationReconciler) blockingSpendCap(
+	ctx context.Context,
+	namespace string,
+	reserveUSD float64,
+	now time.Time,
+) (string, string, error) {
+	since := now.Add(-defaultCircuitBreakerWindow)
+	if r.GlobalMaxCostUSD24h > 0 {
+		spent, err := r.Store.SumCostSince(ctx, since)
+		if err != nil {
+			return "", "", err
+		}
+		if spendCapReached(spent, reserveUSD, r.GlobalMaxCostUSD24h) {
+			return reasonGlobalCostCapExceeded, fmt.Sprintf(
+				"global 24h LLM spend circuit breaker open (spent $%.4f, cap $%.4f)",
+				spent, r.GlobalMaxCostUSD24h,
+			), nil
+		}
+	}
+	if r.NamespaceMaxCostUSD24h > 0 {
+		spent, err := r.Store.SumCostSinceByNamespace(ctx, namespace, since)
+		if err != nil {
+			return "", "", err
+		}
+		if spendCapReached(spent, reserveUSD, r.NamespaceMaxCostUSD24h) {
+			return reasonNamespaceCostCapExceeded, fmt.Sprintf(
+				"namespace %q 24h LLM spend cap exceeded (spent $%.4f, cap $%.4f)",
+				namespace, spent, r.NamespaceMaxCostUSD24h,
+			), nil
+		}
+	}
+	return "", "", nil
+}
+
+func spendCapReached(spent, reserveUSD, capUSD float64) bool {
+	return spent >= capUSD || spent+reserveUSD > capUSD
 }
 
 func effectiveRunReserveCostUSD(limits effective.EffectiveLimits) float64 {
