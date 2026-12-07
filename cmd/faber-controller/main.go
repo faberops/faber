@@ -553,6 +553,8 @@ func run(args []string) error {
 		Store:                   st,
 		WatchNamespaces:         cfg.watchNamespaces,
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
+		GlobalMaxCostUSD24h:     cfg.globalMaxCostUSD24h,
+		NamespaceMaxCostUSD24h:  cfg.namespaceMaxCostUSD24h,
 		Logger:                  logger,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup Automation controller: %w", err)

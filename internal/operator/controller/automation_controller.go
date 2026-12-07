@@ -43,6 +43,8 @@ type AutomationReconciler struct {
 	Store                   store.Store
 	WatchNamespaces         []string
 	AllowCrossNamespaceRefs bool
+	GlobalMaxCostUSD24h     float64
+	NamespaceMaxCostUSD24h  float64
 	Now                     func() time.Time
 	Logger                  *slog.Logger
 }
@@ -229,13 +231,19 @@ func (r *AutomationReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		})
 	}
 
+	var reserveUSD float64
+	if resolved != nil && resolved.Effective != nil {
+		reserveUSD = effectiveRunReserveCostUSD(resolved.Effective.Limits)
+	}
+	recheckAfter := r.recheckSpendCapCircuit(ctx, &auto, reserveUSD, now)
+
 	if err := r.Status().Update(ctx, &auto); err != nil {
 		if res, ok := handleStatusConflict(err, r.Logger, "Automation", req); ok {
 			return res, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("controller: update Automation status: %w", err)
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: recheckAfter}, nil
 }
 
 func (r *AutomationReconciler) validateAutomation(
