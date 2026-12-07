@@ -570,11 +570,17 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		fanOutMatrix      string
 	)
 
-	if isUpgradeRun && sandboxProvider != nil && isFastPathUpgradeEligible(upgradeInput) {
+	if isUpgradeRun && isFastPathUpgradeEligible(upgradeInput) {
+		fastPathProvider := sandboxProvider
+		if fastPathProvider == nil {
+			fastPathProvider = r.fastPathForgeWorkspace(execCtx, repo, logger)
+		}
 		var fastErr error
-		fastPathCompleted, res, tier1Res, escalationNote, fastErr = r.tryFastPathUpgrade(
-			execCtx, sandboxProvider, upgradeInput, &auto, runID, tier1Cfg, nextSeq, logger,
-		)
+		if fastPathProvider != nil {
+			fastPathCompleted, res, tier1Res, escalationNote, fastErr = r.tryFastPathUpgrade(
+				execCtx, fastPathProvider, upgradeInput, &auto, runID, tier1Cfg, nextSeq, logger,
+			)
+		}
 		if fastErr != nil {
 			if r.wasCancelled(ctx, execCtx, &run, runID) {
 				return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
