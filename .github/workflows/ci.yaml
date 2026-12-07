@@ -160,7 +160,7 @@ jobs:
       # Public prose rules: no place names, FaberOps spelling, no Faber v2 or Catalog v2
       # labels, no em or en dashes and no ellipses. Code spans, fences and URLs are skipped.
       - name: Lint public prose
-        uses: faberops/actions/copylint@cabf20ee56f520b2ee5f1a2c6b134d4f111fe48e # v1.0.1
+        uses: faberops/actions/copylint@52daef908a50e1656ddb92b0321ea048c6adcc9c # v1.1.0
         with:
           paths: |
             docs
