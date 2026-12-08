@@ -1,7 +1,9 @@
 package sandbox
 
 import (
+	"bytes"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -21,6 +23,38 @@ const (
 type diffOp struct {
 	kind diffOpKind
 	line string
+}
+
+// DiffEditedFiles builds a DiffResult for files edited outside a sandbox.
+// base holds the original content of each file and edited the new content.
+// Files missing from base are reported as new. Unchanged files are skipped.
+func DiffEditedFiles(base, edited map[string][]byte) *DiffResult {
+	paths := make([]string, 0, len(edited))
+	for p := range edited {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	out := &DiffResult{}
+	var unified strings.Builder
+	for _, p := range paths {
+		oldContent, existed := base[p]
+		content := edited[p]
+		if existed && bytes.Equal(oldContent, content) {
+			continue
+		}
+		out.Additions = append(out.Additions, FileChange{
+			Path:       p,
+			Content:    content,
+			OldContent: oldContent,
+			IsNew:      !existed,
+		})
+		unified.WriteString(formatUnifiedDiff(p, oldContent, content, !existed))
+	}
+	out.UnifiedDiff = unified.String()
+	out.ChangedFiles = len(out.Additions)
+	out.ChangedLines = countUnifiedDiffLines(out.UnifiedDiff)
+	return out
 }
 
 func formatNewFileUnifiedDiff(relPath string, content []byte) string {

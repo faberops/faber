@@ -116,6 +116,23 @@ docker compose kill -s HUP faber
 
 If the updated YAML fails validation, `faber-standalone` logs the exact error and keeps the previous valid configuration active.
 
+### Dependency Upgrades Without a Sandbox
+
+Standalone mode has no validation sandbox. Digest and patch upgrades from a `dependencyScan` trigger still take the deterministic fast path: Faber reads the target files from the forge, applies the version edits in memory, and opens the upgrade pull request with no model call. The diff policy gate requires a validation run by default, so allow these pull requests per repository:
+
+```yaml
+repositories:
+  - name: home-ops
+    provider: github
+    owner: faberops
+    repo: home-ops
+    tokenEnv: GITHUB_TOKEN
+    guardrails:
+      requireValidation: false
+```
+
+Use CI checks on the pull request as the validation step.
+
 ## 4. Building the Standalone Image Locally
 
 Build the minimal `distroless/static` non-root image (`65532:65532`) directly from the repository root:
