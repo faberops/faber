@@ -18,6 +18,7 @@ import (
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/effective"
 	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
 )
@@ -204,6 +205,251 @@ func TestSpendCapRecheckKeepsCircuitOpenWhileAnyCapHolds(t *testing.T) {
 	cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen)
 	if cond.Status != metav1.ConditionTrue || cond.Reason != reasonNamespaceCostCapExceeded {
 		t.Fatalf("CircuitOpen condition = %+v, want True %s", cond, reasonNamespaceCostCapExceeded)
+	}
+}
+
+// TestSpendCapRecheckCountsInFlightReservations holds one run in flight, lets
+// admission skip the next run, and checks that the recheck keeps CircuitOpen
+// set while the reservation remains and clears it only once admission would
+// accept a run again.
+func TestSpendCapRecheckCountsInFlightReservations(t *testing.T) {
+	cases := []struct {
+		name      string
+		globalCap float64
+		nsCap     float64
+		reason    string
+	}{
+		{name: "global cap", globalCap: 10, reason: reasonGlobalCostCapExceeded},
+		{name: "namespace cap", nsCap: 10, reason: reasonNamespaceCostCapExceeded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := newTestStore(t)
+			now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+			if err := st.CreateRun(ctx, &store.Run{
+				ID:         "prior-spend",
+				Namespace:  "ops",
+				Name:       "prior-run",
+				PolicyName: "auto-ops",
+				Phase:      string(faberv1beta1.RunPhaseSucceeded),
+				CostUSD:    8.50,
+				StartedAt:  now.Add(-time.Hour),
+			}); err != nil {
+				t.Fatalf("seed spend run: %v", err)
+			}
+			auto := watchAutomation("ops", "auto-ops")
+			runs := map[string]*faberv1beta1.AutomationRun{}
+			objs := []client.Object{auto}
+			for _, name := range []string{"run-in-flight", "run-over-cap", "run-after-release"} {
+				runs[name] = &faberv1beta1.AutomationRun{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: name},
+					Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name}},
+				}
+				objs = append(objs, runs[name])
+			}
+			cl := newFakeClient(t, newTestScheme(t), objs...)
+			runRec := &AutomationRunReconciler{
+				Client:                 cl,
+				Store:                  st,
+				GlobalMaxCostUSD24h:    tc.globalCap,
+				NamespaceMaxCostUSD24h: tc.nsCap,
+			}
+			autoRec := &AutomationReconciler{
+				Store:                  st,
+				GlobalMaxCostUSD24h:    tc.globalCap,
+				NamespaceMaxCostUSD24h: tc.nsCap,
+				SpendReservations:      runRec,
+			}
+			limits := effective.EffectiveLimits{MaxCostUSD: "1"}
+			const reserveUSD = 1.0
+
+			admit := func(name string) (bool, func()) {
+				t.Helper()
+				skipped, release, err := runRec.checkCircuitBreakers(ctx, auto, nil, limits, runs[name], name, now)
+				if err != nil {
+					t.Fatalf("admit %s: %v", name, err)
+				}
+				return skipped, release
+			}
+			recheck := func(wantAfter time.Duration, wantStatus metav1.ConditionStatus, wantReason string) {
+				t.Helper()
+				var got faberv1beta1.Automation
+				if err := cl.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}, &got); err != nil {
+					t.Fatalf("get automation: %v", err)
+				}
+				if after := autoRec.recheckSpendCapCircuit(ctx, &got, reserveUSD, now); after != wantAfter {
+					t.Fatalf("recheck = %s, want %s", after, wantAfter)
+				}
+				cond := meta.FindStatusCondition(got.Status.Conditions, conditionTypeCircuitOpen)
+				if cond == nil || cond.Status != wantStatus || cond.Reason != wantReason {
+					t.Fatalf("CircuitOpen condition = %+v, want %s %s", cond, wantStatus, wantReason)
+				}
+			}
+
+			skipped, releaseInFlight := admit("run-in-flight")
+			if skipped {
+				t.Fatal("run-in-flight skipped, want admitted")
+			}
+			if skipped, _ := admit("run-over-cap"); !skipped {
+				t.Fatal("run-over-cap admitted, want skipped by the spend cap")
+			}
+			recheck(spendCapRecheckInterval, metav1.ConditionTrue, tc.reason)
+
+			releaseInFlight()
+			recheck(0, metav1.ConditionFalse, reasonSpendCapRecovered)
+			skipped, release := admit("run-after-release")
+			release()
+			if skipped {
+				t.Fatal("run-after-release skipped after the breaker closed, want admitted")
+			}
+		})
+	}
+}
+
+// TestNewAutomationCreatedWhileSpendCapOpenSuppressesWatchRuns creates new
+// Automations after a spend cap is already exceeded and checks that reconciling
+// them sets CircuitOpen before their watch triggers produce runs, leaves other
+// namespaces unaffected under a namespace cap, and admits runs after recovery.
+func TestNewAutomationCreatedWhileSpendCapOpenSuppressesWatchRuns(t *testing.T) {
+	cases := []struct {
+		name      string
+		globalCap float64
+		nsCap     float64
+		reason    string
+		blocked   map[string]bool
+	}{
+		{
+			name:      "global cap blocks new Automation in every namespace",
+			globalCap: 1.00,
+			reason:    reasonGlobalCostCapExceeded,
+			blocked:   map[string]bool{"ops": true, "team": true},
+		},
+		{
+			name:    "namespace cap blocks new Automation only in its namespace",
+			nsCap:   1.00,
+			reason:  reasonNamespaceCostCapExceeded,
+			blocked: map[string]bool{"ops": true},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			sc := newTestScheme(t)
+			st := newTestStore(t)
+			now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+			clock := func() time.Time { return now }
+
+			if err := st.CreateRun(ctx, &store.Run{
+				ID:         "prior-spend",
+				Namespace:  "ops",
+				Name:       "prior-run",
+				PolicyName: "auto-existing",
+				Phase:      string(faberv1beta1.RunPhaseSucceeded),
+				CostUSD:    1.50,
+				StartedAt:  now.Add(-time.Hour),
+			}); err != nil {
+				t.Fatalf("seed spend run: %v", err)
+			}
+
+			autos := []*faberv1beta1.Automation{
+				watchAutomation("ops", "auto-new-ops"),
+				watchAutomation("team", "auto-new-team"),
+			}
+			pbs := []*faberv1beta1.Playbook{watchPlaybook("ops"), watchPlaybook("team")}
+			objs := make([]client.Object, 0, len(autos)+len(pbs))
+			for _, pb := range pbs {
+				objs = append(objs, pb)
+			}
+			for _, auto := range autos {
+				objs = append(objs, auto)
+			}
+			cl := newFakeClient(t, sc, objs...)
+
+			metrics := observability.NewMetrics()
+			dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+				map[schema.GroupVersionResource]string{podGVR: "PodList"})
+			mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+			mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "Pod"}, meta.RESTScopeNamespace)
+			watchMgr, err := trigger.NewK8sWatchManager(trigger.K8sWatchManagerConfig{
+				K8sClient:     cl,
+				DynamicClient: dynClient,
+				RESTMapper:    mapper,
+				Metrics:       metrics,
+			})
+			if err != nil {
+				t.Fatalf("NewK8sWatchManager: %v", err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- watchMgr.Start(ctx) }()
+
+			autoRec := &AutomationReconciler{
+				Client:                 cl,
+				Scheme:                 sc,
+				RESTMapper:             mapper,
+				K8sWatch:               watchMgr,
+				Store:                  st,
+				GlobalMaxCostUSD24h:    tc.globalCap,
+				NamespaceMaxCostUSD24h: tc.nsCap,
+				Now:                    clock,
+			}
+			for _, auto := range autos {
+				if tc.blocked[auto.Namespace] {
+					reconcileAutomation(ctx, t, autoRec, auto, spendCapRecheckInterval)
+					assertCircuitCondition(ctx, t, cl, auto, metav1.ConditionTrue, tc.reason)
+				} else {
+					reconcileAutomation(ctx, t, autoRec, auto, 0)
+					assertNoCircuitCondition(ctx, t, cl, auto)
+				}
+			}
+
+			syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer syncCancel()
+			if !watchMgr.WaitForSync(syncCtx) {
+				t.Fatal("WaitForSync timed out")
+			}
+
+			createPod(ctx, t, dynClient, "pod-while-open")
+			for _, auto := range autos {
+				if tc.blocked[auto.Namespace] {
+					waitFor(t, "circuit_open drop for "+auto.Name, func() bool {
+						return testutil.ToFloat64(metrics.TriggersDroppedTotal.WithLabelValues(
+							auto.Name, observability.TriggerDropReasonCircuitOpen)) == 1
+					})
+					if got := countRuns(ctx, t, cl, auto); got != 0 {
+						t.Fatalf("runs for %s while breaker open = %d, want 0", auto.Name, got)
+					}
+				} else {
+					waitFor(t, "run for "+auto.Name, func() bool { return countRuns(ctx, t, cl, auto) == 1 })
+				}
+			}
+
+			now = now.Add(25 * time.Hour)
+			for _, auto := range autos {
+				reconcileAutomation(ctx, t, autoRec, auto, 0)
+				if tc.blocked[auto.Namespace] {
+					assertCircuitCondition(ctx, t, cl, auto, metav1.ConditionFalse, reasonSpendCapRecovered)
+				}
+			}
+
+			before := map[string]int{}
+			for _, auto := range autos {
+				before[auto.Name] = countRuns(ctx, t, cl, auto)
+			}
+			createPod(ctx, t, dynClient, "pod-after-close")
+			for _, auto := range autos {
+				waitFor(t, "run after close for "+auto.Name, func() bool {
+					return countRuns(ctx, t, cl, auto) == before[auto.Name]+1
+				})
+			}
+
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("Start returned error: %v", err)
+			}
+		})
 	}
 }
 

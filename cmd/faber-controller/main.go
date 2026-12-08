@@ -537,29 +537,6 @@ func run(args []string) error {
 		return fmt.Errorf("setup TrustPolicy controller: %w", err)
 	}
 
-	if err := (&controller.AutomationReconciler{
-		Client:                  mgr.GetClient(),
-		Scheme:                  mgr.GetScheme(),
-		RESTMapper:              mgr.GetRESTMapper(),
-		CEL:                     celEval,
-		Cron:                    cronSched,
-		Webhook:                 webhookHandler,
-		K8sWatch:                k8sWatchMgr,
-		LogQuery:                logQueryMgr,
-		MetricQuery:             metricQueryMgr,
-		HTTPPoll:                httpPollMgr,
-		DependencyScan:          depScanPoller,
-		RBACChecker:             controller.NewClientsetRBACChecker(clientset),
-		Store:                   st,
-		WatchNamespaces:         cfg.watchNamespaces,
-		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
-		GlobalMaxCostUSD24h:     cfg.globalMaxCostUSD24h,
-		NamespaceMaxCostUSD24h:  cfg.namespaceMaxCostUSD24h,
-		Logger:                  logger,
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup Automation controller: %w", err)
-	}
-
 	prSink := &controller.ForgePRSink{
 		K8sReader:   mgr.GetClient(),
 		Metrics:     metrics,
@@ -640,6 +617,30 @@ func run(args []string) error {
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup AutomationRun controller: %w", err)
+	}
+
+	if err := (&controller.AutomationReconciler{
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		RESTMapper:              mgr.GetRESTMapper(),
+		CEL:                     celEval,
+		Cron:                    cronSched,
+		Webhook:                 webhookHandler,
+		K8sWatch:                k8sWatchMgr,
+		LogQuery:                logQueryMgr,
+		MetricQuery:             metricQueryMgr,
+		HTTPPoll:                httpPollMgr,
+		DependencyScan:          depScanPoller,
+		RBACChecker:             controller.NewClientsetRBACChecker(clientset),
+		Store:                   st,
+		WatchNamespaces:         cfg.watchNamespaces,
+		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
+		GlobalMaxCostUSD24h:     cfg.globalMaxCostUSD24h,
+		NamespaceMaxCostUSD24h:  cfg.namespaceMaxCostUSD24h,
+		SpendReservations:       reconciler,
+		Logger:                  logger,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup Automation controller: %w", err)
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
