@@ -112,6 +112,16 @@ func TestOpenShellPolicyDefaultsAndAllowlist(t *testing.T) {
 	if denyPol.Landlock == nil || denyPol.Filesystem == nil || !denyPol.Filesystem.IncludeWorkdir {
 		t.Fatalf("expected Landlock and workspace filesystem policy, got %+v", denyPol)
 	}
+	for _, wantRO := range []string{"/usr", "/lib", "/bin", "/etc", "/proc", "/var/log", "/dev/urandom"} {
+		if !containsString(denyPol.Filesystem.ReadOnly, wantRO) {
+			t.Fatalf("expected %q in ReadOnly paths, got %+v", wantRO, denyPol.Filesystem.ReadOnly)
+		}
+	}
+	for _, wantRW := range []string{"/workspace", "/tmp", "/dev/null"} {
+		if !containsString(denyPol.Filesystem.ReadWrite, wantRW) {
+			t.Fatalf("expected %q in ReadWrite paths, got %+v", wantRW, denyPol.Filesystem.ReadWrite)
+		}
+	}
 	if denyPol.NetworkPolicies == nil || len(denyPol.NetworkPolicies) != 0 {
 		t.Fatalf("expected explicit empty default-deny NetworkPolicies map, got %+v", denyPol.NetworkPolicies)
 	}
@@ -272,4 +282,71 @@ func TestOpenShellProviderFullLifecycle(t *testing.T) {
 	if _, err := fc.Sandboxes().Get(ctx, "faber-prod", sess.ClaimName()); err == nil {
 		t.Fatalf("expected OpenShell sandbox %q to be deleted on Close", sess.ClaimName())
 	}
+}
+
+func TestOpenShellProviderTruncatesLongSandboxNames(t *testing.T) {
+	t.Parallel()
+
+	fc := openshellfake.NewClient()
+	client := &localOpenShellClient{
+		Client:  fc,
+		rootDir: t.TempDir(),
+	}
+	prov, err := sandbox.NewOpenShellProvider(sandbox.OpenShellConfig{
+		Client:    client,
+		Workspace: "default",
+		Image:     "ghcr.io/faberops/faber-sandbox:v2.4.9",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenShellProvider: %v", err)
+	}
+
+	ctx := context.Background()
+	rawA, err := prov.Acquire(ctx, "automationrun-checkout-api-fix-20261209-alpha")
+	if err != nil {
+		t.Fatalf("Acquire A: %v", err)
+	}
+	defer func() { _ = rawA.Close(ctx) }()
+	sessA := rawA.(sandbox.Tier1Session)
+
+	rawB, err := prov.Acquire(ctx, "automationrun-checkout-api-fix-20261209-bravo")
+	if err != nil {
+		t.Fatalf("Acquire B: %v", err)
+	}
+	defer func() { _ = rawB.Close(ctx) }()
+	sessB := rawB.(sandbox.Tier1Session)
+
+	if len(sessA.ClaimName()) > 19 {
+		t.Fatalf("expected sandbox name A <= 19 chars, got %q (%d)", sessA.ClaimName(), len(sessA.ClaimName()))
+	}
+	if len(sessB.ClaimName()) > 19 {
+		t.Fatalf("expected sandbox name B <= 19 chars, got %q (%d)", sessB.ClaimName(), len(sessB.ClaimName()))
+	}
+	if sessA.ClaimName() == sessB.ClaimName() {
+		t.Fatalf("expected distinct sandbox names for distinct long runIDs, both got %q", sessA.ClaimName())
+	}
+}
+
+func TestOpenShellProviderForwardsTLSConfig(t *testing.T) {
+	t.Parallel()
+
+	_, err := sandbox.NewOpenShellProvider(sandbox.OpenShellConfig{
+		GatewayAddress: "https://127.0.0.1:17670",
+		Image:          "ghcr.io/faberops/faber-sandbox:v2.4.9",
+		TLS: &openshelltypes.TLSConfig{
+			CAFile: filepath.Join(t.TempDir(), "nonexistent-ca.crt"),
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error when TLS CAFile does not exist")
+	}
+}
+
+func containsString(slice []string, target string) bool {
+	for _, s := range slice {
+		if s == target {
+			return true
+		}
+	}
+	return false
 }

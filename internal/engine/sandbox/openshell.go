@@ -2,7 +2,9 @@ package sandbox
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -22,7 +24,24 @@ import (
 const (
 	defaultOpenShellWorkspace = "default"
 	defaultOpenShellWorkDir   = "/workspace"
+	maxOpenShellSandboxName   = 19
 )
+
+func makeOpenShellSandboxName(runID string) string {
+	raw := makeClaimName(runID)
+	if len(raw) <= maxOpenShellSandboxName {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(runID))
+	suffix := hex.EncodeToString(sum[:])[:6]
+	// Reserve "-" + 6-char hash = 7 chars; max prefix length = 12.
+	prefixMax := maxOpenShellSandboxName - len(suffix) - 1
+	prefix := strings.TrimRight(raw[:prefixMax], "-")
+	if prefix == "" {
+		prefix = "faber"
+	}
+	return prefix + "-" + suffix
+}
 
 // OpenShellConfig configures OpenShellProvider for CNCF/NVIDIA OpenShell
 // (github.com/ai-openshell/openshell) sandboxes with kernel-level Landlock
@@ -37,6 +56,10 @@ type OpenShellConfig struct {
 	GatewayAddress string
 	// AuthToken is an optional static bearer token for the OpenShell gateway.
 	AuthToken string
+	// TLS optionally configures TLS / mTLS client credentials for dialing
+	// GatewayAddress (for example CAFile, CertFile and KeyFile from the
+	// OpenShell gateway mTLS bundle).
+	TLS *openshelltypes.TLSConfig
 	// Workspace is the OpenShell workspace name (defaults to "default").
 	Workspace string
 	// TemplateName optionally creates sandboxes from a pre-registered OpenShell
@@ -125,6 +148,7 @@ func NewOpenShellProvider(cfg OpenShellConfig) (*OpenShellProvider, error) {
 	if client == nil {
 		sdkCfg := openshellv1.Config{
 			Address: strings.TrimSpace(cfg.GatewayAddress),
+			TLS:     cfg.TLS,
 		}
 		if tok := strings.TrimSpace(cfg.AuthToken); tok != "" {
 			sdkCfg.Auth = openshellv1.StaticToken(tok)
@@ -178,7 +202,16 @@ func BuildOpenShellPolicy(workspaceDir string, egressAllowlist []string) *opensh
 	return &openshelltypes.SandboxPolicy{
 		Filesystem: &openshelltypes.FilesystemPolicy{
 			IncludeWorkdir: true,
-			ReadWrite:      []string{wd, "/tmp"},
+			ReadOnly: []string{
+				"/usr",
+				"/lib",
+				"/bin",
+				"/etc",
+				"/proc",
+				"/var/log",
+				"/dev/urandom",
+			},
+			ReadWrite: []string{wd, "/tmp", "/dev/null"},
 		},
 		Landlock: &openshelltypes.LandlockPolicy{
 			Compatibility: "best_effort",
@@ -235,7 +268,7 @@ func parseAllowlistEndpoint(raw string) (openshelltypes.PolicyNetworkEndpoint, b
 // offline git history, and returns a Tier1Session.
 func (p *OpenShellProvider) Acquire(ctx context.Context, runID string) (runner.SandboxSession, error) {
 	startedAt := p.cfg.Now()
-	sandboxName := makeClaimName(runID)
+	sandboxName := makeOpenShellSandboxName(runID)
 
 	policy := p.cfg.Policy
 	if policy == nil {
