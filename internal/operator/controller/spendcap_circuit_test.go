@@ -105,12 +105,11 @@ func TestSpendCapCircuitStopsWatchRunsUntilSpendRecovers(t *testing.T) {
 				t.Fatalf("reconcile run over cap: %v", err)
 			}
 			autoRec := &AutomationReconciler{
-				Client:                 cl,
-				Scheme:                 sc,
-				Store:                  st,
-				GlobalMaxCostUSD24h:    tc.globalCap,
-				NamespaceMaxCostUSD24h: tc.nsCap,
-				Now:                    clock,
+				Client:    cl,
+				Scheme:    sc,
+				Store:     st,
+				SpendCaps: runRec,
+				Now:       clock,
 			}
 			for _, auto := range autos {
 				if tc.blocked[auto.Namespace] {
@@ -197,7 +196,7 @@ func TestSpendCapRecheckKeepsCircuitOpenWhileAnyCapHolds(t *testing.T) {
 		Status: metav1.ConditionTrue,
 		Reason: reasonGlobalCostCapExceeded,
 	})
-	rec := &AutomationReconciler{Store: st, GlobalMaxCostUSD24h: 10, NamespaceMaxCostUSD24h: 1}
+	rec := &AutomationReconciler{SpendCaps: &AutomationRunReconciler{Store: st, GlobalMaxCostUSD24h: 10, NamespaceMaxCostUSD24h: 1}}
 
 	if got := rec.recheckSpendCapCircuit(ctx, auto, 0, now); got != spendCapRecheckInterval {
 		t.Fatalf("recheck = %s, want %s", got, spendCapRecheckInterval)
@@ -255,12 +254,7 @@ func TestSpendCapRecheckCountsInFlightReservations(t *testing.T) {
 				GlobalMaxCostUSD24h:    tc.globalCap,
 				NamespaceMaxCostUSD24h: tc.nsCap,
 			}
-			autoRec := &AutomationReconciler{
-				Store:                  st,
-				GlobalMaxCostUSD24h:    tc.globalCap,
-				NamespaceMaxCostUSD24h: tc.nsCap,
-				SpendReservations:      runRec,
-			}
+			autoRec := &AutomationReconciler{SpendCaps: runRec}
 			limits := effective.EffectiveLimits{MaxCostUSD: "1"}
 			const reserveUSD = 1.0
 
@@ -304,6 +298,135 @@ func TestSpendCapRecheckCountsInFlightReservations(t *testing.T) {
 				t.Fatal("run-after-release skipped after the breaker closed, want admitted")
 			}
 		})
+	}
+}
+
+type spendReadHookStore struct {
+	store.Store
+	beforeGlobalSpendRead func()
+}
+
+func (s *spendReadHookStore) SumCostSince(ctx context.Context, since time.Time) (float64, error) {
+	if hook := s.beforeGlobalSpendRead; hook != nil {
+		s.beforeGlobalSpendRead = nil
+		hook()
+	}
+	return s.Store.SumCostSince(ctx, since)
+}
+
+func TestSpendCapRecheckSerializesSpendReadWithAdmission(t *testing.T) {
+	ctx := context.Background()
+	st := &spendReadHookStore{Store: newTestStore(t)}
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if err := st.CreateRun(ctx, &store.Run{
+		ID:         "prior-spend",
+		Namespace:  "ops",
+		Name:       "prior-run",
+		PolicyName: "prior-automation",
+		Phase:      string(faberv1beta1.RunPhaseSucceeded),
+		CostUSD:    8.50,
+		StartedAt:  now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("seed spend run: %v", err)
+	}
+	auto := watchAutomation("ops", "auto-ops")
+	meta.SetStatusCondition(&auto.Status.Conditions, metav1.Condition{
+		Type:   conditionTypeCircuitOpen,
+		Status: metav1.ConditionTrue,
+		Reason: reasonGlobalCostCapExceeded,
+	})
+	run := &faberv1beta1.AutomationRun{ObjectMeta: metav1.ObjectMeta{Namespace: auto.Namespace, Name: "run-in-flight"}}
+	runRec := &AutomationRunReconciler{Store: st, GlobalMaxCostUSD24h: 10}
+	autoRec := &AutomationReconciler{SpendCaps: runRec}
+	admit := func() func() {
+		t.Helper()
+		skipped, release, err := runRec.checkCircuitBreakers(ctx, auto, nil, effective.EffectiveLimits{MaxCostUSD: "1"}, run, run.Name, now)
+		if err != nil || skipped {
+			t.Fatalf("admit first reservation: skipped=%t err=%v", skipped, err)
+		}
+		return release
+	}
+	var release func()
+	st.beforeGlobalSpendRead = func() {
+		// Attempt admission at the recorded-spend read without blocking the
+		// recheck. The old recheck has already released the reservation lock.
+		if runRec.spendMu.TryLock() {
+			runRec.spendMu.Unlock()
+			release = admit()
+		}
+	}
+	after := autoRec.recheckSpendCapCircuit(ctx, auto, 1, now)
+	if release != nil {
+		defer release()
+		t.Fatalf("admission reserved headroom during the spend read: recheck=%s CircuitOpen=%t", after, isAutomationCircuitConditionOpen(auto))
+	}
+	if st.beforeGlobalSpendRead != nil || after != 0 || isAutomationCircuitConditionOpen(auto) {
+		t.Fatalf("expected recheck to read spend and close before another run reserves headroom: recheck=%s", after)
+	}
+	release = admit()
+	defer release()
+	if after := autoRec.recheckSpendCapCircuit(ctx, auto, 1, now); after != spendCapRecheckInterval || !isAutomationCircuitConditionOpen(auto) {
+		t.Fatalf("expected the next recheck to see the reservation and open: recheck=%s", after)
+	}
+}
+
+func TestSpendCapReconcilePreservesManualResetCutoff(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	auto := watchAutomation("ops", "auto-ops")
+	auto.Spec.Parameters = map[string]string{"maxConsecutiveFailures": "1"}
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Namespace: auto.Namespace, Name: auto.Spec.PlaybookRef.Name},
+		Spec:       faberv1beta1.PlaybookSpec{Prompt: "Check."},
+	}
+	meta.SetStatusCondition(&auto.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeCircuitOpen,
+		Status:             metav1.ConditionFalse,
+		Reason:             reasonCircuitManualReset,
+		LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
+	})
+	runs := []store.Run{
+		{
+			ID: "old-failure", Namespace: auto.Namespace, Name: "old-failure", PolicyName: auto.Name,
+			Phase: string(faberv1beta1.RunPhaseFailed), StartedAt: now.Add(-2 * time.Minute),
+		},
+		{
+			ID: "prior-spend", Namespace: auto.Namespace, Name: "prior-spend", PolicyName: "prior-automation",
+			Phase: string(faberv1beta1.RunPhaseSucceeded), StartedAt: now.Add(-24*time.Hour + time.Minute), CostUSD: 10,
+		},
+	}
+	for i := range runs {
+		if err := st.CreateRun(ctx, &runs[i]); err != nil {
+			t.Fatalf("seed run %s: %v", runs[i].Name, err)
+		}
+	}
+	run := &faberv1beta1.AutomationRun{ObjectMeta: metav1.ObjectMeta{Namespace: auto.Namespace, Name: "run-after-recovery"}}
+	cl := newFakeClient(t, newTestScheme(t), auto, pb, run)
+	runRec := &AutomationRunReconciler{Client: cl, Store: st, GlobalMaxCostUSD24h: 10}
+	autoRec := &AutomationReconciler{
+		Client:    cl,
+		Store:     st,
+		SpendCaps: runRec,
+		Now:       func() time.Time { return now },
+	}
+	reconcileAutomation(ctx, t, autoRec, auto, spendCapRecheckInterval)
+	assertCircuitCondition(ctx, t, cl, auto, metav1.ConditionTrue, reasonGlobalCostCapExceeded)
+
+	// Let the spend expire, but stay within the pre-reset failure's cooldown.
+	now = now.Add(2 * time.Minute)
+	reconcileAutomation(ctx, t, autoRec, auto, 0)
+	assertCircuitCondition(ctx, t, cl, auto, metav1.ConditionFalse, reasonSpendCapRecovered)
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(auto), auto); err != nil {
+		t.Fatalf("get recovered Automation: %v", err)
+	}
+	skipped, release, err := runRec.checkCircuitBreakers(ctx, auto, nil, effective.EffectiveLimits{MaxCostUSD: "1"}, run, run.Name, now)
+	if err != nil {
+		t.Fatalf("admit after recovery: %v", err)
+	}
+	defer release()
+	if skipped {
+		t.Fatal("pre-reset failure tripped the circuit after spend recovered")
 	}
 }
 
@@ -386,14 +509,17 @@ func TestNewAutomationCreatedWhileSpendCapOpenSuppressesWatchRuns(t *testing.T) 
 			go func() { done <- watchMgr.Start(ctx) }()
 
 			autoRec := &AutomationReconciler{
-				Client:                 cl,
-				Scheme:                 sc,
-				RESTMapper:             mapper,
-				K8sWatch:               watchMgr,
-				Store:                  st,
-				GlobalMaxCostUSD24h:    tc.globalCap,
-				NamespaceMaxCostUSD24h: tc.nsCap,
-				Now:                    clock,
+				Client:     cl,
+				Scheme:     sc,
+				RESTMapper: mapper,
+				K8sWatch:   watchMgr,
+				Store:      st,
+				SpendCaps: &AutomationRunReconciler{
+					Store:                  st,
+					GlobalMaxCostUSD24h:    tc.globalCap,
+					NamespaceMaxCostUSD24h: tc.nsCap,
+				},
+				Now: clock,
 			}
 			for _, auto := range autos {
 				if tc.blocked[auto.Namespace] {

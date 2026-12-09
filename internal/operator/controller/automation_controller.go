@@ -23,10 +23,10 @@ import (
 	"github.com/faberops/faber/internal/store"
 )
 
-// SpendReservations reports the cost that admitted runs still in flight
-// reserve against the 24h spend caps. AutomationRunReconciler implements it.
-type SpendReservations interface {
-	ReservedSpendUSD(namespace string) (globalUSD, namespaceUSD float64)
+// SpendCapChecker checks recorded spend and in-flight reservations together.
+// AutomationRunReconciler implements it using the run admission lock.
+type SpendCapChecker interface {
+	BlockingSpendCap(ctx context.Context, namespace string, reserveUSD float64, now time.Time) (reason, message string, err error)
 }
 
 // AutomationReconciler validates v1beta1 Automation CRs, resolves Playbooks,
@@ -49,9 +49,7 @@ type AutomationReconciler struct {
 	Store                   store.Store
 	WatchNamespaces         []string
 	AllowCrossNamespaceRefs bool
-	GlobalMaxCostUSD24h     float64
-	NamespaceMaxCostUSD24h  float64
-	SpendReservations       SpendReservations
+	SpendCaps               SpendCapChecker
 	Now                     func() time.Time
 	Logger                  *slog.Logger
 }

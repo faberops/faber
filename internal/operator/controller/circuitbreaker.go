@@ -24,6 +24,7 @@ import (
 
 const (
 	conditionTypeCircuitOpen        = faberv1beta1.ConditionTypeCircuitOpen
+	conditionTypeCircuitReset       = "CircuitReset"
 	reasonCircuitOpen               = "CircuitOpen"
 	reasonCircuitManualReset        = "ManualReset"
 	reasonNamespaceCostCapExceeded  = "NamespaceCostCapExceeded"
@@ -217,13 +218,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 		return false, noopRelease, fmt.Errorf("controller: list recent runs for circuit breaker: %w", err)
 	}
 
-	var resetCutoff time.Time
-	if cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen); cond != nil &&
-		cond.Status == metav1.ConditionFalse &&
-		cond.Reason == reasonCircuitManualReset &&
-		!cond.LastTransitionTime.IsZero() {
-		resetCutoff = cond.LastTransitionTime.UTC()
-	}
+	resetCutoff := manualResetCutoff(auto)
 
 	consecutiveFailures := 0
 	var lastFailureAt time.Time
@@ -327,6 +322,22 @@ func (r *AutomationRunReconciler) openSpendCapCircuits(ctx context.Context, name
 	}
 }
 
+func isManualCircuitReset(cond *metav1.Condition) bool {
+	return cond != nil && cond.Status == metav1.ConditionFalse &&
+		cond.Reason == reasonCircuitManualReset && !cond.LastTransitionTime.IsZero()
+}
+
+func manualResetCutoff(auto *faberv1beta1.Automation) time.Time {
+	// A manual reset still on CircuitOpen takes precedence over a saved reset.
+	if cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen); isManualCircuitReset(cond) {
+		return cond.LastTransitionTime.UTC()
+	}
+	if cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitReset); cond != nil {
+		return cond.LastTransitionTime.UTC()
+	}
+	return time.Time{}
+}
+
 // recheckSpendCapCircuit keeps an Automation's CircuitOpen condition aligned
 // with the configured spend caps: it opens the condition when a cap currently
 // blocks the Automation, updates the reason if another cap still holds, and
@@ -338,7 +349,7 @@ func (r *AutomationReconciler) recheckSpendCapCircuit(
 	reserveUSD float64,
 	now time.Time,
 ) time.Duration {
-	if r.Store == nil {
+	if r.SpendCaps == nil {
 		return 0
 	}
 	cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen)
@@ -346,7 +357,7 @@ func (r *AutomationReconciler) recheckSpendCapCircuit(
 	if wasOpen && cond.Reason != reasonGlobalCostCapExceeded && cond.Reason != reasonNamespaceCostCapExceeded {
 		return 0
 	}
-	reason, message, err := r.blockingSpendCap(ctx, auto.Namespace, reserveUSD, now)
+	reason, message, err := r.SpendCaps.BlockingSpendCap(ctx, auto.Namespace, reserveUSD, now)
 	if err != nil {
 		if r.Logger != nil {
 			r.Logger.Warn("recheck spend cap circuit breaker failed",
@@ -356,6 +367,14 @@ func (r *AutomationReconciler) recheckSpendCapCircuit(
 	}
 	if reason != "" {
 		if !wasOpen || cond.Reason != reason {
+			if isManualCircuitReset(cond) {
+				reset := *cond
+				reset.Type = conditionTypeCircuitReset
+				reset.Status = metav1.ConditionTrue
+				// Replace the saved condition so its timestamp tracks the latest reset.
+				meta.RemoveStatusCondition(&auto.Status.Conditions, conditionTypeCircuitReset)
+				meta.SetStatusCondition(&auto.Status.Conditions, reset)
+			}
 			meta.SetStatusCondition(&auto.Status.Conditions, metav1.Condition{
 				Type:               conditionTypeCircuitOpen,
 				Status:             metav1.ConditionTrue,
@@ -378,24 +397,24 @@ func (r *AutomationReconciler) recheckSpendCapCircuit(
 	return 0
 }
 
-// blockingSpendCap returns the reason and message of the first configured
-// spend cap that would skip a run in namespace, or an empty reason when every
-// configured cap admits it. It counts the cost that runs in flight reserve,
-// as admission does, so it never reports room that admission would refuse.
-func (r *AutomationReconciler) blockingSpendCap(
+// BlockingSpendCap returns the reason and message of the first configured
+// spend cap that would skip a run in namespace. It reads recorded spend and
+// in-flight reservations under the same lock used by admission.
+func (r *AutomationRunReconciler) BlockingSpendCap(
 	ctx context.Context,
 	namespace string,
 	reserveUSD float64,
 	now time.Time,
 ) (string, string, error) {
-	if r.GlobalMaxCostUSD24h <= 0 && r.NamespaceMaxCostUSD24h <= 0 {
+	if r.Store == nil || (r.GlobalMaxCostUSD24h <= 0 && r.NamespaceMaxCostUSD24h <= 0) {
 		return "", "", nil
 	}
+	r.spendMu.Lock()
+	defer r.spendMu.Unlock()
+
 	since := now.Add(-defaultCircuitBreakerWindow)
-	var reservedGlobal, reservedNS float64
-	if r.SpendReservations != nil {
-		reservedGlobal, reservedNS = r.SpendReservations.ReservedSpendUSD(namespace)
-	}
+	reservedGlobal := r.reservedGlobalCostUSD
+	reservedNS := r.reservedNamespaceCostUSD[namespace]
 	if r.GlobalMaxCostUSD24h > 0 {
 		spent, err := r.Store.SumCostSince(ctx, since)
 		if err != nil {
@@ -428,14 +447,6 @@ func (r *AutomationReconciler) blockingSpendCap(
 // admission and the CircuitOpen recheck both decide with it.
 func spendCapReached(spent, reserved, reserveUSD, capUSD float64) bool {
 	return spent >= capUSD || spent+reserved+reserveUSD > capUSD
-}
-
-// ReservedSpendUSD returns the cost that admitted runs still in flight reserve
-// against the global cap and against the cap of namespace.
-func (r *AutomationRunReconciler) ReservedSpendUSD(namespace string) (globalUSD, namespaceUSD float64) {
-	r.spendMu.Lock()
-	defer r.spendMu.Unlock()
-	return r.reservedGlobalCostUSD, r.reservedNamespaceCostUSD[namespace]
 }
 
 func effectiveRunReserveCostUSD(limits effective.EffectiveLimits) float64 {
