@@ -317,8 +317,8 @@ func parseNormalizedPRMap(prMap map[string]any, action string) parsedPREvent {
 	return out
 }
 
-// matchCommentCommand matches any configured command (for example "@faber review"
-// or "@faber fix") at the start of a non-quoted, non-code-fenced comment line.
+// matchCommentCommand matches any configured command (for example "@faberops-bot review"
+// or "@faberops-bot fix") at the start of a non-quoted, non-code-fenced comment line.
 func matchCommentCommand(body string, allowedCommands []string) (command, verb string, ok bool) {
 	if strings.TrimSpace(body) == "" || len(allowedCommands) == 0 {
 		return "", "", false

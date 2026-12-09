@@ -257,10 +257,10 @@ func TestPRWebhookMaxRunsPerPRDefaultThreeVsExplicitZeroUnlimited(t *testing.T) 
 	}
 
 	// Case 1: nil MaxRunsPerPR defaults to 3, 4th automatic push is skipped,
-	// while authorized @faber review bypasses the cap.
+	// while authorized @faberops-bot review bypasses the cap.
 	whDefault, k8sDefault := setupPRWebhookTest(t, "", &faberv1beta1.PRTriggerControls{
 		Settle:          &metav1.Duration{Duration: 0},
-		CommentCommands: []string{"@faber review", "@faber fix"},
+		CommentCommands: []string{"@faberops-bot review", "@faberops-bot fix"},
 	}, nowFn, forgeStub)
 
 	for i := 1; i <= 3; i++ {
@@ -294,7 +294,7 @@ func TestPRWebhookMaxRunsPerPRDefaultThreeVsExplicitZeroUnlimited(t *testing.T) 
 		t.Fatalf("expected max_runs_per_pr_reached in response, got %s", rec4.Body.String())
 	}
 
-	// Authorized @faber review bypasses maxRunsPerPR=3!
+	// Authorized @faberops-bot review bypasses maxRunsPerPR=3!
 	recCmd := postGitHubWebhook(t, whDefault, "issue_comment", map[string]any{
 		"action": "created",
 		"issue": map[string]any{
@@ -302,12 +302,12 @@ func TestPRWebhookMaxRunsPerPRDefaultThreeVsExplicitZeroUnlimited(t *testing.T) 
 			"pull_request": map[string]any{"url": "https://api.github.com/repos/faberops/home-ops/pulls/77"},
 		},
 		"comment": map[string]any{
-			"body": "@faber review",
+			"body": "@faberops-bot review",
 			"user": map[string]any{"login": "maintainer"},
 		},
 	})
 	if recCmd.Code != http.StatusCreated {
-		t.Fatalf("authorized @faber review status = %d, want 201: %s", recCmd.Code, recCmd.Body.String())
+		t.Fatalf("authorized @faberops-bot review status = %d, want 201: %s", recCmd.Code, recCmd.Body.String())
 	}
 
 	var defaultRuns faberv1beta1.AutomationRunList
@@ -371,7 +371,7 @@ func TestPRCommentCommandPermissionChecksAndFaberFixWiring(t *testing.T) {
 
 	wh, k8sClient := setupPRWebhookTest(t, "!('skip-review' in pr.labels)", &faberv1beta1.PRTriggerControls{
 		Settle:          &metav1.Duration{Duration: 15 * time.Minute},
-		CommentCommands: []string{"@faber review", "@faber fix"},
+		CommentCommands: []string{"@faberops-bot review", "@faberops-bot fix"},
 	}, func() time.Time { return now }, forgeStub)
 
 	// 1. External read-only user is rejected with 403.
@@ -382,7 +382,7 @@ func TestPRCommentCommandPermissionChecksAndFaberFixWiring(t *testing.T) {
 			"pull_request": map[string]any{"url": "https://api.github.com/repos/faberops/home-ops/pulls/99"},
 		},
 		"comment": map[string]any{
-			"body": "@faber fix",
+			"body": "@faberops-bot fix",
 			"user": map[string]any{"login": "external-user"},
 		},
 	})
@@ -398,7 +398,7 @@ func TestPRCommentCommandPermissionChecksAndFaberFixWiring(t *testing.T) {
 			"pull_request": map[string]any{"url": "https://api.github.com/repos/faberops/home-ops/pulls/99"},
 		},
 		"comment": map[string]any{
-			"body": "@faber review",
+			"body": "@faberops-bot review",
 			"user": map[string]any{"login": "triager"},
 		},
 	})
@@ -414,7 +414,7 @@ func TestPRCommentCommandPermissionChecksAndFaberFixWiring(t *testing.T) {
 			"pull_request": map[string]any{"url": "https://api.github.com/repos/faberops/home-ops/pulls/99"},
 		},
 		"comment": map[string]any{
-			"body": "> @faber fix\nThanks for explaining.",
+			"body": "> @faberops-bot fix\nThanks for explaining.",
 			"user": map[string]any{"login": "janpuc"},
 		},
 	})
@@ -422,7 +422,7 @@ func TestPRCommentCommandPermissionChecksAndFaberFixWiring(t *testing.T) {
 		t.Fatalf("quoted command should be ignored, got %d: %s", recQuoted.Code, recQuoted.Body.String())
 	}
 
-	// 4. Authorized admin issuing @faber fix succeeds immediately (no settle annotation),
+	// 4. Authorized admin issuing @faberops-bot fix succeeds immediately (no settle annotation),
 	//    hydrates headSHA/headRef, and sets mode=fix + requestedAction=push_to_pr.
 	recFix := postGitHubWebhook(t, wh, "issue_comment", map[string]any{
 		"action": "created",
@@ -432,12 +432,12 @@ func TestPRCommentCommandPermissionChecksAndFaberFixWiring(t *testing.T) {
 			"pull_request": map[string]any{"url": "https://api.github.com/repos/faberops/home-ops/pulls/99"},
 		},
 		"comment": map[string]any{
-			"body": "@faber fix please update the values schema",
+			"body": "@faberops-bot fix please update the values schema",
 			"user": map[string]any{"login": "janpuc"},
 		},
 	})
 	if recFix.Code != http.StatusCreated {
-		t.Fatalf("authorized @faber fix status = %d, want 201: %s", recFix.Code, recFix.Body.String())
+		t.Fatalf("authorized @faberops-bot fix status = %d, want 201: %s", recFix.Code, recFix.Body.String())
 	}
 
 	var runs faberv1beta1.AutomationRunList
@@ -445,11 +445,11 @@ func TestPRCommentCommandPermissionChecksAndFaberFixWiring(t *testing.T) {
 		t.Fatalf("list runs: %v", err)
 	}
 	if len(runs.Items) != 1 {
-		t.Fatalf("expected exactly 1 run created for authorized @faber fix, got %d", len(runs.Items))
+		t.Fatalf("expected exactly 1 run created for authorized @faberops-bot fix, got %d", len(runs.Items))
 	}
 	run := runs.Items[0]
-	if run.Annotations[faberv1beta1.AnnotationPRCommand] != "@faber fix" {
-		t.Fatalf("command annotation = %q, want @faber fix", run.Annotations[faberv1beta1.AnnotationPRCommand])
+	if run.Annotations[faberv1beta1.AnnotationPRCommand] != "@faberops-bot fix" {
+		t.Fatalf("command annotation = %q, want @faberops-bot fix", run.Annotations[faberv1beta1.AnnotationPRCommand])
 	}
 	if run.Annotations[faberv1beta1.AnnotationPRCommandActor] != "janpuc" {
 		t.Fatalf("command actor = %q, want janpuc", run.Annotations[faberv1beta1.AnnotationPRCommandActor])
@@ -461,14 +461,134 @@ func TestPRCommentCommandPermissionChecksAndFaberFixWiring(t *testing.T) {
 		t.Fatalf("hydrated headRef = %q, want renovate/app-1.2.3", run.Annotations[faberv1beta1.AnnotationPRHeadRef])
 	}
 	if _, hasSettle := run.Annotations[faberv1beta1.AnnotationPRSettleUntil]; hasSettle {
-		t.Fatal("authorized @faber fix must bypass PR settle debounce")
+		t.Fatal("authorized @faberops-bot fix must bypass PR settle debounce")
 	}
 	var inputMap map[string]any
 	if err := json.Unmarshal(run.Spec.Input.Raw, &inputMap); err != nil {
 		t.Fatalf("unmarshal run input: %v", err)
 	}
 	if inputMap["mode"] != "fix" || inputMap["requestedAction"] != "push_to_pr" {
-		t.Fatalf("unexpected @faber fix input fields: mode=%v requestedAction=%v", inputMap["mode"], inputMap["requestedAction"])
+		t.Fatalf("unexpected @faberops-bot fix input fields: mode=%v requestedAction=%v", inputMap["mode"], inputMap["requestedAction"])
+	}
+}
+
+func TestMatchCommentCommand(t *testing.T) {
+	t.Parallel()
+
+	configured := []string{"@faberops-bot review", "@faberops-bot fix"}
+	legacyReview := "@" + "faber review"
+
+	cases := []struct {
+		name        string
+		body        string
+		allowed     []string
+		wantCommand string
+		wantVerb    string
+		wantOK      bool
+	}{
+		{
+			name:        "bot review matches when configured",
+			body:        "@faberops-bot review",
+			allowed:     configured,
+			wantCommand: "@faberops-bot review",
+			wantVerb:    "review",
+			wantOK:      true,
+		},
+		{
+			name:        "bot fix with instruction matches when configured",
+			body:        "@faberops-bot fix update the Helm values schema",
+			allowed:     configured,
+			wantCommand: "@faberops-bot fix",
+			wantVerb:    "fix",
+			wantOK:      true,
+		},
+		{
+			name:    "bot reviewing does not match review",
+			body:    "@faberops-bot reviewing",
+			allowed: configured,
+			wantOK:  false,
+		},
+		{
+			name:        "legacy configured command keeps matching",
+			body:        legacyReview,
+			allowed:     []string{legacyReview},
+			wantCommand: legacyReview,
+			wantVerb:    "review",
+			wantOK:      true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd, verb, ok := matchCommentCommand(tc.body, tc.allowed)
+			if ok != tc.wantOK || cmd != tc.wantCommand || verb != tc.wantVerb {
+				t.Fatalf("matchCommentCommand(%q, %v) = (%q, %q, %v), want (%q, %q, %v)",
+					tc.body, tc.allowed, cmd, verb, ok, tc.wantCommand, tc.wantVerb, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestPRCommentCommandLegacyAutomationStillTriggersRun(t *testing.T) {
+	t.Parallel()
+
+	legacyReview := "@" + "faber review"
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	forgeStub := &stubPRForgeClient{
+		perms: map[string]forge.CollaboratorPermission{
+			"janpuc": forge.CollaboratorPermissionAdmin,
+		},
+		prInfos: map[int]*forge.PRInfo{
+			101: {
+				State:   faberv1beta1.PullRequestStateOpen,
+				HeadSHA: "legacy-sha-101",
+				HeadRef: "renovate/app-2.0.0",
+				BaseRef: "main",
+				Author:  "renovate[bot]",
+			},
+		},
+	}
+
+	wh, k8sClient := setupPRWebhookTest(t, "", &faberv1beta1.PRTriggerControls{
+		Settle:          &metav1.Duration{Duration: 15 * time.Minute},
+		CommentCommands: []string{legacyReview},
+	}, func() time.Time { return now }, forgeStub)
+
+	rec := postGitHubWebhook(t, wh, "issue_comment", map[string]any{
+		"action": "created",
+		"issue": map[string]any{
+			"number":       101,
+			"pull_request": map[string]any{"url": "https://api.github.com/repos/faberops/home-ops/pulls/101"},
+		},
+		"comment": map[string]any{
+			"body": legacyReview,
+			"user": map[string]any{"login": "janpuc"},
+		},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("authorized legacy review comment status = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+
+	var runs faberv1beta1.AutomationRunList
+	if err := k8sClient.List(context.Background(), &runs, client.InNamespace("faber")); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(runs.Items) != 1 {
+		t.Fatalf("expected exactly 1 run created for legacy review command, got %d", len(runs.Items))
+	}
+	run := runs.Items[0]
+	if run.Annotations[faberv1beta1.AnnotationPRCommand] != legacyReview {
+		t.Fatalf("command annotation = %q, want %q", run.Annotations[faberv1beta1.AnnotationPRCommand], legacyReview)
+	}
+	if run.Annotations[faberv1beta1.AnnotationPRCommandActor] != "janpuc" {
+		t.Fatalf("command actor = %q, want janpuc", run.Annotations[faberv1beta1.AnnotationPRCommandActor])
+	}
+	if run.Annotations[faberv1beta1.AnnotationPRHeadSHA] != "legacy-sha-101" {
+		t.Fatalf("hydrated headSHA = %q, want legacy-sha-101", run.Annotations[faberv1beta1.AnnotationPRHeadSHA])
+	}
+	if run.Annotations[faberv1beta1.AnnotationPRHeadRef] != "renovate/app-2.0.0" {
+		t.Fatalf("hydrated headRef = %q, want renovate/app-2.0.0", run.Annotations[faberv1beta1.AnnotationPRHeadRef])
 	}
 }
 

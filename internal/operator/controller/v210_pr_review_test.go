@@ -292,7 +292,7 @@ func TestControllerReviewPRWithReleaseNotesMountAndFaberFixHITLPushToPR(t *testi
 				faberv1beta1.AnnotationPRNumber:       "42",
 				faberv1beta1.AnnotationPRHeadSHA:      "sha-review-42",
 				faberv1beta1.AnnotationPRHeadRef:      "renovate/cert-manager-1.17.0",
-				faberv1beta1.AnnotationPRCommand:      "@faber fix",
+				faberv1beta1.AnnotationPRCommand:      "@faberops-bot fix",
 				faberv1beta1.AnnotationPRCommandActor: "janpuc",
 			},
 		},
@@ -386,7 +386,7 @@ func TestControllerReviewPRWithReleaseNotesMountAndFaberFixHITLPushToPR(t *testi
 		t.Fatalf("expected faber/review success commit status, got %+v", fc.statusCalls)
 	}
 
-	// Run 2: @faber fix produces a validated diff and pauses in WaitingApproval under HITL before push_to_pr.
+	// Run 2: @faberops-bot fix produces a validated diff and pauses in WaitingApproval under HITL before push_to_pr.
 	fixLLM := &scriptLLMClient{
 		responses: []*llm.Response{
 			{
@@ -435,7 +435,7 @@ func TestControllerReviewPRWithReleaseNotesMountAndFaberFixHITLPushToPR(t *testi
 	if _, err := recFix.Reconcile(ctx, ctrl.Request{
 		NamespacedName: types.NamespacedName{Namespace: "faber", Name: "pr-fix-run-1"},
 	}); err != nil {
-		t.Fatalf("Reconcile @faber fix run: %v", err)
+		t.Fatalf("Reconcile @faberops-bot fix run: %v", err)
 	}
 
 	var fixUpdated faberv1beta1.AutomationRun
@@ -443,13 +443,13 @@ func TestControllerReviewPRWithReleaseNotesMountAndFaberFixHITLPushToPR(t *testi
 		t.Fatalf("get fix run: %v", err)
 	}
 	if fixUpdated.Status.Phase != faberv1beta1.RunPhaseWaitingApproval {
-		t.Fatalf("@faber fix phase = %q, want WaitingApproval under HITL (err=%q)", fixUpdated.Status.Phase, fixUpdated.Status.Error)
+		t.Fatalf("@faberops-bot fix phase = %q, want WaitingApproval under HITL (err=%q)", fixUpdated.Status.Phase, fixUpdated.Status.Error)
 	}
 	if len(fc.pushCalls) != 0 {
 		t.Fatalf("push_to_pr must not execute before human approval, got %d call(s)", len(fc.pushCalls))
 	}
 
-	// Approve @faber fix under HITL -> push_to_pr executes!
+	// Approve @faberops-bot fix under HITL -> push_to_pr executes!
 	fixUpdated.Annotations[faberv1beta1.AnnotationApprovalDecision] = "approved"
 	fixUpdated.Annotations[faberv1beta1.AnnotationApprovalActor] = "janpuc"
 	if err := k8sClient.Update(ctx, &fixUpdated); err != nil {
@@ -458,7 +458,7 @@ func TestControllerReviewPRWithReleaseNotesMountAndFaberFixHITLPushToPR(t *testi
 	if _, err := recFix.Reconcile(ctx, ctrl.Request{
 		NamespacedName: types.NamespacedName{Namespace: "faber", Name: "pr-fix-run-1"},
 	}); err != nil {
-		t.Fatalf("Reconcile approved @faber fix run: %v", err)
+		t.Fatalf("Reconcile approved @faberops-bot fix run: %v", err)
 	}
 	if len(fc.pushCalls) != 1 || fc.pushCalls[0].PRNumber != 42 {
 		t.Fatalf("expected 1 push_to_pr call on PR #42 after HITL approval, got %+v", fc.pushCalls)
@@ -467,6 +467,6 @@ func TestControllerReviewPRWithReleaseNotesMountAndFaberFixHITLPushToPR(t *testi
 		t.Fatalf("get finalized fix run: %v", err)
 	}
 	if fixUpdated.Status.Phase != faberv1beta1.RunPhaseSucceeded {
-		t.Fatalf("approved @faber fix final phase = %q, want Succeeded (err=%q)", fixUpdated.Status.Phase, fixUpdated.Status.Error)
+		t.Fatalf("approved @faberops-bot fix final phase = %q, want Succeeded (err=%q)", fixUpdated.Status.Phase, fixUpdated.Status.Error)
 	}
 }
