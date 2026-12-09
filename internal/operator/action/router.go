@@ -34,6 +34,7 @@ type RouterConfig struct {
 	K8sExecutor     *K8sActionExecutor
 	WebhookExecutor *WebhookExecutor
 	PostCheck       *PostCheckRunner
+	ReviewAnswers   *ReviewAnswerTracker
 	Notifier        func(ctx context.Context, req NotifyActionRequest) error
 	RevertPR        RevertPRFunc
 	OnDemote        func(ctx context.Context, outcome *PostCheckOutcome) error
@@ -45,14 +46,15 @@ type RouterConfig struct {
 // concrete action executors, and post-action verification with automatic
 // rollback and earned trust demotion.
 type Router struct {
-	forge     forge.Client
-	k8sExec   *K8sActionExecutor
-	webhook   *WebhookExecutor
-	postCheck *PostCheckRunner
-	notifier  func(ctx context.Context, req NotifyActionRequest) error
-	revertPR  RevertPRFunc
-	onDemote  func(ctx context.Context, outcome *PostCheckOutcome) error
-	now       func() time.Time
+	forge         forge.Client
+	k8sExec       *K8sActionExecutor
+	webhook       *WebhookExecutor
+	postCheck     *PostCheckRunner
+	reviewAnswers *ReviewAnswerTracker
+	notifier      func(ctx context.Context, req NotifyActionRequest) error
+	revertPR      RevertPRFunc
+	onDemote      func(ctx context.Context, outcome *PostCheckOutcome) error
+	now           func() time.Time
 }
 
 // NewRouter constructs a Router from cfg.
@@ -61,15 +63,20 @@ func NewRouter(cfg RouterConfig) *Router {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	reviewAnswers := cfg.ReviewAnswers
+	if reviewAnswers == nil {
+		reviewAnswers = NewReviewAnswerTracker()
+	}
 	return &Router{
-		forge:     cfg.Forge,
-		k8sExec:   cfg.K8sExecutor,
-		webhook:   cfg.WebhookExecutor,
-		postCheck: cfg.PostCheck,
-		notifier:  cfg.Notifier,
-		revertPR:  cfg.RevertPR,
-		onDemote:  cfg.OnDemote,
-		now:       nowFn,
+		forge:         cfg.Forge,
+		k8sExec:       cfg.K8sExecutor,
+		webhook:       cfg.WebhookExecutor,
+		postCheck:     cfg.PostCheck,
+		reviewAnswers: reviewAnswers,
+		notifier:      cfg.Notifier,
+		revertPR:      cfg.RevertPR,
+		onDemote:      cfg.OnDemote,
+		now:           nowFn,
 	}
 }
 

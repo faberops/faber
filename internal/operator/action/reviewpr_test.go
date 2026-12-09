@@ -17,6 +17,15 @@ type recordingReviewForge struct {
 	stubForgeClient
 	reviews  []forge.PRReviewRequest
 	statuses []forge.CommitStatusRequest
+	comments []forge.CommentOnPRRequest
+}
+
+func (r *recordingReviewForge) CommentOnPR(_ context.Context, req forge.CommentOnPRRequest) (*forge.CommentResult, error) {
+	r.comments = append(r.comments, req)
+	return &forge.CommentResult{
+		ID:  int64(len(r.comments)),
+		URL: "https://github.com/faberops/home-ops/pull/42#issuecomment-1",
+	}, nil
 }
 
 func (r *recordingReviewForge) CreatePRReview(_ context.Context, req forge.PRReviewRequest) (*forge.PRReviewResult, error) {
@@ -380,4 +389,406 @@ func TestReviewPRNeverApprovesDestructiveCRDOrPVCDiffs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReviewPRNoFindingsDefaultsAndDedup(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	tp := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "default"},
+		Spec:       faberv1beta1.TrustPolicySpec{DefaultCeiling: faberv1beta1.TrustLevelHITL},
+	}
+	act := &faberv1beta1.PlaybookAction{
+		Name:     "review-pr",
+		Kind:     faberv1beta1.ActionKindReviewPR,
+		Ceiling:  faberv1beta1.TrustLevelHITL,
+		ReviewPR: &faberv1beta1.ReviewPRConfig{},
+	}
+
+	t.Run("comment command noop posts COMMENT review and success status", func(t *testing.T) {
+		t.Parallel()
+		fc := &recordingReviewForge{}
+		router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
+
+		req := DispatchRequest{
+			Action:           act,
+			RequestedTrust:   faberv1beta1.TrustLevelHITL,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelHITL,
+			TrustPolicy:      tp,
+			ReviewPR: &ReviewPRActionRequest{
+				PRNumber:           2087,
+				CommitSHA:          "abcdef1234567890",
+				Summary:            "Diff matches chart defaults with no policy violations.\nSecond line ignored.",
+				NoFindings:         true,
+				FromCommentCommand: true,
+			},
+		}
+
+		res, err := router.Dispatch(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if res.Status.Status != "succeeded" {
+			t.Fatalf("status = %q, want succeeded", res.Status.Status)
+		}
+		if len(fc.reviews) != 1 {
+			t.Fatalf("expected 1 review, got %d", len(fc.reviews))
+		}
+		if fc.reviews[0].Event != forge.ReviewEventComment {
+			t.Fatalf("review event = %q, want COMMENT", fc.reviews[0].Event)
+		}
+		if !strings.Contains(fc.reviews[0].Body, "No findings at abcdef1") {
+			t.Fatalf("review body missing short SHA line: %q", fc.reviews[0].Body)
+		}
+		if !strings.Contains(fc.reviews[0].Body, "Diff matches chart defaults with no policy violations.") {
+			t.Fatalf("review body missing one-line reason: %q", fc.reviews[0].Body)
+		}
+		if strings.Contains(fc.reviews[0].Body, "Second line ignored.") {
+			t.Fatalf("review body should only include one-line reason: %q", fc.reviews[0].Body)
+		}
+		if len(fc.statuses) != 1 || fc.statuses[0].Context != "faber/review" || fc.statuses[0].State != forge.CommitStatusStateSuccess {
+			t.Fatalf("unexpected commit statuses: %+v", fc.statuses)
+		}
+
+		// Repeated at the same head SHA must not post a second identical comment.
+		res2, err := router.Dispatch(context.Background(), req)
+		if err != nil {
+			t.Fatalf("second Dispatch: %v", err)
+		}
+		if len(fc.reviews) != 1 {
+			t.Fatalf("expected no second identical review at same SHA, got %d", len(fc.reviews))
+		}
+		if res2.ReviewResult == nil || !res2.ReviewResult.CommentSkippedDuplicate {
+			t.Fatalf("expected CommentSkippedDuplicate=true on repeat at same SHA")
+		}
+	})
+
+	t.Run("automatic PR event noop posts only success status", func(t *testing.T) {
+		t.Parallel()
+		fc := &recordingReviewForge{}
+		router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
+
+		res, err := router.Dispatch(context.Background(), DispatchRequest{
+			Action:           act,
+			RequestedTrust:   faberv1beta1.TrustLevelHITL,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelHITL,
+			TrustPolicy:      tp,
+			ReviewPR: &ReviewPRActionRequest{
+				PRNumber:           2087,
+				CommitSHA:          "abcdef1234567890",
+				Summary:            "Nothing to flag.",
+				NoFindings:         true,
+				FromCommentCommand: false,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if res.Status.Status != "succeeded" {
+			t.Fatalf("status = %q, want succeeded", res.Status.Status)
+		}
+		if len(fc.reviews) != 0 || len(fc.comments) != 0 {
+			t.Fatalf("expected no review or comment on automatic PR event noop, got reviews=%d comments=%d", len(fc.reviews), len(fc.comments))
+		}
+		if len(fc.statuses) != 1 || fc.statuses[0].Context != "faber/review" || fc.statuses[0].State != forge.CommitStatusStateSuccess || fc.statuses[0].Description != "No findings" {
+			t.Fatalf("unexpected commit status: %+v", fc.statuses)
+		}
+	})
+}
+
+func TestReviewPRFailureReportingAndDedup(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	t.Run("automatic PR event failure posts error status only", func(t *testing.T) {
+		t.Parallel()
+		fc := &recordingReviewForge{}
+		router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
+
+		res, err := router.PublishReviewPRFailure(context.Background(), ReviewPRFailureRequest{
+			PRNumber:           2087,
+			CommitSHA:          "abcdef1234567890",
+			Reason:             "context deadline exceeded",
+			FromCommentCommand: false,
+		})
+		if err != nil {
+			t.Fatalf("PublishReviewPRFailure: %v", err)
+		}
+		if res.CommitStatusState != forge.CommitStatusStateError {
+			t.Fatalf("status state = %q, want error", res.CommitStatusState)
+		}
+		if len(fc.statuses) != 1 || fc.statuses[0].State != forge.CommitStatusStateError || fc.statuses[0].Context != "faber/review" || !strings.Contains(fc.statuses[0].Description, "context deadline exceeded") {
+			t.Fatalf("unexpected commit statuses: %+v", fc.statuses)
+		}
+		if len(fc.comments) != 0 {
+			t.Fatalf("expected no PR comment for automatic PR event failure, got %+v", fc.comments)
+		}
+	})
+
+	t.Run("comment command failure posts error status and deduplicated comment", func(t *testing.T) {
+		t.Parallel()
+		fc := &recordingReviewForge{}
+		router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
+
+		req := ReviewPRFailureRequest{
+			PRNumber:           2087,
+			CommitSHA:          "abcdef1234567890",
+			Reason:             "context deadline exceeded",
+			FromCommentCommand: true,
+		}
+		res, err := router.PublishReviewPRFailure(context.Background(), req)
+		if err != nil {
+			t.Fatalf("PublishReviewPRFailure: %v", err)
+		}
+		if res.CommentSkippedDuplicate {
+			t.Fatalf("first failure comment should not be skipped")
+		}
+		if len(fc.statuses) != 1 || fc.statuses[0].State != forge.CommitStatusStateError || !strings.Contains(fc.statuses[0].Description, "context deadline exceeded") {
+			t.Fatalf("unexpected commit statuses: %+v", fc.statuses)
+		}
+		if len(fc.comments) != 1 || !strings.Contains(fc.comments[0].Body, "context deadline exceeded") {
+			t.Fatalf("unexpected failure comments: %+v", fc.comments)
+		}
+
+		res2, err := router.PublishReviewPRFailure(context.Background(), req)
+		if err != nil {
+			t.Fatalf("second PublishReviewPRFailure: %v", err)
+		}
+		if !res2.CommentSkippedDuplicate || len(fc.comments) != 1 {
+			t.Fatalf("expected duplicate failure comment skipped at same SHA, got count=%d skipped=%v", len(fc.comments), res2.CommentSkippedDuplicate)
+		}
+	})
+}
+
+func TestReviewPROnNoFindingsConfigModes(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	autoPolicy := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "auto"},
+		Spec:       faberv1beta1.TrustPolicySpec{DefaultCeiling: faberv1beta1.TrustLevelAuto},
+	}
+	hitlPolicy := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "hitl"},
+		Spec:       faberv1beta1.TrustPolicySpec{DefaultCeiling: faberv1beta1.TrustLevelHITL},
+	}
+
+	t.Run("status overrides comment command default", func(t *testing.T) {
+		t.Parallel()
+		fc := &recordingReviewForge{}
+		router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
+		act := &faberv1beta1.PlaybookAction{
+			Name:    "review-pr",
+			Kind:    faberv1beta1.ActionKindReviewPR,
+			Ceiling: faberv1beta1.TrustLevelHITL,
+			ReviewPR: &faberv1beta1.ReviewPRConfig{
+				OnNoFindings: faberv1beta1.ReviewPROnNoFindingsStatus,
+			},
+		}
+		if _, err := router.Dispatch(context.Background(), DispatchRequest{
+			Action:           act,
+			RequestedTrust:   faberv1beta1.TrustLevelHITL,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelHITL,
+			TrustPolicy:      hitlPolicy,
+			ReviewPR: &ReviewPRActionRequest{
+				PRNumber:           42,
+				CommitSHA:          "1111111aaaa",
+				Summary:            "Clean.",
+				NoFindings:         true,
+				FromCommentCommand: true,
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if len(fc.reviews) != 0 || len(fc.statuses) != 1 || fc.statuses[0].Description != "No findings" {
+			t.Fatalf("expected status only, got reviews=%+v statuses=%+v", fc.reviews, fc.statuses)
+		}
+	})
+
+	t.Run("comment overrides automatic PR event default", func(t *testing.T) {
+		t.Parallel()
+		fc := &recordingReviewForge{}
+		router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
+		act := &faberv1beta1.PlaybookAction{
+			Name:    "review-pr",
+			Kind:    faberv1beta1.ActionKindReviewPR,
+			Ceiling: faberv1beta1.TrustLevelHITL,
+			ReviewPR: &faberv1beta1.ReviewPRConfig{
+				OnNoFindings: faberv1beta1.ReviewPROnNoFindingsComment,
+			},
+		}
+		if _, err := router.Dispatch(context.Background(), DispatchRequest{
+			Action:           act,
+			RequestedTrust:   faberv1beta1.TrustLevelHITL,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelHITL,
+			TrustPolicy:      hitlPolicy,
+			ReviewPR: &ReviewPRActionRequest{
+				PRNumber:           42,
+				CommitSHA:          "2222222bbbb",
+				Summary:            "Clean.",
+				NoFindings:         true,
+				FromCommentCommand: false,
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if len(fc.reviews) != 1 || fc.reviews[0].Event != forge.ReviewEventComment || len(fc.statuses) != 1 {
+			t.Fatalf("expected COMMENT review + status, got reviews=%+v statuses=%+v", fc.reviews, fc.statuses)
+		}
+	})
+
+	t.Run("none posts nothing", func(t *testing.T) {
+		t.Parallel()
+		fc := &recordingReviewForge{}
+		router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
+		act := &faberv1beta1.PlaybookAction{
+			Name:    "review-pr",
+			Kind:    faberv1beta1.ActionKindReviewPR,
+			Ceiling: faberv1beta1.TrustLevelHITL,
+			ReviewPR: &faberv1beta1.ReviewPRConfig{
+				OnNoFindings: faberv1beta1.ReviewPROnNoFindingsNone,
+			},
+		}
+		if _, err := router.Dispatch(context.Background(), DispatchRequest{
+			Action:           act,
+			RequestedTrust:   faberv1beta1.TrustLevelHITL,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelHITL,
+			TrustPolicy:      hitlPolicy,
+			ReviewPR: &ReviewPRActionRequest{
+				PRNumber:           42,
+				CommitSHA:          "3333333cccc",
+				Summary:            "Clean.",
+				NoFindings:         true,
+				FromCommentCommand: true,
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if len(fc.reviews) != 0 || len(fc.statuses) != 0 || len(fc.comments) != 0 {
+			t.Fatalf("expected nothing posted for onNoFindings=none, got reviews=%d statuses=%d comments=%d", len(fc.reviews), len(fc.statuses), len(fc.comments))
+		}
+	})
+
+	t.Run("approve submits APPROVE when allowed and falls back to COMMENT otherwise", func(t *testing.T) {
+		t.Parallel()
+
+		// Allowed: allowApprove=true, riskScore 1 <= maxRisk 1, TrustPolicy Auto, sealed evidence.
+		fcAllowed := &recordingReviewForge{}
+		rAllowed := NewRouter(RouterConfig{Forge: fcAllowed, Now: func() time.Time { return now }})
+		actAllowed := &faberv1beta1.PlaybookAction{
+			Name:    "review-pr",
+			Kind:    faberv1beta1.ActionKindReviewPR,
+			Ceiling: faberv1beta1.TrustLevelAuto,
+			ReviewPR: &faberv1beta1.ReviewPRConfig{
+				OnNoFindings:           faberv1beta1.ReviewPROnNoFindingsApprove,
+				AllowApprove:           boolPtr(true),
+				MaxRiskScoreForApprove: int32Ptr(1),
+			},
+		}
+		if _, err := rAllowed.Dispatch(context.Background(), DispatchRequest{
+			Action:           actAllowed,
+			RequestedTrust:   faberv1beta1.TrustLevelAuto,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelAuto,
+			TrustPolicy:      autoPolicy,
+			Evidence:         sealedReviewEvidence(now),
+			ReviewPR: &ReviewPRActionRequest{
+				PRNumber:     42,
+				CommitSHA:    "4444444dddd",
+				Summary:      "All checks passed.",
+				RiskScore:    1,
+				RiskScoreSet: true,
+				NoFindings:   true,
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch allowed approve: %v", err)
+		}
+		if len(fcAllowed.reviews) != 1 || fcAllowed.reviews[0].Event != forge.ReviewEventApprove {
+			t.Fatalf("expected APPROVE review when allowed, got %+v", fcAllowed.reviews)
+		}
+
+		// Fallback 1: allowApprove=false -> COMMENT.
+		fcNoAllow := &recordingReviewForge{}
+		rNoAllow := NewRouter(RouterConfig{Forge: fcNoAllow, Now: func() time.Time { return now }})
+		actNoAllow := actAllowed.DeepCopy()
+		actNoAllow.ReviewPR.AllowApprove = boolPtr(false)
+		if _, err := rNoAllow.Dispatch(context.Background(), DispatchRequest{
+			Action:           actNoAllow,
+			RequestedTrust:   faberv1beta1.TrustLevelAuto,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelAuto,
+			TrustPolicy:      autoPolicy,
+			Evidence:         sealedReviewEvidence(now),
+			ReviewPR: &ReviewPRActionRequest{
+				PRNumber:     42,
+				CommitSHA:    "5555555eeee",
+				Summary:      "All checks passed.",
+				RiskScore:    0,
+				RiskScoreSet: true,
+				NoFindings:   true,
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch allowApprove=false: %v", err)
+		}
+		if len(fcNoAllow.reviews) != 1 || fcNoAllow.reviews[0].Event != forge.ReviewEventComment {
+			t.Fatalf("expected fallback to COMMENT when allowApprove=false, got %+v", fcNoAllow.reviews)
+		}
+
+		// Fallback 2: riskScore > maxRiskScoreForApprove -> COMMENT.
+		fcHighRisk := &recordingReviewForge{}
+		rHighRisk := NewRouter(RouterConfig{Forge: fcHighRisk, Now: func() time.Time { return now }})
+		if _, err := rHighRisk.Dispatch(context.Background(), DispatchRequest{
+			Action:           actAllowed,
+			RequestedTrust:   faberv1beta1.TrustLevelAuto,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelAuto,
+			TrustPolicy:      autoPolicy,
+			Evidence:         sealedReviewEvidence(now),
+			ReviewPR: &ReviewPRActionRequest{
+				PRNumber:     42,
+				CommitSHA:    "6666666ffff",
+				Summary:      "Medium risk.",
+				RiskScore:    2,
+				RiskScoreSet: true,
+				NoFindings:   true,
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch high risk: %v", err)
+		}
+		if len(fcHighRisk.reviews) != 1 || fcHighRisk.reviews[0].Event != forge.ReviewEventComment {
+			t.Fatalf("expected fallback to COMMENT when riskScore > maxRiskScoreForApprove, got %+v", fcHighRisk.reviews)
+		}
+
+		// Fallback 3: TrustPolicy restricts to HITL -> COMMENT.
+		fcHITL := &recordingReviewForge{}
+		rHITL := NewRouter(RouterConfig{Forge: fcHITL, Now: func() time.Time { return now }})
+		if _, err := rHITL.Dispatch(context.Background(), DispatchRequest{
+			Action:           actAllowed,
+			RequestedTrust:   faberv1beta1.TrustLevelAuto,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelAuto,
+			TrustPolicy:      hitlPolicy,
+			Evidence:         sealedReviewEvidence(now),
+			ReviewPR: &ReviewPRActionRequest{
+				PRNumber:     42,
+				CommitSHA:    "77777770000",
+				Summary:      "Clean.",
+				RiskScore:    0,
+				RiskScoreSet: true,
+				NoFindings:   true,
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch HITL policy: %v", err)
+		}
+		if len(fcHITL.reviews) != 1 || fcHITL.reviews[0].Event != forge.ReviewEventComment {
+			t.Fatalf("expected fallback to COMMENT when TrustPolicy restricts to HITL, got %+v", fcHITL.reviews)
+		}
+	})
 }

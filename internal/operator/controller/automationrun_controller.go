@@ -125,6 +125,7 @@ type AutomationRunReconciler struct {
 	completedKeys            map[string]struct{}
 	completedRing            []string
 	policyActiveSlots        map[string]map[string]struct{}
+	reviewAnswers            *action.ReviewAnswerTracker
 	spendMu                  sync.Mutex
 	reservedGlobalCostUSD    float64
 	reservedNamespaceCostUSD map[string]float64
@@ -847,6 +848,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 		}
 		r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
+		r.publishReviewPRFailure(ctx, pb, repo, &auto, &run, storeRun.Error)
 		r.markCompletedKey(execKey)
 		return ctrl.Result{}, nil
 	}
@@ -984,6 +986,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 				r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 			}
 			r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
+			r.publishReviewPRFailure(ctx, pb, repo, &auto, &run, storeRun.Error)
 			r.markCompletedKey(execKey)
 			return ctrl.Result{}, nil
 		}
@@ -1093,6 +1096,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 					r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 				}
 				r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
+				r.publishReviewPRFailure(ctx, pb, repo, &auto, &run, storeRun.Error)
 				r.markCompletedKey(execKey)
 				return ctrl.Result{}, nil
 			}
@@ -1265,6 +1269,10 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if err := r.executeMatchedRoutes(execCtx, dispatchOpts); err != nil {
+		return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "RouteFailed", err)
+	}
+
+	if err := r.publishReviewPRNoFindings(execCtx, dispatchOpts); err != nil {
 		return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "RouteFailed", err)
 	}
 
@@ -1586,6 +1594,7 @@ func (r *AutomationRunReconciler) failPostRun(
 		r.Metrics.RecordRunCompleted(autoName, string(faberv1beta1.RunPhaseFailed), tier, run.Spec.TriggerSource, finishedAt.Sub(startedAt), int(run.Status.Steps))
 	}
 	r.notifyRunFailed(ctx, auto, connectors, run, runID, err.Error())
+	r.publishReviewPRFailure(ctx, nil, nil, auto, run, err.Error())
 	r.markCompletedKey(execKey)
 	return nil
 }
@@ -1796,6 +1805,7 @@ func (r *AutomationRunReconciler) failRun(
 		return uerr
 	}
 	r.notifyRunFailed(ctx, auto, connectors, run, runID, err.Error())
+	r.publishReviewPRFailure(ctx, nil, nil, auto, run, err.Error())
 	r.markCompletedKey(runExecutionKey(run, runID))
 	return nil
 }
