@@ -166,42 +166,57 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 
 		// FinalizeRun atomically transitions non-terminal runs once and persists
-		// supplied lifecycle events in the same transaction.
+		// the optional final step and supplied events in order in the same transaction.
 		finSubCh, finSubCancel := st.Subscribe(ctx, EventFilter{RunID: "run-2"})
 		defer finSubCancel()
 
+		finStep := &RunStep{
+			RunID:       "run-2",
+			Kind:        StepKindApproval,
+			Name:        "approval_expired",
+			PayloadJSON: `{"state":"expired"}`,
+		}
+		finStepEvent := RunEvent{
+			RunID:       "run-2",
+			PolicyName:  "ops-hygiene",
+			Type:        "run.step",
+			PayloadJSON: `{"state":"expired"}`,
+		}
 		finEvent := RunEvent{
 			RunID:       "run-2",
 			PolicyName:  "ops-hygiene",
 			Type:        EventRunApprovalExpired,
 			PayloadJSON: `{"phase":"Cancelled","decision":"expired"}`,
 		}
-		if transitioned, err := st.FinalizeRun(ctx, &Run{ID: "missing-run", Phase: "Cancelled"}, RunEvent{RunID: "missing-run", Type: EventRunApprovalExpired}); transitioned || !errors.Is(err, ErrNotFound) {
+		if transitioned, err := st.FinalizeRun(ctx, &Run{ID: "missing-run", Phase: "Cancelled"}, nil, RunEvent{RunID: "missing-run", Type: EventRunApprovalExpired}); transitioned || !errors.Is(err, ErrNotFound) {
 			t.Fatalf("FinalizeRun(missing) = (%v, %v), want (false, ErrNotFound)", transitioned, err)
 		}
-		if transitioned, err := st.FinalizeRun(ctx, &Run{ID: "run-2", Phase: "Running"}, finEvent); transitioned || err == nil {
+		if transitioned, err := st.FinalizeRun(ctx, &Run{ID: "run-2", Phase: "Running"}, finStep, finStepEvent, finEvent); transitioned || err == nil {
 			t.Fatalf("FinalizeRun(nonterminal) = (%v, %v), want (false, error)", transitioned, err)
 		}
 		r2Fin := &Run{
 			ID: "run-2", Namespace: "faber", Name: "ops-hygiene-002", PolicyName: "ops-hygiene",
 			Phase: "Cancelled", Error: "first terminal write", FinishedAt: &done1,
 		}
-		if transitioned, err := st.FinalizeRun(ctx, r2Fin, finEvent); !transitioned || err != nil {
+		if transitioned, err := st.FinalizeRun(ctx, r2Fin, finStep, finStepEvent, finEvent); !transitioned || err != nil {
 			t.Fatalf("first FinalizeRun(run-2) = (%v, %v), want (true, nil)", transitioned, err)
 		}
-		select {
-		case gotEv := <-finSubCh:
-			if gotEv.Type != EventRunApprovalExpired || gotEv.RunID != "run-2" || gotEv.ID <= 0 {
-				t.Fatalf("unexpected finalized live event: %+v", gotEv)
+		wantTypes := []string{"run.step", EventRunApprovalExpired}
+		for _, wantType := range wantTypes {
+			select {
+			case gotEv := <-finSubCh:
+				if gotEv.Type != wantType || gotEv.RunID != "run-2" || gotEv.ID <= 0 {
+					t.Fatalf("unexpected finalized live event: %+v, want type %q", gotEv, wantType)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for FinalizeRun live event %q", wantType)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for FinalizeRun live event")
 		}
 		r2Dup := &Run{
 			ID: "run-2", Namespace: "faber", Name: "ops-hygiene-002", PolicyName: "ops-hygiene",
 			Phase: "Failed", Error: "second terminal write", FinishedAt: &done1,
 		}
-		if transitioned, err := st.FinalizeRun(ctx, r2Dup, finEvent); transitioned || err != nil {
+		if transitioned, err := st.FinalizeRun(ctx, r2Dup, &RunStep{RunID: "run-2", Kind: StepKindApproval, Name: "approval_expired"}, finStepEvent, finEvent); transitioned || err != nil {
 			t.Fatalf("duplicate FinalizeRun(run-2) = (%v, %v), want (false, nil)", transitioned, err)
 		}
 		gotR2, err := st.GetRun(ctx, "run-2")
@@ -211,12 +226,19 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if gotR2.Phase != "Cancelled" || gotR2.Error != "first terminal write" {
 			t.Fatalf("duplicate FinalizeRun overwrote run-2: %+v", gotR2)
 		}
+		r2Steps, err := st.ListSteps(ctx, "run-2")
+		if err != nil {
+			t.Fatalf("ListSteps(run-2): %v", err)
+		}
+		if len(r2Steps) != 1 || r2Steps[0].Name != "approval_expired" || r2Steps[0].Seq != 1 {
+			t.Fatalf("ListSteps(run-2) = %+v, want 1 approval_expired step with seq 1", r2Steps)
+		}
 		r2Events, err := st.ListEvents(ctx, EventFilter{RunID: "run-2"})
 		if err != nil {
 			t.Fatalf("ListEvents(run-2): %v", err)
 		}
-		if len(r2Events) != 1 || r2Events[0].Type != EventRunApprovalExpired {
-			t.Fatalf("ListEvents(run-2) = %+v, want exactly 1 %q event", r2Events, EventRunApprovalExpired)
+		if len(r2Events) != 2 || r2Events[0].Type != "run.step" || r2Events[1].Type != EventRunApprovalExpired {
+			t.Fatalf("ListEvents(run-2) = %+v, want [run.step, %q]", r2Events, EventRunApprovalExpired)
 		}
 
 		got, err := st.GetRun(ctx, "run-1")

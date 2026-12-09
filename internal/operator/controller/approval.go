@@ -982,6 +982,23 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 	if hasRejectionFeedback {
 		stRun.Lesson = fmt.Sprintf("Human reviewer (%s) rejected proposed changes: %s", cp.DecidedBy, strings.TrimSpace(cp.Comment))
 	}
+	approvalStepPayload := marshalJSONOrEmpty(map[string]any{
+		"state":     approvalStateFromDecision(cp.Decision),
+		"decidedBy": cp.DecidedBy,
+		"comment":   cp.Comment,
+	})
+	approvalStep := &store.RunStep{
+		RunID:       cp.RunID,
+		Kind:        store.StepKindApproval,
+		Name:        "approval_" + string(cp.Decision),
+		PayloadJSON: approvalStepPayload,
+	}
+	stepEvent := store.RunEvent{
+		RunID:       cp.RunID,
+		PolicyName:  cp.PolicyName,
+		Type:        "run.step",
+		PayloadJSON: approvalStepPayload,
+	}
 	lifecycleEvent := store.RunEvent{
 		RunID:      cp.RunID,
 		PolicyName: cp.PolicyName,
@@ -996,7 +1013,7 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 	transitioned := true
 	if r.Store != nil {
 		var err error
-		transitioned, err = r.Store.FinalizeRun(ctx, stRun, lifecycleEvent)
+		transitioned, err = r.Store.FinalizeRun(ctx, stRun, approvalStep, stepEvent, lifecycleEvent)
 		if err != nil {
 			return fmt.Errorf("controller: persist final approval run %q: %w", cp.RunID, err)
 		}
@@ -1013,24 +1030,6 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 			r.recordHITLRejectionMemory(ctx, cp.PolicyNamespace, cp.PolicyName, cp.RunID, cp.DecidedBy, cp.Comment, r.logger())
 		}
 
-		nextSeq := payload.Steps + 1
-		if r.Store != nil {
-			if steps, err := r.Store.ListSteps(ctx, cp.RunID); err == nil && len(steps) > 0 {
-				nextSeq = steps[len(steps)-1].Seq + 1
-			}
-		}
-
-		appendStepAndPublish(ctx, r.Store, r.logger(), cp.PolicyName, &store.RunStep{
-			RunID: cp.RunID,
-			Seq:   nextSeq,
-			Kind:  store.StepKindApproval,
-			Name:  "approval_" + string(cp.Decision),
-			PayloadJSON: marshalJSONOrEmpty(map[string]any{
-				"state":     approvalStateFromDecision(cp.Decision),
-				"decidedBy": cp.DecidedBy,
-				"comment":   cp.Comment,
-			}),
-		})
 		if r.Metrics != nil {
 			r.Metrics.DecWaitingApprovals(cp.PolicyName)
 			r.Metrics.IncApproval(cp.PolicyName, string(cp.Decision))

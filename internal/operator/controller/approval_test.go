@@ -296,7 +296,7 @@ type failApprovalRunFinalizeStore struct {
 	alwaysFailIDs    map[string]bool
 }
 
-func (s *failApprovalRunFinalizeStore) FinalizeRun(ctx context.Context, run *store.Run, events ...store.RunEvent) (bool, error) {
+func (s *failApprovalRunFinalizeStore) FinalizeRun(ctx context.Context, run *store.Run, step *store.RunStep, events ...store.RunEvent) (bool, error) {
 	if s.alwaysFailIDs[run.ID] {
 		return false, errors.New("injected persistent store finalize failure")
 	}
@@ -304,7 +304,7 @@ func (s *failApprovalRunFinalizeStore) FinalizeRun(ctx context.Context, run *sto
 		s.failNextFinalize = false
 		return false, errors.New("injected store finalize failure")
 	}
-	return s.Store.FinalizeRun(ctx, run, events...)
+	return s.Store.FinalizeRun(ctx, run, step, events...)
 }
 
 type approvalRunFinalizeHookStore struct {
@@ -312,13 +312,13 @@ type approvalRunFinalizeHookStore struct {
 	beforeFinalize func()
 }
 
-func (s *approvalRunFinalizeHookStore) FinalizeRun(ctx context.Context, run *store.Run, events ...store.RunEvent) (bool, error) {
+func (s *approvalRunFinalizeHookStore) FinalizeRun(ctx context.Context, run *store.Run, step *store.RunStep, events ...store.RunEvent) (bool, error) {
 	if s.beforeFinalize != nil {
 		hook := s.beforeFinalize
 		s.beforeFinalize = nil
 		hook()
 	}
-	return s.Store.FinalizeRun(ctx, run, events...)
+	return s.Store.FinalizeRun(ctx, run, step, events...)
 }
 
 type failReloadAfterFinalizeStore struct {
@@ -328,7 +328,7 @@ type failReloadAfterFinalizeStore struct {
 	sawNonTransitionFinalize    bool
 }
 
-func (s *failReloadAfterFinalizeStore) FinalizeRun(ctx context.Context, run *store.Run, events ...store.RunEvent) (bool, error) {
+func (s *failReloadAfterFinalizeStore) FinalizeRun(ctx context.Context, run *store.Run, step *store.RunStep, events ...store.RunEvent) (bool, error) {
 	if s.beforeFinalize != nil {
 		hook := s.beforeFinalize
 		s.beforeFinalize = nil
@@ -336,7 +336,7 @@ func (s *failReloadAfterFinalizeStore) FinalizeRun(ctx context.Context, run *sto
 			return false, err
 		}
 	}
-	transitioned, err := s.Store.FinalizeRun(ctx, run, events...)
+	transitioned, err := s.Store.FinalizeRun(ctx, run, step, events...)
 	if err == nil && !transitioned {
 		s.sawNonTransitionFinalize = true
 	}
@@ -564,7 +564,7 @@ func TestApprovalFinalizeReturnsGetRunErrorWhenAnotherWriterWon(t *testing.T) {
 				PolicyName: "auto",
 				Phase:      string(faberv1beta1.RunPhaseSucceeded),
 				FinishedAt: &doneAt,
-			})
+			}, nil)
 			if err != nil || !transitioned {
 				return errors.New("expected competing Succeeded finalize to succeed")
 			}
@@ -615,6 +615,120 @@ func TestApprovalFinalizeReturnsGetRunErrorWhenAnotherWriterWon(t *testing.T) {
 		if ev.Type == store.EventRunApprovalExpired {
 			t.Fatalf("unexpected %q event when another writer won FinalizeRun: %+v", store.EventRunApprovalExpired, ev)
 		}
+	}
+}
+
+type blockAppendStepStore struct {
+	store.Store
+	releaseCh <-chan struct{}
+}
+
+func (s *blockAppendStepStore) AppendStep(ctx context.Context, step *store.RunStep) error {
+	if s.releaseCh != nil {
+		select {
+		case <-s.releaseCh:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return s.Store.AppendStep(ctx, step)
+}
+
+func TestApprovalFinalizeSubscriberSeesStepBeforeTerminalEvent(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	baseStore := newTestStore(t)
+	seedApprovalExpiry(t, baseStore, now, "run-cr")
+
+	expired, err := baseStore.ExpirePendingCheckpoints(ctx, now)
+	if err != nil || len(expired) != 1 {
+		t.Fatalf("ExpirePendingCheckpoints = (%d, %v), want (1, nil)", len(expired), err)
+	}
+
+	subCh, unsub := baseStore.Subscribe(ctx, store.EventFilter{RunID: "expiring"})
+	defer unsub()
+
+	type observedResult struct {
+		eventTypes []string
+		steps      []store.RunStep
+		err        error
+	}
+	checkedCh := make(chan struct{})
+	resultCh := make(chan observedResult, 1)
+	go func() {
+		defer close(checkedCh)
+		var res observedResult
+		timeout := time.After(5 * time.Second)
+		for {
+			select {
+			case ev, ok := <-subCh:
+				if !ok {
+					res.err = errors.New("subscription closed before terminal event")
+					resultCh <- res
+					return
+				}
+				res.eventTypes = append(res.eventTypes, ev.Type)
+				if ev.Type == store.EventRunApprovalExpired {
+					res.steps, res.err = baseStore.ListSteps(ctx, "expiring")
+					resultCh <- res
+					return
+				}
+			case <-timeout:
+				res.err = errors.New("timed out waiting for terminal lifecycle event")
+				resultCh <- res
+				return
+			}
+		}
+	}()
+
+	st := &blockAppendStepStore{Store: baseStore, releaseCh: checkedCh}
+	run := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "run-cr", UID: "run-cr-uid"},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase:         faberv1beta1.RunPhaseWaitingApproval,
+			TranscriptRef: "expiring",
+			Approval:      &faberv1beta1.ApprovalStatus{State: faberv1beta1.ApprovalStatePending},
+		},
+	}
+	cl := newFakeClient(t, newTestScheme(t), run)
+	rec := &AutomationRunReconciler{Client: cl, Store: st, Now: fixedClock(now)}
+
+	if err := rec.FinalizeExpiredCheckpoint(ctx, run, &expired[0], now); err != nil {
+		t.Fatalf("FinalizeExpiredCheckpoint: %v", err)
+	}
+
+	got := <-resultCh
+	if got.err != nil {
+		t.Fatalf("subscriber check: %v", got.err)
+	}
+	if len(got.eventTypes) < 2 || got.eventTypes[0] != "run.step" || got.eventTypes[1] != store.EventRunApprovalExpired {
+		t.Fatalf("subscriber event order = %v, want [run.step %s]", got.eventTypes, store.EventRunApprovalExpired)
+	}
+	foundApprovalStep := false
+	for _, step := range got.steps {
+		if step.Kind == store.StepKindApproval && step.Name == "approval_expired" {
+			foundApprovalStep = true
+			break
+		}
+	}
+	if !foundApprovalStep {
+		t.Fatalf("transcript read upon receiving %s is missing approval_expired step: %+v", store.EventRunApprovalExpired, got.steps)
+	}
+
+	persistedEvents, err := baseStore.ListEvents(ctx, store.EventFilter{RunID: "expiring"})
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	stepIdx, terminalIdx := -1, -1
+	for i, ev := range persistedEvents {
+		if ev.Type == "run.step" && stepIdx == -1 {
+			stepIdx = i
+		}
+		if ev.Type == store.EventRunApprovalExpired && terminalIdx == -1 {
+			terminalIdx = i
+		}
+	}
+	if stepIdx == -1 || terminalIdx == -1 || stepIdx >= terminalIdx {
+		t.Fatalf("persisted events order invalid (stepIdx=%d, terminalIdx=%d): %+v", stepIdx, terminalIdx, persistedEvents)
 	}
 }
 

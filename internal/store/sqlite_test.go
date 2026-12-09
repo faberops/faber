@@ -979,6 +979,18 @@ END`); err != nil {
 		Error:      "approval expired without human decision",
 		FinishedAt: &now,
 	}
+	finStep := &RunStep{
+		RunID:       "tx-rollback-run",
+		Kind:        StepKindApproval,
+		Name:        "approval_expired",
+		PayloadJSON: `{"state":"expired"}`,
+	}
+	stepEv := RunEvent{
+		RunID:       "tx-rollback-run",
+		PolicyName:  "ops-hygiene",
+		Type:        "run.step",
+		PayloadJSON: `{"state":"expired"}`,
+	}
 	ev := RunEvent{
 		RunID:       "tx-rollback-run",
 		PolicyName:  "ops-hygiene",
@@ -986,7 +998,7 @@ END`); err != nil {
 		PayloadJSON: `{"phase":"Cancelled","decision":"expired"}`,
 	}
 
-	if transitioned, err := st.FinalizeRun(ctx, finRun, ev); transitioned || err == nil {
+	if transitioned, err := st.FinalizeRun(ctx, finRun, finStep, stepEv, ev); transitioned || err == nil {
 		t.Fatalf("FinalizeRun with failing event insert = (%v, %v), want (false, error)", transitioned, err)
 	}
 
@@ -996,6 +1008,13 @@ END`); err != nil {
 	}
 	if gotRun.Phase != "WaitingApproval" {
 		t.Fatalf("run phase after failed event insert = %q, want WaitingApproval (rolled back)", gotRun.Phase)
+	}
+	steps, err := st.ListSteps(ctx, "tx-rollback-run")
+	if err != nil {
+		t.Fatalf("ListSteps after rollback: %v", err)
+	}
+	if len(steps) != 0 {
+		t.Fatalf("expected 0 steps after rollback, got %+v", steps)
 	}
 	events, err := st.ListEvents(ctx, EventFilter{RunID: "tx-rollback-run"})
 	if err != nil {
@@ -1012,11 +1031,11 @@ END`); err != nil {
 		t.Fatalf("expected checkpoint to remain eligible for retry after rollback, got %+v", pending)
 	}
 
-	// Recovery: once event persistence succeeds, retry finalizes run and event atomically.
+	// Recovery: once event persistence succeeds, retry finalizes run, step, and events atomically.
 	if _, err := st.db.ExecContext(ctx, `DROP TRIGGER fail_run_events_insert`); err != nil {
 		t.Fatalf("drop trigger: %v", err)
 	}
-	if transitioned, err := st.FinalizeRun(ctx, finRun, ev); !transitioned || err != nil {
+	if transitioned, err := st.FinalizeRun(ctx, finRun, finStep, stepEv, ev); !transitioned || err != nil {
 		t.Fatalf("FinalizeRun retry = (%v, %v), want (true, nil)", transitioned, err)
 	}
 	gotRun, err = st.GetRun(ctx, "tx-rollback-run")
@@ -1026,12 +1045,19 @@ END`); err != nil {
 	if gotRun.Phase != "Cancelled" {
 		t.Fatalf("run phase after recovery = %q, want Cancelled", gotRun.Phase)
 	}
+	steps, err = st.ListSteps(ctx, "tx-rollback-run")
+	if err != nil {
+		t.Fatalf("ListSteps after recovery: %v", err)
+	}
+	if len(steps) != 1 || steps[0].Name != "approval_expired" {
+		t.Fatalf("expected 1 approval_expired step after recovery, got %+v", steps)
+	}
 	events, err = st.ListEvents(ctx, EventFilter{RunID: "tx-rollback-run"})
 	if err != nil {
 		t.Fatalf("ListEvents after recovery: %v", err)
 	}
-	if len(events) != 1 || events[0].Type != EventRunApprovalExpired {
-		t.Fatalf("expected exactly 1 %q event after recovery, got %+v", EventRunApprovalExpired, events)
+	if len(events) != 2 || events[0].Type != "run.step" || events[1].Type != EventRunApprovalExpired {
+		t.Fatalf("expected [run.step, %q] after recovery, got %+v", EventRunApprovalExpired, events)
 	}
 	pending, err = st.ListExpiredCheckpointsForFinalization(ctx, nil, 10)
 	if err != nil {

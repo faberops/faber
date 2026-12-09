@@ -173,6 +173,43 @@ func (s *sqlStore) UpdateRun(ctx context.Context, run *Run) error {
 
 const finalizeRunUpdateSQL = updateRunSetClause + "\nWHERE id = ? AND phase NOT IN " + terminalRunPhasesSQL
 
+const insertRunStepSQL = `
+INSERT INTO run_steps (
+	id, run_id, seq, kind, model, name, payload_json, truncated, raw_blob_id,
+	duration_ms, input_tokens, cached_tokens, output_tokens, cost_usd, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+func insertRunStepArgs(b sqlBackend, step *RunStep) []any {
+	return []any{
+		step.ID, step.RunID, step.Seq, string(step.Kind), step.Model, step.Name,
+		step.PayloadJSON, b.encodeBool(step.Truncated), step.RawBlobID,
+		step.DurationMs, step.InputTokens, step.CachedTokens, step.OutputTokens,
+		step.CostUSD, b.encodeTime(step.CreatedAt),
+	}
+}
+
+func prepareFinalizeRunStep(run *Run, now time.Time, step *RunStep) (*RunStep, error) {
+	if step == nil {
+		return nil, nil
+	}
+	cp := *step
+	if cp.RunID == "" {
+		cp.RunID = run.ID
+	}
+	if cp.RunID != run.ID {
+		return nil, fmt.Errorf("store: finalize step run_id %q does not match run %q", cp.RunID, run.ID)
+	}
+	if cp.ID == "" {
+		cp.ID = uuid.NewString()
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = now
+	} else {
+		cp.CreatedAt = cp.CreatedAt.UTC()
+	}
+	return &cp, nil
+}
+
 func prepareFinalizeRunEvents(run *Run, now time.Time, events []RunEvent) ([]RunEvent, error) {
 	if run == nil || run.ID == "" {
 		return nil, errors.New("store: run id is required")
@@ -428,19 +465,8 @@ func (s *sqlStore) AppendStep(ctx context.Context, step *RunStep) error {
 		step.CreatedAt = step.CreatedAt.UTC()
 	}
 
-	const insertQ = `
-INSERT INTO run_steps (
-	id, run_id, seq, kind, model, name, payload_json, truncated, raw_blob_id,
-	duration_ms, input_tokens, cached_tokens, output_tokens, cost_usd, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-
 	execInsert := func(target sqlBackend) error {
-		if _, err := target.exec(ctx, insertQ,
-			step.ID, step.RunID, step.Seq, string(step.Kind), step.Model, step.Name,
-			step.PayloadJSON, target.encodeBool(step.Truncated), step.RawBlobID,
-			step.DurationMs, step.InputTokens, step.CachedTokens, step.OutputTokens,
-			step.CostUSD, target.encodeTime(step.CreatedAt),
-		); err != nil {
+		if _, err := target.exec(ctx, insertRunStepSQL, insertRunStepArgs(target, step)...); err != nil {
 			return fmt.Errorf("store: append step for run %q: %w", step.RunID, err)
 		}
 		return nil

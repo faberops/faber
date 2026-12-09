@@ -458,11 +458,12 @@ type LearningProposalFilter struct {
 type RunStore interface {
 	CreateRun(ctx context.Context, run *Run) error
 	UpdateRun(ctx context.Context, run *Run) error
-	// FinalizeRun atomically transitions a nonterminal run to a terminal phase
-	// and persists any supplied lifecycle events in the same SQL transaction.
+	// FinalizeRun atomically transitions a nonterminal run to a terminal phase,
+	// optionally appends a final step, and persists any supplied events in the
+	// same SQL transaction, broadcasting events in order after commit.
 	// It returns (true, nil) when this call performed the transition, (false, nil)
 	// when the run was already terminal, or ErrNotFound when the run does not exist.
-	FinalizeRun(ctx context.Context, run *Run, events ...RunEvent) (bool, error)
+	FinalizeRun(ctx context.Context, run *Run, step *RunStep, events ...RunEvent) (bool, error)
 	GetRun(ctx context.Context, id string) (*Run, error)
 	GetRunByNamespacedName(ctx context.Context, namespace, name string) (*Run, error)
 	ListRuns(ctx context.Context, filter RunFilter) ([]Run, error)

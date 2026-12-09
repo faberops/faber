@@ -353,11 +353,16 @@ func (s *PostgresStore) marshalPGNotifyPayload(event *RunEvent) (string, error) 
 	return string(notifyBytes), nil
 }
 
-// FinalizeRun atomically transitions a nonterminal run to a terminal phase and
-// persists any supplied lifecycle events in the same PostgreSQL transaction.
-func (s *PostgresStore) FinalizeRun(ctx context.Context, run *Run, events ...RunEvent) (transitioned bool, err error) {
+// FinalizeRun atomically transitions a nonterminal run to a terminal phase,
+// optionally appends a final step, and persists any supplied events in the
+// same PostgreSQL transaction.
+func (s *PostgresStore) FinalizeRun(ctx context.Context, run *Run, step *RunStep, events ...RunEvent) (transitioned bool, err error) {
 	now := s.b.now()
 	prepared, err := prepareFinalizeRunEvents(run, now, events)
+	if err != nil {
+		return false, err
+	}
+	preparedStep, err := prepareFinalizeRunStep(run, now, step)
 	if err != nil {
 		return false, err
 	}
@@ -388,6 +393,19 @@ func (s *PostgresStore) FinalizeRun(ctx context.Context, run *Run, events ...Run
 		return false, nil
 	}
 
+	if preparedStep != nil {
+		if preparedStep.Seq <= 0 {
+			var nextSeq int
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(seq), 0) + 1 FROM run_steps WHERE run_id = $1`, run.ID).Scan(&nextSeq); err != nil {
+				return false, fmt.Errorf("store: allocate finalize step seq for run %q: %w", run.ID, err)
+			}
+			preparedStep.Seq = nextSeq
+		}
+		if _, err := tx.Exec(ctx, rebindPostgresSQL(insertRunStepSQL), insertRunStepArgs(s.b, preparedStep)...); err != nil {
+			return false, fmt.Errorf("store: append finalize step for run %q: %w", run.ID, err)
+		}
+	}
+
 	const insertEventQ = `
 INSERT INTO run_events (run_id, policy_name, type, payload_json, created_at)
 VALUES ($1, $2, $3, $4, $5)
@@ -411,6 +429,11 @@ RETURNING id`
 		return false, fmt.Errorf("store: commit finalize run %q: %w", run.ID, err)
 	}
 
+	if step != nil && preparedStep != nil {
+		step.ID = preparedStep.ID
+		step.Seq = preparedStep.Seq
+		step.CreatedAt = preparedStep.CreatedAt
+	}
 	for _, ev := range prepared {
 		s.hub.Broadcast(ev)
 	}
