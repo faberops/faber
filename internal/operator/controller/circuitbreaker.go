@@ -470,7 +470,15 @@ func (r *AutomationRunReconciler) closeAutomationCircuitIfOpen(ctx context.Conte
 	if auto == nil {
 		return
 	}
-	if isAutomationCircuitConditionOpen(auto) {
+	current := auto
+	if r.Client != nil {
+		var latest faberv1beta1.Automation
+		if err := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}, &latest); err != nil {
+			return
+		}
+		current = &latest
+	}
+	if isAutomationCircuitConditionOpen(current) {
 		r.setAutomationCircuitCondition(ctx, auto, false, "Recovered", "automation circuit breaker closed after successful run")
 		r.Audit.Record(observability.AuditEvent{
 			EventType: observability.AuditEventCircuitBreakerTripped,
@@ -481,7 +489,7 @@ func (r *AutomationRunReconciler) closeAutomationCircuitIfOpen(ctx context.Conte
 		})
 		return
 	}
-	if meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitReset) != nil {
+	if meta.FindStatusCondition(current.Status.Conditions, conditionTypeCircuitReset) != nil {
 		r.clearCircuitResetCondition(ctx, auto)
 	}
 }

@@ -554,6 +554,91 @@ func TestCircuitResetClearedOnSuccessfulRun(t *testing.T) {
 	}
 }
 
+func TestCircuitResetClearedWithStaleSnapshotAfterSpendCapTrip(t *testing.T) {
+	cases := []struct {
+		name           string
+		recoverBefore  bool
+		expectedReason string
+	}{
+		{
+			name:           "spend cap still open when in-flight run succeeds",
+			recoverBefore:  false,
+			expectedReason: "Recovered",
+		},
+		{
+			name:           "spend cap recovered before in-flight run succeeds",
+			recoverBefore:  true,
+			expectedReason: reasonSpendCapRecovered,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := newTestStore(t)
+			now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+			auto := watchAutomation("ops", "auto-ops")
+			pb := &faberv1beta1.Playbook{
+				ObjectMeta: metav1.ObjectMeta{Namespace: auto.Namespace, Name: auto.Spec.PlaybookRef.Name},
+				Spec:       faberv1beta1.PlaybookSpec{Prompt: "Check."},
+			}
+			meta.SetStatusCondition(&auto.Status.Conditions, metav1.Condition{
+				Type:               conditionTypeCircuitOpen,
+				Status:             metav1.ConditionFalse,
+				Reason:             reasonCircuitManualReset,
+				LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
+			})
+			// Capture the in-flight run's snapshot before another admission trips the spend cap.
+			staleSnapshot := auto.DeepCopy()
+
+			priorSpend := store.Run{
+				ID: "prior-spend", Namespace: auto.Namespace, Name: "prior-spend", PolicyName: "prior-automation",
+				Phase: string(faberv1beta1.RunPhaseSucceeded), StartedAt: now.Add(-24*time.Hour + time.Minute), CostUSD: 10,
+			}
+			if err := st.CreateRun(ctx, &priorSpend); err != nil {
+				t.Fatalf("seed prior spend run: %v", err)
+			}
+			tripRun := &faberv1beta1.AutomationRun{ObjectMeta: metav1.ObjectMeta{Namespace: auto.Namespace, Name: "run-trips-cap"}}
+			cl := newFakeClient(t, newTestScheme(t), auto, pb, tripRun)
+			runRec := &AutomationRunReconciler{Client: cl, Store: st, GlobalMaxCostUSD24h: 10}
+			autoRec := &AutomationReconciler{
+				Client:    cl,
+				Store:     st,
+				SpendCaps: runRec,
+				Now:       func() time.Time { return now },
+			}
+
+			skipped, release, err := runRec.checkCircuitBreakers(ctx, auto, nil, effective.EffectiveLimits{MaxCostUSD: "1"}, tripRun, tripRun.Name, now)
+			if err != nil {
+				t.Fatalf("admit tripping run: %v", err)
+			}
+			release()
+			if !skipped {
+				t.Fatal("expected run to be skipped by global spend cap at admission")
+			}
+			assertCircuitCondition(ctx, t, cl, auto, metav1.ConditionTrue, reasonGlobalCostCapExceeded)
+
+			if tc.recoverBefore {
+				now = now.Add(2 * time.Minute)
+				reconcileAutomation(ctx, t, autoRec, auto, 0)
+				assertCircuitCondition(ctx, t, cl, auto, metav1.ConditionFalse, reasonSpendCapRecovered)
+			}
+
+			runRec.closeAutomationCircuitIfOpen(ctx, staleSnapshot, "run-in-flight")
+
+			assertCircuitCondition(ctx, t, cl, auto, metav1.ConditionFalse, tc.expectedReason)
+			var latest faberv1beta1.Automation
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(auto), &latest); err != nil {
+				t.Fatalf("get updated Automation: %v", err)
+			}
+			if cond := meta.FindStatusCondition(latest.Status.Conditions, conditionTypeCircuitReset); cond != nil {
+				t.Fatalf("expected %s condition to be cleared, got %+v", conditionTypeCircuitReset, cond)
+			}
+		})
+	}
+}
+
 // TestNewAutomationCreatedWhileSpendCapOpenSuppressesWatchRuns creates new
 // Automations after a spend cap is already exceeded and checks that reconciling
 // them sets CircuitOpen before their watch triggers produce runs, leaves other
