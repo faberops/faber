@@ -356,7 +356,7 @@ func renderReviewPRBody(req ReviewPRActionRequest, out reviewPolicyOutcome) stri
 		b.WriteString("\n\n")
 	}
 
-	b.WriteString("> Comment `@faber review` to re-run or `@faber fix <instruction>` to push a validated fix commit.\n\n")
+	b.WriteString("> Comment `@faberops-bot review` to re-run or `@faberops-bot fix <instruction>` to push a validated fix commit.\n\n")
 
 	if req.Attribution != nil && req.Attribution.Enabled {
 		b.WriteString(forgetypes.PRFooterAttribution)

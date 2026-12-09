@@ -515,7 +515,7 @@ func extractPRFeedbackBranch(repo *faberv1beta1.Repository, run *faberv1beta1.Au
 }
 
 // extractPRHeadRef resolves a pull request head branch or commit SHA for PR review
-// and @faber fix runs so the Tier 1 sandbox checks out the PR head revision.
+// and @faberops-bot fix runs so the Tier 1 sandbox checks out the PR head revision.
 func extractPRHeadRef(run *faberv1beta1.AutomationRun, inputRaw []byte) string {
 	if run != nil && run.Annotations != nil {
 		if ref := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationPRHeadRef]); ref != "" {

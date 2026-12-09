@@ -54,7 +54,7 @@ type PRTriggerControls struct {
 	MaxRunsPerPR *int32 `json:"maxRunsPerPR,omitempty"`
 
 	// CommentCommands lists comment commands that may trigger a run on demand
-	// (for example "@faber review" or "@faber fix").
+	// (for example "@faberops-bot review" or "@faberops-bot fix").
 	// +kubebuilder:validation:MaxItems=8
 	// +kubebuilder:validation:items:Pattern=`^@[a-z0-9-]+ [a-z0-9-]+$`
 	// +optional

@@ -47,7 +47,7 @@ const (
 	// AnnotationPRSettleUntil records the RFC3339Nano timestamp until which a PR trigger run debounces.
 	AnnotationPRSettleUntil = "faberops.dev/pr-settle-until"
 
-	// AnnotationPRCommand records an explicit pull request comment command (for example "@faber review" or "@faber fix").
+	// AnnotationPRCommand records an explicit pull request comment command (for example "@faberops-bot review" or "@faberops-bot fix").
 	AnnotationPRCommand = "faberops.dev/pr-command"
 
 	// AnnotationPRCommandActor records the verified collaborator login who issued AnnotationPRCommand.

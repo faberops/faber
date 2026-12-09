@@ -381,3 +381,22 @@ func TestReviewPRNeverApprovesDestructiveCRDOrPVCDiffs(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderReviewPRBodyCommandHints(t *testing.T) {
+	t.Parallel()
+
+	body := renderReviewPRBody(
+		ReviewPRActionRequest{
+			Summary: "Looks good overall.",
+		},
+		reviewPolicyOutcome{
+			RiskScore:      1,
+			EffectiveEvent: forge.ReviewEventComment,
+		},
+	)
+	for _, want := range []string{"`@faberops-bot review`", "`@faberops-bot fix <instruction>`"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("renderReviewPRBody() missing %s:\n%s", want, body)
+		}
+	}
+}
