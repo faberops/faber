@@ -458,6 +458,12 @@ type LearningProposalFilter struct {
 type RunStore interface {
 	CreateRun(ctx context.Context, run *Run) error
 	UpdateRun(ctx context.Context, run *Run) error
+	// FinalizeRun atomically transitions a nonterminal run to a terminal phase,
+	// optionally appends a final step, and persists any supplied events in the
+	// same SQL transaction, broadcasting events in order after commit.
+	// It returns (true, nil) when this call performed the transition, (false, nil)
+	// when the run was already terminal, or ErrNotFound when the run does not exist.
+	FinalizeRun(ctx context.Context, run *Run, step *RunStep, events ...RunEvent) (bool, error)
 	GetRun(ctx context.Context, id string) (*Run, error)
 	GetRunByNamespacedName(ctx context.Context, namespace, name string) (*Run, error)
 	ListRuns(ctx context.Context, filter RunFilter) ([]Run, error)
@@ -526,6 +532,13 @@ type MaintenanceStore interface {
 	Compact(ctx context.Context) error
 }
 
+// ExpiredCheckpointCursor marks the last processed row in
+// ListExpiredCheckpointsForFinalization pagination, ordered by (ExpiresAt, RunID).
+type ExpiredCheckpointCursor struct {
+	ExpiresAt time.Time
+	RunID     string
+}
+
 // CheckpointStore persists and atomically decides HITL approval checkpoints.
 type CheckpointStore interface {
 	SaveCheckpoint(ctx context.Context, cp *Checkpoint) error
@@ -543,8 +556,9 @@ type CheckpointStore interface {
 	// expired and returns the newly expired checkpoints.
 	ExpirePendingCheckpoints(ctx context.Context, now time.Time) ([]Checkpoint, error)
 	// ListExpiredCheckpointsForFinalization returns up to limit expired checkpoints
-	// with nonterminal runs, ordered oldest expiry first. Limit must be positive.
-	ListExpiredCheckpointsForFinalization(ctx context.Context, limit int) ([]Checkpoint, error)
+	// with nonterminal runs strictly after cursor, ordered oldest expiry then run ID
+	// first. Limit must be positive.
+	ListExpiredCheckpointsForFinalization(ctx context.Context, after *ExpiredCheckpointCursor, limit int) ([]Checkpoint, error)
 }
 
 // LearningStore persists active learning feedback signals and synthesized rules proposals.

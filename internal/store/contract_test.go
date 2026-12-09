@@ -165,6 +165,82 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("UpdateRun(missing) err = %v, want ErrNotFound", err)
 		}
 
+		// FinalizeRun atomically transitions non-terminal runs once and persists
+		// the optional final step and supplied events in order in the same transaction.
+		finSubCh, finSubCancel := st.Subscribe(ctx, EventFilter{RunID: "run-2"})
+		defer finSubCancel()
+
+		finStep := &RunStep{
+			RunID:       "run-2",
+			Kind:        StepKindApproval,
+			Name:        "approval_expired",
+			PayloadJSON: `{"state":"expired"}`,
+		}
+		finStepEvent := RunEvent{
+			RunID:       "run-2",
+			PolicyName:  "ops-hygiene",
+			Type:        "run.step",
+			PayloadJSON: `{"state":"expired"}`,
+		}
+		finEvent := RunEvent{
+			RunID:       "run-2",
+			PolicyName:  "ops-hygiene",
+			Type:        EventRunApprovalExpired,
+			PayloadJSON: `{"phase":"Cancelled","decision":"expired"}`,
+		}
+		if transitioned, err := st.FinalizeRun(ctx, &Run{ID: "missing-run", Phase: "Cancelled"}, nil, RunEvent{RunID: "missing-run", Type: EventRunApprovalExpired}); transitioned || !errors.Is(err, ErrNotFound) {
+			t.Fatalf("FinalizeRun(missing) = (%v, %v), want (false, ErrNotFound)", transitioned, err)
+		}
+		if transitioned, err := st.FinalizeRun(ctx, &Run{ID: "run-2", Phase: "Running"}, finStep, finStepEvent, finEvent); transitioned || err == nil {
+			t.Fatalf("FinalizeRun(nonterminal) = (%v, %v), want (false, error)", transitioned, err)
+		}
+		r2Fin := &Run{
+			ID: "run-2", Namespace: "faber", Name: "ops-hygiene-002", PolicyName: "ops-hygiene",
+			Phase: "Cancelled", Error: "first terminal write", FinishedAt: &done1,
+		}
+		if transitioned, err := st.FinalizeRun(ctx, r2Fin, finStep, finStepEvent, finEvent); !transitioned || err != nil {
+			t.Fatalf("first FinalizeRun(run-2) = (%v, %v), want (true, nil)", transitioned, err)
+		}
+		wantTypes := []string{"run.step", EventRunApprovalExpired}
+		for _, wantType := range wantTypes {
+			select {
+			case gotEv := <-finSubCh:
+				if gotEv.Type != wantType || gotEv.RunID != "run-2" || gotEv.ID <= 0 {
+					t.Fatalf("unexpected finalized live event: %+v, want type %q", gotEv, wantType)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for FinalizeRun live event %q", wantType)
+			}
+		}
+		r2Dup := &Run{
+			ID: "run-2", Namespace: "faber", Name: "ops-hygiene-002", PolicyName: "ops-hygiene",
+			Phase: "Failed", Error: "second terminal write", FinishedAt: &done1,
+		}
+		if transitioned, err := st.FinalizeRun(ctx, r2Dup, &RunStep{RunID: "run-2", Kind: StepKindApproval, Name: "approval_expired"}, finStepEvent, finEvent); transitioned || err != nil {
+			t.Fatalf("duplicate FinalizeRun(run-2) = (%v, %v), want (false, nil)", transitioned, err)
+		}
+		gotR2, err := st.GetRun(ctx, "run-2")
+		if err != nil {
+			t.Fatalf("GetRun(run-2): %v", err)
+		}
+		if gotR2.Phase != "Cancelled" || gotR2.Error != "first terminal write" {
+			t.Fatalf("duplicate FinalizeRun overwrote run-2: %+v", gotR2)
+		}
+		r2Steps, err := st.ListSteps(ctx, "run-2")
+		if err != nil {
+			t.Fatalf("ListSteps(run-2): %v", err)
+		}
+		if len(r2Steps) != 1 || r2Steps[0].Name != "approval_expired" || r2Steps[0].Seq != 1 {
+			t.Fatalf("ListSteps(run-2) = %+v, want 1 approval_expired step with seq 1", r2Steps)
+		}
+		r2Events, err := st.ListEvents(ctx, EventFilter{RunID: "run-2"})
+		if err != nil {
+			t.Fatalf("ListEvents(run-2): %v", err)
+		}
+		if len(r2Events) != 2 || r2Events[0].Type != "run.step" || r2Events[1].Type != EventRunApprovalExpired {
+			t.Fatalf("ListEvents(run-2) = %+v, want [run.step, %q]", r2Events, EventRunApprovalExpired)
+		}
+
 		got, err := st.GetRun(ctx, "run-1")
 		if err != nil {
 			t.Fatalf("GetRun: %v", err)
@@ -574,7 +650,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 
 		for _, limit := range []int{2, 10} {
-			got, err := st.ListExpiredCheckpointsForFinalization(ctx, limit)
+			got, err := st.ListExpiredCheckpointsForFinalization(ctx, nil, limit)
 			if err != nil {
 				t.Fatalf("ListExpiredCheckpointsForFinalization(%d): %v", limit, err)
 			}
@@ -586,6 +662,33 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 				if cp.RunID != want[i] || cp.Decision != ApprovalDecisionExpired || string(cp.CheckpointBlob) != `{"step":1}` {
 					t.Fatalf("checkpoint %d = %+v, want expired %q with payload", i, cp, want[i])
 				}
+			}
+		}
+
+		// Cursor pagination walks past tied expires_at rows without skipping or repeating.
+		var walked []string
+		var cursor *ExpiredCheckpointCursor
+		for {
+			page, err := st.ListExpiredCheckpointsForFinalization(ctx, cursor, 1)
+			if err != nil {
+				t.Fatalf("cursor page after %+v: %v", cursor, err)
+			}
+			if len(page) == 0 {
+				break
+			}
+			walked = append(walked, page[0].RunID)
+			cursor = &ExpiredCheckpointCursor{
+				ExpiresAt: page[0].ExpiresAt,
+				RunID:     page[0].RunID,
+			}
+		}
+		wantWalked := []string{"older", "a-tied", "b-tied"}
+		if len(walked) != len(wantWalked) {
+			t.Fatalf("cursor walked %v, want %v", walked, wantWalked)
+		}
+		for i := range wantWalked {
+			if walked[i] != wantWalked[i] {
+				t.Fatalf("cursor walked %v, want %v", walked, wantWalked)
 			}
 		}
 	})
@@ -2518,6 +2621,106 @@ func TestOpenFactoryAndRedactDSN(t *testing.T) {
 				t.Errorf("RedactDSN leaked secret %q in %q", tc.forbidSub, got)
 			}
 		})
+	}
+}
+
+func TestPostgresListExpiredCheckpointsForFinalizationQueryPlan(t *testing.T) {
+	baseDSN := strings.TrimSpace(os.Getenv(testPostgresDSNEnv))
+	if baseDSN == "" {
+		t.Skipf("skipping PostgreSQL test: %s is unset", testPostgresDSNEnv)
+	}
+
+	ctx := context.Background()
+	dsn, _ := newIsolatedPostgresSchema(t, baseDSN)
+
+	st, err := OpenPostgres(ctx, PostgresOptions{DSN: dsn})
+	if err != nil {
+		t.Fatalf("OpenPostgres: %v", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close postgres store: %v", err)
+		}
+	}()
+
+	base := time.Date(2026, 4, 21, 10, 0, 0, 0, time.UTC)
+	for i := range 32 {
+		runID := fmt.Sprintf("pg-plan-run-%02d", i)
+		if err := st.CreateRun(ctx, &Run{
+			ID:         runID,
+			Namespace:  "faber",
+			Name:       runID,
+			PolicyName: "ops-hygiene",
+			RepoName:   "home-ops",
+			Phase:      "WaitingApproval",
+		}); err != nil {
+			t.Fatalf("CreateRun(%s): %v", runID, err)
+		}
+		if err := st.SaveCheckpoint(ctx, &Checkpoint{
+			RunID:           runID,
+			PolicyNamespace: "faber",
+			PolicyName:      "ops-hygiene",
+			RepoName:        "home-ops",
+			Decision:        ApprovalDecisionExpired,
+			ExpiresAt:       base.Add(time.Duration(i/2) * time.Minute),
+			CheckpointBlob:  []byte(`{}`),
+		}); err != nil {
+			t.Fatalf("SaveCheckpoint(%s): %v", runID, err)
+		}
+	}
+	if _, err := st.pool.Exec(ctx, `ANALYZE run_checkpoints; ANALYZE runs;`); err != nil {
+		t.Fatalf("ANALYZE: %v", err)
+	}
+
+	explain := func(name, query string, args ...any) string {
+		t.Helper()
+		tx, err := st.pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("%s begin tx: %v", name, err)
+		}
+		defer func() {
+			if rbErr := rollbackPG(ctx, tx); rbErr != nil {
+				t.Errorf("%s rollback tx: %v", name, rbErr)
+			}
+		}()
+		if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+			t.Fatalf("%s disable seqscan: %v", name, err)
+		}
+		rows, err := tx.Query(ctx, "EXPLAIN (COSTS OFF) "+rebindPostgresSQL(query), args...)
+		if err != nil {
+			t.Fatalf("%s EXPLAIN: %v", name, err)
+		}
+		defer rows.Close()
+		var lines []string
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				t.Fatalf("%s scan EXPLAIN: %v", name, err)
+			}
+			lines = append(lines, line)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s iterate EXPLAIN: %v", name, err)
+		}
+		plan := strings.Join(lines, "\n")
+		t.Logf("%s PostgreSQL EXPLAIN:\n%s", name, plan)
+		return plan
+	}
+
+	firstPlan := explain("first-page", listExpiredCheckpointsFirstPageSQL, string(ApprovalDecisionExpired), 10)
+	if !strings.Contains(firstPlan, "idx_run_checkpoints_decision_expires_run") {
+		t.Fatalf("first-page plan did not use idx_run_checkpoints_decision_expires_run:\n%s", firstPlan)
+	}
+	if strings.Contains(firstPlan, "Sort") {
+		t.Fatalf("first-page plan unexpectedly required Sort:\n%s", firstPlan)
+	}
+
+	cursorPlan := explain("cursor-page", listExpiredCheckpointsAfterCursorSQL, string(ApprovalDecisionExpired), base.Add(2*time.Minute), "pg-plan-run-04", 10)
+	if !strings.Contains(cursorPlan, "idx_run_checkpoints_decision_expires_run") {
+		t.Fatalf("cursor-page plan did not use idx_run_checkpoints_decision_expires_run:\n%s", cursorPlan)
+	}
+	if strings.Contains(cursorPlan, "Sort") {
+		t.Fatalf("cursor-page plan unexpectedly required Sort:\n%s", cursorPlan)
 	}
 }
 

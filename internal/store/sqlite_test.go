@@ -865,3 +865,205 @@ func TestSQLiteV160FleetAndMultiApprovalSurvivesReopen(t *testing.T) {
 		t.Fatalf("unexpected fleet commands after reopen: %+v", cmds)
 	}
 }
+
+func TestSQLiteListExpiredCheckpointsForFinalizationQueryPlan(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{
+			name:  "first page",
+			query: listExpiredCheckpointsFirstPageSQL,
+			args:  []any{string(ApprovalDecisionExpired), 100},
+		},
+		{
+			name:  "after cursor",
+			query: listExpiredCheckpointsAfterCursorSQL,
+			args:  []any{string(ApprovalDecisionExpired), formatSortableTime(now), "run-1", 100},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+			if err != nil {
+				t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+			}
+			defer func() {
+				if err := rows.Close(); err != nil {
+					t.Errorf("close query plan rows: %v", err)
+				}
+			}()
+
+			var details []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatalf("scan query plan row: %v", err)
+				}
+				details = append(details, detail)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("iterate query plan rows: %v", err)
+			}
+			plan := strings.Join(details, "\n")
+			if !strings.Contains(plan, "idx_run_checkpoints_decision_expires_run") {
+				t.Fatalf("expected plan to use idx_run_checkpoints_decision_expires_run, got:\n%s", plan)
+			}
+			if !strings.Contains(plan, "SEARCH runs EXISTS USING INDEX sqlite_autoindex_runs_1") {
+				t.Fatalf("expected plan to probe runs by primary key index, got:\n%s", plan)
+			}
+			if tc.name == "after cursor" && !strings.Contains(plan, "(expires_at,run_id)>(?,?)") {
+				t.Fatalf("expected cursor seek on (expires_at,run_id) in plan, got:\n%s", plan)
+			}
+			if strings.Contains(plan, "SCAN ") {
+				t.Fatalf("expected no full table scan in plan, got:\n%s", plan)
+			}
+			if strings.Contains(plan, "USE TEMP B-TREE") {
+				t.Fatalf("expected no temp B-tree sort in plan, got:\n%s", plan)
+			}
+		})
+	}
+}
+
+func TestSQLiteFinalizeRunRollsBackWhenEventInsertFails(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	if err := st.CreateRun(ctx, &Run{
+		ID:         "tx-rollback-run",
+		Namespace:  "faber",
+		Name:       "tx-rollback-run",
+		PolicyName: "ops-hygiene",
+		RepoName:   "home-ops",
+		Phase:      "WaitingApproval",
+		StartedAt:  now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := st.SaveCheckpoint(ctx, &Checkpoint{
+		RunID:           "tx-rollback-run",
+		PolicyNamespace: "faber",
+		PolicyName:      "ops-hygiene",
+		RepoName:        "home-ops",
+		Decision:        ApprovalDecisionExpired,
+		ExpiresAt:       now.Add(-time.Minute),
+		CheckpointBlob:  []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+
+	if _, err := st.db.ExecContext(ctx, `
+CREATE TEMP TRIGGER fail_run_events_insert
+BEFORE INSERT ON run_events
+BEGIN
+	SELECT RAISE(ABORT, 'simulated event insert failure');
+END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	finRun := &Run{
+		ID:         "tx-rollback-run",
+		Namespace:  "faber",
+		Name:       "tx-rollback-run",
+		PolicyName: "ops-hygiene",
+		RepoName:   "home-ops",
+		Phase:      "Cancelled",
+		Error:      "approval expired without human decision",
+		FinishedAt: &now,
+	}
+	finStep := &RunStep{
+		RunID:       "tx-rollback-run",
+		Kind:        StepKindApproval,
+		Name:        "approval_expired",
+		PayloadJSON: `{"state":"expired"}`,
+	}
+	stepEv := RunEvent{
+		RunID:       "tx-rollback-run",
+		PolicyName:  "ops-hygiene",
+		Type:        "run.step",
+		PayloadJSON: `{"state":"expired"}`,
+	}
+	ev := RunEvent{
+		RunID:       "tx-rollback-run",
+		PolicyName:  "ops-hygiene",
+		Type:        EventRunApprovalExpired,
+		PayloadJSON: `{"phase":"Cancelled","decision":"expired"}`,
+	}
+
+	if transitioned, err := st.FinalizeRun(ctx, finRun, finStep, stepEv, ev); transitioned || err == nil {
+		t.Fatalf("FinalizeRun with failing event insert = (%v, %v), want (false, error)", transitioned, err)
+	}
+
+	gotRun, err := st.GetRun(ctx, "tx-rollback-run")
+	if err != nil {
+		t.Fatalf("GetRun after rollback: %v", err)
+	}
+	if gotRun.Phase != "WaitingApproval" {
+		t.Fatalf("run phase after failed event insert = %q, want WaitingApproval (rolled back)", gotRun.Phase)
+	}
+	steps, err := st.ListSteps(ctx, "tx-rollback-run")
+	if err != nil {
+		t.Fatalf("ListSteps after rollback: %v", err)
+	}
+	if len(steps) != 0 {
+		t.Fatalf("expected 0 steps after rollback, got %+v", steps)
+	}
+	events, err := st.ListEvents(ctx, EventFilter{RunID: "tx-rollback-run"})
+	if err != nil {
+		t.Fatalf("ListEvents after rollback: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events after rollback, got %+v", events)
+	}
+	pending, err := st.ListExpiredCheckpointsForFinalization(ctx, nil, 10)
+	if err != nil {
+		t.Fatalf("ListExpiredCheckpointsForFinalization after rollback: %v", err)
+	}
+	if len(pending) != 1 || pending[0].RunID != "tx-rollback-run" {
+		t.Fatalf("expected checkpoint to remain eligible for retry after rollback, got %+v", pending)
+	}
+
+	// Recovery: once event persistence succeeds, retry finalizes run, step, and events atomically.
+	if _, err := st.db.ExecContext(ctx, `DROP TRIGGER fail_run_events_insert`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if transitioned, err := st.FinalizeRun(ctx, finRun, finStep, stepEv, ev); !transitioned || err != nil {
+		t.Fatalf("FinalizeRun retry = (%v, %v), want (true, nil)", transitioned, err)
+	}
+	gotRun, err = st.GetRun(ctx, "tx-rollback-run")
+	if err != nil {
+		t.Fatalf("GetRun after recovery: %v", err)
+	}
+	if gotRun.Phase != "Cancelled" {
+		t.Fatalf("run phase after recovery = %q, want Cancelled", gotRun.Phase)
+	}
+	steps, err = st.ListSteps(ctx, "tx-rollback-run")
+	if err != nil {
+		t.Fatalf("ListSteps after recovery: %v", err)
+	}
+	if len(steps) != 1 || steps[0].Name != "approval_expired" {
+		t.Fatalf("expected 1 approval_expired step after recovery, got %+v", steps)
+	}
+	events, err = st.ListEvents(ctx, EventFilter{RunID: "tx-rollback-run"})
+	if err != nil {
+		t.Fatalf("ListEvents after recovery: %v", err)
+	}
+	if len(events) != 2 || events[0].Type != "run.step" || events[1].Type != EventRunApprovalExpired {
+		t.Fatalf("expected [run.step, %q] after recovery, got %+v", EventRunApprovalExpired, events)
+	}
+	pending, err = st.ListExpiredCheckpointsForFinalization(ctx, nil, 10)
+	if err != nil {
+		t.Fatalf("ListExpiredCheckpointsForFinalization after recovery: %v", err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("expected 0 pending checkpoints after recovery, got %+v", pending)
+	}
+}
