@@ -141,6 +141,8 @@ Every pull request review run leaves a visible answer on the pull request, inclu
 
 Set `reviewPR.onNoFindings` on the `Playbook` action to override the no-findings behaviour (`status`, `comment`, `approve`, or `none`). Leaving `onNoFindings` unset applies the defaults above. Setting `approve` submits an `APPROVE` review only when `allowApprove` is true, the risk score is at most `maxRiskScoreForApprove`, the diff is not destructive, and `TrustPolicy` allows it. Otherwise it falls back to `comment`.
 
+When a Playbook routes to more than one `review_pr` action, set `Automation.spec.parameters.reviewAction` to the action name for terminal answers that cannot be attributed to a single routed action. Faber does not guess which commit status context or approval limits to use.
+
 ### Collaborator-Triggered Fixes (`@faber fix`)
 
 When an authorized collaborator comments `@faber fix` on a pull request, Faber bypasses settle debounce and `maxRunsPerPR`, checks out the pull request head branch into an ephemeral zero-egress Tier 1 sandbox, validates the generated diff offline, and routes the fix through `push_to_pr` under `HITL` approval and `allowedAuthors` checks.

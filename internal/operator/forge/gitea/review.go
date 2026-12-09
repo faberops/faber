@@ -225,3 +225,14 @@ func (d *Driver) CheckCollaboratorPermission(ctx context.Context, username strin
 	}
 	return forgetypes.ParseCollaboratorPermission(parsed.Permission), nil
 }
+
+// FindPRAnswer looks for a previously submitted review or conversation comment.
+func (d *Driver) FindPRAnswer(ctx context.Context, prNumber int, marker string, review bool) (bool, error) {
+	base := fmt.Sprintf("%s/repos/%s/%s", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo))
+	endpoint := fmt.Sprintf("%s/issues/%d/comments", base, prNumber)
+	if review {
+		endpoint = fmt.Sprintf("%s/pulls/%d/reviews", base, prNumber)
+	}
+	found, err := forgetypes.FindReviewAnswerInPages(ctx, d.httpClient, endpoint, "limit", marker, d.setHeaders)
+	return found, forgetypes.SanitizeError(err, d.token)
+}

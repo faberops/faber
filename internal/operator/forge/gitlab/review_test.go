@@ -2,8 +2,10 @@ package gitlab_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -289,5 +291,62 @@ func TestGitLabCheckCollaboratorPermission(t *testing.T) {
 	}
 	if perm != forge.CollaboratorPermissionNone {
 		t.Fatalf("missing permission = %q, want none", perm)
+	}
+}
+
+func TestGitLabRecoversPartiallyDeliveredCommentReview(t *testing.T) {
+	t.Parallel()
+	const marker = "original-delivery"
+	summaryMarker := fmt.Sprintf("%x", sha256.Sum256([]byte(marker+":0")))
+	inlineMarker := fmt.Sprintf("%x", sha256.Sum256([]byte(marker+":1")))
+	const mr = "/api/v4/projects/example%2Fdemo/merge_requests/42"
+	posted := make(chan map[string]any, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == mr+"/discussions":
+			if r.URL.Query().Get("page") != "1" {
+				mustWriteJSON(t, w, []any{})
+				return
+			}
+			mustWriteJSON(t, w, []any{map[string]any{"notes": []any{
+				map[string]any{"id": 11, "body": forgetypes.AppendReviewAnswerMarker("Review summary", summaryMarker)},
+			}}})
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == mr:
+			mustWriteJSON(t, w, map[string]any{"diff_refs": map[string]string{
+				"base_sha": "base", "head_sha": "abcd1234", "start_sha": "start",
+			}})
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == mr+"/discussions":
+			var request map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Errorf("decode discussion: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			posted <- request
+			w.WriteHeader(http.StatusCreated)
+			mustWriteJSON(t, w, map[string]any{"notes": []any{map[string]any{"id": 12}}})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	drv, err := forgegitlab.New(forgegitlab.Config{BaseURL: srv.URL, Owner: "example", Repo: "demo", Token: "test-token", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, duplicate, err := drv.DeliverPRCommentReview(t.Context(), forge.PRReviewRequest{
+		PRNumber:  42,
+		CommitSHA: "abcd1234",
+		Event:     forge.ReviewEventComment,
+		Body:      "Review summary",
+		Comments:  []forge.PRReviewComment{{Path: "manifest.yaml", Line: 1, Body: "Missing a limit."}},
+	}, marker, true)
+	if err != nil || duplicate || res == nil || res.ID != 11 || len(posted) != 1 {
+		t.Fatalf("expected the missing inline discussion only, res=%+v duplicate=%v posts=%d err=%v", res, duplicate, len(posted), err)
+	}
+	inline := <-posted
+	if body, ok := inline["body"].(string); !ok || !forgetypes.HasReviewAnswerMarker(body, inlineMarker) || inline["position"] == nil {
+		t.Fatalf("expected marked inline discussion, got %+v", inline)
 	}
 }

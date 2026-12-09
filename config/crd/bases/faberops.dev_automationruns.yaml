@@ -462,6 +462,45 @@ spec:
                       forge signature.
                     type: boolean
                 type: object
+              reviewAnswer:
+                description: ReviewAnswer records delivery progress independently
+                  of the run phase.
+                properties:
+                  actionName:
+                    description: ActionName is the review action selected by the controller
+                      for this run.
+                    maxLength: 128
+                    type: string
+                  blockApproval:
+                    description: BlockApproval preserves an execution-time safety
+                      veto across delivery attempts.
+                    type: boolean
+                  complete:
+                    description: Complete records that no further delivery attempts
+                      are needed.
+                    type: boolean
+                  noFindings:
+                    description: NoFindings records that the controller established
+                      a terminal noop verdict.
+                    type: boolean
+                  playbookName:
+                    description: PlaybookName identifies the Playbook containing the
+                      selected action.
+                    maxLength: 253
+                    type: string
+                  reviewPosted:
+                    description: ReviewPosted records that the review or comment has
+                      been delivered.
+                    type: boolean
+                  statusPosted:
+                    description: StatusPosted records that the commit status write
+                      succeeded.
+                    type: boolean
+                  verifierApproved:
+                    description: VerifierApproved records approval from the independent
+                      verifier, when run.
+                    type: boolean
+                type: object
               startedAt:
                 description: StartedAt records when execution started.
                 format: date-time

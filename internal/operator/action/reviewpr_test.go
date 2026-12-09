@@ -3,6 +3,7 @@ package action
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/operator/effective"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/forge/forgetypes"
+	"github.com/faberops/faber/internal/store"
 )
 
 type recordingReviewForge struct {
@@ -26,6 +29,25 @@ type recordingReviewForge struct {
 	statusErr  error
 }
 
+func (r *recordingReviewForge) FindPRAnswer(_ context.Context, pr int, marker string, review bool) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if review {
+		for _, req := range r.reviews {
+			if req.PRNumber == pr && forgetypes.HasReviewAnswerMarker(req.Body, marker) {
+				return true, nil
+			}
+		}
+	} else {
+		for _, req := range r.comments {
+			if req.PRNumber == pr && forgetypes.HasReviewAnswerMarker(req.Body, marker) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func (r *recordingReviewForge) CommentOnPR(_ context.Context, req forge.CommentOnPRRequest) (*forge.CommentResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -35,7 +57,7 @@ func (r *recordingReviewForge) CommentOnPR(_ context.Context, req forge.CommentO
 	r.comments = append(r.comments, req)
 	return &forge.CommentResult{
 		ID:  int64(len(r.comments)),
-		URL: "https://github.com/faberops/home-ops/pull/42#issuecomment-1",
+		URL: "https://github.com/example/demo/pull/42#issuecomment-1",
 	}, nil
 }
 
@@ -48,7 +70,7 @@ func (r *recordingReviewForge) CreatePRReview(_ context.Context, req forge.PRRev
 	r.reviews = append(r.reviews, req)
 	return &forge.PRReviewResult{
 		ID:    int64(len(r.reviews)),
-		URL:   "https://github.com/faberops/home-ops/pull/42#pullrequestreview-1",
+		URL:   "https://github.com/example/demo/pull/42#pullrequestreview-1",
 		Event: req.Event,
 	}, nil
 }
@@ -62,7 +84,7 @@ func (r *recordingReviewForge) SetCommitStatus(_ context.Context, req forge.Comm
 	r.statuses = append(r.statuses, req)
 	return &forge.CommitStatusResult{
 		ID:    int64(len(r.statuses)),
-		URL:   "https://api.github.com/repos/faberops/home-ops/statuses/" + req.SHA,
+		URL:   "https://api.github.com/repos/example/demo/statuses/" + req.SHA,
 		State: req.State,
 	}, nil
 }
@@ -1087,5 +1109,110 @@ func TestReviewPRFailureKillSwitchAndSanitization(t *testing.T) {
 	}
 	if len(fc.comments) != 1 || strings.Contains(fc.comments[0].Body, "sk-live-secret") || strings.Contains(fc.comments[0].Body, "internal-llm") {
 		t.Fatalf("expected sanitized failure comment, got %+v", fc.comments)
+	}
+}
+
+type interruptedReviewForge struct {
+	*recordingReviewForge
+	cancel context.CancelFunc
+	posted bool
+}
+
+func (f *interruptedReviewForge) CommentOnPR(ctx context.Context, req forge.CommentOnPRRequest) (*forge.CommentResult, error) {
+	if f.cancel != nil {
+		if f.posted {
+			if _, err := f.recordingReviewForge.CommentOnPR(ctx, req); err != nil {
+				return nil, err
+			}
+		}
+		f.cancel()
+		f.cancel = nil
+		return nil, ctx.Err()
+	}
+	return f.recordingReviewForge.CommentOnPR(ctx, req)
+}
+
+func TestReviewPRInterruptedCommentChecksForgeBeforeRetry(t *testing.T) {
+	for _, posted := range []bool{false, true} {
+		name := "interrupted before write"
+		if posted {
+			name = "response lost after write"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fc := &interruptedReviewForge{recordingReviewForge: &recordingReviewForge{}, cancel: cancel, posted: posted}
+			st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "answers.db")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := st.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			router := NewRouter(RouterConfig{Forge: fc, ReviewAnswers: st})
+			req := ReviewPRFailureRequest{RepoKey: "github.com/example/demo", PRNumber: 42, CommitSHA: "abcd1234", FromCommentCommand: true}
+			if _, err := router.PublishReviewPRFailure(ctx, req); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected canceled write, got %v", err)
+			}
+			if _, err := router.PublishReviewPRFailure(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			if len(fc.comments) != 1 {
+				t.Fatalf("got %d comments, want exactly one", len(fc.comments))
+			}
+		})
+	}
+}
+
+func TestReviewPRRecoversExpiredClaimAfterRestart(t *testing.T) {
+	for _, posted := range []bool{false, true} {
+		name := "crash before posting"
+		if posted {
+			name = "crash after posting"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "answers.db")
+			st, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const repo, sha, marker = "github.com/example/demo", "abcd1234", "original-attempt"
+			body := renderReviewPRFailureComment(sha, SanitizeReviewFailureReason(""))
+			key := reviewAnswerDedupKey(repo, 42, sha, "failure-comment", body, nil)
+			past := time.Now().Add(-2 * reviewAnswerLeaseDuration)
+			if got, delivered, err := st.ClaimReviewAnswer(ctx, key, marker, past, past.Add(reviewAnswerLeaseDuration)); err != nil || delivered || got != marker {
+				t.Fatalf("seed interrupted claim: marker=%q delivered=%v err=%v", got, delivered, err)
+			}
+			fc := &recordingReviewForge{}
+			if posted {
+				if _, err := fc.CommentOnPR(ctx, forge.CommentOnPRRequest{PRNumber: 42, Body: forgetypes.AppendReviewAnswerMarker(body, marker)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := store.OpenSQLite(ctx, store.SQLiteOptions{Path: path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := reopened.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			router := NewRouter(RouterConfig{Forge: fc, ReviewAnswers: reopened})
+			req := ReviewPRFailureRequest{RepoKey: repo, PRNumber: 42, CommitSHA: sha, FromCommentCommand: true}
+			result, err := router.PublishReviewPRFailure(ctx, req)
+			if err != nil || result.CommentSkippedDuplicate != posted || len(fc.comments) != 1 {
+				t.Fatalf("recovery: result=%+v comments=%d err=%v", result, len(fc.comments), err)
+			}
+			if got, delivered, err := reopened.ClaimReviewAnswer(ctx, key, "later-attempt", time.Now(), time.Now().Add(reviewAnswerLeaseDuration)); err != nil || !delivered || got != "" {
+				t.Fatalf("expected confirmed delivery: marker=%q delivered=%v err=%v", got, delivered, err)
+			}
+		})
 	}
 }

@@ -17,6 +17,7 @@ import (
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
+	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/store"
 )
@@ -377,6 +378,11 @@ func (f *flakyReviewForge) CreatePRReview(ctx context.Context, req forge.PRRevie
 	return f.fakeForgeClient.CreatePRReview(ctx, req)
 }
 
+func (f *flakyReviewForge) FindPRAnswer(context.Context, int, string, bool) (bool, error) {
+	// This fake fails before it writes, so recovery will not find an answer.
+	return false, nil
+}
+
 func (f *flakyReviewForge) CommentOnPR(ctx context.Context, req forge.CommentOnPRRequest) (*forge.CommentResult, error) {
 	f.mu.Lock()
 	err := f.commentErr
@@ -427,7 +433,7 @@ func TestControllerReviewPRKillSwitchBlocksFailureReporting(t *testing.T) {
 	rec, fc := newPRReviewAnswerTestSetup(t, &faberv1beta1.ReviewPRConfig{}, faberv1beta1.TrustLevelHITL, faberv1beta1.TrustLevelHITL, llmClient, run)
 
 	// Activate global kill switch right before failure reporting executes by
-	// triggering it directly in the store and calling publishReviewPRFailure.
+	// triggering it directly in the store and reconciling the failed run.
 	if err := rec.Store.SetSystemPauseState(context.Background(), store.SystemPauseState{
 		Paused: true,
 		Reason: "emergency freeze",
@@ -435,12 +441,10 @@ func TestControllerReviewPRKillSwitchBlocksFailureReporting(t *testing.T) {
 		t.Fatalf("SetSystemPauseState: %v", err)
 	}
 
-	var auto faberv1beta1.Automation
-	if err := rec.Get(context.Background(), types.NamespacedName{Namespace: "faber", Name: "pr-review-auto"}, &auto); err != nil {
-		t.Fatalf("get automation: %v", err)
-	}
-	if err := rec.publishReviewPRFailure(context.Background(), nil, nil, &auto, run, context.DeadlineExceeded.Error(), nil); err != nil {
-		t.Fatalf("publishReviewPRFailure under kill switch: %v", err)
+	run.Status.Phase = faberv1beta1.RunPhaseFailed
+	run.Status.ReviewAnswer = &faberv1beta1.ReviewAnswerStatus{}
+	if err := rec.reconcileReviewAnswer(context.Background(), run); err != nil {
+		t.Fatalf("report failure under kill switch: %v", err)
 	}
 	if len(fc.statusCalls) != 0 || len(fc.commentCalls) != 0 || len(fc.reviewCalls) != 0 {
 		t.Fatalf("expected zero forge writes under global kill switch, got statuses=%d comments=%d reviews=%d",
@@ -522,6 +526,8 @@ func TestControllerReviewPRMultipleActionsResolution(t *testing.T) {
 	failRun := makePRReviewRun("run-multi-fail", "3333cccc4444dddd", true)
 	failRun.Spec.AutomationRef.Name = auto.Name
 
+	ambiguousRun := makePRReviewRun("run-multi-ambiguous", "5555eeee6666ffff", true)
+	ambiguousRun.Spec.AutomationRef.Name = auto.Name
 	cl := newFakeClient(t, scheme,
 		makeLLMKeySecret(ns, "llm-secret"),
 		makeDefaultLLMConnector(ns),
@@ -532,6 +538,7 @@ func TestControllerReviewPRMultipleActionsResolution(t *testing.T) {
 		auto,
 		noopRun,
 		failRun,
+		ambiguousRun,
 	)
 	fc := &fakeForgeClient{}
 	llmCallIdx := 0
@@ -539,7 +546,7 @@ func TestControllerReviewPRMultipleActionsResolution(t *testing.T) {
 		onCall: func(context.Context, llm.Request) (*llm.Response, error) {
 			llmCallIdx++
 			if llmCallIdx == 1 {
-				return &llm.Response{Content: `{"action":"noop","summary":"No security issues."}`}, nil
+				return &llm.Response{Content: `{"action":"noop","reviewAction":"review-style","summary":"No security issues."}`}, nil
 			}
 			return nil, context.DeadlineExceeded
 		},
@@ -555,10 +562,30 @@ func TestControllerReviewPRMultipleActionsResolution(t *testing.T) {
 		},
 	}
 
-	// 1. Noop run must use review-security (onNoFindings=comment, context=faber/security),
-	// NOT the first declared action review-style (onNoFindings=none, context=faber/style).
-	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: noopRun.Name}}); err != nil {
+	// The Automation's selection beats the conflicting model output and stays
+	// bound to the run even if an operator changes the setting before a retry.
+	ctx := t.Context()
+	noopReq := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(noopRun)}
+	factory := rec.ForgeFactory
+	forgeErr := errors.New("temporary forge outage")
+	rec.ForgeFactory = func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) { return nil, forgeErr }
+	if _, err := rec.Reconcile(ctx, noopReq); !errors.Is(err, forgeErr) {
+		t.Fatalf("expected retryable forge error, got %v", err)
+	}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(auto), auto); err != nil {
+		t.Fatal(err)
+	}
+	auto.Spec.Parameters["reviewAction"] = "review-style"
+	if err := cl.Update(ctx, auto); err != nil {
+		t.Fatal(err)
+	}
+	rec.ForgeFactory = factory
+	if _, err := rec.Reconcile(ctx, noopReq); err != nil {
 		t.Fatalf("Reconcile noop: %v", err)
+	}
+	auto.Spec.Parameters["reviewAction"] = "review-security"
+	if err := cl.Update(ctx, auto); err != nil {
+		t.Fatal(err)
 	}
 	if len(fc.reviewCalls) != 1 || fc.reviewCalls[0].Event != forge.ReviewEventComment {
 		t.Fatalf("expected COMMENT review from review-security action, got %+v", fc.reviewCalls)
@@ -577,6 +604,23 @@ func TestControllerReviewPRMultipleActionsResolution(t *testing.T) {
 	if len(fc.commentCalls) != 1 || !strings.Contains(fc.commentCalls[0].Body, "context deadline exceeded") {
 		t.Fatalf("expected failure comment, got %+v", fc.commentCalls)
 	}
+
+	// With two routed actions and no authoritative selection, do not report
+	// against an arbitrary branch-protection context.
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(auto), auto); err != nil {
+		t.Fatal(err)
+	}
+	delete(auto.Spec.Parameters, "reviewAction")
+	if err := cl.Update(context.Background(), auto); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ambiguousRun)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fc.statusCalls) != 2 || len(fc.commentCalls) != 1 {
+		t.Fatalf("ambiguous run posted against an arbitrary action: %+v", fc.statusCalls)
+	}
+
 }
 
 func TestControllerReviewPRCrossRepoAndDurableRestartDedup(t *testing.T) {
@@ -690,7 +734,11 @@ func TestControllerReviewPRCrossRepoAndDurableRestartDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen SQLite: %v", err)
 	}
-	t.Cleanup(func() { _ = st2.Close() })
+	t.Cleanup(func() {
+		if err := st2.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	rec2 := &AutomationRunReconciler{
 		Client: cl,
@@ -752,8 +800,8 @@ func TestControllerReviewPRDeliveryRetryAndSanitizedFailure(t *testing.T) {
 	if !strings.Contains(got.Status.Error, "internal-llm.corp.local") {
 		t.Fatalf("expected detailed error retained in AutomationRun.status.error, got %q", got.Status.Error)
 	}
-	if got.Annotations[annotationReviewAnswerDelivery] == "" {
-		t.Fatalf("expected pending delivery annotation after forge init failure")
+	if got.Status.ReviewAnswer == nil || got.Status.ReviewAnswer.Complete {
+		t.Fatalf("expected pending delivery status after forge init failure")
 	}
 
 	// Attempt 2: forge init succeeds, status succeeds, but comment fails.
@@ -783,8 +831,8 @@ func TestControllerReviewPRDeliveryRetryAndSanitizedFailure(t *testing.T) {
 	if err := rec.Get(context.Background(), req.NamespacedName, &got); err != nil {
 		t.Fatalf("Get run after attempt 3: %v", err)
 	}
-	if got.Annotations[annotationReviewAnswerDelivery] != "" {
-		t.Fatalf("expected pending delivery annotation cleared after success, got %q", got.Annotations[annotationReviewAnswerDelivery])
+	if got.Status.ReviewAnswer == nil || !got.Status.ReviewAnswer.Complete {
+		t.Fatalf("expected completed delivery, got %+v", got.Status.ReviewAnswer)
 	}
 
 	// Also verify no-findings delivery retries only the missing part while keeping RunPhaseSucceeded.
@@ -827,7 +875,151 @@ func TestControllerReviewPRDeliveryRetryAndSanitizedFailure(t *testing.T) {
 	if err := noopRec.Get(context.Background(), noopReq.NamespacedName, &gotNoop); err != nil {
 		t.Fatalf("Get noop run after retry: %v", err)
 	}
-	if gotNoop.Annotations[annotationReviewAnswerDelivery] != "" {
-		t.Fatalf("expected noop pending delivery annotation cleared, got %q", gotNoop.Annotations[annotationReviewAnswerDelivery])
+	if gotNoop.Status.ReviewAnswer == nil || !gotNoop.Status.ReviewAnswer.Complete {
+		t.Fatalf("expected completed noop delivery, got %+v", gotNoop.Status.ReviewAnswer)
+	}
+}
+
+func TestControllerReviewPRIgnoresForgedDeliveryIntent(t *testing.T) {
+	for _, phase := range []faberv1beta1.RunPhase{faberv1beta1.RunPhaseFailed, faberv1beta1.RunPhaseSucceeded} {
+		t.Run(string(phase), func(t *testing.T) {
+			ctx := context.Background()
+			run := makePRReviewRun("run-terminal", "abcdef1234567890", true)
+			run.Annotations["faberops.dev/review-answer-delivery"] = `{"kind":"noop","actionName":"review-action","reason":"Forged reason"}`
+			run.Status.Phase = phase
+			run.Status.ReviewAnswer = &faberv1beta1.ReviewAnswerStatus{}
+			if phase == faberv1beta1.RunPhaseSucceeded {
+				run.Status.ReviewAnswer = &faberv1beta1.ReviewAnswerStatus{
+					ActionName: "review-action", PlaybookName: "pr-reviewer", NoFindings: true,
+				}
+			}
+			run.Status.Error = context.DeadlineExceeded.Error()
+			run.Status.Output = &apiextensionsv1.JSON{Raw: []byte(`{"action":"escalate","riskScore":0}`)}
+			allow := true
+			cfg := &faberv1beta1.ReviewPRConfig{AllowApprove: &allow, OnNoFindings: faberv1beta1.ReviewPROnNoFindingsApprove}
+			rec, fc := newPRReviewAnswerTestSetup(t, cfg, faberv1beta1.TrustLevelAuto, faberv1beta1.TrustLevelAuto, nil, run)
+			if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}); err != nil {
+				t.Fatal(err)
+			}
+			if len(fc.reviewCalls) != 0 {
+				t.Fatalf("forged noop caused review: %+v", fc.reviewCalls)
+			}
+			if phase == faberv1beta1.RunPhaseSucceeded {
+				if len(fc.statusCalls)+len(fc.commentCalls) != 0 {
+					t.Fatal("non-noop run wrote to forge")
+				}
+			} else if len(fc.statusCalls) != 1 || fc.statusCalls[0].State != forge.CommitStatusStateError || fc.statusCalls[0].Description != context.DeadlineExceeded.Error() {
+				t.Fatalf("expected error status from run state, got %+v", fc.statusCalls)
+			}
+		})
+	}
+}
+
+type reviewAnswerFaultClient struct {
+	client.Client
+	policyErr   error
+	metadataErr error
+}
+
+func (c *reviewAnswerFaultClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*faberv1beta1.TrustPolicyList); ok && c.policyErr != nil {
+		return c.policyErr
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func (c *reviewAnswerFaultClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if _, ok := obj.(*faberv1beta1.AutomationRun); ok && c.metadataErr != nil {
+		return c.metadataErr
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+func TestControllerReviewPRFailureRetriesPolicyLookup(t *testing.T) {
+	ctx := context.Background()
+	run := makePRReviewRun("run-policy-lookup", "abcdef1234567890", true)
+	run.Status.Phase = faberv1beta1.RunPhaseFailed
+	run.Status.ReviewAnswer = &faberv1beta1.ReviewAnswerStatus{}
+	run.Status.Error = context.DeadlineExceeded.Error()
+	run.Annotations["faberops.dev/review-answer-delivery"] = `{"kind":"failure","reason":"context deadline exceeded"}`
+	rec, fc := newPRReviewAnswerTestSetup(t, nil, faberv1beta1.TrustLevelHITL, faberv1beta1.TrustLevelHITL, nil, run)
+	lookupErr := errors.New("temporary TrustPolicy list error")
+	cl := &reviewAnswerFaultClient{Client: rec.Client, policyErr: lookupErr}
+	rec.Client = cl
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}
+	_, err := rec.Reconcile(ctx, req)
+	if len(fc.statusCalls)+len(fc.commentCalls) != 0 || !errors.Is(err, lookupErr) {
+		t.Fatalf("unknown policy must block writes and retry, got statuses=%d comments=%d err=%v", len(fc.statusCalls), len(fc.commentCalls), err)
+	}
+	cl.policyErr = nil
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if len(fc.statusCalls) != 1 || len(fc.commentCalls) != 1 {
+		t.Fatalf("expected failure answer after policy recovery, got statuses=%d comments=%d", len(fc.statusCalls), len(fc.commentCalls))
+	}
+}
+
+func TestControllerReviewPRDeliverySurvivesUnavailableMetadataUpdate(t *testing.T) {
+	ctx := context.Background()
+	run := makePRReviewRun("run-metadata-conflict", "abcdef1234567890", true)
+	model := &scriptLLMClient{onCall: func(context.Context, llm.Request) (*llm.Response, error) {
+		return nil, context.DeadlineExceeded
+	}}
+	rec, fc := newPRReviewAnswerTestSetup(t, nil, faberv1beta1.TrustLevelHITL, faberv1beta1.TrustLevelHITL, model, run)
+	rec.Client = &reviewAnswerFaultClient{Client: rec.Client, metadataErr: errors.New("AutomationRun metadata update unavailable")}
+	forgeErr := errors.New("forge temporarily unavailable")
+	factory := rec.ForgeFactory
+	rec.ForgeFactory = func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) { return nil, forgeErr }
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}
+	if _, err := rec.Reconcile(ctx, req); !errors.Is(err, forgeErr) {
+		t.Fatalf("expected retryable forge error, got %v", err)
+	}
+	if err := rec.Get(ctx, req.NamespacedName, run); err != nil || run.Status.Phase != faberv1beta1.RunPhaseFailed {
+		t.Fatalf("expected terminal failure, got %q, err=%v", run.Status.Phase, err)
+	}
+	rec.ForgeFactory = factory
+	for range 2 {
+		if _, err := rec.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(fc.statusCalls) != 1 || len(fc.commentCalls) != 1 {
+		t.Fatalf("expected exactly one answer without metadata writes, got statuses=%d comments=%d", len(fc.statusCalls), len(fc.commentCalls))
+	}
+}
+
+func TestControllerReviewPRNoFindingsRetryPreservesExecutionVeto(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	run := makePRReviewRun("run-noop-veto", "abcdef1234567890", true)
+	run.Status.Phase = faberv1beta1.RunPhaseSucceeded
+	run.Status.Output = &apiextensionsv1.JSON{Raw: []byte(`{"action":"noop","riskScore":0,"summary":"Clean."}`)}
+	allow := true
+	cfg := &faberv1beta1.ReviewPRConfig{AllowApprove: &allow, OnNoFindings: faberv1beta1.ReviewPROnNoFindingsApprove}
+	rec, fc := newPRReviewAnswerTestSetup(t, cfg, faberv1beta1.TrustLevelAuto, faberv1beta1.TrustLevelAuto, nil, run)
+	var auto faberv1beta1.Automation
+	if err := rec.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.AutomationRef.Name}, &auto); err != nil {
+		t.Fatal(err)
+	}
+	pb, err := loadAutomationPlaybook(ctx, rec.Client, &auto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, run.Status.Evidence = buildTier0Evidence("inputs", "model", nil, false, run.Status.Output.Raw, rec.Now())
+	bindNoFindingsAnswer(routeDispatchOptions{
+		Run:      run,
+		Resolved: &ResolvedAutomation{Automation: &auto, Playbook: pb},
+		Output:   run.Status.Output.Raw,
+		Tier1:    &Tier1ExecutionResult{Diff: &sandbox.DiffResult{UnifiedDiff: "+kind: CustomResourceDefinition"}},
+	})
+	if err := rec.Status().Update(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fc.reviewCalls) != 1 || fc.reviewCalls[0].Event != forge.ReviewEventComment {
+		t.Fatalf("execution veto must survive when only terminal status is available, got %+v", fc.reviewCalls)
 	}
 }

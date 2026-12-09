@@ -521,13 +521,12 @@ type SystemStateStore interface {
 	GetSystemPauseState(ctx context.Context) (SystemPauseState, error)
 	// SetSystemPauseState persists the global pause state atomically.
 	SetSystemPauseState(ctx context.Context, state SystemPauseState) error
-	// ClaimReviewAnswer atomically reserves dedupKey for a pull request review or
-	// failure comment. It returns (true, nil) when this caller acquired the claim,
-	// or (false, nil) when dedupKey was already claimed.
-	ClaimReviewAnswer(ctx context.Context, dedupKey string) (bool, error)
-	// ReleaseReviewAnswer deletes an uncommitted review answer claim after a
-	// failed forge write so a subsequent retry can post the comment.
-	ReleaseReviewAnswer(ctx context.Context, dedupKey string) error
+	// ClaimReviewAnswer leases a key. An empty marker means another worker
+	// owns the lease unless delivered is true. Recovered leases retain their marker.
+	ClaimReviewAnswer(ctx context.Context, key, token string, now, until time.Time) (marker string, delivered bool, err error)
+	// FinishReviewAnswer confirms delivery or releases the lease while keeping
+	// its marker so a retry can check for an interrupted forge write.
+	FinishReviewAnswer(ctx context.Context, key, token string, delivered bool) error
 }
 
 // MaintenanceStore provides background retention pruning and storage compaction.

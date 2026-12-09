@@ -1463,28 +1463,40 @@ ON CONFLICT(id) DO UPDATE SET
 	return nil
 }
 
-func (s *sqlStore) ClaimReviewAnswer(ctx context.Context, dedupKey string) (bool, error) {
-	key := strings.TrimSpace(dedupKey)
-	if key == "" {
-		return true, nil
+func (s *sqlStore) ClaimReviewAnswer(ctx context.Context, key, token string, now, until time.Time) (string, bool, error) {
+	const claim = `
+INSERT INTO review_answer_dedup (dedup_key, marker, lease_token, lease_until)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(dedup_key) DO UPDATE SET lease_token = excluded.lease_token, lease_until = excluded.lease_until
+WHERE review_answer_dedup.confirmed = 0 AND review_answer_dedup.lease_until <= ?
+RETURNING marker`
+	var marker string
+	err := s.b.queryRow(ctx, claim, key, token, token, until.UnixNano(), now.UnixNano()).Scan(&marker)
+	if err == nil {
+		return marker, false, nil
 	}
-	b := s.b
-	const q = `INSERT INTO review_answer_dedup (dedup_key, created_at) VALUES (?, ?) ON CONFLICT(dedup_key) DO NOTHING`
-	n, err := b.exec(ctx, q, key, b.encodeSortableTime(b.now()))
-	if err != nil {
-		return false, fmt.Errorf("store: claim review answer: %w", err)
+	if !s.b.isNoRows(err) {
+		return "", false, fmt.Errorf("store: claim review answer: %w", err)
 	}
-	return n > 0, nil
+	var confirmed int
+	if err := s.b.queryRow(ctx, `SELECT confirmed FROM review_answer_dedup WHERE dedup_key = ?`, key).Scan(&confirmed); err != nil {
+		return "", false, fmt.Errorf("store: read review answer confirmation: %w", err)
+	}
+	return "", confirmed != 0, nil
 }
 
-func (s *sqlStore) ReleaseReviewAnswer(ctx context.Context, dedupKey string) error {
-	key := strings.TrimSpace(dedupKey)
-	if key == "" {
-		return nil
+func (s *sqlStore) FinishReviewAnswer(ctx context.Context, key, token string, delivered bool) error {
+	confirmed := 0
+	if delivered {
+		confirmed = 1
 	}
-	const q = `DELETE FROM review_answer_dedup WHERE dedup_key = ?`
-	if _, err := s.b.exec(ctx, q, key); err != nil {
-		return fmt.Errorf("store: release review answer: %w", err)
+	const update = `UPDATE review_answer_dedup SET confirmed = ?, lease_until = 0, lease_token = '' WHERE dedup_key = ? AND lease_token = ?`
+	n, err := s.b.exec(ctx, update, confirmed, key, token)
+	if err != nil {
+		return fmt.Errorf("store: finish review answer: %w", err)
+	}
+	if n == 0 {
+		return errors.New("store: review answer lease no longer held")
 	}
 	return nil
 }
