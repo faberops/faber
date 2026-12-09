@@ -23,6 +23,8 @@ GitHub supports two authentication modes:
 
 When a GitHub webhook (`issues`, `pull_request`, `issue_comment`, or `pull_request_review_comment`) triggers a run, Faber acknowledges lifecycle transitions with native reactions on the triggering issue, pull request, or comment instead of posting "working on it" comments. Comments are kept for findings and pull request links.
 
+To enable reactions, set the webhook trigger's `connectorRef` to a Connector with `spec.type: webhook` and `spec.config.webhookProvider: github`. Point the Connector's `spec.secretRef` at the GitHub webhook signing secret. Faber only adds GitHub reactions for deliveries on that route with a valid `X-Hub-Signature-256` signature. Generic webhook routes can still trigger runs but do not add GitHub reactions.
+
 | Lifecycle event | Emoji | GitHub reaction content |
 |---|---|---|
 | Run started | 👀 | `eyes` |

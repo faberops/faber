@@ -56,6 +56,7 @@ func TestWebhookStampsGitHubReactionTargetAnnotations(t *testing.T) {
 		Spec: faberv1beta1.ConnectorSpec{
 			Type:      faberv1beta1.ConnectorTypeWebhook,
 			SecretRef: &faberv1beta1.SecretKeyRef{Name: "gh-webhook-sec", Key: "secret"},
+			Config:    map[string]string{"webhookProvider": "github"},
 		},
 	}
 	primaryRepo := &faberv1beta1.Repository{
@@ -234,6 +235,69 @@ func TestWebhookStampsGitHubReactionTargetAnnotations(t *testing.T) {
 	}
 	if got := gotTargets[faberv1beta1.ReactionTargetGitHubIssue]; got.id != "88" || got.repo != "home-ops" {
 		t.Errorf("pull_request target = %+v, want id=88 repo=home-ops", got)
+	}
+}
+
+func TestGenericHMACWebhookDoesNotStampGitHubReactionTarget(t *testing.T) {
+	const namespace = "faber"
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-hmac", Namespace: namespace},
+		Data:       map[string][]byte{"secret": []byte("test-hmac-key")},
+	}
+	conn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "generic-webhook", Namespace: namespace},
+		Spec: faberv1beta1.ConnectorSpec{
+			Type:      faberv1beta1.ConnectorTypeWebhook,
+			SecretRef: &faberv1beta1.SecretKeyRef{Name: secret.Name, Key: "secret"},
+		},
+	}
+	repo := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: namespace},
+		Spec:       faberv1beta1.RepositorySpec{URL: "https://github.com/example/app"},
+	}
+	pb, auto := makeAutoAndPlaybook(namespace, "triage", []faberv1beta1.PlaybookTrigger{{
+		Name: "generic",
+		Webhook: &faberv1beta1.WebhookTrigger{
+			Path:         "/generic",
+			ConnectorRef: &faberv1beta1.LocalObjectRef{Name: conn.Name},
+		},
+	}}, nil)
+	auto.Spec.ConnectorRefs = []faberv1beta1.LocalObjectRef{{Name: conn.Name}}
+	auto.Spec.RepositoryRefs = []faberv1beta1.LocalObjectRef{{Name: repo.Name}}
+
+	body := []byte(`{"repository":{"full_name":"example/app"},"issue":{"number":42}}`)
+	signature := signGitHubPayload(secret.Data["secret"], body)
+	for _, header := range []string{"X-Faber-Signature-256", "X-Hub-Signature-256"} {
+		t.Run(header, func(t *testing.T) {
+			k8sClient := fake.NewClientBuilder().WithScheme(newTriggerTestScheme(t)).
+				WithObjects(secret, conn, repo, pb, auto).Build()
+			wh, err := NewWebhookHandler(WebhookHandlerConfig{K8sClient: k8sClient})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wh.SyncAutomation(t.Context(), auto, pb)
+
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/generic", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-GitHub-Event", "issues")
+			req.Header.Set(header, signature)
+			rec := httptest.NewRecorder()
+			wh.ServeHTTP(rec, req)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("generic HMAC route status = %d, want 201: %s", rec.Code, rec.Body.String())
+			}
+
+			var runs faberv1beta1.AutomationRunList
+			if err := k8sClient.List(t.Context(), &runs, client.InNamespace(namespace)); err != nil {
+				t.Fatal(err)
+			}
+			if len(runs.Items) != 1 {
+				t.Fatalf("got %d runs, want 1", len(runs.Items))
+			}
+			if ann := runs.Items[0].Annotations; len(ann) != 0 {
+				t.Errorf("generic HMAC route stamped annotations: %v", ann)
+			}
+		})
 	}
 }
 

@@ -876,12 +876,9 @@ func (h *WebhookHandler) verifyAuth(
 	}
 
 	hubSig := strings.TrimSpace(headers.Get("X-Hub-Signature-256"))
-	faberSig := strings.TrimSpace(headers.Get("X-Faber-Signature-256"))
 	sigHeader := hubSig
-	method := webhookAuthGitHubHMAC
 	if sigHeader == "" {
-		sigHeader = faberSig
-		method = webhookAuthFaberHMAC
+		sigHeader = strings.TrimSpace(headers.Get("X-Faber-Signature-256"))
 	}
 	if sigHeader != "" {
 		hexSig := strings.TrimPrefix(sigHeader, "sha256=")
@@ -893,7 +890,12 @@ func (h *WebhookHandler) verifyAuth(
 		mac.Write(body)
 		expected := mac.Sum(nil)
 		if hmac.Equal(provided, expected) {
-			return method, nil
+			// Generic webhooks accept either HMAC header, but only a route
+			// configured for GitHub can use a verified hub signature for reactions.
+			if hubSig != "" && connectorType == faberv1beta1.ConnectorTypeWebhook && connConfig["webhookProvider"] == "github" {
+				return webhookAuthGitHubHMAC, nil
+			}
+			return webhookAuthGenericHMAC, nil
 		}
 		return webhookAuthNone, errors.New("invalid hmac signature")
 	}

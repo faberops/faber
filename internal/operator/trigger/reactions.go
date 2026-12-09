@@ -23,7 +23,7 @@ const (
 	webhookAuthPagerDutySignature
 	webhookAuthBearer
 	webhookAuthGitHubHMAC
-	webhookAuthFaberHMAC
+	webhookAuthGenericHMAC
 )
 
 type reactionTarget struct {
