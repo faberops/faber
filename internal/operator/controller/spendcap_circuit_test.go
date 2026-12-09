@@ -508,9 +508,9 @@ func TestCircuitResetClearedOnSuccessfulRun(t *testing.T) {
 		expectedReason string
 	}{
 		{
-			name:           "breaker closes on successful run",
+			name:           "failure breaker closes on successful run",
 			initialStatus:  metav1.ConditionTrue,
-			initialReason:  reasonGlobalCostCapExceeded,
+			initialReason:  reasonCircuitOpen,
 			expectedReason: "Recovered",
 		},
 		{
@@ -558,16 +558,19 @@ func TestCircuitResetClearedWithStaleSnapshotAfterSpendCapTrip(t *testing.T) {
 	cases := []struct {
 		name           string
 		recoverBefore  bool
+		expectedStatus metav1.ConditionStatus
 		expectedReason string
 	}{
 		{
 			name:           "spend cap still open when in-flight run succeeds",
 			recoverBefore:  false,
-			expectedReason: "Recovered",
+			expectedStatus: metav1.ConditionTrue,
+			expectedReason: reasonGlobalCostCapExceeded,
 		},
 		{
 			name:           "spend cap recovered before in-flight run succeeds",
 			recoverBefore:  true,
+			expectedStatus: metav1.ConditionFalse,
 			expectedReason: reasonSpendCapRecovered,
 		},
 	}
@@ -627,7 +630,7 @@ func TestCircuitResetClearedWithStaleSnapshotAfterSpendCapTrip(t *testing.T) {
 
 			runRec.closeAutomationCircuitIfOpen(ctx, staleSnapshot, "run-in-flight")
 
-			assertCircuitCondition(ctx, t, cl, auto, metav1.ConditionFalse, tc.expectedReason)
+			assertCircuitCondition(ctx, t, cl, auto, tc.expectedStatus, tc.expectedReason)
 			var latest faberv1beta1.Automation
 			if err := cl.Get(ctx, client.ObjectKeyFromObject(auto), &latest); err != nil {
 				t.Fatalf("get updated Automation: %v", err)

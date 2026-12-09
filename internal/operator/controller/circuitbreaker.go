@@ -367,7 +367,7 @@ func (r *AutomationReconciler) recheckSpendCapCircuit(
 	}
 	cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen)
 	wasOpen := cond != nil && cond.Status == metav1.ConditionTrue
-	if wasOpen && cond.Reason != reasonGlobalCostCapExceeded && cond.Reason != reasonNamespaceCostCapExceeded {
+	if wasOpen && !isSpendCapReason(cond.Reason) {
 		return 0
 	}
 	reason, message, err := r.SpendCaps.BlockingSpendCap(ctx, auto.Namespace, reserveUSD, now)
@@ -467,19 +467,7 @@ func effectiveRunReserveCostUSD(limits effective.EffectiveLimits) float64 {
 }
 
 func (r *AutomationRunReconciler) closeAutomationCircuitIfOpen(ctx context.Context, auto *faberv1beta1.Automation, runID string) {
-	if auto == nil {
-		return
-	}
-	current := auto
-	if r.Client != nil {
-		var latest faberv1beta1.Automation
-		if err := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}, &latest); err != nil {
-			return
-		}
-		current = &latest
-	}
-	if isAutomationCircuitConditionOpen(current) {
-		r.setAutomationCircuitCondition(ctx, auto, false, "Recovered", "automation circuit breaker closed after successful run")
+	if r.setAutomationCircuitCondition(ctx, auto, false, "Recovered", "automation circuit breaker closed after successful run") {
 		r.Audit.Record(observability.AuditEvent{
 			EventType: observability.AuditEventCircuitBreakerTripped,
 			Namespace: auto.Namespace,
@@ -487,11 +475,11 @@ func (r *AutomationRunReconciler) closeAutomationCircuitIfOpen(ctx context.Conte
 			RunID:     runID,
 			Outcome:   "closed",
 		})
-		return
 	}
-	if meta.FindStatusCondition(current.Status.Conditions, conditionTypeCircuitReset) != nil {
-		r.clearCircuitResetCondition(ctx, auto)
-	}
+}
+
+func isSpendCapReason(reason string) bool {
+	return reason == reasonGlobalCostCapExceeded || reason == reasonNamespaceCostCapExceeded
 }
 
 func isAutomationCircuitConditionOpen(auto *faberv1beta1.Automation) bool {
@@ -502,80 +490,62 @@ func isAutomationCircuitConditionOpen(auto *faberv1beta1.Automation) bool {
 	return cond != nil && cond.Status == metav1.ConditionTrue
 }
 
+// setAutomationCircuitCondition reports whether it persisted a change to CircuitOpen.
 func (r *AutomationRunReconciler) setAutomationCircuitCondition(
 	ctx context.Context,
 	auto *faberv1beta1.Automation,
 	open bool,
 	reason, message string,
-) {
+) bool {
 	if r.Client == nil || auto == nil {
-		return
+		return false
 	}
 	statusVal := metav1.ConditionFalse
 	if open {
 		statusVal = metav1.ConditionTrue
 	}
-	apply := func(target *faberv1beta1.Automation) {
+	apply := func(target *faberv1beta1.Automation) (changed, circuitChanged bool) {
 		if open {
 			preserveManualResetCondition(&target.Status.Conditions)
 		} else {
-			meta.RemoveStatusCondition(&target.Status.Conditions, conditionTypeCircuitReset)
+			removed := meta.RemoveStatusCondition(&target.Status.Conditions, conditionTypeCircuitReset)
+			cond := meta.FindStatusCondition(target.Status.Conditions, conditionTypeCircuitOpen)
+			// A successful run clears the reset marker but leaves spend-cap recovery to the recheck.
+			if cond == nil || cond.Status != metav1.ConditionTrue || isSpendCapReason(cond.Reason) {
+				return removed, false
+			}
 		}
-		meta.SetStatusCondition(&target.Status.Conditions, metav1.Condition{
+		circuitChanged = meta.SetStatusCondition(&target.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeCircuitOpen,
 			Status:             statusVal,
 			ObservedGeneration: target.Generation,
 			Reason:             reason,
 			Message:            truncateStatusText(message),
 		})
+		return true, circuitChanged
 	}
 
-	var latest faberv1beta1.Automation
-	if err := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}, &latest); err != nil {
-		return
-	}
-	apply(&latest)
-	if err := r.Status().Update(ctx, &latest); err != nil {
-		if apierrors.IsConflict(err) {
-			var retry faberv1beta1.Automation
-			if getErr := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}, &retry); getErr == nil {
-				apply(&retry)
-				if uErr := r.Status().Update(ctx, &retry); uErr != nil {
-					r.logger().Debug("retry update Automation circuit condition failed", slog.Any("error", uErr))
-				}
-			}
+	key := types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}
+	for attempt := 0; attempt < 2; attempt++ {
+		var latest faberv1beta1.Automation
+		if err := r.Get(ctx, key, &latest); err != nil {
+			return false
 		}
-		return
-	}
-	auto.Status = latest.Status
-}
-
-func (r *AutomationRunReconciler) clearCircuitResetCondition(ctx context.Context, auto *faberv1beta1.Automation) {
-	if r.Client == nil || auto == nil {
-		return
-	}
-	var latest faberv1beta1.Automation
-	if err := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}, &latest); err != nil {
-		return
-	}
-	if !meta.RemoveStatusCondition(&latest.Status.Conditions, conditionTypeCircuitReset) {
+		changed, circuitChanged := apply(&latest)
+		if !changed {
+			return false
+		}
+		if err := r.Status().Update(ctx, &latest); err != nil {
+			if attempt == 0 && apierrors.IsConflict(err) {
+				continue
+			}
+			r.logger().Debug("update Automation circuit condition failed", slog.Any("error", err))
+			return false
+		}
 		auto.Status = latest.Status
-		return
+		return circuitChanged
 	}
-	if err := r.Status().Update(ctx, &latest); err != nil {
-		if apierrors.IsConflict(err) {
-			var retry faberv1beta1.Automation
-			if getErr := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}, &retry); getErr == nil {
-				if meta.RemoveStatusCondition(&retry.Status.Conditions, conditionTypeCircuitReset) {
-					if uErr := r.Status().Update(ctx, &retry); uErr != nil {
-						r.logger().Debug("retry clear Automation circuit reset condition failed", slog.Any("error", uErr))
-					}
-				}
-			}
-		}
-		return
-	}
-	auto.Status = latest.Status
+	return false
 }
 
 func (r *AutomationRunReconciler) shouldSendCircuitAlert(key string, now time.Time) bool {
