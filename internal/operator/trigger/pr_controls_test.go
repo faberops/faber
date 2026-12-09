@@ -530,6 +530,68 @@ func TestMatchCommentCommand(t *testing.T) {
 	}
 }
 
+func TestPRCommentCommandLegacyAutomationStillTriggersRun(t *testing.T) {
+	t.Parallel()
+
+	legacyReview := "@" + "faber review"
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	forgeStub := &stubPRForgeClient{
+		perms: map[string]forge.CollaboratorPermission{
+			"janpuc": forge.CollaboratorPermissionAdmin,
+		},
+		prInfos: map[int]*forge.PRInfo{
+			101: {
+				State:   faberv1beta1.PullRequestStateOpen,
+				HeadSHA: "legacy-sha-101",
+				HeadRef: "renovate/app-2.0.0",
+				BaseRef: "main",
+				Author:  "renovate[bot]",
+			},
+		},
+	}
+
+	wh, k8sClient := setupPRWebhookTest(t, "", &faberv1beta1.PRTriggerControls{
+		Settle:          &metav1.Duration{Duration: 15 * time.Minute},
+		CommentCommands: []string{legacyReview},
+	}, func() time.Time { return now }, forgeStub)
+
+	rec := postGitHubWebhook(t, wh, "issue_comment", map[string]any{
+		"action": "created",
+		"issue": map[string]any{
+			"number":       101,
+			"pull_request": map[string]any{"url": "https://api.github.com/repos/faberops/home-ops/pulls/101"},
+		},
+		"comment": map[string]any{
+			"body": legacyReview,
+			"user": map[string]any{"login": "janpuc"},
+		},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("authorized legacy review comment status = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+
+	var runs faberv1beta1.AutomationRunList
+	if err := k8sClient.List(context.Background(), &runs, client.InNamespace("faber")); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(runs.Items) != 1 {
+		t.Fatalf("expected exactly 1 run created for legacy review command, got %d", len(runs.Items))
+	}
+	run := runs.Items[0]
+	if run.Annotations[faberv1beta1.AnnotationPRCommand] != legacyReview {
+		t.Fatalf("command annotation = %q, want %q", run.Annotations[faberv1beta1.AnnotationPRCommand], legacyReview)
+	}
+	if run.Annotations[faberv1beta1.AnnotationPRCommandActor] != "janpuc" {
+		t.Fatalf("command actor = %q, want janpuc", run.Annotations[faberv1beta1.AnnotationPRCommandActor])
+	}
+	if run.Annotations[faberv1beta1.AnnotationPRHeadSHA] != "legacy-sha-101" {
+		t.Fatalf("hydrated headSHA = %q, want legacy-sha-101", run.Annotations[faberv1beta1.AnnotationPRHeadSHA])
+	}
+	if run.Annotations[faberv1beta1.AnnotationPRHeadRef] != "renovate/app-2.0.0" {
+		t.Fatalf("hydrated headRef = %q, want renovate/app-2.0.0", run.Annotations[faberv1beta1.AnnotationPRHeadRef])
+	}
+}
+
 func TestPRWebhookExcludedByCELPostsSkippedCommitStatus(t *testing.T) {
 	t.Parallel()
 

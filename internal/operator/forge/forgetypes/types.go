@@ -819,7 +819,7 @@ func BuildPRBody(req SyncPRRequest) string {
 		b.WriteString("\n")
 	}
 
-	b.WriteString("\n> Approve this PR to merge automatically once CI passes, or comment `@faberops-bot fix <instruction>` to push a follow-up fix commit.\n")
+	b.WriteString("\n> Approve this PR to merge automatically once CI passes. Comment `@faberops-bot review` to re-run review or `@faberops-bot fix <instruction>` to push a follow-up fix commit.\n")
 
 	if rn := strings.TrimSpace(req.VerifiedRunName); rn != "" {
 		if dg := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.VerdictDigest)), "sha256:"); dg != "" {
