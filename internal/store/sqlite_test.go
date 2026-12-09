@@ -865,3 +865,69 @@ func TestSQLiteV160FleetAndMultiApprovalSurvivesReopen(t *testing.T) {
 		t.Fatalf("unexpected fleet commands after reopen: %+v", cmds)
 	}
 }
+
+func TestSQLiteListExpiredCheckpointsForFinalizationQueryPlan(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{
+			name:  "first page",
+			query: listExpiredCheckpointsFirstPageSQL,
+			args:  []any{string(ApprovalDecisionExpired), 100},
+		},
+		{
+			name:  "after cursor",
+			query: listExpiredCheckpointsAfterCursorSQL,
+			args:  []any{string(ApprovalDecisionExpired), formatSortableTime(now), "run-1", 100},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+			if err != nil {
+				t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+			}
+			defer func() {
+				if err := rows.Close(); err != nil {
+					t.Errorf("close query plan rows: %v", err)
+				}
+			}()
+
+			var details []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatalf("scan query plan row: %v", err)
+				}
+				details = append(details, detail)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("iterate query plan rows: %v", err)
+			}
+			plan := strings.Join(details, "\n")
+			if !strings.Contains(plan, "idx_run_checkpoints_decision_expires_run") {
+				t.Fatalf("expected plan to use idx_run_checkpoints_decision_expires_run, got:\n%s", plan)
+			}
+			if !strings.Contains(plan, "SEARCH runs EXISTS USING INDEX sqlite_autoindex_runs_1") {
+				t.Fatalf("expected plan to probe runs by primary key index, got:\n%s", plan)
+			}
+			if tc.name == "after cursor" && !strings.Contains(plan, "(expires_at,run_id)>(?,?)") {
+				t.Fatalf("expected cursor seek on (expires_at,run_id) in plan, got:\n%s", plan)
+			}
+			if strings.Contains(plan, "SCAN ") {
+				t.Fatalf("expected no full table scan in plan, got:\n%s", plan)
+			}
+			if strings.Contains(plan, "USE TEMP B-TREE") {
+				t.Fatalf("expected no temp B-tree sort in plan, got:\n%s", plan)
+			}
+		})
+	}
+}

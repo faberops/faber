@@ -232,33 +232,26 @@ func TestWaitingApprovalRejectRecordsLayer3LessonAndExpirySweeper(t *testing.T) 
 	if err != nil {
 		t.Fatalf("new sweeper: %v", err)
 	}
-	// Simulate the pause reconcile still holding its claim after persisting WaitingApproval.
+	// Simulate the pause reconcile still holding its execution key after persisting WaitingApproval.
+	// The expiry sweep must finalize the run without skipping it.
 	execKey := runExecutionKey(runExpire, "")
 	if !rec.tryClaimExecution(execKey) {
 		t.Fatal("could not claim expiration run")
 	}
-	for _, want := range []int{1, 0} {
-		if got, err := sweeper.SweepOnce(context.Background()); err != nil || got != want {
-			t.Fatalf("busy sweep: expected %d newly expired checkpoints, got %d (err=%v)", want, got, err)
-		}
+	defer rec.releaseExecution(execKey)
+	if got, err := sweeper.SweepOnce(context.Background()); err != nil || got != 1 {
+		t.Fatalf("sweep while execution claimed: expected 1 newly expired checkpoint, got %d (err=%v)", got, err)
 	}
 	var exp faberv1beta1.AutomationRun
 	expKey := types.NamespacedName{Namespace: ns, Name: runExpire.Name}
 	if err := cl.Get(context.Background(), expKey, &exp); err != nil {
-		t.Fatalf("get busy run: %v", err)
-	}
-	if exp.Status.Phase != faberv1beta1.RunPhaseWaitingApproval {
-		t.Fatalf("expected run to wait while execution is claimed, got %s", exp.Status.Phase)
-	}
-	rec.releaseExecution(execKey)
-	if got, err := sweeper.SweepOnce(context.Background()); err != nil || got != 0 {
-		t.Fatalf("retry sweep: expected no newly expired checkpoints, got %d (err=%v)", got, err)
-	}
-	if err := cl.Get(context.Background(), expKey, &exp); err != nil {
 		t.Fatalf("get expired run: %v", err)
 	}
 	if exp.Status.Phase != faberv1beta1.RunPhaseCancelled || exp.Status.Approval == nil || exp.Status.Approval.State != faberv1beta1.ApprovalStateExpired {
-		t.Fatalf("expected Cancelled/Expired after sweep, got phase=%s approval=%+v", exp.Status.Phase, exp.Status.Approval)
+		t.Fatalf("expected Cancelled/Expired while execution is claimed, got phase=%s approval=%+v", exp.Status.Phase, exp.Status.Approval)
+	}
+	if got, err := sweeper.SweepOnce(context.Background()); err != nil || got != 0 {
+		t.Fatalf("repeat sweep: expected no newly expired checkpoints, got %d (err=%v)", got, err)
 	}
 }
 
@@ -270,7 +263,7 @@ func TestApprovalExpirySweeperRetriesStoreFailureWithoutCR(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-			st := &failApprovalRunUpdateStore{Store: newTestStore(t), failNextUpdate: true}
+			st := &failApprovalRunFinalizeStore{Store: newTestStore(t), failNextFinalize: true}
 			seedApprovalExpiry(t, st, now, "missing-cr")
 			audit := newApprovalExpiryAudit(t)
 			cfg := ApprovalExpirySweeperConfig{
@@ -297,33 +290,41 @@ func TestApprovalExpirySweeperRetriesStoreFailureWithoutCR(t *testing.T) {
 	}
 }
 
-type failApprovalRunUpdateStore struct {
+type failApprovalRunFinalizeStore struct {
 	store.Store
-	failNextUpdate bool
+	failNextFinalize bool
+	alwaysFailIDs    map[string]bool
 }
 
-func (s *failApprovalRunUpdateStore) UpdateRun(ctx context.Context, run *store.Run) error {
-	if s.failNextUpdate {
-		s.failNextUpdate = false
-		return errors.New("injected store update failure")
+func (s *failApprovalRunFinalizeStore) FinalizeRun(ctx context.Context, run *store.Run) (bool, error) {
+	if s.alwaysFailIDs[run.ID] {
+		return false, errors.New("injected persistent store finalize failure")
 	}
-	return s.Store.UpdateRun(ctx, run)
+	if s.failNextFinalize {
+		s.failNextFinalize = false
+		return false, errors.New("injected store finalize failure")
+	}
+	return s.Store.FinalizeRun(ctx, run)
 }
 
-type approvalRunUpdateHookStore struct {
+type approvalRunFinalizeHookStore struct {
 	store.Store
-	beforeUpdate func()
+	beforeFinalize func()
 }
 
-func (s *approvalRunUpdateHookStore) UpdateRun(ctx context.Context, run *store.Run) error {
-	s.beforeUpdate()
-	return s.Store.UpdateRun(ctx, run)
+func (s *approvalRunFinalizeHookStore) FinalizeRun(ctx context.Context, run *store.Run) (bool, error) {
+	if s.beforeFinalize != nil {
+		hook := s.beforeFinalize
+		s.beforeFinalize = nil
+		hook()
+	}
+	return s.Store.FinalizeRun(ctx, run)
 }
 
-func TestApprovalExpiryReconcileRequeuesWhileSweeperHoldsClaim(t *testing.T) {
+func TestApprovalExpiryConcurrentFinalizeEmitsLifecycleEventOnce(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	st := &approvalRunUpdateHookStore{Store: newTestStore(t)}
+	st := &approvalRunFinalizeHookStore{Store: newTestStore(t)}
 	seedApprovalExpiry(t, st, now, "run-cr")
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "run-cr", UID: "run-cr-uid"},
@@ -345,34 +346,20 @@ func TestApprovalExpiryReconcileRequeuesWhileSweeperHoldsClaim(t *testing.T) {
 	audit := newApprovalExpiryAudit(t)
 	rec := &AutomationRunReconciler{Client: cl, Store: st, Now: fixedClock(now), Audit: audit}
 	key := client.ObjectKeyFromObject(run)
-	var busyResult ctrl.Result
-	st.beforeUpdate = func() {
-		// The sweeper has claimed execution but has not persisted the terminal run yet.
-		var err error
-		busyResult, err = rec.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-		if err != nil {
-			t.Fatalf("reconcile during sweep: %v", err)
-		}
+	var reconcileErr error
+	st.beforeFinalize = func() {
+		// Simulate reconcileWaitingApproval racing into FinalizeRun before the sweeper writes.
+		_, reconcileErr = rec.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 	}
 	sweeper := newTestApprovalExpirySweeper(t, ApprovalExpirySweeperConfig{Store: st, K8sClient: cl, Reconciler: rec, Now: rec.Now})
 	if got, err := sweeper.SweepOnce(ctx); err != nil || got != 1 {
 		t.Fatalf("first sweep = (%d, %v), want (1, nil)", got, err)
 	}
-	if busyResult.RequeueAfter != time.Second {
-		t.Fatalf("reconcile during sweep returned %+v, want a one-second requeue", busyResult)
+	if reconcileErr == nil {
+		t.Fatal("expected racing reconcile to see injected CR status write failure")
 	}
-	var got faberv1beta1.AutomationRun
-	if err := cl.Get(ctx, key, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.Phase != faberv1beta1.RunPhaseWaitingApproval {
-		t.Fatalf("CR phase after failed write = %s, want WaitingApproval", got.Status.Phase)
-	}
-	assertApprovalExpiryFinalized(t, st, audit)
 
-	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-		t.Fatalf("requeued reconcile of terminal store run: %v", err)
-	}
+	var got faberv1beta1.AutomationRun
 	if err := cl.Get(ctx, key, &got); err != nil {
 		t.Fatal(err)
 	}
@@ -380,9 +367,85 @@ func TestApprovalExpiryReconcileRequeuesWhileSweeperHoldsClaim(t *testing.T) {
 	if got.Status.Phase != faberv1beta1.RunPhaseCancelled || approval == nil ||
 		approval.State != faberv1beta1.ApprovalStateExpired || approval.DecidedBy != "system" ||
 		approval.DecidedAt == nil || !approval.DecidedAt.Time.Equal(now) {
-		t.Fatalf("repaired CR phase = %s, approval = %+v, want Cancelled/Expired by system at %s", got.Status.Phase, approval, now)
+		t.Fatalf("final CR phase = %s, approval = %+v, want Cancelled/Expired by system at %s", got.Status.Phase, approval, now)
 	}
 	assertApprovalExpiryFinalized(t, st, audit)
+
+	steps, err := st.ListSteps(ctx, "expiring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredSteps := 0
+	for _, step := range steps {
+		if step.Name == "approval_expired" {
+			expiredSteps++
+		}
+	}
+	if expiredSteps != 1 {
+		t.Fatalf("approval_expired steps = %d, want 1", expiredSteps)
+	}
+
+	// A follow-up reconcile on the terminal run must remain a no-op with no extra events.
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("follow-up reconcile of terminal store run: %v", err)
+	}
+	assertApprovalExpiryFinalized(t, st, audit)
+}
+
+func TestApprovalExpirySweeperBatchCursorAdvancesPastFailingRows(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	st := &failApprovalRunFinalizeStore{
+		Store: newTestStore(t),
+		alwaysFailIDs: map[string]bool{
+			"fail-1": true,
+			"fail-2": true,
+		},
+	}
+	for _, tc := range []struct {
+		id      string
+		expires time.Time
+	}{
+		{"fail-1", now.Add(-3 * time.Minute)},
+		{"fail-2", now.Add(-2 * time.Minute)},
+		{"succeed-3", now.Add(-2 * time.Minute)},
+	} {
+		if err := st.CreateRun(ctx, &store.Run{
+			ID: tc.id, Namespace: "ops", Name: tc.id, PolicyName: "approval",
+			Phase: string(faberv1beta1.RunPhaseWaitingApproval), StartedAt: now.Add(-time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveCheckpoint(ctx, &store.Checkpoint{
+			RunID: tc.id, PolicyNamespace: "ops", PolicyName: "approval",
+			ExpiresAt: tc.expires, CreatedAt: now.Add(-time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	audit := newApprovalExpiryAudit(t)
+	sweeper := newTestApprovalExpirySweeper(t, ApprovalExpirySweeperConfig{
+		Store:     st,
+		Audit:     audit,
+		Now:       fixedClock(now),
+		K8sClient: newFakeClient(t, newTestScheme(t)),
+	})
+	sweeper.finalizationBatchSize = 2
+
+	if got, err := sweeper.SweepOnce(ctx); err != nil || got != 3 {
+		t.Fatalf("SweepOnce = (%d, %v), want (3, nil)", got, err)
+	}
+	for _, failID := range []string{"fail-1", "fail-2"} {
+		stRun, err := st.GetRun(ctx, failID)
+		if err != nil || stRun.Phase != string(faberv1beta1.RunPhaseWaitingApproval) {
+			t.Fatalf("failing run %q = (%+v, %v), want WaitingApproval", failID, stRun, err)
+		}
+	}
+	stOK, err := st.GetRun(ctx, "succeed-3")
+	if err != nil || stOK.Phase != string(faberv1beta1.RunPhaseCancelled) {
+		t.Fatalf("succeed-3 run = (%+v, %v), want Cancelled", stOK, err)
+	}
 }
 
 func seedApprovalExpiry(t *testing.T, st store.Store, now time.Time, crName string) {

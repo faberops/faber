@@ -75,14 +75,10 @@ INSERT INTO runs (
 	return nil
 }
 
-func (s *sqlStore) UpdateRun(ctx context.Context, run *Run) error {
-	b := s.b
-	if run == nil || run.ID == "" {
-		return errors.New("store: run id is required")
-	}
-	run.UpdatedAt = b.now()
+const (
+	terminalRunPhasesSQL = "('Succeeded', 'Failed', 'Skipped', 'Cancelled')"
 
-	const q = `
+	updateRunSetClause = `
 UPDATE runs SET
 	dedupe_key = ?,
 	target_path = ?,
@@ -111,9 +107,20 @@ UPDATE runs SET
 	suggested_rule = ?,
 	error = ?,
 	finished_at = ?,
-	updated_at = ?
-WHERE id = ?`
-	affected, err := b.exec(ctx, q,
+	updated_at = ?`
+)
+
+func isTerminalRunPhase(phase string) bool {
+	switch phase {
+	case "Succeeded", "Failed", "Skipped", "Cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+func updateRunArgs(b sqlBackend, run *Run) []any {
+	return []any{
 		run.DedupeKey,
 		run.TargetPath,
 		run.RootCause,
@@ -143,7 +150,18 @@ WHERE id = ?`
 		b.encodeNullTime(run.FinishedAt),
 		b.encodeTime(run.UpdatedAt),
 		run.ID,
-	)
+	}
+}
+
+func (s *sqlStore) UpdateRun(ctx context.Context, run *Run) error {
+	b := s.b
+	if run == nil || run.ID == "" {
+		return errors.New("store: run id is required")
+	}
+	run.UpdatedAt = b.now()
+
+	const q = updateRunSetClause + "\nWHERE id = ?"
+	affected, err := b.exec(ctx, q, updateRunArgs(b, run)...)
 	if err != nil {
 		return fmt.Errorf("store: update run %q: %w", run.ID, err)
 	}
@@ -151,6 +169,34 @@ WHERE id = ?`
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *sqlStore) FinalizeRun(ctx context.Context, run *Run) (bool, error) {
+	b := s.b
+	if run == nil || run.ID == "" {
+		return false, errors.New("store: run id is required")
+	}
+	if !isTerminalRunPhase(run.Phase) {
+		return false, fmt.Errorf("store: finalize run %q requires terminal phase, got %q", run.ID, run.Phase)
+	}
+	run.UpdatedAt = b.now()
+
+	const q = updateRunSetClause + "\nWHERE id = ? AND phase NOT IN " + terminalRunPhasesSQL
+	affected, err := b.exec(ctx, q, updateRunArgs(b, run)...)
+	if err != nil {
+		return false, fmt.Errorf("store: finalize run %q: %w", run.ID, err)
+	}
+	if affected > 0 {
+		return true, nil
+	}
+	var exists int
+	if err := b.queryRow(ctx, `SELECT 1 FROM runs WHERE id = ?`, run.ID).Scan(&exists); err != nil {
+		if b.isNoRows(err) {
+			return false, ErrNotFound
+		}
+		return false, fmt.Errorf("store: check finalized run %q: %w", run.ID, err)
+	}
+	return false, nil
 }
 
 func scanRunWith(b sqlBackend, row sqlScanner) (*Run, error) {
@@ -877,21 +923,41 @@ func (s *sqlStore) ListPendingApprovals(ctx context.Context, policyName string) 
 	return out, nil
 }
 
-func (s *sqlStore) ListExpiredCheckpointsForFinalization(ctx context.Context, limit int) (out []Checkpoint, err error) {
-	if limit <= 0 {
-		return nil, errors.New("store: expired checkpoint limit must be positive")
-	}
-	b := s.b
-	const q = `SELECT ` + checkpointSelectColumns + `
+const (
+	listExpiredCheckpointsFirstPageSQL = `SELECT ` + checkpointSelectColumns + `
 FROM run_checkpoints
 WHERE decision = ? AND EXISTS (
 	SELECT 1 FROM runs
 	WHERE runs.id = run_checkpoints.run_id
-	  AND phase NOT IN ('Succeeded', 'Failed', 'Skipped', 'Cancelled')
+	  AND phase NOT IN ` + terminalRunPhasesSQL + `
 )
 ORDER BY expires_at ASC, run_id ASC
 LIMIT ?`
-	rows, err := b.query(ctx, q, string(ApprovalDecisionExpired), limit)
+
+	listExpiredCheckpointsAfterCursorSQL = `SELECT ` + checkpointSelectColumns + `
+FROM run_checkpoints
+WHERE decision = ?
+  AND (expires_at, run_id) > (?, ?)
+  AND EXISTS (
+	SELECT 1 FROM runs
+	WHERE runs.id = run_checkpoints.run_id
+	  AND phase NOT IN ` + terminalRunPhasesSQL + `
+)
+ORDER BY expires_at ASC, run_id ASC
+LIMIT ?`
+)
+
+func (s *sqlStore) ListExpiredCheckpointsForFinalization(ctx context.Context, after *ExpiredCheckpointCursor, limit int) (out []Checkpoint, err error) {
+	if limit <= 0 {
+		return nil, errors.New("store: expired checkpoint limit must be positive")
+	}
+	b := s.b
+	var rows sqlRows
+	if after == nil || (after.ExpiresAt.IsZero() && after.RunID == "") {
+		rows, err = b.query(ctx, listExpiredCheckpointsFirstPageSQL, string(ApprovalDecisionExpired), limit)
+	} else {
+		rows, err = b.query(ctx, listExpiredCheckpointsAfterCursorSQL, string(ApprovalDecisionExpired), b.encodeSortableTime(after.ExpiresAt), after.RunID, limit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("store: list expired checkpoints for finalization: %w", err)
 	}

@@ -165,6 +165,35 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("UpdateRun(missing) err = %v, want ErrNotFound", err)
 		}
 
+		// FinalizeRun atomically transitions non-terminal runs once.
+		if transitioned, err := st.FinalizeRun(ctx, &Run{ID: "missing-run", Phase: "Cancelled"}); transitioned || !errors.Is(err, ErrNotFound) {
+			t.Fatalf("FinalizeRun(missing) = (%v, %v), want (false, ErrNotFound)", transitioned, err)
+		}
+		if transitioned, err := st.FinalizeRun(ctx, &Run{ID: "run-2", Phase: "Running"}); transitioned || err == nil {
+			t.Fatalf("FinalizeRun(nonterminal) = (%v, %v), want (false, error)", transitioned, err)
+		}
+		r2Fin := &Run{
+			ID: "run-2", Namespace: "faber", Name: "ops-hygiene-002", PolicyName: "ops-hygiene",
+			Phase: "Cancelled", Error: "first terminal write", FinishedAt: &done1,
+		}
+		if transitioned, err := st.FinalizeRun(ctx, r2Fin); !transitioned || err != nil {
+			t.Fatalf("first FinalizeRun(run-2) = (%v, %v), want (true, nil)", transitioned, err)
+		}
+		r2Dup := &Run{
+			ID: "run-2", Namespace: "faber", Name: "ops-hygiene-002", PolicyName: "ops-hygiene",
+			Phase: "Failed", Error: "second terminal write", FinishedAt: &done1,
+		}
+		if transitioned, err := st.FinalizeRun(ctx, r2Dup); transitioned || err != nil {
+			t.Fatalf("duplicate FinalizeRun(run-2) = (%v, %v), want (false, nil)", transitioned, err)
+		}
+		gotR2, err := st.GetRun(ctx, "run-2")
+		if err != nil {
+			t.Fatalf("GetRun(run-2): %v", err)
+		}
+		if gotR2.Phase != "Cancelled" || gotR2.Error != "first terminal write" {
+			t.Fatalf("duplicate FinalizeRun overwrote run-2: %+v", gotR2)
+		}
+
 		got, err := st.GetRun(ctx, "run-1")
 		if err != nil {
 			t.Fatalf("GetRun: %v", err)
@@ -574,7 +603,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 
 		for _, limit := range []int{2, 10} {
-			got, err := st.ListExpiredCheckpointsForFinalization(ctx, limit)
+			got, err := st.ListExpiredCheckpointsForFinalization(ctx, nil, limit)
 			if err != nil {
 				t.Fatalf("ListExpiredCheckpointsForFinalization(%d): %v", limit, err)
 			}
@@ -586,6 +615,33 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 				if cp.RunID != want[i] || cp.Decision != ApprovalDecisionExpired || string(cp.CheckpointBlob) != `{"step":1}` {
 					t.Fatalf("checkpoint %d = %+v, want expired %q with payload", i, cp, want[i])
 				}
+			}
+		}
+
+		// Cursor pagination walks past tied expires_at rows without skipping or repeating.
+		var walked []string
+		var cursor *ExpiredCheckpointCursor
+		for {
+			page, err := st.ListExpiredCheckpointsForFinalization(ctx, cursor, 1)
+			if err != nil {
+				t.Fatalf("cursor page after %+v: %v", cursor, err)
+			}
+			if len(page) == 0 {
+				break
+			}
+			walked = append(walked, page[0].RunID)
+			cursor = &ExpiredCheckpointCursor{
+				ExpiresAt: page[0].ExpiresAt,
+				RunID:     page[0].RunID,
+			}
+		}
+		wantWalked := []string{"older", "a-tied", "b-tied"}
+		if len(walked) != len(wantWalked) {
+			t.Fatalf("cursor walked %v, want %v", walked, wantWalked)
+		}
+		for i := range wantWalked {
+			if walked[i] != wantWalked[i] {
+				t.Fatalf("cursor walked %v, want %v", walked, wantWalked)
 			}
 		}
 	})
