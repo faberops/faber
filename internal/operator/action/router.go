@@ -34,7 +34,7 @@ type RouterConfig struct {
 	K8sExecutor     *K8sActionExecutor
 	WebhookExecutor *WebhookExecutor
 	PostCheck       *PostCheckRunner
-	ReviewAnswers   *ReviewAnswerTracker
+	ReviewAnswers   ReviewAnswerStore
 	Notifier        func(ctx context.Context, req NotifyActionRequest) error
 	RevertPR        RevertPRFunc
 	OnDemote        func(ctx context.Context, outcome *PostCheckOutcome) error
@@ -50,7 +50,7 @@ type Router struct {
 	k8sExec       *K8sActionExecutor
 	webhook       *WebhookExecutor
 	postCheck     *PostCheckRunner
-	reviewAnswers *ReviewAnswerTracker
+	reviewAnswers ReviewAnswerStore
 	notifier      func(ctx context.Context, req NotifyActionRequest) error
 	revertPR      RevertPRFunc
 	onDemote      func(ctx context.Context, outcome *PostCheckOutcome) error

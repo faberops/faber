@@ -15,9 +15,11 @@ import (
 	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/ocitool"
@@ -722,7 +724,7 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 			K8sExecutor:     k8sExec,
 			WebhookExecutor: webhookExec,
 			PostCheck:       postCheckRunner,
-			ReviewAnswers:   r.reviewAnswerTracker(),
+			ReviewAnswers:   r.reviewAnswerStore(),
 			Notifier:        notifyFn,
 			OnDemote:        onDemote,
 			Now:             r.Now,
@@ -933,6 +935,11 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 	title, summary, rootCause, lesson, suggestedRule := parsePROutputFields(opts.Output)
 	actCopy := m.Action
 
+	globalKillSwitch := false
+	if paused, _, pauseErr := r.checkSystemPaused(ctx); pauseErr == nil && paused {
+		globalKillSwitch = true
+	}
+
 	req := action.DispatchRequest{
 		ActionName:       actCopy.Name,
 		Action:           &actCopy,
@@ -943,6 +950,7 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 		PlaybookVerified: pb != nil && pb.Status.VerificationState.IsVerified(),
 		TrustPolicy:      opts.Resolved.TrustPolicy,
 		EarnedTrust:      resolveActionEarnedTrust(auto, actCopy.Name),
+		GlobalKillSwitch: globalKillSwitch,
 		DryRun:           opts.Run != nil && opts.Run.Spec.DryRun,
 		HumanApproved:    opts.HumanApproved,
 		HumanRejected:    opts.HumanRejected,
@@ -1418,7 +1426,13 @@ func buildReviewPRActionRequest(
 		statusCtx = act.ReviewPR.EffectiveCommitStatusContext()
 	}
 
+	var repoKey string
+	if opts.Resolved != nil {
+		repoKey = reviewPRRepoKey(opts.Resolved.PrimaryRepo)
+	}
+
 	return &action.ReviewPRActionRequest{
+		RepoKey:             repoKey,
 		PRNumber:            prNum,
 		CommitSHA:           commitSHA,
 		Summary:             reviewSummary,
@@ -1637,6 +1651,16 @@ func hasReviewPRPlaybookAction(pb *faberv1beta1.Playbook) bool {
 	return findReviewPRPlaybookAction(pb) != nil
 }
 
+const annotationReviewAnswerDelivery = "faberops.dev/review-answer-delivery"
+
+type reviewAnswerDeliveryState struct {
+	Kind          string `json:"kind"`
+	ActionName    string `json:"actionName,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	StatusPosted  bool   `json:"statusPosted,omitempty"`
+	CommentPosted bool   `json:"commentPosted,omitempty"`
+}
+
 func findReviewPRPlaybookAction(pb *faberv1beta1.Playbook) *faberv1beta1.PlaybookAction {
 	if pb == nil {
 		return nil
@@ -1647,6 +1671,174 @@ func findReviewPRPlaybookAction(pb *faberv1beta1.Playbook) *faberv1beta1.Playboo
 		}
 	}
 	return nil
+}
+
+func resolveReviewPRPlaybookAction(
+	pb *faberv1beta1.Playbook,
+	auto *faberv1beta1.Automation,
+	run *faberv1beta1.AutomationRun,
+	outputMap, inputMap map[string]any,
+	matchedRoutes []MatchedPlaybookRoute,
+	preferredName string,
+) *faberv1beta1.PlaybookAction {
+	if pb == nil {
+		return nil
+	}
+	var reviewActions []*faberv1beta1.PlaybookAction
+	byName := make(map[string]*faberv1beta1.PlaybookAction)
+	byContext := make(map[string]*faberv1beta1.PlaybookAction)
+	for i := range pb.Spec.Actions {
+		act := &pb.Spec.Actions[i]
+		if act.Kind != faberv1beta1.ActionKindReviewPR {
+			continue
+		}
+		reviewActions = append(reviewActions, act)
+		name := strings.TrimSpace(act.Name)
+		if name != "" {
+			byName[name] = act
+		}
+		ctxName := act.ReviewPR.EffectiveCommitStatusContext()
+		if _, exists := byContext[ctxName]; !exists {
+			byContext[ctxName] = act
+		}
+	}
+	if len(reviewActions) == 0 {
+		return nil
+	}
+
+	if pref := strings.TrimSpace(preferredName); pref != "" {
+		if act, ok := byName[pref]; ok {
+			return act
+		}
+	}
+
+	for i := range matchedRoutes {
+		if matchedRoutes[i].Action.Kind == faberv1beta1.ActionKindReviewPR {
+			if act, ok := byName[strings.TrimSpace(matchedRoutes[i].Action.Name)]; ok {
+				return act
+			}
+			actCopy := matchedRoutes[i].Action
+			return &actCopy
+		}
+	}
+
+	if run != nil {
+		for i := len(run.Status.ActionResults) - 1; i >= 0; i-- {
+			ar := run.Status.ActionResults[i]
+			if ar.Kind == faberv1beta1.ActionKindReviewPR {
+				if act, ok := byName[strings.TrimSpace(ar.ActionName)]; ok {
+					return act
+				}
+			}
+		}
+	}
+
+	for i := range matchedRoutes {
+		if strings.EqualFold(string(matchedRoutes[i].Action.Kind), string(action.ActionKindNoop)) {
+			if act, ok := byName[strings.TrimSpace(matchedRoutes[i].Route.Target)]; ok {
+				return act
+			}
+		}
+	}
+
+	candidateNames := []string{
+		stringFromMap(outputMap, "reviewAction"),
+		stringFromMap(outputMap, "actionName"),
+		stringFromMap(inputMap, "reviewAction"),
+		stringFromMap(inputMap, "actionName"),
+		stringFromMap(inputMap, "action"),
+	}
+	if auto != nil && auto.Spec.Parameters != nil {
+		candidateNames = append(candidateNames,
+			strings.TrimSpace(auto.Spec.Parameters["reviewAction"]),
+			strings.TrimSpace(auto.Spec.Parameters["actionName"]),
+		)
+	}
+	for _, cand := range candidateNames {
+		if cand == "" {
+			continue
+		}
+		if act, ok := byName[cand]; ok {
+			return act
+		}
+	}
+
+	candidateContexts := []string{
+		stringFromMap(outputMap, "commitStatusContext"),
+		stringFromMap(outputMap, "statusContext"),
+		stringFromMap(inputMap, "commitStatusContext"),
+		stringFromMap(inputMap, "statusContext"),
+	}
+	if auto != nil && auto.Spec.Parameters != nil {
+		candidateContexts = append(candidateContexts,
+			strings.TrimSpace(auto.Spec.Parameters["commitStatusContext"]),
+			strings.TrimSpace(auto.Spec.Parameters["statusContext"]),
+		)
+	}
+	for _, ctxCand := range candidateContexts {
+		if ctxCand == "" {
+			continue
+		}
+		if act, ok := byContext[ctxCand]; ok {
+			return act
+		}
+	}
+
+	if len(reviewActions) == 1 {
+		return reviewActions[0]
+	}
+
+	var routedAction *faberv1beta1.PlaybookAction
+	routedCount := 0
+	seenRouted := make(map[string]struct{})
+	for _, route := range pb.Spec.Routes {
+		actName := strings.TrimSpace(route.Action)
+		if act, ok := byName[actName]; ok {
+			if _, seen := seenRouted[actName]; !seen {
+				seenRouted[actName] = struct{}{}
+				routedAction = act
+				routedCount++
+			}
+		}
+	}
+	if routedCount == 1 {
+		return routedAction
+	}
+
+	return reviewActions[0]
+}
+
+func reviewPRRepoKey(repo *faberv1beta1.Repository) string {
+	if repo == nil {
+		return ""
+	}
+	ef := repo.Spec.EffectiveForge()
+	host := ""
+	for _, rawURL := range []string{ef.BaseURL, ef.WebURL} {
+		if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && u.Host != "" {
+			host = strings.ToLower(strings.TrimSpace(u.Host))
+			break
+		}
+	}
+	if host == "" {
+		switch ef.Provider {
+		case faberv1beta1.ForgeProviderGitHub:
+			host = "github.com"
+		case faberv1beta1.ForgeProviderGitLab:
+			host = "gitlab.com"
+		default:
+			host = strings.ToLower(strings.TrimSpace(string(ef.Provider)))
+		}
+	}
+	owner := strings.ToLower(strings.Trim(strings.TrimSpace(ef.Owner), "/"))
+	name := strings.ToLower(strings.Trim(strings.TrimSpace(ef.Repo), "/"))
+	if owner != "" && name != "" {
+		if host != "" {
+			return host + "/" + owner + "/" + name
+		}
+		return owner + "/" + name
+	}
+	return strings.ToLower(strings.TrimSpace(repo.Namespace + "/" + repo.Name))
 }
 
 func hasMatchedReviewPRRoute(routes []MatchedPlaybookRoute) bool {
@@ -1667,7 +1859,38 @@ func hasNonNoopMatchedRoute(routes []MatchedPlaybookRoute) bool {
 	return false
 }
 
-func (r *AutomationRunReconciler) reviewAnswerTracker() *action.ReviewAnswerTracker {
+func hasMatchedNoopRoute(routes []MatchedPlaybookRoute) bool {
+	for i := range routes {
+		if strings.EqualFold(string(routes[i].Action.Kind), string(action.ActionKindNoop)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTerminalNoopReviewOutcome(output []byte, matchedRoutes []MatchedPlaybookRoute) bool {
+	if hasMatchedReviewPRRoute(matchedRoutes) || hasNonNoopMatchedRoute(matchedRoutes) {
+		return false
+	}
+	return strings.EqualFold(outputAction(output), "noop") || hasMatchedNoopRoute(matchedRoutes)
+}
+
+type storeReviewAnswerStore struct {
+	store store.Store
+}
+
+func (s storeReviewAnswerStore) Claim(ctx context.Context, key string) (bool, error) {
+	return s.store.ClaimReviewAnswer(ctx, key)
+}
+
+func (s storeReviewAnswerStore) Release(ctx context.Context, key string) error {
+	return s.store.ReleaseReviewAnswer(ctx, key)
+}
+
+func (r *AutomationRunReconciler) reviewAnswerStore() action.ReviewAnswerStore {
+	if r.Store != nil {
+		return storeReviewAnswerStore{store: r.Store}
+	}
 	r.execMu.Lock()
 	defer r.execMu.Unlock()
 	if r.reviewAnswers == nil {
@@ -1676,15 +1899,136 @@ func (r *AutomationRunReconciler) reviewAnswerTracker() *action.ReviewAnswerTrac
 	return r.reviewAnswers
 }
 
-func (r *AutomationRunReconciler) publishReviewPRNoFindings(ctx context.Context, opts routeDispatchOptions) error {
+func (r *AutomationRunReconciler) isReviewReportingKilled(
+	ctx context.Context,
+	resolved *ResolvedAutomation,
+	auto *faberv1beta1.Automation,
+) (bool, error) {
+	paused, _, err := r.checkSystemPaused(ctx)
+	if err != nil {
+		return false, err
+	}
+	if paused {
+		return true, nil
+	}
+	if resolved != nil && resolved.TrustPolicy != nil && resolved.TrustPolicy.Spec.KillSwitch {
+		return true, nil
+	}
+	if resolved == nil && auto != nil && r.Client != nil {
+		if tp, tpErr := selectMatchingTrustPolicy(ctx, r.Client, auto); tpErr == nil && tp != nil && tp.Spec.KillSwitch {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (r *AutomationRunReconciler) persistReviewAnswerDelivery(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+	state *reviewAnswerDeliveryState,
+) {
+	if r.Client == nil || run == nil {
+		return
+	}
+	var current faberv1beta1.AutomationRun
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &current); err != nil {
+		return
+	}
+	if state == nil {
+		if current.Annotations == nil {
+			return
+		}
+		if _, exists := current.Annotations[annotationReviewAnswerDelivery]; !exists {
+			return
+		}
+		delete(current.Annotations, annotationReviewAnswerDelivery)
+	} else {
+		raw, err := json.Marshal(state)
+		if err != nil {
+			return
+		}
+		if current.Annotations == nil {
+			current.Annotations = make(map[string]string)
+		}
+		current.Annotations[annotationReviewAnswerDelivery] = string(raw)
+	}
+	if err := r.Update(ctx, &current); err == nil {
+		run.Annotations = current.Annotations
+		run.ResourceVersion = current.ResourceVersion
+	}
+}
+
+func (r *AutomationRunReconciler) reconcilePendingReviewAnswer(
+	ctx context.Context,
+	run *faberv1beta1.AutomationRun,
+) (ctrl.Result, error) {
+	if run == nil || run.Annotations == nil {
+		return ctrl.Result{}, nil
+	}
+	raw := strings.TrimSpace(run.Annotations[annotationReviewAnswerDelivery])
+	if raw == "" {
+		return ctrl.Result{}, nil
+	}
+	var state reviewAnswerDeliveryState
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		r.persistReviewAnswerDelivery(ctx, run, nil)
+		return ctrl.Result{}, nil
+	}
+
+	var auto faberv1beta1.Automation
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.AutomationRef.Name}, &auto); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.persistReviewAnswerDelivery(ctx, run, nil)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	nowFn := r.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	resolved, resErr := ResolveAutomation(ctx, r.Client, &auto, ResolveOptions{Now: nowFn().UTC()})
+	if resErr != nil {
+		if state.Kind == "failure" {
+			return ctrl.Result{}, r.publishReviewPRFailure(ctx, nil, nil, &auto, run, state.Reason, &state)
+		}
+		return ctrl.Result{}, resErr
+	}
+
+	switch state.Kind {
+	case "failure":
+		err := r.publishReviewPRFailure(ctx, resolved.Playbook, resolved.PrimaryRepo, &auto, run, state.Reason, &state)
+		return ctrl.Result{}, err
+	case "noop":
+		var outputRaw []byte
+		if run.Status.Output != nil {
+			outputRaw = run.Status.Output.Raw
+		}
+		opts := routeDispatchOptions{
+			Resolved: resolved,
+			Run:      run,
+			RunID:    resolveRunID(run),
+			Output:   outputRaw,
+			Logger:   r.logger(),
+		}
+		err := r.publishReviewPRNoFindings(ctx, opts, &state)
+		return ctrl.Result{}, err
+	default:
+		r.persistReviewAnswerDelivery(ctx, run, nil)
+		return ctrl.Result{}, nil
+	}
+}
+
+func (r *AutomationRunReconciler) publishReviewPRNoFindings(
+	ctx context.Context,
+	opts routeDispatchOptions,
+	priorState *reviewAnswerDeliveryState,
+) error {
 	if opts.Run == nil || opts.Run.Spec.DryRun || opts.Resolved == nil || opts.Resolved.Playbook == nil || opts.Resolved.PrimaryRepo == nil {
 		return nil
 	}
-	if hasMatchedReviewPRRoute(opts.MatchedRoutes) || hasNonNoopMatchedRoute(opts.MatchedRoutes) {
-		return nil
-	}
-	reviewAct := findReviewPRPlaybookAction(opts.Resolved.Playbook)
-	if reviewAct == nil {
+	if priorState == nil && !isTerminalNoopReviewOutcome(opts.Output, opts.MatchedRoutes) {
 		return nil
 	}
 
@@ -1693,9 +2037,52 @@ func (r *AutomationRunReconciler) publishReviewPRNoFindings(ctx context.Context,
 	if opts.Run.Spec.Input != nil {
 		inputMap = parseJSONMap(opts.Run.Spec.Input.Raw)
 	}
+	preferredAction := ""
+	if priorState != nil {
+		preferredAction = priorState.ActionName
+	}
+	reviewAct := resolveReviewPRPlaybookAction(
+		opts.Resolved.Playbook,
+		opts.Resolved.Automation,
+		opts.Run,
+		outputMap,
+		inputMap,
+		opts.MatchedRoutes,
+		preferredAction,
+	)
+	if reviewAct == nil {
+		return nil
+	}
+
 	prNum := extractPRNumber(outputMap, inputMap, opts.Run)
 	headSHA := extractPRHeadSHA(outputMap, inputMap, opts.Run)
 	if prNum <= 0 && headSHA == "" {
+		return nil
+	}
+
+	state := reviewAnswerDeliveryState{
+		Kind:       "noop",
+		ActionName: reviewAct.Name,
+		Reason: firstNonEmptyString(
+			stringFromMap(outputMap, "summary"),
+			stringFromMap(outputMap, "reason"),
+			stringFromMap(outputMap, "message"),
+		),
+	}
+	if priorState != nil {
+		state = *priorState
+		if state.ActionName == "" {
+			state.ActionName = reviewAct.Name
+		}
+	}
+
+	killed, killErr := r.isReviewReportingKilled(ctx, opts.Resolved, opts.Resolved.Automation)
+	if killErr != nil {
+		r.persistReviewAnswerDelivery(ctx, opts.Run, &state)
+		return killErr
+	}
+	if killed {
+		r.persistReviewAnswerDelivery(ctx, opts.Run, nil)
 		return nil
 	}
 
@@ -1704,14 +2091,21 @@ func (r *AutomationRunReconciler) publishReviewPRNoFindings(ctx context.Context,
 		if opts.Logger != nil {
 			opts.Logger.Warn("unable to post no-findings review answer: forge init failed", slog.Any("error", err))
 		}
-		return nil
+		r.persistReviewAnswerDelivery(ctx, opts.Run, &state)
+		return err
 	}
 	fc, ok := forge.AsClient(drv)
 	if !ok {
+		r.persistReviewAnswerDelivery(ctx, opts.Run, nil)
 		return nil
 	}
 	if headSHA == "" && prNum > 0 {
-		if info, infoErr := fc.GetPullRequestInfo(ctx, prNum); infoErr == nil && info != nil {
+		info, infoErr := fc.GetPullRequestInfo(ctx, prNum)
+		if infoErr != nil {
+			r.persistReviewAnswerDelivery(ctx, opts.Run, &state)
+			return infoErr
+		}
+		if info != nil {
 			headSHA = strings.TrimSpace(info.HeadSHA)
 		}
 	}
@@ -1725,16 +2119,23 @@ func (r *AutomationRunReconciler) publishReviewPRNoFindings(ctx context.Context,
 	}
 	dispReq, err := r.buildActionDispatchRequest(ctx, matched, opts, false)
 	if err != nil {
+		r.persistReviewAnswerDelivery(ctx, opts.Run, &state)
 		return err
 	}
 	if dispReq.ReviewPR == nil {
+		r.persistReviewAnswerDelivery(ctx, opts.Run, nil)
 		return nil
 	}
+	dispReq.ReviewPR.RepoKey = reviewPRRepoKey(opts.Resolved.PrimaryRepo)
 	dispReq.ReviewPR.NoFindings = true
 	dispReq.ReviewPR.FromCommentCommand = hasPRCommandAnnotation(opts.Run)
 	dispReq.ReviewPR.PRNumber = prNum
 	dispReq.ReviewPR.CommitSHA = headSHA
-	if strings.TrimSpace(dispReq.ReviewPR.Summary) == "" {
+	dispReq.ReviewPR.SkipCommitStatus = state.StatusPosted
+	dispReq.ReviewPR.SkipReview = state.CommentPosted
+	if strings.TrimSpace(state.Reason) != "" {
+		dispReq.ReviewPR.Summary = state.Reason
+	} else if strings.TrimSpace(dispReq.ReviewPR.Summary) == "" {
 		dispReq.ReviewPR.Summary = firstNonEmptyString(
 			stringFromMap(outputMap, "summary"),
 			stringFromMap(outputMap, "reason"),
@@ -1744,14 +2145,36 @@ func (r *AutomationRunReconciler) publishReviewPRNoFindings(ctx context.Context,
 
 	router := action.NewRouter(action.RouterConfig{
 		Forge:         fc,
-		ReviewAnswers: r.reviewAnswerTracker(),
+		ReviewAnswers: r.reviewAnswerStore(),
 		Now:           r.Now,
 	})
 	dispRes, dispErr := router.Dispatch(ctx, dispReq)
+	if dispRes != nil && dispRes.ReviewResult != nil {
+		if dispRes.ReviewResult.CommitStatus != nil {
+			state.StatusPosted = true
+		}
+		if dispRes.ReviewResult.Review != nil || dispRes.ReviewResult.CommentSkippedDuplicate {
+			state.CommentPosted = true
+		}
+	}
+	if dispErr != nil {
+		if errors.Is(dispErr, effective.ErrSecretScanFailed) {
+			if dispRes != nil {
+				appendActionResultStatus(opts.Run, dispRes.Status)
+				_ = r.updateRunStatus(ctx, opts.Run)
+			}
+			r.persistReviewAnswerDelivery(ctx, opts.Run, nil)
+			return nil
+		}
+		r.persistReviewAnswerDelivery(ctx, opts.Run, &state)
+		return dispErr
+	}
 	if dispRes != nil {
 		appendActionResultStatus(opts.Run, dispRes.Status)
+		_ = r.updateRunStatus(ctx, opts.Run)
 	}
-	return dispErr
+	r.persistReviewAnswerDelivery(ctx, opts.Run, nil)
+	return nil
 }
 
 func (r *AutomationRunReconciler) publishReviewPRFailure(
@@ -1761,9 +2184,10 @@ func (r *AutomationRunReconciler) publishReviewPRFailure(
 	auto *faberv1beta1.Automation,
 	run *faberv1beta1.AutomationRun,
 	reason string,
-) {
+	priorState *reviewAnswerDeliveryState,
+) error {
 	if run == nil || run.Spec.DryRun {
-		return
+		return nil
 	}
 	postCtx := ctx
 	var cancel context.CancelFunc
@@ -1774,6 +2198,28 @@ func (r *AutomationRunReconciler) publishReviewPRFailure(
 		}
 		postCtx, cancel = context.WithTimeout(base, 15*time.Second)
 		defer cancel()
+	}
+
+	publicReason := action.SanitizeReviewFailureReason(reason)
+	state := reviewAnswerDeliveryState{
+		Kind:   "failure",
+		Reason: publicReason,
+	}
+	if priorState != nil {
+		state = *priorState
+		if state.Reason == "" {
+			state.Reason = publicReason
+		}
+	}
+
+	killed, killErr := r.isReviewReportingKilled(postCtx, nil, auto)
+	if killErr != nil {
+		r.persistReviewAnswerDelivery(postCtx, run, &state)
+		return killErr
+	}
+	if killed {
+		r.persistReviewAnswerDelivery(postCtx, run, nil)
+		return nil
 	}
 
 	if pb == nil && auto != nil && auto.Spec.PlaybookRef != nil && r.Client != nil {
@@ -1789,34 +2235,43 @@ func (r *AutomationRunReconciler) publishReviewPRFailure(
 		}
 	}
 	if pb == nil || repo == nil {
-		return
-	}
-	reviewAct := findReviewPRPlaybookAction(pb)
-	if reviewAct == nil {
-		return
+		return nil
 	}
 
 	inputMap := map[string]any{}
 	if run.Spec.Input != nil {
 		inputMap = parseJSONMap(run.Spec.Input.Raw)
 	}
+	reviewAct := resolveReviewPRPlaybookAction(pb, auto, run, nil, inputMap, nil, state.ActionName)
+	if reviewAct == nil {
+		return nil
+	}
+	state.ActionName = reviewAct.Name
+
 	prNum := extractPRNumber(nil, inputMap, run)
 	headSHA := extractPRHeadSHA(nil, inputMap, run)
 	if prNum <= 0 && headSHA == "" {
-		return
+		return nil
 	}
 
 	drv, err := r.buildForge(postCtx, repo)
 	if err != nil {
 		r.logger().Warn("unable to post failed review answer: forge init failed", slog.Any("error", err))
-		return
+		r.persistReviewAnswerDelivery(postCtx, run, &state)
+		return err
 	}
 	fc, ok := forge.AsClient(drv)
 	if !ok {
-		return
+		r.persistReviewAnswerDelivery(postCtx, run, nil)
+		return nil
 	}
 	if headSHA == "" && prNum > 0 {
-		if info, infoErr := fc.GetPullRequestInfo(postCtx, prNum); infoErr == nil && info != nil {
+		info, infoErr := fc.GetPullRequestInfo(postCtx, prNum)
+		if infoErr != nil {
+			r.persistReviewAnswerDelivery(postCtx, run, &state)
+			return infoErr
+		}
+		if info != nil {
 			headSHA = strings.TrimSpace(info.HeadSHA)
 		}
 	}
@@ -1824,23 +2279,39 @@ func (r *AutomationRunReconciler) publishReviewPRFailure(
 	statusCtx := reviewAct.ReviewPR.EffectiveCommitStatusContext()
 	router := action.NewRouter(action.RouterConfig{
 		Forge:         fc,
-		ReviewAnswers: r.reviewAnswerTracker(),
+		ReviewAnswers: r.reviewAnswerStore(),
 		Now:           r.Now,
 	})
-	if _, pubErr := router.PublishReviewPRFailure(postCtx, action.ReviewPRFailureRequest{
+	pubRes, pubErr := router.PublishReviewPRFailure(postCtx, action.ReviewPRFailureRequest{
+		RepoKey:             reviewPRRepoKey(repo),
 		PRNumber:            prNum,
 		CommitSHA:           headSHA,
 		CommitStatusContext: statusCtx,
-		Reason:              reason,
+		Reason:              state.Reason,
 		FromCommentCommand:  hasPRCommandAnnotation(run),
+		SkipCommitStatus:    state.StatusPosted,
+		SkipComment:         state.CommentPosted,
 		Attribution:         ResolveAttribution(r.Attribution, repo),
-	}); pubErr != nil {
+	})
+	if pubRes != nil {
+		if pubRes.CommitStatus != nil {
+			state.StatusPosted = true
+		}
+		if pubRes.Comment != nil || pubRes.CommentSkippedDuplicate {
+			state.CommentPosted = true
+		}
+	}
+	if pubErr != nil {
 		r.logger().Warn("failed to publish failed review answer on PR",
 			slog.Int("pr", prNum),
 			slog.String("context", statusCtx),
 			slog.Any("error", pubErr),
 		)
+		r.persistReviewAnswerDelivery(postCtx, run, &state)
+		return pubErr
 	}
+	r.persistReviewAnswerDelivery(postCtx, run, nil)
+	return nil
 }
 
 func extractK8sActionRequest(outputMap map[string]any, defaultNamespace string) (*action.K8sActionRequest, error) {

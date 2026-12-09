@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1065,5 +1066,68 @@ END`); err != nil {
 	}
 	if len(pending) != 0 {
 		t.Fatalf("expected 0 pending checkpoints after recovery, got %+v", pending)
+	}
+}
+
+func TestSQLiteReviewAnswerDedupDurableAndAtomic(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "dedup.db")
+	st, err := OpenSQLite(ctx, SQLiteOptions{Path: dbPath})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+
+	// Concurrent claims on the same key: exactly one winner.
+	const workers = 12
+	var winners atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			claimed, claimErr := st.ClaimReviewAnswer(ctx, "repo-a-pr-42-sha-1")
+			if claimErr != nil {
+				t.Errorf("ClaimReviewAnswer: %v", claimErr)
+				return
+			}
+			if claimed {
+				winners.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := winners.Load(); got != 1 {
+		t.Fatalf("concurrent ClaimReviewAnswer winners = %d, want 1", got)
+	}
+
+	// Release allows a subsequent reclaim.
+	if err := st.ReleaseReviewAnswer(ctx, "repo-a-pr-42-sha-1"); err != nil {
+		t.Fatalf("ReleaseReviewAnswer: %v", err)
+	}
+	reclaimed, err := st.ClaimReviewAnswer(ctx, "repo-a-pr-42-sha-1")
+	if err != nil || !reclaimed {
+		t.Fatalf("reclaim after release = (%v, %v), want (true, nil)", reclaimed, err)
+	}
+
+	// Durability across store close and reopen.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := OpenSQLite(ctx, SQLiteOptions{Path: dbPath})
+	if err != nil {
+		t.Fatalf("OpenSQLite reopen: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = reopened.Close()
+	})
+	dupAfterRestart, err := reopened.ClaimReviewAnswer(ctx, "repo-a-pr-42-sha-1")
+	if err != nil {
+		t.Fatalf("ClaimReviewAnswer after reopen: %v", err)
+	}
+	if dupAfterRestart {
+		t.Fatalf("expected ClaimReviewAnswer to return false after restart")
 	}
 }

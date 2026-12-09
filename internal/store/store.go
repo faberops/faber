@@ -514,12 +514,20 @@ type TriggerCursorStore interface {
 	UpsertTriggerCursor(ctx context.Context, cur TriggerCursor) error
 }
 
-// SystemStateStore persists operator-wide control state such as the global kill switch.
+// SystemStateStore persists operator-wide control state such as the global kill switch
+// and durable deduplication claims for pull request review answers.
 type SystemStateStore interface {
 	// GetSystemPauseState returns the persisted global pause state (default unpaused when absent).
 	GetSystemPauseState(ctx context.Context) (SystemPauseState, error)
 	// SetSystemPauseState persists the global pause state atomically.
 	SetSystemPauseState(ctx context.Context, state SystemPauseState) error
+	// ClaimReviewAnswer atomically reserves dedupKey for a pull request review or
+	// failure comment. It returns (true, nil) when this caller acquired the claim,
+	// or (false, nil) when dedupKey was already claimed.
+	ClaimReviewAnswer(ctx context.Context, dedupKey string) (bool, error)
+	// ReleaseReviewAnswer deletes an uncommitted review answer claim after a
+	// failed forge write so a subsequent retry can post the comment.
+	ReleaseReviewAnswer(ctx context.Context, dedupKey string) error
 }
 
 // MaintenanceStore provides background retention pruning and storage compaction.

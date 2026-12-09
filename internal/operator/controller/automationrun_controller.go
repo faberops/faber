@@ -192,7 +192,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if run.Status.Phase.IsTerminal() {
-		return ctrl.Result{}, nil
+		return r.reconcilePendingReviewAnswer(ctx, &run)
 	}
 
 	nowFn := r.Now
@@ -848,8 +848,10 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 		}
 		r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
-		r.publishReviewPRFailure(ctx, pb, repo, &auto, &run, storeRun.Error)
 		r.markCompletedKey(execKey)
+		if pubErr := r.publishReviewPRFailure(ctx, pb, repo, &auto, &run, storeRun.Error, nil); pubErr != nil {
+			return ctrl.Result{}, pubErr
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -986,8 +988,10 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 				r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 			}
 			r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
-			r.publishReviewPRFailure(ctx, pb, repo, &auto, &run, storeRun.Error)
 			r.markCompletedKey(execKey)
+			if pubErr := r.publishReviewPRFailure(ctx, pb, repo, &auto, &run, storeRun.Error, nil); pubErr != nil {
+				return ctrl.Result{}, pubErr
+			}
 			return ctrl.Result{}, nil
 		}
 
@@ -1096,8 +1100,10 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 					r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 				}
 				r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
-				r.publishReviewPRFailure(ctx, pb, repo, &auto, &run, storeRun.Error)
 				r.markCompletedKey(execKey)
+				if pubErr := r.publishReviewPRFailure(ctx, pb, repo, &auto, &run, storeRun.Error, nil); pubErr != nil {
+					return ctrl.Result{}, pubErr
+				}
 				return ctrl.Result{}, nil
 			}
 
@@ -1272,10 +1278,6 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "RouteFailed", err)
 	}
 
-	if err := r.publishReviewPRNoFindings(execCtx, dispatchOpts); err != nil {
-		return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "RouteFailed", err)
-	}
-
 	// Phase 3 Independent Cross-Vendor AITL PR Gatekeeper:
 	// After opening the real PR under effective trust AITL, check CI status + head SHA,
 	// invoke Model B with ONLY hard artifacts, enforce all 6 Go hard-guards, and either
@@ -1374,6 +1376,9 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		r.refreshAutomationTrustStatus(ctx, &auto, pb, resolved.TrustPolicy, nowFn().UTC())
 	}
 	r.markCompletedKey(execKey)
+	if pubErr := r.publishReviewPRNoFindings(execCtx, dispatchOpts, nil); pubErr != nil {
+		return ctrl.Result{}, pubErr
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -1594,8 +1599,10 @@ func (r *AutomationRunReconciler) failPostRun(
 		r.Metrics.RecordRunCompleted(autoName, string(faberv1beta1.RunPhaseFailed), tier, run.Spec.TriggerSource, finishedAt.Sub(startedAt), int(run.Status.Steps))
 	}
 	r.notifyRunFailed(ctx, auto, connectors, run, runID, err.Error())
-	r.publishReviewPRFailure(ctx, nil, nil, auto, run, err.Error())
 	r.markCompletedKey(execKey)
+	if pubErr := r.publishReviewPRFailure(ctx, nil, nil, auto, run, err.Error(), nil); pubErr != nil {
+		return pubErr
+	}
 	return nil
 }
 
@@ -1805,8 +1812,10 @@ func (r *AutomationRunReconciler) failRun(
 		return uerr
 	}
 	r.notifyRunFailed(ctx, auto, connectors, run, runID, err.Error())
-	r.publishReviewPRFailure(ctx, nil, nil, auto, run, err.Error())
 	r.markCompletedKey(runExecutionKey(run, runID))
+	if pubErr := r.publishReviewPRFailure(ctx, nil, nil, auto, run, err.Error(), nil); pubErr != nil {
+		return pubErr
+	}
 	return nil
 }
 

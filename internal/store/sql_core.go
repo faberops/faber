@@ -1463,6 +1463,32 @@ ON CONFLICT(id) DO UPDATE SET
 	return nil
 }
 
+func (s *sqlStore) ClaimReviewAnswer(ctx context.Context, dedupKey string) (bool, error) {
+	key := strings.TrimSpace(dedupKey)
+	if key == "" {
+		return true, nil
+	}
+	b := s.b
+	const q = `INSERT INTO review_answer_dedup (dedup_key, created_at) VALUES (?, ?) ON CONFLICT(dedup_key) DO NOTHING`
+	n, err := b.exec(ctx, q, key, b.encodeSortableTime(b.now()))
+	if err != nil {
+		return false, fmt.Errorf("store: claim review answer: %w", err)
+	}
+	return n > 0, nil
+}
+
+func (s *sqlStore) ReleaseReviewAnswer(ctx context.Context, dedupKey string) error {
+	key := strings.TrimSpace(dedupKey)
+	if key == "" {
+		return nil
+	}
+	const q = `DELETE FROM review_answer_dedup WHERE dedup_key = ?`
+	if _, err := s.b.exec(ctx, q, key); err != nil {
+		return fmt.Errorf("store: release review answer: %w", err)
+	}
+	return nil
+}
+
 func (s *sqlStore) GetShadowScorecard(ctx context.Context, since time.Time, namespaces []string) (out ShadowScorecard, err error) {
 	b := s.b
 	nsFilter := normalizeNamespaceFilter(namespaces)

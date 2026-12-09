@@ -2,7 +2,9 @@ package action
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,12 +17,21 @@ import (
 
 type recordingReviewForge struct {
 	stubForgeClient
-	reviews  []forge.PRReviewRequest
-	statuses []forge.CommitStatusRequest
-	comments []forge.CommentOnPRRequest
+	mu         sync.Mutex
+	reviews    []forge.PRReviewRequest
+	statuses   []forge.CommitStatusRequest
+	comments   []forge.CommentOnPRRequest
+	reviewErr  error
+	commentErr error
+	statusErr  error
 }
 
 func (r *recordingReviewForge) CommentOnPR(_ context.Context, req forge.CommentOnPRRequest) (*forge.CommentResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.commentErr != nil {
+		return nil, r.commentErr
+	}
 	r.comments = append(r.comments, req)
 	return &forge.CommentResult{
 		ID:  int64(len(r.comments)),
@@ -29,6 +40,11 @@ func (r *recordingReviewForge) CommentOnPR(_ context.Context, req forge.CommentO
 }
 
 func (r *recordingReviewForge) CreatePRReview(_ context.Context, req forge.PRReviewRequest) (*forge.PRReviewResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reviewErr != nil {
+		return nil, r.reviewErr
+	}
 	r.reviews = append(r.reviews, req)
 	return &forge.PRReviewResult{
 		ID:    int64(len(r.reviews)),
@@ -38,6 +54,11 @@ func (r *recordingReviewForge) CreatePRReview(_ context.Context, req forge.PRRev
 }
 
 func (r *recordingReviewForge) SetCommitStatus(_ context.Context, req forge.CommitStatusRequest) (*forge.CommitStatusResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.statusErr != nil {
+		return nil, r.statusErr
+	}
 	r.statuses = append(r.statuses, req)
 	return &forge.CommitStatusResult{
 		ID:    int64(len(r.statuses)),
@@ -418,7 +439,8 @@ func TestReviewPRNoFindingsDefaultsAndDedup(t *testing.T) {
 			EarnedTrust:      faberv1beta1.TrustLevelHITL,
 			TrustPolicy:      tp,
 			ReviewPR: &ReviewPRActionRequest{
-				PRNumber:           2087,
+				RepoKey:            "github.com/acme/demo",
+				PRNumber:           42,
 				CommitSHA:          "abcdef1234567890",
 				Summary:            "Diff matches chart defaults with no policy violations.\nSecond line ignored.",
 				NoFindings:         true,
@@ -477,7 +499,8 @@ func TestReviewPRNoFindingsDefaultsAndDedup(t *testing.T) {
 			EarnedTrust:      faberv1beta1.TrustLevelHITL,
 			TrustPolicy:      tp,
 			ReviewPR: &ReviewPRActionRequest{
-				PRNumber:           2087,
+				RepoKey:            "github.com/acme/demo",
+				PRNumber:           42,
 				CommitSHA:          "abcdef1234567890",
 				Summary:            "Nothing to flag.",
 				NoFindings:         true,
@@ -510,7 +533,8 @@ func TestReviewPRFailureReportingAndDedup(t *testing.T) {
 		router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
 
 		res, err := router.PublishReviewPRFailure(context.Background(), ReviewPRFailureRequest{
-			PRNumber:           2087,
+			RepoKey:            "github.com/acme/demo",
+			PRNumber:           42,
 			CommitSHA:          "abcdef1234567890",
 			Reason:             "context deadline exceeded",
 			FromCommentCommand: false,
@@ -535,7 +559,8 @@ func TestReviewPRFailureReportingAndDedup(t *testing.T) {
 		router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
 
 		req := ReviewPRFailureRequest{
-			PRNumber:           2087,
+			RepoKey:            "github.com/acme/demo",
+			PRNumber:           42,
 			CommitSHA:          "abcdef1234567890",
 			Reason:             "context deadline exceeded",
 			FromCommentCommand: true,
@@ -791,4 +816,276 @@ func TestReviewPROnNoFindingsConfigModes(t *testing.T) {
 			t.Fatalf("expected fallback to COMMENT when TrustPolicy restricts to HITL, got %+v", fcHITL.reviews)
 		}
 	})
+}
+
+func TestReviewPRSecretScanBlocksStatusOnlyNoFindings(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	fc := &recordingReviewForge{}
+	router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
+	secFalse := false
+
+	res, err := router.Dispatch(context.Background(), DispatchRequest{
+		Action: &faberv1beta1.PlaybookAction{
+			Name:    "review-pr",
+			Kind:    faberv1beta1.ActionKindReviewPR,
+			Ceiling: faberv1beta1.TrustLevelHITL,
+			ReviewPR: &faberv1beta1.ReviewPRConfig{
+				OnNoFindings: faberv1beta1.ReviewPROnNoFindingsStatus,
+			},
+		},
+		RequestedTrust:   faberv1beta1.TrustLevelHITL,
+		PlaybookVerified: true,
+		EarnedTrust:      faberv1beta1.TrustLevelHITL,
+		TrustPolicy: &faberv1beta1.TrustPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "default"},
+			Spec:       faberv1beta1.TrustPolicySpec{DefaultCeiling: faberv1beta1.TrustLevelHITL},
+		},
+		Evidence: &faberv1beta1.EvidenceStatus{
+			SecretScanPassed: &secFalse,
+		},
+		ReviewPR: &ReviewPRActionRequest{
+			RepoKey:    "github.com/acme/demo",
+			PRNumber:   42,
+			CommitSHA:  "abc1234deadbeef",
+			NoFindings: true,
+		},
+	})
+	if !errors.Is(err, effective.ErrSecretScanFailed) {
+		t.Fatalf("expected ErrSecretScanFailed, got %v", err)
+	}
+	if res.Status.Status != "blocked" {
+		t.Fatalf("status = %q, want blocked", res.Status.Status)
+	}
+	if len(fc.statuses) != 0 || len(fc.reviews) != 0 {
+		t.Fatalf("expected no green status or review when secret scan failed, got statuses=%d reviews=%d", len(fc.statuses), len(fc.reviews))
+	}
+}
+
+func TestReviewPRDedupScopesByRepoAtomicAndPreservesMergeGating(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	autoPolicy := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "auto"},
+		Spec:       faberv1beta1.TrustPolicySpec{DefaultCeiling: faberv1beta1.TrustLevelAuto},
+	}
+
+	t.Run("same PR number and SHA across two repos do not suppress each other", func(t *testing.T) {
+		t.Parallel()
+		tracker := NewReviewAnswerTracker()
+		fcA := &recordingReviewForge{}
+		fcB := &recordingReviewForge{}
+		rA := NewRouter(RouterConfig{Forge: fcA, ReviewAnswers: tracker, Now: func() time.Time { return now }})
+		rB := NewRouter(RouterConfig{Forge: fcB, ReviewAnswers: tracker, Now: func() time.Time { return now }})
+
+		act := &faberv1beta1.PlaybookAction{
+			Name:     "review-pr",
+			Kind:     faberv1beta1.ActionKindReviewPR,
+			Ceiling:  faberv1beta1.TrustLevelHITL,
+			ReviewPR: &faberv1beta1.ReviewPRConfig{},
+		}
+		makeReq := func(repoKey string) DispatchRequest {
+			return DispatchRequest{
+				Action:           act,
+				RequestedTrust:   faberv1beta1.TrustLevelHITL,
+				PlaybookVerified: true,
+				EarnedTrust:      faberv1beta1.TrustLevelHITL,
+				TrustPolicy:      autoPolicy,
+				ReviewPR: &ReviewPRActionRequest{
+					RepoKey:            repoKey,
+					PRNumber:           42,
+					CommitSHA:          "abcdef1234567890",
+					Summary:            "Clean diff.",
+					NoFindings:         true,
+					FromCommentCommand: true,
+				},
+			}
+		}
+
+		if _, err := rA.Dispatch(context.Background(), makeReq("github.com/acme/repo-a")); err != nil {
+			t.Fatalf("Dispatch repo A: %v", err)
+		}
+		if _, err := rB.Dispatch(context.Background(), makeReq("github.com/acme/repo-b")); err != nil {
+			t.Fatalf("Dispatch repo B: %v", err)
+		}
+		if len(fcA.reviews) != 1 || len(fcB.reviews) != 1 {
+			t.Fatalf("expected 1 review per repo, got repoA=%d repoB=%d", len(fcA.reviews), len(fcB.reviews))
+		}
+	})
+
+	t.Run("concurrent comment dispatch posts once and release allows retry after error", func(t *testing.T) {
+		t.Parallel()
+		tracker := NewReviewAnswerTracker()
+		fc := &recordingReviewForge{}
+		router := NewRouter(RouterConfig{Forge: fc, ReviewAnswers: tracker, Now: func() time.Time { return now }})
+		act := &faberv1beta1.PlaybookAction{
+			Name:     "review-pr",
+			Kind:     faberv1beta1.ActionKindReviewPR,
+			Ceiling:  faberv1beta1.TrustLevelHITL,
+			ReviewPR: &faberv1beta1.ReviewPRConfig{},
+		}
+		req := DispatchRequest{
+			Action:           act,
+			RequestedTrust:   faberv1beta1.TrustLevelHITL,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelHITL,
+			TrustPolicy:      autoPolicy,
+			ReviewPR: &ReviewPRActionRequest{
+				RepoKey:            "github.com/acme/demo",
+				PRNumber:           42,
+				CommitSHA:          "1111222233334444",
+				Summary:            "Clean diff.",
+				NoFindings:         true,
+				FromCommentCommand: true,
+			},
+		}
+
+		// First attempt fails on forge write and must release its claim.
+		fc.reviewErr = errors.New("temporary forge 502")
+		if _, err := router.Dispatch(context.Background(), req); err == nil {
+			t.Fatalf("expected error on transient forge failure")
+		}
+		fc.reviewErr = nil
+
+		// Concurrent retries must post exactly once.
+		const workers = 8
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, err := router.Dispatch(context.Background(), req); err != nil {
+					t.Errorf("concurrent Dispatch: %v", err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if len(fc.reviews) != 1 {
+			t.Fatalf("expected exactly 1 review posted across %d concurrent calls, got %d", workers, len(fc.reviews))
+		}
+	})
+
+	t.Run("APPROVE and REQUEST_CHANGES reviews are never deduplicated", func(t *testing.T) {
+		t.Parallel()
+		fc := &recordingReviewForge{}
+		router := NewRouter(RouterConfig{Forge: fc, Now: func() time.Time { return now }})
+		allowTrue := true
+		maxRisk := int32(1)
+		act := &faberv1beta1.PlaybookAction{
+			Name:    "review-pr",
+			Kind:    faberv1beta1.ActionKindReviewPR,
+			Ceiling: faberv1beta1.TrustLevelAuto,
+			ReviewPR: &faberv1beta1.ReviewPRConfig{
+				AllowApprove:           &allowTrue,
+				AllowRequestChanges:    &allowTrue,
+				MaxRiskScoreForApprove: &maxRisk,
+				OnNoFindings:           faberv1beta1.ReviewPROnNoFindingsApprove,
+			},
+		}
+
+		approveReq := DispatchRequest{
+			Action:           act,
+			RequestedTrust:   faberv1beta1.TrustLevelAuto,
+			PlaybookVerified: true,
+			EarnedTrust:      faberv1beta1.TrustLevelAuto,
+			TrustPolicy:      autoPolicy,
+			Evidence:         sealedReviewEvidence(now),
+			ReviewPR: &ReviewPRActionRequest{
+				RepoKey:        "github.com/acme/demo",
+				PRNumber:       42,
+				CommitSHA:      "aaaa1111bbbb2222",
+				Summary:        "Looks good.",
+				RequestedEvent: forge.ReviewEventApprove,
+				RiskScore:      0,
+				RiskScoreSet:   true,
+			},
+		}
+		if _, err := router.Dispatch(context.Background(), approveReq); err != nil {
+			t.Fatalf("first APPROVE: %v", err)
+		}
+		if _, err := router.Dispatch(context.Background(), approveReq); err != nil {
+			t.Fatalf("second APPROVE: %v", err)
+		}
+
+		rcReq := approveReq
+		rcReq.ReviewPR = &ReviewPRActionRequest{
+			RepoKey:        "github.com/acme/demo",
+			PRNumber:       42,
+			CommitSHA:      "aaaa1111bbbb2222",
+			Summary:        "Blocking issue found.",
+			RequestedEvent: forge.ReviewEventRequestChanges,
+			RiskScore:      4,
+			RiskScoreSet:   true,
+		}
+		if _, err := router.Dispatch(context.Background(), rcReq); err != nil {
+			t.Fatalf("first REQUEST_CHANGES: %v", err)
+		}
+		if _, err := router.Dispatch(context.Background(), rcReq); err != nil {
+			t.Fatalf("second REQUEST_CHANGES: %v", err)
+		}
+
+		noFindingsApprove := approveReq
+		noFindingsApprove.ReviewPR = &ReviewPRActionRequest{
+			RepoKey:      "github.com/acme/demo",
+			PRNumber:     42,
+			CommitSHA:    "aaaa1111bbbb2222",
+			Summary:      "No findings.",
+			RiskScore:    0,
+			RiskScoreSet: true,
+			NoFindings:   true,
+		}
+		if _, err := router.Dispatch(context.Background(), noFindingsApprove); err != nil {
+			t.Fatalf("first no-findings APPROVE: %v", err)
+		}
+		if _, err := router.Dispatch(context.Background(), noFindingsApprove); err != nil {
+			t.Fatalf("second no-findings APPROVE: %v", err)
+		}
+
+		if len(fc.reviews) != 6 {
+			t.Fatalf("expected all 6 merge-gating reviews to post without deduplication, got %d", len(fc.reviews))
+		}
+	})
+}
+
+func TestReviewPRFailureKillSwitchAndSanitization(t *testing.T) {
+	t.Parallel()
+
+	fc := &recordingReviewForge{}
+	router := NewRouter(RouterConfig{Forge: fc})
+
+	if _, err := router.PublishReviewPRFailure(context.Background(), ReviewPRFailureRequest{
+		RepoKey:            "github.com/acme/demo",
+		PRNumber:           42,
+		CommitSHA:          "abcdef1234567890",
+		Reason:             "context deadline exceeded",
+		FromCommentCommand: true,
+		KillSwitchActive:   true,
+	}); err != nil {
+		t.Fatalf("PublishReviewPRFailure with kill switch: %v", err)
+	}
+	if len(fc.statuses) != 0 || len(fc.comments) != 0 {
+		t.Fatalf("expected zero forge writes when kill switch is active, got statuses=%d comments=%d", len(fc.statuses), len(fc.comments))
+	}
+
+	// Raw internal error containing secret/URL must be sanitized before publishing.
+	if _, err := router.PublishReviewPRFailure(context.Background(), ReviewPRFailureRequest{
+		RepoKey:            "github.com/acme/demo",
+		PRNumber:           42,
+		CommitSHA:          "abcdef1234567890",
+		Reason:             "Post https://internal-llm.corp.local/v1/chat: Bearer sk-live-secret-123 failed with 500",
+		FromCommentCommand: true,
+	}); err != nil {
+		t.Fatalf("PublishReviewPRFailure raw error: %v", err)
+	}
+	if len(fc.statuses) != 1 || strings.Contains(fc.statuses[0].Description, "sk-live-secret") || strings.Contains(fc.statuses[0].Description, "internal-llm") {
+		t.Fatalf("expected sanitized status description, got %+v", fc.statuses)
+	}
+	if len(fc.comments) != 1 || strings.Contains(fc.comments[0].Body, "sk-live-secret") || strings.Contains(fc.comments[0].Body, "internal-llm") {
+		t.Fatalf("expected sanitized failure comment, got %+v", fc.comments)
+	}
 }

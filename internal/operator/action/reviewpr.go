@@ -23,38 +23,37 @@ import (
 // and never qualify for automatic approval.
 const DefaultMissingReviewRiskScore int32 = 3
 
-const maxTrackedReviewAnswers = 2048
-
-// ReviewAnswerTracker deduplicates identical pull request review comments and
-// failure comments posted at the same head commit SHA.
-type ReviewAnswerTracker struct {
-	mu    sync.Mutex
-	seen  map[string]struct{}
-	order []string
+// ReviewAnswerStore atomically claims and releases same-head pull request
+// comment deduplication keys so repeated or concurrent runs never post two
+// identical comments at the same head SHA.
+type ReviewAnswerStore interface {
+	// Claim atomically reserves key. It returns (true, nil) if this caller
+	// acquired the claim and may post the comment, or (false, nil) if key
+	// is already claimed or posted.
+	Claim(ctx context.Context, key string) (claimed bool, err error)
+	// Release removes an uncommitted claim when the forge write fails so a
+	// subsequent retry can post the comment.
+	Release(ctx context.Context, key string) error
 }
 
-// NewReviewAnswerTracker returns a bounded in-memory tracker for posted PR review answers.
+// ReviewAnswerTracker is an atomic in-memory ReviewAnswerStore used as the
+// fallback when no durable store is configured.
+type ReviewAnswerTracker struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+}
+
+// NewReviewAnswerTracker returns an atomic in-memory tracker for posted PR review comments.
 func NewReviewAnswerTracker() *ReviewAnswerTracker {
 	return &ReviewAnswerTracker{
 		seen: make(map[string]struct{}),
 	}
 }
 
-// Has reports whether key was already recorded.
-func (t *ReviewAnswerTracker) Has(key string) bool {
+// Claim atomically reserves key, returning true only for the first caller.
+func (t *ReviewAnswerTracker) Claim(_ context.Context, key string) (bool, error) {
 	if t == nil || key == "" {
-		return false
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	_, ok := t.seen[key]
-	return ok
-}
-
-// Mark records key in the tracker, evicting the oldest entry once bounded capacity is reached.
-func (t *ReviewAnswerTracker) Mark(key string) {
-	if t == nil || key == "" {
-		return
+		return true, nil
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -62,29 +61,65 @@ func (t *ReviewAnswerTracker) Mark(key string) {
 		t.seen = make(map[string]struct{})
 	}
 	if _, exists := t.seen[key]; exists {
-		return
+		return false, nil
 	}
 	t.seen[key] = struct{}{}
-	t.order = append(t.order, key)
-	if len(t.order) > maxTrackedReviewAnswers {
-		evict := t.order[0]
-		t.order = t.order[1:]
-		delete(t.seen, evict)
-	}
+	return true, nil
 }
 
-func reviewAnswerDedupKey(prNumber int, commitSHA, kind, body string, comments []forge.PRReviewComment) string {
+// Release removes key so a retry after a failed forge write may claim it again.
+func (t *ReviewAnswerTracker) Release(_ context.Context, key string) error {
+	if t == nil || key == "" {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.seen, key)
+	return nil
+}
+
+func reviewAnswerDedupKey(repoKey string, prNumber int, commitSHA, kind, body string, comments []forge.PRReviewComment) string {
 	sha := strings.TrimSpace(commitSHA)
 	if prNumber <= 0 || sha == "" {
 		return ""
 	}
+	repo := strings.ToLower(strings.TrimSpace(repoKey))
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d\x00%s\x00%s\x00%s", prNumber, sha, kind, strings.TrimSpace(body))
+	fmt.Fprintf(&b, "%s\x00%d\x00%s\x00%s\x00%s", repo, prNumber, sha, kind, strings.TrimSpace(body))
 	for _, c := range comments {
 		fmt.Fprintf(&b, "\x00%s:%d:%s:%s:%s", c.Path, c.Line, c.Side, strings.TrimSpace(c.Body), strings.TrimSpace(c.Suggestion))
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
+}
+
+// SanitizeReviewFailureReason maps raw internal error text to a short, safe
+// public reason suitable for forge commit statuses and PR comments. Detailed
+// errors remain in AutomationRun status and operator logs.
+func SanitizeReviewFailureReason(raw string) string {
+	trimmed := firstReviewSentence(raw)
+	if trimmed == "" {
+		return "review run failed"
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.Contains(lower, "context deadline exceeded"):
+		return "context deadline exceeded"
+	case strings.Contains(lower, "context canceled"):
+		return "review run canceled"
+	case strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests") || strings.Contains(lower, "status 429") || strings.Contains(lower, "http 429"):
+		return "provider rate limit exceeded"
+	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, "forbidden") || strings.Contains(lower, "invalid api key") || strings.Contains(lower, "authentication") || strings.Contains(lower, "status 401") || strings.Contains(lower, "status 403"):
+		return "provider authentication failed"
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host") || strings.Contains(lower, "dial tcp") || strings.Contains(lower, "tls:") || strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "unexpected eof"):
+		return "network error while running review"
+	case strings.Contains(lower, "secret scan") || strings.Contains(lower, "diff policy") || strings.Contains(lower, "evidence"):
+		return "review blocked by safety policy"
+	case strings.Contains(lower, "spend cap") || strings.Contains(lower, "budget") || strings.Contains(lower, "circuit"):
+		return "review stopped by budget or circuit limit"
+	default:
+		return "review run failed (check operator logs for details)"
+	}
 }
 
 func shortCommitSHA(sha string) string {
@@ -111,6 +146,9 @@ func resolveNoFindingsMode(cfg *faberv1beta1.ReviewPRConfig, fromCommentCommand 
 // inline diff comments, destructive-diff signals, and cross-vendor AITL verifier
 // metadata for a review_pr action.
 type ReviewPRActionRequest struct {
+	// RepoKey uniquely identifies the forge host and repository (for example
+	// "github.com/acme/demo") so comment deduplication never collides across repos.
+	RepoKey             string
 	PRNumber            int
 	CommitSHA           string
 	Summary             string
@@ -130,6 +168,11 @@ type ReviewPRActionRequest struct {
 	// FromCommentCommand reports whether the run was triggered by an explicit pull
 	// request comment command (such as "@faber review").
 	FromCommentCommand bool
+
+	// SkipReview and SkipCommitStatus allow delivery retries to post only the
+	// part of a no-findings answer that has not yet been delivered.
+	SkipReview       bool
+	SkipCommitStatus bool
 
 	ChangedPaths      []string
 	ChangedKinds      []string
@@ -165,12 +208,16 @@ type ReviewPRActionResult struct {
 // ReviewPRFailureRequest describes a failed pull request review run so Faber can
 // report an error commit status and, for comment-command runs, a short PR comment.
 type ReviewPRFailureRequest struct {
+	RepoKey             string
 	PRNumber            int
 	CommitSHA           string
 	CommitStatusContext string
 	Reason              string
 	TargetURL           string
 	FromCommentCommand  bool
+	KillSwitchActive    bool
+	SkipCommitStatus    bool
+	SkipComment         bool
 	Attribution         *forge.Attribution
 }
 
@@ -581,9 +628,23 @@ func (r *Router) dispatchReviewPR(
 	}
 
 	body := renderReviewPRBody(reviewReq, outcome)
-	dedupKey := reviewAnswerDedupKey(reviewReq.PRNumber, reviewReq.CommitSHA, "review:"+string(outcome.EffectiveEvent), body, reviewReq.Comments)
 	var prReviewRes *forge.PRReviewResult
-	skippedDup := dedupKey != "" && r.reviewAnswers.Has(dedupKey)
+	var skippedDup bool
+	var dedupKey string
+	var claimed bool
+	if outcome.EffectiveEvent == forge.ReviewEventComment {
+		dedupKey = reviewAnswerDedupKey(reviewReq.RepoKey, reviewReq.PRNumber, reviewReq.CommitSHA, "review:"+string(outcome.EffectiveEvent), body, reviewReq.Comments)
+		if dedupKey != "" && r.reviewAnswers != nil {
+			var claimErr error
+			claimed, claimErr = r.reviewAnswers.Claim(ctx, dedupKey)
+			if claimErr != nil {
+				res.Status.Status = "failed"
+				res.Status.Message = truncateActionMessage(claimErr.Error())
+				return res, claimErr
+			}
+			skippedDup = !claimed
+		}
+	}
 	if !skippedDup {
 		prReviewRes, err = r.forge.CreatePRReview(ctx, forge.PRReviewRequest{
 			PRNumber:  reviewReq.PRNumber,
@@ -593,11 +654,13 @@ func (r *Router) dispatchReviewPR(
 			Comments:  reviewReq.Comments,
 		})
 		if err != nil {
+			if claimed && r.reviewAnswers != nil {
+				_ = r.reviewAnswers.Release(ctx, dedupKey)
+			}
 			res.Status.Status = "failed"
 			res.Status.Message = truncateActionMessage(err.Error())
 			return res, err
 		}
-		r.reviewAnswers.Mark(dedupKey)
 	}
 
 	statusRes, err := r.forge.SetCommitStatus(ctx, forge.CommitStatusRequest{
@@ -650,6 +713,12 @@ func (r *Router) dispatchReviewPRNoFindings(
 	res *DispatchResult,
 	reviewReq ReviewPRActionRequest,
 ) (*DispatchResult, error) {
+	if res.Evidence != nil && res.Evidence.SecretScanPassed != nil && !*res.Evidence.SecretScanPassed {
+		res.Status.Status = "blocked"
+		res.Status.Message = truncateActionMessage(effective.ErrSecretScanFailed.Error())
+		return res, effective.ErrSecretScanFailed
+	}
+
 	var cfg *faberv1beta1.ReviewPRConfig
 	if req.Action != nil {
 		cfg = req.Action.ReviewPR
@@ -676,7 +745,7 @@ func (r *Router) dispatchReviewPRNoFindings(
 
 	if mode == faberv1beta1.ReviewPROnNoFindingsStatus {
 		var statusRes *forge.CommitStatusResult
-		if strings.TrimSpace(reviewReq.CommitSHA) != "" {
+		if !reviewReq.SkipCommitStatus && strings.TrimSpace(reviewReq.CommitSHA) != "" {
 			var err error
 			statusRes, err = r.forge.SetCommitStatus(ctx, forge.CommitStatusRequest{
 				SHA:         strings.TrimSpace(reviewReq.CommitSHA),
@@ -686,6 +755,11 @@ func (r *Router) dispatchReviewPRNoFindings(
 				TargetURL:   reviewReq.TargetURL,
 			})
 			if err != nil {
+				res.ReviewResult = &ReviewPRActionResult{
+					CommitStatusContext:     statusContext,
+					CommitStatusState:       forge.CommitStatusStateSuccess,
+					CommitStatusDescription: statusDesc,
+				}
 				res.Status.Status = "failed"
 				res.Status.Message = truncateActionMessage(err.Error())
 				return res, err
@@ -706,12 +780,6 @@ func (r *Router) dispatchReviewPRNoFindings(
 		doneTS := metav1.NewTime(r.now().UTC())
 		res.Status.ExecutedAt = &doneTS
 		return res, nil
-	}
-
-	if res.Evidence != nil && res.Evidence.SecretScanPassed != nil && !*res.Evidence.SecretScanPassed {
-		res.Status.Status = "blocked"
-		res.Status.Message = truncateActionMessage(effective.ErrSecretScanFailed.Error())
-		return res, effective.ErrSecretScanFailed
 	}
 
 	outcome := reviewPolicyOutcome{
@@ -743,28 +811,49 @@ func (r *Router) dispatchReviewPRNoFindings(
 		}
 	}
 
-	body := renderNoFindingsReviewBody(reviewReq)
-	dedupKey := reviewAnswerDedupKey(reviewReq.PRNumber, reviewReq.CommitSHA, "review:"+string(outcome.EffectiveEvent), body, nil)
-	var prReviewRes *forge.PRReviewResult
-	skippedDup := dedupKey != "" && r.reviewAnswers.Has(dedupKey)
-	if !skippedDup {
-		var err error
-		prReviewRes, err = r.forge.CreatePRReview(ctx, forge.PRReviewRequest{
-			PRNumber:  reviewReq.PRNumber,
-			CommitSHA: reviewReq.CommitSHA,
-			Body:      body,
-			Event:     outcome.EffectiveEvent,
-		})
-		if err != nil {
-			res.Status.Status = "failed"
-			res.Status.Message = truncateActionMessage(err.Error())
-			return res, err
+	var (
+		prReviewRes *forge.PRReviewResult
+		statusRes   *forge.CommitStatusResult
+		skippedDup  bool
+		errs        []error
+	)
+
+	if !reviewReq.SkipReview {
+		body := renderNoFindingsReviewBody(reviewReq)
+		var dedupKey string
+		var claimed bool
+		var claimFailed bool
+		if outcome.EffectiveEvent == forge.ReviewEventComment {
+			dedupKey = reviewAnswerDedupKey(reviewReq.RepoKey, reviewReq.PRNumber, reviewReq.CommitSHA, "review:"+string(outcome.EffectiveEvent), body, nil)
+			if dedupKey != "" && r.reviewAnswers != nil {
+				var claimErr error
+				claimed, claimErr = r.reviewAnswers.Claim(ctx, dedupKey)
+				if claimErr != nil {
+					errs = append(errs, claimErr)
+					claimFailed = true
+				} else {
+					skippedDup = !claimed
+				}
+			}
 		}
-		r.reviewAnswers.Mark(dedupKey)
+		if !claimFailed && !skippedDup {
+			var err error
+			prReviewRes, err = r.forge.CreatePRReview(ctx, forge.PRReviewRequest{
+				PRNumber:  reviewReq.PRNumber,
+				CommitSHA: reviewReq.CommitSHA,
+				Body:      body,
+				Event:     outcome.EffectiveEvent,
+			})
+			if err != nil {
+				if claimed && r.reviewAnswers != nil {
+					_ = r.reviewAnswers.Release(ctx, dedupKey)
+				}
+				errs = append(errs, err)
+			}
+		}
 	}
 
-	var statusRes *forge.CommitStatusResult
-	if strings.TrimSpace(reviewReq.CommitSHA) != "" {
+	if !reviewReq.SkipCommitStatus && strings.TrimSpace(reviewReq.CommitSHA) != "" {
 		var err error
 		statusRes, err = r.forge.SetCommitStatus(ctx, forge.CommitStatusRequest{
 			SHA:         strings.TrimSpace(reviewReq.CommitSHA),
@@ -774,9 +863,7 @@ func (r *Router) dispatchReviewPRNoFindings(
 			TargetURL:   reviewReq.TargetURL,
 		})
 		if err != nil {
-			res.Status.Status = "failed"
-			res.Status.Message = truncateActionMessage(err.Error())
-			return res, err
+			errs = append(errs, err)
 		}
 	}
 
@@ -795,6 +882,12 @@ func (r *Router) dispatchReviewPRNoFindings(
 		DestructiveReason:       outcome.DestructiveReason,
 		CommentSkippedDuplicate: skippedDup,
 	}
+	if combinedErr := errors.Join(errs...); combinedErr != nil {
+		res.Status.Status = "failed"
+		res.Status.Message = truncateActionMessage(combinedErr.Error())
+		return res, combinedErr
+	}
+
 	res.Status.Status = "succeeded"
 	if prReviewRes != nil && strings.TrimSpace(prReviewRes.URL) != "" {
 		res.Status.Target = prReviewRes.URL
@@ -812,8 +905,11 @@ func (r *Router) dispatchReviewPRNoFindings(
 
 // PublishReviewPRFailure posts an error commit status for a failed pull request
 // review run and, when triggered by a comment command, a short comment with the
-// failure reason (deduplicated per PR and head commit SHA).
+// sanitized failure reason (deduplicated per repo, PR, and head commit SHA).
 func (r *Router) PublishReviewPRFailure(ctx context.Context, req ReviewPRFailureRequest) (*ReviewPRFailureResult, error) {
+	if req.KillSwitchActive {
+		return &ReviewPRFailureResult{}, nil
+	}
 	if r.forge == nil {
 		return nil, errors.New("action: forge client is required for review_pr failure reporting")
 	}
@@ -821,10 +917,7 @@ func (r *Router) PublishReviewPRFailure(ctx context.Context, req ReviewPRFailure
 	if statusContext == "" {
 		statusContext = faberv1beta1.DefaultCommitStatusContext
 	}
-	reason := firstReviewSentence(req.Reason)
-	if reason == "" {
-		reason = "review run failed"
-	}
+	reason := SanitizeReviewFailureReason(req.Reason)
 	statusDesc := forgetypes.TruncateCommitStatusDescription(reason)
 	out := &ReviewPRFailureResult{
 		CommitStatusContext:     statusContext,
@@ -833,37 +926,51 @@ func (r *Router) PublishReviewPRFailure(ctx context.Context, req ReviewPRFailure
 	}
 
 	var errs []error
-	if sha := strings.TrimSpace(req.CommitSHA); sha != "" {
-		statusRes, err := r.forge.SetCommitStatus(ctx, forge.CommitStatusRequest{
-			SHA:         sha,
-			Context:     statusContext,
-			State:       forge.CommitStatusStateError,
-			Description: statusDesc,
-			TargetURL:   req.TargetURL,
-		})
-		if err != nil {
-			errs = append(errs, err)
-		} else {
-			out.CommitStatus = statusRes
+	if !req.SkipCommitStatus {
+		if sha := strings.TrimSpace(req.CommitSHA); sha != "" {
+			statusRes, err := r.forge.SetCommitStatus(ctx, forge.CommitStatusRequest{
+				SHA:         sha,
+				Context:     statusContext,
+				State:       forge.CommitStatusStateError,
+				Description: statusDesc,
+				TargetURL:   req.TargetURL,
+			})
+			if err != nil {
+				errs = append(errs, err)
+			} else {
+				out.CommitStatus = statusRes
+			}
 		}
 	}
 
-	if req.FromCommentCommand && req.PRNumber > 0 {
+	if !req.SkipComment && req.FromCommentCommand && req.PRNumber > 0 {
 		body := renderReviewPRFailureComment(req.CommitSHA, reason)
-		dedupKey := reviewAnswerDedupKey(req.PRNumber, req.CommitSHA, "failure-comment", body, nil)
-		if dedupKey != "" && r.reviewAnswers.Has(dedupKey) {
-			out.CommentSkippedDuplicate = true
-		} else {
+		dedupKey := reviewAnswerDedupKey(req.RepoKey, req.PRNumber, req.CommitSHA, "failure-comment", body, nil)
+		var claimed bool
+		var claimFailed bool
+		if dedupKey != "" && r.reviewAnswers != nil {
+			var claimErr error
+			claimed, claimErr = r.reviewAnswers.Claim(ctx, dedupKey)
+			if claimErr != nil {
+				errs = append(errs, claimErr)
+				claimFailed = true
+			} else if !claimed {
+				out.CommentSkippedDuplicate = true
+			}
+		}
+		if !claimFailed && !out.CommentSkippedDuplicate {
 			commentRes, err := r.forge.CommentOnPR(ctx, forge.CommentOnPRRequest{
 				PRNumber:    req.PRNumber,
 				Body:        body,
 				Attribution: req.Attribution,
 			})
 			if err != nil {
+				if claimed && r.reviewAnswers != nil {
+					_ = r.reviewAnswers.Release(ctx, dedupKey)
+				}
 				errs = append(errs, err)
 			} else {
 				out.Comment = commentRes
-				r.reviewAnswers.Mark(dedupKey)
 			}
 		}
 	}
