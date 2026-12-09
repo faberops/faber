@@ -206,3 +206,22 @@ func (d *Driver) MergePR(ctx context.Context, req forgetypes.AutoMergeRequest) (
 		CommitSHA:   sha,
 	}, nil
 }
+
+// AddReaction adds an emoji reaction to a GitHub issue, pull request, issue comment,
+// or pull request review comment.
+func (d *Driver) AddReaction(ctx context.Context, req forgetypes.AddReactionRequest) error {
+	if req.TargetID <= 0 {
+		return errors.New("forge/github: reaction target ID must be positive")
+	}
+	if strings.TrimSpace(string(req.Reaction)) == "" {
+		return errors.New("forge/github: reaction content is required")
+	}
+	token, err := d.getToken(ctx)
+	if err != nil {
+		return forgetypes.SanitizeError(err)
+	}
+	if err := d.client.AddReaction(ctx, token, d.owner, d.repo, req.TargetKind, req.TargetID, req.Reaction); err != nil {
+		return forgetypes.SanitizeError(err, token)
+	}
+	return nil
+}

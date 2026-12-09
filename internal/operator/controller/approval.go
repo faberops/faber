@@ -858,6 +858,7 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 	}
 	if run != nil {
 		r.notifyPROpened(ctx, &auto, resolved.Connectors, run, cp.RunID)
+		r.reactRunSucceeded(ctx, resolved, run, run.Status.PR != nil && run.Status.PR.URL != "")
 		if run.Status.Verification != nil && run.Status.Verification.State == faberv1beta1.VerificationStateVerified {
 			r.refreshAutomationTrustStatus(ctx, &auto, pb, resolved.TrustPolicy, finishedAt)
 		}
@@ -924,6 +925,7 @@ func (r *AutomationRunReconciler) failApprovedResume(
 		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1beta1.RunPhaseFailed), tier, triggerSrc, finishedAt.Sub(startedAt), steps)
 	}
 	r.notifyRunFailed(ctx, auto, connectors, run, cp.RunID, err.Error())
+	r.reactRunFailed(ctx, auto, nil, connectors, run)
 	r.markCompletedKey(runExecutionKey(run, cp.RunID))
 	return nil
 }

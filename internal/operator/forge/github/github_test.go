@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -319,5 +320,106 @@ func TestGitHubForgeClientActions(t *testing.T) {
 	}
 	if !merged.Merged || merged.CommitSHA != "mergesha333" || restMerges.Load() != 1 {
 		t.Fatalf("MergePR = %+v, calls=%d", merged, restMerges.Load())
+	}
+}
+
+func TestDriverAddReaction(t *testing.T) {
+	t.Parallel()
+
+	type rxCall struct {
+		Path    string
+		Content string
+	}
+	var (
+		mu       sync.Mutex
+		calls    []rxCall
+		comments int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/comments") {
+			mu.Lock()
+			comments++
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1}`))
+			return
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode reaction body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		calls = append(calls, rxCall{Path: r.URL.Path, Content: body["content"]})
+		mu.Unlock()
+
+		// Return 200 for +1 to verify idempotent already-reacted handling, 201 otherwise.
+		if body["content"] == string(forge.ReactionThumbsUp) {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
+		_, _ = w.Write([]byte(`{"id":99}`))
+	}))
+	defer srv.Close()
+
+	drv, err := forgegithub.New(forgegithub.Config{
+		APIBaseURL:    srv.URL,
+		Owner:         "faberops",
+		Repo:          "demo",
+		DefaultBranch: "main",
+		Token:         "ghp_reaction_test_token",
+		HTTPClient:    srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewDriverWithToken: %v", err)
+	}
+	rc, ok := forge.AsReactionClient(drv)
+	if !ok {
+		t.Fatal("expected GitHub driver to implement forge.ReactionClient")
+	}
+
+	cases := []struct {
+		req      forge.AddReactionRequest
+		wantPath string
+	}{
+		{
+			req:      forge.AddReactionRequest{TargetKind: forge.ReactionTargetIssueComment, TargetID: 551, Reaction: forge.ReactionEyes},
+			wantPath: "/repos/faberops/demo/issues/comments/551/reactions",
+		},
+		{
+			req:      forge.AddReactionRequest{TargetKind: forge.ReactionTargetIssueComment, TargetID: 551, Reaction: forge.ReactionRocket},
+			wantPath: "/repos/faberops/demo/issues/comments/551/reactions",
+		},
+		{
+			req:      forge.AddReactionRequest{TargetKind: forge.ReactionTargetIssue, TargetID: 42, Reaction: forge.ReactionThumbsUp},
+			wantPath: "/repos/faberops/demo/issues/42/reactions",
+		},
+		{
+			req:      forge.AddReactionRequest{TargetKind: forge.ReactionTargetPRReviewComment, TargetID: 889, Reaction: forge.ReactionConfused},
+			wantPath: "/repos/faberops/demo/pulls/comments/889/reactions",
+		},
+	}
+
+	for _, tc := range cases {
+		if err := rc.AddReaction(context.Background(), tc.req); err != nil {
+			t.Fatalf("AddReaction(%+v): %v", tc.req, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if comments != 0 {
+		t.Fatalf("expected 0 comments posted, got %d", comments)
+	}
+	if len(calls) != len(cases) {
+		t.Fatalf("expected %d reaction calls, got %d", len(cases), len(calls))
+	}
+	for i, tc := range cases {
+		if calls[i].Path != tc.wantPath || calls[i].Content != string(tc.req.Reaction) {
+			t.Errorf("call %d = %+v, want path=%q content=%q", i, calls[i], tc.wantPath, tc.req.Reaction)
+		}
 	}
 }

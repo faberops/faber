@@ -1009,6 +1009,39 @@ func FallbackText(s, fallback string) string {
 	return strings.TrimSpace(s)
 }
 
+// ReactionTargetKind identifies the forge object that receives an acknowledgement reaction.
+type ReactionTargetKind string
+
+const (
+	// ReactionTargetIssue targets an issue or pull request by number.
+	ReactionTargetIssue ReactionTargetKind = "issue"
+	// ReactionTargetIssueComment targets an issue or pull request conversation comment by ID.
+	ReactionTargetIssueComment ReactionTargetKind = "issue_comment"
+	// ReactionTargetPRReviewComment targets a pull request inline review comment by ID.
+	ReactionTargetPRReviewComment ReactionTargetKind = "pull_request_review_comment"
+)
+
+// Reaction identifies a supported forge reaction content value.
+type Reaction string
+
+const (
+	// ReactionEyes acknowledges that Faber started processing the trigger.
+	ReactionEyes Reaction = "eyes"
+	// ReactionRocket indicates Faber opened or updated a pull request.
+	ReactionRocket Reaction = "rocket"
+	// ReactionThumbsUp indicates Faber finished with nothing to change.
+	ReactionThumbsUp Reaction = "+1"
+	// ReactionConfused indicates Faber failed to complete the run.
+	ReactionConfused Reaction = "confused"
+)
+
+// AddReactionRequest specifies a reaction to add on a forge issue or comment.
+type AddReactionRequest struct {
+	TargetKind ReactionTargetKind
+	TargetID   int64
+	Reaction   Reaction
+}
+
 func sanitizeBranchSegment(raw string) string {
 	var b strings.Builder
 	prevDash := false

@@ -82,6 +82,37 @@ const (
 	// by PostMergeVerifier on post-merge regression.
 	AnnotationRevertPRURL = "faberops.dev/revert-pr-url"
 
+	// AnnotationReactionTargetKind records the integration target kind that triggered
+	// this run so Faber can acknowledge lifecycle transitions with reactions.
+	AnnotationReactionTargetKind = "faberops.dev/reaction-target-kind"
+
+	// AnnotationReactionTargetID records the triggering object identifier (GitHub issue
+	// number or comment ID, Slack message timestamp, or Matrix event ID).
+	AnnotationReactionTargetID = "faberops.dev/reaction-target-id"
+
+	// AnnotationReactionTargetChannel records the triggering channel or room identifier
+	// (Slack channel ID or Matrix room ID).
+	AnnotationReactionTargetChannel = "faberops.dev/reaction-target-channel"
+
+	// AnnotationReactionConnector records the Connector name associated with the
+	// triggering chat integration when known.
+	AnnotationReactionConnector = "faberops.dev/reaction-connector"
+
+	// ReactionTargetGitHubIssue targets a GitHub issue or pull request by number.
+	ReactionTargetGitHubIssue = "github_issue"
+
+	// ReactionTargetGitHubIssueComment targets a GitHub issue or PR conversation comment by ID.
+	ReactionTargetGitHubIssueComment = "github_issue_comment"
+
+	// ReactionTargetGitHubPRReviewComment targets a GitHub pull request review comment by ID.
+	ReactionTargetGitHubPRReviewComment = "github_pr_review_comment"
+
+	// ReactionTargetSlackMessage targets a Slack message by channel and timestamp.
+	ReactionTargetSlackMessage = "slack_message"
+
+	// ReactionTargetMatrixEvent targets a Matrix room event by room ID and event ID.
+	ReactionTargetMatrixEvent = "matrix_event"
+
 	// TriggerSourcePRFeedback identifies a bounded follow-up run triggered by PR review feedback.
 	TriggerSourcePRFeedback = "pr_feedback"
 

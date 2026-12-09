@@ -27,6 +27,7 @@ import (
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/connector"
+	"github.com/faberops/faber/internal/connector/slack"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
 	"github.com/faberops/faber/internal/store"
@@ -331,7 +332,10 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var connectorType faberv1beta1.ConnectorType
+	var (
+		connectorType faberv1beta1.ConnectorType
+		connectorName string
+	)
 	if route.spec.ConnectorRef != nil {
 		conn, connErr := ResolveConnector(r.Context(), h.secretReader(), route.namespace, "", route.spec.ConnectorRef, auto.Spec.ConnectorRefs)
 		if connErr != nil {
@@ -339,8 +343,9 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		connectorType = conn.Spec.Type
+		connectorName = conn.Name
 		if conn.Spec.SecretRef != nil {
-			if authErr := h.verifyAuth(r.Context(), route.namespace, connectorType, *conn.Spec.SecretRef, r.Header, body); authErr != nil {
+			if authErr := h.verifyAuth(r.Context(), route.namespace, connectorType, *conn.Spec.SecretRef, conn.Spec.Config, r.Header, body); authErr != nil {
 				h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": authErr.Error()})
 				return
 			}
@@ -370,6 +375,15 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+
+	if connectorType == faberv1beta1.ConnectorTypeSlack && strings.EqualFold(mapStringField(eventMap, "type"), "url_verification") {
+		if challenge := mapStringField(eventMap, "challenge"); challenge != "" {
+			h.writeJSON(w, http.StatusOK, map[string]string{"challenge": challenge})
+			return
+		}
+	}
+
+	rxTarget := extractReactionTarget(r.Header, eventMap, connectorType, connectorName)
 
 	if revEv, isReviewEvent, isApproved := parsePRReviewApprovalWebhook(r.Header, eventMap, route.namespace); isReviewEvent {
 		if !isApproved {
@@ -720,6 +734,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			setAnnotation(faberv1beta1.AnnotationPRSettleUntil, h.now().UTC().Add(settleDur).Format(time.RFC3339Nano))
 		}
 	}
+	applyReactionAnnotations(setAnnotation, rxTarget)
 
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
@@ -800,6 +815,7 @@ func (h *WebhookHandler) verifyAuth(
 	namespace string,
 	connectorType faberv1beta1.ConnectorType,
 	ref faberv1beta1.SecretKeyRef,
+	connConfig map[string]string,
 	headers http.Header,
 	body []byte,
 ) error {
@@ -807,6 +823,22 @@ func (h *WebhookHandler) verifyAuth(
 	if err := h.secretReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &sec); err != nil {
 		return errors.New("webhook auth secret unavailable")
 	}
+
+	if connectorType == faberv1beta1.ConnectorTypeSlack || strings.TrimSpace(headers.Get(slack.HeaderSlackSignature)) != "" {
+		signingSecret := resolveSlackSigningSecret(&sec, ref, connConfig)
+		if len(signingSecret) == 0 {
+			return errors.New("webhook auth secret key empty")
+		}
+		return slack.VerifyRequestSignature(
+			signingSecret,
+			headers.Get(slack.HeaderSlackRequestTimestamp),
+			headers.Get(slack.HeaderSlackSignature),
+			body,
+			h.now().UTC(),
+			slack.DefaultMaxReplayWindow,
+		)
+	}
+
 	secretVal, ok := sec.Data[ref.Key]
 	if !ok || len(secretVal) == 0 {
 		return errors.New("webhook auth secret key empty")
