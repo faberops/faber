@@ -171,32 +171,37 @@ func (s *sqlStore) UpdateRun(ctx context.Context, run *Run) error {
 	return nil
 }
 
-func (s *sqlStore) FinalizeRun(ctx context.Context, run *Run) (bool, error) {
-	b := s.b
+const finalizeRunUpdateSQL = updateRunSetClause + "\nWHERE id = ? AND phase NOT IN " + terminalRunPhasesSQL
+
+func prepareFinalizeRunEvents(run *Run, now time.Time, events []RunEvent) ([]RunEvent, error) {
 	if run == nil || run.ID == "" {
-		return false, errors.New("store: run id is required")
+		return nil, errors.New("store: run id is required")
 	}
 	if !isTerminalRunPhase(run.Phase) {
-		return false, fmt.Errorf("store: finalize run %q requires terminal phase, got %q", run.ID, run.Phase)
+		return nil, fmt.Errorf("store: finalize run %q requires terminal phase, got %q", run.ID, run.Phase)
 	}
-	run.UpdatedAt = b.now()
-
-	const q = updateRunSetClause + "\nWHERE id = ? AND phase NOT IN " + terminalRunPhasesSQL
-	affected, err := b.exec(ctx, q, updateRunArgs(b, run)...)
-	if err != nil {
-		return false, fmt.Errorf("store: finalize run %q: %w", run.ID, err)
-	}
-	if affected > 0 {
-		return true, nil
-	}
-	var exists int
-	if err := b.queryRow(ctx, `SELECT 1 FROM runs WHERE id = ?`, run.ID).Scan(&exists); err != nil {
-		if b.isNoRows(err) {
-			return false, ErrNotFound
+	prepared := make([]RunEvent, len(events))
+	for i, ev := range events {
+		if ev.RunID == "" {
+			ev.RunID = run.ID
 		}
-		return false, fmt.Errorf("store: check finalized run %q: %w", run.ID, err)
+		if ev.RunID != run.ID {
+			return nil, fmt.Errorf("store: finalize event run_id %q does not match run %q", ev.RunID, run.ID)
+		}
+		if ev.Type == "" {
+			return nil, errors.New("store: event type is required")
+		}
+		if ev.PayloadJSON == "" {
+			ev.PayloadJSON = "{}"
+		}
+		if ev.CreatedAt.IsZero() {
+			ev.CreatedAt = now
+		} else {
+			ev.CreatedAt = ev.CreatedAt.UTC()
+		}
+		prepared[i] = ev
 	}
-	return false, nil
+	return prepared, nil
 }
 
 func scanRunWith(b sqlBackend, row sqlScanner) (*Run, error) {

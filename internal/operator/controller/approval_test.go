@@ -296,7 +296,7 @@ type failApprovalRunFinalizeStore struct {
 	alwaysFailIDs    map[string]bool
 }
 
-func (s *failApprovalRunFinalizeStore) FinalizeRun(ctx context.Context, run *store.Run) (bool, error) {
+func (s *failApprovalRunFinalizeStore) FinalizeRun(ctx context.Context, run *store.Run, events ...store.RunEvent) (bool, error) {
 	if s.alwaysFailIDs[run.ID] {
 		return false, errors.New("injected persistent store finalize failure")
 	}
@@ -304,7 +304,7 @@ func (s *failApprovalRunFinalizeStore) FinalizeRun(ctx context.Context, run *sto
 		s.failNextFinalize = false
 		return false, errors.New("injected store finalize failure")
 	}
-	return s.Store.FinalizeRun(ctx, run)
+	return s.Store.FinalizeRun(ctx, run, events...)
 }
 
 type approvalRunFinalizeHookStore struct {
@@ -312,13 +312,43 @@ type approvalRunFinalizeHookStore struct {
 	beforeFinalize func()
 }
 
-func (s *approvalRunFinalizeHookStore) FinalizeRun(ctx context.Context, run *store.Run) (bool, error) {
+func (s *approvalRunFinalizeHookStore) FinalizeRun(ctx context.Context, run *store.Run, events ...store.RunEvent) (bool, error) {
 	if s.beforeFinalize != nil {
 		hook := s.beforeFinalize
 		s.beforeFinalize = nil
 		hook()
 	}
-	return s.Store.FinalizeRun(ctx, run)
+	return s.Store.FinalizeRun(ctx, run, events...)
+}
+
+type failReloadAfterFinalizeStore struct {
+	store.Store
+	beforeFinalize              func(context.Context) error
+	failNextGetRunAfterFinalize bool
+	sawNonTransitionFinalize    bool
+}
+
+func (s *failReloadAfterFinalizeStore) FinalizeRun(ctx context.Context, run *store.Run, events ...store.RunEvent) (bool, error) {
+	if s.beforeFinalize != nil {
+		hook := s.beforeFinalize
+		s.beforeFinalize = nil
+		if err := hook(ctx); err != nil {
+			return false, err
+		}
+	}
+	transitioned, err := s.Store.FinalizeRun(ctx, run, events...)
+	if err == nil && !transitioned {
+		s.sawNonTransitionFinalize = true
+	}
+	return transitioned, err
+}
+
+func (s *failReloadAfterFinalizeStore) GetRun(ctx context.Context, id string) (*store.Run, error) {
+	if s.sawNonTransitionFinalize && s.failNextGetRunAfterFinalize {
+		s.failNextGetRunAfterFinalize = false
+		return nil, errors.New("injected GetRun failure after lost finalize race")
+	}
+	return s.Store.GetRun(ctx, id)
 }
 
 func TestApprovalExpiryConcurrentFinalizeEmitsLifecycleEventOnce(t *testing.T) {
@@ -506,6 +536,85 @@ func assertApprovalExpiryFinalized(t *testing.T, st store.Store, audit *observab
 	}
 	if expired != 1 {
 		t.Fatalf("expiry lifecycle events = %d, want 1", expired)
+	}
+}
+
+func TestApprovalFinalizeReturnsGetRunErrorWhenAnotherWriterWon(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	baseStore := newTestStore(t)
+	seedApprovalExpiry(t, baseStore, now, "run-cr")
+
+	expired, err := baseStore.ExpirePendingCheckpoints(ctx, now)
+	if err != nil || len(expired) != 1 {
+		t.Fatalf("ExpirePendingCheckpoints = (%d, %v), want (1, nil)", len(expired), err)
+	}
+
+	// Simulate another writer finalizing the run as Succeeded right before
+	// FinalizeExpiredCheckpoint calls FinalizeRun.
+	doneAt := now.Add(-5 * time.Second)
+	st := &failReloadAfterFinalizeStore{
+		Store:                       baseStore,
+		failNextGetRunAfterFinalize: true,
+		beforeFinalize: func(hookCtx context.Context) error {
+			transitioned, err := baseStore.FinalizeRun(hookCtx, &store.Run{
+				ID:         "expiring",
+				Namespace:  "ops",
+				Name:       "run-cr",
+				PolicyName: "auto",
+				Phase:      string(faberv1beta1.RunPhaseSucceeded),
+				FinishedAt: &doneAt,
+			})
+			if err != nil || !transitioned {
+				return errors.New("expected competing Succeeded finalize to succeed")
+			}
+			return nil
+		},
+	}
+	run := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "run-cr", UID: "run-cr-uid"},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase:         faberv1beta1.RunPhaseWaitingApproval,
+			TranscriptRef: "expiring",
+			Approval:      &faberv1beta1.ApprovalStatus{State: faberv1beta1.ApprovalStatePending},
+		},
+	}
+	cl := newFakeClient(t, newTestScheme(t), run)
+	rec := &AutomationRunReconciler{Client: cl, Store: st, Now: fixedClock(now)}
+	key := client.ObjectKeyFromObject(run)
+
+	// First attempt: GetRun fails after FinalizeRun returns (false, nil).
+	// Must return error and leave the CR untouched (not overwritten to Cancelled).
+	if err := rec.FinalizeExpiredCheckpoint(ctx, run.DeepCopy(), &expired[0], now); err == nil {
+		t.Fatal("expected FinalizeExpiredCheckpoint to return GetRun reload error")
+	}
+	var afterFail faberv1beta1.AutomationRun
+	if err := cl.Get(ctx, key, &afterFail); err != nil {
+		t.Fatal(err)
+	}
+	if afterFail.Status.Phase != faberv1beta1.RunPhaseWaitingApproval {
+		t.Fatalf("CR phase after GetRun failure = %s, want WaitingApproval (must not overwrite with Cancelled)", afterFail.Status.Phase)
+	}
+
+	// Retry once GetRun succeeds: must sync the confirmed stored phase (Succeeded), not Cancelled.
+	if err := rec.FinalizeExpiredCheckpoint(ctx, &afterFail, &expired[0], now); err != nil {
+		t.Fatalf("FinalizeExpiredCheckpoint retry: %v", err)
+	}
+	var afterRetry faberv1beta1.AutomationRun
+	if err := cl.Get(ctx, key, &afterRetry); err != nil {
+		t.Fatal(err)
+	}
+	if afterRetry.Status.Phase != faberv1beta1.RunPhaseSucceeded {
+		t.Fatalf("CR phase after retry = %s, want Succeeded", afterRetry.Status.Phase)
+	}
+	events, err := baseStore.ListEvents(ctx, store.EventFilter{RunID: "expiring"})
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	for _, ev := range events {
+		if ev.Type == store.EventRunApprovalExpired {
+			t.Fatalf("unexpected %q event when another writer won FinalizeRun: %+v", store.EventRunApprovalExpired, ev)
+		}
 	}
 }
 

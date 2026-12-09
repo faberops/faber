@@ -982,10 +982,21 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 	if hasRejectionFeedback {
 		stRun.Lesson = fmt.Sprintf("Human reviewer (%s) rejected proposed changes: %s", cp.DecidedBy, strings.TrimSpace(cp.Comment))
 	}
+	lifecycleEvent := store.RunEvent{
+		RunID:      cp.RunID,
+		PolicyName: cp.PolicyName,
+		Type:       eventType,
+		PayloadJSON: marshalJSONOrEmpty(map[string]any{
+			"phase":     stRun.Phase,
+			"decision":  string(cp.Decision),
+			"decidedBy": cp.DecidedBy,
+			"comment":   cp.Comment,
+		}),
+	}
 	transitioned := true
 	if r.Store != nil {
 		var err error
-		transitioned, err = r.Store.FinalizeRun(ctx, stRun)
+		transitioned, err = r.Store.FinalizeRun(ctx, stRun, lifecycleEvent)
 		if err != nil {
 			return fmt.Errorf("controller: persist final approval run %q: %w", cp.RunID, err)
 		}
@@ -1020,12 +1031,6 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 				"comment":   cp.Comment,
 			}),
 		})
-		r.publishLifecycleEvent(ctx, cp.RunID, cp.PolicyName, eventType, map[string]any{
-			"phase":     stRun.Phase,
-			"decision":  string(cp.Decision),
-			"decidedBy": cp.DecidedBy,
-			"comment":   cp.Comment,
-		})
 		if r.Metrics != nil {
 			r.Metrics.DecWaitingApprovals(cp.PolicyName)
 			r.Metrics.IncApproval(cp.PolicyName, string(cp.Decision))
@@ -1035,15 +1040,20 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 
 	if run != nil {
 		if !transitioned && r.Store != nil {
-			if latest, err := r.Store.GetRun(ctx, cp.RunID); err == nil && faberv1beta1.RunPhase(latest.Phase).IsTerminal() {
-				if !run.Status.Phase.IsTerminal() {
-					if err := r.syncCRStatusFromStoreRun(ctx, run, latest, cp); err != nil {
-						return err
-					}
-				}
-				r.markCompletedKey(runExecutionKey(run, cp.RunID))
-				return nil
+			latest, err := r.Store.GetRun(ctx, cp.RunID)
+			if err != nil {
+				return fmt.Errorf("controller: reload finalized approval run %q: %w", cp.RunID, err)
 			}
+			if !faberv1beta1.RunPhase(latest.Phase).IsTerminal() {
+				return fmt.Errorf("controller: finalized approval run %q has non-terminal phase %q", cp.RunID, latest.Phase)
+			}
+			if !run.Status.Phase.IsTerminal() {
+				if err := r.syncCRStatusFromStoreRun(ctx, run, latest, cp); err != nil {
+					return err
+				}
+			}
+			r.markCompletedKey(runExecutionKey(run, cp.RunID))
+			return nil
 		}
 		hydrateStatusFromCheckpoint(run, payload, cp)
 		run.Status.ObservedGeneration = run.Generation

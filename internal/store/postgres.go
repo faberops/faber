@@ -333,6 +333,90 @@ RETURNING ` + checkpointSelectColumns
 	return expired, nil
 }
 
+func (s *PostgresStore) marshalPGNotifyPayload(event *RunEvent) (string, error) {
+	notifyBytes, err := json.Marshal(pgNotifyPayload{
+		Origin: s.instanceID,
+		Event:  event,
+	})
+	if err != nil {
+		return "", fmt.Errorf("store: marshal notify payload: %w", err)
+	}
+	if len(notifyBytes) > maxPGNotifyPayloadBytes {
+		notifyBytes, err = json.Marshal(pgNotifyPayload{
+			Origin: s.instanceID,
+			ID:     event.ID,
+		})
+		if err != nil {
+			return "", fmt.Errorf("store: marshal compact notify payload: %w", err)
+		}
+	}
+	return string(notifyBytes), nil
+}
+
+// FinalizeRun atomically transitions a nonterminal run to a terminal phase and
+// persists any supplied lifecycle events in the same PostgreSQL transaction.
+func (s *PostgresStore) FinalizeRun(ctx context.Context, run *Run, events ...RunEvent) (transitioned bool, err error) {
+	now := s.b.now()
+	prepared, err := prepareFinalizeRunEvents(run, now, events)
+	if err != nil {
+		return false, err
+	}
+	run.UpdatedAt = now
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("store: begin finalize run %q: %w", run.ID, err)
+	}
+	defer func() {
+		if rbErr := rollbackPG(ctx, tx); rbErr != nil {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	tag, err := tx.Exec(ctx, rebindPostgresSQL(finalizeRunUpdateSQL), updateRunArgs(s.b, run)...)
+	if err != nil {
+		return false, fmt.Errorf("store: finalize run %q: %w", run.ID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		var exists int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM runs WHERE id = $1`, run.ID).Scan(&exists); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return false, ErrNotFound
+			}
+			return false, fmt.Errorf("store: check finalized run %q: %w", run.ID, err)
+		}
+		return false, nil
+	}
+
+	const insertEventQ = `
+INSERT INTO run_events (run_id, policy_name, type, payload_json, created_at)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING id`
+	for i := range prepared {
+		if err := tx.QueryRow(ctx, insertEventQ,
+			prepared[i].RunID, prepared[i].PolicyName, prepared[i].Type, prepared[i].PayloadJSON, prepared[i].CreatedAt,
+		).Scan(&prepared[i].ID); err != nil {
+			return false, fmt.Errorf("store: publish finalize event for run %q: %w", run.ID, err)
+		}
+		notifyPayload, err := s.marshalPGNotifyPayload(&prepared[i])
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, pgEventsChannel, notifyPayload); err != nil {
+			return false, fmt.Errorf("store: pg_notify finalize event %d: %w", prepared[i].ID, err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("store: commit finalize run %q: %w", run.ID, err)
+	}
+
+	for _, ev := range prepared {
+		s.hub.Broadcast(ev)
+	}
+	return true, nil
+}
+
 // Publish appends event to run_events, notifies peer replicas over PostgreSQL
 // LISTEN/NOTIFY, and fans out the event immediately to local live subscribers.
 func (s *PostgresStore) Publish(ctx context.Context, event RunEvent) (out RunEvent, err error) {
@@ -371,24 +455,12 @@ RETURNING id`
 		return RunEvent{}, fmt.Errorf("store: publish event for run %q: %w", event.RunID, err)
 	}
 
-	notifyBytes, err := json.Marshal(pgNotifyPayload{
-		Origin: s.instanceID,
-		Event:  &event,
-	})
+	notifyPayload, err := s.marshalPGNotifyPayload(&event)
 	if err != nil {
-		return RunEvent{}, fmt.Errorf("store: marshal notify payload: %w", err)
-	}
-	if len(notifyBytes) > maxPGNotifyPayloadBytes {
-		notifyBytes, err = json.Marshal(pgNotifyPayload{
-			Origin: s.instanceID,
-			ID:     event.ID,
-		})
-		if err != nil {
-			return RunEvent{}, fmt.Errorf("store: marshal compact notify payload: %w", err)
-		}
+		return RunEvent{}, err
 	}
 
-	if _, err := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, pgEventsChannel, string(notifyBytes)); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, pgEventsChannel, notifyPayload); err != nil {
 		return RunEvent{}, fmt.Errorf("store: pg_notify event %d: %w", event.ID, err)
 	}
 

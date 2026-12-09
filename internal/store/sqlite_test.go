@@ -931,3 +931,113 @@ func TestSQLiteListExpiredCheckpointsForFinalizationQueryPlan(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLiteFinalizeRunRollsBackWhenEventInsertFails(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	if err := st.CreateRun(ctx, &Run{
+		ID:         "tx-rollback-run",
+		Namespace:  "faber",
+		Name:       "tx-rollback-run",
+		PolicyName: "ops-hygiene",
+		RepoName:   "home-ops",
+		Phase:      "WaitingApproval",
+		StartedAt:  now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := st.SaveCheckpoint(ctx, &Checkpoint{
+		RunID:           "tx-rollback-run",
+		PolicyNamespace: "faber",
+		PolicyName:      "ops-hygiene",
+		RepoName:        "home-ops",
+		Decision:        ApprovalDecisionExpired,
+		ExpiresAt:       now.Add(-time.Minute),
+		CheckpointBlob:  []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+
+	if _, err := st.db.ExecContext(ctx, `
+CREATE TEMP TRIGGER fail_run_events_insert
+BEFORE INSERT ON run_events
+BEGIN
+	SELECT RAISE(ABORT, 'simulated event insert failure');
+END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	finRun := &Run{
+		ID:         "tx-rollback-run",
+		Namespace:  "faber",
+		Name:       "tx-rollback-run",
+		PolicyName: "ops-hygiene",
+		RepoName:   "home-ops",
+		Phase:      "Cancelled",
+		Error:      "approval expired without human decision",
+		FinishedAt: &now,
+	}
+	ev := RunEvent{
+		RunID:       "tx-rollback-run",
+		PolicyName:  "ops-hygiene",
+		Type:        EventRunApprovalExpired,
+		PayloadJSON: `{"phase":"Cancelled","decision":"expired"}`,
+	}
+
+	if transitioned, err := st.FinalizeRun(ctx, finRun, ev); transitioned || err == nil {
+		t.Fatalf("FinalizeRun with failing event insert = (%v, %v), want (false, error)", transitioned, err)
+	}
+
+	gotRun, err := st.GetRun(ctx, "tx-rollback-run")
+	if err != nil {
+		t.Fatalf("GetRun after rollback: %v", err)
+	}
+	if gotRun.Phase != "WaitingApproval" {
+		t.Fatalf("run phase after failed event insert = %q, want WaitingApproval (rolled back)", gotRun.Phase)
+	}
+	events, err := st.ListEvents(ctx, EventFilter{RunID: "tx-rollback-run"})
+	if err != nil {
+		t.Fatalf("ListEvents after rollback: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events after rollback, got %+v", events)
+	}
+	pending, err := st.ListExpiredCheckpointsForFinalization(ctx, nil, 10)
+	if err != nil {
+		t.Fatalf("ListExpiredCheckpointsForFinalization after rollback: %v", err)
+	}
+	if len(pending) != 1 || pending[0].RunID != "tx-rollback-run" {
+		t.Fatalf("expected checkpoint to remain eligible for retry after rollback, got %+v", pending)
+	}
+
+	// Recovery: once event persistence succeeds, retry finalizes run and event atomically.
+	if _, err := st.db.ExecContext(ctx, `DROP TRIGGER fail_run_events_insert`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if transitioned, err := st.FinalizeRun(ctx, finRun, ev); !transitioned || err != nil {
+		t.Fatalf("FinalizeRun retry = (%v, %v), want (true, nil)", transitioned, err)
+	}
+	gotRun, err = st.GetRun(ctx, "tx-rollback-run")
+	if err != nil {
+		t.Fatalf("GetRun after recovery: %v", err)
+	}
+	if gotRun.Phase != "Cancelled" {
+		t.Fatalf("run phase after recovery = %q, want Cancelled", gotRun.Phase)
+	}
+	events, err = st.ListEvents(ctx, EventFilter{RunID: "tx-rollback-run"})
+	if err != nil {
+		t.Fatalf("ListEvents after recovery: %v", err)
+	}
+	if len(events) != 1 || events[0].Type != EventRunApprovalExpired {
+		t.Fatalf("expected exactly 1 %q event after recovery, got %+v", EventRunApprovalExpired, events)
+	}
+	pending, err = st.ListExpiredCheckpointsForFinalization(ctx, nil, 10)
+	if err != nil {
+		t.Fatalf("ListExpiredCheckpointsForFinalization after recovery: %v", err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("expected 0 pending checkpoints after recovery, got %+v", pending)
+	}
+}

@@ -306,6 +306,72 @@ WHERE run_id = ? AND decision = ?`
 	return expired, nil
 }
 
+// FinalizeRun atomically transitions a nonterminal run to a terminal phase and
+// persists any supplied lifecycle events in the same SQLite transaction.
+func (s *SQLiteStore) FinalizeRun(ctx context.Context, run *Run, events ...RunEvent) (transitioned bool, err error) {
+	now := s.b.now()
+	prepared, err := prepareFinalizeRunEvents(run, now, events)
+	if err != nil {
+		return false, err
+	}
+	run.UpdatedAt = now
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("store: begin finalize run %q: %w", run.ID, err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, rbErr)
+		}
+	}()
+
+	res, err := tx.ExecContext(ctx, finalizeRunUpdateSQL, updateRunArgs(s.b, run)...)
+	if err != nil {
+		return false, fmt.Errorf("store: finalize run %q: %w", run.ID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: finalize run rows affected %q: %w", run.ID, err)
+	}
+	if affected == 0 {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM runs WHERE id = ?`, run.ID).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, ErrNotFound
+			}
+			return false, fmt.Errorf("store: check finalized run %q: %w", run.ID, err)
+		}
+		return false, nil
+	}
+
+	const insertEventQ = `
+INSERT INTO run_events (run_id, policy_name, type, payload_json, created_at)
+VALUES (?, ?, ?, ?, ?)`
+	for i := range prepared {
+		evRes, err := tx.ExecContext(ctx, insertEventQ,
+			prepared[i].RunID, prepared[i].PolicyName, prepared[i].Type, prepared[i].PayloadJSON, formatTime(prepared[i].CreatedAt),
+		)
+		if err != nil {
+			return false, fmt.Errorf("store: publish finalize event for run %q: %w", run.ID, err)
+		}
+		id, err := evRes.LastInsertId()
+		if err != nil {
+			return false, fmt.Errorf("store: finalize event last insert id: %w", err)
+		}
+		prepared[i].ID = id
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("store: commit finalize run %q: %w", run.ID, err)
+	}
+
+	for _, ev := range prepared {
+		s.hub.Broadcast(ev)
+	}
+	return true, nil
+}
+
 // Publish appends event to run_events and fans it out to matching live subscribers.
 func (s *SQLiteStore) Publish(ctx context.Context, event RunEvent) (RunEvent, error) {
 	if event.RunID == "" {
