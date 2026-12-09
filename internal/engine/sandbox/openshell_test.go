@@ -306,15 +306,29 @@ func TestOpenShellProviderTruncatesLongSandboxNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Acquire A: %v", err)
 	}
-	defer func() { _ = rawA.Close(ctx) }()
-	sessA := rawA.(sandbox.Tier1Session)
+	defer func() {
+		if cerr := rawA.Close(ctx); cerr != nil {
+			t.Errorf("Close A: %v", cerr)
+		}
+	}()
+	sessA, ok := rawA.(sandbox.Tier1Session)
+	if !ok {
+		t.Fatalf("expected sandbox.Tier1Session for A, got %T", rawA)
+	}
 
 	rawB, err := prov.Acquire(ctx, "automationrun-checkout-api-fix-20261209-bravo")
 	if err != nil {
 		t.Fatalf("Acquire B: %v", err)
 	}
-	defer func() { _ = rawB.Close(ctx) }()
-	sessB := rawB.(sandbox.Tier1Session)
+	defer func() {
+		if cerr := rawB.Close(ctx); cerr != nil {
+			t.Errorf("Close B: %v", cerr)
+		}
+	}()
+	sessB, ok := rawB.(sandbox.Tier1Session)
+	if !ok {
+		t.Fatalf("expected sandbox.Tier1Session for B, got %T", rawB)
+	}
 
 	if len(sessA.ClaimName()) > 19 {
 		t.Fatalf("expected sandbox name A <= 19 chars, got %q (%d)", sessA.ClaimName(), len(sessA.ClaimName()))

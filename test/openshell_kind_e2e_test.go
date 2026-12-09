@@ -339,7 +339,11 @@ func TestOpenShellKindEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
-	defer func() { _ = st.Close() }()
+	defer func() {
+		if cerr := st.Close(); cerr != nil {
+			t.Errorf("store Close: %v", cerr)
+		}
+	}()
 
 	metrics := observability.NewMetrics()
 	celEval, err := trigger.NewCELEvaluator()
@@ -350,7 +354,9 @@ func TestOpenShellKindEndToEnd(t *testing.T) {
 	var openShellProviders []*sandbox.OpenShellProvider
 	defer func() {
 		for _, p := range openShellProviders {
-			_ = p.Close()
+			if cerr := p.Close(); cerr != nil {
+				t.Errorf("openshell provider Close: %v", cerr)
+			}
 		}
 	}()
 
