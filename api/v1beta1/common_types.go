@@ -66,8 +66,9 @@ func ParseTrustLevel(raw string) TrustLevel {
 }
 
 // ConditionTypeCircuitOpen is the Automation status condition type the operator
-// publishes while the per-automation circuit breaker is open. Triggers use it to
-// avoid creating runs that the controller would only skip again.
+// publishes while the per-automation circuit breaker or a 24h spend cap is open.
+// Triggers use it to avoid creating runs that the controller would only skip
+// again.
 const ConditionTypeCircuitOpen = "CircuitOpen"
 
 // ActionKind enumerates typed post-run actions declared in a Playbook.

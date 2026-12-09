@@ -760,8 +760,8 @@ func (m *K8sWatchManager) createRunForEvent(
 		return nil
 	}
 
-	// The controller skips runs while the per-automation circuit breaker is open.
-	// Creating them anyway only produces skipped AutomationRuns.
+	// The controller skips runs while the per-automation circuit breaker or a
+	// spend cap is open. Creating them anyway only produces skipped AutomationRuns.
 	if automationCircuitOpen(auto) {
 		m.recordTriggerDrop(auto.Name, observability.TriggerDropReasonCircuitOpen,
 			slog.String("automation", auto.Name),
@@ -1098,9 +1098,10 @@ func objectSuspended(obj *unstructured.Unstructured) bool {
 	return ok && suspend
 }
 
-// automationCircuitOpen reports whether the per-automation circuit breaker is
-// open. The controller publishes the breaker state as an Automation status
-// condition, so the trigger can avoid runs that would only be skipped again.
+// automationCircuitOpen reports whether the per-automation circuit breaker or a
+// spend cap is open. The controller publishes the breaker state as an
+// Automation status condition, so the trigger can avoid runs that would only be
+// skipped again.
 func automationCircuitOpen(auto *faberv1beta1.Automation) bool {
 	if auto == nil {
 		return false

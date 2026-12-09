@@ -23,6 +23,12 @@ import (
 	"github.com/faberops/faber/internal/store"
 )
 
+// SpendCapChecker checks recorded spend and in-flight reservations together.
+// AutomationRunReconciler implements it using the run admission lock.
+type SpendCapChecker interface {
+	BlockingSpendCap(ctx context.Context, namespace string, reserveUSD float64, now time.Time) (reason, message string, err error)
+}
+
 // AutomationReconciler validates v1beta1 Automation CRs, resolves Playbooks,
 // Connectors, Repositories, TargetClusters, and TrustPolicies through the
 // version-agnostic EffectiveAutomation seam, synchronizes triggers, evaluates
@@ -43,6 +49,7 @@ type AutomationReconciler struct {
 	Store                   store.Store
 	WatchNamespaces         []string
 	AllowCrossNamespaceRefs bool
+	SpendCaps               SpendCapChecker
 	Now                     func() time.Time
 	Logger                  *slog.Logger
 }
@@ -116,6 +123,21 @@ func (r *AutomationReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	resolved, valErr := r.validateAutomation(ctx, &auto, celEval, globalKillSwitch, now)
+	var reserveUSD float64
+	if resolved != nil && resolved.Effective != nil {
+		reserveUSD = effectiveRunReserveCostUSD(resolved.Effective.Limits)
+	}
+	wasCircuitOpen := isAutomationCircuitConditionOpen(&auto)
+	recheckAfter := r.recheckSpendCapCircuit(ctx, &auto, reserveUSD, now)
+	if !wasCircuitOpen && isAutomationCircuitConditionOpen(&auto) {
+		if err := r.Status().Update(ctx, &auto); err != nil {
+			if res, ok := handleStatusConflict(err, r.Logger, "Automation", req); ok {
+				return res, nil
+			}
+			return ctrl.Result{}, fmt.Errorf("controller: update Automation status: %w", err)
+		}
+	}
+
 	if valErr == nil && resolved != nil {
 		pb := resolved.Playbook
 		if r.Cron != nil {
@@ -235,7 +257,7 @@ func (r *AutomationReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		return ctrl.Result{}, fmt.Errorf("controller: update Automation status: %w", err)
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: recheckAfter}, nil
 }
 
 func (r *AutomationReconciler) validateAutomation(

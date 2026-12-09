@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/governor"
@@ -23,9 +24,13 @@ import (
 
 const (
 	conditionTypeCircuitOpen        = faberv1beta1.ConditionTypeCircuitOpen
+	conditionTypeCircuitReset       = "CircuitReset"
 	reasonCircuitOpen               = "CircuitOpen"
 	reasonCircuitManualReset        = "ManualReset"
 	reasonNamespaceCostCapExceeded  = "NamespaceCostCapExceeded"
+	reasonGlobalCostCapExceeded     = "GlobalCostCapExceeded"
+	reasonSpendCapRecovered         = "SpendCapRecovered"
+	spendCapRecheckInterval         = 5 * time.Minute
 	defaultCircuitBreakerWindow     = 24 * time.Hour
 	defaultGlobalCircuitAlertCool   = 15 * time.Minute
 	defaultMaxConsecutiveFailures   = 5
@@ -83,8 +88,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 				r.spendMu.Unlock()
 				return false, noopRelease, fmt.Errorf("controller: query global 24h spend: %w", err)
 			}
-			projected := spent + r.reservedGlobalCostUSD + reserveUSD
-			if spent >= r.GlobalMaxCostUSD24h || projected > r.GlobalMaxCostUSD24h {
+			if spendCapReached(spent, r.reservedGlobalCostUSD, reserveUSD, r.GlobalMaxCostUSD24h) {
 				r.spendMu.Unlock()
 				msg := fmt.Sprintf(
 					"global 24h LLM spend circuit breaker open (spent $%.4f, reserved $%.4f, cap $%.4f)",
@@ -113,6 +117,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 						"capUsd24h":   r.GlobalMaxCostUSD24h,
 					},
 				})
+				r.openSpendCapCircuits(ctx, "", reasonGlobalCostCapExceeded, msg)
 				if r.shouldSendCircuitAlert("global", now) {
 					r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopeGlobal, observability.CircuitBreakerReasonSpendCap24h, msg, map[string]any{
 						"spentUsd24h": spent,
@@ -133,8 +138,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 				return false, noopRelease, fmt.Errorf("controller: query namespace 24h spend: %w", err)
 			}
 			nsReserved := r.reservedNamespaceCostUSD[run.Namespace]
-			projected := nsSpent + nsReserved + reserveUSD
-			if nsSpent >= r.NamespaceMaxCostUSD24h || projected > r.NamespaceMaxCostUSD24h {
+			if spendCapReached(nsSpent, nsReserved, reserveUSD, r.NamespaceMaxCostUSD24h) {
 				r.spendMu.Unlock()
 				msg := fmt.Sprintf(
 					"namespace %q 24h LLM spend cap exceeded (spent $%.4f, reserved $%.4f, cap $%.4f)",
@@ -158,6 +162,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 						"capUsd24h":   r.NamespaceMaxCostUSD24h,
 					},
 				})
+				r.openSpendCapCircuits(ctx, run.Namespace, reasonNamespaceCostCapExceeded, msg)
 				if r.shouldSendCircuitAlert("namespace/"+run.Namespace, now) {
 					r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopeNamespace, observability.CircuitBreakerReasonSpendCap24h, msg, map[string]any{
 						"namespace":   run.Namespace,
@@ -213,13 +218,7 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 		return false, noopRelease, fmt.Errorf("controller: list recent runs for circuit breaker: %w", err)
 	}
 
-	var resetCutoff time.Time
-	if cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen); cond != nil &&
-		cond.Status == metav1.ConditionFalse &&
-		cond.Reason == reasonCircuitManualReset &&
-		!cond.LastTransitionTime.IsZero() {
-		resetCutoff = cond.LastTransitionTime.UTC()
-	}
+	resetCutoff := manualResetCutoff(auto)
 
 	consecutiveFailures := 0
 	var lastFailureAt time.Time
@@ -297,6 +296,157 @@ doneCounting:
 	}
 
 	return false, releaseSpend, nil
+}
+
+// openSpendCapCircuits publishes CircuitOpen on every Automation a spend cap
+// blocks: all Automations for the global cap, or those in namespace for the
+// namespace cap. An Automation whose breaker is already open keeps its reason.
+func (r *AutomationRunReconciler) openSpendCapCircuits(ctx context.Context, namespace, reason, message string) {
+	if r.Client == nil {
+		return
+	}
+	var list faberv1beta1.AutomationList
+	var opts []client.ListOption
+	if namespace != "" {
+		opts = append(opts, client.InNamespace(namespace))
+	}
+	if err := r.List(ctx, &list, opts...); err != nil {
+		r.logger().Warn("list Automations for spend cap circuit breaker failed", slog.Any("error", err))
+		return
+	}
+	for i := range list.Items {
+		if isAutomationCircuitConditionOpen(&list.Items[i]) {
+			continue
+		}
+		r.setAutomationCircuitCondition(ctx, &list.Items[i], true, reason, message)
+	}
+}
+
+func isManualCircuitReset(cond *metav1.Condition) bool {
+	return cond != nil && cond.Status == metav1.ConditionFalse &&
+		cond.Reason == reasonCircuitManualReset && !cond.LastTransitionTime.IsZero()
+}
+
+func manualResetCutoff(auto *faberv1beta1.Automation) time.Time {
+	// A manual reset still on CircuitOpen takes precedence over a saved reset.
+	if cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen); isManualCircuitReset(cond) {
+		return cond.LastTransitionTime.UTC()
+	}
+	if cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitReset); cond != nil {
+		return cond.LastTransitionTime.UTC()
+	}
+	return time.Time{}
+}
+
+// recheckSpendCapCircuit keeps an Automation's CircuitOpen condition aligned
+// with the configured spend caps: it opens the condition when a cap currently
+// blocks the Automation, updates the reason if another cap still holds, and
+// closes a spend-cap condition once both caps leave room for another run.
+// While a cap still holds it returns the delay until the next check, otherwise zero.
+func (r *AutomationReconciler) recheckSpendCapCircuit(
+	ctx context.Context,
+	auto *faberv1beta1.Automation,
+	reserveUSD float64,
+	now time.Time,
+) time.Duration {
+	if r.SpendCaps == nil {
+		return 0
+	}
+	cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen)
+	wasOpen := cond != nil && cond.Status == metav1.ConditionTrue
+	if wasOpen && cond.Reason != reasonGlobalCostCapExceeded && cond.Reason != reasonNamespaceCostCapExceeded {
+		return 0
+	}
+	reason, message, err := r.SpendCaps.BlockingSpendCap(ctx, auto.Namespace, reserveUSD, now)
+	if err != nil {
+		if r.Logger != nil {
+			r.Logger.Warn("recheck spend cap circuit breaker failed",
+				slog.String("automation", auto.Name), slog.Any("error", err))
+		}
+		return spendCapRecheckInterval
+	}
+	if reason != "" {
+		if !wasOpen || cond.Reason != reason {
+			if isManualCircuitReset(cond) {
+				reset := *cond
+				reset.Type = conditionTypeCircuitReset
+				reset.Status = metav1.ConditionTrue
+				// Replace the saved condition so its timestamp tracks the latest reset.
+				meta.RemoveStatusCondition(&auto.Status.Conditions, conditionTypeCircuitReset)
+				meta.SetStatusCondition(&auto.Status.Conditions, reset)
+			}
+			meta.SetStatusCondition(&auto.Status.Conditions, metav1.Condition{
+				Type:               conditionTypeCircuitOpen,
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: auto.Generation,
+				Reason:             reason,
+				Message:            truncateStatusText(message),
+			})
+		}
+		return spendCapRecheckInterval
+	}
+	if wasOpen {
+		meta.SetStatusCondition(&auto.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeCircuitOpen,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: auto.Generation,
+			Reason:             reasonSpendCapRecovered,
+			Message:            "24h LLM spend is below the cap",
+		})
+	}
+	return 0
+}
+
+// BlockingSpendCap returns the reason and message of the first configured
+// spend cap that would skip a run in namespace. It reads recorded spend and
+// in-flight reservations under the same lock used by admission.
+func (r *AutomationRunReconciler) BlockingSpendCap(
+	ctx context.Context,
+	namespace string,
+	reserveUSD float64,
+	now time.Time,
+) (string, string, error) {
+	if r.Store == nil || (r.GlobalMaxCostUSD24h <= 0 && r.NamespaceMaxCostUSD24h <= 0) {
+		return "", "", nil
+	}
+	r.spendMu.Lock()
+	defer r.spendMu.Unlock()
+
+	since := now.Add(-defaultCircuitBreakerWindow)
+	reservedGlobal := r.reservedGlobalCostUSD
+	reservedNS := r.reservedNamespaceCostUSD[namespace]
+	if r.GlobalMaxCostUSD24h > 0 {
+		spent, err := r.Store.SumCostSince(ctx, since)
+		if err != nil {
+			return "", "", err
+		}
+		if spendCapReached(spent, reservedGlobal, reserveUSD, r.GlobalMaxCostUSD24h) {
+			return reasonGlobalCostCapExceeded, fmt.Sprintf(
+				"global 24h LLM spend circuit breaker open (spent $%.4f, reserved $%.4f, cap $%.4f)",
+				spent, reservedGlobal, r.GlobalMaxCostUSD24h,
+			), nil
+		}
+	}
+	if r.NamespaceMaxCostUSD24h > 0 {
+		spent, err := r.Store.SumCostSinceByNamespace(ctx, namespace, since)
+		if err != nil {
+			return "", "", err
+		}
+		if spendCapReached(spent, reservedNS, reserveUSD, r.NamespaceMaxCostUSD24h) {
+			return reasonNamespaceCostCapExceeded, fmt.Sprintf(
+				"namespace %q 24h LLM spend cap exceeded (spent $%.4f, reserved $%.4f, cap $%.4f)",
+				namespace, spent, reservedNS, r.NamespaceMaxCostUSD24h,
+			), nil
+		}
+	}
+	return "", "", nil
+}
+
+// spendCapReached reports whether a run that reserves reserveUSD would exceed
+// capUSD, given the recorded spend and the cost runs in flight reserve. Run
+// admission and the CircuitOpen recheck both decide with it.
+func spendCapReached(spent, reserved, reserveUSD, capUSD float64) bool {
+	return spent >= capUSD || spent+reserved+reserveUSD > capUSD
 }
 
 func effectiveRunReserveCostUSD(limits effective.EffectiveLimits) float64 {
