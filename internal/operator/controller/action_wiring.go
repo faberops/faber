@@ -587,13 +587,19 @@ func (r *AutomationRunReconciler) evaluateRoutesApprovalNeed(
 // internal/operator/action.Router, sealing dryRun=All into AutomationRun.status.evidence,
 // enforcing effective.ValidateEvidenceForMutation fail-closed before every mutating
 // write, recording trustDecision, actionResults, and verification status, and
+type routeExecutionOutcome struct {
+	OpenedPR       bool
+	ExecutedAction bool
+}
+
 // triggering automatic earned trust demotion on postCheck failure.
 func (r *AutomationRunReconciler) executeMatchedRoutes(
 	ctx context.Context,
 	opts routeDispatchOptions,
-) error {
+) (routeExecutionOutcome, error) {
+	var outcome routeExecutionOutcome
 	if opts.Resolved == nil || opts.Resolved.Automation == nil || len(opts.MatchedRoutes) == 0 {
-		return nil
+		return outcome, nil
 	}
 	auto := opts.Resolved.Automation
 	repo := opts.Resolved.PrimaryRepo
@@ -634,7 +640,7 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 	for _, m := range opts.MatchedRoutes {
 		dispReq, err := r.buildActionDispatchRequest(ctx, m, opts, true)
 		if err != nil {
-			return fmt.Errorf("route %q build request: %w", m.Route.Name, err)
+			return outcome, fmt.Errorf("route %q build request: %w", m.Route.Name, err)
 		}
 		if opts.DeferAITLOpenPRMerge && m.Action.Kind == faberv1beta1.ActionKindOpenPR && !opts.HumanApproved {
 			if dispReq.Action != nil {
@@ -667,7 +673,7 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 			if repo != nil && (r.ForgeFactory != nil || forge.HasCredentials(repo)) {
 				loaded, ferr := loadForgeClient()
 				if ferr != nil {
-					return fmt.Errorf("route %q init forge client: %w", m.Route.Name, ferr)
+					return outcome, fmt.Errorf("route %q init forge client: %w", m.Route.Name, ferr)
 				}
 				fc = loaded
 			} else if m.Action.Kind == faberv1beta1.ActionKindOpenPR && opts.RouteExec != nil && opts.RouteExec.PRSink != nil {
@@ -684,12 +690,12 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 
 		k8sExec, err := r.resolveK8sActionExecutor()
 		if err != nil {
-			return fmt.Errorf("route %q init k8sAction executor: %w", m.Route.Name, err)
+			return outcome, fmt.Errorf("route %q init k8sAction executor: %w", m.Route.Name, err)
 		}
 		webhookExec := r.resolveWebhookExecutor()
 		postCheckRunner, err := r.resolvePostCheckRunner()
 		if err != nil {
-			return fmt.Errorf("route %q init postCheck runner: %w", m.Route.Name, err)
+			return outcome, fmt.Errorf("route %q init postCheck runner: %w", m.Route.Name, err)
 		}
 
 		demotedApplied := false
@@ -739,8 +745,17 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 				opts.Run.Status.TrustDecision = &stCopy
 			}
 			appendActionResultStatus(opts.Run, dispRes.Status)
+			if dispRes.Status.Status == "succeeded" || dispRes.Status.Status == "observe" {
+				outcome.ExecutedAction = true
+			}
 			if dispRes.PRResult != nil && dispRes.PRResult.Status != nil {
 				opts.Run.Status.PR = dispRes.PRResult.Status
+				if dispRes.Status.Kind == faberv1beta1.ActionKindOpenPR &&
+					dispRes.Status.Status == "succeeded" &&
+					dispRes.PRResult.Status.URL != "" &&
+					dispRes.PRResult.Action == observability.PRActionOpened {
+					outcome.OpenedPR = true
+				}
 			}
 			if dispRes.PushResult != nil {
 				opts.Run.Status.PR = &faberv1beta1.PullRequestStatus{
@@ -857,7 +872,7 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 		}
 	}
 
-	return firstErr
+	return outcome, firstErr
 }
 
 func needsForgeClientForAction(kind faberv1beta1.ActionKind) bool {

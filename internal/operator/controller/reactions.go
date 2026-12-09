@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/url"
 	"strconv"
@@ -20,6 +21,42 @@ import (
 
 const reactionDispatchTimeout = 10 * time.Second
 
+type runSuccessOutcome int
+
+const (
+	runSuccessOutcomeOther runSuccessOutcome = iota
+	runSuccessOutcomeOpenedPR
+	runSuccessOutcomeNothingToChange
+)
+
+func classifySuccessOutcome(
+	routeOutcome routeExecutionOutcome,
+	tier1Res *Tier1ExecutionResult,
+	output []byte,
+) runSuccessOutcome {
+	if routeOutcome.OpenedPR {
+		return runSuccessOutcomeOpenedPR
+	}
+	if !routeOutcome.ExecutedAction && !tier1Res.HasChanges() && !outputHasFindings(output) {
+		return runSuccessOutcomeNothingToChange
+	}
+	return runSuccessOutcomeOther
+}
+
+func outputHasFindings(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed == nil {
+		return false
+	}
+	if findings, ok := parsed["findings"].([]any); ok && len(findings) > 0 {
+		return true
+	}
+	return false
+}
+
 func (r *AutomationRunReconciler) reactRunStarted(
 	ctx context.Context,
 	resolved *ResolvedAutomation,
@@ -28,39 +65,44 @@ func (r *AutomationRunReconciler) reactRunStarted(
 	if resolved == nil {
 		return
 	}
-	r.reactToTrigger(ctx, resolved.Automation, resolved.PrimaryRepo, resolved.Connectors, run, forge.ReactionEyes)
+	r.reactToTrigger(ctx, resolved.Automation, resolved.Repositories, resolved.Connectors, run, forge.ReactionEyes)
 }
 
 func (r *AutomationRunReconciler) reactRunSucceeded(
 	ctx context.Context,
 	resolved *ResolvedAutomation,
 	run *faberv1beta1.AutomationRun,
-	openedPR bool,
+	outcome runSuccessOutcome,
 ) {
 	if resolved == nil {
 		return
 	}
-	rx := forge.ReactionThumbsUp
-	if openedPR {
+	var rx forge.Reaction
+	switch outcome {
+	case runSuccessOutcomeOpenedPR:
 		rx = forge.ReactionRocket
+	case runSuccessOutcomeNothingToChange:
+		rx = forge.ReactionThumbsUp
+	default:
+		return
 	}
-	r.reactToTrigger(ctx, resolved.Automation, resolved.PrimaryRepo, resolved.Connectors, run, rx)
+	r.reactToTrigger(ctx, resolved.Automation, resolved.Repositories, resolved.Connectors, run, rx)
 }
 
 func (r *AutomationRunReconciler) reactRunFailed(
 	ctx context.Context,
 	auto *faberv1beta1.Automation,
-	repo *faberv1beta1.Repository,
+	repos []faberv1beta1.Repository,
 	connectors []faberv1beta1.Connector,
 	run *faberv1beta1.AutomationRun,
 ) {
-	r.reactToTrigger(ctx, auto, repo, connectors, run, forge.ReactionConfused)
+	r.reactToTrigger(ctx, auto, repos, connectors, run, forge.ReactionConfused)
 }
 
 func (r *AutomationRunReconciler) reactToTrigger(
 	ctx context.Context,
 	auto *faberv1beta1.Automation,
-	repo *faberv1beta1.Repository,
+	repos []faberv1beta1.Repository,
 	connectors []faberv1beta1.Connector,
 	run *faberv1beta1.AutomationRun,
 	reaction forge.Reaction,
@@ -82,7 +124,8 @@ func (r *AutomationRunReconciler) reactToTrigger(
 	case faberv1beta1.ReactionTargetGitHubIssue,
 		faberv1beta1.ReactionTargetGitHubIssueComment,
 		faberv1beta1.ReactionTargetGitHubPRReviewComment:
-		err = r.reactGitHub(reactCtx, auto, repo, kind, targetID, reaction)
+		repoName := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationReactionRepository])
+		err = r.reactGitHub(reactCtx, auto, repos, repoName, kind, targetID, reaction)
 	case faberv1beta1.ReactionTargetSlackMessage:
 		channel := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationReactionTargetChannel])
 		connName := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationReactionConnector])
@@ -108,19 +151,17 @@ func (r *AutomationRunReconciler) reactToTrigger(
 func (r *AutomationRunReconciler) reactGitHub(
 	ctx context.Context,
 	auto *faberv1beta1.Automation,
-	repo *faberv1beta1.Repository,
+	repos []faberv1beta1.Repository,
+	repoName string,
 	kind string,
 	targetID string,
 	reaction forge.Reaction,
 ) error {
 	id, err := strconv.ParseInt(targetID, 10, 64)
-	if err != nil || id <= 0 {
+	if err != nil || id <= 0 || repoName == "" {
 		return nil
 	}
-	targetRepo := repo
-	if targetRepo == nil && auto != nil && r.Client != nil {
-		targetRepo = r.lookupPrimaryRepo(ctx, auto)
-	}
+	targetRepo := r.lookupBoundRepository(ctx, auto, repos, repoName)
 	if targetRepo == nil || (r.ForgeFactory == nil && !forge.HasCredentials(targetRepo)) {
 		return nil
 	}
@@ -216,19 +257,32 @@ func (r *AutomationRunReconciler) reactMatrix(
 	return sink.AddReaction(ctx, roomID, eventID, unicodeReactionEmoji(reaction), "")
 }
 
-func (r *AutomationRunReconciler) lookupPrimaryRepo(ctx context.Context, auto *faberv1beta1.Automation) *faberv1beta1.Repository {
+func (r *AutomationRunReconciler) lookupBoundRepository(
+	ctx context.Context,
+	auto *faberv1beta1.Automation,
+	repos []faberv1beta1.Repository,
+	repoName string,
+) *faberv1beta1.Repository {
+	if repoName == "" {
+		return nil
+	}
+	for i := range repos {
+		if repos[i].Name == repoName {
+			return &repos[i]
+		}
+	}
 	if auto == nil || r.Client == nil {
 		return nil
 	}
 	for _, ref := range auto.Spec.RepositoryRefs {
-		name := strings.TrimSpace(ref.Name)
-		if name == "" {
+		if strings.TrimSpace(ref.Name) != repoName {
 			continue
 		}
 		var repo faberv1beta1.Repository
-		if err := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: name}, &repo); err == nil {
+		if err := r.Get(ctx, types.NamespacedName{Namespace: auto.Namespace, Name: repoName}, &repo); err == nil {
 			return &repo
 		}
+		return nil
 	}
 	return nil
 }
@@ -261,13 +315,18 @@ func (r *AutomationRunReconciler) resolveSlackBotToken(ctx context.Context, conn
 	if err := reader.Get(ctx, types.NamespacedName{Namespace: conn.Namespace, Name: conn.Spec.SecretRef.Name}, &sec); err != nil {
 		return ""
 	}
+	signingKey := ""
 	if conn.Spec.Config != nil {
+		signingKey = strings.TrimSpace(conn.Spec.Config["signingSecretKey"])
 		if key := strings.TrimSpace(conn.Spec.Config["botTokenKey"]); key != "" {
+			if key == signingKey || key == "signingSecret" || key == "signing-secret" {
+				return ""
+			}
 			return strings.TrimSpace(string(sec.Data[key]))
 		}
 	}
-	for _, key := range []string{"bot-token", "botToken", conn.Spec.SecretRef.Key} {
-		if key == "" {
+	for _, key := range []string{"bot-token", "botToken"} {
+		if key == signingKey {
 			continue
 		}
 		if val := strings.TrimSpace(string(sec.Data[key])); val != "" {
@@ -299,17 +358,13 @@ func resolveSlackAPIBaseURL(conn *faberv1beta1.Connector) string {
 func findConnectorByTypeAndName(
 	connectors []faberv1beta1.Connector,
 	connType faberv1beta1.ConnectorType,
-	preferredName string,
+	boundName string,
 ) *faberv1beta1.Connector {
-	if preferredName != "" {
-		for i := range connectors {
-			if connectors[i].Spec.Type == connType && connectors[i].Name == preferredName {
-				return &connectors[i]
-			}
-		}
+	if boundName == "" {
+		return nil
 	}
 	for i := range connectors {
-		if connectors[i].Spec.Type == connType {
+		if connectors[i].Spec.Type == connType && connectors[i].Name == boundName {
 			return &connectors[i]
 		}
 	}

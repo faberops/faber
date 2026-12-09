@@ -335,6 +335,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var (
 		connectorType faberv1beta1.ConnectorType
 		connectorName string
+		authMethod    webhookAuthMethod
 	)
 	if route.spec.ConnectorRef != nil {
 		conn, connErr := ResolveConnector(r.Context(), h.secretReader(), route.namespace, "", route.spec.ConnectorRef, auto.Spec.ConnectorRefs)
@@ -345,7 +346,9 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		connectorType = conn.Spec.Type
 		connectorName = conn.Name
 		if conn.Spec.SecretRef != nil {
-			if authErr := h.verifyAuth(r.Context(), route.namespace, connectorType, *conn.Spec.SecretRef, conn.Spec.Config, r.Header, body); authErr != nil {
+			var authErr error
+			authMethod, authErr = h.verifyAuth(r.Context(), route.namespace, connectorType, *conn.Spec.SecretRef, conn.Spec.Config, r.Header, body)
+			if authErr != nil {
 				h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": authErr.Error()})
 				return
 			}
@@ -383,7 +386,17 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rxTarget := extractReactionTarget(r.Header, eventMap, connectorType, connectorName)
+	rxTarget := extractVerifiedReactionTarget(
+		r.Context(),
+		h.k8sClient,
+		route.namespace,
+		auto,
+		connectorType,
+		connectorName,
+		authMethod,
+		r.Header,
+		eventMap,
+	)
 
 	if revEv, isReviewEvent, isApproved := parsePRReviewApprovalWebhook(r.Header, eventMap, route.namespace); isReviewEvent {
 		if !isApproved {
@@ -818,67 +831,74 @@ func (h *WebhookHandler) verifyAuth(
 	connConfig map[string]string,
 	headers http.Header,
 	body []byte,
-) error {
+) (webhookAuthMethod, error) {
 	var sec corev1.Secret
 	if err := h.secretReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &sec); err != nil {
-		return errors.New("webhook auth secret unavailable")
+		return webhookAuthNone, errors.New("webhook auth secret unavailable")
 	}
 
-	if connectorType == faberv1beta1.ConnectorTypeSlack || strings.TrimSpace(headers.Get(slack.HeaderSlackSignature)) != "" {
-		signingSecret := resolveSlackSigningSecret(&sec, ref, connConfig)
+	if connectorType == faberv1beta1.ConnectorTypeSlack {
+		signingSecret := resolveSlackSigningSecret(&sec, connConfig)
 		if len(signingSecret) == 0 {
-			return errors.New("webhook auth secret key empty")
+			return webhookAuthNone, errors.New("webhook auth secret key empty")
 		}
-		return slack.VerifyRequestSignature(
+		if err := slack.VerifyRequestSignature(
 			signingSecret,
 			headers.Get(slack.HeaderSlackRequestTimestamp),
 			headers.Get(slack.HeaderSlackSignature),
 			body,
 			h.now().UTC(),
 			slack.DefaultMaxReplayWindow,
-		)
+		); err != nil {
+			return webhookAuthNone, err
+		}
+		return webhookAuthSlackSignature, nil
 	}
 
 	secretVal, ok := sec.Data[ref.Key]
 	if !ok || len(secretVal) == 0 {
-		return errors.New("webhook auth secret key empty")
+		return webhookAuthNone, errors.New("webhook auth secret key empty")
 	}
 
 	if connectorType == faberv1beta1.ConnectorTypePagerDuty || strings.TrimSpace(headers.Get(connector.HeaderPagerDutySignature)) != "" {
 		if err := connector.VerifyPagerDutySignature(secretVal, headers.Get(connector.HeaderPagerDutySignature), body); err != nil {
-			return err
+			return webhookAuthNone, err
 		}
-		return nil
+		return webhookAuthPagerDutySignature, nil
 	}
 
 	if authHeader := strings.TrimSpace(headers.Get("Authorization")); strings.HasPrefix(authHeader, "Bearer ") {
 		token := []byte(strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer ")))
 		if subtle.ConstantTimeCompare(token, secretVal) == 1 {
-			return nil
+			return webhookAuthBearer, nil
 		}
-		return errors.New("invalid bearer token")
+		return webhookAuthNone, errors.New("invalid bearer token")
 	}
 
-	sigHeader := strings.TrimSpace(headers.Get("X-Hub-Signature-256"))
+	hubSig := strings.TrimSpace(headers.Get("X-Hub-Signature-256"))
+	faberSig := strings.TrimSpace(headers.Get("X-Faber-Signature-256"))
+	sigHeader := hubSig
+	method := webhookAuthGitHubHMAC
 	if sigHeader == "" {
-		sigHeader = strings.TrimSpace(headers.Get("X-Faber-Signature-256"))
+		sigHeader = faberSig
+		method = webhookAuthFaberHMAC
 	}
 	if sigHeader != "" {
 		hexSig := strings.TrimPrefix(sigHeader, "sha256=")
 		provided, err := hex.DecodeString(hexSig)
 		if err != nil {
-			return errors.New("malformed hmac signature")
+			return webhookAuthNone, errors.New("malformed hmac signature")
 		}
 		mac := hmac.New(sha256.New, secretVal)
 		mac.Write(body)
 		expected := mac.Sum(nil)
 		if hmac.Equal(provided, expected) {
-			return nil
+			return method, nil
 		}
-		return errors.New("invalid hmac signature")
+		return webhookAuthNone, errors.New("invalid hmac signature")
 	}
 
-	return errors.New("missing webhook authentication header")
+	return webhookAuthNone, errors.New("missing webhook authentication header")
 }
 
 func (h *WebhookHandler) findSettlingRun(ctx context.Context, resolved *ResolvedAutomation, dedupeKey string) (string, error) {

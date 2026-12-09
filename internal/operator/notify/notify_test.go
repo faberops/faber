@@ -633,6 +633,7 @@ func TestRouterIgnoresNonNotifyConnectorsInEventAndDefaultRoute(t *testing.T) {
 
 func TestMatrixSinkAddReaction(t *testing.T) {
 	var (
+		mu       sync.Mutex
 		gotPaths []string
 		gotKeys  []string
 		gotEvIDs []string
@@ -653,9 +654,11 @@ func TestMatrixSinkAddReaction(t *testing.T) {
 		if payload.RelatesTo.RelType != "m.annotation" {
 			t.Errorf("rel_type = %q, want m.annotation", payload.RelatesTo.RelType)
 		}
+		mu.Lock()
 		gotPaths = append(gotPaths, r.URL.Path)
 		gotEvIDs = append(gotEvIDs, payload.RelatesTo.EventID)
 		gotKeys = append(gotKeys, payload.RelatesTo.Key)
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"event_id":"$rx1"}`))
 	}))
@@ -678,6 +681,8 @@ func TestMatrixSinkAddReaction(t *testing.T) {
 			t.Fatalf("AddReaction(%q): %v", emoji, err)
 		}
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	if len(gotKeys) != len(emojis) {
 		t.Fatalf("expected %d reactions, got %d", len(emojis), len(gotKeys))
 	}

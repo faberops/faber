@@ -98,6 +98,10 @@ const (
 	// triggering chat integration when known.
 	AnnotationReactionConnector = "faberops.dev/reaction-connector"
 
+	// AnnotationReactionRepository records the verified Repository CR name associated
+	// with a GitHub trigger reaction target.
+	AnnotationReactionRepository = "faberops.dev/reaction-repository"
+
 	// ReactionTargetGitHubIssue targets a GitHub issue or pull request by number.
 	ReactionTargetGitHubIssue = "github_issue"
 

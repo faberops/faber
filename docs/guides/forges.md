@@ -26,7 +26,7 @@ When a GitHub webhook (`issues`, `pull_request`, `issue_comment`, or `pull_reque
 | Lifecycle event | Emoji | GitHub reaction content |
 |---|---|---|
 | Run started | 👀 | `eyes` |
-| Pull request opened or updated | 🚀 | `rocket` |
+| Pull request opened | 🚀 | `rocket` |
 | Finished with nothing to change | 👍 | `+1` |
 | Run failed (reason in normal output) | 😕 | `confused` |
 

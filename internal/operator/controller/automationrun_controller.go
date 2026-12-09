@@ -520,7 +520,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, preCheckErr)
 	}
 	if preCheckShortCircuited {
-		r.reactRunSucceeded(ctx, resolved, &run, false)
+		r.reactRunSucceeded(ctx, resolved, &run, runSuccessOutcomeNothingToChange)
 		r.markCompletedKey(execKey)
 		return ctrl.Result{}, nil
 	}
@@ -849,7 +849,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 		}
 		r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
-		r.reactRunFailed(ctx, &auto, repo, resolved.Connectors, &run)
+		r.reactRunFailed(ctx, &auto, resolved.Repositories, resolved.Connectors, &run)
 		r.markCompletedKey(execKey)
 		return ctrl.Result{}, nil
 	}
@@ -987,7 +987,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 				r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 			}
 			r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
-			r.reactRunFailed(ctx, &auto, repo, resolved.Connectors, &run)
+			r.reactRunFailed(ctx, &auto, resolved.Repositories, resolved.Connectors, &run)
 			r.markCompletedKey(execKey)
 			return ctrl.Result{}, nil
 		}
@@ -1097,7 +1097,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 					r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 				}
 				r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
-				r.reactRunFailed(ctx, &auto, repo, resolved.Connectors, &run)
+				r.reactRunFailed(ctx, &auto, resolved.Repositories, resolved.Connectors, &run)
 				r.markCompletedKey(execKey)
 				return ctrl.Result{}, nil
 			}
@@ -1269,7 +1269,8 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		return r.pauseForApproval(ctx, resolved, &run, storeRun, runID, res.Output, tier1Res, evidenceInput, matchedRoutes, now, nextSeq)
 	}
 
-	if err := r.executeMatchedRoutes(execCtx, dispatchOpts); err != nil {
+	routeOutcome, err := r.executeMatchedRoutes(execCtx, dispatchOpts)
+	if err != nil {
 		return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "RouteFailed", err)
 	}
 
@@ -1306,6 +1307,9 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 				storeRun.PRVerified = run.Status.PR.Verified
 				storeRun.PRState = string(run.Status.PR.State)
 			}
+			if routeOutcome.OpenedPR {
+				r.reactRunSucceeded(ctx, resolved, &run, runSuccessOutcomeOpenedPR)
+			}
 			return r.pauseForApproval(ctx, resolved, &run, storeRun, runID, res.Output, tier1Res, evidenceInput, matchedRoutes, now, nextSeq)
 		}
 	}
@@ -1321,6 +1325,9 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		storeRun.PRCommitSHA = run.Status.PR.CommitSHA
 		storeRun.PRVerified = run.Status.PR.Verified
 		storeRun.PRState = string(run.Status.PR.State)
+		if routeOutcome.OpenedPR {
+			r.reactRunSucceeded(ctx, resolved, &run, runSuccessOutcomeOpenedPR)
+		}
 		return r.pauseForApproval(ctx, resolved, &run, storeRun, runID, res.Output, tier1Res, evidenceInput, matchedRoutes, now, nextSeq)
 	}
 
@@ -1366,7 +1373,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 	}
 	r.notifyPROpened(ctx, &auto, resolved.Connectors, &run, runID)
-	r.reactRunSucceeded(ctx, resolved, &run, run.Status.PR != nil && run.Status.PR.URL != "")
+	r.reactRunSucceeded(ctx, resolved, &run, classifySuccessOutcome(routeOutcome, tier1Res, res.Output))
 	r.closeAutomationCircuitIfOpen(ctx, &auto, runID)
 	if run.Status.Verification != nil && run.Status.Verification.State == faberv1beta1.VerificationStateVerified {
 		r.refreshAutomationTrustStatus(ctx, &auto, pb, resolved.TrustPolicy, nowFn().UTC())

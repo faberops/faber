@@ -113,11 +113,16 @@ When a Slack Events API message or Matrix room event triggers a run, Faber ackno
 | Lifecycle event | Emoji | Slack `reactions.add` name | Matrix `m.reaction` key |
 |---|---|---|---|
 | Run started | 👀 | `eyes` | `👀` |
-| Pull request opened or updated | 🚀 | `rocket` | `🚀` |
+| Pull request opened | 🚀 | `rocket` | `🚀` |
 | Finished with nothing to change | 👍 | `+1` | `👍` |
 | Run failed (reason in normal output) | 😕 | `confused` | `😕` |
 
-Slack reactions require a bot token with `reactions:write` on the `slack` `Connector` secret. Integrations that only expose incoming webhooks (such as Discord webhooks, Apprise, and generic webhooks) have no reaction API, so Faber skips reactions rather than posting an acknowledgement comment.
+Slack uses distinct keys in the `slack` `Connector` secret so inbound verification credentials are never sent as outbound API tokens:
+
+- **Inbound Events API signature verification**: reads `signingSecret` or `signing-secret` (or a custom key set in `spec.config.signingSecretKey`).
+- **Outbound reactions (`reactions.add`)**: reads `bot-token` or `botToken` (or a custom key set in `spec.config.botTokenKey`) and requires the `reactions:write` scope. A signing-only Slack connector without a bot token key skips outbound reactions.
+
+Integrations that only expose incoming webhooks (such as Discord webhooks, Apprise, and generic webhooks) have no reaction API, so Faber skips reactions rather than posting an acknowledgement comment.
 
 ## PR Reviews (`review_pr`), PR Trigger Controls, and `@faber fix`
 
