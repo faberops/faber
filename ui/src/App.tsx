@@ -315,7 +315,6 @@ export function App({ boot }: { boot: Boot }) {
     ];
     if (whoami?.fleetRole === 'hub') {
       cfgItems.push({ key: 'targetclusters', label: 'Target clusters' });
-      cfgItems.push({ key: 'targetclusters', label: 'Target clusters' });
       cfgItems.push({ key: 'fleet', label: 'Fleet' });
     }
     return [
