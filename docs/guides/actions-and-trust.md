@@ -124,7 +124,7 @@ Slack uses distinct keys in the `slack` `Connector` secret so inbound verificati
 
 Integrations that only expose incoming webhooks (such as Discord webhooks, Apprise, and generic webhooks) have no reaction API, so Faber skips reactions rather than posting an acknowledgement comment.
 
-## PR Reviews (`review_pr`), PR Trigger Controls, and `@faber fix`
+## PR Reviews (`review_pr`), PR Trigger Controls, and `@faberops-bot fix`
 
 Faber supports structured pull request reviews and collaborator-triggered fix runs inside the same 7-CRD model and HITL-first `TrustPolicy` boundary.
 
@@ -134,7 +134,7 @@ Configure pull request trigger controls on a `Playbook` webhook trigger to coale
 
 - **Settle debounce (`settle`)**: Debounces rapid pushes and rebases on the same pull request (default `15m`). When another push lands before the settle deadline, Faber coalesces it into the pending run, updates the head commit SHA and input payload, and extends the settle deadline so only the latest commit is reviewed.
 - **Per-PR run cap (`maxRunsPerPR`)**: Caps automatic runs per pull request. Omitting the field defaults to `3`. Setting `maxRunsPerPR: 0` explicitly allows unlimited runs. Authorized comment commands bypass this cap.
-- **Collaborator-verified comment commands (`commentCommands`)**: Supports explicit on-demand triggers such as `@faber review` and `@faber fix`. Before creating a run, Faber checks the commenter's repository permission through the forge API and fails closed unless the user holds `write`, `maintain`, or `admin` access. External or read-only commenters are rejected with HTTP 403.
+- **Collaborator-verified comment commands (`commentCommands`)**: Supports explicit on-demand triggers such as `@faberops-bot review` and `@faberops-bot fix`. Before creating a run, Faber checks the commenter's repository permission through the forge API and fails closed unless the user holds `write`, `maintain`, or `admin` access. External or read-only commenters are rejected with HTTP 403.
 - **Zero-cost skipped commit status (`postSkippedStatus` and `commitStatusContext`)**: When a pull request is excluded at `$0` by webhook CEL `match` rules (over `pr.labels`, `pr.paths`, `pr.headRef`, `pr.baseRef`, `pr.isFork`, `pr.author`) or short-circuited by deterministic `preChecks`, Faber posts a `success` commit status with description `skipped` on the configured context (default `faber/review`) without invoking any LLM.
 
 ### Structured `review_pr` Action and HITL-First Gating
@@ -147,9 +147,9 @@ Review events follow strict HITL-first gating:
 - **AITL and Auto**: `REQUEST_CHANGES` requires `reviewPR.allowRequestChanges: true` and `TrustPolicy` authorization. `APPROVE` requires `reviewPR.allowApprove: true`, a risk score at or below `reviewPR.maxRiskScoreForApprove` (default `1`), a passing independent cross-vendor verifier under `AITL`, and a sealed `AutomationRun.status.evidence` verdict digest.
 - **Hard destructive-diff ban**: Faber never posts `APPROVE` on diffs touching CustomResourceDefinitions, PersistentVolumeClaims, StatefulSet `volumeClaimTemplates`, Secrets, RBAC resources, NetworkPolicies, admission webhooks, NodePools, or protected infrastructure paths (`talos/`, `.github/workflows/`, `flux/`), regardless of `TrustPolicy` level.
 
-### Collaborator-Triggered Fixes (`@faber fix`)
+### Collaborator-Triggered Fixes (`@faberops-bot fix`)
 
-When an authorized collaborator comments `@faber fix` on a pull request, Faber bypasses settle debounce and `maxRunsPerPR`, checks out the pull request head branch into an ephemeral zero-egress Tier 1 sandbox, validates the generated diff offline, and routes the fix through `push_to_pr` under `HITL` approval and `allowedAuthors` checks.
+When an authorized collaborator comments `@faberops-bot fix` on a pull request, Faber bypasses settle debounce and `maxRunsPerPR`, checks out the pull request head branch into an ephemeral zero-egress Tier 1 sandbox, validates the generated diff offline, and routes the fix through `push_to_pr` under `HITL` approval and `allowedAuthors` checks.
 
 ### Controller-Side Read-Only Release Notes (`spec.evidence`)
 

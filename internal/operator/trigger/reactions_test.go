@@ -83,7 +83,7 @@ func TestWebhookStampsGitHubReactionTargetAnnotations(t *testing.T) {
 						ConnectorRef: &faberv1beta1.LocalObjectRef{Name: ghConn.Name},
 						PullRequest: &faberv1beta1.PRTriggerControls{
 							Settle:          &metav1.Duration{Duration: 0},
-							CommentCommands: []string{"@faber review"},
+							CommentCommands: []string{"@faberops-bot review"},
 						},
 					},
 				},
@@ -138,7 +138,7 @@ func TestWebhookStampsGitHubReactionTargetAnnotations(t *testing.T) {
 		},
 		"comment": map[string]any{
 			"id":   int64(9876543210),
-			"body": "@faber review",
+			"body": "@faberops-bot review",
 			"user": map[string]any{"login": "maintainer"},
 		},
 	})
@@ -158,7 +158,7 @@ func TestWebhookStampsGitHubReactionTargetAnnotations(t *testing.T) {
 		},
 		"comment": map[string]any{
 			"id":   int64(1122334455),
-			"body": "@faber review",
+			"body": "@faberops-bot review",
 			"user": map[string]any{"login": "maintainer"},
 		},
 	})
