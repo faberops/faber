@@ -14,7 +14,7 @@ Faber vendors the upstream `kubernetes-sigs/agent-sandbox` controller (`v1.0.12`
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.9 \
+  --version 2.5.0 \
   --namespace faber \
   --create-namespace \
   --set agentSandbox.enabled=true \
@@ -29,7 +29,7 @@ For production clusters that run a gVisor (`runsc`) `RuntimeClass`, add `--set s
 
 ```bash
 helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
-  --version 2.4.9 \
+  --version 2.5.0 \
   --namespace faber \
   --set agentSandbox.enabled=true \
   --set sandbox.enabled=true \
