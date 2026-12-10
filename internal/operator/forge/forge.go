@@ -214,6 +214,13 @@ type FileReader interface {
 	FetchFile(ctx context.Context, ref, path string) ([]byte, bool, error)
 }
 
+// PRDiffProvider is an optional capability implemented by forge drivers that can
+// fetch the unified diff for a pull request so PR review sandboxes receive the
+// exact base..head changes without guessing from snapshot git history.
+type PRDiffProvider interface {
+	GetPullRequestDiff(ctx context.Context, prNumber int) (string, error)
+}
+
 // ReactionTargetKind identifies the forge object that receives an acknowledgement reaction.
 type ReactionTargetKind = forgetypes.ReactionTargetKind
 

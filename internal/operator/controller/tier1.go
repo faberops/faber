@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -388,11 +389,13 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 	}
 
 	var bundle *sandbox.RepoBundle
+	var prForge forge.Forge
 	if repo != nil && (r.ForgeFactory != nil || forge.HasCredentials(repo)) {
 		drv, err := r.buildForge(ctx, repo)
 		if err != nil {
 			return nil, "", fmt.Errorf("init forge client for repo bundle: %w", err)
 		}
+		prForge = drv
 
 		ef := repo.Spec.EffectiveForge()
 		branch := ef.DefaultBranch
@@ -441,6 +444,42 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 	}
 
 	var upstreamSections []string
+	if prNum := extractPRNumberForDiff(run, inputRaw); prNum > 0 && prForge != nil {
+		if dp, ok := prForge.(forge.PRDiffProvider); ok {
+			diffStart := time.Now()
+			prDiff, diffErr := dp.GetPullRequestDiff(ctx, prNum)
+			diffDur := time.Since(diffStart)
+			appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
+				RunID: runID,
+				Seq:   nextSeq(),
+				Kind:  store.StepKindSandboxExec,
+				Name:  "fetch_pr_diff",
+				PayloadJSON: marshalJSONOrEmpty(map[string]any{
+					"prNumber":   prNum,
+					"bytes":      len(prDiff),
+					"durationMs": diffDur.Milliseconds(),
+					"error":      errStringOrEmpty(diffErr),
+				}),
+				DurationMs: diffDur.Milliseconds(),
+			})
+			if diffErr == nil && strings.TrimSpace(prDiff) != "" {
+				if bundle == nil {
+					bundle = &sandbox.RepoBundle{}
+				}
+				if bundle.ReadOnlyContextFiles == nil {
+					bundle.ReadOnlyContextFiles = map[string][]byte{}
+				}
+				bundle.ReadOnlyContextFiles["pr-diff.patch"] = []byte(prDiff)
+				upstreamSections = append(upstreamSections, formatPRDiffContextSection(prNum, prDiff))
+			} else if diffErr != nil && logger != nil {
+				logger.Warn("fetch PR diff failed, continuing without pr-diff.patch",
+					slog.String("run_id", runID),
+					slog.Int("pr_number", prNum),
+					slog.Any("error", diffErr),
+				)
+			}
+		}
+	}
 	if pb != nil && pb.Spec.Evidence != nil && pb.Spec.Evidence.FetchReleaseNotes {
 		if rnMarkdown := r.collectReleaseNotesEvidence(ctx, repo, pb.Spec.Evidence, inputRaw, auto.Name, runID, nextSeq, logger); len(rnMarkdown) > 0 {
 			if bundle == nil {
@@ -539,6 +578,56 @@ func extractPRFeedbackBranch(repo *faberv1beta1.Repository, run *faberv1beta1.Au
 		return ""
 	}
 	return branch
+}
+
+const maxPromptPRDiffChars = 24 * 1024
+
+func extractPRNumberForDiff(run *faberv1beta1.AutomationRun, inputRaw []byte) int {
+	if run != nil && run.Annotations != nil {
+		if raw := strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationPRNumber]); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	if len(inputRaw) == 0 {
+		return 0
+	}
+	var parsed struct {
+		PRNumber int `json:"prNumber"`
+		Number   int `json:"number"`
+		PR       *struct {
+			Number int `json:"number"`
+		} `json:"pr"`
+	}
+	if err := json.Unmarshal(inputRaw, &parsed); err != nil {
+		return 0
+	}
+	if parsed.PRNumber > 0 {
+		return parsed.PRNumber
+	}
+	if parsed.Number > 0 {
+		return parsed.Number
+	}
+	if parsed.PR != nil && parsed.PR.Number > 0 {
+		return parsed.PR.Number
+	}
+	return 0
+}
+
+func formatPRDiffContextSection(prNum int, diff string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Pull Request #%d Unified Diff\n\n", prNum)
+	b.WriteString("The workspace contains a snapshot of the PR head commit (its local git history is synthetic). ")
+	b.WriteString("Use the authoritative base..head unified diff below or read `/workspace/.faber-context/pr-diff.patch` directly rather than running `git diff` against synthetic commits.\n\n")
+	trimmed := strings.TrimRight(diff, "\n")
+	if len(trimmed) > maxPromptPRDiffChars {
+		trimmed = trimmed[:maxPromptPRDiffChars] + "\n... [truncated in prompt; read /workspace/.faber-context/pr-diff.patch for full diff]"
+	}
+	b.WriteString("```diff\n")
+	b.WriteString(trimmed)
+	b.WriteString("\n```\n")
+	return b.String()
 }
 
 // extractPRHeadRef resolves a pull request head branch or commit SHA for PR review

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -750,7 +749,9 @@ func (h *WebhookHandler) coalesceSettlingPRRun(
 		if prEv.HeadRef != "" {
 			updated.Annotations[faberv1beta1.AnnotationPRHeadRef] = prEv.HeadRef
 		}
-		updated.Spec.Input = &apiextensionsv1.JSON{Raw: append([]byte(nil), inputJSON...)}
+		// AutomationRun.spec is immutable once created (CEL rule); only update
+		// mutable PR annotations (settle deadline, head SHA/ref) when coalescing.
+		_ = inputJSON
 		if err := h.k8sClient.Update(ctx, updated); err != nil {
 			return "", time.Time{}, false, err
 		}

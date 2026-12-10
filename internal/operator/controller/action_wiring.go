@@ -1515,6 +1515,8 @@ func extractReviewComments(m map[string]any) []forge.PRReviewComment {
 			continue
 		}
 		p := firstNonEmptyString(stringFromMap(cm, "path"), stringFromMap(cm, "file"))
+		startLine := extractIntFromMap(cm, "startLine", "start_line")
+		startSide := firstNonEmptyString(stringFromMap(cm, "startSide"), stringFromMap(cm, "start_side"))
 		line := extractIntFromMap(cm, "line", "endLine", "end_line")
 		body := firstNonEmptyString(stringFromMap(cm, "body"), stringFromMap(cm, "message"), stringFromMap(cm, "comment"))
 		suggestion := stringFromMap(cm, "suggestion")
@@ -1524,6 +1526,8 @@ func extractReviewComments(m map[string]any) []forge.PRReviewComment {
 		}
 		out = append(out, forge.PRReviewComment{
 			Path:       p,
+			StartLine:  startLine,
+			StartSide:  startSide,
 			Line:       line,
 			Side:       side,
 			Body:       body,

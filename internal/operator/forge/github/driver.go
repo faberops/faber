@@ -222,6 +222,19 @@ func (d *Driver) SyncPullRequest(ctx context.Context, req forgetypes.SyncPRReque
 	return res, nil
 }
 
+// GetPullRequestDiff fetches the unified diff of a GitHub pull request.
+func (d *Driver) GetPullRequestDiff(ctx context.Context, prNumber int) (string, error) {
+	token, err := d.getToken(ctx)
+	if err != nil {
+		return "", forgetypes.SanitizeError(err)
+	}
+	diff, err := d.client.GetPullRequestDiff(ctx, token, d.owner, d.repo, prNumber)
+	if err != nil {
+		return "", forgetypes.SanitizeError(err, token)
+	}
+	return diff, nil
+}
+
 // GetPullRequestInfo fetches the current state and head metadata of a GitHub pull request.
 func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (*forgetypes.PRInfo, error) {
 	token, err := d.getToken(ctx)

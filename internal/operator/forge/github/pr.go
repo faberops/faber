@@ -930,6 +930,44 @@ func (c *Client) GetPullRequestInfo(ctx context.Context, token, owner, repo stri
 	}
 }
 
+const maxPRDiffBytes = 192 * 1024
+
+// GetPullRequestDiff fetches the unified diff for a GitHub pull request using
+// the v3.diff media type, bounded to maxPRDiffBytes.
+func (c *Client) GetPullRequestDiff(ctx context.Context, token, owner, repo string, number int) (diff string, err error) {
+	if number <= 0 {
+		return "", errors.New("github: pull request number must be positive")
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
+		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", fmt.Errorf("github: build get pull request #%d diff: %w", number, err)
+	}
+	c.setTokenHeaders(req, token)
+	req.Header.Set("Accept", "application/vnd.github.v3.diff")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("github: get pull request #%d diff: %w", number, err)
+	}
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPRDiffBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("github: read pull request #%d diff: %w", number, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("github: get pull request #%d diff returned HTTP %d", number, resp.StatusCode)
+	}
+	if len(body) > maxPRDiffBytes {
+		return string(body[:maxPRDiffBytes]) + "\n... [diff truncated at 192 KiB]\n", nil
+	}
+	return string(body), nil
+}
+
 func fallbackText(s, fallback string) string {
 	return forgetypes.FallbackText(s, fallback)
 }

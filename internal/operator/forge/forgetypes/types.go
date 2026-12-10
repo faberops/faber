@@ -131,7 +131,12 @@ const (
 type PRReviewComment struct {
 	// Path is the repository relative file path the comment anchors to.
 	Path string
-	// Line is the 1-based diff line the comment anchors to.
+	// StartLine is an optional 1-based starting line for multi-line inline comments
+	// and multi-line code suggestions (must be strictly less than Line).
+	StartLine int
+	// StartSide is the optional diff side for StartLine (LEFT or RIGHT). Defaults to Side.
+	StartSide string
+	// Line is the 1-based diff line the comment anchors to (or end line for multi-line comments).
 	Line int
 	// Side is the diff side the comment anchors to (LEFT or RIGHT). Defaults to RIGHT.
 	Side string
