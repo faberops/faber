@@ -218,10 +218,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 
 	for _, t := range tools {
 		def := t.Definition()
+		toolMap[def.Name] = t
 		if codeModeActive && codeModeCfg.HideWrappedTools && codeModeRT.IsWrapped(def.Name) {
 			continue
 		}
-		toolMap[def.Name] = t
 		toolDefs = append(toolDefs, def)
 	}
 
