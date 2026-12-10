@@ -1345,7 +1345,7 @@ export function App({ boot }: { boot: Boot }) {
               onClick={() => setPauseOpen(true)}
             >
               <span className="r1">
-                <span className={`dot ${isPaused ? 'warn' : 'ok'}`} aria-hidden="true" />
+                {isPaused ? <span className="dot warn" aria-hidden="true" /> : null}
                 <span className="autonomy-label">{isPaused ? 'Autonomy paused' : 'Autonomy running'}</span>
               </span>
               <span className="r2 autonomy-sub">{autonomySub}</span>
@@ -1399,10 +1399,12 @@ export function App({ boot }: { boot: Boot }) {
             <header className="topbar">
               <div className="topbar-l">
                 <h1 id="view-title">{VIEW_TITLES[route.view]}</h1>
-                <span className={`live live-${liveState}`} role="status">
-                  <span className={`dot ${liveDot}`} aria-hidden="true" />
-                  {liveLabel}
-                </span>
+                {liveState !== 'live' ? (
+                  <span className={`live live-${liveState}`} role="status">
+                    <span className={`dot ${liveDot}`} aria-hidden="true" />
+                    {liveLabel}
+                  </span>
+                ) : null}
                 {error && runs.length > 0 ? <span className="badge b-warn">Stale</span> : null}
               </div>
               <div className="topbar-r">
