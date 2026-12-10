@@ -775,12 +775,12 @@ export interface ActivityStory {
 }
 
 const WATERFALL_LABELS: Record<WaterfallCategory, string> = {
-  setup: 'Setup',
-  reasoning: 'Reasoning',
+  setup: 'Gather',
+  reasoning: 'Work (LLM)',
   codemode: 'Code Mode',
   cluster: 'Cluster & Tools',
   sandbox: 'Sandbox',
-  verify: 'Verify',
+  verify: 'Gate & Verify',
 };
 
 function cleanIntentSentence(raw: string, maxLen = 116): string {

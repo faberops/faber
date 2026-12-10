@@ -276,7 +276,7 @@ function TurnCardView({
         </div>
         <div className="story-milestone-card">
           <div className="story-milestone-head">
-            <span className="story-milestone-tag">{card.milestoneKind === 'setup' ? 'Setup' : 'Verify'}</span>
+            <span className="story-milestone-tag">{card.milestoneKind === 'setup' ? 'Gather' : 'Gate & Verify'}</span>
             <div className="story-action-pills">
               {card.actions.map((a) => {
                 const isSel = selectedAction?.id === a.id;

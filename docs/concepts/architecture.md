@@ -2,6 +2,19 @@
 
 Faber (`faberops.dev/v1beta1`, maintained by FaberOps) is an autonomous reliability, security, and operations operator across Kubernetes, infrastructure (Terraform and OpenTofu), and application code (BYO container validators across Java, C/C++, Rust, Go, Python, Node, and .NET). The controller runs as a single statically compiled Go binary (`CGO_ENABLED=0`, ~64Mi memory request), paired with the optional standalone **Proba** web console (`ghcr.io/faberops/proba`).
 
+## Maintenance Graph and Inner Worker Loop
+
+Faber is an out-of-the-box autonomous maintenance loop for Kubernetes and GitOps infrastructure: a fixed, deterministic **Maintenance Graph** on the outside wrapping a bounded, self-checking **Inner Worker Loop** on the inside. Every run follows the same eight canonical stages (defined in `internal/observability/stages.go`):
+
+1. **`sense`**: ingest triggers (Kubernetes watch, webhook, cron, dependency scan), deduplicate, and enforce PR settle windows.
+2. **`filter`**: run deterministic CEL PreChecks, soak windows, storm guards, and circuit breakers before invoking any model.
+3. **`gather`**: collect deterministic pre-run evidence (repository bundle, PR unified diff, release notes, upstream code diffs) before Turn 1.
+4. **`work`**: run the bounded inner worker loop (LLM reasoning, Starlark Code Mode `run_script` + `batch()`, and isolated gVisor or OpenShell sandbox `produce -> check -> correct` iterations via `BeforeSubmit`) with three hard exits: **`green`**, **`budget`**, or **`stall`**.
+5. **`gate`**: enforce fail-closed blast-radius paths, field-level guards, secret scans, GPU protection, and optional independent cross-vendor verification.
+6. **`decide`**: hold durable trust checkpoints (`Observe`, `HITL`, `AITL`, `Auto`) so humans sit at consequential merge boundaries.
+7. **`act`**: execute approved side effects (open or merge pull requests, post reviews with clickable inline suggestions, push fixes, or notify).
+8. **`verify`**: run 30-minute post-merge verification to either earn trust or open a revert pull request and demote trust.
+
 ## Core Design Principles
 
 1. **Split Control and Execution Planes**: The operator pod (`faber-controller`) owns secrets, cluster watches, LLM calls, hard diff gates, evidence verdict verification, persistence, and forge PR writes. Untrusted shell commands and validation run inside ephemeral `kubernetes-sigs/agent-sandbox` pods with zero secrets and zero network egress. For universal cluster compatibility, the Helm chart leaves `sandbox.runtimeClassName` empty by default and recommends `gvisor` for production kernel hardening.
