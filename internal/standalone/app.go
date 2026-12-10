@@ -585,6 +585,15 @@ func (a *App) Start(ctx context.Context) error {
 	return runAll(ctx, runnables, a.logger)
 }
 
+// RunScanOnce runs one synchronous dependency scan pass across every configured
+// dependencyScan automation and returns structured per-trigger summaries.
+func (a *App) RunScanOnce(ctx context.Context) ([]trigger.ScanOnceSummary, error) {
+	if a == nil || a.depScanPoller == nil {
+		return nil, nil
+	}
+	return a.depScanPoller.ScanAllOnce(ctx)
+}
+
 // Close releases store and audit logger resources.
 func (a *App) Close() error {
 	var closeErr error

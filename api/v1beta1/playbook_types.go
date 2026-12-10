@@ -216,7 +216,7 @@ type ConnectorTrigger struct {
 }
 
 // DependencyManager identifies a deterministic zero-cost dependency extractor.
-// +kubebuilder:validation:Enum=flux-oci;flux-helm;helm-chart;k8s-image;dockerfile;github-actions;inline-annotations;mise;aqua;grafana-dashboard;talos
+// +kubebuilder:validation:Enum=flux-oci;flux-helm;helm-chart;k8s-image;dockerfile;github-actions;inline-annotations;mise;aqua;grafana-dashboard;talos;gomod;npm
 type DependencyManager string
 
 const (
@@ -242,6 +242,10 @@ const (
 	DependencyManagerGrafanaDashboard DependencyManager = "grafana-dashboard"
 	// DependencyManagerTalos extracts Talos Linux and Kubernetes version references.
 	DependencyManagerTalos DependencyManager = "talos"
+	// DependencyManagerGoMod extracts direct Go module dependencies from go.mod files.
+	DependencyManagerGoMod DependencyManager = "gomod"
+	// DependencyManagerNPM extracts direct npm dependencies from package.json files.
+	DependencyManagerNPM DependencyManager = "npm"
 )
 
 // AllDependencyManagers returns all supported DependencyManager values in deterministic order.
@@ -258,6 +262,8 @@ func AllDependencyManagers() []DependencyManager {
 		DependencyManagerAqua,
 		DependencyManagerGrafanaDashboard,
 		DependencyManagerTalos,
+		DependencyManagerGoMod,
+		DependencyManagerNPM,
 	}
 }
 

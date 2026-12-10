@@ -518,6 +518,9 @@ func (p *DependencyScanPoller) ScanOnce(
 	// resolved with the same helpers the gate uses.
 	allowPaths := policy.EffectiveAllowPatterns(repo, policy.BlastRadiusForActions(resolved.Playbook.Spec.Actions))
 	denyPaths := policy.EffectiveDenyPatterns(repo)
+	if auto.Spec.Trust == faberv1beta1.TrustLevelObserve {
+		denyPaths = nil
+	}
 
 	res := &DependencyScanResult{
 		Repo:          repoSlug,
@@ -1193,6 +1196,10 @@ func (p *DependencyScanPoller) defaultResolveDatasource(
 		return p.resolveTalosDatasource(ctx, namespace, auto, dep)
 	case "pypi":
 		return p.resolvePyPIDatasource(ctx, namespace, auto, dep)
+	case "gomod":
+		return p.resolveGoModDatasource(ctx, namespace, auto, dep)
+	case "npm":
+		return p.resolveNPMDatasource(ctx, namespace, auto, dep)
 	default:
 		return DatasourceResolution{}, fmt.Errorf("%w: %q", errUnsupportedDatasource, dep.Datasource)
 	}
@@ -1454,6 +1461,81 @@ func (p *DependencyScanPoller) resolvePyPIDatasource(
 		return DatasourceResolution{}, fmt.Errorf("%w: %q (no datasource connector with kind=pypi configured)", errUnsupportedDatasource, dep.Datasource)
 	}
 	cli, err := datasource.NewPyPIClient(baseURL, p.datasourceHTTPConfig(token))
+	if err != nil {
+		return DatasourceResolution{}, err
+	}
+	releases, err := cli.ListReleases(ctx, datasource.PackageQuery{PackageName: dep.PackageName, CurrentVersion: dep.CurrentValue})
+	if err != nil {
+		return DatasourceResolution{}, err
+	}
+	return DatasourceResolution{Releases: releases}, nil
+}
+
+// ScanOnceSummary records the result of one trigger inside ScanAllOnce.
+type ScanOnceSummary struct {
+	Namespace  string                `json:"namespace"`
+	Automation string                `json:"automation"`
+	Trigger    string                `json:"trigger"`
+	Result     *DependencyScanResult `json:"result,omitempty"`
+	Error      string                `json:"error,omitempty"`
+}
+
+// ScanAllOnce executes one deterministic dependency scan pass across every registered
+// dependencyScan trigger (used by faber-standalone --scan-once).
+func (p *DependencyScanPoller) ScanAllOnce(ctx context.Context) ([]ScanOnceSummary, error) {
+	type target struct {
+		ns, auto string
+		entry    depScanTriggerEntry
+	}
+	p.mu.Lock()
+	var targets []target
+	for _, st := range p.automations {
+		for _, e := range st.entries {
+			targets = append(targets, target{ns: st.namespace, auto: st.automationName, entry: e})
+		}
+	}
+	p.mu.Unlock()
+	sort.Slice(targets, func(i, j int) bool {
+		if targets[i].ns != targets[j].ns {
+			return targets[i].ns < targets[j].ns
+		}
+		if targets[i].auto != targets[j].auto {
+			return targets[i].auto < targets[j].auto
+		}
+		return targets[i].entry.triggerName < targets[j].entry.triggerName
+	})
+	out := make([]ScanOnceSummary, 0, len(targets))
+	var firstErr error
+	for _, t := range targets {
+		res, err := p.ScanOnce(ctx, t.ns, t.auto, t.entry.triggerName, t.entry.spec)
+		item := ScanOnceSummary{Namespace: t.ns, Automation: t.auto, Trigger: t.entry.triggerName, Result: res}
+		if err != nil {
+			item.Error = err.Error()
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+		out = append(out, item)
+	}
+	return out, firstErr
+}
+
+func (p *DependencyScanPoller) resolveGoModDatasource(ctx context.Context, namespace string, auto *faberv1beta1.Automation, dep upgrades.Dependency) (DatasourceResolution, error) {
+	baseURL, token, _ := p.resolveConnectorEndpointAndToken(ctx, namespace, auto, "gomod", datasource.DefaultGoProxyBaseURL, false)
+	cli, err := datasource.NewGoModClient(baseURL, p.datasourceHTTPConfig(token))
+	if err != nil {
+		return DatasourceResolution{}, err
+	}
+	releases, err := cli.ListReleases(ctx, datasource.PackageQuery{PackageName: dep.PackageName, CurrentVersion: dep.CurrentValue})
+	if err != nil {
+		return DatasourceResolution{}, err
+	}
+	return DatasourceResolution{Releases: releases}, nil
+}
+
+func (p *DependencyScanPoller) resolveNPMDatasource(ctx context.Context, namespace string, auto *faberv1beta1.Automation, dep upgrades.Dependency) (DatasourceResolution, error) {
+	baseURL, token, _ := p.resolveConnectorEndpointAndToken(ctx, namespace, auto, "npm", datasource.DefaultNPMBaseURL, false)
+	cli, err := datasource.NewNPMClient(baseURL, p.datasourceHTTPConfig(token))
 	if err != nil {
 		return DatasourceResolution{}, err
 	}

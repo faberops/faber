@@ -147,6 +147,12 @@ func ScanFiles(files map[string][]byte, opts ScanOptions) ([]Dependency, error) 
 		if enabled[faberv1beta1.DependencyManagerAqua] && isAquaFile(p) {
 			deps = append(deps, extractAquaFile(p, data)...)
 		}
+		if enabled[faberv1beta1.DependencyManagerGoMod] && isGoModFile(p) {
+			deps = append(deps, extractGoMod(p, data)...)
+		}
+		if enabled[faberv1beta1.DependencyManagerNPM] && isPackageJSONFile(p) {
+			deps = append(deps, extractPackageJSON(p, data)...)
+		}
 		if enabled[faberv1beta1.DependencyManagerInlineAnnotations] || enabled[faberv1beta1.DependencyManagerGrafanaDashboard] || enabled[faberv1beta1.DependencyManagerTalos] {
 			annDeps := extractInlineAnnotations(p, data, enabled)
 			deps = append(deps, annDeps...)
@@ -202,8 +208,12 @@ func isCandidateFile(rel string) bool {
 	return isYAMLFile(rel) ||
 		isDockerfile(rel) ||
 		isMiseFile(rel) ||
-		isAnnotationScannableFile(rel)
+		isAnnotationScannableFile(rel) || isGoModFile(rel) || isPackageJSONFile(rel)
 }
+
+func isGoModFile(rel string) bool { return filepath.Base(rel) == "go.mod" }
+
+func isPackageJSONFile(rel string) bool { return filepath.Base(rel) == "package.json" }
 
 func isYAMLFile(rel string) bool {
 	lower := strings.ToLower(rel)

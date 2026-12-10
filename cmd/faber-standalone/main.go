@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -47,12 +48,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 	var (
 		configPath     string
 		validateOnly   bool
+		scanOnce       bool
 		showVersion    bool
 		runHealthcheck bool
 		healthcheckURL string
 	)
 	fs.StringVar(&configPath, "config", defaultCfg, "Path to faber.yaml configuration file (or set FABER_CONFIG)")
 	fs.BoolVar(&validateOnly, "validate", false, "Validate configuration and secrets, print summary, and exit")
+	fs.BoolVar(&scanOnce, "scan-once", false, "Run every configured dependencyScan trigger once, print JSON summary, and exit")
 	fs.BoolVar(&showVersion, "version", false, "Print version and exit")
 	fs.BoolVar(&runHealthcheck, "healthcheck", false, "Probe the local standalone API health endpoint and exit")
 	fs.StringVar(&healthcheckURL, "healthcheck-url", defaultHealthcheckURL, "Health endpoint URL used with --healthcheck")
@@ -105,6 +108,16 @@ func run(args []string, stdout, stderr io.Writer) error {
 			logger.Error("close standalone app failed", slog.Any("error", closeErr))
 		}
 	}()
+
+	if scanOnce {
+		summaries, scanErr := app.RunScanOnce(ctx)
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if encErr := enc.Encode(map[string]any{"scans": summaries}); encErr != nil {
+			return encErr
+		}
+		return scanErr
+	}
 
 	sighupCh := make(chan os.Signal, 1)
 	signal.Notify(sighupCh, syscall.SIGHUP)

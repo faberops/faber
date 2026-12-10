@@ -20,6 +20,10 @@ func NormalizeDatasource(raw string) string {
 		return "talos-factory"
 	case "pypi":
 		return "pypi"
+	case "gomod", "go-mod", "goproxy":
+		return "gomod"
+	case "npm":
+		return "npm"
 	case "github-releases", "github-tags", "github-actions", "docker", "oci", "helm", "helm-index":
 		return s
 	default:
