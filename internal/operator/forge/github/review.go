@@ -38,12 +38,23 @@ func (c *Client) CreatePullRequestReview(ctx context.Context, token, owner, repo
 			if sideErr != nil {
 				return nil, sideErr
 			}
-			comments = append(comments, map[string]any{
+			entry := map[string]any{
 				"path": strings.TrimSpace(comment.Path),
 				"line": comment.Line,
 				"side": side,
 				"body": forgetypes.RenderReviewCommentBody(comment),
-			})
+			}
+			if comment.StartLine > 0 && comment.StartLine < comment.Line {
+				startSide := side
+				if strings.TrimSpace(comment.StartSide) != "" {
+					if normStart, err := forgetypes.NormalizeReviewSide(comment.StartSide); err == nil {
+						startSide = normStart
+					}
+				}
+				entry["start_line"] = comment.StartLine
+				entry["start_side"] = startSide
+			}
+			comments = append(comments, entry)
 		}
 		payloadMap["comments"] = comments
 	}
