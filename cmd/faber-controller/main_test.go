@@ -682,15 +682,15 @@ func TestParseFlagsMemoryEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseFlags(default): %v", err)
 	}
-	if defCfg.memoryEnabled {
-		t.Fatal("expected --memory-enabled default to be false")
+	if !defCfg.memoryEnabled {
+		t.Fatal("expected --memory-enabled default to be true")
 	}
 
-	onCfg, err := parseFlags([]string{"--memory-enabled=true"})
+	offCfg, err := parseFlags([]string{"--memory-enabled=false"})
 	if err != nil {
-		t.Fatalf("parseFlags(--memory-enabled=true): %v", err)
+		t.Fatalf("parseFlags(--memory-enabled=false): %v", err)
 	}
-	if !onCfg.memoryEnabled {
-		t.Fatal("expected --memory-enabled=true to enable operational memory")
+	if offCfg.memoryEnabled {
+		t.Fatal("expected --memory-enabled=false to disable operational memory")
 	}
 }

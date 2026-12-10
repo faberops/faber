@@ -312,9 +312,10 @@ export function App({ boot }: { boot: Boot }) {
       { key: 'connectors', label: 'Connectors' },
       { key: 'repositories', label: 'Repositories' },
       { key: 'trustpolicies', label: 'Trust policies' },
-      { key: 'targetclusters', label: 'Target clusters' },
     ];
     if (whoami?.fleetRole === 'hub') {
+      cfgItems.push({ key: 'targetclusters', label: 'Target clusters' });
+      cfgItems.push({ key: 'targetclusters', label: 'Target clusters' });
       cfgItems.push({ key: 'fleet', label: 'Fleet' });
     }
     return [
@@ -329,7 +330,6 @@ export function App({ boot }: { boot: Boot }) {
       {
         label: 'Evidence',
         items: [
-          { key: 'scorecard', label: 'Scorecard' },
           { key: 'memory', label: 'Memory' },
           { key: 'audit', label: 'Audit' },
         ],

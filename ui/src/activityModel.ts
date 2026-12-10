@@ -194,7 +194,7 @@ function isValidationOrMutationCommand(cmd: string): boolean {
 function stageForGroup(stepsGroup: RunStep[], payload: Record<string, unknown> | null): StageKey {
   const first = stepsGroup[0];
   if (first.kind === 'pre_check') return 'triage';
-  if (first.kind === 'sandbox_exec' && first.name === 'fetch_repo_bundle') return 'setup';
+  if (first.kind === 'sandbox_exec' && (first.name === 'fetch_repo_bundle' || first.name === 'fetch_pr_diff' || first.name === 'gather_pr_checks')) return 'setup';
   if (first.kind === 'extract_diff') return 'sandbox';
   if (first.kind === 'diff_gate' || first.kind === 'verifier') return 'verify';
   if (first.kind === 'pr_sync' || first.kind === 'approval' || first.kind === 'pr_feedback' || first.kind === 'action') {
@@ -868,6 +868,10 @@ function extractOutcomeHint(item: ActivityItem, stepsGroup: RunStep[]): { hint?:
     const br = asString(parseJSON(item.rawSteps[0].payloadJson).obj?.branch);
     return { hint: br || 'loaded' };
   }
+  if (item.rawSteps[0]?.name === 'gather_pr_checks') {
+    const passed = asBool(parseJSON(item.rawSteps[0].payloadJson).obj?.passed);
+    return { hint: passed ? 'passed' : 'findings', preview: rawOut.slice(0, 1200) || undefined };
+  }
   if (item.rawSteps[0]?.name === 'memory_search') {
     const inner = parseJSON(rawOut).obj;
     const entries = Array.isArray(inner?.entries) ? inner.entries.length : undefined;
@@ -941,6 +945,9 @@ function itemToTurnAction(item: ActivityItem): TurnAction {
     } else if (toolName === 'fetch_pr_diff') {
       const prNum = asNumber(callObj?.prNumber);
       label = prNum ? `Fetched PR #${prNum} diff` : 'Fetched pull request diff';
+      target = undefined;
+    } else if (toolName === 'gather_pr_checks') {
+      label = 'Ran deterministic PR checks';
       target = undefined;
     }
   } else if (item.stage === 'verify' || toolName === 'submit_result') {
