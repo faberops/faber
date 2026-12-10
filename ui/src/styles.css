@@ -3588,6 +3588,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    max-width: 100%;
     padding: 1px 6px;
     border-radius: 5px;
     font-size: 11px;
@@ -3596,6 +3597,11 @@
     border: 1px solid var(--line);
     color: var(--ink);
     white-space: nowrap;
+    overflow: hidden;
+  }
+  .act-chip > .mono {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .act-chip svg {
     flex: none;
