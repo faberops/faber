@@ -38,10 +38,10 @@ func classifySuccessOutcome(
 	if routeOutcome.OpenedPR {
 		return runSuccessOutcomeOpenedPR
 	}
-	if routeOutcome.ExecutedAction {
+	if routeOutcome.ReviewedPR {
 		return runSuccessOutcomeCompletedAction
 	}
-	if !tier1Res.HasChanges() && !outputHasFindings(output) {
+	if !routeOutcome.ExecutedAction && !tier1Res.HasChanges() && !outputHasFindings(output) {
 		return runSuccessOutcomeNothingToChange
 	}
 	return runSuccessOutcomeOther
