@@ -465,3 +465,42 @@ test('ActivityLog: visualizes OpenShell egress allowlist, credential broker and 
   assert.equal(item.branches[2].status, 'blocked');
   assert.equal(item.openShell?.credentialHandle, 'openshell:resolve:env:v1_NPM_TOKEN');
 });
+
+
+test('ActivityLog: collapses live sandbox_run_cmd triples without Investigate/Sandbox stage ping-pong', () => {
+  const run = {
+    id: 'frun-live',
+    namespace: 'faber',
+    name: 'frun-live',
+    policyName: 'pr-change-reviewer',
+    repoName: 'home-ops',
+    modelPrimary: 'opencode-go/deepseek-v4.1-flash',
+    phase: 'Failed',
+    tier: 1,
+    dryRun: false,
+    steps: 6,
+    startedAt: '2026-12-10T10:07:00Z',
+    updatedAt: '2026-12-10T10:08:00Z',
+  };
+  const steps = [
+    { id: 's1', seq: 1, kind: 'sandbox_exec', name: 'fetch_repo_bundle', durationMs: 2353, payloadJson: JSON.stringify({ repository: 'home-ops', branch: 'feat/test' }) },
+    { id: 's2', seq: 2, kind: 'llm_turn', model: 'opencode-go/deepseek-v4.1-flash', durationMs: 2405, payloadJson: JSON.stringify({ content: 'Inspecting workspace changes.', toolCalls: 2 }) },
+    { id: 's3', seq: 3, kind: 'tool_call', name: 'sandbox_run_cmd', payloadJson: JSON.stringify({ command: 'git log --oneline -5' }) },
+    { id: 's4', seq: 4, kind: 'sandbox_exec', name: 'sh -c git log --oneline -5', durationMs: 482, payloadJson: JSON.stringify({ command: ['sh', '-c', 'git log --oneline -5'], exitCode: 0 }) },
+    { id: 's5', seq: 5, kind: 'tool_result', name: 'sandbox_run_cmd', durationMs: 482, payloadJson: JSON.stringify({ isError: false, output: 'abc123 commit' }) },
+    { id: 's6', seq: 6, kind: 'tool_call', name: 'sandbox_list_files', payloadJson: JSON.stringify({ path: '.faber-context' }) },
+    { id: 's7', seq: 7, kind: 'tool_result', name: 'sandbox_list_files', durationMs: 1, payloadJson: JSON.stringify({ isError: true, output: 'not found' }) },
+  ];
+  const stages = buildActivityStages(run, steps, { sandboxClass: 'gvisor', egressHosts: [] }, false);
+  // Expect exactly 2 stages (Setup + Investigate), ZERO ping-ponging!
+  assert.equal(stages.length, 2);
+  assert.equal(stages[0].key, 'setup');
+  assert.equal(stages[1].key, 'investigate');
+  assert.equal(stages[1].items.length, 3);
+  assert.equal(stages[1].items[0].verb, 'Inspecting workspace changes.');
+  assert.equal(stages[1].items[0].chips.length, 0); // primary model not repeated per turn
+  assert.equal(stages[1].items[1].rawSteps.length, 3); // triple collapsed into 1 row
+  assert.equal(stages[1].items[1].durationMs, 482); // not double-counted
+  assert.equal(stages[1].items[2].verb, 'listed');
+  assert.equal(stages[1].items[2].chips[0].label, '.faber-context');
+});

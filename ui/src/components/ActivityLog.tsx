@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   buildActivityStages,
   formatStepTime,
+  shortModelName,
   type ActivityItem,
   type ActorKind,
   type ChipKind,
@@ -433,7 +434,18 @@ export function ActivityLog({
     () => buildActivityStages(run, visibleSteps, evidence, running),
     [run, visibleSteps, evidence, running],
   );
-  const totalMs = useMemo(() => steps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0), [steps]);
+  const totalMs = useMemo(() => {
+    let sum = 0;
+    for (const st of stages) for (const it of st.items) sum += it.durationMs;
+    return sum;
+  }, [stages]);
+  const eventCount = useMemo(() => stages.reduce((acc, st) => acc + st.items.length, 0), [stages]);
+  const primaryModel = shortModelName(run.modelPrimary);
+  const sandboxLabel = evidence?.sandboxClass
+    ? evidence.sandboxClass.toLowerCase() === 'openshell'
+      ? 'OpenShell'
+      : `${evidence.sandboxClass}, zero egress`
+    : '';
   const fullJsonText = useMemo(() => {
     if (mode !== 'json') return '';
     return JSON.stringify(detail ?? { run, steps }, null, 2);
@@ -451,7 +463,7 @@ export function ActivityLog({
         <div className="act-head-l">
           <strong className="act-title">{running ? 'Live activity' : 'Activity'}</strong>
           <span className="act-summary mono muted">
-            {steps.length} {steps.length === 1 ? 'step' : 'steps'}
+            {eventCount} {eventCount === 1 ? 'action' : 'actions'}
             {totalMs > 0 ? `, ${ms(totalMs)}` : ''}
           </span>
           {running ? <span className="act-status is-live">{statusText}</span> : null}
@@ -500,6 +512,13 @@ export function ActivityLog({
           ) : null}
         </div>
       </header>
+
+      {mode === 'activity' && (primaryModel || sandboxLabel) ? (
+        <div className="act-context-bar mono">
+          {primaryModel ? <span className="act-ctx-item">Model {primaryModel}</span> : null}
+          {sandboxLabel ? <span className="act-ctx-item">Sandbox {sandboxLabel}</span> : null}
+        </div>
+      ) : null}
 
       {mode === 'json' ? (
         <div className="act-raw-panel">

@@ -3521,8 +3521,25 @@
   .act-row-btn:hover:not(:disabled) {
     background: var(--subtle);
   }
+  .act-row-btn:focus:not(:focus-visible) {
+    outline: none;
+    box-shadow: none;
+  }
   .act-row-btn:disabled {
     cursor: default;
+  }
+  .act-context-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    padding: 6px 14px;
+    font-size: 11px;
+    color: var(--ink-3);
+    background: var(--bg-muted);
+    border-bottom: 1px solid var(--line);
+  }
+  .act-ctx-item {
+    white-space: nowrap;
   }
   .act-line-left {
     display: flex;

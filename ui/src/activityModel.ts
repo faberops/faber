@@ -11,7 +11,7 @@ export type ActorKind =
   | 'approval'
   | 'forge';
 
-export type StageKey = 'triage' | 'investigate' | 'sandbox' | 'verify' | 'publish';
+export type StageKey = 'setup' | 'triage' | 'investigate' | 'sandbox' | 'verify' | 'publish';
 
 export type ChipKind =
   | 'k8s'
@@ -96,6 +96,7 @@ interface ParsedPayload {
 }
 
 const STAGE_LABELS: Record<StageKey, string> = {
+  setup: 'Setup',
   triage: 'Triage',
   investigate: 'Investigate',
   sandbox: 'Sandbox',
@@ -108,8 +109,8 @@ const ACTOR_LABELS: Record<ActorKind, string> = {
   planner: 'Planner',
   codemode: 'Codemode',
   openshell: 'OpenShell',
-  gvisor: 'gVisor',
-  tool: 'Connector',
+  gvisor: 'Sandbox',
+  tool: 'Tool',
   verifier: 'Verifier',
   approval: 'Approval',
   forge: 'Forge',
@@ -145,34 +146,72 @@ function asBool(v: unknown): boolean | undefined {
   return typeof v === 'boolean' ? v : undefined;
 }
 
-function shortModelName(model?: string): string {
+export function shortModelName(model?: string): string {
   if (!model) return '';
   const parts = model.split('/');
   return parts[parts.length - 1] || model;
 }
 
-function stageForStep(kind: string): StageKey {
-  switch (kind) {
-    case 'pre_check':
-      return 'triage';
-    case 'llm_turn':
-    case 'tool_call':
-    case 'tool_result':
-      return 'investigate';
-    case 'sandbox_exec':
-    case 'extract_diff':
-      return 'sandbox';
-    case 'diff_gate':
-    case 'verifier':
-      return 'verify';
-    case 'pr_sync':
-    case 'approval':
-    case 'pr_feedback':
-    case 'action':
-      return 'publish';
-    default:
-      return 'investigate';
+function firstSentence(text: string, maxLen = 115): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  if (!flat) return '';
+  const m = flat.match(/^(.+?[.!?])(?:\s|$)/);
+  const candidate = m && m[1].length >= 18 ? m[1] : flat;
+  if (candidate.length <= maxLen) return candidate;
+  return candidate.slice(0, maxLen - 1).trimEnd();
+}
+
+function stripShellWrapper(cmd: string): string {
+  const s = cmd.trim();
+  if (s.startsWith('sh -c ')) return s.slice(6).trim();
+  if (s.startsWith('/bin/sh -c ')) return s.slice(11).trim();
+  if (s.startsWith('bash -c ')) return s.slice(8).trim();
+  return s;
+}
+
+function compactCommand(cmd: string, maxLen = 76): string {
+  const cleaned = stripShellWrapper(cmd).replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  // Prefer stopping cleanly before a shell pipeline or && separator when near the limit.
+  const cut = cleaned.slice(0, maxLen);
+  const pipeIdx = cut.lastIndexOf(' && ');
+  if (pipeIdx > 20) return cut.slice(0, pipeIdx);
+  return cut.trimEnd();
+}
+
+function shortPath(p: string): string {
+  const clean = p.replace(/^\/+/, '').trim();
+  const segs = clean.split('/').filter(Boolean);
+  if (segs.length <= 2) return clean;
+  return segs.slice(-2).join('/');
+}
+
+function isValidationOrMutationCommand(cmd: string): boolean {
+  const s = stripShellWrapper(cmd).toLowerCase();
+  return /^(kubeconform|helm|kustomize|flate|pluto|trivy|kyverno|tofu|terraform|npm|pnpm|go\s+(test|vet|build)|pytest|mvn|cargo|dotnet)\b/.test(s);
+}
+
+function stageForGroup(stepsGroup: RunStep[], payload: Record<string, unknown> | null): StageKey {
+  const first = stepsGroup[0];
+  if (first.kind === 'pre_check') return 'triage';
+  if (first.kind === 'sandbox_exec' && first.name === 'fetch_repo_bundle') return 'setup';
+  if (first.kind === 'extract_diff') return 'sandbox';
+  if (first.kind === 'diff_gate' || first.kind === 'verifier') return 'verify';
+  if (first.kind === 'pr_sync' || first.kind === 'approval' || first.kind === 'pr_feedback' || first.kind === 'action') {
+    return 'publish';
   }
+  // Distinguish read-only sandbox investigation (git log/show/read_file/list_files) from validation/edits!
+  if (first.name === 'sandbox_write_file' || first.name === 'sandbox_delete_file') return 'sandbox';
+  if (first.name === 'sandbox_read_file' || first.name === 'sandbox_list_files' || first.name === 'sandbox_search') {
+    return 'investigate';
+  }
+  const hasSandboxExec = stepsGroup.some((s) => s.kind === 'sandbox_exec');
+  if (hasSandboxExec) {
+    if (isOpenShellStep(stepsGroup, payload, undefined)) return 'sandbox';
+    const cmd = commandString(stepsGroup, payload);
+    return isValidationOrMutationCommand(cmd) ? 'sandbox' : 'investigate';
+  }
+  return 'investigate';
 }
 
 function isErrorPayload(obj: Record<string, unknown> | null, raw?: string): boolean {
@@ -234,39 +273,70 @@ function parseNestedCalls(v: unknown): ActivityBranchItem[] {
   return out;
 }
 
-function mergePayloads(a: Record<string, unknown> | null, b: Record<string, unknown> | null): Record<string, unknown> | null {
-  if (!a && !b) return null;
-  return { ...(a ?? {}), ...(b ?? {}) };
+function mergeGroupPayloads(group: RunStep[]): { obj: Record<string, unknown> | null; raw?: string } {
+  let merged: Record<string, unknown> | null = null;
+  let lastRaw: string | undefined;
+  for (const st of group) {
+    const p = parseJSON(st.payloadJson);
+    if (p.raw) lastRaw = p.raw;
+    if (p.obj) {
+      merged = { ...(merged ?? {}), ...p.obj };
+    }
+  }
+  return { obj: merged, raw: lastRaw };
 }
 
-function isCodeModeStep(step: RunStep, payload: Record<string, unknown> | null): boolean {
-  if (step.name === 'run_script') return true;
+function isCodeModeStep(group: RunStep[], payload: Record<string, unknown> | null): boolean {
+  if (group.some((s) => s.name === 'run_script')) return true;
   if (payload?.codeMode === true) return true;
   if (Array.isArray(payload?.nestedCalls)) return true;
   return false;
 }
 
-function isOpenShellStep(step: RunStep, payload: Record<string, unknown> | null, evidence?: Evidence): boolean {
-  if (step.kind !== 'sandbox_exec') return false;
+function isOpenShellStep(group: RunStep[], payload: Record<string, unknown> | null, evidence?: Evidence): boolean {
+  const hasSandboxExec = group.some((s) => s.kind === 'sandbox_exec');
+  if (!hasSandboxExec) return false;
+  if (group[0].name === 'fetch_repo_bundle') return false;
   const sb = asString(payload?.sandbox).toLowerCase();
   if (sb === 'openshell') return true;
-  if (Array.isArray(payload?.egressAllowlist) || Array.isArray(payload?.providers) || payload?.landlock === true || payload?.egressBlocked === true || Array.isArray(payload?.blockedEgress)) {
+  if (
+    Array.isArray(payload?.egressAllowlist) ||
+    Array.isArray(payload?.providers) ||
+    payload?.landlock === true ||
+    payload?.egressBlocked === true ||
+    Array.isArray(payload?.blockedEgress)
+  ) {
     return true;
   }
-  if (evidence?.sandboxClass?.toLowerCase() === 'openshell' && step.name !== 'fetch_repo_bundle') {
+  if (evidence?.sandboxClass?.toLowerCase() === 'openshell') {
     return true;
   }
   return false;
 }
 
-function commandString(step: RunStep, payload: Record<string, unknown> | null): string {
+function commandString(group: RunStep[], payload: Record<string, unknown> | null): string {
+  // Prefer tool_call's clean command string over sandbox_exec's ["sh","-c",...] array when both exist.
+  for (const s of group) {
+    if (s.kind === 'tool_call') {
+      const p = parseJSON(s.payloadJson).obj;
+      const c = asString(p?.command);
+      if (c) return c;
+    }
+  }
   const fromPayload = payload?.command;
   if (typeof fromPayload === 'string' && fromPayload.trim()) return fromPayload.trim();
   if (Array.isArray(fromPayload)) {
-    const joined = fromPayload.map((c) => String(c)).join(' ').trim();
+    const parts = fromPayload.map((c) => String(c));
+    if (parts.length >= 3 && (parts[0] === 'sh' || parts[0] === '/bin/sh' || parts[0] === 'bash') && parts[1] === '-c') {
+      return parts.slice(2).join(' ').trim();
+    }
+    const joined = parts.join(' ').trim();
     if (joined) return joined;
   }
-  return step.name?.trim() || '';
+  for (const s of group) {
+    if (s.kind === 'sandbox_exec' && s.name) return stripShellWrapper(s.name);
+  }
+  return group[0].name?.trim() || '';
 }
 
 function buildStepItem(
@@ -277,15 +347,21 @@ function buildStepItem(
 ): ActivityItem {
   const first = stepsGroup[0];
   const last = stepsGroup[stepsGroup.length - 1];
-  const parsedFirst = parseJSON(first.payloadJson);
-  const parsedLast = stepsGroup.length > 1 ? parseJSON(last.payloadJson) : { obj: null, raw: undefined };
-  const payload = mergePayloads(parsedFirst.obj, parsedLast.obj);
-  const rawFallback = parsedLast.raw ?? parsedFirst.raw;
+  const { obj: payload, raw: rawFallback } = mergeGroupPayloads(stepsGroup);
 
-  const durationMs = stepsGroup.reduce((sum, s) => sum + (s.durationMs ?? 0), 0);
+  // When a sandbox_run_cmd triple [tool_call, sandbox_exec, tool_result] is collapsed,
+  // sandbox_exec and tool_result measure the same wall time: take max instead of double-counting!
+  const isSandboxTriple =
+    stepsGroup.length === 3 &&
+    stepsGroup[0].kind === 'tool_call' &&
+    stepsGroup[1].kind === 'sandbox_exec' &&
+    stepsGroup[2].kind === 'tool_result';
+  const durationMs = isSandboxTriple
+    ? Math.max(stepsGroup[1].durationMs ?? 0, stepsGroup[2].durationMs ?? 0)
+    : stepsGroup.reduce((sum, s) => sum + (s.durationMs ?? 0), 0);
   const costUsd = stepsGroup.reduce((sum, s) => sum + (s.costUsd ?? 0), 0);
   const createdAt = first.createdAt || last.createdAt;
-  const stage = stageForStep(first.kind);
+  const stage = stageForGroup(stepsGroup, payload);
   const summary = asString(payload?.summary) || asString(payload?.description) || undefined;
   const hasErr = isErrorPayload(payload, rawFallback);
 
@@ -306,7 +382,7 @@ function buildStepItem(
     if (pod) chips.push({ kind: 'k8s', label: pod });
     const targetObj = asString(payload?.target);
     if (targetObj && targetObj !== pod) chips.push({ kind: 'k8s', label: targetObj });
-  } else if (isCodeModeStep(first, payload)) {
+  } else if (isCodeModeStep(stepsGroup, payload)) {
     actor = 'codemode';
     const nested = parseNestedCalls(payload?.nestedCalls);
     const toolsInvoked = asStringList(payload?.toolsInvoked);
@@ -356,18 +432,29 @@ function buildStepItem(
     );
   } else if (first.kind === 'llm_turn') {
     actor = 'planner';
-    verb = summary || 'planned the next step';
-    const model = shortModelName(first.model || run?.modelPrimary);
-    if (model) chips.push({ kind: 'model', label: model });
+    const contentText = firstSentence(asString(payload?.content));
+    const reasonText = firstSentence(asString(payload?.reasoning));
+    const tcCount = asNumber(payload?.toolCalls);
+    verb =
+      summary ||
+      contentText ||
+      reasonText ||
+      (tcCount && tcCount > 0 ? `dispatched ${tcCount} ${tcCount === 1 ? 'tool call' : 'tool calls'}` : 'planned the next step');
+    // Only attach a model chip when it differs from run.modelPrimary (avoids repeating the same model on 20 turns).
+    const model = shortModelName(first.model);
+    const primary = shortModelName(run?.modelPrimary);
+    if (model && (!primary || model !== primary)) {
+      chips.push({ kind: 'model', label: model });
+    }
   } else if (first.kind === 'sandbox_exec' && first.name === 'fetch_repo_bundle') {
     actor = 'forge';
     const repo = asString(payload?.repository) || run?.repoName;
     const branch = asString(payload?.branch);
-    verb = branch ? `fetched repository bundle from branch ${branch}` : 'fetched repository bundle';
+    verb = branch ? `fetched branch ${branch} from` : 'fetched repository bundle from';
     if (repo) chips.push({ kind: 'repo', label: repo });
-  } else if (isOpenShellStep(first, payload, evidence)) {
+  } else if (isOpenShellStep(stepsGroup, payload, evidence)) {
     actor = 'openshell';
-    const cmd = commandString(first, payload);
+    const cmd = commandString(stepsGroup, payload);
     const egressAllowlist = asStringList(payload?.egressAllowlist);
     const allowHosts = egressAllowlist.length > 0 ? egressAllowlist : (evidence?.egressHosts ?? []);
     const providers = asStringList(payload?.providers);
@@ -378,12 +465,10 @@ function buildStepItem(
     const credentialHandle = asString(payload?.credentialHandle) || undefined;
     const exitCode = asNumber(payload?.exitCode);
 
-    verb = summary || (cmd ? `validated ${cmd}` : 'validated change inside OpenShell sandbox');
+    verb = summary || (cmd ? `ran ${compactCommand(cmd)}` : 'validated change inside OpenShell');
 
     if (allowHosts.length > 0) {
       allowHosts.forEach((h) => chips.push({ kind: 'egress', label: h }));
-    } else {
-      chips.push({ kind: 'zero-egress', label: 'Zero egress' });
     }
     providerList.forEach((prov) => chips.push({ kind: 'broker', label: prov }));
     blockedList.forEach((host) => chips.push({ kind: 'blocked', label: `Blocked ${host}` }));
@@ -391,7 +476,6 @@ function buildStepItem(
       chips.push({ kind: 'blocked', label: 'Egress blocked' });
     }
 
-    // Build branched policy & boundary sub-items on the SVG rail.
     if (allowHosts.length > 0) {
       branches.push({
         id: `os-allow-${first.id}`,
@@ -434,18 +518,38 @@ function buildStepItem(
     ['sandbox', 'egressAllowlist', 'providers', 'blockedEgress', 'egressBlocked', 'landlock', 'credentialHandle', 'command', 'exitCode'].forEach((k) =>
       skipDetailKeys.add(k),
     );
-  } else if (first.kind === 'sandbox_exec') {
+  } else if (stepsGroup.some((s) => s.kind === 'sandbox_exec') || first.name === 'sandbox_run_cmd') {
     actor = 'gvisor';
-    const cmd = commandString(first, payload);
-    verb = summary || (cmd ? `ran ${cmd}` : 'validated diff in zero-egress sandbox');
-    chips.push({ kind: 'zero-egress', label: 'Zero egress' });
-    if (cmd && !verb.includes(cmd)) chips.push({ kind: 'tool', label: cmd });
+    const cmd = commandString(stepsGroup, payload);
+    verb = summary || (cmd ? `ran` : 'validated diff in sandbox');
+    if (cmd && !summary) {
+      chips.push({ kind: 'tool', label: compactCommand(cmd) });
+    }
+  } else if (first.name === 'sandbox_read_file') {
+    actor = 'gvisor';
+    const p = asString(payload?.path);
+    verb = 'read';
+    if (p) chips.push({ kind: 'file', label: shortPath(p) });
+  } else if (first.name === 'sandbox_list_files') {
+    actor = 'gvisor';
+    const p = asString(payload?.path) || '.';
+    verb = 'listed';
+    chips.push({ kind: 'file', label: p });
+  } else if (first.name === 'sandbox_write_file') {
+    actor = 'gvisor';
+    const p = asString(payload?.path);
+    verb = 'edited';
+    if (p) chips.push({ kind: 'file', label: shortPath(p) });
+  } else if (first.name === 'sandbox_search') {
+    actor = 'gvisor';
+    const q = asString(payload?.pattern) || asString(payload?.query);
+    verb = q ? `searched workspace for ${q}` : 'searched workspace';
   } else if (first.kind === 'extract_diff') {
     actor = 'gvisor';
     const files = asNumber(payload?.files);
     const added = asNumber(payload?.added);
     const removed = asNumber(payload?.removed);
-    verb = summary || 'extracted repository diff from sandbox';
+    verb = summary || 'extracted repository diff';
     if (files !== undefined) {
       const counts = added !== undefined || removed !== undefined ? ` +${added ?? 0} -${removed ?? 0}` : '';
       chips.push({ kind: 'file', label: `${files} ${files === 1 ? 'file' : 'files'}${counts}` });
@@ -468,14 +572,38 @@ function buildStepItem(
     if (policy) chips.push({ kind: 'policy', label: policy });
   } else if (first.kind === 'pr_sync' || first.kind === 'pr_feedback') {
     actor = 'forge';
-    verb = summary || (first.kind === 'pr_sync' ? 'synced pull request on forge' : 'ingested pull request feedback');
+    verb = summary || (first.kind === 'pr_sync' ? 'synced pull request' : 'ingested pull request feedback');
     if (run?.prNumber) chips.push({ kind: 'pr', label: `PR #${run.prNumber}` });
     if (run?.repoName) chips.push({ kind: 'repo', label: run.repoName });
+  } else if (first.name?.startsWith('k8s_')) {
+    actor = 'tool';
+    const res = asString(payload?.resource) || asString(payload?.kind);
+    const ns = asString(payload?.namespace);
+    const name = asString(payload?.name) || asString(payload?.involvedObjectName);
+    const targetLabel = [ns, name].filter(Boolean).join('/') || res;
+    const actionWord =
+      first.name === 'k8s_list'
+        ? 'listed'
+        : first.name === 'k8s_events'
+          ? 'checked events for'
+          : first.name === 'k8s_pod_logs'
+            ? 'read logs for'
+            : 'inspected';
+    verb = summary || (res && targetLabel !== res ? `${actionWord} ${res}` : actionWord);
+    if (targetLabel) chips.push({ kind: 'k8s', label: targetLabel });
   } else {
     actor = 'tool';
     const toolName = first.name || first.kind;
-    verb = summary || `invoked ${toolName}`;
-    if (toolName) chips.push({ kind: 'tool', label: toolName });
+    if (summary) {
+      verb = summary;
+      if (toolName) chips.push({ kind: 'tool', label: toolName });
+    } else if (toolName === 'submit_result') {
+      const act = asString(payload?.action);
+      verb = act ? `submitted result (${act})` : 'submitted final result';
+    } else {
+      verb = `called`;
+      if (toolName) chips.push({ kind: 'tool', label: toolName });
+    }
   }
 
   return {
@@ -500,9 +628,10 @@ function buildStepItem(
 }
 
 /**
- * Converts a chronological list of raw RunSteps into stage-grouped Activity Log
- * entries with paired tool_call/tool_result steps, Codemode call branches, and
- * OpenShell policy/egress/broker visualization metadata.
+ * Converts raw chronological RunSteps into compact, stage-grouped Activity Log
+ * entries: collapses [tool_call, sandbox_exec, tool_result] triples and
+ * [tool_call, tool_result] pairs, keeps read-only sandbox inspection in
+ * Investigate to avoid stage ping-pong, and preserves every raw step for Raw JSON.
  */
 export function buildActivityStages(
   run: Run | null,
@@ -512,11 +641,35 @@ export function buildActivityStages(
 ): ActivityStage[] {
   if (!steps.length) return [];
 
-  // Pair sequential tool_call + tool_result with identical tool name.
   const grouped: RunStep[][] = [];
   for (let i = 0; i < steps.length; i++) {
     const cur = steps[i];
     const next = steps[i + 1];
+    const third = steps[i + 2];
+
+    // 1. Collapse [tool_call(sandbox_run_cmd), sandbox_exec, tool_result(sandbox_run_cmd)] into ONE row!
+    if (
+      cur.kind === 'tool_call' &&
+      next &&
+      next.kind === 'sandbox_exec' &&
+      third &&
+      third.kind === 'tool_result' &&
+      cur.name &&
+      cur.name === third.name
+    ) {
+      grouped.push([cur, next, third]);
+      i += 2;
+      continue;
+    }
+
+    // 2. Collapse [tool_call, sandbox_exec] when still running (result not written yet).
+    if (cur.kind === 'tool_call' && cur.name === 'sandbox_run_cmd' && next && next.kind === 'sandbox_exec') {
+      grouped.push([cur, next]);
+      i += 1;
+      continue;
+    }
+
+    // 3. Collapse sequential [tool_call, tool_result] with matching tool name.
     if (
       cur.kind === 'tool_call' &&
       next &&
@@ -525,10 +678,11 @@ export function buildActivityStages(
       cur.name === next.name
     ) {
       grouped.push([cur, next]);
-      i++;
-    } else {
-      grouped.push([cur]);
+      i += 1;
+      continue;
     }
+
+    grouped.push([cur]);
   }
 
   const stages: ActivityStage[] = [];
