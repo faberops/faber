@@ -386,6 +386,10 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	rxAuthMethod := authMethod
+	if rxAuthMethod == webhookAuthGenericHMAC && route.spec.PullRequest != nil && strings.TrimSpace(r.Header.Get("X-Hub-Signature-256")) != "" {
+		rxAuthMethod = webhookAuthGitHubHMAC
+	}
 	rxTarget := extractVerifiedReactionTarget(
 		r.Context(),
 		h.k8sClient,
@@ -393,7 +397,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		auto,
 		connectorType,
 		connectorName,
-		authMethod,
+		rxAuthMethod,
 		r.Header,
 		eventMap,
 	)
@@ -891,7 +895,8 @@ func (h *WebhookHandler) verifyAuth(
 		expected := mac.Sum(nil)
 		if hmac.Equal(provided, expected) {
 			// Generic webhooks accept either HMAC header, but only a route
-			// configured for GitHub can use a verified hub signature for reactions.
+			// configured for GitHub (via webhookProvider or PullRequest controls)
+			// can use a verified hub signature for reactions.
 			if hubSig != "" && connectorType == faberv1beta1.ConnectorTypeWebhook && connConfig["webhookProvider"] == "github" {
 				return webhookAuthGitHubHMAC, nil
 			}

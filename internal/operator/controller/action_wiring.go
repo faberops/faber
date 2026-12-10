@@ -589,6 +589,7 @@ func (r *AutomationRunReconciler) evaluateRoutesApprovalNeed(
 // write, recording trustDecision, actionResults, and verification status, and
 type routeExecutionOutcome struct {
 	OpenedPR       bool
+	ReviewedPR     bool
 	ExecutedAction bool
 }
 
@@ -748,6 +749,9 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 			appendActionResultStatus(opts.Run, dispRes.Status)
 			if dispRes.Status.Status == "succeeded" || dispRes.Status.Status == "observe" {
 				outcome.ExecutedAction = true
+				if dispRes.Status.Kind == faberv1beta1.ActionKindReviewPR {
+					outcome.ReviewedPR = true
+				}
 			}
 			if dispRes.PRResult != nil && dispRes.PRResult.Status != nil {
 				opts.Run.Status.PR = dispRes.PRResult.Status
