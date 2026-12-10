@@ -271,6 +271,20 @@ spec:
                           maximum: 5
                           minimum: 0
                           type: integer
+                        onNoFindings:
+                          description: |-
+                            OnNoFindings selects what Faber posts when a pull request review finishes with no findings.
+                            When unset, comment-command runs post a COMMENT review and a success commit status, while
+                            automatic pull request event runs post only the success commit status.
+                            Setting approve posts an APPROVE review only when allowApprove is true, the risk score is
+                            at most maxRiskScoreForApprove, the diff is not destructive and TrustPolicy allows it.
+                            Otherwise it falls back to comment.
+                          enum:
+                          - status
+                          - comment
+                          - approve
+                          - none
+                          type: string
                         postSkippedStatus:
                           default: true
                           description: |-

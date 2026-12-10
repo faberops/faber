@@ -2,6 +2,8 @@ package action
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path"
@@ -20,10 +22,77 @@ import (
 // and never qualify for automatic approval.
 const DefaultMissingReviewRiskScore int32 = 3
 
+func reviewAnswerDedupKey(repoKey string, prNumber int, commitSHA, kind, body string, comments []forge.PRReviewComment) string {
+	sha := strings.TrimSpace(commitSHA)
+	if prNumber <= 0 || sha == "" {
+		return ""
+	}
+	repo := strings.ToLower(strings.TrimSpace(repoKey))
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\x00%d\x00%s\x00%s\x00%s", repo, prNumber, sha, kind, strings.TrimSpace(body))
+	for _, c := range comments {
+		fmt.Fprintf(&b, "\x00%s:%d:%s:%s:%s", c.Path, c.Line, c.Side, strings.TrimSpace(c.Body), strings.TrimSpace(c.Suggestion))
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// SanitizeReviewFailureReason maps raw internal error text to a short, safe
+// public reason suitable for forge commit statuses and PR comments. Detailed
+// errors remain in AutomationRun status and operator logs.
+func SanitizeReviewFailureReason(raw string) string {
+	trimmed := firstReviewSentence(raw)
+	if trimmed == "" {
+		return "review run failed"
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.Contains(lower, "context deadline exceeded"):
+		return "context deadline exceeded"
+	case strings.Contains(lower, "context canceled"):
+		return "review run canceled"
+	case strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests") || strings.Contains(lower, "status 429") || strings.Contains(lower, "http 429"):
+		return "provider rate limit exceeded"
+	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, "forbidden") || strings.Contains(lower, "invalid api key") || strings.Contains(lower, "authentication") || strings.Contains(lower, "status 401") || strings.Contains(lower, "status 403"):
+		return "provider authentication failed"
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host") || strings.Contains(lower, "dial tcp") || strings.Contains(lower, "tls:") || strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "unexpected eof"):
+		return "network error while running review"
+	case strings.Contains(lower, "secret scan") || strings.Contains(lower, "diff policy") || strings.Contains(lower, "evidence"):
+		return "review blocked by safety policy"
+	case strings.Contains(lower, "spend cap") || strings.Contains(lower, "budget") || strings.Contains(lower, "circuit"):
+		return "review stopped by budget or circuit limit"
+	default:
+		return "review run failed (check operator logs for details)"
+	}
+}
+
+func shortCommitSHA(sha string) string {
+	s := strings.TrimSpace(sha)
+	if len(s) > 7 {
+		return s[:7]
+	}
+	return s
+}
+
+func resolveNoFindingsMode(cfg *faberv1beta1.ReviewPRConfig, fromCommentCommand bool) faberv1beta1.ReviewPROnNoFindings {
+	if cfg != nil {
+		if mode := cfg.EffectiveOnNoFindings(); mode != "" {
+			return mode
+		}
+	}
+	if fromCommentCommand {
+		return faberv1beta1.ReviewPROnNoFindingsComment
+	}
+	return faberv1beta1.ReviewPROnNoFindingsStatus
+}
+
 // ReviewPRActionRequest carries the structured review verdict, risk score (0 to 5),
 // inline diff comments, destructive-diff signals, and cross-vendor AITL verifier
 // metadata for a review_pr action.
 type ReviewPRActionRequest struct {
+	// RepoKey uniquely identifies the forge host and repository (for example
+	// "github.com/acme/demo") so comment deduplication never collides across repos.
+	RepoKey             string
 	PRNumber            int
 	CommitSHA           string
 	Summary             string
@@ -34,6 +103,20 @@ type ReviewPRActionRequest struct {
 	CommitStatusContext string
 	TargetURL           string
 	Attribution         *forge.Attribution
+
+	// NoFindings marks a review run that completed with no findings (such as a noop
+	// verdict). It selects the response using ReviewPRConfig.OnNoFindings and
+	// FromCommentCommand.
+	NoFindings bool
+
+	// FromCommentCommand reports whether the run was triggered by an explicit pull
+	// request comment command (such as "@faberops-bot review").
+	FromCommentCommand bool
+
+	// SkipReview and SkipCommitStatus allow delivery retries to post only the
+	// part of a no-findings answer that has not yet been delivered.
+	SkipReview       bool
+	SkipCommitStatus bool
 
 	ChangedPaths      []string
 	ChangedKinds      []string
@@ -63,6 +146,34 @@ type ReviewPRActionResult struct {
 	CommitStatusDescription string
 	DestructiveDiff         bool
 	DestructiveReason       string
+	CommentSkippedDuplicate bool
+}
+
+// ReviewPRFailureRequest describes a failed pull request review run so Faber can
+// report an error commit status and, for comment-command runs, a short PR comment.
+type ReviewPRFailureRequest struct {
+	RepoKey             string
+	PRNumber            int
+	CommitSHA           string
+	CommitStatusContext string
+	Reason              string
+	TargetURL           string
+	FromCommentCommand  bool
+	KillSwitchActive    bool
+	SkipCommitStatus    bool
+	SkipComment         bool
+	Attribution         *forge.Attribution
+}
+
+// ReviewPRFailureResult records the commit status and optional PR comment posted
+// for a failed pull request review run.
+type ReviewPRFailureResult struct {
+	CommitStatus            *forge.CommitStatusResult
+	Comment                 *forge.CommentResult
+	CommitStatusContext     string
+	CommitStatusState       forge.CommitStatusState
+	CommitStatusDescription string
+	CommentSkippedDuplicate bool
 }
 
 type reviewPolicyOutcome struct {
@@ -365,6 +476,31 @@ func renderReviewPRBody(req ReviewPRActionRequest, out reviewPolicyOutcome) stri
 	return strings.TrimSpace(b.String())
 }
 
+func renderNoFindingsReviewBody(req ReviewPRActionRequest) string {
+	var b strings.Builder
+	shortSHA := shortCommitSHA(req.CommitSHA)
+	if shortSHA != "" {
+		fmt.Fprintf(&b, "No findings at %s", shortSHA)
+	} else {
+		b.WriteString("No findings")
+	}
+	if reason := firstReviewSentence(req.Summary); reason != "" {
+		fmt.Fprintf(&b, "\n\n%s", reason)
+	}
+	if req.Attribution != nil && req.Attribution.Enabled {
+		fmt.Fprintf(&b, "\n\n%s", forgetypes.PRFooterAttribution)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func renderReviewPRFailureComment(commitSHA, reason string) string {
+	shortSHA := shortCommitSHA(commitSHA)
+	if shortSHA != "" {
+		return fmt.Sprintf("Review failed at %s: %s", shortSHA, reason)
+	}
+	return fmt.Sprintf("Review failed: %s", reason)
+}
+
 func firstReviewSentence(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -409,6 +545,10 @@ func (r *Router) dispatchReviewPR(
 		}
 	}
 
+	if reviewReq.NoFindings {
+		return r.dispatchReviewPRNoFindings(ctx, req, decision, res, reviewReq)
+	}
+
 	outcome, err := evaluateReviewPolicy(req.Action, decision, reviewReq, req.HumanApproved)
 	if err != nil {
 		res.Status.Status = "failed"
@@ -432,7 +572,7 @@ func (r *Router) dispatchReviewPR(
 	}
 
 	body := renderReviewPRBody(reviewReq, outcome)
-	prReviewRes, err := r.forge.CreatePRReview(ctx, forge.PRReviewRequest{
+	prReviewRes, skippedDup, err := r.postReview(ctx, reviewReq.RepoKey, forge.PRReviewRequest{
 		PRNumber:  reviewReq.PRNumber,
 		CommitSHA: reviewReq.CommitSHA,
 		Body:      body,
@@ -471,6 +611,7 @@ func (r *Router) dispatchReviewPR(
 		CommitStatusDescription: outcome.CommitStatusDescription,
 		DestructiveDiff:         outcome.DestructiveDiff,
 		DestructiveReason:       outcome.DestructiveReason,
+		CommentSkippedDuplicate: skippedDup,
 	}
 	res.Status.Status = "succeeded"
 	if prReviewRes != nil && strings.TrimSpace(prReviewRes.URL) != "" {
@@ -485,4 +626,241 @@ func (r *Router) dispatchReviewPR(
 	doneTS := metav1.NewTime(r.now().UTC())
 	res.Status.ExecutedAt = &doneTS
 	return res, nil
+}
+
+func (r *Router) dispatchReviewPRNoFindings(
+	ctx context.Context,
+	req DispatchRequest,
+	decision TrustDecision,
+	res *DispatchResult,
+	reviewReq ReviewPRActionRequest,
+) (*DispatchResult, error) {
+	if res.Evidence != nil && res.Evidence.SecretScanPassed != nil && !*res.Evidence.SecretScanPassed {
+		res.Status.Status = "blocked"
+		res.Status.Message = truncateActionMessage(effective.ErrSecretScanFailed.Error())
+		return res, effective.ErrSecretScanFailed
+	}
+
+	var cfg *faberv1beta1.ReviewPRConfig
+	if req.Action != nil {
+		cfg = req.Action.ReviewPR
+	}
+	mode := resolveNoFindingsMode(cfg, reviewReq.FromCommentCommand)
+	statusContext := strings.TrimSpace(reviewReq.CommitStatusContext)
+	if statusContext == "" {
+		statusContext = cfg.EffectiveCommitStatusContext()
+	}
+
+	if mode == faberv1beta1.ReviewPROnNoFindingsNone {
+		res.Status.Status = "succeeded"
+		res.Status.Target = fmt.Sprintf("pr#%d", reviewReq.PRNumber)
+		res.Status.Message = truncateActionMessage(fmt.Sprintf(
+			"no findings on PR #%d (onNoFindings=none, nothing posted)",
+			reviewReq.PRNumber,
+		))
+		doneTS := metav1.NewTime(r.now().UTC())
+		res.Status.ExecutedAt = &doneTS
+		return res, nil
+	}
+
+	const statusDesc = "No findings"
+
+	if mode == faberv1beta1.ReviewPROnNoFindingsStatus {
+		var statusRes *forge.CommitStatusResult
+		if !reviewReq.SkipCommitStatus && strings.TrimSpace(reviewReq.CommitSHA) != "" {
+			var err error
+			statusRes, err = r.forge.SetCommitStatus(ctx, forge.CommitStatusRequest{
+				SHA:         strings.TrimSpace(reviewReq.CommitSHA),
+				Context:     statusContext,
+				State:       forge.CommitStatusStateSuccess,
+				Description: statusDesc,
+				TargetURL:   reviewReq.TargetURL,
+			})
+			if err != nil {
+				res.ReviewResult = &ReviewPRActionResult{
+					CommitStatusContext:     statusContext,
+					CommitStatusState:       forge.CommitStatusStateSuccess,
+					CommitStatusDescription: statusDesc,
+				}
+				res.Status.Status = "failed"
+				res.Status.Message = truncateActionMessage(err.Error())
+				return res, err
+			}
+		}
+		res.ReviewResult = &ReviewPRActionResult{
+			CommitStatus:            statusRes,
+			CommitStatusContext:     statusContext,
+			CommitStatusState:       forge.CommitStatusStateSuccess,
+			CommitStatusDescription: statusDesc,
+		}
+		res.Status.Status = "succeeded"
+		res.Status.Target = fmt.Sprintf("pr#%d", reviewReq.PRNumber)
+		res.Status.Message = truncateActionMessage(fmt.Sprintf(
+			"no findings on PR #%d (status %s=%s)",
+			reviewReq.PRNumber, statusContext, forge.CommitStatusStateSuccess,
+		))
+		doneTS := metav1.NewTime(r.now().UTC())
+		res.Status.ExecutedAt = &doneTS
+		return res, nil
+	}
+
+	outcome := reviewPolicyOutcome{
+		RequestedEvent:          forge.ReviewEventComment,
+		EffectiveEvent:          forge.ReviewEventComment,
+		CommitStatusContext:     statusContext,
+		CommitStatusState:       forge.CommitStatusStateSuccess,
+		CommitStatusDescription: statusDesc,
+	}
+	if mode == faberv1beta1.ReviewPROnNoFindingsApprove {
+		approveReq := reviewReq
+		approveReq.RequestedEvent = forge.ReviewEventApprove
+		var err error
+		outcome, err = evaluateReviewPolicy(req.Action, decision, approveReq, req.HumanApproved)
+		if err != nil {
+			res.Status.Status = "failed"
+			res.Status.Message = truncateActionMessage(err.Error())
+			return res, err
+		}
+		outcome.CommitStatusContext = statusContext
+		outcome.CommitStatusState = forge.CommitStatusStateSuccess
+		outcome.CommitStatusDescription = statusDesc
+		if outcome.EffectiveEvent == forge.ReviewEventApprove {
+			if evErr := validateEvidenceStatusForMutation(faberv1beta1.ActionKindReviewPR, res.Evidence); evErr != nil {
+				outcome.DowngradedFrom = forge.ReviewEventApprove
+				outcome.EffectiveEvent = forge.ReviewEventComment
+				outcome.DowngradeReason = evErr.Error()
+			}
+		}
+	}
+
+	var (
+		prReviewRes *forge.PRReviewResult
+		statusRes   *forge.CommitStatusResult
+		skippedDup  bool
+		errs        []error
+	)
+
+	if !reviewReq.SkipReview {
+		var err error
+		prReviewRes, skippedDup, err = r.postReview(ctx, reviewReq.RepoKey, forge.PRReviewRequest{
+			PRNumber:  reviewReq.PRNumber,
+			CommitSHA: reviewReq.CommitSHA,
+			Body:      renderNoFindingsReviewBody(reviewReq),
+			Event:     outcome.EffectiveEvent,
+		})
+		errs = append(errs, err)
+	}
+
+	if !reviewReq.SkipCommitStatus && strings.TrimSpace(reviewReq.CommitSHA) != "" {
+		var err error
+		statusRes, err = r.forge.SetCommitStatus(ctx, forge.CommitStatusRequest{
+			SHA:         strings.TrimSpace(reviewReq.CommitSHA),
+			Context:     statusContext,
+			State:       forge.CommitStatusStateSuccess,
+			Description: statusDesc,
+			TargetURL:   reviewReq.TargetURL,
+		})
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	res.ReviewResult = &ReviewPRActionResult{
+		Review:                  prReviewRes,
+		CommitStatus:            statusRes,
+		EffectiveEvent:          outcome.EffectiveEvent,
+		RequestedEvent:          outcome.RequestedEvent,
+		RiskScore:               outcome.RiskScore,
+		DowngradedFrom:          outcome.DowngradedFrom,
+		DowngradeReason:         outcome.DowngradeReason,
+		CommitStatusContext:     statusContext,
+		CommitStatusState:       forge.CommitStatusStateSuccess,
+		CommitStatusDescription: statusDesc,
+		DestructiveDiff:         outcome.DestructiveDiff,
+		DestructiveReason:       outcome.DestructiveReason,
+		CommentSkippedDuplicate: skippedDup,
+	}
+	if combinedErr := errors.Join(errs...); combinedErr != nil {
+		res.Status.Status = "failed"
+		res.Status.Message = truncateActionMessage(combinedErr.Error())
+		return res, combinedErr
+	}
+
+	res.Status.Status = "succeeded"
+	if prReviewRes != nil && strings.TrimSpace(prReviewRes.URL) != "" {
+		res.Status.Target = prReviewRes.URL
+	} else {
+		res.Status.Target = fmt.Sprintf("pr#%d", reviewReq.PRNumber)
+	}
+	res.Status.Message = truncateActionMessage(fmt.Sprintf(
+		"no findings on PR #%d (%s review, status %s=%s)",
+		reviewReq.PRNumber, outcome.EffectiveEvent, statusContext, forge.CommitStatusStateSuccess,
+	))
+	doneTS := metav1.NewTime(r.now().UTC())
+	res.Status.ExecutedAt = &doneTS
+	return res, nil
+}
+
+// PublishReviewPRFailure posts an error commit status for a failed pull request
+// review run and, when triggered by a comment command, a short comment with the
+// sanitized failure reason (deduplicated per repo, PR, and head commit SHA).
+func (r *Router) PublishReviewPRFailure(ctx context.Context, req ReviewPRFailureRequest) (*ReviewPRFailureResult, error) {
+	if req.KillSwitchActive {
+		return &ReviewPRFailureResult{}, nil
+	}
+	if r.forge == nil {
+		return nil, errors.New("action: forge client is required for review_pr failure reporting")
+	}
+	statusContext := strings.TrimSpace(req.CommitStatusContext)
+	if statusContext == "" {
+		statusContext = faberv1beta1.DefaultCommitStatusContext
+	}
+	reason := SanitizeReviewFailureReason(req.Reason)
+	statusDesc := forgetypes.TruncateCommitStatusDescription(reason)
+	out := &ReviewPRFailureResult{
+		CommitStatusContext:     statusContext,
+		CommitStatusState:       forge.CommitStatusStateError,
+		CommitStatusDescription: statusDesc,
+	}
+
+	var errs []error
+	if !req.SkipCommitStatus {
+		if sha := strings.TrimSpace(req.CommitSHA); sha != "" {
+			statusRes, err := r.forge.SetCommitStatus(ctx, forge.CommitStatusRequest{
+				SHA:         sha,
+				Context:     statusContext,
+				State:       forge.CommitStatusStateError,
+				Description: statusDesc,
+				TargetURL:   req.TargetURL,
+			})
+			if err != nil {
+				errs = append(errs, err)
+			} else {
+				out.CommitStatus = statusRes
+			}
+		}
+	}
+
+	if !req.SkipComment && req.FromCommentCommand && req.PRNumber > 0 {
+		body := renderReviewPRFailureComment(req.CommitSHA, reason)
+		key := reviewAnswerDedupKey(req.RepoKey, req.PRNumber, req.CommitSHA, "failure-comment", body, nil)
+		var err error
+		out.Comment, out.CommentSkippedDuplicate, err = deliverReviewComment(ctx, r.reviewAnswers, key, func(ctx context.Context, marker string, recovering bool) (*forge.CommentResult, bool, error) {
+			if recovering {
+				found, err := findReviewAnswer(ctx, r.forge, req.PRNumber, marker, false)
+				if err != nil || found {
+					return nil, found, err
+				}
+			}
+			res, err := r.forge.CommentOnPR(ctx, forge.CommentOnPRRequest{
+				PRNumber:    req.PRNumber,
+				Body:        forgetypes.AppendReviewAnswerMarker(body, marker),
+				Attribution: req.Attribution,
+			})
+			return res, false, err
+		})
+		errs = append(errs, err)
+	}
+
+	return out, errors.Join(errs...)
 }

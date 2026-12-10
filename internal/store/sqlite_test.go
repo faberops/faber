@@ -1067,3 +1067,70 @@ END`); err != nil {
 		t.Fatalf("expected 0 pending checkpoints after recovery, got %+v", pending)
 	}
 }
+
+func TestSQLiteReviewAnswerDedupDurableAndAtomic(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "dedup.db")
+	st, err := OpenSQLite(ctx, SQLiteOptions{Path: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "repo-a-pr-42-sha-1"
+	now := time.Now()
+	until := now.Add(time.Minute)
+
+	const workers = 12
+	winners := make(chan string, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			<-start
+			token := fmt.Sprint(i)
+			marker, delivered, err := st.ClaimReviewAnswer(ctx, key, token, now, until)
+			if err != nil || delivered {
+				t.Errorf("pending claim: marker=%q delivered=%v err=%v", marker, delivered, err)
+				return
+			}
+			if marker != "" {
+				winners <- marker
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if len(winners) != 1 {
+		t.Fatalf("concurrent claim winners = %d, want 1", len(winners))
+	}
+	original := <-winners
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenSQLite(ctx, SQLiteOptions{Path: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	marker, delivered, err := reopened.ClaimReviewAnswer(ctx, key, "recovery", now, until)
+	if err != nil || delivered || marker != "" {
+		t.Fatalf("live lease after restart: marker=%q delivered=%v err=%v", marker, delivered, err)
+	}
+	marker, delivered, err = reopened.ClaimReviewAnswer(ctx, key, "recovery", until, until.Add(time.Minute))
+	if err != nil || delivered || marker != original {
+		t.Fatalf("expired lease recovery: marker=%q delivered=%v err=%v", marker, delivered, err)
+	}
+	if err := reopened.FinishReviewAnswer(ctx, key, original, true); err == nil {
+		t.Fatal("old writer confirmed another worker's lease")
+	}
+	if err := reopened.FinishReviewAnswer(ctx, key, "recovery", true); err != nil {
+		t.Fatal(err)
+	}
+	marker, delivered, err = reopened.ClaimReviewAnswer(ctx, key, "third", until, until.Add(time.Minute))
+	if err != nil || !delivered || marker != "" {
+		t.Fatalf("confirmed answer: marker=%q delivered=%v err=%v", marker, delivered, err)
+	}
+}

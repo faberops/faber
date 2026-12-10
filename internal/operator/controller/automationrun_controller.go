@@ -125,6 +125,7 @@ type AutomationRunReconciler struct {
 	completedKeys            map[string]struct{}
 	completedRing            []string
 	policyActiveSlots        map[string]map[string]struct{}
+	reviewAnswers            *action.ReviewAnswerTracker
 	spendMu                  sync.Mutex
 	reservedGlobalCostUSD    float64
 	reservedNamespaceCostUSD map[string]float64
@@ -191,7 +192,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if run.Status.Phase.IsTerminal() {
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.reconcileReviewAnswer(ctx, &run)
 	}
 
 	nowFn := r.Now
@@ -826,6 +827,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	if runErr != nil {
 		run.Status.Phase = faberv1beta1.RunPhaseFailed
 		run.Status.Error = truncateStatusText(runErr.Error())
+		bindFailedReviewAnswer(&run, pb, &auto)
 		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionFalse,
@@ -848,6 +850,9 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		}
 		r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
 		r.markCompletedKey(execKey)
+		if pubErr := r.reconcileReviewAnswer(ctx, &run); pubErr != nil {
+			return ctrl.Result{}, pubErr
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -964,6 +969,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			run.Status.FinishedAt = &finishedMeta
 			run.Status.Phase = faberv1beta1.RunPhaseFailed
 			run.Status.Error = truncateStatusText(gateErr.Error())
+			bindFailedReviewAnswer(&run, pb, &auto)
 			meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 				Type:               conditionTypeReady,
 				Status:             metav1.ConditionFalse,
@@ -985,6 +991,9 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			}
 			r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
 			r.markCompletedKey(execKey)
+			if pubErr := r.reconcileReviewAnswer(ctx, &run); pubErr != nil {
+				return ctrl.Result{}, pubErr
+			}
 			return ctrl.Result{}, nil
 		}
 
@@ -1073,6 +1082,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 				run.Status.FinishedAt = &finishedMeta
 				run.Status.Phase = faberv1beta1.RunPhaseFailed
 				run.Status.Error = truncateStatusText(errMsg)
+				bindFailedReviewAnswer(&run, pb, &auto)
 				meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 					Type:               conditionTypeReady,
 					Status:             metav1.ConditionFalse,
@@ -1094,6 +1104,9 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 				}
 				r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
 				r.markCompletedKey(execKey)
+				if pubErr := r.reconcileReviewAnswer(ctx, &run); pubErr != nil {
+					return ctrl.Result{}, pubErr
+				}
 				return ctrl.Result{}, nil
 			}
 
@@ -1151,7 +1164,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	routeExec := r.resolveRouteExecutor(tier1Cfg.enabled, logger)
 	matchedRoutes, matchErr := EvaluateMatchingRoutes(routeExec.CEL, pb, res.Output)
 	if matchErr != nil {
-		return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "RouteFailed", matchErr)
+		return ctrl.Result{}, r.failPostRun(ctx, &run, resolved, storeRun, runID, now, actualTier, execKey, "RouteFailed", matchErr)
 	}
 
 	aitlOpenPRRoute, hasAITLOpenPR := r.findAITLOpenPRRoute(resolved, matchedRoutes, now)
@@ -1258,14 +1271,14 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	// Check whether any matched route requires human approval under HITL.
 	needsApproval, approvalCheckErr := r.evaluateRoutesApprovalNeed(execCtx, dispatchOpts)
 	if approvalCheckErr != nil {
-		return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "RouteFailed", approvalCheckErr)
+		return ctrl.Result{}, r.failPostRun(ctx, &run, resolved, storeRun, runID, now, actualTier, execKey, "RouteFailed", approvalCheckErr)
 	}
 	if needsApproval && !run.Spec.DryRun {
 		return r.pauseForApproval(ctx, resolved, &run, storeRun, runID, res.Output, tier1Res, evidenceInput, matchedRoutes, now, nextSeq)
 	}
 
 	if err := r.executeMatchedRoutes(execCtx, dispatchOpts); err != nil {
-		return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "RouteFailed", err)
+		return ctrl.Result{}, r.failPostRun(ctx, &run, resolved, storeRun, runID, now, actualTier, execKey, "RouteFailed", err)
 	}
 
 	// Phase 3 Independent Cross-Vendor AITL PR Gatekeeper:
@@ -1290,7 +1303,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			logger,
 		)
 		if gateErr != nil {
-			return ctrl.Result{}, r.failPostRun(ctx, &run, &auto, resolved.Connectors, storeRun, runID, now, actualTier, execKey, "AITLGatekeeperFailed", gateErr)
+			return ctrl.Result{}, r.failPostRun(ctx, &run, resolved, storeRun, runID, now, actualTier, execKey, "AITLGatekeeperFailed", gateErr)
 		}
 		if escalatedToHITL {
 			if run.Status.PR != nil {
@@ -1346,6 +1359,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	storeRun.Phase = string(faberv1beta1.RunPhaseSucceeded)
 	storeRun.TrustDecision = resolveStoreRunTrustDecision(&auto, resolved, &run)
 	storeRun.FinishedAt = &finishedAt
+	bindNoFindingsAnswer(dispatchOpts)
 
 	r.persistStoreRun(ctx, storeRun)
 	releaseSpend()
@@ -1366,6 +1380,9 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		r.refreshAutomationTrustStatus(ctx, &auto, pb, resolved.TrustPolicy, nowFn().UTC())
 	}
 	r.markCompletedKey(execKey)
+	if pubErr := r.reconcileReviewAnswer(ctx, &run); pubErr != nil {
+		return ctrl.Result{}, pubErr
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -1541,8 +1558,7 @@ func outputContainsSecretPattern(raw []byte) bool {
 func (r *AutomationRunReconciler) failPostRun(
 	ctx context.Context,
 	run *faberv1beta1.AutomationRun,
-	auto *faberv1beta1.Automation,
-	connectors []faberv1beta1.Connector,
+	resolved *ResolvedAutomation,
 	storeRun *store.Run,
 	runID string,
 	startedAt time.Time,
@@ -1551,6 +1567,7 @@ func (r *AutomationRunReconciler) failPostRun(
 	reason string,
 	err error,
 ) error {
+	auto := resolved.Automation
 	nowFn := r.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -1561,6 +1578,7 @@ func (r *AutomationRunReconciler) failPostRun(
 	run.Status.Phase = faberv1beta1.RunPhaseFailed
 	run.Status.FinishedAt = &finishedMeta
 	run.Status.Error = truncateStatusText(err.Error())
+	bindFailedReviewAnswer(run, resolved.Playbook, auto)
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               conditionTypeReady,
 		Status:             metav1.ConditionFalse,
@@ -1585,8 +1603,11 @@ func (r *AutomationRunReconciler) failPostRun(
 	if r.Metrics != nil && autoName != "" {
 		r.Metrics.RecordRunCompleted(autoName, string(faberv1beta1.RunPhaseFailed), tier, run.Spec.TriggerSource, finishedAt.Sub(startedAt), int(run.Status.Steps))
 	}
-	r.notifyRunFailed(ctx, auto, connectors, run, runID, err.Error())
+	r.notifyRunFailed(ctx, auto, resolved.Connectors, run, runID, err.Error())
 	r.markCompletedKey(execKey)
+	if pubErr := r.reconcileReviewAnswer(ctx, run); pubErr != nil {
+		return pubErr
+	}
 	return nil
 }
 
@@ -1750,6 +1771,7 @@ func (r *AutomationRunReconciler) failRun(
 		run.Status.TranscriptRef = runID
 	}
 	run.Status.Error = truncateStatusText(err.Error())
+	bindFailedReviewAnswer(run, nil, nil)
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               conditionTypeReady,
 		Status:             metav1.ConditionFalse,
@@ -1797,6 +1819,9 @@ func (r *AutomationRunReconciler) failRun(
 	}
 	r.notifyRunFailed(ctx, auto, connectors, run, runID, err.Error())
 	r.markCompletedKey(runExecutionKey(run, runID))
+	if pubErr := r.reconcileReviewAnswer(ctx, run); pubErr != nil {
+		return pubErr
+	}
 	return nil
 }
 
@@ -2573,6 +2598,9 @@ func (r *AutomationRunReconciler) syncCRStatusFromStoreRun(
 	}
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = faberv1beta1.RunPhase(stRun.Phase)
+	if run.Status.Phase == faberv1beta1.RunPhaseFailed && run.Status.ReviewAnswer == nil {
+		bindFailedReviewAnswer(run, nil, nil)
+	}
 	run.Status.Steps = int32(stRun.Steps) // #nosec G115 -- bounded by governor maxSteps
 	if !stRun.StartedAt.IsZero() {
 		s := metav1.NewTime(stRun.StartedAt.UTC())

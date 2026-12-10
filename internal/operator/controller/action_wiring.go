@@ -721,6 +721,7 @@ func (r *AutomationRunReconciler) executeMatchedRoutes(
 			K8sExecutor:     k8sExec,
 			WebhookExecutor: webhookExec,
 			PostCheck:       postCheckRunner,
+			ReviewAnswers:   r.reviewAnswerStore(),
 			Notifier:        notifyFn,
 			OnDemote:        onDemote,
 			Now:             r.Now,
@@ -931,6 +932,11 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 	title, summary, rootCause, lesson, suggestedRule := parsePROutputFields(opts.Output)
 	actCopy := m.Action
 
+	globalKillSwitch := false
+	if paused, _, pauseErr := r.checkSystemPaused(ctx); pauseErr == nil && paused {
+		globalKillSwitch = true
+	}
+
 	req := action.DispatchRequest{
 		ActionName:       actCopy.Name,
 		Action:           &actCopy,
@@ -941,6 +947,7 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 		PlaybookVerified: pb != nil && pb.Status.VerificationState.IsVerified(),
 		TrustPolicy:      opts.Resolved.TrustPolicy,
 		EarnedTrust:      resolveActionEarnedTrust(auto, actCopy.Name),
+		GlobalKillSwitch: globalKillSwitch,
 		DryRun:           opts.Run != nil && opts.Run.Spec.DryRun,
 		HumanApproved:    opts.HumanApproved,
 		HumanRejected:    opts.HumanRejected,
@@ -1416,7 +1423,13 @@ func buildReviewPRActionRequest(
 		statusCtx = act.ReviewPR.EffectiveCommitStatusContext()
 	}
 
+	var repoKey string
+	if opts.Resolved != nil {
+		repoKey = reviewPRRepoKey(opts.Resolved.PrimaryRepo)
+	}
+
 	return &action.ReviewPRActionRequest{
+		RepoKey:             repoKey,
 		PRNumber:            prNum,
 		CommitSHA:           commitSHA,
 		Summary:             reviewSummary,
@@ -1426,6 +1439,7 @@ func buildReviewPRActionRequest(
 		Comments:            comments,
 		CommitStatusContext: statusCtx,
 		Attribution:         attribution,
+		FromCommentCommand:  hasPRCommandAnnotation(opts.Run),
 		ChangedPaths:        changedPaths,
 		ChangedKinds:        changedKinds,
 		UnifiedDiff:         unifiedDiff,
@@ -1631,15 +1645,47 @@ func resolvePreCheckSkippedStatusConfig(pb *faberv1beta1.Playbook) (enabled bool
 }
 
 func hasReviewPRPlaybookAction(pb *faberv1beta1.Playbook) bool {
-	if pb == nil {
-		return false
-	}
-	for i := range pb.Spec.Actions {
-		if pb.Spec.Actions[i].Kind == faberv1beta1.ActionKindReviewPR {
-			return true
+	if pb != nil {
+		for _, act := range pb.Spec.Actions {
+			if act.Kind == faberv1beta1.ActionKindReviewPR {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func reviewPRRepoKey(repo *faberv1beta1.Repository) string {
+	if repo == nil {
+		return ""
+	}
+	ef := repo.Spec.EffectiveForge()
+	host := ""
+	for _, rawURL := range []string{ef.BaseURL, ef.WebURL} {
+		if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && u.Host != "" {
+			host = strings.ToLower(strings.TrimSpace(u.Host))
+			break
+		}
+	}
+	if host == "" {
+		switch ef.Provider {
+		case faberv1beta1.ForgeProviderGitHub:
+			host = "github.com"
+		case faberv1beta1.ForgeProviderGitLab:
+			host = "gitlab.com"
+		default:
+			host = strings.ToLower(strings.TrimSpace(string(ef.Provider)))
+		}
+	}
+	owner := strings.ToLower(strings.Trim(strings.TrimSpace(ef.Owner), "/"))
+	name := strings.ToLower(strings.Trim(strings.TrimSpace(ef.Repo), "/"))
+	if owner != "" && name != "" {
+		if host != "" {
+			return host + "/" + owner + "/" + name
+		}
+		return owner + "/" + name
+	}
+	return strings.ToLower(strings.TrimSpace(repo.Namespace + "/" + repo.Name))
 }
 
 func hasMatchedReviewPRRoute(routes []MatchedPlaybookRoute) bool {
@@ -1649,6 +1695,27 @@ func hasMatchedReviewPRRoute(routes []MatchedPlaybookRoute) bool {
 		}
 	}
 	return false
+}
+
+func isTerminalNoopReviewOutcome(output []byte, matchedRoutes []MatchedPlaybookRoute) bool {
+	for _, route := range matchedRoutes {
+		if route.Action.Kind != action.ActionKindNoop {
+			return false
+		}
+	}
+	return len(matchedRoutes) > 0 || strings.EqualFold(outputAction(output), "noop")
+}
+
+func (r *AutomationRunReconciler) reviewAnswerStore() action.ReviewAnswerStore {
+	if r.Store != nil {
+		return r.Store
+	}
+	r.execMu.Lock()
+	defer r.execMu.Unlock()
+	if r.reviewAnswers == nil {
+		r.reviewAnswers = action.NewReviewAnswerTracker()
+	}
+	return r.reviewAnswers
 }
 
 func extractK8sActionRequest(outputMap map[string]any, defaultNamespace string) (*action.K8sActionRequest, error) {

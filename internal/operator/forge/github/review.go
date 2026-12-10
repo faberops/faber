@@ -243,3 +243,20 @@ func (d *Driver) CheckCollaboratorPermission(ctx context.Context, username strin
 	}
 	return perm, nil
 }
+
+// FindPRAnswer looks for a previously submitted review or conversation comment.
+func (d *Driver) FindPRAnswer(ctx context.Context, prNumber int, marker string, review bool) (bool, error) {
+	token, err := d.getToken(ctx)
+	if err != nil {
+		return false, forgetypes.SanitizeError(err)
+	}
+	base := fmt.Sprintf("%s/repos/%s/%s", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo))
+	endpoint := fmt.Sprintf("%s/issues/%d/comments", base, prNumber)
+	if review {
+		endpoint = fmt.Sprintf("%s/pulls/%d/reviews", base, prNumber)
+	}
+	found, err := forgetypes.FindReviewAnswerInPages(ctx, d.httpClient, endpoint, "per_page", marker, func(req *http.Request) {
+		d.client.setTokenHeaders(req, token)
+	})
+	return found, forgetypes.SanitizeError(err, token)
+}

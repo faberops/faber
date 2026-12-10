@@ -226,6 +226,15 @@ AutomationRunStatus holds compact execution metadata kept strictly under 64 KiB 
 | `status.pr.state` | `string` | no | - | enum: `"open"`, `"merged"`, `"closed"`, `"skipped"`, `"failed"` | State is the last observed state of the pull request. |
 | `status.pr.url` | `string` | no | - | maxLength: `2048` | URL is the HTML URL of the pull request. |
 | `status.pr.verified` | `boolean` | no | - | - | Verified reports whether the commit carries a verified forge signature. |
+| `status.reviewAnswer` | `object` | no | - | - | ReviewAnswer records delivery progress independently of the run phase. |
+| `status.reviewAnswer.actionName` | `string` | no | - | maxLength: `128` | ActionName is the review action selected by the controller for this run. |
+| `status.reviewAnswer.blockApproval` | `boolean` | no | - | - | BlockApproval preserves an execution-time safety veto across delivery attempts. |
+| `status.reviewAnswer.complete` | `boolean` | no | - | - | Complete records that no further delivery attempts are needed. |
+| `status.reviewAnswer.noFindings` | `boolean` | no | - | - | NoFindings records that the controller established a terminal noop verdict. |
+| `status.reviewAnswer.playbookName` | `string` | no | - | maxLength: `253` | PlaybookName identifies the Playbook containing the selected action. |
+| `status.reviewAnswer.reviewPosted` | `boolean` | no | - | - | ReviewPosted records that the review or comment has been delivered. |
+| `status.reviewAnswer.statusPosted` | `boolean` | no | - | - | StatusPosted records that the commit status write succeeded. |
+| `status.reviewAnswer.verifierApproved` | `boolean` | no | - | - | VerifierApproved records approval from the independent verifier, when run. |
 | `status.startedAt` | `string (date-time)` | no | - | - | StartedAt records when execution started. |
 | `status.steps` | `integer (int32)` | no | - | min: `0` | Steps is the number of ReAct steps executed. |
 | `status.transcriptRef` | `string` | no | - | maxLength: `256` | TranscriptRef is an opaque reference pointing to the full run record and artifacts stored off-etcd in internal/store. |
@@ -394,6 +403,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.actions[].reviewPR.allowRequestChanges` | `boolean` | no | `false` | - | AllowRequestChanges allows the review to request changes. Defaults to false. The request is still gated by TrustPolicy. |
 | `spec.actions[].reviewPR.commitStatusContext` | `string` | no | `"faber/review"` | maxLength: `128` | CommitStatusContext is the commit status context used for the review verdict. Defaults to faber/review. |
 | `spec.actions[].reviewPR.maxRiskScoreForApprove` | `integer (int32)` | no | `1` | min: `0`, max: `5` | MaxRiskScoreForApprove is the highest risk score that may still be approved. The score range is 0 to 5. Defaults to 1. |
+| `spec.actions[].reviewPR.onNoFindings` | `string` | no | - | enum: `"status"`, `"comment"`, `"approve"`, `"none"` | OnNoFindings selects what Faber posts when a pull request review finishes with no findings. When unset, comment-command runs post a COMMENT review and a success commit status, while automatic pull request event runs post only the success commit status. Setting approve posts an APPROVE review only when allowApprove is true, the risk score is at most maxRiskScoreForApprove, the diff is not destructive and TrustPolicy allows it. Otherwise it falls back to comment. |
 | `spec.actions[].reviewPR.postSkippedStatus` | `boolean` | no | `true` | - | PostSkippedStatus posts a skipped commit status when a pull request is excluded by a pre-check so branch protection checks stay clear. Defaults to true. |
 | `spec.actions[].rollback` | `object` | no | - | - | Rollback defines snapshot and post-check recovery requirements. Required for k8s_action. |
 | `spec.actions[].rollback.onFailure` | `string` | no | `"rollback_and_demote"` | enum: `"rollback_and_demote"`, `"rollback"`, `"alert"` | OnFailure selects the automated response when verification fails. Defaults to rollback_and_demote. |
