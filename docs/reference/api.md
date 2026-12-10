@@ -380,6 +380,11 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.actions[].allowedAuthors` | `[]string` | no | - | maxItems: `32` | AllowedAuthors restricts push_to_pr to pull requests authored by these exact logins. |
 | `spec.actions[].autoMerge` | `boolean` | no | - | - | AutoMerge enables forge auto-merge after required checks and trust gates pass. |
 | `spec.actions[].blastRadius` | `object` | no | - | - | BlastRadius defines deterministic scope and size caps for this action. |
+| `spec.actions[].blastRadius.fields` | `[]object` | no | - | maxItems: `32` | Fields optionally restricts which Kubernetes objects and field paths a Git diff may modify. When non-empty, every changed object in every modified manifest must match at least one rule and only fields under its allowedPaths may change. |
+| `spec.actions[].blastRadius.fields[].allowedPaths` | `[]string` | yes | - | minItems: `1`, maxItems: `64` | AllowedPaths lists field paths permitted to change on the matched object, such as "spec.template.spec.containers[name=app].resources.limits.cpu" or "metadata.annotations.cert-manager.io/inject-ca-from". |
+| `spec.actions[].blastRadius.fields[].kind` | `string` | no | - | maxLength: `64` | Kind matches the Kubernetes object kind (for example "Deployment" or "StatefulSet"). Empty matches any kind. |
+| `spec.actions[].blastRadius.fields[].name` | `string` | no | - | maxLength: `253` | Name matches metadata.name (empty matches any name). |
+| `spec.actions[].blastRadius.fields[].namespace` | `string` | no | - | maxLength: `63` | Namespace matches metadata.namespace (empty matches any namespace). |
 | `spec.actions[].blastRadius.kinds` | `[]string` | no | - | maxItems: `32` | Kinds lists allowed Kubernetes resource kinds for k8s_action writes. |
 | `spec.actions[].blastRadius.maxFiles` | `integer (int32)` | no | - | min: `1`, max: `500` | MaxFiles caps the maximum number of files modified in a single PR. |
 | `spec.actions[].blastRadius.maxLines` | `integer (int32)` | no | - | min: `1`, max: `10000` | MaxLines caps the total added and removed lines in a single PR. |

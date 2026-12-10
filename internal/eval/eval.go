@@ -484,13 +484,24 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 		}
 
 		if rep.Phase != faberv1beta1.RunPhaseFailed && diffHasChanges(capturedDiff) {
+			var blastRadius *faberv1beta1.BlastRadius
+			for _, mr := range matchedRoutes {
+				if mr.Action.BlastRadius != nil && (mr.Action.Kind == faberv1beta1.ActionKindOpenPR || mr.Action.Kind == faberv1beta1.ActionKindPushToPR) {
+					blastRadius = mr.Action.BlastRadius
+					break
+				}
+			}
+			if blastRadius == nil {
+				blastRadius = gitopspolicy.BlastRadiusForActions(pb.Spec.Actions)
+			}
 			evaluator := gitopspolicy.NewEvaluator(nil)
 			diffEval = evaluator.Evaluate(gitopspolicy.EvalRequest{
-				PolicyName: auto.Name,
-				Repository: repo,
-				Automation: auto,
-				Diff:       capturedDiff,
-				Validation: capturedValidation,
+				PolicyName:  auto.Name,
+				Repository:  repo,
+				Automation:  auto,
+				BlastRadius: blastRadius,
+				Diff:        capturedDiff,
+				Validation:  capturedValidation,
 			})
 			allowed := diffEval.Allowed
 			rep.DiffAllowed = &allowed

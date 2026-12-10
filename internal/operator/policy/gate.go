@@ -261,6 +261,13 @@ func (e *Evaluator) Evaluate(req EvalRequest) *EvalResult {
 		}
 	}
 
+	// 5b. Field-level blast-radius allowlist (deny any object or field outside blastRadius.fields).
+	if req.BlastRadius != nil && len(req.BlastRadius.Fields) > 0 {
+		for _, v := range checkAllowedFields(allChanges, req.BlastRadius.Fields) {
+			res.addViolation(v)
+		}
+	}
+
 	// 6. Offline sandbox validation exit-0 check (required by default).
 	// When requireValidation is true, at least one validation command must have
 	// executed and exited 0 so an empty command list cannot vacuously pass.

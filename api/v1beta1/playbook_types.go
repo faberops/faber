@@ -621,6 +621,41 @@ type BlastRadius struct {
 	// +kubebuilder:validation:Maximum=10000
 	// +optional
 	MaxLines int32 `json:"maxLines,omitempty"`
+
+	// Fields optionally restricts which Kubernetes objects and field paths a Git diff may modify.
+	// When non-empty, every changed object in every modified manifest must match at least one rule
+	// and only fields under its allowedPaths may change.
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	Fields []FieldAllowRule `json:"fields,omitempty"`
+}
+
+// FieldAllowRule restricts which fields of matching Kubernetes objects a Git diff may touch.
+type FieldAllowRule struct {
+	// Kind matches the Kubernetes object kind (for example "Deployment" or "StatefulSet").
+	// Empty matches any kind.
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	Kind string `json:"kind,omitempty"`
+
+	// Namespace matches metadata.namespace (empty matches any namespace).
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+
+	// Name matches metadata.name (empty matches any name).
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	Name string `json:"name,omitempty"`
+
+	// AllowedPaths lists field paths permitted to change on the matched object, such as
+	// "spec.template.spec.containers[name=app].resources.limits.cpu" or
+	// "metadata.annotations.cert-manager.io/inject-ca-from".
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	AllowedPaths []string `json:"allowedPaths"`
 }
 
 // PostCheckFailureAction selects the automated response when post-action verification fails.

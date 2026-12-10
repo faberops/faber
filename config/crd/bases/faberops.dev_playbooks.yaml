@@ -81,6 +81,48 @@ spec:
                       description: BlastRadius defines deterministic scope and size
                         caps for this action.
                       properties:
+                        fields:
+                          description: |-
+                            Fields optionally restricts which Kubernetes objects and field paths a Git diff may modify.
+                            When non-empty, every changed object in every modified manifest must match at least one rule
+                            and only fields under its allowedPaths may change.
+                          items:
+                            description: FieldAllowRule restricts which fields of
+                              matching Kubernetes objects a Git diff may touch.
+                            properties:
+                              allowedPaths:
+                                description: |-
+                                  AllowedPaths lists field paths permitted to change on the matched object, such as
+                                  "spec.template.spec.containers[name=app].resources.limits.cpu" or
+                                  "metadata.annotations.cert-manager.io/inject-ca-from".
+                                items:
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                                maxItems: 64
+                                minItems: 1
+                                type: array
+                              kind:
+                                description: |-
+                                  Kind matches the Kubernetes object kind (for example "Deployment" or "StatefulSet").
+                                  Empty matches any kind.
+                                maxLength: 64
+                                type: string
+                              name:
+                                description: Name matches metadata.name (empty matches
+                                  any name).
+                                maxLength: 253
+                                type: string
+                              namespace:
+                                description: Namespace matches metadata.namespace
+                                  (empty matches any namespace).
+                                maxLength: 63
+                                type: string
+                            required:
+                            - allowedPaths
+                            type: object
+                          maxItems: 32
+                          type: array
                         kinds:
                           description: Kinds lists allowed Kubernetes resource kinds
                             for k8s_action writes.
