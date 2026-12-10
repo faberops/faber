@@ -37,11 +37,6 @@
 {{- if hasKey $ui "readOnly" }}
 {{- $uiReadOnly = $ui.readOnly }}
 {{- end }}
-{{- $learning := (.Values.learning | default dict) }}
-{{- $learningEnabled := true }}
-{{- if hasKey $learning "enabled" }}
-{{- $learningEnabled = $learning.enabled }}
-{{- end }}
 {{- $memory := (.Values.memory | default dict) }}
 {{- $memoryEnabled := true }}
 {{- if hasKey $memory "enabled" }}
@@ -113,9 +108,6 @@ spec:
             {{- end }}
             {{- if $uiReadOnly }}
             - --ui-read-only=true
-            {{- end }}
-            {{- if not $learningEnabled }}
-            - --learning=false
             {{- end }}
             {{- if not $memoryEnabled }}
             - --memory-enabled=false

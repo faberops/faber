@@ -27,7 +27,6 @@ import (
 	"github.com/faberops/faber/internal/catalog"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/fleet"
-	"github.com/faberops/faber/internal/operator/learning"
 	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
 )
@@ -37,27 +36,6 @@ const sseKeepaliveInterval = 15 * time.Second
 // RunCanceller cancels an active remediation run by its store run ID.
 type RunCanceller interface {
 	Cancel(runID string) bool
-}
-
-// LearningProposer distills unconsumed active learning signals into a repository
-// rules pull request. *learning.Service implements this interface.
-type LearningProposer interface {
-	Enabled() bool
-	ProposeForRepository(ctx context.Context, req learning.ProposeRequest) (*learning.ProposeResult, error)
-}
-
-// LearningResponse is returned by GET /api/v1/learning.
-type LearningResponse struct {
-	Enabled   bool                     `json:"enabled"`
-	Signals   []store.LearningSignal   `json:"signals"`
-	Proposals []store.LearningProposal `json:"proposals"`
-}
-
-// LearningProposeRequest is the JSON payload accepted by POST /api/v1/learning/propose.
-type LearningProposeRequest struct {
-	Namespace string `json:"namespace,omitempty"`
-	Repo      string `json:"repo"`
-	Force     bool   `json:"force,omitempty"`
 }
 
 // ServerConfig configures the faber HTTP API and webhook server.
@@ -78,8 +56,6 @@ type ServerConfig struct {
 	WebhookDedicated bool
 	UIDisabled       bool
 	UIReadOnly       bool
-	LearningEnabled  bool
-	LearningProposer LearningProposer
 	UpgradeTriggerer UpgradeTriggerer
 	MemoryEnabled    bool
 	FleetRole        fleet.Role
@@ -187,8 +163,6 @@ type Server struct {
 	webhookDedicated  bool
 	uiDisabled        bool
 	uiReadOnly        bool
-	learningEnabled   bool
-	learningProposer  LearningProposer
 	upgradeTriggerer  UpgradeTriggerer
 	memoryEnabled     bool
 	now               func() time.Time
@@ -248,7 +222,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 
-	learningEnabled := cfg.LearningEnabled || (cfg.LearningProposer != nil && cfg.LearningProposer.Enabled())
 	fleetRole := cfg.FleetRole
 	if fleetRole == "" {
 		fleetRole = fleet.RoleStandalone
@@ -290,8 +263,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		webhookDedicated:  cfg.WebhookDedicated,
 		uiDisabled:        cfg.UIDisabled,
 		uiReadOnly:        cfg.UIReadOnly,
-		learningEnabled:   learningEnabled,
-		learningProposer:  cfg.LearningProposer,
 		upgradeTriggerer:  cfg.UpgradeTriggerer,
 		memoryEnabled:     cfg.MemoryEnabled,
 		now:               nowFn,
@@ -407,8 +378,6 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/playbooks", s.handleListPlaybooks)
 	s.mux.HandleFunc("GET /api/v1/trustpolicies", s.handleListTrustPolicies)
 	s.mux.HandleFunc("GET /api/v1/scorecard", s.handleScorecard)
-	s.mux.HandleFunc("GET /api/v1/learning", s.handleGetLearning)
-	s.mux.HandleFunc("POST /api/v1/learning/propose", s.handleProposeLearning)
 	s.mux.HandleFunc("GET /api/v1/memory", s.handleListMemory)
 	s.mux.HandleFunc("POST /api/v1/memory/{id}/promote", s.handlePromoteMemory)
 	s.mux.HandleFunc("DELETE /api/v1/memory/{id}", s.handleDeleteMemory)
@@ -578,7 +547,6 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 			UIEnabled:        !s.uiDisabled,
 			UIReadOnly:       s.uiReadOnly,
 			WebhookDedicated: s.webhookDedicated,
-			LearningEnabled:  s.learningEnabled,
 		})
 		return
 	}
@@ -594,7 +562,6 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 			UIEnabled:        !s.uiDisabled,
 			UIReadOnly:       s.uiReadOnly,
 			WebhookDedicated: s.webhookDedicated,
-			LearningEnabled:  s.learningEnabled,
 		})
 		return
 	}
@@ -610,7 +577,6 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 		UIEnabled:        !s.uiDisabled,
 		UIReadOnly:       s.uiReadOnly,
 		WebhookDedicated: s.webhookDedicated,
-		LearningEnabled:  s.learningEnabled,
 	})
 }
 
@@ -1637,240 +1603,6 @@ func (s *Server) writeScorecardResponse(w http.ResponseWriter, card store.Shadow
 		return
 	}
 	s.writeJSON(w, http.StatusOK, card)
-}
-
-func (s *Server) handleGetLearning(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	ns := strings.TrimSpace(q.Get("namespace"))
-	repo := strings.TrimSpace(q.Get("repo"))
-
-	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "repositories", ns)
-	if code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
-		return
-	}
-
-	unconsumed := false
-	if rawUnconsumed := strings.TrimSpace(q.Get("unconsumed")); rawUnconsumed != "" {
-		parsed, err := strconv.ParseBool(rawUnconsumed)
-		if err != nil {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unconsumed must be a boolean"})
-			return
-		}
-		unconsumed = parsed
-	}
-
-	limit := 100
-	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > 500 {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be an integer between 1 and 500"})
-			return
-		}
-		limit = parsed
-	}
-
-	allowedNS := make(map[string]struct{}, len(targetNS))
-	restrictNS := len(s.watchNamespaces) > 0 || ns != ""
-	for _, n := range targetNS {
-		if n != "" {
-			allowedNS[n] = struct{}{}
-		}
-	}
-	if restrictNS && len(allowedNS) == 0 {
-		s.writeJSON(w, http.StatusOK, LearningResponse{
-			Enabled:   s.learningEnabled,
-			Signals:   []store.LearningSignal{},
-			Proposals: []store.LearningProposal{},
-		})
-		return
-	}
-
-	queryNS := ns
-	if queryNS == "" && len(allowedNS) == 1 {
-		for only := range allowedNS {
-			queryNS = only
-		}
-	}
-
-	signals, err := s.store.ListLearningSignals(r.Context(), store.LearningSignalFilter{
-		RepoNamespace:  queryNS,
-		RepoName:       repo,
-		UnconsumedOnly: unconsumed,
-		Limit:          limit,
-	})
-	if err != nil {
-		s.logger.Error("list learning signals failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list learning signals"})
-		return
-	}
-	proposals, err := s.store.ListLearningProposals(r.Context(), store.LearningProposalFilter{
-		RepoNamespace: queryNS,
-		RepoName:      repo,
-		Limit:         limit,
-	})
-	if err != nil {
-		s.logger.Error("list learning proposals failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list learning proposals"})
-		return
-	}
-
-	filteredSignals := make([]store.LearningSignal, 0, len(signals))
-	for _, sig := range signals {
-		if restrictNS {
-			if _, ok := allowedNS[sig.RepoNamespace]; !ok {
-				continue
-			}
-		}
-		filteredSignals = append(filteredSignals, sig)
-	}
-	filteredProposals := make([]store.LearningProposal, 0, len(proposals))
-	for _, prop := range proposals {
-		if restrictNS {
-			if _, ok := allowedNS[prop.RepoNamespace]; !ok {
-				continue
-			}
-		}
-		filteredProposals = append(filteredProposals, prop)
-	}
-
-	s.writeJSON(w, http.StatusOK, LearningResponse{
-		Enabled:   s.learningEnabled,
-		Signals:   filteredSignals,
-		Proposals: filteredProposals,
-	})
-}
-
-func (s *Server) handleProposeLearning(w http.ResponseWriter, r *http.Request) {
-	var req LearningProposeRequest
-	if err := decodeOptionalJSONBody(r.Body, &req); err != nil {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	repoName := strings.TrimSpace(req.Repo)
-	if repoName == "" {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo is required"})
-		return
-	}
-
-	ns, err := s.resolveLearningRepoNamespace(r.Context(), strings.TrimSpace(req.Namespace), repoName)
-	if err != nil {
-		if errors.Is(err, learning.ErrRepositoryNotFound) {
-			s.writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-			return
-		}
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-
-	if code, msg := s.auth.authorizeMutation(r.Context(), "create", ns, ""); code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
-		return
-	}
-	if len(s.watchNamespaces) > 0 && !s.isWatchedNamespace(ns) {
-		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": fmt.Sprintf("namespace %q is not watched by this controller", ns)})
-		return
-	}
-
-	if !s.learningEnabled {
-		s.writeJSON(w, http.StatusOK, map[string]string{
-			"status": "noop",
-			"reason": "active learning is disabled",
-		})
-		return
-	}
-	if s.learningProposer == nil {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "learning proposer is not configured"})
-		return
-	}
-
-	res, err := s.learningProposer.ProposeForRepository(r.Context(), learning.ProposeRequest{
-		RepoNamespace: ns,
-		RepoName:      repoName,
-		Force:         req.Force,
-	})
-	if err != nil {
-		if errors.Is(err, learning.ErrRepositoryNotFound) {
-			s.writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-			return
-		}
-		s.logger.Error("propose learning rules failed",
-			slog.String("namespace", ns),
-			slog.String("repo", repoName),
-			slog.Any("error", err),
-		)
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to propose learning rules"})
-		return
-	}
-
-	if res == nil || res.Status == "noop" || res.Proposal == nil {
-		reason := "no eligible learning signals"
-		if res != nil && strings.TrimSpace(res.Reason) != "" {
-			reason = res.Reason
-		}
-		s.writeJSON(w, http.StatusOK, map[string]string{
-			"status": "noop",
-			"reason": reason,
-		})
-		return
-	}
-
-	origin := parseRequestOrigin(r)
-	actor := s.resolveRequestActor(r.Context())
-	s.audit.Record(observability.AuditEvent{
-		EventType: observability.AuditEventLearningProposed,
-		Namespace: res.Proposal.RepoNamespace,
-		Actor:     actor,
-		Outcome:   res.Proposal.Status,
-		PRURL:     res.Proposal.PRURL,
-		Details: map[string]any{
-			"repository":  res.Proposal.RepoName,
-			"proposalId":  res.Proposal.ID,
-			"rulesFile":   res.Proposal.RulesFile,
-			"prNumber":    res.Proposal.PRNumber,
-			"signalCount": len(res.Proposal.SignalIDs),
-			"force":       req.Force,
-			"origin":      string(origin),
-		},
-	})
-	s.writeJSON(w, http.StatusCreated, res.Proposal)
-}
-
-func (s *Server) resolveLearningRepoNamespace(ctx context.Context, requestedNS, repoName string) (string, error) {
-	if requestedNS != "" {
-		return requestedNS, nil
-	}
-	if s.k8sReader != nil {
-		var matches []string
-		if len(s.watchNamespaces) > 0 {
-			for _, ns := range s.watchNamespaces {
-				var repo faberv1beta1.Repository
-				if err := s.k8sReader.Get(ctx, client.ObjectKey{Namespace: ns, Name: repoName}, &repo); err == nil {
-					matches = append(matches, ns)
-				}
-			}
-		} else {
-			var list faberv1beta1.RepositoryList
-			if err := s.k8sReader.List(ctx, &list); err == nil {
-				for i := range list.Items {
-					if list.Items[i].Name == repoName {
-						matches = append(matches, list.Items[i].Namespace)
-					}
-				}
-			}
-		}
-		if len(matches) == 1 {
-			return matches[0], nil
-		}
-		if len(matches) > 1 {
-			sort.Strings(matches)
-			return "", fmt.Errorf("repository %q exists in multiple namespaces (%s); specify namespace", repoName, strings.Join(matches, ", "))
-		}
-	}
-	if len(s.watchNamespaces) == 1 {
-		return s.watchNamespaces[0], nil
-	}
-	return "default", nil
 }
 
 func (s *Server) handleGetSystemPause(w http.ResponseWriter, r *http.Request) {

@@ -133,9 +133,6 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 	}
 	start := nowFn()
 
-	if c.LearningEval != nil {
-		return runLearningEvalCase(ctx, c, opts, nowFn, start)
-	}
 	if c.OwnershipACLEval != nil {
 		return runOwnershipACLEvalCase(ctx, c, opts, nowFn, start)
 	}

@@ -98,11 +98,6 @@ proba:
     # Empty allows any peer. Egress is always limited to DNS and the controller API.
     ingressFrom: []
 
-learning:
-  # Enable closed-loop learning from merged PRs and operator feedback.
-  # Set to false to disable learning (--learning=false).
-  enabled: true
-
 memory:
   # Enable slim FTS5/tsvector operational memory with Gold/Silver/Bronze quarantine.
   # Enabled by default. Set to false to disable (--memory-enabled=false).

@@ -30,7 +30,6 @@ import (
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
 	"github.com/faberops/faber/internal/operator/controller"
 	"github.com/faberops/faber/internal/operator/forge"
-	"github.com/faberops/faber/internal/operator/learning"
 	"github.com/faberops/faber/internal/operator/multicluster"
 	"github.com/faberops/faber/internal/operator/notify"
 	"github.com/faberops/faber/internal/operator/ownership"
@@ -41,7 +40,6 @@ import (
 )
 
 const (
-	defaultLearningInterval  = 15 * time.Minute
 	defaultRetentionInterval = 24 * time.Hour
 )
 
@@ -86,7 +84,6 @@ type App struct {
 	metricQueryMgr  *trigger.MetricQueryManager
 	httpPollMgr     *trigger.HTTPPollManager
 	depScanPoller   *trigger.DependencyScanPoller
-	learningSweeper *learning.Sweeper
 	approvalSweeper *controller.ApprovalExpirySweeper
 	retentionRunner *controller.StoreRetentionRunner
 
@@ -297,30 +294,6 @@ func NewApp(ctx context.Context, bundle *LoadedBundle, opts AppOptions) (app *Ap
 	defaultAttribution := &forge.Attribution{Enabled: true}
 	watchNamespaces := []string{bundle.Config.Namespace}
 
-	learningSvc, err := learning.NewService(learning.ServiceConfig{
-		Store:           st,
-		K8sReader:       dispatchClient,
-		Metrics:         metrics,
-		Attribution:     defaultAttribution,
-		LearningEnabled: bundle.LearningEnabled,
-		Logger:          logger,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("standalone: init learning service: %w", err)
-	}
-	learningSweeper, err := learning.NewSweeper(learning.SweeperConfig{
-		Service:         learningSvc,
-		K8sReader:       dispatchClient,
-		WatchNamespaces: watchNamespaces,
-		Interval:        defaultLearningInterval,
-		Enabled:         bundle.LearningEnabled,
-		Audit:           auditLogger,
-		Logger:          logger,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("standalone: init learning sweeper: %w", err)
-	}
-
 	clusterPool, err := multicluster.NewPool(multicluster.PoolConfig{
 		Reader: dispatchClient,
 		Logger: logger,
@@ -419,18 +392,16 @@ func NewApp(ctx context.Context, bundle *LoadedBundle, opts AppOptions) (app *Ap
 		CancelRegistry:              cancelRegistry,
 		WatchNamespaces:             watchNamespaces,
 		AllowPrivateToolsForTesting: opts.AllowPrivateToolsForTesting,
-		LearningEnabled:             bundle.LearningEnabled,
 		MemoryEnabled:               bundle.MemoryEnabled,
 		Attribution:                 defaultAttribution,
 		DiffEvaluator:               policy.NewEvaluator(metrics),
 		Notifier:                    notifierRouter,
 		Assembler: &gitopscontext.Assembler{
-			K8sReader:       dispatchClient,
-			Store:           st,
-			LearningEnabled: bundle.LearningEnabled,
-			MemoryEnabled:   bundle.MemoryEnabled,
-			RulesFetcher:    gitopscontext.NewForgeRulesFetcher(dispatchClient, nil, metrics),
-			Logger:          logger,
+			K8sReader:     dispatchClient,
+			Store:         st,
+			MemoryEnabled: bundle.MemoryEnabled,
+			RulesFetcher:  gitopscontext.NewForgeRulesFetcher(dispatchClient, nil, metrics),
+			Logger:        logger,
 		},
 		RouteExecutor: &controller.RouteExecutor{
 			K8sClient: dispatchClient,
@@ -523,8 +494,6 @@ func NewApp(ctx context.Context, bundle *LoadedBundle, opts AppOptions) (app *Ap
 		WebhookDedicated: webhookDedicated,
 		UIDisabled:       !bundle.UIEnabled,
 		UIReadOnly:       bundle.Config.Server.UIReadOnly,
-		LearningEnabled:  bundle.LearningEnabled,
-		LearningProposer: learningSvc,
 		UpgradeTriggerer: depScanPoller,
 		MemoryEnabled:    bundle.MemoryEnabled,
 		CatalogManager:   catalogMgr,
@@ -559,7 +528,6 @@ func NewApp(ctx context.Context, bundle *LoadedBundle, opts AppOptions) (app *Ap
 		metricQueryMgr:  metricQueryMgr,
 		httpPollMgr:     httpPollMgr,
 		depScanPoller:   depScanPoller,
-		learningSweeper: learningSweeper,
 		approvalSweeper: approvalSweeper,
 		retentionRunner: retentionRunner,
 		apiServer:       apiSrv,
@@ -860,7 +828,6 @@ func (a *App) backgroundRunnables() []namedRunnable {
 		{name: "metric-query-manager", r: a.metricQueryMgr},
 		{name: "http-poll-manager", r: a.httpPollMgr},
 		{name: "dependency-scan-poller", r: a.depScanPoller},
-		{name: "learning-sweeper", r: a.learningSweeper},
 		{name: "approval-expiry-sweeper", r: a.approvalSweeper},
 	}
 	if a.retentionRunner != nil {

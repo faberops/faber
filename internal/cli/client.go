@@ -749,45 +749,6 @@ func (c *Client) GetScorecardMarkdown(ctx context.Context, days int, namespace s
 	return string(raw), nil
 }
 
-// GetLearning calls GET /api/v1/learning with optional repository, namespace and unconsumed filters.
-func (c *Client) GetLearning(ctx context.Context, opts LearningListOptions) (*LearningResponse, json.RawMessage, error) {
-	q := url.Values{}
-	if ns := strings.TrimSpace(opts.Namespace); ns != "" {
-		q.Set("namespace", ns)
-	}
-	if repo := strings.TrimSpace(opts.Repo); repo != "" {
-		q.Set("repo", repo)
-	}
-	if opts.Unconsumed {
-		q.Set("unconsumed", "true")
-	}
-	if opts.Limit > 0 {
-		q.Set("limit", strconv.Itoa(opts.Limit))
-	}
-	raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/learning", q, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	var out LearningResponse
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, nil, fmt.Errorf("decode learning response: %w", err)
-	}
-	return &out, json.RawMessage(raw), nil
-}
-
-// ProposeLearning calls POST /api/v1/learning/propose to synthesize a rules PR for a repository.
-func (c *Client) ProposeLearning(ctx context.Context, req LearningProposeRequest) (*LearningProposeResponse, json.RawMessage, error) {
-	raw, err := c.doJSON(ctx, http.MethodPost, "/api/v1/learning/propose", nil, req)
-	if err != nil {
-		return nil, nil, err
-	}
-	var out LearningProposeResponse
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, nil, fmt.Errorf("decode learning propose response: %w", err)
-	}
-	return &out, json.RawMessage(raw), nil
-}
-
 // ListMemory calls GET /api/v1/memory with optional namespace, tier, automation, query and limit filters.
 func (c *Client) ListMemory(ctx context.Context, opts MemoryQueryOptions) (*MemoryListResponse, json.RawMessage, error) {
 	q := url.Values{}
