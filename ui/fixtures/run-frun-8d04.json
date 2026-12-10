@@ -1,0 +1,169 @@
+{
+  "run": {
+    "id": "frun-8d04",
+    "namespace": "storefront",
+    "name": "frun-8d04",
+    "policyName": "app-dependency-lockfile-upgrader",
+    "repoName": "storefront-web",
+    "targetPath": "apps/storefront/package-lock.json",
+    "rootCause": "Upgrade lodash from 4.17.20 to 4.17.21 and refresh lockfile via OpenShell brokered npm egress",
+    "triggerSource": "schedule:sbom-cve-scan",
+    "phase": "WaitingApproval",
+    "tier": 1,
+    "dryRun": false,
+    "modelPrimary": "qwen3-coder-30b",
+    "steps": 8,
+    "costUsd": 0.0028,
+    "startedAt": "@-95s",
+    "updatedAt": "@-30s",
+    "trustDecision": {
+      "effective": "HITL",
+      "requested": "HITL",
+      "reason": "Lockfile upgrade requires HITL approval",
+      "blockedBy": "TrustPolicy/storefront-hitl"
+    },
+    "evidence": {
+      "verdictDigest": "sha256:4a9c2e1b8f0d7a6c3e5b9a1d2f4c6e8a0b1d3f5a7c9e1b3d5f7a9c1e3b5d7f90",
+      "inputsDigest": "sha256:1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c",
+      "modelDigest": "sha256:81b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2",
+      "bundleDigest": "sha256:c0ffee1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+      "sandboxClaimName": "faber-8d04-os1",
+      "sandboxClass": "openshell",
+      "egressHosts": [
+        "registry.npmjs.org"
+      ],
+      "sandboxProviders": [
+        "npm-registry-broker"
+      ],
+      "validatorCommand": "npm ci --ignore-scripts && npm test",
+      "validatorExitCode": 0,
+      "dryRunPassed": true,
+      "diffFiles": 2,
+      "diffLines": 8,
+      "secretScanPassed": true,
+      "recordedAt": "@-35s"
+    }
+  },
+  "steps": [
+    {
+      "id": "os1",
+      "seq": 1,
+      "kind": "pre_check",
+      "payloadJson": "{\"summary\":\"Matched advisory CVE-2021-23337 on lodash 4.17.20 in storefront\",\"target\":\"storefront/web\",\"severity\":\"high\"}",
+      "durationMs": 7,
+      "costUsd": 0,
+      "createdAt": "@-95s"
+    },
+    {
+      "id": "os2",
+      "seq": 2,
+      "kind": "tool_call",
+      "name": "run_script",
+      "payloadJson": "{\"description\":\"Checked live workloads, OCI digests and lockfile metadata in one batch\",\"script\":\"res = batch([\\n  call(k8s.list_deployments, namespace=\\\"storefront\\\"),\\n  call(oci.resolve_digest, repo=\\\"ghcr.io/faberops/storefront\\\", tag=\\\"2.4.9\\\"),\\n  call(forge.get_file, path=\\\"apps/storefront/package.json\\\"),\\n  call(prometheus.query_range, query=\\\"rate(http_requests_total{app=\\\\\\\"storefront\\\\\\\"}[1h])\\\"),\\n])\\nresult({\\\"deployments\\\": len(res[0]), \\\"pkg\\\": res[2][\\\"dependencies\\\"][\\\"lodash\\\"]})\"}",
+      "durationMs": 0,
+      "costUsd": 0,
+      "createdAt": "@-92s"
+    },
+    {
+      "id": "os3",
+      "seq": 3,
+      "kind": "tool_result",
+      "name": "run_script",
+      "payloadJson": "{\"codeMode\":true,\"description\":\"Checked live workloads, OCI digests and lockfile metadata in one batch\",\"executionSteps\":184,\"nestedToolCalls\":4,\"resultBytes\":1420,\"toolsInvoked\":[\"k8s_list_deployments\",\"oci_resolve_digest\",\"forge_get_file\",\"prometheus_query_range\"],\"nestedCalls\":[{\"tool\":\"k8s_list_deployments\",\"starlarkName\":\"k8s.list_deployments\",\"durationMs\":42,\"target\":\"storefront (2 ready)\"},{\"tool\":\"oci_resolve_digest\",\"starlarkName\":\"oci.resolve_digest\",\"durationMs\":115,\"target\":\"sha256:94ab...f02e\"},{\"tool\":\"forge_get_file\",\"starlarkName\":\"forge.get_file\",\"durationMs\":64,\"target\":\"apps/storefront/package.json\"},{\"tool\":\"prometheus_query_range\",\"starlarkName\":\"prometheus.query_range\",\"durationMs\":88,\"target\":\"42 req/s nominal\"}],\"logs\":[\"Resolved lodash 4.17.20 -> 4.17.21 across 1 workspace manifest\"]}",
+      "durationMs": 312,
+      "costUsd": 0,
+      "createdAt": "@-91s"
+    },
+    {
+      "id": "os4",
+      "seq": 4,
+      "kind": "llm_turn",
+      "model": "qwen3-coder-30b",
+      "payloadJson": "{\"summary\":\"Drafted minimal package.json bump to lodash 4.17.21 and requested OpenShell lockfile refresh\",\"inputTokens\":3840,\"outputTokens\":290,\"cacheHit\":\"74%\"}",
+      "durationMs": 910,
+      "costUsd": 0.0014,
+      "createdAt": "@-84s"
+    },
+    {
+      "id": "os5",
+      "seq": 5,
+      "kind": "sandbox_exec",
+      "name": "npm ci --ignore-scripts && npm test",
+      "payloadJson": "{\"summary\":\"Refreshed lockfile and passed 34 unit tests inside OpenShell\",\"sandbox\":\"openshell\",\"sandboxName\":\"faber-8d04-os1\",\"egressAllowlist\":[\"registry.npmjs.org\"],\"providers\":[\"npm-registry-broker\"],\"credentialHandle\":\"openshell:resolve:env:v1_NPM_TOKEN\",\"blockedEgress\":[\"example.com\"],\"landlock\":true,\"command\":\"npm ci --ignore-scripts && npm test\",\"exitCode\":0}",
+      "durationMs": 4280,
+      "costUsd": 0,
+      "createdAt": "@-62s"
+    },
+    {
+      "id": "os6",
+      "seq": 6,
+      "kind": "extract_diff",
+      "payloadJson": "{\"summary\":\"Extracted 2 changed files from OpenShell workspace\",\"files\":2,\"added\":4,\"removed\":4}",
+      "durationMs": 18,
+      "costUsd": 0,
+      "createdAt": "@-45s"
+    },
+    {
+      "id": "os7",
+      "seq": 7,
+      "kind": "verifier",
+      "model": "claude-opus-5-5",
+      "payloadJson": "{\"summary\":\"Cross-vendor verifier confirmed patch-only bump with zero unexpected lockfile churn\",\"verdict\":\"approve\",\"confidence\":\"high\"}",
+      "durationMs": 640,
+      "costUsd": 0.0014,
+      "createdAt": "@-38s"
+    },
+    {
+      "id": "os8",
+      "seq": 8,
+      "kind": "approval",
+      "payloadJson": "{\"summary\":\"Waiting for HITL approval under TrustPolicy storefront-hitl\",\"policy\":\"storefront-hitl\",\"requiredApprovals\":1}",
+      "durationMs": 0,
+      "costUsd": 0,
+      "createdAt": "@-30s"
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "art-8d04-diff",
+      "kind": "git_diff",
+      "contentType": "text/x-diff",
+      "sizeBytes": 812,
+      "createdAt": "@-45s"
+    }
+  ],
+  "approval": {
+    "required": true,
+    "state": "Pending",
+    "decision": "",
+    "expiresAt": "@+3570s",
+    "requiredApprovals": 1
+  },
+  "trustDecision": {
+    "effective": "HITL",
+    "requested": "HITL",
+    "reason": "Lockfile upgrade requires HITL approval",
+    "blockedBy": "TrustPolicy/storefront-hitl"
+  },
+  "evidence": {
+    "verdictDigest": "sha256:4a9c2e1b8f0d7a6c3e5b9a1d2f4c6e8a0b1d3f5a7c9e1b3d5f7a9c1e3b5d7f90",
+    "inputsDigest": "sha256:1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c",
+    "modelDigest": "sha256:81b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2",
+    "bundleDigest": "sha256:c0ffee1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+    "sandboxClaimName": "faber-8d04-os1",
+    "sandboxClass": "openshell",
+    "egressHosts": [
+      "registry.npmjs.org"
+    ],
+    "sandboxProviders": [
+      "npm-registry-broker"
+    ],
+    "validatorCommand": "npm ci --ignore-scripts && npm test",
+    "validatorExitCode": 0,
+    "dryRunPassed": true,
+    "diffFiles": 2,
+    "diffLines": 8,
+    "secretScanPassed": true,
+    "recordedAt": "@-35s"
+  }
+}

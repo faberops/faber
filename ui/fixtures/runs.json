@@ -41,6 +41,47 @@
       }
     },
     {
+      "id": "frun-8d04",
+      "namespace": "storefront",
+      "name": "frun-8d04",
+      "policyName": "app-dependency-lockfile-upgrader",
+      "repoName": "storefront-web",
+      "targetPath": "apps/storefront/package-lock.json",
+      "rootCause": "Upgrade lodash from 4.17.20 to 4.17.21 and refresh lockfile via OpenShell brokered npm egress",
+      "triggerSource": "schedule:sbom-cve-scan",
+      "phase": "WaitingApproval",
+      "tier": 1,
+      "dryRun": false,
+      "modelPrimary": "qwen3-coder-30b",
+      "steps": 8,
+      "costUsd": 0.0028,
+      "startedAt": "@-95s",
+      "updatedAt": "@-30s",
+      "trustDecision": {
+        "effective": "HITL",
+        "requested": "HITL",
+        "reason": "Lockfile upgrade requires HITL approval",
+        "blockedBy": "TrustPolicy/storefront-hitl"
+      },
+      "evidence": {
+        "verdictDigest": "sha256:4a9c2e1b8f0d7a6c3e5b9a1d2f4c6e8a0b1d3f5a7c9e1b3d5f7a9c1e3b5d7f90",
+        "inputsDigest": "sha256:1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c",
+        "modelDigest": "sha256:81b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2",
+        "bundleDigest": "sha256:c0ffee1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+        "sandboxClaimName": "faber-8d04-os1",
+        "sandboxClass": "openshell",
+        "egressHosts": ["registry.npmjs.org"],
+        "sandboxProviders": ["npm-registry-broker"],
+        "validatorCommand": "npm ci --ignore-scripts && npm test",
+        "validatorExitCode": 0,
+        "dryRunPassed": true,
+        "diffFiles": 2,
+        "diffLines": 8,
+        "secretScanPassed": true,
+        "recordedAt": "@-35s"
+      }
+    },
+    {
       "id": "frun-8b97",
       "namespace": "edge",
       "name": "frun-8b97",

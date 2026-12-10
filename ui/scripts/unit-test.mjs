@@ -18,6 +18,7 @@ import {
   splitPackageName,
   updateTypeTone,
 } from '../src/upgradesModel.ts';
+import { buildActivityStages } from '../src/activityModel.ts';
 import { buildHash, parseRoute } from '../src/urlState.ts';
 
 test('P1-1: approve/reject is blocked on any non-runs view', () => {
@@ -362,4 +363,105 @@ test('Catalog ecosystem classification and multi-cloud filtering scale cleanly',
   ).map((p) => p.name);
   assert.equal(byRec[0], 'alert-triage');
   assert.equal(byRec[1], 'gke-autopilot');
+});
+
+
+test('ActivityLog: pairs run_script codemode tool_call + tool_result into branched nested calls', () => {
+  const run = {
+    id: 'frun-cm',
+    namespace: 'storefront',
+    name: 'frun-cm',
+    policyName: 'app-dependency-lockfile-upgrader',
+    repoName: 'storefront-web',
+    phase: 'WaitingApproval',
+    tier: 1,
+    dryRun: false,
+    steps: 2,
+    startedAt: '2026-12-10T10:00:00Z',
+    updatedAt: '2026-12-10T10:00:10Z',
+  };
+  const steps = [
+    {
+      id: 's1',
+      seq: 1,
+      kind: 'tool_call',
+      name: 'run_script',
+      payloadJson: JSON.stringify({
+        description: 'Checked pods and digests in one batch',
+        script: 'result(batch([call(k8s.list_pods), call(oci.resolve_digest)]))',
+      }),
+    },
+    {
+      id: 's2',
+      seq: 2,
+      kind: 'tool_result',
+      name: 'run_script',
+      durationMs: 180,
+      payloadJson: JSON.stringify({
+        codeMode: true,
+        executionSteps: 92,
+        nestedToolCalls: 2,
+        toolsInvoked: ['k8s_list_pods', 'oci_resolve_digest'],
+        nestedCalls: [
+          { tool: 'k8s_list_pods', starlarkName: 'k8s.list_pods', durationMs: 40 },
+          { tool: 'oci_resolve_digest', starlarkName: 'oci.resolve_digest', durationMs: 110 },
+        ],
+      }),
+    },
+  ];
+  const stages = buildActivityStages(run, steps, undefined, false);
+  assert.equal(stages.length, 1);
+  assert.equal(stages[0].key, 'investigate');
+  assert.equal(stages[0].items.length, 1);
+  const item = stages[0].items[0];
+  assert.equal(item.actor, 'codemode');
+  assert.equal(item.rawSteps.length, 2);
+  assert.equal(item.branches.length, 2);
+  assert.equal(item.branches[0].label, 'k8s.list_pods');
+  assert.equal(item.codeMode?.script, 'result(batch([call(k8s.list_pods), call(oci.resolve_digest)]))');
+});
+
+test('ActivityLog: visualizes OpenShell egress allowlist, credential broker and blocked egress', () => {
+  const run = {
+    id: 'frun-os',
+    namespace: 'storefront',
+    name: 'frun-os',
+    policyName: 'app-dependency-lockfile-upgrader',
+    repoName: 'storefront-web',
+    phase: 'Succeeded',
+    tier: 1,
+    dryRun: false,
+    steps: 1,
+    startedAt: '2026-12-10T10:00:00Z',
+    updatedAt: '2026-12-10T10:00:10Z',
+  };
+  const steps = [
+    {
+      id: 'os1',
+      seq: 1,
+      kind: 'sandbox_exec',
+      name: 'npm test',
+      durationMs: 2100,
+      payloadJson: JSON.stringify({
+        sandbox: 'openshell',
+        egressAllowlist: ['registry.npmjs.org'],
+        providers: ['npm-registry-broker'],
+        credentialHandle: 'openshell:resolve:env:v1_NPM_TOKEN',
+        blockedEgress: ['example.com'],
+        landlock: true,
+        exitCode: 0,
+      }),
+    },
+  ];
+  const stages = buildActivityStages(run, steps, undefined, false);
+  assert.equal(stages.length, 1);
+  assert.equal(stages[0].key, 'sandbox');
+  const item = stages[0].items[0];
+  assert.equal(item.actor, 'openshell');
+  assert.ok(item.chips.some((c) => c.kind === 'egress' && c.label === 'registry.npmjs.org'));
+  assert.ok(item.chips.some((c) => c.kind === 'broker' && c.label === 'npm-registry-broker'));
+  assert.ok(item.chips.some((c) => c.kind === 'blocked' && c.label === 'Blocked example.com'));
+  assert.equal(item.branches.length, 3);
+  assert.equal(item.branches[2].status, 'blocked');
+  assert.equal(item.openShell?.credentialHandle, 'openshell:resolve:env:v1_NPM_TOKEN');
 });

@@ -344,6 +344,7 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 		return nil, "", errors.New("sandbox enabled but no sandboxTemplateRef configured on Repository")
 	}
 
+	var runtimeMeta *sandbox.RuntimeMetadata
 	onExec := func(execCtx context.Context, cmd []string, res *sandbox.ExecResult, dur time.Duration) {
 		if r.Store == nil || runID == "" {
 			return
@@ -351,10 +352,30 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 		payloadMap := map[string]any{
 			"command": cmd,
 		}
+		if runtimeMeta != nil {
+			if runtimeMeta.Runtime != "" {
+				payloadMap["sandbox"] = runtimeMeta.Runtime
+			}
+			if len(runtimeMeta.EgressAllowlist) > 0 {
+				payloadMap["egressAllowlist"] = runtimeMeta.EgressAllowlist
+			}
+			if len(runtimeMeta.Providers) > 0 {
+				payloadMap["providers"] = runtimeMeta.Providers
+			}
+			if runtimeMeta.Landlock {
+				payloadMap["landlock"] = true
+			}
+		} else if tier1Cfg.sandboxClass != "" {
+			payloadMap["sandbox"] = tier1Cfg.sandboxClass
+		}
 		if res != nil {
 			payloadMap["exitCode"] = res.ExitCode
 			payloadMap["stdout"] = truncateStatusText(res.Stdout)
 			payloadMap["stderr"] = truncateStatusText(res.Stderr)
+			if runtimeMeta != nil && runtimeMeta.Runtime == "openshell" &&
+				(strings.Contains(res.Stderr, "connect:errno=13") || strings.Contains(res.Stdout, "connect:errno=13")) {
+				payloadMap["egressBlocked"] = true
+			}
 		}
 		appendStepAndPublish(execCtx, r.Store, logger, auto.Name, &store.RunStep{
 			RunID:       runID,
@@ -462,6 +483,12 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 
 	if r.SandboxFactory != nil {
 		prov, provErr := r.SandboxFactory(ctx, buildReq)
+		if provErr == nil && prov != nil {
+			if mp, ok := prov.(sandbox.RuntimeMetadataProvider); ok {
+				m := mp.RuntimeMetadata()
+				runtimeMeta = &m
+			}
+		}
 		return prov, upstreamSummary, provErr
 	}
 	if r.DynamicClient == nil {
