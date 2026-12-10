@@ -25,17 +25,17 @@ import (
 
 func TestGitHubTriggerReactionsStartSuccessAndFailure(t *testing.T) {
 	cases := []struct {
-		name           string
-		targetKind     string
-		targetID       string
-		wantForgeKind  forge.ReactionTargetKind
-		wantTargetID   int64
-		llmResp        *llm.Response
-		llmErr         error
-		withSandbox    bool
-		wantPhase      faberv1beta1.RunPhase
-		wantReactions  []forge.Reaction
-		wantOpenedPR   bool
+		name          string
+		targetKind    string
+		targetID      string
+		wantForgeKind forge.ReactionTargetKind
+		wantTargetID  int64
+		llmResp       *llm.Response
+		llmErr        error
+		withSandbox   bool
+		wantPhase     faberv1beta1.RunPhase
+		wantReactions []forge.Reaction
+		wantOpenedPR  bool
 	}{
 		{
 			name:          "comment_opened_pr",
@@ -253,14 +253,18 @@ func TestSlackTriggerReactionsStartSuccessAndFailure(t *testing.T) {
 					})
 					mu.Unlock()
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write([]byte(`{"ok":true}`))
+					if _, writeErr := w.Write([]byte(`{"ok":true}`)); writeErr != nil {
+						t.Errorf("write response: %v", writeErr)
+					}
 					return
 				}
 				mu.Lock()
 				messageCalls++
 				mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"ok":true}`))
+				if _, writeErr := w.Write([]byte(`{"ok":true}`)); writeErr != nil {
+					t.Errorf("write response: %v", writeErr)
+				}
 			}))
 			defer slackSrv.Close()
 
@@ -458,7 +462,9 @@ func TestMatrixTriggerReactions(t *testing.T) {
 					mu.Unlock()
 				}
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{"event_id":"$rx"}`))
+				if _, writeErr := w.Write([]byte(`{"event_id":"$rx"}`)); writeErr != nil {
+					t.Errorf("write response: %v", writeErr)
+				}
 			}))
 			defer matrixSrv.Close()
 
@@ -595,7 +601,9 @@ func TestSlackSigningOnlyConnectorMakesNoReactionRequest(t *testing.T) {
 		reqCount++
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		if _, writeErr := w.Write([]byte(`{"ok":true}`)); writeErr != nil {
+			t.Errorf("write response: %v", writeErr)
+		}
 	}))
 	defer slackSrv.Close()
 
@@ -689,7 +697,9 @@ func TestReactionDispatchDoesNotFallbackToOtherConnector(t *testing.T) {
 		reqCount++
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		if _, writeErr := w.Write([]byte(`{"ok":true}`)); writeErr != nil {
+			t.Errorf("write response: %v", writeErr)
+		}
 	}))
 	defer srv.Close()
 

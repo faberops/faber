@@ -665,6 +665,22 @@ type ActionRollback struct {
 	OnFailure PostCheckFailureAction `json:"onFailure,omitempty"`
 }
 
+// ReviewPROnNoFindings selects what a review_pr action posts when a review finishes with no findings.
+// +kubebuilder:validation:Enum=status;comment;approve;none
+type ReviewPROnNoFindings string
+
+const (
+	// ReviewPROnNoFindingsStatus posts only the success commit status with no review comment.
+	ReviewPROnNoFindingsStatus ReviewPROnNoFindings = "status"
+	// ReviewPROnNoFindingsComment posts a COMMENT review and a success commit status.
+	ReviewPROnNoFindingsComment ReviewPROnNoFindings = "comment"
+	// ReviewPROnNoFindingsApprove posts an APPROVE review when allowApprove, maxRiskScoreForApprove,
+	// destructive-diff checks and TrustPolicy allow it, falling back to comment otherwise.
+	ReviewPROnNoFindingsApprove ReviewPROnNoFindings = "approve"
+	// ReviewPROnNoFindingsNone posts neither a review nor a commit status.
+	ReviewPROnNoFindingsNone ReviewPROnNoFindings = "none"
+)
+
 // ReviewPRConfig declares the contract of a review_pr action.
 // The approval and change request flags are only representable in this phase.
 // They stay gated by TrustPolicy and are never applied on destructive, CRD or PVC diffs.
@@ -701,6 +717,15 @@ type ReviewPRConfig struct {
 	// +kubebuilder:default=false
 	// +optional
 	AllowApprove *bool `json:"allowApprove,omitempty"`
+
+	// OnNoFindings selects what Faber posts when a pull request review finishes with no findings.
+	// When unset, comment-command runs post a COMMENT review and a success commit status, while
+	// automatic pull request event runs post only the success commit status.
+	// Setting approve posts an APPROVE review only when allowApprove is true, the risk score is
+	// at most maxRiskScoreForApprove, the diff is not destructive and TrustPolicy allows it.
+	// Otherwise it falls back to comment.
+	// +optional
+	OnNoFindings ReviewPROnNoFindings `json:"onNoFindings,omitempty"`
 }
 
 // EffectiveCommitStatusContext returns the configured commit status context or DefaultCommitStatusContext.
@@ -741,6 +766,14 @@ func (c *ReviewPRConfig) EffectiveAllowApprove() bool {
 		return false
 	}
 	return *c.AllowApprove
+}
+
+// EffectiveOnNoFindings returns the configured no-findings mode or empty string when unset.
+func (c *ReviewPRConfig) EffectiveOnNoFindings() ReviewPROnNoFindings {
+	if c == nil {
+		return ""
+	}
+	return ReviewPROnNoFindings(strings.TrimSpace(string(c.OnNoFindings)))
 }
 
 // PlaybookAction declares one typed action and its machine-enforced safety contract.

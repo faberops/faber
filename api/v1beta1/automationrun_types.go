@@ -461,6 +461,43 @@ type AutomationRunSpec struct {
 	DryRun bool `json:"dryRun,omitempty"`
 }
 
+// ReviewAnswerStatus records the selected review action and outstanding forge writes.
+type ReviewAnswerStatus struct {
+	// PlaybookName identifies the Playbook containing the selected action.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	PlaybookName string `json:"playbookName,omitempty"`
+
+	// ActionName is the review action selected by the controller for this run.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	ActionName string `json:"actionName,omitempty"`
+
+	// NoFindings records that the controller established a terminal noop verdict.
+	// +optional
+	NoFindings bool `json:"noFindings,omitempty"`
+
+	// BlockApproval preserves an execution-time safety veto across delivery attempts.
+	// +optional
+	BlockApproval bool `json:"blockApproval,omitempty"`
+
+	// VerifierApproved records approval from the independent verifier, when run.
+	// +optional
+	VerifierApproved bool `json:"verifierApproved,omitempty"`
+
+	// StatusPosted records that the commit status write succeeded.
+	// +optional
+	StatusPosted bool `json:"statusPosted,omitempty"`
+
+	// ReviewPosted records that the review or comment has been delivered.
+	// +optional
+	ReviewPosted bool `json:"reviewPosted,omitempty"`
+
+	// Complete records that no further delivery attempts are needed.
+	// +optional
+	Complete bool `json:"complete,omitempty"`
+}
+
 // AutomationRunStatus holds compact execution metadata kept strictly under 64 KiB
 // for etcd hygiene. Full transcripts, raw tool outputs, and evidence bundles live in internal/store.
 type AutomationRunStatus struct {
@@ -509,6 +546,10 @@ type AutomationRunStatus struct {
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	ActionResults []ActionResultStatus `json:"actionResults,omitempty"`
+
+	// ReviewAnswer records delivery progress independently of the run phase.
+	// +optional
+	ReviewAnswer *ReviewAnswerStatus `json:"reviewAnswer,omitempty"`
 
 	// Evidence records the sandbox validation verdict digest, egress audit list, diff metrics,
 	// secret scan outcome, and server-side dry-run result.

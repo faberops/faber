@@ -660,7 +660,9 @@ func TestMatrixSinkAddReaction(t *testing.T) {
 		gotKeys = append(gotKeys, payload.RelatesTo.Key)
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"event_id":"$rx1"}`))
+		if _, writeErr := w.Write([]byte(`{"event_id":"$rx1"}`)); writeErr != nil {
+			t.Errorf("write response: %v", writeErr)
+		}
 	}))
 	defer srv.Close()
 

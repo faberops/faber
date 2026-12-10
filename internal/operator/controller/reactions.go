@@ -157,9 +157,9 @@ func (r *AutomationRunReconciler) reactGitHub(
 	targetID string,
 	reaction forge.Reaction,
 ) error {
-	id, err := strconv.ParseInt(targetID, 10, 64)
-	if err != nil || id <= 0 || repoName == "" {
-		return nil
+	id, parseErr := strconv.ParseInt(targetID, 10, 64)
+	if parseErr != nil || id <= 0 || repoName == "" {
+		return nil //nolint:nilerr // best-effort reaction ignores malformed target annotation
 	}
 	targetRepo := r.lookupBoundRepository(ctx, auto, repos, repoName)
 	if targetRepo == nil || (r.ForgeFactory == nil && !forge.HasCredentials(targetRepo)) {

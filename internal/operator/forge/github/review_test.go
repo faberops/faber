@@ -267,3 +267,44 @@ func TestGitHubCheckCollaboratorPermission(t *testing.T) {
 		t.Fatalf("missing-user permission = %q, want none", perm)
 	}
 }
+
+func TestGitHubFindPRAnswerChecksLaterPagesAndIgnoresPendingReviews(t *testing.T) {
+	t.Parallel()
+	const marker = "original-delivery"
+	marked := forgetypes.AppendReviewAnswerMarker("Review result", marker)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		var result []map[string]string
+		switch r.URL.Path {
+		case "/repos/example/demo/pulls/42/reviews":
+			if page == "1" {
+				result = []map[string]string{{"body": marked, "state": "PENDING"}}
+			}
+		case "/repos/example/demo/issues/42/comments":
+			switch page {
+			case "1":
+				result = []map[string]string{{"body": "Unrelated comment"}}
+			case "2":
+				result = []map[string]string{{"body": marked}}
+			}
+		default:
+			t.Errorf("unexpected lookup path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			t.Errorf("encode answers: %v", err)
+		}
+	}))
+	defer srv.Close()
+	drv, err := forgegithub.New(forgegithub.Config{APIBaseURL: srv.URL, Owner: "example", Repo: "demo", Token: "test-token", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found, err := drv.FindPRAnswer(t.Context(), 42, marker, true); err != nil || found {
+		t.Fatalf("pending review is not visible, found=%v err=%v", found, err)
+	}
+	if found, err := drv.FindPRAnswer(t.Context(), 42, marker, false); err != nil || !found {
+		t.Fatalf("expected comment on later page, found=%v err=%v", found, err)
+	}
+}

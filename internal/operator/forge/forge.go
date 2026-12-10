@@ -192,6 +192,18 @@ type Client interface {
 	CreateRevertPR(ctx context.Context, req RevertPRRequest) (*RevertPRResult, error)
 }
 
+// PRAnswerFinder checks for a marker from an interrupted pull request answer.
+// A false result means the relevant review or comment pages were exhausted.
+type PRAnswerFinder interface {
+	FindPRAnswer(ctx context.Context, prNumber int, marker string, review bool) (bool, error)
+}
+
+// PRCommentReviewDelivery supports recovery when a forge publishes a single
+// COMMENT review as several separate writes.
+type PRCommentReviewDelivery interface {
+	DeliverPRCommentReview(ctx context.Context, req PRReviewRequest, marker string, recovering bool) (result *PRReviewResult, alreadyDelivered bool, err error)
+}
+
 // FileReader is an optional capability implemented by forge drivers that can fetch
 // a single repository file at a ref without downloading a full repository archive.
 type FileReader interface {

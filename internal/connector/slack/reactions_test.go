@@ -42,10 +42,14 @@ func TestReactionClientAddReaction(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 		if body["name"] == ReactionThumbsUp {
-			_, _ = w.Write([]byte(`{"ok":false,"error":"already_reacted"}`))
+			if _, writeErr := w.Write([]byte(`{"ok":false,"error":"already_reacted"}`)); writeErr != nil {
+				t.Errorf("write response: %v", writeErr)
+			}
 			return
 		}
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		if _, writeErr := w.Write([]byte(`{"ok":true}`)); writeErr != nil {
+			t.Errorf("write response: %v", writeErr)
+		}
 	}))
 	defer srv.Close()
 
@@ -87,7 +91,9 @@ func TestReactionClientErrorAndValidation(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":false,"error":"channel_not_found"}`))
+		if _, writeErr := w.Write([]byte(`{"ok":false,"error":"channel_not_found"}`)); writeErr != nil {
+			t.Errorf("write response: %v", writeErr)
+		}
 	}))
 	defer srv.Close()
 

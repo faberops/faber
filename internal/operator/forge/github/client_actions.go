@@ -390,7 +390,9 @@ func (c *Client) AddReaction(
 		return fmt.Errorf("github: add reaction %q: %w", content, err)
 	}
 	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024)); copyErr != nil {
+			err = errors.Join(err, copyErr)
+		}
 		err = errors.Join(err, resp.Body.Close())
 	}()
 

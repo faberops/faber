@@ -3,6 +3,7 @@ package gitlab
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -141,6 +142,77 @@ func (d *Driver) approveMR(ctx context.Context, prNumber int) error {
 // The review body becomes a merge request note and inline comments become
 // diff discussions. The APPROVE event additionally calls the approve endpoint.
 func (d *Driver) CreatePRReview(ctx context.Context, req forgetypes.PRReviewRequest) (*forgetypes.PRReviewResult, error) {
+	return d.createPRReview(ctx, req, "", nil)
+}
+
+// DeliverPRCommentReview recovers each note separately because GitLab publishes
+// the summary and inline discussions with independent requests.
+func (d *Driver) DeliverPRCommentReview(ctx context.Context, req forgetypes.PRReviewRequest, marker string, recovering bool) (*forgetypes.PRReviewResult, bool, error) {
+	var seen map[int]int64
+	if recovering {
+		seen = make(map[int]int64)
+		wanted := make(map[int]string, len(req.Comments)+1)
+		if strings.TrimSpace(req.Body) != "" {
+			wanted[0] = reviewPartMarker(marker, 0)
+		}
+		for i := range req.Comments {
+			wanted[i+1] = reviewPartMarker(marker, i+1)
+		}
+		if err := d.visitReviewAnswerNotes(ctx, req.PRNumber, func(note gitlabNote) bool {
+			for i, part := range wanted {
+				if forgetypes.HasReviewAnswerMarker(note.Body, part) {
+					seen[i] = note.ID
+					delete(wanted, i)
+					break
+				}
+			}
+			return len(wanted) == 0
+		}); err != nil {
+			return nil, false, err
+		}
+		if len(wanted) == 0 {
+			return nil, true, nil
+		}
+	}
+	result, err := d.createPRReview(ctx, req, marker, seen)
+	return result, false, err
+}
+
+func reviewPartMarker(marker string, part int) string {
+	if marker == "" {
+		return ""
+	}
+	// A published summary must not reveal the markers of missing inline notes.
+	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%d", marker, part)))
+}
+
+// FindPRAnswer looks for a conversation comment from an interrupted write.
+func (d *Driver) FindPRAnswer(ctx context.Context, prNumber int, marker string, _ bool) (bool, error) {
+	found := false
+	err := d.visitReviewAnswerNotes(ctx, prNumber, func(note gitlabNote) bool {
+		found = note.Position == nil && forgetypes.HasReviewAnswerMarker(note.Body, marker)
+		return found
+	})
+	return found, err
+}
+
+func (d *Driver) visitReviewAnswerNotes(ctx context.Context, prNumber int, visit func(gitlabNote) bool) error {
+	for page := 1; ; page++ {
+		discussions, err := d.fetchDiscussionsPage(ctx, prNumber, page)
+		if err != nil || len(discussions) == 0 {
+			return err
+		}
+		for _, discussion := range discussions {
+			for _, note := range discussion.Notes {
+				if !note.System && visit(note) {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+func (d *Driver) createPRReview(ctx context.Context, req forgetypes.PRReviewRequest, marker string, seen map[int]int64) (*forgetypes.PRReviewResult, error) {
 	if err := forgetypes.ValidatePRReviewRequest(req); err != nil {
 		return nil, err
 	}
@@ -153,15 +225,19 @@ func (d *Driver) CreatePRReview(ctx context.Context, req forgetypes.PRReviewRequ
 	}
 
 	var diffRefs *gitlabDiffRefs
-	if len(req.Comments) > 0 {
-		diffRefs, err = d.getMRDiffRefs(ctx, req.PRNumber)
-		if err != nil {
-			return nil, err
+	for i := range req.Comments {
+		if seen[i+1] == 0 {
+			diffRefs, err = d.getMRDiffRefs(ctx, req.PRNumber)
+			if err != nil {
+				return nil, err
+			}
+			break
 		}
 	}
 
-	var firstNoteID int64
-	if body := strings.TrimSpace(req.Body); body != "" {
+	firstNoteID := seen[0]
+	if body := strings.TrimSpace(req.Body); body != "" && firstNoteID == 0 {
+		body = forgetypes.AppendReviewAnswerMarker(body, reviewPartMarker(marker, 0))
 		noteID, noteErr := d.createMRDiscussion(ctx, req.PRNumber, body, nil)
 		if noteErr != nil {
 			return nil, noteErr
@@ -169,7 +245,10 @@ func (d *Driver) CreatePRReview(ctx context.Context, req forgetypes.PRReviewRequ
 		firstNoteID = noteID
 	}
 
-	for _, comment := range req.Comments {
+	for i, comment := range req.Comments {
+		if seen[i+1] != 0 {
+			continue
+		}
 		side, sideErr := forgetypes.NormalizeReviewSide(comment.Side)
 		if sideErr != nil {
 			return nil, sideErr
@@ -187,7 +266,8 @@ func (d *Driver) CreatePRReview(ctx context.Context, req forgetypes.PRReviewRequ
 			position["new_path"] = strings.TrimSpace(comment.Path)
 			position["new_line"] = comment.Line
 		}
-		if _, discErr := d.createMRDiscussion(ctx, req.PRNumber, forgetypes.RenderReviewCommentBody(comment), position); discErr != nil {
+		body := forgetypes.AppendReviewAnswerMarker(forgetypes.RenderReviewCommentBody(comment), reviewPartMarker(marker, i+1))
+		if _, discErr := d.createMRDiscussion(ctx, req.PRNumber, body, position); discErr != nil {
 			return nil, discErr
 		}
 	}

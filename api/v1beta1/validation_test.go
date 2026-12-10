@@ -670,6 +670,7 @@ func TestPlaybookReviewPRAndEvidenceValidation(t *testing.T) {
 						"maxRiskScoreForApprove": int64(1),
 						"allowRequestChanges":    true,
 						"allowApprove":           false,
+						"onNoFindings":           "comment",
 					},
 				},
 			},
@@ -713,6 +714,20 @@ func TestPlaybookReviewPRAndEvidenceValidation(t *testing.T) {
 						"kind":     "review_pr",
 						"ceiling":  "HITL",
 						"reviewPR": map[string]any{"maxRiskScoreForApprove": int64(6)},
+					},
+				},
+			},
+		},
+		{
+			name: "onNoFindings outside allowed enum values",
+			spec: map[string]any{
+				"prompt": "test",
+				"actions": []any{
+					map[string]any{
+						"name":     "bad",
+						"kind":     "review_pr",
+						"ceiling":  "HITL",
+						"reviewPR": map[string]any{"onNoFindings": "invalid"},
 					},
 				},
 			},

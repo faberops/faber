@@ -342,7 +342,9 @@ func TestDriverAddReaction(t *testing.T) {
 			comments++
 			mu.Unlock()
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"id":1}`))
+			if _, writeErr := w.Write([]byte(`{"id":1}`)); writeErr != nil {
+				t.Errorf("write response: %v", writeErr)
+			}
 			return
 		}
 		var body map[string]string
@@ -361,7 +363,9 @@ func TestDriverAddReaction(t *testing.T) {
 		} else {
 			w.WriteHeader(http.StatusCreated)
 		}
-		_, _ = w.Write([]byte(`{"id":99}`))
+		if _, writeErr := w.Write([]byte(`{"id":99}`)); writeErr != nil {
+			t.Errorf("write response: %v", writeErr)
+		}
 	}))
 	defer srv.Close()
 

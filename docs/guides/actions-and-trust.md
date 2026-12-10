@@ -147,6 +147,20 @@ Review events follow strict HITL-first gating:
 - **AITL and Auto**: `REQUEST_CHANGES` requires `reviewPR.allowRequestChanges: true` and `TrustPolicy` authorization. `APPROVE` requires `reviewPR.allowApprove: true`, a risk score at or below `reviewPR.maxRiskScoreForApprove` (default `1`), a passing independent cross-vendor verifier under `AITL`, and a sealed `AutomationRun.status.evidence` verdict digest.
 - **Hard destructive-diff ban**: Faber never posts `APPROVE` on diffs touching CustomResourceDefinitions, PersistentVolumeClaims, StatefulSet `volumeClaimTemplates`, Secrets, RBAC resources, NetworkPolicies, admission webhooks, NodePools, or protected infrastructure paths (`talos/`, `.github/workflows/`, `flux/`), regardless of `TrustPolicy` level.
 
+### Default Answers on Pull Requests and `reviewPR.onNoFindings`
+
+Every pull request review run leaves a visible answer on the pull request, including `noop` runs with no findings and failed runs:
+
+- **Comment command ending `noop`**: Posts one `COMMENT` review saying `No findings at <short head SHA>` with the run's one-line reason, and sets the `commitStatusContext` (default `faber/review`) commit status to `success`.
+- **Automatic pull request event ending `noop`**: Sets only the `success` commit status with the description `No findings` and posts no comment, so routine pull requests stay quiet.
+- **Failed run**: Sets the commit status to `error` with the failure reason. A comment-command run also posts a short comment with the reason.
+- **Run with findings**: Publishes the structured review and commit status as usual.
+- **Same head SHA**: Repeated runs at the same head SHA do not post a second identical comment.
+
+Set `reviewPR.onNoFindings` on the `Playbook` action to override the no-findings behaviour (`status`, `comment`, `approve`, or `none`). Leaving `onNoFindings` unset applies the defaults above. Setting `approve` submits an `APPROVE` review only when `allowApprove` is true, the risk score is at most `maxRiskScoreForApprove`, the diff is not destructive, and `TrustPolicy` allows it. Otherwise it falls back to `comment`.
+
+When a Playbook routes to more than one `review_pr` action, set `Automation.spec.parameters.reviewAction` to the action name for terminal answers that cannot be attributed to a single routed action. Faber does not guess which commit status context or approval limits to use.
+
 ### Collaborator-Triggered Fixes (`@faberops-bot fix`)
 
 When an authorized collaborator comments `@faberops-bot fix` on a pull request, Faber bypasses settle debounce and `maxRunsPerPR`, checks out the pull request head branch into an ephemeral zero-egress Tier 1 sandbox, validates the generated diff offline, and routes the fix through `push_to_pr` under `HITL` approval and `allowedAuthors` checks.
