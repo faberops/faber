@@ -38,7 +38,6 @@ import (
 	"github.com/faberops/faber/internal/operator/controller"
 	"github.com/faberops/faber/internal/operator/fleet"
 	"github.com/faberops/faber/internal/operator/forge"
-	"github.com/faberops/faber/internal/operator/learning"
 	"github.com/faberops/faber/internal/operator/multicluster"
 	"github.com/faberops/faber/internal/operator/notify"
 	"github.com/faberops/faber/internal/operator/ownership"
@@ -124,8 +123,6 @@ type config struct {
 	attribution                    bool
 	attributionName                string
 	attributionEmail               string
-	learningEnabled                bool
-	learningInterval               time.Duration
 	codeModeEnabled                bool
 	memoryEnabled                  bool
 	catalogSources                 []string
@@ -376,30 +373,6 @@ func run(args []string) error {
 		Email:   cfg.attributionEmail,
 	}
 
-	learningSvc, err := learning.NewService(learning.ServiceConfig{
-		Store:           st,
-		K8sReader:       mgr.GetClient(),
-		Metrics:         metrics,
-		Attribution:     defaultAttribution,
-		LearningEnabled: cfg.learningEnabled,
-		Logger:          logger,
-	})
-	if err != nil {
-		return fmt.Errorf("init active learning service: %w", err)
-	}
-	learningSweeper, err := learning.NewSweeper(learning.SweeperConfig{
-		Service:         learningSvc,
-		K8sReader:       mgr.GetClient(),
-		WatchNamespaces: cfg.watchNamespaces,
-		Interval:        cfg.learningInterval,
-		Enabled:         cfg.learningEnabled,
-		Audit:           auditLogger,
-		Logger:          logger,
-	})
-	if err != nil {
-		return fmt.Errorf("init active learning sweeper: %w", err)
-	}
-
 	cancelRegistry := controller.NewCancelRegistry()
 
 	webhookDedicated := cfg.webhookBindAddr != ""
@@ -480,8 +453,6 @@ func run(args []string) error {
 		WebhookDedicated: webhookDedicated,
 		UIDisabled:       !cfg.uiEnabled,
 		UIReadOnly:       cfg.uiReadOnly,
-		LearningEnabled:  cfg.learningEnabled,
-		LearningProposer: learningSvc,
 		UpgradeTriggerer: depScanPoller,
 		MemoryEnabled:    cfg.memoryEnabled,
 		FleetRole:        cfg.fleetRole,
@@ -591,7 +562,6 @@ func run(args []string) error {
 		WatchNamespaces:         cfg.watchNamespaces,
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
 		CodeMode:                buildCodeModeConfig(cfg.codeModeEnabled),
-		LearningEnabled:         cfg.learningEnabled,
 		MemoryEnabled:           cfg.memoryEnabled,
 		GlobalMaxCostUSD24h:     cfg.globalMaxCostUSD24h,
 		NamespaceMaxCostUSD24h:  cfg.namespaceMaxCostUSD24h,
@@ -599,12 +569,11 @@ func run(args []string) error {
 		DiffEvaluator:           policy.NewEvaluator(metrics),
 		Notifier:                notifierRouter,
 		Assembler: &gitopscontext.Assembler{
-			K8sReader:       mgr.GetClient(),
-			Store:           st,
-			LearningEnabled: cfg.learningEnabled,
-			MemoryEnabled:   cfg.memoryEnabled,
-			RulesFetcher:    gitopscontext.NewForgeRulesFetcher(mgr.GetClient(), nil, metrics),
-			Logger:          logger,
+			K8sReader:     mgr.GetClient(),
+			Store:         st,
+			MemoryEnabled: cfg.memoryEnabled,
+			RulesFetcher:  gitopscontext.NewForgeRulesFetcher(mgr.GetClient(), nil, metrics),
+			Logger:        logger,
 		},
 		RouteExecutor: &controller.RouteExecutor{
 			K8sClient: mgr.GetClient(),
@@ -694,21 +663,17 @@ func run(args []string) error {
 	if err := mgr.Add(depScanPoller); err != nil {
 		return fmt.Errorf("register dependency scan poller: %w", err)
 	}
-	if err := mgr.Add(learningSweeper); err != nil {
-		return fmt.Errorf("register active learning sweeper: %w", err)
-	}
 	webhookHandler.SetPRReviewApprovalHandler(reconciler.HandlePRReviewApproval)
 	if cfg.prSyncInterval > 0 {
 		prFeedbackSyncer, err := forge.NewPRFeedbackSyncer(forge.PRFeedbackSyncerConfig{
-			Store:           st,
-			K8sClient:       mgr.GetClient(),
-			Metrics:         metrics,
-			Interval:        cfg.prSyncInterval,
-			LearningEnabled: cfg.learningEnabled,
-			MemoryEnabled:   cfg.memoryEnabled,
-			OnPRRevert:      reconciler.DemoteAutomationTrustOnPRRevert,
-			OnPRApproval:    reconciler.HandlePRReviewApproval,
-			Logger:          logger,
+			Store:         st,
+			K8sClient:     mgr.GetClient(),
+			Metrics:       metrics,
+			Interval:      cfg.prSyncInterval,
+			MemoryEnabled: cfg.memoryEnabled,
+			OnPRRevert:    reconciler.DemoteAutomationTrustOnPRRevert,
+			OnPRApproval:  reconciler.HandlePRReviewApproval,
+			Logger:        logger,
 		})
 		if err != nil {
 			return fmt.Errorf("init PR feedback syncer: %w", err)
@@ -847,8 +812,6 @@ func run(args []string) error {
 		slog.Bool("notify_webhook_configured", cfg.notifyWebhookURL != ""),
 		slog.Bool("notify_matrix_configured", cfg.notifyMatrixHomeserver != ""),
 		slog.Bool("attribution_enabled", cfg.attribution),
-		slog.Bool("learning_enabled", cfg.learningEnabled),
-		slog.Duration("learning_interval", cfg.learningInterval),
 		slog.Bool("memory_enabled", cfg.memoryEnabled),
 		slog.Duration("catalog_refresh_interval", cfg.catalogRefreshInterval),
 		slog.Int("catalog_source_count", len(cfg.catalogSources)),
@@ -934,8 +897,6 @@ func parseFlags(args []string) (config, error) {
 	fs.BoolVar(&cfg.attribution, "attribution", true, "Enable Co-authored-by commit trailers and PR footer attribution by default.")
 	fs.StringVar(&cfg.attributionName, "attribution-name", forge.DefaultAttributionName, "Default Co-authored-by author name for automated commits.")
 	fs.StringVar(&cfg.attributionEmail, "attribution-email", forge.DefaultAttributionEmail, "Default Co-authored-by email address for automated commits.")
-	fs.BoolVar(&cfg.learningEnabled, "learning", envBoolOrDefault("FABER_LEARNING_ENABLED", true), "Enable closed-loop active learning signal capture and rules PR proposals (env FABER_LEARNING_ENABLED).")
-	fs.DurationVar(&cfg.learningInterval, "learning-interval", learning.DefaultSweepInterval, "Interval for periodic active learning rules sweeps (0 disables background sweeps).")
 	fs.BoolVar(&cfg.codeModeEnabled, "codemode-enabled", envBoolOrDefault("FABER_CODEMODE_ENABLED", true), "Enable embedded Starlark Code Mode (run_script + batch()) for read-only tools (env FABER_CODEMODE_ENABLED).")
 	fs.BoolVar(&cfg.memoryEnabled, "memory-enabled", envBoolOrDefault("FABER_MEMORY_ENABLED", true), "Enable slim FTS5/tsvector operational memory with Gold/Silver/Bronze quarantine (env FABER_MEMORY_ENABLED).")
 	var catalogSourceFlags stringSliceFlag
@@ -1036,9 +997,6 @@ func parseFlags(args []string) (config, error) {
 	}
 	if cfg.retentionInterval < 0 {
 		return config{}, fmt.Errorf("--retention-interval must be non-negative")
-	}
-	if cfg.learningInterval < 0 {
-		return config{}, fmt.Errorf("--learning-interval must be non-negative")
 	}
 	if cfg.catalogRefreshInterval < 0 {
 		return config{}, fmt.Errorf("--catalog-refresh-interval must be non-negative")

@@ -246,11 +246,9 @@ helm-check: check-dashboards
 	@out="$$($(HELM) template faber charts/faber --namespace faber \
 		--set ui.enabled=false \
 		--set ui.readOnly=true \
-		--set learning.enabled=false \
 		-s templates/deployment.yaml)"; \
 	grep -Fq -- '--ui-enabled=false' <<< "$$out"; \
-	grep -Fq -- '--ui-read-only=true' <<< "$$out"; \
-	grep -Fq -- '--learning=false' <<< "$$out"
+	grep -Fq -- '--ui-read-only=true' <<< "$$out"
 	@out="$$($(HELM) template faber charts/faber --namespace faber \
 		--set webhook.separatePort=true \
 		--set webhook.httpRoute.enabled=true \

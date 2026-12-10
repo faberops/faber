@@ -142,8 +142,6 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runCircuit(ctx, subArgs, &gcfg, opts)
 	case "scorecard":
 		return runScorecard(ctx, subArgs, &gcfg, opts)
-	case "learning":
-		return runLearning(ctx, subArgs, &gcfg, opts)
 	case "memory":
 		return runMemory(ctx, subArgs, &gcfg, opts)
 	case "upgrades":
@@ -1104,117 +1102,6 @@ func writeScorecard(ctx context.Context, client *Client, opts Options, gcfg *glo
 	}
 }
 
-func runLearning(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
-	if len(args) == 0 {
-		printLearningUsage(opts.Stderr)
-		return errors.New("learning subcommand is required (list or propose)")
-	}
-	action := args[0]
-	rest := args[1:]
-
-	switch action {
-	case "-h", "--help", "help":
-		printLearningUsage(opts.Stdout)
-		return nil
-	case "list":
-		fs := flag.NewFlagSet("faberctl learning list", flag.ContinueOnError)
-		fs.SetOutput(opts.Stderr)
-		registerGlobalFlags(fs, gcfg)
-
-		var (
-			repo       string
-			namespace  string
-			unconsumed bool
-			limit      int
-		)
-		fs.StringVar(&repo, "repo", "", "Filter by Repository name")
-		fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace")
-		fs.BoolVar(&unconsumed, "unconsumed", false, "Show only unconsumed learning signals")
-		fs.IntVar(&limit, "limit", 0, "Maximum number of signals and proposals to return")
-
-		if err := fs.Parse(rest); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return nil
-			}
-			return err
-		}
-		markTimeoutIfSet(fs, gcfg)
-		if fs.NArg() > 0 {
-			return fmt.Errorf("learning list accepts no positional arguments, got %q", fs.Arg(0))
-		}
-		if limit < 0 || limit > 500 {
-			return fmt.Errorf("--limit must be between 0 and 500")
-		}
-
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		resp, raw, err := client.GetLearning(ctx, LearningListOptions{
-			Namespace:  namespace,
-			Repo:       repo,
-			Unconsumed: unconsumed,
-			Limit:      limit,
-		})
-		if err != nil {
-			return err
-		}
-		if gcfg.jsonOutput {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatLearning(opts.Stdout, resp)
-
-	case "propose":
-		fs := flag.NewFlagSet("faberctl learning propose", flag.ContinueOnError)
-		fs.SetOutput(opts.Stderr)
-		registerGlobalFlags(fs, gcfg)
-
-		var (
-			repo      string
-			namespace string
-			force     bool
-		)
-		fs.StringVar(&repo, "repo", "", "Target Repository name (required)")
-		fs.StringVar(&namespace, "namespace", "", "Target Kubernetes namespace")
-		fs.BoolVar(&force, "force", false, "Bypass repository cooldown and minSignals threshold")
-
-		if err := fs.Parse(rest); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return nil
-			}
-			return err
-		}
-		markTimeoutIfSet(fs, gcfg)
-		if fs.NArg() > 0 {
-			return fmt.Errorf("learning propose accepts no positional arguments, got %q", fs.Arg(0))
-		}
-		if strings.TrimSpace(repo) == "" {
-			return errors.New("learning propose requires --repo <name>")
-		}
-
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		resp, raw, err := client.ProposeLearning(ctx, LearningProposeRequest{
-			Namespace: strings.TrimSpace(namespace),
-			Repo:      strings.TrimSpace(repo),
-			Force:     force,
-		})
-		if err != nil {
-			return err
-		}
-		if gcfg.jsonOutput {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatLearningProposal(opts.Stdout, resp)
-
-	default:
-		printLearningUsage(opts.Stderr)
-		return fmt.Errorf("unknown learning subcommand %q", action)
-	}
-}
-
 func parseOutputFormat(raw string, globalJSON bool) (bool, error) {
 	if globalJSON {
 		return true, nil
@@ -1469,7 +1356,6 @@ Commands:
   resume                Resume runs via the global kill switch (--all)
   circuit               Reset an open Automation circuit breaker
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
-  learning              Inspect active learning signals and propose rules pull requests
   memory                List, search, and cascading-forget operational memory entries
   upgrades              List soaking upgrades, quarantine versions, and trigger immediate upgrades
   catalog               Search, inspect, install, diff, upgrade, validate, test, build, and publish catalog packs
@@ -1529,15 +1415,6 @@ func printCircuitUsage(w io.Writer) {
 
 Subcommands:
   reset <automation> [--namespace <ns>]
-`)
-}
-
-func printLearningUsage(w io.Writer) {
-	writeUsage(w, `Usage: faberctl learning <subcommand> [flags]
-
-Subcommands:
-  list [--repo <name>] [--namespace <ns>] [--unconsumed] [--limit <n>]
-  propose --repo <name> [--namespace <ns>] [--force]
 `)
 }
 

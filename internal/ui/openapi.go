@@ -444,45 +444,6 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 				},
 			},
 		},
-		"/api/v1/learning": map[string]any{
-			"get": map[string]any{
-				"operationId": "listLearning",
-				"summary":     "List recorded active learning feedback signals and synthesized rules proposals",
-				"tags":        []string{"Learning"},
-				"parameters": []map[string]any{
-					queryParam("namespace", "Optional repository namespace filter", "string"),
-					queryParam("repo", "Optional GitOpsRepository name filter", "string"),
-					queryParam("unconsumed", "When true, return only unconsumed learning signals", "boolean"),
-					queryParam("limit", "Maximum signals and proposals to return (1 to 500, default 100)", "integer"),
-				},
-				"responses": map[string]any{
-					"200": jsonResponse("Active learning signals and proposals", map[string]any{"$ref": "#/components/schemas/LearningResponse"}),
-					"400": jsonResponse("Invalid query parameter", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
-				},
-			},
-		},
-		"/api/v1/learning/propose": map[string]any{
-			"post": map[string]any{
-				"operationId": "proposeLearningRules",
-				"summary":     "Distill unconsumed learning signals into a repository rules pull request",
-				"tags":        []string{"Learning"},
-				"requestBody": map[string]any{
-					"required": true,
-					"content": map[string]any{
-						"application/json": map[string]any{
-							"schema": map[string]any{"$ref": "#/components/schemas/LearningProposeRequest"},
-						},
-					},
-				},
-				"responses": map[string]any{
-					"200": jsonResponse("No eligible signals to propose", map[string]any{"$ref": "#/components/schemas/LearningProposeNoopResponse"}),
-					"201": jsonResponse("Learning proposal pull request opened", map[string]any{"$ref": "#/components/schemas/LearningProposal"}),
-					"400": jsonResponse("Invalid request payload", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
-					"403": jsonResponse("Mutation forbidden", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
-					"404": jsonResponse("Repository not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
-				},
-			},
-		},
 		"/api/v1/memory": map[string]any{
 			"get": map[string]any{
 				"operationId": "listMemoryEntries",
@@ -957,9 +918,8 @@ func openAPIComponentSchemas() map[string]any {
 				"uiEnabled":        map[string]any{"type": "boolean"},
 				"uiReadOnly":       map[string]any{"type": "boolean"},
 				"webhookDedicated": map[string]any{"type": "boolean"},
-				"learningEnabled":  map[string]any{"type": "boolean"},
 			},
-			"required": []string{"authMode", "authenticated", "trustedProxy", "fleetRole", "watchNamespaces", "catalogSources", "uiEnabled", "uiReadOnly", "webhookDedicated", "learningEnabled"},
+			"required": []string{"authMode", "authenticated", "trustedProxy", "fleetRole", "watchNamespaces", "catalogSources", "uiEnabled", "uiReadOnly", "webhookDedicated"},
 		},
 		"AuditEvent": map[string]any{
 			"type": "object",

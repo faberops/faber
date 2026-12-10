@@ -34,7 +34,6 @@ Commands:
   resume                Resume runs via the global kill switch (--all)
   circuit               Reset an open Automation circuit breaker
   scorecard             Show Shadow Mode runs, proposed actions and cost summary
-  learning              Inspect active learning signals and propose rules pull requests
   memory                List, search, and cascading-forget operational memory entries
   upgrades              List soaking upgrades, quarantine versions, and trigger immediate upgrades
   catalog               Search, inspect, install, diff, upgrade, validate, test, build, and publish catalog packs
@@ -85,7 +84,6 @@ Without `--server` or `FABER_SERVER`, `pilot`, `scorecard`, `doctor` and `status
 | [`faberctl resume`](#faberctl-resume) | Resume remediation runs after pausing the global operator kill switch. |
 | [`faberctl circuit`](#faberctl-circuit) | Reset an open per-Automation circuit breaker. |
 | [`faberctl scorecard`](#faberctl-scorecard) | Display or export the rolling Shadow Mode scorecard of verified precision, time to brief, pre-check skip rate, model spend, and estimated savings. |
-| [`faberctl learning`](#faberctl-learning) | Inspect active learning feedback signals and trigger rules pull request proposals. |
 | [`faberctl memory`](#faberctl-memory) | List, full-text search, and cascading-forget tenant-partitioned operational memory entries. |
 | [`faberctl upgrades`](#faberctl-upgrades) | Inspect soaking dependency observations, active upgrade runs, and version quarantines, quarantine or unquarantine versions, and trigger immediate soak-bypassing upgrades. |
 | [`faberctl catalog`](#faberctl-catalog) | Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `validators`). |
@@ -499,43 +497,6 @@ Display or export the rolling Shadow Mode scorecard of verified precision, time 
 | `--context` | `string` | - | Kubernetes context for the controller connection |
 | `--days` | `int` | `7` | Rolling lookback window in days (1 to 365) |
 | `--namespace` | `string` | `faber for the connection` | Filter by Kubernetes namespace and forward to that namespace |
-
-## `faberctl learning`
-
-Inspect active learning feedback signals and trigger rules pull request proposals.
-
-```text
-Usage: faberctl learning <subcommand> [flags]
-
-Subcommands:
-  list [--repo <name>] [--namespace <ns>] [--unconsumed] [--limit <n>]
-  propose --repo <name> [--namespace <ns>] [--force]
-```
-
-### `faberctl learning list`
-
-List recorded active learning signals and synthesized rules proposals.
-
-**Synopsis**: `faberctl learning list [flags]`
-
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--limit` | `int` | - | Maximum number of signals and proposals to return |
-| `--namespace` | `string` | - | Filter by Kubernetes namespace |
-| `--repo` | `string` | - | Filter by Repository name |
-| `--unconsumed` | `bool` | `false` | Show only unconsumed learning signals |
-
-### `faberctl learning propose`
-
-Distill unconsumed feedback signals into a repository rules pull request.
-
-**Synopsis**: `faberctl learning propose --repo <name> [flags]`
-
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--force` | `bool` | `false` | Bypass repository cooldown and minSignals threshold |
-| `--namespace` | `string` | - | Target Kubernetes namespace |
-| `--repo` | `string` | - | Target Repository name (required) |
 
 ## `faberctl memory`
 

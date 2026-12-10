@@ -200,5 +200,5 @@ Faber exports Prometheus counters on `:9090/metrics` for both features:
 
 - [Architecture](../concepts/architecture.md): Three-layer context model and CRD overview
 - [Triggers and Zero-Cost Pre-Checks](triggers-and-prechecks.md): `podLog`, `logQuery`, `metricQuery`, `httpPoll`, and signature packs
-- [`faberctl` CLI Reference](../reference/cli.md#faberctl-learning): Complete `faberctl learning` flag reference
+- [`faberctl` CLI Reference](../reference/cli.md#faberctl-memory): Complete `faberctl learning` flag reference
 - [CRD API Reference](../reference/api.md): Full OpenAPI and CEL validation rules for `spec.learning`, `spec.correlation`, and `status.correlation`

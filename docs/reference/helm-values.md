@@ -99,7 +99,7 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 
 ## Proba Console Access (`ui.*`)
 
-The chart omits `--ui-enabled`, `--ui-read-only` and `--learning` from controller container args while `ui.enabled`, `ui.readOnly` and `learning.enabled` stay at their defaults. Each flag is rendered only when set to a non-default value. The controller serves no browser UI itself. These keys govern requests that carry `X-Faber-Origin: ui`, which the Proba proxy sets on every request.
+The chart omits `--ui-enabled` and `--ui-read-only` from controller container args while `ui.enabled` and `ui.readOnly` stay at their defaults. Each flag is rendered only when set to a non-default value. The controller serves no browser UI itself. These keys govern requests that carry `X-Faber-Origin: ui`, which the Proba proxy sets on every request.
 
 | Key | Default | Description |
 | --- | --- | --- |
@@ -140,12 +140,6 @@ Proba is the Faber web console, shipped as `ghcr.io/faberops/proba`. It runs as 
 | `proba.httpRoute.parentRefs` | `[]` | Gateway `parentRefs` of the HTTPRoute. |
 | `proba.httpRoute.hostnames` | `["proba.example.com"]` | Hostnames matched by the HTTPRoute. |
 | `proba.networkPolicy.ingressFrom` | `[]` | Peers allowed to reach Proba on `8080` when `networkPolicy.enabled` is `true`. Empty allows any peer. Egress is always limited to DNS and the controller API port. |
-
-## Active Learning (`learning.*`)
-
-| Key | Default | Description |
-| --- | --- | --- |
-| `learning.enabled` | `true` | Enable closed-loop active learning from PR reviews, closed PRs, human commits on Faber branches, HITL rejections, and agent-suggested rules. Omitted at default `true` for chart-first upgrade compatibility, and passes `--learning=false` only when set to `false`. See [Active Learning and Incident Correlation](../guides/active-learning-and-correlation.md). |
 
 ## Operational Memory (`memory.*`)
 

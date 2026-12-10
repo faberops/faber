@@ -292,23 +292,6 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
-		Name:        "learning",
-		Description: "Inspect active learning feedback signals and trigger rules pull request proposals.",
-		HasSubcmds:  true,
-		Leaves: []cliLeafSpec{
-			{
-				Path:        []string{"learning", "list"},
-				Synopsis:    "faberctl learning list [flags]",
-				Description: "List recorded active learning signals and synthesized rules proposals.",
-			},
-			{
-				Path:        []string{"learning", "propose"},
-				Synopsis:    "faberctl learning propose --repo <name> [flags]",
-				Description: "Distill unconsumed feedback signals into a repository rules pull request.",
-			},
-		},
-	},
-	{
 		Name:        "memory",
 		Description: "List, full-text search, and cascading-forget tenant-partitioned operational memory entries.",
 		HasSubcmds:  true,
