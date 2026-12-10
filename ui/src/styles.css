@@ -4356,7 +4356,7 @@
     color: var(--fail);
   }
   .story-pill:focus:not(:focus-visible) { outline: none; }
-  .story-pill-label { font-weight: 500; white-space: nowrap; }
+  .story-pill-label { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   .story-pill-target {
     font-size: 11px;
     color: var(--ink-2);
@@ -4442,5 +4442,143 @@
   }
   .story-kv dt { color: var(--ink-3); }
   .story-kv dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+
+
+
+  /* Proba Studio Motion & Tactile Fluidity */
+  :root {
+    --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @keyframes story-card-enter {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes story-live-beacon {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(31, 94, 255, 0.42); }
+    50% { box-shadow: 0 0 0 5px rgba(31, 94, 255, 0); }
+  }
+  @keyframes story-rail-flow {
+    0% { background-position: 0% 0%; }
+    100% { background-position: 0% 200%; }
+  }
+  @keyframes view-crossfade {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .btn,
+  .nav-item,
+  .story-seg-btn,
+  .story-filter-chip,
+  .story-pill,
+  .seg button,
+  .chip {
+    transition:
+      background-color 140ms var(--ease-out-expo),
+      border-color 140ms var(--ease-out-expo),
+      color 140ms var(--ease-out-expo),
+      box-shadow 180ms var(--ease-out-expo),
+      transform 110ms var(--ease-spring);
+  }
+  .btn:active:not(:disabled),
+  .story-seg-btn:active,
+  .story-filter-chip:active,
+  .story-pill:active,
+  .nav-item:active {
+    transform: scale(0.975);
+  }
+
+  .nav-item { position: relative; }
+  .nav-item:hover:not(.is-active) { transform: translateX(1px); }
+  .nav-item.is-active::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 6px;
+    bottom: 6px;
+    width: 2.5px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .tbl tbody tr,
+  .run-row {
+    transition: background-color 130ms var(--ease-out-expo), box-shadow 130ms var(--ease-out-expo);
+  }
+
+  .story-row-turn {
+    animation: story-card-enter 220ms var(--ease-out-expo) both;
+    animation-delay: var(--stagger, 0ms);
+  }
+  .story-card {
+    padding: 10px 12px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    transition:
+      border-color 160ms var(--ease-out-expo),
+      box-shadow 180ms var(--ease-out-expo),
+      transform 160ms var(--ease-out-expo);
+  }
+  :root[data-theme='dark'] .story-card { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24); }
+  .story-card:hover {
+    border-color: var(--line-strong);
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+  }
+  :root[data-theme='dark'] .story-card:hover { box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36); }
+  .story-card-title { font-size: 13px; line-height: 1.38; }
+  .story-card.is-live { border-color: rgba(31, 94, 255, 0.45); }
+  .story-turn-badge.is-live {
+    border-color: var(--accent);
+    color: var(--accent);
+    animation: story-live-beacon 1.8s ease-in-out infinite;
+  }
+  .story-rail-line.is-live {
+    background: linear-gradient(180deg, var(--accent) 0%, var(--line-strong) 50%, var(--accent) 100%);
+    background-size: 100% 200%;
+    animation: story-rail-flow 1.4s linear infinite;
+  }
+
+  .story-drawer-collapse {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition:
+      grid-template-rows 210ms var(--ease-out-expo),
+      opacity 170ms var(--ease-out-expo);
+  }
+  .story-drawer-collapse.is-open {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+  .story-drawer-inner { overflow: hidden; min-height: 0; }
+
+  .story-pill:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+  }
+  :root[data-theme='dark'] .story-pill:hover { box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32); }
+  .story-wf-seg {
+    transition: opacity 140ms var(--ease-out-expo), filter 140ms var(--ease-out-expo), transform 140ms var(--ease-out-expo);
+  }
+  .story-wf-seg:hover {
+    filter: brightness(1.12);
+    transform: scaleY(1.25);
+  }
+
+  .insp-body { animation: view-crossfade 180ms var(--ease-out-expo); }
+
+  @media (prefers-reduced-motion: reduce) {
+    .story-row-turn,
+    .story-turn-badge.is-live,
+    .story-rail-line.is-live,
+    .insp-body { animation: none !important; }
+    .story-drawer-collapse,
+    .btn,
+    .nav-item,
+    .story-pill,
+    .story-card,
+    .story-wf-seg { transition: none !important; }
+  }
 
 }

@@ -707,7 +707,7 @@ export function formatStepTime(iso?: string): string {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
 
 export type WaterfallCategory = 'setup' | 'reasoning' | 'codemode' | 'cluster' | 'sandbox' | 'verify';
@@ -806,7 +806,7 @@ function cleanIntentSentence(raw: string, maxLen = 116): string {
 function classifyShellCommand(cmd: string): { label: string; target?: string } {
   const c = compactCommand(cmd);
   const lower = c.toLowerCase();
-  if (/openssl|x509|base64.*begin certificate|cabundle/i.test(c)) {
+  if (/openssl|x509|LS0tLS1CRUdJTi|b64\.txt|base64\s+-d|begin certificate|cabundle/i.test(c)) {
     return { label: 'Decoded TLS certificate', target: 'x509 / caBundle' };
   }
   if (/\bflate\b/.test(lower)) {

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import {
   buildActivityStory,
   formatStepTime,
@@ -104,6 +104,19 @@ function ActionEvidenceDrawer({ action }: { action: TurnAction }) {
     return JSON.stringify(action.rawSteps.length === 1 ? action.rawSteps[0] : action.rawSteps, null, 2);
   }, [showJson, action.rawSteps]);
 
+  const formattedOutput = useMemo(() => {
+    if (!action.outputPreview) return '';
+    const trimmed = action.outputPreview.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2);
+      } catch {
+        // Output may be truncated JSON; fall back to raw preview.
+      }
+    }
+    return action.outputPreview;
+  }, [action.outputPreview]);
+
   return (
     <div className="story-drawer">
       <div className="story-drawer-head">
@@ -151,13 +164,13 @@ function ActionEvidenceDrawer({ action }: { action: TurnAction }) {
             </div>
           ) : null}
 
-          {action.outputPreview ? (
+          {formattedOutput ? (
             <div className="story-code-block">
               <div className="story-code-bar">
                 <span className="muted mono">Output</span>
-                <Copy text={action.outputPreview} label="Copy" />
+                <Copy text={formattedOutput} label="Copy" />
               </div>
-              <pre className="story-pre mono">{action.outputPreview}</pre>
+              <pre className="story-pre mono">{formattedOutput}</pre>
             </div>
           ) : null}
 
@@ -242,11 +255,15 @@ function OpenShellSpotlight({ action }: { action: TurnAction }) {
 
 function TurnCardView({
   card,
+  index,
   isLast,
+  isLiveActive,
   forceExpand,
 }: {
   card: StoryCard;
+  index: number;
   isLast: boolean;
+  isLiveActive: boolean;
   forceExpand: boolean | null;
 }) {
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
@@ -296,7 +313,11 @@ function TurnCardView({
             </div>
             <span className="story-dur mono">{card.durationMs > 0 ? ms(card.durationMs) : ''}</span>
           </div>
-          {selectedAction ? <ActionEvidenceDrawer action={selectedAction} /> : null}
+          <div className={`story-drawer-collapse${selectedAction ? ' is-open' : ''}`}>
+            <div className="story-drawer-inner">
+              {selectedAction ? <ActionEvidenceDrawer action={selectedAction} /> : null}
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -307,14 +328,18 @@ function TurnCardView({
   const openShellActions = card.actions.filter((a) => a.openShell);
   const regularActions = card.actions.filter((a) => !a.codeMode);
 
+  const staggerMs = Math.min(index, 10) * 26;
   return (
-    <div className={`story-row story-row-turn story-cat-${card.category} tone-${card.status}`}>
+    <div
+      className={`story-row story-row-turn story-cat-${card.category} tone-${card.status}${isLiveActive ? ' is-live' : ''}`}
+      style={{ '--stagger': `${staggerMs}ms` } as CSSProperties}
+    >
       <div className="story-spine" aria-hidden="true">
-        <span className={`story-turn-badge cat-${card.category} tone-${card.status} mono`}>{numText}</span>
-        {!isLast ? <span className="story-rail-line" /> : null}
+        <span className={`story-turn-badge cat-${card.category} tone-${card.status}${isLiveActive ? ' is-live' : ''} mono`}>{numText}</span>
+        {!isLast ? <span className={`story-rail-line${isLiveActive ? ' is-live' : ''}`} /> : null}
       </div>
 
-      <article className={`story-card cat-${card.category} tone-${card.status}`}>
+      <article className={`story-card cat-${card.category} tone-${card.status}${isLiveActive ? ' is-live' : ''}`}>
         <header className="story-card-head">
           <div className="story-card-title-group">
             <h4 className="story-card-title">{card.headline}</h4>
@@ -381,7 +406,11 @@ function TurnCardView({
           </div>
         ) : null}
 
-        {selectedAction ? <ActionEvidenceDrawer action={selectedAction} /> : null}
+        <div className={`story-drawer-collapse${selectedAction ? ' is-open' : ''}`}>
+          <div className="story-drawer-inner">
+            {selectedAction ? <ActionEvidenceDrawer action={selectedAction} /> : null}
+          </div>
+        </div>
       </article>
     </div>
   );
@@ -552,7 +581,9 @@ export function ActivityLog({
             <TurnCardView
               key={card.id}
               card={card}
+              index={idx}
               isLast={idx === visibleCards.length - 1}
+              isLiveActive={running && idx === visibleCards.length - 1}
               forceExpand={forceExpand}
             />
           ))}

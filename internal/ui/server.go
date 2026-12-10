@@ -409,7 +409,7 @@ func (s *Server) registerRoutes() {
 }
 
 func (s *Server) handleAPINotFound(w http.ResponseWriter, _ *http.Request) {
-	s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	s.writeError(w, http.StatusNotFound, "not found")
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -584,7 +584,7 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	ns := strings.TrimSpace(q.Get("namespace"))
 	if code, msg := s.auth.authorizeRead(r.Context(), "list", "automationruns", ns, ""); code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 	query := observability.AuditQuery{
@@ -595,7 +595,7 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	if rawSince := strings.TrimSpace(q.Get("since")); rawSince != "" {
 		since, err := parseSinceParam(rawSince, s.now().UTC())
 		if err != nil {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid since query parameter"})
+			s.writeError(w, http.StatusBadRequest, "invalid since query parameter")
 			return
 		}
 		query.Since = since
@@ -603,21 +603,21 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
 		limit, err := strconv.Atoi(rawLimit)
 		if err != nil || limit < 1 || limit > 5000 {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be between 1 and 5000"})
+			s.writeError(w, http.StatusBadRequest, "limit must be between 1 and 5000")
 			return
 		}
 		query.Limit = limit
 	}
 	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
 	if format != "" && format != "json" && format != "jsonl" {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "format must be json or jsonl"})
+		s.writeError(w, http.StatusBadRequest, "format must be json or jsonl")
 		return
 	}
 
 	events, err := s.audit.Query(query)
 	if err != nil {
 		s.logger.Error("query audit log failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to query audit log"})
+		s.writeError(w, http.StatusInternalServerError, "failed to query audit log")
 		return
 	}
 	if events == nil {
@@ -648,13 +648,13 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automationruns", "")
 	if code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 	stats, err := s.store.GetOverviewStats(r.Context(), s.now().UTC())
 	if err != nil {
 		s.logger.Error("compute overview stats failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to compute overview"})
+		s.writeError(w, http.StatusInternalServerError, "failed to compute overview")
 		return
 	}
 
@@ -792,7 +792,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(q.Get("namespace"))
 	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automationruns", ns)
 	if code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 	filter := store.RunFilter{
@@ -816,7 +816,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	if rawTier := q.Get("tier"); rawTier != "" {
 		tier, err := strconv.Atoi(rawTier)
 		if err != nil {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid tier query parameter"})
+			s.writeError(w, http.StatusBadRequest, "invalid tier query parameter")
 			return
 		}
 		filter.Tier = &tier
@@ -824,7 +824,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	if rawSince := q.Get("since"); rawSince != "" {
 		since, err := parseSinceParam(rawSince, s.now().UTC())
 		if err != nil {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid since query parameter"})
+			s.writeError(w, http.StatusBadRequest, "invalid since query parameter")
 			return
 		}
 		filter.Since = &since
@@ -832,7 +832,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	if rawLimit := q.Get("limit"); rawLimit != "" {
 		limit, err := strconv.Atoi(rawLimit)
 		if err != nil || limit < 1 || limit > 500 {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be between 1 and 500"})
+			s.writeError(w, http.StatusBadRequest, "limit must be between 1 and 500")
 			return
 		}
 		filter.Limit = limit
@@ -840,7 +840,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	if rawOffset := q.Get("offset"); rawOffset != "" {
 		offset, err := strconv.Atoi(rawOffset)
 		if err != nil || offset < 0 {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset must be non-negative"})
+			s.writeError(w, http.StatusBadRequest, "offset must be non-negative")
 			return
 		}
 		filter.Offset = offset
@@ -849,7 +849,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	runs, err := s.store.ListRuns(r.Context(), filter)
 	if err != nil {
 		s.logger.Error("list runs failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list runs"})
+		s.writeError(w, http.StatusInternalServerError, "failed to list runs")
 		return
 	}
 	items := s.joinRunRecords(r.Context(), runs)
@@ -937,26 +937,26 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	run, err := s.lookupRunByIDOrName(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		if code, msg := s.auth.authorizeRead(r.Context(), "get", "automationruns", "", ""); code != 0 {
-			s.writeJSON(w, code, map[string]string{"error": msg})
+			s.writeError(w, code, msg)
 			return
 		}
-		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+		s.writeError(w, http.StatusNotFound, "run not found")
 		return
 	}
 	if err != nil {
 		s.logger.Error("get run failed", slog.String("run_id", id), slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch run"})
+		s.writeError(w, http.StatusInternalServerError, "failed to fetch run")
 		return
 	}
 	if code, msg := s.auth.authorizeRead(r.Context(), "get", "automationruns", run.Namespace, run.Name); code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 	runID := run.ID
 	steps, err := s.store.ListSteps(r.Context(), runID)
 	if err != nil {
 		s.logger.Error("list steps failed", slog.String("run_id", runID), slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch steps"})
+		s.writeError(w, http.StatusInternalServerError, "failed to fetch steps")
 		return
 	}
 	if steps == nil {
@@ -965,7 +965,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	artifacts, err := s.store.ListArtifacts(r.Context(), runID)
 	if err != nil {
 		s.logger.Error("list artifacts failed", slog.String("run_id", runID), slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch artifacts"})
+		s.writeError(w, http.StatusInternalServerError, "failed to fetch artifacts")
 		return
 	}
 	if artifacts == nil {
@@ -1006,21 +1006,21 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "artifact id is required"})
+		s.writeError(w, http.StatusBadRequest, "artifact id is required")
 		return
 	}
 	art, err := s.store.GetArtifact(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		if code, msg := s.auth.authorizeRead(r.Context(), "get", "automationruns", "", ""); code != 0 {
-			s.writeJSON(w, code, map[string]string{"error": msg})
+			s.writeError(w, code, msg)
 			return
 		}
-		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "artifact not found"})
+		s.writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
 	if err != nil {
 		s.logger.Error("get artifact failed", slog.String("artifact_id", id), slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch artifact"})
+		s.writeError(w, http.StatusInternalServerError, "failed to fetch artifact")
 		return
 	}
 	var artNS, artRunName string
@@ -1031,7 +1031,7 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if code, msg := s.auth.authorizeRead(r.Context(), "get", "automationruns", artNS, artRunName); code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 
@@ -1077,11 +1077,11 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
 	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automations", ns)
 	if code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 	if s.k8sReader == nil {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		s.writeError(w, http.StatusServiceUnavailable, "kubernetes reader is not configured")
 		return
 	}
 
@@ -1096,7 +1096,7 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 		var list faberv1beta1.AutomationList
 		if err := s.k8sReader.List(r.Context(), &list, opts...); err != nil {
 			s.logger.Error("list Automations failed", slog.String("namespace", queryNS), slog.Any("error", err))
-			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list automations"})
+			s.writeError(w, http.StatusInternalServerError, "failed to list automations")
 			return
 		}
 		autoItems = append(autoItems, list.Items...)
@@ -1197,11 +1197,11 @@ func (s *Server) handleListConnectors(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
 	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "connectors", ns)
 	if code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 	if s.k8sReader == nil {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		s.writeError(w, http.StatusServiceUnavailable, "kubernetes reader is not configured")
 		return
 	}
 
@@ -1210,7 +1210,7 @@ func (s *Server) handleListConnectors(w http.ResponseWriter, r *http.Request) {
 		var list faberv1beta1.ConnectorList
 		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
 			s.logger.Error("list Connectors failed", slog.String("namespace", queryNS), slog.Any("error", err))
-			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list connectors"})
+			s.writeError(w, http.StatusInternalServerError, "failed to list connectors")
 			return
 		}
 		for i := range list.Items {
@@ -1244,11 +1244,11 @@ func (s *Server) handleListPlaybooks(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
 	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "playbooks", ns)
 	if code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 	if s.k8sReader == nil {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		s.writeError(w, http.StatusServiceUnavailable, "kubernetes reader is not configured")
 		return
 	}
 
@@ -1257,7 +1257,7 @@ func (s *Server) handleListPlaybooks(w http.ResponseWriter, r *http.Request) {
 		var list faberv1beta1.PlaybookList
 		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
 			s.logger.Error("list Playbooks failed", slog.String("namespace", queryNS), slog.Any("error", err))
-			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list playbooks"})
+			s.writeError(w, http.StatusInternalServerError, "failed to list playbooks")
 			return
 		}
 		for i := range list.Items {
@@ -1288,11 +1288,11 @@ func (s *Server) handleListTrustPolicies(w http.ResponseWriter, r *http.Request)
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
 	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "trustpolicies", ns)
 	if code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 	if s.k8sReader == nil {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		s.writeError(w, http.StatusServiceUnavailable, "kubernetes reader is not configured")
 		return
 	}
 
@@ -1301,7 +1301,7 @@ func (s *Server) handleListTrustPolicies(w http.ResponseWriter, r *http.Request)
 		var list faberv1beta1.TrustPolicyList
 		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
 			s.logger.Error("list TrustPolicies failed", slog.String("namespace", queryNS), slog.Any("error", err))
-			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list trust policies"})
+			s.writeError(w, http.StatusInternalServerError, "failed to list trust policies")
 			return
 		}
 		for i := range list.Items {
@@ -1352,11 +1352,11 @@ func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) 
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
 	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "repositories", ns)
 	if code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 	if s.k8sReader == nil {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes reader is not configured"})
+		s.writeError(w, http.StatusServiceUnavailable, "kubernetes reader is not configured")
 		return
 	}
 
@@ -1365,7 +1365,7 @@ func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) 
 		var list faberv1beta1.RepositoryList
 		if err := s.k8sReader.List(r.Context(), &list, listOptionsForNamespace(queryNS)...); err != nil {
 			s.logger.Error("list Repositories failed", slog.String("namespace", queryNS), slog.Any("error", err))
-			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list repositories"})
+			s.writeError(w, http.StatusInternalServerError, "failed to list repositories")
 			return
 		}
 		for i := range list.Items {
@@ -1403,13 +1403,13 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if code, msg := s.auth.authorizeRead(r.Context(), "list", "automationruns", evNS, ""); code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+		s.writeError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
 
@@ -1425,7 +1425,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	if rawAfterID != "" {
 		afterID, err := strconv.ParseInt(rawAfterID, 10, 64)
 		if err != nil || afterID < 0 {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid afterId"})
+			s.writeError(w, http.StatusBadRequest, "invalid afterId")
 			return
 		}
 		filter.AfterID = afterID
@@ -1537,7 +1537,7 @@ func (s *Server) handleScorecard(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
 	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automationruns", ns)
 	if code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 
@@ -1545,7 +1545,7 @@ func (s *Server) handleScorecard(w http.ResponseWriter, r *http.Request) {
 	if rawDays := strings.TrimSpace(r.URL.Query().Get("days")); rawDays != "" {
 		parsed, err := strconv.Atoi(rawDays)
 		if err != nil || parsed < 1 || parsed > 365 {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "days must be an integer between 1 and 365"})
+			s.writeError(w, http.StatusBadRequest, "days must be an integer between 1 and 365")
 			return
 		}
 		days = parsed
@@ -1556,7 +1556,7 @@ func (s *Server) handleScorecard(w http.ResponseWriter, r *http.Request) {
 		format = "json"
 	}
 	if format != "json" && format != "markdown" && format != "md" {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "format must be json or markdown"})
+		s.writeError(w, http.StatusBadRequest, "format must be json or markdown")
 		return
 	}
 
@@ -1583,7 +1583,7 @@ func (s *Server) handleScorecard(w http.ResponseWriter, r *http.Request) {
 	card, err := s.store.GetShadowScorecard(r.Context(), since, filterNS)
 	if err != nil {
 		s.logger.Error("get shadow scorecard failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load shadow scorecard"})
+		s.writeError(w, http.StatusInternalServerError, "failed to load shadow scorecard")
 		return
 	}
 	card.WindowDays = days
@@ -1607,13 +1607,13 @@ func (s *Server) writeScorecardResponse(w http.ResponseWriter, card store.Shadow
 
 func (s *Server) handleGetSystemPause(w http.ResponseWriter, r *http.Request) {
 	if _, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automations", ""); code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 	state, err := s.store.GetSystemPauseState(r.Context())
 	if err != nil {
 		s.logger.Error("get system pause state failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read system pause state"})
+		s.writeError(w, http.StatusInternalServerError, "failed to read system pause state")
 		return
 	}
 	s.writeJSON(w, http.StatusOK, state)
@@ -1625,13 +1625,13 @@ func (s *Server) handleSetSystemPause(w http.ResponseWriter, r *http.Request) {
 		targetNS = s.watchNamespaces[0]
 	}
 	if code, msg := s.auth.authorizeMutation(r.Context(), "update", targetNS, ""); code != 0 {
-		s.writeJSON(w, code, map[string]string{"error": msg})
+		s.writeError(w, code, msg)
 		return
 	}
 
 	var req SystemPauseRequest
 	if err := decodeOptionalJSONBody(r.Body, &req); err != nil {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -1646,7 +1646,7 @@ func (s *Server) handleSetSystemPause(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.SetSystemPauseState(r.Context(), state); err != nil {
 		s.logger.Error("set system pause state failed", slog.Any("error", err))
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist system pause state"})
+		s.writeError(w, http.StatusInternalServerError, "failed to persist system pause state")
 		return
 	}
 
@@ -1710,6 +1710,10 @@ func (s *Server) setSystemPauseInternal(ctx context.Context, paused bool, reason
 		},
 	})
 	return state, nil
+}
+
+func (s *Server) writeError(w http.ResponseWriter, status int, msg string) {
+	s.writeJSON(w, status, map[string]string{"error": msg})
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {

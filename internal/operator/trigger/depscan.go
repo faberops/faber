@@ -1334,6 +1334,44 @@ func (p *DependencyScanPoller) resolveGitHubDatasource(
 	return DatasourceResolution{Releases: releases}, nil
 }
 
+func (p *DependencyScanPoller) datasourceHTTPConfig(token string, allowedHosts ...string) datasource.HTTPConfig {
+	return datasource.HTTPConfig{
+		AllowedHosts:                   allowedHosts,
+		Cache:                          p.upgradeStore,
+		Token:                          token,
+		Now:                            p.now,
+		AllowPrivateNetworksForTesting: p.allowPrivate,
+		UsePlainHTTPForTesting:         p.allowPrivate,
+	}
+}
+
+func (p *DependencyScanPoller) resolveConnectorEndpointAndToken(
+	ctx context.Context,
+	namespace string,
+	auto *faberv1beta1.Automation,
+	kind, defaultURL string,
+	exact bool,
+) (baseURL, token string, conn *faberv1beta1.Connector) {
+	if exact {
+		conn = p.findExactDatasourceConnector(ctx, namespace, auto, kind)
+	} else {
+		conn = p.findDatasourceConnector(ctx, namespace, auto, kind)
+	}
+	baseURL = defaultURL
+	if conn == nil {
+		return baseURL, "", nil
+	}
+	if u := strings.TrimSpace(conn.Spec.URL); u != "" {
+		baseURL = u
+	}
+	if conn.Spec.SecretRef != nil {
+		if tok, secErr := resolveSecretValue(ctx, p.emitter.secretReader(), namespace, conn.Spec.SecretRef); secErr == nil {
+			token = tok
+		}
+	}
+	return baseURL, token, conn
+}
+
 func (p *DependencyScanPoller) resolveHelmDatasource(
 	ctx context.Context,
 	namespace string,
@@ -1353,22 +1391,8 @@ func (p *DependencyScanPoller) resolveHelmDatasource(
 	if err != nil || parsed.Host == "" {
 		return DatasourceResolution{}, fmt.Errorf("trigger: invalid helm registryUrl %q", regURL)
 	}
-	conn := p.findDatasourceConnector(ctx, namespace, auto, "helm-index")
-	var token string
-	if conn != nil && conn.Spec.SecretRef != nil {
-		tok, secErr := resolveSecretValue(ctx, p.emitter.secretReader(), namespace, conn.Spec.SecretRef)
-		if secErr == nil {
-			token = tok
-		}
-	}
-	helmCli, err := datasource.NewHelmIndexClient(datasource.HTTPConfig{
-		AllowedHosts:                   []string{parsed.Host},
-		Cache:                          p.upgradeStore,
-		Token:                          token,
-		Now:                            p.now,
-		AllowPrivateNetworksForTesting: p.allowPrivate,
-		UsePlainHTTPForTesting:         p.allowPrivate,
-	})
+	_, token, _ := p.resolveConnectorEndpointAndToken(ctx, namespace, auto, "helm-index", "", false)
+	helmCli, err := datasource.NewHelmIndexClient(p.datasourceHTTPConfig(token, parsed.Host))
 	if err != nil {
 		return DatasourceResolution{}, err
 	}
@@ -1389,33 +1413,12 @@ func (p *DependencyScanPoller) resolveGrafanaDatasource(
 	auto *faberv1beta1.Automation,
 	dep upgrades.Dependency,
 ) (DatasourceResolution, error) {
-	conn := p.findDatasourceConnector(ctx, namespace, auto, "grafana-dashboards")
-	baseURL := datasource.DefaultGrafanaAPIBaseURL
-	var token string
-	if conn != nil {
-		if strings.TrimSpace(conn.Spec.URL) != "" {
-			baseURL = strings.TrimSpace(conn.Spec.URL)
-		}
-		if conn.Spec.SecretRef != nil {
-			if tok, secErr := resolveSecretValue(ctx, p.emitter.secretReader(), namespace, conn.Spec.SecretRef); secErr == nil {
-				token = tok
-			}
-		}
-	}
-	cli, err := datasource.NewGrafanaDashboardsClient(baseURL, datasource.HTTPConfig{
-		Cache:                          p.upgradeStore,
-		Token:                          token,
-		Now:                            p.now,
-		AllowPrivateNetworksForTesting: p.allowPrivate,
-		UsePlainHTTPForTesting:         p.allowPrivate,
-	})
+	baseURL, token, _ := p.resolveConnectorEndpointAndToken(ctx, namespace, auto, "grafana-dashboards", datasource.DefaultGrafanaAPIBaseURL, false)
+	cli, err := datasource.NewGrafanaDashboardsClient(baseURL, p.datasourceHTTPConfig(token))
 	if err != nil {
 		return DatasourceResolution{}, err
 	}
-	releases, err := cli.ListReleases(ctx, datasource.PackageQuery{
-		PackageName:    dep.PackageName,
-		CurrentVersion: dep.CurrentValue,
-	})
+	releases, err := cli.ListReleases(ctx, datasource.PackageQuery{PackageName: dep.PackageName, CurrentVersion: dep.CurrentValue})
 	if err != nil {
 		return DatasourceResolution{}, err
 	}
@@ -1428,24 +1431,12 @@ func (p *DependencyScanPoller) resolveTalosDatasource(
 	auto *faberv1beta1.Automation,
 	dep upgrades.Dependency,
 ) (DatasourceResolution, error) {
-	conn := p.findDatasourceConnector(ctx, namespace, auto, "talos-factory")
-	baseURL := datasource.DefaultTalosFactoryBaseURL
-	if conn != nil && strings.TrimSpace(conn.Spec.URL) != "" {
-		baseURL = strings.TrimSpace(conn.Spec.URL)
-	}
-	cli, err := datasource.NewTalosFactoryClient(baseURL, datasource.HTTPConfig{
-		Cache:                          p.upgradeStore,
-		Now:                            p.now,
-		AllowPrivateNetworksForTesting: p.allowPrivate,
-		UsePlainHTTPForTesting:         p.allowPrivate,
-	})
+	baseURL, token, _ := p.resolveConnectorEndpointAndToken(ctx, namespace, auto, "talos-factory", datasource.DefaultTalosFactoryBaseURL, false)
+	cli, err := datasource.NewTalosFactoryClient(baseURL, p.datasourceHTTPConfig(token))
 	if err != nil {
 		return DatasourceResolution{}, err
 	}
-	releases, err := cli.ListReleases(ctx, datasource.PackageQuery{
-		PackageName:    dep.PackageName,
-		CurrentVersion: dep.CurrentValue,
-	})
+	releases, err := cli.ListReleases(ctx, datasource.PackageQuery{PackageName: dep.PackageName, CurrentVersion: dep.CurrentValue})
 	if err != nil {
 		return DatasourceResolution{}, err
 	}
@@ -1458,34 +1449,15 @@ func (p *DependencyScanPoller) resolvePyPIDatasource(
 	auto *faberv1beta1.Automation,
 	dep upgrades.Dependency,
 ) (DatasourceResolution, error) {
-	conn := p.findExactDatasourceConnector(ctx, namespace, auto, "pypi")
+	baseURL, token, conn := p.resolveConnectorEndpointAndToken(ctx, namespace, auto, "pypi", datasource.DefaultPyPIBaseURL, true)
 	if conn == nil {
 		return DatasourceResolution{}, fmt.Errorf("%w: %q (no datasource connector with kind=pypi configured)", errUnsupportedDatasource, dep.Datasource)
 	}
-	baseURL := datasource.DefaultPyPIBaseURL
-	var token string
-	if strings.TrimSpace(conn.Spec.URL) != "" {
-		baseURL = strings.TrimSpace(conn.Spec.URL)
-	}
-	if conn.Spec.SecretRef != nil {
-		if tok, secErr := resolveSecretValue(ctx, p.emitter.secretReader(), namespace, conn.Spec.SecretRef); secErr == nil {
-			token = tok
-		}
-	}
-	cli, err := datasource.NewPyPIClient(baseURL, datasource.HTTPConfig{
-		Cache:                          p.upgradeStore,
-		Token:                          token,
-		Now:                            p.now,
-		AllowPrivateNetworksForTesting: p.allowPrivate,
-		UsePlainHTTPForTesting:         p.allowPrivate,
-	})
+	cli, err := datasource.NewPyPIClient(baseURL, p.datasourceHTTPConfig(token))
 	if err != nil {
 		return DatasourceResolution{}, err
 	}
-	releases, err := cli.ListReleases(ctx, datasource.PackageQuery{
-		PackageName:    dep.PackageName,
-		CurrentVersion: dep.CurrentValue,
-	})
+	releases, err := cli.ListReleases(ctx, datasource.PackageQuery{PackageName: dep.PackageName, CurrentVersion: dep.CurrentValue})
 	if err != nil {
 		return DatasourceResolution{}, err
 	}
