@@ -325,6 +325,22 @@ func (c *Client) MergePullRequest(ctx context.Context, token, owner, repo string
 		return "", fmt.Errorf("github: read merge PR #%d response: %w", number, err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		var errBody struct {
+			Message string `json:"message"`
+		}
+		msg := ""
+		if uerr := json.Unmarshal(body, &errBody); uerr == nil {
+			msg = strings.TrimSpace(errBody.Message)
+		}
+		if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusConflict {
+			if msg != "" {
+				return "", fmt.Errorf("github: merge PR #%d returned HTTP %d (%s): %w", number, resp.StatusCode, msg, forgetypes.ErrMergeNotReady)
+			}
+			return "", fmt.Errorf("github: merge PR #%d returned HTTP %d: %w", number, resp.StatusCode, forgetypes.ErrMergeNotReady)
+		}
+		if msg != "" {
+			return "", fmt.Errorf("github: merge PR #%d returned HTTP %d: %s", number, resp.StatusCode, msg)
+		}
 		return "", fmt.Errorf("github: merge PR #%d returned HTTP %d", number, resp.StatusCode)
 	}
 

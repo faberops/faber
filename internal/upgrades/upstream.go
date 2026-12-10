@@ -110,6 +110,7 @@ type UpstreamBrief struct {
 	CompareHeadSHA  string               `json:"compareHeadSha,omitempty"`
 	CompareURL      string               `json:"compareUrl,omitempty"`
 	RelevantFiles   []UpstreamFileMatch  `json:"relevantFiles,omitempty"`
+	CodeDiffFiles   []UpstreamFileMatch  `json:"codeDiffFiles,omitempty"`
 	DeployedKeyHits []UpstreamFileMatch  `json:"deployedKeyHits,omitempty"`
 	OCIDiff         *OCIConfigDiff       `json:"ociDiff,omitempty"`
 	Degraded        bool                 `json:"degraded,omitempty"`
@@ -385,8 +386,9 @@ func BuildUpstreamBrief(ctx context.Context, req UpstreamBriefRequest) (*Upstrea
 			brief.CompareAheadBy = cmpRes.AheadBy
 			brief.CompareHeadSHA = cmpRes.HeadSHA
 			brief.CompareURL = cmpRes.HTMLURL
-			relevant, keyHits := analyzeCompareFiles(cmpRes, req.Dependency.DeployedEnvKeys)
+			relevant, codeDiffs, keyHits := analyzeCompareFiles(cmpRes, req.Dependency.DeployedEnvKeys)
 			brief.RelevantFiles = relevant
+			brief.CodeDiffFiles = codeDiffs
 			brief.DeployedKeyHits = keyHits
 		}
 	}
@@ -444,7 +446,18 @@ func normalizeTagForMatch(tag string) string {
 var relevantPathKeywords = []string{
 	"config", "env", "flag", "schema", "migration", "migrate",
 	"values.yaml", "values.schema.json", "chart.yaml", "crd",
+	"templates/", "dockerfile", "entrypoint", "manifest",
 	"changelog", "breaking", "deprecat", "option", "setting", "default",
+}
+
+var breakingCodeSignals = []string{
+	"deprecated", "breaking", "removed", "os.getenv", "os.lookupenv",
+	"process.env", "os.environ", "flag.", "viper.", "argparse",
+	"cobra", "entrypoint", "cmd ", "env ", "required",
+}
+
+var sourceCodeExtensions = []string{
+	".go", ".py", ".ts", ".tsx", ".js", ".mjs", ".rs", ".java", ".kt", ".rb", ".sh", ".yaml", ".yml", ".toml", ".json",
 }
 
 func isConfigOrMigrationPath(filename string) bool {
@@ -457,9 +470,36 @@ func isConfigOrMigrationPath(filename string) bool {
 	return false
 }
 
-func analyzeCompareFiles(cmpRes *datasource.GitHubCompareResult, deployedEnvKeys []string) (relevant, keyHits []UpstreamFileMatch) {
+func isSourceCodeWithBehaviorSignal(filename, patch string) bool {
+	if strings.TrimSpace(patch) == "" {
+		return false
+	}
+	lowerPath := strings.ToLower(filename)
+	if strings.Contains(lowerPath, "_test.") || strings.Contains(lowerPath, "/test/") || strings.Contains(lowerPath, "/tests/") {
+		return false
+	}
+	isCode := false
+	for _, ext := range sourceCodeExtensions {
+		if strings.HasSuffix(lowerPath, ext) {
+			isCode = true
+			break
+		}
+	}
+	if !isCode {
+		return false
+	}
+	lowerPatch := strings.ToLower(patch)
+	for _, sig := range breakingCodeSignals {
+		if strings.Contains(lowerPatch, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func analyzeCompareFiles(cmpRes *datasource.GitHubCompareResult, deployedEnvKeys []string) (relevant, codeDiffs, keyHits []UpstreamFileMatch) {
 	if cmpRes == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	commitSHA := cmpRes.HeadSHA
 	if len(commitSHA) > 12 {
@@ -476,7 +516,8 @@ func analyzeCompareFiles(cmpRes *datasource.GitHubCompareResult, deployedEnvKeys
 		sort.Strings(matchedKeys)
 
 		isRelevant := isConfigOrMigrationPath(f.Filename)
-		if !isRelevant && len(matchedKeys) == 0 {
+		isCodeDiff := !isRelevant && isSourceCodeWithBehaviorSignal(f.Filename, f.Patch)
+		if !isRelevant && !isCodeDiff && len(matchedKeys) == 0 {
 			continue
 		}
 
@@ -492,9 +533,11 @@ func analyzeCompareFiles(cmpRes *datasource.GitHubCompareResult, deployedEnvKeys
 		}
 		if isRelevant && len(relevant) < maxRelevantCompareFiles {
 			relevant = append(relevant, match)
+		} else if isCodeDiff && len(codeDiffs) < maxRelevantCompareFiles {
+			codeDiffs = append(codeDiffs, match)
 		}
 	}
-	return relevant, keyHits
+	return relevant, codeDiffs, keyHits
 }
 
 func trimPatchSnippet(patch string, matchedKeys []string) string {
@@ -503,19 +546,38 @@ func trimPatchSnippet(patch string, matchedKeys []string) string {
 	}
 	lines := strings.Split(sanitizeUpstreamText(patch), "\n")
 	if len(matchedKeys) > 0 {
-		var picked []string
-		for _, line := range lines {
+		keep := make([]bool, len(lines))
+		anyHit := false
+		for idx, line := range lines {
 			for _, k := range matchedKeys {
 				if strings.Contains(line, k) {
-					picked = append(picked, line)
+					anyHit = true
+					start := idx - 2
+					if start < 0 {
+						start = 0
+					}
+					end := idx + 2
+					if end >= len(lines) {
+						end = len(lines) - 1
+					}
+					for j := start; j <= end; j++ {
+						keep[j] = true
+					}
 					break
 				}
 			}
-			if len(picked) >= maxPatchSnippetLines {
-				break
-			}
 		}
-		if len(picked) > 0 {
+		if anyHit {
+			var picked []string
+			for idx, line := range lines {
+				if !keep[idx] {
+					continue
+				}
+				picked = append(picked, line)
+				if len(picked) >= maxPatchSnippetLines {
+					break
+				}
+			}
 			return strings.Join(picked, "\n")
 		}
 	}
@@ -618,9 +680,27 @@ func (b *UpstreamBrief) render(truncated bool) string {
 	}
 
 	if len(b.RelevantFiles) > 0 {
-		fmt.Fprintf(&out, "## Relevant upstream config and migration files (%d commits)\n\n", b.CompareAheadBy)
+		fmt.Fprintf(&out, "## Relevant upstream config, Helm and migration diffs (%d commits)\n\n", b.CompareAheadBy)
 		for _, rf := range b.RelevantFiles {
 			fmt.Fprintf(&out, "- `%s` (%s, commit `%s`)\n", rf.Filename, rf.Status, rf.CommitSHA)
+			if !truncated && rf.RelevantSnippet != "" {
+				out.WriteString("```diff\n")
+				out.WriteString(rf.RelevantSnippet)
+				out.WriteString("\n```\n")
+			}
+		}
+		out.WriteString("\n")
+	}
+
+	if len(b.CodeDiffFiles) > 0 {
+		fmt.Fprintf(&out, "## Upstream source code diffs affecting flags, env or behavior (%d commits)\n\n", b.CompareAheadBy)
+		for _, cf := range b.CodeDiffFiles {
+			fmt.Fprintf(&out, "- `%s` (%s, commit `%s`)\n", cf.Filename, cf.Status, cf.CommitSHA)
+			if !truncated && cf.RelevantSnippet != "" {
+				out.WriteString("```diff\n")
+				out.WriteString(cf.RelevantSnippet)
+				out.WriteString("\n```\n")
+			}
 		}
 		out.WriteString("\n")
 	}

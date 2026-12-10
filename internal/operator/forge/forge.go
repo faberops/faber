@@ -156,6 +156,10 @@ const (
 // ErrUnsupported marks a forge operation that the target provider cannot perform.
 var ErrUnsupported = forgetypes.ErrUnsupported
 
+// ErrMergeNotReady marks a transient PR merge refusal (for example HTTP 405/409
+// while checks are pending or GitHub is computing mergeability).
+var ErrMergeNotReady = forgetypes.ErrMergeNotReady
+
 // CanTriggerCommand reports whether a permission level may trigger a command
 // driven run. Only write, maintain and admin qualify. Unknown levels fail closed.
 func CanTriggerCommand(p CollaboratorPermission) bool {

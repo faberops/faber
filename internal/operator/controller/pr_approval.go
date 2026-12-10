@@ -18,7 +18,13 @@ import (
 	"github.com/faberops/faber/internal/store"
 )
 
-const annotationPRApprovalWake = "faberops.dev/pr-approval-wake"
+const (
+	annotationPRApprovalWake = "faberops.dev/pr-approval-wake"
+	prMergeRetryInterval     = 30 * time.Second
+	prMergeMaxWait           = 20 * time.Minute
+)
+
+var errPRMergeDeferred = errors.New("pull request merge deferred until checks and mergeability are ready")
 
 // maybeMergeAlreadyOpenPR handles the PR-review HITL resume path where an
 // open_pr route with AutoMerge already opened the PR prior to WaitingApproval
@@ -115,10 +121,24 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 		mergeRes *forge.AutoMergeResult
 		mergeErr error
 	)
+	waitStillAllowed := cp == nil || cp.DecidedAt == nil || now.Sub(*cp.DecidedAt) < prMergeMaxWait
 	if useAutoMerge {
 		mergeRes, mergeErr = fc.EnableAutoMerge(ctx, mergeReq)
+		if mergeErr != nil && waitStillAllowed {
+			// Repository may have allow_auto_merge disabled while CI checks are still running.
+			// Defer and requeue instead of permanently failing an approved pull request.
+			return pendingRoutes, true, fmt.Errorf("%w: PR #%d checks pending and auto-merge unavailable: %w", errPRMergeDeferred, pr.Number, mergeErr)
+		}
 	} else {
 		mergeRes, mergeErr = fc.MergePR(ctx, mergeReq)
+		if mergeErr != nil && strings.Contains(strings.ToLower(mergeErr.Error()), "squash") {
+			fallbackReq := mergeReq
+			fallbackReq.MergeMethod = forge.MergeMethodMerge
+			if mRes, mErr := fc.MergePR(ctx, fallbackReq); mErr == nil {
+				mergeRes = mRes
+				mergeErr = nil
+			}
+		}
 		if mergeErr != nil {
 			// Fall back to forge auto-merge when direct merge is gated by
 			// repository branch protection or merge queue rules.
@@ -126,6 +146,8 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 				mergeRes = amRes
 				mergeErr = nil
 				useAutoMerge = true
+			} else if errors.Is(mergeErr, forge.ErrMergeNotReady) && waitStillAllowed {
+				return pendingRoutes, true, fmt.Errorf("%w: PR #%d not yet mergeable (%w)", errPRMergeDeferred, pr.Number, mergeErr)
 			}
 		}
 	}

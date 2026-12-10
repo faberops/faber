@@ -571,6 +571,9 @@ func (r *AutomationRunReconciler) reconcileWaitingApproval(
 	}
 
 	if err := r.finalizeDecidedCheckpoint(ctx, run, cp, now); err != nil {
+		if errors.Is(err, errPRMergeDeferred) {
+			return ctrl.Result{RequeueAfter: prMergeRetryInterval}, nil
+		}
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
@@ -779,6 +782,26 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 
 	remainingRoutes, handledOpenPR, mergeErr := r.maybeMergeAlreadyOpenPR(ctx, resolved, run, pendingRoutes, cp, now, logger)
 	if mergeErr != nil {
+		if errors.Is(mergeErr, errPRMergeDeferred) {
+			if logger != nil {
+				logger.Info("deferring approved PR merge until checks/mergeability settle",
+					slog.String("run", run.Name),
+					slog.String("reason", mergeErr.Error()),
+					slog.Duration("requeue_after", prMergeRetryInterval),
+				)
+			}
+			meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+				Type:               conditionTypeReady,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: run.Generation,
+				Reason:             "WaitingMerge",
+				Message:            truncateStatusText(mergeErr.Error()),
+			})
+			if uerr := r.updateRunStatus(ctx, run); uerr != nil && logger != nil {
+				logger.Warn("update run status while waiting for PR merge", slog.Any("error", uerr))
+			}
+			return mergeErr
+		}
 		return r.failApprovedResume(ctx, run, &auto, resolved.Connectors, stRun, cp, startedAt, now, mergeErr)
 	}
 	var routeOutcome routeExecutionOutcome
