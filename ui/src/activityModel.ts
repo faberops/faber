@@ -709,3 +709,607 @@ export function formatStepTime(iso?: string): string {
   if (Number.isNaN(d.getTime())) return '';
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
+
+export type WaterfallCategory = 'setup' | 'reasoning' | 'codemode' | 'cluster' | 'sandbox' | 'verify';
+
+export interface WaterfallSegment {
+  category: WaterfallCategory;
+  label: string;
+  durationMs: number;
+  count: number;
+  pct: number;
+}
+
+export interface TurnAction {
+  id: string;
+  actor: ActorKind;
+  category: WaterfallCategory;
+  toolName: string;
+  label: string;
+  target?: string;
+  outcomeHint?: string;
+  durationMs: number;
+  status: 'ok' | 'warn' | 'bad' | 'active';
+  command?: string;
+  outputPreview?: string;
+  codeMode?: CodeModeInfo;
+  openShell?: OpenShellInfo;
+  fields: { label: string; value: string }[];
+  rawSteps: RunStep[];
+}
+
+export interface StoryCard {
+  id: string;
+  kind: 'milestone' | 'turn';
+  turnNumber?: number;
+  milestoneKind?: 'setup' | 'finalize';
+  category: WaterfallCategory;
+  actor: ActorKind;
+  headline: string;
+  reasoning?: string;
+  fullReasoning?: string;
+  durationMs: number;
+  llmDurationMs?: number;
+  toolDurationMs?: number;
+  createdAt?: string;
+  status: 'ok' | 'warn' | 'bad' | 'active';
+  actions: TurnAction[];
+  rawSteps: RunStep[];
+}
+
+export interface ActivityStory {
+  cards: StoryCard[];
+  waterfall: WaterfallSegment[];
+  totalDurationMs: number;
+  turnCount: number;
+  actionCount: number;
+  codeModeBatches: number;
+  codeModeNestedCalls: number;
+  primaryModel?: string;
+  sandboxLabel?: string;
+  verdict?: {
+    action: string;
+    summary: string;
+    tone: 'ok' | 'warn' | 'bad';
+  };
+}
+
+const WATERFALL_LABELS: Record<WaterfallCategory, string> = {
+  setup: 'Setup',
+  reasoning: 'Reasoning',
+  codemode: 'Code Mode',
+  cluster: 'Cluster & Tools',
+  sandbox: 'Sandbox',
+  verify: 'Verify',
+};
+
+function cleanIntentSentence(raw: string, maxLen = 116): string {
+  const cleaned = raw
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\*\*|__/g, '')
+    .replace(/`/g, '')
+    .trim();
+  if (!cleaned) return '';
+  const firstSent = cleaned.split(/(?<=[.!?])\s+/)[0] || cleaned;
+  const stripped = firstSent
+    .replace(/^(Okay,?\s*|Alright,?\s*|Now\s+|Next,?\s*|Great,?\s*|Good,?\s*|First,?\s*)/i, '')
+    .replace(/^(Let me\s+(now\s+)?|I'll\s+(start by\s+)?|I will\s+(now\s+)?|I need to\s+)/i, '')
+    .replace(/\.$/, '')
+    .trim();
+  if (!stripped) return '';
+  const capped = stripped.charAt(0).toUpperCase() + stripped.slice(1);
+  if (capped.length <= maxLen) return capped;
+  return capped.slice(0, maxLen - 3).trimEnd() + '...';
+}
+
+function classifyShellCommand(cmd: string): { label: string; target?: string } {
+  const c = compactCommand(cmd);
+  const lower = c.toLowerCase();
+  if (/openssl|x509|base64.*begin certificate|cabundle/i.test(c)) {
+    return { label: 'Decoded TLS certificate', target: 'x509 / caBundle' };
+  }
+  if (/\bflate\b/.test(lower)) {
+    return { label: 'Rendered GitOps diff', target: 'flate' };
+  }
+  if (/\bkubeconform\b/.test(lower)) {
+    return { label: 'Validated schemas', target: 'kubeconform' };
+  }
+  if (/\bpluto\b/.test(lower)) {
+    return { label: 'Checked deprecated APIs', target: 'pluto' };
+  }
+  if (/\bhelm\s+template\b/.test(lower)) {
+    return { label: 'Rendered Helm chart', target: 'helm template' };
+  }
+  if (/\bkustomize\s+build\b/.test(lower)) {
+    return { label: 'Built Kustomize overlay', target: 'kustomize' };
+  }
+  if (/\b(rg|grep)\b/.test(lower)) {
+    const fileMatch = c.match(/([\w./-]+\.ya?ml|[\w./-]+\.go|[\w./-]+\.ts)/i);
+    return { label: 'Searched workspace', target: fileMatch ? shortPath(fileMatch[1]) : undefined };
+  }
+  if (/\bgit\s+(diff|log|show|status|cat-file)\b/.test(lower)) {
+    const sub = lower.match(/\bgit\s+(diff|log|show|status|cat-file)\b/)?.[1] || 'diff';
+    return { label: `Inspected git ${sub}` };
+  }
+  if (/^\s*(cat|head|tail|sed)\b/.test(lower)) {
+    const fileMatch = c.match(/([\w./-]+\.(?:ya?ml|json|md|patch|toml|go|ts|tf))/i);
+    return { label: 'Read file', target: fileMatch ? shortPath(fileMatch[1]) : undefined };
+  }
+  if (/^\s*(ls|find)\b/.test(lower)) {
+    const dirMatch = c.match(/\s([./\w-]+)\s*$/);
+    return { label: 'Listed files', target: dirMatch ? shortPath(dirMatch[1]) : undefined };
+  }
+  return { label: 'Ran sandbox command', target: c.length > 42 ? c.slice(0, 39) + '...' : c };
+}
+
+function formatBytesCompact(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
+
+function extractOutcomeHint(item: ActivityItem, stepsGroup: RunStep[]): { hint?: string; preview?: string } {
+  const resStep = [...stepsGroup].reverse().find((s) => s.kind === 'tool_result') || stepsGroup[stepsGroup.length - 1];
+  const parsed = parseJSON(resStep?.payloadJson);
+  const obj = parsed.obj;
+  const rawOut = asString(obj?.output) || parsed.raw || '';
+
+  if (item.codeMode) {
+    const n = item.codeMode.nestedToolCalls || item.codeMode.toolsInvoked.length;
+    const hint = n > 0 ? `${n} ${n === 1 ? 'call' : 'calls'} batched` : 'script ran';
+    return { hint, preview: rawOut.slice(0, 1200) || undefined };
+  }
+  if (item.rawSteps[0]?.name === 'fetch_pr_diff') {
+    const b = asNumber(parseJSON(item.rawSteps[0].payloadJson).obj?.bytes);
+    return { hint: b ? formatBytesCompact(b) : 'fetched' };
+  }
+  if (item.rawSteps[0]?.name === 'fetch_repo_bundle') {
+    const br = asString(parseJSON(item.rawSteps[0].payloadJson).obj?.branch);
+    return { hint: br || 'loaded' };
+  }
+  if (item.rawSteps[0]?.name === 'memory_search') {
+    const inner = parseJSON(rawOut).obj;
+    const entries = Array.isArray(inner?.entries) ? inner.entries.length : undefined;
+    return {
+      hint: entries !== undefined ? `${entries} ${entries === 1 ? 'hit' : 'hits'}` : undefined,
+      preview: rawOut.slice(0, 1200) || undefined,
+    };
+  }
+  if (item.rawSteps[0]?.name === 'k8s_list') {
+    const inner = parseJSON(rawOut).obj;
+    const items = Array.isArray(inner?.items) ? inner.items.length : undefined;
+    return {
+      hint: items !== undefined ? `${items} ${items === 1 ? 'object' : 'objects'}` : undefined,
+      preview: rawOut.slice(0, 1200) || undefined,
+    };
+  }
+  if (item.rawSteps[0]?.name === 'k8s_get') {
+    const isErr = asBool(obj?.isError);
+    return {
+      hint: isErr ? 'error' : 'loaded',
+      preview: rawOut.slice(0, 1200) || undefined,
+    };
+  }
+  if (item.rawSteps[0]?.name === 'submit_result') {
+    const callObj = parseJSON(item.rawSteps[0].payloadJson).obj;
+    const act = asString(callObj?.action);
+    return { hint: act || 'submitted', preview: rawOut.slice(0, 800) || undefined };
+  }
+  if (item.rawSteps[0]?.name === 'sandbox_read_file') {
+    const lines = rawOut ? rawOut.split('\n').length : 0;
+    return { hint: lines > 0 ? `${lines} lines` : undefined, preview: rawOut.slice(0, 1200) || undefined };
+  }
+  if (item.rawSteps[0]?.name === 'sandbox_write_file') {
+    return { hint: 'updated', preview: rawOut.slice(0, 800) || undefined };
+  }
+  const execStep = stepsGroup.find((s) => s.kind === 'sandbox_exec');
+  const exitCode = asNumber(parseJSON(execStep?.payloadJson).obj?.exitCode);
+  if (exitCode !== undefined) {
+    return {
+      hint: exitCode === 0 ? 'exit 0' : `exit ${exitCode}`,
+      preview: rawOut.slice(0, 1200) || undefined,
+    };
+  }
+  if (asBool(obj?.isError)) {
+    return { hint: 'error', preview: rawOut.slice(0, 1200) || undefined };
+  }
+  return { preview: rawOut.slice(0, 1200) || undefined };
+}
+
+function itemToTurnAction(item: ActivityItem): TurnAction {
+  const first = item.rawSteps[0];
+  const toolName = first?.name || first?.kind || 'step';
+  const callObj = parseJSON(first?.payloadJson).obj;
+  const { hint, preview } = extractOutcomeHint(item, item.rawSteps);
+
+  let category: WaterfallCategory = 'cluster';
+  let label = item.verb;
+  let target: string | undefined = item.chips[0]?.label;
+  let command: string | undefined;
+
+  if (item.codeMode) {
+    category = 'codemode';
+    label = item.codeMode.description || 'Starlark Code Mode batch';
+    target = item.codeMode.toolsInvoked.slice(0, 3).join(', ') || undefined;
+    command = item.codeMode.script;
+  } else if (item.stage === 'setup') {
+    category = 'setup';
+    if (toolName === 'fetch_repo_bundle') {
+      label = 'Loaded repository bundle';
+      target = asString(callObj?.repository) || target;
+    } else if (toolName === 'fetch_pr_diff') {
+      const prNum = asNumber(callObj?.prNumber);
+      label = prNum ? `Fetched PR #${prNum} diff` : 'Fetched pull request diff';
+      target = undefined;
+    }
+  } else if (item.stage === 'verify' || toolName === 'submit_result') {
+    category = 'verify';
+    if (toolName === 'submit_result') {
+      label = 'Submitted verdict';
+      target = asString(callObj?.action);
+    } else if (first?.kind === 'extract_diff') {
+      label = 'Extracted repository diff';
+    } else if (first?.kind === 'diff_gate') {
+      label = 'Checked policy gates';
+    }
+  } else if (item.openShell) {
+    category = 'sandbox';
+    const cls = item.openShell.command ? classifyShellCommand(item.openShell.command) : { label: 'Ran in OpenShell' };
+    label = cls.label;
+    target = cls.target;
+    command = item.openShell.command;
+  } else if (toolName === 'sandbox_run_cmd' || first?.kind === 'sandbox_exec') {
+    category = 'sandbox';
+    const cmd = commandString(item.rawSteps, callObj);
+    const cls = cmd ? classifyShellCommand(cmd) : { label: 'Ran sandbox step' };
+    label = cls.label;
+    target = cls.target;
+    command = cmd || undefined;
+  } else if (toolName === 'sandbox_read_file') {
+    category = 'sandbox';
+    label = 'Read file';
+    target = asString(callObj?.path) ? shortPath(asString(callObj?.path)!) : target;
+  } else if (toolName === 'sandbox_list_files') {
+    category = 'sandbox';
+    label = 'Listed workspace';
+    target = asString(callObj?.path) || '.';
+  } else if (toolName === 'sandbox_write_file') {
+    category = 'sandbox';
+    label = 'Edited file';
+    target = asString(callObj?.path) ? shortPath(asString(callObj?.path)!) : target;
+  } else if (toolName === 'sandbox_search') {
+    category = 'sandbox';
+    label = 'Searched files';
+    target = asString(callObj?.pattern) || asString(callObj?.query) || target;
+  } else if (toolName.startsWith('k8s_')) {
+    category = 'cluster';
+    const res = asString(callObj?.resource) || asString(callObj?.kind) || 'resource';
+    const ns = asString(callObj?.namespace);
+    const name = asString(callObj?.name);
+    const verbWord = toolName === 'k8s_list' ? 'Listed' : toolName === 'k8s_events' ? 'Events' : toolName === 'k8s_pod_logs' ? 'Logs' : 'Inspected';
+    label = `${verbWord} ${res}`;
+    target = [ns, name].filter(Boolean).join('/') || undefined;
+  } else if (toolName === 'memory_search') {
+    category = 'cluster';
+    label = 'Searched operational memory';
+    const q = asString(callObj?.query);
+    target = q && q.length > 36 ? q.slice(0, 33) + '...' : q;
+  } else if (toolName.startsWith('prometheus') || toolName.includes('mcp')) {
+    category = 'cluster';
+    label = toolName.replace(/_/g, ' ');
+  }
+
+  return {
+    id: item.id,
+    actor: item.actor,
+    category,
+    toolName,
+    label,
+    target,
+    outcomeHint: hint,
+    durationMs: item.durationMs,
+    status: item.status,
+    command,
+    outputPreview: preview,
+    codeMode: item.codeMode,
+    openShell: item.openShell,
+    fields: item.fields,
+    rawSteps: item.rawSteps,
+  };
+}
+
+function synthesizeTurnHeadline(actions: TurnAction[]): string {
+  if (actions.length === 0) return 'Planned next investigation step';
+  const cm = actions.find((a) => a.codeMode);
+  if (cm) {
+    const n = cm.codeMode?.nestedToolCalls || cm.codeMode?.toolsInvoked.length || 0;
+    if (cm.codeMode?.description) return cleanIntentSentence(cm.codeMode.description);
+    return n > 0 ? `Ran Starlark Code Mode batch across ${n} read-only calls` : 'Executed Starlark Code Mode script';
+  }
+  const sub = actions.find((a) => a.toolName === 'submit_result');
+  if (sub) {
+    return sub.target ? `Finalized run with ${sub.target} verdict` : 'Submitted final run verdict';
+  }
+  if (actions.length === 1) {
+    const a = actions[0];
+    return a.target ? `${a.label} (${a.target})` : a.label;
+  }
+  const labels = Array.from(new Set(actions.map((a) => a.label)));
+  if (labels.length <= 2) return labels.join(' and ');
+  return `${labels[0]}, ${labels[1]}, and ${actions.length - 2} more actions`;
+}
+
+/**
+ * Builds a reasoning-first Execution Story grouping each LLM turn together with
+ * all tools, sandbox commands, and Starlark Code Mode batches it dispatched,
+ * plus an accurate proportional duration waterfall and verdict summary.
+ */
+export function buildActivityStory(
+  run: Run | null,
+  steps: RunStep[],
+  evidence: Evidence | undefined,
+  running: boolean,
+): ActivityStory {
+  const stages = buildActivityStages(run, steps, evidence, running);
+  const flatItems = stages.flatMap((st) => st.items);
+
+  const cards: StoryCard[] = [];
+  const catDur: Record<WaterfallCategory, number> = {
+    setup: 0,
+    reasoning: 0,
+    codemode: 0,
+    cluster: 0,
+    sandbox: 0,
+    verify: 0,
+  };
+  const catCount: Record<WaterfallCategory, number> = {
+    setup: 0,
+    reasoning: 0,
+    codemode: 0,
+    cluster: 0,
+    sandbox: 0,
+    verify: 0,
+  };
+
+  let turnCount = 0;
+  let actionCount = 0;
+  let codeModeBatches = 0;
+  let codeModeNestedCalls = 0;
+  let primaryModel: string | undefined;
+  let sandboxLabel: string | undefined;
+  let verdict: ActivityStory['verdict'];
+
+  for (const s of steps) {
+    if (!primaryModel && s.model) primaryModel = shortModelName(s.model);
+  }
+  if (evidence?.sandboxClass) {
+    sandboxLabel = evidence.sandboxClass === 'openshell' ? 'OpenShell Landlock' : 'gVisor zero-egress';
+  }
+
+  let setupActions: TurnAction[] = [];
+  let finalizeActions: TurnAction[] = [];
+  let currentTurn: StoryCard | null = null;
+
+  const flushSetup = () => {
+    if (setupActions.length === 0) return;
+    const dur = setupActions.reduce((acc, a) => acc + a.durationMs, 0);
+    const hasErr = setupActions.some((a) => a.status === 'bad');
+    cards.push({
+      id: `milestone-setup-${setupActions[0].id}`,
+      kind: 'milestone',
+      milestoneKind: 'setup',
+      category: 'setup',
+      actor: 'forge',
+      headline: setupActions.map((a) => (a.target ? `${a.label} (${a.target})` : a.label)).join(' / '),
+      durationMs: dur,
+      createdAt: setupActions[0].rawSteps[0]?.createdAt,
+      status: hasErr ? 'bad' : 'ok',
+      actions: setupActions,
+      rawSteps: setupActions.flatMap((a) => a.rawSteps),
+    });
+    setupActions = [];
+  };
+
+  const flushTurn = () => {
+    if (!currentTurn) return;
+    if (!currentTurn.headline) {
+      currentTurn.headline = synthesizeTurnHeadline(currentTurn.actions);
+    }
+    if (currentTurn.actions.some((a) => a.codeMode)) {
+      currentTurn.category = 'codemode';
+      currentTurn.actor = 'codemode';
+    } else if (currentTurn.actions.some((a) => a.openShell)) {
+      currentTurn.category = 'sandbox';
+      currentTurn.actor = 'openshell';
+    } else if (currentTurn.actions.some((a) => a.toolName === 'submit_result')) {
+      currentTurn.category = 'verify';
+      currentTurn.actor = 'verifier';
+    } else if (currentTurn.actions.some((a) => a.category === 'sandbox')) {
+      currentTurn.category = 'sandbox';
+    } else if (currentTurn.actions.some((a) => a.category === 'cluster')) {
+      currentTurn.category = 'cluster';
+    }
+    if (currentTurn.actions.some((a) => a.status === 'bad')) {
+      currentTurn.status = 'bad';
+    }
+    cards.push(currentTurn);
+    currentTurn = null;
+  };
+
+  const flushFinalize = () => {
+    if (finalizeActions.length === 0) return;
+    const dur = finalizeActions.reduce((acc, a) => acc + a.durationMs, 0);
+    const hasErr = finalizeActions.some((a) => a.status === 'bad');
+    const hasWarn = finalizeActions.some((a) => a.status === 'warn');
+    cards.push({
+      id: `milestone-finalize-${finalizeActions[0].id}`,
+      kind: 'milestone',
+      milestoneKind: 'finalize',
+      category: 'verify',
+      actor: 'verifier',
+      headline: finalizeActions.map((a) => a.label).join(' / '),
+      durationMs: dur,
+      createdAt: finalizeActions[0].rawSteps[0]?.createdAt,
+      status: hasErr ? 'bad' : hasWarn ? 'warn' : 'ok',
+      actions: finalizeActions,
+      rawSteps: finalizeActions.flatMap((a) => a.rawSteps),
+    });
+    finalizeActions = [];
+  };
+
+  for (const item of flatItems) {
+    const first = item.rawSteps[0];
+    if (item.stage === 'setup' && !currentTurn) {
+      const act = itemToTurnAction(item);
+      setupActions.push(act);
+      catDur.setup += act.durationMs;
+      catCount.setup += 1;
+      actionCount += 1;
+      continue;
+    }
+
+    if (first?.kind === 'llm_turn') {
+      flushSetup();
+      flushFinalize();
+      flushTurn();
+      turnCount += 1;
+      const obj = parseJSON(first.payloadJson).obj;
+      const content = asString(obj?.content) || '';
+      const reasoningRaw = asString(obj?.reasoning) || '';
+      const headline = content ? cleanIntentSentence(content) : '';
+      let reasoningExcerpt: string | undefined;
+      if (reasoningRaw) {
+        const flat = reasoningRaw.replace(/\s+/g, ' ').trim();
+        if (!headline || flat.toLowerCase() !== content.replace(/\s+/g, ' ').trim().toLowerCase()) {
+          reasoningExcerpt = flat.length > 260 ? flat.slice(0, 257).trimEnd() + '...' : flat;
+        }
+      }
+      const combinedThought = content && reasoningRaw ? `${content}\n\n${reasoningRaw}` : reasoningRaw || content;
+      catDur.reasoning += item.durationMs;
+      catCount.reasoning += 1;
+      currentTurn = {
+        id: item.id,
+        kind: 'turn',
+        turnNumber: turnCount,
+        category: 'reasoning',
+        actor: 'planner',
+        headline,
+        reasoning: reasoningExcerpt,
+        fullReasoning: (content && reasoningRaw ? `${content}\n\n${reasoningRaw}` : combinedThought) || undefined,
+        durationMs: item.durationMs,
+        llmDurationMs: item.durationMs,
+        toolDurationMs: 0,
+        createdAt: item.createdAt,
+        status: item.status,
+        actions: [],
+        rawSteps: [...item.rawSteps],
+      };
+      continue;
+    }
+
+    const act = itemToTurnAction(item);
+    actionCount += 1;
+    if (act.codeMode) {
+      codeModeBatches += 1;
+      codeModeNestedCalls += act.codeMode.nestedToolCalls || act.codeMode.toolsInvoked.length;
+    }
+    if (act.openShell && !sandboxLabel) {
+      sandboxLabel = 'OpenShell Landlock';
+    }
+    if (act.toolName === 'submit_result') {
+      const subObj = parseJSON(first?.payloadJson).obj;
+      const subAct = asString(subObj?.action) || 'completed';
+      const subSum = asString(subObj?.summary) || asString(subObj?.reviewBody) || '';
+      if (subSum) {
+        verdict = {
+          action: subAct,
+          summary: subSum,
+          tone: subAct === 'noop' ? 'ok' : subAct === 'notify' ? 'warn' : 'ok',
+        };
+      }
+    }
+
+    const isPostTurnMilestone =
+      first?.kind === 'extract_diff' ||
+      first?.kind === 'diff_gate' ||
+      first?.kind === 'verifier' ||
+      first?.kind === 'approval' ||
+      first?.kind === 'pr_sync' ||
+      first?.kind === 'pr_feedback';
+
+    if (isPostTurnMilestone) {
+      flushSetup();
+      flushTurn();
+      finalizeActions.push(act);
+      catDur.verify += act.durationMs;
+      catCount.verify += 1;
+      continue;
+    }
+
+    if (currentTurn) {
+      currentTurn.actions.push(act);
+      currentTurn.rawSteps.push(...act.rawSteps);
+      currentTurn.toolDurationMs = (currentTurn.toolDurationMs || 0) + act.durationMs;
+      currentTurn.durationMs += act.durationMs;
+      catDur[act.category] += act.durationMs;
+      catCount[act.category] += 1;
+    } else {
+      flushSetup();
+      turnCount += 1;
+      catDur[act.category] += act.durationMs;
+      catCount[act.category] += 1;
+      cards.push({
+        id: item.id,
+        kind: 'turn',
+        turnNumber: turnCount,
+        category: act.category,
+        actor: act.actor,
+        headline: synthesizeTurnHeadline([act]),
+        durationMs: act.durationMs,
+        toolDurationMs: act.durationMs,
+        createdAt: item.createdAt,
+        status: act.status,
+        actions: [act],
+        rawSteps: [...item.rawSteps],
+      });
+    }
+  }
+
+  flushSetup();
+  flushTurn();
+  flushFinalize();
+
+  if (run?.phase === 'Failed' && run.error) {
+    verdict = {
+      action: 'failed',
+      summary: run.error,
+      tone: 'bad',
+    };
+  }
+
+  const totalDurationMs = Object.values(catDur).reduce((a, b) => a + b, 0);
+  const order: WaterfallCategory[] = ['setup', 'reasoning', 'codemode', 'cluster', 'sandbox', 'verify'];
+  const waterfall: WaterfallSegment[] = order
+    .filter((cat) => catCount[cat] > 0)
+    .map((cat) => ({
+      category: cat,
+      label: WATERFALL_LABELS[cat],
+      durationMs: catDur[cat],
+      count: catCount[cat],
+      pct: totalDurationMs > 0 ? Math.max(2, Math.round((catDur[cat] / totalDurationMs) * 100)) : 0,
+    }));
+
+  return {
+    cards,
+    waterfall,
+    totalDurationMs,
+    turnCount,
+    actionCount,
+    codeModeBatches,
+    codeModeNestedCalls,
+    primaryModel,
+    sandboxLabel,
+    verdict,
+  };
+}

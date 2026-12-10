@@ -1,14 +1,13 @@
 import { useMemo, useState } from 'react';
 import {
-  buildActivityStages,
+  buildActivityStory,
   formatStepTime,
-  shortModelName,
-  type ActivityItem,
   type ActorKind,
-  type ChipKind,
-  type EntityChip,
+  type StoryCard,
+  type TurnAction,
+  type WaterfallCategory,
 } from '../activityModel';
-import { ms, usd } from '../format';
+import { ms } from '../format';
 import type { Evidence, Run, RunDetail, RunStep } from '../types';
 import { Copy } from './Badge';
 
@@ -22,11 +21,9 @@ export interface ActivityLogProps {
   elapsedLabel?: string;
 }
 
-type LogViewMode = 'activity' | 'json';
+type LogViewMode = 'story' | 'json';
 
-// Distinct 3x3 pixel-grid actor icons (16x16 viewBox, Design Standard v3 tones, zero emoji).
 const ACTOR_PIXELS: Record<ActorKind, [number, number, number][]> = {
-  // [col, row, opacity] on a 3x3 grid
   triage: [
     [0, 0, 1], [1, 0, 1], [2, 0, 1],
     [0, 1, 0.35], [1, 1, 1], [2, 1, 0.35],
@@ -74,14 +71,14 @@ const ACTOR_PIXELS: Record<ActorKind, [number, number, number][]> = {
   ],
 };
 
-function ActorIcon({ actor }: { actor: ActorKind }) {
+function ActorIcon({ actor, size = 14 }: { actor: ActorKind; size?: number }) {
   const cells = ACTOR_PIXELS[actor];
   return (
     <svg
       className={`act-actor-ico act-actor-${actor}`}
       viewBox="0 0 16 16"
-      width="16"
-      height="16"
+      width={size}
+      height={size}
       aria-hidden="true"
     >
       {cells.map(([col, row, op], idx) => (
@@ -100,318 +97,292 @@ function ActorIcon({ actor }: { actor: ActorKind }) {
   );
 }
 
-function ChipIcon({ kind }: { kind: ChipKind }) {
-  switch (kind) {
-    case 'egress':
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
-          <path d="M1.8 6h8.4M6 1.5c1.4 1.3 1.4 7.7 0 9M6 1.5c-1.4 1.3-1.4 7.7 0 9" fill="none" stroke="currentColor" strokeWidth="1" />
-        </svg>
-      );
-    case 'broker':
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <circle cx="4.2" cy="5.2" r="2.2" fill="none" stroke="currentColor" strokeWidth="1.2" />
-          <path d="M6 6.8L10.2 10.5M8.2 8.8l1.2-1.2" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-        </svg>
-      );
-    case 'blocked':
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
-          <path d="M3 3l6 6" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
-        </svg>
-      );
-    case 'zero-egress':
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <rect x="2.5" y="5.5" width="7" height="5" rx="1.2" fill="none" stroke="currentColor" strokeWidth="1.2" />
-          <path d="M4 5.5V4a2 2 0 1 1 4 0v1.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
-        </svg>
-      );
-    case 'script':
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <path d="M4.2 3L1.8 6l2.4 3M7.8 3l2.4 3-2.4 3" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      );
-    case 'k8s':
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <polygon points="6,1.3 10.2,3.6 10.2,8.4 6,10.7 1.8,8.4 1.8,3.6" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinejoin="round" />
-        </svg>
-      );
-    case 'repo':
-    case 'pr':
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <circle cx="3.2" cy="3" r="1.4" fill="none" stroke="currentColor" strokeWidth="1.15" />
-          <circle cx="3.2" cy="9" r="1.4" fill="none" stroke="currentColor" strokeWidth="1.15" />
-          <circle cx="8.8" cy="4.2" r="1.4" fill="none" stroke="currentColor" strokeWidth="1.15" />
-          <path d="M3.2 4.4v3.2M8.8 5.6V7c0 1.1-.9 2-2 2H4.6" fill="none" stroke="currentColor" strokeWidth="1.15" />
-        </svg>
-      );
-    case 'policy':
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <path d="M6 1.4L10 3v3.2c0 2.3-1.6 3.9-4 4.5-2.4-.6-4-2.2-4-4.5V3L6 1.4z" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinejoin="round" />
-        </svg>
-      );
-    case 'file':
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <path d="M3 1.5h4l2 2v7H3v-9z" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinejoin="round" />
-        </svg>
-      );
-    case 'model':
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <rect x="3" y="3" width="6" height="6" rx="1.2" fill="none" stroke="currentColor" strokeWidth="1.15" />
-          <path d="M6 1v2M6 9v2M1 6h2M9 6h2" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
-        </svg>
-      );
-    default:
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-          <path d="M2.2 3.4L5 6 2.2 8.6M5.8 8.6h4" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      );
-  }
-}
+function ActionEvidenceDrawer({ action }: { action: TurnAction }) {
+  const [showJson, setShowJson] = useState(false);
+  const rawJson = useMemo(() => {
+    if (!showJson) return '';
+    return JSON.stringify(action.rawSteps.length === 1 ? action.rawSteps[0] : action.rawSteps, null, 2);
+  }, [showJson, action.rawSteps]);
 
-function EntityPill({ chip }: { chip: EntityChip }) {
   return (
-    <span className={`act-chip act-chip-${chip.kind}`}>
-      <ChipIcon kind={chip.kind} />
-      <span className="mono">{chip.label}</span>
-    </span>
+    <div className="story-drawer">
+      <div className="story-drawer-head">
+        <div className="story-drawer-title">
+          <ActorIcon actor={action.actor} size={13} />
+          <span className="story-drawer-label">{action.label}</span>
+          {action.target ? <span className="story-drawer-target mono">{action.target}</span> : null}
+          {action.durationMs > 0 ? <span className="story-drawer-dur mono">{ms(action.durationMs)}</span> : null}
+        </div>
+        <button
+          type="button"
+          className={`btn btn-xs${showJson ? ' is-on' : ''}`}
+          onClick={() => setShowJson((v) => !v)}
+        >
+          {showJson ? 'Structured' : 'JSON'}
+        </button>
+      </div>
+
+      {showJson ? (
+        <div className="story-code-block">
+          <div className="story-code-bar">
+            <span className="muted mono">Raw step payload</span>
+            <Copy text={rawJson} label="Copy JSON" />
+          </div>
+          <pre className="story-pre mono">{rawJson}</pre>
+        </div>
+      ) : (
+        <div className="story-drawer-body">
+          {action.command ? (
+            <div className="story-code-block">
+              <div className="story-code-bar">
+                <span className="muted mono">{action.codeMode ? 'Starlark script' : 'Command'}</span>
+                <Copy text={action.command} label="Copy" />
+              </div>
+              <pre className="story-pre mono">{action.command}</pre>
+            </div>
+          ) : null}
+
+          {action.codeMode && action.codeMode.logs.length > 0 ? (
+            <div className="story-code-block">
+              <div className="story-code-bar">
+                <span className="muted mono">Script logs</span>
+              </div>
+              <pre className="story-pre mono">{action.codeMode.logs.join('\n')}</pre>
+            </div>
+          ) : null}
+
+          {action.outputPreview ? (
+            <div className="story-code-block">
+              <div className="story-code-bar">
+                <span className="muted mono">Output</span>
+                <Copy text={action.outputPreview} label="Copy" />
+              </div>
+              <pre className="story-pre mono">{action.outputPreview}</pre>
+            </div>
+          ) : null}
+
+          {!action.command && !action.outputPreview && action.fields.length > 0 ? (
+            <dl className="story-kv">
+              {action.fields.map((f) => (
+                <div key={f.label}>
+                  <dt>{f.label}</dt>
+                  <dd className="mono">{f.value}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : null}
+        </div>
+      )}
+    </div>
   );
 }
 
-function ActivityRow({
-  item,
-  isFirstInStage,
-  isLastInStage,
-  forceOpen,
-}: {
-  item: ActivityItem;
-  isFirstInStage: boolean;
-  isLastInStage: boolean;
-  forceOpen: boolean | null;
-}) {
-  const [localOpen, setLocalOpen] = useState(false);
-  const [showStepJson, setShowStepJson] = useState(false);
-  const open = forceOpen !== null ? forceOpen : localOpen;
-  const hasDetail = Boolean(item.codeMode || item.openShell || item.fields.length > 0 || item.rawSteps.length > 0);
-  const durText = item.durationMs > 0 ? ms(item.durationMs) : '';
-  const timeText = formatStepTime(item.createdAt);
-  const stepJsonText = useMemo(() => {
-    if (!showStepJson) return '';
-    return JSON.stringify(item.rawSteps.length === 1 ? item.rawSteps[0] : item.rawSteps, null, 2);
-  }, [showStepJson, item.rawSteps]);
-
-  const hasBranches = item.branches.length > 0;
-  const dotTone = item.status;
-
+function CodeModeSpotlight({ action, onInspect, active }: { action: TurnAction; onInspect: () => void; active: boolean }) {
+  const cm = action.codeMode;
+  if (!cm) return null;
+  const nestedCount = cm.nestedToolCalls || cm.toolsInvoked.length;
   return (
-    <div className={`act-entry act-tone-${dotTone}${open ? ' is-open' : ''}${hasBranches ? ' has-branches' : ''}`}>
-      <div className="act-row-wrap">
-        {/* Left crisp rail column: fixed 7px dot aligned to actor icon, non-stretching trunk */}
-        <div className="act-rail" aria-hidden="true">
-          {!isFirstInStage ? <span className="act-trunk-top" /> : null}
-          {!isLastInStage || hasBranches ? <span className="act-trunk-bot" /> : null}
-          {item.status === 'active' ? <span className="act-trunk-live" /> : null}
-          <span className={`act-node dot-${dotTone}`} />
+    <div className={`story-cm-box${active ? ' is-selected' : ''}`}>
+      <div className="story-cm-head">
+        <div className="story-cm-title-wrap">
+          <ActorIcon actor="codemode" size={14} />
+          <span className="story-cm-title">Starlark Code Mode</span>
+          {nestedCount > 0 ? (
+            <span className="story-cm-badge mono">
+              {nestedCount} {nestedCount === 1 ? 'call' : 'calls'} batched in 1 turn
+            </span>
+          ) : null}
         </div>
-
-        {/* Main clickable activity line */}
-        <div className="act-main">
-          <button
-            type="button"
-            className="act-row-btn"
-            aria-expanded={hasDetail ? open : undefined}
-            disabled={!hasDetail}
-            onClick={() => setLocalOpen((o) => !o)}
-          >
-            <span className="act-line-left">
-              <ActorIcon actor={item.actor} />
-              <span className="act-sentence">
-                <strong className="act-actor-name">{item.actorLabel}</strong>{' '}
-                <span className="act-verb">{item.verb}</span>
-                {item.chips.length > 0 ? (
-                  <span className="act-chips">
-                    {item.chips.map((c, idx) => (
-                      <EntityPill key={`${c.kind}-${c.label}-${idx}`} chip={c} />
-                    ))}
-                  </span>
-                ) : null}
-              </span>
-            </span>
-            <span className="act-line-right mono" title={timeText ? `Recorded at ${timeText}` : undefined}>
-              {item.costUsd > 0 ? <span className="act-cost">{usd(item.costUsd)}</span> : null}
-              {durText ? <span className="act-dur">{durText}</span> : timeText ? <span className="act-time">{timeText}</span> : null}
-            </span>
+        <div className="story-cm-meta">
+          {cm.executionSteps ? <span className="mono muted">{cm.executionSteps.toLocaleString()} steps</span> : null}
+          {action.durationMs > 0 ? <span className="mono muted">{ms(action.durationMs)}</span> : null}
+          <button type="button" className="btn btn-xs" onClick={onInspect}>
+            {active ? 'Hide script' : 'View script'}
           </button>
+        </div>
+      </div>
+      {cm.toolsInvoked.length > 0 ? (
+        <div className="story-cm-fanout">
+          {cm.toolsInvoked.map((tool, idx) => (
+            <span key={`${tool}-${idx}`} className="story-cm-node mono">
+              {tool}
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
-          {/* Branched child items (Codemode nested tool calls or OpenShell policy/egress sub-checks) */}
-          {hasBranches ? (
-            <div className="act-branches">
-              {item.branches.map((br, bIdx) => {
-                const isFirstB = bIdx === 0;
-                const isLastB = bIdx === item.branches.length - 1;
+function OpenShellSpotlight({ action }: { action: TurnAction }) {
+  const os = action.openShell;
+  if (!os) return null;
+  return (
+    <div className="story-os-strip">
+      <span className="story-os-badge">
+        <ActorIcon actor="openshell" size={12} />
+        <span>OpenShell{os.landlock ? ' Landlock' : ''}</span>
+      </span>
+      {os.egressAllowlist.length > 0 ? (
+        <span className="story-os-pill mono">Allowlist: {os.egressAllowlist.join(', ')}</span>
+      ) : null}
+      {os.providers.length > 0 ? (
+        <span className="story-os-pill mono">
+          Brokered: {os.providers.join(', ')}
+        </span>
+      ) : null}
+      {os.blockedEgress.length > 0 ? (
+        <span className="story-os-pill is-blocked mono">
+          Blocked: {os.blockedEgress.join(', ')} (EACCES)
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function TurnCardView({
+  card,
+  isLast,
+  forceExpand,
+}: {
+  card: StoryCard;
+  isLast: boolean;
+  forceExpand: boolean | null;
+}) {
+  const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
+  const [showFullThought, setShowFullThought] = useState(false);
+
+  const selectedAction = useMemo(() => {
+    if (selectedActionId) {
+      return card.actions.find((a) => a.id === selectedActionId) || null;
+    }
+    if (forceExpand === true && card.actions.length > 0) {
+      return card.actions[0];
+    }
+    return null;
+  }, [selectedActionId, forceExpand, card.actions]);
+
+  const thoughtExpanded = forceExpand === true || showFullThought;
+  const timeText = formatStepTime(card.createdAt);
+
+  if (card.kind === 'milestone') {
+    return (
+      <div className={`story-row story-row-milestone story-cat-${card.category}`}>
+        <div className="story-spine" aria-hidden="true">
+          <span className={`story-node-milestone tone-${card.status}`}>
+            <ActorIcon actor={card.actor} size={11} />
+          </span>
+          {!isLast ? <span className="story-rail-line" /> : null}
+        </div>
+        <div className="story-milestone-card">
+          <div className="story-milestone-head">
+            <span className="story-milestone-tag">{card.milestoneKind === 'setup' ? 'Setup' : 'Verify'}</span>
+            <div className="story-action-pills">
+              {card.actions.map((a) => {
+                const isSel = selectedAction?.id === a.id;
                 return (
-                  <div key={br.id} className={`act-branch-row act-branch-${br.status}`}>
-                    <div className="act-branch-rail" aria-hidden="true">
-                      {!isLastInStage ? <span className="act-branch-trunk" /> : null}
-                      <svg className="act-branch-svg" viewBox="0 0 28 24" width="28" height="24">
-                        {isFirstB ? (
-                          <path d="M 7.5 0 C 7.5 7, 19.5 5, 19.5 12" fill="none" className="act-rail-branch" />
-                        ) : (
-                          <line x1="19.5" y1="0" x2="19.5" y2="12" className="act-rail-branch" />
-                        )}
-                        {!isLastB ? (
-                          <line x1="19.5" y1="12" x2="19.5" y2="24" className="act-rail-branch" />
-                        ) : null}
-                        <circle cx="19.5" cy="12" r="2.5" className={`act-rail-dot dot-${br.status}`} />
-                      </svg>
-                    </div>
-                    <div className="act-branch-content">
-                      <ActorIcon actor={br.actor} />
-                      <span className="act-branch-label mono">{br.label}</span>
-                      {br.target ? <span className="act-branch-target">{br.target}</span> : null}
-                      <span className="act-branch-meta mono">
-                        {br.durationMs !== undefined && br.durationMs > 0 ? ms(br.durationMs) : ''}
-                      </span>
-                    </div>
-                  </div>
+                  <button
+                    key={a.id}
+                    type="button"
+                    className={`story-pill tone-${a.status}${isSel ? ' is-selected' : ''}`}
+                    onClick={() => setSelectedActionId(isSel ? null : a.id)}
+                  >
+                    <span className="story-pill-label">{a.label}</span>
+                    {a.target ? <span className="story-pill-target mono">{a.target}</span> : null}
+                    {a.outcomeHint ? <span className="story-pill-hint mono">{a.outcomeHint}</span> : null}
+                  </button>
                 );
               })}
             </div>
-          ) : null}
-
-          {/* Expandable step detail drawer */}
-          {open && hasDetail ? (
-            <div className="act-drawer">
-              <div className="act-drawer-bar">
-                <span className="act-drawer-meta mono">
-                  Step #{item.seq} {item.rawSteps.map((s) => s.kind).join(' + ')}
-                </span>
-                <button
-                  type="button"
-                  className={`btn btn-xs act-json-pill${showStepJson ? ' is-on' : ''}`}
-                  aria-pressed={showStepJson}
-                  onClick={() => setShowStepJson((v) => !v)}
-                >
-                  {showStepJson ? 'Formatted' : 'Raw JSON'}
-                </button>
-              </div>
-
-              {showStepJson ? (
-                <div className="act-raw-wrap">
-                  <div className="act-raw-head">
-                    <span className="mono muted">Step payload JSON</span>
-                    <Copy text={stepJsonText} label="step JSON" />
-                  </div>
-                  <pre className="act-raw-pre mono">{stepJsonText}</pre>
-                </div>
-              ) : (
-                <div className="act-drawer-body">
-                  {/* OpenShell structured summary */}
-                  {item.openShell ? (
-                    <div className="act-subcard">
-                      <div className="act-subcard-title">OpenShell boundary</div>
-                      <dl className="act-kv">
-                        <div>
-                          <dt>Runtime</dt>
-                          <dd className="mono">
-                            {item.openShell.runtime}
-                            {item.openShell.landlock ? ' (Landlock)' : ''}
-                            {item.openShell.sandboxName ? ` ${item.openShell.sandboxName}` : ''}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>Egress policy</dt>
-                          <dd className="mono">
-                            {item.openShell.egressAllowlist.length > 0
-                              ? item.openShell.egressAllowlist.join(', ')
-                              : 'Default deny (zero egress)'}
-                          </dd>
-                        </div>
-                        {item.openShell.providers.length > 0 ? (
-                          <div>
-                            <dt>Credential broker</dt>
-                            <dd className="mono">
-                              {item.openShell.providers.join(', ')}
-                              {item.openShell.credentialHandle ? ` -> ${item.openShell.credentialHandle}` : ' (handle only)'}
-                            </dd>
-                          </div>
-                        ) : null}
-                        {item.openShell.blockedEgress.length > 0 ? (
-                          <div>
-                            <dt>Blocked egress</dt>
-                            <dd className="mono act-text-fail">{item.openShell.blockedEgress.join(', ')} (EACCES)</dd>
-                          </div>
-                        ) : null}
-                        {item.openShell.command ? (
-                          <div>
-                            <dt>Command</dt>
-                            <dd className="mono">
-                              {item.openShell.command}
-                              {item.openShell.exitCode !== undefined ? ` (exit ${item.openShell.exitCode})` : ''}
-                            </dd>
-                          </div>
-                        ) : null}
-                      </dl>
-                    </div>
-                  ) : null}
-
-                  {/* Codemode structured summary + Starlark script */}
-                  {item.codeMode ? (
-                    <div className="act-subcard">
-                      <div className="act-subcard-head">
-                        <span className="act-subcard-title">Starlark codemode script</span>
-                        <span className="mono muted">
-                          {item.codeMode.nestedToolCalls} calls
-                          {item.codeMode.executionSteps ? `, ${item.codeMode.executionSteps} steps` : ''}
-                          {item.codeMode.resultBytes ? `, ${item.codeMode.resultBytes} B` : ''}
-                        </span>
-                      </div>
-                      {item.codeMode.script ? (
-                        <div className="act-script-box">
-                          <div className="act-raw-head">
-                            <span className="mono muted">script.star</span>
-                            <Copy text={item.codeMode.script} label="Starlark script" />
-                          </div>
-                          <pre className="act-raw-pre mono">{item.codeMode.script}</pre>
-                        </div>
-                      ) : null}
-                      {item.codeMode.logs.length > 0 ? (
-                        <div className="act-logs">
-                          <span className="act-subcard-title">Logs</span>
-                          <pre className="act-raw-pre mono">{item.codeMode.logs.join('\n')}</pre>
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-
-                  {/* Standard structured fields */}
-                  {item.fields.length > 0 ? (
-                    <dl className="act-kv">
-                      {item.fields.map((f, idx) => (
-                        <div key={`${f.label}-${idx}`}>
-                          <dt>{f.label}</dt>
-                          <dd>{f.value}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                  ) : null}
-                </div>
-              )}
-            </div>
-          ) : null}
+            <span className="story-dur mono">{card.durationMs > 0 ? ms(card.durationMs) : ''}</span>
+          </div>
+          {selectedAction ? <ActionEvidenceDrawer action={selectedAction} /> : null}
         </div>
       </div>
+    );
+  }
+
+  const numText = String(card.turnNumber ?? 0).padStart(2, '0');
+  const codeModeActions = card.actions.filter((a) => a.codeMode);
+  const openShellActions = card.actions.filter((a) => a.openShell);
+  const regularActions = card.actions.filter((a) => !a.codeMode);
+
+  return (
+    <div className={`story-row story-row-turn story-cat-${card.category} tone-${card.status}`}>
+      <div className="story-spine" aria-hidden="true">
+        <span className={`story-turn-badge cat-${card.category} tone-${card.status} mono`}>{numText}</span>
+        {!isLast ? <span className="story-rail-line" /> : null}
+      </div>
+
+      <article className={`story-card cat-${card.category} tone-${card.status}`}>
+        <header className="story-card-head">
+          <div className="story-card-title-group">
+            <h4 className="story-card-title">{card.headline}</h4>
+          </div>
+          <div className="story-card-meta mono">
+            {card.durationMs > 0 ? <span className="story-dur-chip">{ms(card.durationMs)}</span> : null}
+            {timeText ? <span className="story-time">{timeText}</span> : null}
+          </div>
+        </header>
+
+        {card.reasoning ? (
+          <div className="story-thought">
+            <p className="story-thought-text">
+              {thoughtExpanded && card.fullReasoning ? card.fullReasoning : card.reasoning}
+            </p>
+            {card.fullReasoning && card.fullReasoning.length > (card.reasoning?.length || 0) + 10 ? (
+              <button
+                type="button"
+                className="story-thought-more"
+                onClick={() => setShowFullThought((v) => !v)}
+              >
+                {thoughtExpanded ? 'Less' : 'Full reasoning'}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {codeModeActions.map((a) => (
+          <CodeModeSpotlight
+            key={a.id}
+            action={a}
+            active={selectedAction?.id === a.id}
+            onInspect={() => setSelectedActionId(selectedAction?.id === a.id ? null : a.id)}
+          />
+        ))}
+
+        {openShellActions.map((a) => (
+          <OpenShellSpotlight key={`os-${a.id}`} action={a} />
+        ))}
+
+        {regularActions.length > 0 ? (
+          <div className="story-action-pills">
+            {regularActions.map((a) => {
+              const isSel = selectedAction?.id === a.id;
+              return (
+                <button
+                  key={a.id}
+                  type="button"
+                  className={`story-pill tone-${a.status}${isSel ? ' is-selected' : ''}`}
+                  onClick={() => setSelectedActionId(isSel ? null : a.id)}
+                  title="Inspect command and output"
+                >
+                  <ActorIcon actor={a.actor} size={12} />
+                  <span className="story-pill-label">
+                    {regularActions.length === 1 && a.label.toLowerCase() === card.headline.toLowerCase().replace(/ \(.*\)$/, '')
+                      ? (a.toolName || 'Inspect step')
+                      : a.label}
+                  </span>
+                  {a.target && !card.headline.includes(a.target) ? <span className="story-pill-target mono">{a.target}</span> : null}
+                  {a.outcomeHint ? <span className="story-pill-hint mono">{a.outcomeHint}</span> : null}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
+        {selectedAction ? <ActionEvidenceDrawer action={selectedAction} /> : null}
+      </article>
     </div>
   );
 }
@@ -425,143 +396,168 @@ export function ActivityLog({
   compact = false,
   elapsedLabel,
 }: ActivityLogProps) {
-  const [mode, setMode] = useState<LogViewMode>('activity');
-  const [expandAll, setExpandAll] = useState<boolean | null>(null);
-  const [showAll, setShowAll] = useState(false);
+  const [mode, setMode] = useState<LogViewMode>('story');
+  const [activeFilter, setActiveFilter] = useState<WaterfallCategory | 'all'>('all');
+  const [forceExpand, setForceExpand] = useState<boolean | null>(null);
+  const [verdictOpen, setVerdictOpen] = useState(false);
 
-  const visibleSteps = showAll ? steps : steps.slice(0, 80);
-  const stages = useMemo(
-    () => buildActivityStages(run, visibleSteps, evidence, running),
-    [run, visibleSteps, evidence, running],
+  const story = useMemo(
+    () => buildActivityStory(run, steps, evidence, running),
+    [run, steps, evidence, running],
   );
-  const totalMs = useMemo(() => {
-    let sum = 0;
-    for (const st of stages) for (const it of st.items) sum += it.durationMs;
-    return sum;
-  }, [stages]);
-  const eventCount = useMemo(() => stages.reduce((acc, st) => acc + st.items.length, 0), [stages]);
-  const primaryModel = shortModelName(run.modelPrimary);
-  const sandboxLabel = evidence?.sandboxClass
-    ? evidence.sandboxClass.toLowerCase() === 'openshell'
-      ? 'OpenShell'
-      : `${evidence.sandboxClass}, zero egress`
-    : '';
-  const fullJsonText = useMemo(() => {
-    if (mode !== 'json') return '';
-    return JSON.stringify(detail ?? { run, steps }, null, 2);
-  }, [mode, detail, run, steps]);
 
-  const statusText = running
-    ? elapsedLabel || 'Working'
-    : run.phase === 'WaitingApproval'
-      ? 'Awaiting approval'
-      : run.phase;
+  const visibleCards = useMemo(() => {
+    if (activeFilter === 'all') return story.cards;
+    return story.cards.filter(
+      (c) => c.category === activeFilter || c.actions.some((a) => a.category === activeFilter),
+    );
+  }, [story.cards, activeFilter]);
+
+  const fullRawJson = useMemo(() => {
+    if (mode !== 'json') return '';
+    return JSON.stringify(
+      {
+        run: detail?.run ?? run,
+        evidence: evidence ?? null,
+        steps,
+      },
+      null,
+      2,
+    );
+  }, [mode, detail, run, evidence, steps]);
+
+  const handleToggleAll = () => {
+    setForceExpand((prev) => (prev === true ? false : true));
+  };
 
   return (
-    <section className={`act-card${compact ? ' is-compact' : ''}`} aria-label="Run activity log">
-      <header className="act-head">
-        <div className="act-head-l">
-          <strong className="act-title">{running ? 'Live activity' : 'Activity'}</strong>
-          <span className="act-summary mono muted">
-            {eventCount} {eventCount === 1 ? 'action' : 'actions'}
-            {totalMs > 0 ? `, ${ms(totalMs)}` : ''}
-          </span>
-          {running ? <span className="act-status is-live">{statusText}</span> : null}
-        </div>
-        <div className="act-head-r">
-          <div
-            className="act-seg"
-            role="tablist"
-            aria-label="Activity display format"
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-                e.preventDefault();
-                setMode((m) => (m === 'activity' ? 'json' : 'activity'));
-              }
-            }}
+    <div className={`story-shell${compact ? ' is-compact' : ''}`}>
+      <div className="story-toolbar">
+        <div className="story-seg" role="tablist" aria-label="Execution view">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'story'}
+            className={`story-seg-btn${mode === 'story' ? ' is-active' : ''}`}
+            onClick={() => setMode('story')}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'activity'}
-              tabIndex={mode === 'activity' ? 0 : -1}
-              className={mode === 'activity' ? 'is-active' : ''}
-              onClick={() => setMode('activity')}
-            >
-              Activity
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'json'}
-              tabIndex={mode === 'json' ? 0 : -1}
-              className={mode === 'json' ? 'is-active' : ''}
-              onClick={() => setMode('json')}
-            >
-              Raw JSON
-            </button>
-          </div>
-          {mode === 'activity' && steps.length > 0 && !compact ? (
-            <button
-              type="button"
-              className="btn btn-xs act-expand-btn"
-              onClick={() => setExpandAll((prev) => !(prev === true))}
-            >
-              {expandAll ? 'Collapse' : 'Expand'}
+            Execution story
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'json'}
+            className={`story-seg-btn${mode === 'json' ? ' is-active' : ''}`}
+            onClick={() => setMode('json')}
+          >
+            Raw JSON
+          </button>
+        </div>
+        <div className="story-toolbar-right">
+          {mode === 'story' && story.cards.length > 0 ? (
+            <button type="button" className="btn btn-xs" onClick={handleToggleAll}>
+              {forceExpand === true ? 'Collapse details' : 'Expand details'}
             </button>
           ) : null}
+          {mode === 'json' ? <Copy text={fullRawJson} label="Copy JSON" /> : null}
         </div>
-      </header>
+      </div>
 
-      {mode === 'activity' && (primaryModel || sandboxLabel) ? (
-        <div className="act-context-bar mono">
-          {primaryModel ? <span className="act-ctx-item">Model {primaryModel}</span> : null}
-          {sandboxLabel ? <span className="act-ctx-item">Sandbox {sandboxLabel}</span> : null}
+      {mode === 'story' && story.verdict ? (
+        <div className={`story-verdict tone-${story.verdict.tone}`}>
+          <span className={`story-verdict-badge tone-${story.verdict.tone} mono`}>
+            {story.verdict.action}
+          </span>
+          <div className="story-verdict-body">
+            <p className={`story-verdict-text${!verdictOpen ? ' is-clamped' : ''}`}>{story.verdict.summary}</p>
+            {story.verdict.summary.length > 150 ? (
+              <button
+                type="button"
+                className="story-thought-more"
+                onClick={() => setVerdictOpen((v) => !v)}
+              >
+                {verdictOpen ? 'Show less' : 'Read full summary'}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {mode === 'story' && (story.waterfall.length > 0 || story.primaryModel || story.sandboxLabel) ? (
+        <div className="story-overview">
+          {story.waterfall.length > 0 ? (
+            <div className="story-waterfall-bar" role="img" aria-label="Execution time breakdown">
+              {story.waterfall.map((seg) => (
+                <button
+                  key={seg.category}
+                  type="button"
+                  className={`story-wf-seg cat-${seg.category}${activeFilter === seg.category ? ' is-active' : ''}`}
+                  style={{ flexGrow: Math.max(seg.pct, 3) }}
+                  title={`${seg.label}: ${ms(seg.durationMs)} (${seg.count})`}
+                  onClick={() => setActiveFilter((cur) => (cur === seg.category ? 'all' : seg.category))}
+                />
+              ))}
+            </div>
+          ) : null}
+          <div className="story-filter-row">
+            <div className="story-filters">
+              <button
+                type="button"
+                className={`story-filter-chip${activeFilter === 'all' ? ' is-active' : ''}`}
+                onClick={() => setActiveFilter('all')}
+              >
+                All ({story.cards.length})
+              </button>
+              {story.waterfall.map((seg) => (
+                <button
+                  key={seg.category}
+                  type="button"
+                  className={`story-filter-chip${activeFilter === seg.category ? ' is-active' : ''}`}
+                  onClick={() => setActiveFilter((cur) => (cur === seg.category ? 'all' : seg.category))}
+                >
+                  <span className={`story-swatch cat-${seg.category}`} aria-hidden="true" />
+                  <span>{seg.label}</span>
+                  <span className="mono muted">{ms(seg.durationMs)}</span>
+                </button>
+              ))}
+            </div>
+            <div className="story-env-tags mono">
+              <span>{story.turnCount} {story.turnCount === 1 ? 'turn' : 'turns'}</span>
+              <span>{story.actionCount} {story.actionCount === 1 ? 'action' : 'actions'}</span>
+              {story.codeModeBatches > 0 ? (
+                <span className="story-kpi-cm">
+                  Code Mode {story.codeModeNestedCalls} calls
+                </span>
+              ) : null}
+              {story.totalDurationMs > 0 ? <span>{ms(story.totalDurationMs)}</span> : null}
+              {elapsedLabel && running ? <span>{elapsedLabel}</span> : null}
+              {story.primaryModel ? <span>{story.primaryModel}</span> : null}
+              {story.sandboxLabel ? <span>{story.sandboxLabel}</span> : null}
+            </div>
+          </div>
         </div>
       ) : null}
 
       {mode === 'json' ? (
         <div className="act-raw-panel">
-          <div className="act-raw-head">
-            <span className="mono muted">
-              {run.name} ({steps.length} steps)
-            </span>
-            <Copy text={fullJsonText} label="run JSON" />
-          </div>
-          <pre className="act-raw-pre act-raw-full mono" tabIndex={0}>
-            {fullJsonText}
-          </pre>
+          <pre className="act-raw-pre act-raw-full mono">{fullRawJson}</pre>
         </div>
-      ) : stages.length > 0 ? (
-        <div className="act-body">
-          {stages.map((st, sIdx) => (
-            <div key={`${st.key}-${sIdx}`} className="act-stage">
-              <div className="act-stage-head">{st.label}</div>
-              <div className="act-stage-items">
-                {st.items.map((item, iIdx) => (
-                  <ActivityRow
-                    key={item.id}
-                    item={item}
-                    isFirstInStage={iIdx === 0}
-                    isLastInStage={iIdx === st.items.length - 1}
-                    forceOpen={expandAll}
-                  />
-                ))}
-              </div>
-            </div>
-          ))}
-          {!showAll && steps.length > 80 ? (
-            <div className="trace-more">
-              <span>Showing 80 of {steps.length} steps</span>
-              <button type="button" className="btn btn-xs" onClick={() => setShowAll(true)}>
-                Show all
-              </button>
-            </div>
-          ) : null}
-        </div>
+      ) : visibleCards.length === 0 ? (
+        <p className="muted act-empty">
+          {running ? 'Waiting for the first step from the operator.' : 'No steps match the selected filter.'}
+        </p>
       ) : (
-        <p className="empty-inline act-empty">Waiting for the first execution step.</p>
+        <div className="story-timeline">
+          {visibleCards.map((card, idx) => (
+            <TurnCardView
+              key={card.id}
+              card={card}
+              isLast={idx === visibleCards.length - 1}
+              forceExpand={forceExpand}
+            />
+          ))}
+        </div>
       )}
-    </section>
+    </div>
   );
 }
