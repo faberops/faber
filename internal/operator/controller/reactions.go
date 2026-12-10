@@ -27,6 +27,7 @@ const (
 	runSuccessOutcomeOther runSuccessOutcome = iota
 	runSuccessOutcomeOpenedPR
 	runSuccessOutcomeNothingToChange
+	runSuccessOutcomeCompletedAction
 )
 
 func classifySuccessOutcome(
@@ -37,7 +38,10 @@ func classifySuccessOutcome(
 	if routeOutcome.OpenedPR {
 		return runSuccessOutcomeOpenedPR
 	}
-	if !routeOutcome.ExecutedAction && !tier1Res.HasChanges() && !outputHasFindings(output) {
+	if routeOutcome.ExecutedAction {
+		return runSuccessOutcomeCompletedAction
+	}
+	if !tier1Res.HasChanges() && !outputHasFindings(output) {
 		return runSuccessOutcomeNothingToChange
 	}
 	return runSuccessOutcomeOther
@@ -81,7 +85,7 @@ func (r *AutomationRunReconciler) reactRunSucceeded(
 	switch outcome {
 	case runSuccessOutcomeOpenedPR:
 		rx = forge.ReactionRocket
-	case runSuccessOutcomeNothingToChange:
+	case runSuccessOutcomeNothingToChange, runSuccessOutcomeCompletedAction:
 		rx = forge.ReactionThumbsUp
 	default:
 		return

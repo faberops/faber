@@ -890,9 +890,10 @@ func (h *WebhookHandler) verifyAuth(
 		mac.Write(body)
 		expected := mac.Sum(nil)
 		if hmac.Equal(provided, expected) {
-			// Generic webhooks accept either HMAC header, but only a route
-			// configured for GitHub can use a verified hub signature for reactions.
-			if hubSig != "" && connectorType == faberv1beta1.ConnectorTypeWebhook && connConfig["webhookProvider"] == "github" {
+			// X-Hub-Signature-256 is verified against the route connector secret.
+			// Downstream GitHub reaction extraction additionally verifies that the
+			// Automation binds a matching GitHub Repository (owner/repo/host).
+			if hubSig != "" && connectorType == faberv1beta1.ConnectorTypeWebhook {
 				return webhookAuthGitHubHMAC, nil
 			}
 			return webhookAuthGenericHMAC, nil
