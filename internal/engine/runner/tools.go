@@ -235,6 +235,16 @@ func NewRunScriptTool(rt *codemode.Runtime) Tool {
 				"nestedCalls":     execRes.ToolCalls,
 				"resultBytes":     len(execRes.ResultJSON),
 			}
+			if trimmedScript := strings.TrimSpace(args.Script); trimmedScript != "" {
+				const maxScriptMetaBytes = 4096
+				if len(trimmedScript) > maxScriptMetaBytes {
+					trimmedScript = trimmedScript[:maxScriptMetaBytes]
+				}
+				meta["script"] = trimmedScript
+			}
+			if len(execRes.Logs) > 0 {
+				meta["logs"] = execRes.Logs
+			}
 			if desc := strings.TrimSpace(args.Description); desc != "" {
 				meta["description"] = desc
 			}

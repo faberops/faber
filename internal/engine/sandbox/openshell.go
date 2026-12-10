@@ -99,11 +99,40 @@ type OpenShellConfig struct {
 	Now func() time.Time
 }
 
+// RuntimeMetadata describes sandbox runtime isolation and network policy for
+// structured run step telemetry and console visualization.
+type RuntimeMetadata struct {
+	Runtime         string   `json:"runtime"`
+	Workspace       string   `json:"workspace,omitempty"`
+	Image           string   `json:"image,omitempty"`
+	EgressAllowlist []string `json:"egressAllowlist,omitempty"`
+	Providers       []string `json:"providers,omitempty"`
+	Landlock        bool     `json:"landlock,omitempty"`
+}
+
+// RuntimeMetadataProvider is optionally implemented by SandboxProviders to
+// surface sandbox runtime, egress allowlist, and credential brokerage metadata.
+type RuntimeMetadataProvider interface {
+	RuntimeMetadata() RuntimeMetadata
+}
+
 // OpenShellProvider implements runner.SandboxProvider backed by CNCF/NVIDIA OpenShell.
 type OpenShellProvider struct {
 	cfg        OpenShellConfig
 	client     openshellv1.ClientInterface
 	ownsClient bool
+}
+
+// RuntimeMetadata returns the OpenShell isolation and egress configuration for this provider.
+func (p *OpenShellProvider) RuntimeMetadata() RuntimeMetadata {
+	return RuntimeMetadata{
+		Runtime:         "openshell",
+		Workspace:       p.cfg.Workspace,
+		Image:           p.cfg.Image,
+		EgressAllowlist: append([]string(nil), p.cfg.EgressAllowlist...),
+		Providers:       append([]string(nil), p.cfg.Providers...),
+		Landlock:        true,
+	}
 }
 
 var _ runner.SandboxProvider = (*OpenShellProvider)(nil)

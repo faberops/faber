@@ -7,7 +7,6 @@ import {
   elapsed,
   isRunning,
   isWaiting,
-  ms,
   parseUnifiedDiff,
   runProposal,
   safeHttpUrl,
@@ -19,6 +18,7 @@ import {
 } from '../format';
 import type { Evidence, Run, RunDetail, RunStep, TrustDecision } from '../types';
 import type { InspectorTab } from '../urlState';
+import { ActivityLog } from './ActivityLog';
 import { Badge, Copy, Pass, PhaseBadge, TrustLabel } from './Badge';
 import { BackIcon, ExpandIcon } from './Icons';
 import { Tabs } from './Tabs';
@@ -57,108 +57,7 @@ export interface InspectorProps {
   now: number;
 }
 
-const stepLabels: Record<string, string> = {
-  pre_check: 'Pre-check',
-  llm_turn: 'Model turn',
-  tool_call: 'Tool call',
-  tool_result: 'Tool result',
-  sandbox_exec: 'Sandbox run',
-  extract_diff: 'Extract diff',
-  diff_gate: 'Diff gate',
-  pr_sync: 'Pull request',
-  verifier: 'Verifier',
-  approval: 'Approval',
-  pr_feedback: 'Review feedback',
-  action: 'Action',
-};
 
-function parseStepPayload(s: RunStep): { label: string; value: string }[] {
-  const rows: { label: string; value: string }[] = [];
-  if (s.model) rows.push({ label: 'Model', value: s.model });
-  if (s.costUsd !== undefined && s.costUsd > 0) rows.push({ label: 'Cost', value: usd(s.costUsd) });
-  if (s.payloadJson) {
-    try {
-      const parsed = JSON.parse(s.payloadJson) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (v === undefined || v === null || v === '') continue;
-          const prettyKey = k.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ');
-          const capKey = prettyKey.charAt(0).toUpperCase() + prettyKey.slice(1);
-          const val = typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : JSON.stringify(v);
-          rows.push({ label: capKey, value: val });
-        }
-        return rows;
-      }
-    } catch {
-      rows.push({ label: 'Output', value: s.payloadJson });
-    }
-  }
-  return rows;
-}
-
-function stepTone(s: RunStep, active: boolean): string {
-  if (active) return 'step active';
-  if (s.kind === 'approval') return 'step wait';
-  if (s.payloadJson && /"(error|failed)"\s*:\s*(true|")/.test(s.payloadJson)) return 'step bad';
-  return 'step';
-}
-
-function TraceStep({
-  step,
-  totalMs,
-  active,
-  forceOpen,
-}: {
-  step: RunStep;
-  totalMs: number;
-  active: boolean;
-  forceOpen: boolean | null;
-}) {
-  const [localOpen, setLocalOpen] = useState(false);
-  const open = forceOpen !== null ? forceOpen : localOpen;
-  const label = step.kind === 'tool_call' || step.kind === 'action' ? 'Tool call' : (stepLabels[step.kind] ?? step.kind);
-  const tool = step.kind === 'tool_call' || step.kind === 'action' ? step.name : step.model;
-  const fields = useMemo(() => parseStepPayload(step), [step]);
-  const dur = step.durationMs && step.durationMs > 0 ? ms(step.durationMs) : '';
-  const pct = totalMs > 0 && step.durationMs && step.durationMs > 0 ? Math.max(3, Math.min(100, Math.round((step.durationMs / totalMs) * 100))) : 0;
-
-  return (
-    <div className={stepTone(step, active)}>
-      <button
-        type="button"
-        aria-expanded={fields.length > 0 ? open : undefined}
-        disabled={fields.length === 0}
-        onClick={() => setLocalOpen((o) => !o)}
-      >
-        <span className="t1">
-          <span className="t1-l" data-allow-clip>
-            {label}
-            {tool ? <span className="tool mono">{tool}</span> : null}
-          </span>
-          <span className="t1-r mono muted">
-            {step.costUsd && step.costUsd > 0 ? <span>{usd(step.costUsd)}</span> : null}
-            {dur ? <span>{dur}</span> : null}
-          </span>
-        </span>
-        {pct > 0 ? (
-          <span className="step-bar-track" aria-hidden="true">
-            <span className="step-bar-fill" style={{ width: `${pct}%` }} />
-          </span>
-        ) : null}
-      </button>
-      {open && fields.length > 0 ? (
-        <dl className="step-fields">
-          {fields.map((f, i) => (
-            <div key={`${f.label}-${i}`} className="step-field">
-              <dt>{f.label}</dt>
-              <dd>{f.value}</dd>
-            </div>
-          ))}
-        </dl>
-      ) : null}
-    </div>
-  );
-}
 
 function evidenceVerdict(ev?: Evidence): [string, 'ok' | 'warn' | 'fail' | 'dim'] {
   if (!ev || !ev.verdictDigest) return ['No sandbox verdict', 'dim'];
@@ -341,7 +240,6 @@ export function Inspector(p: InspectorProps) {
   const td = matchedDetail?.trustDecision ?? run?.trustDecision;
   const ver = matchedDetail?.verification ?? run?.verification;
   const steps = matchedDetail?.steps ?? [];
-  const totalMs = steps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0);
   const [verdictLabel, verdictTone] = evidenceVerdict(ev);
   const waiting = isWaiting(run ?? undefined);
   const running = isRunning(run ?? undefined);
@@ -364,15 +262,11 @@ export function Inspector(p: InspectorProps) {
 
   const [rejectReason, setRejectReason] = useState('');
   const [cancelArmed, setCancelArmed] = useState(false);
-  const [expandAllTrace, setExpandAllTrace] = useState<boolean | null>(null);
-  const [showAllSteps, setShowAllSteps] = useState(false);
   const rejectInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setRejectReason('');
     setCancelArmed(false);
-    setExpandAllTrace(null);
-    setShowAllSteps(false);
   }, [run?.id]);
 
   useEffect(() => {
@@ -389,7 +283,6 @@ export function Inspector(p: InspectorProps) {
   const expiryMins = untilMinutes(matchedDetail?.approval?.expiresAt, p.now);
   const expirySoon = expiryMins !== null && expiryMins < 10;
 
-  const visibleSteps = showAllSteps ? steps : steps.slice(0, 60);
 
   return (
     <section className="inspector" aria-label="Run inspector">
@@ -445,7 +338,7 @@ export function Inspector(p: InspectorProps) {
             items={[
               { key: 'change', label: 'Change' },
               { key: 'evidence', label: 'Evidence' },
-              { key: 'trace', label: `Trace (${steps.length || run.steps})` },
+              { key: 'trace', label: `Activity (${steps.length || run.steps})` },
             ]}
           />
           {p.loading ? <div className="insp-progress" aria-hidden="true" /> : null}
@@ -579,28 +472,18 @@ export function Inspector(p: InspectorProps) {
                   </div>
                 ) : null}
 
-                {/* P1-4 Running live trace vs P0-6 Diff */}
+                {/* P1-4 Running live activity log vs P0-6 Diff */}
                 {running ? (
                   <div className="insp-sec">
-                    <h3>
-                      <span>Live trace</span>
-                      <span className="aside mono">Elapsed {elapsed(run.startedAt, p.now)}</span>
-                    </h3>
-                    {steps.length > 0 ? (
-                      <div className="trace">
-                        {steps.map((st, idx) => (
-                          <TraceStep
-                            key={st.id}
-                            step={st}
-                            totalMs={totalMs}
-                            active={idx === steps.length - 1}
-                            forceOpen={null}
-                          />
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="empty-inline">Waiting for the first execution step.</p>
-                    )}
+                    <ActivityLog
+                      run={run}
+                      detail={matchedDetail}
+                      steps={steps}
+                      evidence={ev}
+                      running={true}
+                      compact={true}
+                      elapsedLabel={`Working ${elapsed(run.startedAt, p.now)}`}
+                    />
                   </div>
                 ) : (
                   <div className="insp-sec insp-diff-sec">
@@ -753,48 +636,14 @@ export function Inspector(p: InspectorProps) {
 
             {p.tab === 'trace' ? (
               <div className="insp-sec">
-                <h3>
-                  <span>
-                    Execution trace{' '}
-                    <span className="aside mono">
-                      {steps.length} steps{totalMs > 0 ? `, ${ms(totalMs)}` : ''}
-                    </span>
-                  </span>
-                  {steps.length > 0 ? (
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => setExpandAllTrace((prev) => !(prev === true))}
-                    >
-                      {expandAllTrace ? 'Collapse all' : 'Expand all'}
-                    </button>
-                  ) : null}
-                </h3>
-                {visibleSteps.length > 0 ? (
-                  <>
-                    <div className="trace">
-                      {visibleSteps.map((st, idx) => (
-                        <TraceStep
-                          key={st.id}
-                          step={st}
-                          totalMs={totalMs}
-                          active={running && idx === visibleSteps.length - 1}
-                          forceOpen={expandAllTrace}
-                        />
-                      ))}
-                    </div>
-                    {!showAllSteps && steps.length > 60 ? (
-                      <div className="trace-more">
-                        <span>Showing 60 of {steps.length} steps</span>
-                        <button type="button" className="btn btn-xs" onClick={() => setShowAllSteps(true)}>
-                          Show all
-                        </button>
-                      </div>
-                    ) : null}
-                  </>
-                ) : (
-                  <p className="empty-inline">No steps recorded yet.</p>
-                )}
+                <ActivityLog
+                  run={run}
+                  detail={matchedDetail}
+                  steps={steps}
+                  evidence={ev}
+                  running={running}
+                  elapsedLabel={running ? `Working ${elapsed(run.startedAt, p.now)}` : undefined}
+                />
               </div>
             ) : null}
           </div>

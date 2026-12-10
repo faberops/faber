@@ -20,6 +20,7 @@ export interface Evidence {
   sandboxClaimName?: string;
   sandboxClass?: string;
   egressHosts?: string[];
+  sandboxProviders?: string[];
   validatorCommand?: string;
   validatorExitCode?: number;
   dryRunPassed?: boolean;
@@ -74,7 +75,11 @@ export interface RunStep {
   name?: string;
   payloadJson?: string;
   durationMs?: number;
+  inputTokens?: number;
+  cachedTokens?: number;
+  outputTokens?: number;
   costUsd?: number;
+  createdAt?: string;
 }
 
 export interface ArtifactMeta {

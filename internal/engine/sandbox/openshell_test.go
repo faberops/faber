@@ -201,6 +201,11 @@ func TestOpenShellProviderFullLifecycle(t *testing.T) {
 		t.Fatalf("NewOpenShellProvider: %v", err)
 	}
 
+	meta := prov.RuntimeMetadata()
+	if meta.Runtime != "openshell" || !meta.Landlock || len(meta.Providers) != 1 || meta.Providers[0] != "npm-registry-broker" || len(meta.EgressAllowlist) != 1 || meta.EgressAllowlist[0] != "registry.npmjs.org" {
+		t.Fatalf("unexpected OpenShell RuntimeMetadata: %+v", meta)
+	}
+
 	ctx := context.Background()
 	rawSess, err := prov.Acquire(ctx, "run-openshell-1")
 	if err != nil {
