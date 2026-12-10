@@ -1207,6 +1207,8 @@ spec:
                             - aqua
                             - grafana-dashboard
                             - talos
+                            - gomod
+                            - npm
                             type: string
                           maxItems: 16
                           type: array

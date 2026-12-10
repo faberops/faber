@@ -1,6 +1,7 @@
 package upgrades
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -11,6 +12,10 @@ import (
 
 var (
 	dockerfileFromRe = regexp.MustCompile(`(?i)^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?`)
+	dockerfileArgRe  = regexp.MustCompile(`(?i)^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*$`)
+	dockerArgRefRe   = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
+	goModRequireRe   = regexp.MustCompile(`^\s*(?:require\s+)?([A-Za-z0-9._~/-]+\.[A-Za-z0-9._~/-]+)\s+(v\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)`)
+	npmDepLineRe     = regexp.MustCompile(`^\s*"((?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+)"\s*:\s*"([\^~]?v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)"`)
 
 	ghActionUsesRe = regexp.MustCompile(`^\s*-?\s*uses:\s*['"]?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?)@([A-Za-z0-9._/-]+)['"]?(?:\s*#\s*(?:tag=)?([^\s#]+))?`)
 	gitSHARe       = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
@@ -26,13 +31,27 @@ var (
 	miseInlineVer = regexp.MustCompile(`version\s*=\s*["']([^"']+)["']`)
 )
 
+type dockerArgDef struct {
+	lineNum int
+	value   string
+}
+
 func extractDockerfile(rel string, data []byte) []Dependency {
 	li := newLineIndex(data)
 	stages := make(map[string]bool)
+	args := make(map[string]dockerArgDef)
+	seenArgSpan := make(map[string]bool)
 	var out []Dependency
 
 	for lineNum := 1; lineNum <= len(li.offsets); lineNum++ {
 		line := strings.TrimRight(string(li.lineBytes(lineNum)), "\r\n")
+		if am := dockerfileArgRe.FindStringSubmatch(line); len(am) == 3 {
+			val := strings.Trim(strings.TrimSpace(am[2]), `"'`)
+			if val != "" {
+				args[am[1]] = dockerArgDef{lineNum: lineNum, value: val}
+			}
+			continue
+		}
 		m := dockerfileFromRe.FindStringSubmatch(line)
 		if len(m) < 2 {
 			continue
@@ -44,10 +63,73 @@ func extractDockerfile(rel string, data []byte) []Dependency {
 		if strings.EqualFold(imgRef, "scratch") || stages[strings.ToLower(imgRef)] {
 			continue
 		}
+
 		if strings.Contains(imgRef, "$") {
-			// Skip build-arg image references because patching FROM directly would break ARG interpolation.
+			refs := dockerArgRefRe.FindAllStringSubmatch(imgRef, -1)
+			if len(refs) == 0 {
+				continue
+			}
+			resolved := imgRef
+			var targetArg *dockerArgDef
+			missing := false
+			for _, r := range refs {
+				def, ok := args[r[1]]
+				if !ok {
+					missing = true
+					break
+				}
+				resolved = strings.ReplaceAll(resolved, r[0], def.value)
+				if targetArg == nil {
+					dCopy := def
+					targetArg = &dCopy
+				}
+			}
+			if missing || targetArg == nil || strings.Contains(resolved, "$") {
+				continue
+			}
+			repo, tag, digest, ok := splitContainerImageRef(resolved)
+			if !ok || (tag == "" && digest == "") {
+				continue
+			}
+			primary := tag
+			if primary == "" {
+				primary = digest
+			}
+			verToken := primary
+			if !strings.Contains(targetArg.value, primary) {
+				verToken = targetArg.value
+			}
+			verSpan, spanOK := li.findTokenSpan(targetArg.lineNum, 1, verToken)
+			if !spanOK {
+				continue
+			}
+			dedupeKey := fmt.Sprintf("%d:%d:%d", targetArg.lineNum, verSpan.StartOffset, verSpan.EndOffset)
+			if seenArgSpan[dedupeKey] {
+				continue
+			}
+			seenArgSpan[dedupeKey] = true
+			var digestSpan *Span
+			if digest != "" && strings.Contains(targetArg.value, digest) {
+				if sp, spOK := li.findTokenSpan(targetArg.lineNum, 1, digest); spOK {
+					digestSpan = &sp
+				}
+			}
+			out = append(out, Dependency{
+				File:          rel,
+				Line:          targetArg.lineNum,
+				VersionSpan:   verSpan,
+				DigestSpan:    digestSpan,
+				Manager:       faberv1beta1.DependencyManagerDockerfile,
+				Datasource:    "docker",
+				PackageName:   repo,
+				CurrentValue:  verToken,
+				CurrentDigest: digest,
+				Versioning:    "docker",
+				DepType:       "dockerfile-arg",
+			})
 			continue
 		}
+
 		repo, tag, digest, ok := splitContainerImageRef(imgRef)
 		if !ok || (tag == "" && digest == "") {
 			continue
@@ -78,6 +160,107 @@ func extractDockerfile(rel string, data []byte) []Dependency {
 			CurrentDigest: digest,
 			Versioning:    "docker",
 			DepType:       "dockerfile-from",
+		})
+	}
+	return out
+}
+
+func extractGoMod(rel string, data []byte) []Dependency {
+	li := newLineIndex(data)
+	inRequireBlock := false
+	inOtherBlock := false
+	var out []Dependency
+
+	for lineNum := 1; lineNum <= len(li.offsets); lineNum++ {
+		raw := strings.TrimRight(string(li.lineBytes(lineNum)), "\r\n")
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "require (") || trimmed == "require(" {
+			inRequireBlock = true
+			continue
+		}
+		if strings.HasSuffix(trimmed, "(") && !strings.HasPrefix(trimmed, "require") {
+			inOtherBlock = true
+			continue
+		}
+		if trimmed == ")" {
+			inRequireBlock = false
+			inOtherBlock = false
+			continue
+		}
+		if inOtherBlock || (!inRequireBlock && !strings.HasPrefix(trimmed, "require ")) || strings.Contains(raw, "// indirect") {
+			continue
+		}
+		m := goModRequireRe.FindStringSubmatch(raw)
+		if len(m) != 3 {
+			continue
+		}
+		verSpan, ok := li.findTokenSpan(lineNum, 1, m[2])
+		if !ok {
+			continue
+		}
+		out = append(out, Dependency{
+			File:         rel,
+			Line:         lineNum,
+			VersionSpan:  verSpan,
+			Manager:      faberv1beta1.DependencyManagerGoMod,
+			Datasource:   "gomod",
+			PackageName:  m[1],
+			CurrentValue: m[2],
+			Versioning:   "semver",
+			DepType:      "go-require",
+		})
+	}
+	return out
+}
+
+func extractPackageJSON(rel string, data []byte) []Dependency {
+	li := newLineIndex(data)
+	section := ""
+	var out []Dependency
+
+	for lineNum := 1; lineNum <= len(li.offsets); lineNum++ {
+		raw := strings.TrimRight(string(li.lineBytes(lineNum)), "\r\n")
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, `"dependencies"`) && strings.Contains(trimmed, "{") {
+			section = "dependencies"
+			continue
+		}
+		if strings.HasPrefix(trimmed, `"devDependencies"`) && strings.Contains(trimmed, "{") {
+			section = "devDependencies"
+			continue
+		}
+		if section != "" && strings.HasPrefix(trimmed, "}") {
+			section = ""
+			continue
+		}
+		if section == "" {
+			continue
+		}
+		m := npmDepLineRe.FindStringSubmatch(raw)
+		if len(m) != 3 {
+			continue
+		}
+		cleanVer := strings.TrimLeft(m[2], "^~")
+		if cleanVer == "" {
+			continue
+		}
+		verSpan, ok := li.findTokenSpan(lineNum, 1, cleanVer)
+		if !ok {
+			continue
+		}
+		out = append(out, Dependency{
+			File:         rel,
+			Line:         lineNum,
+			VersionSpan:  verSpan,
+			Manager:      faberv1beta1.DependencyManagerNPM,
+			Datasource:   "npm",
+			PackageName:  m[1],
+			CurrentValue: cleanVer,
+			Versioning:   "semver",
+			DepType:      section,
 		})
 	}
 	return out
