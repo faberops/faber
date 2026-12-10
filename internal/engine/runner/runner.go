@@ -62,28 +62,31 @@ type Runner struct {
 
 // RunRequest carries all inputs for executing a single RemediationRun.
 type RunRequest struct {
-	RunID              string
-	PolicyName         string
-	DedupeKey          string
-	Model              string
-	FallbackModel      string
-	MaxOutputTokens    int
-	ReasoningEffort    string
-	RepoStandards      string
-	SystemPrompt       string
-	UserMessage        string
-	InputJSON          []byte
-	InputSchema        []byte
-	OutputSchema       []byte
-	Limits             governor.LimitsSpec
-	GovernorConfig     *governor.Config
-	Governor           *governor.Governor
-	CodeMode           *CodeModeConfig
-	Compaction         *CompactionConfig
-	Tools              []Tool
-	Sandbox            SandboxProvider
-	BeforeSandboxClose func(ctx context.Context, session SandboxSession, res *RunResult) error
-	NextSeq            func() int
+	RunID                  string
+	PolicyName             string
+	DedupeKey              string
+	Model                  string
+	FallbackModel          string
+	MaxOutputTokens        int
+	ReasoningEffort        string
+	RepoStandards          string
+	SystemPrompt           string
+	UserMessage            string
+	InputJSON              []byte
+	InputSchema            []byte
+	OutputSchema           []byte
+	Limits                 governor.LimitsSpec
+	GovernorConfig         *governor.Config
+	Governor               *governor.Governor
+	CodeMode               *CodeModeConfig
+	Compaction             *CompactionConfig
+	Tools                  []Tool
+	Sandbox                SandboxProvider
+	BeforeSubmit           func(ctx context.Context, output json.RawMessage, session SandboxSession) (feedback string, err error)
+	MaxSelfCorrectAttempts int
+	PerTurnTimeout         time.Duration
+	BeforeSandboxClose     func(ctx context.Context, session SandboxSession, res *RunResult) error
+	NextSeq                func() int
 }
 
 // RunResult summarizes the outcome, structured output and resource usage of a run.
@@ -283,6 +286,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 		}
 	}
 
+	perTurnTimeout := req.PerTurnTimeout
+	if perTurnTimeout <= 0 {
+		perTurnTimeout = defaultPerTurnTimeout
+	}
 	callLLM := func(turnCtx context.Context, msgs []llm.Message, choice *llm.ToolChoice, rf *llm.ResponseFormat) (*llm.Response, error) {
 		if err := gov.CheckBeforeTurn(turnCtx); err != nil {
 			return nil, err
@@ -296,18 +303,54 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 		if codeModeActive {
 			turnSysPrompt = strings.TrimSpace(turnSysPrompt) + "\n\nStarlark Code Mode (run_script) is active for read-only Kubernetes, metrics, logs, OCI, and memory tools. Use batch([call(fn, ...), ...]) inside one run_script invocation to gather and filter evidence in parallel rather than calling tools one by one."
 		}
-		resp, callErr := r.LLM.Generate(tCtx, llm.Request{
-			Model:           req.Model,
-			FallbackModel:   req.FallbackModel,
-			RepoStandards:   req.RepoStandards,
-			SystemPrompt:    turnSysPrompt,
-			Messages:        msgs,
-			Tools:           toolDefs,
-			ToolChoice:      choice,
-			ResponseFormat:  rf,
-			MaxOutputTokens: req.MaxOutputTokens,
-			ReasoningEffort: req.ReasoningEffort,
-		})
+		invokeOnce := func(model, fallback string) (*llm.Response, error) {
+			attemptCtx := tCtx
+			var cancelAttempt context.CancelFunc
+			if perTurnTimeout > 0 {
+				if dl, hasDL := tCtx.Deadline(); !hasDL || time.Until(dl) > perTurnTimeout {
+					attemptCtx, cancelAttempt = context.WithTimeout(tCtx, perTurnTimeout)
+				}
+			}
+			if cancelAttempt != nil {
+				defer cancelAttempt()
+			}
+			return r.LLM.Generate(attemptCtx, llm.Request{
+				Model:           model,
+				FallbackModel:   fallback,
+				RepoStandards:   req.RepoStandards,
+				SystemPrompt:    turnSysPrompt,
+				Messages:        msgs,
+				Tools:           toolDefs,
+				ToolChoice:      choice,
+				ResponseFormat:  rf,
+				MaxOutputTokens: req.MaxOutputTokens,
+				ReasoningEffort: req.ReasoningEffort,
+			})
+		}
+		resp, callErr := invokeOnce(req.Model, req.FallbackModel)
+		if callErr != nil && turnCtx.Err() == nil && isRetryableLLMTurnError(callErr) {
+			retryModel := req.Model
+			usedFallbackRetry := false
+			if fb := strings.TrimSpace(req.FallbackModel); fb != "" && fb != req.Model {
+				retryModel = fb
+				usedFallbackRetry = true
+			}
+			logger.Warn("llm turn failed transiently, retrying turn",
+				slog.String("run_id", req.RunID),
+				slog.String("model", req.Model),
+				slog.String("retry_model", retryModel),
+				slog.Any("error", callErr),
+			)
+			r.publishEvent(turnCtx, req, "run.llm_retry", map[string]any{
+				"model":      req.Model,
+				"retryModel": retryModel,
+				"error":      singleLineSnippet(callErr.Error(), 200),
+			})
+			resp, callErr = invokeOnce(retryModel, "")
+			if callErr == nil && resp != nil && usedFallbackRetry {
+				resp.UsedFallback = true
+			}
+		}
 		dur := time.Since(start)
 		if callErr != nil {
 			span.RecordError(callErr)
@@ -445,6 +488,11 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 	// Multi-step ReAct loop with tools + forced submit_result tool.
 	const maxConsecutiveSandboxUnavailable = 3
 	consecutiveSandboxUnavailable := 0
+	maxSelfCorrect := req.MaxSelfCorrectAttempts
+	if maxSelfCorrect <= 0 {
+		maxSelfCorrect = defaultMaxSelfCorrectAttempts
+	}
+	selfCorrectAttempts := 0
 	for {
 		if compactionCfg.Enabled {
 			var didCompact bool
@@ -617,6 +665,15 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 				}
 			}
 
+			stallWarn, stallErr := gov.RecordToolOutcome(tc.Name, toolErr != nil || toolOut.IsError, inlineContent)
+			if stallErr != nil {
+				r.publishEvent(ctx, req, "run.failed", map[string]any{"error": stallErr.Error()})
+				return res, stallErr
+			}
+			if stallWarn != "" {
+				inlineContent = inlineContent + "\n\n" + stallWarn
+			}
+
 			messages = append(messages, llm.Message{
 				Role:       llm.RoleTool,
 				ToolCallID: tc.ID,
@@ -653,6 +710,44 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 				r.publishEvent(ctx, req, "run.failed", map[string]any{"error": budgetErr.Error()})
 				return res, budgetErr
 			}
+			if req.BeforeSubmit != nil && selfCorrectAttempts < maxSelfCorrect {
+				feedback, checkErr := req.BeforeSubmit(runCtx, validated, sandboxSession)
+				if checkErr != nil {
+					r.publishEvent(ctx, req, "run.failed", map[string]any{"error": checkErr.Error()})
+					return res, checkErr
+				}
+				if strings.TrimSpace(feedback) != "" {
+					selfCorrectAttempts++
+					if r.Metrics != nil {
+						r.Metrics.IncToolCall(req.PolicyName, tc.Name, "error")
+					}
+					msg := fmt.Sprintf("Verification gate failed (attempt %d/%d). Fix these issues in the sandbox before calling submit_result again:\n%s",
+						selfCorrectAttempts, maxSelfCorrect, strings.TrimSpace(feedback))
+					r.recordStep(runCtx, req, &store.RunStep{
+						RunID:       req.RunID,
+						Seq:         nextSeq(),
+						Kind:        store.StepKindToolResult,
+						Name:        tc.Name,
+						PayloadJSON: mustJSON(map[string]any{"accepted": false, "isError": true, "output": msg}),
+					})
+					messages = append(messages, llm.Message{
+						Role:       llm.RoleTool,
+						ToolCallID: tc.ID,
+						ToolName:   tc.Name,
+						Content:    msg,
+					})
+					for _, extra := range submitCalls[1:] {
+						messages = append(messages, llm.Message{
+							Role:       llm.RoleTool,
+							ToolCallID: extra.ID,
+							ToolName:   extra.Name,
+							Content:    "Skipped duplicate submit_result while fixing verification findings.",
+						})
+					}
+					forcedSubmit = false
+					continue
+				}
+			}
 			if r.Metrics != nil {
 				r.Metrics.IncToolCall(req.PolicyName, tc.Name, "ok")
 			}
@@ -672,6 +767,43 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 			return res, nil
 		}
 	}
+}
+
+const (
+	defaultPerTurnTimeout         = 90 * time.Second
+	defaultMaxSelfCorrectAttempts = 2
+)
+
+func isRetryableLLMTurnError(err error) bool {
+	if err == nil || governor.IsGovernorError(err) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"context deadline exceeded",
+		"i/o timeout",
+		"unexpected eof",
+		"connection reset",
+		"status 429",
+		"http 429",
+		"status 500",
+		"status 502",
+		"status 503",
+		"status 504",
+		"http 502",
+		"http 503",
+		"http 504",
+		"bad gateway",
+		"service unavailable",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runner) executeTool(ctx context.Context, toolMap map[string]Tool, tc llm.ToolCall) (ToolOutput, error) {
