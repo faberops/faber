@@ -138,7 +138,7 @@ Use CI checks on the pull request as the validation step.
 Build the minimal `distroless/static` non-root image (`65532:65532`) directly from the repository root:
 
 ```bash
-docker build -f Dockerfile.standalone -t ghcr.io/faberops/faber-standalone:v2.4.9 .
+docker build -f Dockerfile.standalone -t ghcr.io/faberops/faber-standalone:v2.5.0 .
 ```
 
 The binary supports four operational flags:

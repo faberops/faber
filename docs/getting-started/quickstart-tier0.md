@@ -5,7 +5,7 @@ Run a Pod readiness check without a model, Git credentials, or Connectors. Use a
 ## 1. Install Faber
 
 ```bash
-helm install faber oci://ghcr.io/faberops/charts/faber --version 2.4.9 -n faber --create-namespace
+helm install faber oci://ghcr.io/faberops/charts/faber --version 2.5.0 -n faber --create-namespace
 ```
 
 ## 2. Install faberctl
