@@ -25,7 +25,7 @@ Commands:
   proba                 Port-forward the Proba web console and print its URL (alias ui)
   overview              Show compact fleet summary
   runs                  Inspect, stream, trigger, cancel, approve or reject runs
-  policies              List Automation resources
+  automations           List Automation resources (alias: policies)
   repos                 List Repository resources
   clusters              List TargetCluster resources
   fleet                 Inspect federated spoke clusters and queue remote decisions
@@ -37,7 +37,6 @@ Commands:
   learning              Inspect active learning signals and propose rules pull requests
   memory                List, search, and cascading-forget operational memory entries
   upgrades              List soaking upgrades, quarantine versions, and trigger immediate upgrades
-  pack                  List, inspect, and render built-in policy presets
   catalog               Search, inspect, install, diff, upgrade, validate, test, build, and publish catalog packs
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
   help                  Show this usage summary
@@ -77,7 +76,7 @@ Without `--server` or `FABER_SERVER`, `pilot`, `scorecard`, `doctor` and `status
 | [`faberctl proba`](#faberctl-proba) | Port-forward the Proba web console Service and print or open its local URL. `faberctl ui` is an alias. |
 | [`faberctl overview`](#faberctl-overview) | Display a compact fleet summary from `/api/v1/overview`. |
 | [`faberctl runs`](#faberctl-runs) | Inspect, stream, trigger, cancel, approve, or reject remediation runs. |
-| [`faberctl policies`](#faberctl-policies) | Inspect Automation resources managed by Faber. |
+| [`faberctl automations`](#faberctl-automations) | Inspect Automation resources managed by Faber. |
 | [`faberctl repos`](#faberctl-repos) | Inspect Repository resources managed by Faber. |
 | [`faberctl clusters`](#faberctl-clusters) | Inspect TargetCluster resources configured for multi-cluster inspection. |
 | [`faberctl fleet`](#faberctl-fleet) | Inspect federated spoke clusters and queue remote approval or rejection commands on a Hub. |
@@ -89,8 +88,7 @@ Without `--server` or `FABER_SERVER`, `pilot`, `scorecard`, `doctor` and `status
 | [`faberctl learning`](#faberctl-learning) | Inspect active learning feedback signals and trigger rules pull request proposals. |
 | [`faberctl memory`](#faberctl-memory) | List, full-text search, and cascading-forget tenant-partitioned operational memory entries. |
 | [`faberctl upgrades`](#faberctl-upgrades) | Inspect soaking dependency observations, active upgrade runs, and version quarantines, quarantine or unquarantine versions, and trigger immediate soak-bypassing upgrades. |
-| [`faberctl pack`](#faberctl-pack) | List, inspect, and render compiled-in Catalog playbooks locally without contacting a cluster. |
-| [`faberctl catalog`](#faberctl-catalog) | Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `signatures`, `validators`). |
+| [`faberctl catalog`](#faberctl-catalog) | Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `validators`). |
 | [`faberctl init`](#faberctl-init) | Scaffold GitOps onboarding manifests and Helm install commands for Tier 0 or Tier 1 clusters. |
 
 ## `faberctl version`
@@ -314,19 +312,19 @@ Reject a `WaitingApproval` checkpoint and record operator feedback.
 | `--actor` | `string` | - | Operator identity recorded on the approval decision |
 | `--comment` | `string` | - | Optional rationale recorded on the approval decision |
 
-## `faberctl policies`
+## `faberctl automations`
 
 Inspect Automation resources managed by Faber.
 
 ```text
-Usage: faberctl policies list [--namespace <ns>]
+Usage: faberctl automations list [--namespace <ns>]
 ```
 
-### `faberctl policies list`
+### `faberctl automations list`
 
 List Automation resources across all watched namespaces or one namespace.
 
-**Synopsis**: `faberctl policies list [flags]`
+**Synopsis**: `faberctl automations list [flags]`
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -654,56 +652,9 @@ Trigger an immediate soak-bypassing upgrade run for a package.
 | `--repo` | `string` | - | Repository slug or name |
 | `--version` | `string` | - | Optional target version to pin |
 
-## `faberctl pack`
-
-List, inspect, and render compiled-in Catalog playbooks locally without contacting a cluster.
-
-```text
-Usage: faberctl pack <subcommand> [args] [flags]
-
-Subcommands:
-  list                                     List built-in starter packs
-  inspect <name>                           Show starter pack details, RBAC, and YAML
-  render <name> [--repo <name>]            Render v1beta1 Playbook and Automation YAML
-                [--namespace faber]
-                [--schedule <cron>]
-                [--tz <IANA-tz>]
-                [--expanded]
-```
-
-### `faberctl pack list`
-
-List all built-in Catalog playbooks, tiers, categories, and extra RBAC requirements.
-
-**Synopsis**: `faberctl pack list [flags]`
-
-Accepts global flags only.
-
-### `faberctl pack inspect`
-
-Show playbook details, parameters, safety contract, required Helm RBAC snippet, and rendered Playbook + Automation YAML.
-
-**Synopsis**: `faberctl pack inspect <name> [flags]`
-
-Accepts global flags only.
-
-### `faberctl pack render`
-
-Render Playbook and Automation YAML for a built-in Catalog playbook.
-
-**Synopsis**: `faberctl pack render <name> [flags]`
-
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--expanded` | `bool` | `false` | Render the complete standalone Playbook and Automation YAML |
-| `--namespace` | `string` | `"faber"` | Target Kubernetes namespace |
-| `--repo` | `string` | - | Target Repository name (optional for read-only packs) |
-| `--schedule` | `string` | - | Override 5-field cron schedule |
-| `--tz` | `string` | - | Override IANA time zone (for example Europe/Warsaw) |
-
 ## `faberctl catalog`
 
-Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `signatures`, `validators`).
+Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `validators`).
 
 ```text
 Usage: faberctl catalog <subcommand> [args] [flags]
