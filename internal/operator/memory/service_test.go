@@ -59,7 +59,7 @@ func TestExtractRememberDirective(t *testing.T) {
 		},
 		{
 			name:   "explicit slash remember with colon",
-			body:   "Looks good.\n/faber remember: Never lower flaresolverr memory below 1Gi",
+			body:   "Looks good.\n@faberops-bot remember: Never lower flaresolverr memory below 1Gi",
 			want:   "Never lower flaresolverr memory below 1Gi",
 			wantOK: true,
 		},
@@ -71,7 +71,7 @@ func TestExtractRememberDirective(t *testing.T) {
 		},
 		{
 			name:   "empty directive ignored",
-			body:   "/faber remember   ",
+			body:   "@faberops-bot remember   ",
 			wantOK: false,
 		},
 	}
@@ -110,7 +110,7 @@ func TestServiceQuarantineBriefCapsAndTool(t *testing.T) {
 		RunID:           "run-1",
 		PRNumber:        42,
 		Path:            "kubernetes/apps/web/helmrelease.yaml",
-		CommentBody:     "/faber remember: Contact alice@example.org on 10.0.1.5 before changing web limits",
+		CommentBody:     "@faberops-bot remember: Contact alice@example.org on 10.0.1.5 before changing web limits",
 	})
 	if err != nil || !created || goldPR == nil {
 		t.Fatalf("RecordFromPRRemember failed: entry=%+v created=%v err=%v", goldPR, created, err)

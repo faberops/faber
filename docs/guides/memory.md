@@ -35,7 +35,7 @@ Untrusted model notes must never poison future runs unchecked. Every memory entr
 
 | Tier | Source | Turn-1 Recall Eligibility |
 | --- | --- | --- |
-| **Gold** | Human operator via `/faber remember` PR comment or `POST /api/v1/memory/{id}/promote` | Included in turn-1 `RecallBrief` immediately |
+| **Gold** | Human operator via `@faberops-bot remember` PR comment or `POST /api/v1/memory/{id}/promote` | Included in turn-1 `RecallBrief` immediately |
 | **Silver** | Derived from a verified run outcome (`status.verification.state == "Verified"`) | Included in turn-1 `RecallBrief` |
 | **Bronze** | Unverified run observation or single-run lesson | Quarantined until reinforced by a second distinct run (`memory_reinforcements`) |
 
@@ -58,12 +58,12 @@ Operational memory is strictly advisory context for investigations. It can **nev
 
 ## Capturing and Managing Memory
 
-### PR Review Capture (`/faber remember`)
+### PR Review Capture (`@faberops-bot remember`)
 
-Comment on any Faber pull request with `/faber remember:` followed by a durable rule or operational fact. The PR feedback syncer captures it as a **Gold** memory entry and also feeds active learning for `.faber/rules.md`:
+Comment on any Faber pull request with `@faberops-bot remember:` followed by a durable rule or operational fact. The PR feedback syncer captures it as a **Gold** memory entry and also feeds active learning for `.faber/rules.md` (the legacy `/faber remember:` form is also accepted):
 
 ```text
-/faber remember: Always keep payments-api replicas at 3 or higher during business hours.
+@faberops-bot remember: Always keep payments-api replicas at 3 or higher during business hours.
 ```
 
 ### CLI Commands (`faberctl memory`)

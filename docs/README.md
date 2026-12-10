@@ -17,7 +17,7 @@ Faber (`faberops.dev/v1beta1`, maintained by FaberOps) is an autonomous reliabil
 ## Guides
 
 - [FaberOps Catalogs](guides/catalogs.md): 4 domain categories (`playbooks`, `connectors`, `signatures`, `validators`), machine-enforced safety contracts, 5 mandatory offline eval kinds, `faberctl catalog`, Flux `OCIRepository` + Cosign verification, and Proba Catalog view.
-- [Operational Memory](guides/memory.md): Zero-extra-pod SQLite FTS5 and PostgreSQL `tsvector` memory, Gold/Silver/Bronze quarantine, PII and secret redaction, `/faber remember`, `faberctl memory`, and AST isolation from trust promotion.
+- [Operational Memory](guides/memory.md): Zero-extra-pod SQLite FTS5 and PostgreSQL `tsvector` memory, Gold/Silver/Bronze quarantine, PII and secret redaction, `@faberops-bot remember`, `faberctl memory`, and AST isolation from trust promotion.
 - [Proba Web Console](guides/proba.md): Standalone `ghcr.io/faberops/proba` console, `faberctl proba`, zero cluster secrets, unprivileged nginx SSE proxy, and controller-only egress.
 - [Triggers and Zero-Cost Pre-Checks](guides/triggers-and-prechecks.md): Normalized Alertmanager, Grafana, and PagerDuty envelopes, Cilium Hubble and Tetragon eBPF Connectors, log/metric/HTTP triggers, curated signature packs, CloudEvents v1.0 webhooks, and `$0` deterministic `preChecks`.
 - [Actions, Trust Gradient, and Safety Controls](guides/actions-and-trust.md): Single trust formula, `TrustPolicy`, Evidence Verdict Digest Gate, `PostMergeVerifier`, Shadow Scorecard with Markdown/JSON export, change freezes, opt-in `K8sAction`, rollback, and global kill switch.
