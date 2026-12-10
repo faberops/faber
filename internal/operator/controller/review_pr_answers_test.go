@@ -111,7 +111,7 @@ func makePRReviewRun(name, sha string, fromComment bool) *faberv1beta1.Automatio
 		faberv1beta1.AnnotationPRHeadSHA: sha,
 	}
 	if fromComment {
-		ann[faberv1beta1.AnnotationPRCommand] = "@faber review"
+		ann[faberv1beta1.AnnotationPRCommand] = "@faberops-bot review"
 		ann[faberv1beta1.AnnotationPRCommandActor] = "maintainer"
 	}
 	return &faberv1beta1.AutomationRun{

@@ -1354,7 +1354,7 @@ spec:
                             commentCommands:
                               description: |-
                                 CommentCommands lists comment commands that may trigger a run on demand
-                                (for example "@faber review" or "@faber fix").
+                                (for example "@faberops-bot review" or "@faberops-bot fix").
                               items:
                                 pattern: ^@[a-z0-9-]+ [a-z0-9-]+$
                                 type: string

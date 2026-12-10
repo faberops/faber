@@ -96,3 +96,17 @@ func TestBuildPRBodyAttributionFooter(t *testing.T) {
 		t.Fatalf("disabled BuildPRBody unexpectedly included footer:\n%s", disabledBody)
 	}
 }
+
+func TestBuildPRBodyCommandHints(t *testing.T) {
+	t.Parallel()
+
+	body := forgetypes.BuildPRBody(forgetypes.SyncPRRequest{
+		PolicyName: "ops-hygiene",
+		Summary:    "Removed expired silence.",
+	})
+	for _, want := range []string{"`@faberops-bot review`", "`@faberops-bot fix <instruction>`"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("BuildPRBody() missing %s:\n%s", want, body)
+		}
+	}
+}

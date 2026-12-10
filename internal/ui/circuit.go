@@ -18,7 +18,8 @@ import (
 )
 
 const (
-	circuitConditionTypeOpen  = "CircuitOpen"
+	circuitConditionTypeOpen  = faberv1beta1.ConditionTypeCircuitOpen
+	circuitConditionTypeReset = faberv1beta1.ConditionTypeCircuitReset
 	circuitConditionTypeReady = "Ready"
 	circuitReasonOpen         = "CircuitOpen"
 	circuitReasonManualReset  = "ManualReset"
@@ -96,6 +97,7 @@ func (s *Server) handleResetCircuit(w http.ResponseWriter, r *http.Request) {
 	applyReset := func(target *faberv1beta1.Automation) bool {
 		existing := meta.FindStatusCondition(target.Status.Conditions, circuitConditionTypeOpen)
 		open := existing != nil && existing.Status == metav1.ConditionTrue
+		meta.RemoveStatusCondition(&target.Status.Conditions, circuitConditionTypeReset)
 		meta.SetStatusCondition(&target.Status.Conditions, metav1.Condition{
 			Type:               circuitConditionTypeOpen,
 			Status:             metav1.ConditionFalse,

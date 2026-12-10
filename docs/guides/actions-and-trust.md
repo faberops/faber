@@ -106,7 +106,7 @@ REST API endpoints:
 
 For `HITL` checkpoints, teams can approve or reject directly inside Slack in addition to Proba and `faberctl`. Faber verifies Slack HMAC-SHA256 signatures with a 5-minute replay window on both the admin and dedicated webhook ports (`--webhook-bind-address`), records verified actor votes atomically in the backing store (`RecordApprovalVote`), and enforces `TrustPolicy` `minApprovals` and `requireDistinctApprover` quorum rules.
 
-## PR Reviews (`review_pr`), PR Trigger Controls, and `@faber fix`
+## PR Reviews (`review_pr`), PR Trigger Controls, and `@faberops-bot fix`
 
 Faber supports structured pull request reviews and collaborator-triggered fix runs inside the same 7-CRD model and HITL-first `TrustPolicy` boundary.
 
@@ -116,7 +116,7 @@ Configure pull request trigger controls on a `Playbook` webhook trigger to coale
 
 - **Settle debounce (`settle`)**: Debounces rapid pushes and rebases on the same pull request (default `15m`). When another push lands before the settle deadline, Faber coalesces it into the pending run, updates the head commit SHA and input payload, and extends the settle deadline so only the latest commit is reviewed.
 - **Per-PR run cap (`maxRunsPerPR`)**: Caps automatic runs per pull request. Omitting the field defaults to `3`. Setting `maxRunsPerPR: 0` explicitly allows unlimited runs. Authorized comment commands bypass this cap.
-- **Collaborator-verified comment commands (`commentCommands`)**: Supports explicit on-demand triggers such as `@faber review` and `@faber fix`. Before creating a run, Faber checks the commenter's repository permission through the forge API and fails closed unless the user holds `write`, `maintain`, or `admin` access. External or read-only commenters are rejected with HTTP 403.
+- **Collaborator-verified comment commands (`commentCommands`)**: Supports explicit on-demand triggers such as `@faberops-bot review` and `@faberops-bot fix`. Before creating a run, Faber checks the commenter's repository permission through the forge API and fails closed unless the user holds `write`, `maintain`, or `admin` access. External or read-only commenters are rejected with HTTP 403.
 - **Zero-cost skipped commit status (`postSkippedStatus` and `commitStatusContext`)**: When a pull request is excluded at `$0` by webhook CEL `match` rules (over `pr.labels`, `pr.paths`, `pr.headRef`, `pr.baseRef`, `pr.isFork`, `pr.author`) or short-circuited by deterministic `preChecks`, Faber posts a `success` commit status with description `skipped` on the configured context (default `faber/review`) without invoking any LLM.
 
 ### Structured `review_pr` Action and HITL-First Gating
@@ -143,9 +143,9 @@ Set `reviewPR.onNoFindings` on the `Playbook` action to override the no-findings
 
 When a Playbook routes to more than one `review_pr` action, set `Automation.spec.parameters.reviewAction` to the action name for terminal answers that cannot be attributed to a single routed action. Faber does not guess which commit status context or approval limits to use.
 
-### Collaborator-Triggered Fixes (`@faber fix`)
+### Collaborator-Triggered Fixes (`@faberops-bot fix`)
 
-When an authorized collaborator comments `@faber fix` on a pull request, Faber bypasses settle debounce and `maxRunsPerPR`, checks out the pull request head branch into an ephemeral zero-egress Tier 1 sandbox, validates the generated diff offline, and routes the fix through `push_to_pr` under `HITL` approval and `allowedAuthors` checks.
+When an authorized collaborator comments `@faberops-bot fix` on a pull request, Faber bypasses settle debounce and `maxRunsPerPR`, checks out the pull request head branch into an ephemeral zero-egress Tier 1 sandbox, validates the generated diff offline, and routes the fix through `push_to_pr` under `HITL` approval and `allowedAuthors` checks.
 
 ### Controller-Side Read-Only Release Notes (`spec.evidence`)
 

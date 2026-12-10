@@ -652,7 +652,7 @@ func TestPlaybookReviewPRAndEvidenceValidation(t *testing.T) {
 						"pullRequest": map[string]any{
 							"settle":              "15m",
 							"maxRunsPerPR":        int64(3),
-							"commentCommands":     []any{"@faber review", "@faber fix"},
+							"commentCommands":     []any{"@faberops-bot review", "@faberops-bot fix"},
 							"postSkippedStatus":   true,
 							"commitStatusContext": "faber/review",
 						},

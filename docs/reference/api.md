@@ -545,7 +545,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.triggers[].webhook.match` | `string` | no | - | maxLength: `2048` | Match is an optional CEL boolean expression filtering incoming events. |
 | `spec.triggers[].webhook.path` | `string` | yes | - | minLength: `1`, maxLength: `256` | Path is the HTTP path suffix handled by the operator webhook server. |
 | `spec.triggers[].webhook.pullRequest` | `object` | no | - | - | PullRequest configures pull request trigger controls such as settle window, run cap per pull request, and comment commands. |
-| `spec.triggers[].webhook.pullRequest.commentCommands` | `[]string` | no | - | maxItems: `8` | CommentCommands lists comment commands that may trigger a run on demand (for example "@faber review" or "@faber fix"). |
+| `spec.triggers[].webhook.pullRequest.commentCommands` | `[]string` | no | - | maxItems: `8` | CommentCommands lists comment commands that may trigger a run on demand (for example "@faberops-bot review" or "@faberops-bot fix"). |
 | `spec.triggers[].webhook.pullRequest.commitStatusContext` | `string` | no | `"faber/review"` | maxLength: `128` | CommitStatusContext is the commit status context used for review statuses. Defaults to faber/review. |
 | `spec.triggers[].webhook.pullRequest.maxRunsPerPR` | `integer (int32)` | no | `3` | min: `0`, max: `50` | MaxRunsPerPR caps how many runs a single pull request may start. Zero means unlimited. |
 | `spec.triggers[].webhook.pullRequest.postSkippedStatus` | `boolean` | no | - | - | PostSkippedStatus posts a skipped commit status when a pull request is excluded by a pre-check so branch protection checks stay clear. |

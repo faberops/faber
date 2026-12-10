@@ -447,7 +447,7 @@ func TestVerifiedUpgradePRSuppressesDuplicateWebhookReviewAndAllowsHumanPush(t *
 						PullRequest: &faberv1beta1.PRTriggerControls{
 							PostSkippedStatus:   true,
 							CommitStatusContext: "faber/review",
-							CommentCommands:     []string{"@faber review"},
+							CommentCommands:     []string{"@faberops-bot review"},
 						},
 					},
 				},

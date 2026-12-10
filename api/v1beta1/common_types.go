@@ -71,6 +71,12 @@ func ParseTrustLevel(raw string) TrustLevel {
 // again.
 const ConditionTypeCircuitOpen = "CircuitOpen"
 
+// ConditionTypeCircuitReset is the Automation status condition type the
+// operator publishes to preserve a manual reset cutoff when a spend cap or
+// another trip overwrites CircuitOpen. It is cleared on the next manual reset
+// or once a run succeeds.
+const ConditionTypeCircuitReset = "CircuitReset"
+
 // ActionKind enumerates typed post-run actions declared in a Playbook.
 // +kubebuilder:validation:Enum=open_pr;push_to_pr;comment_on_pr;review_pr;create_issue;k8s_action;notify;webhook
 type ActionKind string
