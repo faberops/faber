@@ -1,18 +1,29 @@
 package github
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 )
+
+func (c *Client) doJSON(ctx context.Context, token, method, endpoint, op string, body, out any, maxBytes int64, okStatuses ...int) (int, error) {
+	return forgetypes.DoJSON(ctx, forgetypes.HTTPRequest{
+		Client:     c.httpClient,
+		Method:     method,
+		URL:        endpoint,
+		Body:       body,
+		SetHeaders: func(r *http.Request) { c.setTokenHeaders(r, token) },
+		MaxBytes:   maxBytes,
+		OKStatuses: okStatuses,
+		Provider:   "github",
+		Operation:  op,
+	}, out)
+}
 
 // CreatePullRequestReview publishes a structured review on a GitHub pull request.
 // The event is always sent as one of COMMENT, REQUEST_CHANGES or APPROVE.
@@ -59,42 +70,15 @@ func (c *Client) CreatePullRequestReview(ctx context.Context, token, owner, repo
 		payloadMap["comments"] = comments
 	}
 
-	payload, err := json.Marshal(payloadMap)
-	if err != nil {
-		return nil, fmt.Errorf("github: marshal PR #%d review request: %w", req.PRNumber, err)
-	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews",
 		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), req.PRNumber)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("github: build PR #%d review request: %w", req.PRNumber, err)
-	}
-	c.setTokenHeaders(httpReq, token)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("github: create PR #%d review: %w", req.PRNumber, err)
-	}
-	defer func() {
-		err = errors.Join(err, resp.Body.Close())
-	}()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-	if err != nil {
-		return nil, fmt.Errorf("github: read PR #%d review response: %w", req.PRNumber, err)
-	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("github: create PR #%d review returned HTTP %d", req.PRNumber, resp.StatusCode)
-	}
-
 	var parsed struct {
 		ID      int64  `json:"id"`
 		HTMLURL string `json:"html_url"`
 		State   string `json:"state"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("github: decode PR #%d review response: %w", req.PRNumber, err)
+	if _, err := c.doJSON(ctx, token, http.MethodPost, endpoint, fmt.Sprintf("create PR #%d review", req.PRNumber), payloadMap, &parsed, 128*1024, http.StatusOK, http.StatusCreated); err != nil {
+		return nil, err
 	}
 	return &forgetypes.PRReviewResult{
 		ID:    parsed.ID,
@@ -116,42 +100,15 @@ func (c *Client) CreateCommitStatus(ctx context.Context, token, owner, repo stri
 	if strings.TrimSpace(req.TargetURL) != "" {
 		payloadMap["target_url"] = strings.TrimSpace(req.TargetURL)
 	}
-	payload, err := json.Marshal(payloadMap)
-	if err != nil {
-		return nil, fmt.Errorf("github: marshal commit status request: %w", err)
-	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/statuses/%s",
 		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(strings.TrimSpace(req.SHA)))
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("github: build commit status request: %w", err)
-	}
-	c.setTokenHeaders(httpReq, token)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("github: create commit status: %w", err)
-	}
-	defer func() {
-		err = errors.Join(err, resp.Body.Close())
-	}()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return nil, fmt.Errorf("github: read commit status response: %w", err)
-	}
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github: create commit status returned HTTP %d", resp.StatusCode)
-	}
-
 	var parsed struct {
 		ID    int64  `json:"id"`
 		URL   string `json:"url"`
 		State string `json:"state"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("github: decode commit status response: %w", err)
+	if _, err := c.doJSON(ctx, token, http.MethodPost, endpoint, "create commit status", payloadMap, &parsed, 64*1024, http.StatusCreated, http.StatusOK); err != nil {
+		return nil, err
 	}
 	return &forgetypes.CommitStatusResult{
 		ID:    parsed.ID,
@@ -169,39 +126,15 @@ func (c *Client) GetCollaboratorPermission(ctx context.Context, token, owner, re
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/collaborators/%s/permission",
 		c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(login))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return forgetypes.CollaboratorPermissionNone, fmt.Errorf("github: build collaborator permission request: %w", err)
-	}
-	c.setTokenHeaders(req, token)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return forgetypes.CollaboratorPermissionNone, fmt.Errorf("github: get collaborator permission for %q: %w", login, err)
-	}
-	defer func() {
-		err = errors.Join(err, resp.Body.Close())
-	}()
-
-	if resp.StatusCode == http.StatusNotFound {
-		if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 8*1024)); copyErr != nil {
-			return forgetypes.CollaboratorPermissionNone, fmt.Errorf("github: drain collaborator permission body: %w", copyErr)
-		}
-		return forgetypes.CollaboratorPermissionNone, nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return forgetypes.CollaboratorPermissionNone, fmt.Errorf("github: read collaborator permission response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return forgetypes.CollaboratorPermissionNone, fmt.Errorf("github: get collaborator permission returned HTTP %d", resp.StatusCode)
-	}
-
 	var parsed struct {
 		Permission string `json:"permission"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return forgetypes.CollaboratorPermissionNone, fmt.Errorf("github: decode collaborator permission response: %w", err)
+	status, err := c.doJSON(ctx, token, http.MethodGet, endpoint, "get collaborator permission", nil, &parsed, 64*1024, http.StatusOK, http.StatusNotFound)
+	if err != nil {
+		return forgetypes.CollaboratorPermissionNone, err
+	}
+	if status == http.StatusNotFound {
+		return forgetypes.CollaboratorPermissionNone, nil
 	}
 	return forgetypes.ParseCollaboratorPermission(parsed.Permission), nil
 }

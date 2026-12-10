@@ -1,12 +1,9 @@
 package gitea
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,7 +11,21 @@ import (
 	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 )
 
-// giteaReviewEvent maps a Faber review event onto a Gitea review event.
+func (d *Driver) doJSON(ctx context.Context, method, endpoint, op string, body, out any, maxBytes int64, okStatuses ...int) (int, error) {
+	return forgetypes.DoJSON(ctx, forgetypes.HTTPRequest{
+		Client:      d.httpClient,
+		Method:      method,
+		URL:         endpoint,
+		Body:        body,
+		SetHeaders:  d.setHeaders,
+		MaxBytes:    maxBytes,
+		OKStatuses:  okStatuses,
+		Provider:    "gitea",
+		Operation:   op,
+		RedactToken: d.token,
+	}, out)
+}
+
 func giteaReviewEvent(event forgetypes.ReviewEvent) (string, error) {
 	switch event {
 	case forgetypes.ReviewEventComment:
@@ -41,11 +52,7 @@ func (d *Driver) CreatePRReview(ctx context.Context, req forgetypes.PRReviewRequ
 	if err != nil {
 		return nil, err
 	}
-
-	payloadMap := map[string]any{
-		"body":  req.Body,
-		"event": providerEvent,
-	}
+	payloadMap := map[string]any{"body": req.Body, "event": providerEvent}
 	if len(req.Comments) > 0 {
 		comments := make([]map[string]any, 0, len(req.Comments))
 		for _, comment := range req.Comments {
@@ -62,47 +69,15 @@ func (d *Driver) CreatePRReview(ctx context.Context, req forgetypes.PRReviewRequ
 		}
 		payloadMap["comments"] = comments
 	}
-
-	payload, err := json.Marshal(payloadMap)
-	if err != nil {
-		return nil, fmt.Errorf("gitea: marshal PR #%d review request: %w", req.PRNumber, err)
-	}
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews",
-		d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), req.PRNumber)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("gitea: build PR #%d review request: %w", req.PRNumber, err)
-	}
-	d.setHeaders(httpReq)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("gitea: create PR #%d review: %w", req.PRNumber, forgetypes.SanitizeError(err, d.token))
-	}
-	defer func() {
-		err = errors.Join(err, resp.Body.Close())
-	}()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-	if err != nil {
-		return nil, fmt.Errorf("gitea: read PR #%d review response: %w", req.PRNumber, forgetypes.SanitizeError(err, d.token))
-	}
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gitea: create PR #%d review returned HTTP %d", req.PRNumber, resp.StatusCode)
-	}
-
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), req.PRNumber)
 	var parsed struct {
 		ID    int64  `json:"id"`
 		State string `json:"state"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("gitea: decode PR #%d review response: %w", req.PRNumber, err)
+	if _, err := d.doJSON(ctx, http.MethodPost, endpoint, fmt.Sprintf("create PR #%d review", req.PRNumber), payloadMap, &parsed, 128*1024, http.StatusCreated, http.StatusOK); err != nil {
+		return nil, err
 	}
-	return &forgetypes.PRReviewResult{
-		ID:    parsed.ID,
-		Event: event,
-	}, nil
+	return &forgetypes.PRReviewResult{ID: parsed.ID, Event: event}, nil
 }
 
 // SetCommitStatus publishes a commit status for a reviewed commit SHA.
@@ -122,49 +97,17 @@ func (d *Driver) SetCommitStatus(ctx context.Context, req forgetypes.CommitStatu
 	if strings.TrimSpace(req.TargetURL) != "" {
 		payloadMap["target_url"] = strings.TrimSpace(req.TargetURL)
 	}
-	payload, err := json.Marshal(payloadMap)
-	if err != nil {
-		return nil, fmt.Errorf("gitea: marshal commit status request: %w", err)
-	}
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/statuses/%s",
-		d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), url.PathEscape(strings.TrimSpace(req.SHA)))
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("gitea: build commit status request: %w", err)
-	}
-	d.setHeaders(httpReq)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("gitea: create commit status: %w", forgetypes.SanitizeError(err, d.token))
-	}
-	defer func() {
-		err = errors.Join(err, resp.Body.Close())
-	}()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return nil, fmt.Errorf("gitea: read commit status response: %w", forgetypes.SanitizeError(err, d.token))
-	}
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gitea: create commit status returned HTTP %d", resp.StatusCode)
-	}
-
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/statuses/%s", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), url.PathEscape(strings.TrimSpace(req.SHA)))
 	var parsed struct {
 		ID    int64  `json:"id"`
 		State string `json:"state"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("gitea: decode commit status response: %w", err)
+	if _, err := d.doJSON(ctx, http.MethodPost, endpoint, "create commit status", payloadMap, &parsed, 64*1024, http.StatusCreated, http.StatusOK); err != nil {
+		return nil, err
 	}
-	return &forgetypes.CommitStatusResult{
-		ID:    parsed.ID,
-		State: req.State,
-	}, nil
+	return &forgetypes.CommitStatusResult{ID: parsed.ID, State: req.State}, nil
 }
 
-// giteaCommitStatusState maps a Faber commit status state onto a Gitea state.
 func giteaCommitStatusState(state forgetypes.CommitStatusState) (string, error) {
 	switch state {
 	case forgetypes.CommitStatusStatePending:
@@ -187,41 +130,16 @@ func (d *Driver) CheckCollaboratorPermission(ctx context.Context, username strin
 	if login == "" {
 		return forgetypes.CollaboratorPermissionNone, errors.New("forge/gitea: username is required")
 	}
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/collaborators/%s/permission",
-		d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), url.PathEscape(login))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return forgetypes.CollaboratorPermissionNone, fmt.Errorf("gitea: build collaborator permission request: %w", err)
-	}
-	d.setHeaders(req)
-
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return forgetypes.CollaboratorPermissionNone, fmt.Errorf("gitea: get collaborator permission for %q: %w", login, forgetypes.SanitizeError(err, d.token))
-	}
-	defer func() {
-		err = errors.Join(err, resp.Body.Close())
-	}()
-
-	if resp.StatusCode == http.StatusNotFound {
-		if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 8*1024)); copyErr != nil {
-			return forgetypes.CollaboratorPermissionNone, fmt.Errorf("gitea: drain collaborator permission body: %w", forgetypes.SanitizeError(copyErr, d.token))
-		}
-		return forgetypes.CollaboratorPermissionNone, nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return forgetypes.CollaboratorPermissionNone, fmt.Errorf("gitea: read collaborator permission response: %w", forgetypes.SanitizeError(err, d.token))
-	}
-	if resp.StatusCode != http.StatusOK {
-		return forgetypes.CollaboratorPermissionNone, fmt.Errorf("gitea: get collaborator permission returned HTTP %d", resp.StatusCode)
-	}
-
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/collaborators/%s/permission", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), url.PathEscape(login))
 	var parsed struct {
 		Permission string `json:"permission"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return forgetypes.CollaboratorPermissionNone, fmt.Errorf("gitea: decode collaborator permission response: %w", err)
+	status, err := d.doJSON(ctx, http.MethodGet, endpoint, "get collaborator permission", nil, &parsed, 64*1024, http.StatusOK, http.StatusNotFound)
+	if err != nil {
+		return forgetypes.CollaboratorPermissionNone, err
+	}
+	if status == http.StatusNotFound {
+		return forgetypes.CollaboratorPermissionNone, nil
 	}
 	return forgetypes.ParseCollaboratorPermission(parsed.Permission), nil
 }

@@ -1,12 +1,9 @@
 package gitea
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -18,83 +15,38 @@ import (
 
 // CreateIssue creates a new Gitea/Forgejo issue or returns an existing open
 // issue with the same trimmed title when req.DedupeByTitle is true.
-func (d *Driver) CreateIssue(ctx context.Context, req forgetypes.CreateIssueRequest) (res *forgetypes.IssueResult, err error) {
+func (d *Driver) CreateIssue(ctx context.Context, req forgetypes.CreateIssueRequest) (*forgetypes.IssueResult, error) {
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		return nil, errors.New("gitea: issue title is required")
 	}
-
 	if req.DedupeByTitle {
 		existing, findErr := d.findOpenIssueByTitle(ctx, title)
 		if findErr != nil {
 			return nil, findErr
 		}
 		if existing != nil {
-			return &forgetypes.IssueResult{
-				Number:       existing.Number,
-				URL:          existing.HTMLURL,
-				Deduplicated: true,
-			}, nil
+			return &forgetypes.IssueResult{Number: existing.Number, URL: existing.HTMLURL, Deduplicated: true}, nil
 		}
 	}
-
-	bodyText := forgetypes.AppendFooterAttribution(req.Body, req.Attribution)
-	payloadMap := map[string]any{
-		"title": title,
-		"body":  bodyText,
-	}
+	payloadMap := map[string]any{"title": title, "body": forgetypes.AppendFooterAttribution(req.Body, req.Attribution)}
 	if assignees := forgetypes.NormalizeAssignees(req.Assignees); len(assignees) > 0 {
 		payloadMap["assignees"] = assignees
 	}
-
-	payload, err := json.Marshal(payloadMap)
-	if err != nil {
-		return nil, fmt.Errorf("gitea: marshal create issue request: %w", err)
-	}
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues",
-		d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo))
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("gitea: build create issue request: %w", err)
-	}
-	d.setHeaders(httpReq)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("gitea: create issue: %w", forgetypes.SanitizeError(err, d.token))
-	}
-	defer func() {
-		err = errors.Join(err, resp.Body.Close())
-	}()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-	if err != nil {
-		return nil, fmt.Errorf("gitea: read create issue response: %w", forgetypes.SanitizeError(err, d.token))
-	}
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gitea: create issue returned HTTP %d", resp.StatusCode)
-	}
-
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo))
 	var parsed struct {
 		Number  int32  `json:"number"`
 		HTMLURL string `json:"html_url"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("gitea: decode create issue response: %w", err)
+	if _, err := d.doJSON(ctx, http.MethodPost, endpoint, "create issue", payloadMap, &parsed, 128*1024, http.StatusCreated, http.StatusOK); err != nil {
+		return nil, err
 	}
-
 	if labels := forgetypes.NormalizeLabels(req.Labels); len(labels) > 0 {
 		if labelErr := d.applyLabels(ctx, parsed.Number, labels); labelErr != nil {
 			return nil, labelErr
 		}
 	}
-
-	return &forgetypes.IssueResult{
-		Number:       parsed.Number,
-		URL:          strings.TrimSpace(parsed.HTMLURL),
-		Deduplicated: false,
-	}, nil
+	return &forgetypes.IssueResult{Number: parsed.Number, URL: strings.TrimSpace(parsed.HTMLURL)}, nil
 }
 
 type giteaIssue struct {
@@ -105,8 +57,10 @@ type giteaIssue struct {
 
 func (d *Driver) findOpenIssueByTitle(ctx context.Context, title string) (*giteaIssue, error) {
 	for page := 1; page <= forgetypes.MaxReviewPages; page++ {
-		items, rawCount, err := d.listOpenIssuesPage(ctx, page)
-		if err != nil {
+		q := url.Values{"state": {"open"}, "type": {"issues"}, "limit": {strconv.Itoa(forgetypes.ReviewPageSize)}, "page": {strconv.Itoa(page)}}
+		endpoint := fmt.Sprintf("%s/repos/%s/%s/issues?%s", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), q.Encode())
+		var items []giteaIssue
+		if _, err := d.doJSON(ctx, http.MethodGet, endpoint, "list issues", nil, &items, 512*1024, http.StatusOK); err != nil {
 			return nil, err
 		}
 		for i := range items {
@@ -115,53 +69,15 @@ func (d *Driver) findOpenIssueByTitle(ctx context.Context, title string) (*gitea
 				return &items[i], nil
 			}
 		}
-		if rawCount < forgetypes.ReviewPageSize {
+		if len(items) < forgetypes.ReviewPageSize {
 			break
 		}
 	}
 	return nil, nil
 }
 
-func (d *Driver) listOpenIssuesPage(ctx context.Context, page int) (items []giteaIssue, rawCount int, err error) {
-	q := url.Values{}
-	q.Set("state", "open")
-	q.Set("type", "issues")
-	q.Set("limit", strconv.Itoa(forgetypes.ReviewPageSize))
-	q.Set("page", strconv.Itoa(page))
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues?%s",
-		d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), q.Encode())
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, 0, fmt.Errorf("gitea: build list issues request: %w", err)
-	}
-	d.setHeaders(req)
-
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return nil, 0, fmt.Errorf("gitea: list issues: %w", forgetypes.SanitizeError(err, d.token))
-	}
-	defer func() {
-		err = errors.Join(err, resp.Body.Close())
-	}()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-	if err != nil {
-		return nil, 0, fmt.Errorf("gitea: read list issues response: %w", forgetypes.SanitizeError(err, d.token))
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, 0, fmt.Errorf("gitea: list issues returned HTTP %d", resp.StatusCode)
-	}
-
-	var out []giteaIssue
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, 0, fmt.Errorf("gitea: decode list issues response: %w", err)
-	}
-	return out, len(out), nil
-}
-
 // CommentOnPR posts a markdown comment on an existing Gitea/Forgejo pull request.
-func (d *Driver) CommentOnPR(ctx context.Context, req forgetypes.CommentOnPRRequest) (res *forgetypes.CommentResult, err error) {
+func (d *Driver) CommentOnPR(ctx context.Context, req forgetypes.CommentOnPRRequest) (*forgetypes.CommentResult, error) {
 	if req.PRNumber <= 0 {
 		return nil, errors.New("gitea: pull request number must be positive")
 	}
@@ -169,52 +85,19 @@ func (d *Driver) CommentOnPR(ctx context.Context, req forgetypes.CommentOnPRRequ
 	if strings.TrimSpace(bodyText) == "" {
 		return nil, errors.New("gitea: comment body is required")
 	}
-
-	payload, err := json.Marshal(map[string]string{"body": bodyText})
-	if err != nil {
-		return nil, fmt.Errorf("gitea: marshal PR #%d comment: %w", req.PRNumber, err)
-	}
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments",
-		d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), req.PRNumber)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("gitea: build comment request for PR #%d: %w", req.PRNumber, err)
-	}
-	d.setHeaders(httpReq)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("gitea: post comment on PR #%d: %w", req.PRNumber, forgetypes.SanitizeError(err, d.token))
-	}
-	defer func() {
-		err = errors.Join(err, resp.Body.Close())
-	}()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-	if err != nil {
-		return nil, fmt.Errorf("gitea: read comment response for PR #%d: %w", req.PRNumber, forgetypes.SanitizeError(err, d.token))
-	}
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gitea: post comment on PR #%d returned HTTP %d", req.PRNumber, resp.StatusCode)
-	}
-
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), req.PRNumber)
 	var parsed struct {
 		ID      int64  `json:"id"`
 		HTMLURL string `json:"html_url"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("gitea: decode comment response for PR #%d: %w", req.PRNumber, err)
+	if _, err := d.doJSON(ctx, http.MethodPost, endpoint, fmt.Sprintf("post comment on PR #%d", req.PRNumber), map[string]string{"body": bodyText}, &parsed, 128*1024, http.StatusCreated, http.StatusOK); err != nil {
+		return nil, err
 	}
-	return &forgetypes.CommentResult{
-		ID:  parsed.ID,
-		URL: strings.TrimSpace(parsed.HTMLURL),
-	}, nil
+	return &forgetypes.CommentResult{ID: parsed.ID, URL: strings.TrimSpace(parsed.HTMLURL)}, nil
 }
 
 // PushToPR fetches PR metadata, verifies the PR is open and its author matches
-// req.AllowedAuthors (fail closed), and pushes validated file changes onto the
-// PR head branch with Co-authored-by attribution.
+// req.AllowedAuthors (fail closed), and pushes validated file changes onto the PR head branch.
 func (d *Driver) PushToPR(ctx context.Context, req forgetypes.PushToPRRequest) (*forgetypes.PRResult, error) {
 	if req.PRNumber <= 0 {
 		return nil, errors.New("gitea: pull request number must be positive")
@@ -225,7 +108,6 @@ func (d *Driver) PushToPR(ctx context.Context, req forgetypes.PushToPRRequest) (
 	if len(req.AllowedAuthors) == 0 {
 		return nil, errors.New("forge: push_to_pr denied: allowedAuthors allowlist is empty")
 	}
-
 	info, err := d.GetPullRequestInfo(ctx, req.PRNumber)
 	if err != nil {
 		return nil, err
@@ -236,7 +118,6 @@ func (d *Driver) PushToPR(ctx context.Context, req forgetypes.PushToPRRequest) (
 	if err := forgetypes.ValidatePushToPRAuthor(info.Author, req.AllowedAuthors); err != nil {
 		return nil, err
 	}
-
 	baseBranch := strings.TrimSpace(info.BaseRef)
 	if baseBranch == "" {
 		baseBranch = d.defaultBranch
@@ -244,17 +125,14 @@ func (d *Driver) PushToPR(ctx context.Context, req forgetypes.PushToPRRequest) (
 	if err := forgetypes.ValidateTargetBranch(info.HeadRef, baseBranch); err != nil {
 		return nil, err
 	}
-
 	headline := strings.TrimSpace(req.Headline)
 	if headline == "" {
 		headline = fmt.Sprintf("fix: update PR #%d", req.PRNumber)
 	}
-	commitBody := forgetypes.BuildPushToPRCommitBody(req)
 	commitMsg := headline
-	if commitBody != "" {
+	if commitBody := forgetypes.BuildPushToPRCommitBody(req); commitBody != "" {
 		commitMsg = headline + "\n\n" + commitBody
 	}
-
 	fileOps, err := d.buildFileOps(ctx, info.HeadRef, req.Diff)
 	if err != nil {
 		return nil, err
@@ -266,13 +144,11 @@ func (d *Driver) PushToPR(ctx context.Context, req forgetypes.PushToPRRequest) (
 	if err != nil {
 		return nil, err
 	}
-
 	return &forgetypes.PRResult{
 		Number:    int32(req.PRNumber), // #nosec G115 -- pull request numbers are bounded positive integers
 		URL:       info.HTMLURL,
 		Branch:    info.HeadRef,
 		CommitSHA: commitSHA,
-		Verified:  false,
 		Author:    info.Author,
 	}, nil
 }
@@ -287,7 +163,7 @@ func (d *Driver) MergePR(ctx context.Context, req forgetypes.AutoMergeRequest) (
 	return d.mergePR(ctx, req, false)
 }
 
-func (d *Driver) mergePR(ctx context.Context, req forgetypes.AutoMergeRequest, autoMerge bool) (res *forgetypes.AutoMergeResult, err error) {
+func (d *Driver) mergePR(ctx context.Context, req forgetypes.AutoMergeRequest, autoMerge bool) (*forgetypes.AutoMergeResult, error) {
 	if req.PRNumber <= 0 {
 		return nil, errors.New("gitea: pull request number must be positive")
 	}
@@ -295,11 +171,7 @@ func (d *Driver) mergePR(ctx context.Context, req forgetypes.AutoMergeRequest, a
 	if err != nil {
 		return nil, err
 	}
-
-	payloadMap := map[string]any{
-		"Do":                        string(method),
-		"merge_when_checks_succeed": autoMerge,
-	}
+	payloadMap := map[string]any{"Do": string(method), "merge_when_checks_succeed": autoMerge}
 	if strings.TrimSpace(req.CommitTitle) != "" {
 		payloadMap["MergeTitleField"] = strings.TrimSpace(req.CommitTitle)
 	}
@@ -309,36 +181,12 @@ func (d *Driver) mergePR(ctx context.Context, req forgetypes.AutoMergeRequest, a
 	if strings.TrimSpace(req.ExpectedHead) != "" {
 		payloadMap["head_commit_id"] = strings.TrimSpace(req.ExpectedHead)
 	}
-
-	payload, err := json.Marshal(payloadMap)
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/merge", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), req.PRNumber)
+	status, err := d.doJSON(ctx, http.MethodPost, endpoint, fmt.Sprintf("merge PR #%d", req.PRNumber), payloadMap, nil, 64*1024, http.StatusOK, http.StatusCreated, http.StatusNoContent)
 	if err != nil {
-		return nil, fmt.Errorf("gitea: marshal merge PR #%d request: %w", req.PRNumber, err)
+		return nil, err
 	}
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/merge",
-		d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), req.PRNumber)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("gitea: build merge PR #%d request: %w", req.PRNumber, err)
-	}
-	d.setHeaders(httpReq)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("gitea: merge PR #%d: %w", req.PRNumber, forgetypes.SanitizeError(err, d.token))
-	}
-	defer func() {
-		err = errors.Join(err, resp.Body.Close())
-	}()
-
-	if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024)); copyErr != nil {
-		return nil, fmt.Errorf("gitea: read merge PR #%d response: %w", req.PRNumber, forgetypes.SanitizeError(copyErr, d.token))
-	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
-		return nil, fmt.Errorf("gitea: merge PR #%d returned HTTP %d", req.PRNumber, resp.StatusCode)
-	}
-
-	merged := !autoMerge || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent
+	merged := !autoMerge || status == http.StatusOK || status == http.StatusNoContent
 	return &forgetypes.AutoMergeResult{
 		PRNumber:    int32(req.PRNumber), // #nosec G115 -- pull request numbers are bounded positive integers
 		Enabled:     autoMerge,
