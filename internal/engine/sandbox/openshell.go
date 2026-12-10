@@ -196,6 +196,10 @@ func BuildOpenShellPolicy(workspaceDir string, egressAllowlist []string) *opensh
 		netPolicies["faber-egress-allowlist"] = openshelltypes.NetworkPolicyRule{
 			Name:      "faber-egress-allowlist",
 			Endpoints: endpoints,
+			Binaries: []openshelltypes.PolicyNetworkBinary{
+				{Path: "/usr/bin/*"},
+				{Path: "/usr/local/bin/*"},
+			},
 		}
 	}
 
@@ -220,12 +224,25 @@ func BuildOpenShellPolicy(workspaceDir string, egressAllowlist []string) *opensh
 	}
 }
 
+func normalizeOpenShellProtocol(scheme string) string {
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "", "https", "http", "rest":
+		return "rest"
+	case "ws", "wss", "websocket":
+		return "websocket"
+	case "tcp", "graphql", "sql", "json-rpc", "mcp":
+		return strings.ToLower(strings.TrimSpace(scheme))
+	default:
+		return "rest"
+	}
+}
+
 func parseAllowlistEndpoint(raw string) (openshelltypes.PolicyNetworkEndpoint, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return openshelltypes.PolicyNetworkEndpoint{}, false
 	}
-	protocol := "https"
+	protocol := "rest"
 	var port uint32 = 443
 	hostPort := trimmed
 	if strings.Contains(trimmed, "://") {
@@ -233,18 +250,23 @@ func parseAllowlistEndpoint(raw string) (openshelltypes.PolicyNetworkEndpoint, b
 		if err != nil || strings.TrimSpace(parsed.Hostname()) == "" {
 			return openshelltypes.PolicyNetworkEndpoint{}, false
 		}
-		if parsed.Scheme != "" {
-			protocol = strings.ToLower(parsed.Scheme)
-		}
+		scheme := strings.ToLower(parsed.Scheme)
+		protocol = normalizeOpenShellProtocol(scheme)
 		host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
 		if parsed.Port() != "" {
 			if p, err := strconv.ParseUint(parsed.Port(), 10, 32); err == nil && p > 0 && p <= 65535 {
 				port = uint32(p)
 			}
-		} else if protocol == "http" {
+		} else if scheme == "http" || scheme == "ws" {
 			port = 80
 		}
-		return openshelltypes.PolicyNetworkEndpoint{Host: host, Port: port, Protocol: protocol}, true
+		return openshelltypes.PolicyNetworkEndpoint{
+			Host:        host,
+			Port:        port,
+			Protocol:    protocol,
+			Enforcement: openshelltypes.NetworkEnforcementModeEnforce,
+			Access:      openshelltypes.NetworkAccessPresetReadOnly,
+		}, true
 	}
 	if h, pStr, err := net.SplitHostPort(hostPort); err == nil {
 		host := strings.ToLower(strings.TrimSpace(h))
@@ -254,12 +276,20 @@ func parseAllowlistEndpoint(raw string) (openshelltypes.PolicyNetworkEndpoint, b
 		if p, err := strconv.ParseUint(pStr, 10, 32); err == nil && p > 0 && p <= 65535 {
 			port = uint32(p)
 		}
-		return openshelltypes.PolicyNetworkEndpoint{Host: host, Port: port, Protocol: protocol}, true
+		return openshelltypes.PolicyNetworkEndpoint{
+			Host:        host,
+			Port:        port,
+			Protocol:    protocol,
+			Enforcement: openshelltypes.NetworkEnforcementModeEnforce,
+			Access:      openshelltypes.NetworkAccessPresetReadOnly,
+		}, true
 	}
 	return openshelltypes.PolicyNetworkEndpoint{
-		Host:     strings.ToLower(hostPort),
-		Port:     port,
-		Protocol: protocol,
+		Host:        strings.ToLower(hostPort),
+		Port:        port,
+		Protocol:    protocol,
+		Enforcement: openshelltypes.NetworkEnforcementModeEnforce,
+		Access:      openshelltypes.NetworkAccessPresetReadOnly,
 	}, true
 }
 
@@ -451,10 +481,10 @@ func (c *openShellSandboxClient) run(ctx context.Context, cmd []string, cwd stri
 		defer cancel()
 	}
 	workDir := c.workspaceDir
-	if rel := strings.Trim(strings.TrimSpace(cwd), "/"); rel != "" {
-		if strings.HasPrefix(cwd, "/") {
-			workDir = cwd
-		} else {
+	if trimmed := strings.TrimSpace(cwd); trimmed != "" {
+		if strings.HasPrefix(trimmed, "/") {
+			workDir = trimmed
+		} else if rel := strings.Trim(trimmed, "/"); rel != "" {
 			workDir = c.workspaceDir + "/" + rel
 		}
 	}

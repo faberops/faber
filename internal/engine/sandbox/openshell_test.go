@@ -135,11 +135,14 @@ func TestOpenShellPolicyDefaultsAndAllowlist(t *testing.T) {
 	if !ok || len(rule.Endpoints) != 3 {
 		t.Fatalf("expected 3 allowlisted endpoints, got %+v", allowPol.NetworkPolicies)
 	}
-	if rule.Endpoints[0].Host != "registry.npmjs.org" || rule.Endpoints[0].Port != 443 || rule.Endpoints[0].Protocol != "https" {
+	if rule.Endpoints[0].Host != "registry.npmjs.org" || rule.Endpoints[0].Port != 443 || rule.Endpoints[0].Protocol != "rest" || rule.Endpoints[0].Enforcement != openshelltypes.NetworkEnforcementModeEnforce || rule.Endpoints[0].Access != openshelltypes.NetworkAccessPresetReadOnly {
 		t.Fatalf("unexpected endpoint[0]: %+v", rule.Endpoints[0])
 	}
-	if rule.Endpoints[2].Host != "internal.proxy.local" || rule.Endpoints[2].Port != 8080 || rule.Endpoints[2].Protocol != "http" {
+	if rule.Endpoints[2].Host != "internal.proxy.local" || rule.Endpoints[2].Port != 8080 || rule.Endpoints[2].Protocol != "rest" {
 		t.Fatalf("unexpected endpoint[2]: %+v", rule.Endpoints[2])
+	}
+	if len(rule.Binaries) == 0 {
+		t.Fatalf("expected allowlisted binaries for OpenShell network policy, got empty")
 	}
 }
 
