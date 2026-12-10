@@ -210,6 +210,50 @@ type FileReader interface {
 	FetchFile(ctx context.Context, ref, path string) ([]byte, bool, error)
 }
 
+// ReactionTargetKind identifies the forge object that receives an acknowledgement reaction.
+type ReactionTargetKind = forgetypes.ReactionTargetKind
+
+const (
+	// ReactionTargetIssue targets an issue or pull request by number.
+	ReactionTargetIssue = forgetypes.ReactionTargetIssue
+	// ReactionTargetIssueComment targets an issue or pull request conversation comment by ID.
+	ReactionTargetIssueComment = forgetypes.ReactionTargetIssueComment
+	// ReactionTargetPRReviewComment targets a pull request inline review comment by ID.
+	ReactionTargetPRReviewComment = forgetypes.ReactionTargetPRReviewComment
+)
+
+// Reaction identifies a supported forge reaction content value.
+type Reaction = forgetypes.Reaction
+
+const (
+	// ReactionEyes acknowledges that Faber started processing the trigger.
+	ReactionEyes = forgetypes.ReactionEyes
+	// ReactionRocket indicates Faber opened or updated a pull request.
+	ReactionRocket = forgetypes.ReactionRocket
+	// ReactionThumbsUp indicates Faber finished with nothing to change.
+	ReactionThumbsUp = forgetypes.ReactionThumbsUp
+	// ReactionConfused indicates Faber failed to complete the run.
+	ReactionConfused = forgetypes.ReactionConfused
+)
+
+// AddReactionRequest specifies a reaction to add on a forge issue or comment.
+type AddReactionRequest = forgetypes.AddReactionRequest
+
+// ReactionClient is an optional capability implemented by forge drivers that support
+// adding reactions to issues, pull requests, and comments.
+type ReactionClient interface {
+	AddReaction(ctx context.Context, req AddReactionRequest) error
+}
+
+// AsReactionClient narrows a Forge to ReactionClient when supported by the underlying driver.
+func AsReactionClient(f Forge) (ReactionClient, bool) {
+	if f == nil {
+		return nil, false
+	}
+	rc, ok := f.(ReactionClient)
+	return rc, ok
+}
+
 // AsClient narrows a Forge to Client when supported by the underlying driver.
 func AsClient(f Forge) (Client, bool) {
 	if f == nil {

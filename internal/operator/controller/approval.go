@@ -781,8 +781,13 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 	if mergeErr != nil {
 		return r.failApprovedResume(ctx, run, &auto, resolved.Connectors, stRun, cp, startedAt, now, mergeErr)
 	}
+	var routeOutcome routeExecutionOutcome
+	if handledOpenPR {
+		routeOutcome.ExecutedAction = true
+	}
 	if len(remainingRoutes) > 0 || !handledOpenPR {
-		if err := r.executeMatchedRoutes(ctx, routeDispatchOptions{
+		var execErr error
+		routeOutcome, execErr = r.executeMatchedRoutes(ctx, routeDispatchOptions{
 			Resolved:         resolved,
 			Run:              run,
 			RunID:            cp.RunID,
@@ -797,8 +802,12 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 			VerifierReason:   payload.VerifierSummary,
 			NextSeq:          nextSeq,
 			Logger:           logger,
-		}); err != nil {
-			return r.failApprovedResume(ctx, run, &auto, resolved.Connectors, stRun, cp, startedAt, now, err)
+		})
+		if execErr != nil {
+			return r.failApprovedResume(ctx, run, &auto, resolved.Connectors, stRun, cp, startedAt, now, execErr)
+		}
+		if handledOpenPR {
+			routeOutcome.ExecutedAction = true
 		}
 	}
 
@@ -858,6 +867,7 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 	}
 	if run != nil {
 		r.notifyPROpened(ctx, &auto, resolved.Connectors, run, cp.RunID)
+		r.reactRunSucceeded(ctx, resolved, run, classifySuccessOutcome(routeOutcome, tier1Res, payload.Output))
 		if run.Status.Verification != nil && run.Status.Verification.State == faberv1beta1.VerificationStateVerified {
 			r.refreshAutomationTrustStatus(ctx, &auto, pb, resolved.TrustPolicy, finishedAt)
 		}
@@ -924,6 +934,7 @@ func (r *AutomationRunReconciler) failApprovedResume(
 		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1beta1.RunPhaseFailed), tier, triggerSrc, finishedAt.Sub(startedAt), steps)
 	}
 	r.notifyRunFailed(ctx, auto, connectors, run, cp.RunID, err.Error())
+	r.reactRunFailed(ctx, auto, nil, connectors, run)
 	r.markCompletedKey(runExecutionKey(run, cp.RunID))
 	return nil
 }

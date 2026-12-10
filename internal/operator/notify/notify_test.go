@@ -630,3 +630,70 @@ func TestRouterIgnoresNonNotifyConnectorsInEventAndDefaultRoute(t *testing.T) {
 		t.Fatalf("expected empty-target NotifyRoute to skip non-notify connectors without error, got: %v", err)
 	}
 }
+
+func TestMatrixSinkAddReaction(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		gotPaths []string
+		gotKeys  []string
+		gotEvIDs []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			RelatesTo struct {
+				RelType string `json:"rel_type"`
+				EventID string `json:"event_id"`
+				Key     string `json:"key"`
+			} `json:"m.relates_to"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode matrix reaction: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if payload.RelatesTo.RelType != "m.annotation" {
+			t.Errorf("rel_type = %q, want m.annotation", payload.RelatesTo.RelType)
+		}
+		mu.Lock()
+		gotPaths = append(gotPaths, r.URL.Path)
+		gotEvIDs = append(gotEvIDs, payload.RelatesTo.EventID)
+		gotKeys = append(gotKeys, payload.RelatesTo.Key)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		if _, writeErr := w.Write([]byte(`{"event_id":"$rx1"}`)); writeErr != nil {
+			t.Errorf("write response: %v", writeErr)
+		}
+	}))
+	defer srv.Close()
+
+	sink, err := NewMatrixSink(MatrixConfig{
+		Name:          "ops-matrix",
+		HomeserverURL: srv.URL,
+		RoomID:        "!ops:example.com",
+		AccessToken:   "syt_matrix_token",
+		HTTPClient:    srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewMatrixSink: %v", err)
+	}
+
+	emojis := []string{"👀", "🚀", "👍", "😕"}
+	for _, emoji := range emojis {
+		if err := sink.AddReaction(context.Background(), "", "$trigger-ev-1", emoji, ""); err != nil {
+			t.Fatalf("AddReaction(%q): %v", emoji, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotKeys) != len(emojis) {
+		t.Fatalf("expected %d reactions, got %d", len(emojis), len(gotKeys))
+	}
+	for i, want := range emojis {
+		if !strings.Contains(gotPaths[i], "/send/m.reaction/") {
+			t.Errorf("path %d = %q, want /send/m.reaction/", i, gotPaths[i])
+		}
+		if gotEvIDs[i] != "$trigger-ev-1" || gotKeys[i] != want {
+			t.Errorf("reaction %d = (%q, %q), want ($trigger-ev-1, %q)", i, gotEvIDs[i], gotKeys[i], want)
+		}
+	}
+}

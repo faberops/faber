@@ -106,6 +106,24 @@ REST API endpoints:
 
 For `HITL` checkpoints, teams can approve or reject directly inside Slack in addition to Proba and `faberctl`. Faber verifies Slack HMAC-SHA256 signatures with a 5-minute replay window on both the admin and dedicated webhook ports (`--webhook-bind-address`), records verified actor votes atomically in the backing store (`RecordApprovalVote`), and enforces `TrustPolicy` `minApprovals` and `requireDistinctApprover` quorum rules.
 
+### Slack and Matrix Acknowledgement Reactions
+
+When a Slack Events API message or Matrix room event triggers a run, Faber acknowledges lifecycle transitions with native reactions on the triggering message instead of posting "working on it" replies. Messages are kept for findings and pull request links.
+
+| Lifecycle event | Emoji | Slack `reactions.add` name | Matrix `m.reaction` key |
+|---|---|---|---|
+| Run started | 👀 | `eyes` | `👀` |
+| Pull request opened | 🚀 | `rocket` | `🚀` |
+| Finished with nothing to change | 👍 | `+1` | `👍` |
+| Run failed (reason in normal output) | 😕 | `confused` | `😕` |
+
+Slack uses distinct keys in the `slack` `Connector` secret so inbound verification credentials are never sent as outbound API tokens:
+
+- **Inbound Events API signature verification**: reads `signingSecret` or `signing-secret` (or a custom key set in `spec.config.signingSecretKey`).
+- **Outbound reactions (`reactions.add`)**: reads `bot-token` or `botToken` (or a custom key set in `spec.config.botTokenKey`) and requires the `reactions:write` scope. A signing-only Slack connector without a bot token key skips outbound reactions.
+
+Integrations that only expose incoming webhooks (such as Discord webhooks, Apprise, and generic webhooks) have no reaction API, so Faber skips reactions rather than posting an acknowledgement comment.
+
 ## PR Reviews (`review_pr`), PR Trigger Controls, and `@faberops-bot fix`
 
 Faber supports structured pull request reviews and collaborator-triggered fix runs inside the same 7-CRD model and HITL-first `TrustPolicy` boundary.

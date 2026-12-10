@@ -289,6 +289,7 @@ type fakeForgeClient struct {
 	prCalls       []forge.SyncPRRequest
 	closedPRs     []int
 	commentCalls  []forge.CommentOnPRRequest
+	reactionCalls []forge.AddReactionRequest
 	issueCalls    []forge.CreateIssueRequest
 	pushCalls     []forge.PushToPRRequest
 	reviewCalls   []forge.PRReviewRequest
@@ -403,6 +404,13 @@ func (f *fakeForgeClient) CommentOnPR(_ context.Context, req forge.CommentOnPRRe
 	defer f.mu.Unlock()
 	f.commentCalls = append(f.commentCalls, req)
 	return &forge.CommentResult{ID: 99, URL: fmt.Sprintf("https://github.com/faberops/home-ops/pull/%d#issuecomment-99", req.PRNumber)}, nil
+}
+
+func (f *fakeForgeClient) AddReaction(_ context.Context, req forge.AddReactionRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reactionCalls = append(f.reactionCalls, req)
+	return nil
 }
 
 func (f *fakeForgeClient) PushToPR(_ context.Context, req forge.PushToPRRequest) (*forge.PRResult, error) {

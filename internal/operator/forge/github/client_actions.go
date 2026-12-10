@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 )
 
 const enableAutoMergeMutation = `
@@ -337,4 +339,65 @@ func (c *Client) MergePullRequest(ctx context.Context, token, owner, repo string
 		return "", fmt.Errorf("github: merge PR #%d did not complete", number)
 	}
 	return strings.TrimSpace(parsed.SHA), nil
+}
+
+// AddReaction adds an emoji reaction to a GitHub issue, pull request, issue comment,
+// or pull request review comment. Both HTTP 201 (created) and HTTP 200 (already
+// reacted) are treated as success.
+func (c *Client) AddReaction(
+	ctx context.Context,
+	token, owner, repo string,
+	targetKind forgetypes.ReactionTargetKind,
+	targetID int64,
+	reaction forgetypes.Reaction,
+) (err error) {
+	if targetID <= 0 {
+		return errors.New("github: reaction target ID must be positive")
+	}
+	content := strings.TrimSpace(string(reaction))
+	if content == "" {
+		return errors.New("github: reaction content is required")
+	}
+
+	var endpoint string
+	switch targetKind {
+	case forgetypes.ReactionTargetIssue:
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/issues/%d/reactions",
+			c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), targetID)
+	case forgetypes.ReactionTargetIssueComment:
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d/reactions",
+			c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), targetID)
+	case forgetypes.ReactionTargetPRReviewComment:
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/pulls/comments/%d/reactions",
+			c.apiBaseURL, url.PathEscape(owner), url.PathEscape(repo), targetID)
+	default:
+		return fmt.Errorf("github: unsupported reaction target kind %q", targetKind)
+	}
+
+	payload, err := json.Marshal(map[string]string{"content": content})
+	if err != nil {
+		return fmt.Errorf("github: marshal reaction request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("github: build reaction request: %w", err)
+	}
+	c.setTokenHeaders(req, token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("github: add reaction %q: %w", content, err)
+	}
+	defer func() {
+		if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024)); copyErr != nil {
+			err = errors.Join(err, copyErr)
+		}
+		err = errors.Join(err, resp.Body.Close())
+	}()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("github: add reaction %q returned HTTP %d", content, resp.StatusCode)
+	}
+	return nil
 }

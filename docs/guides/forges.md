@@ -16,8 +16,21 @@ GitHub supports two authentication modes:
 1. **GitHub App (Recommended for Production)**: Configured via `spec.github` (100% backwards-compatible) or `spec.forge` (`provider: github`) plus `spec.github` credentials. Mints short-lived 1-hour installation tokens from the PEM key referenced by `privateKeySecretRef` and produces GitHub-signed `Verified` commits via GraphQL `createCommitOnBranch`.
 2. **Fine-Grained PAT Quickstart (`spec.forge.tokenSecretRef`)**: Configured via `spec.forge` (`provider: github`) and `tokenSecretRef` without creating a GitHub App. Ideal for getting Tier 1 PRs running in minutes. Upgrade to `spec.github` later when you want short-lived installation tokens and `Verified` commit signatures.
 
-- **Required Permissions**: `contents: write`, `pull_requests: write`, and `metadata: read` on the target repository only. Exclude the app or token from branch-protection bypass rules.
+- **Required Permissions**: `contents: write`, `pull_requests: write`, `issues: write`, and `metadata: read` on the target repository only. Exclude the app or token from branch-protection bypass rules.
 - **GitHub Enterprise**: Set `apiBaseUrl` (or `spec.forge.baseUrl`) to your enterprise API URL (for example `https://github.example.com/api/v3`).
+
+### Acknowledgement Reactions
+
+When a GitHub webhook (`issues`, `pull_request`, `issue_comment`, or `pull_request_review_comment`) triggers a run, Faber acknowledges lifecycle transitions with native reactions on the triggering issue, pull request, or comment instead of posting "working on it" comments. Comments are kept for findings and pull request links.
+
+To enable reactions, set the webhook trigger's `connectorRef` to a Connector with `spec.type: webhook` and `spec.config.webhookProvider: github`. Point the Connector's `spec.secretRef` at the GitHub webhook signing secret. Faber only adds GitHub reactions for deliveries on that route with a valid `X-Hub-Signature-256` signature. Generic webhook routes can still trigger runs but do not add GitHub reactions.
+
+| Lifecycle event | Emoji | GitHub reaction content |
+|---|---|---|
+| Run started | 👀 | `eyes` |
+| Pull request opened | 🚀 | `rocket` |
+| Finished with nothing to change | 👍 | `+1` |
+| Run failed (reason in normal output) | 😕 | `confused` |
 
 Fine-grained PAT quickstart example:
 

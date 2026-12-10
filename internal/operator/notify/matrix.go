@@ -135,6 +135,72 @@ func (s *MatrixSink) Send(ctx context.Context, msg Notification) error {
 	)
 }
 
+type matrixReactionPayload struct {
+	RelatesTo matrixRelatesTo `json:"m.relates_to"`
+}
+
+type matrixRelatesTo struct {
+	RelType string `json:"rel_type"`
+	EventID string `json:"event_id"`
+	Key     string `json:"key"`
+}
+
+// AddReaction sends a Matrix m.reaction annotation for eventID in roomID (or the
+// sink's default roomID when roomID is empty).
+func (s *MatrixSink) AddReaction(ctx context.Context, roomID, eventID, emoji, txnID string) error {
+	targetRoom := strings.TrimSpace(roomID)
+	if targetRoom == "" {
+		targetRoom = s.roomID
+	}
+	if targetRoom == "" {
+		return fmt.Errorf("notify: matrix reaction roomId is required")
+	}
+	evID := strings.TrimSpace(eventID)
+	if evID == "" {
+		return fmt.Errorf("notify: matrix reaction eventId is required")
+	}
+	key := strings.TrimSpace(emoji)
+	if key == "" {
+		return fmt.Errorf("notify: matrix reaction key is required")
+	}
+	tx := strings.TrimSpace(txnID)
+	if tx == "" {
+		sum := sha256.Sum256([]byte(targetRoom + "|" + evID + "|" + key))
+		tx = "faber-rx-" + hex.EncodeToString(sum[:16])
+	}
+
+	endpoint := fmt.Sprintf(
+		"%s/_matrix/client/v3/rooms/%s/send/m.reaction/%s",
+		s.homeserverURL,
+		url.PathEscape(targetRoom),
+		url.PathEscape(tx),
+	)
+	payload := matrixReactionPayload{
+		RelatesTo: matrixRelatesTo{
+			RelType: "m.annotation",
+			EventID: evID,
+			Key:     key,
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("notify: marshal matrix reaction for %s: %w", s.name, err)
+	}
+	headers := map[string]string{
+		"Authorization": "Bearer " + s.accessToken,
+	}
+	return doBoundedJSONRequest(
+		ctx,
+		s.httpClient,
+		http.MethodPut,
+		endpoint,
+		body,
+		headers,
+		s.name,
+		s.accessToken,
+	)
+}
+
 func formatMatrixPlain(msg Notification) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[faber] %s", notificationHeadline(msg))
