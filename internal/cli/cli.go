@@ -124,7 +124,7 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runOverview(ctx, subArgs, &gcfg, opts)
 	case "runs":
 		return runRuns(ctx, subArgs, &gcfg, opts)
-	case "policies":
+	case "automations", "policies":
 		return runPolicies(ctx, subArgs, &gcfg, opts)
 	case "repos":
 		return runRepos(ctx, subArgs, &gcfg, opts)

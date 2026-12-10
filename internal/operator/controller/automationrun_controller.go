@@ -774,6 +774,52 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			return nil
 		}
 
+		var beforeLoop func(ctx context.Context, session runner.SandboxSession) (string, error)
+		if tier1Cfg.enabled && hasReviewPRPlaybookAction(pb) && len(tier1Cfg.validationCommands) > 0 {
+			beforeLoop = func(hookCtx context.Context, sess runner.SandboxSession) (string, error) {
+				t1Sess, ok := sess.(*sandbox.Session)
+				if !ok || t1Sess == nil {
+					return "", nil
+				}
+				gatherStart := time.Now()
+				valRes, valErr := t1Sess.RunValidation(hookCtx, tier1Cfg.validationCommands)
+				gatherDur := time.Since(gatherStart)
+				passed := valErr == nil && valRes != nil && valRes.Passed
+				logSnippet := ""
+				if valRes != nil {
+					logSnippet = strings.TrimSpace(valRes.Log)
+					if len(logSnippet) > 3000 {
+						logSnippet = logSnippet[len(logSnippet)-3000:]
+					}
+				}
+				appendStepAndPublish(hookCtx, r.Store, logger, auto.Name, &store.RunStep{
+					RunID: runID,
+					Seq:   nextSeq(),
+					Kind:  store.StepKindSandboxExec,
+					Name:  "gather_pr_checks",
+					PayloadJSON: marshalJSONOrEmpty(map[string]any{
+						"passed":     passed,
+						"commands":   tier1Cfg.validationCommands,
+						"durationMs": gatherDur.Milliseconds(),
+						"error":      errStringOrEmpty(valErr),
+						"output":     logSnippet,
+					}),
+					DurationMs: gatherDur.Milliseconds(),
+				})
+				if valErr != nil || valRes == nil {
+					return "", valErr
+				}
+				var b strings.Builder
+				b.WriteString("## Deterministic Gather Checks (Pre-Run)\n\n")
+				if valRes.Passed {
+					fmt.Fprintf(&b, "Offline PR validation (%s) PASSED before Turn 1. You do not need to re-run these checks unless you modify files.\n", strings.Join(tier1Cfg.validationCommands, " && "))
+				} else {
+					fmt.Fprintf(&b, "Offline PR validation (%s) REPORTED FINDINGS before Turn 1:\n\n%s\n", strings.Join(tier1Cfg.validationCommands, " && "), logSnippet)
+				}
+				return b.String(), nil
+			}
+		}
+
 		var beforeSubmit func(ctx context.Context, output json.RawMessage, session runner.SandboxSession) (string, error)
 		if tier1Cfg.enabled {
 			beforeSubmit = func(hookCtx context.Context, _ json.RawMessage, sess runner.SandboxSession) (string, error) {
@@ -864,6 +910,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			Compaction:         &compactionCfg,
 			Tools:              tools,
 			Sandbox:            sandboxProvider,
+			BeforeLoop:         beforeLoop,
 			BeforeSubmit:       beforeSubmit,
 			BeforeSandboxClose: beforeSandboxClose,
 			NextSeq:            nextSeq,

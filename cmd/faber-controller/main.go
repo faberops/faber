@@ -937,7 +937,7 @@ func parseFlags(args []string) (config, error) {
 	fs.BoolVar(&cfg.learningEnabled, "learning", envBoolOrDefault("FABER_LEARNING_ENABLED", true), "Enable closed-loop active learning signal capture and rules PR proposals (env FABER_LEARNING_ENABLED).")
 	fs.DurationVar(&cfg.learningInterval, "learning-interval", learning.DefaultSweepInterval, "Interval for periodic active learning rules sweeps (0 disables background sweeps).")
 	fs.BoolVar(&cfg.codeModeEnabled, "codemode-enabled", envBoolOrDefault("FABER_CODEMODE_ENABLED", true), "Enable embedded Starlark Code Mode (run_script + batch()) for read-only tools (env FABER_CODEMODE_ENABLED).")
-	fs.BoolVar(&cfg.memoryEnabled, "memory-enabled", envBoolOrDefault("FABER_MEMORY_ENABLED", false), "Enable slim FTS5/tsvector operational memory with Gold/Silver/Bronze quarantine (env FABER_MEMORY_ENABLED).")
+	fs.BoolVar(&cfg.memoryEnabled, "memory-enabled", envBoolOrDefault("FABER_MEMORY_ENABLED", true), "Enable slim FTS5/tsvector operational memory with Gold/Silver/Bronze quarantine (env FABER_MEMORY_ENABLED).")
 	var catalogSourceFlags stringSliceFlag
 	fs.Var(&catalogSourceFlags, "catalog-source", "Repeatable external catalog source URL (oci://..., dir://..., or local directory path).")
 	fs.DurationVar(&cfg.catalogRefreshInterval, "catalog-refresh-interval", envDurationOrDefault("FABER_CATALOG_REFRESH_INTERVAL", defaultCatalogRefreshInterval), "Cache TTL / refresh interval for configured catalog sources (env FABER_CATALOG_REFRESH_INTERVAL).")

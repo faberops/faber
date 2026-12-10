@@ -155,3 +155,25 @@ func TestRunner_StallDetectorAbortsRepeatedError(t *testing.T) {
 		t.Fatalf("expected abort at 3rd identical failure, ran %d turns", len(mock.calls))
 	}
 }
+
+func TestRunner_BeforeLoop_InjectsDeterministicGatherContext(t *testing.T) {
+	mock := &dynamicMockLLM{
+		fn: func(_ context.Context, _ int, req llm.Request) (*llm.Response, error) {
+			if len(req.Messages) == 0 || !strings.Contains(req.Messages[0].Content, "Offline PR validation PASSED") {
+				t.Fatalf("expected deterministic gather context in Turn 1 user message, got %+v", req.Messages)
+			}
+			return &llm.Response{Model: "m-primary", Content: `{"ok":true}`}, nil
+		},
+	}
+	r := &Runner{LLM: mock}
+	_, err := r.Run(context.Background(), RunRequest{
+		Model:       "m-primary",
+		UserMessage: "Review PR #42",
+		BeforeLoop: func(_ context.Context, _ SandboxSession) (string, error) {
+			return "## Deterministic Gather Checks\nOffline PR validation PASSED", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+}

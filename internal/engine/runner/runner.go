@@ -82,6 +82,7 @@ type RunRequest struct {
 	Compaction             *CompactionConfig
 	Tools                  []Tool
 	Sandbox                SandboxProvider
+	BeforeLoop             func(ctx context.Context, session SandboxSession) (extraContext string, err error)
 	BeforeSubmit           func(ctx context.Context, output json.RawMessage, session SandboxSession) (feedback string, err error)
 	MaxSelfCorrectAttempts int
 	PerTurnTimeout         time.Duration
@@ -261,8 +262,17 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 	}
 	r.publishEvent(runCtx, req, "run.started", startPayload)
 
+	userMsg := req.UserMessage
+	if req.BeforeLoop != nil {
+		extraCtx, gatherErr := req.BeforeLoop(runCtx, sandboxSession)
+		if gatherErr != nil {
+			logger.Warn("deterministic gather hook failed, continuing into worker loop", slog.Any("error", gatherErr))
+		} else if strings.TrimSpace(extraCtx) != "" {
+			userMsg = strings.TrimSpace(userMsg) + "\n\n" + strings.TrimSpace(extraCtx)
+		}
+	}
 	messages := []llm.Message{
-		{Role: llm.RoleUser, Content: req.UserMessage},
+		{Role: llm.RoleUser, Content: userMsg},
 	}
 	seq := 0
 	nextSeq := func() int {
