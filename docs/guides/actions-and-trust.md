@@ -169,6 +169,30 @@ When an authorized collaborator comments `@faberops-bot fix` on a pull request, 
 
 When `Playbook.spec.evidence.fetchReleaseNotes` is enabled, the controller performs a bounded, read-only HTTPS GET against `allowedHosts` (default `api.github.com`), refuses redirects to untrusted hosts, strips authentication headers on cross-origin redirects, parses JSON cleanly before bounding the rendered markdown to `maxBytes` (default `65536`), and mounts the result read-only at `/workspace/.faber-context/release-notes.md`. The Tier 1 gVisor sandbox remains strictly zero-egress (`egress: []`) and zero-secret, and `.faber-context/` is excluded from diff extraction so mounted evidence never leaks into proposed PR diffs.
 
+## Field-Level Blast Radius (`blastRadius.fields`)
+
+Playbook Git actions (`open_pr` and `push_to_pr`) can restrict not only which files and line counts a diff may touch, but also which fields of which Kubernetes objects may change:
+
+```yaml
+actions:
+  - name: raise-cpu-limit
+    kind: open_pr
+    ceiling: HITL
+    blastRadius:
+      paths:
+        - kubernetes/apps/**
+      maxFiles: 1
+      maxLines: 6
+      fields:
+        - kind: Deployment
+          namespace: payments
+          name: checkout-api
+          allowedPaths:
+            - spec.template.spec.containers[name=app].resources.limits.cpu
+```
+
+When `blastRadius.fields` is set, the operator parses the baseline and modified YAML documents before opening a pull request and denies the diff with `disallowed_field` if any changed object does not match a rule or if any modified field lies outside `allowedPaths` (including edits to other fields on the same object, edits to other objects in the same file, or added and removed objects). Omit `kind`, `namespace`, or `name` on a rule to match any value for that selector. Path expressions support dotted keys (including Kubernetes annotations such as `metadata.annotations.cert-manager.io/inject-ca-from`), named list selectors (`containers[name=app]`, `env[name=DB_POOL_MAX_SIZE]`), and wildcards (`containers[*]`). Playbooks that omit `blastRadius.fields` keep path, file, and line-count checks unchanged.
+
 ## Change Freezes and Opt-In `k8s_action`
 
 Declare recurring freeze windows on `TrustPolicy.spec.changeFreeze.windows` (`downgrade_to_hitl`, `observe_only`, or `block`). Overnight windows (`startHour > endHour`) automatically evaluate against the previous weekday after midnight.

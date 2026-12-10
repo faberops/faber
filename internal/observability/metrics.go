@@ -33,6 +33,8 @@ type DenialReason string
 const (
 	// DenialReasonDeniedPath indicates a diff touched a forbidden path.
 	DenialReasonDeniedPath DenialReason = "denied_path"
+	// DenialReasonDisallowedField indicates a diff modified an object or field outside blastRadius.fields.
+	DenialReasonDisallowedField DenialReason = "disallowed_field"
 	// DenialReasonDiffTooLarge indicates a diff exceeded file or line limits.
 	DenialReasonDiffTooLarge DenialReason = "diff_too_large"
 	// DenialReasonSecretDetected indicates the secret scanner flagged a diff.
