@@ -48,6 +48,10 @@ type Attribution struct {
 // ErrUnsupported marks a forge operation that the target provider cannot perform.
 var ErrUnsupported = errors.New("forge: operation is not supported by this provider")
 
+// ErrMergeNotReady marks a transient PR merge refusal (for example HTTP 405/409
+// while checks are pending, branch protection is settling, or mergeability is computing).
+var ErrMergeNotReady = errors.New("forge: pull request is not yet mergeable")
+
 // UnsupportedError describes a forge operation that the target provider cannot perform.
 type UnsupportedError struct {
 	// Provider names the forge provider that rejected the operation.
