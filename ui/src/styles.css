@@ -3521,8 +3521,25 @@
   .act-row-btn:hover:not(:disabled) {
     background: var(--subtle);
   }
+  .act-row-btn:focus:not(:focus-visible) {
+    outline: none;
+    box-shadow: none;
+  }
   .act-row-btn:disabled {
     cursor: default;
+  }
+  .act-context-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    padding: 6px 14px;
+    font-size: 11px;
+    color: var(--ink-3);
+    background: var(--bg-muted);
+    border-bottom: 1px solid var(--line);
+  }
+  .act-ctx-item {
+    white-space: nowrap;
   }
   .act-line-left {
     display: flex;
@@ -3571,6 +3588,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    max-width: 100%;
     padding: 1px 6px;
     border-radius: 5px;
     font-size: 11px;
@@ -3579,6 +3597,11 @@
     border: 1px solid var(--line);
     color: var(--ink);
     white-space: nowrap;
+    overflow: hidden;
+  }
+  .act-chip > .mono {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .act-chip svg {
     flex: none;
