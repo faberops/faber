@@ -169,13 +169,13 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
-		Name:        "policies",
+		Name:        "automations",
 		Description: "Inspect Automation resources managed by Faber.",
 		HasSubcmds:  true,
 		Leaves: []cliLeafSpec{
 			{
-				Path:        []string{"policies", "list"},
-				Synopsis:    "faberctl policies list [flags]",
+				Path:        []string{"automations", "list"},
+				Synopsis:    "faberctl automations list [flags]",
 				Description: "List Automation resources across all watched namespaces or one namespace.",
 			},
 		},
@@ -358,30 +358,8 @@ var cliCommandTree = []cliGroupSpec{
 		},
 	},
 	{
-		Name:        "pack",
-		Description: "List, inspect, and render compiled-in Catalog playbooks locally without contacting a cluster.",
-		HasSubcmds:  true,
-		Leaves: []cliLeafSpec{
-			{
-				Path:        []string{"pack", "list"},
-				Synopsis:    "faberctl pack list [flags]",
-				Description: "List all built-in Catalog playbooks, tiers, categories, and extra RBAC requirements.",
-			},
-			{
-				Path:        []string{"pack", "inspect"},
-				Synopsis:    "faberctl pack inspect <name> [flags]",
-				Description: "Show playbook details, parameters, safety contract, required Helm RBAC snippet, and rendered Playbook + Automation YAML.",
-			},
-			{
-				Path:        []string{"pack", "render"},
-				Synopsis:    "faberctl pack render <name> [flags]",
-				Description: "Render Playbook and Automation YAML for a built-in Catalog playbook.",
-			},
-		},
-	},
-	{
 		Name:        "catalog",
-		Description: "Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `signatures`, `validators`).",
+		Description: "Search, inspect, install, diff, upgrade, validate, test, build, and publish Catalog packs (`playbooks`, `connectors`, `validators`).",
 		HasSubcmds:  true,
 		Leaves: []cliLeafSpec{
 			{

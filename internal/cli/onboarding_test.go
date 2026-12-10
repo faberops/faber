@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,99 +13,6 @@ import (
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
-
-func splitYAMLDocs(raw string) []string {
-	parts := strings.Split(raw, "\n---\n")
-	var out []string
-	for _, p := range parts {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	return out
-}
-
-func TestPackListInspectAndRender(t *testing.T) {
-	ctx := context.Background()
-
-	// 1. faberctl pack list
-	var out, errBuf bytes.Buffer
-	if err := Run(ctx, []string{"pack", "list"}, Options{Stdout: &out, Stderr: &errBuf}); err != nil {
-		t.Fatalf("pack list: %v", err)
-	}
-	for _, want := range []string{"cert-and-secret-watch", "flux-failure-fixer", "argocd-sync-fixer", "ops-hygiene", "renovate-cochange-fixer"} {
-		if !strings.Contains(out.String(), want) {
-			t.Fatalf("pack list missing %q:\n%s", want, out.String())
-		}
-	}
-
-	// 2. faberctl pack inspect cert-and-secret-watch --json
-	out.Reset()
-	errBuf.Reset()
-	if err := Run(ctx, []string{"pack", "inspect", "cert-and-secret-watch", "--json"}, Options{Stdout: &out, Stderr: &errBuf}); err != nil {
-		t.Fatalf("pack inspect: %v", err)
-	}
-	var inspected map[string]any
-	if err := json.Unmarshal(out.Bytes(), &inspected); err != nil {
-		t.Fatalf("unmarshal inspect json: %v", err)
-	}
-	if inspected["name"] != "cert-and-secret-watch" {
-		t.Fatalf("unexpected inspect name: %v", inspected["name"])
-	}
-
-	// 3. faberctl pack render cert-and-secret-watch --schedule "0 8 * * *" --tz Europe/Warsaw
-	out.Reset()
-	errBuf.Reset()
-	if err := Run(ctx, []string{"pack", "render", "cert-and-secret-watch", "--namespace", "ops", "--schedule", "0 8 * * *", "--tz", "Europe/Warsaw"}, Options{Stdout: &out, Stderr: &errBuf}); err != nil {
-		t.Fatalf("pack render minimal: %v", err)
-	}
-	docs := splitYAMLDocs(out.String())
-	if len(docs) != 2 {
-		t.Fatalf("expected 2 YAML docs (Playbook + Automation), got %d:\n%s", len(docs), out.String())
-	}
-	var pb faberv1beta1.Playbook
-	if err := sigsyaml.UnmarshalStrict([]byte(docs[0]), &pb); err != nil {
-		t.Fatalf("UnmarshalStrict Playbook: %v\n%s", err, docs[0])
-	}
-	if pb.Namespace != "ops" || pb.Name != "cert-and-secret-watch" {
-		t.Fatalf("unexpected Playbook: ns=%q name=%q", pb.Namespace, pb.Name)
-	}
-	if len(pb.Spec.Triggers) != 1 || pb.Spec.Triggers[0].Cron == nil || pb.Spec.Triggers[0].Cron.Schedule != "0 8 * * *" || pb.Spec.Triggers[0].Cron.TimeZone != "Europe/Warsaw" {
-		t.Fatalf("unexpected cron override: %+v", pb.Spec.Triggers)
-	}
-	var auto faberv1beta1.Automation
-	if err := sigsyaml.UnmarshalStrict([]byte(docs[1]), &auto); err != nil {
-		t.Fatalf("UnmarshalStrict Automation: %v\n%s", err, docs[1])
-	}
-	if auto.Namespace != "ops" || auto.Spec.PlaybookRef == nil || auto.Spec.PlaybookRef.Name != "cert-and-secret-watch" {
-		t.Fatalf("unexpected Automation: %+v", auto)
-	}
-	if !strings.Contains(errBuf.String(), "extraClusterRules:") {
-		t.Fatalf("expected required Helm RBAC on stderr, got:\n%s", errBuf.String())
-	}
-
-	// 4. faberctl pack render flux-failure-fixer --repo home-ops --expanded
-	out.Reset()
-	errBuf.Reset()
-	if err := Run(ctx, []string{"pack", "render", "flux-failure-fixer", "--repo", "home-ops", "--expanded"}, Options{Stdout: &out, Stderr: &errBuf}); err != nil {
-		t.Fatalf("pack render expanded: %v", err)
-	}
-	docs = splitYAMLDocs(out.String())
-	if len(docs) != 2 {
-		t.Fatalf("expected 2 YAML docs, got %d:\n%s", len(docs), out.String())
-	}
-	var fluxPB faberv1beta1.Playbook
-	if err := sigsyaml.UnmarshalStrict([]byte(docs[0]), &fluxPB); err != nil {
-		t.Fatalf("UnmarshalStrict flux Playbook: %v\n%s", err, docs[0])
-	}
-	var fluxAuto faberv1beta1.Automation
-	if err := sigsyaml.UnmarshalStrict([]byte(docs[1]), &fluxAuto); err != nil {
-		t.Fatalf("UnmarshalStrict flux Automation: %v\n%s", err, docs[1])
-	}
-	if fluxPB.Spec.Prompt == "" || len(fluxAuto.Spec.RepositoryRefs) != 1 || fluxAuto.Spec.RepositoryRefs[0].Name != "home-ops" {
-		t.Fatalf("unexpected flux render: promptLen=%d repos=%+v", len(fluxPB.Spec.Prompt), fluxAuto.Spec.RepositoryRefs)
-	}
-}
 
 func TestInitTier0OfflineAndClusterProbe(t *testing.T) {
 	ctx := context.Background()

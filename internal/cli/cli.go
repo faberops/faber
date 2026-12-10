@@ -148,8 +148,6 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runMemory(ctx, subArgs, &gcfg, opts)
 	case "upgrades":
 		return runUpgrades(ctx, subArgs, &gcfg, opts)
-	case "pack":
-		return runPack(ctx, subArgs, &gcfg, opts)
 	case "catalog":
 		return runCatalog(ctx, subArgs, &gcfg, opts)
 	case "init":
@@ -678,7 +676,7 @@ func runPolicies(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 		printPoliciesUsage(opts.Stdout)
 		return nil
 	case "list":
-		fs := flag.NewFlagSet("faberctl policies list", flag.ContinueOnError)
+		fs := flag.NewFlagSet("faberctl automations list", flag.ContinueOnError)
 		fs.SetOutput(opts.Stderr)
 		registerGlobalFlags(fs, gcfg)
 
@@ -1462,7 +1460,7 @@ Commands:
   proba                 Port-forward the Proba web console and print its URL (alias ui)
   overview              Show compact fleet summary
   runs                  Inspect, stream, trigger, cancel, approve or reject runs
-  policies              List Automation resources
+  automations           List Automation resources (alias: policies)
   repos                 List Repository resources
   clusters              List TargetCluster resources
   fleet                 Inspect federated spoke clusters and queue remote decisions
@@ -1474,7 +1472,6 @@ Commands:
   learning              Inspect active learning signals and propose rules pull requests
   memory                List, search, and cascading-forget operational memory entries
   upgrades              List soaking upgrades, quarantine versions, and trigger immediate upgrades
-  pack                  List, inspect, and render built-in policy presets
   catalog               Search, inspect, install, diff, upgrade, validate, test, build, and publish catalog packs
   init                  Scaffold GitOps onboarding manifests and Helm install snippet
   help                  Show this usage summary
@@ -1497,7 +1494,7 @@ Subcommands:
 }
 
 func printPoliciesUsage(w io.Writer) {
-	writeUsage(w, `Usage: faberctl policies list [--namespace <ns>]
+	writeUsage(w, `Usage: faberctl automations list [--namespace <ns>]
 `)
 }
 
