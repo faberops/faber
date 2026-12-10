@@ -26,9 +26,9 @@ const (
 	// required before a Bronze memory entry is eligible for turn-1 recall.
 	BronzePromotionReinforcements = store.MinBronzeReinforcements
 
-	// ExplicitRememberMarker is the required PR review marker for creating sticky
+	// ExplicitRememberMarker is the canonical PR review marker for creating sticky
 	// constraints or Gold operational memory from PR comments.
-	ExplicitRememberMarker = "/faber remember"
+	ExplicitRememberMarker = "@faberops-bot remember"
 
 	// SourceHITLRejection identifies Gold memory recorded from a human HITL rejection reason.
 	SourceHITLRejection = "hitl_rejection"
@@ -53,9 +53,10 @@ const (
 	briefCloseTag = "</faber-memory>"
 )
 
-var reRememberDirective = regexp.MustCompile(`(?im)^\s*(?:[-*>]\s*)?/faber\s+remember(?:\s*[:\-]\s*|\s+)(.+?)\s*$`)
+var reRememberDirective = regexp.MustCompile(`(?im)^\s*(?:[-*>]\s*)?(?:@faberops-bot|/faber)\s+remember(?:\s*[:\-]\s*|\s+)(.+?)\s*$`)
 
-// ExtractRememberDirective extracts an explicit `/faber remember ...` directive
+// ExtractRememberDirective extracts an explicit `@faberops-bot remember ...`
+// (or legacy `/faber remember ...`) directive
 // from a PR review or comment body. Offhand reviewer remarks without the explicit
 // marker return ("", false).
 func ExtractRememberDirective(body string) (string, bool) {

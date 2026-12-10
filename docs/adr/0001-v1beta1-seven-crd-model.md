@@ -84,7 +84,7 @@ Faber v2.0.0 ships operational memory with zero extra pods, backed by SQLite FTS
 
 | Tier | Source | Allowed use |
 | --- | --- | --- |
-| **Gold** | Human-authored inputs: HITL rejection reasons, explicit `/faber remember` markers, pinned facts, postmortems, and human-approved runs that later achieved `Verified` | Sticky constraints, promotion precision, eval fixtures |
+| **Gold** | Human-authored inputs: HITL rejection reasons, explicit `@faberops-bot remember` markers, pinned facts, postmortems, and human-approved runs that later achieved `Verified` | Sticky constraints, promotion precision, eval fixtures |
 | **Silver** | Automatically verified runs (`status.verification == Verified`) without human labelling | Turn-1 recalled brief, playbook context, weighted promotion precision |
 | **Bronze** | Unverified model outputs: `learnedFacts`, episodic summaries, and dead-end sandbox hypotheses | On-demand `memory_search` only. Never injected into the turn-1 brief until reinforced by a second independent run or a human. |
 
