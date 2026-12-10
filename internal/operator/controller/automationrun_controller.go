@@ -774,6 +774,73 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			return nil
 		}
 
+		var beforeSubmit func(ctx context.Context, output json.RawMessage, session runner.SandboxSession) (string, error)
+		if tier1Cfg.enabled {
+			beforeSubmit = func(hookCtx context.Context, _ json.RawMessage, sess runner.SandboxSession) (string, error) {
+				if sess == nil {
+					return "", nil
+				}
+				t1Sess, ok := sess.(*sandbox.Session)
+				if !ok {
+					return "", nil
+				}
+				diff, diffErr := t1Sess.ExtractDiff(hookCtx)
+				if diffErr != nil {
+					logger.Warn("in-loop beforeSubmit diff preview failed, deferring to post-run gate", slog.Any("error", diffErr))
+					return "", nil
+				}
+				if !(&Tier1ExecutionResult{Diff: diff}).HasChanges() {
+					return "", nil
+				}
+				var valRes *sandbox.ValidationResult
+				if len(tier1Cfg.validationCommands) > 0 {
+					var valErr error
+					valRes, valErr = t1Sess.RunValidation(hookCtx, tier1Cfg.validationCommands)
+					if valErr != nil {
+						return fmt.Sprintf("- validator execution error: %v", valErr), nil
+					}
+				}
+				// Use a metrics-free preview evaluator inside the in-loop check so
+				// authoritative denial metrics are recorded once by the post-run gate.
+				diffEval := gitopspolicy.NewEvaluator(nil)
+				var protectedWorkloads []faberv1beta1.ProtectedWorkloadSelector
+				if resolved.TrustPolicy != nil {
+					protectedWorkloads = append(protectedWorkloads, resolved.TrustPolicy.Spec.ProtectedWorkloads...)
+				}
+				if repo != nil {
+					protectedWorkloads = append(protectedWorkloads, repo.Spec.Guardrails.ProtectedWorkloads...)
+				}
+				evalRes := diffEval.Evaluate(gitopspolicy.EvalRequest{
+					PolicyName:         auto.Name,
+					Repository:         repo,
+					Automation:         &auto,
+					BlastRadius:        gitopspolicy.BlastRadiusForActions(pb.Spec.Actions),
+					ProtectedWorkloads: protectedWorkloads,
+					Diff:               diff,
+					Validation:         valRes,
+				})
+				if evalRes.Allowed {
+					return "", nil
+				}
+				var fb strings.Builder
+				for _, v := range evalRes.Violations {
+					if v.Path != "" {
+						fmt.Fprintf(&fb, "- [%s] %s: %s\n", v.Reason, v.Path, v.Message)
+					} else {
+						fmt.Fprintf(&fb, "- [%s] %s\n", v.Reason, v.Message)
+					}
+				}
+				if valRes != nil && !valRes.Passed && strings.TrimSpace(valRes.Log) != "" {
+					logTail := strings.TrimSpace(valRes.Log)
+					if len(logTail) > 800 {
+						logTail = logTail[len(logTail)-800:]
+					}
+					fmt.Fprintf(&fb, "\nValidator output:\n%s\n", logTail)
+				}
+				return fb.String(), nil
+			}
+		}
+
 		limitsSpec := limitsSpecFromEffective(eff.Limits)
 		codeModeCfg := r.effectiveCodeModeConfig()
 		compactionCfg := r.effectiveCompactionConfig()
@@ -797,6 +864,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			Compaction:         &compactionCfg,
 			Tools:              tools,
 			Sandbox:            sandboxProvider,
+			BeforeSubmit:       beforeSubmit,
 			BeforeSandboxClose: beforeSandboxClose,
 			NextSeq:            nextSeq,
 		})

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 const (
 	defaultMaxSteps             = 20
 	defaultMaxRepeatedToolCalls = 3
+	defaultMaxRepeatedErrors    = 3
 	maxLoopDetectionPeriod      = 3
 )
 
@@ -33,6 +35,8 @@ var (
 	ErrLoopDetected = errors.New("governor: repeated tool call loop detected")
 	// ErrMaxToolCallsExceeded is returned when cumulative tool calls exceed the cap.
 	ErrMaxToolCallsExceeded = errors.New("governor: max tool calls exceeded")
+	// ErrStalled is returned when the loop repeats the same failing tool error consecutively.
+	ErrStalled = errors.New("governor: run stalled on repeated identical error")
 )
 
 // IsGovernorError reports whether err matches any hard governor cap sentinel.
@@ -43,7 +47,8 @@ func IsGovernorError(err error) bool {
 		errors.Is(err, ErrMaxCostExceeded) ||
 		errors.Is(err, ErrWallTimeoutExceeded) ||
 		errors.Is(err, ErrLoopDetected) ||
-		errors.Is(err, ErrMaxToolCallsExceeded)
+		errors.Is(err, ErrMaxToolCallsExceeded) ||
+		errors.Is(err, ErrStalled)
 }
 
 // Config defines external hard execution caps for a run.
@@ -55,6 +60,7 @@ type Config struct {
 	MaxCostUSD           float64
 	WallTimeout          time.Duration
 	MaxRepeatedToolCalls int
+	MaxRepeatedErrors    int
 	Now                  func() time.Time
 }
 
@@ -119,7 +125,9 @@ type Governor struct {
 	reasoningTokens int64
 	costUSD         float64
 
-	recentToolSigs []string
+	recentToolSigs     []string
+	lastErrSig         string
+	consecutiveSameErr int
 }
 
 // New creates a Governor initialized with cfg and starts the wall-clock timer.
@@ -130,6 +138,9 @@ func New(cfg Config) *Governor {
 	}
 	if cfg.MaxRepeatedToolCalls <= 0 {
 		cfg.MaxRepeatedToolCalls = defaultMaxRepeatedToolCalls
+	}
+	if cfg.MaxRepeatedErrors <= 0 {
+		cfg.MaxRepeatedErrors = defaultMaxRepeatedErrors
 	}
 	return &Governor{
 		cfg:       cfg,
@@ -258,6 +269,54 @@ func detectRepeatingCycle(sigs []string, repeats, maxPeriod int) int {
 		}
 	}
 	return 0
+}
+
+// RecordToolOutcome tracks consecutive identical tool errors so a stuck loop
+// receives one corrective stall warning and exits cleanly as ErrStalled if it
+// repeats the exact same failure again instead of burning the remaining budget.
+func (g *Governor) RecordToolOutcome(toolName string, isError bool, output string) (warning string, err error) {
+	if g == nil {
+		return "", nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !isError {
+		g.lastErrSig = ""
+		g.consecutiveSameErr = 0
+		return "", nil
+	}
+	sig := errorSignature(toolName, output)
+	if sig == g.lastErrSig {
+		g.consecutiveSameErr++
+	} else {
+		g.lastErrSig = sig
+		g.consecutiveSameErr = 1
+	}
+	maxErr := g.cfg.MaxRepeatedErrors
+	if maxErr <= 0 {
+		maxErr = defaultMaxRepeatedErrors
+	}
+	if g.consecutiveSameErr >= maxErr {
+		return "", fmt.Errorf("%w: tool %q failed %d consecutive times with the same error", ErrStalled, toolName, g.consecutiveSameErr)
+	}
+	if maxErr >= 2 && g.consecutiveSameErr == maxErr-1 {
+		return fmt.Sprintf("[STALL WARNING] Tool %q failed %d consecutive times with the same error. Change your approach, inspect mounted context files under /workspace/.faber-context/, or call submit_result with your current evidence instead of retrying the same failing action.", toolName, g.consecutiveSameErr), nil
+	}
+	return "", nil
+}
+
+func errorSignature(toolName, output string) string {
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" {
+		return toolName + ":empty"
+	}
+	fields := strings.Fields(trimmed)
+	joined := strings.Join(fields, " ")
+	if len(joined) > 160 {
+		joined = joined[:160]
+	}
+	return toolName + ":" + strings.ToLower(joined)
 }
 
 // RecordTurn updates cumulative step, token and cost counters after an LLM turn.
