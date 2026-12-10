@@ -256,3 +256,62 @@ func TestResetCircuitAPIReadOnlyAndUnauthorized(t *testing.T) {
 		t.Fatalf("RBAC denied circuit reset status = %d, want 403, body = %s", rbacRec.Code, rbacRec.Body.String())
 	}
 }
+
+func TestCircuitResetClearedOnManualReset(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	priorResetAt := now.Add(-15 * time.Minute)
+	trippedAt := now.Add(-5 * time.Minute)
+
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "faber", Name: "cap-watch", Generation: 3},
+		Spec:       faberv1beta1.AutomationSpec{PlaybookRef: &faberv1beta1.LocalObjectRef{Name: "pb"}},
+		Status: faberv1beta1.AutomationStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:               circuitConditionTypeOpen,
+					Status:             metav1.ConditionTrue,
+					Reason:             "GlobalCostCapExceeded",
+					Message:            "global 24h LLM spend cap exceeded",
+					LastTransitionTime: metav1.NewTime(trippedAt),
+				},
+				{
+					Type:               circuitConditionTypeReset,
+					Status:             metav1.ConditionTrue,
+					Reason:             circuitReasonManualReset,
+					Message:            "automation circuit breaker reset by admin",
+					LastTransitionTime: metav1.NewTime(priorResetAt),
+				},
+			},
+		},
+	}
+
+	k8sCl := newCircuitTestK8sClient(t, auto)
+	srv, _ := newTestServerWithConfig(t, func(cfg *ServerConfig) {
+		cfg.K8sClient = k8sCl
+		cfg.Now = func() time.Time { return now }
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/automations/cap-watch/circuit/reset?namespace=faber", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/automations/cap-watch/circuit/reset status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var updated faberv1beta1.Automation
+	if err := k8sCl.Get(context.Background(), types.NamespacedName{Namespace: "faber", Name: "cap-watch"}, &updated); err != nil {
+		t.Fatalf("get updated Automation: %v", err)
+	}
+	openCond := meta.FindStatusCondition(updated.Status.Conditions, circuitConditionTypeOpen)
+	if openCond == nil || openCond.Status != metav1.ConditionFalse || openCond.Reason != circuitReasonManualReset {
+		t.Fatalf("expected CircuitOpen=False/ManualReset, got %+v", openCond)
+	}
+	if !openCond.LastTransitionTime.Time.Equal(now) {
+		t.Fatalf("CircuitOpen LastTransitionTime = %v, want %v", openCond.LastTransitionTime.Time, now)
+	}
+	if resetCond := meta.FindStatusCondition(updated.Status.Conditions, circuitConditionTypeReset); resetCond != nil {
+		t.Fatalf("expected %s condition to be cleared on manual reset, got %+v", circuitConditionTypeReset, resetCond)
+	}
+}
