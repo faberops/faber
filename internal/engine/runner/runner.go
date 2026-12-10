@@ -292,11 +292,15 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 			trace.WithAttributes(attribute.String("faber.model", req.Model)),
 		)
 		start := time.Now()
+		turnSysPrompt := req.SystemPrompt
+		if codeModeActive {
+			turnSysPrompt = strings.TrimSpace(turnSysPrompt) + "\n\nStarlark Code Mode (run_script) is active for read-only Kubernetes, metrics, logs, OCI, and memory tools. Use batch([call(fn, ...), ...]) inside one run_script invocation to gather and filter evidence in parallel rather than calling tools one by one."
+		}
 		resp, callErr := r.LLM.Generate(tCtx, llm.Request{
 			Model:           req.Model,
 			FallbackModel:   req.FallbackModel,
 			RepoStandards:   req.RepoStandards,
-			SystemPrompt:    req.SystemPrompt,
+			SystemPrompt:    turnSysPrompt,
 			Messages:        msgs,
 			Tools:           toolDefs,
 			ToolChoice:      choice,

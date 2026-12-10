@@ -31,6 +31,7 @@ import (
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/catalog"
 	"github.com/faberops/faber/internal/connector/slack"
+	"github.com/faberops/faber/internal/engine/runner"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/action"
 	gitopscontext "github.com/faberops/faber/internal/operator/context"
@@ -125,6 +126,7 @@ type config struct {
 	attributionEmail               string
 	learningEnabled                bool
 	learningInterval               time.Duration
+	codeModeEnabled                bool
 	memoryEnabled                  bool
 	catalogSources                 []string
 	catalogRefreshInterval         time.Duration
@@ -588,6 +590,7 @@ func run(args []string) error {
 		CancelRegistry:          cancelRegistry,
 		WatchNamespaces:         cfg.watchNamespaces,
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
+		CodeMode:                buildCodeModeConfig(cfg.codeModeEnabled),
 		LearningEnabled:         cfg.learningEnabled,
 		MemoryEnabled:           cfg.memoryEnabled,
 		GlobalMaxCostUSD24h:     cfg.globalMaxCostUSD24h,
@@ -933,6 +936,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.attributionEmail, "attribution-email", forge.DefaultAttributionEmail, "Default Co-authored-by email address for automated commits.")
 	fs.BoolVar(&cfg.learningEnabled, "learning", envBoolOrDefault("FABER_LEARNING_ENABLED", true), "Enable closed-loop active learning signal capture and rules PR proposals (env FABER_LEARNING_ENABLED).")
 	fs.DurationVar(&cfg.learningInterval, "learning-interval", learning.DefaultSweepInterval, "Interval for periodic active learning rules sweeps (0 disables background sweeps).")
+	fs.BoolVar(&cfg.codeModeEnabled, "codemode-enabled", envBoolOrDefault("FABER_CODEMODE_ENABLED", true), "Enable embedded Starlark Code Mode (run_script + batch()) for read-only tools (env FABER_CODEMODE_ENABLED).")
 	fs.BoolVar(&cfg.memoryEnabled, "memory-enabled", envBoolOrDefault("FABER_MEMORY_ENABLED", false), "Enable slim FTS5/tsvector operational memory with Gold/Silver/Bronze quarantine (env FABER_MEMORY_ENABLED).")
 	var catalogSourceFlags stringSliceFlag
 	fs.Var(&catalogSourceFlags, "catalog-source", "Repeatable external catalog source URL (oci://..., dir://..., or local directory path).")
@@ -1135,6 +1139,12 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func buildCodeModeConfig(enabled bool) *runner.CodeModeConfig {
+	cfg := runner.DefaultCodeModeConfig()
+	cfg.Enabled = enabled
+	return &cfg
 }
 
 func envBoolOrDefault(key string, fallback bool) bool {

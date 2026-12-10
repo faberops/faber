@@ -105,6 +105,7 @@ type AutomationRunReconciler struct {
 	Notifier                    EventNotifier
 	LLMClientFactory            LLMClientFactory
 	HTTPClient                  *http.Client
+	CodeMode                    *runner.CodeModeConfig
 	Compaction                  *runner.CompactionConfig
 	WatchNamespaces             []string
 	AllowCrossNamespaceRefs     bool
@@ -617,12 +618,14 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 				return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, fmt.Errorf("build run governor: %w", govErr))
 			}
 			runGov = governor.New(govCfg)
+			codeModeCfg := r.effectiveCodeModeConfig()
 			compactionCfg := r.effectiveCompactionConfig()
 			eng = &runner.Runner{
 				LLM:        llmClient,
 				Store:      r.Store,
 				Metrics:    r.Metrics,
 				Logger:     logger,
+				CodeMode:   codeModeCfg,
 				Compaction: compactionCfg,
 			}
 		}
@@ -772,6 +775,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		}
 
 		limitsSpec := limitsSpecFromEffective(eff.Limits)
+		codeModeCfg := r.effectiveCodeModeConfig()
 		compactionCfg := r.effectiveCompactionConfig()
 		res, runErr = eng.Run(execCtx, runner.RunRequest{
 			RunID:              runID,
@@ -789,6 +793,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			OutputSchema:       outputSchema,
 			Limits:             limitsSpec,
 			Governor:           runGov,
+			CodeMode:           &codeModeCfg,
 			Compaction:         &compactionCfg,
 			Tools:              tools,
 			Sandbox:            sandboxProvider,
@@ -1413,6 +1418,13 @@ func resolveStoreRunTrustDecision(auto *faberv1beta1.Automation, resolved *Resol
 		return string(auto.Spec.Trust)
 	}
 	return ""
+}
+
+func (r *AutomationRunReconciler) effectiveCodeModeConfig() runner.CodeModeConfig {
+	if r.CodeMode != nil {
+		return *r.CodeMode
+	}
+	return runner.DefaultCodeModeConfig()
 }
 
 func (r *AutomationRunReconciler) effectiveCompactionConfig() runner.CompactionConfig {

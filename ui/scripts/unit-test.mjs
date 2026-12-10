@@ -504,3 +504,31 @@ test('ActivityLog: collapses live sandbox_run_cmd triples without Investigate/Sa
   assert.equal(stages[1].items[2].verb, 'listed');
   assert.equal(stages[1].items[2].chips[0].label, '.faber-context');
 });
+
+test('ActivityStory: groups llm_turn with dispatched tools, extracts reasoning headline, waterfall, and codemode batch', async () => {
+  const { buildActivityStory } = await import('../src/activityModel.ts');
+  const run = { id: 'run-story-1', phase: 'Succeeded', policyName: 'webhook-cert-expiry', repoName: 'home-ops' };
+  const steps = [
+    { id: 's1', seq: 1, kind: 'sandbox_exec', name: 'fetch_repo_bundle', durationMs: 1200, payloadJson: JSON.stringify({ repository: 'home-ops', branch: 'main' }) },
+    { id: 's2', seq: 2, kind: 'llm_turn', name: 'turn-1', model: 'opencode-go/deepseek-v4.1-flash', durationMs: 4200, payloadJson: JSON.stringify({ content: "I'll start by inspecting the webhook configuration and checking prior memory.", reasoning: 'Need to verify whether envoy-gateway carries an inline caBundle without cert-manager injection.' }) },
+    { id: 's3', seq: 3, kind: 'tool_call', name: 'run_script', durationMs: 0, payloadJson: JSON.stringify({ description: 'Batch inspect webhooks and memory', script: 'result(batch([call(k8s.list), call(memory.search)]))' }) },
+    { id: 's4', seq: 4, kind: 'tool_result', name: 'run_script', durationMs: 310, payloadJson: JSON.stringify({ executionSteps: 420, nestedToolCalls: 2, toolsInvoked: ['k8s.list', 'memory.search'], output: '{"ok":true}' }) },
+    { id: 's5', seq: 5, kind: 'llm_turn', name: 'turn-2', model: 'opencode-go/deepseek-v4.1-flash', durationMs: 3100, payloadJson: JSON.stringify({ reasoning: 'Decoding the inline caBundle PEM certificate to verify expiry.' }) },
+    { id: 's6', seq: 6, kind: 'tool_call', name: 'sandbox_run_cmd', durationMs: 0, payloadJson: JSON.stringify({ command: 'base64 -d /tmp/b64.txt | openssl x509 -noout -dates' }) },
+    { id: 's7', seq: 7, kind: 'sandbox_exec', name: 'sh -c base64 -d /tmp/b64.txt | openssl x509 -noout -dates', durationMs: 45, payloadJson: JSON.stringify({ command: ['sh', '-c', 'base64 -d /tmp/b64.txt | openssl x509 -noout -dates'], exitCode: 0 }) },
+    { id: 's8', seq: 8, kind: 'tool_result', name: 'sandbox_run_cmd', durationMs: 45, payloadJson: JSON.stringify({ isError: false, output: 'notAfter=Nov 9 2036 GMT' }) },
+    { id: 's9', seq: 9, kind: 'tool_call', name: 'submit_result', durationMs: 0, payloadJson: JSON.stringify({ action: 'noop', summary: 'All webhook certificates are valid for over 9 years.' }) },
+    { id: 's10', seq: 10, kind: 'tool_result', name: 'submit_result', durationMs: 5, payloadJson: JSON.stringify({ isError: false }) },
+  ];
+  const story = buildActivityStory(run, steps, { sandboxClass: 'gvisor' }, false);
+  assert.equal(story.turnCount, 2);
+  assert.equal(story.codeModeBatches, 1);
+  assert.equal(story.codeModeNestedCalls, 2);
+  assert.equal(story.verdict?.action, 'noop');
+  assert.equal(story.cards[0].kind, 'milestone');
+  assert.equal(story.cards[1].kind, 'turn');
+  assert.equal(story.cards[1].category, 'codemode');
+  assert.ok(story.cards[1].headline.includes('Inspecting the webhook configuration'));
+  assert.equal(story.cards[2].actions[0].label, 'Decoded TLS certificate');
+  assert.ok(story.waterfall.some((w) => w.category === 'codemode'));
+});
