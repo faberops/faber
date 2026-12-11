@@ -950,3 +950,90 @@ func TestAuditExportJSONLTableAndAuthToken(t *testing.T) {
 		}
 	}
 }
+
+func TestRunsRetryAndGetArtifacts(t *testing.T) {
+	now := time.Date(2026, 11, 28, 21, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runs/run-failed/retry":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(TriggerRunResponse{
+				RunID:            "run-retry-2",
+				Name:             "ops-hygiene-retry-2",
+				Namespace:        "faber",
+				PolicyName:       "ops-hygiene",
+				Phase:            "Pending",
+				RetriedFromRunID: "run-failed",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/runs/run-failed":
+			_ = json.NewEncoder(w).Encode(RunDetailResponse{
+				Run: RunRecord{
+					ID:         "run-failed",
+					Namespace:  "faber",
+					Name:       "ops-hygiene-failed",
+					PolicyName: "ops-hygiene",
+					Phase:      "Failed",
+					StartedAt:  now,
+				},
+				Steps: []RunStep{
+					{
+						ID:          "step-1",
+						RunID:       "run-failed",
+						Seq:         1,
+						Kind:        "validator",
+						Name:        "helm-lint",
+						PayloadJSON: `{"error":"chart lint failed","exitCode":1}`,
+						DurationMs:  420,
+						CreatedAt:   now,
+					},
+				},
+				Artifacts: []ArtifactMeta{
+					{
+						ID:          "art-log-1",
+						RunID:       "run-failed",
+						Kind:        "validation_log",
+						ContentType: "text/plain",
+						SizeBytes:   2048,
+						CreatedAt:   now,
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// runs retry table output
+	out, _, err := runCLI(t, []string{"--server", srv.URL, "runs", "retry", "run-failed"}, nil)
+	if err != nil {
+		t.Fatalf("runs retry failed: %v", err)
+	}
+	for _, want := range []string{"Run ID:", "run-retry-2", "Retried From:", "run-failed"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("runs retry output missing %q:\n%s", want, out)
+		}
+	}
+
+	// runs retry --json
+	out, _, err = runCLI(t, []string{"--server", srv.URL, "runs", "retry", "run-failed", "--json"}, nil)
+	if err != nil {
+		t.Fatalf("runs retry --json failed: %v", err)
+	}
+	var retryResp TriggerRunResponse
+	if err := json.Unmarshal([]byte(out), &retryResp); err != nil || retryResp.RunID != "run-retry-2" || retryResp.RetriedFromRunID != "run-failed" {
+		t.Fatalf("unexpected retry json: err=%v resp=%+v", err, retryResp)
+	}
+
+	// runs get prints step summaries and artifacts table
+	out, _, err = runCLI(t, []string{"--server", srv.URL, "runs", "get", "run-failed"}, nil)
+	if err != nil {
+		t.Fatalf("runs get failed: %v", err)
+	}
+	for _, want := range []string{"SUMMARY", "error=chart lint failed", "ARTIFACT", "art-log-1", "validation_log", "2048B"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("runs get output missing %q:\n%s", want, out)
+		}
+	}
+}

@@ -222,15 +222,16 @@ type TriggerRunRequest struct {
 	DedupeKey string          `json:"dedupeKey,omitempty"`
 }
 
-// TriggerRunResponse is returned by POST /api/v1/policies/{name}/runs.
+// TriggerRunResponse is returned by POST /api/v1/policies/{name}/runs and POST /api/v1/runs/{id}/retry.
 type TriggerRunResponse struct {
-	RunID      string `json:"runId"`
-	Name       string `json:"name"`
-	Namespace  string `json:"namespace"`
-	PolicyName string `json:"policyName"`
-	DedupeKey  string `json:"dedupeKey,omitempty"`
-	DryRun     bool   `json:"dryRun"`
-	Phase      string `json:"phase"`
+	RunID            string `json:"runId"`
+	Name             string `json:"name"`
+	Namespace        string `json:"namespace"`
+	PolicyName       string `json:"policyName"`
+	DedupeKey        string `json:"dedupeKey,omitempty"`
+	DryRun           bool   `json:"dryRun"`
+	Phase            string `json:"phase"`
+	RetriedFromRunID string `json:"retriedFromRunId,omitempty"`
 }
 
 // InvokeRequest is the JSON payload for POST /v1/invoke/{policy}.

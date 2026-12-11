@@ -175,6 +175,20 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 				},
 			},
 		},
+		"/api/v1/runs/{id}/retry": map[string]any{
+			"post": map[string]any{
+				"operationId": "retryRun",
+				"summary":     "Start a new AutomationRun from the same trigger and Automation as a terminal run",
+				"tags":        []string{"Runs"},
+				"parameters":  []map[string]any{pathParam("id", "Store run UUID")},
+				"responses": map[string]any{
+					"201": jsonResponse("Retry run created", map[string]any{"$ref": "#/components/schemas/TriggerRunResponse"}),
+					"403": jsonResponse("Forbidden by policy ACL or read-only mode", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Run or Automation not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"409": jsonResponse("Run is not in a terminal phase", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
 		"/api/v1/runs/{id}/approve": map[string]any{
 			"post": map[string]any{
 				"operationId": "approveRun",
