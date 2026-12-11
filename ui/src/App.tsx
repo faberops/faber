@@ -31,6 +31,7 @@ import type {
   WhoAmI,
 } from './types';
 import {
+  buildNavGroups,
   commitRoute,
   parseRoute,
   type InspectorTab,
@@ -306,39 +307,7 @@ export function App({ boot }: { boot: Boot }) {
   const readOnly = whoami?.uiReadOnly ?? false;
   const shortcutK = useMemo(() => (isApplePlatform() ? '⌘K' : 'Ctrl K'), []);
 
-  const navGroups = useMemo<NavGroup[]>(() => {
-    const cfgItems: { key: ViewKey; label: string }[] = [
-      { key: 'catalog', label: 'Catalog' },
-      { key: 'connectors', label: 'Connectors' },
-      { key: 'repositories', label: 'Repositories' },
-      { key: 'trustpolicies', label: 'Trust policies' },
-    ];
-    if (whoami?.fleetRole === 'hub') {
-      cfgItems.push({ key: 'targetclusters', label: 'Target clusters' });
-      cfgItems.push({ key: 'fleet', label: 'Fleet' });
-    }
-    return [
-      {
-        label: 'Operate',
-        items: [
-          { key: 'runs', label: 'Runs' },
-          { key: 'automations', label: 'Automations' },
-          { key: 'upgrades', label: 'Upgrades' },
-        ],
-      },
-      {
-        label: 'Evidence',
-        items: [
-          { key: 'memory', label: 'Memory' },
-          { key: 'audit', label: 'Audit' },
-        ],
-      },
-      {
-        label: 'Configure',
-        items: cfgItems,
-      },
-    ];
-  }, [whoami?.fleetRole]);
+  const navGroups = useMemo<NavGroup[]>(() => buildNavGroups(whoami?.fleetRole), [whoami?.fleetRole]);
 
   const showToast = useCallback((tone: 'ok' | 'fail' | 'info', title: string, detailText?: string, onRetry?: () => void) => {
     window.clearTimeout(toastTimerRef.current);

@@ -19,7 +19,7 @@ import {
   updateTypeTone,
 } from '../src/upgradesModel.ts';
 import { buildActivityStages } from '../src/activityModel.ts';
-import { buildHash, parseRoute } from '../src/urlState.ts';
+import { buildHash, buildNavGroups, parseRoute, VALID_VIEWS } from '../src/urlState.ts';
 
 test('P1-1: approve/reject is blocked on any non-runs view', () => {
   const ctx = {
@@ -531,4 +531,23 @@ test('ActivityStory: groups llm_turn with dispatched tools, extracts reasoning h
   assert.ok(story.cards[1].headline.includes('Inspecting the webhook configuration'));
   assert.equal(story.cards[2].actions[0].label, 'Decoded TLS certificate');
   assert.ok(story.waterfall.some((w) => w.category === 'codemode'));
+});
+
+test('Navigation: every active view in VALID_VIEWS is reachable from buildNavGroups', () => {
+  const standaloneKeys = new Set(buildNavGroups().flatMap((g) => g.items.map((i) => i.key)));
+  const hubKeys = new Set(buildNavGroups('hub').flatMap((g) => g.items.map((i) => i.key)));
+  const fleetOnly = new Set(['targetclusters', 'fleet']);
+
+  for (const view of VALID_VIEWS) {
+    assert.ok(hubKeys.has(view), `hub navGroups missing view: ${view}`);
+    if (!fleetOnly.has(view)) {
+      assert.ok(standaloneKeys.has(view), `standalone navGroups missing view: ${view}`);
+    }
+  }
+  const evidence = buildNavGroups().find((g) => g.label === 'Evidence');
+  assert.ok(evidence, 'Evidence nav group exists');
+  assert.deepEqual(
+    evidence.items.map((i) => i.key),
+    ['scorecard', 'memory', 'audit'],
+  );
 });
