@@ -841,7 +841,7 @@ func (v *PostMergeVerifier) recomputeAutomationTrustAfterVerification(
 		if err != nil {
 			return err
 		}
-		tp, err := selectMatchingTrustPolicy(ctx, v.k8sClient, &auto)
+		tp, err := trust.SelectMatchingPolicyForAutomation(ctx, v.k8sClient, &auto)
 		if err != nil {
 			return err
 		}

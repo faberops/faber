@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
@@ -192,6 +193,89 @@ func TestSlackInteractiveSignatureFailsClosed(t *testing.T) {
 			t.Fatalf("future skewed timestamp status = %d, want 401", rec.Code)
 		}
 	})
+}
+
+func TestSlackInteractiveSigningSecretIsScopedToRunNamespace(t *testing.T) {
+	now := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, requestSecret, opsSecret string
+		want                           int
+	}{
+		{"foreign namespace", "foreign-secret", "ops-secret", http.StatusNotFound},
+		{"run namespace", "ops-secret", "ops-secret", http.StatusOK},
+		{"both namespaces match", "foreign-secret", "foreign-secret", http.StatusOK},
+		{"operator secret", "global-secret", "ops-secret", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolver := &StaticSubjectResolver{ByEmail: map[string]SubjectMapping{"alice@example.com": {Subject: "oidc|alice"}}}
+			h, st, _, _ := newTestSlackEnv(t, now, nil, []byte("global-secret"), resolver)
+			for namespace, secret := range map[string]string{"a-foreign": "foreign-secret", "ops": tc.opsSecret} {
+				objects := []client.Object{
+					&faberv1beta1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "slack"}, Spec: faberv1beta1.ConnectorSpec{
+						Type: faberv1beta1.ConnectorTypeSlack, SecretRef: &faberv1beta1.SecretKeyRef{Name: "slack", Key: "signingSecret"},
+					}},
+					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "slack"}, Data: map[string][]byte{"signingSecret": []byte(secret)}},
+				}
+				for _, obj := range objects {
+					if err := h.k8sClient.Create(t.Context(), obj); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, makeSignedSlackRequest(t, []byte(tc.requestSecret), now.Unix(), User{ID: "U1", Email: "alice@example.com"}, ActionIDApprove, "run-uuid-1"))
+			if rec.Code != tc.want {
+				t.Errorf("HTTP status %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+			}
+			cp, err := st.GetCheckpoint(t.Context(), "run-uuid-1")
+			wantDecision := store.ApprovalDecisionPending
+			if tc.want == http.StatusOK {
+				wantDecision = store.ApprovalDecisionApproved
+			}
+			if err != nil || cp.Decision != wantDecision {
+				t.Errorf("checkpoint = %+v, %v, want %s", cp, err, wantDecision)
+			}
+		})
+	}
+}
+
+func TestSlackInteractiveUsesRestrictiveMatchingTrustPolicy(t *testing.T) {
+	now := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
+	secret := []byte("global-secret")
+	resolver := &StaticSubjectResolver{ByEmail: map[string]SubjectMapping{"bob@example.com": {Subject: "oidc|bob"}}}
+	open := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "a-open", Namespace: "ops"},
+		Spec:       faberv1beta1.TrustPolicySpec{DefaultCeiling: faberv1beta1.TrustLevelAuto},
+	}
+	h, st, _, _ := newTestSlackEnv(t, now, open, secret, resolver)
+	strict := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "z-strict", Namespace: "ops"},
+		Spec: faberv1beta1.TrustPolicySpec{
+			Selector:       &faberv1beta1.TrustPolicySelector{MatchNamespaces: []string{"workloads"}},
+			DefaultCeiling: faberv1beta1.TrustLevelHITL,
+			Approvers:      &faberv1beta1.TrustPolicyApprovers{AllowedActors: []string{"oidc|alice"}},
+		},
+	}
+	cl := h.k8sClient
+	if err := cl.Create(t.Context(), strict); err != nil {
+		t.Fatal(err)
+	}
+	var auto faberv1beta1.Automation
+	if err := cl.Get(t.Context(), types.NamespacedName{Namespace: "ops", Name: "fix-checkout"}, &auto); err != nil {
+		t.Fatal(err)
+	}
+	auto.Spec.Overrides = &faberv1beta1.AutomationOverrides{Namespaces: []string{"workloads"}}
+	if err := cl.Update(t.Context(), &auto); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, makeSignedSlackRequest(t, secret, now.Unix(), User{ID: "U2", Email: "bob@example.com"}, ActionIDApprove, "run-uuid-1"))
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("restricted approval status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+	if cp, err := st.GetCheckpoint(t.Context(), "run-uuid-1"); err != nil || cp.Decision != store.ApprovalDecisionPending {
+		t.Errorf("checkpoint = %+v, %v, want pending", cp, err)
+	}
 }
 
 func TestSlackInteractiveQuorumApproveAndPolicyEnforcement(t *testing.T) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -51,7 +50,7 @@ func (r *TrustPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	var autos faberv1beta1.AutomationList
 	if err := r.List(ctx, &autos, client.InNamespace(tp.Namespace)); err == nil {
 		for i := range autos.Items {
-			if trustPolicyMatchesAutomation(&tp, &autos.Items[i]) {
+			if trust.MatchesAutomation(&tp, &autos.Items[i]) {
 				matchedCount++
 			}
 		}
@@ -143,96 +142,6 @@ func validateTrustPolicy(tp *faberv1beta1.TrustPolicy) error {
 		}
 	}
 	return nil
-}
-
-func trustPolicyMatchesAutomation(tp *faberv1beta1.TrustPolicy, auto *faberv1beta1.Automation) bool {
-	if tp == nil || auto == nil {
-		return false
-	}
-	sel := tp.Spec.Selector
-	if sel == nil {
-		return true
-	}
-	if len(sel.MatchAutomations) > 0 && !slices.Contains(sel.MatchAutomations, auto.Name) {
-		return false
-	}
-	for k, v := range sel.MatchLabels {
-		if auto.Labels == nil || auto.Labels[k] != v {
-			return false
-		}
-	}
-	if len(sel.MatchNamespaces) > 0 {
-		var autoNamespaces []string
-		if auto.Spec.Overrides != nil {
-			autoNamespaces = auto.Spec.Overrides.Namespaces
-		}
-		if len(autoNamespaces) == 0 {
-			if !slices.Contains(sel.MatchNamespaces, auto.Namespace) {
-				return false
-			}
-		} else {
-			matched := false
-			for _, ns := range autoNamespaces {
-				if slices.Contains(sel.MatchNamespaces, ns) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// selectMatchingTrustPolicy returns the effective TrustPolicy governing auto in
-// auto.Namespace. When multiple TrustPolicies match, the most restrictive one
-// (killSwitch > lowest defaultCeiling > alphabetical name) wins.
-func selectMatchingTrustPolicy(
-	ctx context.Context,
-	reader client.Reader,
-	auto *faberv1beta1.Automation,
-) (*faberv1beta1.TrustPolicy, error) {
-	if reader == nil || auto == nil {
-		return nil, nil
-	}
-	var list faberv1beta1.TrustPolicyList
-	if err := reader.List(ctx, &list, client.InNamespace(auto.Namespace)); err != nil {
-		return nil, fmt.Errorf("list TrustPolicies in %s: %w", auto.Namespace, err)
-	}
-	var matched []*faberv1beta1.TrustPolicy
-	for i := range list.Items {
-		tp := &list.Items[i]
-		if trustPolicyMatchesAutomation(tp, auto) {
-			matched = append(matched, tp.DeepCopy())
-		}
-	}
-	if len(matched) == 0 {
-		return nil, nil
-	}
-	slices.SortFunc(matched, func(a, b *faberv1beta1.TrustPolicy) int {
-		if a.Spec.KillSwitch != b.Spec.KillSwitch {
-			if a.Spec.KillSwitch {
-				return -1
-			}
-			return 1
-		}
-		ra := trustPolicyDefaultRank(a)
-		rb := trustPolicyDefaultRank(b)
-		if ra != rb {
-			return ra - rb
-		}
-		return strings.Compare(a.Name, b.Name)
-	})
-	return matched[0], nil
-}
-
-func trustPolicyDefaultRank(tp *faberv1beta1.TrustPolicy) int {
-	if tp == nil || !tp.Spec.DefaultCeiling.IsValid() {
-		return faberv1beta1.TrustLevelHITL.Rank()
-	}
-	return tp.Spec.DefaultCeiling.Rank()
 }
 
 // SetupWithManager registers TrustPolicyReconciler with the controller manager.
