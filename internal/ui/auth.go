@@ -129,7 +129,21 @@ func isPureReadOnlyPostEndpoint(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	return r.Method == http.MethodPost && r.URL.Path == "/api/v1/catalog/render"
+	if r.Method != http.MethodPost {
+		return false
+	}
+	if r.URL.Path == "/api/v1/catalog/render" {
+		return true
+	}
+	for _, base := range []string{"/api/v1/connectors/", "/api/v1/repositories/"} {
+		if rest, ok := strings.CutPrefix(r.URL.Path, base); ok {
+			name, suffix, found := strings.Cut(rest, "/")
+			if found && name != "" && suffix == "probe" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type principalContextKey struct{}

@@ -18,6 +18,35 @@ type openAPIAutomationEntry struct {
 	playbook *faberv1beta1.Playbook
 }
 
+func credentialProbeOperation(id, tag string) map[string]any {
+	errorSchema := map[string]any{"$ref": "#/components/schemas/ErrorResponse"}
+	return map[string]any{"post": map[string]any{
+		"operationId": id,
+		"summary":     "Check configured credentials against provider metadata",
+		"description": "Requires OIDC or Kubernetes authentication. Does not update resource readiness.",
+		"tags":        []string{tag},
+		"parameters": []map[string]any{
+			pathParam("name", "Resource name"),
+			queryParam("namespace", "Resource namespace. Omit only when the controller watches exactly one namespace.", "string"),
+		},
+		"responses": map[string]any{
+			"200": jsonResponse("Sanitized probe result", map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status":  map[string]any{"type": "string", "enum": []string{"ok", "fail", "skipped"}},
+					"message": map[string]any{"type": "string"},
+				},
+			}),
+			"400": jsonResponse("Missing or invalid name or namespace", errorSchema),
+			"401": jsonResponse("Unauthenticated", errorSchema),
+			"403": jsonResponse("Live probes disabled or access denied", errorSchema),
+			"404": jsonResponse("Resource not found", errorSchema),
+			"429": jsonResponse("Probe rate limit reached", errorSchema),
+			"503": jsonResponse("Kubernetes resource access unavailable", errorSchema),
+		},
+	}}
+}
+
 func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 	targetNS, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automations", "")
 	if code != 0 {
@@ -404,6 +433,8 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 				},
 			},
 		},
+		"/api/v1/connectors/{name}/probe":   credentialProbeOperation("probeConnector", "Connectors"),
+		"/api/v1/repositories/{name}/probe": credentialProbeOperation("probeRepository", "Repositories"),
 		"/api/v1/playbooks": map[string]any{
 			"get": map[string]any{
 				"operationId": "listPlaybooks",

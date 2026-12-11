@@ -15,7 +15,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
@@ -25,6 +28,7 @@ import (
 // Repository.status.
 type RepositoryReconciler struct {
 	client.Client
+	SecretWatchNamespace    string
 	Scheme                  *runtime.Scheme
 	AllowCrossNamespaceRefs bool
 	Logger                  *slog.Logger
@@ -51,9 +55,14 @@ func (r *RepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	repo.Status.ObservedGeneration = repo.Generation
 	repo.Status.LastSyncedAt = &now
 
+	var secretErr *secretRefError
+	secretUnavailable := errors.As(valErr, &secretErr)
 	if valErr != nil {
 		repo.Status.Ready = false
 		reason := "ValidationFailed"
+		if secretUnavailable {
+			reason = reasonSecretUnavailable
+		}
 		var crossNSErr *crossNamespaceRefError
 		if errors.As(valErr, &crossNSErr) {
 			reason = reasonCrossNamespaceRefDenied
@@ -81,6 +90,9 @@ func (r *RepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return res, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("controller: update Repository status: %w", err)
+	}
+	if secretUnavailable || ((repo.Spec.Forge.TokenSecretRef != nil || repo.Spec.Forge.GitHubApp != nil) && repo.Namespace != r.SecretWatchNamespace) {
+		return ctrl.Result{RequeueAfter: secretRecheckDelay(repo.Status.Conditions, now.Time)}, nil
 	}
 	return ctrl.Result{}, nil
 }
@@ -115,12 +127,12 @@ func (r *RepositoryReconciler) validateRepository(ctx context.Context, repo *fab
 
 	if repo.Spec.Forge.TokenSecretRef != nil {
 		if err := checkSecretKey(ctx, r.Client, repo.Namespace, *repo.Spec.Forge.TokenSecretRef); err != nil {
-			return fmt.Errorf("spec.forge.tokenSecretRef: %w", err)
+			return fmt.Errorf("spec.forge.tokenSecretRef: %w", &secretRefError{err})
 		}
 	}
 	if repo.Spec.Forge.GitHubApp != nil {
 		if err := checkSecretKey(ctx, r.Client, repo.Namespace, repo.Spec.Forge.GitHubApp.SecretRef); err != nil {
-			return fmt.Errorf("spec.forge.githubApp.secretRef: %w", err)
+			return fmt.Errorf("spec.forge.githubApp.secretRef: %w", &secretRefError{err})
 		}
 	}
 
@@ -164,7 +176,32 @@ func (r *RepositoryReconciler) validateRepository(ctx context.Context, repo *fab
 
 // SetupWithManager registers RepositoryReconciler with the controller manager.
 func (r *RepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&faberv1beta1.Repository{}).
-		Complete(r)
+	b := ctrl.NewControllerManagedBy(mgr).
+		For(&faberv1beta1.Repository{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+	if r.SecretWatchNamespace != "" {
+		b.WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.requestsForSecret))
+	}
+	return b.Complete(r)
+}
+
+func (r *RepositoryReconciler) requestsForSecret(ctx context.Context, secret client.Object) []ctrl.Request {
+	var list faberv1beta1.RepositoryList
+	namespace := secret.GetNamespace()
+	if namespace != r.SecretWatchNamespace {
+		return nil
+	}
+	if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		if r.Logger != nil {
+			r.Logger.Warn("list repositorys for Secret watch failed")
+		}
+		return nil
+	}
+	var requests []ctrl.Request
+	for _, obj := range list.Items {
+		if (obj.Spec.Forge.TokenSecretRef != nil && obj.Spec.Forge.TokenSecretRef.Name == secret.GetName()) ||
+			(obj.Spec.Forge.GitHubApp != nil && obj.Spec.Forge.GitHubApp.SecretRef.Name == secret.GetName()) {
+			requests = append(requests, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&obj)})
+		}
+	}
+	return requests
 }

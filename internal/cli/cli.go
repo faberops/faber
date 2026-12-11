@@ -1286,7 +1286,7 @@ Commands:
   version               Print CLI version and query /api/v1/health (use --client for offline output)
   pilot [clean]         Run a read-only Pod readiness pilot or remove its resources
   status                Summarize controller, autonomy, sandbox, Connector and Automation health (--wait)
-  doctor                Diagnose CRDs, RBAC, sandbox, Connectors and egress with fix hints
+  doctor                Diagnose controller and resource readiness (use --live to check credentials)
   observe               Stream live runs, verdicts and trust decisions
   proba                 Port-forward the Proba web console and print its URL (alias ui)
   overview              Show compact fleet summary

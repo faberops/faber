@@ -48,6 +48,63 @@ func newForgeTestScheme(t *testing.T) *runtime.Scheme {
 	return s
 }
 
+func TestProbeRepositoryUsesProviderMetadata(t *testing.T) {
+	ref := faberv1beta1.SecretKeyRef{Name: "credential", Key: "token"}
+	const token = "test-forge-token"
+	for _, tc := range []struct {
+		name, path, header, auth string
+		provider                 faberv1beta1.ForgeProvider
+		app                      bool
+	}{
+		{"GitHub token", "/repos/owner/repo", "Authorization", "Bearer " + token, faberv1beta1.ForgeProviderGitHub, false},
+		{"GitHub App", "/repos/owner/repo", "Authorization", "Bearer " + token, faberv1beta1.ForgeProviderGitHub, true},
+		{"GitLab", "/api/v4/projects/owner%2Frepo", "PRIVATE-TOKEN", token, faberv1beta1.ForgeProviderGitLab, false},
+		{"Gitea", "/api/v1/repos/owner/repo", "Authorization", "token " + token, faberv1beta1.ForgeProviderGitea, false},
+		{"Forgejo", "/api/v1/repos/owner/repo", "Authorization", "token " + token, faberv1beta1.ForgeProviderForgejo, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.app && r.URL.Path == "/app/installations/200/access_tokens" {
+					if r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ey") {
+						t.Error("expected the signed GitHub App token exchange")
+					}
+					w.WriteHeader(http.StatusCreated)
+					if _, err := w.Write([]byte(`{"token":"test-forge-token","expires_at":"2099-01-01T00:00:00Z"}`)); err != nil {
+						t.Error(err)
+					}
+					return
+				}
+				if r.Method != http.MethodGet || r.URL.EscapedPath() != tc.path || r.Header.Get(tc.header) != tc.auth {
+					t.Errorf("unexpected forge probe: %s %s", r.Method, r.URL.EscapedPath())
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if _, err := w.Write([]byte(`{"id":123}`)); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			data := map[string][]byte{ref.Key: []byte(token)}
+			cfg := faberv1beta1.ForgeConfig{Provider: tc.provider, Owner: "owner", Repo: "repo", BaseURL: server.URL, TokenSecretRef: &ref}
+			if tc.app {
+				cfg.TokenSecretRef = nil
+				cfg.GitHubApp = &faberv1beta1.GitHubAppAuth{AppID: 100, InstallationID: 200, SecretRef: ref}
+				data[ref.Key] = generateTestRSAKeyPEM(t)
+			}
+			repo := &faberv1beta1.Repository{
+				ObjectMeta: metav1.ObjectMeta{Name: "repo", Namespace: "ops"},
+				Spec:       faberv1beta1.RepositorySpec{Forge: cfg},
+			}
+			cl := fake.NewClientBuilder().WithScheme(newForgeTestScheme(t)).WithObjects(&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: ref.Name, Namespace: repo.Namespace}, Data: data,
+			}).Build()
+			if err := forge.ProbeRepository(t.Context(), cl, repo, server.Client()); err != nil {
+				t.Fatalf("repository probe failed: %v", err)
+			}
+		})
+	}
+}
+
 func TestNewFromRepositoryProvidersAndValidation(t *testing.T) {
 	t.Parallel()
 

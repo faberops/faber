@@ -339,6 +339,19 @@ func TestManagerOptionsDisablesSecretAndConfigMapCache(t *testing.T) {
 	}
 }
 
+func TestManagerOptionsScopesSecretInformer(t *testing.T) {
+	opts := newManagerOptions(config{secretWatchNamespace: "release", watchNamespaces: []string{"team-a"}})
+	for obj, cfg := range opts.Cache.ByObject {
+		if _, ok := obj.(*corev1.Secret); ok {
+			if _, allowed := cfg.Namespaces["release"]; !allowed || len(cfg.Namespaces) != 1 {
+				t.Fatalf("Secret cache namespaces = %v, want only release", cfg.Namespaces)
+			}
+			return
+		}
+	}
+	t.Fatal("Secret informer must have an explicit namespace override")
+}
+
 func TestParseWatchNamespaceAndManagerCacheOptions(t *testing.T) {
 	t.Setenv("FABER_WATCH_NAMESPACE", "")
 

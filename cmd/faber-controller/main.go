@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -90,6 +91,7 @@ type config struct {
 	namespaceMaxCostUSD24h         float64
 	allowCrossNamespaceRefs        bool
 	watchNamespaces                []string
+	secretWatchNamespace           string
 	auditLogPath                   string
 	authMode                       ui.AuthMode
 	oidcIssuerURL                  string
@@ -216,6 +218,13 @@ func run(args []string) error {
 		return fmt.Errorf("create kubernetes clientset: %w", err)
 	}
 
+	// The chart grants Secret list/watch only in the pod's namespace.
+	if raw, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+		ns := strings.TrimSpace(string(raw))
+		if len(cfg.watchNamespaces) == 0 || slices.Contains(cfg.watchNamespaces, ns) {
+			cfg.secretWatchNamespace = ns
+		}
+	}
 	mgr, err := ctrl.NewManager(restCfg, newManagerOptions(cfg))
 	if err != nil {
 		return fmt.Errorf("create controller manager: %w", err)
@@ -476,15 +485,17 @@ func run(args []string) error {
 	}
 
 	if err := (&controller.ConnectorReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Logger: logger,
+		Client:               mgr.GetClient(),
+		SecretWatchNamespace: cfg.secretWatchNamespace,
+		Scheme:               mgr.GetScheme(),
+		Logger:               logger,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup Connector controller: %w", err)
 	}
 
 	if err := (&controller.RepositoryReconciler{
 		Client:                  mgr.GetClient(),
+		SecretWatchNamespace:    cfg.secretWatchNamespace,
 		Scheme:                  mgr.GetScheme(),
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
 		Logger:                  logger,
@@ -1069,9 +1080,8 @@ func newManagerOptions(cfg config) ctrl.Options {
 		LeaderElectionNamespace: cfg.leaderElectionNamespace,
 		Client: client.Options{
 			Cache: &client.CacheOptions{
-				// Never start cluster-wide informers for Secrets or ConfigMaps:
-				// least-privilege RBAC scopes reads strictly to the faber namespace,
-				// so bypass the manager cache and issue direct namespaced GETs.
+				// Secret watches cache metadata only. Read full Secrets and
+				// ConfigMaps through direct, namespaced GETs.
 				DisableFor: []client.Object{
 					&corev1.Secret{},
 					&corev1.ConfigMap{},
@@ -1084,8 +1094,11 @@ func newManagerOptions(cfg config) ctrl.Options {
 		for _, ns := range cfg.watchNamespaces {
 			nsMap[ns] = cache.Config{}
 		}
-		opts.Cache = cache.Options{
-			DefaultNamespaces: nsMap,
+		opts.Cache.DefaultNamespaces = nsMap
+	}
+	if ns := cfg.secretWatchNamespace; ns != "" {
+		opts.Cache.ByObject = map[client.Object]cache.ByObject{
+			&corev1.Secret{}: {Namespaces: map[string]cache.Config{ns: {}}},
 		}
 	}
 	return opts

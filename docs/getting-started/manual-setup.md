@@ -146,6 +146,14 @@ For a keyless synthetic incident, follow the [offline mock model and broken Pod 
 
 For a seven-day evaluation with real signals, configure your own model endpoint and [one trigger or alert source](../guides/triggers-and-prechecks.md). Keep the Automation at `Observe` and review output for your own workload before drawing conclusions. A hosted model can require its own credentials and incur costs. Export the same scorecard after seven days to review the resulting runs.
 
+## Check configured credentials
+
+Run `faberctl doctor` to see cached Connector and Repository readiness without contacting their providers. A resource can be ready locally even if the provider would reject its credential.
+
+Run `faberctl doctor --live` to check supported credentials against provider metadata. Enable `auth.mode=oidc` or `auth.mode=k8s` and supply a token the controller accepts. Live checks run in the controller, use no model inference, and do not send test messages. They support OpenAI-compatible and Anthropic model endpoints, Matrix, Grafana, and the supported Git forges. Doctor marks resources without a safe credential check as skipped.
+
+The controller watches Secret changes in its release namespace using the existing namespaced Role. Connector and Repository Secret references must be in the same namespace as the resource. If a Secret is missing or outside the watch scope, the controller retries the local check with backoff. For Secrets outside the release namespace, those retries still require permission to read the referenced Secret. Reconciliation never contacts providers to check credentials.
+
 ## Clean up
 
 For a disposable local cluster, delete the cluster when finished. To uninstall the chart and remove the smoke test definitions and Pod, run:

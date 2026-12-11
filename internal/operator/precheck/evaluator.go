@@ -2,13 +2,11 @@ package precheck
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -45,7 +43,6 @@ const (
 	maxEvidenceItems     = 20
 	maxEvidenceSeries    = 20
 	maxEvidenceBodyBytes = 1024
-	maxHTTPRedirects     = 5
 )
 
 // CheckOutcome records the deterministic result of evaluating one PlaybookPreCheck.
@@ -488,7 +485,7 @@ func (e *Evaluator) evalHTTP(
 		return CheckOutcome{}, fmt.Errorf("precheck %q: build http request: %w", name, err)
 	}
 	req.Header.Set("Accept", "application/json, text/plain;q=0.9, */*;q=0.5")
-	applyPreCheckAuth(req, authToken)
+	connector.ApplyHTTPAuthorization(req, authToken)
 
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
@@ -613,7 +610,7 @@ func (e *Evaluator) evalPrometheus(
 		return CheckOutcome{}, fmt.Errorf("precheck %q: build prometheus request: %w", name, err)
 	}
 	req.Header.Set("Accept", "application/json")
-	applyPreCheckAuth(req, authToken)
+	connector.ApplyHTTPAuthorization(req, authToken)
 
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
@@ -892,19 +889,6 @@ func parsePreCheckURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func applyPreCheckAuth(req *http.Request, secretVal string) {
-	trimmed := strings.TrimSpace(secretVal)
-	if trimmed == "" {
-		return
-	}
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "bearer ") || strings.HasPrefix(lower, "basic ") || strings.HasPrefix(lower, "token ") {
-		req.Header.Set("Authorization", trimmed)
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+trimmed)
-}
-
 func truncateBody(s string, maxBytes int) string {
 	trimmed := strings.TrimSpace(s)
 	if maxBytes <= 0 || len(trimmed) <= maxBytes {
@@ -914,77 +898,5 @@ func truncateBody(s string, maxBytes int) string {
 }
 
 func newPreCheckHTTPClient(timeout time.Duration) *http.Client {
-	dialer := &net.Dialer{
-		Timeout:   min(timeout, 10*time.Second),
-		KeepAlive: 30 * time.Second,
-	}
-	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   min(timeout, 10*time.Second),
-		ResponseHeaderTimeout: timeout,
-		ExpectContinueTimeout: time.Second,
-	}
-	return &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxHTTPRedirects {
-				return fmt.Errorf("precheck: stopped after %d redirects", maxHTTPRedirects)
-			}
-			if req.URL == nil || req.URL.User != nil {
-				return errors.New("precheck: redirect URL must not contain userinfo")
-			}
-			scheme := strings.ToLower(req.URL.Scheme)
-			if scheme != "http" && scheme != "https" {
-				return fmt.Errorf("precheck: disallowed redirect scheme %q", req.URL.Scheme)
-			}
-			if scheme == "http" && len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") {
-				return errors.New("precheck: redirect cannot downgrade HTTPS to HTTP")
-			}
-			if preCheckCrossedHost(req.URL, via) {
-				req.Header.Del("Authorization")
-				req.Header.Del("Proxy-Authorization")
-				req.Header.Del("Cookie")
-				req.Header.Del("Cookie2")
-			}
-			return nil
-		},
-	}
-}
-
-func preCheckCrossedHost(next *url.URL, via []*http.Request) bool {
-	nextOrigin := preCheckCanonicalOrigin(next)
-	for _, prev := range via {
-		if prev == nil || prev.URL == nil {
-			continue
-		}
-		if preCheckCanonicalOrigin(prev.URL) != nextOrigin {
-			return true
-		}
-	}
-	return false
-}
-
-func preCheckCanonicalOrigin(u *url.URL) string {
-	if u == nil {
-		return ""
-	}
-	host := strings.ToLower(u.Hostname())
-	port := u.Port()
-	if port == "" {
-		switch strings.ToLower(u.Scheme) {
-		case "https":
-			port = "443"
-		case "http":
-			port = "80"
-		}
-	}
-	if port == "" {
-		return host
-	}
-	return net.JoinHostPort(host, port)
+	return connector.NewHTTPClient(timeout)
 }

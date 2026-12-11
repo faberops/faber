@@ -22,7 +22,7 @@ Commands:
   version               Print CLI version and query /api/v1/health (use --client for offline output)
   pilot [clean]         Run a read-only Pod readiness pilot or remove its resources
   status                Summarize controller, autonomy, sandbox, Connector and Automation health (--wait)
-  doctor                Diagnose CRDs, RBAC, sandbox, Connectors and egress with fix hints
+  doctor                Diagnose controller and resource readiness (use --live to check credentials)
   observe               Stream live runs, verdicts and trust decisions
   proba                 Port-forward the Proba web console and print its URL (alias ui)
   overview              Show compact fleet summary
@@ -72,7 +72,7 @@ API commands use `--server` when set, then `FABER_SERVER`. If neither is configu
 | [`faberctl version`](#faberctl-version) | Print the `faberctl` version and query `/api/v1/health` on the configured Faber server. |
 | [`faberctl pilot`](#faberctl-pilot) | Run the bundled read-only Pod readiness pilot and show its scorecard summary. |
 | [`faberctl status`](#faberctl-status) | Summarize controller, autonomy, sandbox, Connector, Automation and run health, optionally waiting until ready with `--wait`. |
-| [`faberctl doctor`](#faberctl-doctor) | Diagnose API reachability, auth, `faberops.dev/v1beta1` CRDs, controller RBAC, agent-sandbox, Connectors and egress NetworkPolicies with actionable hints. |
+| [`faberctl doctor`](#faberctl-doctor) | Diagnose API reachability, auth, CRDs, controller RBAC, agent-sandbox, Connector and Repository readiness, and egress NetworkPolicies. |
 | [`faberctl observe`](#faberctl-observe) | Stream live run events, sandbox verdict digests and trust decisions from `/api/v1/events`, reconnecting from the last event ID. |
 | [`faberctl proba`](#faberctl-proba) | Port-forward the Proba web console Service and print or open its local URL. `faberctl ui` is an alias. |
 | [`faberctl overview`](#faberctl-overview) | Display a compact fleet summary from `/api/v1/overview`. |
@@ -162,13 +162,14 @@ Summarize controller, autonomy, sandbox, Connector, Automation and run health, o
 
 ## `faberctl doctor`
 
-Diagnose API reachability, auth, `faberops.dev/v1beta1` CRDs, controller RBAC, agent-sandbox, Connectors and egress NetworkPolicies with actionable hints.
+Diagnose API reachability, auth, CRDs, controller RBAC, agent-sandbox, Connector and Repository readiness, and egress NetworkPolicies.
 
 **Synopsis**: `faberctl doctor [flags]`
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--context` | `string` | - | Kubernetes context for the controller connection and checks |
+| `--live` | `bool` | `false` | Check credentials using authenticated live metadata probes |
 | `--namespace` | `string` | `"faber"` | Namespace of the faber release |
 | `--service-account` | `string` | `"faber"` | Controller ServiceAccount name for RBAC checks |
 
