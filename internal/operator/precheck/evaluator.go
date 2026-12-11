@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	"github.com/faberops/faber/internal/connector"
 	"github.com/faberops/faber/internal/operator/trigger"
 )
 
@@ -189,8 +190,8 @@ func (e *Evaluator) ValidatePreChecks(checks []faberv1beta1.PlaybookPreCheck) er
 
 		switch {
 		case c.Kubernetes != nil:
-			if isForbiddenSecretResource(c.Kubernetes.APIVersion, c.Kubernetes.Kind) {
-				return fmt.Errorf("precheck %q: kubernetes preChecks must not inspect core v1 Secret resources", c.Name)
+			if err := validateKubernetesResource(c.Kubernetes.APIVersion, c.Kubernetes.Kind); err != nil {
+				return fmt.Errorf("precheck %q: %w", c.Name, err)
 			}
 			var targetNS []string
 			if trimmed := strings.TrimSpace(c.Kubernetes.Namespace); trimmed != "" {
@@ -213,6 +214,11 @@ func (e *Evaluator) ValidatePreChecks(checks []faberv1beta1.PlaybookPreCheck) er
 				return fmt.Errorf("precheck %q: connector query is required", c.Name)
 			}
 			kind := connectorCheckKind(c.Connector.ConnectorType)
+			if kind == CheckKindHTTP {
+				if err := connector.ValidateHTTPQuery(c.Connector.Query); err != nil {
+					return fmt.Errorf("precheck %q: %w", c.Name, err)
+				}
+			}
 			if _, err := e.program(kind, c.Connector.PassWhen); err != nil {
 				return fmt.Errorf("precheck %q: %w", c.Name, err)
 			}
@@ -337,7 +343,10 @@ func (e *Evaluator) evalConnector(
 	if spec.ConnectorType == faberv1beta1.ConnectorTypePrometheus {
 		return e.evalPrometheus(ctx, namespace, name, conn.Spec.URL, spec.Query, spec.PassWhen, conn.Spec.SecretRef)
 	}
-	targetURL := joinConnectorURL(conn.Spec.URL, spec.Query)
+	targetURL, err := connector.ResolveHTTPQueryURL(conn.Spec.URL, spec.Query)
+	if err != nil {
+		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, err)
+	}
 	method := http.MethodGet
 	if conn.Spec.Config != nil && strings.TrimSpace(conn.Spec.Config["method"]) != "" {
 		method = conn.Spec.Config["method"]
@@ -345,24 +354,9 @@ func (e *Evaluator) evalConnector(
 	return e.evalHTTP(ctx, namespace, name, targetURL, method, spec.PassWhen, conn.Spec.SecretRef)
 }
 
-func joinConnectorURL(baseURL, queryOrPath string) string {
-	q := strings.TrimSpace(queryOrPath)
-	if strings.HasPrefix(strings.ToLower(q), "http://") || strings.HasPrefix(strings.ToLower(q), "https://") {
-		return q
-	}
-	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if q == "" || q == "/" {
-		return base
-	}
-	if strings.HasPrefix(q, "/") {
-		return base + q
-	}
-	return base + "/" + q
-}
-
 func (e *Evaluator) evalKubernetes(ctx context.Context, name string, spec faberv1beta1.K8sPreCheck) (CheckOutcome, error) {
-	if isForbiddenSecretResource(spec.APIVersion, spec.Kind) {
-		return CheckOutcome{}, fmt.Errorf("precheck %q: kubernetes preChecks must not inspect core v1 Secret resources", name)
+	if err := validateKubernetesResource(spec.APIVersion, spec.Kind); err != nil {
+		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, err)
 	}
 	if e.dynamicClient == nil {
 		return CheckOutcome{}, fmt.Errorf("precheck %q: dynamic kubernetes client is not configured", name)
@@ -371,6 +365,10 @@ func (e *Evaluator) evalKubernetes(ctx context.Context, name string, spec faberv
 	gvr, namespaced, err := e.resolveGVR(spec.APIVersion, spec.Kind)
 	if err != nil {
 		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, err)
+	}
+
+	if gvr.Group == "" && strings.EqualFold(gvr.Resource, "secrets") {
+		return CheckOutcome{}, fmt.Errorf("precheck %q: %w", name, errCoreSecretResource)
 	}
 
 	var selector labels.Selector
@@ -839,12 +837,18 @@ func (e *Evaluator) resolveGVR(apiVersion, kind string) (schema.GroupVersionReso
 	return plural, true, nil
 }
 
-func isForbiddenSecretResource(apiVersion, kind string) bool {
-	if !strings.EqualFold(strings.TrimSpace(kind), "secret") {
-		return false
+var errCoreSecretResource = errors.New("kubernetes preChecks must not inspect core v1 Secret resources")
+
+func validateKubernetesResource(apiVersion, kind string) error {
+	gv, err := schema.ParseGroupVersion(strings.TrimSpace(apiVersion))
+	if err != nil {
+		return fmt.Errorf("parse apiVersion %q: %w", apiVersion, err)
 	}
-	av := strings.TrimSpace(apiVersion)
-	return av == "" || strings.EqualFold(av, "v1")
+	kind = strings.TrimSpace(kind)
+	if gv.Group == "" && (strings.EqualFold(kind, "secret") || strings.EqualFold(kind, "secrets")) {
+		return errCoreSecretResource
+	}
+	return nil
 }
 
 func summarizeUnstructured(u *unstructured.Unstructured) map[string]any {
@@ -937,6 +941,9 @@ func newPreCheckHTTPClient(timeout time.Duration) *http.Client {
 			scheme := strings.ToLower(req.URL.Scheme)
 			if scheme != "http" && scheme != "https" {
 				return fmt.Errorf("precheck: disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			if scheme == "http" && len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") {
+				return errors.New("precheck: redirect cannot downgrade HTTPS to HTTP")
 			}
 			if preCheckCrossedHost(req.URL, via) {
 				req.Header.Del("Authorization")

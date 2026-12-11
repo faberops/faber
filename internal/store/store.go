@@ -228,6 +228,7 @@ type ArtifactMeta struct {
 type RunEvent struct {
 	ID          int64     `json:"id"`
 	RunID       string    `json:"runId"`
+	Namespace   string    `json:"namespace,omitempty"`
 	PolicyName  string    `json:"policyName,omitempty"`
 	Type        string    `json:"type"`
 	PayloadJSON string    `json:"payloadJson,omitempty"`
@@ -236,6 +237,7 @@ type RunEvent struct {
 
 // EventFilter restricts event queries and live subscriptions.
 type EventFilter struct {
+	Namespaces []string
 	RunID      string
 	PolicyName string
 	AfterID    int64

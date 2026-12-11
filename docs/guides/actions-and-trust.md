@@ -119,7 +119,7 @@ When a Slack Events API message or Matrix room event triggers a run, Faber ackno
 
 Slack uses distinct keys in the `slack` `Connector` secret so inbound verification credentials are never sent as outbound API tokens:
 
-- **Inbound Events API signature verification**: reads `signingSecret` or `signing-secret` (or a custom key set in `spec.config.signingSecretKey`).
+- **Inbound Events API signature verification**: reads `signingSecret` or `signing-secret` (or a custom key set in `spec.config.signingSecretKey`). Slack interactive approvals accept a Connector signing secret only for runs in that Connector's namespace. The operator-wide signing secret applies across namespaces.
 - **Outbound reactions (`reactions.add`)**: reads `bot-token` or `botToken` (or a custom key set in `spec.config.botTokenKey`) and requires the `reactions:write` scope. A signing-only Slack connector without a bot token key skips outbound reactions.
 
 Integrations that only expose incoming webhooks (such as Discord webhooks, Apprise, and generic webhooks) have no reaction API, so Faber skips reactions rather than posting an acknowledgement comment.

@@ -13,6 +13,7 @@ import (
 	"github.com/faberops/faber/internal/operator/action"
 	"github.com/faberops/faber/internal/operator/effective"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/trust"
 )
 
 func namedReviewAction(pb *faberv1beta1.Playbook, name string) *faberv1beta1.PlaybookAction {
@@ -174,7 +175,7 @@ func (r *AutomationRunReconciler) reconcileReviewAnswer(ctx context.Context, run
 	if reviewAct == nil || len(auto.Spec.RepositoryRefs) == 0 {
 		return nil
 	}
-	tp, err := selectMatchingTrustPolicy(ctx, r.Client, &auto)
+	tp, err := trust.SelectMatchingPolicyForAutomation(ctx, r.Client, &auto)
 	if err != nil {
 		return err
 	}

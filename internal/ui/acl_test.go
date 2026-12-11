@@ -116,6 +116,63 @@ func TestTrustedProxyWhoAmIAndVerifiedIdentityEnforcement(t *testing.T) {
 	}
 }
 
+func TestOwnerACLProtectsMCPAndUpgradeTriggers(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body string
+		discoverUpgrade  bool
+		allowedStatus    int
+	}{
+		{"MCP", "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"faber_invoke_ops_hygiene","arguments":{"target":"health.yaml","timeoutSeconds":1}}}`, false, http.StatusOK},
+		{"direct upgrade", "/api/v1/upgrades/trigger", `{"namespace":"faber","automation":"ops-hygiene","packageName":"example","targetVersion":"2"}`, false, http.StatusCreated},
+		{"discovered upgrade", "/api/v1/upgrades/trigger", `{"namespace":"faber","packageName":"example","targetVersion":"2"}`, true, http.StatusCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := samplePolicyWithSchemas("faber", "ops-hygiene")
+			objects = append(objects, &faberv1beta1.TrustPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "owners", Namespace: "faber"},
+				Spec:       faberv1beta1.TrustPolicySpec{Approvers: &faberv1beta1.TrustPolicyApprovers{AllowedActors: []string{"alice@example.com"}}},
+			})
+			cl := newFakeK8sClient(t, objects...)
+			upgrades := &stubUpgradeTriggerer{}
+			srv, _ := newTestServerWithConfig(t, func(cfg *ServerConfig) {
+				cfg.K8sClient = cl
+				cfg.Auth = AuthConfig{Mode: AuthModeNone, TrustedProxyUserHeader: "X-Remote-User"}
+				if tc.discoverUpgrade {
+					cfg.UpgradeTriggerer = upgrades
+				}
+			})
+			call := func(actor string) *httptest.ResponseRecorder {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Remote-User", actor)
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, req)
+				return rec
+			}
+			if rec := call("bob@example.com"); rec.Code != http.StatusForbidden {
+				t.Errorf("non-owner status = %d, want 403: %s", rec.Code, rec.Body.String())
+			}
+			var runs faberv1beta1.AutomationRunList
+			if err := cl.List(t.Context(), &runs); err != nil {
+				t.Fatal(err)
+			}
+			if len(runs.Items) != 0 || len(upgrades.triggered) != 0 {
+				t.Fatal("non-owner triggered an AutomationRun")
+			}
+			if rec := call("alice@example.com"); rec.Code != tc.allowedStatus {
+				t.Errorf("owner status = %d, want %d: %s", rec.Code, tc.allowedStatus, rec.Body.String())
+			}
+			if err := cl.List(t.Context(), &runs); err != nil {
+				t.Fatal(err)
+			}
+			if len(runs.Items)+len(upgrades.triggered) != 1 {
+				t.Error("owner did not trigger an AutomationRun")
+			}
+		})
+	}
+}
+
 func TestOwnerACLAndMultiApprovalQuorum(t *testing.T) {
 	sch := newACLTestScheme(t)
 	now := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)

@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	"github.com/faberops/faber/internal/connector"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/store"
 )
@@ -168,7 +169,10 @@ func (m *HTTPPollManager) SyncAutomation(ctx context.Context, auto *faberv1beta1
 		if err != nil {
 			return err
 		}
-		targetURL := resolveHTTPPollURL(conn.Spec.URL, trig.Connector.Query)
+		targetURL, err := connector.ResolveHTTPQueryURL(conn.Spec.URL, trig.Connector.Query)
+		if err != nil {
+			return fmt.Errorf("HTTP poll trigger %q: %w", trig.Name, err)
+		}
 		if _, err := validateHTTPURL(targetURL, m.allowPrivate); err != nil {
 			return err
 		}
@@ -192,21 +196,6 @@ func (m *HTTPPollManager) SyncAutomation(ctx context.Context, auto *faberv1beta1
 
 	m.replaceAutomationEntries(auto.Namespace, auto.Name, entries)
 	return nil
-}
-
-func resolveHTTPPollURL(endpoint, query string) string {
-	q := strings.TrimSpace(query)
-	if strings.HasPrefix(strings.ToLower(q), "http://") || strings.HasPrefix(strings.ToLower(q), "https://") {
-		return q
-	}
-	base := strings.TrimRight(strings.TrimSpace(endpoint), "/")
-	if q == "" {
-		return base
-	}
-	if strings.HasPrefix(q, "/") {
-		return base + q
-	}
-	return base + "/" + q
 }
 
 func (m *HTTPPollManager) replaceAutomationEntries(namespace, automationName string, entries []httpPollTriggerEntry) {

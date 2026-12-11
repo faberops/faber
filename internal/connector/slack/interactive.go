@@ -21,6 +21,7 @@ import (
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/trust"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -137,7 +138,8 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := h.now().UTC()
-	if err := h.verifySlackSignature(r.Context(), r.Header, rawBody, now); err != nil {
+	scope, err := h.verifySlackSignature(r.Context(), r.Header, rawBody, now)
+	if err != nil {
 		h.audit.Record(observability.AuditEvent{
 			EventType: observability.AuditEventAuthzDenied,
 			Actor:     "slack:unverified",
@@ -175,6 +177,33 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	runRec, err := h.store.GetRun(r.Context(), val.RunID)
+	if errors.Is(err, store.ErrNotFound) {
+		h.writeJSON(w, http.StatusNotFound, map[string]any{"error": "automation run not found", "runId": val.RunID})
+		return
+	}
+	if err != nil {
+		h.writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to load automation run"})
+		return
+	}
+
+	if !scope.global && !slices.Contains(scope.namespaces, runRec.Namespace) {
+		h.audit.Record(observability.AuditEvent{
+			EventType: observability.AuditEventAuthzDenied,
+			Namespace: runRec.Namespace,
+			RunID:     runRec.ID,
+			Actor:     "slack:unverified",
+			Outcome:   "denied",
+			Reason:    "slack_signature_namespace_mismatch",
+			Details:   map[string]any{"source": "slack_interactive"},
+		})
+		if h.metrics != nil {
+			h.metrics.IncAuthzDenied(actionName, "signature_namespace_mismatch")
+		}
+		h.writeJSON(w, http.StatusNotFound, map[string]any{"error": "automation run not found", "runId": val.RunID})
+		return
+	}
+
 	if h.subjectResolver == nil {
 		h.writeJSON(w, http.StatusForbidden, map[string]any{"error": "slack OIDC subject resolver is not configured"})
 		return
@@ -193,16 +222,6 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.metrics.IncAuthzDenied(actionName, "subject_resolution_failed")
 		}
 		h.writeJSON(w, http.StatusForbidden, map[string]any{"error": "unable to map Slack user to verified OIDC subject"})
-		return
-	}
-
-	runRec, err := h.store.GetRun(r.Context(), val.RunID)
-	if errors.Is(err, store.ErrNotFound) {
-		h.writeJSON(w, http.StatusNotFound, map[string]any{"error": "automation run not found", "runId": val.RunID})
-		return
-	}
-	if err != nil {
-		h.writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to load automation run"})
 		return
 	}
 
@@ -421,31 +440,43 @@ func (h *InteractiveHandler) secretReader() client.Reader {
 	return h.k8sClient
 }
 
+type slackSignatureScope struct {
+	global     bool
+	namespaces []string
+}
+
+type scopedSigningSecret struct {
+	namespace string
+	value     []byte
+}
+
 func (h *InteractiveHandler) verifySlackSignature(
 	ctx context.Context,
 	headers http.Header,
 	body []byte,
 	now time.Time,
-) error {
+) (slackSignatureScope, error) {
 	tsHeader := headers.Get(HeaderSlackRequestTimestamp)
 	sigHeader := headers.Get(HeaderSlackSignature)
 
-	secrets := make([][]byte, 0, 2)
+	secrets := h.loadConnectorSigningSecrets(ctx)
 	if len(h.signingSecret) > 0 {
-		secrets = append(secrets, h.signingSecret)
-	}
-	if connSecrets := h.loadConnectorSigningSecrets(ctx); len(connSecrets) > 0 {
-		secrets = append(secrets, connSecrets...)
+		secrets = append([]scopedSigningSecret{{value: h.signingSecret}}, secrets...)
 	}
 	if len(secrets) == 0 {
-		return ErrMissingSigningSecret
+		return slackSignatureScope{}, ErrMissingSigningSecret
 	}
 
+	var scope slackSignatureScope
 	var firstErr error
 	for _, sec := range secrets {
-		err := VerifyRequestSignature(sec, tsHeader, sigHeader, body, now, h.maxReplayWindow)
+		err := VerifyRequestSignature(sec.value, tsHeader, sigHeader, body, now, h.maxReplayWindow)
 		if err == nil {
-			return nil
+			if sec.namespace == "" {
+				return slackSignatureScope{global: true}, nil
+			}
+			scope.namespaces = append(scope.namespaces, sec.namespace)
+			continue
 		}
 		if firstErr == nil {
 			firstErr = err
@@ -455,13 +486,16 @@ func (h *InteractiveHandler) verifySlackSignature(
 			errors.Is(err, ErrMissingSignature) ||
 			errors.Is(err, ErrInvalidTimestamp) ||
 			errors.Is(err, ErrTimestampReplayed) {
-			return err
+			return slackSignatureScope{}, err
 		}
 	}
-	return firstErr
+	if len(scope.namespaces) > 0 {
+		return scope, nil
+	}
+	return slackSignatureScope{}, firstErr
 }
 
-func (h *InteractiveHandler) loadConnectorSigningSecrets(ctx context.Context) [][]byte {
+func (h *InteractiveHandler) loadConnectorSigningSecrets(ctx context.Context) []scopedSigningSecret {
 	reader := h.secretReader()
 	if reader == nil {
 		return nil
@@ -470,7 +504,7 @@ func (h *InteractiveHandler) loadConnectorSigningSecrets(ctx context.Context) []
 	if err := reader.List(ctx, &list); err != nil {
 		return nil
 	}
-	var out [][]byte
+	var out []scopedSigningSecret
 	for i := range list.Items {
 		c := &list.Items[i]
 		if c.Spec.Type != faberv1beta1.ConnectorTypeSlack || c.Spec.SecretRef == nil {
@@ -483,20 +517,15 @@ func (h *InteractiveHandler) loadConnectorSigningSecrets(ctx context.Context) []
 		if err := reader.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: c.Spec.SecretRef.Name}, &sec); err != nil {
 			continue
 		}
-		key := ""
-		if c.Spec.Config != nil {
-			key = strings.TrimSpace(c.Spec.Config["signingSecretKey"])
-		}
+		key := strings.TrimSpace(c.Spec.Config["signingSecretKey"])
+		var value []byte
 		if key != "" {
-			if val := sec.Data[key]; len(val) > 0 {
-				out = append(out, val)
-			}
-			continue
+			value = sec.Data[key]
+		} else if value = sec.Data["signingSecret"]; len(value) == 0 {
+			value = sec.Data[c.Spec.SecretRef.Key]
 		}
-		if val := sec.Data["signingSecret"]; len(val) > 0 {
-			out = append(out, val)
-		} else if val := sec.Data[c.Spec.SecretRef.Key]; len(val) > 0 {
-			out = append(out, val)
+		if len(value) > 0 {
+			out = append(out, scopedSigningSecret{namespace: c.Namespace, value: value})
 		}
 	}
 	return out
@@ -529,46 +558,11 @@ func (h *InteractiveHandler) loadApproverPolicy(
 		return nil, triggeredBy, err
 	}
 
-	var tpList faberv1beta1.TrustPolicyList
-	if err := h.k8sClient.List(ctx, &tpList, client.InNamespace(auto.Namespace)); err != nil {
+	policy, err := trust.SelectMatchingPolicyForAutomation(ctx, h.k8sClient, &auto)
+	if err != nil || policy == nil {
 		return nil, triggeredBy, err
 	}
-	var matched []*faberv1beta1.TrustPolicy
-	for i := range tpList.Items {
-		tp := &tpList.Items[i]
-		if trustPolicyMatchesAutomation(tp, &auto) {
-			matched = append(matched, tp)
-		}
-	}
-	if len(matched) == 0 {
-		return nil, triggeredBy, nil
-	}
-	slices.SortFunc(matched, func(a, b *faberv1beta1.TrustPolicy) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	return matched[0].Spec.Approvers, triggeredBy, nil
-}
-
-func trustPolicyMatchesAutomation(tp *faberv1beta1.TrustPolicy, auto *faberv1beta1.Automation) bool {
-	if tp == nil || auto == nil {
-		return false
-	}
-	sel := tp.Spec.Selector
-	if sel == nil {
-		return true
-	}
-	if len(sel.MatchAutomations) > 0 && !slices.Contains(sel.MatchAutomations, auto.Name) {
-		return false
-	}
-	if len(sel.MatchNamespaces) > 0 && !slices.Contains(sel.MatchNamespaces, auto.Namespace) {
-		return false
-	}
-	for k, v := range sel.MatchLabels {
-		if auto.Labels[k] != v {
-			return false
-		}
-	}
-	return true
+	return policy.Spec.Approvers, triggeredBy, nil
 }
 
 func isApproverAllowed(approvers *faberv1beta1.TrustPolicyApprovers, id Identity) bool {

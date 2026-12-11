@@ -409,11 +409,11 @@ func (s *PostgresStore) FinalizeRun(ctx context.Context, run *Run, step *RunStep
 	const insertEventQ = `
 INSERT INTO run_events (run_id, policy_name, type, payload_json, created_at)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING id`
+RETURNING id, (SELECT namespace FROM runs WHERE id = run_events.run_id)`
 	for i := range prepared {
 		if err := tx.QueryRow(ctx, insertEventQ,
 			prepared[i].RunID, prepared[i].PolicyName, prepared[i].Type, prepared[i].PayloadJSON, prepared[i].CreatedAt,
-		).Scan(&prepared[i].ID); err != nil {
+		).Scan(&prepared[i].ID, &prepared[i].Namespace); err != nil {
 			return false, fmt.Errorf("store: publish finalize event for run %q: %w", run.ID, err)
 		}
 		notifyPayload, err := s.marshalPGNotifyPayload(&prepared[i])
@@ -471,10 +471,10 @@ func (s *PostgresStore) Publish(ctx context.Context, event RunEvent) (out RunEve
 	const insertQ = `
 INSERT INTO run_events (run_id, policy_name, type, payload_json, created_at)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING id`
+RETURNING id, (SELECT namespace FROM runs WHERE id = run_events.run_id)`
 	if err := tx.QueryRow(ctx, insertQ,
 		event.RunID, event.PolicyName, event.Type, event.PayloadJSON, event.CreatedAt,
-	).Scan(&event.ID); err != nil {
+	).Scan(&event.ID, &event.Namespace); err != nil {
 		return RunEvent{}, fmt.Errorf("store: publish event for run %q: %w", event.RunID, err)
 	}
 
@@ -583,10 +583,14 @@ func (s *PostgresStore) handleNotification(ctx context.Context, payload string) 
 		return
 	}
 	if msg.Event != nil {
-		ev := *msg.Event
-		ev.CreatedAt = ev.CreatedAt.UTC()
-		s.hub.Broadcast(ev)
-		return
+		if msg.Event.Namespace != "" {
+			ev := *msg.Event
+			ev.CreatedAt = ev.CreatedAt.UTC()
+			s.hub.Broadcast(ev)
+			return
+		}
+		// An older publisher may omit the namespace from its inline event.
+		msg.ID = msg.Event.ID
 	}
 	if msg.ID <= 0 {
 		return
@@ -598,9 +602,10 @@ func (s *PostgresStore) handleNotification(ctx context.Context, payload string) 
 		ev        RunEvent
 		createdAt time.Time
 	)
-	const q = `SELECT id, run_id, policy_name, type, payload_json, created_at FROM run_events WHERE id = $1`
+	const q = `SELECT e.id, e.run_id, r.namespace, e.policy_name, e.type, e.payload_json, e.created_at
+FROM run_events e JOIN runs r ON r.id = e.run_id WHERE e.id = $1`
 	if err := s.pool.QueryRow(fetchCtx, q, msg.ID).Scan(
-		&ev.ID, &ev.RunID, &ev.PolicyName, &ev.Type, &ev.PayloadJSON, &createdAt,
+		&ev.ID, &ev.RunID, &ev.Namespace, &ev.PolicyName, &ev.Type, &ev.PayloadJSON, &createdAt,
 	); err != nil {
 		if ctx.Err() == nil {
 			s.logger.Warn("load notified run event failed", slog.Int64("event_id", msg.ID), slog.Any("error", err))

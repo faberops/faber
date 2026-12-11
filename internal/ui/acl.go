@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -13,6 +12,7 @@ import (
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/trust"
 )
 
 // ResolvedOwnerACL represents the effective approver and owner access control list
@@ -109,8 +109,8 @@ func (a *Authorizer) ResolveACLForAutomation(ctx context.Context, auto *faberv1b
 	if auto == nil || a == nil || a.k8sReader == nil {
 		return acl
 	}
-	tp := selectMatchingTrustPolicy(ctx, a.k8sReader, auto)
-	if tp == nil || tp.Spec.Approvers == nil {
+	tp, err := trust.SelectMatchingPolicyForAutomation(ctx, a.k8sReader, auto)
+	if err != nil || tp == nil || tp.Spec.Approvers == nil {
 		return acl
 	}
 	ap := tp.Spec.Approvers
@@ -120,85 +120,6 @@ func (a *Authorizer) ResolveACLForAutomation(ctx context.Context, auto *faberv1b
 	acl.MinApprovals = ap.EffectiveMinVotes()
 	acl.Configured = len(acl.Users) > 0 || len(acl.Groups) > 0 || acl.RequireDistinctApprover || acl.MinApprovals > 1
 	return acl
-}
-
-func selectMatchingTrustPolicy(ctx context.Context, reader client.Reader, auto *faberv1beta1.Automation) *faberv1beta1.TrustPolicy {
-	if reader == nil || auto == nil {
-		return nil
-	}
-	var list faberv1beta1.TrustPolicyList
-	if err := reader.List(ctx, &list, client.InNamespace(auto.Namespace)); err != nil {
-		return nil
-	}
-	var matched []*faberv1beta1.TrustPolicy
-	for i := range list.Items {
-		tp := &list.Items[i]
-		if trustPolicyMatchesAutomation(tp, auto) {
-			matched = append(matched, tp.DeepCopy())
-		}
-	}
-	if len(matched) == 0 {
-		return nil
-	}
-	slices.SortFunc(matched, func(a, b *faberv1beta1.TrustPolicy) int {
-		if a.Spec.KillSwitch != b.Spec.KillSwitch {
-			if a.Spec.KillSwitch {
-				return -1
-			}
-			return 1
-		}
-		ra := trustPolicyCeilingRank(a)
-		rb := trustPolicyCeilingRank(b)
-		if ra != rb {
-			return ra - rb
-		}
-		return strings.Compare(a.Name, b.Name)
-	})
-	return matched[0]
-}
-
-func trustPolicyCeilingRank(tp *faberv1beta1.TrustPolicy) int {
-	if tp == nil || !tp.Spec.DefaultCeiling.IsValid() {
-		return faberv1beta1.TrustLevelHITL.Rank()
-	}
-	return tp.Spec.DefaultCeiling.Rank()
-}
-
-func trustPolicyMatchesAutomation(tp *faberv1beta1.TrustPolicy, auto *faberv1beta1.Automation) bool {
-	if tp == nil || auto == nil || tp.Namespace != auto.Namespace {
-		return false
-	}
-	sel := tp.Spec.Selector
-	if sel == nil {
-		return true
-	}
-	if len(sel.MatchAutomations) > 0 && !slices.Contains(sel.MatchAutomations, auto.Name) {
-		return false
-	}
-	for k, v := range sel.MatchLabels {
-		if auto.Labels == nil || auto.Labels[k] != v {
-			return false
-		}
-	}
-	if len(sel.MatchNamespaces) > 0 {
-		var autoNamespaces []string
-		if auto.Spec.Overrides != nil && len(auto.Spec.Overrides.Namespaces) > 0 {
-			autoNamespaces = auto.Spec.Overrides.Namespaces
-		} else {
-			autoNamespaces = []string{auto.Namespace}
-		}
-		matchedNS := false
-		for _, ns := range autoNamespaces {
-			if slices.Contains(sel.MatchNamespaces, ns) {
-				matchedNS = true
-				break
-			}
-		}
-		if !matchedNS {
-			return false
-		}
-	}
-	return true
 }
 
 // AuthorizeAction verifies subject membership against req.ACL.

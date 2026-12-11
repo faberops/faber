@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"sync"
 )
 
@@ -106,6 +107,9 @@ func (b *MemoryEventBus) Close() {
 }
 
 func matchesEventFilter(event RunEvent, filter EventFilter) bool {
+	if len(filter.Namespaces) > 0 && !slices.Contains(filter.Namespaces, event.Namespace) {
+		return false
+	}
 	if filter.RunID != "" && event.RunID != filter.RunID {
 		return false
 	}

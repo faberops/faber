@@ -488,8 +488,8 @@ spec:
                               x-kubernetes-validations:
                               - message: kubernetes preChecks must not inspect core
                                   v1 Secret resources
-                                rule: '!(self.kind.lowerAscii() == ''secret'' && (self.apiVersion
-                                  == ''v1'' || size(self.apiVersion) == 0))'
+                                rule: '!(self.kind.lowerAscii() in [''secret'', ''secrets'']
+                                  && (!self.apiVersion.contains(''/'') || self.apiVersion.startsWith(''/'')))'
                             name:
                               description: Name uniquely identifies this pre-check
                                 within the playbook.
@@ -794,8 +794,8 @@ spec:
                       x-kubernetes-validations:
                       - message: kubernetes preChecks must not inspect core v1 Secret
                           resources
-                        rule: '!(self.kind.lowerAscii() == ''secret'' && (self.apiVersion
-                          == ''v1'' || size(self.apiVersion) == 0))'
+                        rule: '!(self.kind.lowerAscii() in [''secret'', ''secrets'']
+                          && (!self.apiVersion.contains(''/'') || self.apiVersion.startsWith(''/'')))'
                     name:
                       description: Name uniquely identifies this pre-check within
                         the playbook.
@@ -1347,8 +1347,8 @@ spec:
                       x-kubernetes-validations:
                       - message: kubernetes triggers must not watch core v1 Secret
                           resources
-                        rule: '!(self.kind.lowerAscii() == ''secret'' && (self.apiVersion
-                          == ''v1'' || size(self.apiVersion) == 0))'
+                        rule: '!(self.kind.lowerAscii() in [''secret'', ''secrets'']
+                          && (!self.apiVersion.contains(''/'') || self.apiVersion.startsWith(''/'')))'
                     name:
                       description: Name uniquely identifies this trigger within the
                         playbook.

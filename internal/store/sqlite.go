@@ -365,19 +365,14 @@ func (s *SQLiteStore) FinalizeRun(ctx context.Context, run *Run, step *RunStep, 
 
 	const insertEventQ = `
 INSERT INTO run_events (run_id, policy_name, type, payload_json, created_at)
-VALUES (?, ?, ?, ?, ?)`
+VALUES (?, ?, ?, ?, ?)
+RETURNING id, (SELECT namespace FROM runs WHERE id = run_events.run_id)`
 	for i := range prepared {
-		evRes, err := tx.ExecContext(ctx, insertEventQ,
+		if err := tx.QueryRowContext(ctx, insertEventQ,
 			prepared[i].RunID, prepared[i].PolicyName, prepared[i].Type, prepared[i].PayloadJSON, formatTime(prepared[i].CreatedAt),
-		)
-		if err != nil {
+		).Scan(&prepared[i].ID, &prepared[i].Namespace); err != nil {
 			return false, fmt.Errorf("store: publish finalize event for run %q: %w", run.ID, err)
 		}
-		id, err := evRes.LastInsertId()
-		if err != nil {
-			return false, fmt.Errorf("store: finalize event last insert id: %w", err)
-		}
-		prepared[i].ID = id
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -412,18 +407,13 @@ func (s *SQLiteStore) Publish(ctx context.Context, event RunEvent) (RunEvent, er
 
 	const q = `
 INSERT INTO run_events (run_id, policy_name, type, payload_json, created_at)
-VALUES (?, ?, ?, ?, ?)`
-	res, err := s.db.ExecContext(ctx, q,
+VALUES (?, ?, ?, ?, ?)
+RETURNING id, (SELECT namespace FROM runs WHERE id = run_events.run_id)`
+	if err := s.db.QueryRowContext(ctx, q,
 		event.RunID, event.PolicyName, event.Type, event.PayloadJSON, formatTime(event.CreatedAt),
-	)
-	if err != nil {
+	).Scan(&event.ID, &event.Namespace); err != nil {
 		return RunEvent{}, fmt.Errorf("store: publish event for run %q: %w", event.RunID, err)
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return RunEvent{}, fmt.Errorf("store: event last insert id: %w", err)
-	}
-	event.ID = id
 	s.hub.Broadcast(event)
 	return event, nil
 }

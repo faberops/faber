@@ -138,7 +138,7 @@ type WebhookTrigger struct {
 
 // KubernetesTrigger watches Kubernetes resources for condition transitions.
 // Core v1 Secret resources are unconditionally forbidden.
-// +kubebuilder:validation:XValidation:rule="!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' || size(self.apiVersion) == 0))",message="kubernetes triggers must not watch core v1 Secret resources"
+// +kubebuilder:validation:XValidation:rule="!(self.kind.lowerAscii() in ['secret', 'secrets'] && (!self.apiVersion.contains('/') || self.apiVersion.startsWith('/')))",message="kubernetes triggers must not watch core v1 Secret resources"
 type KubernetesTrigger struct {
 	// APIVersion is the watched resource apiVersion (for example kustomize.toolkit.fluxcd.io/v1).
 	// +kubebuilder:validation:MinLength=1
@@ -495,7 +495,7 @@ type PlaybookTrigger struct {
 
 // K8sPreCheck evaluates a deterministic CEL predicate against Kubernetes objects.
 // Core v1 Secret resources are unconditionally forbidden.
-// +kubebuilder:validation:XValidation:rule="!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' || size(self.apiVersion) == 0))",message="kubernetes preChecks must not inspect core v1 Secret resources"
+// +kubebuilder:validation:XValidation:rule="!(self.kind.lowerAscii() in ['secret', 'secrets'] && (!self.apiVersion.contains('/') || self.apiVersion.startsWith('/')))",message="kubernetes preChecks must not inspect core v1 Secret resources"
 type K8sPreCheck struct {
 	// APIVersion is the target Kubernetes resource apiVersion.
 	// +kubebuilder:validation:MinLength=1

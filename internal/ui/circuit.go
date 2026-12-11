@@ -82,7 +82,7 @@ func (s *Server) handleResetCircuit(w http.ResponseWriter, r *http.Request) {
 
 	principal, verified := PrincipalFromContext(r.Context())
 	actor := s.resolveRequestActor(r.Context())
-	if code, msg := s.authorizePolicyOwner(r.Context(), auto, "", "circuit_reset", principal, verified, actor); code != 0 {
+	if code, msg := s.authorizePolicyOwner(r.Context(), auto, "circuit_reset", principal, verified, actor); code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}

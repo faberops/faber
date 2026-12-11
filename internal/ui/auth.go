@@ -221,11 +221,13 @@ type oidcVerifier struct {
 	refreshMinWait time.Duration
 	logger         *slog.Logger
 
-	mu            sync.RWMutex
+	refreshMu     sync.Mutex
 	discoveredURL string
-	keysByKID     map[string]cachedJWK
-	allKeys       []cachedJWK
-	lastFetched   time.Time
+
+	mu          sync.RWMutex
+	keysByKID   map[string]cachedJWK
+	allKeys     []cachedJWK
+	lastFetched time.Time
 }
 
 func newOIDCVerifier(cfg AuthConfig) (*oidcVerifier, error) {
@@ -384,16 +386,23 @@ func (v *oidcVerifier) lookupCachedKey(kid, alg string) (crypto.PublicKey, bool)
 }
 
 func (v *oidcVerifier) refreshJWKS(ctx context.Context, unknownKID bool) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	// Serialize fetches without blocking readers of the current key set.
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	now := v.now()
-	if !unknownKID && !v.lastFetched.IsZero() && now.Sub(v.lastFetched) < v.refreshMinWait {
-		return nil
-	}
-	if unknownKID && !v.lastFetched.IsZero() && v.refreshMinWait > 0 && now.Sub(v.lastFetched) < v.refreshMinWait {
-		// Allow immediate retry if cache was empty; otherwise respect min refresh interval to avoid JWKS storm.
-		if len(v.allKeys) > 0 {
+	v.mu.RLock()
+	inCooldown := !v.lastFetched.IsZero() && now.Sub(v.lastFetched) < v.refreshMinWait
+	hasKeys := len(v.allKeys) > 0
+	v.mu.RUnlock()
+	if inCooldown {
+		if !unknownKID {
+			return nil
+		}
+		if hasKeys {
 			return errors.New("unknown signing key id")
 		}
 	}
@@ -469,9 +478,11 @@ func (v *oidcVerifier) refreshJWKS(ctx context.Context, unknownKID bool) error {
 		return errors.New("jwks contains no supported RS256/ES256 signing keys")
 	}
 
+	v.mu.Lock()
 	v.keysByKID = byKID
 	v.allKeys = all
 	v.lastFetched = now
+	v.mu.Unlock()
 	return nil
 }
 
