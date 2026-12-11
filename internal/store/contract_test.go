@@ -2434,9 +2434,10 @@ func TestPostgresCrossReplicaListenNotify(t *testing.T) {
 	subCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	chA, unsubA := replicaA.Subscribe(subCtx, EventFilter{RunID: runID})
+	filter := EventFilter{RunID: runID, Namespaces: []string{"faber"}}
+	chA, unsubA := replicaA.Subscribe(subCtx, filter)
 	defer unsubA()
-	chB, unsubB := replicaB.Subscribe(subCtx, EventFilter{RunID: runID})
+	chB, unsubB := replicaB.Subscribe(subCtx, filter)
 	defer unsubB()
 
 	// 1. Standard compact JSON NOTIFY payload fans out from replica A to replica B.

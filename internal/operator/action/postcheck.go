@@ -383,8 +383,8 @@ func (r *PostCheckRunner) evaluateAll(
 }
 
 func (r *PostCheckRunner) evalKubernetesCheck(ctx context.Context, check *faberv1beta1.K8sPreCheck) (bool, error) {
-	if isForbiddenSecretCheck(check.APIVersion, check.Kind) {
-		return false, errors.New("action: postCheck kubernetes probe must not inspect core v1 Secret resources")
+	if err := validatePostCheckKubernetesResource(check.APIVersion, check.Kind); err != nil {
+		return false, err
 	}
 	if r.k8sLister == nil {
 		return false, errors.New("action: postCheck kubernetes client is not configured")
@@ -634,12 +634,18 @@ func (r *PostCheckRunner) evalCELBool(expr string, vars map[string]any) (bool, e
 	return b, nil
 }
 
-func isForbiddenSecretCheck(apiVersion, kind string) bool {
-	if !strings.EqualFold(strings.TrimSpace(kind), "secret") && !strings.EqualFold(strings.TrimSpace(kind), "secrets") {
-		return false
+var errPostCheckCoreSecretResource = errors.New("action: postCheck kubernetes probe must not inspect core v1 Secret resources")
+
+func validatePostCheckKubernetesResource(apiVersion, kind string) error {
+	gv, err := schema.ParseGroupVersion(strings.TrimSpace(apiVersion))
+	if err != nil {
+		return fmt.Errorf("action: invalid apiVersion %q: %w", apiVersion, err)
 	}
-	v := strings.TrimSpace(apiVersion)
-	return v == "" || strings.EqualFold(v, "v1")
+	kind = strings.TrimSpace(kind)
+	if gv.Group == "" && (strings.EqualFold(kind, "secret") || strings.EqualFold(kind, "secrets")) {
+		return errPostCheckCoreSecretResource
+	}
+	return nil
 }
 
 func waitWithContext(ctx context.Context, d time.Duration) error {
@@ -713,6 +719,9 @@ func (l *dynamicK8sLister) ListObjects(ctx context.Context, apiVersion, kind, na
 	gvr, namespaced, err := l.resolveGVR(apiVersion, kind)
 	if err != nil {
 		return nil, err
+	}
+	if gvr.Group == "" && strings.EqualFold(gvr.Resource, "secrets") {
+		return nil, errPostCheckCoreSecretResource
 	}
 	listOpts := metav1.ListOptions{}
 	if selector != nil {

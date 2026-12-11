@@ -189,7 +189,7 @@ func (s *Server) handleTriggerPolicyRun(w http.ResponseWriter, r *http.Request) 
 	}
 
 	principal, verified := PrincipalFromContext(r.Context())
-	if code, msg := s.authorizePolicyOwner(r.Context(), policy, "", "trigger", principal, verified, s.resolveRequestActor(r.Context())); code != 0 {
+	if code, msg := s.authorizePolicyOwner(r.Context(), policy, "trigger", principal, verified, s.resolveRequestActor(r.Context())); code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
@@ -639,7 +639,7 @@ func (s *Server) processApprovalDecision(
 func (s *Server) authorizePolicyOwner(
 	ctx context.Context,
 	auto *faberv1beta1.Automation,
-	runID, action string,
+	action string,
 	principal Principal,
 	verified bool,
 	actor string,
@@ -651,7 +651,6 @@ func (s *Server) authorizePolicyOwner(
 	return s.authorizer.AuthorizeAction(ctx, ACLCheckRequest{
 		Namespace:  auto.Namespace,
 		PolicyName: auto.Name,
-		RunID:      runID,
 		Action:     action,
 		ACL:        acl,
 		Principal:  principal,
@@ -831,7 +830,7 @@ func (s *Server) invokePolicySync(
 		return nil, status, errPayload
 	}
 	principal, verified := PrincipalFromContext(ctx)
-	if code, msg := s.authorizePolicyOwner(ctx, policy, "", "trigger", principal, verified, actor); code != 0 {
+	if code, msg := s.authorizePolicyOwner(ctx, policy, "trigger", principal, verified, actor); code != 0 {
 		return nil, code, map[string]any{"error": msg}
 	}
 	if code, msg := s.auth.authorizeMutation(ctx, "create", policy.Namespace, ""); code != 0 {

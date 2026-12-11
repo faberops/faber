@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto"
@@ -11,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -803,6 +805,151 @@ func TestK8sAuthEnforcesSubjectAccessReviewOnReadEndpoints(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Errorf("reader GET %s = %d, want 200 (body=%s)", path, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestK8sAuthScopesEventReplayAndLiveStreamToAuthorizedNamespaces(t *testing.T) {
+	st := newAuthTestStore(t)
+	for _, ns := range []string{"team-a", "team-b"} {
+		if err := st.CreateRun(t.Context(), &store.Run{ID: "run-" + ns, Namespace: ns, Name: "run", PolicyName: "policy", Phase: "Running"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish := func(namespace, eventType string) int64 {
+		t.Helper()
+		ev, err := st.Publish(t.Context(), store.RunEvent{RunID: "run-" + namespace, Type: eventType})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ev.ID
+	}
+	fakeAuth := &fakeK8sAuthenticator{
+		tokens: map[string]authenticationv1.TokenReviewStatus{"reader": {
+			Authenticated: true, User: authenticationv1.UserInfo{Username: "reader"},
+		}},
+		allowCheck: func(spec authorizationv1.SubjectAccessReviewSpec) (bool, string) {
+			a := spec.ResourceAttributes
+			return a != nil && a.Resource == "automationruns" && a.Namespace == "team-a" && a.Verb == "list", "namespace not allowed"
+		},
+	}
+	srv, err := NewServer(ServerConfig{Store: st, WatchNamespaces: []string{"team-a", "team-b"}, Auth: AuthConfig{
+		Mode: AuthModeK8s, K8sAuthenticator: fakeAuth,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	get := func(path string) *http.Response {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		t.Cleanup(cancel)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer reader")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := resp.Body.Close(); err != nil {
+				t.Errorf("close SSE response: %v", err)
+			}
+		})
+		return resp
+	}
+	if resp := get("?namespace=team-a&runId=run-team-b"); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-namespace runId status = %d, want 404", resp.StatusCode)
+	}
+	for _, query := range []string{"?namespace=team-a&", "?"} {
+		afterID := publish("team-a", "start")
+		publish("team-b", "private.replay")
+		publish("team-a", "allowed.replay")
+		resp := get(fmt.Sprintf("%safterId=%d", query, afterID))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("event stream status = %d, want 200", resp.StatusCode)
+		}
+		scan := bufio.NewScanner(resp.Body)
+		readEventType := func() string {
+			t.Helper()
+			for scan.Scan() {
+				if eventType, ok := strings.CutPrefix(scan.Text(), "event: "); ok {
+					return eventType
+				}
+			}
+			t.Fatalf("expected event, scanner error: %v", scan.Err())
+			return ""
+		}
+		if got := readEventType(); got != "allowed.replay" {
+			t.Fatalf("first replayed event = %q, want allowed.replay", got)
+		}
+		publish("team-b", "private.live")
+		publish("team-a", "allowed.live")
+		if got := readEventType(); got != "allowed.live" {
+			t.Fatalf("first live event = %q, want allowed.live", got)
+		}
+	}
+}
+
+func TestOIDCCachedSigningKeyDoesNotWaitForJWKSRefresh(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwks, err := json.Marshal(map[string]any{"keys": []any{ecPublicJWK(t, "cached", &key.PublicKey)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	refreshStarted := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			if _, err := w.Write(jwks); err != nil {
+				t.Errorf("write JWKS: %v", err)
+			}
+			return
+		}
+		close(refreshStarted)
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	verifier, err := newOIDCVerifier(AuthConfig{OIDCIssuerURL: ts.URL, OIDCJWKSURL: ts.URL, OIDCAudience: "console", Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifier.resolveKey(ctx, "cached", "ES256"); err != nil {
+		t.Fatal(err)
+	}
+	unknownDone := make(chan error, 1)
+	go func() {
+		_, err := verifier.resolveKey(ctx, "unknown", "ES256")
+		unknownDone <- err
+	}()
+	select {
+	case <-refreshStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("JWKS refresh did not start")
+	}
+	cachedDone := make(chan error, 1)
+	go func() {
+		_, err := verifier.resolveKey(ctx, "cached", "ES256")
+		cachedDone <- err
+	}()
+	select {
+	case err := <-cachedDone:
+		if err != nil {
+			t.Fatalf("cached signing key unavailable during refresh: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cached signing key blocked on an in-flight JWKS request")
+	}
+	cancel()
+	if err := <-unknownDone; err == nil {
+		t.Fatal("unknown signing key was accepted")
 	}
 }
 

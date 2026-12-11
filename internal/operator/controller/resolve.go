@@ -148,7 +148,7 @@ func ResolveAutomation(
 		targetClusters = append(targetClusters, tc)
 	}
 
-	tp, err := selectMatchingTrustPolicy(ctx, reader, auto)
+	tp, err := trust.SelectMatchingPolicyForAutomation(ctx, reader, auto)
 	if err != nil {
 		return nil, err
 	}
@@ -552,7 +552,7 @@ func applyAutomationTrustDemotion(
 			return fmt.Errorf("controller: load Automation %s/%s for trust demotion: %w", namespace, automationName, err)
 		}
 
-		tp, err := selectMatchingTrustPolicy(ctx, k8sClient, &auto)
+		tp, err := trust.SelectMatchingPolicyForAutomation(ctx, k8sClient, &auto)
 		if err != nil {
 			return err
 		}

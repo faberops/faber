@@ -4,6 +4,8 @@ In `faberops.dev/v1beta1`, every external signal source is declared once as a ty
 
 To keep LLM spend at `$0.00` when systems are healthy, attach deterministic `spec.preChecks` to a `Playbook`. Faber evaluates pre-checks before calling the model. When all checks pass, the run succeeds at zero model cost without needing an LLM Connector. A run that needs investigation still requires a model. Shadow Scorecard tracks the skip rate.
 
+HTTP polling and HTTP pre-check queries must use paths or query strings relative to the Connector URL. Set the destination host on the Connector. Pre-checks reject redirects from HTTPS to HTTP. Prometheus pre-check queries remain PromQL expressions.
+
 ## Trigger Types Overview
 
 | Trigger | Spec Field | Use Case |
@@ -12,7 +14,7 @@ To keep LLM spend at `$0.00` when systems are healthy, attach deterministic `spe
 | Cilium eBPF Connectors | `spec.triggers[].connector` (`hubble`, `tetragon`) | Read kernel-level `DROPPED` flows, DNS errors, TCP RSTs, L7 5xx, and runtime security events over gRPC with no privileged Faber DaemonSet |
 | Log backend query | `spec.triggers[].connector` (`victorialogs`, `loki`) | Poll VictoriaLogs or Loki with LogsQL/LogQL and curated `signaturePack` rules |
 | Metric threshold | `spec.triggers[].connector` (`prometheus`) | Poll Prometheus or VictoriaMetrics with PromQL, CEL `condition`, and `forDuration` |
-| Kubernetes watch | `spec.triggers[].kubernetes` | Watch any CRD or core resource with CEL `match` and 3-layer storm guards |
+| Kubernetes watch | `spec.triggers[].kubernetes` | Watch CRDs and core resources other than Secrets with CEL `match` and 3-layer storm guards |
 | Cron schedule | `spec.triggers[].cron` | Scheduled audits and hygiene runs with timezone and `concurrencyPolicy` |
 | Dependency scan | `spec.triggers[].dependencyScan` | Zero-cost GitOps and Kubernetes dependency scanning with soak windows, lockstep groups, and fan-out rollout waves |
 | Webhook and CloudEvents | `spec.triggers[].webhook` (`cloudEvent: true`) | Push signed `dev.faberops.app.incident` CloudEvents v1.0 payloads over HTTP |

@@ -26,6 +26,7 @@ import (
 	"github.com/faberops/faber/internal/operator/effective"
 	gitopspolicy "github.com/faberops/faber/internal/operator/policy"
 	"github.com/faberops/faber/internal/operator/trigger"
+	"github.com/faberops/faber/internal/operator/trust"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -132,7 +133,7 @@ func (r *AutomationRunReconciler) resolveAutomationApproverACL(
 	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: automationName}, &auto); err != nil {
 		return acl
 	}
-	tp, err := selectMatchingTrustPolicy(ctx, r.Client, &auto)
+	tp, err := trust.SelectMatchingPolicyForAutomation(ctx, r.Client, &auto)
 	if err != nil || tp == nil || tp.Spec.Approvers == nil {
 		return acl
 	}

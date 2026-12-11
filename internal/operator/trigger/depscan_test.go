@@ -407,7 +407,7 @@ spec:
 	}
 
 	// Verify TriggerPackageNow bypasses soak for internal-worker immediately.
-	manualRun, err := poller.TriggerPackageNow(context.Background(), "faber", "gitops-upgrades", "acme/gitops", "ghcr.io/acme/internal-worker", "3.1.1")
+	manualRun, err := poller.TriggerPackageNow(context.Background(), "faber", "gitops-upgrades", "acme/gitops", "ghcr.io/acme/internal-worker", "3.1.1", func(context.Context, *faberv1beta1.Automation) error { return nil })
 	if err != nil {
 		t.Fatalf("TriggerPackageNow: %v", err)
 	}

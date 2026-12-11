@@ -230,23 +230,27 @@ func TestPostCheckRegressionTriggersRollbackAndDemotion(t *testing.T) {
 		t.Fatalf("expected VerificationStateFailed, got %+v", alertVer)
 	}
 
-	// 3. Core v1 Secret probe is unconditionally denied.
-	secretOutcome, err := runner.Run(ctx, &PostCheckConfig{
-		Enabled: true,
-		Timeout: 30 * time.Millisecond,
-		Kubernetes: &faberv1beta1.K8sPreCheck{
-			APIVersion: "v1",
-			Kind:       "Secret",
-			Namespace:  "apps",
-			PassWhen:   `count == 0`,
-		},
-		OnFailure: faberv1beta1.PostCheckFailureAlert,
-	}, PostCheckRunOptions{})
+}
+
+func TestPostCheckRejectsCoreSecrets(t *testing.T) {
+	runner, err := NewPostCheckRunner(PostCheckRunnerConfig{PollInterval: time.Millisecond})
 	if err != nil {
-		t.Fatalf("PostCheckRunner.Run(secret): %v", err)
+		t.Fatal(err)
 	}
-	if secretOutcome.Passed || !strings.Contains(secretOutcome.Message, "Secret") {
-		t.Fatalf("expected Secret denial in outcome, got %+v", secretOutcome)
+	for _, version := range []string{"v1", "/v1", " V1 ", ""} {
+		for _, kind := range []string{"Secret", " Secrets "} {
+			outcome, err := runner.Run(t.Context(), &PostCheckConfig{
+				Enabled: true,
+				Timeout: 10 * time.Millisecond,
+				Kubernetes: &faberv1beta1.K8sPreCheck{
+					APIVersion: version, Kind: kind, Namespace: "apps", PassWhen: `count == 0`,
+				},
+				OnFailure: faberv1beta1.PostCheckFailureAlert,
+			}, PostCheckRunOptions{})
+			if err != nil || outcome.Passed || !strings.Contains(outcome.Message, errPostCheckCoreSecretResource.Error()) {
+				t.Errorf("Run(%q, %q) = %+v, %v, want Secret denial", version, kind, outcome, err)
+			}
+		}
 	}
 }
 

@@ -882,10 +882,12 @@ func (p *DependencyScanPoller) ScanOnce(
 
 // TriggerPackageNow triggers an immediate soak-bypassing upgrade AutomationRun
 // for packageName on the given Automation (or auto-discovered dependencyScan Automation
-// in namespace when automationName is empty).
+// in namespace when automationName is empty). The caller must authorize the
+// selected Automation before the poller performs any upgrade work.
 func (p *DependencyScanPoller) TriggerPackageNow(
 	ctx context.Context,
 	namespace, automationName, repoName, packageName, targetVersion string,
+	authorize func(context.Context, *faberv1beta1.Automation) error,
 ) (*faberv1beta1.AutomationRun, error) {
 	ns := strings.TrimSpace(namespace)
 	pkg := strings.TrimSpace(packageName)
@@ -897,8 +899,14 @@ func (p *DependencyScanPoller) TriggerPackageNow(
 		return nil, errors.New("trigger: packageName is required for TriggerPackageNow")
 	}
 
+	if authorize == nil {
+		return nil, errors.New("trigger: upgrade authorization is required")
+	}
 	auto, pb, trigName, trigSpec, err := p.findUpgradeAutomation(ctx, ns, strings.TrimSpace(automationName), strings.TrimSpace(repoName))
 	if err != nil {
+		return nil, err
+	}
+	if err := authorize(ctx, auto); err != nil {
 		return nil, err
 	}
 

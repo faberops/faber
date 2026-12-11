@@ -360,15 +360,15 @@ Playbook declares reusable investigation and remediation content together with i
 | `spec.actions[].blastRadius` | `!has(self.kinds) \|\| self.kinds.all(k, !(k.lowerAscii() in ['secret', 'secrets', 'role', 'roles', 'clusterrole', 'clusterroles', 'rolebinding', 'rolebindings', 'clusterrolebinding', 'clusterrolebindings', 'customresourcedefinition', 'customresourcedefinitions', 'persistentvolumeclaim', 'persistentvolumeclaims', 'networkpolicy', 'networkpolicies', 'validatingwebhookconfiguration', 'mutatingwebhookconfiguration', 'nodepool', 'nodepools']))` | blastRadius.kinds must not include sensitive controller-refused kinds |
 | `spec.actions[].blastRadius` | `!has(self.minReplicas) \|\| !has(self.maxReplicas) \|\| self.minReplicas <= self.maxReplicas` | minReplicas must be less than or equal to maxReplicas |
 | `spec.actions[].rollback.postCheck` | `(has(self.kubernetes) ? 1 : 0) + (has(self.connector) ? 1 : 0) == 1` | exactly one of kubernetes or connector must be configured on a preCheck |
-| `spec.actions[].rollback.postCheck.kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes preChecks must not inspect core v1 Secret resources |
+| `spec.actions[].rollback.postCheck.kubernetes` | `!(self.kind.lowerAscii() in ['secret', 'secrets'] && (!self.apiVersion.contains('/') \|\| self.apiVersion.startsWith('/')))` | kubernetes preChecks must not inspect core v1 Secret resources |
 | `spec.evidence` | `!has(self.timeout) \|\| duration(self.timeout) <= duration('30s')` | evidence timeout must not exceed 30s |
 | `spec.preChecks[]` | `(has(self.kubernetes) ? 1 : 0) + (has(self.connector) ? 1 : 0) == 1` | exactly one of kubernetes or connector must be configured on a preCheck |
-| `spec.preChecks[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes preChecks must not inspect core v1 Secret resources |
+| `spec.preChecks[].kubernetes` | `!(self.kind.lowerAscii() in ['secret', 'secrets'] && (!self.apiVersion.contains('/') \|\| self.apiVersion.startsWith('/')))` | kubernetes preChecks must not inspect core v1 Secret resources |
 | `spec.requires.k8sReadScopes[]` | `self.resources.all(r, r.lowerAscii() != 'secrets' && r.lowerAscii() != 'secret')` | k8sReadScopes must not request access to Secrets |
 | `spec.requires.k8sReadScopes[]` | `!has(self.verbs) \|\| self.verbs.all(v, v in ['get', 'list', 'watch'])` | k8sReadScopes verbs may only include get, list, or watch |
 | `spec.triggers[]` | `(has(self.cron) ? 1 : 0) + (has(self.webhook) ? 1 : 0) + (has(self.kubernetes) ? 1 : 0) + (has(self.connector) ? 1 : 0) + (has(self.dependencyScan) ? 1 : 0) == 1` | exactly one trigger type (cron, webhook, kubernetes, connector, or dependencyScan) must be configured |
 | `spec.triggers[].dependencyScan.groups[]` | `(has(self.matchPackages) && size(self.matchPackages) > 0) \|\| (has(self.patterns) && size(self.patterns) > 0)` | dependency group must specify at least one matchPackages or patterns entry |
-| `spec.triggers[].kubernetes` | `!(self.kind.lowerAscii() == 'secret' && (self.apiVersion == 'v1' \|\| size(self.apiVersion) == 0))` | kubernetes triggers must not watch core v1 Secret resources |
+| `spec.triggers[].kubernetes` | `!(self.kind.lowerAscii() in ['secret', 'secrets'] && (!self.apiVersion.contains('/') \|\| self.apiVersion.startsWith('/')))` | kubernetes triggers must not watch core v1 Secret resources |
 
 ### Playbook Spec
 

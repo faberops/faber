@@ -408,6 +408,42 @@ func TestMetricQueryManager_PromQLAndForDuration(t *testing.T) {
 	}
 }
 
+func TestHTTPPollManagerRejectsQueryOriginOverride(t *testing.T) {
+	conn := &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "feed", Namespace: "faber"},
+		Spec:       faberv1beta1.ConnectorSpec{Type: faberv1beta1.ConnectorTypeWebhook, URL: "https://connector.example/base"},
+	}
+	trig := faberv1beta1.PlaybookTrigger{
+		Name: "feed",
+		Connector: &faberv1beta1.ConnectorTrigger{
+			ConnectorType: faberv1beta1.ConnectorTypeWebhook,
+			ConnectorRef:  &faberv1beta1.LocalObjectRef{Name: conn.Name},
+		},
+	}
+	pb, auto := makeAutoAndPlaybook("faber", "feed-watcher", []faberv1beta1.PlaybookTrigger{trig}, nil)
+	cl := fake.NewClientBuilder().WithScheme(newTriggerTestScheme(t)).WithObjects(conn, pb, auto).Build()
+	mgr, err := NewHTTPPollManager(HTTPPollManagerConfig{K8sClient: cl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"https://override.example/feed", "//override.example/feed"} {
+		pb.Spec.Triggers[0].Connector.Query = query
+		if err := mgr.SyncAutomation(t.Context(), auto, pb); err == nil {
+			t.Errorf("SyncAutomation accepted a query naming another origin: %q", query)
+		}
+		if len(mgr.automations) != 0 {
+			t.Fatal("query naming another origin registered a polling job")
+		}
+	}
+	pb.Spec.Triggers[0].Connector.Query = "/feed?state=open"
+	if err := mgr.SyncAutomation(t.Context(), auto, pb); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.automations["faber/feed-watcher"].entries[0].spec.URL; got != "https://connector.example/base/feed?state=open" {
+		t.Errorf("resolved polling target = %q", got)
+	}
+}
+
 func TestHTTPPollManager_ETag304CursorPersistenceAndSSRF(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTriggerTestScheme(t)
