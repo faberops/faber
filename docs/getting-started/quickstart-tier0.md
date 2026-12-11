@@ -1,12 +1,25 @@
 # Tier 0 quickstart: read-only pilot
 
-Run a Pod readiness check without a model, Git credentials, or Connectors. Use a disposable Kubernetes cluster (1.28 or newer), with that cluster selected in your current context. You need `kubectl`, Helm 3.12 or newer, `curl`, and permission to install CRDs and RBAC.
+Run a Pod readiness check without a model, Git credentials, or Connectors.
+
+- Use Kubernetes 1.28 or newer, such as k3s, Talos, kind, or a managed cluster. Check your current `kubectl` context before installing.
+- Faber and Proba run on Linux AMD64 and ARM64. The chart requests 64 MiB of memory for the controller and 16 MiB for Proba, with limits of 256 MiB and 64 MiB respectively.
+- The default SQLite store needs a 2 GiB ReadWriteOnce volume. Make sure a StorageClass can provision it. The default NetworkPolicy allows Kubernetes API traffic on TCP ports 443 and 6443.
+- Install `kubectl`, Helm 3.12 or newer, and `curl`. You need permission to install CRDs and RBAC.
 
 ## 1. Install Faber
 
 ```bash
 helm install faber oci://ghcr.io/faberops/charts/faber --version 2.5.0 -n faber --create-namespace
 ```
+
+The default chart does not grant writes to your workloads. Its Secret permissions are scoped to the release namespace. To check for cluster-wide Secret access, run this as a user allowed to impersonate the ServiceAccount:
+
+```bash
+kubectl auth can-i get secrets --all-namespaces --as=system:serviceaccount:faber:faber
+```
+
+Expect `no` with the default RBAC. Tier 0 does not start a validation sandbox. If you enable one in Tier 1, gVisor is optional. [Tier 1](quickstart-tier1.md) proposes Git changes through pull requests for Flux or Argo CD rather than writing to your workloads.
 
 ## 2. Install faberctl
 
@@ -49,7 +62,18 @@ A healthy pre-check is not an incident brief. Failed runs and skips do not count
 faberctl pilot clean && helm uninstall faber -n faber
 ```
 
-Pilot cleanup only removes labeled pilot resources. It does not delete the namespace. Helm uninstall does not remove CRDs installed by Helm or existing data volumes.
+Pilot cleanup only removes labeled pilot resources. Helm uninstall does not remove CRDs installed by Helm or existing data volumes.
+
+For a full removal, run the following **only if this was the only Faber installation and the `faber` namespace was dedicated to it**. Deleting these CRDs deletes Faber resources in every namespace. Deleting the PVC can permanently remove run history.
+
+```bash
+kubectl -n faber delete pvc faber-data --ignore-not-found
+kubectl delete crd \
+  automationruns.faberops.dev automations.faberops.dev connectors.faberops.dev \
+  playbooks.faberops.dev repositories.faberops.dev targetclusters.faberops.dev \
+  trustpolicies.faberops.dev --ignore-not-found
+kubectl delete namespace faber --ignore-not-found
+```
 
 ## Optional: add a model
 

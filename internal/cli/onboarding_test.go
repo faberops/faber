@@ -3,9 +3,12 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -53,6 +56,10 @@ func TestInitTier0OfflineAndClusterProbe(t *testing.T) {
 		t.Fatalf("expected RBAC snippet in output:\n%s", out.String())
 	}
 
+	if strings.Contains(out.String(), "sandbox.enabled=true") || strings.Contains(out.String(), "agentSandbox.enabled=true") {
+		t.Fatalf("Tier 0 must not enable a sandbox:\n%s", out.String())
+	}
+
 	// 2. Live cluster probe recommending Argo CD + cert-manager + observability Connectors.
 	argoDir := filepath.Join(t.TempDir(), "argo")
 	out.Reset()
@@ -95,6 +102,12 @@ func TestInitTier0OfflineAndClusterProbe(t *testing.T) {
 		t.Fatalf("expected Argo CD Helm flag in output:\n%s", out.String())
 	}
 
+	for _, want := range []string{"--set agentSandbox.enabled=true", "--set sandbox.enabled=true", "Automations that start suspended: argocd-sync-fixer", "set spec.suspended to false"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("init output missing %q:\n%s", want, out.String())
+		}
+	}
+
 	// 3. Unreachable cluster gracefully falls back to offline defaults without failing.
 	fallbackDir := filepath.Join(t.TempDir(), "fallback")
 	out.Reset()
@@ -133,5 +146,36 @@ func TestInitTier0OfflineAndClusterProbe(t *testing.T) {
 	}
 	if bedrockConn.Spec.Config["protocol"] != "bedrock" || bedrockConn.Spec.Config["region"] == "" {
 		t.Fatalf("unexpected bedrock connector config: %+v", bedrockConn.Spec)
+	}
+}
+
+func TestInitReportsSuspendedAutomationsWithExistingSandbox(t *testing.T) {
+	dir := t.TempDir()
+	var out bytes.Buffer
+	probe := func(context.Context) (*ClusterCapabilities, error) {
+		return &ClusterCapabilities{Reachable: true, HasFlux: true, HasAgentSandbox: true}, nil
+	}
+	if err := Run(t.Context(), []string{"init", "--repo", "org/repo", "--out-dir", dir, "--json"},
+		Options{Stdout: &out, Stderr: io.Discard, ClusterProbe: probe}); err != nil {
+		t.Fatal(err)
+	}
+	var result InitResult
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(result.SuspendedAutomations, "flux-failure-fixer") {
+		t.Errorf("missing suspended Flux Automation in %+v", result.SuspendedAutomations)
+	}
+	for _, name := range result.SuspendedAutomations {
+		manifest, err := os.ReadFile(filepath.Join(dir, name+".yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(manifest, []byte("\n  suspended: true\n")) {
+			t.Errorf("init reported %s as suspended, but its manifest is not", name)
+		}
+	}
+	if !strings.Contains(result.HelmCommand, "--set sandbox.enabled=true") || strings.Contains(result.HelmCommand, "--set agentSandbox.enabled=true") {
+		t.Errorf("unexpected Helm command with an existing agent-sandbox controller: %s", result.HelmCommand)
 	}
 }

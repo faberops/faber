@@ -6,7 +6,7 @@ Run Faber and the Proba web console in Docker Compose with zero Kubernetes clust
 
 ```bash
 cp faber.yaml.example faber.yaml
-cp .env.example .env
+(umask 077; touch .env)
 mkdir -p faber.d
 ```
 

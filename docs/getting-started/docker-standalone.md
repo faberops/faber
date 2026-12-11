@@ -10,18 +10,20 @@ Run Faber from YAML settings files (`faber.yaml` and optional `faber.d/*.yaml` d
 
 ## Prerequisites
 
-- Docker Engine and Docker Compose (`docker compose`)
+- Docker Engine and Docker Compose (`docker compose`) on a Linux AMD64 or ARM64 host
+- Enough memory for Docker and the two containers. The bundle limits Faber to 128 MiB and Proba to 64 MiB.
 - An OpenAI-compatible or Anthropic-compatible LLM API key (or a local LiteLLM or Ollama endpoint)
 
 ## 1. Quickstart with Docker Compose
 
-Start from the ready-to-run bundle in [`deploy/docker/`](../../deploy/docker/README.md):
+Download the [Compose bundle](../../deploy/docker/README.md) into a new directory:
 
 ```bash
-cd deploy/docker
-cp faber.yaml.example faber.yaml
-cp .env.example .env
-mkdir -p faber.d
+mkdir -p faber-standalone/faber.d && cd faber-standalone
+base=https://raw.githubusercontent.com/faberops/faber/v2.5.0/deploy/docker
+curl -fsSLo docker-compose.yml "$base/docker-compose.yml"
+curl -fsSLo faber.yaml "$base/faber.yaml.example"
+(umask 077; touch .env)
 ```
 
 Set `OPENAI_API_KEY` inside `.env` (never commit plaintext keys into `faber.yaml`). Validate your configuration before starting:
