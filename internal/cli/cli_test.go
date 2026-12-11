@@ -958,16 +958,18 @@ func TestRunsRetryAndGetArtifacts(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runs/run-failed/retry":
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(TriggerRunResponse{
+			if err := json.NewEncoder(w).Encode(TriggerRunResponse{
 				RunID:            "run-retry-2",
 				Name:             "ops-hygiene-retry-2",
 				Namespace:        "faber",
 				PolicyName:       "ops-hygiene",
 				Phase:            "Pending",
 				RetriedFromRunID: "run-failed",
-			})
+			}); err != nil {
+				t.Errorf("encode retry response: %v", err)
+			}
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/runs/run-failed":
-			_ = json.NewEncoder(w).Encode(RunDetailResponse{
+			if err := json.NewEncoder(w).Encode(RunDetailResponse{
 				Run: RunRecord{
 					ID:         "run-failed",
 					Namespace:  "faber",
@@ -998,7 +1000,9 @@ func TestRunsRetryAndGetArtifacts(t *testing.T) {
 						CreatedAt:   now,
 					},
 				},
-			})
+			}); err != nil {
+				t.Errorf("encode run detail response: %v", err)
+			}
 		default:
 			http.NotFound(w, r)
 		}
