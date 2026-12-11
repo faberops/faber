@@ -1328,7 +1328,9 @@ spec:
                             Match is an optional CEL boolean expression filtering watched object events.
                             object (also event.object) is the watched Kubernetes object.
                             event.type is "Added", "Modified", or "Deleted", and event.oldObject holds
-                            the previous object on modification or null otherwise. headers and pr are empty for watches.
+                            the previous object on modification or null otherwise. event.initialList is true
+                            for Added events replayed for objects that already existed when the watch started,
+                            for example after a controller restart. headers and pr are empty for watches.
                           maxLength: 2048
                           type: string
                         namespaces:

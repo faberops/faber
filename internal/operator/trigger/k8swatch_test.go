@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1244,5 +1245,93 @@ func TestIgnoreWatchObjectKeepsDeletedEvents(t *testing.T) {
 				t.Fatalf("ignoreWatchObject(%q) = %v, want %v", tc.eventType, got, tc.want)
 			}
 		})
+	}
+}
+
+// A controller restart replays Added events for every existing object. Those
+// replays carry event.initialList = true so "changed" triggers can skip them.
+func TestK8sWatchManagerFlagsInitialListReplays(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scheme := newTriggerTestScheme(t)
+	pb, auto := makeAutoAndPlaybook("faber", "flux-failure-fixer", []faberv1beta1.PlaybookTrigger{
+		{
+			Name: "ks-failing",
+			Kubernetes: &faberv1beta1.KubernetesTrigger{
+				APIVersion: "kustomize.toolkit.fluxcd.io/v1",
+				Kind:       "Kustomization",
+				Namespaces: []string{"flux-system"},
+				Match:      `event.type in ["Added", "Modified"] && event.object.status.conditions.exists(c, c.type == "Ready" && c.status == "False")`,
+				Input:      `{"name": event.object.metadata.name, "initialList": event.initialList}`,
+			},
+		},
+	}, &faberv1beta1.AutomationOverrides{
+		DedupeKey: `input.name`,
+	})
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&faberv1beta1.AutomationRun{}).
+		WithObjects(pb, auto).
+		Build()
+
+	existing := makeFailingKustomization("flux-system", "existing-ks", "uid-existing")
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			fluxKustomizationGVR: "KustomizationList",
+		},
+		existing,
+	)
+
+	mgr, err := NewK8sWatchManager(K8sWatchManagerConfig{
+		K8sClient:     k8sClient,
+		DynamicClient: dynClient,
+		RESTMapper:    newTestRESTMapper(),
+	})
+	if err != nil {
+		t.Fatalf("NewK8sWatchManager: %v", err)
+	}
+	if err := mgr.SyncAutomation(ctx, auto, pb); err != nil {
+		t.Fatalf("SyncAutomation: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer syncCancel()
+	if !mgr.WaitForSync(syncCtx) {
+		t.Fatal("WaitForSync timed out")
+	}
+	waitForRunCount(t, ctx, k8sClient, "faber", 1)
+
+	created := makeFailingKustomization("flux-system", "created-ks", "uid-created")
+	if _, err := dynClient.Resource(fluxKustomizationGVR).Namespace("flux-system").Create(ctx, created, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create ks: %v", err)
+	}
+	runs := waitForRunCount(t, ctx, k8sClient, "faber", 2)
+
+	got := map[string]bool{}
+	for _, run := range runs {
+		var in struct {
+			Name        string `json:"name"`
+			InitialList bool   `json:"initialList"`
+		}
+		if run.Spec.Input == nil {
+			t.Fatalf("run %s has no input", run.Name)
+		}
+		if err := json.Unmarshal(run.Spec.Input.Raw, &in); err != nil {
+			t.Fatalf("decode input of %s: %v", run.Name, err)
+		}
+		got[in.Name] = in.InitialList
+	}
+	if want := map[string]bool{"existing-ks": true, "created-ks": false}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("initialList by object = %v, want %v", got, want)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
 	}
 }
