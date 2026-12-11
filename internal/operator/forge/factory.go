@@ -33,6 +33,20 @@ var (
 	_ FileReader = (*forgegitea.Driver)(nil)
 )
 
+// ProbeRepository checks repository access through the same provider and
+// credentials used for automation runs.
+func ProbeRepository(ctx context.Context, reader client.Reader, repo *faberv1beta1.Repository, hc *http.Client) error {
+	driver, err := NewFromRepository(ctx, reader, repo, hc, nil, nil)
+	if err != nil {
+		return err
+	}
+	prober, ok := driver.(interface{ ProbeRepository(context.Context) error })
+	if !ok {
+		return ErrUnsupported
+	}
+	return prober.ProbeRepository(ctx)
+}
+
 // HasCredentials reports whether repo declares a secret reference for its
 // configured forge provider.
 func HasCredentials(repo *faberv1beta1.Repository) bool {

@@ -28,6 +28,7 @@ import (
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/action"
+	"github.com/faberops/faber/internal/operator/notify"
 	"github.com/faberops/faber/internal/operator/ownership"
 	"github.com/faberops/faber/internal/operator/trigger"
 )
@@ -347,11 +348,46 @@ func TestWave2AEndToEndSlackApprovalToMergeToVerified(t *testing.T) {
 		},
 	}
 
+	type slackMessage struct {
+		Blocks []struct {
+			Type     string            `json:"type"`
+			Elements []json.RawMessage `json:"elements"`
+		} `json:"blocks"`
+	}
+	approvalCards := make(chan slackMessage, 1)
+	slackSink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var card slackMessage
+		if err := json.NewDecoder(r.Body).Decode(&card); err != nil {
+			t.Errorf("decode Slack notification: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(card.Blocks) > 0 {
+			select {
+			case approvalCards <- card:
+			default:
+				t.Error("unexpected second approval card")
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slackSink.Close()
+	if err := cl.Create(t.Context(), &faberv1beta1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "slack-approvals", Namespace: ns},
+		Spec:       faberv1beta1.ConnectorSpec{Type: faberv1beta1.ConnectorTypeSlack, Default: true, URL: slackSink.URL},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	router, err := notify.NewRouter(notify.RouterConfig{K8sReader: cl})
+	if err != nil {
+		t.Fatal(err)
+	}
 	reconciler := &AutomationRunReconciler{
 		Client:          cl,
 		Scheme:          sc,
 		Clientset:       cs,
 		Store:           st,
+		Notifier:        router,
 		SandboxProvider: sbx,
 		LLMClientFactory: staticLLMFactory(&scriptLLMClient{
 			responses: []*llm.Response{{
@@ -406,16 +442,33 @@ func TestWave2AEndToEndSlackApprovalToMergeToVerified(t *testing.T) {
 		t.Fatalf("NewWebhookHandler: %v", err)
 	}
 
-	valJSON, err := json.Marshal(slack.ActionValue{RunID: pausedRun.Status.TranscriptRef, Namespace: ns, RunName: run.Name})
-	if err != nil {
-		t.Fatalf("marshal slack value: %v", err)
+	var card slackMessage
+	select {
+	case card = <-approvalCards:
+	default:
+		t.Fatal("no Slack approval notification")
+	}
+	var action json.RawMessage
+	for _, block := range card.Blocks {
+		if block.Type != "actions" {
+			continue
+		}
+		for _, element := range block.Elements {
+			var button struct {
+				ID string `json:"action_id"`
+			}
+			if err := json.Unmarshal(element, &button); err == nil && button.ID == slack.ActionIDApprove {
+				action = element
+			}
+		}
+	}
+	if action == nil {
+		t.Fatal("Slack approval message has no Approve button")
 	}
 	payloadJSON, err := json.Marshal(map[string]any{
-		"type": "block_actions",
-		"user": slack.User{ID: "U_ALICE", Email: "alice@acme.dev"},
-		"actions": []map[string]any{
-			{"action_id": slack.ActionIDApprove, "value": string(valJSON)},
-		},
+		"type":    "block_actions",
+		"user":    slack.User{ID: "U_ALICE", Email: "alice@acme.dev"},
+		"actions": []json.RawMessage{action},
 	})
 	if err != nil {
 		t.Fatalf("marshal slack payload: %v", err)

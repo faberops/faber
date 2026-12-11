@@ -26,6 +26,22 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("%s: %s returned HTTP %d", e.Provider, e.Operation, e.StatusCode)
 }
 
+// RepositoryMetadata verifies that a metadata request returned a repository.
+type RepositoryMetadata struct {
+	ID int64 `json:"id"`
+}
+
+// Validate checks that the provider returned a repository if the request succeeded.
+func (m RepositoryMetadata) Validate(err error) error {
+	if err != nil {
+		return err
+	}
+	if m.ID <= 0 {
+		return errors.New("forge: response did not contain repository metadata")
+	}
+	return nil
+}
+
 // HTTPRequest configures one shared forge JSON/raw HTTP call.
 type HTTPRequest struct {
 	Client      *http.Client

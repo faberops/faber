@@ -1,4 +1,8 @@
 {{- if .Values.prometheusRule.enabled }}
+{{- $publicURL := trim .Values.controller.publicUrl }}
+{{- if eq (trimSuffix "/" $publicURL) "https://faber.example.com" }}
+{{- $publicURL = "" }}
+{{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -24,7 +28,7 @@ spec:
             severity: warning
           annotations:
             summary: faber controller metrics endpoint is down
-            description: No faber-controller target has reported up == 1 for 10m. Check the deployment in namespace {{ .Release.Namespace }} and {{ .Values.controller.publicUrl }}.
+            description: No faber-controller target has reported up == 1 for 10m. Check the deployment in namespace {{ .Release.Namespace }}.{{ with $publicURL }} Open Proba at {{ . }}.{{ end }}
         - alert: FaberApprovalBacklog
           expr: sum(faber_waiting_approvals) > 0
           for: 12h
@@ -32,14 +36,14 @@ spec:
             severity: warning
           annotations:
             summary: faber has pending human approvals waiting over 12h
-            description: "{{ `{{ $value }}` }} remediation run(s) have been waiting for human approval for more than 12h. Review pending diffs at {{ .Values.controller.publicUrl }}."
+            description: "{{ `{{ $value }}` }} remediation run(s) have been waiting for human approval for more than 12h. Review pending diffs {{ if $publicURL }}at {{ $publicURL }}{{ else }}in Proba{{ end }}."
         - alert: FaberCircuitBreakerTripped
           expr: increase(faber_circuit_breaker_trips_total[15m]) > 0
           labels:
             severity: warning
           annotations:
             summary: faber circuit breaker tripped for {{ `{{ $labels.policy }}` }}
-            description: Circuit breaker tripped for policy {{ `{{ $labels.policy }}` }} (scope {{ `{{ $labels.scope }}` }}, reason {{ `{{ $labels.reason }}` }}). Inspect recent runs at {{ .Values.controller.publicUrl }}.
+            description: Circuit breaker tripped for policy {{ `{{ $labels.policy }}` }} (scope {{ `{{ $labels.scope }}` }}, reason {{ `{{ $labels.reason }}` }}). Inspect recent runs {{ if $publicURL }}at {{ $publicURL }}{{ else }}in Proba{{ end }}.
         - alert: FaberHighPolicyFailureRate
           expr: |-
             (
@@ -54,7 +58,7 @@ spec:
             severity: warning
           annotations:
             summary: faber policy {{ `{{ $labels.policy }}` }} failure rate exceeds 50%
-            description: Policy {{ `{{ $labels.policy }}` }} failed more than 50% of runs over the last hour with at least 3 runs. Inspect run traces at {{ .Values.controller.publicUrl }}.
+            description: Policy {{ `{{ $labels.policy }}` }} failed more than 50% of runs over the last hour with at least 3 runs. Inspect run traces {{ if $publicURL }}at {{ $publicURL }}{{ else }}in Proba{{ end }}.
         - alert: FaberDiffGateDenials
           expr: sum by (policy, reason) (increase(faber_policy_denials_total[1h])) > 3
           for: 5m
@@ -62,7 +66,7 @@ spec:
             severity: warning
           annotations:
             summary: Repeated faber diff gate denials on {{ `{{ $labels.policy }}` }}
-            description: Policy {{ `{{ $labels.policy }}` }} hit {{ `{{ $value | printf "%.0f" }}` }} diff gate denials for reason {{ `{{ $labels.reason }}` }} in the last hour. Review diffs at {{ .Values.controller.publicUrl }}.
+            description: Policy {{ `{{ $labels.policy }}` }} hit {{ `{{ $value | printf "%.0f" }}` }} diff gate denials for reason {{ `{{ $labels.reason }}` }} in the last hour. Review diffs {{ if $publicURL }}at {{ $publicURL }}{{ else }}in Proba{{ end }}.
         - alert: FaberDailySpendHigh
           expr: sum(increase(faber_cost_usd_total[24h])) > 2.5
           for: 5m
@@ -70,5 +74,5 @@ spec:
             severity: warning
           annotations:
             summary: faber 24h LLM spend exceeds 2.50 USD
-            description: Estimated faber LLM spend over the past 24h is {{ `{{ $value | printf "%.2f" }}` }} USD. Check usage at {{ .Values.controller.publicUrl }}.
+            description: Estimated faber LLM spend over the past 24h is {{ `{{ $value | printf "%.2f" }}` }} USD. Check usage {{ if $publicURL }}at {{ $publicURL }}{{ else }}in Proba{{ end }}.
 {{- end }}

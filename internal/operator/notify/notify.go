@@ -20,8 +20,6 @@ import (
 )
 
 const (
-	// DefaultPublicURL is the default external base URL used to construct run deep links.
-	DefaultPublicURL = "https://faber.example.com"
 	// DefaultHTTPTimeout caps outbound notification HTTP requests.
 	DefaultHTTPTimeout = 10 * time.Second
 	// SignatureHeader256 is the HTTP header carrying the HMAC-SHA256 signature for JSON webhooks.
@@ -56,6 +54,7 @@ const (
 type Notification struct {
 	Event     string         `json:"event"`
 	Policy    string         `json:"policy"`
+	Namespace string         `json:"namespace,omitempty"`
 	RunName   string         `json:"runName,omitempty"`
 	RunID     string         `json:"runId,omitempty"`
 	RunURL    string         `json:"runUrl,omitempty"`
@@ -71,17 +70,17 @@ type Sink interface {
 	Send(ctx context.Context, msg Notification) error
 }
 
-// BuildRunURL constructs a deep link to a run page under publicURL.
+// BuildRunURL constructs the Proba hash route for a run under publicURL.
 func BuildRunURL(publicURL, runID string) string {
 	base := strings.TrimRight(strings.TrimSpace(publicURL), "/")
-	if base == "" {
-		base = DefaultPublicURL
-	}
 	id := strings.TrimSpace(runID)
-	if id == "" {
-		return base
+	u, err := url.Parse(base)
+	if id == "" || err != nil || u.Hostname() == "" || u.User != nil ||
+		(u.Scheme != "https" && u.Scheme != "http") || u.RawQuery != "" || u.Fragment != "" ||
+		strings.EqualFold(u.Hostname(), "faber.example.com") {
+		return ""
 	}
-	return base + "/runs/" + url.PathEscape(id)
+	return base + "/#/runs?run=" + url.QueryEscape(id)
 }
 
 // ComputeHMACSHA256 computes the sha256=<hex> HMAC signature for payload using secret.

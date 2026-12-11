@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -188,6 +190,83 @@ func TestDoctorFlagsMissingCRDAndSandbox(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("doctor output missing %q:\n%s", want, text)
 		}
+	}
+}
+
+func TestDoctorLiveProbesAndCachedReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		name, auth string
+		live       bool
+		wantProbes int
+		wantFail   bool
+	}{
+		{"cached only", "k8s", false, 0, false},
+		{"live", "k8s", true, 2, true},
+		{"live without auth", "none", true, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var reply string
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/v1/health":
+					reply = `{"status":"ok"}`
+				case "GET /api/v1/whoami":
+					reply = fmt.Sprintf(`{"authMode":%q,"authenticated":true}`, tc.auth)
+				case "GET /api/v1/connectors":
+					reply = `{"items":[{"name":"webhook","namespace":"ops","ready":true}]}`
+				case "GET /api/v1/repositories":
+					reply = `{"items":[{"name":"repo","namespace":"ops","status":{"ready":true}}]}`
+				case "POST /api/v1/connectors/webhook/probe":
+					calls.Add(1)
+					reply = `{"status":"skipped","message":"no safe credential check for this type"}`
+				case "POST /api/v1/repositories/repo/probe":
+					calls.Add(1)
+					reply = `{"status":"fail","message":"credential denied"}`
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if r.Method == http.MethodPost && r.URL.Query().Get("namespace") != "ops" {
+					t.Errorf("missing probe namespace: %s", r.URL)
+				}
+				if _, err := w.Write([]byte(reply)); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer srv.Close()
+			var out, errOut bytes.Buffer
+			args := []string{"--server", srv.URL, "doctor", "--json"}
+			if tc.live {
+				args = append(args, "--live")
+			}
+			err := Run(t.Context(), args, Options{
+				Stdout: &out, Stderr: &errOut,
+				EnvLookup:  func(string) (string, bool) { return "", false },
+				KubeClient: func(context.Context) (kubernetes.Interface, error) { return nil, errors.New("offline Kubernetes") },
+			})
+			if (err != nil) != tc.wantFail || int(calls.Load()) != tc.wantProbes {
+				t.Fatalf("doctor error: %v, live calls: %d, output: %s", err, calls.Load(), out.String())
+			}
+			var report HealthReport
+			if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			byName := map[string]HealthCheck{}
+			for _, check := range report.Checks {
+				byName[check.Name] = check
+			}
+			if byName["connectors"].Level != LevelOK || byName["repositories"].Summary != "1 of 1 ready" {
+				t.Errorf("missing cached readiness: %+v", report.Checks)
+			}
+			if tc.wantProbes > 0 && (byName["connectors ops/webhook"].Level != LevelSkip || byName["repositories ops/repo"].Level != LevelFail) {
+				t.Errorf("unexpected live results: %+v", report.Checks)
+			}
+			if tc.auth == "none" && !strings.Contains(byName["live credentials"].Summary, "--auth-mode") {
+				t.Errorf("missing auth guidance: %+v", report.Checks)
+			}
+		})
 	}
 }
 

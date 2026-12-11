@@ -16,7 +16,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 )
@@ -27,9 +30,10 @@ const conditionTypeReady = "Ready"
 // checks referenced same-namespace Secrets, and updates Connector.status.
 type ConnectorReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
-	Logger *slog.Logger
-	Now    func() time.Time
+	SecretWatchNamespace string
+	Scheme               *runtime.Scheme
+	Logger               *slog.Logger
+	Now                  func() time.Time
 }
 
 // Reconcile validates one Connector and updates its readiness status.
@@ -53,13 +57,19 @@ func (r *ConnectorReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	conn.Status.ResolvedHost = host
 	conn.Status.LastCheckedAt = &now
 
+	var secretErr *secretRefError
+	secretUnavailable := errors.As(valErr, &secretErr)
 	if valErr != nil {
 		conn.Status.Ready = false
+		reason := "ValidationFailed"
+		if secretUnavailable {
+			reason = reasonSecretUnavailable
+		}
 		meta.SetStatusCondition(&conn.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: conn.Generation,
-			Reason:             "ValidationFailed",
+			Reason:             reason,
 			Message:            valErr.Error(),
 		})
 	} else {
@@ -79,6 +89,9 @@ func (r *ConnectorReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		return ctrl.Result{}, fmt.Errorf("controller: update Connector status: %w", err)
 	}
+	if secretUnavailable || (conn.Spec.SecretRef != nil && conn.Namespace != r.SecretWatchNamespace) {
+		return ctrl.Result{RequeueAfter: secretRecheckDelay(conn.Status.Conditions, now.Time)}, nil
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -92,7 +105,7 @@ func (r *ConnectorReconciler) validateConnector(ctx context.Context, conn *faber
 	}
 	if conn.Spec.SecretRef != nil {
 		if err := checkSecretKey(ctx, r.Client, conn.Namespace, *conn.Spec.SecretRef); err != nil {
-			return host, fmt.Errorf("spec.secretRef: %w", err)
+			return host, fmt.Errorf("spec.secretRef: %w", &secretRefError{err})
 		}
 	}
 	switch conn.Spec.Type {
@@ -129,9 +142,33 @@ func (r *ConnectorReconciler) validateConnector(ctx context.Context, conn *faber
 
 // SetupWithManager registers ConnectorReconciler with the controller manager.
 func (r *ConnectorReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&faberv1beta1.Connector{}).
-		Complete(r)
+	b := ctrl.NewControllerManagedBy(mgr).
+		For(&faberv1beta1.Connector{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+	if r.SecretWatchNamespace != "" {
+		b.WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.requestsForSecret))
+	}
+	return b.Complete(r)
+}
+
+func (r *ConnectorReconciler) requestsForSecret(ctx context.Context, secret client.Object) []ctrl.Request {
+	var list faberv1beta1.ConnectorList
+	namespace := secret.GetNamespace()
+	if namespace != r.SecretWatchNamespace {
+		return nil
+	}
+	if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		if r.Logger != nil {
+			r.Logger.Warn("list connectors for Secret watch failed")
+		}
+		return nil
+	}
+	var requests []ctrl.Request
+	for _, obj := range list.Items {
+		if obj.Spec.SecretRef != nil && obj.Spec.SecretRef.Name == secret.GetName() {
+			requests = append(requests, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&obj)})
+		}
+	}
+	return requests
 }
 
 func validateConnectorURL(raw string) (string, error) {
@@ -193,6 +230,26 @@ func validateDatasourceKind(kind string) error {
 	default:
 		return fmt.Errorf("unsupported datasource kind %q", kind)
 	}
+}
+
+const reasonSecretUnavailable = "SecretUnavailable"
+
+type secretRefError struct{ cause error }
+
+func (e *secretRefError) Error() string { return e.cause.Error() }
+func (e *secretRefError) Unwrap() error { return e.cause }
+
+func secretRecheckDelay(conditions []metav1.Condition, now time.Time) time.Duration {
+	const maxDelay = 5 * time.Minute
+	ready := meta.FindStatusCondition(conditions, conditionTypeReady)
+	if ready == nil || ready.Reason != reasonSecretUnavailable {
+		return maxDelay
+	}
+	delay := 10 * time.Second
+	for elapsed := now.Sub(ready.LastTransitionTime.Time); elapsed >= delay && delay < maxDelay; elapsed -= delay {
+		delay *= 2
+	}
+	return min(delay, maxDelay)
 }
 
 func checkSecretKey(ctx context.Context, reader client.Reader, namespace string, ref faberv1beta1.SecretKeyRef) error {

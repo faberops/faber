@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -90,6 +91,7 @@ type config struct {
 	namespaceMaxCostUSD24h         float64
 	allowCrossNamespaceRefs        bool
 	watchNamespaces                []string
+	secretWatchNamespace           string
 	auditLogPath                   string
 	authMode                       ui.AuthMode
 	oidcIssuerURL                  string
@@ -216,6 +218,13 @@ func run(args []string) error {
 		return fmt.Errorf("create kubernetes clientset: %w", err)
 	}
 
+	// The chart grants Secret list/watch only in the pod's namespace.
+	if raw, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+		ns := strings.TrimSpace(string(raw))
+		if len(cfg.watchNamespaces) == 0 || slices.Contains(cfg.watchNamespaces, ns) {
+			cfg.secretWatchNamespace = ns
+		}
+	}
 	mgr, err := ctrl.NewManager(restCfg, newManagerOptions(cfg))
 	if err != nil {
 		return fmt.Errorf("create controller manager: %w", err)
@@ -476,15 +485,17 @@ func run(args []string) error {
 	}
 
 	if err := (&controller.ConnectorReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Logger: logger,
+		Client:               mgr.GetClient(),
+		SecretWatchNamespace: cfg.secretWatchNamespace,
+		Scheme:               mgr.GetScheme(),
+		Logger:               logger,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup Connector controller: %w", err)
 	}
 
 	if err := (&controller.RepositoryReconciler{
 		Client:                  mgr.GetClient(),
+		SecretWatchNamespace:    cfg.secretWatchNamespace,
 		Scheme:                  mgr.GetScheme(),
 		AllowCrossNamespaceRefs: cfg.allowCrossNamespaceRefs,
 		Logger:                  logger,
@@ -890,7 +901,7 @@ func parseFlags(args []string) (config, error) {
 	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager (defaults to false for sqlite, true for postgres).")
 	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Leader election Lease lock name.")
 	fs.StringVar(&cfg.leaderElectionNamespace, "leader-election-namespace", envOrDefault("FABER_LEADER_ELECTION_NAMESPACE", ""), "Optional namespace for the leader election Lease (defaults to pod namespace in-cluster).")
-	fs.StringVar(&cfg.publicURL, "public-url", envOrDefault("FABER_PUBLIC_URL", notify.DefaultPublicURL), "External base URL used for run deep links in notifications.")
+	fs.StringVar(&cfg.publicURL, "public-url", os.Getenv("FABER_PUBLIC_URL"), "External base URL used for run deep links in notifications.")
 	fs.StringVar(&cfg.notifyWebhookURL, "notify-webhook-url", os.Getenv("FABER_NOTIFY_WEBHOOK_URL"), "Optional controller-level default JSON webhook URL for approval and circuit-breaker alerts.")
 	fs.StringVar(&cfg.notifyMatrixHomeserver, "notify-matrix-homeserver", os.Getenv("FABER_NOTIFY_MATRIX_HOMESERVER"), "Optional controller-level default Matrix homeserver base URL.")
 	fs.StringVar(&cfg.notifyMatrixRoom, "notify-matrix-room", os.Getenv("FABER_NOTIFY_MATRIX_ROOM"), "Optional controller-level default Matrix room ID.")
@@ -1013,11 +1024,10 @@ func parseFlags(args []string) (config, error) {
 		return config{}, fmt.Errorf("--catalog-source: %w", err)
 	}
 	cfg.publicURL = strings.TrimRight(strings.TrimSpace(cfg.publicURL), "/")
-	if cfg.publicURL == "" {
-		cfg.publicURL = notify.DefaultPublicURL
-	}
-	if parsed, err := url.Parse(cfg.publicURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return config{}, fmt.Errorf("--public-url must be a valid http or https URL")
+	if cfg.publicURL != "" {
+		if parsed, err := url.Parse(cfg.publicURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return config{}, fmt.Errorf("--public-url must be a valid http or https URL")
+		}
 	}
 	cfg.notifyWebhookURL = strings.TrimSpace(cfg.notifyWebhookURL)
 	cfg.notifyMatrixHomeserver = strings.TrimRight(strings.TrimSpace(cfg.notifyMatrixHomeserver), "/")
@@ -1070,9 +1080,8 @@ func newManagerOptions(cfg config) ctrl.Options {
 		LeaderElectionNamespace: cfg.leaderElectionNamespace,
 		Client: client.Options{
 			Cache: &client.CacheOptions{
-				// Never start cluster-wide informers for Secrets or ConfigMaps:
-				// least-privilege RBAC scopes reads strictly to the faber namespace,
-				// so bypass the manager cache and issue direct namespaced GETs.
+				// Secret watches cache metadata only. Read full Secrets and
+				// ConfigMaps through direct, namespaced GETs.
 				DisableFor: []client.Object{
 					&corev1.Secret{},
 					&corev1.ConfigMap{},
@@ -1085,8 +1094,11 @@ func newManagerOptions(cfg config) ctrl.Options {
 		for _, ns := range cfg.watchNamespaces {
 			nsMap[ns] = cache.Config{}
 		}
-		opts.Cache = cache.Options{
-			DefaultNamespaces: nsMap,
+		opts.Cache.DefaultNamespaces = nsMap
+	}
+	if ns := cfg.secretWatchNamespace; ns != "" {
+		opts.Cache.ByObject = map[client.Object]cache.ByObject{
+			&corev1.Secret{}: {Namespaces: map[string]cache.Config{ns: {}}},
 		}
 	}
 	return opts

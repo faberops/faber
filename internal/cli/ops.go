@@ -432,6 +432,7 @@ func runDoctor(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 	fs := flag.NewFlagSet("faberctl doctor", flag.ContinueOnError)
 	fs.SetOutput(opts.Stderr)
 	registerGlobalFlags(fs, gcfg)
+	live := fs.Bool("live", false, "Check credentials using authenticated live metadata probes")
 	var namespace, serviceAccount, kubeContext string
 	fs.StringVar(&namespace, "namespace", gcfg.controllerNamespace, "Namespace of the faber release")
 	fs.StringVar(&kubeContext, "context", gcfg.kubeContext, "Kubernetes context for the controller connection and checks")
@@ -447,7 +448,7 @@ func runDoctor(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 		return fmt.Errorf("doctor accepts no positional arguments, got %q", fs.Arg(0))
 	}
 	return withController(ctx, gcfg, opts, namespace, kubeContext, 0, func(client *Client) error {
-		report := collectDoctor(ctx, client, opts, namespace, serviceAccount, kubeContext)
+		report := collectDoctor(ctx, client, opts, namespace, serviceAccount, kubeContext, *live)
 		if err := writeHealthReport(opts, gcfg, report, "Doctor"); err != nil {
 			return err
 		}
@@ -458,7 +459,7 @@ func runDoctor(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 	})
 }
 
-func collectDoctor(ctx context.Context, client *Client, opts Options, namespace, serviceAccount, kubeContext string) *HealthReport {
+func collectDoctor(ctx context.Context, client *Client, opts Options, namespace, serviceAccount, kubeContext string, live bool) *HealthReport {
 	report := &HealthReport{Server: client.BaseURL(), Level: LevelOK, CheckedAt: time.Now().UTC()}
 
 	apiUp := false
@@ -478,6 +479,10 @@ func collectDoctor(ctx context.Context, client *Client, opts Options, namespace,
 		var apiErr *APIError
 		switch {
 		case werr == nil:
+			if live && (who.AuthMode == "none" || who.AuthMode == "trusted-proxy") {
+				report.add(HealthCheck{Name: "live credentials", Level: LevelSkip, Summary: "live probes require --auth-mode=oidc or --auth-mode=k8s (Helm: auth.mode)"})
+				live = false
+			}
 			summary := "auth mode " + who.AuthMode
 			if who.Authenticated && who.Subject != "" {
 				summary += ", signed in as " + who.Subject
@@ -519,11 +524,73 @@ func collectDoctor(ctx context.Context, client *Client, opts Options, namespace,
 			}
 			check.Summary += fmt.Sprintf(", %d declared egress hosts (kubectl get fconn)", len(hosts))
 			report.add(check)
+			if live {
+				for _, conn := range conns {
+					report.add(client.probeCredential(ctx, "connectors", conn.Namespace, conn.Name))
+				}
+			}
 		} else {
-			report.add(HealthCheck{Name: "connectors", Level: LevelWarn, Summary: "list failed: " + cerr.Error()})
+			report.add(HealthCheck{Name: "connectors", Level: doctorListFailureLevel(live), Summary: "list failed: " + cerr.Error()})
+		}
+		if repos, _, err := client.ListRepositories(ctx, ""); err == nil {
+			notReady := 0
+			for _, repo := range repos.Items {
+				if !repo.Status.Ready {
+					notReady++
+				}
+			}
+			level := LevelOK
+			if notReady > 0 {
+				level = LevelWarn
+			}
+			report.add(HealthCheck{Name: "repositories", Level: level, Summary: fmt.Sprintf("%d of %d ready", len(repos.Items)-notReady, len(repos.Items))})
+			if live {
+				for _, repo := range repos.Items {
+					report.add(client.probeCredential(ctx, "repositories", repo.Namespace, repo.Name))
+				}
+			}
+		} else {
+			report.add(HealthCheck{Name: "repositories", Level: doctorListFailureLevel(live), Summary: "list failed: " + err.Error()})
 		}
 	}
 	return report
+}
+
+func doctorListFailureLevel(live bool) CheckLevel {
+	if live {
+		return LevelFail
+	}
+	return LevelWarn
+}
+
+func (c *Client) probeCredential(ctx context.Context, resource, ns, name string) HealthCheck {
+	check := HealthCheck{Name: resource + " " + ns + "/" + name, Level: LevelFail}
+	path := "/api/v1/" + resource + "/" + url.PathEscape(name) + "/probe"
+	raw, err := c.doJSON(ctx, http.MethodPost, path, url.Values{"namespace": {ns}}, nil)
+	if err != nil {
+		check.Summary = err.Error()
+		return check
+	}
+	var result struct {
+		Status  string `json:"status"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		check.Summary = "invalid live probe response"
+		return check
+	}
+	switch result.Status {
+	case "ok":
+		check.Level = LevelOK
+	case "skipped":
+		check.Level = LevelSkip
+	case "fail":
+	default:
+		check.Summary = "unknown live probe status"
+		return check
+	}
+	check.Summary = result.Message
+	return check
 }
 
 func crdCheck(kube kubernetes.Interface) HealthCheck {

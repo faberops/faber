@@ -76,7 +76,7 @@ helm upgrade --install faber oci://ghcr.io/faberops/charts/faber \
 | Key | Default | Description |
 | --- | --- | --- |
 | `controller.logLevel` | `info` | Structured slog level (`debug`, `info`, `warn`, `error`). |
-| `controller.publicUrl` | `https://faber.example.com` | External base URL for run deep links in notifications and alerts. |
+| `controller.publicUrl` | `""` | External base URL for run links in notifications. When unset, notifications omit the link. |
 | `controller.apiPort` | `8080` | HTTP API, Web GUI, SSE, `/v1/invoke`, `/mcp`, and `/webhooks/*` port. |
 | `controller.healthProbePort` | `8081` | `/healthz` and `/readyz` probe port. |
 | `controller.metricsPort` | `9090` | Prometheus `/metrics` port. |

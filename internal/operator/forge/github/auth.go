@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 )
 
 const (
@@ -131,7 +133,7 @@ func (c *Client) MintInstallationToken(ctx context.Context, repo string) (token 
 		return "", time.Time{}, fmt.Errorf("github: read installation token response: %w", err)
 	}
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return "", time.Time{}, fmt.Errorf("github: installation token exchange failed with HTTP %d", resp.StatusCode)
+		return "", time.Time{}, &forgetypes.HTTPError{Provider: "github", Operation: "installation token exchange", StatusCode: resp.StatusCode}
 	}
 
 	var parsed struct {

@@ -204,6 +204,7 @@ func (s *MatrixSink) AddReaction(ctx context.Context, roomID, eventID, emoji, tx
 func formatMatrixPlain(msg Notification) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[faber] %s", notificationHeadline(msg))
+	writeApprovalCommands(&b, msg, "")
 	if msg.Summary != "" {
 		b.WriteString("\n")
 		b.WriteString(strings.TrimSpace(msg.Summary))
@@ -216,7 +217,7 @@ func formatMatrixPlain(msg Notification) string {
 		if val == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "\n%s: %s", k, val)
+		fmt.Fprintf(&b, "\n%s: %s", chatDetailLabel(k), val)
 	}
 	if msg.RunURL != "" {
 		fmt.Fprintf(&b, "\nView run: %s", msg.RunURL)
@@ -233,6 +234,9 @@ func formatMatrixHTML(msg Notification) string {
 	b.WriteString("</p>")
 
 	var items []string
+	for _, cmd := range approvalCommands(msg) {
+		items = append(items, fmt.Sprintf("<li><code>%s</code></li>", html.EscapeString(cmd)))
+	}
 	if msg.RunName != "" {
 		items = append(items, fmt.Sprintf("<li><strong>Run:</strong> <code>%s</code></li>", html.EscapeString(msg.RunName)))
 	}
@@ -241,7 +245,7 @@ func formatMatrixHTML(msg Notification) string {
 		if val == "" {
 			continue
 		}
-		items = append(items, fmt.Sprintf("<li><strong>%s:</strong> %s</li>", html.EscapeString(k), html.EscapeString(val)))
+		items = append(items, fmt.Sprintf("<li><strong>%s:</strong> %s</li>", html.EscapeString(chatDetailLabel(k)), html.EscapeString(val)))
 	}
 	if len(items) > 0 {
 		b.WriteString("<ul>")

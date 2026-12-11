@@ -75,13 +75,13 @@ var cliCommandTree = []cliGroupSpec{
 	},
 	{
 		Name:        "doctor",
-		Description: "Diagnose API reachability, auth, `faberops.dev/v1beta1` CRDs, controller RBAC, agent-sandbox, Connectors and egress NetworkPolicies with actionable hints.",
+		Description: "Diagnose API reachability, auth, CRDs, controller RBAC, agent-sandbox, Connector and Repository readiness, and egress NetworkPolicies.",
 		HasSubcmds:  false,
 		Leaves: []cliLeafSpec{
 			{
 				Path:        []string{"doctor"},
 				Synopsis:    "faberctl doctor [flags]",
-				Description: "Run every diagnostic check and exit non-zero when any check fails.",
+				Description: "Report cached resource readiness by default. Use `--live` for rate-limited credential checks. Exit non-zero when any check fails.",
 			},
 		},
 	},

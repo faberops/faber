@@ -11,6 +11,14 @@ import (
 	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 )
 
+// ProbeRepository checks read access to repository metadata.
+func (d *Driver) ProbeRepository(ctx context.Context) error {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo))
+	var metadata forgetypes.RepositoryMetadata
+	_, err := d.doJSON(ctx, http.MethodGet, endpoint, "probe repository", nil, &metadata, 64*1024, http.StatusOK)
+	return metadata.Validate(err)
+}
+
 func (d *Driver) doJSON(ctx context.Context, method, endpoint, op string, body, out any, maxBytes int64, okStatuses ...int) (int, error) {
 	return forgetypes.DoJSON(ctx, forgetypes.HTTPRequest{
 		Client:      d.httpClient,

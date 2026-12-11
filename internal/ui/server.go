@@ -152,6 +152,7 @@ type Server struct {
 	metrics           *observability.Metrics
 	audit             *observability.AuditLogger
 	auth              *authController
+	probes            *credentialProbes
 	authorizer        *Authorizer
 	fleetRole         fleet.Role
 	fleetHub          *fleet.HubService
@@ -252,6 +253,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		metrics:           cfg.Metrics,
 		audit:             cfg.Audit,
 		auth:              authCtrl,
+		probes:            newCredentialProbes(),
 		authorizer:        NewAuthorizer(reader, cfg.Metrics, cfg.Audit, logger),
 		fleetRole:         fleetRole,
 		fleetHub:          cfg.FleetHub,
@@ -376,6 +378,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/fleet/clusters/{clusterId}/runs/{runId}/reject", s.handleFleetRejectRun)
 	s.mux.HandleFunc("GET /api/v1/repositories", s.handleListRepositories)
 	s.mux.HandleFunc("GET /api/v1/connectors", s.handleListConnectors)
+	s.registerCredentialProbeRoutes()
 	s.mux.HandleFunc("GET /api/v1/playbooks", s.handleListPlaybooks)
 	s.mux.HandleFunc("GET /api/v1/trustpolicies", s.handleListTrustPolicies)
 	s.mux.HandleFunc("GET /api/v1/scorecard", s.handleScorecard)
