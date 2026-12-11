@@ -92,8 +92,8 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if cfg.retentionInterval != 6*time.Hour {
 		t.Errorf("retentionInterval = %v, want 6h", cfg.retentionInterval)
 	}
-	if cfg.publicURL != "https://faber.example.com" {
-		t.Errorf("publicURL = %q, want https://faber.example.com", cfg.publicURL)
+	if cfg.publicURL != "" {
+		t.Errorf("publicURL = %q, want unset", cfg.publicURL)
 	}
 	if !cfg.attribution {
 		t.Errorf("attribution = false, want true")

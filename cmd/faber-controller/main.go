@@ -890,7 +890,7 @@ func parseFlags(args []string) (config, error) {
 	fs.BoolVar(&cfg.leaderElect, "leader-elect", false, "Enable leader election for controller manager (defaults to false for sqlite, true for postgres).")
 	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Leader election Lease lock name.")
 	fs.StringVar(&cfg.leaderElectionNamespace, "leader-election-namespace", envOrDefault("FABER_LEADER_ELECTION_NAMESPACE", ""), "Optional namespace for the leader election Lease (defaults to pod namespace in-cluster).")
-	fs.StringVar(&cfg.publicURL, "public-url", envOrDefault("FABER_PUBLIC_URL", notify.DefaultPublicURL), "External base URL used for run deep links in notifications.")
+	fs.StringVar(&cfg.publicURL, "public-url", os.Getenv("FABER_PUBLIC_URL"), "External base URL used for run deep links in notifications.")
 	fs.StringVar(&cfg.notifyWebhookURL, "notify-webhook-url", os.Getenv("FABER_NOTIFY_WEBHOOK_URL"), "Optional controller-level default JSON webhook URL for approval and circuit-breaker alerts.")
 	fs.StringVar(&cfg.notifyMatrixHomeserver, "notify-matrix-homeserver", os.Getenv("FABER_NOTIFY_MATRIX_HOMESERVER"), "Optional controller-level default Matrix homeserver base URL.")
 	fs.StringVar(&cfg.notifyMatrixRoom, "notify-matrix-room", os.Getenv("FABER_NOTIFY_MATRIX_ROOM"), "Optional controller-level default Matrix room ID.")
@@ -1013,11 +1013,10 @@ func parseFlags(args []string) (config, error) {
 		return config{}, fmt.Errorf("--catalog-source: %w", err)
 	}
 	cfg.publicURL = strings.TrimRight(strings.TrimSpace(cfg.publicURL), "/")
-	if cfg.publicURL == "" {
-		cfg.publicURL = notify.DefaultPublicURL
-	}
-	if parsed, err := url.Parse(cfg.publicURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return config{}, fmt.Errorf("--public-url must be a valid http or https URL")
+	if cfg.publicURL != "" {
+		if parsed, err := url.Parse(cfg.publicURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return config{}, fmt.Errorf("--public-url must be a valid http or https URL")
+		}
 	}
 	cfg.notifyWebhookURL = strings.TrimSpace(cfg.notifyWebhookURL)
 	cfg.notifyMatrixHomeserver = strings.TrimRight(strings.TrimSpace(cfg.notifyMatrixHomeserver), "/")

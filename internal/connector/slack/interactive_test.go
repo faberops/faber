@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,13 +126,13 @@ func newTestSlackEnv(
 	return handler, st, builder, audit
 }
 
-func makeSignedSlackRequest(t *testing.T, secret []byte, ts int64, user User, actionID, runID string) *http.Request {
+func makeSignedSlackRequest(t *testing.T, secret []byte, ts int64, user User, actionID, runID string, extras ...map[string]any) *http.Request {
 	t.Helper()
 	valBytes, err := json.Marshal(ActionValue{RunID: runID, Namespace: "ops", RunName: "fix-checkout-run-1"})
 	if err != nil {
 		t.Fatalf("marshal value: %v", err)
 	}
-	payloadJSON, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"type": "block_actions",
 		"user": user,
 		"actions": []map[string]any{
@@ -140,7 +141,13 @@ func makeSignedSlackRequest(t *testing.T, secret []byte, ts int64, user User, ac
 				"value":     string(valBytes),
 			},
 		},
-	})
+	}
+	for _, fields := range extras {
+		for key, value := range fields {
+			payload[key] = value
+		}
+	}
+	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatalf("marshal payload: %v", err)
 	}
@@ -151,6 +158,25 @@ func makeSignedSlackRequest(t *testing.T, secret []byte, ts int64, user User, ac
 	req.Header.Set(HeaderSlackRequestTimestamp, tsHeader)
 	req.Header.Set(HeaderSlackSignature, sigHeader)
 	return req
+}
+
+func assertSlackEphemeral(t *testing.T, rec *httptest.ResponseRecorder, text string) {
+	t.Helper()
+	var response map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || response["response_type"] != "ephemeral" || response["text"] != text {
+		t.Fatalf("expected ephemeral %q, got HTTP %d: %s", text, rec.Code, rec.Body)
+	}
+}
+
+func assertSlackPendingWithoutVotes(t *testing.T, st store.Store) {
+	t.Helper()
+	cp, err := st.GetCheckpoint(t.Context(), "run-uuid-1")
+	if err != nil || cp.Decision != store.ApprovalDecisionPending || len(cp.Approvals) != 0 {
+		t.Fatalf("denied click changed approval: %+v, %v", cp, err)
+	}
 }
 
 func TestSlackInteractiveSignatureFailsClosed(t *testing.T) {
@@ -199,12 +225,12 @@ func TestSlackInteractiveSigningSecretIsScopedToRunNamespace(t *testing.T) {
 	now := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name, requestSecret, opsSecret string
-		want                           int
+		denied                         bool
 	}{
-		{"foreign namespace", "foreign-secret", "ops-secret", http.StatusNotFound},
-		{"run namespace", "ops-secret", "ops-secret", http.StatusOK},
-		{"both namespaces match", "foreign-secret", "foreign-secret", http.StatusOK},
-		{"operator secret", "global-secret", "ops-secret", http.StatusOK},
+		{"foreign namespace", "foreign-secret", "ops-secret", true},
+		{"run namespace", "ops-secret", "ops-secret", false},
+		{"both namespaces match", "foreign-secret", "foreign-secret", false},
+		{"operator secret", "global-secret", "ops-secret", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resolver := &StaticSubjectResolver{ByEmail: map[string]SubjectMapping{"alice@example.com": {Subject: "oidc|alice"}}}
@@ -224,17 +250,37 @@ func TestSlackInteractiveSigningSecretIsScopedToRunNamespace(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, makeSignedSlackRequest(t, []byte(tc.requestSecret), now.Unix(), User{ID: "U1", Email: "alice@example.com"}, ActionIDApprove, "run-uuid-1"))
-			if rec.Code != tc.want {
-				t.Errorf("HTTP status %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+			wantDecision := store.ApprovalDecisionApproved
+			if tc.denied {
+				assertSlackEphemeral(t, rec, "automation run not found")
+				wantDecision = store.ApprovalDecisionPending
+			} else if rec.Code != http.StatusOK {
+				t.Errorf("HTTP status %d, want 200: %s", rec.Code, rec.Body.String())
 			}
 			cp, err := st.GetCheckpoint(t.Context(), "run-uuid-1")
-			wantDecision := store.ApprovalDecisionPending
-			if tc.want == http.StatusOK {
-				wantDecision = store.ApprovalDecisionApproved
-			}
 			if err != nil || cp.Decision != wantDecision {
 				t.Errorf("checkpoint = %+v, %v, want %s", cp, err, wantDecision)
 			}
+		})
+	}
+}
+
+func TestSlackInteractiveRequiresVerifiedIdentity(t *testing.T) {
+	now := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, message string
+		resolver      SubjectResolver
+	}{
+		{"missing resolver", "slack OIDC subject resolver is not configured", nil},
+		{"unmapped user", "unable to map Slack user to verified OIDC subject", &StaticSubjectResolver{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			secret := []byte("example-signing-secret")
+			h, st, _, _ := newTestSlackEnv(t, now, nil, secret, tc.resolver)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, makeSignedSlackRequest(t, secret, now.Unix(), User{ID: "U1"}, ActionIDApprove, "run-uuid-1"))
+			assertSlackEphemeral(t, rec, tc.message)
+			assertSlackPendingWithoutVotes(t, st)
 		})
 	}
 }
@@ -270,9 +316,7 @@ func TestSlackInteractiveUsesRestrictiveMatchingTrustPolicy(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, makeSignedSlackRequest(t, secret, now.Unix(), User{ID: "U2", Email: "bob@example.com"}, ActionIDApprove, "run-uuid-1"))
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("restricted approval status = %d, want 403: %s", rec.Code, rec.Body.String())
-	}
+	assertSlackEphemeral(t, rec, "user is not authorized by TrustPolicy approvers")
 	if cp, err := st.GetCheckpoint(t.Context(), "run-uuid-1"); err != nil || cp.Decision != store.ApprovalDecisionPending {
 		t.Errorf("checkpoint = %+v, %v, want pending", cp, err)
 	}
@@ -324,19 +368,17 @@ func TestSlackInteractiveQuorumApproveAndPolicyEnforcement(t *testing.T) {
 
 	h, st, _, _ := newTestSlackEnv(t, now, tp, secret, resolver)
 
-	// 1. Unauthorized approver is denied (403).
+	// 1. The unauthorized approver sees an ephemeral denial and cannot vote.
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, makeSignedSlackRequest(t, secret, now.Unix(), User{ID: "U_MAL", Email: "mallory@example.com"}, ActionIDApprove, "run-uuid-1"))
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("unauthorized approver status = %d, want 403: %s", rec.Code, rec.Body.String())
-	}
+	assertSlackEphemeral(t, rec, "user is not authorized by TrustPolicy approvers")
+	assertSlackPendingWithoutVotes(t, st)
 
 	// 2. Same actor who triggered the run is denied when RequireDistinctApprover=true.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, makeSignedSlackRequest(t, secret, now.Unix(), User{ID: "U_REQ", Email: "requester@example.com"}, ActionIDApprove, "run-uuid-1"))
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("self-approver status = %d, want 403: %s", rec.Code, rec.Body.String())
-	}
+	assertSlackEphemeral(t, rec, "TrustPolicy requires an approver distinct from the triggering actor")
+	assertSlackPendingWithoutVotes(t, st)
 
 	// 3. First valid vote from Alice records 1/2 pending quorum.
 	rec = httptest.NewRecorder()
@@ -352,12 +394,10 @@ func TestSlackInteractiveQuorumApproveAndPolicyEnforcement(t *testing.T) {
 		t.Fatalf("expected pendingQuorum=true after 1/2 votes, got %+v", resp1)
 	}
 
-	// 4. Duplicate vote by Alice is rejected with 409 conflict.
+	// 4. A duplicate vote by Alice receives an ephemeral error.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, makeSignedSlackRequest(t, secret, now.Unix(), User{ID: "U_ALICE", Email: "alice@example.com"}, ActionIDApprove, "run-uuid-1"))
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("duplicate vote status = %d, want 409: %s", rec.Code, rec.Body.String())
-	}
+	assertSlackEphemeral(t, rec, "actor has already voted to approve this run")
 
 	// 5. Second valid vote from Bob (resolved via Slack users.info -> sre-approvers group) completes quorum.
 	rec = httptest.NewRecorder()
@@ -387,6 +427,92 @@ func TestSlackInteractiveQuorumApproveAndPolicyEnforcement(t *testing.T) {
 	}
 	if runCR.Annotations[faberv1beta1.AnnotationApprovalDecision] != "approved" {
 		t.Fatalf("expected approval annotation approved, got %+v", runCR.Annotations)
+	}
+}
+
+type slackRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f slackRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestSlackInteractiveUpdatesOriginalMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, endpoint, outcome string
+		votes                           int32
+		wantUpdate, wantButtons         bool
+	}{
+		{"quorum pending", ActionIDApprove, "https://hooks.slack.com/actions/example", "1/2 quorum", 2, true, true},
+		{"approved", ActionIDApprove, "https://hooks.slack.com/actions/example", "quorum met", 1, true, false},
+		{"rejected", ActionIDReject, "https://hooks.slack.com/actions/example", "Rejected", 1, true, false},
+		{"foreign callback", ActionIDApprove, "https://hooks.slack.com.example/actions/example", "Approved", 1, false, false},
+		{"callback with userinfo", ActionIDApprove, "https://user@hooks.slack.com/actions/example", "Approved", 1, false, false},
+		{"callback over HTTP", ActionIDApprove, "http://hooks.slack.com/actions/example", "Approved", 1, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
+			secret := []byte("example-signing-secret")
+			tp := &faberv1beta1.TrustPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "governance", Namespace: "ops"},
+				Spec: faberv1beta1.TrustPolicySpec{Approvers: &faberv1beta1.TrustPolicyApprovers{
+					AllowedActors: []string{"oidc|alice"}, MinVotes: tc.votes,
+				}},
+			}
+			resolver := &StaticSubjectResolver{ByUserID: map[string]SubjectMapping{
+				"U1": {Subject: "oidc|alice"}, "U2": {Subject: "oidc|bob"},
+			}}
+			h, st, _, _ := newTestSlackEnv(t, now, tp, secret, resolver)
+			called := 0
+			h.responseClient.Transport = slackRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				called++
+				if r.Method != http.MethodPost || r.URL.String() != tc.endpoint || r.Header.Get("Content-Type") != "application/json" {
+					t.Errorf("unexpected Slack update: %s %s", r.Method, r.URL)
+				}
+				var update struct {
+					Replace bool   `json:"replace_original"`
+					Text    string `json:"text"`
+					Blocks  []struct {
+						Type string `json:"type"`
+						ID   string `json:"block_id"`
+					} `json:"blocks"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+					t.Error(err)
+				}
+				if err := r.Body.Close(); err != nil {
+					t.Error(err)
+				}
+				hasActions := false
+				for _, block := range update.Blocks {
+					hasActions = hasActions || block.Type == "actions"
+				}
+				wantBlocks := 2
+				if tc.wantButtons {
+					wantBlocks++
+				}
+				if !update.Replace || !strings.Contains(update.Text, tc.outcome) || hasActions != tc.wantButtons || len(update.Blocks) != wantBlocks {
+					t.Errorf("unexpected Slack replacement: %+v", update)
+				}
+				// A redirect response must not trigger another request.
+				return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": {"https://example.net"}},
+					Body: http.NoBody}, nil
+			})
+			fields := map[string]any{
+				"response_url": tc.endpoint,
+				"message":      json.RawMessage(`{"blocks":[{"type":"section"},{"type":"actions"},{"type":"section","block_id":"faber_approval_status"}]}`),
+			}
+			denied := httptest.NewRecorder()
+			h.ServeHTTP(denied, makeSignedSlackRequest(t, secret, now.Unix(), User{ID: "U2"}, tc.action, "run-uuid-1", fields))
+			assertSlackEphemeral(t, denied, "user is not authorized by TrustPolicy approvers")
+			assertSlackPendingWithoutVotes(t, st)
+			if called != 0 {
+				t.Fatal("unauthorized click updated the Slack message")
+			}
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, makeSignedSlackRequest(t, secret, now.Unix(), User{ID: "U1"}, tc.action, "run-uuid-1", fields))
+			if rec.Code != http.StatusOK || (called == 1) != tc.wantUpdate || called > 1 {
+				t.Fatalf("HTTP %d, callback calls = %d, wanted callback: %t", rec.Code, called, tc.wantUpdate)
+			}
+		})
 	}
 }
 

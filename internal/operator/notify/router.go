@@ -63,9 +63,6 @@ type Router struct {
 // NewRouter constructs a notification Router with any configured controller defaults.
 func NewRouter(cfg RouterConfig) (*Router, error) {
 	pubURL := strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
-	if pubURL == "" {
-		pubURL = DefaultPublicURL
-	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()

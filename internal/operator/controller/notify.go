@@ -109,9 +109,7 @@ func (r *AutomationRunReconciler) notifyWaitingApproval(
 		costUSD = storeRun.CostUSD
 	}
 	summary := fmt.Sprintf("Automation %s paused awaiting human approval until %s", auto.Name, expiresAt.UTC().Format(time.RFC3339))
-	if filesChanged > 0 || linesChanged > 0 {
-		summary = fmt.Sprintf("%s (%d files, %d lines changed)", summary, filesChanged, linesChanged)
-	}
+
 	details := map[string]any{
 		"expiresAt":     expiresAt.UTC().Format(time.RFC3339),
 		"matchedRoutes": matchedRoutes,
@@ -119,17 +117,43 @@ func (r *AutomationRunReconciler) notifyWaitingApproval(
 		"linesChanged":  linesChanged,
 		"costUsd":       costUSD,
 	}
+	if tier1Res != nil && tier1Res.Diff != nil {
+		added, removed := countApprovalDiffLines(tier1Res.Diff.UnifiedDiff)
+		unit := "files"
+		if filesChanged == 1 {
+			unit = "file"
+		}
+		details["diffSummary"] = fmt.Sprintf("%d %s, +%d/-%d lines", filesChanged, unit, added, removed)
+	}
 	if run.Status.Evidence != nil && run.Status.Evidence.VerdictDigest != "" {
 		details["verdictDigest"] = run.Status.Evidence.VerdictDigest
 	}
 	r.dispatchLifecycleNotification(ctx, auto, connectors, notify.Notification{
-		Event:   notify.EventWaitingApproval,
-		Policy:  auto.Name,
-		RunID:   runID,
-		RunName: run.Name,
-		Summary: summary,
-		Details: details,
+		Event:     notify.EventWaitingApproval,
+		Namespace: run.Namespace,
+		Policy:    auto.Name,
+		RunID:     runID,
+		RunName:   run.Name,
+		Summary:   summary,
+		Details:   details,
 	})
+}
+
+func countApprovalDiffLines(diff string) (added, removed int) {
+	inHunk := false
+	for line := range strings.SplitSeq(diff, "\n") {
+		switch {
+		case strings.HasPrefix(line, "@@ "):
+			inHunk = true
+		case strings.HasPrefix(line, "diff --git "):
+			inHunk = false
+		case inHunk && strings.HasPrefix(line, "+"):
+			added++
+		case inHunk && strings.HasPrefix(line, "-"):
+			removed++
+		}
+	}
+	return added, removed
 }
 
 func (r *AutomationRunReconciler) notifyPROpened(

@@ -19,7 +19,7 @@ fullnameOverride: ""
 
 controller:
   logLevel: info
-  publicUrl: https://faber.example.com
+  publicUrl: ""
   apiPort: 8080
   healthProbePort: 8081
   metricsPort: 9090

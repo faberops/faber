@@ -108,6 +108,17 @@ helm-check: check-dashboards
 	$(HELM) lint charts/faber --strict --set fleet.role=hub --set fleet.tokenExistingSecret=faber-fleet
 	$(HELM) lint charts/faber --strict --set fleet.role=spoke --set fleet.tokenExistingSecret=faber-fleet --set fleet.hubUrl=https://hub.faber.example.com --set fleet.clusterId=eu-west-1
 	$(HELM) lint charts/faber --strict --set memory.enabled=true
+	@set -e; \
+		for public_url in '' https://faber.example.com https://proba.ops.example; do \
+			out="$$($(HELM) template faber charts/faber --namespace faber --set prometheusRule.enabled=true \
+				--set-string controller.publicUrl="$$public_url" -s templates/prometheusrule.yaml)"; \
+			if [[ "$$public_url" == https://proba.ops.example ]]; then \
+				test "$$(grep -cF "$$public_url" <<< "$$out")" -eq 6; \
+			else \
+				test "$$(grep -cF 'in Proba.' <<< "$$out")" -eq 5; \
+				if grep -Fq -e 'at .' -e 'and .' -e 'faber.example.com' <<< "$$out"; then exit 1; fi; \
+			fi; \
+		done
 	@out="$$($(HELM) template faber charts/faber --namespace faber --include-crds)"; \
 	! grep -Fq 'name: sandboxes.agents.x-k8s.io' <<< "$$out"; \
 	! grep -Fq 'name: sandboxclaims.extensions.agents.x-k8s.io' <<< "$$out"; \

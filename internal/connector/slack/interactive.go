@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,8 +44,12 @@ type ActionValue struct {
 }
 
 type interactivePayload struct {
-	Type    string `json:"type"`
-	User    User   `json:"user"`
+	Type        string `json:"type"`
+	User        User   `json:"user"`
+	ResponseURL string `json:"response_url"`
+	Message     struct {
+		Blocks []json.RawMessage `json:"blocks"`
+	} `json:"message"`
 	Actions []struct {
 		ActionID string `json:"action_id"`
 		Value    string `json:"value"`
@@ -83,6 +88,7 @@ type InteractiveHandler struct {
 	watchNamespaces []string
 	now             func() time.Time
 	logger          *slog.Logger
+	responseClient  *http.Client
 }
 
 // NewInteractiveHandler constructs a validated Slack InteractiveHandler.
@@ -117,6 +123,10 @@ func NewInteractiveHandler(cfg InteractiveHandlerConfig) (*InteractiveHandler, e
 		watchNamespaces: append([]string(nil), cfg.WatchNamespaces...),
 		now:             nowFn,
 		logger:          logger,
+		responseClient: &http.Client{
+			Timeout:       2 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}, nil
 }
 
@@ -179,11 +189,11 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	runRec, err := h.store.GetRun(r.Context(), val.RunID)
 	if errors.Is(err, store.ErrNotFound) {
-		h.writeJSON(w, http.StatusNotFound, map[string]any{"error": "automation run not found", "runId": val.RunID})
+		h.writeEphemeral(w, map[string]any{"error": "automation run not found", "runId": val.RunID})
 		return
 	}
 	if err != nil {
-		h.writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to load automation run"})
+		h.writeEphemeral(w, map[string]any{"error": "failed to load automation run"})
 		return
 	}
 
@@ -200,12 +210,12 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.metrics != nil {
 			h.metrics.IncAuthzDenied(actionName, "signature_namespace_mismatch")
 		}
-		h.writeJSON(w, http.StatusNotFound, map[string]any{"error": "automation run not found", "runId": val.RunID})
+		h.writeEphemeral(w, map[string]any{"error": "automation run not found", "runId": val.RunID})
 		return
 	}
 
 	if h.subjectResolver == nil {
-		h.writeJSON(w, http.StatusForbidden, map[string]any{"error": "slack OIDC subject resolver is not configured"})
+		h.writeEphemeral(w, map[string]any{"error": "slack OIDC subject resolver is not configured"})
 		return
 	}
 	identity, err := h.subjectResolver.Resolve(r.Context(), payload.User)
@@ -221,23 +231,23 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.metrics != nil {
 			h.metrics.IncAuthzDenied(actionName, "subject_resolution_failed")
 		}
-		h.writeJSON(w, http.StatusForbidden, map[string]any{"error": "unable to map Slack user to verified OIDC subject"})
+		h.writeEphemeral(w, map[string]any{"error": "unable to map Slack user to verified OIDC subject"})
 		return
 	}
 
 	existingCP, err := h.store.GetCheckpoint(r.Context(), runRec.ID)
 	if errors.Is(err, store.ErrNotFound) {
-		h.writeJSON(w, http.StatusConflict, map[string]any{"error": "run is not awaiting approval", "runId": runRec.ID})
+		h.writeEphemeral(w, map[string]any{"error": "run is not awaiting approval", "runId": runRec.ID})
 		return
 	}
 	if err != nil {
-		h.writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to load approval checkpoint"})
+		h.writeEphemeral(w, map[string]any{"error": "failed to load approval checkpoint"})
 		return
 	}
 
 	approvers, triggeredBy, err := h.loadApproverPolicy(r.Context(), runRec, existingCP)
 	if err != nil {
-		h.writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to load TrustPolicy approvers"})
+		h.writeEphemeral(w, map[string]any{"error": "failed to load TrustPolicy approvers"})
 		return
 	}
 
@@ -255,7 +265,7 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.metrics != nil {
 			h.metrics.IncAuthzDenied(actionName, "not_allowed_approver")
 		}
-		h.writeJSON(w, http.StatusForbidden, map[string]any{
+		h.writeEphemeral(w, map[string]any{
 			"error":   "user is not authorized by TrustPolicy approvers",
 			"subject": identity.Subject,
 		})
@@ -277,7 +287,7 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if h.metrics != nil {
 				h.metrics.IncAuthzDenied(actionName, "distinct_approver_required")
 			}
-			h.writeJSON(w, http.StatusForbidden, map[string]any{
+			h.writeEphemeral(w, map[string]any{
 				"error": "TrustPolicy requires an approver distinct from the triggering actor",
 			})
 			return
@@ -309,10 +319,10 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cp, completed, voteErr := h.store.RecordApprovalVote(r.Context(), runRec.ID, vote, required)
 		switch {
 		case errors.Is(voteErr, store.ErrNotFound):
-			h.writeJSON(w, http.StatusConflict, map[string]any{"error": "run is not awaiting approval", "runId": runRec.ID})
+			h.writeEphemeral(w, map[string]any{"error": "run is not awaiting approval", "runId": runRec.ID})
 			return
 		case errors.Is(voteErr, store.ErrAlreadyVoted):
-			h.writeJSON(w, http.StatusConflict, map[string]any{
+			h.writeEphemeral(w, map[string]any{
 				"error":             "actor has already voted to approve this run",
 				"alreadyVoted":      true,
 				"runId":             runRec.ID,
@@ -320,10 +330,10 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		case errors.Is(voteErr, store.ErrConflict):
-			h.writeJSON(w, http.StatusConflict, map[string]any{"error": "approval decision has already been recorded", "runId": runRec.ID})
+			h.writeEphemeral(w, map[string]any{"error": "approval decision has already been recorded", "runId": runRec.ID})
 			return
 		case voteErr != nil:
-			h.writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to record approval vote"})
+			h.writeEphemeral(w, map[string]any{"error": "failed to record approval vote"})
 			return
 		}
 
@@ -357,7 +367,7 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"requiredApprovals": cp.RequiredApprovals,
 				},
 			})
-			h.writeJSON(w, http.StatusOK, map[string]any{
+			h.writeDecision(w, r, payload, true, map[string]any{
 				"response_type":     "in_channel",
 				"text":              fmt.Sprintf("Approval vote recorded for %s (%d/%d quorum).", runRec.Name, len(cp.Approvals), cp.RequiredApprovals),
 				"runId":             cp.RunID,
@@ -385,7 +395,7 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"requiredApprovals": cp.RequiredApprovals,
 			},
 		})
-		h.writeJSON(w, http.StatusOK, map[string]any{
+		h.writeDecision(w, r, payload, false, map[string]any{
 			"response_type":     "in_channel",
 			"text":              fmt.Sprintf("Approved %s (%d/%d quorum met).", runRec.Name, len(cp.Approvals), cp.RequiredApprovals),
 			"runId":             cp.RunID,
@@ -402,13 +412,13 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cp, decErr := h.store.DecideCheckpoint(r.Context(), runRec.ID, store.ApprovalDecisionRejected, identity.Subject, comment, now)
 	switch {
 	case errors.Is(decErr, store.ErrNotFound):
-		h.writeJSON(w, http.StatusConflict, map[string]any{"error": "run is not awaiting approval", "runId": runRec.ID})
+		h.writeEphemeral(w, map[string]any{"error": "run is not awaiting approval", "runId": runRec.ID})
 		return
 	case errors.Is(decErr, store.ErrConflict):
-		h.writeJSON(w, http.StatusConflict, map[string]any{"error": "approval decision has already been recorded", "runId": runRec.ID})
+		h.writeEphemeral(w, map[string]any{"error": "approval decision has already been recorded", "runId": runRec.ID})
 		return
 	case decErr != nil:
-		h.writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to record rejection"})
+		h.writeEphemeral(w, map[string]any{"error": "failed to record rejection"})
 		return
 	}
 
@@ -424,13 +434,84 @@ func (h *InteractiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Reason:    cp.Comment,
 		Details:   map[string]any{"origin": "slack"},
 	})
-	h.writeJSON(w, http.StatusOK, map[string]any{
+	h.writeDecision(w, r, payload, false, map[string]any{
 		"response_type": "in_channel",
 		"text":          fmt.Sprintf("Rejected %s by %s.", runRec.Name, identity.Subject),
 		"runId":         cp.RunID,
 		"decision":      string(cp.Decision),
 		"actor":         identity.Subject,
 	})
+}
+
+func (h *InteractiveHandler) writeEphemeral(w http.ResponseWriter, payload map[string]any) {
+	payload["response_type"] = "ephemeral"
+	payload["text"] = payload["error"]
+	h.writeJSON(w, http.StatusOK, payload)
+}
+
+func (h *InteractiveHandler) writeDecision(w http.ResponseWriter, r *http.Request, payload interactivePayload, pending bool, result map[string]any) {
+	endpoint, err := url.Parse(payload.ResponseURL)
+	if err != nil || endpoint.Scheme != "https" || endpoint.Host != "hooks.slack.com" ||
+		endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
+		!strings.HasPrefix(endpoint.Path, "/actions/") {
+		h.writeJSON(w, http.StatusOK, result)
+		return
+	}
+
+	outcome, ok := result["text"].(string)
+	if !ok {
+		h.writeJSON(w, http.StatusOK, result)
+		return
+	}
+
+	// Acknowledge the click before delivering the replacement. Do not send an
+	// in-channel reply as well as a replacement for the same decision.
+	w.WriteHeader(http.StatusOK)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+
+	const statusBlockID = "faber_approval_status"
+	var blocks []json.RawMessage
+	for _, block := range payload.Message.Blocks {
+		var header struct {
+			Type    string `json:"type"`
+			BlockID string `json:"block_id"`
+		}
+		if json.Unmarshal(block, &header) == nil && header.BlockID != statusBlockID && (pending || header.Type != "actions") {
+			blocks = append(blocks, block)
+		}
+	}
+	status, err := json.Marshal(map[string]any{
+		"type": "section", "block_id": statusBlockID, "text": map[string]string{"type": "plain_text", "text": outcome},
+	})
+	if err != nil {
+		return
+	}
+	blocks = append(blocks, status)
+	body, err := json.Marshal(map[string]any{"replace_original": true, "text": outcome, "blocks": blocks})
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// #nosec G704 -- request is signed and the response URL is restricted to Slack without redirects
+	resp, err := h.responseClient.Do(req)
+	if err != nil {
+		h.logger.Warn("Slack approval message update failed")
+		return
+	}
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			h.logger.Warn("close Slack approval response failed")
+		}
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		h.logger.Warn("Slack approval message update failed", slog.Int("status", resp.StatusCode))
+	}
 }
 
 func (h *InteractiveHandler) secretReader() client.Reader {

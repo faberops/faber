@@ -72,6 +72,9 @@ func TestWaitingApprovalPauseTriggersNotifierWithVerdictDigest(t *testing.T) {
 	if len(events) != 1 || events[0].Event != notify.EventWaitingApproval {
 		t.Fatalf("expected 1 waiting_approval notification, got %+v", events)
 	}
+	if events[0].Namespace != ns || events[0].Details["diffSummary"] != "1 file, +1/-0 lines" {
+		t.Fatalf("expected run namespace and diff counts, got %+v", events[0])
+	}
 	if _, ok := events[0].Details["verdictDigest"]; !ok {
 		t.Fatalf("expected verdictDigest included in waiting_approval notification details, got %+v", events[0].Details)
 	}

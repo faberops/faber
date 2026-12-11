@@ -97,7 +97,7 @@ func TestMatrixSinkPUTAuthTxnIDAndFormatting(t *testing.T) {
 		Policy:  "flux-fixer",
 		RunName: "flux-fixer-abc",
 		RunID:   "run-42",
-		RunURL:  BuildRunURL(DefaultPublicURL, "run-42"),
+		RunURL:  BuildRunURL("https://faber.ops.example", "run-42"),
 		Summary: "Diff modifies <script>alert(1)</script> deployment",
 		Details: map[string]any{
 			"diffSummary": "1 file(s), 4 line(s) changed",
@@ -144,10 +144,10 @@ func TestMatrixSinkPUTAuthTxnIDAndFormatting(t *testing.T) {
 		if req.body.Format != "org.matrix.custom.html" {
 			t.Errorf("req[%d] format = %q, want org.matrix.custom.html", idx, req.body.Format)
 		}
-		if !strings.Contains(req.body.Body, "https://faber.example.com/runs/run-42") {
+		if !strings.Contains(req.body.Body, "https://faber.ops.example/#/runs?run=run-42") {
 			t.Errorf("plain body missing deep link: %q", req.body.Body)
 		}
-		if !strings.Contains(req.body.FormattedBody, `href="https://faber.example.com/runs/run-42"`) {
+		if !strings.Contains(req.body.FormattedBody, `href="https://faber.ops.example/#/runs?run=run-42"`) {
 			t.Errorf("formatted_body missing deep link: %q", req.body.FormattedBody)
 		}
 		if strings.Contains(req.body.FormattedBody, "<script>") {

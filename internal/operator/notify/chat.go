@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode"
+
+	"github.com/faberops/faber/internal/connector/slack"
 )
 
 const maxDiscordContentRunes = 1950
@@ -69,9 +72,22 @@ func (s *ChatSink) Send(ctx context.Context, msg Notification) error {
 	var payload any
 	switch s.targetType {
 	case SinkTypeSlack:
-		payload = map[string]string{
-			"text": formatSlackMarkdown(msg),
+		text := formatSlackMarkdown(msg)
+		slackPayload := map[string]any{"text": text}
+		if msg.Event == EventWaitingApproval && msg.RunID != "" && msg.Namespace != "" {
+			value, err := json.Marshal(slack.ActionValue{RunID: msg.RunID, Namespace: msg.Namespace, RunName: msg.RunName})
+			if err != nil {
+				return err
+			}
+			slackPayload["blocks"] = []any{
+				map[string]any{"type": "section", "text": slackText("mrkdwn", truncateRunes(text, 3000))},
+				map[string]any{"type": "actions", "elements": []any{
+					slackApprovalButton("Approve", slack.ActionIDApprove, "primary", string(value)),
+					slackApprovalButton("Reject", slack.ActionIDReject, "danger", string(value)),
+				}},
+			}
 		}
+		payload = slackPayload
 	case SinkTypeDiscord:
 		payload = map[string]string{
 			"content": truncateRunes(formatDiscordMarkdown(msg), maxDiscordContentRunes),
@@ -109,9 +125,62 @@ func (s *ChatSink) Send(ctx context.Context, msg Notification) error {
 	)
 }
 
+func slackText(kind, text string) map[string]string {
+	return map[string]string{"type": kind, "text": text}
+}
+
+func slackApprovalButton(label, action, style, value string) map[string]any {
+	return map[string]any{
+		"type": "button", "text": slackText("plain_text", label),
+		"action_id": action, "style": style, "value": value,
+	}
+}
+
+func approvalCommands(msg Notification) []string {
+	if msg.Event != EventWaitingApproval || msg.RunID == "" {
+		return nil
+	}
+	return []string{"faberctl runs approve " + msg.RunID, "faberctl runs reject " + msg.RunID}
+}
+
+func writeApprovalCommands(b *strings.Builder, msg Notification, fence string) {
+	for _, cmd := range approvalCommands(msg) {
+		fmt.Fprintf(b, "\n%s%s%s", fence, cmd, fence)
+	}
+}
+
+func chatDetailLabel(key string) string {
+	switch key {
+	case "costUsd":
+		return "Cost (USD)"
+	case "prUrl":
+		return "PR URL"
+	case "prNumber":
+		return "PR number"
+	case "commitSha":
+		return "Commit SHA"
+	case "verdictDigest":
+		return "Verdict digest"
+	case "diffSummary":
+		return "Proposed changes"
+	}
+	var b strings.Builder
+	for i, r := range key {
+		if i == 0 {
+			r = unicode.ToUpper(r)
+		} else if unicode.IsUpper(r) {
+			b.WriteByte(' ')
+			r = unicode.ToLower(r)
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func formatSlackMarkdown(msg Notification) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "*[faber] %s*", notificationHeadline(msg))
+	writeApprovalCommands(&b, msg, "`")
 	if msg.Summary != "" {
 		b.WriteString("\n")
 		b.WriteString(strings.TrimSpace(msg.Summary))
@@ -124,7 +193,7 @@ func formatSlackMarkdown(msg Notification) string {
 		if val == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "\n%s: %s", k, val)
+		fmt.Fprintf(&b, "\n%s: %s", chatDetailLabel(k), val)
 	}
 	if msg.RunURL != "" {
 		fmt.Fprintf(&b, "\n<%s|Inspect run in Faber>", msg.RunURL)
@@ -135,6 +204,7 @@ func formatSlackMarkdown(msg Notification) string {
 func formatDiscordMarkdown(msg Notification) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "**[faber] %s**", notificationHeadline(msg))
+	writeApprovalCommands(&b, msg, "`")
 	if msg.Summary != "" {
 		b.WriteString("\n")
 		b.WriteString(strings.TrimSpace(msg.Summary))
@@ -147,7 +217,7 @@ func formatDiscordMarkdown(msg Notification) string {
 		if val == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "\n**%s:** %s", k, val)
+		fmt.Fprintf(&b, "\n**%s:** %s", chatDetailLabel(k), val)
 	}
 	if msg.RunURL != "" {
 		fmt.Fprintf(&b, "\n[Inspect run in Faber](%s)", msg.RunURL)
@@ -157,6 +227,9 @@ func formatDiscordMarkdown(msg Notification) string {
 
 func formatAppriseMarkdown(msg Notification) string {
 	var b strings.Builder
+	for _, cmd := range approvalCommands(msg) {
+		fmt.Fprintf(&b, "`%s`\n", cmd)
+	}
 	if msg.Summary != "" {
 		b.WriteString(strings.TrimSpace(msg.Summary))
 	}
@@ -174,7 +247,7 @@ func formatAppriseMarkdown(msg Notification) string {
 		if b.Len() > 0 {
 			b.WriteString("\n")
 		}
-		fmt.Fprintf(&b, "%s: %s", k, val)
+		fmt.Fprintf(&b, "%s: %s", chatDetailLabel(k), val)
 	}
 	if msg.RunURL != "" {
 		if b.Len() > 0 {
