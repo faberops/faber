@@ -177,6 +177,10 @@ func (s *Server) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req 
 		return
 	}
 
+	if code, msg := s.auth.authorizeRead(r.Context(), "list", "automations", "", ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
 	tools, err := s.listMCPPolicyTools(r.Context())
 	if err != nil {
 		s.logger.Error("mcp tools/call automation lookup failed", slog.Any("error", err))
@@ -212,6 +216,11 @@ func (s *Server) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req 
 
 	origin := parseRequestOrigin(r)
 	actor := s.resolveRequestActor(r.Context())
+	principal, verified := PrincipalFromContext(r.Context())
+	if code, msg := s.authorizePolicyOwner(r.Context(), &matched.auto, "", "trigger", principal, verified, actor); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
 	resp, status, errPayload := s.invokeResolvedPolicySync(r.Context(), &matched.auto, invokeReq, "mcp", origin, actor)
 	if errPayload != nil {
 		errPayload["httpStatus"] = status

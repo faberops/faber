@@ -1397,14 +1397,30 @@ func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	evNS := strings.TrimSpace(q.Get("namespace"))
-	if runID := strings.TrimSpace(q.Get("runId")); runID != "" && evNS == "" {
-		if run, runErr := s.store.GetRun(r.Context(), runID); runErr == nil && run != nil {
-			evNS = run.Namespace
+	runID := strings.TrimSpace(q.Get("runId"))
+	if runID != "" {
+		run, err := s.store.GetRun(r.Context(), runID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, http.StatusInternalServerError, "failed to load run")
+			return
 		}
+		if run == nil || (evNS != "" && evNS != run.Namespace) {
+			s.writeError(w, http.StatusNotFound, "run not found")
+			return
+		}
+		evNS = run.Namespace
 	}
-	if code, msg := s.auth.authorizeRead(r.Context(), "list", "automationruns", evNS, ""); code != 0 {
+	namespaces, code, msg := s.authorizeAndResolveListNamespaces(r.Context(), "automationruns", evNS)
+	if code != 0 {
 		s.writeError(w, code, msg)
 		return
+	}
+	if len(namespaces) == 0 {
+		s.writeError(w, http.StatusForbidden, "namespace is not watched")
+		return
+	}
+	if len(namespaces) == 1 && namespaces[0] == "" {
+		namespaces = nil // The caller was authorized cluster-wide.
 	}
 
 	flusher, ok := w.(http.Flusher)
@@ -1414,7 +1430,8 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	filter := store.EventFilter{
-		RunID:      q.Get("runId"),
+		Namespaces: namespaces,
+		RunID:      runID,
 		PolicyName: q.Get("policy"),
 	}
 

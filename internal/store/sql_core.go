@@ -1015,25 +1015,32 @@ func (s *sqlStore) ListEvents(ctx context.Context, filter EventFilter) (out []Ru
 		args    []any
 	)
 	if filter.RunID != "" {
-		clauses = append(clauses, "run_id = ?")
+		clauses = append(clauses, "e.run_id = ?")
 		args = append(args, filter.RunID)
 	}
 	if filter.PolicyName != "" {
-		clauses = append(clauses, "policy_name = ?")
+		clauses = append(clauses, "e.policy_name = ?")
 		args = append(args, filter.PolicyName)
 	}
 	if filter.AfterID > 0 {
-		clauses = append(clauses, "id > ?")
+		clauses = append(clauses, "e.id > ?")
 		args = append(args, filter.AfterID)
 	}
 
+	if len(filter.Namespaces) > 0 {
+		clauses = append(clauses, "r.namespace IN (?"+strings.Repeat(", ?", len(filter.Namespaces)-1)+")")
+		for _, ns := range filter.Namespaces {
+			args = append(args, ns)
+		}
+	}
+
 	var qb strings.Builder
-	qb.WriteString("SELECT id, run_id, policy_name, type, payload_json, created_at FROM run_events")
+	qb.WriteString("SELECT e.id, e.run_id, r.namespace, e.policy_name, e.type, e.payload_json, e.created_at FROM run_events e JOIN runs r ON r.id = e.run_id")
 	if len(clauses) > 0 {
 		qb.WriteString(" WHERE ")
 		qb.WriteString(strings.Join(clauses, " AND "))
 	}
-	qb.WriteString(" ORDER BY id ASC")
+	qb.WriteString(" ORDER BY e.id ASC")
 
 	limit := filter.Limit
 	if limit <= 0 {
@@ -1053,7 +1060,7 @@ func (s *sqlStore) ListEvents(ctx context.Context, filter EventFilter) (out []Ru
 	for rows.Next() {
 		var ev RunEvent
 		createdDest, parseCreated := b.newTimeDest()
-		if scanErr := rows.Scan(&ev.ID, &ev.RunID, &ev.PolicyName, &ev.Type, &ev.PayloadJSON, createdDest); scanErr != nil {
+		if scanErr := rows.Scan(&ev.ID, &ev.RunID, &ev.Namespace, &ev.PolicyName, &ev.Type, &ev.PayloadJSON, createdDest); scanErr != nil {
 			return nil, fmt.Errorf("store: scan event: %w", scanErr)
 		}
 		t, parseErr := parseCreated()

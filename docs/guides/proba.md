@@ -11,6 +11,8 @@ Proba follows a zero-secret, controller-only proxy model:
 - **Controller-only egress**: Proba serves static React, Vite, and local WOFF2 fonts (`Geist` and `JetBrains Mono`, zero external CDNs) and reverse-proxies only `/api/v1` and unbuffered `/api/v1/events` SSE streams to `FABER_API_UPSTREAM` (default `http://faber:8080`).
 - **Enforced origin header**: Nginx injects `X-Faber-Origin: ui` on every proxied API request so `faber-controller` can enforce `--ui-read-only` (blocking mutating UI calls while allowing read-only inspection and `/api/v1/catalog/render`) or `--ui-enabled=false` (refusing all browser UI traffic with HTTP `403`).
 
+The run event stream applies namespace access checks to both live events and replay. The `runId` filter cannot refer to a run outside the requested namespace. Manual upgrade requests and MCP tool calls enforce the same TrustPolicy owner ACL as REST invocations.
+
 ## Enabling Proba via Helm
 
 Enable Proba in your Helm values:

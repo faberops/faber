@@ -13,7 +13,9 @@ import (
 	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
@@ -25,7 +27,7 @@ import (
 // UpgradeTriggerer triggers immediate soak-bypassing upgrade runs and surfaces
 // live cluster pre-flight scan snapshots. *trigger.DependencyScanPoller implements this interface.
 type UpgradeTriggerer interface {
-	TriggerPackageNow(ctx context.Context, namespace, automationName, repo, packageName, targetVersion string) (*faberv1beta1.AutomationRun, error)
+	TriggerPackageNow(ctx context.Context, namespace, automationName, repo, packageName, targetVersion string, authorize func(*faberv1beta1.Automation) error) (*faberv1beta1.AutomationRun, error)
 	PackageHealthSnapshots(namespace string) []trigger.PackageScanSnapshot
 }
 
@@ -438,20 +440,47 @@ func (s *Server) handleTriggerUpgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	actor := s.resolveRequestActor(r.Context())
+	principal, verified := PrincipalFromContext(r.Context())
+	var denialStatus int
+	authorize := func(auto *faberv1beta1.Automation) error {
+		code, msg := s.authorizePolicyOwner(r.Context(), auto, "", "trigger", principal, verified, actor)
+		if code != 0 {
+			denialStatus = code
+			return errors.New(msg)
+		}
+		return nil
+	}
+
 	var (
 		run *faberv1beta1.AutomationRun
 		err error
 	)
 	switch {
 	case s.upgradeTriggerer != nil:
-		run, err = s.upgradeTriggerer.TriggerPackageNow(r.Context(), ns, req.Automation, req.Repo, req.PackageName, req.TargetVersion)
+		run, err = s.upgradeTriggerer.TriggerPackageNow(r.Context(), ns, req.Automation, req.Repo, req.PackageName, req.TargetVersion, authorize)
 	case s.k8sClient != nil && req.Automation != "":
-		run, err = s.createDirectManualUpgradeRun(r.Context(), ns, req)
+		var auto faberv1beta1.Automation
+		if err := s.k8sClient.Get(r.Context(), client.ObjectKey{Namespace: ns, Name: req.Automation}, &auto); err != nil {
+			if apierrors.IsNotFound(err) {
+				s.writeError(w, http.StatusNotFound, "automation not found")
+			} else {
+				s.writeError(w, http.StatusInternalServerError, "failed to load automation")
+			}
+			return
+		}
+		if err = authorize(&auto); err == nil {
+			run, err = s.createDirectManualUpgradeRun(r.Context(), ns, req)
+		}
 	default:
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "upgrade triggerer is not configured"})
 		return
 	}
 	if err != nil {
+		if denialStatus != 0 {
+			s.writeError(w, denialStatus, err.Error())
+			return
+		}
 		s.logger.Warn("trigger immediate upgrade failed",
 			slog.String("namespace", ns),
 			slog.String("automation", req.Automation),
@@ -463,7 +492,6 @@ func (s *Server) handleTriggerUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 
 	origin := parseRequestOrigin(r)
-	actor := s.resolveRequestActor(r.Context())
 	s.audit.Record(observability.AuditEvent{
 		EventType: observability.AuditEventUpgradeTriggered,
 		Namespace: run.Namespace,
