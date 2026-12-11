@@ -436,16 +436,30 @@ func (s *execState) builtinCall(_ *starlark.Thread, _ *starlark.Builtin, args st
 	if len(args) == 0 {
 		return nil, errors.New("call: first positional argument must be a bound tool function")
 	}
-	btv, ok := args[0].(*boundToolValue)
-	if !ok {
-		return nil, fmt.Errorf("call: first argument must be a bound tool function (for example k8s.list), got %s", args[0].Type())
+	var target *boundTool
+	switch first := args[0].(type) {
+	case *boundToolValue:
+		target = first.tool
+	case starlark.String:
+		name := strings.TrimSpace(first.GoString())
+		for _, bt := range s.rt.bound {
+			if bt.starlarkName == name || bt.binding.Definition.Name == name {
+				target = bt
+				break
+			}
+		}
+		if target == nil {
+			return nil, fmt.Errorf("call: unknown bound tool %q (call help() to inspect available tools)", name)
+		}
+	default:
+		return nil, fmt.Errorf("call: first argument must be a bound tool function or tool name string (for example k8s.list), got %s", args[0].Type())
 	}
-	rawArgs, err := extractCallArgsJSON(btv.tool.starlarkName, args[1:], kwargs)
+	rawArgs, err := extractCallArgsJSON(target.starlarkName, args[1:], kwargs)
 	if err != nil {
 		return nil, err
 	}
 	return &callDescriptor{
-		tool: btv.tool,
+		tool: target,
 		args: rawArgs,
 	}, nil
 }
