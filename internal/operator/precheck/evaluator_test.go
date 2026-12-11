@@ -6,8 +6,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,6 +30,44 @@ func newDynamicTestClient(objs ...runtime.Object) *dynamicfake.FakeDynamicClient
 		{Version: "v1", Resource: "pods"}:                       "PodList",
 	}
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind, objs...)
+}
+
+func TestPreCheckHTTPClientRejectsHTTPSDowngrade(t *testing.T) {
+	client := newPreCheckHTTPClient(time.Second)
+	previous := httptest.NewRequest(http.MethodGet, "https://connector.example:443/health", nil)
+	next := httptest.NewRequest(http.MethodGet, "http://connector.example:443/health", nil)
+	if err := client.CheckRedirect(next, []*http.Request{previous}); err == nil {
+		t.Fatal("redirect from HTTPS to HTTP was accepted")
+	}
+}
+
+func TestEvaluatorRejectsCoreSecrets(t *testing.T) {
+	dynamicClient := newDynamicTestClient()
+	eval, err := NewEvaluator(EvaluatorConfig{DynamicClient: dynamicClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"v1", "/v1", " V1 ", ""} {
+		for _, kind := range []string{"Secret", " Secrets "} {
+			checks := []faberv1beta1.PlaybookPreCheck{{Name: "secret-read", Kubernetes: &faberv1beta1.K8sPreCheck{
+				APIVersion: version, Kind: kind, PassWhen: `count == 0`,
+			}}}
+			if err := eval.ValidatePreChecks(checks); !errors.Is(err, errCoreSecretResource) {
+				t.Errorf("ValidatePreChecks(%q, %q) = %v, want Secret denial", version, kind, err)
+			}
+			if _, err := eval.Evaluate(t.Context(), "apps", checks, nil); !errors.Is(err, errCoreSecretResource) {
+				t.Errorf("Evaluate(%q, %q) = %v, want Secret denial", version, kind, err)
+			}
+		}
+	}
+	if actions := dynamicClient.Actions(); len(actions) != 0 {
+		t.Fatalf("denied checks sent %d Kubernetes requests", len(actions))
+	}
+	if err := eval.ValidatePreChecks([]faberv1beta1.PlaybookPreCheck{{Name: "grouped-secret", Kubernetes: &faberv1beta1.K8sPreCheck{
+		APIVersion: "example.org/v1", Kind: "Secret", PassWhen: `count == 0`,
+	}}}); err != nil {
+		t.Fatalf("non-core Secret was rejected: %v", err)
+	}
 }
 
 func makeUnstructuredDeployment(ns, name string, labels map[string]string, replicas, readyReplicas int64) *unstructured.Unstructured {
@@ -265,20 +305,6 @@ func TestEvaluator_SecurityGuardsPlainTextAndProbeFailures(t *testing.T) {
 		t.Fatalf("NewEvaluator: %v", err)
 	}
 
-	// Core v1 Secret must be unconditionally rejected.
-	_, err = eval.Evaluate(ctx, "apps", []faberv1beta1.PlaybookPreCheck{{
-		Name: "secret-read",
-		Kubernetes: &faberv1beta1.K8sPreCheck{
-			APIVersion: "v1",
-			Kind:       "Secret",
-			Namespace:  "apps",
-			PassWhen:   `count == 0`,
-		},
-	}}, nil)
-	if err == nil {
-		t.Fatal("expected error when preCheck attempts to inspect core v1 Secret")
-	}
-
 	// Unwatched namespace must return NamespaceNotWatchedError.
 	_, err = eval.Evaluate(ctx, "apps", []faberv1beta1.PlaybookPreCheck{{
 		Name: "unwatched-ns",
@@ -305,6 +331,16 @@ func TestEvaluator_SecurityGuardsPlainTextAndProbeFailures(t *testing.T) {
 	}}, nil)
 	if err != nil || !plainRes.Passed {
 		t.Fatalf("plain-text HTTP preCheck failed: res=%+v err=%v", plainRes, err)
+	}
+
+	for _, query := range []string{plainSrv.URL + "/health", "//" + strings.TrimPrefix(plainSrv.URL, "http://") + "/health"} {
+		checks := []faberv1beta1.PlaybookPreCheck{{Name: "health", Connector: &faberv1beta1.ConnectorPreCheck{
+			ConnectorType: faberv1beta1.ConnectorTypeWebhook, ConnectorRef: &faberv1beta1.LocalObjectRef{Name: "plain"},
+			Query: query, PassWhen: `statusCode == 200`,
+		}}}
+		if _, err := eval.Evaluate(ctx, "apps", checks, nil); err == nil {
+			t.Errorf("Evaluate accepted a query naming another origin: %q", query)
+		}
 	}
 
 	deadRes, err := eval.Evaluate(ctx, "apps", []faberv1beta1.PlaybookPreCheck{{
