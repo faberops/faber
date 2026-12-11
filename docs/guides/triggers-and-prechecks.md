@@ -31,10 +31,13 @@ See the [CRD API Reference](../reference/api.md#playbook) for full schema and CE
 | `event.type` | `Added`, `Modified` or `Deleted`. |
 | `event.object` | The watched Kubernetes object. |
 | `event.oldObject` | The previous object on a modification, otherwise null. |
+| `event.initialList` | True when an `Added` event replays an object that already existed when the watch started, for example after a controller restart. False otherwise. |
 | `headers` | Empty for watches. Webhook triggers carry the request headers. |
 | `pr` | Empty for watches. Webhook triggers carry the pull request context. |
 
 `match` returns a boolean and filters events. `input` returns the run input JSON. When `input` is omitted, the event envelope becomes the run input.
+
+Every controller start replays an `Added` event for each existing object. A trigger that means "this object changed" should add `!event.initialList` to its match, and leave existing objects to a cron trigger. A trigger that looks for a bad state, such as a stuck rollout, can keep the replay so it catches objects that broke while the controller was down.
 
 ```yaml
 triggers:

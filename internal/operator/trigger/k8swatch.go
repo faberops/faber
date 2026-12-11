@@ -581,13 +581,17 @@ func (m *K8sWatchManager) startAutomationWatchesLocked(parentCtx context.Context
 				tweak,
 			)
 			inf := factory.ForResource(watchSpec.gvr).Informer()
-			if _, err := inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
-				AddFunc: func(obj any) {
+			if _, err := inf.AddEventHandler(cache.ResourceEventHandlerDetailedFuncs{
+				// isInInitialList is true for the Added events the informer replays
+				// for objects that already exist when the watch starts, for example
+				// after a controller restart. Match expressions can read it as
+				// event.initialList.
+				AddFunc: func(obj any, isInInitialList bool) {
 					u := asUnstructured(obj)
 					if u == nil {
 						return
 					}
-					m.handleEvent(watchCtx, automationKey, pw.namespace, pw.automationName, watchSpec, K8sEventAdded, u, nil)
+					m.handleEvent(watchCtx, automationKey, pw.namespace, pw.automationName, watchSpec, K8sEventAdded, isInInitialList, u, nil)
 				},
 				UpdateFunc: func(oldObj, newObj any) {
 					newU := asUnstructured(newObj)
@@ -595,14 +599,14 @@ func (m *K8sWatchManager) startAutomationWatchesLocked(parentCtx context.Context
 						return
 					}
 					oldU := asUnstructured(oldObj)
-					m.handleEvent(watchCtx, automationKey, pw.namespace, pw.automationName, watchSpec, K8sEventModified, newU, oldU)
+					m.handleEvent(watchCtx, automationKey, pw.namespace, pw.automationName, watchSpec, K8sEventModified, false, newU, oldU)
 				},
 				DeleteFunc: func(obj any) {
 					u := asUnstructured(obj)
 					if u == nil {
 						return
 					}
-					m.handleEvent(watchCtx, automationKey, pw.namespace, pw.automationName, watchSpec, K8sEventDeleted, u, nil)
+					m.handleEvent(watchCtx, automationKey, pw.namespace, pw.automationName, watchSpec, K8sEventDeleted, false, u, nil)
 				},
 			}); err != nil {
 				m.logger.Error("register k8s watch event handler failed",
@@ -646,6 +650,7 @@ func (m *K8sWatchManager) handleEvent(
 	automationKey, namespace, automationName string,
 	watchSpec desiredK8sWatch,
 	eventType string,
+	initialList bool,
 	obj, oldObj *unstructured.Unstructured,
 ) {
 	if ctx.Err() != nil {
@@ -671,9 +676,10 @@ func (m *K8sWatchManager) handleEvent(
 		oldMap = oldObj.Object
 	}
 	eventMap := map[string]any{
-		"type":      eventType,
-		"object":    obj.Object,
-		"oldObject": oldMap,
+		"type":        eventType,
+		"object":      obj.Object,
+		"oldObject":   oldMap,
+		"initialList": initialList,
 	}
 
 	matched, err := m.cel.EvalMatch(watchSpec.matchExpr, eventMap, nil)
