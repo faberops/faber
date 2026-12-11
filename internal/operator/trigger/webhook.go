@@ -386,9 +386,10 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rxAuthMethod := authMethod
-	if rxAuthMethod == webhookAuthGenericHMAC && route.spec.PullRequest != nil && strings.TrimSpace(r.Header.Get("X-Hub-Signature-256")) != "" {
-		rxAuthMethod = webhookAuthGitHubHMAC
+	// Generic HMAC verification prefers the GitHub header when both are present.
+	// Pull request controls also identify a route configured for GitHub deliveries.
+	if authMethod == webhookAuthGenericHMAC && connectorType == faberv1beta1.ConnectorTypeWebhook && route.spec.PullRequest != nil && strings.TrimSpace(r.Header.Get("X-Hub-Signature-256")) != "" {
+		authMethod = webhookAuthGitHubHMAC
 	}
 	rxTarget := extractVerifiedReactionTarget(
 		r.Context(),
@@ -397,12 +398,16 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		auto,
 		connectorType,
 		connectorName,
-		rxAuthMethod,
+		authMethod,
 		r.Header,
 		eventMap,
 	)
 
 	if revEv, isReviewEvent, isApproved := parsePRReviewApprovalWebhook(r.Header, eventMap, route.namespace); isReviewEvent {
+		if authMethod != webhookAuthGitHubHMAC || !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-GitHub-Event")), "pull_request_review") {
+			h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "pull request reviews require a verified GitHub webhook signature"})
+			return
+		}
 		if !isApproved {
 			h.writeJSON(w, http.StatusAccepted, map[string]string{
 				"status": "ignored",

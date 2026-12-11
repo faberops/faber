@@ -32,6 +32,10 @@ To enable reactions, set the webhook trigger's `connectorRef` to a Connector wit
 | Finished with nothing to change | 👍 | `+1` |
 | Run failed (reason in normal output) | 😕 | `confused` |
 
+### Review approvals
+
+Webhook approval of a waiting run requires a GitHub `pull_request_review` delivery with a valid `X-Hub-Signature-256` signature. Use a webhook Connector with a `secretRef` for the signing secret and either set `spec.config.webhookProvider: github` or configure `pullRequest` on the webhook trigger. Other forges use PR feedback polling for review approvals.
+
 Fine-grained PAT quickstart example:
 
 ```yaml
