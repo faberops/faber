@@ -1196,6 +1196,7 @@ export function App({ boot }: { boot: Boot }) {
   const hasRunInspector = route.view === 'runs' && (!isNarrow || hasMobileRunSheet);
   const hasDetailSheet = route.view !== 'runs' && selectedResource !== null;
   const rightOpen = hasRunInspector || hasDetailSheet;
+  const mobileSheetActive = isNarrow && (hasMobileRunSheet || hasDetailSheet);
 
   const liveLabel = liveState === 'live' ? 'Live' : liveState === 'reconnecting' ? 'Reconnecting' : 'Connecting';
   const liveDot = liveState === 'live' ? 'ok' : liveState === 'reconnecting' ? 'warn' : 'dim';
@@ -1236,7 +1237,7 @@ export function App({ boot }: { boot: Boot }) {
           Skip to content
         </a>
         {/* Left rail (desktop 200px, tablet 56px icon rail, hidden below 1024px in favor of top mobile bar + drawer) */}
-        <aside className="rail" aria-label="Proba navigation">
+        <aside className="rail" aria-label="Proba navigation" inert={mobileSheetActive || undefined}>
           <div className="rail-top">
             <div className="brand">
               <div className="brand-l">
@@ -1339,7 +1340,13 @@ export function App({ boot }: { boot: Boot }) {
         </aside>
 
         <main>
-          <section id="main-content" tabIndex={-1} className="center" aria-labelledby="view-title">
+          <section
+            id="main-content"
+            tabIndex={-1}
+            className="center"
+            aria-labelledby="view-title"
+            inert={mobileSheetActive || undefined}
+          >
             {/* P0-9 Global pause banner visible on every view when paused */}
             {isPaused ? (
               <div className="pause-banner" role="alert">
@@ -1391,9 +1398,14 @@ export function App({ boot }: { boot: Boot }) {
                     ]}
                   />
                 ) : null}
-                <button type="button" className="cmdk" onClick={() => setPaletteOpen(true)} aria-label="Open command palette">
+                <button
+                  type="button"
+                  className="cmdk"
+                  onClick={() => setPaletteOpen(true)}
+                  aria-keyshortcuts="Control+K Meta+K"
+                >
                   <span className="l-long">Jump to</span>
-                  <span className="kbd">{shortcutK}</span>
+                  <span className="kbd" aria-hidden="true">{shortcutK}</span>
                 </button>
               </div>
             </header>
@@ -1500,6 +1512,7 @@ export function App({ boot }: { boot: Boot }) {
               }}
               clearSelectionLabel={isNarrow ? 'Back to runs' : 'Show latest run'}
               onCloseSheet={hasMobileRunSheet ? () => updateRoute({ run: null }, 'push') : undefined}
+              isMobileSheet={isNarrow && hasMobileRunSheet}
               now={now}
             />
           ) : null}
@@ -1508,6 +1521,7 @@ export function App({ boot }: { boot: Boot }) {
             <DetailSheet
               resource={selectedResource}
               runs={runs}
+              isMobileSheet={isNarrow && hasDetailSheet}
               readOnly={readOnly}
               onClose={() => {
                 setSelectedResource(null);
@@ -1716,7 +1730,6 @@ function RunsPane(p: {
                   key={f.key}
                   type="button"
                   title={f.fullLabel ?? f.label}
-                  aria-label={f.fullLabel ?? f.label}
                   aria-pressed={p.phaseFilter === f.key}
                   onClick={() => p.onPhaseChange(f.key)}
                 >
@@ -1789,34 +1802,44 @@ function RunsPane(p: {
               {p.runs.map((r) => {
                 const summary = runProposal(r);
                 const chg = changeBadge(r.evidence);
+                const isSelected = r.id === p.selected;
                 return (
                   <tr
                     key={r.id}
-                    tabIndex={0}
                     className={p.flashedRunId === r.id ? 'sse-flash' : undefined}
                     ref={(el) => {
                       if (el) p.rowRefs.set(r.id, el);
                       else p.rowRefs.delete(r.id);
                     }}
-                    aria-selected={r.id === p.selected}
+                    data-selected={isSelected || undefined}
                     onClick={() => p.onSelect(r.id)}
-                    onKeyDown={(e) => onRowKey(e, r.id)}
                   >
                     <td>
-                      <div className="run-cell-stack">
-                        <span className="run-cell-title" data-allow-clip title={summary}>
-                          {summary}
-                        </span>
-                        <span className="run-cell-sub ink2" data-allow-clip title={`${r.policyName} / ${r.name}`}>
-                          <span className="mono">{r.name}</span>
-                          {!r.name.startsWith(`${r.policyName}-`) ? (
-                            <>
-                              <span className="sep" aria-hidden="true"> / </span>
-                              <span>{r.policyName}</span>
-                            </>
-                          ) : null}
-                        </span>
-                      </div>
+                      <button
+                        type="button"
+                        className="row-select-btn"
+                        aria-pressed={isSelected}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          p.onSelect(r.id);
+                        }}
+                        onKeyDown={(e) => onRowKey(e, r.id)}
+                      >
+                        <div className="run-cell-stack">
+                          <span className="run-cell-title" data-allow-clip title={summary}>
+                            {summary}
+                          </span>
+                          <span className="run-cell-sub ink2" data-allow-clip title={`${r.policyName} / ${r.name}`}>
+                            <span className="mono">{r.name}</span>
+                            {!r.name.startsWith(`${r.policyName}-`) ? (
+                              <>
+                                <span className="sep" aria-hidden="true"> / </span>
+                                <span>{r.policyName}</span>
+                              </>
+                            ) : null}
+                          </span>
+                        </div>
+                      </button>
                     </td>
                     <td className="mono ink2 nw col-wide">{chg || <span className="muted">None</span>}</td>
                     <td>
@@ -1839,34 +1862,40 @@ function RunsPane(p: {
           <ul className="runs-mobile-list" aria-label="Runs">
             {p.runs.map((r) => {
               const summary = runProposal(r);
+              const isSelected = r.id === p.selected;
               return (
                 <li
                   key={r.id}
-                  tabIndex={0}
-                  className={`runs-mobile-row${r.id === p.selected ? ' is-selected' : ''}${p.flashedRunId === r.id ? ' sse-flash' : ''}`}
-                  aria-selected={r.id === p.selected}
-                  onClick={() => p.onSelect(r.id)}
-                  onKeyDown={(e) => onRowKey(e, r.id)}
+                  className={`runs-mobile-row${isSelected ? ' is-selected' : ''}${p.flashedRunId === r.id ? ' sse-flash' : ''}`}
+                  data-selected={isSelected || undefined}
                 >
-                  <div className="rm-line1">
-                    <span className="rm-policy" data-allow-clip>
-                      {summary}
-                    </span>
-                    <PhaseBadge phase={r.phase} />
-                  </div>
-                  <div className="rm-line2">
-                    <span className="mono rm-name" data-allow-clip>
-                      {r.name}
-                    </span>
-                    <span className="rm-age ink2 nw" title={absTime(r.startedAt)}>
-                      {ago(r.startedAt, p.now)}
-                    </span>
-                  </div>
-                  {target(r) ? (
-                    <div className="rm-target ink2 mono" data-allow-clip>
-                      {target(r)}
+                  <button
+                    type="button"
+                    className="runs-mobile-btn"
+                    aria-pressed={isSelected}
+                    onClick={() => p.onSelect(r.id)}
+                    onKeyDown={(e) => onRowKey(e, r.id)}
+                  >
+                    <div className="rm-line1">
+                      <span className="rm-policy" data-allow-clip>
+                        {summary}
+                      </span>
+                      <PhaseBadge phase={r.phase} />
                     </div>
-                  ) : null}
+                    <div className="rm-line2">
+                      <span className="mono rm-name" data-allow-clip>
+                        {r.name}
+                      </span>
+                      <span className="rm-age ink2 nw" title={absTime(r.startedAt)}>
+                        {ago(r.startedAt, p.now)}
+                      </span>
+                    </div>
+                    {target(r) ? (
+                      <div className="rm-target ink2 mono" data-allow-clip>
+                        {target(r)}
+                      </div>
+                    ) : null}
+                  </button>
                 </li>
               );
             })}

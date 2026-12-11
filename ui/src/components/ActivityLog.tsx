@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from 'react';
+import { useId, useMemo, useState, type CSSProperties } from 'react';
 import {
   buildActivityStory,
   formatStepTime,
@@ -10,6 +10,7 @@ import {
 import { ms } from '../format';
 import type { Evidence, Run, RunDetail, RunStep } from '../types';
 import { Copy } from './Badge';
+import { Tabs } from './Tabs';
 
 export interface ActivityLogProps {
   run: Run;
@@ -129,9 +130,10 @@ function ActionEvidenceDrawer({ action }: { action: TurnAction }) {
         <button
           type="button"
           className={`btn btn-xs${showJson ? ' is-on' : ''}`}
+          aria-pressed={showJson}
           onClick={() => setShowJson((v) => !v)}
         >
-          {showJson ? 'Structured' : 'JSON'}
+          JSON
         </button>
       </div>
 
@@ -190,7 +192,17 @@ function ActionEvidenceDrawer({ action }: { action: TurnAction }) {
   );
 }
 
-function CodeModeSpotlight({ action, onInspect, active }: { action: TurnAction; onInspect: () => void; active: boolean }) {
+function CodeModeSpotlight({
+  action,
+  onInspect,
+  active,
+  drawerId,
+}: {
+  action: TurnAction;
+  onInspect: () => void;
+  active: boolean;
+  drawerId: string;
+}) {
   const cm = action.codeMode;
   if (!cm) return null;
   const nestedCount = cm.nestedToolCalls || cm.toolsInvoked.length;
@@ -209,7 +221,13 @@ function CodeModeSpotlight({ action, onInspect, active }: { action: TurnAction; 
         <div className="story-cm-meta">
           {cm.executionSteps ? <span className="mono muted">{cm.executionSteps.toLocaleString()} steps</span> : null}
           {action.durationMs > 0 ? <span className="mono muted">{ms(action.durationMs)}</span> : null}
-          <button type="button" className="btn btn-xs" onClick={onInspect}>
+          <button
+            type="button"
+            className="btn btn-xs"
+            aria-expanded={active}
+            aria-controls={drawerId}
+            onClick={onInspect}
+          >
             {active ? 'Hide script' : 'View script'}
           </button>
         </div>
@@ -268,6 +286,7 @@ function TurnCardView({
 }) {
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
   const [showFullThought, setShowFullThought] = useState(false);
+  const drawerId = useId();
 
   const selectedAction = useMemo(() => {
     if (selectedActionId) {
@@ -302,6 +321,8 @@ function TurnCardView({
                     key={a.id}
                     type="button"
                     className={`story-pill tone-${a.status}${isSel ? ' is-selected' : ''}`}
+                    aria-expanded={isSel}
+                    aria-controls={drawerId}
                     onClick={() => setSelectedActionId(isSel ? null : a.id)}
                   >
                     <span className="story-pill-label">{a.label}</span>
@@ -313,7 +334,7 @@ function TurnCardView({
             </div>
             <span className="story-dur mono">{card.durationMs > 0 ? ms(card.durationMs) : ''}</span>
           </div>
-          <div className={`story-drawer-collapse${selectedAction ? ' is-open' : ''}`}>
+          <div id={drawerId} className={`story-drawer-collapse${selectedAction ? ' is-open' : ''}`}>
             <div className="story-drawer-inner">
               {selectedAction ? <ActionEvidenceDrawer action={selectedAction} /> : null}
             </div>
@@ -342,7 +363,7 @@ function TurnCardView({
       <article className={`story-card cat-${card.category} tone-${card.status}${isLiveActive ? ' is-live' : ''}`}>
         <header className="story-card-head">
           <div className="story-card-title-group">
-            <h4 className="story-card-title">{card.headline}</h4>
+            <h3 className="story-card-title">{card.headline}</h3>
           </div>
           <div className="story-card-meta mono">
             {card.durationMs > 0 ? <span className="story-dur-chip">{ms(card.durationMs)}</span> : null}
@@ -359,6 +380,7 @@ function TurnCardView({
               <button
                 type="button"
                 className="story-thought-more"
+                aria-expanded={thoughtExpanded}
                 onClick={() => setShowFullThought((v) => !v)}
               >
                 {thoughtExpanded ? 'Less' : 'Full reasoning'}
@@ -372,6 +394,7 @@ function TurnCardView({
             key={a.id}
             action={a}
             active={selectedAction?.id === a.id}
+            drawerId={drawerId}
             onInspect={() => setSelectedActionId(selectedAction?.id === a.id ? null : a.id)}
           />
         ))}
@@ -389,6 +412,8 @@ function TurnCardView({
                   key={a.id}
                   type="button"
                   className={`story-pill tone-${a.status}${isSel ? ' is-selected' : ''}`}
+                  aria-expanded={isSel}
+                  aria-controls={drawerId}
                   onClick={() => setSelectedActionId(isSel ? null : a.id)}
                   title="Inspect command and output"
                 >
@@ -406,7 +431,7 @@ function TurnCardView({
           </div>
         ) : null}
 
-        <div className={`story-drawer-collapse${selectedAction ? ' is-open' : ''}`}>
+        <div id={drawerId} className={`story-drawer-collapse${selectedAction ? ' is-open' : ''}`}>
           <div className="story-drawer-inner">
             {selectedAction ? <ActionEvidenceDrawer action={selectedAction} /> : null}
           </div>
@@ -429,6 +454,9 @@ export function ActivityLog({
   const [activeFilter, setActiveFilter] = useState<WaterfallCategory | 'all'>('all');
   const [forceExpand, setForceExpand] = useState<boolean | null>(null);
   const [verdictOpen, setVerdictOpen] = useState(false);
+  const baseId = useId();
+  const tabIdPrefix = `${baseId}-tab`;
+  const panelId = `${baseId}-panel`;
 
   const story = useMemo(
     () => buildActivityStory(run, steps, evidence, running),
@@ -459,32 +487,34 @@ export function ActivityLog({
     setForceExpand((prev) => (prev === true ? false : true));
   };
 
+  const waterfallLabel = useMemo(() => {
+    if (story.waterfall.length === 0) return 'Execution time breakdown';
+    return `Execution time breakdown: ${story.waterfall.map((s) => `${s.label} ${ms(s.durationMs)}`).join(', ')}`;
+  }, [story.waterfall]);
+
   return (
     <div className={`story-shell${compact ? ' is-compact' : ''}`}>
       <div className="story-toolbar">
-        <div className="story-seg" role="tablist" aria-label="Execution view">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'story'}
-            className={`story-seg-btn${mode === 'story' ? ' is-active' : ''}`}
-            onClick={() => setMode('story')}
-          >
-            Execution story
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'json'}
-            className={`story-seg-btn${mode === 'json' ? ' is-active' : ''}`}
-            onClick={() => setMode('json')}
-          >
-            Raw JSON
-          </button>
-        </div>
+        <Tabs<LogViewMode>
+          className="story-seg"
+          label="Execution view"
+          idPrefix={tabIdPrefix}
+          panelId={panelId}
+          value={mode}
+          onChange={setMode}
+          items={[
+            { key: 'story', label: 'Execution story' },
+            { key: 'json', label: 'Raw JSON' },
+          ]}
+        />
         <div className="story-toolbar-right">
           {mode === 'story' && story.cards.length > 0 ? (
-            <button type="button" className="btn btn-xs" onClick={handleToggleAll}>
+            <button
+              type="button"
+              className="btn btn-xs"
+              aria-expanded={forceExpand === true}
+              onClick={handleToggleAll}
+            >
               {forceExpand === true ? 'Collapse details' : 'Expand details'}
             </button>
           ) : null}
@@ -492,103 +522,107 @@ export function ActivityLog({
         </div>
       </div>
 
-      {mode === 'story' && story.verdict ? (
-        <div className={`story-verdict tone-${story.verdict.tone}`}>
-          <span className={`story-verdict-badge tone-${story.verdict.tone} mono`}>
-            {story.verdict.action}
-          </span>
-          <div className="story-verdict-body">
-            <p className={`story-verdict-text${!verdictOpen ? ' is-clamped' : ''}`}>{story.verdict.summary}</p>
-            {story.verdict.summary.length > 150 ? (
-              <button
-                type="button"
-                className="story-thought-more"
-                onClick={() => setVerdictOpen((v) => !v)}
-              >
-                {verdictOpen ? 'Show less' : 'Read full summary'}
-              </button>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
-
-      {mode === 'story' && (story.waterfall.length > 0 || story.primaryModel || story.sandboxLabel) ? (
-        <div className="story-overview">
-          {story.waterfall.length > 0 ? (
-            <div className="story-waterfall-bar" role="img" aria-label="Execution time breakdown">
-              {story.waterfall.map((seg) => (
+      <div id={panelId} role="tabpanel" aria-labelledby={`${tabIdPrefix}-${mode}`}>
+        {mode === 'story' && story.verdict ? (
+          <div className={`story-verdict tone-${story.verdict.tone}`}>
+            <span className={`story-verdict-badge tone-${story.verdict.tone} mono`}>
+              {story.verdict.action}
+            </span>
+            <div className="story-verdict-body">
+              <p className={`story-verdict-text${!verdictOpen ? ' is-clamped' : ''}`}>{story.verdict.summary}</p>
+              {story.verdict.summary.length > 150 ? (
                 <button
-                  key={seg.category}
                   type="button"
-                  className={`story-wf-seg cat-${seg.category}${activeFilter === seg.category ? ' is-active' : ''}`}
-                  style={{ flexGrow: Math.max(seg.pct, 3) }}
-                  title={`${seg.label}: ${ms(seg.durationMs)} (${seg.count})`}
-                  onClick={() => setActiveFilter((cur) => (cur === seg.category ? 'all' : seg.category))}
-                />
-              ))}
-            </div>
-          ) : null}
-          <div className="story-filter-row">
-            <div className="story-filters">
-              <button
-                type="button"
-                className={`story-filter-chip${activeFilter === 'all' ? ' is-active' : ''}`}
-                onClick={() => setActiveFilter('all')}
-              >
-                All ({story.cards.length})
-              </button>
-              {story.waterfall.map((seg) => (
-                <button
-                  key={seg.category}
-                  type="button"
-                  className={`story-filter-chip${activeFilter === seg.category ? ' is-active' : ''}`}
-                  onClick={() => setActiveFilter((cur) => (cur === seg.category ? 'all' : seg.category))}
+                  className="story-thought-more"
+                  aria-expanded={verdictOpen}
+                  onClick={() => setVerdictOpen((v) => !v)}
                 >
-                  <span className={`story-swatch cat-${seg.category}`} aria-hidden="true" />
-                  <span>{seg.label}</span>
-                  <span className="mono muted">{ms(seg.durationMs)}</span>
+                  {verdictOpen ? 'Show less' : 'Read full summary'}
                 </button>
-              ))}
-            </div>
-            <div className="story-env-tags mono">
-              <span>{story.turnCount} {story.turnCount === 1 ? 'turn' : 'turns'}</span>
-              <span>{story.actionCount} {story.actionCount === 1 ? 'action' : 'actions'}</span>
-              {story.codeModeBatches > 0 ? (
-                <span className="story-kpi-cm">
-                  Code Mode {story.codeModeNestedCalls} calls
-                </span>
               ) : null}
-              {story.totalDurationMs > 0 ? <span>{ms(story.totalDurationMs)}</span> : null}
-              {elapsedLabel && running ? <span>{elapsedLabel}</span> : null}
-              {story.primaryModel ? <span>{story.primaryModel}</span> : null}
-              {story.sandboxLabel ? <span>{story.sandboxLabel}</span> : null}
             </div>
           </div>
-        </div>
-      ) : null}
+        ) : null}
 
-      {mode === 'json' ? (
-        <div className="act-raw-panel">
-          <pre className="act-raw-pre act-raw-full mono">{fullRawJson}</pre>
-        </div>
-      ) : visibleCards.length === 0 ? (
-        <p className="muted act-empty">
-          {running ? 'Waiting for the first step from the operator.' : 'No steps match the selected filter.'}
-        </p>
-      ) : (
-        <div className="story-timeline">
-          {visibleCards.map((card, idx) => (
-            <TurnCardView
-              key={card.id}
-              card={card}
-              index={idx}
-              isLast={idx === visibleCards.length - 1}
-              isLiveActive={running && idx === visibleCards.length - 1}
-              forceExpand={forceExpand}
-            />
-          ))}
-        </div>
-      )}
+        {mode === 'story' && (story.waterfall.length > 0 || story.primaryModel || story.sandboxLabel) ? (
+          <div className="story-overview">
+            {story.waterfall.length > 0 ? (
+              <div className="story-waterfall-bar" role="img" aria-label={waterfallLabel}>
+                {story.waterfall.map((seg) => (
+                  <span
+                    key={seg.category}
+                    className={`story-wf-seg cat-${seg.category}${activeFilter === seg.category ? ' is-active' : ''}`}
+                    style={{ flexGrow: Math.max(seg.pct, 3) }}
+                    title={`${seg.label}: ${ms(seg.durationMs)} (${seg.count})`}
+                    aria-hidden="true"
+                  />
+                ))}
+              </div>
+            ) : null}
+            <div className="story-filter-row">
+              <div className="story-filters">
+                <button
+                  type="button"
+                  className={`story-filter-chip${activeFilter === 'all' ? ' is-active' : ''}`}
+                  aria-pressed={activeFilter === 'all'}
+                  onClick={() => setActiveFilter('all')}
+                >
+                  All ({story.cards.length})
+                </button>
+                {story.waterfall.map((seg) => (
+                  <button
+                    key={seg.category}
+                    type="button"
+                    className={`story-filter-chip${activeFilter === seg.category ? ' is-active' : ''}`}
+                    aria-pressed={activeFilter === seg.category}
+                    onClick={() => setActiveFilter((cur) => (cur === seg.category ? 'all' : seg.category))}
+                  >
+                    <span className={`story-swatch cat-${seg.category}`} aria-hidden="true" />
+                    <span>{seg.label}</span>
+                    <span className="mono muted">{ms(seg.durationMs)}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="story-env-tags mono">
+                <span>{story.turnCount} {story.turnCount === 1 ? 'turn' : 'turns'}</span>
+                <span>{story.actionCount} {story.actionCount === 1 ? 'action' : 'actions'}</span>
+                {story.codeModeBatches > 0 ? (
+                  <span className="story-kpi-cm">
+                    Code Mode {story.codeModeNestedCalls} calls
+                  </span>
+                ) : null}
+                {story.totalDurationMs > 0 ? <span>{ms(story.totalDurationMs)}</span> : null}
+                {elapsedLabel && running ? <span>{elapsedLabel}</span> : null}
+                {story.primaryModel ? <span>{story.primaryModel}</span> : null}
+                {story.sandboxLabel ? <span>{story.sandboxLabel}</span> : null}
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {mode === 'json' ? (
+          <div className="act-raw-panel">
+            <pre className="act-raw-pre act-raw-full mono">{fullRawJson}</pre>
+          </div>
+        ) : visibleCards.length === 0 ? (
+          <p className="muted act-empty">
+            {running ? 'Waiting for the first step from the operator.' : 'No steps match the selected filter.'}
+          </p>
+        ) : (
+          <div className="story-timeline">
+            {visibleCards.map((card, idx) => (
+              <TurnCardView
+                key={card.id}
+                card={card}
+                index={idx}
+                isLast={idx === visibleCards.length - 1}
+                isLiveActive={running && idx === visibleCards.length - 1}
+                forceExpand={forceExpand}
+              />
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

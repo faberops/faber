@@ -26,6 +26,7 @@ import type {
   VersionQuarantine,
 } from '../types';
 import { Badge, Copy, PhaseBadge, Ready, TrustLabel } from './Badge';
+import { useMobileSheetFocus } from './Dialogs';
 import { BackIcon, CloseIcon } from './Icons';
 
 export type SelectedResource =
@@ -55,6 +56,7 @@ export interface DetailSheetProps {
   onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void>;
   onOpenQuarantineDialog: (obs: UpgradeObservation) => void;
   onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void>;
+  isMobileSheet?: boolean;
   now: number;
 }
 
@@ -87,11 +89,7 @@ export function DetailSheet(p: DetailSheetProps) {
                 ? resource.item.id
                 : `${resource.item.namespace}/${resource.item.name}`;
 
-  useEffect(() => {
-    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-      window.requestAnimationFrame(() => backBtnRef.current?.focus());
-    }
-  }, [itemKey]);
+  useMobileSheetFocus(Boolean(p.isMobileSheet), itemKey, backBtnRef);
 
   useEffect(() => {
     renderSeqRef.current++;
@@ -161,7 +159,12 @@ export function DetailSheet(p: DetailSheetProps) {
         : [];
 
   return (
-    <section className="inspector detail-sheet" aria-label={`Details for ${title}`}>
+    <section
+      className="inspector detail-sheet"
+      aria-label={`Details for ${title}`}
+      role={p.isMobileSheet ? 'dialog' : undefined}
+      aria-modal={p.isMobileSheet ? true : undefined}
+    >
       <header className="insp-head">
         <div className="insp-r1">
           <div className="insp-r1-l">

@@ -1,5 +1,5 @@
 import { Dialog } from '@base-ui/react/dialog';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { parseUnifiedDiff } from '../format';
 import type { Pause, UpgradeQuarantineRequest } from '../types';
 import type { ViewKey } from '../urlState';
@@ -25,6 +25,36 @@ export function useDialogFocusRestore(open: boolean) {
     }
     wasOpenRef.current = open;
   }, [open]);
+}
+
+export function useMobileSheetFocus(
+  active: boolean,
+  focusKey: string | null,
+  backBtnRef: RefObject<HTMLButtonElement | null>,
+) {
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const wasActiveRef = useRef(false);
+
+  useEffect(() => {
+    if (active && !wasActiveRef.current) {
+      const el = document.activeElement;
+      prevFocusRef.current = el instanceof HTMLElement ? el : null;
+    } else if (!active && wasActiveRef.current) {
+      const target = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (target && target.isConnected) {
+        window.requestAnimationFrame(() => {
+          if (target.isConnected) target.focus();
+        });
+      }
+    }
+    wasActiveRef.current = active;
+  }, [active]);
+
+  useEffect(() => {
+    if (!active) return;
+    window.requestAnimationFrame(() => backBtnRef.current?.focus());
+  }, [active, focusKey, backBtnRef]);
 }
 
 export function PauseDialog(props: {

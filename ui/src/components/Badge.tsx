@@ -32,7 +32,13 @@ export function TrustLabel(props: { level?: string }) {
   return (
     <Tooltip.Root>
       <Tooltip.Trigger
-        render={<span className="trust-tip" title={explanation} />}
+        render={
+          <button
+            type="button"
+            className="trust-tip"
+            onClick={(e) => e.stopPropagation()}
+          />
+        }
       >
         {val}
       </Tooltip.Trigger>
