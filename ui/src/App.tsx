@@ -13,6 +13,7 @@ import {
   type QuarantineDialogTarget,
 } from './components/Dialogs';
 import { BrandMark, MenuIcon, MoonIcon, NavIcon, SearchIcon, SunIcon } from './components/Icons';
+import { ErrorState } from './components/ErrorState';
 import { Inspector, type DetailError } from './components/Inspector';
 import { Palette, type Command } from './components/Palette';
 import { Tabs } from './components/Tabs';
@@ -469,7 +470,7 @@ export function App({ boot }: { boot: Boot }) {
         }
       } catch (e) {
         if (ac.signal.aborted || refreshSeqRef.current !== seq) return;
-        setError(e instanceof Error ? e.message : String(e));
+        setError(describeAPIError(e).message);
       }
     },
     [route.window, loadDetail, updateRoute],
@@ -887,7 +888,7 @@ export function App({ boot }: { boot: Boot }) {
         setResourceRev((r) => r + 1);
         showToast('ok', 'Promoted memory entry to gold');
       } catch (e) {
-        showToast('fail', 'Could not promote memory entry', e instanceof Error ? e.message : String(e));
+        showToast('fail', 'Could not promote memory entry', describeAPIError(e).message);
       }
     },
     [showToast],
@@ -903,7 +904,7 @@ export function App({ boot }: { boot: Boot }) {
         setResourceRev((r) => r + 1);
         showToast('ok', 'Deleted memory entry');
       } catch (e) {
-        showToast('fail', 'Could not delete memory entry', e instanceof Error ? e.message : String(e));
+        showToast('fail', 'Could not delete memory entry', describeAPIError(e).message);
       }
     },
     [updateRoute, showToast],
@@ -964,7 +965,7 @@ export function App({ boot }: { boot: Boot }) {
         setResourceRev((r) => r + 1);
         showToast('ok', `Unquarantined ${q.packageName} ${q.version}`, 'Version eligible for upgrade again');
       } catch (e) {
-        showToast('fail', `Could not unquarantine ${q.packageName}`, e instanceof Error ? e.message : String(e));
+        showToast('fail', `Could not unquarantine ${q.packageName}`, describeAPIError(e).message);
       }
     },
     [selectedResource, updateRoute, showToast],
@@ -1410,11 +1411,11 @@ export function App({ boot }: { boot: Boot }) {
               </div>
             </header>
 
-            {/* P1-10 Distinct error panel keeping last good data below when available */}
-            {error ? (
+            {/* Show compact error bar only on Runs when stale rows exist; empty Runs and other views render ErrorState */}
+            {error && route.view === 'runs' && runs.length > 0 ? (
               <div className="error-bar" role="alert">
                 <div className="error-bar-l">
-                  <strong>Cannot reach faber-controller</strong>
+                  <strong>Cannot reach the Faber controller</strong>
                   <span>{error}</span>
                   {lastUpdatedAt ? (
                     <span className="muted" title={absTime(lastUpdatedAt)}>
@@ -1450,7 +1451,8 @@ export function App({ boot }: { boot: Boot }) {
                 searchRef={searchRef}
                 rowRefs={rowRefs.current}
                 now={now}
-                hasError={Boolean(error)}
+                error={error}
+                onRetry={() => void refreshRuns()}
                 onPhaseChange={(f) => updateRoute({ phase: f }, 'replace')}
                 onQueryChange={(q) => updateRoute({ q }, 'replace')}
                 onPolicyChange={(policy) => updateRoute({ policy }, 'replace')}
@@ -1658,7 +1660,8 @@ function RunsPane(p: {
   searchRef: React.RefObject<HTMLInputElement | null>;
   rowRefs: Map<string, HTMLElement>;
   now: number;
-  hasError: boolean;
+  error: string | null;
+  onRetry: () => void;
   onPhaseChange: (f: PhaseFilter) => void;
   onQueryChange: (q: string) => void;
   onPolicyChange: (policy: string) => void;
@@ -1759,7 +1762,9 @@ function RunsPane(p: {
       </div>
 
       {p.runs.length === 0 ? (
-        p.hasError && p.total === 0 ? null : (
+        p.error && p.total === 0 ? (
+          <ErrorState message={p.error} onRetry={p.onRetry} />
+        ) : (
           <div className="empty">
             {p.total === 0 ? (
               <>

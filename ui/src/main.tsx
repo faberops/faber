@@ -95,7 +95,7 @@ const timeout = new Promise<Boot>((resolve) =>
         detail: null,
         detailError: null,
         diff: null,
-        error: 'faber-controller did not answer within 2.5s',
+        error: 'The Faber controller did not answer within 2.5s',
         lastUpdatedAt: null,
       }),
     2500,

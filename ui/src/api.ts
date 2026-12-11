@@ -130,6 +130,14 @@ async function parseJSONResponse<T>(res: Response): Promise<T> {
   }
 }
 
+async function readTextResponse(res: Response): Promise<string> {
+  try {
+    return await res.text();
+  } catch {
+    throw new APIError(res.status || 0, 'Could not read response body', true);
+  }
+}
+
 async function getJSON<T>(path: string, signal?: AbortSignal): Promise<T> {
   return parseJSONResponse<T>(await request(path, { signal }));
 }
@@ -243,7 +251,9 @@ export const api = {
 
   scorecard: (days = 7, signal?: AbortSignal) => getJSON<Scorecard>(`/api/v1/scorecard?days=${days}`, signal),
   scorecardMarkdown: async (days = 7) =>
-    (await request(`/api/v1/scorecard?days=${days}&format=markdown`, { headers: { Accept: 'text/markdown' } })).text(),
+    readTextResponse(
+      await request(`/api/v1/scorecard?days=${days}&format=markdown`, { headers: { Accept: 'text/markdown' } }),
+    ),
 
   fleetClusters: (signal?: AbortSignal) => getJSON<FleetCluster[]>('/api/v1/fleet/clusters', signal),
 
@@ -270,7 +280,7 @@ export const api = {
       signal,
     ),
   auditJSONL: async (opts: AuditQuery = {}) =>
-    (
+    readTextResponse(
       await request(
         `/api/v1/audit${queryString({
           since: opts.since,
@@ -279,8 +289,8 @@ export const api = {
           format: 'jsonl',
         })}`,
         { headers: { Accept: 'application/x-ndjson' } },
-      )
-    ).text(),
+      ),
+    ),
 
   upgrades: (opts: UpgradesQuery = {}, signal?: AbortSignal) =>
     getJSON<UpgradesListResponse>(

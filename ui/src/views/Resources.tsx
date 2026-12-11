@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
-import { api } from '../api';
+import { api, describeAPIError } from '../api';
 import {
   CATALOG_ECOSYSTEMS,
   CATALOG_SORTS,
@@ -13,6 +13,7 @@ import {
 } from '../catalogModel';
 import { Badge, Ready, TrustLabel } from '../components/Badge';
 import type { SelectedResource } from '../components/DetailSheet';
+import { ErrorState } from '../components/ErrorState';
 import { absTime, ago, host, safeHttpUrl, safeUrlPath, usd } from '../format';
 import type { RouteState } from '../urlState';
 import { invalidateUpgradesCache, preloadUpgrades } from './Upgrades';
@@ -60,7 +61,7 @@ const cache = new Map<LoaderKey, Load<unknown>>();
 function settle<K extends LoaderKey>(key: K, signal?: AbortSignal): Promise<Load<Loaded<K>>> {
   return (loaders[key](signal) as Promise<Loaded<K>>).then(
     (data) => ({ state: 'ok', data }) as const,
-    (e: unknown) => ({ state: 'error', error: e instanceof Error ? e.message : String(e) }) as const,
+    (e: unknown) => ({ state: 'error', error: describeAPIError(e).message }) as const,
   );
 }
 
@@ -144,16 +145,24 @@ function SkeletonRows() {
 function ViewHeader(props: {
   purpose: string;
   count?: number;
+  filteredCount?: number;
+  isRefreshing?: boolean;
   query?: string;
   onQueryChange?: (q: string) => void;
   placeholder?: string;
   right?: ReactNode;
 }) {
+  const countLabel =
+    props.count !== undefined
+      ? props.filteredCount !== undefined && props.filteredCount !== props.count
+        ? `${props.filteredCount} of ${props.count}`
+        : String(props.count)
+      : null;
   return (
-    <div className="view-header">
+    <div className="view-header" aria-busy={props.isRefreshing ? 'true' : undefined}>
       <div className="view-header-l">
         <p className="view-purpose">{props.purpose}</p>
-        {props.count !== undefined ? <span className="count-pill mono">{props.count}</span> : null}
+        {countLabel !== null ? <span className="count-pill mono">{countLabel}</span> : null}
       </div>
       <div className="view-header-r">
         {props.onQueryChange ? (
@@ -168,6 +177,23 @@ function ViewHeader(props: {
         ) : null}
         {props.right}
       </div>
+      {props.isRefreshing ? <div className="view-refresh-bar" role="progressbar" aria-label="Updating results" /> : null}
+    </div>
+  );
+}
+
+function EmptyFilter(props: { resourceLabel: string; query: string; onClear: () => void }) {
+  return (
+    <div className="empty">
+      <strong>No {props.resourceLabel} match</strong>
+      {props.query.trim() ? (
+        <span>
+          No rows matched <span className="mono">{props.query.trim()}</span>.
+        </span>
+      ) : null}
+      <button type="button" className="btn mt-2" onClick={props.onClear}>
+        Clear filter
+      </button>
     </div>
   );
 }
@@ -277,16 +303,7 @@ function Body<T>(props: {
   children: (rows: T[]) => ReactNode;
 }) {
   if (props.load.state === 'loading') return <SkeletonRows />;
-  if (props.load.state === 'error')
-    return (
-      <div className="error-panel" role="alert">
-        <strong>Cannot reach faber-controller</strong>
-        <p>{props.load.error}</p>
-        <button type="button" className="btn" onClick={props.load.reload}>
-          Retry
-        </button>
-      </div>
-    );
+  if (props.load.state === 'error') return <ErrorState message={props.load.error} onRetry={props.load.reload} />;
   if (props.load.data.length === 0) return <div className="empty">{props.empty}</div>;
   return <>{props.children(props.load.data)}</>;
 }
@@ -462,7 +479,7 @@ export function ScorecardView(p: {
       },
       (e: unknown) => {
         if (ac.signal.aborted || reqSeqRef.current !== seq) return;
-        setCustomLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
+        setCustomLoad({ state: 'error', error: describeAPIError(e).message });
       },
     );
   }, []);
@@ -499,7 +516,7 @@ export function ScorecardView(p: {
       const md = await api.scorecardMarkdown(days);
       downloadBlob(`faber-scorecard-${days}d.md`, md, 'text/markdown;charset=utf-8');
     } catch (e: unknown) {
-      setExportErr(e instanceof Error ? e.message : String(e));
+      setExportErr(describeAPIError(e).message);
     } finally {
       setExportBusy(false);
     }
@@ -511,16 +528,7 @@ export function ScorecardView(p: {
   }
 
   if (s.state === 'loading') return <SkeletonRows />;
-  if (s.state === 'error')
-    return (
-      <div className="error-panel" role="alert">
-        <strong>Cannot reach faber-controller</strong>
-        <p>{s.error}</p>
-        <button type="button" className="btn" onClick={() => selectWindow(days, true)}>
-          Retry
-        </button>
-      </div>
-    );
+  if (s.state === 'error') return <ErrorState message={s.error} onRetry={() => selectWindow(days, true)} />;
 
   const card = s.data;
   const verifiedRuns = safeInt(card.verifiedRuns);
@@ -859,12 +867,23 @@ export function ConnectorsView(p: ResourceViewProps) {
   const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'connectors', item }), p.onSyncSelected);
+  const needle = q.trim().toLowerCase();
+  const filtered = useMemo(
+    () =>
+      data
+        ? needle
+          ? data.filter((r) => `${r.name} ${r.namespace} ${r.type} ${r.spec.url}`.toLowerCase().includes(needle))
+          : data
+        : null,
+    [data, needle],
+  );
 
   return (
     <>
       <ViewHeader
         purpose="External models, MCP servers, alert webhooks and notification sinks."
         count={data?.length}
+        filteredCount={filtered?.length}
         query={q}
         onQueryChange={setQ}
         placeholder="Filter connectors"
@@ -878,15 +897,15 @@ export function ConnectorsView(p: ResourceViewProps) {
           </>
         }
       >
-        {(rows) => {
-          const needle = q.trim().toLowerCase();
-          const filtered = needle
-            ? rows.filter((r) => `${r.name} ${r.namespace} ${r.type} ${r.spec.url}`.toLowerCase().includes(needle))
-            : rows;
+        {() => {
+          const rows = filtered ?? [];
+          if (rows.length === 0) {
+            return <EmptyFilter resourceLabel="connectors" query={q} onClear={() => setQ('')} />;
+          }
           return (
             <Table
               label="Connectors"
-              rows={filtered}
+              rows={rows}
               rowKey={nsName}
               selectedKey={p.selectedRowKey}
               onSelect={(item, key) => p.onSelectRow(key, { kind: 'connectors', item })}
@@ -936,12 +955,23 @@ export function RepositoriesView(p: ResourceViewProps) {
   const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'repositories', item }), p.onSyncSelected);
+  const needle = q.trim().toLowerCase();
+  const filtered = useMemo(
+    () =>
+      data
+        ? needle
+          ? data.filter((r) => `${r.name} ${r.forge.provider ?? ''} ${r.forge.webUrl ?? r.spec.url ?? ''}`.toLowerCase().includes(needle))
+          : data
+        : null,
+    [data, needle],
+  );
 
   return (
     <>
       <ViewHeader
         purpose="GitOps and IaC repositories where Automations validate patches and open pull requests."
         count={data?.length}
+        filteredCount={filtered?.length}
         query={q}
         onQueryChange={setQ}
         placeholder="Filter repositories"
@@ -955,15 +985,15 @@ export function RepositoriesView(p: ResourceViewProps) {
           </>
         }
       >
-        {(rows) => {
-          const needle = q.trim().toLowerCase();
-          const filtered = needle
-            ? rows.filter((r) => `${r.name} ${r.forge.provider ?? ''} ${r.forge.webUrl ?? r.spec.url ?? ''}`.toLowerCase().includes(needle))
-            : rows;
+        {() => {
+          const rows = filtered ?? [];
+          if (rows.length === 0) {
+            return <EmptyFilter resourceLabel="repositories" query={q} onClear={() => setQ('')} />;
+          }
           return (
             <Table
               label="Repositories"
-              rows={filtered}
+              rows={rows}
               rowKey={nsName}
               selectedKey={p.selectedRowKey}
               onSelect={(item, key) => p.onSelectRow(key, { kind: 'repositories', item })}
@@ -1017,12 +1047,23 @@ export function TrustPoliciesView(p: ResourceViewProps) {
   const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'trustpolicies', item }), p.onSyncSelected);
+  const needle = q.trim().toLowerCase();
+  const filtered = useMemo(
+    () =>
+      data
+        ? needle
+          ? data.filter((r) => `${r.name} ${r.namespace}`.toLowerCase().includes(needle))
+          : data
+        : null,
+    [data, needle],
+  );
 
   return (
     <>
       <ViewHeader
         purpose="Cluster-enforced ceilings, change freezes and protected workload rules."
         count={data?.length}
+        filteredCount={filtered?.length}
         query={q}
         onQueryChange={setQ}
         placeholder="Filter trust policies"
@@ -1036,13 +1077,15 @@ export function TrustPoliciesView(p: ResourceViewProps) {
           </>
         }
       >
-        {(rows) => {
-          const needle = q.trim().toLowerCase();
-          const filtered = needle ? rows.filter((r) => `${r.name} ${r.namespace}`.toLowerCase().includes(needle)) : rows;
+        {() => {
+          const rows = filtered ?? [];
+          if (rows.length === 0) {
+            return <EmptyFilter resourceLabel="trust policies" query={q} onClear={() => setQ('')} />;
+          }
           return (
             <Table
               label="Trust policies"
-              rows={filtered}
+              rows={rows}
               rowKey={nsName}
               selectedKey={p.selectedRowKey}
               onSelect={(item, key) => p.onSelectRow(key, { kind: 'trustpolicies', item })}
@@ -1076,12 +1119,23 @@ export function TargetClustersView(p: ResourceViewProps) {
   const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, nsName, (item) => ({ kind: 'targetclusters', item }), p.onSyncSelected);
+  const needle = q.trim().toLowerCase();
+  const filtered = useMemo(
+    () =>
+      data
+        ? needle
+          ? data.filter((r) => `${r.name} ${r.mode} ${r.endpoint ?? ''}`.toLowerCase().includes(needle))
+          : data
+        : null,
+    [data, needle],
+  );
 
   return (
     <>
       <ViewHeader
         purpose="Kubernetes clusters reachable by Automations for read-only telemetry or scoped actions."
         count={data?.length}
+        filteredCount={filtered?.length}
         query={q}
         onQueryChange={setQ}
         placeholder="Filter target clusters"
@@ -1095,13 +1149,15 @@ export function TargetClustersView(p: ResourceViewProps) {
           </>
         }
       >
-        {(rows) => {
-          const needle = q.trim().toLowerCase();
-          const filtered = needle ? rows.filter((r) => `${r.name} ${r.mode} ${r.endpoint ?? ''}`.toLowerCase().includes(needle)) : rows;
+        {() => {
+          const rows = filtered ?? [];
+          if (rows.length === 0) {
+            return <EmptyFilter resourceLabel="target clusters" query={q} onClear={() => setQ('')} />;
+          }
           return (
             <Table
               label="Target clusters"
-              rows={filtered}
+              rows={rows}
               rowKey={nsName}
               selectedKey={p.selectedRowKey}
               onSelect={(item, key) => p.onSelectRow(key, { kind: 'targetclusters', item })}
@@ -1135,12 +1191,23 @@ export function FleetView(p: ResourceViewProps) {
   const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, (r) => r.clusterId, (item) => ({ kind: 'fleet', item }), p.onSyncSelected);
+  const needle = q.trim().toLowerCase();
+  const filtered = useMemo(
+    () =>
+      data
+        ? needle
+          ? data.filter((r) => `${r.clusterId} ${r.displayName ?? ''} ${r.region ?? ''}`.toLowerCase().includes(needle))
+          : data
+        : null,
+    [data, needle],
+  );
 
   return (
     <>
       <ViewHeader
         purpose="Spoke controllers reporting heartbeats and runs to this hub."
         count={data?.length}
+        filteredCount={filtered?.length}
         query={q}
         onQueryChange={setQ}
         placeholder="Filter fleet clusters"
@@ -1154,15 +1221,15 @@ export function FleetView(p: ResourceViewProps) {
           </>
         }
       >
-        {(rows) => {
-          const needle = q.trim().toLowerCase();
-          const filtered = needle
-            ? rows.filter((r) => `${r.clusterId} ${r.displayName ?? ''} ${r.region ?? ''}`.toLowerCase().includes(needle))
-            : rows;
+        {() => {
+          const rows = filtered ?? [];
+          if (rows.length === 0) {
+            return <EmptyFilter resourceLabel="fleet clusters" query={q} onClear={() => setQ('')} />;
+          }
           return (
             <Table
               label="Fleet clusters"
-              rows={filtered}
+              rows={rows}
               rowKey={(r) => r.clusterId}
               selectedKey={p.selectedRowKey}
               onSelect={(item, key) => p.onSelectRow(key, { kind: 'fleet', item })}
@@ -1207,14 +1274,26 @@ export function MemoryView(p: ResourceViewProps) {
   const q = p.route.q;
   const tier = p.route.tier || 'all';
   const automation = p.route.auto || '';
-  const setQ = (next: string) => p.onUpdateRoute({ q: next }, 'replace');
+  const [draftQ, setDraftQ] = useState(q);
+  const setQ = useCallback((next: string) => p.onUpdateRoute({ q: next }, 'replace'), [p.onUpdateRoute]);
   const setTier = (next: string) => p.onUpdateRoute({ tier: next }, 'replace');
   const setAutomation = (next: string) => p.onUpdateRoute({ auto: next }, 'replace');
+
+  useEffect(() => {
+    setDraftQ(q);
+  }, [q]);
+
+  useEffect(() => {
+    if (draftQ === q) return;
+    const id = window.setTimeout(() => setQ(draftQ), 250);
+    return () => window.clearTimeout(id);
+  }, [draftQ, q, setQ]);
 
   const [load, setLoad] = useState<Load<{ enabled: boolean; entries: MemoryEntry[] }>>(() => {
     const cached = cache.get('memory') as Load<{ enabled: boolean; entries: MemoryEntry[] }> | undefined;
     return cached ?? { state: 'loading' };
   });
+  const [isFetching, setIsFetching] = useState(false);
   const [tierCounts, setTierCounts] = useState<Record<string, number>>(() => {
     const cached = cache.get('memory') as Load<{ enabled: boolean; entries: MemoryEntry[] }> | undefined;
     const c: Record<string, number> = { all: 0, gold: 0, silver: 0, bronze: 0 };
@@ -1243,29 +1322,46 @@ export function MemoryView(p: ResourceViewProps) {
       abortRef.current = ac;
       const seq = ++seqRef.current;
       if (resetLoading) setLoad({ state: 'loading' });
-      void api
-        .memory(
-          {
-            q: q.trim() || undefined,
-            tier: tier === 'all' ? undefined : tier,
-            automation: automation || undefined,
-          },
-          ac.signal,
-        )
-        .then((data) => {
+      setIsFetching(true);
+
+      const mainReq = api.memory(
+        {
+          q: q.trim() || undefined,
+          tier: tier === 'all' ? undefined : tier,
+          automation: automation || undefined,
+        },
+        ac.signal,
+      );
+      const countsReq =
+        tier === 'all'
+          ? null
+          : api
+              .memory(
+                {
+                  q: q.trim() || undefined,
+                  automation: automation || undefined,
+                },
+                ac.signal,
+              )
+              .catch(() => null);
+
+      void Promise.all([mainReq, countsReq ?? Promise.resolve(null)])
+        .then(([data, allData]) => {
           if (ac.signal.aborted || seqRef.current !== seq) return;
           if (!q && tier === 'all' && !automation) {
             cache.set('memory', { state: 'ok', data });
           }
-          if (tier === 'all') {
-            const c: Record<string, number> = { all: data.entries.length, gold: 0, silver: 0, bronze: 0 };
-            for (const e of data.entries) c[e.tier] = (c[e.tier] ?? 0) + 1;
+          const countSource = tier === 'all' ? data : allData;
+          if (countSource) {
+            const c: Record<string, number> = { all: countSource.entries.length, gold: 0, silver: 0, bronze: 0 };
+            for (const e of countSource.entries) c[e.tier] = (c[e.tier] ?? 0) + 1;
             setTierCounts(c);
           }
+          const autoSource = allData ? allData.entries : data.entries;
           setKnownAutomations((prev) => {
             const set = new Set(prev);
             let changed = false;
-            for (const entry of data.entries) {
+            for (const entry of autoSource) {
               if (entry.automationName && !set.has(entry.automationName)) {
                 set.add(entry.automationName);
                 changed = true;
@@ -1277,7 +1373,10 @@ export function MemoryView(p: ResourceViewProps) {
         })
         .catch((e: unknown) => {
           if (ac.signal.aborted || seqRef.current !== seq) return;
-          setLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
+          setLoad({ state: 'error', error: describeAPIError(e).message });
+        })
+        .finally(() => {
+          if (!ac.signal.aborted && seqRef.current === seq) setIsFetching(false);
         });
       return () => ac.abort();
     },
@@ -1305,8 +1404,9 @@ export function MemoryView(p: ResourceViewProps) {
       <ViewHeader
         purpose="Tenant-partitioned operational memory with gold, silver and quarantined bronze tiers."
         count={entries?.length}
-        query={q}
-        onQueryChange={setQ}
+        isRefreshing={isFetching && load.state === 'ok'}
+        query={draftQ}
+        onQueryChange={setDraftQ}
         placeholder="Search memory (/)"
       />
       <div className="view-toolbar" aria-label="Memory filters">
@@ -1338,13 +1438,7 @@ export function MemoryView(p: ResourceViewProps) {
       {load.state === 'loading' ? (
         <SkeletonRows />
       ) : load.state === 'error' ? (
-        <div className="error-panel" role="alert">
-          <strong>Cannot reach faber-controller</strong>
-          <p>{load.error}</p>
-          <button type="button" className="btn" onClick={() => fetchMemory(true)}>
-            Retry
-          </button>
-        </div>
+        <ErrorState message={load.error} onRetry={() => fetchMemory(true)} />
       ) : !load.data.enabled ? (
         <div className="empty">
           <strong>Memory is disabled on this controller</strong>
@@ -1483,6 +1577,7 @@ export function AuditView(p: ResourceViewProps) {
     if (cached?.state !== 'ok') return [];
     return [...new Set(cached.data.map((e) => e.eventType))];
   });
+  const [isFetching, setIsFetching] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
 
@@ -1493,6 +1588,7 @@ export function AuditView(p: ResourceViewProps) {
       abortRef.current = ac;
       const seq = ++seqRef.current;
       if (resetLoading) setLoad({ state: 'loading' });
+      setIsFetching(true);
       void api
         .audit(
           {
@@ -1521,7 +1617,10 @@ export function AuditView(p: ResourceViewProps) {
         })
         .catch((e: unknown) => {
           if (ac.signal.aborted || seqRef.current !== seq) return;
-          setLoad({ state: 'error', error: e instanceof Error ? e.message : String(e) });
+          setLoad({ state: 'error', error: describeAPIError(e).message });
+        })
+        .finally(() => {
+          if (!ac.signal.aborted && seqRef.current === seq) setIsFetching(false);
         });
       return () => ac.abort();
     },
@@ -1532,6 +1631,18 @@ export function AuditView(p: ResourceViewProps) {
 
   const data = load.state === 'ok' ? load.data : null;
   useSyncSelectedRow(data, p.selectedRowKey, auditKey, (item) => ({ kind: 'audit', item }), p.onSyncSelected);
+
+  const auditFiltered = useMemo(() => {
+    if (!data) return null;
+    const needle = q.trim().toLowerCase();
+    return needle
+      ? data.filter((e) =>
+          `${e.eventType} ${e.actor ?? ''} ${e.outcome ?? ''} ${e.runId ?? ''} ${e.reason ?? ''}`
+            .toLowerCase()
+            .includes(needle),
+        )
+      : data;
+  }, [data, q]);
 
   const eventTypes = useMemo(() => {
     const set = new Set<string>(KNOWN_AUDIT_EVENT_TYPES);
@@ -1555,7 +1666,7 @@ export function AuditView(p: ResourceViewProps) {
       });
       downloadBlob(`faber-audit-${since}.jsonl`, txt, 'application/x-ndjson;charset=utf-8');
     } catch (e: unknown) {
-      setDlErr(e instanceof Error ? e.message : String(e));
+      setDlErr(describeAPIError(e).message);
     } finally {
       setDlBusy(false);
     }
@@ -1566,6 +1677,8 @@ export function AuditView(p: ResourceViewProps) {
       <ViewHeader
         purpose="Immutable governance log of triggers, diff gates, approvals, verification and pause actions."
         count={data?.length}
+        filteredCount={auditFiltered?.length}
+        isRefreshing={isFetching && load.state === 'ok'}
         query={q}
         onQueryChange={setQ}
         placeholder="Filter audit log (/)"
@@ -1604,34 +1717,31 @@ export function AuditView(p: ResourceViewProps) {
       {load.state === 'loading' ? (
         <SkeletonRows />
       ) : load.state === 'error' ? (
-        <div className="error-panel" role="alert">
-          <strong>Cannot reach faber-controller</strong>
-          <p>{load.error}</p>
-          <button type="button" className="btn" onClick={() => fetchAudit(true)}>
-            Retry
-          </button>
-        </div>
+        <ErrorState message={load.error} onRetry={() => fetchAudit(true)} />
       ) : (
         (() => {
-          const needle = q.trim().toLowerCase();
-          const filtered = needle
-            ? load.data.filter((e) =>
-                `${e.eventType} ${e.actor ?? ''} ${e.outcome ?? ''} ${e.runId ?? ''} ${e.reason ?? ''}`
-                  .toLowerCase()
-                  .includes(needle),
-              )
-            : load.data;
+          const filtered = auditFiltered ?? [];
           if (filtered.length === 0) {
+            const hasFilter = since !== 'all' || Boolean(eventType) || q.trim().length > 0;
             return (
               <div className="empty">
-                <strong>No audit events match</strong>
-                <button
-                  type="button"
-                  className="btn mt-2"
-                  onClick={() => p.onUpdateRoute({ since: 'all', event: '', q: '' }, 'replace')}
-                >
-                  Clear filters
-                </button>
+                {hasFilter ? (
+                  <>
+                    <strong>No audit events match</strong>
+                    <button
+                      type="button"
+                      className="btn mt-2"
+                      onClick={() => p.onUpdateRoute({ since: 'all', event: '', q: '' }, 'replace')}
+                    >
+                      Clear filters
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <strong>No audit events recorded yet</strong>
+                    Governance events appear as Automations trigger, validate diffs, and record decisions.
+                  </>
+                )}
               </div>
             );
           }

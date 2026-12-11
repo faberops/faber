@@ -68,6 +68,8 @@ export function DetailSheet(p: DetailSheetProps) {
   // Catalog detail fetch + render preview state
   const [packDetail, setPackDetail] = useState<CatalogPackDetail | null>(null);
   const [packLoading, setPackLoading] = useState(false);
+  const [packError, setPackError] = useState<string | null>(null);
+  const [packRetryKey, setPackRetryKey] = useState(0);
   const [renderedYaml, setRenderedYaml] = useState<string | null>(null);
   const [renderBusy, setRenderBusy] = useState(false);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -98,22 +100,29 @@ export function DetailSheet(p: DetailSheetProps) {
     setRenderError(null);
     setRenderBusy(false);
     setPackDetail(null);
+    setPackError(null);
     if (resource.kind !== 'catalog') return;
     const ac = new AbortController();
     setPackLoading(true);
     void api
       .catalogPack(resource.item.category, resource.item.name, ac.signal)
       .then((d) => {
-        if (!ac.signal.aborted) setPackDetail(d);
+        if (!ac.signal.aborted) {
+          setPackDetail(d);
+          setPackError(null);
+        }
       })
-      .catch(() => {
-        if (!ac.signal.aborted) setPackDetail(null);
+      .catch((e: unknown) => {
+        if (!ac.signal.aborted) {
+          setPackDetail(null);
+          setPackError(describeAPIError(e).message);
+        }
       })
       .finally(() => {
         if (!ac.signal.aborted) setPackLoading(false);
       });
     return () => ac.abort();
-  }, [resource.kind, itemKey]);
+  }, [resource.kind, itemKey, packRetryKey]);
 
   const title =
     resource.kind === 'catalog'
@@ -360,6 +369,18 @@ export function DetailSheet(p: DetailSheetProps) {
               </div>
 
               {packLoading ? <p className="muted text-[12px] mt-3" role="status">Loading pack schema</p> : null}
+              {packError ? (
+                <div className="failure-block mt-3" role="alert">
+                  <p>Could not load pack schema: {packError}</p>
+                  <button
+                    type="button"
+                    className="btn btn-sm mt-2"
+                    onClick={() => setPackRetryKey((k) => k + 1)}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : null}
 
               <div className="sheet-actions mt-4">
                 <button
