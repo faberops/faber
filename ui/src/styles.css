@@ -1316,6 +1316,20 @@
   .shell-no-insp .cell-trunc {
     max-width: 480px;
   }
+  /* Wraps long sentences such as memory rules instead of clipping them mid-word */
+  .cell-wrap {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    max-width: 320px;
+    overflow: hidden;
+    padding: 8px 0;
+    line-height: 1.4;
+    white-space: normal;
+  }
+  .shell-no-insp .cell-wrap {
+    max-width: 560px;
+  }
   .cond-inline {
     display: inline-block;
     max-width: 210px;

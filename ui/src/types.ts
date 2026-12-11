@@ -185,13 +185,36 @@ export interface Repository {
   status: { ready?: boolean; defaultBranchSha?: string; lastSyncedAt?: string; conditions?: Condition[] };
 }
 
+export interface ProtectedWorkloadRule {
+  name?: string;
+  namespaces?: string[];
+  workloadNames?: string[];
+  pathPatterns?: string[];
+  forbidMemoryReduction?: boolean;
+  ceiling?: TrustLevel;
+  reason?: string;
+}
+
+/** Recurring window in which the controller caps autonomy to Observe. Hours follow trust.windowMatchesTime: start inclusive, end exclusive, start == end means the whole day, start > end wraps past midnight. */
+export interface ChangeFreezeWindow {
+  name: string;
+  daysOfWeek?: string[];
+  startHour: number;
+  endHour: number;
+  timezone?: string;
+}
+
 export interface TrustPolicy {
   name: string;
   namespace: string;
   spec: {
     defaultCeiling?: TrustLevel;
     actionCeilings?: { actionKind?: string; ceiling?: TrustLevel }[];
-    protectedWorkloads?: unknown[];
+    protectedWorkloads?: ProtectedWorkloadRule[];
+    changeFreeze?: ChangeFreezeWindow[];
+    budgets?: { maxActionsPerHour?: number; maxActionsPerDay?: number; maxCostUsdPerDay?: string };
+    approvers?: { minVotes?: number; allowedActors?: string[]; allowedGroups?: string[] };
+    killSwitch?: boolean;
   };
   status: { matchedAutomations?: number; freezeActive?: boolean };
 }

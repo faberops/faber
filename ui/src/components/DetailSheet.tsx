@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, describeAPIError } from '../api';
 import { categoryLabel } from '../catalogModel';
+import { formatFreezeWindow, protectedWorkloadScope } from '../trustPolicyModel';
 import { absTime, ago, host, safeHttpUrl, safeUrlPath, shortDigest, usd } from '../format';
 import {
   clusterHealthMeta,
@@ -520,7 +521,13 @@ export function DetailSheet(p: DetailSheetProps) {
             <div className="insp-sec">
               <h3>
                 <span>Trust policy</span>
-                {resource.item.status.freezeActive ? <Badge tone="warn">Freeze active</Badge> : <Badge tone="dim">Normal</Badge>}
+                {resource.item.spec.killSwitch ? (
+                  <Badge tone="fail">Kill switch on</Badge>
+                ) : resource.item.status.freezeActive ? (
+                  <Badge tone="warn">Freeze active</Badge>
+                ) : (
+                  <Badge tone="dim">Normal</Badge>
+                )}
               </h3>
               <div className="kv">
                 <span className="k">Namespace</span>
@@ -529,8 +536,62 @@ export function DetailSheet(p: DetailSheetProps) {
                 <span className="v"><TrustLabel level={resource.item.spec.defaultCeiling ?? 'HITL'} /></span>
                 <span className="k">Matched automations</span>
                 <span className="v mono">{resource.item.status.matchedAutomations ?? 0}</span>
-                <span className="k">Protected workloads</span>
-                <span className="v mono">{resource.item.spec.protectedWorkloads?.length ?? 0}</span>
+                <span className="k">Approvals needed</span>
+                <span className="v mono">{resource.item.spec.approvers?.minVotes || 1}</span>
+                {resource.item.spec.budgets?.maxActionsPerDay ? (
+                  <>
+                    <span className="k">Actions per day</span>
+                    <span className="v mono">{resource.item.spec.budgets.maxActionsPerDay}</span>
+                  </>
+                ) : null}
+                {resource.item.spec.budgets?.maxCostUsdPerDay ? (
+                  <>
+                    <span className="k">Spend per day</span>
+                    <span className="v mono">{`$${resource.item.spec.budgets.maxCostUsdPerDay}`}</span>
+                  </>
+                ) : null}
+              </div>
+              <div className="insp-sec mt-4">
+                <h3><span>Change freeze windows</span></h3>
+                {resource.item.spec.changeFreeze?.length ? (
+                  <div className="kv">
+                    {resource.item.spec.changeFreeze.map((w, i) => (
+                      <div key={`${w.name}-${i}`} className="contents">
+                        <span className="k">{w.name}</span>
+                        <span className="v">{formatFreezeWindow(w)}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted">None. Autonomy is never capped by schedule.</p>
+                )}
+              </div>
+              <div className="insp-sec mt-4">
+                <h3><span>Protected workloads</span></h3>
+                {resource.item.spec.protectedWorkloads?.length ? (
+                  resource.item.spec.protectedWorkloads.map((r, i) => (
+                    <div key={`${r.name ?? ''}-${i}`} className="kv mt-2">
+                      <span className="k">Rule</span>
+                      <span className="v mono">{r.name || `rule ${i + 1}`}</span>
+                      {protectedWorkloadScope(r).map((s) => (
+                        <div key={s.k} className="contents">
+                          <span className="k">{s.k}</span>
+                          <span className="v">{s.v}</span>
+                        </div>
+                      ))}
+                      <span className="k">Ceiling</span>
+                      <span className="v"><TrustLabel level={r.ceiling || 'HITL'} /></span>
+                      {r.reason ? (
+                        <>
+                          <span className="k">Reason</span>
+                          <span className="v">{r.reason}</span>
+                        </>
+                      ) : null}
+                    </div>
+                  ))
+                ) : (
+                  <p className="muted">None</p>
+                )}
               </div>
               {resource.item.spec.actionCeilings?.length ? (
                 <div className="insp-sec mt-4">

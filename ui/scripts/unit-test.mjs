@@ -19,6 +19,7 @@ import {
   updateTypeTone,
 } from '../src/upgradesModel.ts';
 import { buildActivityStages } from '../src/activityModel.ts';
+import { formatFreezeWindow, protectedWorkloadScope } from '../src/trustPolicyModel.ts';
 import { buildHash, buildNavGroups, parseRoute, VALID_VIEWS } from '../src/urlState.ts';
 
 test('P1-1: approve/reject is blocked on any non-runs view', () => {
@@ -567,5 +568,23 @@ test('SSE head merge updates changed runs in place while preserving older loaded
     { id: 'r-3', phase: 'Approved' },
     { id: 'r-2', phase: 'Succeeded' },
     { id: 'r-1', phase: 'Succeeded' },
+  ]);
+});
+
+test('trust policy freeze windows follow the controller hour rules', () => {
+  assert.equal(formatFreezeWindow({ name: 'w', daysOfWeek: ['Sat', 'Sun'], startHour: 0, endHour: 0 }), 'Sat, Sun, all day UTC');
+  assert.equal(formatFreezeWindow({ name: 'w', startHour: 9, endHour: 17, timezone: 'Europe/Berlin' }), 'Every day, 09:00 to 17:00 Europe/Berlin');
+  assert.equal(formatFreezeWindow({ name: 'w', daysOfWeek: ['Fri'], startHour: 22, endHour: 6 }), 'Fri, 22:00 to 06:00 next day UTC');
+});
+
+test('protected workload scope lists every selector and defaults namespaces to All', () => {
+  assert.deepEqual(protectedWorkloadScope({ name: 'p', workloadNames: ['api'], forbidMemoryReduction: true }), [
+    { k: 'Namespaces', v: 'All' },
+    { k: 'Workloads', v: 'api' },
+    { k: 'Memory', v: 'No reductions' },
+  ]);
+  assert.deepEqual(protectedWorkloadScope({ namespaces: ['data'], pathPatterns: ['apps/data/**'] }), [
+    { k: 'Namespaces', v: 'data' },
+    { k: 'Paths', v: 'apps/data/**' },
   ]);
 });

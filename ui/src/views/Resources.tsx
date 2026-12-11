@@ -644,7 +644,29 @@ export function ScorecardView(p: {
           rows={byPolicy}
           rowKey={(r) => `${r.namespace}/${r.policyName}`}
           cols={[
-            { head: 'Automation', priority: true, cell: (r) => <span className="mono">{r.policyName}</span> },
+            {
+              head: 'Automation',
+              priority: true,
+              cell: (r) => (
+                <button
+                  type="button"
+                  className="link mono"
+                  aria-label={`Open runs of ${r.policyName}`}
+                  onClick={() =>
+                    p.onUpdateRoute({
+                      view: 'runs',
+                      run: null,
+                      policy: r.policyName,
+                      phase: 'all',
+                      q: '',
+                      window: days === 30 ? '30d' : '7d',
+                    })
+                  }
+                >
+                  {r.policyName}
+                </button>
+              ),
+            },
             { head: 'Namespace', cell: (r) => <span className="ink2">{r.namespace}</span> },
             { head: 'Shadow runs', num: true, priority: true, cell: (r) => <span className="mono">{r.runs}</span> },
             { head: 'Proposed actions', num: true, cell: (r) => <span className="mono">{r.proposedActions}</span> },
@@ -1091,10 +1113,11 @@ export function TrustPoliciesView(p: ResourceViewProps) {
               onSelect={(item, key) => p.onSelectRow(key, { kind: 'trustpolicies', item })}
               cols={[
                 { head: 'Trust policy', priority: true, cell: (r) => <span className="mono">{`ftp/${r.name}`}</span> },
-                { head: 'Namespace', cell: (r) => <span className="ink2">{r.namespace}</span> },
+                { head: 'Namespace', hideWhenInspector: true, cell: (r) => <span className="ink2">{r.namespace}</span> },
                 { head: 'Default ceiling', priority: true, cell: (r) => <TrustLabel level={r.spec.defaultCeiling ?? 'HITL'} /> },
                 {
                   head: 'Action ceilings',
+                  hideWhenInspector: true,
                   cell: (r) => (
                     <span className="ink2">
                       {(r.spec.actionCeilings ?? []).map((a) => `${a.actionKind} ${a.ceiling}`).join(', ') || 'None'}
@@ -1481,7 +1504,7 @@ export function MemoryView(p: ResourceViewProps) {
               priority: true,
               primary: true,
               cell: (r) => (
-                <span className="cell-trunc" data-allow-clip title={r.summary}>
+                <span className="cell-wrap" title={r.summary}>
                   {r.summary}
                 </span>
               ),

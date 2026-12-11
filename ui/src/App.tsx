@@ -1836,7 +1836,6 @@ function RunsPane(p: {
   const cost = w ? w.costUsd : (o?.totalCostUsd ?? 0);
   const ok = w ? (w.byPhase.Succeeded ?? 0) : null;
   const failed = w ? (w.byPhase.Failed ?? 0) : null;
-  const winLabel = p.win === '7d' ? 'in 7 days' : p.win === '30d' ? 'in 30 days' : 'since install';
 
   const onRowKey = (e: ReactKeyEvent<HTMLElement>, id: string) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -1849,7 +1848,7 @@ function RunsPane(p: {
     <>
       <div className="metrics" id="metrics-panel" role="tabpanel" aria-labelledby={`win-${p.win}`}>
         <div className="metric">
-          <div className="l">{`Runs ${winLabel}`}</div>
+          <div className="l">Runs</div>
           <div className="v mono">{total}</div>
           <div className="s">{ok === null ? `${o?.activeRuns ?? 0} active now` : `${ok} succeeded, ${failed} failed`}</div>
         </div>
@@ -1865,10 +1864,10 @@ function RunsPane(p: {
         <div className="metric">
           <div className="l">Verified pull requests</div>
           <div className="v mono">{o?.prs.verified ?? 0}</div>
-          <div className="s">{`${o?.prs.merged ?? 0} merged since install`}</div>
+          <div className="s">{`${o?.prs.merged ?? 0} merged all time`}</div>
         </div>
         <div className="metric">
-          <div className="l">{`Model spend ${winLabel}`}</div>
+          <div className="l">Model spend</div>
           <div className="v mono">{usd(cost)}</div>
           <div className="s">{total > 0 ? `${usd(cost / total)} per run` : 'no runs yet'}</div>
         </div>
