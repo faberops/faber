@@ -702,6 +702,14 @@ export function Inspector(p: InspectorProps) {
             </div>
           ) : waiting ? (
             <>
+              {matchedDetail?.approval?.state === 'Pending' && matchedDetail?.approval?.decision === 'approved' ? (
+                <div className="quorum-banner" role="status">
+                  <span>
+                    Approval recorded{matchedDetail.approval.decidedBy ? ` by ${matchedDetail.approval.decidedBy}` : ''}.
+                    Waiting for remaining approvers before this run resumes.
+                  </span>
+                </div>
+              ) : null}
               <div className="trust-note-sentence">
                 <span>{trustSentence(td)}</span>
                 {matchedDetail?.approval?.expiresAt ? (

@@ -50,12 +50,12 @@ export interface DetailSheetProps {
   onOpenRun: (runId: string) => void;
   onViewPolicyRuns: (policyName: string) => void;
   onTriggerAutomation: (ns: string, name: string) => Promise<void>;
-  onResetCircuit: (ns: string, name: string) => Promise<void>;
+  onResetCircuit: (ns: string, name: string) => Promise<void> | void;
   onPromoteMemory: (id: string) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
-  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void>;
+  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void> | void;
   onOpenQuarantineDialog: (obs: UpgradeObservation) => void;
-  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void>;
+  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void> | void;
   isMobileSheet?: boolean;
   now: number;
 }

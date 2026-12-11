@@ -520,6 +520,83 @@ export function QuarantineDialog(props: {
   );
 }
 
+export interface ConfirmActionRequest {
+  title: string;
+  summary: string;
+  confirmLabel: string;
+  busyLabel: string;
+  tone?: 'primary' | 'danger';
+  details: { label: string; value: string; mono?: boolean }[];
+  onConfirm: () => Promise<void>;
+}
+
+export function ConfirmActionDialog(props: {
+  request: ConfirmActionRequest | null;
+  busy: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const open = props.request !== null;
+  useDialogFocusRestore(open);
+
+  return (
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && !props.busy) props.onClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop className="dlg-backdrop" />
+        <Dialog.Popup className="dlg" aria-modal="true">
+          <div className="dlg-head">
+            <Dialog.Title className="dlg-title">{props.request?.title ?? 'Confirm action'}</Dialog.Title>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={props.onClose}
+              disabled={props.busy}
+              aria-label="Close dialog"
+            >
+              <CloseIcon />
+            </button>
+          </div>
+          {props.request ? (
+            <>
+              <div className="dlg-body">
+                <p className="ink2">{props.request.summary}</p>
+                {props.request.details.length > 0 ? (
+                  <div className="kv mt-3">
+                    {props.request.details.map((item) => (
+                      <div key={item.label} className="contents">
+                        <span className="k">{item.label}</span>
+                        <span className={item.mono ? 'v mono' : 'v'}>{item.value}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+              <div className="dlg-foot">
+                <button type="button" className="btn" onClick={props.onClose} disabled={props.busy}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className={props.request.tone === 'danger' ? 'btn-danger-solid' : 'btn-primary'}
+                  disabled={props.busy}
+                  onClick={props.onConfirm}
+                >
+                  {props.busy ? props.request.busyLabel : props.request.confirmLabel}
+                </button>
+              </div>
+            </>
+          ) : null}
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
 export interface NavGroup {
   label: string;
   items: { key: ViewKey; label: string }[];

@@ -2103,6 +2103,15 @@
     flex-direction: column;
     gap: 9px;
   }
+  .quorum-banner {
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--warn-line);
+    background: var(--warn-bg);
+    color: var(--warn);
+    font-size: 12px;
+    line-height: 1.45;
+  }
   .trust-note-sentence {
     font-size: 12px;
     color: var(--ink-2);
@@ -2588,7 +2597,7 @@
   }
   .upg-table td {
     height: auto;
-    padding: 8px 10px;
+    padding: 8px 8px;
     vertical-align: middle;
   }
   .upg-cell-stack {
@@ -2599,26 +2608,26 @@
   }
   .upg-pkg {
     font-weight: 540;
-    max-width: 340px;
+    max-width: 220px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .shell:not(.shell-no-insp) .upg-pkg {
-    max-width: 210px;
+    max-width: 190px;
   }
   .shell:not(.shell-no-insp) .upg-col-actions {
     display: none;
   }
   .upg-sub-line {
     font-size: 11.5px;
-    max-width: 340px;
+    max-width: 210px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .shell:not(.shell-no-insp) .upg-sub-line {
-    max-width: 210px;
+    max-width: 180px;
   }
   .upg-reason-fail {
     color: var(--fail);

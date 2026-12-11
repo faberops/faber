@@ -4,11 +4,13 @@ import { api, APIError, describeAPIError, latestDiffArtifact, loadDiff } from '.
 import { Copy, PhaseBadge, TrustLabel } from './components/Badge';
 import { DetailSheet, type SelectedResource } from './components/DetailSheet';
 import {
+  ConfirmActionDialog,
   DiffDialog,
   MobileNavDrawer,
   PauseDialog,
   QuarantineDialog,
   ShortcutDialog,
+  type ConfirmActionRequest,
   type NavGroup,
   type QuarantineDialogTarget,
 } from './components/Dialogs';
@@ -238,6 +240,8 @@ export function App({ boot }: { boot: Boot }) {
   const [pauseBusy, setPauseBusy] = useState(false);
   const [quarantineTarget, setQuarantineTarget] = useState<QuarantineDialogTarget | null>(null);
   const [quarantineBusy, setQuarantineBusy] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<ConfirmActionRequest | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -747,24 +751,33 @@ export function App({ boot }: { boot: Boot }) {
               }
             : prev,
         );
-        showToast(
-          'ok',
-          `${approve ? 'Approved' : 'Rejected'} ${targetRun.name}`,
-          approve ? 'Resuming run to open pull request' : comment ? `Reason: ${comment}` : 'Decision recorded',
-        );
-        const nextWaiting = runs.find((r) => r.id !== targetRun.id && r.phase === 'WaitingApproval');
-        await refreshRuns();
-        if (nextWaiting) {
-          selectRun(nextWaiting.id, 'push');
+        if (res.pendingQuorum) {
+          showToast(
+            'info',
+            `Approval recorded for ${targetRun.name}`,
+            'Waiting for remaining approvers before the run resumes',
+          );
+          await Promise.all([refreshRuns(), loadDetail(targetRun.id)]);
         } else {
-          await loadDetail(targetRun.id);
-          if (approve) {
-            // Follow-up refreshes so the opened PR link and Succeeded phase appear promptly even if SSE lags.
-            for (const delay of [1500, 4500]) {
-              window.setTimeout(() => {
-                void refreshRunsRef.current();
-                if (routeRunRef.current === targetRun.id) void loadDetail(targetRun.id);
-              }, delay);
+          showToast(
+            'ok',
+            `${approve ? 'Approved' : 'Rejected'} ${targetRun.name}`,
+            approve ? 'Resuming run to open pull request' : comment ? `Reason: ${comment}` : 'Decision recorded',
+          );
+          const nextWaiting = runs.find((r) => r.id !== targetRun.id && r.phase === 'WaitingApproval');
+          await refreshRuns();
+          if (nextWaiting) {
+            selectRun(nextWaiting.id, 'push');
+          } else {
+            await loadDetail(targetRun.id);
+            if (approve) {
+              // Follow-up refreshes so the opened PR link and Succeeded phase appear promptly even if SSE lags.
+              for (const delay of [1500, 4500]) {
+                window.setTimeout(() => {
+                  void refreshRunsRef.current();
+                  if (routeRunRef.current === targetRun.id) void loadDetail(targetRun.id);
+                }, delay);
+              }
             }
           }
         }
@@ -970,6 +983,78 @@ export function App({ boot }: { boot: Boot }) {
     },
     [selectedResource, updateRoute, showToast],
   );
+
+  const requestResetCircuit = useCallback(
+    (ns: string, name: string) => {
+      if (readOnly) return;
+      setConfirmAction({
+        title: 'Reset circuit breaker',
+        summary: 'Automated runs for this Automation will resume immediately once the circuit breaker is cleared.',
+        confirmLabel: 'Reset circuit',
+        busyLabel: 'Resetting circuit',
+        tone: 'danger',
+        details: [
+          { label: 'Automation', value: name, mono: true },
+          { label: 'Namespace', value: ns, mono: true },
+        ],
+        onConfirm: () => handleResetCircuit(ns, name),
+      });
+    },
+    [readOnly, handleResetCircuit],
+  );
+
+  const requestTriggerUpgrade = useCallback(
+    (obs: UpgradeObservation) => {
+      if (readOnly) return;
+      const versionRange = obs.currentVersion ? `${obs.currentVersion} -> ${obs.version}` : obs.version;
+      setConfirmAction({
+        title: 'Confirm immediate upgrade trigger',
+        summary: 'Queue an immediate upgrade run for this package, bypassing any remaining soak window.',
+        confirmLabel: 'Confirm trigger',
+        busyLabel: 'Triggering',
+        tone: 'primary',
+        details: [
+          { label: 'Package', value: obs.packageName, mono: true },
+          { label: 'Version', value: versionRange, mono: true },
+          { label: 'Repository', value: obs.repo, mono: true },
+          ...(obs.tenantNamespace ? [{ label: 'Namespace', value: obs.tenantNamespace, mono: true }] : []),
+        ],
+        onConfirm: () => handleTriggerUpgrade(obs),
+      });
+    },
+    [readOnly, handleTriggerUpgrade],
+  );
+
+  const requestUnquarantineUpgrade = useCallback(
+    (q: VersionQuarantine) => {
+      if (readOnly) return;
+      setConfirmAction({
+        title: 'Remove version quarantine',
+        summary: 'This version will become eligible for automated upgrades again.',
+        confirmLabel: 'Confirm unquarantine',
+        busyLabel: 'Removing quarantine',
+        tone: 'danger',
+        details: [
+          { label: 'Package', value: q.packageName, mono: true },
+          { label: 'Version', value: q.version, mono: true },
+          { label: 'Repository', value: q.repo, mono: true },
+        ],
+        onConfirm: () => handleUnquarantineUpgrade(q),
+      });
+    },
+    [readOnly, handleUnquarantineUpgrade],
+  );
+
+  const executeConfirmAction = useCallback(async () => {
+    if (!confirmAction || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      await confirmAction.onConfirm();
+      setConfirmAction(null);
+    } finally {
+      setConfirmBusy(false);
+    }
+  }, [confirmAction, confirmBusy]);
 
   const toggleTheme = useCallback(() => {
     const next = theme === 'dark' ? 'light' : 'dark';
@@ -1470,9 +1555,9 @@ export function App({ boot }: { boot: Boot }) {
                 onSelectRow={onSelectResourceRow}
                 onSyncSelected={onSyncSelectedResource}
                 onOpenRun={(id) => navigateView('runs', { run: id })}
-                onTriggerUpgrade={handleTriggerUpgrade}
+                onTriggerUpgrade={requestTriggerUpgrade}
                 onOpenQuarantineDialog={(target) => setQuarantineTarget(target)}
-                onUnquarantineUpgrade={handleUnquarantineUpgrade}
+                onUnquarantineUpgrade={requestUnquarantineUpgrade}
                 readOnly={readOnly}
                 now={now}
                 rev={resourceRev}
@@ -1496,7 +1581,7 @@ export function App({ boot }: { boot: Boot }) {
               rejectOpen={rejectOpen}
               tab={route.tab}
               onTabChange={(tab) => updateRoute({ tab }, 'replace')}
-              onApproveClick={() => void commitDecision(true)}
+              onApproveClick={handleApproveStep}
               onCancelApproveArm={() => setArm(null)}
               onRejectOpenChange={(open) => {
                 setArm(null);
@@ -1532,10 +1617,10 @@ export function App({ boot }: { boot: Boot }) {
               onOpenRun={(id) => navigateView('runs', { run: id })}
               onViewPolicyRuns={(policyName) => navigateView('runs', { policy: policyName, phase: 'all', q: '' })}
               onTriggerAutomation={handleTriggerAutomation}
-              onResetCircuit={handleResetCircuit}
+              onResetCircuit={requestResetCircuit}
               onPromoteMemory={handlePromoteMemory}
               onDeleteMemory={handleDeleteMemory}
-              onTriggerUpgrade={handleTriggerUpgrade}
+              onTriggerUpgrade={requestTriggerUpgrade}
               onOpenQuarantineDialog={(obs) =>
                 setQuarantineTarget({
                   namespace: obs.tenantNamespace,
@@ -1545,7 +1630,7 @@ export function App({ boot }: { boot: Boot }) {
                   locked: true,
                 })
               }
-              onUnquarantineUpgrade={handleUnquarantineUpgrade}
+              onUnquarantineUpgrade={requestUnquarantineUpgrade}
               now={now}
             />
           ) : null}
@@ -1568,6 +1653,12 @@ export function App({ boot }: { boot: Boot }) {
           target={quarantineTarget}
           busy={quarantineBusy}
           onSubmit={handleQuarantineUpgrade}
+        />
+        <ConfirmActionDialog
+          request={confirmAction}
+          busy={confirmBusy}
+          onClose={() => setConfirmAction(null)}
+          onConfirm={() => void executeConfirmAction()}
         />
         <DiffDialog
           open={diffOpen}
@@ -1606,9 +1697,9 @@ function ResourceViewSwitch(p: {
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
   onOpenRun: (runId: string) => void;
-  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void>;
+  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void> | void;
   onOpenQuarantineDialog: (target: QuarantineDialogTarget) => void;
-  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void>;
+  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void> | void;
   readOnly: boolean;
   now: number;
   rev: number;

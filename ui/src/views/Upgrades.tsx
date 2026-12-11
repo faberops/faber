@@ -63,9 +63,9 @@ export interface UpgradesViewProps {
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
   onOpenRun: (runId: string) => void;
-  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void>;
+  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void> | void;
   onOpenQuarantineDialog: (target: QuarantineDialogTarget) => void;
-  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void>;
+  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void> | void;
   readOnly: boolean;
   now: number;
   rev: number;
