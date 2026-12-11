@@ -152,6 +152,11 @@ var cliCommandTree = []cliGroupSpec{
 				Description: "Trigger an Automation asynchronously or wait for terminal output with `--sync`.",
 			},
 			{
+				Path:        []string{"runs", "retry"},
+				Synopsis:    "faberctl runs retry <id> [flags]",
+				Description: "Start a new run from the same trigger and Automation as a finished or failed run.",
+			},
+			{
 				Path:        []string{"runs", "cancel"},
 				Synopsis:    "faberctl runs cancel <id> [flags]",
 				Description: "Cancel an active or queued run.",

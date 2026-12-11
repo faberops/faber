@@ -223,6 +223,7 @@ Subcommands:
   watch <id> [--after-id]
   diff <id>
   trigger <policy> [--namespace] [--dry-run] [--dedupe-key] [--input '{}'] [--input-file path] [--sync]
+  retry <id>
   cancel <id>
   approve <id> [--actor] [--comment]
   reject <id> [--actor] [--comment]
@@ -283,6 +284,14 @@ Trigger an Automation asynchronously or wait for terminal output with `--sync`.
 | `--input-file` | `string` | - | Path to a JSON input file |
 | `--namespace` | `string` | - | Target Automation namespace |
 | `--sync` | `bool` | `false` | Execute synchronously via POST /v1/invoke/{policy} |
+
+### `faberctl runs retry`
+
+Start a new run from the same trigger and Automation as a finished or failed run.
+
+**Synopsis**: `faberctl runs retry <id> [flags]`
+
+Accepts global flags only.
 
 ### `faberctl runs cancel`
 
