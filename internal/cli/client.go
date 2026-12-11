@@ -293,6 +293,23 @@ func (c *Client) CancelRun(ctx context.Context, id string) (*CancelRunResponse, 
 	return &out, json.RawMessage(raw), nil
 }
 
+// RetryRun calls POST /api/v1/runs/{id}/retry.
+func (c *Client) RetryRun(ctx context.Context, id string) (*TriggerRunResponse, json.RawMessage, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, nil, errors.New("run id is required")
+	}
+	raw, err := c.doJSON(ctx, http.MethodPost, "/api/v1/runs/"+url.PathEscape(id)+"/retry", nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out TriggerRunResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode retry response: %w", err)
+	}
+	return &out, json.RawMessage(raw), nil
+}
+
 // ApproveRun calls POST /api/v1/runs/{id}/approve.
 func (c *Client) ApproveRun(ctx context.Context, id string, req ApprovalDecisionRequest) (*ApprovalDecisionResponse, json.RawMessage, error) {
 	return c.decideRun(ctx, id, "approve", req)

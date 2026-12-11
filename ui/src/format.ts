@@ -258,13 +258,13 @@ export interface ParsedDiff {
   truncated: boolean;
 }
 
-const MAX_DIFF_LINES = 600;
+export const MAX_DIFF_LINES = 600;
 
-export function parseUnifiedDiff(text: string): ParsedDiff {
+export function parseUnifiedDiff(text: string, maxLines: number | null = MAX_DIFF_LINES): ParsedDiff {
   const rawLines = text.replace(/\n$/, '').split('\n');
   const totalLines = rawLines.length;
-  const truncated = totalLines > MAX_DIFF_LINES;
-  const slice = rawLines.slice(0, MAX_DIFF_LINES);
+  const truncated = maxLines !== null && totalLines > maxLines;
+  const slice = truncated ? rawLines.slice(0, maxLines) : rawLines;
 
   const files: DiffFile[] = [];
   let current: DiffFile | null = null;

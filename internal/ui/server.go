@@ -354,6 +354,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.handleCancelRun)
+	s.mux.HandleFunc("POST /api/v1/runs/{id}/retry", s.handleRetryRun)
 	s.mux.HandleFunc("POST /api/v1/runs/{id}/approve", s.handleApproveRun)
 	s.mux.HandleFunc("POST /api/v1/runs/{id}/reject", s.handleRejectRun)
 	s.mux.HandleFunc("GET /api/v1/artifacts/{id}", s.handleGetArtifact)

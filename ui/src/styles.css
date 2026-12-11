@@ -4008,4 +4008,120 @@
     .story-wf-seg { transition: none !important; }
   }
 
+  .foot-terminal {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .col-check {
+    width: 34px;
+    padding-right: 4px !important;
+    text-align: center;
+  }
+  .col-check input[type='checkbox'] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--accent);
+    cursor: pointer;
+    vertical-align: middle;
+  }
+  .col-check input[type='checkbox']:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+
+  .bulk-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 8px 12px;
+    margin-bottom: 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: 6px;
+    background: var(--surface);
+  }
+  .bulk-count {
+    font-size: 12px;
+    color: var(--ink);
+  }
+  .bulk-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .bulk-reason-input {
+    width: 220px;
+    height: 28px;
+    font-size: 12px;
+  }
+
+  .empty-guide {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    max-width: 520px;
+    margin: 0 auto;
+    text-align: center;
+  }
+  .empty-guide-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .empty-guide-desc {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--ink2);
+  }
+  .empty-guide-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .empty-guide-cmd {
+    width: 100%;
+    max-width: 480px;
+    justify-content: space-between;
+    text-align: left;
+  }
+
+  .param-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 8px;
+  }
+  .param-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .param-req {
+    color: var(--bad);
+    font-weight: 500;
+  }
+  .secret-checklist {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .secret-checklist-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+  }
+
 }

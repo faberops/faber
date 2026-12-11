@@ -611,3 +611,153 @@ func TestStreamableHTTPMCPServer(t *testing.T) {
 		t.Fatalf("expected isError=true for Failed run, got false: %s", failRes.Content)
 	}
 }
+
+func TestRetryRunAPI(t *testing.T) {
+	now := time.Date(2026, 11, 28, 20, 0, 0, 0, time.UTC)
+	k8sCl := newFakeK8sClient(t, samplePolicyWithSchemas("faber", "ops-hygiene")...)
+	srv, st := newTestServerWithConfig(t, func(cfg *ServerConfig) {
+		cfg.K8sClient = k8sCl
+		cfg.Now = func() time.Time { return now }
+	})
+
+	finished := now.Add(-time.Minute)
+	for _, r := range []*store.Run{
+		{
+			ID:            "run-failed",
+			Namespace:     "faber",
+			Name:          "ops-hygiene-failed",
+			PolicyName:    "ops-hygiene",
+			RepoName:      "home-ops",
+			DedupeKey:     "dedupe-orig",
+			TriggerSource: "webhook",
+			Phase:         "Failed",
+			DryRun:        true,
+			InputJSON:     `{"target":"silences.yaml"}`,
+			StartedAt:     now.Add(-2 * time.Minute),
+			FinishedAt:    &finished,
+		},
+		{
+			ID:            "run-active",
+			Namespace:     "faber",
+			Name:          "ops-hygiene-active",
+			PolicyName:    "ops-hygiene",
+			RepoName:      "home-ops",
+			TriggerSource: "gui",
+			Phase:         "Running",
+			StartedAt:     now,
+		},
+	} {
+		if err := st.CreateRun(context.Background(), r); err != nil {
+			t.Fatalf("CreateRun %s: %v", r.ID, err)
+		}
+	}
+
+	// 1. Retrying a failed run creates a new run with same automation, trigger source, dryRun, and input.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/runs/run-failed/retry", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("retry failed run status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp TriggerRunResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode retry response: %v", err)
+	}
+	if resp.RunID == "" || resp.RunID == "run-failed" {
+		t.Fatalf("expected new runId, got %+v", resp)
+	}
+	if resp.RetriedFromRunID != "run-failed" || resp.PolicyName != "ops-hygiene" || !resp.DryRun {
+		t.Fatalf("unexpected retry response: %+v", resp)
+	}
+	createdRun, err := st.GetRun(context.Background(), resp.RunID)
+	if err != nil {
+		t.Fatalf("GetRun created retry: %v", err)
+	}
+	if createdRun.TriggerSource != "webhook" || createdRun.InputJSON != `{"target":"silences.yaml"}` {
+		t.Fatalf("retried run lost original trigger/input: %+v", createdRun)
+	}
+
+	// 2. Retrying an active run returns 409 Conflict.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/runs/run-active/retry", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("retry active run status = %d, want 409", rec.Code)
+	}
+
+	// 3. UI read-only mode blocks retry from the UI origin with 403.
+	roSrv, roSt := newTestServerWithConfig(t, func(cfg *ServerConfig) {
+		cfg.K8sClient = k8sCl
+		cfg.UIReadOnly = true
+		cfg.Now = func() time.Time { return now }
+	})
+	if err := roSt.CreateRun(context.Background(), &store.Run{
+		ID:         "run-failed-ro",
+		Namespace:  "faber",
+		Name:       "ops-hygiene-failed-ro",
+		PolicyName: "ops-hygiene",
+		Phase:      "Failed",
+		InputJSON:  `{"target":"silences.yaml"}`,
+		StartedAt:  now.Add(-time.Minute),
+		FinishedAt: &finished,
+	}); err != nil {
+		t.Fatalf("CreateRun ro: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/runs/run-failed-ro/retry", nil)
+	req.Header.Set("X-Faber-Origin", "ui")
+	rec = httptest.NewRecorder()
+	roSrv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("retry in ui-read-only status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 4. TrustPolicy owner ACL blocks unauthorized retry with 403 and allows an authorized actor with 201.
+	tp := &faberv1beta1.TrustPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "restricted-owners", Namespace: "faber"},
+		Spec: faberv1beta1.TrustPolicySpec{
+			Selector: &faberv1beta1.TrustPolicySelector{
+				MatchAutomations: []string{"acl-policy"},
+			},
+			Approvers: &faberv1beta1.TrustPolicyApprovers{
+				AllowedActors: []string{"alice@example.com"},
+			},
+		},
+	}
+	auto := samplePolicyWithSchemas("faber", "acl-policy")
+	aclClient := newFakeK8sClient(t, append(auto, tp)...)
+	aclSrv, aclSt := newTestServerWithConfig(t, func(cfg *ServerConfig) {
+		cfg.K8sClient = aclClient
+		cfg.Auth = AuthConfig{
+			Mode:                   AuthModeNone,
+			TrustedProxyUserHeader: "X-Remote-User",
+		}
+		cfg.Now = func() time.Time { return now }
+	})
+	if err := aclSt.CreateRun(context.Background(), &store.Run{
+		ID:         "run-acl-failed",
+		Namespace:  "faber",
+		Name:       "acl-policy-failed",
+		PolicyName: "acl-policy",
+		Phase:      "Failed",
+		InputJSON:  `{"target":"silences.yaml"}`,
+		StartedAt:  now.Add(-time.Minute),
+		FinishedAt: &finished,
+	}); err != nil {
+		t.Fatalf("CreateRun acl: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/runs/run-acl-failed/retry", nil)
+	req.Header.Set("X-Remote-User", "bob@example.com")
+	rec = httptest.NewRecorder()
+	aclSrv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("retry denied by TrustPolicy owner ACL status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/runs/run-acl-failed/retry", nil)
+	req.Header.Set("X-Remote-User", "alice@example.com")
+	rec = httptest.NewRecorder()
+	aclSrv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("retry allowed by TrustPolicy owner ACL status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+}

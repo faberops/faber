@@ -551,6 +551,53 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, 'application/json', JSON.stringify({ runId, decision: action, state: 'Decided' }));
     }
 
+    const retryMatch = p.match(/^\/api\/v1\/runs\/([^/]+)\/retry$/);
+    if (req.method === 'POST' && retryMatch) {
+      const sourceId = decodeURIComponent(retryMatch[1]);
+      const source = getAllRuns().find((r) => r.id === sourceId || r.name === sourceId);
+      if (!source) return send(res, 404, 'application/json', '{"error":"run not found"}');
+      const id = `frun-${Math.random().toString(16).slice(2, 6)}`;
+      const now = new Date().toISOString();
+      const created = {
+        ...source,
+        id,
+        name: `${source.policyName}-${id}`,
+        phase: 'Pending',
+        error: '',
+        prUrl: '',
+        prNumber: 0,
+        prState: '',
+        startedAt: now,
+        finishedAt: undefined,
+        updatedAt: now,
+      };
+      extraRuns.unshift(created);
+      appendAudit({
+        eventType: 'trigger.accepted',
+        namespace: source.namespace,
+        policy: source.policyName,
+        runId: id,
+        actor: 'jan@faberops.dev',
+        outcome: 'accepted',
+        reason: `Retried from ${source.id}`,
+      });
+      broadcastSSE({ runId: id, type: 'run.created' });
+      return send(
+        res,
+        201,
+        'application/json',
+        JSON.stringify({
+          runId: id,
+          name: created.name,
+          namespace: created.namespace,
+          policyName: created.policyName,
+          phase: created.phase,
+          dryRun: Boolean(created.dryRun),
+          retriedFromRunId: source.id,
+        }),
+      );
+    }
+
     const triggerMatch = p.match(/^\/api\/v1\/policies\/([^/]+)\/([^/]+)\/run$/);
     if (req.method === 'POST' && triggerMatch) {
       const ns = decodeURIComponent(triggerMatch[1]);
@@ -595,6 +642,16 @@ const server = http.createServer(async (req, res) => {
       const list = fixtureJSON('catalog.json').items;
       const entry = list.find((e) => (e.category === body.category && e.name === body.name) || e.id === body.id) ?? list[0];
       const d = catalogPackDetail(entry);
+      const ns = (body.namespace && String(body.namespace).trim()) || 'faber';
+      const params = body.params && typeof body.params === 'object' ? body.params : {};
+      let yaml = String(d.templateYaml || '').replace(/namespace:\s*\S+/g, `namespace: ${ns}`);
+      const paramLines = Object.entries(params)
+        .filter(([, v]) => String(v).trim() !== '')
+        .map(([k, v]) => `  # param ${k}: ${v}`)
+        .join('\n');
+      if (paramLines) {
+        yaml = `${yaml.trimEnd()}\n${paramLines}\n`;
+      }
       return send(
         res,
         200,
@@ -612,8 +669,8 @@ const server = http.createServer(async (req, res) => {
           sourceRef: d.sourceRef,
           digest: d.digest,
           pinnedRef: `${d.sourceRef}@${d.digest}`,
-          yaml: d.templateYaml,
-          params: body.params ?? {},
+          yaml,
+          params,
           rbacDelta: d.rbacDelta,
           requiredSecrets: d.requiredSecrets,
         }),

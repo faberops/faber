@@ -217,40 +217,101 @@ func formatRunDetail(w io.Writer, detail *RunDetailResponse) error {
 		return err
 	}
 
-	if len(detail.Steps) == 0 {
-		return nil
+	if len(detail.Steps) > 0 {
+		if err := fprintf(w, "\n"); err != nil {
+			return err
+		}
+		stw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		err = errors.Join(err, fprintf(stw, "SEQ\tKIND\tNAME\tMODEL\tDURATION\tTOKENS\tCOST\tSUMMARY\n"))
+		for i := range detail.Steps {
+			s := &detail.Steps[i]
+			dur := "-"
+			if s.DurationMs > 0 {
+				dur = fmt.Sprintf("%dms", s.DurationMs)
+			}
+			tok := "-"
+			if s.InputTokens > 0 || s.OutputTokens > 0 {
+				tok = fmt.Sprintf("%d/%d", s.InputTokens, s.OutputTokens)
+			}
+			cost := "-"
+			if s.CostUSD > 0 {
+				cost = fmt.Sprintf("$%.4f", s.CostUSD)
+			}
+			err = errors.Join(err, fprintf(stw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				s.Seq,
+				s.Kind,
+				emptyDash(s.Name),
+				emptyDash(s.Model),
+				dur,
+				tok,
+				cost,
+				emptyDash(extractStepSummary(s.PayloadJSON)),
+			))
+		}
+		if err = errors.Join(err, stw.Flush()); err != nil {
+			return err
+		}
 	}
 
-	if err := fprintf(w, "\n"); err != nil {
-		return err
+	if len(detail.Artifacts) > 0 {
+		if err := fprintf(w, "\n"); err != nil {
+			return err
+		}
+		atw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		err = errors.Join(err, fprintf(atw, "ARTIFACT\tKIND\tCONTENT-TYPE\tSIZE\tCREATED\n"))
+		for i := range detail.Artifacts {
+			a := &detail.Artifacts[i]
+			err = errors.Join(err, fprintf(atw, "%s\t%s\t%s\t%dB\t%s\n",
+				a.ID,
+				a.Kind,
+				emptyDash(a.ContentType),
+				a.SizeBytes,
+				formatTime(a.CreatedAt),
+			))
+		}
+		if err = errors.Join(err, atw.Flush()); err != nil {
+			return err
+		}
 	}
-	stw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	err = errors.Join(err, fprintf(stw, "SEQ\tKIND\tNAME\tMODEL\tDURATION\tTOKENS\tCOST\n"))
-	for i := range detail.Steps {
-		s := &detail.Steps[i]
-		dur := "-"
-		if s.DurationMs > 0 {
-			dur = fmt.Sprintf("%dms", s.DurationMs)
-		}
-		tok := "-"
-		if s.InputTokens > 0 || s.OutputTokens > 0 {
-			tok = fmt.Sprintf("%d/%d", s.InputTokens, s.OutputTokens)
-		}
-		cost := "-"
-		if s.CostUSD > 0 {
-			cost = fmt.Sprintf("$%.4f", s.CostUSD)
-		}
-		err = errors.Join(err, fprintf(stw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			s.Seq,
-			s.Kind,
-			emptyDash(s.Name),
-			emptyDash(s.Model),
-			dur,
-			tok,
-			cost,
-		))
+
+	return err
+}
+
+func extractStepSummary(payloadJSON string) string {
+	trimmed := strings.TrimSpace(payloadJSON)
+	if trimmed == "" {
+		return ""
 	}
-	return errors.Join(err, stw.Flush())
+	var m map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+		return ""
+	}
+	var parts []string
+	if approved, ok := m["approved"].(bool); ok {
+		if approved {
+			parts = append(parts, "approved")
+		} else {
+			parts = append(parts, "rejected")
+		}
+	}
+	for _, key := range []string{"error", "summary", "message", "reason", "status", "command", "path"} {
+		if v, ok := m[key].(string); ok {
+			if s := strings.Join(strings.Fields(v), " "); s != "" {
+				parts = append(parts, fmt.Sprintf("%s=%s", key, s))
+				if len(parts) >= 2 {
+					break
+				}
+			}
+		}
+	}
+	if code, ok := m["exitCode"].(float64); ok && len(parts) < 2 {
+		parts = append(parts, fmt.Sprintf("exitCode=%d", int(code)))
+	}
+	out := strings.Join(parts, " ")
+	if len(out) > 80 {
+		return out[:80]
+	}
+	return out
 }
 
 func extractVerifierSummary(steps []RunStep) string {
@@ -350,6 +411,9 @@ func formatTriggerResponse(w io.Writer, resp *TriggerRunResponse) error {
 	}
 	if resp.DedupeKey != "" {
 		err = errors.Join(err, fprintf(tw, "Dedupe Key:\t%s\n", resp.DedupeKey))
+	}
+	if resp.RetriedFromRunID != "" {
+		err = errors.Join(err, fprintf(tw, "Retried From:\t%s\n", resp.RetriedFromRunID))
 	}
 	return errors.Join(err, tw.Flush())
 }

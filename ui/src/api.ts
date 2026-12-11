@@ -228,6 +228,15 @@ export const api = {
       comment ? { comment } : {},
     ),
   cancel: (id: string) => postJSON<unknown>(`/api/v1/runs/${encodeURIComponent(id)}/cancel`, {}),
+  retry: (id: string) =>
+    postJSON<{
+      runId?: string;
+      name?: string;
+      namespace?: string;
+      policyName?: string;
+      phase?: string;
+      retriedFromRunId?: string;
+    }>(`/api/v1/runs/${encodeURIComponent(id)}/retry`, {}),
 
   automations: (signal?: AbortSignal) => getJSON<List<Automation>>('/api/v1/automations', signal),
   triggerAutomation: (namespace: string, name: string) =>

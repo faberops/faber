@@ -201,10 +201,12 @@ export function DiffDialog(props: {
   onOpenChange: (open: boolean) => void;
   runName: string;
   diff: string | null;
+  diffError?: string | null;
+  onRetryDiff?: () => void;
   artifactId?: string | null;
 }) {
   useDialogFocusRestore(props.open);
-  const parsed = props.diff ? parseUnifiedDiff(props.diff) : null;
+  const parsed = props.diff ? parseUnifiedDiff(props.diff, null) : null;
   return (
     <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <Dialog.Portal>
@@ -215,11 +217,21 @@ export function DiffDialog(props: {
               <Dialog.Title className="dlg-title mono">{props.runName} diff</Dialog.Title>
               {parsed ? (
                 <span className="mono muted text-[12px]">
-                  {parsed.files.length} {parsed.files.length === 1 ? 'file' : 'files'}, +{parsed.totalAdds} -{parsed.totalDels}
+                  {parsed.files.length} {parsed.files.length === 1 ? 'file' : 'files'}, +{parsed.totalAdds} -{parsed.totalDels} ({parsed.totalLines} lines)
                 </span>
               ) : null}
             </div>
             <div className="dlg-head-r">
+              {props.artifactId ? (
+                <a
+                  className="btn btn-sm"
+                  href={`/api/v1/artifacts/${encodeURIComponent(props.artifactId)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Raw artifact
+                </a>
+              ) : null}
               {props.diff ? <Copy text={props.diff} label="diff" /> : null}
               <Dialog.Close className="icon-btn" aria-label="Close expanded diff">
                 <CloseIcon />
@@ -227,7 +239,17 @@ export function DiffDialog(props: {
             </div>
           </div>
           <div className="dlg-diff-body mono">
-            {parsed ? (
+            {props.diffError ? (
+              <div className="failure-block" role="alert">
+                <h3>Could not load diff</h3>
+                <p>{props.diffError}</p>
+                {props.onRetryDiff ? (
+                  <button type="button" className="btn btn-sm mt-2" onClick={props.onRetryDiff}>
+                    Retry
+                  </button>
+                ) : null}
+              </div>
+            ) : parsed ? (
               <>
                 {parsed.files.map((f) => (
                   <div key={f.path} className="diff-file">
@@ -247,21 +269,6 @@ export function DiffDialog(props: {
                     ))}
                   </div>
                 ))}
-                {parsed.truncated ? (
-                  <div className="diff-trunc">
-                    Showing 600 of {parsed.totalLines} lines.{' '}
-                    {props.artifactId ? (
-                      <a
-                        className="link"
-                        href={`/api/v1/artifacts/${encodeURIComponent(props.artifactId)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        Open full artifact
-                      </a>
-                    ) : null}
-                  </div>
-                ) : null}
               </>
             ) : (
               <div className="empty">No diff available.</div>

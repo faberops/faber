@@ -258,7 +258,7 @@ func runOverview(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 func runRuns(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
 	if len(args) == 0 {
 		printRunsUsage(opts.Stderr)
-		return errors.New("runs subcommand is required (list, get, watch, diff, trigger, cancel, approve, reject)")
+		return errors.New("runs subcommand is required (list, get, watch, diff, trigger, retry, cancel, approve, reject)")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -277,6 +277,8 @@ func runRuns(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 		return runRunsDiff(ctx, rest, gcfg, opts)
 	case "trigger":
 		return runRunsTrigger(ctx, rest, gcfg, opts)
+	case "retry":
+		return runRunsRetry(ctx, rest, gcfg, opts)
 	case "cancel":
 		return runRunsCancel(ctx, rest, gcfg, opts)
 	case "approve":
@@ -568,6 +570,37 @@ func runRunsCancel(ctx context.Context, args []string, gcfg *globalConfig, opts 
 			return writeRawJSON(opts.Stdout, raw)
 		}
 		return formatCancelResponse(opts.Stdout, resp)
+	})
+}
+
+func runRunsRetry(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	id, flagArgs := extractLeadingPositional(args)
+	fs := flag.NewFlagSet("faberctl runs retry", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+
+	id, err := requireSingleArg("run id", id, fs.Args())
+	if err != nil {
+		return err
+	}
+
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		resp, raw, err := client.RetryRun(ctx, id)
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatTriggerResponse(opts.Stdout, resp)
 	})
 }
 
@@ -1317,6 +1350,7 @@ Subcommands:
   watch <id> [--after-id]
   diff <id>
   trigger <policy> [--namespace] [--dry-run] [--dedupe-key] [--input '{}'] [--input-file path] [--sync]
+  retry <id>
   cancel <id>
   approve <id> [--actor] [--comment]
   reject <id> [--actor] [--comment]

@@ -74,6 +74,8 @@ export function DetailSheet(p: DetailSheetProps) {
   const [renderedYaml, setRenderedYaml] = useState<string | null>(null);
   const [renderBusy, setRenderBusy] = useState(false);
   const [renderError, setRenderError] = useState<string | null>(null);
+  const [packNamespace, setPackNamespace] = useState('faber');
+  const [packParams, setPackParams] = useState<Record<string, string>>({});
   const renderSeqRef = useRef(0);
   const backBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -102,6 +104,8 @@ export function DetailSheet(p: DetailSheetProps) {
     setRenderBusy(false);
     setPackDetail(null);
     setPackError(null);
+    setPackNamespace('faber');
+    setPackParams({});
     if (resource.kind !== 'catalog') return;
     const ac = new AbortController();
     setPackLoading(true);
@@ -111,6 +115,11 @@ export function DetailSheet(p: DetailSheetProps) {
         if (!ac.signal.aborted) {
           setPackDetail(d);
           setPackError(null);
+          const defaults: Record<string, string> = {};
+          for (const param of d.parameters ?? []) {
+            defaults[param.name] = param.default ?? '';
+          }
+          setPackParams(defaults);
         }
       })
       .catch((e: unknown) => {
@@ -361,54 +370,152 @@ export function DetailSheet(p: DetailSheetProps) {
                 ) : null}
               </div>
 
-              <div className="insp-sec mt-4">
-                <h3><span>Install command</span></h3>
-                <div className="cmd-row">
-                  <code className="mono">faberctl catalog install {resource.item.id}</code>
-                  <Copy text={`faberctl catalog install ${resource.item.id}`} label="install command" />
-                </div>
-              </div>
+              {(() => {
+                const ns = packNamespace.trim() || 'faber';
+                const paramsList = packDetail?.parameters ?? [];
+                const missingRequired = paramsList.filter((param) => param.required && !(packParams[param.name] ?? '').trim());
+                const setFlags = paramsList
+                  .map((param) => {
+                    const val = (packParams[param.name] ?? '').trim();
+                    return val ? ` --set ${param.name}=${val}` : '';
+                  })
+                  .join('');
+                const installCmd = `faberctl catalog install ${resource.item.id}${ns !== 'faber' ? ` -n ${ns}` : ''}${setFlags}`;
+                return (
+                  <>
+                    <div className="insp-sec mt-4">
+                      <h3><span>Manifest parameters</span></h3>
+                      <div className="param-grid">
+                        <div className="param-field">
+                          <label className="field-label" htmlFor="catalog-pack-namespace">
+                            Namespace
+                          </label>
+                          <input
+                            id="catalog-pack-namespace"
+                            type="text"
+                            className="text-input mono"
+                            value={packNamespace}
+                            onChange={(e) => {
+                              setPackNamespace(e.target.value);
+                              setRenderedYaml(null);
+                            }}
+                            placeholder="faber"
+                          />
+                        </div>
+                        {paramsList.map((param) => {
+                          const inputId = `catalog-param-${param.name}`;
+                          return (
+                            <div key={param.name} className="param-field">
+                              <label className="field-label" htmlFor={inputId}>
+                                <span className="mono">{param.name}</span>
+                                {param.required ? <span className="param-req"> (required)</span> : null}
+                              </label>
+                              <input
+                                id={inputId}
+                                type="text"
+                                className="text-input mono"
+                                value={packParams[param.name] ?? ''}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  setPackParams((prev) => ({ ...prev, [param.name]: nextVal }));
+                                  setRenderedYaml(null);
+                                }}
+                                placeholder={param.default || ''}
+                              />
+                              {param.description ? <p className="muted text-[11px]">{param.description}</p> : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
 
-              {packLoading ? <p className="muted text-[12px] mt-3" role="status">Loading pack schema</p> : null}
-              {packError ? (
-                <div className="failure-block mt-3" role="alert">
-                  <p>Could not load pack schema: {packError}</p>
-                  <button
-                    type="button"
-                    className="btn btn-sm mt-2"
-                    onClick={() => setPackRetryKey((k) => k + 1)}
-                  >
-                    Retry
-                  </button>
-                </div>
-              ) : null}
+                    {packDetail?.requiredSecrets && packDetail.requiredSecrets.length > 0 ? (
+                      <div className="insp-sec mt-4">
+                        <h3><span>Required secrets</span></h3>
+                        <ul className="secret-checklist">
+                          {packDetail.requiredSecrets.map((sec) => {
+                            const secCmd = `kubectl create secret generic ${sec} -n ${ns} --from-literal=token=<value>`;
+                            return (
+                              <li key={sec} className="secret-checklist-item">
+                                <span className="mono">{sec}</span>
+                                <div className="cmd-row">
+                                  <code className="mono">{secCmd}</code>
+                                  <Copy text={secCmd} label={`create secret ${sec} command`} />
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    ) : null}
 
-              <div className="sheet-actions mt-4">
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={renderBusy}
-                  onClick={async () => {
-                    const seq = ++renderSeqRef.current;
-                    setRenderBusy(true);
-                    setRenderError(null);
-                    try {
-                      const res = await api.catalogRender({
-                        category: resource.item.category,
-                        name: resource.item.name,
-                        namespace: 'faber',
-                      });
-                      if (renderSeqRef.current === seq) setRenderedYaml(res.yaml);
-                    } catch (e) {
-                      if (renderSeqRef.current === seq) setRenderError(describeAPIError(e).message);
-                    } finally {
-                      if (renderSeqRef.current === seq) setRenderBusy(false);
-                    }
-                  }}
-                >
-                  {renderBusy ? 'Rendering' : 'Preview manifest YAML'}
-                </button>
-              </div>
+                    <div className="insp-sec mt-4">
+                      <h3><span>Install command</span></h3>
+                      <div className="cmd-row">
+                        <code className="mono">{installCmd}</code>
+                        <Copy text={installCmd} label="install command" />
+                      </div>
+                    </div>
+
+                    {packLoading ? <p className="muted text-[12px] mt-3" role="status">Loading pack schema</p> : null}
+                    {packError ? (
+                      <div className="failure-block mt-3" role="alert">
+                        <p>Could not load pack schema: {packError}</p>
+                        <button
+                          type="button"
+                          className="btn btn-sm mt-2"
+                          onClick={() => setPackRetryKey((k) => k + 1)}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : null}
+
+                    <div className="sheet-actions mt-4">
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={renderBusy || missingRequired.length > 0}
+                        title={
+                          missingRequired.length > 0
+                            ? `Fill required parameters first: ${missingRequired.map((m) => m.name).join(', ')}`
+                            : undefined
+                        }
+                        onClick={async () => {
+                          const seq = ++renderSeqRef.current;
+                          setRenderBusy(true);
+                          setRenderError(null);
+                          try {
+                            const cleanParams: Record<string, string> = {};
+                            for (const [k, v] of Object.entries(packParams)) {
+                              const trimmed = v.trim();
+                              if (trimmed !== '') cleanParams[k] = trimmed;
+                            }
+                            const res = await api.catalogRender({
+                              category: resource.item.category,
+                              name: resource.item.name,
+                              namespace: ns,
+                              params: Object.keys(cleanParams).length > 0 ? cleanParams : undefined,
+                            });
+                            if (renderSeqRef.current === seq) setRenderedYaml(res.yaml);
+                          } catch (e) {
+                            if (renderSeqRef.current === seq) setRenderError(describeAPIError(e).message);
+                          } finally {
+                            if (renderSeqRef.current === seq) setRenderBusy(false);
+                          }
+                        }}
+                      >
+                        {renderBusy ? 'Rendering' : 'Preview manifest YAML'}
+                      </button>
+                      {missingRequired.length > 0 ? (
+                        <span className="muted text-[12px]">
+                          Missing required: {missingRequired.map((m) => m.name).join(', ')}
+                        </span>
+                      ) : null}
+                    </div>
+                  </>
+                );
+              })()}
               {renderError ? (
                 <div className="failure-block mt-3" role="alert">
                   <h3>Could not render manifest</h3>

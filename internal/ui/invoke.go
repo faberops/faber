@@ -44,15 +44,16 @@ type TriggerRunRequest struct {
 	DedupeKey string          `json:"dedupeKey,omitempty"`
 }
 
-// TriggerRunResponse is returned by POST /api/v1/policies/{name}/runs with HTTP 201 Created.
+// TriggerRunResponse is returned by POST /api/v1/policies/{name}/runs and POST /api/v1/runs/{id}/retry with HTTP 201 Created.
 type TriggerRunResponse struct {
-	RunID      string `json:"runId"`
-	Name       string `json:"name"`
-	Namespace  string `json:"namespace"`
-	PolicyName string `json:"policyName"`
-	DedupeKey  string `json:"dedupeKey,omitempty"`
-	DryRun     bool   `json:"dryRun"`
-	Phase      string `json:"phase"`
+	RunID            string `json:"runId"`
+	Name             string `json:"name"`
+	Namespace        string `json:"namespace"`
+	PolicyName       string `json:"policyName"`
+	DedupeKey        string `json:"dedupeKey,omitempty"`
+	DryRun           bool   `json:"dryRun"`
+	Phase            string `json:"phase"`
+	RetriedFromRunID string `json:"retriedFromRunId,omitempty"`
 }
 
 // CancelRunResponse is returned by POST /api/v1/runs/{id}/cancel.
@@ -201,6 +202,74 @@ func (s *Server) handleTriggerPolicyRun(w http.ResponseWriter, r *http.Request) 
 		s.writeJSON(w, status, map[string]string{"error": errMsg})
 		return
 	}
+	s.writeJSON(w, http.StatusCreated, resp)
+}
+
+func (s *Server) handleRetryRun(w http.ResponseWriter, r *http.Request) {
+	if s.k8sClient == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "kubernetes client is not configured for write operations"})
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "run id is required"})
+		return
+	}
+
+	run, err := s.lookupRunByIDOrName(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+		return
+	}
+	if err != nil {
+		s.logger.Error("get run for retry failed", slog.String("run_id", id), slog.Any("error", err))
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to fetch run"})
+		return
+	}
+
+	if !faberv1beta1.RunPhase(run.Phase).IsTerminal() {
+		s.writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "only finished or failed runs can be retried",
+			"runId": run.ID,
+			"phase": run.Phase,
+		})
+		return
+	}
+
+	policy, status, errPayload := s.resolvePolicy(r.Context(), run.PolicyName, run.Namespace)
+	if errPayload != nil {
+		s.writeJSON(w, status, errPayload)
+		return
+	}
+
+	if code, msg := s.auth.authorizeMutation(r.Context(), "create", policy.Namespace, ""); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
+	principal, verified := PrincipalFromContext(r.Context())
+	actor := s.resolveRequestActor(r.Context())
+	if code, msg := s.authorizePolicyOwner(r.Context(), policy, "trigger", principal, verified, actor); code != 0 {
+		s.writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
+	var rawInput json.RawMessage
+	if trimmed := strings.TrimSpace(run.InputJSON); trimmed != "" {
+		rawInput = json.RawMessage(trimmed)
+	}
+	triggerSource := strings.TrimSpace(run.TriggerSource)
+	if triggerSource == "" {
+		triggerSource = "gui"
+	}
+	origin := parseRequestOrigin(r)
+	resp, createStatus, errMsg := s.startPolicyRun(r.Context(), policy, "", rawInput, run.DryRun, run.DedupeKey, triggerSource, origin, actor)
+	if errMsg != "" {
+		s.writeJSON(w, createStatus, map[string]string{"error": errMsg})
+		return
+	}
+	resp.RetriedFromRunID = run.ID
 	s.writeJSON(w, http.StatusCreated, resp)
 }
 
