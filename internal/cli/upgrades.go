@@ -262,26 +262,24 @@ func runUpgrades(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 			return err
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		resp, raw, err := client.ListUpgrades(ctx, UpgradesQueryOptions{
-			Namespace:      namespace,
-			Repo:           repo,
-			PackageName:    packageName,
-			Manager:        manager,
-			IncludeExpired: includeExpired,
-			Limit:          limit,
-		})
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatUpgradesList(opts.Stdout, resp)
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			resp, raw, err := client.ListUpgrades(ctx, UpgradesQueryOptions{
+				Namespace:      namespace,
+				Repo:           repo,
+				PackageName:    packageName,
+				Manager:        manager,
+				IncludeExpired: includeExpired,
+				Limit:          limit,
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatUpgradesList(opts.Stdout, resp)
 
+		})
 	case "quarantine":
 		fs := flag.NewFlagSet("faberctl upgrades quarantine", flag.ContinueOnError)
 		fs.SetOutput(opts.Stderr)
@@ -326,26 +324,24 @@ func runUpgrades(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 			return err
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		resp, raw, err := client.AddUpgradeQuarantine(ctx, UpgradeQuarantineRequest{
-			Namespace:   namespace,
-			Repo:        repo,
-			PackageName: packageName,
-			Version:     version,
-			Reason:      reason,
-			TTL:         ttl,
-		})
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatUpgradeQuarantine(opts.Stdout, resp)
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			resp, raw, err := client.AddUpgradeQuarantine(ctx, UpgradeQuarantineRequest{
+				Namespace:   namespace,
+				Repo:        repo,
+				PackageName: packageName,
+				Version:     version,
+				Reason:      reason,
+				TTL:         ttl,
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatUpgradeQuarantine(opts.Stdout, resp)
 
+		})
 	case "unquarantine":
 		var leading string
 		rem := rest
@@ -377,19 +373,17 @@ func runUpgrades(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 			return err
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		resp, raw, err := client.DeleteUpgradeQuarantine(ctx, id)
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return fprintf(opts.Stdout, "Removed version quarantine %s (%s)\n", emptyDash(resp.ID), emptyDash(resp.Status))
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			resp, raw, err := client.DeleteUpgradeQuarantine(ctx, id)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return fprintf(opts.Stdout, "Removed version quarantine %s (%s)\n", emptyDash(resp.ID), emptyDash(resp.Status))
 
+		})
 	case "trigger":
 		fs := flag.NewFlagSet("faberctl upgrades trigger", flag.ContinueOnError)
 		fs.SetOutput(opts.Stderr)
@@ -426,26 +420,24 @@ func runUpgrades(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 			return err
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		resp, raw, err := client.TriggerUpgrade(ctx, UpgradeTriggerRequest{
-			Namespace:     namespace,
-			Automation:    automation,
-			Repo:          repo,
-			PackageName:   packageName,
-			TargetVersion: targetVersion,
-		})
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return fprintf(opts.Stdout, "Triggered upgrade run %s/%s for %s (automation: %s)\n",
-			emptyDash(resp.Namespace), emptyDash(resp.RunName), emptyDash(resp.PackageName), emptyDash(resp.Automation))
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			resp, raw, err := client.TriggerUpgrade(ctx, UpgradeTriggerRequest{
+				Namespace:     namespace,
+				Automation:    automation,
+				Repo:          repo,
+				PackageName:   packageName,
+				TargetVersion: targetVersion,
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return fprintf(opts.Stdout, "Triggered upgrade run %s/%s for %s (automation: %s)\n",
+				emptyDash(resp.Namespace), emptyDash(resp.RunName), emptyDash(resp.PackageName), emptyDash(resp.Automation))
 
+		})
 	default:
 		printUpgradesUsage(opts.Stderr)
 		return fmt.Errorf("unknown upgrades subcommand %q", action)

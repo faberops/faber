@@ -185,7 +185,7 @@ func (c *Client) GetArtifact(ctx context.Context, id string) (body []byte, conte
 	// #nosec G704 -- server URL is explicitly configured by the CLI operator via --server or FABER_SERVER
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, "", c.sanitizeError(err)
+		return nil, "", c.transportError(err)
 	}
 	defer func() {
 		err = errors.Join(err, resp.Body.Close())
@@ -380,7 +380,7 @@ func (c *Client) ExportAuditJSONL(ctx context.Context, filter AuditFilter) (data
 	// #nosec G704 -- server URL is explicitly configured by the CLI operator via --server or FABER_SERVER
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, c.sanitizeError(err)
+		return nil, c.transportError(err)
 	}
 	defer func() {
 		err = errors.Join(err, resp.Body.Close())
@@ -489,7 +489,7 @@ func (c *Client) StreamEvents(ctx context.Context, q url.Values, onEvent func(Ru
 	// #nosec G704 -- server URL is explicitly configured by the CLI operator via --server or FABER_SERVER
 	resp, err := streamClient.Do(req)
 	if err != nil {
-		return c.sanitizeError(err)
+		return c.transportError(err)
 	}
 	defer func() {
 		err = errors.Join(err, resp.Body.Close())
@@ -647,7 +647,7 @@ func (c *Client) doRaw(ctx context.Context, method, path string, query url.Value
 	// #nosec G704 -- server URL is explicitly configured by the CLI operator via --server or FABER_SERVER
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, c.sanitizeError(err)
+		return nil, 0, c.transportError(err)
 	}
 	defer func() {
 		err = errors.Join(err, resp.Body.Close())
@@ -900,6 +900,10 @@ func (c *Client) newRequest(ctx context.Context, method, path string, query url.
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	return req, nil
+}
+
+func (c *Client) transportError(err error) error {
+	return fmt.Errorf("%w (%s)", c.sanitizeError(err), apiUnreachableHint)
 }
 
 func (c *Client) sanitizeError(err error) error {
