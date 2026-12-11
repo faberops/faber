@@ -353,3 +353,25 @@ export const TRUST_EXPLANATIONS: Record<string, string> = {
   AITL: 'AITL (AI in the loop): a second verifier model checks the validated diff before opening a pull request.',
   Auto: 'Auto: opens and merges validated changes automatically when all safety checks pass.',
 };
+
+/**
+ * Merges a freshly fetched page-0 head of runs into an existing loaded run list,
+ * updating modified runs in place while preserving older loaded pages.
+ */
+export function mergeHeadRuns<T extends { id: string }>(head: T[], existing: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of head) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      out.push(item);
+    }
+  }
+  for (const item of existing) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      out.push(item);
+    }
+  }
+  return out;
+}

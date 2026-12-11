@@ -3,7 +3,7 @@ import test from 'node:test';
 import { APIError, defaultStatusMessage, describeAPIError, isRetryableStatus } from '../src/api.ts';
 import { countCatalogEcosystems, filterCatalogPacks, packEcosystems, sortCatalogPacks } from '../src/catalogModel.ts';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction } from '../src/decisionGuard.ts';
-import { runProposal } from '../src/format.ts';
+import { mergeHeadRuns, runProposal } from '../src/format.ts';
 import {
   buildUpgradesSummary,
   clusterHealthMeta,
@@ -550,4 +550,22 @@ test('Navigation: every active view in VALID_VIEWS is reachable from buildNavGro
     evidence.items.map((i) => i.key),
     ['scorecard', 'memory', 'audit'],
   );
+});
+
+test('SSE head merge updates changed runs in place while preserving older loaded pages', () => {
+  const existing = [
+    { id: 'r-3', phase: 'WaitingApproval' },
+    { id: 'r-2', phase: 'Succeeded' },
+    { id: 'r-1', phase: 'Succeeded' },
+  ];
+  const head = [
+    { id: 'r-4', phase: 'Running' },
+    { id: 'r-3', phase: 'Approved' },
+  ];
+  assert.deepEqual(mergeHeadRuns(head, existing), [
+    { id: 'r-4', phase: 'Running' },
+    { id: 'r-3', phase: 'Approved' },
+    { id: 'r-2', phase: 'Succeeded' },
+    { id: 'r-1', phase: 'Succeeded' },
+  ]);
 });

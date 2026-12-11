@@ -38,6 +38,7 @@ export interface InspectorProps {
   detailError?: DetailError | null;
   diff: string | null;
   loading: boolean;
+  loadingDiff?: boolean;
   readOnly: boolean;
   busy: boolean;
   canDecide: boolean;
@@ -511,7 +512,7 @@ export function Inspector(p: InspectorProps) {
                     <DiffPanel
                       run={run}
                       text={matchedDiff}
-                      loading={p.loading && !matchedDetail}
+                      loading={Boolean(p.loadingDiff) || (p.loading && !matchedDetail)}
                       artifactId={diffArt?.id ?? null}
                       onExpand={p.onExpandDiff}
                     />
