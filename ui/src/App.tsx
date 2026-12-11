@@ -4,21 +4,24 @@ import { api, APIError, describeAPIError, latestDiffArtifact, loadDiff } from '.
 import { Copy, PhaseBadge, TrustLabel } from './components/Badge';
 import { DetailSheet, type SelectedResource } from './components/DetailSheet';
 import {
+  ConfirmActionDialog,
   DiffDialog,
   MobileNavDrawer,
   PauseDialog,
   QuarantineDialog,
   ShortcutDialog,
+  type ConfirmActionRequest,
   type NavGroup,
   type QuarantineDialogTarget,
 } from './components/Dialogs';
 import { BrandMark, MenuIcon, MoonIcon, NavIcon, SearchIcon, SunIcon } from './components/Icons';
+import { ErrorState } from './components/ErrorState';
 import { Inspector, type DetailError } from './components/Inspector';
 import { Palette, type Command } from './components/Palette';
 import { Tabs } from './components/Tabs';
 import { ToastRegion, type ToastItem } from './components/Toast';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction, type ArmState } from './decisionGuard';
-import { absTime, ago, changeBadge, phase, runProposal, target, usd } from './format';
+import { absTime, ago, changeBadge, mergeHeadRuns, phase, runProposal, target, usd } from './format';
 import type {
   Health,
   Overview,
@@ -31,6 +34,7 @@ import type {
   WhoAmI,
 } from './types';
 import {
+  buildNavGroups,
   commitRoute,
   parseRoute,
   type InspectorTab,
@@ -121,27 +125,47 @@ async function fetchRunPages(
   signal?: AbortSignal,
 ): Promise<{ items: Run[]; hasMore: boolean }> {
   const desired = Math.max(RUNS_PAGE_SIZE, targetCount);
+  const pageSpecs: { offset: number; limit: number }[] = [];
+  for (let offset = 0; offset < desired; offset += RUNS_MAX_PAGE_LIMIT) {
+    pageSpecs.push({ offset, limit: Math.min(desired - offset, RUNS_MAX_PAGE_LIMIT) });
+  }
+
+  const results: Run[][] = new Array(pageSpecs.length);
+  const concurrency = 3;
+  let nextIdx = 0;
+  let shortPageIdx = pageSpecs.length;
+
+  async function worker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= pageSpecs.length || idx >= shortPageIdx) return;
+      const spec = pageSpecs[idx];
+      const res = await api.runs({ limit: spec.limit, offset: spec.offset, since }, signal);
+      const page = res.items ?? [];
+      results[idx] = page;
+      if (page.length < spec.limit && idx < shortPageIdx) {
+        shortPageIdx = idx;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, pageSpecs.length) }, () => worker()));
+
   const items: Run[] = [];
   const seen = new Set<string>();
-  let offset = 0;
-  let hasMore = false;
-
-  while (offset < desired) {
-    const chunkLimit = Math.min(desired - offset, RUNS_MAX_PAGE_LIMIT);
-    const res = await api.runs({ limit: chunkLimit, offset, since }, signal);
-    const page = res.items ?? [];
+  let hasMore = true;
+  for (let i = 0; i < pageSpecs.length; i++) {
+    const page = results[i] ?? [];
     for (const run of page) {
       if (!seen.has(run.id)) {
         seen.add(run.id);
         items.push(run);
       }
     }
-    if (page.length < chunkLimit) {
+    if (page.length < pageSpecs[i].limit) {
       hasMore = false;
       break;
     }
-    offset += page.length;
-    hasMore = true;
   }
 
   return { items, hasMore };
@@ -224,6 +248,7 @@ export function App({ boot }: { boot: Boot }) {
   const [detailError, setDetailError] = useState<DetailError | null>(boot.detailError);
   const [diff, setDiff] = useState<string | null>(boot.diff);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingDiff, setLoadingDiff] = useState(false);
 
   const [liveState, setLiveState] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
   const [error, setError] = useState(boot.error);
@@ -236,6 +261,8 @@ export function App({ boot }: { boot: Boot }) {
   const [pauseBusy, setPauseBusy] = useState(false);
   const [quarantineTarget, setQuarantineTarget] = useState<QuarantineDialogTarget | null>(null);
   const [quarantineBusy, setQuarantineBusy] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<ConfirmActionRequest | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -274,6 +301,8 @@ export function App({ boot }: { boot: Boot }) {
   const toastTimerRef = useRef<number>(0);
   const armTimerRef = useRef<number>(0);
   const flashTimerRef = useRef<number>(0);
+  const followUpTimersRef = useRef<number[]>([]);
+  const runsStaleRef = useRef(false);
   const toastSeq = useRef(0);
 
   const runsRef = useRef(runs);
@@ -288,6 +317,8 @@ export function App({ boot }: { boot: Boot }) {
   detailErrorRef.current = detailError;
   const loadingDetailRef = useRef(loadingDetail);
   loadingDetailRef.current = loadingDetail;
+  const liveStateRef = useRef(liveState);
+  liveStateRef.current = liveState;
   const routeViewRef = useRef(route.view);
   routeViewRef.current = route.view;
   const routeRunRef = useRef(route.run);
@@ -295,50 +326,24 @@ export function App({ boot }: { boot: Boot }) {
   const isNarrowRef = useRef(isNarrow);
   isNarrowRef.current = isNarrow;
 
+  const clearFollowUpTimers = useCallback(() => {
+    for (const id of followUpTimersRef.current) window.clearTimeout(id);
+    followUpTimersRef.current = [];
+  }, []);
+
   useEffect(() => {
     return () => {
       detailAbortRef.current?.abort();
       refreshAbortRef.current?.abort();
       loadMoreAbortRef.current?.abort();
+      clearFollowUpTimers();
     };
-  }, []);
+  }, [clearFollowUpTimers]);
 
   const readOnly = whoami?.uiReadOnly ?? false;
   const shortcutK = useMemo(() => (isApplePlatform() ? '⌘K' : 'Ctrl K'), []);
 
-  const navGroups = useMemo<NavGroup[]>(() => {
-    const cfgItems: { key: ViewKey; label: string }[] = [
-      { key: 'catalog', label: 'Catalog' },
-      { key: 'connectors', label: 'Connectors' },
-      { key: 'repositories', label: 'Repositories' },
-      { key: 'trustpolicies', label: 'Trust policies' },
-    ];
-    if (whoami?.fleetRole === 'hub') {
-      cfgItems.push({ key: 'targetclusters', label: 'Target clusters' });
-      cfgItems.push({ key: 'fleet', label: 'Fleet' });
-    }
-    return [
-      {
-        label: 'Operate',
-        items: [
-          { key: 'runs', label: 'Runs' },
-          { key: 'automations', label: 'Automations' },
-          { key: 'upgrades', label: 'Upgrades' },
-        ],
-      },
-      {
-        label: 'Evidence',
-        items: [
-          { key: 'memory', label: 'Memory' },
-          { key: 'audit', label: 'Audit' },
-        ],
-      },
-      {
-        label: 'Configure',
-        items: cfgItems,
-      },
-    ];
-  }, [whoami?.fleetRole]);
+  const navGroups = useMemo<NavGroup[]>(() => buildNavGroups(whoami?.fleetRole), [whoami?.fleetRole]);
 
   const showToast = useCallback((tone: 'ok' | 'fail' | 'info', title: string, detailText?: string, onRetry?: () => void) => {
     window.clearTimeout(toastTimerRef.current);
@@ -404,17 +409,22 @@ export function App({ boot }: { boot: Boot }) {
       setDiff(null);
     }
     setLoadingDetail(true);
+    setLoadingDiff(false);
     setDetailError(null);
     try {
       const d = await api.run(id, ac.signal);
-      const text = await loadDiff(d, ac.signal).catch(() => null);
       if (ac.signal.aborted) return;
       setDetail(d);
       setDetailError(null);
-      setDiff(text);
+      setDiff(null);
+      setLoadingDetail(false);
       if (d.run.id && d.run.id !== id) {
         updateRoute({ run: d.run.id }, 'replace');
       }
+      setLoadingDiff(true);
+      const text = await loadDiff(d, ac.signal).catch(() => null);
+      if (ac.signal.aborted) return;
+      setDiff(text);
     } catch (e) {
       if (ac.signal.aborted) return;
       const info = describeAPIError(e);
@@ -422,9 +432,20 @@ export function App({ boot }: { boot: Boot }) {
       setDiff(null);
       setDetailError({ ...info, runId: id });
     } finally {
-      if (!ac.signal.aborted) setLoadingDetail(false);
+      if (!ac.signal.aborted) {
+        setLoadingDetail(false);
+        setLoadingDiff(false);
+      }
     }
   }, [updateRoute]);
+
+  // Kick off initial run detail + diff load asynchronously after Stage 1 boot mounts.
+  useEffect(() => {
+    if (boot.route.view === 'runs' && boot.route.run && !boot.detail && !boot.detailError) {
+      void loadDetail(boot.route.run);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Listen to Back/Forward navigation (P1-8).
   useEffect(() => {
@@ -449,7 +470,7 @@ export function App({ boot }: { boot: Boot }) {
   }, [loadDetail]);
 
   const refreshRuns = useCallback(
-    async (overrideWindow?: WindowKey, overrideTarget?: number) => {
+    async (overrideWindow?: WindowKey, overrideTarget?: number, opts?: { headOnly?: boolean }) => {
       refreshAbortRef.current?.abort();
       loadMoreAbortRef.current?.abort();
       const ac = new AbortController();
@@ -459,9 +480,15 @@ export function App({ boot }: { boot: Boot }) {
       const w = overrideWindow ?? route.window;
       const targetCount = overrideTarget ?? loadedTargetRef.current;
       const since = w === 'all' ? undefined : w;
+      const headOnly = Boolean(opts?.headOnly) && runsRef.current.length > RUNS_PAGE_SIZE;
       try {
         const [r, o, p, h, who] = await Promise.all([
-          fetchRunPages(targetCount, since, ac.signal),
+          headOnly
+            ? api.runs({ limit: RUNS_PAGE_SIZE, offset: 0, since }, ac.signal).then((res) => ({
+                items: mergeHeadRuns(res.items ?? [], runsRef.current),
+                hasMore: (res.items?.length ?? 0) >= RUNS_PAGE_SIZE,
+              }))
+            : fetchRunPages(targetCount, since, ac.signal),
           api.overview(ac.signal),
           api.pause(ac.signal),
           healthRef.current ? Promise.resolve(healthRef.current) : api.health(ac.signal).catch(() => null),
@@ -469,8 +496,9 @@ export function App({ boot }: { boot: Boot }) {
         ]);
         if (ac.signal.aborted || refreshSeqRef.current !== seq) return;
         const list = r.items;
+        runsStaleRef.current = false;
         setRuns(list);
-        setHasMoreRuns(r.hasMore);
+        if (!headOnly) setHasMoreRuns(r.hasMore);
         setLoadingMore(false);
         setOverview(o);
         setPause(p);
@@ -500,7 +528,7 @@ export function App({ boot }: { boot: Boot }) {
         }
       } catch (e) {
         if (ac.signal.aborted || refreshSeqRef.current !== seq) return;
-        setError(e instanceof Error ? e.message : String(e));
+        setError(describeAPIError(e).message);
       }
     },
     [route.window, loadDetail, updateRoute],
@@ -604,9 +632,20 @@ export function App({ boot }: { boot: Boot }) {
       timer = window.setTimeout(() => {
         const detailId = pendingDetailRunId;
         pendingDetailRunId = null;
-        void refreshRunsRef.current();
         if (detailId && detailId === routeRunRef.current) {
-          void loadDetail(detailId);
+          clearFollowUpTimers();
+        }
+        if (routeViewRef.current === 'runs') {
+          void refreshRunsRef.current(undefined, undefined, { headOnly: true });
+          if (detailId && detailId === routeRunRef.current) {
+            void loadDetail(detailId);
+          }
+        } else {
+          runsStaleRef.current = true;
+          void Promise.all([api.overview().catch(() => null), api.pause().catch(() => null)]).then(([o, p]) => {
+            if (o) setOverview(o);
+            if (p) setPause(p);
+          });
         }
       }, 350);
     };
@@ -674,8 +713,9 @@ export function App({ boot }: { boot: Boot }) {
         },
         'push',
       );
-      if (v === 'runs' && nextRun) {
-        void loadDetail(nextRun);
+      if (v === 'runs') {
+        if (runsStaleRef.current) void refreshRunsRef.current();
+        if (nextRun) void loadDetail(nextRun);
       }
     },
     [route.run, runs, updateRoute, loadDetail],
@@ -777,24 +817,35 @@ export function App({ boot }: { boot: Boot }) {
               }
             : prev,
         );
-        showToast(
-          'ok',
-          `${approve ? 'Approved' : 'Rejected'} ${targetRun.name}`,
-          approve ? 'Resuming run to open pull request' : comment ? `Reason: ${comment}` : 'Decision recorded',
-        );
-        const nextWaiting = runs.find((r) => r.id !== targetRun.id && r.phase === 'WaitingApproval');
-        await refreshRuns();
-        if (nextWaiting) {
-          selectRun(nextWaiting.id, 'push');
+        if (res.pendingQuorum) {
+          showToast(
+            'info',
+            `Approval recorded for ${targetRun.name}`,
+            'Waiting for remaining approvers before the run resumes',
+          );
+          await Promise.all([refreshRuns(), loadDetail(targetRun.id)]);
         } else {
-          await loadDetail(targetRun.id);
-          if (approve) {
-            // Follow-up refreshes so the opened PR link and Succeeded phase appear promptly even if SSE lags.
-            for (const delay of [1500, 4500]) {
-              window.setTimeout(() => {
-                void refreshRunsRef.current();
-                if (routeRunRef.current === targetRun.id) void loadDetail(targetRun.id);
-              }, delay);
+          showToast(
+            'ok',
+            `${approve ? 'Approved' : 'Rejected'} ${targetRun.name}`,
+            approve ? 'Resuming run to open pull request' : comment ? `Reason: ${comment}` : 'Decision recorded',
+          );
+          const nextWaiting = runs.find((r) => r.id !== targetRun.id && r.phase === 'WaitingApproval');
+          if (nextWaiting) {
+            selectRun(nextWaiting.id, 'push');
+            await refreshRuns();
+          } else {
+            await Promise.all([refreshRuns(), loadDetail(targetRun.id)]);
+            if (approve && liveStateRef.current !== 'live') {
+              clearFollowUpTimers();
+              // Follow-up refreshes so the opened PR link and Succeeded phase appear promptly when SSE is down.
+              for (const delay of [1500, 4500]) {
+                const tid = window.setTimeout(() => {
+                  void refreshRunsRef.current(undefined, undefined, { headOnly: true });
+                  if (routeRunRef.current === targetRun.id) void loadDetail(targetRun.id);
+                }, delay);
+                followUpTimersRef.current.push(tid);
+              }
             }
           }
         }
@@ -918,7 +969,7 @@ export function App({ boot }: { boot: Boot }) {
         setResourceRev((r) => r + 1);
         showToast('ok', 'Promoted memory entry to gold');
       } catch (e) {
-        showToast('fail', 'Could not promote memory entry', e instanceof Error ? e.message : String(e));
+        showToast('fail', 'Could not promote memory entry', describeAPIError(e).message);
       }
     },
     [showToast],
@@ -934,7 +985,7 @@ export function App({ boot }: { boot: Boot }) {
         setResourceRev((r) => r + 1);
         showToast('ok', 'Deleted memory entry');
       } catch (e) {
-        showToast('fail', 'Could not delete memory entry', e instanceof Error ? e.message : String(e));
+        showToast('fail', 'Could not delete memory entry', describeAPIError(e).message);
       }
     },
     [updateRoute, showToast],
@@ -995,11 +1046,83 @@ export function App({ boot }: { boot: Boot }) {
         setResourceRev((r) => r + 1);
         showToast('ok', `Unquarantined ${q.packageName} ${q.version}`, 'Version eligible for upgrade again');
       } catch (e) {
-        showToast('fail', `Could not unquarantine ${q.packageName}`, e instanceof Error ? e.message : String(e));
+        showToast('fail', `Could not unquarantine ${q.packageName}`, describeAPIError(e).message);
       }
     },
     [selectedResource, updateRoute, showToast],
   );
+
+  const requestResetCircuit = useCallback(
+    (ns: string, name: string) => {
+      if (readOnly) return;
+      setConfirmAction({
+        title: 'Reset circuit breaker',
+        summary: 'Automated runs for this Automation will resume immediately once the circuit breaker is cleared.',
+        confirmLabel: 'Reset circuit',
+        busyLabel: 'Resetting circuit',
+        tone: 'danger',
+        details: [
+          { label: 'Automation', value: name, mono: true },
+          { label: 'Namespace', value: ns, mono: true },
+        ],
+        onConfirm: () => handleResetCircuit(ns, name),
+      });
+    },
+    [readOnly, handleResetCircuit],
+  );
+
+  const requestTriggerUpgrade = useCallback(
+    (obs: UpgradeObservation) => {
+      if (readOnly) return;
+      const versionRange = obs.currentVersion ? `${obs.currentVersion} -> ${obs.version}` : obs.version;
+      setConfirmAction({
+        title: 'Confirm immediate upgrade trigger',
+        summary: 'Queue an immediate upgrade run for this package, bypassing any remaining soak window.',
+        confirmLabel: 'Confirm trigger',
+        busyLabel: 'Triggering',
+        tone: 'primary',
+        details: [
+          { label: 'Package', value: obs.packageName, mono: true },
+          { label: 'Version', value: versionRange, mono: true },
+          { label: 'Repository', value: obs.repo, mono: true },
+          ...(obs.tenantNamespace ? [{ label: 'Namespace', value: obs.tenantNamespace, mono: true }] : []),
+        ],
+        onConfirm: () => handleTriggerUpgrade(obs),
+      });
+    },
+    [readOnly, handleTriggerUpgrade],
+  );
+
+  const requestUnquarantineUpgrade = useCallback(
+    (q: VersionQuarantine) => {
+      if (readOnly) return;
+      setConfirmAction({
+        title: 'Remove version quarantine',
+        summary: 'This version will become eligible for automated upgrades again.',
+        confirmLabel: 'Confirm unquarantine',
+        busyLabel: 'Removing quarantine',
+        tone: 'danger',
+        details: [
+          { label: 'Package', value: q.packageName, mono: true },
+          { label: 'Version', value: q.version, mono: true },
+          { label: 'Repository', value: q.repo, mono: true },
+        ],
+        onConfirm: () => handleUnquarantineUpgrade(q),
+      });
+    },
+    [readOnly, handleUnquarantineUpgrade],
+  );
+
+  const executeConfirmAction = useCallback(async () => {
+    if (!confirmAction || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      await confirmAction.onConfirm();
+      setConfirmAction(null);
+    } finally {
+      setConfirmBusy(false);
+    }
+  }, [confirmAction, confirmBusy]);
 
   const toggleTheme = useCallback(() => {
     const next = theme === 'dark' ? 'light' : 'dark';
@@ -1227,6 +1350,7 @@ export function App({ boot }: { boot: Boot }) {
   const hasRunInspector = route.view === 'runs' && (!isNarrow || hasMobileRunSheet);
   const hasDetailSheet = route.view !== 'runs' && selectedResource !== null;
   const rightOpen = hasRunInspector || hasDetailSheet;
+  const mobileSheetActive = isNarrow && (hasMobileRunSheet || hasDetailSheet);
 
   const liveLabel = liveState === 'live' ? 'Live' : liveState === 'reconnecting' ? 'Reconnecting' : 'Connecting';
   const liveDot = liveState === 'live' ? 'ok' : liveState === 'reconnecting' ? 'warn' : 'dim';
@@ -1267,7 +1391,7 @@ export function App({ boot }: { boot: Boot }) {
           Skip to content
         </a>
         {/* Left rail (desktop 200px, tablet 56px icon rail, hidden below 1024px in favor of top mobile bar + drawer) */}
-        <aside className="rail" aria-label="Proba navigation">
+        <aside className="rail" aria-label="Proba navigation" inert={mobileSheetActive || undefined}>
           <div className="rail-top">
             <div className="brand">
               <div className="brand-l">
@@ -1370,7 +1494,13 @@ export function App({ boot }: { boot: Boot }) {
         </aside>
 
         <main>
-          <section id="main-content" tabIndex={-1} className="center" aria-labelledby="view-title">
+          <section
+            id="main-content"
+            tabIndex={-1}
+            className="center"
+            aria-labelledby="view-title"
+            inert={mobileSheetActive || undefined}
+          >
             {/* P0-9 Global pause banner visible on every view when paused */}
             {isPaused ? (
               <div className="pause-banner" role="alert">
@@ -1422,18 +1552,23 @@ export function App({ boot }: { boot: Boot }) {
                     ]}
                   />
                 ) : null}
-                <button type="button" className="cmdk" onClick={() => setPaletteOpen(true)} aria-label="Open command palette">
+                <button
+                  type="button"
+                  className="cmdk"
+                  onClick={() => setPaletteOpen(true)}
+                  aria-keyshortcuts="Control+K Meta+K"
+                >
                   <span className="l-long">Jump to</span>
-                  <span className="kbd">{shortcutK}</span>
+                  <span className="kbd" aria-hidden="true">{shortcutK}</span>
                 </button>
               </div>
             </header>
 
-            {/* P1-10 Distinct error panel keeping last good data below when available */}
-            {error ? (
+            {/* Show compact error bar only on Runs when stale rows exist; empty Runs and other views render ErrorState */}
+            {error && route.view === 'runs' && runs.length > 0 ? (
               <div className="error-bar" role="alert">
                 <div className="error-bar-l">
-                  <strong>Cannot reach faber-controller</strong>
+                  <strong>Cannot reach the Faber controller</strong>
                   <span>{error}</span>
                   {lastUpdatedAt ? (
                     <span className="muted" title={absTime(lastUpdatedAt)}>
@@ -1469,7 +1604,8 @@ export function App({ boot }: { boot: Boot }) {
                 searchRef={searchRef}
                 rowRefs={rowRefs.current}
                 now={now}
-                hasError={Boolean(error)}
+                error={error}
+                onRetry={() => void refreshRuns()}
                 onPhaseChange={(f) => updateRoute({ phase: f }, 'replace')}
                 onQueryChange={(q) => updateRoute({ q }, 'replace')}
                 onPolicyChange={(policy) => updateRoute({ policy }, 'replace')}
@@ -1487,9 +1623,9 @@ export function App({ boot }: { boot: Boot }) {
                 onSelectRow={onSelectResourceRow}
                 onSyncSelected={onSyncSelectedResource}
                 onOpenRun={(id) => navigateView('runs', { run: id })}
-                onTriggerUpgrade={handleTriggerUpgrade}
+                onTriggerUpgrade={requestTriggerUpgrade}
                 onOpenQuarantineDialog={(target) => setQuarantineTarget(target)}
-                onUnquarantineUpgrade={handleUnquarantineUpgrade}
+                onUnquarantineUpgrade={requestUnquarantineUpgrade}
                 readOnly={readOnly}
                 now={now}
                 rev={resourceRev}
@@ -1506,6 +1642,7 @@ export function App({ boot }: { boot: Boot }) {
               detailError={detailError}
               diff={diff}
               loading={loadingDetail}
+              loadingDiff={loadingDiff}
               readOnly={readOnly}
               busy={busy}
               canDecide={canDecide}
@@ -1513,7 +1650,7 @@ export function App({ boot }: { boot: Boot }) {
               rejectOpen={rejectOpen}
               tab={route.tab}
               onTabChange={(tab) => updateRoute({ tab }, 'replace')}
-              onApproveClick={() => void commitDecision(true)}
+              onApproveClick={handleApproveStep}
               onCancelApproveArm={() => setArm(null)}
               onRejectOpenChange={(open) => {
                 setArm(null);
@@ -1531,6 +1668,7 @@ export function App({ boot }: { boot: Boot }) {
               }}
               clearSelectionLabel={isNarrow ? 'Back to runs' : 'Show latest run'}
               onCloseSheet={hasMobileRunSheet ? () => updateRoute({ run: null }, 'push') : undefined}
+              isMobileSheet={isNarrow && hasMobileRunSheet}
               now={now}
             />
           ) : null}
@@ -1539,6 +1677,7 @@ export function App({ boot }: { boot: Boot }) {
             <DetailSheet
               resource={selectedResource}
               runs={runs}
+              isMobileSheet={isNarrow && hasDetailSheet}
               readOnly={readOnly}
               onClose={() => {
                 setSelectedResource(null);
@@ -1547,10 +1686,10 @@ export function App({ boot }: { boot: Boot }) {
               onOpenRun={(id) => navigateView('runs', { run: id })}
               onViewPolicyRuns={(policyName) => navigateView('runs', { policy: policyName, phase: 'all', q: '' })}
               onTriggerAutomation={handleTriggerAutomation}
-              onResetCircuit={handleResetCircuit}
+              onResetCircuit={requestResetCircuit}
               onPromoteMemory={handlePromoteMemory}
               onDeleteMemory={handleDeleteMemory}
-              onTriggerUpgrade={handleTriggerUpgrade}
+              onTriggerUpgrade={requestTriggerUpgrade}
               onOpenQuarantineDialog={(obs) =>
                 setQuarantineTarget({
                   namespace: obs.tenantNamespace,
@@ -1560,7 +1699,7 @@ export function App({ boot }: { boot: Boot }) {
                   locked: true,
                 })
               }
-              onUnquarantineUpgrade={handleUnquarantineUpgrade}
+              onUnquarantineUpgrade={requestUnquarantineUpgrade}
               now={now}
             />
           ) : null}
@@ -1583,6 +1722,12 @@ export function App({ boot }: { boot: Boot }) {
           target={quarantineTarget}
           busy={quarantineBusy}
           onSubmit={handleQuarantineUpgrade}
+        />
+        <ConfirmActionDialog
+          request={confirmAction}
+          busy={confirmBusy}
+          onClose={() => setConfirmAction(null)}
+          onConfirm={() => void executeConfirmAction()}
         />
         <DiffDialog
           open={diffOpen}
@@ -1621,9 +1766,9 @@ function ResourceViewSwitch(p: {
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
   onOpenRun: (runId: string) => void;
-  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void>;
+  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void> | void;
   onOpenQuarantineDialog: (target: QuarantineDialogTarget) => void;
-  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void>;
+  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void> | void;
   readOnly: boolean;
   now: number;
   rev: number;
@@ -1675,7 +1820,8 @@ function RunsPane(p: {
   searchRef: React.RefObject<HTMLInputElement | null>;
   rowRefs: Map<string, HTMLElement>;
   now: number;
-  hasError: boolean;
+  error: string | null;
+  onRetry: () => void;
   onPhaseChange: (f: PhaseFilter) => void;
   onQueryChange: (q: string) => void;
   onPolicyChange: (policy: string) => void;
@@ -1690,7 +1836,6 @@ function RunsPane(p: {
   const cost = w ? w.costUsd : (o?.totalCostUsd ?? 0);
   const ok = w ? (w.byPhase.Succeeded ?? 0) : null;
   const failed = w ? (w.byPhase.Failed ?? 0) : null;
-  const winLabel = p.win === '7d' ? 'in 7 days' : p.win === '30d' ? 'in 30 days' : 'since install';
 
   const onRowKey = (e: ReactKeyEvent<HTMLElement>, id: string) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -1703,7 +1848,7 @@ function RunsPane(p: {
     <>
       <div className="metrics" id="metrics-panel" role="tabpanel" aria-labelledby={`win-${p.win}`}>
         <div className="metric">
-          <div className="l">{`Runs ${winLabel}`}</div>
+          <div className="l">Runs</div>
           <div className="v mono">{total}</div>
           <div className="s">{ok === null ? `${o?.activeRuns ?? 0} active now` : `${ok} succeeded, ${failed} failed`}</div>
         </div>
@@ -1719,10 +1864,10 @@ function RunsPane(p: {
         <div className="metric">
           <div className="l">Verified pull requests</div>
           <div className="v mono">{o?.prs.verified ?? 0}</div>
-          <div className="s">{`${o?.prs.merged ?? 0} merged since install`}</div>
+          <div className="s">{`${o?.prs.merged ?? 0} merged all time`}</div>
         </div>
         <div className="metric">
-          <div className="l">{`Model spend ${winLabel}`}</div>
+          <div className="l">Model spend</div>
           <div className="v mono">{usd(cost)}</div>
           <div className="s">{total > 0 ? `${usd(cost / total)} per run` : 'no runs yet'}</div>
         </div>
@@ -1747,7 +1892,6 @@ function RunsPane(p: {
                   key={f.key}
                   type="button"
                   title={f.fullLabel ?? f.label}
-                  aria-label={f.fullLabel ?? f.label}
                   aria-pressed={p.phaseFilter === f.key}
                   onClick={() => p.onPhaseChange(f.key)}
                 >
@@ -1777,7 +1921,9 @@ function RunsPane(p: {
       </div>
 
       {p.runs.length === 0 ? (
-        p.hasError && p.total === 0 ? null : (
+        p.error && p.total === 0 ? (
+          <ErrorState message={p.error} onRetry={p.onRetry} />
+        ) : (
           <div className="empty">
             {p.total === 0 ? (
               <>
@@ -1820,34 +1966,44 @@ function RunsPane(p: {
               {p.runs.map((r) => {
                 const summary = runProposal(r);
                 const chg = changeBadge(r.evidence);
+                const isSelected = r.id === p.selected;
                 return (
                   <tr
                     key={r.id}
-                    tabIndex={0}
                     className={p.flashedRunId === r.id ? 'sse-flash' : undefined}
                     ref={(el) => {
                       if (el) p.rowRefs.set(r.id, el);
                       else p.rowRefs.delete(r.id);
                     }}
-                    aria-selected={r.id === p.selected}
+                    data-selected={isSelected || undefined}
                     onClick={() => p.onSelect(r.id)}
-                    onKeyDown={(e) => onRowKey(e, r.id)}
                   >
                     <td>
-                      <div className="run-cell-stack">
-                        <span className="run-cell-title" data-allow-clip title={summary}>
-                          {summary}
-                        </span>
-                        <span className="run-cell-sub ink2" data-allow-clip title={`${r.policyName} / ${r.name}`}>
-                          <span className="mono">{r.name}</span>
-                          {!r.name.startsWith(`${r.policyName}-`) ? (
-                            <>
-                              <span className="sep" aria-hidden="true"> / </span>
-                              <span>{r.policyName}</span>
-                            </>
-                          ) : null}
-                        </span>
-                      </div>
+                      <button
+                        type="button"
+                        className="row-select-btn"
+                        aria-pressed={isSelected}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          p.onSelect(r.id);
+                        }}
+                        onKeyDown={(e) => onRowKey(e, r.id)}
+                      >
+                        <div className="run-cell-stack">
+                          <span className="run-cell-title" data-allow-clip title={summary}>
+                            {summary}
+                          </span>
+                          <span className="run-cell-sub ink2" data-allow-clip title={`${r.policyName} / ${r.name}`}>
+                            <span className="mono">{r.name}</span>
+                            {!r.name.startsWith(`${r.policyName}-`) ? (
+                              <>
+                                <span className="sep" aria-hidden="true"> / </span>
+                                <span>{r.policyName}</span>
+                              </>
+                            ) : null}
+                          </span>
+                        </div>
+                      </button>
                     </td>
                     <td className="mono ink2 nw col-wide">{chg || <span className="muted">None</span>}</td>
                     <td>
@@ -1870,34 +2026,40 @@ function RunsPane(p: {
           <ul className="runs-mobile-list" aria-label="Runs">
             {p.runs.map((r) => {
               const summary = runProposal(r);
+              const isSelected = r.id === p.selected;
               return (
                 <li
                   key={r.id}
-                  tabIndex={0}
-                  className={`runs-mobile-row${r.id === p.selected ? ' is-selected' : ''}${p.flashedRunId === r.id ? ' sse-flash' : ''}`}
-                  aria-selected={r.id === p.selected}
-                  onClick={() => p.onSelect(r.id)}
-                  onKeyDown={(e) => onRowKey(e, r.id)}
+                  className={`runs-mobile-row${isSelected ? ' is-selected' : ''}${p.flashedRunId === r.id ? ' sse-flash' : ''}`}
+                  data-selected={isSelected || undefined}
                 >
-                  <div className="rm-line1">
-                    <span className="rm-policy" data-allow-clip>
-                      {summary}
-                    </span>
-                    <PhaseBadge phase={r.phase} />
-                  </div>
-                  <div className="rm-line2">
-                    <span className="mono rm-name" data-allow-clip>
-                      {r.name}
-                    </span>
-                    <span className="rm-age ink2 nw" title={absTime(r.startedAt)}>
-                      {ago(r.startedAt, p.now)}
-                    </span>
-                  </div>
-                  {target(r) ? (
-                    <div className="rm-target ink2 mono" data-allow-clip>
-                      {target(r)}
+                  <button
+                    type="button"
+                    className="runs-mobile-btn"
+                    aria-pressed={isSelected}
+                    onClick={() => p.onSelect(r.id)}
+                    onKeyDown={(e) => onRowKey(e, r.id)}
+                  >
+                    <div className="rm-line1">
+                      <span className="rm-policy" data-allow-clip>
+                        {summary}
+                      </span>
+                      <PhaseBadge phase={r.phase} />
                     </div>
-                  ) : null}
+                    <div className="rm-line2">
+                      <span className="mono rm-name" data-allow-clip>
+                        {r.name}
+                      </span>
+                      <span className="rm-age ink2 nw" title={absTime(r.startedAt)}>
+                        {ago(r.startedAt, p.now)}
+                      </span>
+                    </div>
+                    {target(r) ? (
+                      <div className="rm-target ink2 mono" data-allow-clip>
+                        {target(r)}
+                      </div>
+                    ) : null}
+                  </button>
                 </li>
               );
             })}

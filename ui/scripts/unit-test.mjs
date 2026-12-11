@@ -3,7 +3,7 @@ import test from 'node:test';
 import { APIError, defaultStatusMessage, describeAPIError, isRetryableStatus } from '../src/api.ts';
 import { countCatalogEcosystems, filterCatalogPacks, packEcosystems, sortCatalogPacks } from '../src/catalogModel.ts';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction } from '../src/decisionGuard.ts';
-import { runProposal } from '../src/format.ts';
+import { mergeHeadRuns, runProposal } from '../src/format.ts';
 import {
   buildUpgradesSummary,
   clusterHealthMeta,
@@ -19,7 +19,8 @@ import {
   updateTypeTone,
 } from '../src/upgradesModel.ts';
 import { buildActivityStages } from '../src/activityModel.ts';
-import { buildHash, parseRoute } from '../src/urlState.ts';
+import { formatFreezeWindow, protectedWorkloadScope } from '../src/trustPolicyModel.ts';
+import { buildHash, buildNavGroups, parseRoute, VALID_VIEWS } from '../src/urlState.ts';
 
 test('P1-1: approve/reject is blocked on any non-runs view', () => {
   const ctx = {
@@ -531,4 +532,59 @@ test('ActivityStory: groups llm_turn with dispatched tools, extracts reasoning h
   assert.ok(story.cards[1].headline.includes('Inspecting the webhook configuration'));
   assert.equal(story.cards[2].actions[0].label, 'Decoded TLS certificate');
   assert.ok(story.waterfall.some((w) => w.category === 'codemode'));
+});
+
+test('Navigation: every active view in VALID_VIEWS is reachable from buildNavGroups', () => {
+  const standaloneKeys = new Set(buildNavGroups().flatMap((g) => g.items.map((i) => i.key)));
+  const hubKeys = new Set(buildNavGroups('hub').flatMap((g) => g.items.map((i) => i.key)));
+  const fleetOnly = new Set(['targetclusters', 'fleet']);
+
+  for (const view of VALID_VIEWS) {
+    assert.ok(hubKeys.has(view), `hub navGroups missing view: ${view}`);
+    if (!fleetOnly.has(view)) {
+      assert.ok(standaloneKeys.has(view), `standalone navGroups missing view: ${view}`);
+    }
+  }
+  const evidence = buildNavGroups().find((g) => g.label === 'Evidence');
+  assert.ok(evidence, 'Evidence nav group exists');
+  assert.deepEqual(
+    evidence.items.map((i) => i.key),
+    ['scorecard', 'memory', 'audit'],
+  );
+});
+
+test('SSE head merge updates changed runs in place while preserving older loaded pages', () => {
+  const existing = [
+    { id: 'r-3', phase: 'WaitingApproval' },
+    { id: 'r-2', phase: 'Succeeded' },
+    { id: 'r-1', phase: 'Succeeded' },
+  ];
+  const head = [
+    { id: 'r-4', phase: 'Running' },
+    { id: 'r-3', phase: 'Approved' },
+  ];
+  assert.deepEqual(mergeHeadRuns(head, existing), [
+    { id: 'r-4', phase: 'Running' },
+    { id: 'r-3', phase: 'Approved' },
+    { id: 'r-2', phase: 'Succeeded' },
+    { id: 'r-1', phase: 'Succeeded' },
+  ]);
+});
+
+test('trust policy freeze windows follow the controller hour rules', () => {
+  assert.equal(formatFreezeWindow({ name: 'w', daysOfWeek: ['Sat', 'Sun'], startHour: 0, endHour: 0 }), 'Sat, Sun, all day UTC');
+  assert.equal(formatFreezeWindow({ name: 'w', startHour: 9, endHour: 17, timezone: 'Europe/Berlin' }), 'Every day, 09:00 to 17:00 Europe/Berlin');
+  assert.equal(formatFreezeWindow({ name: 'w', daysOfWeek: ['Fri'], startHour: 22, endHour: 6 }), 'Fri, 22:00 to 06:00 next day UTC');
+});
+
+test('protected workload scope lists every selector and defaults namespaces to All', () => {
+  assert.deepEqual(protectedWorkloadScope({ name: 'p', workloadNames: ['api'], forbidMemoryReduction: true }), [
+    { k: 'Namespaces', v: 'All' },
+    { k: 'Workloads', v: 'api' },
+    { k: 'Memory', v: 'No reductions' },
+  ]);
+  assert.deepEqual(protectedWorkloadScope({ namespaces: ['data'], pathPatterns: ['apps/data/**'] }), [
+    { k: 'Namespaces', v: 'data' },
+    { k: 'Paths', v: 'apps/data/**' },
+  ]);
 });

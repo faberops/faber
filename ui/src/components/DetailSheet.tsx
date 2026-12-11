@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, describeAPIError } from '../api';
 import { categoryLabel } from '../catalogModel';
+import { formatFreezeWindow, protectedWorkloadScope } from '../trustPolicyModel';
 import { absTime, ago, host, safeHttpUrl, safeUrlPath, shortDigest, usd } from '../format';
 import {
   clusterHealthMeta,
@@ -26,6 +27,7 @@ import type {
   VersionQuarantine,
 } from '../types';
 import { Badge, Copy, PhaseBadge, Ready, TrustLabel } from './Badge';
+import { useMobileSheetFocus } from './Dialogs';
 import { BackIcon, CloseIcon } from './Icons';
 
 export type SelectedResource =
@@ -49,12 +51,13 @@ export interface DetailSheetProps {
   onOpenRun: (runId: string) => void;
   onViewPolicyRuns: (policyName: string) => void;
   onTriggerAutomation: (ns: string, name: string) => Promise<void>;
-  onResetCircuit: (ns: string, name: string) => Promise<void>;
+  onResetCircuit: (ns: string, name: string) => Promise<void> | void;
   onPromoteMemory: (id: string) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
-  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void>;
+  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void> | void;
   onOpenQuarantineDialog: (obs: UpgradeObservation) => void;
-  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void>;
+  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void> | void;
+  isMobileSheet?: boolean;
   now: number;
 }
 
@@ -66,6 +69,8 @@ export function DetailSheet(p: DetailSheetProps) {
   // Catalog detail fetch + render preview state
   const [packDetail, setPackDetail] = useState<CatalogPackDetail | null>(null);
   const [packLoading, setPackLoading] = useState(false);
+  const [packError, setPackError] = useState<string | null>(null);
+  const [packRetryKey, setPackRetryKey] = useState(0);
   const [renderedYaml, setRenderedYaml] = useState<string | null>(null);
   const [renderBusy, setRenderBusy] = useState(false);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -87,11 +92,7 @@ export function DetailSheet(p: DetailSheetProps) {
                 ? resource.item.id
                 : `${resource.item.namespace}/${resource.item.name}`;
 
-  useEffect(() => {
-    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-      window.requestAnimationFrame(() => backBtnRef.current?.focus());
-    }
-  }, [itemKey]);
+  useMobileSheetFocus(Boolean(p.isMobileSheet), itemKey, backBtnRef);
 
   useEffect(() => {
     renderSeqRef.current++;
@@ -100,22 +101,29 @@ export function DetailSheet(p: DetailSheetProps) {
     setRenderError(null);
     setRenderBusy(false);
     setPackDetail(null);
+    setPackError(null);
     if (resource.kind !== 'catalog') return;
     const ac = new AbortController();
     setPackLoading(true);
     void api
       .catalogPack(resource.item.category, resource.item.name, ac.signal)
       .then((d) => {
-        if (!ac.signal.aborted) setPackDetail(d);
+        if (!ac.signal.aborted) {
+          setPackDetail(d);
+          setPackError(null);
+        }
       })
-      .catch(() => {
-        if (!ac.signal.aborted) setPackDetail(null);
+      .catch((e: unknown) => {
+        if (!ac.signal.aborted) {
+          setPackDetail(null);
+          setPackError(describeAPIError(e).message);
+        }
       })
       .finally(() => {
         if (!ac.signal.aborted) setPackLoading(false);
       });
     return () => ac.abort();
-  }, [resource.kind, itemKey]);
+  }, [resource.kind, itemKey, packRetryKey]);
 
   const title =
     resource.kind === 'catalog'
@@ -161,7 +169,12 @@ export function DetailSheet(p: DetailSheetProps) {
         : [];
 
   return (
-    <section className="inspector detail-sheet" aria-label={`Details for ${title}`}>
+    <section
+      className="inspector detail-sheet"
+      aria-label={`Details for ${title}`}
+      role={p.isMobileSheet ? 'dialog' : undefined}
+      aria-modal={p.isMobileSheet ? true : undefined}
+    >
       <header className="insp-head">
         <div className="insp-r1">
           <div className="insp-r1-l">
@@ -357,6 +370,18 @@ export function DetailSheet(p: DetailSheetProps) {
               </div>
 
               {packLoading ? <p className="muted text-[12px] mt-3" role="status">Loading pack schema</p> : null}
+              {packError ? (
+                <div className="failure-block mt-3" role="alert">
+                  <p>Could not load pack schema: {packError}</p>
+                  <button
+                    type="button"
+                    className="btn btn-sm mt-2"
+                    onClick={() => setPackRetryKey((k) => k + 1)}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : null}
 
               <div className="sheet-actions mt-4">
                 <button
@@ -496,7 +521,13 @@ export function DetailSheet(p: DetailSheetProps) {
             <div className="insp-sec">
               <h3>
                 <span>Trust policy</span>
-                {resource.item.status.freezeActive ? <Badge tone="warn">Freeze active</Badge> : <Badge tone="dim">Normal</Badge>}
+                {resource.item.spec.killSwitch ? (
+                  <Badge tone="fail">Kill switch on</Badge>
+                ) : resource.item.status.freezeActive ? (
+                  <Badge tone="warn">Freeze active</Badge>
+                ) : (
+                  <Badge tone="dim">Normal</Badge>
+                )}
               </h3>
               <div className="kv">
                 <span className="k">Namespace</span>
@@ -505,8 +536,62 @@ export function DetailSheet(p: DetailSheetProps) {
                 <span className="v"><TrustLabel level={resource.item.spec.defaultCeiling ?? 'HITL'} /></span>
                 <span className="k">Matched automations</span>
                 <span className="v mono">{resource.item.status.matchedAutomations ?? 0}</span>
-                <span className="k">Protected workloads</span>
-                <span className="v mono">{resource.item.spec.protectedWorkloads?.length ?? 0}</span>
+                <span className="k">Approvals needed</span>
+                <span className="v mono">{resource.item.spec.approvers?.minVotes || 1}</span>
+                {resource.item.spec.budgets?.maxActionsPerDay ? (
+                  <>
+                    <span className="k">Actions per day</span>
+                    <span className="v mono">{resource.item.spec.budgets.maxActionsPerDay}</span>
+                  </>
+                ) : null}
+                {resource.item.spec.budgets?.maxCostUsdPerDay ? (
+                  <>
+                    <span className="k">Spend per day</span>
+                    <span className="v mono">{`$${resource.item.spec.budgets.maxCostUsdPerDay}`}</span>
+                  </>
+                ) : null}
+              </div>
+              <div className="insp-sec mt-4">
+                <h3><span>Change freeze windows</span></h3>
+                {resource.item.spec.changeFreeze?.length ? (
+                  <div className="kv">
+                    {resource.item.spec.changeFreeze.map((w, i) => (
+                      <div key={`${w.name}-${i}`} className="contents">
+                        <span className="k">{w.name}</span>
+                        <span className="v">{formatFreezeWindow(w)}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted">None. Autonomy is never capped by schedule.</p>
+                )}
+              </div>
+              <div className="insp-sec mt-4">
+                <h3><span>Protected workloads</span></h3>
+                {resource.item.spec.protectedWorkloads?.length ? (
+                  resource.item.spec.protectedWorkloads.map((r, i) => (
+                    <div key={`${r.name ?? ''}-${i}`} className="kv mt-2">
+                      <span className="k">Rule</span>
+                      <span className="v mono">{r.name || `rule ${i + 1}`}</span>
+                      {protectedWorkloadScope(r).map((s) => (
+                        <div key={s.k} className="contents">
+                          <span className="k">{s.k}</span>
+                          <span className="v">{s.v}</span>
+                        </div>
+                      ))}
+                      <span className="k">Ceiling</span>
+                      <span className="v"><TrustLabel level={r.ceiling || 'HITL'} /></span>
+                      {r.reason ? (
+                        <>
+                          <span className="k">Reason</span>
+                          <span className="v">{r.reason}</span>
+                        </>
+                      ) : null}
+                    </div>
+                  ))
+                ) : (
+                  <p className="muted">None</p>
+                )}
               </div>
               {resource.item.spec.actionCeilings?.length ? (
                 <div className="insp-sec mt-4">

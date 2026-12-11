@@ -20,6 +20,7 @@ import type { Evidence, Run, RunDetail, RunStep, TrustDecision } from '../types'
 import type { InspectorTab } from '../urlState';
 import { ActivityLog } from './ActivityLog';
 import { Badge, Copy, Pass, PhaseBadge, TrustLabel } from './Badge';
+import { useMobileSheetFocus } from './Dialogs';
 import { BackIcon, ExpandIcon } from './Icons';
 import { Tabs } from './Tabs';
 
@@ -37,6 +38,7 @@ export interface InspectorProps {
   detailError?: DetailError | null;
   diff: string | null;
   loading: boolean;
+  loadingDiff?: boolean;
   readOnly: boolean;
   busy: boolean;
   canDecide: boolean;
@@ -54,6 +56,7 @@ export interface InspectorProps {
   onClearSelection?: () => void;
   clearSelectionLabel?: string;
   onCloseSheet?: () => void;
+  isMobileSheet?: boolean;
   now: number;
 }
 
@@ -263,6 +266,7 @@ export function Inspector(p: InspectorProps) {
   const [rejectReason, setRejectReason] = useState('');
   const [cancelArmed, setCancelArmed] = useState(false);
   const rejectInputRef = useRef<HTMLInputElement>(null);
+  const backBtnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setRejectReason('');
@@ -284,13 +288,21 @@ export function Inspector(p: InspectorProps) {
   const expirySoon = expiryMins !== null && expiryMins < 10;
 
 
+  useMobileSheetFocus(Boolean(p.isMobileSheet), run?.id ?? p.detailError?.runId ?? null, backBtnRef);
+
   return (
-    <section className="inspector" aria-label="Run inspector">
+    <section
+      className="inspector"
+      aria-label="Run inspector"
+      role={p.isMobileSheet ? 'dialog' : undefined}
+      aria-modal={p.isMobileSheet ? true : undefined}
+    >
       <header className="insp-head">
         <div className="insp-r1">
           <div className="insp-r1-l">
             {p.onCloseSheet ? (
               <button
+                ref={backBtnRef}
                 type="button"
                 className="sheet-back"
                 onClick={p.onCloseSheet}
@@ -500,7 +512,7 @@ export function Inspector(p: InspectorProps) {
                     <DiffPanel
                       run={run}
                       text={matchedDiff}
-                      loading={p.loading && !matchedDetail}
+                      loading={Boolean(p.loadingDiff) || (p.loading && !matchedDetail)}
                       artifactId={diffArt?.id ?? null}
                       onExpand={p.onExpandDiff}
                     />
@@ -691,6 +703,14 @@ export function Inspector(p: InspectorProps) {
             </div>
           ) : waiting ? (
             <>
+              {matchedDetail?.approval?.state === 'Pending' && matchedDetail?.approval?.decision === 'approved' ? (
+                <div className="quorum-banner" role="status">
+                  <span>
+                    Approval recorded{matchedDetail.approval.decidedBy ? ` by ${matchedDetail.approval.decidedBy}` : ''}.
+                    Waiting for remaining approvers before this run resumes.
+                  </span>
+                </div>
+              ) : null}
               <div className="trust-note-sentence">
                 <span>{trustSentence(td)}</span>
                 {matchedDetail?.approval?.expiresAt ? (

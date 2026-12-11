@@ -40,7 +40,7 @@ export interface RouteState {
   event: string;
 }
 
-const VALID_VIEWS = new Set<string>([
+export const VALID_VIEWS = new Set<string>([
   'runs',
   'automations',
   'upgrades',
@@ -54,6 +54,46 @@ const VALID_VIEWS = new Set<string>([
   'targetclusters',
   'fleet',
 ]);
+
+export interface NavGroupDef {
+  label: string;
+  items: { key: ViewKey; label: string }[];
+}
+
+export function buildNavGroups(fleetRole?: string): NavGroupDef[] {
+  const cfgItems: { key: ViewKey; label: string }[] = [
+    { key: 'catalog', label: 'Catalog' },
+    { key: 'connectors', label: 'Connectors' },
+    { key: 'repositories', label: 'Repositories' },
+    { key: 'trustpolicies', label: 'Trust policies' },
+  ];
+  if (fleetRole === 'hub') {
+    cfgItems.push({ key: 'targetclusters', label: 'Target clusters' });
+    cfgItems.push({ key: 'fleet', label: 'Fleet' });
+  }
+  return [
+    {
+      label: 'Operate',
+      items: [
+        { key: 'runs', label: 'Runs' },
+        { key: 'automations', label: 'Automations' },
+        { key: 'upgrades', label: 'Upgrades' },
+      ],
+    },
+    {
+      label: 'Evidence',
+      items: [
+        { key: 'scorecard', label: 'Scorecard' },
+        { key: 'memory', label: 'Memory' },
+        { key: 'audit', label: 'Audit' },
+      ],
+    },
+    {
+      label: 'Configure',
+      items: cfgItems,
+    },
+  ];
+}
 
 const VALID_TABS = new Set<string>(['change', 'evidence', 'trace']);
 const VALID_PHASES = new Set<string>(['all', 'waiting', 'running', 'failed', 'done']);

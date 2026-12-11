@@ -16,9 +16,38 @@
           }
         ],
         "protectedWorkloads": [
-          {},
-          {}
-        ]
+          {
+            "name": "payments-core",
+            "namespaces": [
+              "payments"
+            ],
+            "workloadNames": [
+              "api",
+              "ledger"
+            ],
+            "forbidMemoryReduction": true,
+            "ceiling": "HITL",
+            "reason": "Card traffic, a bad rollout costs revenue"
+          },
+          {
+            "name": "postgres-data",
+            "namespaces": [
+              "data"
+            ],
+            "pathPatterns": [
+              "apps/data/postgres-*/**"
+            ],
+            "ceiling": "Observe",
+            "reason": "Stateful primary, changes go through the DBA"
+          }
+        ],
+        "approvers": {
+          "minVotes": 1
+        },
+        "budgets": {
+          "maxActionsPerDay": 20,
+          "maxCostUsdPerDay": "5.00"
+        }
       },
       "status": {
         "matchedAutomations": 4,
@@ -29,7 +58,28 @@
       "name": "weekend-freeze",
       "namespace": "faber",
       "spec": {
-        "defaultCeiling": "Observe"
+        "defaultCeiling": "Observe",
+        "changeFreeze": [
+          {
+            "name": "friday-evening",
+            "daysOfWeek": [
+              "Fri"
+            ],
+            "startHour": 22,
+            "endHour": 0,
+            "timezone": "Europe/Berlin"
+          },
+          {
+            "name": "weekend",
+            "daysOfWeek": [
+              "Sat",
+              "Sun"
+            ],
+            "startHour": 0,
+            "endHour": 0,
+            "timezone": "Europe/Berlin"
+          }
+        ]
       },
       "status": {
         "matchedAutomations": 6,

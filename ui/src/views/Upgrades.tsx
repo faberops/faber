@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
-import { api } from '../api';
+import { api, describeAPIError } from '../api';
 import { Badge, Copy, PhaseBadge } from '../components/Badge';
 import type { SelectedResource } from '../components/DetailSheet';
+import { ErrorState } from '../components/ErrorState';
 import type { QuarantineDialogTarget } from '../components/Dialogs';
 import { Tabs } from '../components/Tabs';
 import { absTime, ago, safeHttpUrl, shortDigest } from '../format';
@@ -30,7 +31,7 @@ let cachedUpgrades: Load<UpgradesListResponse> | undefined;
 function settleUpgrades(signal?: AbortSignal): Promise<Load<UpgradesListResponse>> {
   return api.upgrades({}, signal).then(
     (data) => ({ state: 'ok', data }) as const,
-    (e: unknown) => ({ state: 'error', error: e instanceof Error ? e.message : String(e) }) as const,
+    (e: unknown) => ({ state: 'error', error: describeAPIError(e).message }) as const,
   );
 }
 
@@ -62,9 +63,9 @@ export interface UpgradesViewProps {
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
   onOpenRun: (runId: string) => void;
-  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void>;
+  onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void> | void;
   onOpenQuarantineDialog: (target: QuarantineDialogTarget) => void;
-  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void>;
+  onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void> | void;
   readOnly: boolean;
   now: number;
   rev: number;
@@ -194,15 +195,7 @@ export function UpgradesView(p: UpgradesViewProps) {
   }
 
   if (load.state === 'error') {
-    return (
-      <div className="error-panel" role="alert">
-        <strong>Cannot reach faber-controller</strong>
-        <p>{load.error}</p>
-        <button type="button" className="btn" onClick={reload}>
-          Retry
-        </button>
-      </div>
-    );
+    return <ErrorState message={load.error} onRetry={reload} />;
   }
 
   return (
