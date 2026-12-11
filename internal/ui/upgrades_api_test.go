@@ -26,11 +26,11 @@ type stubUpgradeTriggerer struct {
 	triggered []string
 }
 
-func (s *stubUpgradeTriggerer) TriggerPackageNow(_ context.Context, namespace, automationName, _, packageName, _ string, authorize func(*faberv1beta1.Automation) error) (*faberv1beta1.AutomationRun, error) {
+func (s *stubUpgradeTriggerer) TriggerPackageNow(ctx context.Context, namespace, automationName, _, packageName, _ string, authorize func(context.Context, *faberv1beta1.Automation) error) (*faberv1beta1.AutomationRun, error) {
 	if automationName == "" {
 		automationName = "gitops-upgrades"
 	}
-	if err := authorize(&faberv1beta1.Automation{ObjectMeta: metav1.ObjectMeta{Name: automationName, Namespace: namespace}}); err != nil {
+	if err := authorize(ctx, &faberv1beta1.Automation{ObjectMeta: metav1.ObjectMeta{Name: automationName, Namespace: namespace}}); err != nil {
 		return nil, err
 	}
 	s.triggered = append(s.triggered, namespace+"/"+automationName+"/"+packageName)

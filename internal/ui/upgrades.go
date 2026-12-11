@@ -27,7 +27,7 @@ import (
 // UpgradeTriggerer triggers immediate soak-bypassing upgrade runs and surfaces
 // live cluster pre-flight scan snapshots. *trigger.DependencyScanPoller implements this interface.
 type UpgradeTriggerer interface {
-	TriggerPackageNow(ctx context.Context, namespace, automationName, repo, packageName, targetVersion string, authorize func(*faberv1beta1.Automation) error) (*faberv1beta1.AutomationRun, error)
+	TriggerPackageNow(ctx context.Context, namespace, automationName, repo, packageName, targetVersion string, authorize func(context.Context, *faberv1beta1.Automation) error) (*faberv1beta1.AutomationRun, error)
 	PackageHealthSnapshots(namespace string) []trigger.PackageScanSnapshot
 }
 
@@ -443,8 +443,8 @@ func (s *Server) handleTriggerUpgrade(w http.ResponseWriter, r *http.Request) {
 	actor := s.resolveRequestActor(r.Context())
 	principal, verified := PrincipalFromContext(r.Context())
 	var denialStatus int
-	authorize := func(auto *faberv1beta1.Automation) error {
-		code, msg := s.authorizePolicyOwner(r.Context(), auto, "", "trigger", principal, verified, actor)
+	authorize := func(ctx context.Context, auto *faberv1beta1.Automation) error {
+		code, msg := s.authorizePolicyOwner(ctx, auto, "trigger", principal, verified, actor)
 		if code != 0 {
 			denialStatus = code
 			return errors.New(msg)
@@ -469,7 +469,7 @@ func (s *Server) handleTriggerUpgrade(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if err = authorize(&auto); err == nil {
+		if err = authorize(r.Context(), &auto); err == nil {
 			run, err = s.createDirectManualUpgradeRun(r.Context(), ns, req)
 		}
 	default:

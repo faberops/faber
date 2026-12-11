@@ -19,6 +19,10 @@ GitHub supports two authentication modes:
 - **Required Permissions**: `contents: write`, `pull_requests: write`, `issues: write`, and `metadata: read` on the target repository only. Exclude the app or token from branch-protection bypass rules.
 - **GitHub Enterprise**: Set `apiBaseUrl` (or `spec.forge.baseUrl`) to your enterprise API URL (for example `https://github.example.com/api/v3`).
 
+### Review approvals
+
+Webhook approval of a waiting run requires a GitHub `pull_request_review` delivery with a valid `X-Hub-Signature-256` signature. Use a webhook Connector with a `secretRef` for the signing secret and either set `spec.config.webhookProvider: github` or configure `pullRequest` on the webhook trigger. Other forges use PR feedback polling for review approvals.
+
 ### Acknowledgement Reactions
 
 When a GitHub webhook (`issues`, `pull_request`, `issue_comment`, or `pull_request_review_comment`) triggers a run, Faber acknowledges lifecycle transitions with native reactions on the triggering issue, pull request, or comment instead of posting "working on it" comments. Comments are kept for findings and pull request links.
@@ -31,10 +35,6 @@ To enable reactions, set the webhook trigger's `connectorRef` to a Connector wit
 | Pull request opened | 🚀 | `rocket` |
 | Finished with nothing to change | 👍 | `+1` |
 | Run failed (reason in normal output) | 😕 | `confused` |
-
-### Review approvals
-
-Webhook approval of a waiting run requires a GitHub `pull_request_review` delivery with a valid `X-Hub-Signature-256` signature. Use a webhook Connector with a `secretRef` for the signing secret and either set `spec.config.webhookProvider: github` or configure `pullRequest` on the webhook trigger. Other forges use PR feedback polling for review approvals.
 
 Fine-grained PAT quickstart example:
 

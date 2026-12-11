@@ -853,7 +853,11 @@ func TestK8sAuthScopesEventReplayAndLiveStreamToAuthorizedNamespaces(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = resp.Body.Close() })
+		t.Cleanup(func() {
+			if err := resp.Body.Close(); err != nil {
+				t.Errorf("close SSE response: %v", err)
+			}
+		})
 		return resp
 	}
 	if resp := get("?namespace=team-a&runId=run-team-b"); resp.StatusCode != http.StatusNotFound {

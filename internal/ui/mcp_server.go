@@ -217,7 +217,7 @@ func (s *Server) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req 
 	origin := parseRequestOrigin(r)
 	actor := s.resolveRequestActor(r.Context())
 	principal, verified := PrincipalFromContext(r.Context())
-	if code, msg := s.authorizePolicyOwner(r.Context(), &matched.auto, "", "trigger", principal, verified, actor); code != 0 {
+	if code, msg := s.authorizePolicyOwner(r.Context(), &matched.auto, "trigger", principal, verified, actor); code != 0 {
 		s.writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}

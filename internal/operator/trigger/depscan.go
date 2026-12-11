@@ -887,7 +887,7 @@ func (p *DependencyScanPoller) ScanOnce(
 func (p *DependencyScanPoller) TriggerPackageNow(
 	ctx context.Context,
 	namespace, automationName, repoName, packageName, targetVersion string,
-	authorize func(*faberv1beta1.Automation) error,
+	authorize func(context.Context, *faberv1beta1.Automation) error,
 ) (*faberv1beta1.AutomationRun, error) {
 	ns := strings.TrimSpace(namespace)
 	pkg := strings.TrimSpace(packageName)
@@ -906,7 +906,7 @@ func (p *DependencyScanPoller) TriggerPackageNow(
 	if err != nil {
 		return nil, err
 	}
-	if err := authorize(auto); err != nil {
+	if err := authorize(ctx, auto); err != nil {
 		return nil, err
 	}
 

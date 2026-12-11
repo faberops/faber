@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ func newDynamicTestClient(objs ...runtime.Object) *dynamicfake.FakeDynamicClient
 	gvrToListKind := map[schema.GroupVersionResource]string{
 		{Group: "apps", Version: "v1", Resource: "deployments"}: "DeploymentList",
 		{Version: "v1", Resource: "pods"}:                       "PodList",
+		{Version: "v1", Resource: "secrets"}:                    "SecretList",
 	}
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind, objs...)
 }
@@ -276,7 +278,9 @@ func TestEvaluator_SecurityGuardsPlainTextAndProbeFailures(t *testing.T) {
 		t.Fatalf("add v1beta1: %v", err)
 	}
 
+	var plainRequests atomic.Int32
 	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		plainRequests.Add(1)
 		w.WriteHeader(http.StatusOK)
 		writeTestBody(t, w, "ok")
 	}))
@@ -335,12 +339,16 @@ func TestEvaluator_SecurityGuardsPlainTextAndProbeFailures(t *testing.T) {
 
 	for _, query := range []string{plainSrv.URL + "/health", "//" + strings.TrimPrefix(plainSrv.URL, "http://") + "/health"} {
 		checks := []faberv1beta1.PlaybookPreCheck{{Name: "health", Connector: &faberv1beta1.ConnectorPreCheck{
-			ConnectorType: faberv1beta1.ConnectorTypeWebhook, ConnectorRef: &faberv1beta1.LocalObjectRef{Name: "plain"},
+			ConnectorType: faberv1beta1.ConnectorTypeWebhook, ConnectorRef: &faberv1beta1.LocalObjectRef{Name: "dead"},
 			Query: query, PassWhen: `statusCode == 200`,
 		}}}
 		if _, err := eval.Evaluate(ctx, "apps", checks, nil); err == nil {
 			t.Errorf("Evaluate accepted a query naming another origin: %q", query)
 		}
+	}
+
+	if got := plainRequests.Load(); got != 1 {
+		t.Errorf("HTTP query overrides reached the unrelated origin: got %d requests, want 1", got)
 	}
 
 	deadRes, err := eval.Evaluate(ctx, "apps", []faberv1beta1.PlaybookPreCheck{{

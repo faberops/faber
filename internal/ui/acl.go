@@ -109,8 +109,8 @@ func (a *Authorizer) ResolveACLForAutomation(ctx context.Context, auto *faberv1b
 	if auto == nil || a == nil || a.k8sReader == nil {
 		return acl
 	}
-	tp, _ := trust.SelectMatchingPolicyForAutomation(ctx, a.k8sReader, auto)
-	if tp == nil || tp.Spec.Approvers == nil {
+	tp, err := trust.SelectMatchingPolicyForAutomation(ctx, a.k8sReader, auto)
+	if err != nil || tp == nil || tp.Spec.Approvers == nil {
 		return acl
 	}
 	ap := tp.Spec.Approvers
