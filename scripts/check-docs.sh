@@ -30,6 +30,12 @@ echo "OK: docs/reference/api.md and docs/reference/cli.md match make gen-docs by
 echo "Checking Helm values parity, chart version parity, relative links, and prose hygiene..."
 go run ./cmd/faber-docgen check --repo-root "${REPO_ROOT}"
 
+echo "Checking getting-started examples for retired Faber APIs and commands..."
+if grep -nE '\bfaberops\.dev/v1alpha1\b|\b(GitOpsRepository|ModelProfile)\b|\bfaberctl pack render\b' docs/getting-started/*.md; then
+  echo "FAIL: use current Faber API kinds and faberctl catalog install in getting-started examples." >&2
+  exit 1
+fi
+
 echo "Validating config/samples/ against CRD OpenAPI schemas and CEL rules..."
 go test -count=1 ./api/v1beta1 -run '^TestConfigSamplesValidAgainstCRDSchemas$'
 

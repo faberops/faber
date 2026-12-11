@@ -23,7 +23,7 @@ type HealthResponse struct {
 // VersionReport is the structured payload emitted by "faberctl version --json".
 type VersionReport struct {
 	CLIVersion string          `json:"cliVersion"`
-	Server     string          `json:"server"`
+	Server     string          `json:"server,omitempty"`
 	Health     *HealthResponse `json:"health,omitempty"`
 }
 

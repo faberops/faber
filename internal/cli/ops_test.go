@@ -19,6 +19,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/faberops/faber/internal/catalog"
 )
 
 func opsAPI(t *testing.T, connectorsReady bool, paused bool) *httptest.Server {
@@ -100,6 +102,33 @@ func healthyKube() kubernetes.Interface {
 		return true, &authorizationv1.SubjectAccessReview{Status: authorizationv1.SubjectAccessReviewStatus{Allowed: true}}, nil
 	})
 	return cs
+}
+
+func TestStatusEmptyAutomationsRecommendsBundledPlaybook(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := json.NewEncoder(w).Encode(map[string]any{"status": "ok", "items": []any{}}); err != nil {
+			t.Errorf("encode: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	client, err := NewClient(ClientConfig{ServerURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := collectStatus(t.Context(), client, Options{KubeClient: func(context.Context) (kubernetes.Interface, error) {
+		return healthyKube(), nil
+	}}, "faber", "")
+	for _, check := range report.Checks {
+		if check.Name != "automations" {
+			continue
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(check.Hint, "install one with faberctl catalog install "), " --apply")
+		if _, ok := catalog.EmbeddedCoreCatalog().Get(id); !ok {
+			t.Fatalf("status recommends an unbundled playbook: %q", check.Hint)
+		}
+		return
+	}
+	t.Fatal("no automations check in status")
 }
 
 func TestStatusReportsSubsystemsAndFailsOnNotReadyWait(t *testing.T) {

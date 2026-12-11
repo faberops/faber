@@ -166,9 +166,7 @@ func kubeClientFor(ctx context.Context, opts Options, kubeContext string) (kuber
 	return defaultKubeClient(kubeContext)
 }
 
-func apiUnreachableHint(server string) string {
-	return fmt.Sprintf("check --server (now %s) or run kubectl -n faber port-forward svc/faber 8080 and pass --server http://127.0.0.1:8080", server)
-}
+const apiUnreachableHint = "check --server or FABER_SERVER, or run kubectl -n faber port-forward svc/faber 8080 and pass --server http://127.0.0.1:8080"
 
 // ---- status ----
 
@@ -183,8 +181,8 @@ func runStatus(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 		waitDuration time.Duration
 		interval     time.Duration
 	)
-	fs.StringVar(&namespace, "namespace", defaultFaberNamespace, "Namespace of the faber release for Kubernetes checks")
-	fs.StringVar(&kubeContext, "context", "", "Kubernetes context for the controller connection and checks")
+	fs.StringVar(&namespace, "namespace", gcfg.controllerNamespace, "Namespace of the faber release for Kubernetes checks")
+	fs.StringVar(&kubeContext, "context", gcfg.kubeContext, "Kubernetes context for the controller connection and checks")
 	fs.BoolVar(&wait, "wait", false, "Wait until the controller is healthy and every Connector is ready")
 	fs.DurationVar(&waitDuration, "wait-duration", 5*time.Minute, "Maximum time to wait with --wait")
 	fs.DurationVar(&interval, "interval", 2*time.Second, "Poll interval with --wait")
@@ -198,7 +196,7 @@ func runStatus(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 	if fs.NArg() > 0 {
 		return fmt.Errorf("status accepts no positional arguments, got %q", fs.Arg(0))
 	}
-	return withController(ctx, gcfg, opts, namespace, kubeContext, func(client *Client) error {
+	return withController(ctx, gcfg, opts, namespace, kubeContext, 0, func(client *Client) error {
 		return reportStatus(ctx, client, opts, gcfg, namespace, kubeContext, wait, waitDuration, interval)
 	})
 }
@@ -254,7 +252,7 @@ func collectStatus(ctx context.Context, client *Client, opts Options, namespace,
 		report.Version = health.Version
 		report.add(HealthCheck{Name: "controller", Level: LevelFail, Summary: "store degraded: " + emptyDash(health.Error), Hint: "check the store volume or Postgres DSN and the controller logs: kubectl -n " + namespace + " logs deploy/faber"})
 	default:
-		report.add(HealthCheck{Name: "controller", Level: LevelFail, Summary: "API unreachable: " + err.Error(), Hint: apiUnreachableHint(client.BaseURL())})
+		report.add(HealthCheck{Name: "controller", Level: LevelFail, Summary: "API unreachable: " + err.Error(), Hint: apiUnreachableHint})
 		return report
 	}
 
@@ -301,7 +299,7 @@ func collectStatus(ctx context.Context, client *Client, opts Options, namespace,
 		hint := ""
 		if len(autos.Items) == 0 {
 			level = LevelWarn
-			hint = "install one with faberctl catalog install playbooks/cert-secret-expiry --apply"
+			hint = "install one with faberctl catalog install playbooks/cert-and-secret-watch --apply"
 		}
 		report.add(HealthCheck{Name: "automations", Level: level, Summary: fmt.Sprintf("%d configured, %d suspended", len(autos.Items), suspended), Hint: hint})
 	} else {
@@ -435,8 +433,8 @@ func runDoctor(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 	fs.SetOutput(opts.Stderr)
 	registerGlobalFlags(fs, gcfg)
 	var namespace, serviceAccount, kubeContext string
-	fs.StringVar(&namespace, "namespace", defaultFaberNamespace, "Namespace of the faber release")
-	fs.StringVar(&kubeContext, "context", "", "Kubernetes context for the controller connection and checks")
+	fs.StringVar(&namespace, "namespace", gcfg.controllerNamespace, "Namespace of the faber release")
+	fs.StringVar(&kubeContext, "context", gcfg.kubeContext, "Kubernetes context for the controller connection and checks")
 	fs.StringVar(&serviceAccount, "service-account", "faber", "Controller ServiceAccount name for RBAC checks")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -448,7 +446,7 @@ func runDoctor(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 	if fs.NArg() > 0 {
 		return fmt.Errorf("doctor accepts no positional arguments, got %q", fs.Arg(0))
 	}
-	return withController(ctx, gcfg, opts, namespace, kubeContext, func(client *Client) error {
+	return withController(ctx, gcfg, opts, namespace, kubeContext, 0, func(client *Client) error {
 		report := collectDoctor(ctx, client, opts, namespace, serviceAccount, kubeContext)
 		if err := writeHealthReport(opts, gcfg, report, "Doctor"); err != nil {
 			return err
@@ -472,7 +470,7 @@ func collectDoctor(ctx context.Context, client *Client, opts Options, namespace,
 		apiUp = true
 		report.add(HealthCheck{Name: "api", Level: LevelFail, Summary: "store degraded: " + emptyDash(health.Error), Hint: "kubectl -n " + namespace + " logs deploy/faber"})
 	} else {
-		report.add(HealthCheck{Name: "api", Level: LevelFail, Summary: "unreachable: " + err.Error(), Hint: apiUnreachableHint(client.BaseURL())})
+		report.add(HealthCheck{Name: "api", Level: LevelFail, Summary: "unreachable: " + err.Error(), Hint: apiUnreachableHint})
 	}
 
 	if apiUp {
@@ -681,9 +679,8 @@ func runObserve(ctx context.Context, args []string, gcfg *globalConfig, opts Opt
 	if fs.NArg() > 0 {
 		return fmt.Errorf("observe accepts no positional arguments, got %q", fs.Arg(0))
 	}
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
+	if gcfg.outputErr != nil {
+		return gcfg.outputErr
 	}
 
 	var prefixes []string
@@ -697,39 +694,42 @@ func runObserve(ctx context.Context, args []string, gcfg *globalConfig, opts Opt
 	lastID := afterID
 	backoff := time.Second
 
-	handle := func(ev RunEvent) (bool, error) {
-		if ev.ID > lastID {
-			lastID = ev.ID
-		}
-		if len(prefixes) > 0 && !hasAnyPrefix(ev.Type, prefixes) {
-			return false, nil
-		}
-		if namespace != "" && ev.RunID != "" {
-			ns, ok := runNamespaces[ev.RunID]
-			if !ok {
-				if detail, _, gerr := client.GetRun(ctx, ev.RunID); gerr == nil && detail != nil {
-					ns = detail.Run.Namespace
-				}
-				runNamespaces[ev.RunID] = ns
-			}
-			if ns != namespace {
-				return false, nil
-			}
-		}
-		backoff = time.Second
-		if gcfg.jsonOutput {
-			line, merr := json.Marshal(ev)
-			if merr != nil {
-				return false, merr
-			}
-			return false, fprintf(opts.Stdout, "%s\n", line)
-		}
-		return false, formatObserveEvent(opts.Stdout, p, ev)
-	}
-
 	for {
-		q := EventStreamQuery{RunID: runID, Automation: automation, Namespace: namespace, AfterID: lastID}
-		serr := client.StreamEvents(ctx, q.Values(), handle)
+		connected := false
+		serr := withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			connected = true
+			handle := func(ev RunEvent) (bool, error) {
+				if ev.ID > lastID {
+					lastID = ev.ID
+				}
+				if len(prefixes) > 0 && !hasAnyPrefix(ev.Type, prefixes) {
+					return false, nil
+				}
+				if namespace != "" && ev.RunID != "" {
+					ns, ok := runNamespaces[ev.RunID]
+					if !ok {
+						if detail, _, gerr := client.GetRun(ctx, ev.RunID); gerr == nil && detail != nil {
+							ns = detail.Run.Namespace
+						}
+						runNamespaces[ev.RunID] = ns
+					}
+					if ns != namespace {
+						return false, nil
+					}
+				}
+				backoff = time.Second
+				if gcfg.jsonOutput {
+					line, merr := json.Marshal(ev)
+					if merr != nil {
+						return false, merr
+					}
+					return false, fprintf(opts.Stdout, "%s\n", line)
+				}
+				return false, formatObserveEvent(opts.Stdout, p, ev)
+			}
+			q := EventStreamQuery{RunID: runID, Automation: automation, Namespace: namespace, AfterID: lastID}
+			return client.StreamEvents(ctx, q.Values(), handle)
+		})
 		select {
 		case <-ctx.Done():
 			// Ctrl+C ends observe cleanly.
@@ -740,7 +740,7 @@ func runObserve(ctx context.Context, args []string, gcfg *globalConfig, opts Opt
 		if errors.As(serr, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 {
 			return serr
 		}
-		if once {
+		if once || !connected {
 			return serr
 		}
 		reason := "stream closed"
@@ -903,9 +903,18 @@ func runProba(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 	})
 }
 
-func withController(ctx context.Context, cfg *globalConfig, opts Options, namespace, kubeContext string, run func(*Client) error) error {
-	useClient := func(cfg *globalConfig) error {
-		client, err := newAPIClient(cfg, opts, 0)
+func withController(ctx context.Context, cfg *globalConfig, opts Options, namespace, kubeContext string, timeout time.Duration, run func(*Client) error) error {
+	if timeout <= 0 {
+		timeout = cfg.timeout
+	}
+	useClient := func(server string) error {
+		if strings.TrimSpace(server) == "" {
+			return errors.New("empty Faber server URL: " + apiUnreachableHint)
+		}
+		client, err := NewClient(ClientConfig{
+			ServerURL: server, Token: cfg.token, Timeout: timeout,
+			Version: opts.Version, HTTPClient: opts.HTTPClient,
+		})
 		if err != nil {
 			return err
 		}
@@ -915,10 +924,13 @@ func withController(ctx context.Context, cfg *globalConfig, opts Options, namesp
 		return cfg.outputErr
 	}
 	if cfg.serverSet {
-		return useClient(cfg)
+		return useClient(cfg.server)
 	}
 	if namespace == "" {
-		namespace = defaultFaberNamespace
+		namespace = cfg.controllerNamespace
+	}
+	if kubeContext == "" {
+		kubeContext = cfg.kubeContext
 	}
 	forward := opts.PortForward
 	if forward == nil {
@@ -926,15 +938,18 @@ func withController(ctx context.Context, cfg *globalConfig, opts Options, namesp
 	}
 	forwardCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	connected := false
 	err := forward(forwardCtx, PortForwardRequest{
 		Kubectl: "kubectl", Context: kubeContext, Namespace: namespace, Service: "faber", RemotePort: 8080,
 	}, func(url string) error {
 		defer cancel()
-		local := *cfg
-		local.server = url
-		return useClient(&local)
+		connected = true
+		return useClient(url)
 	})
 	if err != nil {
+		if !connected && ctx.Err() == nil {
+			return fmt.Errorf("%w (%s)", err, apiUnreachableHint)
+		}
 		return err
 	}
 	return ctx.Err()

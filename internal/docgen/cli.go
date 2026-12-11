@@ -424,13 +424,13 @@ func GenerateCLI() (string, error) {
 	}
 
 	// Capture global flags directly from a command that only registers global flags.
-	versionHelp, err := captureCLIHelp([]string{"version", "--help"})
+	overviewHelp, err := captureCLIHelp([]string{"overview", "--help"})
 	if err != nil {
 		return "", fmt.Errorf("capture global flags: %w", err)
 	}
-	globalFlags := parseFlagHelp(versionHelp)
+	globalFlags := parseFlagHelp(overviewHelp)
 	if len(globalFlags) == 0 {
-		return "", fmt.Errorf("failed to parse global flags from faberctl version --help")
+		return "", fmt.Errorf("failed to parse global flags from faberctl overview --help")
 	}
 	globalFlagNames := make(map[string]bool, len(globalFlags))
 	for _, f := range globalFlags {
@@ -448,8 +448,8 @@ func GenerateCLI() (string, error) {
 	b.WriteString("\n```\n\n")
 
 	b.WriteString("## Global Flags\n\n")
-	b.WriteString("Global flags are accepted before or after any subcommand.\n\n")
-	b.WriteString("Without `--server` or `FABER_SERVER`, `pilot`, `scorecard`, `doctor` and `status` open a temporary kubectl port-forward to `svc/faber`. Pass `--context` to select the Kubernetes context and `--namespace` to select the controller namespace (default `faber`). Without `--namespace`, the scorecard includes all namespaces.\n\n")
+	b.WriteString("The flags in the table are accepted before or after the subcommand. Pass `--controller-namespace` and `--kube-context` before the command to select the controller namespace (default `faber`) and Kubernetes context (default current context).\n\n")
+	b.WriteString("API commands use `--server` when set, then `FABER_SERVER`. If neither is configured, faberctl opens a temporary kubectl port-forward to `svc/faber`. The `pilot`, `status`, `doctor` and `scorecard` commands also accept `--context` and `--namespace` to override the connection target. Without `--namespace`, scorecard reports across all namespaces.\n\n")
 	writeCLIFlagTable(&b, globalFlags)
 
 	b.WriteString("## Environment Variables\n\n")

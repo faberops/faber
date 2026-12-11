@@ -25,6 +25,7 @@ type ClusterCapabilities struct {
 	Reachable          bool   `json:"reachable"`
 	HasFlux            bool   `json:"hasFlux"`
 	HasArgoCD          bool   `json:"hasArgoCD"`
+	HasAgentSandbox    bool   `json:"hasAgentSandbox"`
 	HasCertManager     bool   `json:"hasCertManager"`
 	HasExternalSecrets bool   `json:"hasExternalSecrets"`
 	PrometheusMCPURL   string `json:"prometheusMcpUrl,omitempty"`
@@ -33,15 +34,16 @@ type ClusterCapabilities struct {
 
 // InitResult summarizes generated GitOps onboarding manifests and Helm install hints.
 type InitResult struct {
-	OutDir             string               `json:"outDir"`
-	Namespace          string               `json:"namespace"`
-	Tier0Only          bool                 `json:"tier0Only"`
-	Offline            bool                 `json:"offline"`
-	Capabilities       *ClusterCapabilities `json:"capabilities,omitempty"`
-	RecommendedRecipes []string             `json:"recommendedRecipes"`
-	Files              []string             `json:"files"`
-	HelmCommand        string               `json:"helmCommand"`
-	HelmRBACValues     string               `json:"helmRbacValues,omitempty"`
+	OutDir               string               `json:"outDir"`
+	Namespace            string               `json:"namespace"`
+	Tier0Only            bool                 `json:"tier0Only"`
+	Offline              bool                 `json:"offline"`
+	Capabilities         *ClusterCapabilities `json:"capabilities,omitempty"`
+	RecommendedRecipes   []string             `json:"recommendedRecipes"`
+	SuspendedAutomations []string             `json:"suspendedAutomations,omitempty"`
+	Files                []string             `json:"files"`
+	HelmCommand          string               `json:"helmCommand"`
+	HelmRBACValues       string               `json:"helmRbacValues,omitempty"`
 }
 
 func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -157,6 +159,7 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 
 	snap := catalog.EmbeddedCoreCatalog()
 	var mergedRBAC catalog.PackRequiredRBAC
+	var suspendedAutomations []string
 	for _, recipeName := range recommended {
 		bundle, ok := snap.Get("playbooks/" + recipeName)
 		if !ok {
@@ -185,6 +188,9 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 		yamlDoc := rendered.YAML
 		if !isReadOnly {
 			yamlDoc = injectAutomationSuspended(yamlDoc)
+			if yamlDoc != rendered.YAML {
+				suspendedAutomations = append(suspendedAutomations, params["name"])
+			}
 		}
 		if err := writeManifest(recipeName+".yaml", yamlDoc); err != nil {
 			return err
@@ -199,15 +205,16 @@ func runInit(ctx context.Context, args []string, gcfg *globalConfig, opts Option
 	helmCmd := buildHelmInstallCommand(ns, tier0Only, caps, recommended)
 
 	result := InitResult{
-		OutDir:             dir,
-		Namespace:          ns,
-		Tier0Only:          tier0Only,
-		Offline:            offline,
-		Capabilities:       caps,
-		RecommendedRecipes: recommended,
-		Files:              writtenFiles,
-		HelmCommand:        helmCmd,
-		HelmRBACValues:     rbacDelta.HelmRBACValues,
+		OutDir:               dir,
+		Namespace:            ns,
+		Tier0Only:            tier0Only,
+		Offline:              offline,
+		Capabilities:         caps,
+		RecommendedRecipes:   recommended,
+		SuspendedAutomations: suspendedAutomations,
+		Files:                writtenFiles,
+		HelmCommand:          helmCmd,
+		HelmRBACValues:       rbacDelta.HelmRBACValues,
 	}
 
 	if gcfg.jsonOutput {
@@ -259,6 +266,8 @@ func probeClusterCapabilities(ctx context.Context) (*ClusterCapabilities, error)
 			caps.HasFlux = true
 		case "argoproj.io":
 			caps.HasArgoCD = true
+		case "extensions.agents.x-k8s.io":
+			caps.HasAgentSandbox = true
 		case "cert-manager.io":
 			caps.HasCertManager = true
 		case "external-secrets.io":
@@ -477,6 +486,9 @@ func buildHelmInstallCommand(namespace string, tier0Only bool, caps *ClusterCapa
 	}
 	if !tier0Only {
 		lines[len(lines)-1] += " \\"
+		if caps == nil || !caps.HasAgentSandbox {
+			lines = append(lines, "  --set agentSandbox.enabled=true \\")
+		}
 		lines = append(lines, "  --set sandbox.enabled=true")
 	}
 	return strings.Join(lines, "\n")
@@ -532,11 +544,18 @@ func formatInitResult(w io.Writer, res InitResult, modelProv string, forgeProv f
 	b.WriteString("\nHelm install command:\n")
 	b.WriteString(res.HelmCommand)
 	b.WriteString("\n")
+	if !res.Tier0Only && (res.Capabilities == nil || !res.Capabilities.Reachable) {
+		b.WriteString("If agent-sandbox is already installed separately, omit --set agentSandbox.enabled=true.\n")
+	}
 	if res.HelmRBACValues != "" {
 		b.WriteString("\nExtra Helm values for recommended recipes (pass with -f values-rbac.yaml):\n")
 		b.WriteString(res.HelmRBACValues)
 	}
 	fmt.Fprintf(&b, "\nApply generated manifests:\n   kubectl apply -k %s\n", res.OutDir)
+	if len(res.SuspendedAutomations) > 0 {
+		fmt.Fprintf(&b, "\nAutomations that start suspended: %s\n", strings.Join(res.SuspendedAutomations, ", "))
+		b.WriteString("After review, set spec.suspended to false on the Automation and reapply or sync the manifests.\n")
+	}
 	_, err := io.WriteString(w, b.String())
 	return err
 }

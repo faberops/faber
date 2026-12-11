@@ -51,8 +51,8 @@ func runPilot(ctx context.Context, args []string, cfg *globalConfig, opts Option
 	fs.SetOutput(opts.Stderr)
 	registerGlobalFlags(fs, cfg)
 	var namespace, kubeContext string
-	fs.StringVar(&namespace, "namespace", defaultFaberNamespace, "Namespace of the faber release and pilot resources")
-	fs.StringVar(&kubeContext, "context", "", "Kubernetes context for the controller connection and pilot resources")
+	fs.StringVar(&namespace, "namespace", cfg.controllerNamespace, "Namespace of the faber release and pilot resources")
+	fs.StringVar(&kubeContext, "context", cfg.kubeContext, "Kubernetes context for the controller connection and pilot resources")
 	if command == "pilot" {
 		fs.Usage = func() {
 			writeUsage(opts.Stderr, "Usage: faberctl pilot [flags]\n\nFlags:\n")
@@ -86,7 +86,7 @@ func runPilot(ctx context.Context, args []string, cfg *globalConfig, opts Option
 			return fmt.Errorf("wait for the Faber controller: %w", err)
 		}
 	}
-	return withController(ctx, cfg, opts, namespace, kubeContext, func(client *Client) error {
+	return withController(ctx, cfg, opts, namespace, kubeContext, 0, func(client *Client) error {
 		return executePilot(ctx, opts, cfg, client, namespace, kubeContext)
 	})
 }

@@ -10,14 +10,16 @@ This reference is generated directly from `faberctl` command usage and flag defi
 Usage: faberctl [global flags] <command> [subcommand] [flags]
 
 Global flags:
-  --server <url>        Faber API base URL (default env FABER_SERVER or https://faber.example.com)
+  --server <url>        Faber API base URL (env FABER_SERVER, otherwise auto port-forward)
+  --controller-namespace <name>  Controller Service namespace (default faber)
+  --kube-context <name> Kubernetes context for the controller connection (default current context)
   --token <token>       Optional Bearer token (default env FABER_TOKEN)
   -o text|json          Output format, json is the same as --json
   --json                Emit machine-readable JSON output
   --timeout <duration>  HTTP request timeout (default 30s)
 
 Commands:
-  version               Print CLI version and query /api/v1/health
+  version               Print CLI version and query /api/v1/health (use --client for offline output)
   pilot [clean]         Run a read-only Pod readiness pilot or remove its resources
   status                Summarize controller, autonomy, sandbox, Connector and Automation health (--wait)
   doctor                Diagnose CRDs, RBAC, sandbox, Connectors and egress with fix hints
@@ -43,15 +45,15 @@ Commands:
 
 ## Global Flags
 
-Global flags are accepted before or after any subcommand.
+The flags in the table are accepted before or after the subcommand. Pass `--controller-namespace` and `--kube-context` before the command to select the controller namespace (default `faber`) and Kubernetes context (default current context).
 
-Without `--server` or `FABER_SERVER`, `pilot`, `scorecard`, `doctor` and `status` open a temporary kubectl port-forward to `svc/faber`. Pass `--context` to select the Kubernetes context and `--namespace` to select the controller namespace (default `faber`). Without `--namespace`, the scorecard includes all namespaces.
+API commands use `--server` when set, then `FABER_SERVER`. If neither is configured, faberctl opens a temporary kubectl port-forward to `svc/faber`. The `pilot`, `status`, `doctor` and `scorecard` commands also accept `--context` and `--namespace` to override the connection target. Without `--namespace`, scorecard reports across all namespaces.
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--json` | `bool` | `false` | Emit machine-readable JSON output |
 | `--o` | `string` | - | Output format: text (alias table) or json |
-| `--server` | `string` | `"https://faber.example.com"` | Faber HTTP API base URL (env FABER_SERVER) |
+| `--server` | `string` | - | Faber HTTP API base URL (env FABER_SERVER) |
 | `--timeout` | `duration` | `30s` | HTTP request timeout |
 | `--token` | `string` | - | Optional Bearer token (env FABER_TOKEN) |
 
@@ -95,7 +97,9 @@ Print the `faberctl` version and query `/api/v1/health` on the configured Faber 
 
 **Synopsis**: `faberctl version [flags]`
 
-Accepts global flags only.
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--client` | `bool` | `false` | Print the CLI version without connecting to a controller |
 
 ## `faberctl pilot`
 
@@ -114,7 +118,7 @@ Flags:
   -o string
         Output format: text (alias table) or json
   -server string
-        Faber HTTP API base URL (env FABER_SERVER) (default "https://faber.example.com")
+        Faber HTTP API base URL (env FABER_SERVER)
   -timeout duration
         HTTP request timeout (default 30s)
   -token string

@@ -185,6 +185,51 @@ EOF
 kubectl -n faber rollout status deployment/mock-llm --timeout=90s
 ```
 
+### Option C: Use an existing Ollama service
+
+If you already run Ollama in the cluster, use its OpenAI-compatible `/v1` endpoint. No paid model or API key is needed for an anonymous Ollama service. Load a model that supports tool calls before starting the demo. Use only one namespace-default LLM Connector.
+
+The chart allows in-cluster model connections to namespace `ai` on TCP ports 4000, 8080, and 8081 by default. For an Ollama Service named `ollama` in `ai`, add port 11434 to the existing list in the Helm values you use to install or upgrade Faber:
+
+```yaml
+networkPolicy:
+  llmPorts: [4000, 8080, 8081, 11434]
+```
+
+Include the service namespace in `networkPolicy.llmNamespaces` if it is not already on your list. Helm replaces lists instead of appending to them. Keep the entries for any other model and MCP endpoints you use.
+
+```yaml
+apiVersion: faberops.dev/v1beta1
+kind: Connector
+metadata:
+  name: default-llm
+  namespace: faber
+spec:
+  type: llm
+  default: true
+  url: http://ollama.ai.svc.cluster.local:11434/v1
+  capabilities:
+    - read
+  config:
+    protocol: openai
+    defaultModel: qwen3:8b
+```
+
+Replace `qwen3:8b` with the model loaded on your Ollama server. As with the mock, anonymous mode needs a Faber build that accepts a Connector without a `secretRef`.
+
+For a LAN or Tailscale model endpoint or Git forge, the chart's public HTTPS rule excludes private, link-local, and Tailscale address ranges. The Kubernetes API port rule is separate. If the endpoint is not already reachable, use `networkPolicy.extraEgress` to allow only its address and TCP port. For example, replace the address below with the address of your private Ollama server:
+
+```yaml
+networkPolicy:
+  extraEgress:
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.10/32
+      ports:
+        - protocol: TCP
+          port: 11434
+```
+
 ## Step 4: Apply a Read-Only `Playbook`, `Automation`, and Broken Pod
 
 Apply a Shadow Mode `Playbook` and `Automation` (`trust: Observe`). Wait for the watcher to be ready before creating the broken Pod in `demo-app`.

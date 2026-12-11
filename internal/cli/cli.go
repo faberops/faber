@@ -43,15 +43,17 @@ type Options struct {
 }
 
 type globalConfig struct {
-	server     string
-	serverSet  bool
-	token      string
-	tokenSet   bool
-	jsonOutput bool
-	output     string
-	outputErr  error
-	timeout    time.Duration
-	timeoutSet bool
+	server              string
+	serverSet           bool
+	controllerNamespace string
+	kubeContext         string
+	token               string
+	tokenSet            bool
+	jsonOutput          bool
+	output              string
+	outputErr           error
+	timeout             time.Duration
+	timeoutSet          bool
 }
 
 // Run parses arguments and executes one faberctl command.
@@ -71,18 +73,18 @@ func Run(ctx context.Context, args []string, opts Options) error {
 
 	server := envValue(opts.EnvLookup, "FABER_SERVER")
 	gcfg := globalConfig{
-		server:    server,
-		serverSet: server != "",
-		token:     envValue(opts.EnvLookup, "FABER_TOKEN"),
-		timeout:   DefaultTimeout,
-	}
-	if !gcfg.serverSet {
-		gcfg.server = DefaultServerURL
+		server:              server,
+		serverSet:           server != "",
+		controllerNamespace: defaultFaberNamespace,
+		token:               envValue(opts.EnvLookup, "FABER_TOKEN"),
+		timeout:             DefaultTimeout,
 	}
 
 	topFS := flag.NewFlagSet("faberctl", flag.ContinueOnError)
 	topFS.SetOutput(opts.Stderr)
 	registerGlobalFlags(topFS, &gcfg)
+	topFS.StringVar(&gcfg.controllerNamespace, "controller-namespace", gcfg.controllerNamespace, "Namespace of the controller Service when port-forwarding")
+	topFS.StringVar(&gcfg.kubeContext, "kube-context", gcfg.kubeContext, "Kubernetes context for the controller connection")
 	topFS.Usage = func() {
 		printRootUsage(opts.Stderr)
 	}
@@ -186,27 +188,12 @@ func markTimeoutIfSet(fs *flag.FlagSet, cfg *globalConfig) {
 	})
 }
 
-func newAPIClient(cfg *globalConfig, opts Options, overrideTimeout time.Duration) (*Client, error) {
-	if cfg.outputErr != nil {
-		return nil, cfg.outputErr
-	}
-	timeout := cfg.timeout
-	if overrideTimeout > 0 {
-		timeout = overrideTimeout
-	}
-	return NewClient(ClientConfig{
-		ServerURL:  cfg.server,
-		Token:      cfg.token,
-		Timeout:    timeout,
-		Version:    opts.Version,
-		HTTPClient: opts.HTTPClient,
-	})
-}
-
 func runVersion(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
 	fs := flag.NewFlagSet("faberctl version", flag.ContinueOnError)
 	fs.SetOutput(opts.Stderr)
 	registerGlobalFlags(fs, gcfg)
+	var clientOnly bool
+	fs.BoolVar(&clientOnly, "client", false, "Print the CLI version without connecting to a controller")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -218,28 +205,27 @@ func runVersion(ctx context.Context, args []string, gcfg *globalConfig, opts Opt
 		return fmt.Errorf("version accepts no positional arguments, got %q", fs.Arg(0))
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
+	if gcfg.outputErr != nil {
+		return gcfg.outputErr
+	}
+
+	printReport := func(report VersionReport) error {
+		if gcfg.jsonOutput {
+			return writeJSON(opts.Stdout, report)
+		}
+		return formatVersion(opts.Stdout, report)
+	}
+	if clientOnly {
+		return printReport(VersionReport{CLIVersion: opts.Version})
+	}
+
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		health, err := client.Health(ctx)
+		if printErr := printReport(VersionReport{CLIVersion: opts.Version, Server: client.BaseURL(), Health: health}); printErr != nil {
+			return printErr
+		}
 		return err
-	}
-
-	health, healthErr := client.Health(ctx)
-	report := VersionReport{
-		CLIVersion: opts.Version,
-		Server:     client.BaseURL(),
-		Health:     health,
-	}
-
-	if gcfg.jsonOutput {
-		if err := writeJSON(opts.Stdout, report); err != nil {
-			return err
-		}
-	} else {
-		if err := formatVersion(opts.Stdout, report); err != nil {
-			return err
-		}
-	}
-	return healthErr
+	})
 }
 
 func runOverview(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -257,19 +243,16 @@ func runOverview(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 		return fmt.Errorf("overview accepts no positional arguments, got %q", fs.Arg(0))
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-
-	stats, raw, err := client.Overview(ctx)
-	if err != nil {
-		return err
-	}
-	if gcfg.jsonOutput {
-		return writeRawJSON(opts.Stdout, raw)
-	}
-	return formatOverview(opts.Stdout, stats)
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		stats, raw, err := client.Overview(ctx)
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatOverview(opts.Stdout, stats)
+	})
 }
 
 func runRuns(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -349,19 +332,16 @@ func runRunsList(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 		filter.Tier = &t
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-
-	res, raw, err := client.ListRuns(ctx, filter)
-	if err != nil {
-		return err
-	}
-	if gcfg.jsonOutput {
-		return writeRawJSON(opts.Stdout, raw)
-	}
-	return formatRunsList(opts.Stdout, res.Items)
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		res, raw, err := client.ListRuns(ctx, filter)
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatRunsList(opts.Stdout, res.Items)
+	})
 }
 
 func runRunsGet(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -383,19 +363,16 @@ func runRunsGet(ctx context.Context, args []string, gcfg *globalConfig, opts Opt
 		return err
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-
-	detail, raw, err := client.GetRun(ctx, id)
-	if err != nil {
-		return err
-	}
-	if gcfg.jsonOutput {
-		return writeRawJSON(opts.Stdout, raw)
-	}
-	return formatRunDetail(opts.Stdout, detail)
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		detail, raw, err := client.GetRun(ctx, id)
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatRunDetail(opts.Stdout, detail)
+	})
 }
 
 func runRunsWatch(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -420,27 +397,24 @@ func runRunsWatch(ctx context.Context, args []string, gcfg *globalConfig, opts O
 		return err
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-
-	watchCtx := ctx
-	var cancel context.CancelFunc
-	if gcfg.timeoutSet && gcfg.timeout > 0 {
-		watchCtx, cancel = context.WithTimeout(ctx, gcfg.timeout)
-		defer cancel()
-	}
-
-	return client.WatchRun(watchCtx, id, afterID, func(ev RunEvent) error {
-		if gcfg.jsonOutput {
-			raw, marshalErr := json.Marshal(ev)
-			if marshalErr != nil {
-				return marshalErr
-			}
-			return fprintf(opts.Stdout, "%s\n", raw)
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		watchCtx := ctx
+		var cancel context.CancelFunc
+		if gcfg.timeoutSet && gcfg.timeout > 0 {
+			watchCtx, cancel = context.WithTimeout(ctx, gcfg.timeout)
+			defer cancel()
 		}
-		return formatWatchEvent(opts.Stdout, ev)
+
+		return client.WatchRun(watchCtx, id, afterID, func(ev RunEvent) error {
+			if gcfg.jsonOutput {
+				raw, marshalErr := json.Marshal(ev)
+				if marshalErr != nil {
+					return marshalErr
+				}
+				return fprintf(opts.Stdout, "%s\n", raw)
+			}
+			return formatWatchEvent(opts.Stdout, ev)
+		})
 	})
 }
 
@@ -463,25 +437,22 @@ func runRunsDiff(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 		return err
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-
-	diffRes, err := client.GetRunDiff(ctx, id)
-	if err != nil {
-		return err
-	}
-	if gcfg.jsonOutput {
-		return writeJSON(opts.Stdout, diffRes)
-	}
-	if _, err := io.WriteString(opts.Stdout, diffRes.Diff); err != nil {
-		return err
-	}
-	if diffRes.Diff != "" && !strings.HasSuffix(diffRes.Diff, "\n") {
-		return fprintf(opts.Stdout, "\n")
-	}
-	return nil
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		diffRes, err := client.GetRunDiff(ctx, id)
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeJSON(opts.Stdout, diffRes)
+		}
+		if _, err := io.WriteString(opts.Stdout, diffRes.Diff); err != nil {
+			return err
+		}
+		if diffRes.Diff != "" && !strings.HasSuffix(diffRes.Diff, "\n") {
+			return fprintf(opts.Stdout, "\n")
+		}
+		return nil
+	})
 }
 
 func runRunsTrigger(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -534,16 +505,30 @@ func runRunsTrigger(ctx context.Context, args []string, gcfg *globalConfig, opts
 		} else {
 			overrideTimeout = defaultSyncInvokeTimeout
 		}
-		client, err := newAPIClient(gcfg, opts, overrideTimeout)
-		if err != nil {
-			return err
-		}
-		resp, raw, err := client.InvokePolicy(ctx, policy, InvokeRequest{
-			Namespace:      namespace,
-			Input:          rawInput,
-			DryRun:         dryRun,
-			DedupeKey:      dedupeKey,
-			TimeoutSeconds: timeoutSeconds,
+		return withController(ctx, gcfg, opts, "", "", overrideTimeout, func(client *Client) error {
+			resp, raw, err := client.InvokePolicy(ctx, policy, InvokeRequest{
+				Namespace:      namespace,
+				Input:          rawInput,
+				DryRun:         dryRun,
+				DedupeKey:      dedupeKey,
+				TimeoutSeconds: timeoutSeconds,
+			})
+			if err != nil {
+				return err
+			}
+			if gcfg.jsonOutput {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatInvokeResponse(opts.Stdout, resp)
+		})
+	}
+
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		resp, raw, err := client.TriggerRun(ctx, policy, TriggerRunRequest{
+			Namespace: namespace,
+			Input:     rawInput,
+			DryRun:    dryRun,
+			DedupeKey: dedupeKey,
 		})
 		if err != nil {
 			return err
@@ -551,26 +536,8 @@ func runRunsTrigger(ctx context.Context, args []string, gcfg *globalConfig, opts
 		if gcfg.jsonOutput {
 			return writeRawJSON(opts.Stdout, raw)
 		}
-		return formatInvokeResponse(opts.Stdout, resp)
-	}
-
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-	resp, raw, err := client.TriggerRun(ctx, policy, TriggerRunRequest{
-		Namespace: namespace,
-		Input:     rawInput,
-		DryRun:    dryRun,
-		DedupeKey: dedupeKey,
+		return formatTriggerResponse(opts.Stdout, resp)
 	})
-	if err != nil {
-		return err
-	}
-	if gcfg.jsonOutput {
-		return writeRawJSON(opts.Stdout, raw)
-	}
-	return formatTriggerResponse(opts.Stdout, resp)
 }
 
 func runRunsCancel(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -592,19 +559,16 @@ func runRunsCancel(ctx context.Context, args []string, gcfg *globalConfig, opts 
 		return err
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-
-	resp, raw, err := client.CancelRun(ctx, id)
-	if err != nil {
-		return err
-	}
-	if gcfg.jsonOutput {
-		return writeRawJSON(opts.Stdout, raw)
-	}
-	return formatCancelResponse(opts.Stdout, resp)
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		resp, raw, err := client.CancelRun(ctx, id)
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatCancelResponse(opts.Stdout, resp)
+	})
 }
 
 func runRunsApproval(ctx context.Context, args []string, gcfg *globalConfig, opts Options, approve bool) error {
@@ -637,28 +601,25 @@ func runRunsApproval(ctx context.Context, args []string, gcfg *globalConfig, opt
 		return err
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-
-	req := ApprovalDecisionRequest{Actor: actor, Comment: comment}
-	var (
-		resp *ApprovalDecisionResponse
-		raw  json.RawMessage
-	)
-	if approve {
-		resp, raw, err = client.ApproveRun(ctx, id, req)
-	} else {
-		resp, raw, err = client.RejectRun(ctx, id, req)
-	}
-	if err != nil {
-		return err
-	}
-	if gcfg.jsonOutput {
-		return writeRawJSON(opts.Stdout, raw)
-	}
-	return formatApprovalDecision(opts.Stdout, resp)
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		req := ApprovalDecisionRequest{Actor: actor, Comment: comment}
+		var (
+			resp *ApprovalDecisionResponse
+			raw  json.RawMessage
+		)
+		if approve {
+			resp, raw, err = client.ApproveRun(ctx, id, req)
+		} else {
+			resp, raw, err = client.RejectRun(ctx, id, req)
+		}
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatApprovalDecision(opts.Stdout, resp)
+	})
 }
 
 func runPolicies(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -691,18 +652,16 @@ func runPolicies(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 			return fmt.Errorf("policies list accepts no positional arguments, got %q", fs.Arg(0))
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		res, raw, err := client.ListPolicies(ctx, namespace)
-		if err != nil {
-			return err
-		}
-		if gcfg.jsonOutput {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatPoliciesList(opts.Stdout, res.Items)
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			res, raw, err := client.ListPolicies(ctx, namespace)
+			if err != nil {
+				return err
+			}
+			if gcfg.jsonOutput {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatPoliciesList(opts.Stdout, res.Items)
+		})
 	default:
 		printPoliciesUsage(opts.Stderr)
 		return fmt.Errorf("unknown policies subcommand %q", action)
@@ -739,18 +698,16 @@ func runRepos(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 			return fmt.Errorf("repos list accepts no positional arguments, got %q", fs.Arg(0))
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		res, raw, err := client.ListRepositories(ctx, namespace)
-		if err != nil {
-			return err
-		}
-		if gcfg.jsonOutput {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatRepositoriesList(opts.Stdout, res.Items)
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			res, raw, err := client.ListRepositories(ctx, namespace)
+			if err != nil {
+				return err
+			}
+			if gcfg.jsonOutput {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatRepositoriesList(opts.Stdout, res.Items)
+		})
 	default:
 		printReposUsage(opts.Stderr)
 		return fmt.Errorf("unknown repos subcommand %q", action)
@@ -805,43 +762,40 @@ func runAudit(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 			return fmt.Errorf("unsupported --format %q (expected jsonl or table)", format)
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			filter := AuditFilter{
+				Policy:    policy,
+				Namespace: namespace,
+				EventType: eventType,
+				Since:     since,
+				Limit:     limit,
+			}
 
-		filter := AuditFilter{
-			Policy:    policy,
-			Namespace: namespace,
-			EventType: eventType,
-			Since:     since,
-			Limit:     limit,
-		}
+			if gcfg.jsonOutput {
+				_, raw, err := client.ExportAudit(ctx, filter)
+				if err != nil {
+					return err
+				}
+				return writeRawJSON(opts.Stdout, raw)
+			}
 
-		if gcfg.jsonOutput {
-			_, raw, err := client.ExportAudit(ctx, filter)
+			if normFormat == "jsonl" {
+				raw, err := client.ExportAuditJSONL(ctx, filter)
+				if err != nil {
+					return err
+				}
+				if _, err := opts.Stdout.Write(raw); err != nil {
+					return err
+				}
+				return nil
+			}
+
+			res, _, err := client.ExportAudit(ctx, filter)
 			if err != nil {
 				return err
 			}
-			return writeRawJSON(opts.Stdout, raw)
-		}
-
-		if normFormat == "jsonl" {
-			raw, err := client.ExportAuditJSONL(ctx, filter)
-			if err != nil {
-				return err
-			}
-			if _, err := opts.Stdout.Write(raw); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		res, _, err := client.ExportAudit(ctx, filter)
-		if err != nil {
-			return err
-		}
-		return formatAuditTable(opts.Stdout, res.Items)
+			return formatAuditTable(opts.Stdout, res.Items)
+		})
 	default:
 		printAuditUsage(opts.Stderr)
 		return fmt.Errorf("unknown audit subcommand %q", action)
@@ -949,21 +903,19 @@ func runPauseOrResume(ctx context.Context, args []string, gcfg *globalConfig, op
 		return fmt.Errorf("--all is required to %s the global kill switch", name)
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-	state, raw, err := client.SetSystemPause(ctx, SystemPauseRequest{
-		Paused: pause,
-		Reason: strings.TrimSpace(reason),
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		state, raw, err := client.SetSystemPause(ctx, SystemPauseRequest{
+			Paused: pause,
+			Reason: strings.TrimSpace(reason),
+		})
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatSystemPauseState(opts.Stdout, state)
 	})
-	if err != nil {
-		return err
-	}
-	if gcfg.jsonOutput {
-		return writeRawJSON(opts.Stdout, raw)
-	}
-	return formatSystemPauseState(opts.Stdout, state)
 }
 
 func runCircuit(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -1022,18 +974,16 @@ func runCircuitReset(ctx context.Context, args []string, gcfg *globalConfig, opt
 		return errors.New("circuit reset requires <automation>")
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-	resp, raw, err := client.ResetCircuit(ctx, targets[0], namespace)
-	if err != nil {
-		return err
-	}
-	if gcfg.jsonOutput {
-		return writeRawJSON(opts.Stdout, raw)
-	}
-	return formatCircuitReset(opts.Stdout, resp)
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		resp, raw, err := client.ResetCircuit(ctx, targets[0], namespace)
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatCircuitReset(opts.Stdout, resp)
+	})
 }
 
 func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
@@ -1048,7 +998,7 @@ func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts O
 	)
 	fs.IntVar(&days, "days", 7, "Rolling lookback window in days (1 to 365)")
 	fs.StringVar(&namespace, "namespace", "", "Filter by Kubernetes namespace and forward to that namespace (default faber for the connection)")
-	fs.StringVar(&kubeContext, "context", "", "Kubernetes context for the controller connection")
+	fs.StringVar(&kubeContext, "context", gcfg.kubeContext, "Kubernetes context for the controller connection")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -1068,7 +1018,7 @@ func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts O
 		return fmt.Errorf("--days must be between 1 and 365")
 	}
 
-	return withController(ctx, gcfg, opts, namespace, kubeContext, func(client *Client) error {
+	return withController(ctx, gcfg, opts, namespace, kubeContext, 0, func(client *Client) error {
 		return writeScorecard(ctx, client, opts, gcfg, outFormat, days, namespace)
 	})
 }
@@ -1150,18 +1100,16 @@ func runClusters(ctx context.Context, args []string, gcfg *globalConfig, opts Op
 			return err
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		items, raw, err := client.ListClusters(ctx, namespace)
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatClustersList(opts.Stdout, items)
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			items, raw, err := client.ListClusters(ctx, namespace)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatClustersList(opts.Stdout, items)
+		})
 	default:
 		printClustersUsage(opts.Stderr)
 		return fmt.Errorf("unknown clusters subcommand %q", action)
@@ -1200,18 +1148,16 @@ func runFleet(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 			return err
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		items, raw, err := client.ListFleetClusters(ctx)
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatFleetClustersList(opts.Stdout, items)
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			items, raw, err := client.ListFleetClusters(ctx)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatFleetClustersList(opts.Stdout, items)
+		})
 	case "runs":
 		fs := flag.NewFlagSet("faberctl fleet runs", flag.ContinueOnError)
 		fs.SetOutput(opts.Stderr)
@@ -1247,24 +1193,22 @@ func runFleet(ctx context.Context, args []string, gcfg *globalConfig, opts Optio
 			return err
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		items, raw, err := client.ListFleetRuns(ctx, FleetRunsFilter{
-			Cluster:   clusterID,
-			Status:    status,
-			Policy:    policy,
-			Namespace: namespace,
-			Limit:     limit,
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			items, raw, err := client.ListFleetRuns(ctx, FleetRunsFilter{
+				Cluster:   clusterID,
+				Status:    status,
+				Policy:    policy,
+				Namespace: namespace,
+				Limit:     limit,
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatFleetRunsList(opts.Stdout, items)
 		})
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatFleetRunsList(opts.Stdout, items)
 	case "approve":
 		return runFleetDecision(ctx, rest, gcfg, opts, true)
 	case "reject":
@@ -1314,32 +1258,32 @@ func runFleetDecision(ctx context.Context, args []string, gcfg *globalConfig, op
 		return fmt.Errorf("fleet %s requires non-empty <cluster-id> <run-id>", verb)
 	}
 
-	client, err := newAPIClient(gcfg, opts, 0)
-	if err != nil {
-		return err
-	}
-	cmd, raw, err := client.DecideFleetRun(ctx, clusterID, runID, approve, reason)
-	if err != nil {
-		return err
-	}
-	if gcfg.jsonOutput {
-		return writeRawJSON(opts.Stdout, raw)
-	}
-	return formatFleetCommand(opts.Stdout, cmd)
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		cmd, raw, err := client.DecideFleetRun(ctx, clusterID, runID, approve, reason)
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatFleetCommand(opts.Stdout, cmd)
+	})
 }
 
 func printRootUsage(w io.Writer) {
 	writeUsage(w, `Usage: faberctl [global flags] <command> [subcommand] [flags]
 
 Global flags:
-  --server <url>        Faber API base URL (default env FABER_SERVER or https://faber.example.com)
+  --server <url>        Faber API base URL (env FABER_SERVER, otherwise auto port-forward)
+  --controller-namespace <name>  Controller Service namespace (default faber)
+  --kube-context <name> Kubernetes context for the controller connection (default current context)
   --token <token>       Optional Bearer token (default env FABER_TOKEN)
   -o text|json          Output format, json is the same as --json
   --json                Emit machine-readable JSON output
   --timeout <duration>  HTTP request timeout (default 30s)
 
 Commands:
-  version               Print CLI version and query /api/v1/health
+  version               Print CLI version and query /api/v1/health (use --client for offline output)
   pilot [clean]         Run a read-only Pod readiness pilot or remove its resources
   status                Summarize controller, autonomy, sandbox, Connector and Automation health (--wait)
   doctor                Diagnose CRDs, RBAC, sandbox, Connectors and egress with fix hints
@@ -1466,25 +1410,23 @@ func runMemory(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 			return err
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		resp, raw, err := client.ListMemory(ctx, MemoryQueryOptions{
-			Namespace:     namespace,
-			Tier:          tier,
-			Automation:    automation,
-			IncludeBronze: &includeBronze,
-			Limit:         limit,
-		})
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatMemoryList(opts.Stdout, resp)
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			resp, raw, err := client.ListMemory(ctx, MemoryQueryOptions{
+				Namespace:     namespace,
+				Tier:          tier,
+				Automation:    automation,
+				IncludeBronze: &includeBronze,
+				Limit:         limit,
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatMemoryList(opts.Stdout, resp)
 
+		})
 	case "search":
 		var leading string
 		rem := rest
@@ -1539,26 +1481,24 @@ func runMemory(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 			return err
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		resp, raw, err := client.ListMemory(ctx, MemoryQueryOptions{
-			Namespace:     namespace,
-			Query:         query,
-			Tier:          tier,
-			Automation:    automation,
-			IncludeBronze: &includeBronze,
-			Limit:         limit,
-		})
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatMemoryList(opts.Stdout, resp)
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			resp, raw, err := client.ListMemory(ctx, MemoryQueryOptions{
+				Namespace:     namespace,
+				Query:         query,
+				Tier:          tier,
+				Automation:    automation,
+				IncludeBronze: &includeBronze,
+				Limit:         limit,
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatMemoryList(opts.Stdout, resp)
 
+		})
 	case "forget":
 		var leading string
 		rem := rest
@@ -1596,19 +1536,17 @@ func runMemory(ctx context.Context, args []string, gcfg *globalConfig, opts Opti
 			return err
 		}
 
-		client, err := newAPIClient(gcfg, opts, 0)
-		if err != nil {
-			return err
-		}
-		resp, raw, err := client.ForgetMemory(ctx, ids[0])
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return writeRawJSON(opts.Stdout, raw)
-		}
-		return formatMemoryDelete(opts.Stdout, resp)
+		return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+			resp, raw, err := client.ForgetMemory(ctx, ids[0])
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeRawJSON(opts.Stdout, raw)
+			}
+			return formatMemoryDelete(opts.Stdout, resp)
 
+		})
 	default:
 		printMemoryUsage(opts.Stderr)
 		return fmt.Errorf("unknown memory subcommand %q", action)

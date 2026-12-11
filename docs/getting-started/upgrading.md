@@ -4,7 +4,7 @@ Faber uses additive CRD schema evolution and idempotent SQLite/PostgreSQL schema
 
 ## Why Two Steps
 
-1. **Helm does not upgrade CRDs automatically**: `helm upgrade` skips manifests under `crds/`. Applying updated `faberops.dev/v1alpha1` CRDs before starting a newer controller guarantees new fields and CEL validation rules exist in `kube-apiserver` before the controller reads or writes them.
+1. **Helm does not upgrade CRDs automatically**: `helm upgrade` skips manifests under `crds/`. Applying updated `faberops.dev/v1beta1` CRDs before starting a newer controller guarantees new fields and CEL validation rules exist in `kube-apiserver` before the controller reads or writes them.
 2. **Digest rollout separation**: Updating RBAC, chart templates, and CRDs independently from container image digests makes it straightforward to verify manifest diffs and roll back an image digest without reverting schema updates.
 
 ## Step 1: Apply CRDs and Upgrade the Helm Chart
@@ -19,7 +19,7 @@ helm pull oci://ghcr.io/faberops/charts/faber --version 2.5.0 --untar --untardir
 
 ### 1.2 Apply Updated CRDs First
 
-Apply all 9 `faberops.dev/v1alpha1` CRDs using server-side apply:
+Apply all seven `faberops.dev/v1beta1` CRDs using server-side apply:
 
 ```bash
 kubectl apply --server-side -f /tmp/faber-chart/faber/crds/
@@ -101,6 +101,6 @@ Because CRD schema updates are additive, rolling back an image digest only requi
 
 ```bash
 kubectl -n faber get deploy,pods
-kubectl -n faber get maintenancepolicy,gitopsrepository,modelprofile
+kubectl -n faber get automations,repositories,connectors,playbooks
 faberctl --server https://faber.example.com version
 ```

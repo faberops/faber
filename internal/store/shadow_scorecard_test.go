@@ -3,10 +3,78 @@ package store
 import (
 	"context"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+type shadowPayloadQueryRecorder struct {
+	sqlBackend
+	queries [][]any
+}
+
+func (b *shadowPayloadQueryRecorder) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	if strings.Contains(query, "output_json") {
+		b.queries = append(b.queries, slices.Clone(args))
+	}
+	return b.sqlBackend.query(ctx, query, args...)
+}
+
+func TestSQLiteShadowScorecardReadsOnlyMatchingPayloads(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := OpenSQLite(ctx, SQLiteOptions{Path: t.TempDir() + "/scorecard.db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	cutoff := time.Date(2026, 1, 1, 12, 0, 0, 1, time.UTC)
+	create := func(id, ns string, started time.Time) {
+		t.Helper()
+		if err := st.CreateRun(ctx, &Run{
+			ID: id, Namespace: ns, Name: id, PolicyName: "health", Phase: "Succeeded",
+			TrustDecision: "Observe", StartedAt: started,
+			OutputJSON: `{"action":"notify","summary":"result"}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The older timestamp ends in Z where the cutoff contains a decimal.
+	// Comparing the unpadded date strings would include the older run.
+	create("too-old", "team-a", cutoff.Add(-time.Nanosecond))
+	create("other-namespace", "team-b", cutoff)
+	for i := 0; i <= shadowScorecardBatchSize; i++ {
+		create("in-window-"+strconv.Itoa(i), "team-a", cutoff.Add(time.Duration(i)))
+	}
+
+	recorder := &shadowPayloadQueryRecorder{sqlBackend: st.backend()}
+	reader := sqlStore{b: recorder}
+	card, err := reader.GetShadowScorecard(ctx, cutoff, []string{"team-a"})
+	if err != nil || card.TotalRuns != shadowScorecardBatchSize+1 {
+		t.Fatalf("window total = %d, error = %v", card.TotalRuns, err)
+	}
+	if len(recorder.queries) != 2 || len(recorder.queries[0]) != shadowScorecardBatchSize || len(recorder.queries[1]) != 1 {
+		t.Fatalf("expected two bounded ID batches, got %d payload queries", len(recorder.queries))
+	}
+	for _, batch := range recorder.queries {
+		for _, arg := range batch {
+			if arg == "too-old" || arg == "other-namespace" {
+				t.Errorf("payload loaded for excluded run %s", arg)
+			}
+		}
+	}
+
+	card, err = reader.GetShadowScorecard(ctx, time.Time{}, nil)
+	if err != nil || card.TotalRuns != shadowScorecardBatchSize+3 {
+		t.Fatalf("full-history total = %d, error = %v", card.TotalRuns, err)
+	}
+}
 
 func TestShadowScorecardWithoutCompletedBriefs(t *testing.T) {
 	t.Parallel()

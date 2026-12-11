@@ -37,7 +37,9 @@ func formatVersion(w io.Writer, report VersionReport) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	var err error
 	err = errors.Join(err, fprintf(tw, "CLI Version:\t%s\n", report.CLIVersion))
-	err = errors.Join(err, fprintf(tw, "Server:\t%s\n", report.Server))
+	if report.Server != "" {
+		err = errors.Join(err, fprintf(tw, "Server:\t%s\n", report.Server))
+	}
 	if report.Health != nil {
 		status := report.Health.Status
 		if status == "" {
@@ -627,7 +629,7 @@ func formatMemoryList(w io.Writer, resp *MemoryListResponse) error {
 			summary = summary[:72]
 		}
 		err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
-			shortLearningID(e.ID),
+			emptyDash(e.ID),
 			emptyDash(e.TenantNamespace),
 			emptyDash(e.Tier),
 			emptyDash(e.Source),
@@ -728,14 +730,6 @@ func formatFleetCommand(w io.Writer, cmd *FleetCommand) error {
 		err = errors.Join(err, fprintf(w, "Reason: %s\n", cmd.Reason))
 	}
 	return err
-}
-
-func shortLearningID(id string) string {
-	trimmed := strings.TrimSpace(id)
-	if len(trimmed) > 12 {
-		return trimmed[:12]
-	}
-	return emptyDash(trimmed)
 }
 
 func formatTime(t time.Time) string {
