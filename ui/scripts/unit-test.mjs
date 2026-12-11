@@ -3,7 +3,7 @@ import test from 'node:test';
 import { APIError, defaultStatusMessage, describeAPIError, isRetryableStatus } from '../src/api.ts';
 import { countCatalogEcosystems, filterCatalogPacks, packEcosystems, sortCatalogPacks } from '../src/catalogModel.ts';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction } from '../src/decisionGuard.ts';
-import { mergeHeadRuns, runProposal } from '../src/format.ts';
+import { MAX_DIFF_LINES, mergeHeadRuns, parseUnifiedDiff, runProposal } from '../src/format.ts';
 import {
   buildUpgradesSummary,
   clusterHealthMeta,
@@ -587,4 +587,21 @@ test('protected workload scope lists every selector and defaults namespaces to A
     { k: 'Namespaces', v: 'data' },
     { k: 'Paths', v: 'apps/data/**' },
   ]);
+});
+
+test('parseUnifiedDiff flags truncation at MAX_DIFF_LINES and supports untruncated full diff', () => {
+  const header = ['diff --git a/big.yaml b/big.yaml', '--- a/big.yaml', '+++ b/big.yaml', '@@ -1,1 +1,650 @@'];
+  const body = Array.from({ length: 650 }, (_, i) => `+line-${i + 1}`);
+  const text = [...header, ...body].join('\n');
+
+  const capped = parseUnifiedDiff(text);
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.totalLines, 654);
+  assert.ok(capped.totalAdds < 650);
+  assert.equal(MAX_DIFF_LINES, 600);
+
+  const full = parseUnifiedDiff(text, null);
+  assert.equal(full.truncated, false);
+  assert.equal(full.totalLines, 654);
+  assert.equal(full.totalAdds, 650);
 });

@@ -3,11 +3,12 @@ import { api, describeAPIError } from '../api';
 import { Badge, Copy, PhaseBadge } from '../components/Badge';
 import type { SelectedResource } from '../components/DetailSheet';
 import { ErrorState } from '../components/ErrorState';
+import { GuidedEmpty } from '../components/GuidedEmpty';
 import type { QuarantineDialogTarget } from '../components/Dialogs';
 import { Tabs } from '../components/Tabs';
 import { absTime, ago, safeHttpUrl, shortDigest } from '../format';
 import type { UpgradeObservation, UpgradesListResponse, VersionQuarantine } from '../types';
-import type { RouteState, UpgradesTabKey } from '../urlState';
+import type { RouteState, UpgradesTabKey, ViewKey } from '../urlState';
 import {
   clusterHealthMeta,
   filterActiveRuns,
@@ -63,9 +64,11 @@ export interface UpgradesViewProps {
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
   onOpenRun: (runId: string) => void;
+  onNavigateView?: (view: ViewKey, patch?: Partial<RouteState>) => void;
   onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void> | void;
   onOpenQuarantineDialog: (target: QuarantineDialogTarget) => void;
   onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void> | void;
+  onBulkQuarantineUpgrades?: (observations: UpgradeObservation[], reason: string) => Promise<void>;
   readOnly: boolean;
   now: number;
   rev: number;
@@ -80,8 +83,18 @@ export function UpgradesView(p: UpgradesViewProps) {
   const setQuery = (q: string) => p.onUpdateRoute({ q }, 'replace');
   const setQueueFilter = (soak: UpgradeQueueFilter) => p.onUpdateRoute({ soak }, 'replace');
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
+  const [bulkQuarantineOpen, setBulkQuarantineOpen] = useState(false);
+  const [bulkReason, setBulkReason] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
+
+  useEffect(() => {
+    setCheckedKeys(new Set());
+    setBulkQuarantineOpen(false);
+    setBulkReason('');
+  }, [tab, query, queueFilter, p.rev]);
 
   const runFetch = useCallback((showSkeleton: boolean) => {
     abortRef.current?.abort();
@@ -303,10 +316,22 @@ export function UpgradesView(p: UpgradesViewProps) {
             {filteredObservations.length === 0 ? (
               <div className="empty">
                 {observations.length === 0 ? (
-                  <>
-                    <strong>No upgrade observations yet</strong>
-                    Dependency scan automations populate this queue when upstream releases appear.
-                  </>
+                  <GuidedEmpty
+                    title="No upgrade observations yet"
+                    description="Dependency scan Automations populate this queue when upstream releases appear for your tracked repositories."
+                    primaryAction={
+                      p.onNavigateView
+                        ? {
+                            label: 'Browse Catalog playbooks',
+                            onClick: () => p.onNavigateView?.('catalog', { cat: 'playbooks' }),
+                          }
+                        : undefined
+                    }
+                    docsHref="https://faberops.dev/docs/guides/upgrades/"
+                    docsLabel="Upgrades guide"
+                    command="faberctl catalog install playbooks/dependency-upgrades -n faber"
+                    commandLabel="upgrades playbook install command"
+                  />
                 ) : (
                   <>
                     <strong>No observations match these filters</strong>
@@ -325,9 +350,110 @@ export function UpgradesView(p: UpgradesViewProps) {
               </div>
             ) : (
               <div className="table-wrap">
+                {checkedKeys.size > 0 ? (
+                  <div className="bulk-bar" role="region" aria-label="Selected upgrade actions">
+                    <span className="bulk-count mono">{checkedKeys.size} selected</span>
+                    <div className="bulk-actions">
+                      {p.readOnly ? (
+                        <button
+                          type="button"
+                          className="btn-danger btn-sm"
+                          disabled
+                          title="Read-only mode blocks quarantining upgrades"
+                        >
+                          Quarantine selected ({checkedKeys.size})
+                        </button>
+                      ) : bulkQuarantineOpen ? (
+                        <>
+                          <input
+                            type="text"
+                            className="text-input bulk-reason-input"
+                            value={bulkReason}
+                            onChange={(e) => setBulkReason(e.target.value)}
+                            placeholder="Quarantine reason (optional)"
+                            aria-label="Quarantine reason"
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={bulkBusy}
+                            onClick={() => setBulkQuarantineOpen(false)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-danger-solid btn-sm"
+                            disabled={bulkBusy}
+                            onClick={async () => {
+                              if (!p.onBulkQuarantineUpgrades) return;
+                              const selectedObs = filteredObservations.filter(
+                                (o) => checkedKeys.has(observationKey(o)) && !isObservationQuarantined(o, quarantines),
+                              );
+                              if (selectedObs.length === 0) return;
+                              setBulkBusy(true);
+                              try {
+                                await p.onBulkQuarantineUpgrades(selectedObs, bulkReason.trim());
+                                setCheckedKeys(new Set());
+                                setBulkQuarantineOpen(false);
+                                setBulkReason('');
+                              } finally {
+                                setBulkBusy(false);
+                              }
+                            }}
+                          >
+                            {bulkBusy ? 'Quarantining' : `Confirm quarantine (${checkedKeys.size})`}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-danger btn-sm"
+                          disabled={bulkBusy}
+                          onClick={() => setBulkQuarantineOpen(true)}
+                        >
+                          Quarantine selected ({checkedKeys.size})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={bulkBusy}
+                        onClick={() => {
+                          setCheckedKeys(new Set());
+                          setBulkQuarantineOpen(false);
+                          setBulkReason('');
+                        }}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
                 <table className="tbl rows upg-table" aria-label="Upgrade queue">
                   <thead>
                     <tr>
+                      <th scope="col" className="col-check">
+                        {(() => {
+                          const selectable = filteredObservations.filter((o) => !isObservationQuarantined(o, quarantines));
+                          const allSelected = selectable.length > 0 && selectable.every((o) => checkedKeys.has(observationKey(o)));
+                          return (
+                            <input
+                              type="checkbox"
+                              checked={allSelected}
+                              disabled={selectable.length === 0}
+                              aria-label="Select all eligible upgrades"
+                              onChange={() => {
+                                setBulkQuarantineOpen(false);
+                                setCheckedKeys(() => {
+                                  if (allSelected) return new Set();
+                                  return new Set(selectable.map((o) => observationKey(o)));
+                                });
+                              }}
+                            />
+                          );
+                        })()}
+                      </th>
                       <th scope="col">Package</th>
                       <th scope="col">Version</th>
                       <th scope="col">Soak</th>
@@ -355,6 +481,23 @@ export function UpgradesView(p: UpgradesViewProps) {
                             )
                           }
                         >
+                          <td className="col-check">
+                            <input
+                              type="checkbox"
+                              checked={checkedKeys.has(rowKey)}
+                              disabled={quarantined}
+                              aria-label={quarantined ? `${obs.packageName} already quarantined` : `Select ${obs.packageName} ${obs.version}`}
+                              onChange={() => {
+                                setBulkQuarantineOpen(false);
+                                setCheckedKeys((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(rowKey)) next.delete(rowKey);
+                                  else next.add(rowKey);
+                                  return next;
+                                });
+                              }}
+                            />
+                          </td>
                           <td>
                             <button
                               type="button"

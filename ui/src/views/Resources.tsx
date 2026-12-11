@@ -14,8 +14,9 @@ import {
 import { Badge, Ready, TrustLabel } from '../components/Badge';
 import type { SelectedResource } from '../components/DetailSheet';
 import { ErrorState } from '../components/ErrorState';
+import { GuidedEmpty } from '../components/GuidedEmpty';
 import { absTime, ago, host, safeHttpUrl, safeUrlPath, usd } from '../format';
-import type { RouteState } from '../urlState';
+import type { RouteState, ViewKey } from '../urlState';
 import { invalidateUpgradesCache, preloadUpgrades } from './Upgrades';
 import type {
   AuditEvent,
@@ -210,12 +211,17 @@ function Table<T>(props: {
   className?: string;
   selectedKey?: string | null;
   onSelect?: (r: T, key: string) => void;
+  checkedKeys?: Set<string>;
+  onToggleCheck?: (key: string) => void;
+  onToggleAll?: () => void;
 }) {
   const btnRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const primaryColIdx = useMemo(() => {
     const explicit = props.cols.findIndex((c) => c.primary);
     return explicit >= 0 ? explicit : 0;
   }, [props.cols]);
+  const hasMultiSelect = Boolean(props.checkedKeys && props.onToggleCheck);
+  const allChecked = hasMultiSelect && props.rows.length > 0 && props.rows.every((r) => props.checkedKeys!.has(props.rowKey(r)));
 
   const onPrimaryKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (e.key === 'ArrowDown' || e.key === 'j') {
@@ -243,6 +249,16 @@ function Table<T>(props: {
       <table className={`tbl${props.onSelect ? ' rows' : ''}${props.className ? ` ${props.className}` : ''}`} aria-label={props.label}>
         <thead>
           <tr>
+            {hasMultiSelect ? (
+              <th scope="col" className="col-check">
+                <input
+                  type="checkbox"
+                  checked={allChecked}
+                  onChange={() => props.onToggleAll?.()}
+                  aria-label={`Select all ${props.label.toLowerCase()}`}
+                />
+              </th>
+            ) : null}
             {props.cols.map((c) => (
               <th
                 key={c.head}
@@ -264,6 +280,16 @@ function Table<T>(props: {
                 data-selected={props.onSelect && selected ? 'true' : undefined}
                 onClick={props.onSelect ? (e) => onRowClick(e, r, key) : undefined}
               >
+                {hasMultiSelect ? (
+                  <td className="col-check">
+                    <input
+                      type="checkbox"
+                      checked={props.checkedKeys!.has(key)}
+                      onChange={() => props.onToggleCheck?.(key)}
+                      aria-label={`Select row ${key}`}
+                    />
+                  </td>
+                ) : null}
                 {props.cols.map((c, colIdx) => {
                   const content = c.cell(r);
                   const cls = `${c.num ? 'num ' : ''}${c.priority ? '' : 'col-sec '}${c.hideWhenInspector ? 'col-opt' : ''}`.trim() || undefined;
@@ -313,10 +339,13 @@ const nsName = (r: { namespace: string; name: string }) => `${r.namespace}/${r.n
 export interface ResourceViewProps {
   route: RouteState;
   onUpdateRoute: (patch: Partial<RouteState>, mode?: 'push' | 'replace') => void;
+  onNavigateView?: (view: ViewKey, patch?: Partial<RouteState>) => void;
   selectedRowKey: string | null;
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
   onOpenRun: (runId: string) => void;
+  onBulkDeleteMemory?: (ids: string[]) => Promise<void>;
+  readOnly?: boolean;
   now: number;
   rev?: number;
 }
@@ -357,10 +386,22 @@ export function AutomationsView(p: ResourceViewProps) {
       <Body
         load={load}
         empty={
-          <>
-            <strong>No Automations yet</strong>
-            Install one from Catalog or run <span className="mono">faberctl catalog install</span>.
-          </>
+          <GuidedEmpty
+            title="No Automations yet"
+            description="Automations bind a Playbook to a Repository and TrustPolicy so Faber can validate changes and open pull requests."
+            primaryAction={
+              p.onNavigateView
+                ? {
+                    label: 'Browse Catalog playbooks',
+                    onClick: () => p.onNavigateView?.('catalog', { cat: 'playbooks' }),
+                  }
+                : undefined
+            }
+            docsHref="https://faberops.dev/docs/getting-started/"
+            docsLabel="Getting started"
+            command="faberctl catalog install playbooks/oomkill-rightsizer -n faber"
+            commandLabel="catalog install command"
+          />
         }
       >
         {(rows) => {
@@ -913,10 +954,22 @@ export function ConnectorsView(p: ResourceViewProps) {
       <Body
         load={load}
         empty={
-          <>
-            <strong>No Connectors</strong>
-            Add an LLM or MCP Connector so Playbooks can read signals and propose changes.
-          </>
+          <GuidedEmpty
+            title="No Connectors configured"
+            description="Connectors wire LLM providers, MCP servers, and alert webhooks so Playbooks can read signals and propose changes."
+            primaryAction={
+              p.onNavigateView
+                ? {
+                    label: 'Browse Catalog connectors',
+                    onClick: () => p.onNavigateView?.('catalog', { cat: 'connectors' }),
+                  }
+                : undefined
+            }
+            docsHref="https://faberops.dev/docs/reference/connectors/"
+            docsLabel="Connector docs"
+            command="faberctl catalog install connectors/openai -n faber"
+            commandLabel="connector install command"
+          />
         }
       >
         {() => {
@@ -1001,10 +1054,22 @@ export function RepositoriesView(p: ResourceViewProps) {
       <Body
         load={load}
         empty={
-          <>
-            <strong>No Repositories</strong>
-            Register a Git repository to let Automations open pull requests.
-          </>
+          <GuidedEmpty
+            title="No Repositories registered"
+            description="Register a Git repository with a forge credential Secret so Automations can validate patches and open pull requests."
+            primaryAction={
+              p.onNavigateView
+                ? {
+                    label: 'Browse Catalog playbooks',
+                    onClick: () => p.onNavigateView?.('catalog', { cat: 'playbooks' }),
+                  }
+                : undefined
+            }
+            docsHref="https://faberops.dev/docs/reference/repositories/"
+            docsLabel="Repository docs"
+            command="faberctl init --repo <org>/<repo> && kubectl apply -f faber-init/"
+            commandLabel="repository init command"
+          />
         }
       >
         {() => {
@@ -1421,6 +1486,45 @@ export function MemoryView(p: ResourceViewProps) {
   }, [knownAutomations, entries, automation]);
 
   const memoryEnabled = load.state !== 'ok' || load.data.enabled;
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+
+  useEffect(() => {
+    setCheckedIds(new Set());
+    setConfirmBulkDelete(false);
+  }, [q, tier, automation, p.rev]);
+
+  const toggleMemoryCheck = (id: string) => {
+    setConfirmBulkDelete(false);
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleAllMemory = () => {
+    if (!entries || entries.length === 0) return;
+    setConfirmBulkDelete(false);
+    setCheckedIds((prev) => {
+      if (entries.every((e) => prev.has(e.id))) return new Set();
+      return new Set(entries.map((e) => e.id));
+    });
+  };
+
+  const runBulkDelete = async () => {
+    if (!p.onBulkDeleteMemory || checkedIds.size === 0 || p.readOnly || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      await p.onBulkDeleteMemory([...checkedIds]);
+      setCheckedIds(new Set());
+      setConfirmBulkDelete(false);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   return (
     <>
@@ -1483,13 +1587,61 @@ export function MemoryView(p: ResourceViewProps) {
           )}
         </div>
       ) : (
-        <Table
-          label="Operational memory"
-          rows={load.data.entries}
-          rowKey={(r) => r.id}
-          selectedKey={p.selectedRowKey}
-          onSelect={(item, key) => p.onSelectRow(key, { kind: 'memory', item })}
-          cols={[
+        <>
+          {checkedIds.size > 0 ? (
+            <div className="bulk-bar" role="region" aria-label="Selected memory actions">
+              <span className="bulk-count mono">
+                {checkedIds.size} selected
+              </span>
+              <div className="bulk-actions">
+                {p.readOnly ? (
+                  <button
+                    type="button"
+                    className="btn-danger btn-sm"
+                    disabled
+                    title="Read-only mode blocks deleting memory entries"
+                  >
+                    Delete selected ({checkedIds.size})
+                  </button>
+                ) : confirmBulkDelete ? (
+                  <>
+                    <span className="ink2 text-[12px]">Delete {checkedIds.size} memory {checkedIds.size === 1 ? 'entry' : 'entries'}?</span>
+                    <button type="button" className="btn btn-sm" disabled={bulkBusy} onClick={() => setConfirmBulkDelete(false)}>
+                      Cancel
+                    </button>
+                    <button type="button" className="btn-danger-solid btn-sm" disabled={bulkBusy} onClick={() => void runBulkDelete()}>
+                      {bulkBusy ? 'Deleting' : 'Confirm delete'}
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="btn-danger btn-sm" disabled={bulkBusy} onClick={() => setConfirmBulkDelete(true)}>
+                    Delete selected ({checkedIds.size})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={bulkBusy}
+                  onClick={() => {
+                    setCheckedIds(new Set());
+                    setConfirmBulkDelete(false);
+                  }}
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          ) : null}
+          <Table
+            label="Operational memory"
+            rows={load.data.entries}
+            rowKey={(r) => r.id}
+            selectedKey={p.selectedRowKey}
+            onSelect={(item, key) => p.onSelectRow(key, { kind: 'memory', item })}
+            checkedKeys={checkedIds}
+            onToggleCheck={toggleMemoryCheck}
+            onToggleAll={toggleAllMemory}
+            cols={[
             {
               head: 'Tier',
               priority: true,
@@ -1540,6 +1692,7 @@ export function MemoryView(p: ResourceViewProps) {
             },
           ]}
         />
+        </>
       )}
     </>
   );

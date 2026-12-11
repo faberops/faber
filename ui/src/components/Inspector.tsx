@@ -7,6 +7,7 @@ import {
   elapsed,
   isRunning,
   isWaiting,
+  MAX_DIFF_LINES,
   parseUnifiedDiff,
   runProposal,
   safeHttpUrl,
@@ -37,6 +38,7 @@ export interface InspectorProps {
   detail: RunDetail | null;
   detailError?: DetailError | null;
   diff: string | null;
+  diffError?: string | null;
   loading: boolean;
   loadingDiff?: boolean;
   readOnly: boolean;
@@ -51,7 +53,9 @@ export interface InspectorProps {
   onRejectOpenChange: (open: boolean) => void;
   onRejectSubmit: (comment: string) => void;
   onCancelRun: (runId: string) => void;
+  onRetryRun: (runId: string) => void;
   onExpandDiff: () => void;
+  onRetryDiff?: () => void;
   onRetryDetail?: () => void;
   onClearSelection?: () => void;
   clearSelectionLabel?: string;
@@ -135,16 +139,33 @@ function trustSentence(td?: TrustDecision): string {
 function DiffPanel({
   run,
   text,
+  error,
   loading,
   artifactId,
   onExpand,
+  onRetry,
 }: {
   run: Run;
   text: string | null;
+  error?: string | null;
   loading: boolean;
   artifactId: string | null;
   onExpand: () => void;
+  onRetry?: () => void;
 }) {
+  if (error) {
+    return (
+      <div className="failure-block" role="alert">
+        <h3>Could not load diff</h3>
+        <p>{error}</p>
+        {onRetry ? (
+          <button type="button" className="btn btn-sm mt-2" onClick={onRetry}>
+            Retry
+          </button>
+        ) : null}
+      </div>
+    );
+  }
   if (text === null) {
     if (loading) {
       return <p className="empty-inline">Loading diff.</p>;
@@ -208,16 +229,24 @@ function DiffPanel({
         ))}
         {parsed.truncated ? (
           <div className="diff-trunc">
-            Showing 600 of {parsed.totalLines} lines.{' '}
+            <span>
+              Showing {MAX_DIFF_LINES} of {parsed.totalLines} lines.{' '}
+            </span>
+            <button type="button" className="link" onClick={onExpand}>
+              View full diff
+            </button>
             {artifactId ? (
-              <a
-                className="link"
-                href={`/api/v1/artifacts/${encodeURIComponent(artifactId)}`}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Open full artifact
-              </a>
+              <>
+                {' · '}
+                <a
+                  className="link"
+                  href={`/api/v1/artifacts/${encodeURIComponent(artifactId)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Open raw artifact
+                </a>
+              </>
             ) : null}
           </div>
         ) : null}
@@ -265,12 +294,14 @@ export function Inspector(p: InspectorProps) {
 
   const [rejectReason, setRejectReason] = useState('');
   const [cancelArmed, setCancelArmed] = useState(false);
+  const [retryArmed, setRetryArmed] = useState(false);
   const rejectInputRef = useRef<HTMLInputElement>(null);
   const backBtnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setRejectReason('');
     setCancelArmed(false);
+    setRetryArmed(false);
   }, [run?.id]);
 
   useEffect(() => {
@@ -512,9 +543,11 @@ export function Inspector(p: InspectorProps) {
                     <DiffPanel
                       run={run}
                       text={matchedDiff}
+                      error={p.diffError}
                       loading={Boolean(p.loadingDiff) || (p.loading && !matchedDetail)}
                       artifactId={diffArt?.id ?? null}
                       onExpand={p.onExpandDiff}
+                      onRetry={p.onRetryDiff}
                     />
                   </div>
                 )}
@@ -832,33 +865,67 @@ export function Inspector(p: InspectorProps) {
               </div>
             )
           ) : (
-            <div className="foot-outcome">
-              <span>
-                {run.phase === 'Succeeded' || run.phase === 'Completed'
-                  ? 'Completed'
-                  : run.phase === 'Failed'
-                    ? 'Run failed'
-                    : run.phase === 'Rejected'
-                      ? `Rejected${matchedDetail?.approval?.decidedBy ? ` by ${matchedDetail.approval.decidedBy}` : ''}`
-                      : run.phase === 'Cancelled'
-                        ? 'Cancelled'
-                        : run.phase === 'Skipped'
-                          ? skippedFooterLabel(run, steps)
-                          : run.phase}
-              </span>
-              {prHref ? (
-                <a className="link" href={prHref} target="_blank" rel="noopener noreferrer">
-                  PR #{run.prNumber} ({run.prState || 'open'})
-                </a>
-              ) : run.prUrl ? (
-                <span className="ink2">
-                  PR #{run.prNumber} ({run.prState || 'open'})
-                </span>
-              ) : null}
-              {ver ? (
-                <Badge tone={ver.state === 'Verified' ? 'ok' : ver.state === 'Failed' || ver.state === 'Reverted' ? 'fail' : 'dim'}>
-                  {ver.state}
-                </Badge>
+            <div className="foot-terminal">
+              <div className="foot-inline-row">
+                <div className="foot-outcome">
+                  <span>
+                    {run.phase === 'Succeeded' || run.phase === 'Completed'
+                      ? 'Completed'
+                      : run.phase === 'Failed'
+                        ? 'Run failed'
+                        : run.phase === 'Rejected'
+                          ? `Rejected${matchedDetail?.approval?.decidedBy ? ` by ${matchedDetail.approval.decidedBy}` : ''}`
+                          : run.phase === 'Cancelled'
+                            ? 'Cancelled'
+                            : run.phase === 'Skipped'
+                              ? skippedFooterLabel(run, steps)
+                              : run.phase}
+                  </span>
+                  {prHref ? (
+                    <a className="link" href={prHref} target="_blank" rel="noopener noreferrer">
+                      PR #{run.prNumber} ({run.prState || 'open'})
+                    </a>
+                  ) : run.prUrl ? (
+                    <span className="ink2">
+                      PR #{run.prNumber} ({run.prState || 'open'})
+                    </span>
+                  ) : null}
+                  {ver ? (
+                    <Badge tone={ver.state === 'Verified' ? 'ok' : ver.state === 'Failed' || ver.state === 'Reverted' ? 'fail' : 'dim'}>
+                      {ver.state}
+                    </Badge>
+                  ) : null}
+                </div>
+                {!p.readOnly ? (
+                  retryArmed ? (
+                    <div className="foot-confirm-pair">
+                      <button type="button" className="btn btn-sm" disabled={p.busy} onClick={() => setRetryArmed(false)}>
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-primary btn-sm"
+                        disabled={p.busy}
+                        onClick={() => {
+                          setRetryArmed(false);
+                          p.onRetryRun(run.id);
+                        }}
+                      >
+                        {p.busy ? 'Retrying' : 'Confirm retry'}
+                      </button>
+                    </div>
+                  ) : (
+                    <button type="button" className="btn btn-sm" disabled={p.busy} onClick={() => setRetryArmed(true)}>
+                      Retry run
+                    </button>
+                  )
+                ) : null}
+              </div>
+              {p.readOnly ? (
+                <div className="cmd-row mt-2">
+                  <code className="mono">faberctl runs retry {run.name || run.id}</code>
+                  <Copy text={`faberctl runs retry ${run.name || run.id}`} label="retry command" />
+                </div>
               ) : null}
             </div>
           )}

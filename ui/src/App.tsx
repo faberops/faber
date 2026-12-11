@@ -16,6 +16,7 @@ import {
 } from './components/Dialogs';
 import { BrandMark, MenuIcon, MoonIcon, NavIcon, SearchIcon, SunIcon } from './components/Icons';
 import { ErrorState } from './components/ErrorState';
+import { GuidedEmpty } from './components/GuidedEmpty';
 import { Inspector, type DetailError } from './components/Inspector';
 import { Palette, type Command } from './components/Palette';
 import { Tabs } from './components/Tabs';
@@ -247,6 +248,7 @@ export function App({ boot }: { boot: Boot }) {
   const [detail, setDetail] = useState<RunDetail | null>(boot.detail);
   const [detailError, setDetailError] = useState<DetailError | null>(boot.detailError);
   const [diff, setDiff] = useState<string | null>(boot.diff);
+  const [diffError, setDiffError] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [loadingDiff, setLoadingDiff] = useState(false);
 
@@ -400,6 +402,24 @@ export function App({ boot }: { boot: Boot }) {
     return () => window.clearInterval(id);
   }, [route.view, selectedRunObj?.phase]);
 
+  const loadDiffForDetail = useCallback(async (d: RunDetail, signal?: AbortSignal) => {
+    setLoadingDiff(true);
+    setDiffError(null);
+    try {
+      const text = await loadDiff(d, signal);
+      if (signal?.aborted) return;
+      setDiff(text);
+    } catch (e) {
+      if (signal?.aborted) return;
+      setDiff(null);
+      setDiffError(describeAPIError(e).message);
+    } finally {
+      if (!signal?.aborted) {
+        setLoadingDiff(false);
+      }
+    }
+  }, []);
+
   // Load detail with AbortController (P1-6).
   const loadDetail = useCallback(async (id: string) => {
     detailAbortRef.current?.abort();
@@ -411,6 +431,7 @@ export function App({ boot }: { boot: Boot }) {
     setLoadingDetail(true);
     setLoadingDiff(false);
     setDetailError(null);
+    setDiffError(null);
     try {
       const d = await api.run(id, ac.signal);
       if (ac.signal.aborted) return;
@@ -421,15 +442,13 @@ export function App({ boot }: { boot: Boot }) {
       if (d.run.id && d.run.id !== id) {
         updateRoute({ run: d.run.id }, 'replace');
       }
-      setLoadingDiff(true);
-      const text = await loadDiff(d, ac.signal).catch(() => null);
-      if (ac.signal.aborted) return;
-      setDiff(text);
+      await loadDiffForDetail(d, ac.signal);
     } catch (e) {
       if (ac.signal.aborted) return;
       const info = describeAPIError(e);
       setDetail(null);
       setDiff(null);
+      setDiffError(null);
       setDetailError({ ...info, runId: id });
     } finally {
       if (!ac.signal.aborted) {
@@ -437,7 +456,7 @@ export function App({ boot }: { boot: Boot }) {
         setLoadingDiff(false);
       }
     }
-  }, [updateRoute]);
+  }, [updateRoute, loadDiffForDetail]);
 
   // Kick off initial run detail + diff load asynchronously after Stage 1 boot mounts.
   useEffect(() => {
@@ -910,6 +929,33 @@ export function App({ boot }: { boot: Boot }) {
     [readOnly, busy, refreshRuns, loadDetail, showToast],
   );
 
+  const handleRetryRun = useCallback(
+    async (runId: string) => {
+      if (readOnly || busy) return;
+      setBusy(true);
+      try {
+        const res = await api.retry(runId);
+        showToast('ok', 'Retry queued', res.runId ? `Started run ${res.runId}` : 'New run queued');
+        await refreshRuns();
+        if (res.runId) {
+          updateRoute({ run: res.runId }, 'push');
+          void loadDetail(res.runId);
+        }
+      } catch (e) {
+        const info = describeAPIError(e);
+        showToast(
+          'fail',
+          `Could not retry ${runId}`,
+          info.message,
+          info.retryable ? () => void handleRetryRun(runId) : undefined,
+        );
+      } finally {
+        setBusy(false);
+      }
+    },
+    [readOnly, busy, refreshRuns, updateRoute, loadDetail, showToast],
+  );
+
   const handlePauseConfirm = useCallback(
     async (paused: boolean, reason: string) => {
       setPauseBusy(true);
@@ -991,6 +1037,42 @@ export function App({ boot }: { boot: Boot }) {
     [updateRoute, showToast],
   );
 
+  const handleBulkDeleteMemory = useCallback(
+    async (ids: string[]) => {
+      if (readOnly || ids.length === 0) return;
+      let succeeded = 0;
+      let failed = 0;
+      let lastError = '';
+      for (let i = 0; i < ids.length; i += 4) {
+        const batch = ids.slice(i, i + 4);
+        const results = await Promise.allSettled(batch.map((id) => api.deleteMemory(id)));
+        for (const r of results) {
+          if (r.status === 'fulfilled') succeeded++;
+          else {
+            failed++;
+            lastError = describeAPIError(r.reason).message;
+          }
+        }
+      }
+      invalidateCache('memory');
+      if (selectedResource?.kind === 'memory' && ids.includes(selectedResource.item.id)) {
+        setSelectedResource(null);
+        updateRoute({ row: null }, 'replace');
+      }
+      setResourceRev((r) => r + 1);
+      if (failed === 0) {
+        showToast('ok', `Deleted ${succeeded} memory ${succeeded === 1 ? 'entry' : 'entries'}`);
+      } else {
+        showToast(
+          'fail',
+          `Deleted ${succeeded} of ${ids.length} memory entries`,
+          `${failed} failed: ${lastError}`,
+        );
+      }
+    },
+    [readOnly, selectedResource, updateRoute, showToast],
+  );
+
   const handleTriggerUpgrade = useCallback(
     async (obs: UpgradeObservation) => {
       try {
@@ -1032,6 +1114,44 @@ export function App({ boot }: { boot: Boot }) {
       }
     },
     [showToast],
+  );
+
+  const handleBulkQuarantineUpgrades = useCallback(
+    async (observations: UpgradeObservation[], reason: string) => {
+      if (readOnly || observations.length === 0) return;
+      let succeeded = 0;
+      let failed = 0;
+      let lastError = '';
+      for (let i = 0; i < observations.length; i += 4) {
+        const batch = observations.slice(i, i + 4);
+        const results = await Promise.allSettled(
+          batch.map((obs) =>
+            api.quarantineUpgrade({
+              namespace: obs.tenantNamespace,
+              repo: obs.repo,
+              packageName: obs.packageName,
+              version: obs.version,
+              reason: reason || 'Bulk quarantined from Proba',
+            }),
+          ),
+        );
+        for (const r of results) {
+          if (r.status === 'fulfilled') succeeded++;
+          else {
+            failed++;
+            lastError = describeAPIError(r.reason).message;
+          }
+        }
+      }
+      invalidateCache('upgrades');
+      setResourceRev((r) => r + 1);
+      if (failed === 0) {
+        showToast('ok', `Quarantined ${succeeded} ${succeeded === 1 ? 'upgrade' : 'upgrades'}`, reason || 'Blocked from auto-upgrade');
+      } else {
+        showToast('fail', `Quarantined ${succeeded} of ${observations.length} upgrades`, `${failed} failed: ${lastError}`);
+      }
+    },
+    [readOnly, showToast],
   );
 
   const handleUnquarantineUpgrade = useCallback(
@@ -1613,12 +1733,14 @@ export function App({ boot }: { boot: Boot }) {
                 onSort={handleSort}
                 onSelect={(id) => selectRun(id, 'push')}
                 onLoadMore={() => void loadMoreRuns()}
+                onNavigateView={navigateView}
               />
             ) : (
               <ResourceViewSwitch
                 view={route.view}
                 route={route}
                 onUpdateRoute={updateRoute}
+                onNavigateView={navigateView}
                 selectedRowKey={route.row}
                 onSelectRow={onSelectResourceRow}
                 onSyncSelected={onSyncSelectedResource}
@@ -1626,6 +1748,8 @@ export function App({ boot }: { boot: Boot }) {
                 onTriggerUpgrade={requestTriggerUpgrade}
                 onOpenQuarantineDialog={(target) => setQuarantineTarget(target)}
                 onUnquarantineUpgrade={requestUnquarantineUpgrade}
+                onBulkDeleteMemory={handleBulkDeleteMemory}
+                onBulkQuarantineUpgrades={handleBulkQuarantineUpgrades}
                 readOnly={readOnly}
                 now={now}
                 rev={resourceRev}
@@ -1641,6 +1765,7 @@ export function App({ boot }: { boot: Boot }) {
               detail={detail}
               detailError={detailError}
               diff={diff}
+              diffError={diffError}
               loading={loadingDetail}
               loadingDiff={loadingDiff}
               readOnly={readOnly}
@@ -1658,7 +1783,9 @@ export function App({ boot }: { boot: Boot }) {
               }}
               onRejectSubmit={(comment) => void commitDecision(false, comment)}
               onCancelRun={(id) => void handleCancelRun(id)}
+              onRetryRun={(id) => void handleRetryRun(id)}
               onExpandDiff={() => setDiffOpen(true)}
+              onRetryDiff={matchedDetailForRoute ? () => void loadDiffForDetail(matchedDetailForRoute) : undefined}
               onRetryDetail={route.run ? () => void loadDetail(route.run!) : undefined}
               onClearSelection={() => {
                 setDetailError(null);
@@ -1734,6 +1861,8 @@ export function App({ boot }: { boot: Boot }) {
           onOpenChange={setDiffOpen}
           runName={selectedRunObj?.name ?? matchedDetailForRoute?.run.name ?? 'run'}
           diff={matchedDiffForRoute}
+          diffError={diffError}
+          onRetryDiff={matchedDetailForRoute ? () => void loadDiffForDetail(matchedDetailForRoute) : undefined}
           artifactId={matchedDetailForRoute ? (latestDiffArtifact(matchedDetailForRoute)?.id ?? null) : null}
         />
         <ShortcutDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
@@ -1762,6 +1891,7 @@ function ResourceViewSwitch(p: {
   view: Exclude<ViewKey, 'runs'>;
   route: RouteState;
   onUpdateRoute: (patch: Partial<RouteState>, mode?: 'push' | 'replace') => void;
+  onNavigateView: (view: ViewKey, patch?: Partial<RouteState>) => void;
   selectedRowKey: string | null;
   onSelectRow: (key: string, resource: SelectedResource) => void;
   onSyncSelected: (resource: SelectedResource | null) => void;
@@ -1769,6 +1899,8 @@ function ResourceViewSwitch(p: {
   onTriggerUpgrade: (obs: UpgradeObservation) => Promise<void> | void;
   onOpenQuarantineDialog: (target: QuarantineDialogTarget) => void;
   onUnquarantineUpgrade: (q: VersionQuarantine) => Promise<void> | void;
+  onBulkDeleteMemory: (ids: string[]) => Promise<void>;
+  onBulkQuarantineUpgrades: (observations: UpgradeObservation[], reason: string) => Promise<void>;
   readOnly: boolean;
   now: number;
   rev: number;
@@ -1829,6 +1961,7 @@ function RunsPane(p: {
   onSort: (field: SortField) => void;
   onSelect: (id: string) => void;
   onLoadMore: () => void;
+  onNavigateView: (view: ViewKey, patch?: Partial<RouteState>) => void;
 }) {
   const o = p.overview;
   const w = o ? (p.win === '7d' ? o.runs7d : p.win === '30d' ? o.runs30d : null) : null;
@@ -1926,10 +2059,22 @@ function RunsPane(p: {
         ) : (
           <div className="empty">
             {p.total === 0 ? (
-              <>
-                <strong>No runs yet</strong>
-                Runs appear when an Automation fires. Run <span className="mono">faberctl status</span> to check the controller.
-              </>
+              <GuidedEmpty
+                title="No runs yet"
+                description="Runs appear when an Automation fires on a trigger or manual invocation. Install a playbook from the Catalog or trigger an existing Automation."
+                primaryAction={{
+                  label: 'Browse Catalog playbooks',
+                  onClick: () => p.onNavigateView('catalog', { cat: 'playbooks' }),
+                }}
+                secondaryAction={{
+                  label: 'Open Automations',
+                  onClick: () => p.onNavigateView('automations'),
+                }}
+                docsHref="https://faberops.dev/docs/getting-started/"
+                docsLabel="Quickstart docs"
+                command="faberctl runs trigger <automation>"
+                commandLabel="trigger command"
+              />
             ) : (
               <>
                 <strong>No runs match these filters</strong>
