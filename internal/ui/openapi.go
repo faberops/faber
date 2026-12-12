@@ -423,6 +423,32 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 				},
 			},
 		},
+		"/api/v1/automations/{name}/trust/promote": map[string]any{
+			"post": map[string]any{
+				"operationId": "promoteAutomationTrust",
+				"summary":     "Promote earned trust for an Automation within Playbook and TrustPolicy ceilings",
+				"tags":        []string{"Policies"},
+				"parameters": []map[string]any{
+					pathParam("name", "Automation name"),
+					queryParam("namespace", "Optional Automation namespace", "string"),
+				},
+				"requestBody": map[string]any{
+					"required": false,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/PromoteTrustRequest"},
+						},
+					},
+				},
+				"responses": map[string]any{
+					"200": jsonResponse("Earned trust promoted", map[string]any{"$ref": "#/components/schemas/PromoteTrustResponse"}),
+					"400": jsonResponse("Invalid target trust level", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"403": jsonResponse("Forbidden in read-only mode or missing permission", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"404": jsonResponse("Automation or action not found", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+					"409": jsonResponse("Promotion blocked by Playbook verification, TrustPolicy ceiling, or kill switch", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
+				},
+			},
+		},
 		"/api/v1/repositories": map[string]any{
 			"get": map[string]any{
 				"operationId": "listRepositories",
@@ -1007,6 +1033,37 @@ func openAPIComponentSchemas() map[string]any {
 				"wasOpen":    map[string]any{"type": "boolean"},
 			},
 			"required": []string{"reset", "automation", "namespace", "wasOpen"},
+		},
+		"PromoteTrustRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"namespace": map[string]any{"type": "string"},
+				"action":    map[string]any{"type": "string"},
+				"level":     map[string]any{"type": "string", "enum": []string{"HITL", "AITL", "Auto"}},
+				"reason":    map[string]any{"type": "string"},
+			},
+		},
+		"PromoteTrustResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"promoted":   map[string]any{"type": "boolean"},
+				"automation": map[string]any{"type": "string"},
+				"namespace":  map[string]any{"type": "string"},
+				"actions": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"action":         map[string]any{"type": "string"},
+							"previousEarned": map[string]any{"type": "string"},
+							"earned":         map[string]any{"type": "string"},
+							"effective":      map[string]any{"type": "string"},
+							"reason":         map[string]any{"type": "string"},
+						},
+					},
+				},
+			},
+			"required": []string{"promoted", "automation", "namespace", "actions"},
 		},
 		"ConnectorView": map[string]any{
 			"type": "object",

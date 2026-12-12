@@ -142,6 +142,8 @@ func Run(ctx context.Context, args []string, opts Options) error {
 		return runPauseOrResume(ctx, subArgs, &gcfg, opts, false)
 	case "circuit":
 		return runCircuit(ctx, subArgs, &gcfg, opts)
+	case "trust":
+		return runTrust(ctx, subArgs, &gcfg, opts)
 	case "scorecard":
 		return runScorecard(ctx, subArgs, &gcfg, opts)
 	case "memory":
@@ -1019,6 +1021,87 @@ func runCircuitReset(ctx context.Context, args []string, gcfg *globalConfig, opt
 	})
 }
 
+func runTrust(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	if len(args) == 0 {
+		printTrustUsage(opts.Stderr)
+		return errors.New("trust subcommand is required (promote)")
+	}
+	action := args[0]
+	rest := args[1:]
+
+	switch action {
+	case "-h", "--help", "help":
+		printTrustUsage(opts.Stdout)
+		return nil
+	case "promote":
+		return runTrustPromote(ctx, rest, gcfg, opts)
+	default:
+		printTrustUsage(opts.Stderr)
+		return fmt.Errorf("unknown trust subcommand %q", action)
+	}
+}
+
+func runTrustPromote(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
+	var leading string
+	rem := args
+	if len(rem) > 0 && !strings.HasPrefix(rem[0], "-") {
+		leading = rem[0]
+		rem = rem[1:]
+	}
+
+	fs := flag.NewFlagSet("faberctl trust promote", flag.ContinueOnError)
+	fs.SetOutput(opts.Stderr)
+	registerGlobalFlags(fs, gcfg)
+
+	var (
+		namespace  string
+		actionName string
+		level      string
+		reason     string
+	)
+	fs.StringVar(&namespace, "namespace", "", "Namespace of the Automation resource")
+	fs.StringVar(&actionName, "action", "", "Specific Playbook action name to promote (optional)")
+	fs.StringVar(&level, "level", "", "Target trust level (HITL, AITL, or Auto; defaults to Automation spec.trust)")
+	fs.StringVar(&reason, "reason", "", "Optional rationale recorded in status and audit log")
+
+	if err := fs.Parse(rem); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	markTimeoutIfSet(fs, gcfg)
+
+	var targets []string
+	if strings.TrimSpace(leading) != "" {
+		targets = append(targets, strings.TrimSpace(leading))
+	}
+	for _, arg := range fs.Args() {
+		if trimmed := strings.TrimSpace(arg); trimmed != "" {
+			targets = append(targets, trimmed)
+		}
+	}
+	if len(targets) != 1 {
+		return errors.New("trust promote requires <automation>")
+	}
+
+	return withController(ctx, gcfg, opts, "", "", 0, func(client *Client) error {
+		resp, raw, err := client.PromoteTrust(ctx, targets[0], PromoteTrustRequest{
+			Namespace: namespace,
+			Action:    actionName,
+			Level:     level,
+			Reason:    reason,
+		})
+		if err != nil {
+			return err
+		}
+		if gcfg.jsonOutput {
+			return writeRawJSON(opts.Stdout, raw)
+		}
+		return formatTrustPromote(opts.Stdout, resp)
+	})
+}
+
 func runScorecard(ctx context.Context, args []string, gcfg *globalConfig, opts Options) error {
 	fs := flag.NewFlagSet("faberctl scorecard", flag.ContinueOnError)
 	fs.SetOutput(opts.Stderr)
@@ -1393,6 +1476,14 @@ func printCircuitUsage(w io.Writer) {
 
 Subcommands:
   reset <automation> [--namespace <ns>]
+`)
+}
+
+func printTrustUsage(w io.Writer) {
+	writeUsage(w, `Usage: faberctl trust <subcommand> [args] [flags]
+
+Subcommands:
+  promote <automation> [--namespace <ns>] [--action <name>] [--level HITL|AITL|Auto] [--reason <text>]
 `)
 }
 
