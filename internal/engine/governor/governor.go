@@ -159,6 +159,16 @@ func (g *Governor) WallTimeout() time.Duration {
 	return g.cfg.WallTimeout
 }
 
+// MaxSteps returns the configured maximum LLM turn count for this governor.
+func (g *Governor) MaxSteps() int {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cfg.MaxSteps
+}
+
 // CheckBeforeTurn verifies all hard caps before issuing an LLM turn.
 func (g *Governor) CheckBeforeTurn(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {

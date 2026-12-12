@@ -621,6 +621,49 @@ func (b *UpstreamBrief) render(truncated bool) string {
 		out.WriteString("Note: output was truncated to fit the configured byte budget.\n\n")
 	}
 
+	out.WriteString("## Quick summary (read this first)\n\n")
+	if b.CompareAheadBy > 0 {
+		fmt.Fprintf(&out, "- Commits between `%s` and `%s`: %d\n", b.OldTag, b.NewTag, b.CompareAheadBy)
+	}
+	if b.OCIDiff != nil && b.OCIDiff.HasChanges() {
+		fmt.Fprintf(&out, "- OCI runtime config changes: removed_env=%d, changed_env=%d, added_env=%d, entrypoint=%t, cmd=%t, user=%t\n",
+			len(b.OCIDiff.EnvRemoved), len(b.OCIDiff.EnvChanged), len(b.OCIDiff.EnvAdded),
+			b.OCIDiff.EntryChanged, b.OCIDiff.CmdChanged, b.OCIDiff.UserChanged)
+	} else {
+		out.WriteString("- OCI runtime config changes: none\n")
+	}
+	fmt.Fprintf(&out, "- Deployed config/env key hits: %d\n", len(b.DeployedKeyHits))
+	if len(b.RelevantFiles) > 0 {
+		names := make([]string, 0, min(len(b.RelevantFiles), 10))
+		for i := 0; i < len(b.RelevantFiles) && i < 10; i++ {
+			names = append(names, "`"+b.RelevantFiles[i].Filename+"`")
+		}
+		more := ""
+		if len(b.RelevantFiles) > 10 {
+			more = fmt.Sprintf(" (+%d more)", len(b.RelevantFiles)-10)
+		}
+		fmt.Fprintf(&out, "- Chart/config/migration files (%d): %s%s\n", len(b.RelevantFiles), strings.Join(names, ", "), more)
+	}
+	if len(b.CodeDiffFiles) > 0 {
+		names := make([]string, 0, min(len(b.CodeDiffFiles), 8))
+		for i := 0; i < len(b.CodeDiffFiles) && i < 8; i++ {
+			names = append(names, "`"+b.CodeDiffFiles[i].Filename+"`")
+		}
+		more := ""
+		if len(b.CodeDiffFiles) > 8 {
+			more = fmt.Sprintf(" (+%d more)", len(b.CodeDiffFiles)-8)
+		}
+		fmt.Fprintf(&out, "- Source code diff files (%d): %s%s\n", len(b.CodeDiffFiles), strings.Join(names, ", "), more)
+	}
+	if len(b.Releases) > 0 {
+		vers := make([]string, 0, min(len(b.Releases), 8))
+		for i := 0; i < len(b.Releases) && i < 8; i++ {
+			vers = append(vers, "`"+b.Releases[i].Version+"`")
+		}
+		fmt.Fprintf(&out, "- Release notes included (%d): %s\n", len(b.Releases), strings.Join(vers, ", "))
+	}
+	out.WriteString("- Read guidance: inspect this summary and any matching sections in one command (or grep for deployed keys) rather than paging through the whole file.\n\n")
+
 	if b.OCIDiff != nil && b.OCIDiff.HasChanges() {
 		out.WriteString("## OCI image config diff\n\n")
 		if len(b.OCIDiff.EnvRemoved) > 0 {
