@@ -612,6 +612,22 @@ func formatCircuitReset(w io.Writer, resp *ResetCircuitResponse) error {
 	)
 }
 
+func formatTrustPromote(w io.Writer, resp *PromoteTrustResponse) error {
+	if resp == nil {
+		return nil
+	}
+	err := fprintf(w, "Trust Promoted: %s/%s\n", emptyDash(resp.Namespace), emptyDash(resp.Automation))
+	for _, act := range resp.Actions {
+		err = errors.Join(err, fprintf(w, "  %s: %s -> %s (effective %s)\n",
+			emptyDash(act.Action),
+			emptyDash(act.PreviousEarned),
+			emptyDash(act.Earned),
+			emptyDash(act.Effective),
+		))
+	}
+	return err
+}
+
 func formatScorecard(w io.Writer, card *ShadowScorecard) error {
 	if card == nil {
 		return nil

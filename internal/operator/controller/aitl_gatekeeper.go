@@ -161,7 +161,20 @@ type AITLGatekeeperRequest struct {
 	EvidenceInput          *effective.EvidenceInput
 	MaxRiskScoreForApprove *int32
 	CommitStatusContext    string
+
+	// WaitForChecks enables bounded polling for CI checks to register and finish
+	// after a pull request is opened before failing closed on pending checks.
+	WaitForChecks   bool
+	CIRegisterGrace time.Duration
+	CIWaitTimeout   time.Duration
+	CIPollInterval  time.Duration
 }
+
+const (
+	defaultAITLCIRegisterGrace = 15 * time.Second
+	defaultAITLCIWaitTimeout   = 4 * time.Minute
+	defaultAITLCIPollInterval  = 10 * time.Second
+)
 
 // AITLGatekeeperResult captures the final gatekeeper decision, status record,
 // usage accounting, and merge result.
@@ -555,6 +568,97 @@ func detectAITLDestructiveDiff(
 	return false, ""
 }
 
+func waitForAITLPRChecks(ctx context.Context, req AITLGatekeeperRequest, logger *slog.Logger) *forge.PRChecksResult {
+	if req.Forge == nil || req.PRNumber <= 0 {
+		return nil
+	}
+	chks, err := req.Forge.GetPRChecks(ctx, req.PRNumber, req.VerifiedHeadSHA)
+	if err != nil {
+		logger.Warn("aitl gatekeeper get PR checks failed", slog.Int("pr", req.PRNumber), slog.Any("error", err))
+		return nil
+	}
+	if !req.WaitForChecks || chks == nil {
+		return chks
+	}
+
+	grace := req.CIRegisterGrace
+	if grace <= 0 {
+		grace = defaultAITLCIRegisterGrace
+	}
+	waitTimeout := req.CIWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = defaultAITLCIWaitTimeout
+	}
+	pollInterval := req.CIPollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultAITLCIPollInterval
+	}
+
+	start := time.Now()
+	for {
+		switch chks.State {
+		case forge.PRCheckStateFailing:
+			return chks
+		case forge.PRCheckStatePassing:
+			if len(chks.Checks) > 0 {
+				return chks
+			}
+			remaining := grace - time.Since(start)
+			if remaining <= 0 {
+				return chks
+			}
+			sleepFor := min(pollInterval, remaining)
+			logger.Info("aitl gatekeeper waiting for PR CI checks to register",
+				slog.Int("pr", req.PRNumber),
+				slog.Duration("poll_in", sleepFor),
+			)
+			if !sleepWithContext(ctx, sleepFor) {
+				return chks
+			}
+		case forge.PRCheckStatePending:
+			remaining := waitTimeout - time.Since(start)
+			if remaining <= 0 {
+				return chks
+			}
+			sleepFor := min(pollInterval, remaining)
+			logger.Info("aitl gatekeeper waiting for pending PR CI checks",
+				slog.Int("pr", req.PRNumber),
+				slog.String("summary", chks.Summary),
+				slog.Duration("poll_in", sleepFor),
+			)
+			if !sleepWithContext(ctx, sleepFor) {
+				return chks
+			}
+		default:
+			return chks
+		}
+
+		next, nextErr := req.Forge.GetPRChecks(ctx, req.PRNumber, req.VerifiedHeadSHA)
+		if nextErr != nil {
+			logger.Warn("aitl gatekeeper poll PR checks failed", slog.Int("pr", req.PRNumber), slog.Any("error", nextErr))
+			return chks
+		}
+		if next == nil {
+			return chks
+		}
+		chks = next
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // RunAITLPRGatekeeper executes the full Independent Cross-Vendor AITL PR Gatekeeper:
 //  1. Fetches live PR state and CI checks for the verified head SHA.
 //  2. Invokes Model B with a fresh zero-chat-bias hard-artifacts context when CI is passing.
@@ -600,15 +704,11 @@ func RunAITLPRGatekeeper(ctx context.Context, req AITLGatekeeperRequest) (*AITLG
 		prChecks *forge.PRChecksResult
 	)
 	if req.Forge != nil && req.PRNumber > 0 {
+		prChecks = waitForAITLPRChecks(ctx, req, logger)
 		if info, err := req.Forge.GetPullRequestInfo(ctx, req.PRNumber); err == nil {
 			liveInfo = info
 		} else {
 			logger.Warn("aitl gatekeeper get PR info failed", slog.Int("pr", req.PRNumber), slog.Any("error", err))
-		}
-		if chks, err := req.Forge.GetPRChecks(ctx, req.PRNumber, req.VerifiedHeadSHA); err == nil {
-			prChecks = chks
-		} else {
-			logger.Warn("aitl gatekeeper get PR checks failed", slog.Int("pr", req.PRNumber), slog.Any("error", err))
 		}
 	}
 
@@ -746,6 +846,19 @@ func RunAITLPRGatekeeper(ctx context.Context, req AITLGatekeeperRequest) (*AITLG
 				mergeRes, mergeErr = req.Forge.EnableAutoMerge(ctx, mergeReq)
 			} else {
 				mergeRes, mergeErr = req.Forge.MergePR(ctx, mergeReq)
+				if mergeErr != nil && isBaseBranchModifiedMergeErr(mergeErr) {
+					logger.Info("aitl gatekeeper merge hit transient base branch modified; retrying once",
+						slog.Int("pr", req.PRNumber),
+						slog.Duration("delay", prMergeBaseModifiedRetryDelay),
+					)
+					retryTimer := time.NewTimer(prMergeBaseModifiedRetryDelay)
+					select {
+					case <-ctx.Done():
+						retryTimer.Stop()
+					case <-retryTimer.C:
+						mergeRes, mergeErr = req.Forge.MergePR(ctx, mergeReq)
+					}
+				}
 			}
 			if mergeErr != nil {
 				// Fail closed to HITL if merge fails (for example branch protection conflict).
@@ -1194,6 +1307,7 @@ func (r *AutomationRunReconciler) executeAITLPRGatekeeper(
 		UpgradeProtectedPath:  upgradeProtected,
 		Evidence:              run.Status.Evidence,
 		EvidenceInput:         evidenceInput,
+		WaitForChecks:         true,
 	}
 
 	res, err := RunAITLPRGatekeeper(ctx, gateReq)

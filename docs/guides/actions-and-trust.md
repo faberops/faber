@@ -43,7 +43,7 @@ Before Faber executes any mutating action (`open_pr`, `push_to_pr`, or `k8s_acti
 
 Both `HITL` and `AITL` always execute through a real pull request (never direct pushes to the default branch) inside one atomic `AutomationRun` with zero duplicate webhook re-reviews.
 
-When an upgrade or fix pull request runs under earned `AITL` trust, Faber opens the pull request, checks aggregate CI status (`GetPRChecks`) and live head SHA on GitHub, GitLab, or Gitea, and invokes an independent cross-vendor verifier model with a fresh zero-chat-bias context containing only objective artifacts:
+When an upgrade or fix pull request runs under earned `AITL` trust, Faber opens the pull request, waits up to four minutes for newly registered or pending CI checks (`GetPRChecks`) to settle, confirms the live head SHA on GitHub, GitLab, or Gitea, and invokes an independent cross-vendor verifier model with a fresh zero-chat-bias context containing only objective artifacts:
 
 - Exact Git diff and rendered template (`flate`) diff summary
 - Upstream changelog, deployed env key, and OCI image config diff summary
@@ -68,7 +68,8 @@ A leader-elected `PostMergeVerifier` controller watches merged pull requests and
 
 - Watches Flux `HelmRelease` and `Kustomization` readiness, pod readiness, zero new CrashLoop or OOM warning events, configured playbook `preChecks`, and Cilium Hubble flow health. For shared-chart fan-out upgrades, monitors every affected release listed in the run input.
 - **Healthy rollout**: Marks `AutomationRun.status.verification.state` as `Verified`, records earned trust credit in `Automation.status.trust[]` via `internal/operator/trust`, and emits audit and Prometheus signals.
-- **Evidence-gated promotion**: `EvaluatePromotion` reads only verified `VerificationOutcome` records (never operational memory) to evaluate graduation eligibility from `HITL` to `AITL`.
+- **Playbook catalog verification**: `PlaybookReconciler` verifies cluster `Playbook` manifests against configured catalog packs, confirming `spec.fixturesDigest`, prompt, output schema, routes, and that action ceilings, blast radius, and read scopes stay within the catalog contract. Verified playbooks transition `status.verificationState` to `Verified` so `AITL` ceilings can apply, while unmatched or widened playbooks remain `Unverified` and capped at `HITL`.
+- **Evidence-gated and operator-approved promotion**: `EvaluatePromotion` reads only verified `VerificationOutcome` records (never operational memory) to evaluate graduation eligibility from `HITL` to `AITL`. When `TrustPolicy.spec.promotion.autoPromote` is `false` (the default), an authorized operator can promote an Automation within its Playbook and `TrustPolicy` ceilings via `POST /api/v1/automations/{name}/trust/promote` or `faberctl trust promote <automation> [--action <name>] [--level AITL]`.
 - **Closed-loop regression response**: On any rollout failure or revert, `PostMergeVerifier` automatically:
   1. Opens an idempotent revert pull request on a deterministic branch (`faber/revert/pr-<num>`) with failure logs and a quarantine notice, recording `status.verification.revertPrUrl`.
   2. Inserts `version_quarantines` rows for every upgraded package and version so future dependency scans skip the broken release, recording `status.verification.quarantinedVersions`.

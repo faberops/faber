@@ -508,6 +508,7 @@ func run(args []string) error {
 		Scheme:     mgr.GetScheme(),
 		RESTMapper: mgr.GetRESTMapper(),
 		CEL:        celEval,
+		Catalog:    catalogMgr,
 		Logger:     logger,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup Playbook controller: %w", err)

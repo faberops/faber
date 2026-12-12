@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -15,20 +16,26 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
+	"github.com/faberops/faber/internal/catalog"
 	"github.com/faberops/faber/internal/engine/governor"
 	"github.com/faberops/faber/internal/engine/schema"
 	"github.com/faberops/faber/internal/operator/action"
 	"github.com/faberops/faber/internal/operator/trigger"
 )
 
+const conditionTypeVerified = "Verified"
+
 // PlaybookReconciler validates Playbook CR schemas, triggers, preChecks, actions,
 // routes, and safety contracts, maintaining Playbook.status.verificationState
-// (defaulting to Unverified until verified via signed OCI or local fixtures).
+// against configured catalog packs when available (defaulting to Unverified
+// until verified via signed catalog pack or local fixtures).
 type PlaybookReconciler struct {
 	client.Client
 	Scheme     *runtime.Scheme
 	RESTMapper meta.RESTMapper
 	CEL        *trigger.CELEvaluator
+	Catalog    *catalog.CatalogManager
+	Now        func() time.Time
 	Logger     *slog.Logger
 }
 
@@ -57,6 +64,7 @@ func (r *PlaybookReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		pb.Status.VerificationState = faberv1beta1.PlaybookVerificationUnverified
 	}
 
+	var requeueAfter time.Duration
 	if valErr != nil {
 		meta.SetStatusCondition(&pb.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
@@ -73,6 +81,9 @@ func (r *PlaybookReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			Reason:             "Reconciled",
 			Message:            "Playbook validated",
 		})
+		if r.Catalog != nil {
+			requeueAfter = r.verifyPlaybookAgainstCatalog(ctx, &pb)
+		}
 	}
 
 	if err := r.Status().Update(ctx, &pb); err != nil {
@@ -80,6 +91,9 @@ func (r *PlaybookReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			return res, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("controller: update Playbook status: %w", err)
+	}
+	if requeueAfter > 0 {
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 	return ctrl.Result{}, nil
 }

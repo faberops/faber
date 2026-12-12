@@ -725,6 +725,28 @@ func (c *Client) ResetCircuit(ctx context.Context, automation, namespace string)
 	return &out, json.RawMessage(raw), nil
 }
 
+// PromoteTrust calls POST /api/v1/automations/{name}/trust/promote to promote earned trust within ceilings.
+func (c *Client) PromoteTrust(ctx context.Context, automation string, req PromoteTrustRequest) (*PromoteTrustResponse, json.RawMessage, error) {
+	name := strings.TrimSpace(automation)
+	if name == "" {
+		return nil, nil, errors.New("automation name is required")
+	}
+	q := url.Values{}
+	if ns := strings.TrimSpace(req.Namespace); ns != "" {
+		q.Set("namespace", ns)
+	}
+	path := "/api/v1/automations/" + url.PathEscape(name) + "/trust/promote"
+	raw, err := c.doJSON(ctx, http.MethodPost, path, q, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out PromoteTrustResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, nil, fmt.Errorf("decode trust promote response: %w", err)
+	}
+	return &out, json.RawMessage(raw), nil
+}
+
 // GetScorecard calls GET /api/v1/scorecard with an optional day window and namespace filter.
 func (c *Client) GetScorecard(ctx context.Context, days int, namespace string) (*ShadowScorecard, json.RawMessage, error) {
 	q := url.Values{}

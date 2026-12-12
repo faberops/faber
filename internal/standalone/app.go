@@ -349,6 +349,8 @@ func NewApp(ctx context.Context, bundle *LoadedBundle, opts AppOptions) (app *Ap
 		Scheme:     sc,
 		RESTMapper: extK8s.RESTMapper,
 		CEL:        celEval,
+		Catalog:    catalogMgr,
+		Now:        nowFn,
 		Logger:     logger,
 	}
 	tpRec := &controller.TrustPolicyReconciler{

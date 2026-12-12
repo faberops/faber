@@ -463,6 +463,31 @@ type ResetCircuitResponse struct {
 	WasOpen    bool   `json:"wasOpen"`
 }
 
+// PromoteTrustRequest is sent to POST /api/v1/automations/{name}/trust/promote.
+type PromoteTrustRequest struct {
+	Namespace string `json:"namespace,omitempty"`
+	Action    string `json:"action,omitempty"`
+	Level     string `json:"level,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// PromotedActionTrust describes one promoted action in PromoteTrustResponse.
+type PromotedActionTrust struct {
+	Action         string `json:"action"`
+	PreviousEarned string `json:"previousEarned"`
+	Earned         string `json:"earned"`
+	Effective      string `json:"effective"`
+	Reason         string `json:"reason,omitempty"`
+}
+
+// PromoteTrustResponse is returned by POST /api/v1/automations/{name}/trust/promote.
+type PromoteTrustResponse struct {
+	Promoted   bool                  `json:"promoted"`
+	Automation string                `json:"automation"`
+	Namespace  string                `json:"namespace"`
+	Actions    []PromotedActionTrust `json:"actions"`
+}
+
 // PolicyShadowSummary aggregates Shadow Mode runs, proposed actions and cost for one policy.
 type PolicyShadowSummary struct {
 	PolicyName      string  `json:"policyName"`

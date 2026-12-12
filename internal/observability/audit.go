@@ -44,6 +44,7 @@ const (
 	AuditEventUpgradeTriggered      = "upgrade.triggered"
 	AuditEventUpgradeAutoReverted   = "upgrade.auto_reverted"
 	AuditEventAITLGatekeeper        = "aitl.gatekeeper"
+	AuditEventTrustPromoted         = "trust.promoted"
 )
 
 // AuditEvent is one immutable structured governance and lifecycle audit record.
