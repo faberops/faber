@@ -1863,7 +1863,12 @@ func (r *AutomationRunReconciler) cancelRun(
 	})
 
 	if storeRun == nil && r.Store != nil && runID != "" {
-		storeRun, _ = r.Store.GetRun(ctx, runID)
+		existing, err := r.Store.GetRun(ctx, runID)
+		if err == nil {
+			storeRun = existing
+		} else if !errors.Is(err, store.ErrNotFound) {
+			r.logger().Warn("load store run during cancellation", slog.String("run_id", runID), slog.Any("error", err))
+		}
 	}
 	var repoName string
 	if storeRun != nil {

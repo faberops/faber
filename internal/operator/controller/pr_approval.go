@@ -167,20 +167,25 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 
 	repo := resolved.PrimaryRepo
 	retrying := run.Status.PRMergeRetry != nil
-	var externalMergeSHA string
-	if retrying && pr.State != faberv1beta1.PullRequestStateClosed && repo != nil {
-		drv, err := r.buildForge(ctx, repo)
-		if err == nil {
-			if info, getErr := drv.GetPullRequestInfo(ctx, int(pr.Number)); getErr == nil && info != nil {
-				switch info.State {
-				case faberv1beta1.PullRequestStateClosed:
-					pr.State = info.State
-				case faberv1beta1.PullRequestStateMerged:
-					pr.State = info.State
-					externalMergeSHA = strings.TrimSpace(info.MergeCommitSHA)
-					if externalMergeSHA != "" {
-						pr.CommitSHA = externalMergeSHA
-					}
+	var (
+		drv              forge.Forge
+		forgeErr         error
+		externalMergeSHA string
+	)
+	if repo != nil && pr.State != faberv1beta1.PullRequestStateClosed &&
+		(retrying || pr.State != faberv1beta1.PullRequestStateMerged) {
+		drv, forgeErr = r.buildForge(ctx, repo)
+	}
+	if retrying && forgeErr == nil && drv != nil {
+		if info, getErr := drv.GetPullRequestInfo(ctx, int(pr.Number)); getErr == nil && info != nil {
+			switch info.State {
+			case faberv1beta1.PullRequestStateClosed:
+				pr.State = info.State
+			case faberv1beta1.PullRequestStateMerged:
+				pr.State = info.State
+				externalMergeSHA = strings.TrimSpace(info.MergeCommitSHA)
+				if externalMergeSHA != "" {
+					pr.CommitSHA = externalMergeSHA
 				}
 			}
 		}
@@ -218,9 +223,8 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 	if repo == nil {
 		return remaining, true, errors.New("repository is required to merge approved pull request")
 	}
-	drv, err := r.buildForge(ctx, repo)
-	if err != nil {
-		return remaining, true, fmt.Errorf("build forge for PR #%d merge: %w", pr.Number, err)
+	if forgeErr != nil {
+		return remaining, true, fmt.Errorf("build forge for PR #%d merge: %w", pr.Number, forgeErr)
 	}
 	fc, ok := forge.AsClient(drv)
 	if !ok {
@@ -273,7 +277,7 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 				mergeErr = nil
 			}
 		}
-		if errors.Is(mergeErr, forge.ErrMergeNotReady) && isDependencyUpgradeRun(run) {
+		if mergeErr != nil && (retrying || (errors.Is(mergeErr, forge.ErrMergeNotReady) && isDependencyUpgradeRun(run))) {
 			return pendingRoutes, true, fmt.Errorf("merge approved PR #%d: %w", pr.Number, mergeErr)
 		}
 		if mergeErr != nil {

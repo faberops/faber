@@ -1253,6 +1253,17 @@ spec:
 	if len(res5.CreatedRuns) != 0 {
 		t.Fatalf("expected 0 created runs when open PR already exists for 1.43.7, got %v", res5.CreatedRuns)
 	}
+
+	run1437.Status.Phase = faberv1beta1.RunPhaseCancelled
+	run1437.Status.PR.State = faberv1beta1.PullRequestStateClosed
+	if err := k8sClient.Update(context.Background(), &run1437); err != nil {
+		t.Fatalf("update 1.43.7 run with closed PR: %v", err)
+	}
+	now = now.Add(time.Hour)
+	replanned, err := poller.ScanOnce(context.Background(), "faber", auto.Name, "scan-1h", nil)
+	if err != nil || len(replanned.CreatedRuns) != 1 {
+		t.Fatalf("expected the next scan to re-plan the abandoned version: %+v, %v", replanned, err)
+	}
 }
 
 func TestDependencyScanInitialDelayAndIdempotentSync(t *testing.T) {

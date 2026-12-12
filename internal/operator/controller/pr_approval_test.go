@@ -402,7 +402,8 @@ func TestApprovedUpgradeMergeRefusal(t *testing.T) {
 				t.Fatalf("approve PR: handled=%t err=%v", handled, err)
 			}
 			const cause = "Repository rule violations found"
-			fc.mergeErr = errors.Join(forge.ErrMergeNotReady, errors.New(cause))
+			refusal := errors.Join(forge.ErrMergeNotReady, errors.New(cause))
+			fc.mergeErr = refusal
 			result := reconcile()
 			run := readRun()
 			if run.Status.Phase != faberv1beta1.RunPhaseWaitingApproval || run.Status.PR.State != faberv1beta1.PullRequestStateOpen ||
@@ -414,7 +415,8 @@ func TestApprovedUpgradeMergeRefusal(t *testing.T) {
 			if len(fc.mergeCalls) != 1 {
 				t.Fatalf("reconcile before retry attempted another merge: %d calls", len(fc.mergeCalls))
 			}
-			for range 2 {
+			for _, mergeErr := range []error{errors.New("forge temporarily unavailable"), refusal} {
+				fc.mergeErr = mergeErr
 				now = readRun().Status.PRMergeRetry.NextAttemptAt.Time
 				result = reconcile()
 			}
