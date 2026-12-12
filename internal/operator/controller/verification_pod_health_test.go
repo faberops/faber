@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
@@ -337,6 +338,8 @@ func TestRolloutSettleGraceAndTransientClassification(t *testing.T) {
 		"pod network/cloudflare-tunnel-7d65758f87-wrptq phase is Pending",
 		"deployment network/cloudflare-tunnel unhealthy: available=0/1 unavailable=1",
 		"deployment network/cloudflare-tunnel observedGeneration 3 behind generation 4",
+		"Flux HelmRelease media/app Ready=False (Progressing): reconciliation in progress",
+		"Flux Kustomization apps/app Ready=False (ReconciliationInProgress): applying manifests",
 	}
 	for _, msg := range transient {
 		if !isTransientRolloutMessage(msg) {
@@ -350,10 +353,50 @@ func TestRolloutSettleGraceAndTransientClassification(t *testing.T) {
 		"pod network/cloudflare-tunnel container app OOMKilled and not ready",
 		"pod network/cloudflare-tunnel is in Failed phase (Evicted)",
 		"deployment network/cloudflare-tunnel rollout exceeded progress deadline: timeout",
+		"Flux HelmRelease media/app Ready=False (UpgradeFailed): helm upgrade failed",
 	}
 	for _, msg := range hard {
 		if isTransientRolloutMessage(msg) {
 			t.Errorf("isTransientRolloutMessage(%q) = true, want false", msg)
 		}
+	}
+}
+
+func TestExtractFluxConditionStatusDependencyNotReady(t *testing.T) {
+	t.Parallel()
+
+	mk := func(status, reason, message string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+				"kind":       "Kustomization",
+				"metadata":   map[string]any{"name": "mealie", "namespace": "selfhosted"},
+				"status": map[string]any{
+					"conditions": []any{
+						map[string]any{
+							"type":    "Ready",
+							"status":  status,
+							"reason":  reason,
+							"message": message,
+						},
+					},
+				},
+			},
+		}
+	}
+
+	ok, reason, _ := extractFluxConditionStatus(mk("False", "DependencyNotReady", "dependency 'security/pocket-id-instance' is not ready"))
+	if !ok || reason != "DependencyNotReady" {
+		t.Fatalf("DependencyNotReady got ok=%v reason=%q, want ok=true reason=DependencyNotReady", ok, reason)
+	}
+
+	ok, reason, _ = extractFluxConditionStatus(mk("False", "ReconciliationFailed", "kustomize build failed"))
+	if ok || reason != "ReconciliationFailed" {
+		t.Fatalf("ReconciliationFailed got ok=%v reason=%q, want ok=false reason=ReconciliationFailed", ok, reason)
+	}
+
+	ok, _, _ = extractFluxConditionStatus(mk("True", "ReconciliationSucceeded", "Applied revision"))
+	if !ok {
+		t.Fatal("ReconciliationSucceeded got ok=false, want true")
 	}
 }
