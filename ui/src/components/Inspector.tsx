@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { latestDiffArtifact } from '../api';
 import {
   absTime,
@@ -8,6 +8,8 @@ import {
   isWaiting,
   MAX_DIFF_LINES,
   parseUnifiedDiff,
+  phase,
+  runHeadline,
   runProposal,
   safeHttpUrl,
   shortDigest,
@@ -30,6 +32,8 @@ export interface DetailError {
   runId: string;
   retryable: boolean;
 }
+
+export type InspectorMode = 'focus' | 'float' | 'mini';
 
 export interface InspectorProps {
   selectedRunId?: string | null;
@@ -60,6 +64,12 @@ export interface InspectorProps {
   clearSelectionLabel?: string;
   onCloseSheet?: () => void;
   isMobileSheet?: boolean;
+  mode?: InspectorMode;
+  onModeChange?: (mode: InspectorMode) => void;
+  onPrevRun?: () => void;
+  onNextRun?: () => void;
+  hasPrevRun?: boolean;
+  hasNextRun?: boolean;
   now: number;
 }
 
@@ -318,20 +328,417 @@ export function Inspector(p: InspectorProps) {
   const expiryMins = untilMinutes(matchedDetail?.approval?.expiresAt, p.now);
   const expirySoon = expiryMins !== null && expiryMins < 10;
 
+  const mode: InspectorMode = p.isMobileSheet ? 'focus' : (p.mode ?? 'focus');
+  const isFloat = !p.isMobileSheet && mode === 'float';
+  const isMini = !p.isMobileSheet && mode === 'mini';
+  const isFocusModal = !p.isMobileSheet && mode === 'focus';
+
+  // Floating pop-out window geometry (persisted in localStorage)
+  const [floatRect, setFloatRect] = useState<{ x: number; y: number; w: number; h: number }>(() => {
+    const defW = 580;
+    const defH = 660;
+    if (typeof window === 'undefined') return { x: 820, y: 80, w: defW, h: defH };
+    try {
+      const saved = JSON.parse(localStorage.getItem('proba-float-rect') || 'null');
+      if (saved && typeof saved.x === 'number' && typeof saved.w === 'number') {
+        const w = Math.min(Math.max(440, saved.w), Math.max(440, window.innerWidth - 24));
+        const h = Math.min(Math.max(380, saved.h), Math.max(380, window.innerHeight - 24));
+        const x = Math.min(Math.max(12, saved.x), Math.max(12, window.innerWidth - w - 12));
+        const y = Math.min(Math.max(12, saved.y), Math.max(12, window.innerHeight - h - 12));
+        return { x, y, w, h };
+      }
+    } catch {
+      // Ignore invalid localStorage payload.
+    }
+    return {
+      x: Math.max(24, window.innerWidth - defW - 24),
+      y: Math.max(24, window.innerHeight - defH - 24),
+      w: Math.min(defW, window.innerWidth - 48),
+      h: Math.min(defH, window.innerHeight - 48),
+    };
+  });
+
+  const dragRef = useRef<{
+    kind: 'drag' | 'resize';
+    startX: number;
+    startY: number;
+    orig: { x: number; y: number; w: number; h: number };
+  } | null>(null);
+  const [dragging, setDragging] = useState(false);
+
+  const persistFloatRect = (rect: { x: number; y: number; w: number; h: number }) => {
+    try {
+      localStorage.setItem('proba-float-rect', JSON.stringify(rect));
+    } catch {
+      // Ignore storage quota errors.
+    }
+  };
+
+  const onDragStart = (e: ReactPointerEvent<HTMLElement>) => {
+    if (!isFloat) return;
+    if ((e.target as Element).closest('button, a, input, select')) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = { kind: 'drag', startX: e.clientX, startY: e.clientY, orig: { ...floatRect } };
+    setDragging(true);
+  };
+
+  const onResizeStart = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isFloat) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = { kind: 'resize', startX: e.clientX, startY: e.clientY, orig: { ...floatRect } };
+    setDragging(true);
+  };
+
+  const onPointerMove = (e: ReactPointerEvent<HTMLElement>) => {
+    const st = dragRef.current;
+    if (!st) return;
+    const dx = e.clientX - st.startX;
+    const dy = e.clientY - st.startY;
+    if (st.kind === 'drag') {
+      const x = Math.min(Math.max(12, st.orig.x + dx), Math.max(12, window.innerWidth - 180));
+      const y = Math.min(Math.max(12, st.orig.y + dy), Math.max(12, window.innerHeight - 72));
+      setFloatRect((prev) => ({ ...prev, x, y }));
+    } else {
+      const maxW = Math.max(440, window.innerWidth - st.orig.x - 12);
+      const maxH = Math.max(380, window.innerHeight - st.orig.y - 12);
+      const w = Math.min(maxW, Math.max(440, st.orig.w + dx));
+      const h = Math.min(maxH, Math.max(380, st.orig.h + dy));
+      setFloatRect((prev) => ({ ...prev, w, h }));
+    }
+  };
+
+  const onPointerEnd = (e: ReactPointerEvent<HTMLElement>) => {
+    if (!dragRef.current) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    dragRef.current = null;
+    setDragging(false);
+    persistFloatRect(floatRect);
+  };
+
+  const isSplitPane = !p.isMobileSheet && (isFocusModal || (isFloat && floatRect.w >= 860));
+  const rightTab: 'change' | 'evidence' = p.tab === 'evidence' ? 'evidence' : 'change';
 
   useMobileSheetFocus(Boolean(p.isMobileSheet), run?.id ?? p.detailError?.runId ?? null, backBtnRef);
 
-  return (
+  // Floating Mini Live Pill HUD (persists while browsing other views!)
+  if (isMini && run) {
+    return (
+      <aside className="insp-mini-hud" aria-label="Minimized run monitor">
+        <button
+          type="button"
+          className="insp-mini-main"
+          onClick={() => p.onModeChange?.('float')}
+          title="Restore floating run window"
+        >
+          <span className={`insp-mini-dot${running ? ' is-live' : run.phase === 'Failed' || run.phase === 'Rejected' ? ' is-fail' : run.phase === 'WaitingApproval' ? ' is-warn' : ' is-ok'}`} aria-hidden="true" />
+          <span className="insp-mini-copy">
+            <span className="insp-mini-r1">
+              <strong className="mono">{run.name}</strong>
+              <span className="muted mono">{running ? elapsed(run.startedAt, p.now) : phase(run.phase)[0]}</span>
+            </span>
+            <span className="insp-mini-r2">{runHeadline(run, steps)}</span>
+          </span>
+        </button>
+        <div className="insp-mini-actions">
+          <button
+            type="button"
+            className="insp-win-btn"
+            onClick={() => p.onModeChange?.('float')}
+            aria-label="Open floating window"
+            title="Open floating window"
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.2" y="3" width="11.6" height="10" rx="2" stroke="currentColor" strokeWidth="1.4" />
+              <path d="M2.2 6.2h11.6" stroke="currentColor" strokeWidth="1.3" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="insp-win-btn"
+            onClick={() => p.onModeChange?.('focus')}
+            aria-label="Expand to focus view"
+            title="Expand to focus view"
+          >
+            <ExpandIcon />
+          </button>
+          {p.onCloseSheet ? (
+            <button
+              type="button"
+              className="insp-win-btn"
+              onClick={p.onCloseSheet}
+              aria-label="Close run inspector"
+              title="Close"
+            >
+              ×
+            </button>
+          ) : null}
+        </div>
+      </aside>
+    );
+  }
+
+  const changeSection = run ? (
+    <div className="insp-change">
+      <div className="lead-block">
+        <p className="lead-title">{runProposal(run, steps)}</p>
+        <dl className="lead-meta">
+          <div>
+            <dt>Trigger</dt>
+            <dd data-allow-clip title={run.triggerSource || 'Manual'}>{run.triggerSource || 'Manual'}</dd>
+          </div>
+          <div>
+            <dt>Target</dt>
+            <dd className="mono" data-allow-clip title={target(run)}>{target(run)}</dd>
+          </div>
+          <div>
+            <dt>Model</dt>
+            <dd data-allow-clip title={run.modelPrimary || 'Default'}>{run.modelPrimary || 'Default'}</dd>
+          </div>
+        </dl>
+      </div>
+
+      {run.phase === 'Failed' && run.error ? (
+        <div className="failure-block" role="alert">
+          <h3>Failure</h3>
+          <p>{run.error}</p>
+        </div>
+      ) : run.phase === 'Cancelled' && run.error ? (
+        <div className="cancel-reason-block">
+          <h3>Cancellation reason</h3>
+          <p>{run.error}</p>
+        </div>
+      ) : null}
+
+      {ver || run.prUrl ? (
+        <div className="outcome-strip">
+          {run.prUrl ? (
+            <div className="outcome-row">
+              <span className="k">Pull request</span>
+              <span className="v">
+                {prHref ? (
+                  <a className="link" href={prHref} target="_blank" rel="noopener noreferrer">
+                    #{run.prNumber}
+                  </a>
+                ) : (
+                  <span>#{run.prNumber}</span>
+                )}
+                {run.prState ? <span className="ink2"> ({run.prState})</span> : null}
+              </span>
+            </div>
+          ) : null}
+          {ver ? (
+            <div className="outcome-row">
+              <span className="k">Verification</span>
+              <span className="v">
+                <Badge tone={ver.state === 'Verified' ? 'ok' : ver.state === 'Failed' || ver.state === 'Reverted' ? 'fail' : 'warn'}>
+                  {ver.state}
+                </Badge>
+                {ver.message ? <span className="ink2"> {ver.message}</span> : null}
+                {ver.commitSha ? <span className="mono muted"> {ver.commitSha.slice(0, 7)}</span> : null}
+              </span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {running && !isSplitPane ? (
+        <div className="insp-sec">
+          <ActivityLog
+            run={run}
+            detail={matchedDetail}
+            steps={steps}
+            evidence={ev}
+            running={true}
+            compact={true}
+            elapsedLabel={`Working ${elapsed(run.startedAt, p.now)}`}
+          />
+        </div>
+      ) : !running ? (
+        <div className="insp-sec insp-diff-sec">
+          <h3>
+            <span>Proposed diff</span>
+            {prHref ? (
+              <a className="link aside" href={prHref} target="_blank" rel="noopener noreferrer">
+                Pull request #{run.prNumber}
+              </a>
+            ) : run.prUrl ? (
+              <span className="aside ink2">Pull request #{run.prNumber}</span>
+            ) : null}
+          </h3>
+          <DiffPanel
+            run={run}
+            text={matchedDiff}
+            error={p.diffError}
+            loading={Boolean(p.loadingDiff) || (!matchedDetail && !p.detailError && (p.loading || Boolean(ev?.diffFiles)))}
+            artifactId={diffArt?.id ?? null}
+            onExpand={p.onExpandDiff}
+            onRetry={p.onRetryDiff}
+          />
+        </div>
+      ) : (
+        <div className="insp-sec">
+          <div className="empty-state">
+            <strong>Run in progress</strong>
+            <span className="muted">Proposed diff and verification verdict will appear here once the sandbox finishes.</span>
+          </div>
+        </div>
+      )}
+
+      {!running || ev?.verdictDigest ? (
+        <div className="ev-strip">
+          <div className="ev-strip-head">
+            <h3>Evidence contract</h3>
+            <Badge tone={verdictTone}>{verdictLabel}</Badge>
+          </div>
+          <EvidenceChecks ev={ev} egress={egressLabel} />
+          {ev?.verdictDigest ? (
+            <div className="ev-digest-row">
+              <span>Verdict <span className="mono">{shortDigest(ev.verdictDigest)}</span></span>
+              <Copy text={ev.verdictDigest} label="verdict digest" />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  ) : null;
+
+  const evidenceSection = run ? (
+    <div className="insp-sec">
+      <h3>
+        <span>Evidence contract</span>
+        <Badge tone={verdictTone}>{verdictLabel}</Badge>
+      </h3>
+      <div className="kv">
+        <span className="k">Dry run</span>
+        <span className="v">
+          <Pass value={ev?.dryRunPassed} none="Unknown" />
+        </span>
+        <span className="k">Secret scan</span>
+        <span className="v">
+          <Pass value={ev?.secretScanPassed} none="Unknown" />
+        </span>
+        <span className="k">Sandbox</span>
+        <span className="v mono">
+          {ev?.sandboxClass ? `${ev.sandboxClass}${ev.sandboxClaimName ? ` (${ev.sandboxClaimName})` : ''}` : <span className="muted">None</span>}
+        </span>
+        <span className="k">Sandbox egress</span>
+        <span className="v">{egressLabel || <span className="muted">Not recorded</span>}</span>
+        {ev?.sandboxProviders?.length ? (
+          <>
+            <span className="k">Brokered by</span>
+            <span className="v mono">{ev.sandboxProviders.join(', ')}</span>
+          </>
+        ) : null}
+        <span className="k">Validator</span>
+        <span className="v mono">
+          {ev?.validatorCommand
+            ? ev.validatorExitCode !== undefined
+              ? `${ev.validatorCommand} (exit ${ev.validatorExitCode})`
+              : ev.validatorCommand
+            : <span className="muted">Not run</span>}
+        </span>
+        <span className="k">Diff size</span>
+        <span className="v mono">
+          {ev?.diffFiles !== undefined
+            ? `${ev.diffFiles} ${ev.diffFiles === 1 ? 'file' : 'files'}, ${ev.diffLines ?? 0} ${
+                (ev.diffLines ?? 0) === 1 ? 'line' : 'lines'
+              }`
+            : <span className="muted">Not recorded</span>}
+        </span>
+        <span className="k">Recorded</span>
+        <span className="v" title={absTime(ev?.recordedAt)}>
+          {ev?.recordedAt ? `${ago(ev.recordedAt, p.now)} (${absTime(ev.recordedAt)})` : <span className="muted">Not recorded</span>}
+        </span>
+      </div>
+
+      <h3 className="mt-5">
+        <span>Trust decision</span>
+      </h3>
+      <div className="kv">
+        <span className="k">Effective</span>
+        <span className="v">
+          <TrustSummary td={td} />
+        </span>
+        <span className="k">Reason</span>
+        <span className="v">{td?.reason || <span className="muted">Not recorded</span>}</span>
+        {td?.blockedBy ? (
+          <>
+            <span className="k">Blocked by</span>
+            <span className="v mono">{td.blockedBy}</span>
+          </>
+        ) : null}
+        {td?.freezeActive ? (
+          <>
+            <span className="k">Change freeze</span>
+            <span className="v"><Badge tone="warn">Active</Badge></span>
+          </>
+        ) : null}
+        {td?.killSwitchActive ? (
+          <>
+            <span className="k">Kill switch</span>
+            <span className="v"><Badge tone="warn">Active</Badge></span>
+          </>
+        ) : null}
+        {td?.budgetExceeded ? (
+          <>
+            <span className="k">Budget</span>
+            <span className="v"><Badge tone="fail">Exceeded</Badge></span>
+          </>
+        ) : null}
+      </div>
+
+      <h3 className="mt-5">Digests</h3>
+      <dl className="evidence-digests">
+        {Object.entries({
+          Verdict: ev?.verdictDigest,
+          Inputs: ev?.inputsDigest,
+          Model: ev?.modelDigest,
+          Bundle: ev?.bundleDigest,
+        }).map(([label, digest]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd>
+              {digest ? (
+                <>
+                  <span className="mono">{digest}</span>
+                  <Copy text={digest} label={`${label.toLowerCase()} digest`} />
+                </>
+              ) : <span className="muted">Not recorded</span>}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  ) : null;
+
+  const panelClass = `inspector${isFocusModal ? ' insp-focus' : ''}${isFloat ? ' insp-float' : ''}${isSplitPane ? ' is-split' : ''}${dragging ? ' is-dragging' : ''}`;
+  const floatStyle = isFloat
+    ? { left: `${floatRect.x}px`, top: `${floatRect.y}px`, width: `${floatRect.w}px`, height: `${floatRect.h}px` }
+    : undefined;
+
+  const panelNode = (
     <section
-      className="inspector"
+      className={panelClass}
+      style={floatStyle}
       aria-label="Run inspector"
-      role={p.isMobileSheet ? 'dialog' : undefined}
-      aria-modal={p.isMobileSheet ? true : undefined}
+      role={p.isMobileSheet || isFocusModal ? 'dialog' : 'region'}
+      aria-modal={p.isMobileSheet || isFocusModal ? true : undefined}
     >
-      <header className="insp-head">
+      <header
+        className={`insp-head${isFloat ? ' is-draggable' : ''}`}
+        onPointerDown={onDragStart}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerEnd}
+        onPointerCancel={onPointerEnd}
+      >
         <div className="insp-r1">
           <div className="insp-r1-l">
-            {p.onCloseSheet ? (
+            {p.isMobileSheet && p.onCloseSheet ? (
               <button
                 ref={backBtnRef}
                 type="button"
@@ -343,11 +750,96 @@ export function Inspector(p: InspectorProps) {
                 <span>Runs</span>
               </button>
             ) : null}
+            {isFloat ? (
+              <span className="insp-grip" aria-hidden="true" title="Drag window">
+                <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
+                  <circle cx="2.5" cy="3" r="1.15" />
+                  <circle cx="7.5" cy="3" r="1.15" />
+                  <circle cx="2.5" cy="7" r="1.15" />
+                  <circle cx="7.5" cy="7" r="1.15" />
+                  <circle cx="2.5" cy="11" r="1.15" />
+                  <circle cx="7.5" cy="11" r="1.15" />
+                </svg>
+              </span>
+            ) : null}
             <h2 className="insp-id mono">
               {run ? run.name : p.detailError ? p.detailError.runId : 'No run selected'}
             </h2>
+            {run ? <PhaseBadge phase={run.phase} /> : p.detailError ? <Badge tone="fail">{p.detailError.status === 404 ? 'Not found' : 'Error'}</Badge> : null}
           </div>
-          {run ? <PhaseBadge phase={run.phase} /> : p.detailError ? <Badge tone="fail">{p.detailError.status === 404 ? 'Not found' : 'Error'}</Badge> : null}
+
+          {!p.isMobileSheet ? (
+            <div className="insp-win-controls">
+              {p.onPrevRun || p.onNextRun ? (
+                <div className="insp-step-group" role="group" aria-label="Step between runs">
+                  <button
+                    type="button"
+                    className="insp-win-btn"
+                    disabled={!p.hasPrevRun}
+                    onClick={p.onPrevRun}
+                    aria-label="Previous run"
+                    title="Previous run (k)"
+                  >
+                    ‹
+                  </button>
+                  <button
+                    type="button"
+                    className="insp-win-btn"
+                    disabled={!p.hasNextRun}
+                    onClick={p.onNextRun}
+                    aria-label="Next run"
+                    title="Next run (j)"
+                  >
+                    ›
+                  </button>
+                </div>
+              ) : null}
+
+              {p.onModeChange && run ? (
+                isFloat ? (
+                  <>
+                    <button
+                      type="button"
+                      className="insp-win-btn insp-win-labeled"
+                      onClick={() => p.onModeChange?.('mini')}
+                      title="Minimize to live corner pill"
+                    >
+                      Minimize
+                    </button>
+                    <button
+                      type="button"
+                      className="insp-win-btn insp-win-labeled"
+                      onClick={() => p.onModeChange?.('focus')}
+                      title="Expand to 2-pane focus workspace"
+                    >
+                      Focus
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="insp-win-btn insp-win-labeled"
+                    onClick={() => p.onModeChange?.('float')}
+                    title="Pop out into a draggable floating window"
+                  >
+                    Pop out
+                  </button>
+                )
+              ) : null}
+
+              {p.onCloseSheet ? (
+                <button
+                  type="button"
+                  className="insp-win-btn insp-win-close"
+                  onClick={p.onCloseSheet}
+                  aria-label="Close inspector"
+                  title="Close (Esc)"
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
         <div className="parts">
           {run ? (
@@ -365,12 +857,12 @@ export function Inspector(p: InspectorProps) {
               {p.detailError.status === 404 ? 'Run is unavailable' : 'Could not load run detail'}
             </span>
           ) : (
-            <span className="muted">Select a run with j and k or a click</span>
+            <span className="muted">Select a run to inspect</span>
           )}
         </div>
       </header>
 
-      {run ? (
+      {run && !isSplitPane ? (
         <div className="insp-tabs-bar">
           <Tabs<InspectorTab>
             label="Inspector views"
@@ -388,272 +880,90 @@ export function Inspector(p: InspectorProps) {
         </div>
       ) : null}
 
-      <div
-        key={`${run?.id}-${p.tab}`}
-        id="insp-panel"
-        role="tabpanel"
-        aria-labelledby={`insp-tab-${p.tab}`}
-        className={`insp-body${p.loading ? ' is-loading' : ''}`}
-        aria-busy={p.loading}
-      >
-        {run ? (
-          <div>
-            {p.detailError ? (
-              <div className="failure-block insp-inline-err" role="alert">
-                <h3>Could not load full run detail</h3>
-                <p>{p.detailError.message}</p>
-                {p.detailError.retryable && p.onRetryDetail ? (
-                  <div className="insp-error-actions">
-                    <button type="button" className="btn btn-sm" onClick={p.onRetryDetail}>
-                      Retry
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-            {p.tab === 'change' ? (
-              <div className="insp-change">
-                {/* P0-3 Lead block */}
-                <div className="lead-block">
-                  <p className="lead-title">{runProposal(run, steps)}</p>
-                  <dl className="lead-meta">
-                    <div>
-                      <dt>Trigger</dt>
-                      <dd data-allow-clip title={run.triggerSource || 'Manual'}>{run.triggerSource || 'Manual'}</dd>
-                    </div>
-                    <div>
-                      <dt>Target</dt>
-                      <dd className="mono" data-allow-clip title={target(run)}>{target(run)}</dd>
-                    </div>
-                    <div>
-                      <dt>Model</dt>
-                      <dd data-allow-clip title={run.modelPrimary || 'Default'}>{run.modelPrimary || 'Default'}</dd>
-                    </div>
-                  </dl>
-                </div>
-
-                {/* P0-3 / P1-4 Failure or cancellation reason block */}
-                {run.phase === 'Failed' && run.error ? (
-                  <div className="failure-block" role="alert">
-                    <h3>Failure</h3>
-                    <p>{run.error}</p>
-                  </div>
-                ) : run.phase === 'Cancelled' && run.error ? (
-                  <div className="cancel-reason-block">
-                    <h3>Cancellation reason</h3>
-                    <p>{run.error}</p>
-                  </div>
-                ) : null}
-
-                {/* P0-3 / P1-4 Verification and PR outcome */}
-                {ver || run.prUrl ? (
-                  <div className="outcome-strip">
-                    {run.prUrl ? (
-                      <div className="outcome-row">
-                        <span className="k">Pull request</span>
-                        <span className="v">
-                          {prHref ? (
-                            <a className="link" href={prHref} target="_blank" rel="noopener noreferrer">
-                              #{run.prNumber}
-                            </a>
-                          ) : (
-                            <span>#{run.prNumber}</span>
-                          )}
-                          {run.prState ? <span className="ink2"> ({run.prState})</span> : null}
-                        </span>
-                      </div>
-                    ) : null}
-                    {ver ? (
-                      <div className="outcome-row">
-                        <span className="k">Verification</span>
-                        <span className="v">
-                          <Badge tone={ver.state === 'Verified' ? 'ok' : ver.state === 'Failed' || ver.state === 'Reverted' ? 'fail' : 'warn'}>
-                            {ver.state}
-                          </Badge>
-                          {ver.message ? <span className="ink2"> {ver.message}</span> : null}
-                          {ver.commitSha ? <span className="mono muted"> {ver.commitSha.slice(0, 7)}</span> : null}
-                        </span>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                {running ? (
-                  <div className="insp-sec">
-                    <ActivityLog
-                      run={run}
-                      detail={matchedDetail}
-                      steps={steps}
-                      evidence={ev}
-                      running={true}
-                      compact={true}
-                      elapsedLabel={`Working ${elapsed(run.startedAt, p.now)}`}
-                    />
-                  </div>
-                ) : (
-                  <div className="insp-sec insp-diff-sec">
-                    <h3>
-                      <span>Proposed diff</span>
-                      {prHref ? (
-                        <a className="link aside" href={prHref} target="_blank" rel="noopener noreferrer">
-                          Pull request #{run.prNumber}
-                        </a>
-                      ) : run.prUrl ? (
-                        <span className="aside ink2">Pull request #{run.prNumber}</span>
-                      ) : null}
-                    </h3>
-                    <DiffPanel
-                      run={run}
-                      text={matchedDiff}
-                      error={p.diffError}
-                      loading={Boolean(p.loadingDiff) || (!matchedDetail && !p.detailError && (p.loading || Boolean(ev?.diffFiles)))}
-                      artifactId={diffArt?.id ?? null}
-                      onExpand={p.onExpandDiff}
-                      onRetry={p.onRetryDiff}
-                    />
-                  </div>
-                )}
-                {!running || ev?.verdictDigest ? (
-                  <div className="ev-strip">
-                    <div className="ev-strip-head">
-                      <h3>Evidence contract</h3>
-                      <Badge tone={verdictTone}>{verdictLabel}</Badge>
-                    </div>
-                    <EvidenceChecks ev={ev} egress={egressLabel} />
-                    {ev?.verdictDigest ? (
-                      <div className="ev-digest-row">
-                        <span>Verdict <span className="mono">{shortDigest(ev.verdictDigest)}</span></span>
-                        <Copy text={ev.verdictDigest} label="verdict digest" />
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-
-            {p.tab === 'evidence' ? (
-              <div className="insp-sec">
-                <h3>
-                  <span>Evidence contract</span>
-                  <Badge tone={verdictTone}>{verdictLabel}</Badge>
-                </h3>
-                <div className="kv">
-                  <span className="k">Dry run</span>
-                  <span className="v">
-                    <Pass value={ev?.dryRunPassed} none="Unknown" />
-                  </span>
-                  <span className="k">Secret scan</span>
-                  <span className="v">
-                    <Pass value={ev?.secretScanPassed} none="Unknown" />
-                  </span>
-                  <span className="k">Sandbox</span>
-                  <span className="v mono">
-                    {ev?.sandboxClass ? `${ev.sandboxClass}${ev.sandboxClaimName ? ` (${ev.sandboxClaimName})` : ''}` : <span className="muted">None</span>}
-                  </span>
-                  <span className="k">Sandbox egress</span>
-                  <span className="v">{egressLabel || <span className="muted">Not recorded</span>}</span>
-                  {ev?.sandboxProviders?.length ? (
-                    <>
-                      <span className="k">Brokered by</span>
-                      <span className="v mono">{ev.sandboxProviders.join(', ')}</span>
-                    </>
-                  ) : null}
-                  <span className="k">Validator</span>
-                  <span className="v mono">
-                    {ev?.validatorCommand
-                      ? ev.validatorExitCode !== undefined
-                        ? `${ev.validatorCommand} (exit ${ev.validatorExitCode})`
-                        : ev.validatorCommand
-                      : <span className="muted">Not run</span>}
-                  </span>
-                  <span className="k">Diff size</span>
-                  <span className="v mono">
-                    {ev?.diffFiles !== undefined
-                      ? `${ev.diffFiles} ${ev.diffFiles === 1 ? 'file' : 'files'}, ${ev.diffLines ?? 0} ${
-                          (ev.diffLines ?? 0) === 1 ? 'line' : 'lines'
-                        }`
-                      : <span className="muted">Not recorded</span>}
-                  </span>
-                  <span className="k">Recorded</span>
-                  <span className="v" title={absTime(ev?.recordedAt)}>
-                    {ev?.recordedAt ? `${ago(ev.recordedAt, p.now)} (${absTime(ev.recordedAt)})` : <span className="muted">Not recorded</span>}
-                  </span>
-                </div>
-
-                <h3 className="mt-5">
-                  <span>Trust decision</span>
-                </h3>
-                <div className="kv">
-                  <span className="k">Effective</span>
-                  <span className="v">
-                    <TrustSummary td={td} />
-                  </span>
-                  <span className="k">Reason</span>
-                  <span className="v">{td?.reason || <span className="muted">Not recorded</span>}</span>
-                  {td?.blockedBy ? (
-                    <>
-                      <span className="k">Blocked by</span>
-                      <span className="v mono">{td.blockedBy}</span>
-                    </>
-                  ) : null}
-                  {td?.freezeActive ? (
-                    <>
-                      <span className="k">Change freeze</span>
-                      <span className="v"><Badge tone="warn">Active</Badge></span>
-                    </>
-                  ) : null}
-                  {td?.killSwitchActive ? (
-                    <>
-                      <span className="k">Kill switch</span>
-                      <span className="v"><Badge tone="warn">Active</Badge></span>
-                    </>
-                  ) : null}
-                  {td?.budgetExceeded ? (
-                    <>
-                      <span className="k">Budget</span>
-                      <span className="v"><Badge tone="fail">Exceeded</Badge></span>
-                    </>
-                  ) : null}
-                </div>
-
-                <h3 className="mt-5">Digests</h3>
-                <dl className="evidence-digests">
-                  {Object.entries({
-                    Verdict: ev?.verdictDigest,
-                    Inputs: ev?.inputsDigest,
-                    Model: ev?.modelDigest,
-                    Bundle: ev?.bundleDigest,
-                  }).map(([label, digest]) => (
-                    <div key={label}>
-                      <dt>{label}</dt>
-                      <dd>
-                        {digest ? (
-                          <>
-                            <span className="mono">{digest}</span>
-                            <Copy text={digest} label={`${label.toLowerCase()} digest`} />
-                          </>
-                        ) : <span className="muted">Not recorded</span>}
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
-              </div>
-            ) : null}
-
-            {p.tab === 'trace' ? (
-              <div className="insp-sec">
-                <ActivityLog
-                  run={run}
-                  detail={matchedDetail}
-                  steps={steps}
-                  evidence={ev}
-                  running={running}
-                  elapsedLabel={running ? `Working ${elapsed(run.startedAt, p.now)}` : undefined}
-                />
-              </div>
-            ) : null}
+      {isSplitPane && run ? (
+        <div className={`insp-split-body${p.loading ? ' is-loading' : ''}`} aria-busy={p.loading}>
+          <div className="insp-split-left">
+            <ActivityLog
+              run={run}
+              detail={matchedDetail}
+              steps={steps}
+              evidence={ev}
+              running={running}
+              elapsedLabel={running ? `Working ${elapsed(run.startedAt, p.now)}` : undefined}
+            />
           </div>
-        ) : p.detailError ? (
+          <div className="insp-split-right">
+            <div className="insp-split-right-tabs">
+              <Tabs<'change' | 'evidence'>
+                label="Run details"
+                idPrefix="insp-split-tab"
+                panelId="insp-split-panel"
+                value={rightTab}
+                onChange={(t) => p.onTabChange(t)}
+                items={[
+                  { key: 'change', label: 'Change & diff' },
+                  { key: 'evidence', label: 'Evidence & trust' },
+                ]}
+              />
+            </div>
+            <div id="insp-split-panel" className="insp-split-right-body">
+              {p.detailError ? (
+                <div className="failure-block insp-inline-err" role="alert">
+                  <h3>Could not load full run detail</h3>
+                  <p>{p.detailError.message}</p>
+                  {p.detailError.retryable && p.onRetryDetail ? (
+                    <div className="insp-error-actions">
+                      <button type="button" className="btn btn-sm" onClick={p.onRetryDetail}>
+                        Retry
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              {rightTab === 'change' ? changeSection : evidenceSection}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div
+          key={`${run?.id}-${p.tab}`}
+          id="insp-panel"
+          role="tabpanel"
+          aria-labelledby={`insp-tab-${p.tab}`}
+          className={`insp-body${p.loading ? ' is-loading' : ''}`}
+          aria-busy={p.loading}
+        >
+          {run ? (
+            <div>
+              {p.detailError ? (
+                <div className="failure-block insp-inline-err" role="alert">
+                  <h3>Could not load full run detail</h3>
+                  <p>{p.detailError.message}</p>
+                  {p.detailError.retryable && p.onRetryDetail ? (
+                    <div className="insp-error-actions">
+                      <button type="button" className="btn btn-sm" onClick={p.onRetryDetail}>
+                        Retry
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              {p.tab === 'change' ? changeSection : null}
+              {p.tab === 'evidence' ? evidenceSection : null}
+              {p.tab === 'trace' ? (
+                <div className="insp-sec">
+                  <ActivityLog
+                    run={run}
+                    detail={matchedDetail}
+                    steps={steps}
+                    evidence={ev}
+                    running={running}
+                    elapsedLabel={running ? `Working ${elapsed(run.startedAt, p.now)}` : undefined}
+                  />
+                </div>
+              ) : null}
+            </div>
+          ) : p.detailError ? (
           <div className="insp-error" role="alert">
             <h3>{p.detailError.status === 404 ? 'Run not found' : 'Could not load run detail'}</h3>
             <p>
@@ -681,6 +991,7 @@ export function Inspector(p: InspectorProps) {
           </div>
         )}
       </div>
+      )}
 
       {/* P1-3 State-specific footer: no disabled Approve or Reject buttons */}
       {run && (!waiting || matchedDetail || p.detailError) ? (
@@ -898,6 +1209,32 @@ export function Inspector(p: InspectorProps) {
           )}
         </footer>
       ) : null}
+
+      {isFloat ? (
+        <div
+          className="insp-resize-handle"
+          onPointerDown={onResizeStart}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerEnd}
+          onPointerCancel={onPointerEnd}
+          aria-hidden="true"
+          title="Resize floating window"
+        />
+      ) : null}
     </section>
   );
+
+  if (isFocusModal) {
+    return (
+      <div
+        className="insp-backdrop"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) p.onCloseSheet?.();
+        }}
+      >
+        {panelNode}
+      </div>
+    );
+  }
+  return panelNode;
 }

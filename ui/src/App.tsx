@@ -17,12 +17,12 @@ import {
 import { BrandMark, FilterIcon, MenuIcon, MoonIcon, NavIcon, SearchIcon, SunIcon } from './components/Icons';
 import { ErrorState } from './components/ErrorState';
 import { GuidedEmpty } from './components/GuidedEmpty';
-import { Inspector, type DetailError } from './components/Inspector';
+import { Inspector, type DetailError, type InspectorMode } from './components/Inspector';
 import { Palette, type Command } from './components/Palette';
 import { Tabs } from './components/Tabs';
 import { ToastRegion, type ToastItem } from './components/Toast';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction, type ArmState } from './decisionGuard';
-import { absTime, ago, changeBadge, mergeHeadRuns, phase, runProposal, target, usd } from './format';
+import { absTime, ago, changeBadge, mergeHeadRuns, phase, runHeadline, runProposal, target, usd } from './format';
 import type {
   Health,
   Overview,
@@ -280,6 +280,31 @@ export function App({ boot }: { boot: Boot }) {
 
   const [selectedResource, setSelectedResource] = useState<SelectedResource | null>(null);
   const [resourceRev, setResourceRev] = useState(0);
+  const [inspMode, setInspMode] = useState<InspectorMode>(() => {
+    try {
+      const saved = localStorage.getItem('proba-insp-mode');
+      if (saved === 'float' || saved === 'focus') return saved;
+    } catch {
+      // Ignore storage errors.
+    }
+    return 'focus';
+  });
+  const [floatingRunId, setFloatingRunId] = useState<string | null>(null);
+  const changeInspMode = useCallback((next: InspectorMode) => {
+    setInspMode(next);
+    if (next === 'focus' || next === 'float') {
+      try {
+        localStorage.setItem('proba-insp-mode', next);
+      } catch {
+        // Ignore storage errors.
+      }
+    }
+    if (next === 'float' || next === 'mini') {
+      setFloatingRunId((prev) => route.run ?? prev);
+    } else {
+      setFloatingRunId(null);
+    }
+  }, [route.run]);
   const [isNarrow, setIsNarrow] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
   );
@@ -537,12 +562,6 @@ export function App({ boot }: { boot: Boot }) {
             ) {
               void loadDetail(activeRunId);
             }
-          } else if (!isNarrowRef.current && list.length > 0) {
-            const firstId = list.find((item) => item.phase === 'WaitingApproval')?.id ?? list[0]?.id ?? null;
-            if (firstId) {
-              updateRoute({ run: firstId }, 'replace');
-              void loadDetail(firstId);
-            }
           }
         }
       } catch (e) {
@@ -700,9 +719,15 @@ export function App({ boot }: { boot: Boot }) {
       setRejectOpen(false);
       updateRoute({ view: 'runs', run: id }, mode);
       rowRefs.current.get(id)?.scrollIntoView({ block: 'nearest' });
+      if (inspMode === 'mini') {
+        setInspMode('float');
+      }
+      if (inspMode === 'float' || inspMode === 'mini') {
+        setFloatingRunId(id);
+      }
       void loadDetail(id);
     },
-    [updateRoute, loadDetail],
+    [updateRoute, loadDetail, inspMode],
   );
 
   const navigateView = useCallback(
@@ -710,10 +735,7 @@ export function App({ boot }: { boot: Boot }) {
       setArm(null);
       setRejectOpen(false);
       if (v !== 'runs') setSelectedResource(null);
-      const nextRun =
-        v === 'runs'
-          ? (extra?.run ?? route.run ?? (window.innerWidth >= 1024 ? (runs.find((r) => r.phase === 'WaitingApproval')?.id ?? runs[0]?.id ?? null) : null))
-          : null;
+      const nextRun = v === 'runs' ? (extra?.run ?? route.run ?? null) : null;
       updateRoute(
         {
           view: v,
@@ -1296,7 +1318,8 @@ export function App({ boot }: { boot: Boot }) {
           updateRoute({ row: null }, 'push');
           return;
         }
-        if (route.view === 'runs' && route.run && window.innerWidth < 1024) {
+        if (route.view === 'runs' && route.run && (window.innerWidth < 1024 || inspMode === 'focus')) {
+          setFloatingRunId(null);
           updateRoute({ run: null }, 'push');
           return;
         }
@@ -1472,9 +1495,24 @@ export function App({ boot }: { boot: Boot }) {
   const subjectLabel = whoami?.subject || (whoami?.authMode === 'none' ? 'Local operator' : 'Operator');
   const versionLabel = health?.version ?? 'dev';
 
-  // Contextual right pane visibility (P0-1, P2-2, P2-3).
-  const hasMobileRunSheet = route.view === 'runs' && route.run !== null;
-  const hasRunInspector = route.view === 'runs' && (!isNarrow || hasMobileRunSheet);
+  // Adaptive workbench inspector visibility:
+  // Tables always own 100% width. Runs open in Focus 2-pane modal or draggable Pop-out / Mini HUD.
+  const activeInspRunId =
+    route.view === 'runs'
+      ? route.run
+      : !isNarrow && (inspMode === 'float' || inspMode === 'mini')
+        ? floatingRunId
+        : null;
+  const activeInspRunObj = useMemo(
+    () => (activeInspRunId ? (runs.find((r) => r.id === activeInspRunId) ?? (detail?.run?.id === activeInspRunId ? detail.run : null)) : null),
+    [activeInspRunId, runs, detail],
+  );
+  const activeInspIdx = activeInspRunId ? visibleRuns.findIndex((r) => r.id === activeInspRunId) : -1;
+  const hasPrevRun = route.view === 'runs' && activeInspIdx > 0;
+  const hasNextRun = route.view === 'runs' && activeInspIdx >= 0 && activeInspIdx < visibleRuns.length - 1;
+
+  const hasMobileRunSheet = isNarrow && route.view === 'runs' && route.run !== null;
+  const hasRunInspector = activeInspRunId !== null;
   const hasDetailSheet = route.view !== 'runs' && selectedResource !== null;
   const sheetOpen = hasMobileRunSheet || hasDetailSheet;
   const mobileSheetActive = isNarrow && (hasMobileRunSheet || hasDetailSheet);
@@ -1517,7 +1555,7 @@ export function App({ boot }: { boot: Boot }) {
 
   return (
     <Tooltip.Provider delay={200}>
-      <div className={`shell${hasRunInspector ? '' : ' shell-no-insp'}${sheetOpen ? ' mobile-sheet-open' : ''}`}>
+      <div className={`shell shell-no-insp${sheetOpen ? ' mobile-sheet-open' : ''}`}>
         <a
           href="#main-content"
           inert={mobileSheetActive || undefined}
@@ -1784,11 +1822,11 @@ export function App({ boot }: { boot: Boot }) {
             )}
           </section>
 
-          {/* Contextual right pane: Run inspector on Runs, DetailSheet on resource views when row selected */}
+          {/* Adaptive Run Inspector: 2-pane Focus workspace, draggable Pop-out window, or Live Mini Pill HUD */}
           {hasRunInspector ? (
             <Inspector
-              selectedRunId={route.run}
-              selectedRun={selectedRunObj}
+              selectedRunId={activeInspRunId}
+              selectedRun={activeInspRunObj}
               detail={detail}
               detailError={detailError}
               diff={diff}
@@ -1797,7 +1835,7 @@ export function App({ boot }: { boot: Boot }) {
               loadingDiff={loadingDiff}
               readOnly={readOnly}
               busy={busy}
-              canDecide={canDecide}
+              canDecide={canDecide && inspMode !== 'mini'}
               armedApprove={armedApprove}
               rejectOpen={rejectOpen}
               tab={route.tab}
@@ -1811,18 +1849,26 @@ export function App({ boot }: { boot: Boot }) {
               onRejectSubmit={(comment) => void commitDecision(false, comment)}
               onCancelRun={(id) => void handleCancelRun(id)}
               onRetryRun={(id) => void handleRetryRun(id)}
-              onExpandDiff={() => setExpandedRun(route.run)}
+              onExpandDiff={() => setExpandedRun(activeInspRunId)}
               onRetryDiff={matchedDetailForRoute ? () => void loadDiffForDetail(matchedDetailForRoute) : undefined}
-              onRetryDetail={route.run ? () => void loadDetail(route.run!) : undefined}
+              onRetryDetail={activeInspRunId ? () => void loadDetail(activeInspRunId) : undefined}
               onClearSelection={() => {
                 setDetailError(null);
-                const fallbackId = isNarrow ? null : (runs.find((r) => r.phase === 'WaitingApproval')?.id ?? runs[0]?.id ?? null);
-                updateRoute({ run: fallbackId }, 'replace');
-                if (fallbackId) void loadDetail(fallbackId);
+                setFloatingRunId(null);
+                if (route.view === 'runs') updateRoute({ run: null }, 'push');
               }}
-              clearSelectionLabel={isNarrow ? 'Back to runs' : 'Show latest run'}
-              onCloseSheet={hasMobileRunSheet ? () => updateRoute({ run: null }, 'push') : undefined}
-              isMobileSheet={isNarrow && hasMobileRunSheet}
+              clearSelectionLabel="Back to runs"
+              onCloseSheet={() => {
+                setFloatingRunId(null);
+                if (route.view === 'runs') updateRoute({ run: null }, 'push');
+              }}
+              isMobileSheet={hasMobileRunSheet}
+              mode={inspMode}
+              onModeChange={changeInspMode}
+              onPrevRun={hasPrevRun ? () => selectRun(visibleRuns[activeInspIdx - 1].id, 'replace') : undefined}
+              onNextRun={hasNextRun ? () => selectRun(visibleRuns[activeInspIdx + 1].id, 'replace') : undefined}
+              hasPrevRun={hasPrevRun}
+              hasNextRun={hasNextRun}
               now={now}
             />
           ) : null}
@@ -2135,7 +2181,8 @@ function RunsPane(p: {
             </thead>
             <tbody>
               {p.runs.map((r) => {
-                const summary = runProposal(r);
+                const fullSummary = runProposal(r);
+                const headline = runHeadline(r);
                 const chg = changeBadge(r.evidence);
                 const isSelected = r.id === p.selected;
                 return (
@@ -2163,8 +2210,8 @@ function RunsPane(p: {
                         onKeyDown={(e) => onRowKey(e, r.id)}
                       >
                         <div className="run-cell-stack">
-                          <span className="run-cell-title" data-allow-clip title={summary}>
-                            {summary}
+                          <span className="run-cell-title" data-allow-clip title={fullSummary}>
+                            {headline}
                           </span>
                           <span className="run-cell-sub ink2" data-allow-clip title={`${r.policyName} / ${r.name}`}>
                             <span className="mono">{r.name}</span>
@@ -2198,7 +2245,7 @@ function RunsPane(p: {
           {/* Phone (<720px) list cards with zero horizontal scroll (P2-1) */}
           <ul className="runs-mobile-list" aria-label="Runs">
             {p.runs.map((r) => {
-              const summary = runProposal(r);
+              const headline = runHeadline(r);
               const isSelected = r.id === p.selected;
               return (
                 <li
@@ -2215,7 +2262,7 @@ function RunsPane(p: {
                   >
                     <div className="rm-line1">
                       <span className="rm-policy" data-allow-clip>
-                        {summary}
+                        {headline}
                       </span>
                       <PhaseBadge phase={r.phase} />
                     </div>

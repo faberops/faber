@@ -235,6 +235,34 @@ export function runProposal(run: Run, steps?: RunStep[]): string {
   return `${run.policyName} on ${target(run)}`;
 }
 
+// runHeadline returns a concise, single-sentence headline for table rows and compact HUD chips
+// so multi-paragraph model summaries never blow up table row heights.
+export function runHeadline(run: Run, steps?: RunStep[]): string {
+  if (run.outputJson) {
+    try {
+      const out = JSON.parse(run.outputJson) as Record<string, unknown>;
+      const prTitle = typeof out.prTitle === 'string' ? out.prTitle.trim() : '';
+      if (prTitle) return prTitle;
+    } catch {
+      // Ignore malformed JSON.
+    }
+  }
+  const raw = runProposal(run, steps).replace(/\s+/g, ' ').trim();
+  if (!raw) return `${run.policyName} on ${target(run)}`;
+
+  // Take the first clean sentence if the summary is a long multi-sentence paragraph.
+  if (raw.length > 110) {
+    const sentenceEnd = raw.search(/[.!?](?:\s|$)/);
+    if (sentenceEnd >= 18 && sentenceEnd <= 120) {
+      return raw.slice(0, sentenceEnd + 1).trim();
+    }
+    const cut = raw.slice(0, 114);
+    const lastSpace = cut.lastIndexOf(' ');
+    return (lastSpace > 48 ? cut.slice(0, lastSpace) : cut).trim();
+  }
+  return raw;
+}
+
 export interface DiffLine {
   kind: 'hunk' | 'add' | 'del' | 'ctx';
   oldNum: number | null;

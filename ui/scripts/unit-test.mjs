@@ -3,7 +3,7 @@ import test from 'node:test';
 import { APIError, defaultStatusMessage, describeAPIError, isRetryableStatus } from '../src/api.ts';
 import { countCatalogEcosystems, filterCatalogPacks, packEcosystems, sortCatalogPacks } from '../src/catalogModel.ts';
 import { ARM_DURATION_MS, canDecideRun, isArmedFor, nextApproveAction } from '../src/decisionGuard.ts';
-import { MAX_DIFF_LINES, mergeHeadRuns, parseUnifiedDiff, runProposal } from '../src/format.ts';
+import { MAX_DIFF_LINES, mergeHeadRuns, parseUnifiedDiff, runHeadline, runProposal } from '../src/format.ts';
 import {
   buildUpgradesSummary,
   clusterHealthMeta,
@@ -715,12 +715,42 @@ test('buildRunTrail folds bare reasoning turns and computes directional safety c
   assert.equal(trail.steps.length, 2);
   assert.equal(trail.allStepsWithReasoning.length, 3);
   assert.equal(trail.steps[0].verb, 'validated');
-  assert.equal(trail.steps[0].tone, 'safe');
-  assert.ok(trail.steps[0].delta > 0);
+  assert.equal(trail.steps[0].tone, 'ok');
+  assert.equal(trail.steps[0].branchKind, 'trunk');
   assert.ok(trail.steps[0].reasoningNote?.includes('tuppr'));
   assert.equal(trail.steps[1].verb, 'escalated');
-  assert.equal(trail.steps[1].tone, 'risk');
-  assert.ok(trail.steps[1].delta < 0);
-  assert.equal(trail.steps[1].signalLabel, 'risk 2/5');
-  assert.ok(trail.steps[1].score < trail.steps[0].score);
+  assert.equal(trail.steps[1].tone, 'warn');
+  assert.equal(trail.steps[1].branchKind, 'blocked');
+  assert.equal(trail.steps[1].outcomeBadge, 'risk 2/5');
+});
+
+test('runHeadline extracts concise first sentence and prefers prTitle over paragraph summaries', () => {
+  const longSummary =
+    'Transient reconnect/revision churn, not a manifest defect. The trigger snapshot showed conditions[{type:Ready,status:False}] and 2201 total reconciliations across the cluster with a 5.2s duration.';
+  const headline = runHeadline({
+    id: 'run-flux-1',
+    name: 'flux-failure-fixer-holyarrs-fe7bf1',
+    policyName: 'flux-failure-fixer',
+    namespace: 'faber',
+    phase: 'Succeeded',
+    rootCause: longSummary,
+    steps: 6,
+    costUsd: 0.005,
+    startedAt: '2026-12-12T13:00:00Z',
+  });
+  assert.equal(headline, 'Transient reconnect/revision churn, not a manifest defect.');
+
+  const prHeadline = runHeadline({
+    id: 'run-deps-1',
+    name: 'deps-cloudflared-d2a1a4',
+    policyName: 'gitops-dependency-upgrader',
+    namespace: 'faber',
+    phase: 'Succeeded',
+    rootCause: longSummary,
+    outputJson: JSON.stringify({ prTitle: 'chore(deps): update cloudflared 2026.11.2 to 2026.12.0' }),
+    steps: 8,
+    costUsd: 0.015,
+    startedAt: '2026-12-12T13:00:00Z',
+  });
+  assert.equal(prHeadline, 'chore(deps): update cloudflared 2026.11.2 to 2026.12.0');
 });
