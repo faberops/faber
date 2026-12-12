@@ -350,13 +350,15 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 	}
 
 	var parsed struct {
-		State        string  `json:"state"`
-		MergedAt     *string `json:"merged_at"`
-		SHA          string  `json:"sha"`
-		SourceBranch string  `json:"source_branch"`
-		TargetBranch string  `json:"target_branch"`
-		WebURL       string  `json:"web_url"`
-		Author       *struct {
+		State           string  `json:"state"`
+		MergedAt        *string `json:"merged_at"`
+		MergeCommitSHA  string  `json:"merge_commit_sha"`
+		SquashCommitSHA string  `json:"squash_commit_sha"`
+		SHA             string  `json:"sha"`
+		SourceBranch    string  `json:"source_branch"`
+		TargetBranch    string  `json:"target_branch"`
+		WebURL          string  `json:"web_url"`
+		Author          *struct {
 			Username string `json:"username"`
 		} `json:"author"`
 		DiffRefs *struct {
@@ -384,6 +386,7 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 	}
 	if parsed.MergedAt != nil && strings.TrimSpace(*parsed.MergedAt) != "" {
 		out.State = faberv1beta1.PullRequestStateMerged
+		out.MergeCommitSHA = forgetypes.FallbackText(parsed.MergeCommitSHA, strings.TrimSpace(parsed.SquashCommitSHA))
 		return out, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(parsed.State)) {
@@ -391,6 +394,7 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 		out.State = faberv1beta1.PullRequestStateOpen
 	case "merged":
 		out.State = faberv1beta1.PullRequestStateMerged
+		out.MergeCommitSHA = forgetypes.FallbackText(parsed.MergeCommitSHA, strings.TrimSpace(parsed.SquashCommitSHA))
 	case "closed":
 		out.State = faberv1beta1.PullRequestStateClosed
 	default:

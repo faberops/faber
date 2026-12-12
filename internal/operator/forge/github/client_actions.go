@@ -157,20 +157,7 @@ func (c *Client) MergePullRequest(ctx context.Context, token, owner, repo string
 	}
 	_, err := c.doJSON(ctx, token, http.MethodPut, endpoint, fmt.Sprintf("merge PR #%d", number), payloadMap, &parsed, 128*1024, http.StatusOK)
 	if err != nil {
-		var httpErr *forgetypes.HTTPError
-		if errors.As(err, &httpErr) {
-			msg := forgetypes.ExtractAPIMessage(httpErr.Body)
-			if httpErr.StatusCode == http.StatusMethodNotAllowed || httpErr.StatusCode == http.StatusConflict {
-				if msg != "" {
-					return "", fmt.Errorf("github: merge PR #%d returned HTTP %d (%s): %w", number, httpErr.StatusCode, msg, forgetypes.ErrMergeNotReady)
-				}
-				return "", fmt.Errorf("github: merge PR #%d returned HTTP %d: %w", number, httpErr.StatusCode, forgetypes.ErrMergeNotReady)
-			}
-			if msg != "" {
-				return "", fmt.Errorf("github: merge PR #%d returned HTTP %d: %s", number, httpErr.StatusCode, msg)
-			}
-		}
-		return "", err
+		return "", forgetypes.MergeError(err, token)
 	}
 	if !parsed.Merged {
 		return "", fmt.Errorf("github: merge PR #%d did not complete", number)

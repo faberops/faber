@@ -24,6 +24,7 @@ import (
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/effective"
+	"github.com/faberops/faber/internal/operator/forge"
 	gitopspolicy "github.com/faberops/faber/internal/operator/policy"
 	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/operator/trust"
@@ -573,7 +574,11 @@ func (r *AutomationRunReconciler) reconcileWaitingApproval(
 
 	if err := r.finalizeDecidedCheckpoint(ctx, run, cp, now); err != nil {
 		if errors.Is(err, errPRMergeDeferred) {
-			return ctrl.Result{RequeueAfter: prMergeRetryInterval}, nil
+			delay := prMergeRetryInterval
+			if retry := run.Status.PRMergeRetry; retry != nil {
+				delay = requeueDelayUntil(retry.NextAttemptAt.Time, now)
+			}
+			return ctrl.Result{RequeueAfter: delay}, nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -627,7 +632,7 @@ func (r *AutomationRunReconciler) finalizeDecidedCheckpoint(
 
 	switch cp.Decision {
 	case store.ApprovalDecisionApproved:
-		if r.Metrics != nil {
+		if r.Metrics != nil && (run == nil || run.Status.PRMergeRetry == nil) {
 			r.Metrics.DecWaitingApprovals(cp.PolicyName)
 			r.Metrics.IncApproval(cp.PolicyName, string(cp.Decision))
 		}
@@ -687,6 +692,10 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 
 	if run != nil {
 		hydrateStatusFromCheckpoint(run, payload, cp)
+		if retry := run.Status.PRMergeRetry; retry != nil && run.Status.PR != nil &&
+			run.Status.PR.State == faberv1beta1.PullRequestStateOpen && now.Before(retry.NextAttemptAt.Time) {
+			return errPRMergeDeferred
+		}
 	}
 
 	var auto faberv1beta1.Automation
@@ -761,17 +770,19 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 		return steps[len(steps)-1].Seq + 1
 	}
 
-	appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
-		RunID: cp.RunID,
-		Seq:   nextSeq(),
-		Kind:  store.StepKindApproval,
-		Name:  "approval_approved",
-		PayloadJSON: marshalJSONOrEmpty(map[string]any{
-			"state":     faberv1beta1.ApprovalStateApproved,
-			"decidedBy": cp.DecidedBy,
-			"comment":   cp.Comment,
-		}),
-	})
+	if run == nil || run.Status.PRMergeRetry == nil {
+		appendStepAndPublish(ctx, r.Store, logger, auto.Name, &store.RunStep{
+			RunID: cp.RunID,
+			Seq:   nextSeq(),
+			Kind:  store.StepKindApproval,
+			Name:  "approval_approved",
+			PayloadJSON: marshalJSONOrEmpty(map[string]any{
+				"state":     faberv1beta1.ApprovalStateApproved,
+				"decidedBy": cp.DecidedBy,
+				"comment":   cp.Comment,
+			}),
+		})
+	}
 
 	tier1Cfg := resolveTier1Config(repo, &auto, pb)
 	routeExec := r.resolveRouteExecutor(tier1Cfg.enabled, logger)
@@ -783,6 +794,13 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 
 	remainingRoutes, handledOpenPR, mergeErr := r.maybeMergeAlreadyOpenPR(ctx, resolved, run, pendingRoutes, cp, now, logger)
 	if mergeErr != nil {
+		if isDependencyUpgradeRun(run) && run.Status.PR != nil && run.Status.PR.State == faberv1beta1.PullRequestStateOpen {
+			retry := run.Status.PRMergeRetry
+			if (retry == nil && errors.Is(mergeErr, forge.ErrMergeNotReady) && !errors.Is(mergeErr, errPRMergeDeferred)) ||
+				(retry != nil && now.Before(retry.StartedAt.Add(upgradeMergeRetryWindow))) {
+				return r.deferUpgradeMerge(ctx, resolved, run, cp, now, mergeErr)
+			}
+		}
 		if errors.Is(mergeErr, errPRMergeDeferred) {
 			if logger != nil {
 				logger.Info("deferring approved PR merge until checks/mergeability settle",
@@ -844,6 +862,7 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 	if run != nil {
 		run.Status.ObservedGeneration = run.Generation
 		run.Status.Phase = faberv1beta1.RunPhaseSucceeded
+		run.Status.PRMergeRetry = nil
 		run.Status.FinishedAt = &finishedMeta
 		run.Status.Error = ""
 		run.Status.Approval = buildApprovalStatus(cp)
@@ -916,6 +935,7 @@ func (r *AutomationRunReconciler) failApprovedResume(
 		finishedAt = r.Now().UTC()
 	}
 	finishedMeta := metav1.NewTime(finishedAt)
+	wasMergeBlocked := run != nil && run.Status.PRMergeRetry != nil
 	if stRun != nil {
 		stRun.Phase = string(faberv1beta1.RunPhaseFailed)
 		stRun.Error = err.Error()
@@ -925,6 +945,7 @@ func (r *AutomationRunReconciler) failApprovedResume(
 	if run != nil {
 		run.Status.ObservedGeneration = run.Generation
 		run.Status.Phase = faberv1beta1.RunPhaseFailed
+		run.Status.PRMergeRetry = nil
 		run.Status.FinishedAt = &finishedMeta
 		run.Status.Error = truncateStatusText(err.Error())
 		run.Status.Approval = buildApprovalStatus(cp)
@@ -957,7 +978,9 @@ func (r *AutomationRunReconciler) failApprovedResume(
 		}
 		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1beta1.RunPhaseFailed), tier, triggerSrc, finishedAt.Sub(startedAt), steps)
 	}
-	r.notifyRunFailed(ctx, auto, connectors, run, cp.RunID, err.Error())
+	if !wasMergeBlocked {
+		r.notifyRunFailed(ctx, auto, connectors, run, cp.RunID, err.Error())
+	}
 	r.reactRunFailed(ctx, auto, nil, connectors, run)
 	r.markCompletedKey(runExecutionKey(run, cp.RunID))
 	return nil

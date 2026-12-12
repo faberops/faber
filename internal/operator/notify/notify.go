@@ -46,6 +46,7 @@ const (
 	EventWaitingApproval = "waiting_approval"
 	EventCircuitOpen     = "circuit_open"
 	EventPROpened        = "pr_opened"
+	EventPRMergeBlocked  = "pr_merge_blocked"
 	EventFailed          = "failed"
 	EventNotify          = "notify"
 )
@@ -210,6 +211,8 @@ func eventDisplayTitle(event string) string {
 		return "Circuit breaker open"
 	case EventPROpened:
 		return "Pull request opened"
+	case EventPRMergeBlocked:
+		return "Approved pull request merge blocked"
 	case EventFailed:
 		return "Remediation run failed"
 	case EventNotify:

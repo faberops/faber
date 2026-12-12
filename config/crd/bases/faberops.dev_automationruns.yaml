@@ -316,7 +316,8 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               error:
-                description: Error holds a concise summary when the run failed.
+                description: Error holds a concise summary of a failure or blocked
+                  merge.
                 maxLength: 2048
                 type: string
               evidence:
@@ -461,6 +462,23 @@ spec:
                     description: Verified reports whether the commit carries a verified
                       forge signature.
                     type: boolean
+                type: object
+              prMergeRetry:
+                description: PRMergeRetry holds the retry schedule when the forge
+                  refuses an approved merge.
+                properties:
+                  nextAttemptAt:
+                    description: NextAttemptAt records when the next merge attempt
+                      is due.
+                    format: date-time
+                    type: string
+                  startedAt:
+                    description: StartedAt records the first merge refusal.
+                    format: date-time
+                    type: string
+                required:
+                - nextAttemptAt
+                - startedAt
                 type: object
               reviewAnswer:
                 description: ReviewAnswer records delivery progress independently

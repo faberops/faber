@@ -494,14 +494,15 @@ func CanTriggerCommand(p CollaboratorPermission) bool {
 
 // PRInfo holds the current state, author and head/base metadata of a pull or merge request.
 type PRInfo struct {
-	State   faberv1beta1.PullRequestState
-	HeadSHA string
-	HeadRef string
-	BaseRef string
-	Author  string
-	NodeID  string
-	HTMLURL string
-	Body    string
+	MergeCommitSHA string
+	State          faberv1beta1.PullRequestState
+	HeadSHA        string
+	HeadRef        string
+	BaseRef        string
+	Author         string
+	NodeID         string
+	HTMLURL        string
+	Body           string
 }
 
 // MergeMethod selects the merge strategy used by EnableAutoMerge and MergePR.

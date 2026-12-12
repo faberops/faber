@@ -498,6 +498,15 @@ type ReviewAnswerStatus struct {
 	Complete bool `json:"complete,omitempty"`
 }
 
+// PRMergeRetryStatus records the retry window for a human-approved pull request.
+type PRMergeRetryStatus struct {
+	// StartedAt records the first merge refusal.
+	StartedAt metav1.Time `json:"startedAt"`
+
+	// NextAttemptAt records when the next merge attempt is due.
+	NextAttemptAt metav1.Time `json:"nextAttemptAt"`
+}
+
 // AutomationRunStatus holds compact execution metadata kept strictly under 64 KiB
 // for etcd hygiene. Full transcripts, raw tool outputs, and evidence bundles live in internal/store.
 type AutomationRunStatus struct {
@@ -534,6 +543,10 @@ type AutomationRunStatus struct {
 	// +optional
 	PR *PullRequestStatus `json:"pr,omitempty"`
 
+	// PRMergeRetry holds the retry schedule when the forge refuses an approved merge.
+	// +optional
+	PRMergeRetry *PRMergeRetryStatus `json:"prMergeRetry,omitempty"`
+
 	// Approval holds human-in-the-loop approval state and quorum records.
 	// +optional
 	Approval *ApprovalStatus `json:"approval,omitempty"`
@@ -566,7 +579,7 @@ type AutomationRunStatus struct {
 	// +optional
 	TranscriptRef string `json:"transcriptRef,omitempty"`
 
-	// Error holds a concise summary when the run failed.
+	// Error holds a concise summary of a failure or blocked merge.
 	// +kubebuilder:validation:MaxLength=2048
 	// +optional
 	Error string `json:"error,omitempty"`
