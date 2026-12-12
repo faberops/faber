@@ -100,7 +100,7 @@ func TestGiteaCreateRevertPRAndIdempotency(t *testing.T) {
 						"number":   55,
 						"html_url": "https://gitea.example.com/infra/platform/pulls/55",
 						"state":    "open",
-						"head":     map[string]any{"ref": "faber/revert-pr-9"},
+						"head":     map[string]any{"ref": "faber/revert/pr-9"},
 						"base":     map[string]any{"ref": "main"},
 					},
 				})
@@ -136,7 +136,7 @@ func TestGiteaCreateRevertPRAndIdempotency(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/infra/platform/branches/main":
 			mustEncode(w, map[string]any{"commit": map[string]any{"id": "mainsha1"}})
 
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/infra/platform/branches/faber/revert-pr-9":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/infra/platform/branches/faber/revert/pr-9":
 			if prOpened.Load() {
 				mustEncode(w, map[string]any{"commit": map[string]any{"id": "revsha55"}})
 				return
@@ -145,7 +145,7 @@ func TestGiteaCreateRevertPRAndIdempotency(t *testing.T) {
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/infra/platform/branches":
 			w.WriteHeader(http.StatusCreated)
-			mustEncode(w, map[string]any{"name": "faber/revert-pr-9"})
+			mustEncode(w, map[string]any{"name": "faber/revert/pr-9"})
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/infra/platform/contents":
 			w.WriteHeader(http.StatusCreated)
@@ -195,7 +195,7 @@ func TestGiteaCreateRevertPRAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRevertPR first: %v", err)
 	}
-	if first.Number != 55 || first.Branch != "faber/revert-pr-9" || first.Deduplicated {
+	if first.Number != 55 || first.Branch != "faber/revert/pr-9" || first.Deduplicated {
 		t.Fatalf("unexpected first revert PR: %+v", first)
 	}
 	if !strings.Contains(lastPRBody, "ghcr.io/acme/demo@3.1.0") {

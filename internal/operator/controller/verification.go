@@ -26,6 +26,7 @@ import (
 	"github.com/faberops/faber/internal/connector"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 	"github.com/faberops/faber/internal/operator/memory"
 	"github.com/faberops/faber/internal/operator/notify"
 	"github.com/faberops/faber/internal/operator/ownership"
@@ -1562,9 +1563,11 @@ func (v *PostMergeVerifier) openIdempotentRevertPR(
 	if auto != nil && auto.Name != "" {
 		policyName = auto.Name
 	}
+	revertTitle := buildRevertPRTitle(run, policyName, message)
 	revRes, revErr := fc.CreateRevertPR(ctx, forge.RevertPRRequest{
 		PRNumber:            int(run.Status.PR.Number),
 		MergeCommitSHA:      commitSHAFromRun(run),
+		Title:               revertTitle,
 		Reason:              message,
 		FailureLogs:         message,
 		QuarantinedVersions: append([]string(nil), status.QuarantinedVersions...),
@@ -1616,6 +1619,31 @@ func (v *PostMergeVerifier) openIdempotentRevertPR(
 			},
 		})
 	}
+}
+
+func buildRevertPRTitle(run *faberv1beta1.AutomationRun, policyName, reason string) string {
+	scope := ""
+	if run != nil && run.Spec.Input != nil {
+		if upIn, ok := upgrades.ParseRunInput(run.Spec.Input.Raw); ok && upIn != nil {
+			pkgRaw := strings.TrimSpace(upIn.PackageName)
+			if pkgRaw == "" {
+				pkgRaw = strings.TrimSpace(upIn.GroupName)
+			}
+			if pkgRaw == "" && len(upIn.Changes) > 0 {
+				pkgRaw = strings.TrimSpace(upIn.Changes[0].Dependency.PackageName)
+			}
+			scope = upgrades.ShortPackageName(pkgRaw)
+		}
+	}
+	if scope == "" {
+		if wl, ok := extractTargetWorkloadForVerification(run); ok && strings.TrimSpace(wl.Name) != "" {
+			scope = strings.TrimSpace(wl.Name)
+		}
+	}
+	if scope == "" {
+		scope = strings.TrimSpace(policyName)
+	}
+	return forgetypes.FormatRevertPRTitle(scope, int(prNumberOrZero(run)), reason)
 }
 
 func (v *PostMergeVerifier) recordRegressionBronzeMemory(

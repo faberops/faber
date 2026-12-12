@@ -37,8 +37,9 @@ type workspaceFileAccessor interface {
 
 // collectUpstreamDiffEvidence runs upgrades.BuildUpstreamBrief on the controller
 // (multi-version changelog, filtered upstream source compare for deployed env/config
-// keys, and $0 OCI image config diff) and returns bounded UTF-8-safe markdown ready
-// for read-only mount at /workspace/.faber-context/upstream-diff.md.
+// keys, and $0 OCI image config diff) and returns both the structured UpstreamBrief
+// and bounded UTF-8-safe markdown ready for read-only mount at
+// /workspace/.faber-context/upstream-diff.md.
 func (r *AutomationRunReconciler) collectUpstreamDiffEvidence(
 	ctx context.Context,
 	repo *faberv1beta1.Repository,
@@ -48,9 +49,9 @@ func (r *AutomationRunReconciler) collectUpstreamDiffEvidence(
 	runID string,
 	nextSeq func() int,
 	logger *slog.Logger,
-) []byte {
+) (*upgrades.UpstreamBrief, []byte) {
 	if upgradeIn == nil || len(upgradeIn.Changes) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	primary := upgradeIn.Changes[0]
@@ -111,7 +112,7 @@ func (r *AutomationRunReconciler) collectUpstreamDiffEvidence(
 		}
 	}
 	if brief == nil {
-		return nil
+		return nil, nil
 	}
 
 	md := brief.Markdown()
@@ -131,6 +132,8 @@ func (r *AutomationRunReconciler) collectUpstreamDiffEvidence(
 			"oldTag":          brief.OldTag,
 			"newTag":          brief.NewTag,
 			"releases":        len(brief.Releases),
+			"relevantFiles":   len(brief.RelevantFiles),
+			"codeDiffFiles":   len(brief.CodeDiffFiles),
 			"deployedKeyHits": len(brief.DeployedKeyHits),
 			"hasOciDiff":      brief.OCIDiff != nil && brief.OCIDiff.HasChanges(),
 			"truncated":       brief.Truncated,
@@ -142,7 +145,31 @@ func (r *AutomationRunReconciler) collectUpstreamDiffEvidence(
 		DurationMs: dur.Milliseconds(),
 	})
 	_ = repo
-	return []byte(md)
+	return brief, []byte(md)
+}
+
+// upstreamBriefRequiresEscalation reports whether upstream code, config, or OCI
+// runtime changes between versions require escalating out of the $0 fast path so
+// the AI path and AITL verifier inspect them against deployed manifests.
+func upstreamBriefRequiresEscalation(brief *upgrades.UpstreamBrief) (bool, string) {
+	if brief == nil {
+		return false, ""
+	}
+	var reasons []string
+	if len(brief.DeployedKeyHits) > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d deployed config/env key hit(s)", len(brief.DeployedKeyHits)))
+	}
+	if brief.OCIDiff != nil && brief.OCIDiff.HasChanges() {
+		reasons = append(reasons, "OCI image runtime config changes detected")
+	}
+	if len(brief.RelevantFiles) > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d relevant upstream config/chart/migration file(s) changed", len(brief.RelevantFiles)))
+	}
+	if len(reasons) == 0 {
+		return false, ""
+	}
+	return true, fmt.Sprintf("Upstream code or config changes detected between %s and %s (%s), escalating to AI path for manifest inspection.",
+		brief.OldTag, brief.NewTag, strings.Join(reasons, ", "))
 }
 
 func (r *AutomationRunReconciler) buildUpgradeGitHubClient(ctx context.Context, auto *faberv1beta1.Automation) *datasource.GitHubClient {
@@ -656,29 +683,12 @@ func buildFastPathPRTitleAndSummary(in *upgrades.RunInput, patches []upgrades.Fi
 		ch := in.Changes[0]
 		fromVer = ch.Dependency.CurrentValue
 		toVer = ch.NewVersion
-		if toVer == "" || toVer == fromVer {
-			fromVer = shortDigest(ch.Dependency.CurrentDigest)
-			toVer = shortDigest(ch.NewDigest)
+		if in.UpdateType == upgrades.UpdateTypeDigest || toVer == "" || toVer == fromVer {
+			fromVer = upgrades.ShortDigest(ch.Dependency.CurrentDigest)
+			toVer = upgrades.ShortDigest(ch.NewDigest)
 		}
 	}
-	pkgShort := path.Base(strings.TrimSpace(in.PackageName))
-	if pkgShort == "" || pkgShort == "." || pkgShort == "/" {
-		pkgShort = in.PackageName
-	}
-	commitPrefix := "chore(deps)"
-	switch in.UpdateType {
-	case upgrades.UpdateTypeMajor:
-		commitPrefix = "feat(deps)!"
-	case upgrades.UpdateTypeMinor:
-		commitPrefix = "feat(deps)"
-	case upgrades.UpdateTypePatch, upgrades.UpdateTypeDigest:
-		commitPrefix = "fix(deps)"
-	}
-	if fromVer != "" && toVer != "" {
-		title = fmt.Sprintf("%s: update %s (%s -> %s)", commitPrefix, pkgShort, fromVer, toVer)
-	} else {
-		title = fmt.Sprintf("%s: update %s", commitPrefix, pkgShort)
-	}
+	title = upgrades.FormatUpgradePRTitle(in)
 
 	changeCell := "`" + string(in.UpdateType) + "`"
 	if fromVer != "" && toVer != "" {
@@ -742,14 +752,6 @@ func refreshChangesSpansFromFiles(files map[string][]byte, changes []upgrades.Ve
 		}
 	}
 	return refreshed, matchedAny
-}
-
-func shortDigest(d string) string {
-	trimmed := strings.TrimSpace(d)
-	if len(trimmed) > 19 {
-		return trimmed[:19]
-	}
-	return trimmed
 }
 
 // FanOutTriageInput configures deterministic $0 per-app triage for shared-chart or
@@ -1053,6 +1055,19 @@ func writeSandboxWorkspaceFile(ctx context.Context, sess runner.SandboxSession, 
 		return nil
 	}
 	return errors.New("sandbox session has no file write capability")
+}
+
+func appendUpgradePRLabels(base []string, in *upgrades.RunInput) []string {
+	out := append([]string(nil), base...)
+	out = appendUniqueString(out, "faber")
+	out = appendUniqueString(out, "dependencies")
+	if in != nil {
+		if semLabel := upgrades.UpdateTypeLabel(in.UpdateType); semLabel != "" {
+			out = appendUniqueString(out, semLabel)
+		}
+	}
+	out = appendUniqueString(out, upgrades.VerifiedUpgradeLabel)
+	return out
 }
 
 func appendUniqueString(list []string, val string) []string {

@@ -119,7 +119,7 @@ func TestGitLabCreateRevertPRAndIdempotency(t *testing.T) {
 		case r.Method == http.MethodGet && rawPath == "/api/v4/projects/faberops%2Fdemo/repository/branches/main":
 			mustEncode(w, map[string]any{"commit": map[string]any{"id": "mainsha1"}})
 
-		case r.Method == http.MethodGet && rawPath == "/api/v4/projects/faberops%2Fdemo/repository/branches/faber%2Frevert-pr-10":
+		case r.Method == http.MethodGet && rawPath == "/api/v4/projects/faberops%2Fdemo/repository/branches/faber%2Frevert%2Fpr-10":
 			if mrOpened.Load() {
 				mustEncode(w, map[string]any{"commit": map[string]any{"id": "revcommit1"}})
 				return
@@ -128,7 +128,7 @@ func TestGitLabCreateRevertPRAndIdempotency(t *testing.T) {
 
 		case r.Method == http.MethodPost && rawPath == "/api/v4/projects/faberops%2Fdemo/repository/branches":
 			w.WriteHeader(http.StatusCreated)
-			mustEncode(w, map[string]any{"name": "faber/revert-pr-10"})
+			mustEncode(w, map[string]any{"name": "faber/revert/pr-10"})
 
 		case r.Method == http.MethodGet && rawPath == "/api/v4/projects/faberops%2Fdemo/merge_requests/10":
 			mustEncode(w, map[string]any{"merge_commit_sha": "merge10sha"})

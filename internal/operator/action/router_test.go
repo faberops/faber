@@ -147,7 +147,7 @@ func (s *stubForgeClient) CreateRevertPR(_ context.Context, req forge.RevertPRRe
 	return &forge.RevertPRResult{
 		Number: int32(req.PRNumber) + 100, // #nosec G115 -- test PR number
 		URL:    "https://github.com/faberops/demo/pull/188",
-		Branch: "faber/revert-pr-88",
+		Branch: "faber/revert/pr-88",
 	}, nil
 }
 

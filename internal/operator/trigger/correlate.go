@@ -438,7 +438,7 @@ func (e *triggerRunEmitter) emitDirectRun(
 
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      generateRunName(auto.Name),
+			Name:      generateRunName(auto.Name, incident.GroupID, dedupeKey),
 			Namespace: auto.Namespace,
 			Labels: map[string]string{
 				LabelAutomation:    auto.Name,

@@ -758,9 +758,13 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	applyReactionAnnotations(setAnnotation, rxTarget)
 
+	runTargetHint := dedupeKey
+	if route.spec.PullRequest != nil && prEv.IsPREvent && prEv.Number > 0 {
+		runTargetHint = fmt.Sprintf("pr-%d", prEv.Number)
+	}
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      generateRunName(auto.Name),
+			Name:      generateRunName(auto.Name, runTargetHint, dedupeKey),
 			Namespace: auto.Namespace,
 			Labels: map[string]string{
 				LabelAutomation:    auto.Name,

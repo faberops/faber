@@ -124,13 +124,7 @@ func (c *Client) SyncPullRequest(ctx context.Context, req SyncPRRequest) (*SyncP
 		headOID = baseOID
 	}
 
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = fmt.Sprintf("chore(%s): %s", req.PolicyName, fallbackText(req.Summary, "automated GitOps remediation"))
-	}
-	if len(title) > 120 {
-		title = title[:120]
-	}
+	title := forgetypes.BuildPRTitle(req)
 
 	var commitRes *CommitResult
 	if branchExists && c.branchMatchesDiff(ctx, token, req.Owner, req.Repo, headOID, req.Diff) {
@@ -968,8 +962,4 @@ func (c *Client) GetPullRequestDiff(ctx context.Context, token, owner, repo stri
 		return string(body[:maxPRDiffBytes]) + "\n... [diff truncated at 192 KiB]\n", nil
 	}
 	return string(body), nil
-}
-
-func fallbackText(s, fallback string) string {
-	return forgetypes.FallbackText(s, fallback)
 }

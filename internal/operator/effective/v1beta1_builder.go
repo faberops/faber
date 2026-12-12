@@ -322,7 +322,7 @@ func resolveV1Beta1Repositories(
 		}
 		branchPrefix := strings.TrimSpace(repo.Spec.Forge.BranchPrefix)
 		if branchPrefix == "" {
-			branchPrefix = "agent/"
+			branchPrefix = "faber/"
 		}
 
 		authMode := "none"

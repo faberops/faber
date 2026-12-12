@@ -3,6 +3,7 @@ package upgrades
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -248,14 +249,294 @@ func PackageSlotKey(upgradeKey string) string {
 	return k
 }
 
-// BranchDedupeKey returns the package-scoped dedupe key used for deterministic
-// PR branch naming on upgrade runs so newer versions of the same package update
-// an open PR in place instead of opening a duplicate conflicting PR.
+// BranchDedupeKey returns a short deterministic upgrade branch key of the form
+// "deps/<pkg-short>-<ver>" so upgrade PRs use clean branch names such as
+// "faber/deps/spegel-0.2.1".
 func BranchDedupeKey(in *RunInput, fallback string) string {
 	if in != nil {
+		if slug := UpgradeBranchSlug(in); slug != "" {
+			return "deps/" + slug
+		}
 		if slot := PackageSlotKey(in.Key); slot != "" {
-			return "upgrade/" + slot
+			if pkg := ShortPackageName(slot); pkg != "" {
+				return "deps/" + sanitizeUpgradeSlug(pkg)
+			}
 		}
 	}
 	return fallback
+}
+
+// ShortPackageName extracts a short, ASCII-only package display name with no
+// registry host or path prefix (for example "ghcr.io/spegel-org/spegel" -> "spegel").
+func ShortPackageName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for _, prefix := range []string{"oci://", "https://", "http://", "group:"} {
+		s = strings.TrimPrefix(s, prefix)
+	}
+	if idx := strings.LastIndexByte(s, '@'); idx > 0 && s[idx-1] != '/' {
+		s = s[:idx]
+	}
+	// If the string has file:package form, take the package side.
+	if colon := strings.IndexByte(s, ':'); colon > 0 {
+		left := s[:colon]
+		right := s[colon+1:]
+		if strings.Contains(left, "/") || strings.Contains(left, ".") {
+			if strings.Contains(right, "/") || (!strings.Contains(left, "://") && strings.HasSuffix(left, ".yaml")) || strings.HasSuffix(left, ".yml") || strings.HasSuffix(left, ".json") {
+				s = right
+			} else {
+				// Likely host:port/path or image:tag.
+				if slash := strings.LastIndexByte(s, '/'); slash < colon {
+					s = s[:colon]
+				}
+			}
+		}
+	}
+	s = strings.Trim(s, "/")
+	if s == "" {
+		return ""
+	}
+	base := path.Base(s)
+	if base == "" || base == "." || base == "/" {
+		base = s
+	}
+	if colon := strings.IndexByte(base, ':'); colon > 0 {
+		base = base[:colon]
+	}
+	return sanitizeASCIIInline(base)
+}
+
+// ShortDigest returns a 12-character hex digest formatted as "sha256:xxxxxxxxxxxx".
+func ShortDigest(raw string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return ""
+	}
+	hexPart := strings.TrimPrefix(trimmed, "sha256:")
+	if len(hexPart) > 12 {
+		hexPart = hexPart[:12]
+	}
+	if hexPart == "" {
+		return ""
+	}
+	return "sha256:" + hexPart
+}
+
+// UpdateTypeLabel returns the forge-native semantic label for an UpdateType
+// ("patch", "minor", "major", or "digest"), or empty string for unknown types.
+func UpdateTypeLabel(t UpdateType) string {
+	switch t {
+	case UpdateTypePatch:
+		return "patch"
+	case UpdateTypeMinor:
+		return "minor"
+	case UpdateTypeMajor:
+		return "major"
+	case UpdateTypeDigest:
+		return "digest"
+	default:
+		return ""
+	}
+}
+
+// UpgradeBranchSlug returns the short "<pkg-short>-<ver>" branch slug for an
+// upgrade RunInput.
+func UpgradeBranchSlug(in *RunInput) string {
+	if in == nil {
+		return ""
+	}
+	pkgRaw := strings.TrimSpace(in.PackageName)
+	if pkgRaw == "" && strings.TrimSpace(in.GroupName) != "" {
+		pkgRaw = strings.TrimSpace(in.GroupName)
+	}
+	if pkgRaw == "" && len(in.Changes) > 0 {
+		pkgRaw = strings.TrimSpace(in.Changes[0].Dependency.PackageName)
+	}
+	pkgShort := sanitizeUpgradeSlug(ShortPackageName(pkgRaw))
+	if pkgShort == "" {
+		return ""
+	}
+
+	targetVer := extractTargetVersionForSlug(in)
+	if targetVer == "" {
+		return pkgShort
+	}
+	verSlug := sanitizeUpgradeSlug(targetVer)
+	if verSlug == "" {
+		return pkgShort
+	}
+	slug := pkgShort + "-" + verSlug
+	if len(slug) > 48 {
+		slug = strings.TrimRight(slug[:48], "-.")
+	}
+	return slug
+}
+
+// FormatUpgradePRTitle deterministically formats an upgrade PR title following
+// Faber's unified naming standard:
+// "chore(deps): update <short-pkg> <from> to <to>" (using "chore(deps)!:" for
+// major updates and 12-char "sha256:xxxxxxxxxxxx" for digest updates, ASCII only).
+func FormatUpgradePRTitle(in *RunInput) string {
+	if in == nil {
+		return "chore(deps): update dependency"
+	}
+	pkgRaw := strings.TrimSpace(in.PackageName)
+	if pkgRaw == "" && strings.TrimSpace(in.GroupName) != "" {
+		pkgRaw = strings.TrimSpace(in.GroupName)
+	}
+	if pkgRaw == "" && len(in.Changes) > 0 {
+		pkgRaw = strings.TrimSpace(in.Changes[0].Dependency.PackageName)
+	}
+	pkgShort := ShortPackageName(pkgRaw)
+	if pkgShort == "" {
+		pkgShort = "dependency"
+	}
+
+	fromVer, toVer := extractUpgradeVersions(in)
+	prefix := "chore(deps)"
+	if in.UpdateType == UpdateTypeMajor {
+		prefix = "chore(deps)!"
+	}
+
+	var title string
+	switch {
+	case fromVer != "" && toVer != "":
+		title = fmt.Sprintf("%s: update %s %s to %s", prefix, pkgShort, fromVer, toVer)
+	case toVer != "":
+		title = fmt.Sprintf("%s: update %s to %s", prefix, pkgShort, toVer)
+	default:
+		title = fmt.Sprintf("%s: update %s", prefix, pkgShort)
+	}
+
+	title = sanitizeASCIIInline(title)
+	if len(title) > 100 {
+		title = strings.TrimRight(title[:100], " -")
+	}
+	return title
+}
+
+func extractUpgradeVersions(in *RunInput) (fromVer, toVer string) {
+	if in == nil {
+		return "", ""
+	}
+	if len(in.Changes) > 0 {
+		ch := in.Changes[0]
+		curVal := strings.TrimSpace(ch.Dependency.CurrentValue)
+		newVal := strings.TrimSpace(ch.NewVersion)
+		curDig := strings.TrimSpace(ch.Dependency.CurrentDigest)
+		newDig := strings.TrimSpace(ch.NewDigest)
+
+		// Strip embedded @sha256:... when comparing version tags.
+		curTag := curVal
+		if idx := strings.Index(curTag, "@sha256:"); idx >= 0 {
+			if curDig == "" {
+				curDig = curTag[idx+1:]
+			}
+			curTag = curTag[:idx]
+		}
+		newTag := newVal
+		if idx := strings.Index(newTag, "@sha256:"); idx >= 0 {
+			if newDig == "" {
+				newDig = newTag[idx+1:]
+			}
+			newTag = newTag[:idx]
+		}
+
+		isDigestOnly := in.UpdateType == UpdateTypeDigest ||
+			((newTag == "" || newTag == curTag) && (curDig != "" || newDig != ""))
+		if isDigestOnly {
+			fromVer = ShortDigest(curDig)
+			toVer = ShortDigest(newDig)
+			if fromVer == "" && strings.HasPrefix(strings.ToLower(curVal), "sha256:") {
+				fromVer = ShortDigest(curVal)
+			}
+			if toVer == "" && strings.HasPrefix(strings.ToLower(newVal), "sha256:") {
+				toVer = ShortDigest(newVal)
+			}
+			return sanitizeASCIIInline(fromVer), sanitizeASCIIInline(toVer)
+		}
+
+		if strings.HasPrefix(strings.ToLower(curTag), "sha256:") {
+			curTag = ShortDigest(curTag)
+		}
+		if strings.HasPrefix(strings.ToLower(newTag), "sha256:") {
+			newTag = ShortDigest(newTag)
+		}
+		return sanitizeASCIIInline(curTag), sanitizeASCIIInline(newTag)
+	}
+
+	// Fallback to parsing "@<version>" from in.Key when Changes is empty.
+	normKey := NormalizeUpgradeKey(in.Key)
+	if at := strings.LastIndexByte(normKey, '@'); at > 0 && normKey[at-1] != ':' && normKey[at-1] != '/' {
+		ver := strings.TrimSpace(normKey[at+1:])
+		if strings.HasPrefix(strings.ToLower(ver), "sha256:") {
+			ver = ShortDigest(ver)
+		}
+		return "", sanitizeASCIIInline(ver)
+	}
+	return "", ""
+}
+
+func extractTargetVersionForSlug(in *RunInput) string {
+	_, toVer := extractUpgradeVersions(in)
+	if toVer == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(toVer), "sha256:") {
+		return strings.TrimPrefix(strings.ToLower(toVer), "sha256:")
+	}
+	return toVer
+}
+
+func sanitizeUpgradeSlug(raw string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.':
+			b.WriteRune(r)
+			prevDash = false
+		default:
+			if !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+	}
+	return strings.Trim(b.String(), "-.")
+}
+
+func sanitizeASCIIInline(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	prevSpace := false
+	for _, r := range strings.TrimSpace(raw) {
+		switch r {
+		case '\u2192', '\u279c', '\u2794', '\u27f6', '\u21d2':
+			b.WriteString(" to ")
+			prevSpace = true
+			continue
+		case '\u2014', '\u2013', '\u2212':
+			b.WriteByte('-')
+			prevSpace = false
+			continue
+		case '\u2026':
+			continue
+		}
+		if r < 0x20 || r > 0x7e {
+			continue
+		}
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
 }

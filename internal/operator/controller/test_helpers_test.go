@@ -519,7 +519,7 @@ func (f *fakeForgeClient) CreateRevertPR(_ context.Context, req forge.RevertPRRe
 	}
 	branch := req.Branch
 	if branch == "" {
-		branch = fmt.Sprintf("faber/revert-pr-%d", req.PRNumber)
+		branch = fmt.Sprintf("faber/revert/pr-%d", req.PRNumber)
 	}
 	return &forge.RevertPRResult{
 		Number:    int32(req.PRNumber) + 100, // #nosec G115 -- test PR number

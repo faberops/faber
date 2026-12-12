@@ -169,7 +169,7 @@ func mapGitLabCIState(raw string) forgetypes.PRCheckState {
 }
 
 // CreateRevertPR opens an idempotent GitLab revert Merge Request on a deterministic
-// branch (default faber/revert-pr-<num>) reversing the merged MR.
+// branch (default faber/revert/pr-<num>) reversing the merged MR.
 func (d *Driver) CreateRevertPR(ctx context.Context, req forgetypes.RevertPRRequest) (*forgetypes.RevertPRResult, error) {
 	if req.PRNumber <= 0 {
 		return nil, errors.New("gitlab: merge request iid must be positive for CreateRevertPR")

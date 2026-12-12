@@ -141,7 +141,7 @@ func (s RepositorySpec) EffectiveForge() ResolvedForge {
 		Owner:         strings.Trim(strings.TrimSpace(s.Forge.Owner), "/"),
 		Repo:          strings.Trim(strings.TrimSpace(s.Forge.Repo), "/"),
 		DefaultBranch: "main",
-		BranchPrefix:  "agent/",
+		BranchPrefix:  "faber/",
 	}
 	if b := strings.TrimSpace(s.Forge.DefaultBranch); b != "" {
 		res.DefaultBranch = b

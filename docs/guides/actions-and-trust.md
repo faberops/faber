@@ -70,7 +70,7 @@ A leader-elected `PostMergeVerifier` controller watches merged pull requests and
 - **Healthy rollout**: Marks `AutomationRun.status.verification.state` as `Verified`, records earned trust credit in `Automation.status.trust[]` via `internal/operator/trust`, and emits audit and Prometheus signals.
 - **Evidence-gated promotion**: `EvaluatePromotion` reads only verified `VerificationOutcome` records (never operational memory) to evaluate graduation eligibility from `HITL` to `AITL`.
 - **Closed-loop regression response**: On any rollout failure or revert, `PostMergeVerifier` automatically:
-  1. Opens an idempotent revert pull request on a deterministic branch (`faber/revert-pr-<num>`) with failure logs and a quarantine notice, recording `status.verification.revertPrUrl`.
+  1. Opens an idempotent revert pull request on a deterministic branch (`faber/revert/pr-<num>`) with failure logs and a quarantine notice, recording `status.verification.revertPrUrl`.
   2. Inserts `version_quarantines` rows for every upgraded package and version so future dependency scans skip the broken release, recording `status.verification.quarantinedVersions`.
   3. Records a redacted Bronze operational memory observation with the failing package, version, and logs without ever granting trust.
   4. Immediately demotes earned trust back to `HITL` via `EvaluateDemotion` and dispatches a high-signal notification through the Automation's notify Connectors.

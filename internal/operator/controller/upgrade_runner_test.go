@@ -366,20 +366,29 @@ func TestUpgradeFastPathZeroLLMCallsAndVerifiedPRMarker(t *testing.T) {
 		t.Fatalf("expected 1 PR sync call, got %d", len(prSink.reqs))
 	}
 	prReq := prSink.reqs[0]
+	if prReq.Title != "chore(deps): update demo 1.2.3 to 1.2.4" {
+		t.Fatalf("Title = %q, want chore(deps): update demo 1.2.3 to 1.2.4", prReq.Title)
+	}
 	if prReq.VerifiedRunName != "upgrade-run-1" {
 		t.Fatalf("VerifiedRunName = %q, want upgrade-run-1", prReq.VerifiedRunName)
 	}
 	if prReq.VerdictDigest != updated.Status.Evidence.VerdictDigest {
 		t.Fatalf("VerdictDigest = %q, want %q", prReq.VerdictDigest, updated.Status.Evidence.VerdictDigest)
 	}
-	hasLabel := false
-	for _, l := range prReq.Labels {
-		if l == upgrades.VerifiedUpgradeLabel {
-			hasLabel = true
-		}
+	if strings.TrimSpace(prReq.UpstreamSummary) == "" {
+		t.Fatalf("expected UpstreamSummary populated on fast-path upgrade PR")
 	}
-	if !hasLabel {
-		t.Fatalf("expected label %q on upgrade PR, got %v", upgrades.VerifiedUpgradeLabel, prReq.Labels)
+	for _, wantLabel := range []string{"faber", "dependencies", "patch", upgrades.VerifiedUpgradeLabel} {
+		hasLabel := false
+		for _, l := range prReq.Labels {
+			if l == wantLabel {
+				hasLabel = true
+				break
+			}
+		}
+		if !hasLabel {
+			t.Fatalf("expected label %q on upgrade PR, got %v", wantLabel, prReq.Labels)
+		}
 	}
 
 	body := forgetypes.BuildPRBody(forge.SyncPRRequest{
@@ -389,9 +398,13 @@ func TestUpgradeFastPathZeroLLMCallsAndVerifiedPRMarker(t *testing.T) {
 		VerifiedRunName:     prReq.VerifiedRunName,
 		VerdictDigest:       prReq.VerdictDigest,
 		RenderedDiffSummary: prReq.RenderedDiffSummary,
+		UpstreamSummary:     prReq.UpstreamSummary,
 		Diff:                prReq.Diff,
 		Validation:          prReq.Validation,
 	})
+	if !strings.Contains(body, "### What Changed Upstream") {
+		t.Fatalf("PR body missing What Changed Upstream section:\n%s", body)
+	}
 	wantMarker := upgrades.FormatVerifiedRunMarker("upgrade-run-1", updated.Status.Evidence.VerdictDigest)
 	if !strings.Contains(body, wantMarker) {
 		t.Fatalf("PR body missing verified-run marker %q:\n%s", wantMarker, body)
@@ -862,5 +875,251 @@ spec:
 	}
 	if validatedFastPath.Load() {
 		t.Fatal("expected fast path to bail before writing or validating mismatched tag@old-digest")
+	}
+}
+
+func TestUpgradeFastPathEscalatesOnUpstreamCodeOrOCIChanges(t *testing.T) {
+	t.Parallel()
+
+	manifest := "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: demo\nspec:\n  values:\n    image:\n      repository: ghcr.io/acme/demo\n      tag: 1.2.3\n"
+	deps, err := upgrades.ExtractRepository(map[string][]byte{
+		"kubernetes/apps/default/demo/helmrelease.yaml": []byte(manifest),
+	}, upgrades.ScanOptions{})
+	if err != nil || len(deps) != 1 {
+		t.Fatalf("ExtractRepository got %d deps, err=%v", len(deps), err)
+	}
+
+	cases := []struct {
+		name  string
+		brief *upgrades.UpstreamBrief
+	}{
+		{
+			name: "deployed key hit escalates",
+			brief: &upgrades.UpstreamBrief{
+				PackageName:   "ghcr.io/acme/demo",
+				UpstreamOwner: "acme",
+				UpstreamRepo:  "demo",
+				OldTag:        "1.2.3",
+				NewTag:        "1.2.4",
+				CompareURL:    "https://github.com/acme/demo/compare/1.2.3...1.2.4",
+				DeployedKeyHits: []upgrades.UpstreamFileMatch{{
+					Filename:       "cmd/main.go",
+					Status:         "modified",
+					MatchedEnvKeys: []string{"DEMO_TOKEN"},
+				}},
+			},
+		},
+		{
+			name: "OCI runtime diff escalates",
+			brief: &upgrades.UpstreamBrief{
+				PackageName:   "ghcr.io/acme/demo",
+				UpstreamOwner: "acme",
+				UpstreamRepo:  "demo",
+				OldTag:        "1.2.3",
+				NewTag:        "1.2.4",
+				OCIDiff: &upgrades.OCIConfigDiff{
+					UserChanged: true,
+					OldUser:     "0",
+					NewUser:     "65532",
+				},
+			},
+		},
+		{
+			name: "relevant upstream config file escalates",
+			brief: &upgrades.UpstreamBrief{
+				PackageName:   "ghcr.io/acme/demo",
+				UpstreamOwner: "acme",
+				UpstreamRepo:  "demo",
+				OldTag:        "1.2.3",
+				NewTag:        "1.2.4",
+				RelevantFiles: []upgrades.UpstreamFileMatch{{
+					Filename: "charts/demo/values.yaml",
+					Status:   "modified",
+				}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runIn := upgrades.RunInput{
+				Repo:             "acme/gitops",
+				Key:              "ghcr.io/acme/demo@1.2.4",
+				Kind:             upgrades.UpgradeKindSingle,
+				PackageName:      "ghcr.io/acme/demo",
+				UpdateType:       upgrades.UpdateTypePatch,
+				FastPathEligible: true,
+				Changes: []upgrades.VersionChange{
+					{Dependency: deps[0], NewVersion: "1.2.4"},
+				},
+				PreflightSignals: upgrades.PreflightSignals{Healthy: true},
+			}
+
+			sch, llmConn, repo, pb, auto, run := makeUpgradeTestObjects(t, faberv1beta1.TrustLevelAuto, runIn)
+			k8sClient := fake.NewClientBuilder().
+				WithScheme(sch).
+				WithStatusSubresource(&faberv1beta1.AutomationRun{}, &faberv1beta1.Automation{}).
+				WithObjects(llmConn, repo, pb, auto, run).
+				Build()
+
+			st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "esc.db")})
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			defer func() {
+				if closeErr := st.Close(); closeErr != nil {
+					t.Errorf("close sqlite: %v", closeErr)
+				}
+			}()
+
+			sbProv := &fakeUpgradeSandboxProvider{
+				baseFiles: map[string][]byte{
+					"kubernetes/apps/default/demo/helmrelease.yaml": []byte(manifest),
+				},
+			}
+			llmMock := &countingMockLLM{
+				fn: func(call int32, _ llm.Request) (*llm.Response, error) {
+					if call == 1 {
+						updated := strings.ReplaceAll(manifest, "1.2.3", "1.2.4")
+						args, merr := json.Marshal(map[string]string{
+							"path":    "kubernetes/apps/default/demo/helmrelease.yaml",
+							"content": updated,
+						})
+						if merr != nil {
+							return nil, merr
+						}
+						return &llm.Response{
+							ToolCalls: []llm.ToolCall{{ID: "tc-1", Name: sandbox.ToolWriteFile, Arguments: args}},
+						}, nil
+					}
+					// Intentionally return a noisy non-standard LLM title to prove deterministic override.
+					return &llm.Response{
+						Content: `{"action":"open_pr","title":"Bump ghcr.io/acme/demo 1.2.3 \u2192 1.2.4!!","summary":"Checked upstream changes and updated demo."}`,
+					}, nil
+				},
+			}
+			prSink := &recordingUpgradePRSink{}
+			var briefCalls atomic.Int32
+
+			reconciler := &AutomationRunReconciler{
+				Client:          k8sClient,
+				Scheme:          sch,
+				Store:           st,
+				SandboxProvider: sbProv,
+				RouteExecutor:   &RouteExecutor{K8sClient: k8sClient, PRSink: prSink},
+				UpstreamBriefBuilder: func(_ context.Context, _ upgrades.UpstreamBriefRequest) (*upgrades.UpstreamBrief, error) {
+					briefCalls.Add(1)
+					return tc.brief, nil
+				},
+				LLMClientFactory: func(llm.ClientConfig) (llm.Client, error) {
+					return llmMock, nil
+				},
+			}
+
+			if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Namespace: "faber", Name: "upgrade-run-1"},
+			}); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+
+			if got := briefCalls.Load(); got != 1 {
+				t.Fatalf("expected UpstreamBriefBuilder called exactly once, got %d", got)
+			}
+			if llmMock.calls.Load() == 0 {
+				t.Fatal("expected fast path to escalate to LLM on upstream code/OCI changes")
+			}
+
+			var waiting faberv1beta1.AutomationRun
+			if err := k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "faber", Name: "upgrade-run-1"}, &waiting); err != nil {
+				t.Fatalf("get waiting run: %v", err)
+			}
+			steps, err := st.ListSteps(context.Background(), waiting.Status.TranscriptRef)
+			if err != nil {
+				t.Fatalf("ListSteps: %v", err)
+			}
+			foundEsc := false
+			for _, step := range steps {
+				if step.Name == "upgrade_escalated" && strings.Contains(step.PayloadJSON, "upstream_code_changes_detected") {
+					foundEsc = true
+				}
+			}
+			if !foundEsc {
+				t.Fatalf("expected upgrade_escalated step with reason upstream_code_changes_detected, got steps: %+v", steps)
+			}
+
+			if _, err := st.DecideCheckpoint(context.Background(), waiting.Status.TranscriptRef, store.ApprovalDecisionApproved, "alice", "approved", time.Now().UTC()); err != nil {
+				t.Fatalf("DecideCheckpoint: %v", err)
+			}
+			if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Namespace: "faber", Name: "upgrade-run-1"},
+			}); err != nil {
+				t.Fatalf("Reconcile after approval: %v", err)
+			}
+
+			if len(prSink.reqs) != 1 {
+				t.Fatalf("expected 1 PR sync call, got %d", len(prSink.reqs))
+			}
+			prReq := prSink.reqs[0]
+			if prReq.Title != "chore(deps): update demo 1.2.3 to 1.2.4" {
+				t.Fatalf("LLM PR title was not deterministically normalized: got %q", prReq.Title)
+			}
+			if strings.TrimSpace(prReq.UpstreamSummary) == "" {
+				t.Fatal("expected UpstreamSummary preserved across HITL checkpoint and passed to PR")
+			}
+			for _, wantLabel := range []string{"faber", "dependencies", "patch", upgrades.VerifiedUpgradeLabel} {
+				found := false
+				for _, l := range prReq.Labels {
+					if l == wantLabel {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected label %q on upgrade PR, got %v", wantLabel, prReq.Labels)
+				}
+			}
+		})
+	}
+}
+
+func TestAITLGatekeeperPromptIncludesUpstreamSummaryAndRevertTitleFormat(t *testing.T) {
+	t.Parallel()
+
+	prompt := buildAITLGatekeeperPrompt(AITLGatekeeperRequest{
+		PRNumber:        42,
+		VerifiedHeadSHA: "abcdef123456",
+		UpstreamSummary: "- Source diff: [Compare `0.2.0...0.2.1`](https://github.com/spegel-org/spegel/compare/v0.2.0...v0.2.1) (2 commits)\n- OCI image runtime: No OCI image runtime changes",
+		Diff:            &sandbox.DiffResult{UnifiedDiff: "--- a/hr.yaml\n+++ b/hr.yaml\n-tag: 0.2.0\n+tag: 0.2.1\n"},
+	}, &forge.PRChecksResult{State: forge.PRCheckStatePassing, Summary: "passing"})
+
+	for _, want := range []string{
+		"### What Changed Upstream",
+		"Compare `0.2.0...0.2.1`",
+		"No OCI image runtime changes",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("AITL prompt missing %q:\n%s", want, prompt)
+		}
+	}
+
+	rawInput, err := json.Marshal(upgrades.BuildRunInputMap(upgrades.RunInput{
+		PackageName: "ghcr.io/spegel-org/spegel",
+		UpdateType:  upgrades.UpdateTypePatch,
+	}))
+	if err != nil {
+		t.Fatalf("marshal input: %v", err)
+	}
+	run := &faberv1beta1.AutomationRun{
+		Spec: faberv1beta1.AutomationRunSpec{
+			Input: &apiextensionsv1.JSON{Raw: rawInput},
+		},
+		Status: faberv1beta1.AutomationRunStatus{
+			PR: &faberv1beta1.PullRequestStatus{Number: 42},
+		},
+	}
+	revTitle := buildRevertPRTitle(run, "gitops-dependency-upgrader", "pod kube-system/spegel-0 container app waiting: CrashLoopBackOff")
+	if revTitle != "revert(spegel): undo PR #42 (pod kube-system/spegel-0 container app waiting: CrashLoopBackOff)" {
+		t.Fatalf("buildRevertPRTitle = %q", revTitle)
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/faberops/faber/internal/operator/action"
 	"github.com/faberops/faber/internal/operator/effective"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 	"github.com/faberops/faber/internal/operator/precheck"
 	"github.com/faberops/faber/internal/operator/trust"
 	"github.com/faberops/faber/internal/store"
@@ -990,10 +991,14 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 
 	case faberv1beta1.ActionKindOpenPR:
 		branchDedupeKey := opts.Run.Spec.DedupeKey
-		var isUpgrade bool
+		var (
+			isUpgrade bool
+			upgradeIn *upgrades.RunInput
+		)
 		if opts.Run != nil && opts.Run.Spec.Input != nil {
-			if upgradeIn, ok := upgrades.ParseRunInput(opts.Run.Spec.Input.Raw); ok {
+			if parsed, ok := upgrades.ParseRunInput(opts.Run.Spec.Input.Raw); ok {
 				isUpgrade = true
+				upgradeIn = parsed
 				branchDedupeKey = upgrades.BranchDedupeKey(upgradeIn, branchDedupeKey)
 			}
 		}
@@ -1024,17 +1029,24 @@ func (r *AutomationRunReconciler) buildActionDispatchRequest(
 			syncReq.Diff = opts.Tier1.Diff
 			syncReq.Validation = opts.Tier1.Validation
 			syncReq.RenderedDiffSummary = opts.Tier1.RenderedDiffSummary
+			syncReq.UpstreamSummary = opts.Tier1.UpstreamSummary
 			syncReq.FanOutImpactMatrix = opts.Tier1.FanOutImpactMatrix
 		}
 		if opts.Run != nil && opts.Run.Status.Evidence != nil {
 			syncReq.VerdictDigest = strings.TrimSpace(opts.Run.Status.Evidence.VerdictDigest)
 		}
 		if isUpgrade {
+			syncReq.Title = upgrades.FormatUpgradePRTitle(upgradeIn)
 			syncReq.VerifiedRunName = firstNonEmptyString(opts.Run.Name, opts.RunID)
-			syncReq.Labels = appendUniqueString(syncReq.Labels, upgrades.VerifiedUpgradeLabel)
+			syncReq.Labels = appendUpgradePRLabels(syncReq.Labels, upgradeIn)
+		} else {
+			syncReq.Title = forgetypes.NormalizePRTitle(syncReq.Title, auto.Name, syncReq.Summary)
 		}
 		if syncReq.RenderedDiffSummary == "" {
 			syncReq.RenderedDiffSummary = stringFromMap(outputMap, "renderedDiffSummary")
+		}
+		if syncReq.UpstreamSummary == "" {
+			syncReq.UpstreamSummary = stringFromMap(outputMap, "upstreamSummary")
 		}
 		if syncReq.FanOutImpactMatrix == "" {
 			syncReq.FanOutImpactMatrix = stringFromMap(outputMap, "fanOutImpactMatrix")
@@ -1832,11 +1844,13 @@ func (a *prSinkForgeAdapter) SyncPullRequest(ctx context.Context, req forge.Sync
 		Automation:          a.auto,
 		Run:                 a.run,
 		Output:              json.RawMessage(a.raw),
+		Title:               req.Title,
 		Draft:               req.Draft,
 		Labels:              append([]string(nil), req.Labels...),
 		VerifiedRunName:     req.VerifiedRunName,
 		VerdictDigest:       req.VerdictDigest,
 		RenderedDiffSummary: req.RenderedDiffSummary,
+		UpstreamSummary:     req.UpstreamSummary,
 		FanOutImpactMatrix:  req.FanOutImpactMatrix,
 	}
 	if a.tier1 != nil {

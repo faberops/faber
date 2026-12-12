@@ -88,22 +88,22 @@ func TestPRFeedbackSyncerCapturesAllLearningSignals(t *testing.T) {
 		{
 			ID: "run-review", Namespace: "faber", Name: "run-review", PolicyName: "ops-hygiene",
 			RepoName: "home-ops", Phase: "Succeeded", PRNumber: 101, PRState: "open",
-			PRBranch: "agent/ops-hygiene/k1", PRCommitSHA: "aaa111", StartedAt: now,
+			PRBranch: "faber/ops-hygiene/k1", PRCommitSHA: "aaa111", StartedAt: now,
 		},
 		{
 			ID: "run-closed", Namespace: "faber", Name: "run-closed", PolicyName: "ops-hygiene",
 			RepoName: "home-ops", Phase: "Succeeded", PRNumber: 102, PRState: "open",
-			PRBranch: "agent/ops-hygiene/k2", PRCommitSHA: "bbb222", TargetPath: "kubernetes/apps/app/helmrelease.yaml", StartedAt: now,
+			PRBranch: "faber/ops-hygiene/k2", PRCommitSHA: "bbb222", TargetPath: "kubernetes/apps/app/helmrelease.yaml", StartedAt: now,
 		},
 		{
 			ID: "run-human-edit", Namespace: "faber", Name: "run-human-edit", PolicyName: "ops-hygiene",
 			RepoName: "home-ops", Phase: "Succeeded", PRNumber: 103, PRState: "open",
-			PRBranch: "agent/ops-hygiene/k3", PRCommitSHA: "ccc333", TargetPath: "kubernetes/apps/web/values.yaml", StartedAt: now,
+			PRBranch: "faber/ops-hygiene/k3", PRCommitSHA: "ccc333", TargetPath: "kubernetes/apps/web/values.yaml", StartedAt: now,
 		},
 		{
 			ID: "run-clean-merge", Namespace: "faber", Name: "run-clean-merge", PolicyName: "ops-hygiene",
 			RepoName: "home-ops", Phase: "Succeeded", PRNumber: 104, PRState: "open",
-			PRBranch: "agent/ops-hygiene/k4", PRCommitSHA: "ddd444", StartedAt: now,
+			PRBranch: "faber/ops-hygiene/k4", PRCommitSHA: "ddd444", StartedAt: now,
 		},
 	}
 	for i := range runs {
@@ -133,10 +133,10 @@ func TestPRFeedbackSyncerCapturesAllLearningSignals(t *testing.T) {
 
 	drv := &learningTestForge{
 		prInfo: map[int]forge.PRInfo{
-			101: {State: faberv1beta1.PullRequestStateOpen, HeadSHA: "aaa111", HeadRef: "agent/ops-hygiene/k1"},
-			102: {State: faberv1beta1.PullRequestStateClosed, HeadSHA: "bbb222", HeadRef: "agent/ops-hygiene/k2"},
-			103: {State: faberv1beta1.PullRequestStateMerged, HeadSHA: "eee999", HeadRef: "agent/ops-hygiene/k3"},
-			104: {State: faberv1beta1.PullRequestStateMerged, HeadSHA: "ddd444", HeadRef: "agent/ops-hygiene/k4"},
+			101: {State: faberv1beta1.PullRequestStateOpen, HeadSHA: "aaa111", HeadRef: "faber/ops-hygiene/k1"},
+			102: {State: faberv1beta1.PullRequestStateClosed, HeadSHA: "bbb222", HeadRef: "faber/ops-hygiene/k2"},
+			103: {State: faberv1beta1.PullRequestStateMerged, HeadSHA: "eee999", HeadRef: "faber/ops-hygiene/k3"},
+			104: {State: faberv1beta1.PullRequestStateMerged, HeadSHA: "ddd444", HeadRef: "faber/ops-hygiene/k4"},
 		},
 		reviews: map[int][]forge.PRReviewFeedback{
 			101: {

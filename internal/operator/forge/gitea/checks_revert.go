@@ -123,7 +123,7 @@ func mapGiteaStatusState(raw string) forgetypes.PRCheckState {
 }
 
 // CreateRevertPR opens an idempotent Gitea/Forgejo revert pull request on a deterministic
-// branch (default faber/revert-pr-<num>) reversing the merged pull request's file changes.
+// branch (default faber/revert/pr-<num>) reversing the merged pull request's file changes.
 func (d *Driver) CreateRevertPR(ctx context.Context, req forgetypes.RevertPRRequest) (*forgetypes.RevertPRResult, error) {
 	if req.PRNumber <= 0 {
 		return nil, errors.New("gitea: pull request number must be positive for CreateRevertPR")

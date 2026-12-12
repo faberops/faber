@@ -902,7 +902,7 @@ func (m *K8sWatchManager) createRunForEvent(
 
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      generateRunName(auto.Name),
+			Name:      generateRunName(auto.Name, obj.GetName(), dedupeKey),
 			Namespace: auto.Namespace,
 			Labels: map[string]string{
 				LabelAutomation:    auto.Name,

@@ -90,12 +90,14 @@ func TestForgePRSinkUsesPackageSlotBranchKeyForUpgrades(t *testing.T) {
 		}
 	}
 
-	want := "upgrade/kubernetes/apps/media/plex/app/helmrelease.yaml:ghcr.io/home-operations/plex-next"
 	if len(fc.prCalls) != 2 {
 		t.Fatalf("expected 2 PR sync calls, got %d", len(fc.prCalls))
 	}
-	if fc.prCalls[0].DedupeKey != want || fc.prCalls[1].DedupeKey != want {
-		t.Fatalf("expected package-slot branch key %q for both versions, got %q and %q", want, fc.prCalls[0].DedupeKey, fc.prCalls[1].DedupeKey)
+	if fc.prCalls[0].DedupeKey != "deps/plex-next-1.43.6" || fc.prCalls[1].DedupeKey != "deps/plex-next-1.43.7" {
+		t.Fatalf("expected short deps branch keys, got %q and %q", fc.prCalls[0].DedupeKey, fc.prCalls[1].DedupeKey)
+	}
+	if fc.prCalls[0].Title != "chore(deps): update plex-next to 1.43.6" {
+		t.Fatalf("expected deterministic upgrade title, got %q", fc.prCalls[0].Title)
 	}
 	if got := upgrades.PackageSlotKey("package.json:@types/node@22.1.0"); got != "package.json:@types/node" {
 		t.Fatalf("expected scoped package slot preserved, got %q", got)
