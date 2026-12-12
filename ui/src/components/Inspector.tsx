@@ -438,10 +438,10 @@ export function Inspector(p: InspectorProps) {
           <span className={`insp-mini-dot${running ? ' is-live' : run.phase === 'Failed' || run.phase === 'Rejected' ? ' is-fail' : run.phase === 'WaitingApproval' ? ' is-warn' : ' is-ok'}`} aria-hidden="true" />
           <span className="insp-mini-copy">
             <span className="insp-mini-r1">
-              <strong className="mono">{run.name}</strong>
+              <strong className="mono" title={run.name}>{run.name}</strong>
               <span className="muted mono">{running ? elapsed(run.startedAt, p.now) : phase(run.phase)[0]}</span>
             </span>
-            <span className="insp-mini-r2">{runHeadline(run, steps)}</span>
+            <span className="insp-mini-r2" title={runProposal(run, steps)}>{runHeadline(run, steps)}</span>
           </span>
         </button>
         <div className="insp-mini-actions">
@@ -762,7 +762,7 @@ export function Inspector(p: InspectorProps) {
                 </svg>
               </span>
             ) : null}
-            <h2 className="insp-id mono">
+            <h2 className="insp-id mono" title={run ? run.name : p.detailError?.runId}>
               {run ? run.name : p.detailError ? p.detailError.runId : 'No run selected'}
             </h2>
             {run ? <PhaseBadge phase={run.phase} /> : p.detailError ? <Badge tone="fail">{p.detailError.status === 404 ? 'Not found' : 'Error'}</Badge> : null}

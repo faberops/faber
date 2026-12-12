@@ -326,7 +326,7 @@ function RawActivityJson({ steps }: { steps: RunStep[] }) {
             >
               <span className="mono muted">#{s.seq}</span>
               <span className="mono">{s.kind}</span>
-              <span className="trail-raw-name">{s.name}</span>
+              <span className="trail-raw-name" title={s.name}>{s.name}</span>
               <span className="mono muted">{dur || ''}</span>
             </button>
             {open ? (
@@ -862,17 +862,17 @@ export function ActivityLog({
                       onMouseLeave={() => setHoveredId((prev) => (prev === step.id ? null : prev))}
                       onClick={() => toggleStep(step.id)}
                     >
-                      <span className={`trail-verb${isLiveStep ? ' is-live' : ''}`}>{verbText}</span>
+                      <span className={`trail-verb${isLiveStep ? ' is-live' : ''}`} title={verbText}>{verbText}</span>
 
-                      <span className={`trail-pill tone-${step.tone}`}>
+                      <span className={`trail-pill tone-${step.tone}`} title={step.fullLabel}>
                         <span className={`trail-pill-icon icon-${step.icon}`}>
                           <TrailSourceIcon kind={step.icon} />
                         </span>
-                        <span className="trail-pill-label" title={step.pillLabel}>
+                        <span className="trail-pill-label" title={step.fullLabel}>
                           {step.pillLabel}
                         </span>
                         {step.pillSub ? (
-                          <span className="trail-pill-sub mono muted">{step.pillSub}</span>
+                          <span className="trail-pill-sub mono muted" title={step.pillSub}>{step.pillSub}</span>
                         ) : null}
                       </span>
 
@@ -899,9 +899,11 @@ export function ActivityLog({
                             }}
                             className={`trail-branch-row status-${br.status}`}
                           >
-                            <span className="trail-branch-tool mono">{br.label}</span>
+                            <span className="trail-branch-tool mono" title={br.label}>{br.label}</span>
                             {br.target || br.detail ? (
-                              <span className="trail-branch-summary muted">{br.target || br.detail}</span>
+                              <span className="trail-branch-summary muted" title={br.target || br.detail}>
+                                {br.target || br.detail}
+                              </span>
                             ) : null}
                             {br.durationMs !== undefined && br.durationMs > 0 ? (
                               <span className="trail-branch-dur mono muted">

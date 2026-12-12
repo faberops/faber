@@ -24,6 +24,8 @@ export interface RunTrailStep {
   verb: string;
   activeVerb: string;
   pillLabel: string;
+  /** Complete untruncated text for hover tooltips so clipped pills always expose full detail. */
+  fullLabel: string;
   pillSub?: string;
   icon: TrailIconKind;
   tone: TrailTone;
@@ -530,12 +532,22 @@ export function buildRunTrail(
     const isReasoning = ev.category === 'reasoning' && ev.rawSteps[0]?.kind === 'llm_turn';
 
     const cls = classifyAction(ev, run);
+    const fullLabel =
+      ev.command?.trim() ||
+      ev.codeMode?.description?.trim() ||
+      (ev.openShell?.blockedEgress?.length ? `OpenShell blocked egress: ${ev.openShell.blockedEgress.join(', ')}` : '') ||
+      (ev.target && ev.label && ev.target !== ev.label ? `${ev.label} (${ev.target})` : '') ||
+      ev.summary?.trim() ||
+      ev.target?.trim() ||
+      ev.label?.trim() ||
+      cls.pillLabel;
     const stepBase: RunTrailStep = {
       id: ev.id,
       index: allWithReasoning.length,
       verb: cls.verb,
       activeVerb: cls.activeVerb,
       pillLabel: cls.pillLabel,
+      fullLabel,
       pillSub: cls.pillSub,
       icon: cls.icon,
       tone: isActive ? 'active' : cls.tone,

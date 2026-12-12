@@ -2245,6 +2245,7 @@ function RunsPane(p: {
           {/* Phone (<720px) list cards with zero horizontal scroll (P2-1) */}
           <ul className="runs-mobile-list" aria-label="Runs">
             {p.runs.map((r) => {
+              const fullSummary = runProposal(r);
               const headline = runHeadline(r);
               const isSelected = r.id === p.selected;
               return (
@@ -2261,13 +2262,13 @@ function RunsPane(p: {
                     onKeyDown={(e) => onRowKey(e, r.id)}
                   >
                     <div className="rm-line1">
-                      <span className="rm-policy" data-allow-clip>
+                      <span className="rm-policy" data-allow-clip title={fullSummary}>
                         {headline}
                       </span>
                       <PhaseBadge phase={r.phase} />
                     </div>
                     <div className="rm-line2">
-                      <span className="rm-name">
+                      <span className="rm-name" title={`${r.name} / ${r.policyName}`}>
                         <span className="mono">{r.name}</span> / {r.policyName}
                       </span>
                       <span className="rm-age ink2 nw" title={absTime(r.startedAt)}>
@@ -2275,7 +2276,7 @@ function RunsPane(p: {
                       </span>
                     </div>
                     {target(r) ? (
-                      <div className="rm-target ink2 mono" data-allow-clip>
+                      <div className="rm-target ink2 mono" data-allow-clip title={target(r)}>
                         {target(r)}
                       </div>
                     ) : null}
