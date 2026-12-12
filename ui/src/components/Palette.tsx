@@ -128,7 +128,7 @@ export function Palette(props: { open: boolean; onOpenChange: (open: boolean) =>
                       onMouseMove={() => setActive(idx)}
                       onClick={() => runAt(idx)}
                     >
-                      <span className="pal-item-label" data-allow-clip>
+                      <span className="pal-item-label" data-allow-clip title={cmd.label}>
                         {cmd.label}
                       </span>
                       <span className="pal-item-meta">

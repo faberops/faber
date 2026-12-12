@@ -4,16 +4,8 @@ import './styles.css';
 import { api, describeAPIError } from './api';
 import { App, type Boot } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { commitRoute, parseRoute, type RouteState } from './urlState';
+import { commitRoute, parseRoute } from './urlState';
 import { preload } from './views/Resources';
-import type { Run } from './types';
-
-function pickInitialRun(runs: Run[], route: RouteState): Run | undefined {
-  if (route.run) return runs.find((r) => r.id === route.run || r.name === route.run);
-  // Below 1024px the inspector is an explicit sheet opened by tapping a row (P2-2).
-  if (typeof window !== 'undefined' && window.innerWidth < 1024) return undefined;
-  return runs.find((r) => r.phase === 'WaitingApproval') ?? runs[0];
-}
 
 // Load Stage 1 shell data before mount; run detail and diff stream in asynchronously.
 // If Stage 1 exceeds 2.5s, mount immediately with whatever fields have already settled.
@@ -83,14 +75,6 @@ async function loadBoot(): Promise<Boot> {
 
   if (timedOut && !boot.lastUpdatedAt && !boot.error) {
     boot.error = 'The Faber controller did not answer within 2.5s';
-  }
-
-  if (boot.route.view === 'runs' && !boot.route.run && boot.runs.length > 0) {
-    const first = pickInitialRun(boot.runs, boot.route);
-    if (first?.id) {
-      boot.route = { ...boot.route, run: first.id };
-      commitRoute(boot.route, 'replace');
-    }
   }
   return boot;
 }
