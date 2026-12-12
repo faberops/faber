@@ -14,7 +14,7 @@ export interface GuidedEmptyProps {
 export function GuidedEmpty(p: GuidedEmptyProps) {
   return (
     <div className="empty-guide">
-      <strong className="empty-guide-title">{p.title}</strong>
+      <h2 className="empty-guide-title">{p.title}</h2>
       <p className="empty-guide-desc">{p.description}</p>
       <div className="empty-guide-actions">
         {p.primaryAction ? (
@@ -28,7 +28,7 @@ export function GuidedEmpty(p: GuidedEmptyProps) {
           </button>
         ) : null}
         {p.docsHref ? (
-          <a className="btn btn-sm" href={p.docsHref} target="_blank" rel="noopener noreferrer">
+          <a className="link" href={p.docsHref} target="_blank" rel="noopener noreferrer">
             {p.docsLabel || 'Read docs'}
           </a>
         ) : null}

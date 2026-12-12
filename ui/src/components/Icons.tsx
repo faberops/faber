@@ -36,13 +36,13 @@ export function NavIcon({ view }: { view: ViewKey }) {
     case 'runs':
       return (
         <Svg>
-          <path d="M2.5 8h3l1.7-4.2 2.4 8.4L11.2 8h2.3" />
+          <path d="M2 3h7M2 8h5M2 13h7M10 5l4 3-4 3z" />
         </Svg>
       );
     case 'automations':
       return (
         <Svg>
-          <path d="M8.8 2L3.5 9h4.2l-.5 5 5.3-7H8.3l.5-5z" />
+          <path d="M2 2h4v4H2zM10 10h4v4h-4zM6 4h6v3m-8 2v3h6" />
         </Svg>
       );
     case 'upgrades':
@@ -56,7 +56,7 @@ export function NavIcon({ view }: { view: ViewKey }) {
     case 'scorecard':
       return (
         <Svg>
-          <path d="M3 13V9M8 13V5M13 13V3" />
+          <path d="M2 14h12M3 11V8m5 3V5m5 6V2" />
         </Svg>
       );
     case 'memory':
@@ -132,6 +132,14 @@ export function MenuIcon() {
   );
 }
 
+export function FilterIcon() {
+  return (
+    <Svg>
+      <path d="M2 3h12L9 8.5v4l-2 1v-5z" />
+    </Svg>
+  );
+}
+
 export function SearchIcon() {
   return (
     <Svg>
@@ -160,7 +168,7 @@ export function MoonIcon() {
 
 export function ExpandIcon() {
   return (
-    <Svg size={14}>
+    <Svg size={16}>
       <path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5l-4 4M2.5 13.5l4-4" />
     </Svg>
   );

@@ -34,7 +34,7 @@ export function Tabs<K extends string>(props: {
   };
 
   return (
-    <div className={`seg ${props.className ?? ''}`} role="tablist" aria-label={props.label}>
+    <div className={`seg ${props.className ?? ''}`} role="tablist" aria-orientation="horizontal" aria-label={props.label}>
       {props.items.map((t, i) => (
         <button
           key={t.key}

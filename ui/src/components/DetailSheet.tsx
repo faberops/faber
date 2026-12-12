@@ -68,7 +68,6 @@ export function DetailSheet(p: DetailSheetProps) {
 
   // Catalog detail fetch + render preview state
   const [packDetail, setPackDetail] = useState<CatalogPackDetail | null>(null);
-  const [packLoading, setPackLoading] = useState(false);
   const [packError, setPackError] = useState<string | null>(null);
   const [packRetryKey, setPackRetryKey] = useState(0);
   const [renderedYaml, setRenderedYaml] = useState<string | null>(null);
@@ -108,7 +107,6 @@ export function DetailSheet(p: DetailSheetProps) {
     setPackParams({});
     if (resource.kind !== 'catalog') return;
     const ac = new AbortController();
-    setPackLoading(true);
     void api
       .catalogPack(resource.item.category, resource.item.name, ac.signal)
       .then((d) => {
@@ -127,9 +125,6 @@ export function DetailSheet(p: DetailSheetProps) {
           setPackDetail(null);
           setPackError(describeAPIError(e).message);
         }
-      })
-      .finally(() => {
-        if (!ac.signal.aborted) setPackLoading(false);
       });
     return () => ac.abort();
   }, [resource.kind, itemKey, packRetryKey]);
@@ -191,7 +186,7 @@ export function DetailSheet(p: DetailSheetProps) {
               <BackIcon />
               <span>Back</span>
             </button>
-            <h2 className="insp-id mono">{title}</h2>
+            <h2 className="insp-id mono">{resource.kind === 'trustpolicies' ? `ftp/${title}` : title}</h2>
           </div>
           <button type="button" className="icon-btn sheet-close-desktop" onClick={p.onClose} aria-label="Close detail sheet">
             <CloseIcon />
@@ -217,6 +212,13 @@ export function DetailSheet(p: DetailSheetProps) {
             return (
               <>
                 <div className="insp-sec">
+                  {circuitOpen && circuitCond?.message ? (
+                    <div className="failure-block mb-3" role="alert">
+                      <h3>Circuit breaker open</h3>
+                      <p>{circuitCond.message}</p>
+                    </div>
+                  ) : null}
+                  {circuitHalfOpen && circuitCond.message ? <p className="muted mt-3">{circuitCond.message}</p> : null}
                   <h3><span>Automation</span></h3>
                   <div className="kv">
                     <span className="k">Namespace</span>
@@ -256,13 +258,6 @@ export function DetailSheet(p: DetailSheetProps) {
                       )}
                     </span>
                   </div>
-                  {circuitOpen && circuitCond?.message ? (
-                    <div className="failure-block mt-3" role="alert">
-                      <h3>Circuit breaker open</h3>
-                      <p>{circuitCond.message}</p>
-                    </div>
-                  ) : null}
-                  {circuitHalfOpen && circuitCond.message ? <p className="muted mt-3">{circuitCond.message}</p> : null}
                 </div>
 
                 <div className="sheet-actions">
@@ -320,11 +315,13 @@ export function DetailSheet(p: DetailSheetProps) {
             );
           })() : null}
 
-          {resource.kind === 'catalog' ? (
+          {resource.kind === 'catalog' && !packDetail && !packError ? (
+            <p className="muted" role="status">Loading pack schema</p>
+          ) : resource.kind === 'catalog' ? (
             <>
               <div className="lead-block">
                 <p className="lead-title">{resource.item.title}</p>
-                <p className="ink2 text-[12.5px] mt-1">{packDetail?.description || resource.item.description || 'No description provided.'}</p>
+                <p className="ink2 caption mt-1">{packDetail?.description || resource.item.description || 'No description provided.'}</p>
               </div>
               <div className="insp-sec mt-4">
                 <h3>
@@ -359,7 +356,7 @@ export function DetailSheet(p: DetailSheetProps) {
                     <>
                       <span className="k">Digest</span>
                       <span className="v digest">
-                        <span className="mono">{packDetail.digest.slice(0, 19)}</span>
+                        <span className="mono">{packDetail.digest}</span>
                         <Copy text={packDetail.digest} label="pack digest" />
                       </span>
                     </>
@@ -392,7 +389,7 @@ export function DetailSheet(p: DetailSheetProps) {
                       <div className="param-grid">
                         <div className="param-field">
                           <label className="field-label" htmlFor="catalog-pack-namespace">
-                            Namespace
+                            Install namespace
                           </label>
                           <input
                             id="catalog-pack-namespace"
@@ -426,7 +423,7 @@ export function DetailSheet(p: DetailSheetProps) {
                                 }}
                                 placeholder={param.default || ''}
                               />
-                              {param.description ? <p className="muted text-[11px]">{param.description}</p> : null}
+                              {param.description ? <p className="muted caption">{param.description}</p> : null}
                             </div>
                           );
                         })}
@@ -461,7 +458,6 @@ export function DetailSheet(p: DetailSheetProps) {
                       </div>
                     </div>
 
-                    {packLoading ? <p className="muted text-[12px] mt-3" role="status">Loading pack schema</p> : null}
                     {packError ? (
                       <div className="failure-block mt-3" role="alert">
                         <p>Could not load pack schema: {packError}</p>
@@ -479,7 +475,7 @@ export function DetailSheet(p: DetailSheetProps) {
                       <button
                         type="button"
                         className="btn"
-                        disabled={renderBusy || missingRequired.length > 0}
+                        disabled={!packDetail || renderBusy || missingRequired.length > 0}
                         title={
                           missingRequired.length > 0
                             ? `Fill required parameters first: ${missingRequired.map((m) => m.name).join(', ')}`
@@ -512,7 +508,7 @@ export function DetailSheet(p: DetailSheetProps) {
                         {renderBusy ? 'Rendering' : 'Preview manifest YAML'}
                       </button>
                       {missingRequired.length > 0 ? (
-                        <span className="muted text-[12px]">
+                        <span className="muted caption">
                           Missing required: {missingRequired.map((m) => m.name).join(', ')}
                         </span>
                       ) : null}
@@ -532,7 +528,7 @@ export function DetailSheet(p: DetailSheetProps) {
                     <span>Rendered YAML</span>
                     <Copy text={renderedYaml} label="rendered YAML" />
                   </h3>
-                  <pre className="code-block mono">{renderedYaml}</pre>
+                  <pre className="code-block mono" tabIndex={0} aria-label="Rendered YAML">{renderedYaml}</pre>
                 </div>
               ) : null}
             </>
@@ -583,7 +579,7 @@ export function DetailSheet(p: DetailSheetProps) {
                         <strong>{c.type}</strong>
                         <Badge tone={c.status === 'True' ? 'ok' : 'fail'}>{c.reason || c.status}</Badge>
                       </div>
-                      {c.message ? <p className="text-[12px] mt-1">{c.message}</p> : null}
+                      {c.message ? <p className="caption mt-1">{c.message}</p> : null}
                     </div>
                   ))}
                 </div>
@@ -681,7 +677,7 @@ export function DetailSheet(p: DetailSheetProps) {
                 <h3><span>Protected workloads</span></h3>
                 {resource.item.spec.protectedWorkloads?.length ? (
                   resource.item.spec.protectedWorkloads.map((r, i) => (
-                    <div key={`${r.name ?? ''}-${i}`} className="kv mt-2">
+                    <div key={`${r.name ?? ''}-${i}`} className="kv policy-rule">
                       <span className="k">Rule</span>
                       <span className="v mono">{r.name || `rule ${i + 1}`}</span>
                       {protectedWorkloadScope(r).map((s) => (
@@ -704,9 +700,9 @@ export function DetailSheet(p: DetailSheetProps) {
                   <p className="muted">None</p>
                 )}
               </div>
-              {resource.item.spec.actionCeilings?.length ? (
-                <div className="insp-sec mt-4">
-                  <h3><span>Action ceilings</span></h3>
+              <div className="insp-sec mt-4">
+                <h3><span>Action ceilings</span></h3>
+                {resource.item.spec.actionCeilings?.length ? (
                   <div className="kv">
                     {resource.item.spec.actionCeilings.map((a, i) => (
                       <div key={i} className="contents">
@@ -715,8 +711,8 @@ export function DetailSheet(p: DetailSheetProps) {
                       </div>
                     ))}
                   </div>
-                </div>
-              ) : null}
+                ) : <p className="muted">None</p>}
+              </div>
             </div>
           ) : null}
 
@@ -776,9 +772,9 @@ export function DetailSheet(p: DetailSheetProps) {
               <div className="insp-sec mt-4">
                 <h3>
                   <span>Operational memory</span>
-                  <Badge tone={resource.item.tier === 'gold' ? 'ok' : resource.item.tier === 'silver' ? 'blue' : 'warn'}>
+                  <span className="tier">
                     {resource.item.tier.charAt(0).toUpperCase() + resource.item.tier.slice(1)}
-                  </Badge>
+                  </span>
                 </h3>
                 <div className="kv">
                   <span className="k">ID</span>
@@ -1086,7 +1082,7 @@ export function DetailSheet(p: DetailSheetProps) {
                   <h3><span>Actions</span></h3>
                   {p.readOnly ? (
                     <>
-                      <p className="ink2 text-[12px] mb-2">
+                      <p className="ink2 caption mb-2">
                         Proba is in read-only mode. Run upgrade actions from the CLI instead.
                       </p>
                       <div className="upg-cmd-stack">
@@ -1222,7 +1218,7 @@ export function DetailSheet(p: DetailSheetProps) {
                     <button type="button" className="related-run-btn" onClick={() => p.onOpenRun(r.id)}>
                       <span className="mono">{r.name}</span>
                       <PhaseBadge phase={r.phase} />
-                      <span className="muted text-[11.5px]">{ago(r.startedAt, p.now)}</span>
+                      <span className="muted caption">{ago(r.startedAt, p.now)}</span>
                     </button>
                   </li>
                 ))}

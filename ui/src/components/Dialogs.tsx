@@ -32,28 +32,30 @@ export function useMobileSheetFocus(
   focusKey: string | null,
   backBtnRef: RefObject<HTMLButtonElement | null>,
 ) {
-  const prevFocusRef = useRef<HTMLElement | null>(null);
-  const wasActiveRef = useRef(false);
-
   useEffect(() => {
-    if (active && !wasActiveRef.current) {
-      const el = document.activeElement;
-      prevFocusRef.current = el instanceof HTMLElement ? el : null;
-    } else if (!active && wasActiveRef.current) {
-      const target = prevFocusRef.current;
-      prevFocusRef.current = null;
-      if (target && target.isConnected) {
-        window.requestAnimationFrame(() => {
-          if (target.isConnected) target.focus();
-        });
+    if (!active) return;
+    const sheet = backBtnRef.current?.closest('[role="dialog"]');
+    if (!sheet) return;
+    const trap = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab' || !sheet.contains(e.target as Node)) return;
+      const controls = Array.from(sheet.querySelectorAll<HTMLElement>(
+        'button:enabled, input:enabled, textarea:enabled, select:enabled, a[href], [tabindex="0"]',
+      )).filter((el) => el.tabIndex >= 0 && el.getClientRects().length);
+      const first = controls[0];
+      const last = controls.at(-1);
+      if (e.target === (e.shiftKey ? first : last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first)?.focus();
       }
-    }
-    wasActiveRef.current = active;
-  }, [active]);
+    };
+    document.addEventListener('keydown', trap);
+    return () => document.removeEventListener('keydown', trap);
+  }, [active, backBtnRef]);
 
   useEffect(() => {
     if (!active) return;
-    window.requestAnimationFrame(() => backBtnRef.current?.focus());
+    const frame = requestAnimationFrame(() => backBtnRef.current?.focus());
+    return () => cancelAnimationFrame(frame);
   }, [active, focusKey, backBtnRef]);
 }
 
@@ -216,7 +218,7 @@ export function DiffDialog(props: {
             <div className="dlg-head-l">
               <Dialog.Title className="dlg-title mono">{props.runName} diff</Dialog.Title>
               {parsed ? (
-                <span className="mono muted text-[12px]">
+                <span className="mono muted caption">
                   {parsed.files.length} {parsed.files.length === 1 ? 'file' : 'files'}, +{parsed.totalAdds} -{parsed.totalDels} ({parsed.totalLines} lines)
                 </span>
               ) : null}
@@ -238,7 +240,7 @@ export function DiffDialog(props: {
               </Dialog.Close>
             </div>
           </div>
-          <div className="dlg-diff-body mono">
+          <div className="dlg-diff-body mono" tabIndex={0} role="region" aria-label="Full diff">
             {props.diffError ? (
               <div className="failure-block" role="alert">
                 <h3>Could not load diff</h3>
@@ -617,7 +619,7 @@ export function MobileNavDrawer(props: {
   waitingCount: number;
   onSelectView: (v: ViewKey) => void;
   autonomyPaused: boolean;
-  autonomySub: string;
+  pauseAction: string;
   onOpenPause: () => void;
   subject: string;
   theme: 'light' | 'dark';
@@ -680,11 +682,7 @@ export function MobileNavDrawer(props: {
                 props.onOpenPause();
               }}
             >
-              <span className="r1">
-                <span className={`dot ${props.autonomyPaused ? 'warn' : 'ok'}`} aria-hidden="true" />
-                {props.autonomyPaused ? 'Autonomy paused' : 'Autonomy running'}
-              </span>
-              <span className="r2">{props.autonomySub}</span>
+              {props.pauseAction}
             </button>
             <div className="rail-meta">
               <span className="rail-subject" data-allow-clip title={props.subject}>
@@ -699,7 +697,7 @@ export function MobileNavDrawer(props: {
                 >
                   {props.theme === 'dark' ? <SunIcon /> : <MoonIcon />}
                 </button>
-                <span className="mono muted text-[11.5px]">{props.version}</span>
+                <span className="mono muted caption">{props.version}</span>
               </div>
             </div>
             {props.footerExtra}

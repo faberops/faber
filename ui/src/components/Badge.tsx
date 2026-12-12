@@ -3,7 +3,15 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { phase, TRUST_EXPLANATIONS, type Tone } from '../format';
 
 export function Badge(props: { tone: Tone; children: ReactNode }) {
-  return <span className={`badge b-${props.tone}`}>{props.children}</span>;
+  if (props.tone === 'ok' || props.tone === 'dim') {
+    return <span className={`b-${props.tone}`}>{props.children}</span>;
+  }
+  return (
+    <span className={`badge b-${props.tone}`}>
+      <span className={`dot ${props.tone}`} aria-hidden="true" />
+      {props.children}
+    </span>
+  );
 }
 
 export function PhaseBadge(props: { phase: string }) {
@@ -14,7 +22,7 @@ export function PhaseBadge(props: { phase: string }) {
 export function Ready(props: { ready?: boolean; yes?: string; no?: string }) {
   return (
     <span className="nw inline-flex items-center gap-1.5">
-      <span className={`dot ${props.ready ? 'ok' : 'warn'}`} aria-hidden="true" />
+      {!props.ready ? <span className="dot warn" aria-hidden="true" /> : null}
       {props.ready ? (props.yes ?? 'Ready') : (props.no ?? 'Not ready')}
     </span>
   );
@@ -58,7 +66,7 @@ export function TrustLabel(props: { level?: string }) {
 export function Copy(props: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
   const [fallback, setFallback] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const timerRef = useRef<number>(0);
 
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
@@ -117,9 +125,9 @@ export function Copy(props: { text: string; label: string }) {
         {copied ? 'Copied' : 'Copy'}
       </button>
       {fallback ? (
-        <input
+        <textarea
           ref={inputRef}
-          type="text"
+          rows={2}
           readOnly
           value={props.text}
           aria-label={`Full ${props.label}`}
