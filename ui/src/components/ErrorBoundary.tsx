@@ -31,12 +31,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     return (
       <div className="error-boundary" role="alert">
         <div className="error-boundary-card">
-          <div className="error-boundary-eyebrow">Proba console</div>
           <h1>Something went wrong</h1>
           <p className="error-boundary-copy">
             The console hit an unexpected rendering error. Reload the page to recover.
           </p>
-          <pre className="error-boundary-detail mono">{message}</pre>
+          <pre className="error-boundary-detail mono" tabIndex={0} aria-label="Error details">{message}</pre>
           <div className="error-boundary-actions">
             <button type="button" className="btn-primary btn-sm-h" onClick={() => window.location.reload()}>
               Reload

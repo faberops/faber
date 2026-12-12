@@ -1,5 +1,6 @@
 import { Dialog } from '@base-ui/react/dialog';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { SearchIcon } from './Icons';
 import { PhaseBadge } from './Badge';
 import { useDialogFocusRestore } from './Dialogs';
 
@@ -93,18 +94,21 @@ export function Palette(props: { open: boolean; onOpenChange: (open: boolean) =>
         <Dialog.Backdrop className="pal-backdrop" />
         <Dialog.Popup className="pal" aria-modal="true">
           <Dialog.Title className="sr-only">Command palette</Dialog.Title>
-          <input
-            autoFocus
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={onKeyDown}
-            placeholder="Search actions, views or runs"
-            aria-label="Search commands"
-            aria-controls="palette-list"
-            aria-activedescendant={flatOrdered[active] ? `pal-${flatOrdered[active].id}` : undefined}
-            role="combobox"
-            aria-expanded="true"
-          />
+          <div className="pal-search">
+            <SearchIcon />
+            <input
+              autoFocus
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={onKeyDown}
+              placeholder="Search actions, views or runs"
+              aria-label="Search commands"
+              aria-controls="palette-list"
+              aria-activedescendant={flatOrdered[active] ? `pal-${flatOrdered[active].id}` : undefined}
+              role="combobox"
+              aria-expanded="true"
+            />
+          </div>
           <ul id="palette-list" role="listbox">
             {flatOrdered.length === 0 ? <li className="pal-empty" aria-disabled="true">No matching commands</li> : null}
             {grouped.map((section) => (

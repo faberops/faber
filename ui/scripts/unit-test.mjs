@@ -19,7 +19,8 @@ import {
   splitPackageName,
   updateTypeTone,
 } from '../src/upgradesModel.ts';
-import { buildActivityStages } from '../src/activityModel.ts';
+import { readFileSync } from 'node:fs';
+import { buildActivityStages, buildActivityStory } from '../src/activityModel.ts';
 import { formatFreezeWindow, protectedWorkloadScope } from '../src/trustPolicyModel.ts';
 import { buildHash, buildNavGroups, parseRoute, VALID_VIEWS } from '../src/urlState.ts';
 
@@ -522,8 +523,38 @@ test('ActivityLog: collapses live sandbox_run_cmd triples without Investigate/Sa
   assert.equal(stages[1].items[2].chips[0].label, '.faber-context');
 });
 
+test('ActivityStory: frun-8c1a keeps model and tool durations separate in recorded order', () => {
+  const { run, steps } = JSON.parse(readFileSync(new URL('../fixtures/run-frun-8c1a.json', import.meta.url)));
+  const story = buildActivityStory(run, steps, run.evidence, false);
+  assert.deepEqual(story.events.map(e => e.id), steps.map(s => s.id));
+  assert.deepEqual(story.events.map(e => e.durationMs), steps.map(s => s.durationMs));
+  assert.equal(story.longestEventMs, 1730);
+  assert.equal(story.events[0].status, 'ok');
+  assert.equal(story.turnCount, 2);
+  assert.equal(story.events.filter(e => e.category === 'reasoning').length, 2);
+  assert.equal(story.sandboxLabel, 'gVisor, zero egress');
+  assert.equal(buildActivityStory(run, steps, { sandboxClass: 'gvisor' }, false).sandboxLabel, 'gVisor');
+});
+
+test('ActivityStory: frun-8d04 batches four calls once and records the OpenShell boundary', () => {
+  const { run, steps } = JSON.parse(readFileSync(new URL('../fixtures/run-frun-8d04.json', import.meta.url)));
+  const story = buildActivityStory(run, steps, run.evidence, false);
+  assert.equal(story.events.length, 7);
+  assert.equal(story.turnCount, 1);
+  assert.equal(story.longestEventMs, 4280);
+  const batch = story.events[1];
+  assert.equal(batch.durationMs, 312);
+  assert.deepEqual(batch.branches.map(b => b.durationMs), [42, 115, 64, 88]);
+  assert.match(batch.command, /batch/);
+  assert.equal(batch.codeMode.logs.length, 1);
+  const boundary = story.events[3].openShell;
+  assert.deepEqual(boundary.egressAllowlist, ['registry.npmjs.org']);
+  assert.deepEqual(boundary.providers, ['npm-registry-broker']);
+  assert.deepEqual(boundary.blockedEgress, ['example.com']);
+  assert.equal(story.sandboxLabel, 'OpenShell Landlock');
+});
+
 test('ActivityStory: groups llm_turn with dispatched tools, extracts reasoning headline, waterfall, and codemode batch', async () => {
-  const { buildActivityStory } = await import('../src/activityModel.ts');
   const run = { id: 'run-story-1', phase: 'Succeeded', policyName: 'webhook-cert-expiry', repoName: 'home-ops' };
   const steps = [
     { id: 's1', seq: 1, kind: 'sandbox_exec', name: 'fetch_repo_bundle', durationMs: 1200, payloadJson: JSON.stringify({ repository: 'home-ops', branch: 'main' }) },

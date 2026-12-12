@@ -200,7 +200,7 @@ function EmptyFilter(props: { resourceLabel: string; query: string; onClear: () 
 }
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
-  return target instanceof HTMLElement && Boolean(target.closest('button, a, input, select, textarea'));
+  return target instanceof Element && Boolean(target.closest('button, a, label, input, select, textarea'));
 }
 
 function Table<T>(props: {
@@ -251,12 +251,14 @@ function Table<T>(props: {
           <tr>
             {hasMultiSelect ? (
               <th scope="col" className="col-check">
-                <input
-                  type="checkbox"
-                  checked={allChecked}
-                  onChange={() => props.onToggleAll?.()}
-                  aria-label={`Select all ${props.label.toLowerCase()}`}
-                />
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={allChecked}
+                    onChange={() => props.onToggleAll?.()}
+                    aria-label={`Select all ${props.label.toLowerCase()}`}
+                  />
+                </label>
               </th>
             ) : null}
             {props.cols.map((c) => (
@@ -282,12 +284,14 @@ function Table<T>(props: {
               >
                 {hasMultiSelect ? (
                   <td className="col-check">
-                    <input
-                      type="checkbox"
-                      checked={props.checkedKeys!.has(key)}
-                      onChange={() => props.onToggleCheck?.(key)}
-                      aria-label={`Select row ${key}`}
-                    />
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={props.checkedKeys!.has(key)}
+                        onChange={() => props.onToggleCheck?.(key)}
+                        aria-label={`Select row ${key}`}
+                      />
+                    </label>
                   </td>
                 ) : null}
                 {props.cols.map((c, colIdx) => {
@@ -1605,7 +1609,7 @@ export function MemoryView(p: ResourceViewProps) {
                   </button>
                 ) : confirmBulkDelete ? (
                   <>
-                    <span className="ink2 text-[12px]">Delete {checkedIds.size} memory {checkedIds.size === 1 ? 'entry' : 'entries'}?</span>
+                    <span className="ink2 caption">Delete {checkedIds.size} memory {checkedIds.size === 1 ? 'entry' : 'entries'}?</span>
                     <button type="button" className="btn btn-sm" disabled={bulkBusy} onClick={() => setConfirmBulkDelete(false)}>
                       Cancel
                     </button>
@@ -1646,9 +1650,9 @@ export function MemoryView(p: ResourceViewProps) {
               head: 'Tier',
               priority: true,
               cell: (r) => (
-                <Badge tone={r.tier === 'gold' ? 'ok' : r.tier === 'silver' ? 'blue' : 'warn'}>
+                <span className="tier">
                   {r.tier.charAt(0).toUpperCase() + r.tier.slice(1)}
-                </Badge>
+                </span>
               ),
             },
             {

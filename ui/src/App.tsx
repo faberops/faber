@@ -14,7 +14,7 @@ import {
   type NavGroup,
   type QuarantineDialogTarget,
 } from './components/Dialogs';
-import { BrandMark, MenuIcon, MoonIcon, NavIcon, SearchIcon, SunIcon } from './components/Icons';
+import { BrandMark, FilterIcon, MenuIcon, MoonIcon, NavIcon, SearchIcon, SunIcon } from './components/Icons';
 import { ErrorState } from './components/ErrorState';
 import { GuidedEmpty } from './components/GuidedEmpty';
 import { Inspector, type DetailError } from './components/Inspector';
@@ -206,7 +206,7 @@ function isApplePlatform(): boolean {
 function applyTheme(mode: 'light' | 'dark') {
   document.documentElement.dataset.theme = mode;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', mode === 'dark' ? '#0B0C0F' : '#F7F7F5');
+  if (meta) meta.setAttribute('content', mode === 'dark' ? '#0E1116' : '#F7F9FC');
   try {
     localStorage.setItem('proba-theme', mode);
   } catch {
@@ -265,7 +265,7 @@ export function App({ boot }: { boot: Boot }) {
   const [quarantineBusy, setQuarantineBusy] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmActionRequest | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
-  const [diffOpen, setDiffOpen] = useState(false);
+  const [expandedRun, setExpandedRun] = useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -286,7 +286,7 @@ export function App({ boot }: { boot: Boot }) {
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia('(max-width: 1023px)');
+    const mq = window.matchMedia('(width < 1024px)');
     const onChange = () => setIsNarrow(mq.matches);
     onChange();
     mq.addEventListener('change', onChange);
@@ -1262,20 +1262,25 @@ export function App({ boot }: { boot: Boot }) {
 
   const matchedDetailForRoute = useMemo(() => {
     if (!detail) return null;
-    if (!route.run) return detail;
+    if (!route.run || route.view !== 'runs') return null;
     return detail.run.id === route.run || detail.run.name === route.run ? detail : null;
-  }, [detail, route.run]);
+  }, [detail, route.run, route.view]);
   const matchedDiffForRoute = matchedDetailForRoute ? diff : null;
+  const diffOpen = route.view === 'runs' && expandedRun !== null && expandedRun === route.run;
+  useEffect(() => {
+    if (!diffOpen) setExpandedRun(null);
+  }, [diffOpen]);
 
   // Global keyboard shortcuts (P0-7, P1-1, P1-7, P2-5).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (pauseOpen || quarantineTarget || confirmAction || diffOpen || shortcutsOpen || mobileNavOpen) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((o) => !o);
         return;
       }
-      if (paletteOpen || pauseOpen || quarantineTarget !== null || diffOpen || shortcutsOpen || mobileNavOpen) return;
+      if (paletteOpen) return;
 
       if (e.key === 'Escape') {
         if (arm) {
@@ -1297,7 +1302,7 @@ export function App({ boot }: { boot: Boot }) {
         }
       }
 
-      if (isTyping(e) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTyping(e) || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
 
       if (e.key === '?') {
         e.preventDefault();
@@ -1323,7 +1328,7 @@ export function App({ boot }: { boot: Boot }) {
         updateRoute({ tab: tabMap[e.key] }, 'replace');
       } else if (route.view === 'runs' && e.key.toLowerCase() === 'x' && matchedDiffForRoute) {
         e.preventDefault();
-        setDiffOpen(true);
+        setExpandedRun(route.run);
       } else if (e.key.toLowerCase() === 'a') {
         if (canDecideRun(decisionCtx)) {
           e.preventDefault();
@@ -1346,6 +1351,7 @@ export function App({ boot }: { boot: Boot }) {
     paletteOpen,
     pauseOpen,
     quarantineTarget,
+    confirmAction,
     diffOpen,
     shortcutsOpen,
     mobileNavOpen,
@@ -1379,7 +1385,10 @@ export function App({ boot }: { boot: Boot }) {
         group: 'Actions',
         label: `Reject ${detail.run.name}`,
         hint: 'R',
-        run: () => setRejectOpen(true),
+        run: () => {
+          setArm(null);
+          setRejectOpen(true);
+        },
       });
     }
     if (!readOnly) {
@@ -1459,9 +1468,7 @@ export function App({ boot }: { boot: Boot }) {
   ]);
 
   const isPaused = Boolean(pause?.paused);
-  const autonomySub = isPaused
-    ? `Paused by ${pause?.actor || 'operator'}`
-    : `${overview?.activeRuns ?? 0} active, kill switch off`;
+  const pauseAction = isPaused ? 'Resume automation' : 'Pause automation';
   const subjectLabel = whoami?.subject || (whoami?.authMode === 'none' ? 'Local operator' : 'Operator');
   const versionLabel = health?.version ?? 'dev';
 
@@ -1469,11 +1476,23 @@ export function App({ boot }: { boot: Boot }) {
   const hasMobileRunSheet = route.view === 'runs' && route.run !== null;
   const hasRunInspector = route.view === 'runs' && (!isNarrow || hasMobileRunSheet);
   const hasDetailSheet = route.view !== 'runs' && selectedResource !== null;
-  const rightOpen = hasRunInspector || hasDetailSheet;
+  const sheetOpen = hasMobileRunSheet || hasDetailSheet;
   const mobileSheetActive = isNarrow && (hasMobileRunSheet || hasDetailSheet);
 
-  const liveLabel = liveState === 'live' ? 'Live' : liveState === 'reconnecting' ? 'Reconnecting' : 'Connecting';
-  const liveDot = liveState === 'live' ? 'ok' : liveState === 'reconnecting' ? 'warn' : 'dim';
+  // The dialog unmounts on close. Remember the selected button while it still exists.
+  useEffect(() => {
+    if (!mobileSheetActive && !hasDetailSheet) return;
+    const invokingRow = Array.from(document.querySelectorAll<HTMLElement>('#main-content [aria-pressed=true]'))
+      .find((el) => el.matches('.row-select-btn, .runs-mobile-btn, .upg-mc-select') && el.getClientRects().length);
+    return () => {
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body && invokingRow?.isConnected) invokingRow.focus();
+      });
+    };
+  }, [mobileSheetActive, hasDetailSheet, route.row, route.run]);
+
+  const connection = error && runs.length > 0 ? 'Stale'
+    : liveState === 'reconnecting' ? 'Reconnecting' : liveState === 'connecting' ? 'Connecting' : null;
 
   const onSelectResourceRow = useCallback(
     (key: string, res: SelectedResource) => {
@@ -1498,9 +1517,10 @@ export function App({ boot }: { boot: Boot }) {
 
   return (
     <Tooltip.Provider delay={200}>
-      <div className={`shell${rightOpen ? '' : ' shell-no-insp'}${hasMobileRunSheet || hasDetailSheet ? ' mobile-sheet-open' : ''}`}>
+      <div className={`shell${hasRunInspector ? '' : ' shell-no-insp'}${sheetOpen ? ' mobile-sheet-open' : ''}`}>
         <a
           href="#main-content"
+          inert={mobileSheetActive || undefined}
           className="skip-link"
           onClick={(e) => {
             e.preventDefault();
@@ -1510,7 +1530,7 @@ export function App({ boot }: { boot: Boot }) {
         >
           Skip to content
         </a>
-        {/* Left rail (desktop 200px, tablet 56px icon rail, hidden below 1024px in favor of top mobile bar + drawer) */}
+        {/* Mobile uses the brand bar and drawer instead of the persistent rail. */}
         <aside className="rail" aria-label="Proba navigation" inert={mobileSheetActive || undefined}>
           <div className="rail-top">
             <div className="brand">
@@ -1584,14 +1604,16 @@ export function App({ boot }: { boot: Boot }) {
             <button
               type="button"
               className={`autonomy-btn${isPaused ? ' paused' : ''}`}
-              title={isPaused ? 'Autonomy paused' : 'Autonomy running'}
+              title={pauseAction}
               onClick={() => setPauseOpen(true)}
             >
               <span className="r1">
-                {isPaused ? <span className="dot warn" aria-hidden="true" /> : null}
-                <span className="autonomy-label">{isPaused ? 'Autonomy paused' : 'Autonomy running'}</span>
+                <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d={isPaused ? 'M4 2l9 6-9 6z' : 'M5 2v12M11 2v12'} stroke="currentColor" strokeWidth="1.6" fill="none" />
+                </svg>
+                <span className="autonomy-label">{pauseAction}</span>
               </span>
-              <span className="r2 autonomy-sub">{autonomySub}</span>
+              {isPaused ? <span className="r2 autonomy-sub">Paused by {pause?.actor || 'operator'}</span> : null}
             </button>
             <div className="rail-meta">
               <span className="rail-subject" data-allow-clip title={subjectLabel}>
@@ -1618,6 +1640,16 @@ export function App({ boot }: { boot: Boot }) {
             id="main-content"
             tabIndex={-1}
             className="center"
+            data-view={route.view}
+            onFocusCapture={(event) => {
+              if (!hasDetailSheet || isNarrow) return;
+              const sheet = document.querySelector('.detail-sheet');
+              if (sheet && event.target !== event.currentTarget &&
+                  event.target.getBoundingClientRect().right > sheet.getBoundingClientRect().left) {
+                setSelectedResource(null);
+                updateRoute({ row: null }, 'push');
+              }
+            }}
             aria-labelledby="view-title"
             inert={mobileSheetActive || undefined}
           >
@@ -1648,13 +1680,7 @@ export function App({ boot }: { boot: Boot }) {
             <header className="topbar">
               <div className="topbar-l">
                 <h1 id="view-title">{VIEW_TITLES[route.view]}</h1>
-                {liveState !== 'live' ? (
-                  <span className={`live live-${liveState}`} role="status">
-                    <span className={`dot ${liveDot}`} aria-hidden="true" />
-                    {liveLabel}
-                  </span>
-                ) : null}
-                {error && runs.length > 0 ? <span className="badge b-warn">Stale</span> : null}
+                <span className="live" role="status">{connection}</span>
               </div>
               <div className="topbar-r">
                 {route.view === 'runs' ? (
@@ -1678,7 +1704,8 @@ export function App({ boot }: { boot: Boot }) {
                   onClick={() => setPaletteOpen(true)}
                   aria-keyshortcuts="Control+K Meta+K"
                 >
-                  <span className="l-long">Jump to</span>
+                  <SearchIcon />
+                  <span>Jump to</span>
                   <span className="kbd" aria-hidden="true">{shortcutK}</span>
                 </button>
               </div>
@@ -1784,7 +1811,7 @@ export function App({ boot }: { boot: Boot }) {
               onRejectSubmit={(comment) => void commitDecision(false, comment)}
               onCancelRun={(id) => void handleCancelRun(id)}
               onRetryRun={(id) => void handleRetryRun(id)}
-              onExpandDiff={() => setDiffOpen(true)}
+              onExpandDiff={() => setExpandedRun(route.run)}
               onRetryDiff={matchedDetailForRoute ? () => void loadDiffForDetail(matchedDetailForRoute) : undefined}
               onRetryDetail={route.run ? () => void loadDetail(route.run!) : undefined}
               onClearSelection={() => {
@@ -1802,6 +1829,7 @@ export function App({ boot }: { boot: Boot }) {
 
           {hasDetailSheet && selectedResource ? (
             <DetailSheet
+              key={selectedResource.kind === 'catalog' ? selectedResource.item.id : selectedResource.kind}
               resource={selectedResource}
               runs={runs}
               isMobileSheet={isNarrow && hasDetailSheet}
@@ -1858,7 +1886,7 @@ export function App({ boot }: { boot: Boot }) {
         />
         <DiffDialog
           open={diffOpen}
-          onOpenChange={setDiffOpen}
+          onOpenChange={(open) => setExpandedRun(open ? route.run : null)}
           runName={selectedRunObj?.name ?? matchedDetailForRoute?.run.name ?? 'run'}
           diff={matchedDiffForRoute}
           diffError={diffError}
@@ -1874,7 +1902,7 @@ export function App({ boot }: { boot: Boot }) {
           waitingCount={waitingCount}
           onSelectView={(v) => navigateView(v)}
           autonomyPaused={isPaused}
-          autonomySub={autonomySub}
+          pauseAction={pauseAction}
           onOpenPause={() => setPauseOpen(true)}
           subject={subjectLabel}
           theme={theme}
@@ -1982,31 +2010,31 @@ function RunsPane(p: {
       <div className="metrics" id="metrics-panel" role="tabpanel" aria-labelledby={`win-${p.win}`}>
         <div className="metric">
           <div className="l">Runs</div>
-          <div className="v mono">{total}</div>
-          <div className="s">{ok === null ? `${o?.activeRuns ?? 0} active now` : `${ok} succeeded, ${failed} failed`}</div>
+          <div className="v">{o ? total : 'N/A'}</div>
+          <div className="s">{!o ? 'Unavailable' : ok === null ? `${o.activeRuns} active now` : `${ok} succeeded, ${failed} failed`}</div>
         </div>
         <button
           type="button"
+          aria-pressed={p.phaseFilter === 'waiting'}
           className={`metric metric-btn${p.phaseFilter === 'waiting' ? ' active' : ''}`}
           onClick={() => p.onPhaseChange(p.phaseFilter === 'waiting' ? 'all' : 'waiting')}
         >
-          <div className="l">Awaiting approval</div>
-          <div className="v mono">{p.waiting}</div>
-          <div className="s">{p.waiting > 0 && p.oldestWaitingAge ? `oldest waiting ${p.oldestWaitingAge}` : 'nothing to decide'}</div>
+          <div className="l">Awaiting approval <FilterIcon /></div>
+          <div className="v mono">{p.error && !p.total ? 'N/A' : p.waiting}</div>
+          <div className="s">{p.error && !p.total ? 'Unavailable' : p.waiting > 0 && p.oldestWaitingAge ? `Oldest ${p.oldestWaitingAge}` : 'nothing to decide'}</div>
         </button>
         <div className="metric">
-          <div className="l">Verified pull requests</div>
-          <div className="v mono">{o?.prs.verified ?? 0}</div>
-          <div className="s">{`${o?.prs.merged ?? 0} merged all time`}</div>
+          <div className="l">Verified PRs</div>
+          <div className="v">{o ? o.prs.verified : 'N/A'}</div>
+          <div className="s">{o ? `${o.prs.merged} merged all time` : 'Unavailable'}</div>
         </div>
         <div className="metric">
           <div className="l">Model spend</div>
-          <div className="v mono">{usd(cost)}</div>
-          <div className="s">{total > 0 ? `${usd(cost / total)} per run` : 'no runs yet'}</div>
+          <div className="v">{o ? usd(cost) : 'N/A'}</div>
+          <div className="s">{!o ? 'Unavailable' : total > 0 ? `${usd(cost / total)} per run` : 'no runs yet'}</div>
         </div>
       </div>
 
-      {/* P1-7 One toolbar row: search (/), phase segments with counts, automation filter */}
       <div className="filterbar">
         <div className="filterbar-l">
           <input
@@ -2018,22 +2046,6 @@ function RunsPane(p: {
             placeholder="Search runs (/)"
             aria-label="Search runs"
           />
-          <div className="scroll-x">
-            <div className="seg" role="group" aria-label="Filter runs by phase">
-              {PHASE_FILTERS.map((f) => (
-                <button
-                  key={f.key}
-                  type="button"
-                  title={f.fullLabel ?? f.label}
-                  aria-pressed={p.phaseFilter === f.key}
-                  onClick={() => p.onPhaseChange(f.key)}
-                >
-                  <span>{f.label}</span>
-                  <span className="seg-count mono">{p.phaseCounts[f.key]}</span>
-                </button>
-              ))}
-            </div>
-          </div>
           {p.policyOptions.length > 0 ? (
             <select
               className="select-input"
@@ -2043,14 +2055,28 @@ function RunsPane(p: {
             >
               <option value="">All automations</option>
               {p.policyOptions.map((pol) => (
-                <option key={pol} value={pol}>
-                  {pol}
-                </option>
+                <option key={pol} value={pol}>{pol}</option>
               ))}
             </select>
           ) : null}
         </div>
-        <span className="count nw mono">{`${p.runs.length} of ${p.total}`}</span>
+        <div className="phase-filters">
+          <div className="seg" role="group" aria-label="Filter runs by phase">
+            {PHASE_FILTERS.map((f) => (
+              <button
+                key={f.key}
+                type="button"
+                title={f.fullLabel ?? f.label}
+                aria-pressed={p.phaseFilter === f.key}
+                onClick={() => p.onPhaseChange(f.key)}
+              >
+                <span>{f.label}</span>
+                <span className="seg-count mono">{p.phaseCounts[f.key]}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        <span className="count nw mono" aria-live="polite">{`${p.runs.length} of ${p.total}`}</span>
       </div>
 
       {p.runs.length === 0 ? (
@@ -2095,12 +2121,12 @@ function RunsPane(p: {
                 <th scope="col" className="col-wide">Change</th>
                 <th scope="col">Phase</th>
                 <th scope="col" className="col-xl">Trust</th>
-                <th scope="col" className="num col-wide">
+                <th scope="col" className="num col-wide" aria-sort={p.sortField === 'cost' ? (p.sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}>
                   <button type="button" className="sort-btn" onClick={() => p.onSort('cost')}>
                     Cost{p.sortField === 'cost' ? (p.sortDir === 'desc' ? ' ↓' : ' ↑') : ''}
                   </button>
                 </th>
-                <th scope="col" className="num">
+                <th scope="col" className="num" aria-sort={p.sortField === 'started' ? (p.sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}>
                   <button type="button" className="sort-btn" onClick={() => p.onSort('started')}>
                     Started{p.sortField === 'started' ? (p.sortDir === 'desc' ? ' ↓' : ' ↑') : ''}
                   </button>
@@ -2121,7 +2147,9 @@ function RunsPane(p: {
                       else p.rowRefs.delete(r.id);
                     }}
                     data-selected={isSelected || undefined}
-                    onClick={() => p.onSelect(r.id)}
+                    onClick={(e) => {
+                      if (!(e.target as Element).closest('button, a, input')) p.onSelect(r.id);
+                    }}
                   >
                     <td>
                       <button
@@ -2192,8 +2220,8 @@ function RunsPane(p: {
                       <PhaseBadge phase={r.phase} />
                     </div>
                     <div className="rm-line2">
-                      <span className="mono rm-name" data-allow-clip>
-                        {r.name}
+                      <span className="rm-name">
+                        <span className="mono">{r.name}</span> / {r.policyName}
                       </span>
                       <span className="rm-age ink2 nw" title={absTime(r.startedAt)}>
                         {ago(r.startedAt, p.now)}

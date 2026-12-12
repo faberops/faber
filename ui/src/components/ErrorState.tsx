@@ -6,7 +6,7 @@ export function ErrorState(props: {
 }) {
   return (
     <div className="error-panel" role="alert">
-      <strong>{props.title ?? 'Cannot reach the Faber controller'}</strong>
+      <strong><span className="dot fail" aria-hidden="true" /> {props.title ?? 'Cannot reach the Faber controller'}</strong>
       <p>{props.message}</p>
       {props.onRetry ? (
         <button type="button" className="btn" onClick={props.onRetry}>

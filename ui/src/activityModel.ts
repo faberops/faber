@@ -48,6 +48,7 @@ export interface OpenShellInfo {
   egressAllowlist: string[];
   providers: string[];
   blockedEgress: string[];
+  egressBlocked: boolean;
   landlock: boolean;
   credentialHandle?: string;
   command?: string;
@@ -214,13 +215,14 @@ function stageForGroup(stepsGroup: RunStep[], payload: Record<string, unknown> |
   return 'investigate';
 }
 
-function isErrorPayload(obj: Record<string, unknown> | null, raw?: string): boolean {
+function isErrorPayload(obj: Record<string, unknown> | null, raw: string | undefined, kind: string): boolean {
   if (obj) {
     if (obj.isError === true || obj.failed === true) return true;
     const errVal = asString(obj.error);
     if (errVal !== '') return true;
     const exitCode = asNumber(obj.exitCode);
-    if (exitCode !== undefined && exitCode !== 0 && obj.egressBlocked !== true) return true;
+    // A pre-check can report the workload's exit code, not a tool failure.
+    if (kind !== 'pre_check' && exitCode !== undefined && exitCode !== 0 && obj.egressBlocked !== true) return true;
   }
   if (raw && /"(error|failed)"\s*:\s*(true|"[^"]+")/.test(raw)) return true;
   return false;
@@ -363,7 +365,7 @@ function buildStepItem(
   const createdAt = first.createdAt || last.createdAt;
   const stage = stageForGroup(stepsGroup, payload);
   const summary = asString(payload?.summary) || asString(payload?.description) || undefined;
-  const hasErr = isErrorPayload(payload, rawFallback);
+  const hasErr = isErrorPayload(payload, rawFallback, first.kind);
 
   let actor: ActorKind = 'tool';
   let verb = '';
@@ -461,7 +463,7 @@ function buildStepItem(
     const providerList = providers.length > 0 ? providers : (evidence?.sandboxProviders ?? []);
     const blockedList = asStringList(payload?.blockedEgress);
     const blockedFlag = asBool(payload?.egressBlocked) === true;
-    const landlock = asBool(payload?.landlock) ?? true;
+    const landlock = asBool(payload?.landlock) === true;
     const credentialHandle = asString(payload?.credentialHandle) || undefined;
     const exitCode = asNumber(payload?.exitCode);
 
@@ -510,6 +512,7 @@ function buildStepItem(
       egressAllowlist: allowHosts,
       providers: providerList,
       blockedEgress: blockedList,
+      egressBlocked: blockedFlag || blockedList.length > 0,
       landlock,
       credentialHandle,
       command: cmd || undefined,
@@ -717,7 +720,6 @@ export interface WaterfallSegment {
   label: string;
   durationMs: number;
   count: number;
-  pct: number;
 }
 
 export interface TurnAction {
@@ -726,6 +728,8 @@ export interface TurnAction {
   category: WaterfallCategory;
   toolName: string;
   label: string;
+  summary?: string;
+  branches: ActivityBranchItem[];
   target?: string;
   outcomeHint?: string;
   durationMs: number;
@@ -749,7 +753,7 @@ export interface StoryCard {
   reasoning?: string;
   fullReasoning?: string;
   durationMs: number;
-  llmDurationMs?: number;
+  modelEvent?: TurnAction;
   toolDurationMs?: number;
   createdAt?: string;
   status: 'ok' | 'warn' | 'bad' | 'active';
@@ -759,6 +763,8 @@ export interface StoryCard {
 
 export interface ActivityStory {
   cards: StoryCard[];
+  events: TurnAction[];
+  longestEventMs: number;
   waterfall: WaterfallSegment[];
   totalDurationMs: number;
   turnCount: number;
@@ -776,11 +782,11 @@ export interface ActivityStory {
 
 const WATERFALL_LABELS: Record<WaterfallCategory, string> = {
   setup: 'Gather',
-  reasoning: 'Work (LLM)',
+  reasoning: 'Model',
   codemode: 'Code Mode',
-  cluster: 'Cluster & Tools',
+  cluster: 'Tools',
   sandbox: 'Sandbox',
-  verify: 'Gate & Verify',
+  verify: 'Checks',
 };
 
 function cleanIntentSentence(raw: string, maxLen = 116): string {
@@ -800,7 +806,7 @@ function cleanIntentSentence(raw: string, maxLen = 116): string {
   if (!stripped) return '';
   const capped = stripped.charAt(0).toUpperCase() + stripped.slice(1);
   if (capped.length <= maxLen) return capped;
-  return capped.slice(0, maxLen - 3).trimEnd() + '...';
+  return capped.slice(0, maxLen).trimEnd();
 }
 
 function classifyShellCommand(cmd: string): { label: string; target?: string } {
@@ -840,7 +846,7 @@ function classifyShellCommand(cmd: string): { label: string; target?: string } {
     const dirMatch = c.match(/\s([./\w-]+)\s*$/);
     return { label: 'Listed files', target: dirMatch ? shortPath(dirMatch[1]) : undefined };
   }
-  return { label: 'Ran sandbox command', target: c.length > 42 ? c.slice(0, 39) + '...' : c };
+  return { label: 'Ran sandbox command', target: c };
 }
 
 function formatBytesCompact(n: number): string {
@@ -853,7 +859,7 @@ function extractOutcomeHint(item: ActivityItem, stepsGroup: RunStep[]): { hint?:
   const resStep = [...stepsGroup].reverse().find((s) => s.kind === 'tool_result') || stepsGroup[stepsGroup.length - 1];
   const parsed = parseJSON(resStep?.payloadJson);
   const obj = parsed.obj;
-  const rawOut = asString(obj?.output) || parsed.raw || '';
+  const rawOut = asString(obj?.output) || (!obj ? parsed.raw : '') || '';
 
   if (item.codeMode) {
     const n = item.codeMode.nestedToolCalls || item.codeMode.toolsInvoked.length;
@@ -932,12 +938,14 @@ function itemToTurnAction(item: ActivityItem): TurnAction {
   let target: string | undefined = item.chips[0]?.label;
   let command: string | undefined;
 
-  if (item.codeMode) {
+  if (first?.kind === 'llm_turn') {
+    category = 'reasoning';
+  } else if (item.codeMode) {
     category = 'codemode';
     label = item.codeMode.description || 'Starlark Code Mode batch';
     target = item.codeMode.toolsInvoked.slice(0, 3).join(', ') || undefined;
     command = item.codeMode.script;
-  } else if (item.stage === 'setup') {
+  } else if (item.stage === 'setup' || item.stage === 'triage') {
     category = 'setup';
     if (toolName === 'fetch_repo_bundle') {
       label = 'Loaded repository bundle';
@@ -950,7 +958,7 @@ function itemToTurnAction(item: ActivityItem): TurnAction {
       label = 'Ran deterministic PR checks';
       target = undefined;
     }
-  } else if (item.stage === 'verify' || toolName === 'submit_result') {
+  } else if (item.stage === 'verify' || item.stage === 'publish' || first?.kind === 'extract_diff' || toolName === 'submit_result') {
     category = 'verify';
     if (toolName === 'submit_result') {
       label = 'Submitted verdict';
@@ -1001,10 +1009,10 @@ function itemToTurnAction(item: ActivityItem): TurnAction {
     category = 'cluster';
     label = 'Searched operational memory';
     const q = asString(callObj?.query);
-    target = q && q.length > 36 ? q.slice(0, 33) + '...' : q;
+    target = q;
   } else if (toolName.startsWith('prometheus') || toolName.includes('mcp')) {
     category = 'cluster';
-    label = toolName.replace(/_/g, ' ');
+    label = toolName.startsWith('prometheus') ? 'Query Prometheus' : toolName.replace(/_/g, ' ');
   }
 
   return {
@@ -1013,6 +1021,8 @@ function itemToTurnAction(item: ActivityItem): TurnAction {
     category,
     toolName,
     label,
+    summary: item.summary,
+    branches: item.branches,
     target,
     outcomeHint: hint,
     durationMs: item.durationMs,
@@ -1021,7 +1031,9 @@ function itemToTurnAction(item: ActivityItem): TurnAction {
     outputPreview: preview,
     codeMode: item.codeMode,
     openShell: item.openShell,
-    fields: item.fields,
+    fields: item.fields.filter((field) =>
+      !(field.label === 'Output' && preview) && !(field.label === 'Command' && command),
+    ),
     rawSteps: item.rawSteps,
   };
 }
@@ -1091,7 +1103,11 @@ export function buildActivityStory(
     if (!primaryModel && s.model) primaryModel = shortModelName(s.model);
   }
   if (evidence?.sandboxClass) {
-    sandboxLabel = evidence.sandboxClass === 'openshell' ? 'OpenShell Landlock' : 'gVisor zero-egress';
+    sandboxLabel = evidence.sandboxClass === 'openshell' ? 'OpenShell'
+      : evidence.sandboxClass === 'gvisor' ? 'gVisor' : evidence.sandboxClass;
+    if (evidence.egressHosts?.length === 0 && !evidence.sandboxProviders?.length) {
+      sandboxLabel += ', zero egress';
+    }
   }
 
   let setupActions: TurnAction[] = [];
@@ -1167,7 +1183,8 @@ export function buildActivityStory(
 
   for (const item of flatItems) {
     const first = item.rawSteps[0];
-    if (item.stage === 'setup' && !currentTurn) {
+    if ((item.stage === 'setup' || item.stage === 'triage') && !currentTurn) {
+      flushFinalize();
       const act = itemToTurnAction(item);
       setupActions.push(act);
       catDur.setup += act.durationMs;
@@ -1184,12 +1201,12 @@ export function buildActivityStory(
       const obj = parseJSON(first.payloadJson).obj;
       const content = asString(obj?.content) || '';
       const reasoningRaw = asString(obj?.reasoning) || '';
-      const headline = content ? cleanIntentSentence(content) : '';
+      const headline = content ? cleanIntentSentence(content) : item.summary || '';
       let reasoningExcerpt: string | undefined;
       if (reasoningRaw) {
         const flat = reasoningRaw.replace(/\s+/g, ' ').trim();
         if (!headline || flat.toLowerCase() !== content.replace(/\s+/g, ' ').trim().toLowerCase()) {
-          reasoningExcerpt = flat.length > 260 ? flat.slice(0, 257).trimEnd() + '...' : flat;
+          reasoningExcerpt = flat.slice(0, 260);
         }
       }
       const combinedThought = content && reasoningRaw ? `${content}\n\n${reasoningRaw}` : reasoningRaw || content;
@@ -1205,7 +1222,7 @@ export function buildActivityStory(
         reasoning: reasoningExcerpt,
         fullReasoning: (content && reasoningRaw ? `${content}\n\n${reasoningRaw}` : combinedThought) || undefined,
         durationMs: item.durationMs,
-        llmDurationMs: item.durationMs,
+        modelEvent: itemToTurnAction(item),
         toolDurationMs: 0,
         createdAt: item.createdAt,
         status: item.status,
@@ -1221,8 +1238,8 @@ export function buildActivityStory(
       codeModeBatches += 1;
       codeModeNestedCalls += act.codeMode.nestedToolCalls || act.codeMode.toolsInvoked.length;
     }
-    if (act.openShell && !sandboxLabel) {
-      sandboxLabel = 'OpenShell Landlock';
+    if (act.openShell) {
+      sandboxLabel = act.openShell.landlock ? 'OpenShell Landlock' : 'OpenShell';
     }
     if (act.toolName === 'submit_result') {
       const subObj = parseJSON(first?.payloadJson).obj;
@@ -1263,13 +1280,12 @@ export function buildActivityStory(
       catCount[act.category] += 1;
     } else {
       flushSetup();
-      turnCount += 1;
+      flushFinalize();
       catDur[act.category] += act.durationMs;
       catCount[act.category] += 1;
       cards.push({
         id: item.id,
         kind: 'turn',
-        turnNumber: turnCount,
         category: act.category,
         actor: act.actor,
         headline: synthesizeTurnHeadline([act]),
@@ -1295,6 +1311,11 @@ export function buildActivityStory(
     };
   }
 
+  // Pair calls with their results, but keep model time separate from the tools it dispatched.
+  const events = cards.flatMap((card) => card.modelEvent
+    ? [{ ...card.modelEvent, label: `Model turn ${card.turnNumber}`, summary: card.headline }, ...card.actions]
+    : card.actions);
+  const longestEventMs = events.reduce((max, event) => Math.max(max, event.durationMs), 0);
   const totalDurationMs = Object.values(catDur).reduce((a, b) => a + b, 0);
   const order: WaterfallCategory[] = ['setup', 'reasoning', 'codemode', 'cluster', 'sandbox', 'verify'];
   const waterfall: WaterfallSegment[] = order
@@ -1304,11 +1325,12 @@ export function buildActivityStory(
       label: WATERFALL_LABELS[cat],
       durationMs: catDur[cat],
       count: catCount[cat],
-      pct: totalDurationMs > 0 ? Math.max(2, Math.round((catDur[cat] / totalDurationMs) * 100)) : 0,
     }));
 
   return {
     cards,
+    events,
+    longestEventMs,
     waterfall,
     totalDurationMs,
     turnCount,

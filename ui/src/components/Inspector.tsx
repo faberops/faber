@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { latestDiffArtifact } from '../api';
 import {
   absTime,
   ago,
-  changeDetail,
   elapsed,
   isRunning,
   isWaiting,
@@ -127,13 +126,21 @@ function TrustSummary({ td }: { td?: TrustDecision }) {
   );
 }
 
-function trustSentence(td?: TrustDecision): string {
-  const eff = td?.effective ?? 'HITL';
-  if (td?.requested && td.requested !== eff) {
-    const capper = td.blockedBy || 'a TrustPolicy';
-    return `Approval required. Automation requested ${td.requested}, capped at ${eff} by ${capper}.`;
-  }
-  return `Approval required under ${eff} trust.`;
+function EvidenceChecks({ ev, egress }: { ev?: Evidence; egress: string }) {
+  const exit = ev?.validatorExitCode;
+  return (
+    <dl className="ev-checks">
+      <div><dt>Dry run</dt><dd><Pass value={ev?.dryRunPassed} none="Unknown" /></dd></div>
+      <div><dt>Secret scan</dt><dd><Pass value={ev?.secretScanPassed} none="Unknown" /></dd></div>
+      <div><dt>Egress</dt><dd>{egress || 'Unknown'}</dd></div>
+      <div>
+        <dt>Validator</dt>
+        <dd className={exit === undefined ? 'muted' : exit === 0 ? 'b-ok' : 'b-fail'}>
+          {exit !== undefined ? `Exit ${exit}` : ev?.validatorCommand || !ev ? 'Unknown' : 'Not run'}
+        </dd>
+      </div>
+    </dl>
+  );
 }
 
 function DiffPanel({
@@ -153,6 +160,18 @@ function DiffPanel({
   onExpand: () => void;
   onRetry?: () => void;
 }) {
+  const viewport = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const body = viewport.current;
+    const change = body?.querySelector<HTMLElement>('.add, .del');
+    if (!body || !change) return;
+    const header = change.parentElement?.querySelector<HTMLElement>('.diff-file-head');
+    const headerHeight = header?.offsetHeight ?? 0;
+    const contextLines = Math.floor((body.clientHeight - headerHeight) / change.offsetHeight / 2) - 1;
+    // Scroll only the local excerpt. Never move the inspector or the page.
+    body.scrollTop = change.offsetTop - headerHeight - Math.max(0, contextLines) * change.offsetHeight;
+  }, [text, artifactId]);
+
   if (error) {
     return (
       <div className="failure-block" role="alert">
@@ -168,7 +187,7 @@ function DiffPanel({
   }
   if (text === null) {
     if (loading) {
-      return <p className="empty-inline">Loading diff.</p>;
+      return <p className="empty-inline diff-loading">Loading diff.</p>;
     }
     if (run.trustDecision?.effective === 'Observe') {
       return <p className="empty-inline">Observe run, findings only.</p>;
@@ -198,24 +217,19 @@ function DiffPanel({
   const parsed = parseUnifiedDiff(text);
   return (
     <div className="diff mono">
-      <div className="diff-top">
-        <span className="nw">
-          {parsed.files.length} {parsed.files.length === 1 ? 'file' : 'files'}, +{parsed.totalAdds} -{parsed.totalDels}
-        </span>
-        <button type="button" className="diff-expand-btn" onClick={onExpand} title="Expand diff (x)">
-          <ExpandIcon />
-          <span>Expand</span>
-          <span className="kbd">x</span>
-        </button>
-      </div>
-      <div className="diff-body d-body" tabIndex={0} aria-label="Proposed diff">
+      <div ref={viewport} className="diff-body" role="region" tabIndex={0} aria-label="Proposed diff">
         {parsed.files.map((f) => (
           <div key={f.path} className="diff-file">
             <div className="diff-file-head">
-              <span className="file">{f.path}</span>
-              <span className="nw">
-                +{f.adds} -{f.dels}
-              </span>
+              <span className="file">{f.path.split('/').map((part, index) => (
+                <span key={index}>{index > 0 ? <>/<wbr /></> : null}{part}</span>
+              ))}</span>
+              <span className="nw">+{f.adds} -{f.dels}</span>
+              <button type="button" className="diff-expand-btn" onClick={onExpand} title="Expand diff (x)">
+                <ExpandIcon />
+                Expand
+                <span className="kbd">x</span>
+              </button>
             </div>
             {f.lines.map((l, idx) => (
               <div key={idx} className={`dl dl-num ${l.kind !== 'ctx' ? l.kind : ''}`}>
@@ -276,21 +290,8 @@ export function Inspector(p: InspectorProps) {
   const waiting = isWaiting(run ?? undefined);
   const running = isRunning(run ?? undefined);
   const matchedDiff = matchedDetail ? p.diff : null;
-  const parsedDiff = useMemo(() => (matchedDiff ? parseUnifiedDiff(matchedDiff) : null), [matchedDiff]);
   const diffArt = matchedDetail ? latestDiffArtifact(matchedDetail) : null;
   const prHref = safeHttpUrl(run?.prUrl);
-  const validatorTone: 'ok' | 'fail' | 'dim' = ev?.validatorCommand
-    ? ev.validatorExitCode === 0
-      ? 'ok'
-      : ev.validatorExitCode !== undefined
-        ? 'fail'
-        : 'dim'
-    : 'dim';
-  const validatorLabel = ev?.validatorCommand
-    ? ev.validatorExitCode !== undefined
-      ? `Validator exit ${ev.validatorExitCode}`
-      : 'Validator recorded'
-    : 'Validator not run';
 
   const [rejectReason, setRejectReason] = useState('');
   const [cancelArmed, setCancelArmed] = useState(false);
@@ -310,11 +311,10 @@ export function Inspector(p: InspectorProps) {
     }
   }, [p.rejectOpen]);
 
-  const egressLabel = ev?.egressHosts
-    ? ev.egressHosts.length === 0
-      ? 'Zero egress'
-      : ev.egressHosts.join(', ')
-    : '';
+  const egressLabel = ev?.egressHosts?.join(', ') || (ev?.sandboxProviders?.length
+    ? 'Brokered'
+    : ev?.egressHosts ? 'None' : '');
+  const required = matchedDetail?.approval?.requiredApprovals;
   const expiryMins = untilMinutes(matchedDetail?.approval?.expiresAt, p.now);
   const expirySoon = expiryMins !== null && expiryMins < 10;
 
@@ -389,6 +389,7 @@ export function Inspector(p: InspectorProps) {
       ) : null}
 
       <div
+        key={`${run?.id}-${p.tab}`}
         id="insp-panel"
         role="tabpanel"
         aria-labelledby={`insp-tab-${p.tab}`}
@@ -396,7 +397,7 @@ export function Inspector(p: InspectorProps) {
         aria-busy={p.loading}
       >
         {run ? (
-          <div key={`${run.id}-${p.tab}`} className="insp-fade">
+          <div>
             {p.detailError ? (
               <div className="failure-block insp-inline-err" role="alert">
                 <h3>Could not load full run detail</h3>
@@ -423,10 +424,6 @@ export function Inspector(p: InspectorProps) {
                     <div>
                       <dt>Target</dt>
                       <dd className="mono" data-allow-clip title={target(run)}>{target(run)}</dd>
-                    </div>
-                    <div>
-                      <dt>Change</dt>
-                      <dd className="mono" data-allow-clip title={changeDetail(ev, parsedDiff)}>{changeDetail(ev, parsedDiff)}</dd>
                     </div>
                     <div>
                       <dt>Model</dt>
@@ -481,41 +478,6 @@ export function Inspector(p: InspectorProps) {
                   </div>
                 ) : null}
 
-                {/* P0-7 Compact evidence strip (hidden unknown rows on Running runs per P1-4) */}
-                {!running || ev?.verdictDigest ? (
-                  <div className="ev-strip">
-                    <div className="ev-strip-head">
-                      <h3>Evidence contract</h3>
-                      <Badge tone={verdictTone}>{verdictLabel}</Badge>
-                    </div>
-                    {ev?.verdictDigest ? (
-                      <div className="ev-digest-row">
-                        <span className="mono nw">{shortDigest(ev.verdictDigest)}</span>
-                        <Copy text={ev.verdictDigest} label="verdict digest" />
-                      </div>
-                    ) : null}
-                    <div className="ev-checks">
-                      <span className={`ev-check ${ev?.dryRunPassed === true ? 'ok' : ev?.dryRunPassed === false ? 'fail' : 'dim'}`}>
-                        <span className={`dot ${ev?.dryRunPassed === true ? 'ok' : ev?.dryRunPassed === false ? 'fail' : 'dim'}`} aria-hidden="true" />
-                        Dry run {ev?.dryRunPassed === true ? 'pass' : ev?.dryRunPassed === false ? 'fail' : 'not run'}
-                      </span>
-                      <span className={`ev-check ${ev?.secretScanPassed === true ? 'ok' : ev?.secretScanPassed === false ? 'fail' : 'dim'}`}>
-                        <span className={`dot ${ev?.secretScanPassed === true ? 'ok' : ev?.secretScanPassed === false ? 'fail' : 'dim'}`} aria-hidden="true" />
-                        Secret scan {ev?.secretScanPassed === true ? 'pass' : ev?.secretScanPassed === false ? 'fail' : 'not run'}
-                      </span>
-                      <span className={`ev-check ${ev?.egressHosts && ev.egressHosts.length === 0 ? 'ok' : 'dim'}`}>
-                        <span className={`dot ${ev?.egressHosts && ev.egressHosts.length === 0 ? 'ok' : 'dim'}`} aria-hidden="true" />
-                        {egressLabel || 'Egress not recorded'}
-                      </span>
-                      <span className={`ev-check ${validatorTone}`}>
-                        <span className={`dot ${validatorTone}`} aria-hidden="true" />
-                        {validatorLabel}
-                      </span>
-                    </div>
-                  </div>
-                ) : null}
-
-                {/* P1-4 Running live activity log vs P0-6 Diff */}
                 {running ? (
                   <div className="insp-sec">
                     <ActivityLog
@@ -544,74 +506,45 @@ export function Inspector(p: InspectorProps) {
                       run={run}
                       text={matchedDiff}
                       error={p.diffError}
-                      loading={Boolean(p.loadingDiff) || (p.loading && !matchedDetail)}
+                      loading={Boolean(p.loadingDiff) || (!matchedDetail && !p.detailError && (p.loading || Boolean(ev?.diffFiles)))}
                       artifactId={diffArt?.id ?? null}
                       onExpand={p.onExpandDiff}
                       onRetry={p.onRetryDiff}
                     />
                   </div>
                 )}
+                {!running || ev?.verdictDigest ? (
+                  <div className="ev-strip">
+                    <div className="ev-strip-head">
+                      <h3>Evidence contract</h3>
+                      <Badge tone={verdictTone}>{verdictLabel}</Badge>
+                    </div>
+                    <EvidenceChecks ev={ev} egress={egressLabel} />
+                    {ev?.verdictDigest ? (
+                      <div className="ev-digest-row">
+                        <span>Verdict <span className="mono">{shortDigest(ev.verdictDigest)}</span></span>
+                        <Copy text={ev.verdictDigest} label="verdict digest" />
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
             {p.tab === 'evidence' ? (
               <div className="insp-sec">
                 <h3>
-                  <span>Full evidence contract</span>
+                  <span>Evidence contract</span>
                   <Badge tone={verdictTone}>{verdictLabel}</Badge>
                 </h3>
                 <div className="kv">
-                  <span className="k">Verdict digest</span>
-                  <span className="v digest">
-                    {ev?.verdictDigest ? (
-                      <>
-                        <span className="mono nw">{shortDigest(ev.verdictDigest)}</span>
-                        <Copy text={ev.verdictDigest} label="verdict digest" />
-                      </>
-                    ) : (
-                      <span className="muted">Not recorded</span>
-                    )}
-                  </span>
-                  <span className="k">Inputs digest</span>
-                  <span className="v digest">
-                    {ev?.inputsDigest ? (
-                      <>
-                        <span className="mono nw">{shortDigest(ev.inputsDigest)}</span>
-                        <Copy text={ev.inputsDigest} label="inputs digest" />
-                      </>
-                    ) : (
-                      <span className="muted">Not recorded</span>
-                    )}
-                  </span>
-                  <span className="k">Model digest</span>
-                  <span className="v digest">
-                    {ev?.modelDigest ? (
-                      <>
-                        <span className="mono nw">{shortDigest(ev.modelDigest)}</span>
-                        <Copy text={ev.modelDigest} label="model digest" />
-                      </>
-                    ) : (
-                      <span className="muted">Not recorded</span>
-                    )}
-                  </span>
-                  <span className="k">Bundle digest</span>
-                  <span className="v digest">
-                    {ev?.bundleDigest ? (
-                      <>
-                        <span className="mono nw">{shortDigest(ev.bundleDigest)}</span>
-                        <Copy text={ev.bundleDigest} label="bundle digest" />
-                      </>
-                    ) : (
-                      <span className="muted">Not recorded</span>
-                    )}
-                  </span>
                   <span className="k">Dry run</span>
                   <span className="v">
-                    <Pass value={ev?.dryRunPassed} />
+                    <Pass value={ev?.dryRunPassed} none="Unknown" />
                   </span>
                   <span className="k">Secret scan</span>
                   <span className="v">
-                    <Pass value={ev?.secretScanPassed} />
+                    <Pass value={ev?.secretScanPassed} none="Unknown" />
                   </span>
                   <span className="k">Sandbox</span>
                   <span className="v mono">
@@ -619,6 +552,12 @@ export function Inspector(p: InspectorProps) {
                   </span>
                   <span className="k">Sandbox egress</span>
                   <span className="v">{egressLabel || <span className="muted">Not recorded</span>}</span>
+                  {ev?.sandboxProviders?.length ? (
+                    <>
+                      <span className="k">Brokered by</span>
+                      <span className="v mono">{ev.sandboxProviders.join(', ')}</span>
+                    </>
+                  ) : null}
                   <span className="k">Validator</span>
                   <span className="v mono">
                     {ev?.validatorCommand
@@ -676,6 +615,28 @@ export function Inspector(p: InspectorProps) {
                     </>
                   ) : null}
                 </div>
+
+                <h3 className="mt-5">Digests</h3>
+                <dl className="evidence-digests">
+                  {Object.entries({
+                    Verdict: ev?.verdictDigest,
+                    Inputs: ev?.inputsDigest,
+                    Model: ev?.modelDigest,
+                    Bundle: ev?.bundleDigest,
+                  }).map(([label, digest]) => (
+                    <div key={label}>
+                      <dt>{label}</dt>
+                      <dd>
+                        {digest ? (
+                          <>
+                            <span className="mono">{digest}</span>
+                            <Copy text={digest} label={`${label.toLowerCase()} digest`} />
+                          </>
+                        ) : <span className="muted">Not recorded</span>}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
               </div>
             ) : null}
 
@@ -714,7 +675,7 @@ export function Inspector(p: InspectorProps) {
             </div>
           </div>
         ) : (
-          <div className="empty" style={{ padding: 0 }}>
+          <div className="empty-inline">
             <strong>Nothing to inspect</strong>
             Runs appear here as soon as an Automation fires. Check <span className="mono">kubectl get frun -A</span> if you expected one.
           </div>
@@ -722,7 +683,7 @@ export function Inspector(p: InspectorProps) {
       </div>
 
       {/* P1-3 State-specific footer: no disabled Approve or Reject buttons */}
-      {run ? (
+      {run && (!waiting || matchedDetail || p.detailError) ? (
         <footer className="insp-foot">
           {waiting && matchedDetail?.approval?.state && matchedDetail.approval.state !== 'Pending' ? (
             <div className="foot-outcome">
@@ -736,20 +697,25 @@ export function Inspector(p: InspectorProps) {
             </div>
           ) : waiting ? (
             <>
-              {matchedDetail?.approval?.state === 'Pending' && matchedDetail?.approval?.decision === 'approved' ? (
-                <div className="quorum-banner" role="status">
-                  <span>
+              <div className="trust-note">
+                <div className="trust-note-sentence">
+                  <strong>Approval required</strong>
+                  {td ? <span>{td.requested && td.requested !== td.effective ? `${td.requested} → ` : ''}{td.effective}</span> : null}
+                  {td?.blockedBy ? <span className="mono">{td.blockedBy}</span> : null}
+                </div>
+                <div className="trust-note-sentence">
+                  {required ? <span>Quorum: {required} {required === 1 ? 'approval' : 'approvals'}</span> : null}
+                  {matchedDetail?.approval?.expiresAt ? (
+                    <span className={expirySoon ? 'expiry-warn' : 'muted'}>
+                      {until(matchedDetail.approval.expiresAt, p.now)}
+                    </span>
+                  ) : null}
+                </div>
+                {matchedDetail?.approval?.state === 'Pending' && matchedDetail.approval.decision === 'approved' ? (
+                  <div className="quorum-banner" role="status">
                     Approval recorded{matchedDetail.approval.decidedBy ? ` by ${matchedDetail.approval.decidedBy}` : ''}.
                     Waiting for remaining approvers before this run resumes.
-                  </span>
-                </div>
-              ) : null}
-              <div className="trust-note-sentence">
-                <span>{trustSentence(td)}</span>
-                {matchedDetail?.approval?.expiresAt ? (
-                  <span className={`nw ${expirySoon ? 'expiry-warn' : 'muted'}`}>
-                    {until(matchedDetail.approval.expiresAt, p.now)}
-                  </span>
+                  </div>
                 ) : null}
               </div>
               {p.readOnly ? (
@@ -770,7 +736,8 @@ export function Inspector(p: InspectorProps) {
                     className="text-input"
                     value={rejectReason}
                     onChange={(e) => setRejectReason(e.target.value)}
-                    placeholder="Reason for rejecting (recorded in audit and memory)"
+                    placeholder="Reason for rejecting"
+                    aria-describedby="reason-hint"
                     aria-label="Rejection reason"
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') {
@@ -779,6 +746,7 @@ export function Inspector(p: InspectorProps) {
                       }
                     }}
                   />
+                  <span id="reason-hint" className="caption">Recorded in audit and memory</span>
                   <div className="reject-actions">
                     <button type="button" className="btn btn-sm-h" onClick={() => p.onRejectOpenChange(false)}>
                       Cancel
@@ -802,7 +770,6 @@ export function Inspector(p: InspectorProps) {
                   <button
                     type="button"
                     className="btn"
-                    style={{ height: 36 }}
                     onClick={p.onCancelApproveArm}
                   >
                     Cancel <span className="kbd">Esc</span>

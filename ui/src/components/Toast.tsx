@@ -1,3 +1,5 @@
+import { CloseIcon } from './Icons';
+
 export interface ToastItem {
   id: number;
   tone: 'ok' | 'fail' | 'info';
@@ -22,8 +24,8 @@ export function ToastRegion(props: { toast: ToastItem | null; onDismiss: () => v
               Retry
             </button>
           ) : null}
-          <button type="button" className="toast-close" aria-label="Dismiss notification" onClick={props.onDismiss}>
-            Close
+          <button type="button" className="icon-btn" aria-label="Dismiss notification" onClick={props.onDismiss}>
+            <CloseIcon />
           </button>
         </div>
       ) : null}

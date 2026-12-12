@@ -1,9 +1,7 @@
-import { useId, useMemo, useState, type CSSProperties } from 'react';
+import { useId, useMemo, useState } from 'react';
 import {
   buildActivityStory,
   formatStepTime,
-  type ActorKind,
-  type StoryCard,
   type TurnAction,
   type WaterfallCategory,
 } from '../activityModel';
@@ -23,80 +21,6 @@ export interface ActivityLogProps {
 }
 
 type LogViewMode = 'story' | 'json';
-
-const ACTOR_PIXELS: Record<ActorKind, [number, number, number][]> = {
-  triage: [
-    [0, 0, 1], [1, 0, 1], [2, 0, 1],
-    [0, 1, 0.35], [1, 1, 1], [2, 1, 0.35],
-    [1, 2, 1],
-  ],
-  planner: [
-    [1, 0, 1],
-    [0, 1, 1], [1, 1, 0.45], [2, 1, 1],
-    [1, 2, 1],
-  ],
-  codemode: [
-    [0, 0, 1], [2, 0, 1],
-    [0, 1, 0.55], [1, 1, 1], [2, 1, 0.55],
-    [0, 2, 1], [2, 2, 1],
-  ],
-  openshell: [
-    [0, 0, 1], [1, 0, 1], [2, 0, 1],
-    [0, 1, 1], [1, 1, 0.3], [2, 1, 1],
-    [0, 2, 0.5], [1, 2, 1], [2, 2, 0.5],
-  ],
-  gvisor: [
-    [0, 0, 0.5], [1, 0, 1], [2, 0, 0.5],
-    [0, 1, 1], [1, 1, 1], [2, 1, 1],
-    [0, 2, 1], [1, 2, 0.4], [2, 2, 1],
-  ],
-  verifier: [
-    [2, 0, 1],
-    [0, 1, 0.7], [1, 1, 1], [2, 1, 0.4],
-    [1, 2, 1],
-  ],
-  approval: [
-    [0, 0, 1], [2, 0, 1],
-    [0, 1, 1], [1, 1, 0.5], [2, 1, 1],
-    [0, 2, 1], [2, 2, 1],
-  ],
-  forge: [
-    [0, 0, 1], [2, 0, 0.45],
-    [0, 1, 1], [1, 1, 1], [2, 1, 1],
-    [0, 2, 0.45], [2, 2, 1],
-  ],
-  tool: [
-    [0, 0, 1], [1, 0, 0.4],
-    [1, 1, 1], [2, 1, 0.5],
-    [0, 2, 1], [2, 2, 0.4],
-  ],
-};
-
-function ActorIcon({ actor, size = 14 }: { actor: ActorKind; size?: number }) {
-  const cells = ACTOR_PIXELS[actor];
-  return (
-    <svg
-      className={`act-actor-ico act-actor-${actor}`}
-      viewBox="0 0 16 16"
-      width={size}
-      height={size}
-      aria-hidden="true"
-    >
-      {cells.map(([col, row, op], idx) => (
-        <rect
-          key={idx}
-          x={1.5 + col * 4.5}
-          y={1.5 + row * 4.5}
-          width="3.6"
-          height="3.6"
-          rx="0.9"
-          fill="currentColor"
-          opacity={op}
-        />
-      ))}
-    </svg>
-  );
-}
 
 function ActionEvidenceDrawer({ action }: { action: TurnAction }) {
   const [showJson, setShowJson] = useState(false);
@@ -122,10 +46,8 @@ function ActionEvidenceDrawer({ action }: { action: TurnAction }) {
     <div className="story-drawer">
       <div className="story-drawer-head">
         <div className="story-drawer-title">
-          <ActorIcon actor={action.actor} size={13} />
-          <span className="story-drawer-label">{action.label}</span>
-          {action.target ? <span className="story-drawer-target mono">{action.target}</span> : null}
-          {action.durationMs > 0 ? <span className="story-drawer-dur mono">{ms(action.durationMs)}</span> : null}
+          <span className="mono">{action.toolName}</span>
+          <span className="muted">{formatStepTime(action.rawSteps[0]?.createdAt)}</span>
         </div>
         <button
           type="button"
@@ -140,43 +62,45 @@ function ActionEvidenceDrawer({ action }: { action: TurnAction }) {
       {showJson ? (
         <div className="story-code-block">
           <div className="story-code-bar">
-            <span className="muted mono">Raw step payload</span>
-            <Copy text={rawJson} label="Copy JSON" />
+            <span className="muted">Raw step payload</span>
+            <Copy text={rawJson} label="step JSON" />
           </div>
-          <pre className="story-pre mono">{rawJson}</pre>
+          <pre className="story-pre mono" tabIndex={0} aria-label="Step payload">{rawJson}</pre>
         </div>
       ) : (
         <div className="story-drawer-body">
+          {action.summary && action.category !== 'reasoning' ? <p>{action.summary}</p> : null}
+          {action.codeMode?.executionSteps ? <p>{action.codeMode.executionSteps} Starlark steps</p> : null}
           {action.command ? (
             <div className="story-code-block">
               <div className="story-code-bar">
-                <span className="muted mono">{action.codeMode ? 'Starlark script' : 'Command'}</span>
-                <Copy text={action.command} label="Copy" />
+                <span className="muted">{action.codeMode ? 'Starlark script' : 'Command'}</span>
+                <Copy text={action.command} label={action.codeMode ? 'script' : 'command'} />
               </div>
-              <pre className="story-pre mono">{action.command}</pre>
+              <pre className="story-pre mono" tabIndex={0} aria-label="Command">{action.command}</pre>
             </div>
           ) : null}
 
           {action.codeMode && action.codeMode.logs.length > 0 ? (
             <div className="story-code-block">
               <div className="story-code-bar">
-                <span className="muted mono">Script logs</span>
+                <span className="muted">Script logs</span>
               </div>
-              <pre className="story-pre mono">{action.codeMode.logs.join('\n')}</pre>
+              <pre className="story-pre mono" tabIndex={0} aria-label="Script logs">{action.codeMode.logs.join('\n')}</pre>
             </div>
           ) : null}
 
           {formattedOutput ? (
             <div className="story-code-block">
               <div className="story-code-bar">
-                <span className="muted mono">Output</span>
-                <Copy text={formattedOutput} label="Copy" />
+                <span className="muted">Output preview</span>
+                <Copy text={formattedOutput} label="output" />
               </div>
-              <pre className="story-pre mono">{formattedOutput}</pre>
+              <pre className="story-pre mono" tabIndex={0} aria-label="Output">{formattedOutput}</pre>
             </div>
           ) : null}
 
-          {!action.command && !action.outputPreview && action.fields.length > 0 ? (
+          {action.fields.length > 0 ? (
             <dl className="story-kv">
               {action.fields.map((f) => (
                 <div key={f.label}>
@@ -192,252 +116,71 @@ function ActionEvidenceDrawer({ action }: { action: TurnAction }) {
   );
 }
 
-function CodeModeSpotlight({
-  action,
-  onInspect,
-  active,
-  drawerId,
-}: {
+const EVENT_LABELS: Record<string, string> = {
+  pre_check: 'Trigger check',
+  extract_diff: 'Extract diff',
+  diff_gate: 'Diff gate',
+  verifier: 'Verifier',
+  approval: 'Approval',
+  pr_sync: 'Pull request sync',
+  pr_feedback: 'Pull request feedback',
+};
+
+function EventRow({ action, longest, open, onToggle }: {
   action: TurnAction;
-  onInspect: () => void;
-  active: boolean;
-  drawerId: string;
+  longest: number;
+  open: boolean;
+  onToggle: () => void;
 }) {
+  const panel = useId();
   const cm = action.codeMode;
-  if (!cm) return null;
-  const nestedCount = cm.nestedToolCalls || cm.toolsInvoked.length;
-  return (
-    <div className={`story-cm-box${active ? ' is-selected' : ''}`}>
-      <div className="story-cm-head">
-        <div className="story-cm-title-wrap">
-          <ActorIcon actor="codemode" size={14} />
-          <span className="story-cm-title">Starlark Code Mode</span>
-          {nestedCount > 0 ? (
-            <span className="story-cm-badge mono">
-              {nestedCount} {nestedCount === 1 ? 'call' : 'calls'} batched in 1 turn
-            </span>
-          ) : null}
-        </div>
-        <div className="story-cm-meta">
-          {cm.executionSteps ? <span className="mono muted">{cm.executionSteps.toLocaleString()} steps</span> : null}
-          {action.durationMs > 0 ? <span className="mono muted">{ms(action.durationMs)}</span> : null}
-          <button
-            type="button"
-            className="btn btn-xs"
-            aria-expanded={active}
-            aria-controls={drawerId}
-            onClick={onInspect}
-          >
-            {active ? 'Hide script' : 'View script'}
-          </button>
-        </div>
-      </div>
-      {cm.toolsInvoked.length > 0 ? (
-        <div className="story-cm-fanout">
-          {cm.toolsInvoked.map((tool, idx) => (
-            <span key={`${tool}-${idx}`} className="story-cm-node mono">
-              {tool}
-            </span>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function OpenShellSpotlight({ action }: { action: TurnAction }) {
   const os = action.openShell;
-  if (!os) return null;
+  const step = action.rawSteps[0];
+  const label = cm ? 'Code Mode' : os ? 'OpenShell' : EVENT_LABELS[step.kind] || action.label;
+  const timed = action.rawSteps.some((s) => s.durationMs !== undefined);
+  const duration = timed ? ms(action.durationMs) || '0 ms' : 'Unknown';
   return (
-    <div className="story-os-strip">
-      <span className="story-os-badge">
-        <ActorIcon actor="openshell" size={12} />
-        <span>OpenShell{os.landlock ? ' Landlock' : ''}</span>
-      </span>
-      {os.egressAllowlist.length > 0 ? (
-        <span className="story-os-pill mono">Allowlist: {os.egressAllowlist.join(', ')}</span>
-      ) : null}
-      {os.providers.length > 0 ? (
-        <span className="story-os-pill mono">
-          Brokered: {os.providers.join(', ')}
-        </span>
-      ) : null}
-      {os.blockedEgress.length > 0 ? (
-        <span className="story-os-pill is-blocked mono">
-          Blocked: {os.blockedEgress.join(', ')} (EACCES)
-        </span>
-      ) : null}
-    </div>
-  );
-}
-
-function TurnCardView({
-  card,
-  index,
-  isLast,
-  isLiveActive,
-  forceExpand,
-}: {
-  card: StoryCard;
-  index: number;
-  isLast: boolean;
-  isLiveActive: boolean;
-  forceExpand: boolean | null;
-}) {
-  const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
-  const [showFullThought, setShowFullThought] = useState(false);
-  const drawerId = useId();
-
-  const selectedAction = useMemo(() => {
-    if (selectedActionId) {
-      return card.actions.find((a) => a.id === selectedActionId) || null;
-    }
-    if (forceExpand === true && card.actions.length > 0) {
-      return card.actions[0];
-    }
-    return null;
-  }, [selectedActionId, forceExpand, card.actions]);
-
-  const thoughtExpanded = forceExpand === true || showFullThought;
-  const timeText = formatStepTime(card.createdAt);
-
-  if (card.kind === 'milestone') {
-    return (
-      <div className={`story-row story-row-milestone story-cat-${card.category}`}>
-        <div className="story-spine" aria-hidden="true">
-          <span className={`story-node-milestone tone-${card.status}`}>
-            <ActorIcon actor={card.actor} size={11} />
+    <li className={`story-event tone-${action.status}`}>
+      <button type="button" className="story-event-toggle" aria-expanded={open} aria-controls={panel} onClick={onToggle}>
+        <span className="story-event-name">
+          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <path d={open ? 'M1 4l5 5 5-5' : 'M4 1l5 5-5 5'} fill="none" stroke="currentColor" strokeWidth="1.5" />
+          </svg>
+          <span>
+            {label}
+            {action.status === 'bad' ? ' (failed)' : null}
+            {cm && cm.nestedToolCalls > 0 ? ` · ${cm.nestedToolCalls} ${cm.nestedToolCalls === 1 ? 'call' : 'calls'}` : null}
           </span>
-          {!isLast ? <span className="story-rail-line" /> : null}
+        </span>
+        <span className="event-track" aria-hidden="true">
+          <span style={{ width: `${longest ? action.durationMs * 100 / longest : 0}%` }} />
+        </span>
+        <span className="event-duration mono">{duration}</span>
+        {action.category === 'reasoning' && action.summary ? <small>{action.summary}</small> : null}
+      </button>
+      {cm && action.branches.length > 0 ? (
+        <ul className="story-branches" aria-label="Batched calls">
+          {action.branches.map((call) => (
+            <li key={call.id}>
+              <span className="mono">{call.label}{call.status === 'bad' ? ' (failed)' : ''}</span>
+              <span className="mono muted">{ms(call.durationMs)}</span>
+              {open && call.target ? <span className="muted">{call.target}</span> : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {os ? (
+        <div className="story-boundary">
+          <strong>Egress boundary</strong>
+          <dl>
+            <dt>Allowed hosts</dt><dd className="mono">{os.egressAllowlist.join(', ') || 'Not recorded'}</dd>
+            <dt>Brokered by</dt><dd className="mono">{os.providers.join(', ') || 'Not recorded'}</dd>
+            {os.egressBlocked ? <><dt>Blocked</dt><dd className="mono b-fail">{os.blockedEgress.join(', ') || 'Connection denied'}</dd></> : null}
+          </dl>
         </div>
-        <div className="story-milestone-card">
-          <div className="story-milestone-head">
-            <span className="story-milestone-tag">{card.milestoneKind === 'setup' ? 'Gather' : 'Gate & Verify'}</span>
-            <div className="story-action-pills">
-              {card.actions.map((a) => {
-                const isSel = selectedAction?.id === a.id;
-                return (
-                  <button
-                    key={a.id}
-                    type="button"
-                    className={`story-pill tone-${a.status}${isSel ? ' is-selected' : ''}`}
-                    aria-expanded={isSel}
-                    aria-controls={drawerId}
-                    onClick={() => setSelectedActionId(isSel ? null : a.id)}
-                  >
-                    <span className="story-pill-label">{a.label}</span>
-                    {a.target ? <span className="story-pill-target mono">{a.target}</span> : null}
-                    {a.outcomeHint ? <span className="story-pill-hint mono">{a.outcomeHint}</span> : null}
-                  </button>
-                );
-              })}
-            </div>
-            <span className="story-dur mono">{card.durationMs > 0 ? ms(card.durationMs) : ''}</span>
-          </div>
-          <div id={drawerId} className={`story-drawer-collapse${selectedAction ? ' is-open' : ''}`}>
-            <div className="story-drawer-inner">
-              {selectedAction ? <ActionEvidenceDrawer action={selectedAction} /> : null}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const numText = String(card.turnNumber ?? 0).padStart(2, '0');
-  const codeModeActions = card.actions.filter((a) => a.codeMode);
-  const openShellActions = card.actions.filter((a) => a.openShell);
-  const regularActions = card.actions.filter((a) => !a.codeMode);
-
-  const staggerMs = Math.min(index, 10) * 26;
-  return (
-    <div
-      className={`story-row story-row-turn story-cat-${card.category} tone-${card.status}${isLiveActive ? ' is-live' : ''}`}
-      style={{ '--stagger': `${staggerMs}ms` } as CSSProperties}
-    >
-      <div className="story-spine" aria-hidden="true">
-        <span className={`story-turn-badge cat-${card.category} tone-${card.status}${isLiveActive ? ' is-live' : ''} mono`}>{numText}</span>
-        {!isLast ? <span className={`story-rail-line${isLiveActive ? ' is-live' : ''}`} /> : null}
-      </div>
-
-      <article className={`story-card cat-${card.category} tone-${card.status}${isLiveActive ? ' is-live' : ''}`}>
-        <header className="story-card-head">
-          <div className="story-card-title-group">
-            <h3 className="story-card-title">{card.headline}</h3>
-          </div>
-          <div className="story-card-meta mono">
-            {card.durationMs > 0 ? <span className="story-dur-chip">{ms(card.durationMs)}</span> : null}
-            {timeText ? <span className="story-time">{timeText}</span> : null}
-          </div>
-        </header>
-
-        {card.reasoning ? (
-          <div className="story-thought">
-            <p className="story-thought-text">
-              {thoughtExpanded && card.fullReasoning ? card.fullReasoning : card.reasoning}
-            </p>
-            {card.fullReasoning && card.fullReasoning.length > (card.reasoning?.length || 0) + 10 ? (
-              <button
-                type="button"
-                className="story-thought-more"
-                aria-expanded={thoughtExpanded}
-                onClick={() => setShowFullThought((v) => !v)}
-              >
-                {thoughtExpanded ? 'Less' : 'Full reasoning'}
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-
-        {codeModeActions.map((a) => (
-          <CodeModeSpotlight
-            key={a.id}
-            action={a}
-            active={selectedAction?.id === a.id}
-            drawerId={drawerId}
-            onInspect={() => setSelectedActionId(selectedAction?.id === a.id ? null : a.id)}
-          />
-        ))}
-
-        {openShellActions.map((a) => (
-          <OpenShellSpotlight key={`os-${a.id}`} action={a} />
-        ))}
-
-        {regularActions.length > 0 ? (
-          <div className="story-action-pills">
-            {regularActions.map((a) => {
-              const isSel = selectedAction?.id === a.id;
-              return (
-                <button
-                  key={a.id}
-                  type="button"
-                  className={`story-pill tone-${a.status}${isSel ? ' is-selected' : ''}`}
-                  aria-expanded={isSel}
-                  aria-controls={drawerId}
-                  onClick={() => setSelectedActionId(isSel ? null : a.id)}
-                  title="Inspect command and output"
-                >
-                  <ActorIcon actor={a.actor} size={12} />
-                  <span className="story-pill-label">
-                    {regularActions.length === 1 && a.label.toLowerCase() === card.headline.toLowerCase().replace(/ \(.*\)$/, '')
-                      ? (a.toolName || 'Inspect step')
-                      : a.label}
-                  </span>
-                  {a.target && !card.headline.includes(a.target) ? <span className="story-pill-target mono">{a.target}</span> : null}
-                  {a.outcomeHint ? <span className="story-pill-hint mono">{a.outcomeHint}</span> : null}
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
-
-        <div id={drawerId} className={`story-drawer-collapse${selectedAction ? ' is-open' : ''}`}>
-          <div className="story-drawer-inner">
-            {selectedAction ? <ActionEvidenceDrawer action={selectedAction} /> : null}
-          </div>
-        </div>
-      </article>
-    </div>
+      ) : null}
+      <div id={panel} hidden={!open}>{open ? <ActionEvidenceDrawer action={action} /> : null}</div>
+    </li>
   );
 }
 
@@ -452,7 +195,7 @@ export function ActivityLog({
 }: ActivityLogProps) {
   const [mode, setMode] = useState<LogViewMode>('story');
   const [activeFilter, setActiveFilter] = useState<WaterfallCategory | 'all'>('all');
-  const [forceExpand, setForceExpand] = useState<boolean | null>(null);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [verdictOpen, setVerdictOpen] = useState(false);
   const baseId = useId();
   const tabIdPrefix = `${baseId}-tab`;
@@ -463,12 +206,8 @@ export function ActivityLog({
     [run, steps, evidence, running],
   );
 
-  const visibleCards = useMemo(() => {
-    if (activeFilter === 'all') return story.cards;
-    return story.cards.filter(
-      (c) => c.category === activeFilter || c.actions.some((a) => a.category === activeFilter),
-    );
-  }, [story.cards, activeFilter]);
+  const visible = story.events.filter((event) => activeFilter === 'all' || event.category === activeFilter);
+  const allExpanded = visible.length > 0 && visible.every((event) => expanded.has(event.id));
 
   const fullRawJson = useMemo(() => {
     if (mode !== 'json') return '';
@@ -483,14 +222,16 @@ export function ActivityLog({
     );
   }, [mode, detail, run, evidence, steps]);
 
-  const handleToggleAll = () => {
-    setForceExpand((prev) => (prev === true ? false : true));
+  const toggleEvents = (events: TurnAction[], open: boolean) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      for (const event of events) {
+        if (open) next.add(event.id);
+        else next.delete(event.id);
+      }
+      return next;
+    });
   };
-
-  const waterfallLabel = useMemo(() => {
-    if (story.waterfall.length === 0) return 'Execution time breakdown';
-    return `Execution time breakdown: ${story.waterfall.map((s) => `${s.label} ${ms(s.durationMs)}`).join(', ')}`;
-  }, [story.waterfall]);
 
   return (
     <div className={`story-shell${compact ? ' is-compact' : ''}`}>
@@ -508,17 +249,17 @@ export function ActivityLog({
           ]}
         />
         <div className="story-toolbar-right">
-          {mode === 'story' && story.cards.length > 0 ? (
+          {mode === 'story' && visible.length > 0 ? (
             <button
               type="button"
               className="btn btn-xs"
-              aria-expanded={forceExpand === true}
-              onClick={handleToggleAll}
+              aria-expanded={allExpanded}
+              onClick={() => toggleEvents(visible, !allExpanded)}
             >
-              {forceExpand === true ? 'Collapse details' : 'Expand details'}
+              {allExpanded ? 'Collapse details' : 'Expand details'}
             </button>
           ) : null}
-          {mode === 'json' ? <Copy text={fullRawJson} label="Copy JSON" /> : null}
+          {mode === 'json' ? <Copy text={fullRawJson} label="JSON" /> : null}
         </div>
       </div>
 
@@ -529,7 +270,7 @@ export function ActivityLog({
               {story.verdict.action}
             </span>
             <div className="story-verdict-body">
-              <p className={`story-verdict-text${!verdictOpen ? ' is-clamped' : ''}`}>{story.verdict.summary}</p>
+              <p className={`story-verdict-text${!verdictOpen && story.verdict.summary.length > 150 ? ' is-clamped' : ''}`}>{story.verdict.summary}</p>
               {story.verdict.summary.length > 150 ? (
                 <button
                   type="button"
@@ -546,28 +287,15 @@ export function ActivityLog({
 
         {mode === 'story' && (story.waterfall.length > 0 || story.primaryModel || story.sandboxLabel) ? (
           <div className="story-overview">
-            {story.waterfall.length > 0 ? (
-              <div className="story-waterfall-bar" role="img" aria-label={waterfallLabel}>
-                {story.waterfall.map((seg) => (
-                  <span
-                    key={seg.category}
-                    className={`story-wf-seg cat-${seg.category}${activeFilter === seg.category ? ' is-active' : ''}`}
-                    style={{ flexGrow: Math.max(seg.pct, 3) }}
-                    title={`${seg.label}: ${ms(seg.durationMs)} (${seg.count})`}
-                    aria-hidden="true"
-                  />
-                ))}
-              </div>
-            ) : null}
             <div className="story-filter-row">
-              <div className="story-filters">
+              <div className="story-filters" role="group" aria-label="Filter events by category">
                 <button
                   type="button"
                   className={`story-filter-chip${activeFilter === 'all' ? ' is-active' : ''}`}
                   aria-pressed={activeFilter === 'all'}
                   onClick={() => setActiveFilter('all')}
                 >
-                  All ({story.cards.length})
+                  All events
                 </button>
                 {story.waterfall.map((seg) => (
                   <button
@@ -577,23 +305,16 @@ export function ActivityLog({
                     aria-pressed={activeFilter === seg.category}
                     onClick={() => setActiveFilter((cur) => (cur === seg.category ? 'all' : seg.category))}
                   >
-                    <span className={`story-swatch cat-${seg.category}`} aria-hidden="true" />
                     <span>{seg.label}</span>
                     <span className="mono muted">{ms(seg.durationMs)}</span>
                   </button>
                 ))}
               </div>
-              <div className="story-env-tags mono">
-                <span>{story.turnCount} {story.turnCount === 1 ? 'turn' : 'turns'}</span>
-                <span>{story.actionCount} {story.actionCount === 1 ? 'action' : 'actions'}</span>
-                {story.codeModeBatches > 0 ? (
-                  <span className="story-kpi-cm">
-                    Code Mode {story.codeModeNestedCalls} calls
-                  </span>
-                ) : null}
-                {story.totalDurationMs > 0 ? <span>{ms(story.totalDurationMs)}</span> : null}
+              <div className="story-env-tags">
+                <span>{activeFilter === 'all' ? '' : `${visible.length} of `}{story.events.length} {story.events.length === 1 ? 'event' : 'events'}</span>
+                {story.totalDurationMs > 0 ? <span>{ms(story.totalDurationMs)} total</span> : null}
                 {elapsedLabel && running ? <span>{elapsedLabel}</span> : null}
-                {story.primaryModel ? <span>{story.primaryModel}</span> : null}
+                {story.primaryModel ? <span className="mono">{story.primaryModel}</span> : null}
                 {story.sandboxLabel ? <span>{story.sandboxLabel}</span> : null}
               </div>
             </div>
@@ -602,25 +323,30 @@ export function ActivityLog({
 
         {mode === 'json' ? (
           <div className="act-raw-panel">
-            <pre className="act-raw-pre act-raw-full mono">{fullRawJson}</pre>
+            <pre className="act-raw-pre mono" tabIndex={0} aria-label="Raw activity JSON">{fullRawJson}</pre>
           </div>
-        ) : visibleCards.length === 0 ? (
+        ) : visible.length === 0 ? (
           <p className="muted act-empty">
-            {running ? 'Waiting for the first step from the operator.' : 'No steps match the selected filter.'}
+            {running ? 'Waiting for the first step from the operator.' : story.events.length ? 'No steps match the selected filter.' : 'No steps recorded.'}
           </p>
         ) : (
-          <div className="story-timeline">
-            {visibleCards.map((card, idx) => (
-              <TurnCardView
-                key={card.id}
-                card={card}
-                index={idx}
-                isLast={idx === visibleCards.length - 1}
-                isLiveActive={running && idx === visibleCards.length - 1}
-                forceExpand={forceExpand}
-              />
-            ))}
-          </div>
+          <>
+            <div className="story-scale">
+              <span>Event</span>
+              <span>Duration{story.longestEventMs > 0 ? ` (max ${ms(story.longestEventMs)})` : ''}</span>
+            </div>
+            <ol className="story-timeline">
+              {visible.map((action) => (
+                <EventRow
+                  key={action.id}
+                  action={action}
+                  longest={story.longestEventMs}
+                  open={expanded.has(action.id)}
+                  onToggle={() => toggleEvents([action], !expanded.has(action.id))}
+                />
+              ))}
+            </ol>
+          </>
         )}
       </div>
     </div>

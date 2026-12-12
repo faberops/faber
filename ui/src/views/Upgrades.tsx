@@ -47,7 +47,7 @@ export function invalidateUpgradesCache(): void {
 }
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
-  return target instanceof HTMLElement && Boolean(target.closest('button, a, input, select, textarea'));
+  return target instanceof Element && Boolean(target.closest('button, a, label, input, select, textarea'));
 }
 
 const QUEUE_FILTERS: { key: UpgradeQueueFilter; label: string }[] = [
@@ -57,6 +57,23 @@ const QUEUE_FILTERS: { key: UpgradeQueueFilter; label: string }[] = [
   { key: 'bypassed', label: 'Bypassed' },
   { key: 'deferred', label: 'Deferred' },
 ];
+
+function SoakWindow({ obs, now }: { obs: UpgradeObservation; now: number }) {
+  const start = Date.parse(obs.firstSeenAt);
+  const end = Date.parse(obs.soakReadyAt || '');
+  return (
+    <span className="soak-window">
+      {formatSoakRemaining(obs.soakRemainingSeconds, obs.soakReadyAt, now)}
+      {end > start ? (
+        <progress
+          aria-label="Time from first observation to soak deadline"
+          value={Math.max(0, Math.min(end - start, now - start))}
+          max={end - start}
+        />
+      ) : null}
+    </span>
+  );
+}
 
 export interface UpgradesViewProps {
   route: RouteState;
@@ -213,21 +230,40 @@ export function UpgradesView(p: UpgradesViewProps) {
   }
 
   const { concurrencyHolds = [] } = load.data;
+  const selectable = filteredObservations.filter((o) => !isObservationQuarantined(o, quarantines));
+  const allSelected = selectable.length > 0 && selectable.every((o) => checkedKeys.has(observationKey(o)));
+  const selectAll = (
+    <input
+      type="checkbox"
+      checked={allSelected}
+      disabled={!selectable.length || bulkBusy}
+      aria-label="Select all eligible upgrades"
+      onChange={() => {
+        setBulkQuarantineOpen(false);
+        setCheckedKeys(allSelected ? new Set() : new Set(selectable.map(observationKey)));
+      }}
+    />
+  );
+  const selectUpgrade = (obs: UpgradeObservation, rowKey: string, quarantined: boolean) => (
+    <input
+      type="checkbox"
+      checked={checkedKeys.has(rowKey)}
+      disabled={quarantined || bulkBusy}
+      aria-label={quarantined ? `${obs.packageName} already quarantined` : `Select ${obs.packageName} ${obs.version}`}
+      onChange={() => {
+        setBulkQuarantineOpen(false);
+        setCheckedKeys((prev) => {
+          const next = new Set(prev);
+          if (next.has(rowKey)) next.delete(rowKey);
+          else next.add(rowKey);
+          return next;
+        });
+      }}
+    />
+  );
 
   return (
     <>
-      <div className="view-header">
-        <div className="view-header-l">
-          <p className="view-purpose">
-            Dependency observations, soak gates, active upgrade pull requests and version quarantines.
-          </p>
-          <span className="count-pill mono">{String(summary.observations)}</span>
-        </div>
-        <div className="view-header-r">
-          {p.readOnly ? <Badge tone="dim">Read-only mode</Badge> : null}
-        </div>
-      </div>
-
       {p.readOnly ? (
         <div className="upg-ro-bar" role="status">
           <span>
@@ -252,32 +288,26 @@ export function UpgradesView(p: UpgradesViewProps) {
         <div className="metric">
           <div className="l">Observations</div>
           <div className="v mono upg-num">{String(summary.observations)}</div>
-          <div className="s">Tracked updates</div>
         </div>
         <div className="metric">
           <div className="l">Soaking</div>
           <div className="v mono upg-num">{String(summary.soaking)}</div>
-          <div className="s">Cooling down</div>
         </div>
         <div className="metric">
           <div className="l">Ready</div>
           <div className="v mono upg-num">{String(summary.ready)}</div>
-          <div className="s">Eligible to run</div>
         </div>
         <div className="metric">
           <div className="l">Active PRs</div>
-          <div className="v mono upg-num">{String(summary.openPrs)}</div>
-          <div className="s">{`${summary.activeRuns} active ${summary.activeRuns === 1 ? 'run' : 'runs'}`}</div>
+          <div className="v">{summary.openPrs} <span className="s">{summary.activeRuns} {summary.activeRuns === 1 ? 'run' : 'runs'}</span></div>
         </div>
         <div className="metric">
           <div className="l">Quarantined</div>
           <div className="v mono upg-num">{String(summary.quarantines)}</div>
-          <div className="s">Blocked versions</div>
         </div>
         <div className="metric">
           <div className="l">Deferred</div>
           <div className="v mono upg-num">{String(summary.deferred)}</div>
-          <div className="s">Pre-flight hold</div>
         </div>
       </div>
 
@@ -384,7 +414,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                             className="text-input bulk-reason-input"
                             value={bulkReason}
                             onChange={(e) => setBulkReason(e.target.value)}
-                            placeholder="Quarantine reason (optional)"
+                            placeholder="Reason (optional)"
                             aria-label="Quarantine reason"
                           />
                           <button
@@ -448,25 +478,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                   <thead>
                     <tr>
                       <th scope="col" className="col-check">
-                        {(() => {
-                          const selectable = filteredObservations.filter((o) => !isObservationQuarantined(o, quarantines));
-                          const allSelected = selectable.length > 0 && selectable.every((o) => checkedKeys.has(observationKey(o)));
-                          return (
-                            <input
-                              type="checkbox"
-                              checked={allSelected}
-                              disabled={selectable.length === 0}
-                              aria-label="Select all eligible upgrades"
-                              onChange={() => {
-                                setBulkQuarantineOpen(false);
-                                setCheckedKeys(() => {
-                                  if (allSelected) return new Set();
-                                  return new Set(selectable.map((o) => observationKey(o)));
-                                });
-                              }}
-                            />
-                          );
-                        })()}
+                        <label>{selectAll}</label>
                       </th>
                       <th scope="col">Package</th>
                       <th scope="col">Version</th>
@@ -496,21 +508,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                           }
                         >
                           <td className="col-check">
-                            <input
-                              type="checkbox"
-                              checked={checkedKeys.has(rowKey)}
-                              disabled={quarantined}
-                              aria-label={quarantined ? `${obs.packageName} already quarantined` : `Select ${obs.packageName} ${obs.version}`}
-                              onChange={() => {
-                                setBulkQuarantineOpen(false);
-                                setCheckedKeys((prev) => {
-                                  const next = new Set(prev);
-                                  if (next.has(rowKey)) next.delete(rowKey);
-                                  else next.add(rowKey);
-                                  return next;
-                                });
-                              }}
-                            />
+                            <label>{selectUpgrade(obs, rowKey, quarantined)}</label>
                           </td>
                           <td>
                             <button
@@ -546,7 +544,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                               </span>
                               <span className="upg-sub-badges">
                                 {obs.updateType ? (
-                                  <Badge tone={updateTypeTone(obs.updateType)}>{obs.updateType}</Badge>
+                                  <span className={`b-${updateTypeTone(obs.updateType)}`}>{obs.updateType}</span>
                                 ) : null}
                                 {quarantined ? <Badge tone="dim">Quarantined</Badge> : null}
                               </span>
@@ -557,9 +555,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                               <span className="upg-inline-meta">
                                 <Badge tone={soakTone}>{soakLabel}</Badge>
                                 {obs.soakStatus === 'soaking' ? (
-                                  <span className="mono ink2 nw">
-                                    {formatSoakRemaining(obs.soakRemainingSeconds, obs.soakReadyAt, p.now)}
-                                  </span>
+                                  <SoakWindow obs={obs} now={p.now} />
                                 ) : null}
                               </span>
                               {obs.bypassSoak && obs.bypassSoakReason ? (
@@ -646,6 +642,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                 </table>
 
                 <ul className="upg-mobile-list" aria-label="Upgrade queue">
+                  <li><label className="upgrade-check">{selectAll} Select all eligible upgrades</label></li>
                   {filteredObservations.map((obs) => {
                     const rowKey = observationKey(obs);
                     const quarantined = isObservationQuarantined(obs, quarantines);
@@ -686,12 +683,10 @@ export function UpgradesView(p: UpgradesViewProps) {
                             <span>{obs.repo}</span>
                           </div>
                           <div className="upg-mc-badges">
-                            {obs.updateType ? <Badge tone={updateTypeTone(obs.updateType)}>{obs.updateType}</Badge> : null}
+                            {obs.updateType ? <span className={`b-${updateTypeTone(obs.updateType)}`}>{obs.updateType}</span> : null}
                             <Badge tone={healthTone}>{healthLabel}</Badge>
                             {obs.soakStatus === 'soaking' ? (
-                              <span className="mono ink2 text-[11.5px]">
-                                {formatSoakRemaining(obs.soakRemainingSeconds, obs.soakReadyAt, p.now)}
-                              </span>
+                              <SoakWindow obs={obs} now={p.now} />
                             ) : null}
                             {cves.length > 0 ? (
                               <Badge tone="fail">{cves.length === 1 ? cves[0] : `${cves.length} CVEs`}</Badge>
@@ -705,6 +700,7 @@ export function UpgradesView(p: UpgradesViewProps) {
                           ) : null}
                         </button>
                         <div className="upg-mobile-actions">
+                          <label className="upgrade-check">{selectUpgrade(obs, rowKey, quarantined)} Select</label>
                           <button
                             type="button"
                             className="btn btn-xs"
