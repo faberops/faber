@@ -105,6 +105,18 @@ type PackageScanSnapshot struct {
 	ScannedAt       time.Time                 `json:"scannedAt"`
 }
 
+// UpgradeConcurrencyHold reports work held back by the cap in one trigger's latest scan.
+type UpgradeConcurrencyHold struct {
+	TenantNamespace string    `json:"tenantNamespace"`
+	AutomationName  string    `json:"automationName"`
+	TriggerName     string    `json:"triggerName"`
+	Repo            string    `json:"repo"`
+	OpenPRs         int       `json:"openPrs"`
+	Cap             int       `json:"cap"`
+	Held            int       `json:"held"`
+	ScannedAt       time.Time `json:"scannedAt"`
+}
+
 // DependencyScanResult summarizes one completed ScanOnce execution.
 type DependencyScanResult struct {
 	Repo              string                       `json:"repo"`
@@ -180,8 +192,9 @@ type DependencyScanPoller struct {
 	started     bool
 	automations map[string]*depScanAutomationState
 
-	snapMu    sync.RWMutex
-	snapshots map[string]PackageScanSnapshot
+	snapMu           sync.RWMutex
+	snapshots        map[string]PackageScanSnapshot
+	concurrencyHolds map[string]UpgradeConcurrencyHold
 }
 
 var _ manager.LeaderElectionRunnable = (*DependencyScanPoller)(nil)
@@ -245,6 +258,7 @@ func NewDependencyScanPoller(cfg DependencyScanPollerConfig) (*DependencyScanPol
 		now:                   emitter.now,
 		automations:           make(map[string]*depScanAutomationState),
 		snapshots:             make(map[string]PackageScanSnapshot),
+		concurrencyHolds:      make(map[string]UpgradeConcurrencyHold),
 	}
 	return p, nil
 }
@@ -319,6 +333,7 @@ func (p *DependencyScanPoller) RemoveAutomation(namespace, name string) {
 		prev.cancel()
 	}
 	delete(p.automations, key)
+	p.clearUpgradeConcurrencyHolds(namespace, name)
 	p.mu.Unlock()
 
 	if prev != nil {
@@ -339,6 +354,7 @@ func (p *DependencyScanPoller) replaceAutomationEntries(namespace, automationNam
 		prev.cancel()
 	}
 	delete(p.automations, key)
+	p.clearUpgradeConcurrencyHolds(namespace, automationName)
 
 	var next *depScanAutomationState
 	if len(entries) > 0 {
@@ -467,6 +483,48 @@ func (p *DependencyScanPoller) PackageHealthSnapshots(namespace string) []Packag
 		return out[i].PackageName < out[j].PackageName
 	})
 	return out
+}
+
+// UpgradeConcurrencyHolds returns the latest cap holds visible in the tenant namespace.
+func (p *DependencyScanPoller) UpgradeConcurrencyHolds(namespace string) []UpgradeConcurrencyHold {
+	p.snapMu.RLock()
+	defer p.snapMu.RUnlock()
+	keys := make([]string, 0, len(p.concurrencyHolds))
+	for key, hold := range p.concurrencyHolds {
+		if namespace == "" || hold.TenantNamespace == namespace {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	out := make([]UpgradeConcurrencyHold, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, p.concurrencyHolds[key])
+	}
+	return out
+}
+
+func (p *DependencyScanPoller) clearUpgradeConcurrencyHolds(namespace, automationName string) {
+	p.snapMu.Lock()
+	defer p.snapMu.Unlock()
+	for key, hold := range p.concurrencyHolds {
+		if hold.TenantNamespace == namespace && hold.AutomationName == automationName {
+			delete(p.concurrencyHolds, key)
+		}
+	}
+}
+
+func (p *DependencyScanPoller) recordUpgradeConcurrencyHold(ctx context.Context, hold UpgradeConcurrencyHold) {
+	p.snapMu.Lock()
+	defer p.snapMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	key := DependencyScanCursorStorageKey(hold.TenantNamespace, hold.AutomationName, hold.TriggerName)
+	if hold.Held == 0 {
+		delete(p.concurrencyHolds, key)
+		return
+	}
+	p.concurrencyHolds[key] = hold
 }
 
 // ScanOnce runs one full deterministic $0 dependency scan, upstream version resolution,
@@ -783,6 +841,19 @@ func (p *DependencyScanPoller) ScanOnce(
 		return nil, fmt.Errorf("trigger: dependencyScan plan %s: %w", repoSlug, err)
 	}
 	res.Plan = planRes
+	hold := UpgradeConcurrencyHold{
+		TenantNamespace: namespace, AutomationName: automationName, TriggerName: triggerName, Repo: repoSlug,
+		OpenPRs: openPRs, Cap: int(spec.EffectiveMaxConcurrentPRs()), Held: len(planRes.DeferredByConcurrency), ScannedAt: now,
+	}
+	p.recordUpgradeConcurrencyHold(ctx, hold)
+	if hold.Held > 0 {
+		p.logger.Info("dependencyScan held upgrades at the open PR cap",
+			slog.String("automation", automationName),
+			slog.Int("open_prs", hold.OpenPRs),
+			slog.Int("cap", hold.Cap),
+			slog.Int("held", hold.Held),
+		)
+	}
 
 	// Update soak remaining info on snapshots and persisted observations for soaking candidates.
 	for _, sk := range planRes.Soaking {

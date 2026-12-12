@@ -1124,11 +1124,13 @@ spec:
 `),
 	}
 
-	latestVersion := "1.43.6"
+	latestVersion := "1.43.7"
 	fc := &supersededUpgradeForge{}
+	var logs bytes.Buffer
 	poller, err := NewDependencyScanPoller(DependencyScanPollerConfig{
 		K8sClient: k8sClient,
 		Store:     st,
+		Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
 		ForgeFactory: func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) {
 			return fc, nil
 		},
@@ -1144,13 +1146,35 @@ spec:
 		t.Fatalf("NewDependencyScanPoller: %v", err)
 	}
 
+	capped := pb.Spec.Triggers[0].DependencyScan.DeepCopy()
+	one := int32(1)
+	capped.MaxConcurrentPRs = &one
+	cappedResult, err := poller.ScanOnce(context.Background(), "faber", auto.Name, "scan-1h", capped)
+	if err != nil || len(cappedResult.CreatedRuns) != 0 || len(cappedResult.Plan.DeferredByConcurrency) != 1 {
+		t.Fatalf("expected capped scan: %+v, %v", cappedResult, err)
+	}
+	holds := poller.UpgradeConcurrencyHolds("faber")
+	if len(holds) != 1 || holds[0].OpenPRs != 1 || holds[0].Cap != 1 || holds[0].Held != 1 {
+		t.Fatalf("expected one recorded cap hold, got %+v", holds)
+	}
+	logged := logs.String()
+	if strings.Count(logged, "dependencyScan held upgrades at the open PR cap") != 1 ||
+		!strings.Contains(logged, "level=INFO") ||
+		!strings.Contains(logged, "automation=gitops-dependency-upgrader open_prs=1 cap=1 held=1") {
+		t.Fatalf("expected one structured INFO cap notice, got %s", logged)
+	}
+
 	// 1. Same target version already WaitingApproval (even with #hitl-demo-1 suffix) -> skipped.
+	latestVersion = "1.43.6"
 	res1, err := poller.ScanOnce(context.Background(), "faber", "gitops-dependency-upgrader", "scan-1h", nil)
 	if err != nil {
 		t.Fatalf("ScanOnce 1: %v", err)
 	}
 	if len(res1.CreatedRuns) != 0 {
 		t.Fatalf("expected 0 created runs when same version is already WaitingApproval, got %v", res1.CreatedRuns)
+	}
+	if holds := poller.UpgradeConcurrencyHolds("faber"); len(holds) != 0 {
+		t.Fatalf("expected uncapped scan to clear the old notice, got %+v", holds)
 	}
 
 	// 2. Newer version 1.43.7 arrives -> stale 1.43.6 WaitingApproval run is superseded + 1 new run emitted.

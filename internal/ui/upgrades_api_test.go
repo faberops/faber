@@ -23,6 +23,7 @@ import (
 
 type stubUpgradeTriggerer struct {
 	snapshots []trigger.PackageScanSnapshot
+	holds     []trigger.UpgradeConcurrencyHold
 	triggered []string
 }
 
@@ -50,6 +51,16 @@ func (s *stubUpgradeTriggerer) PackageHealthSnapshots(namespace string) []trigge
 	for _, sn := range s.snapshots {
 		if sn.TenantNamespace == namespace {
 			out = append(out, sn)
+		}
+	}
+	return out
+}
+
+func (s *stubUpgradeTriggerer) UpgradeConcurrencyHolds(namespace string) []trigger.UpgradeConcurrencyHold {
+	var out []trigger.UpgradeConcurrencyHold
+	for _, hold := range s.holds {
+		if namespace == "" || hold.TenantNamespace == namespace {
+			out = append(out, hold)
 		}
 	}
 	return out
@@ -133,6 +144,10 @@ func TestUpgradesAPICRUDRBACReadOnlyAndAudit(t *testing.T) {
 	}()
 
 	trig := &stubUpgradeTriggerer{
+		holds: []trigger.UpgradeConcurrencyHold{
+			{TenantNamespace: "team-a", Repo: "acme/gitops", AutomationName: "upgrades", OpenPRs: 5, Cap: 5, Held: 3},
+			{TenantNamespace: "team-b", Repo: "acme/gitops", AutomationName: "private-upgrades", OpenPRs: 1, Cap: 1, Held: 8},
+		},
 		snapshots: []trigger.PackageScanSnapshot{
 			{
 				TenantNamespace: "team-a",
@@ -176,6 +191,10 @@ func TestUpgradesAPICRUDRBACReadOnlyAndAudit(t *testing.T) {
 	var listResp UpgradesListResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("decode list: %v", err)
+	}
+	if len(listResp.ConcurrencyHolds) != 1 || listResp.ConcurrencyHolds[0].TenantNamespace != "team-a" ||
+		listResp.ConcurrencyHolds[0].Held != 3 || listResp.ConcurrencyHolds[0].OpenPRs != 5 || listResp.ConcurrencyHolds[0].Cap != 5 {
+		t.Fatalf("unexpected tenant-visible concurrency holds in read-only mode: %+v", listResp.ConcurrencyHolds)
 	}
 	if len(listResp.Observations) != 1 || listResp.Observations[0].TenantNamespace != "team-a" {
 		t.Fatalf("expected 1 team-a observation, got %+v", listResp.Observations)

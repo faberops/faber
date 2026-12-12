@@ -1,12 +1,17 @@
 import type { Tone } from './format';
 import type {
   UpgradeActiveRun,
+  UpgradeConcurrencyHold,
   UpgradeObservation,
   UpgradesSummary,
   VersionQuarantine,
 } from './types';
 
 export type UpgradeQueueFilter = 'all' | 'soaking' | 'ready' | 'bypassed' | 'deferred';
+
+export function formatUpgradeConcurrencyHold({ held, openPrs, cap }: UpgradeConcurrencyHold): string {
+  return `${held} ${held === 1 ? 'upgrade' : 'upgrades'} waiting: ${openPrs} of ${cap} open upgrade PRs`;
+}
 
 export function observationKey(obs: UpgradeObservation): string {
   return `${obs.tenantNamespace}/${obs.repo}/${obs.manager}/${obs.packageName}@${obs.version}`;

@@ -2563,6 +2563,12 @@
     color: var(--ink-2);
     font-size: 12px;
   }
+  .upg-cap-notice {
+    flex: none;
+    padding: 8px 20px;
+    color: var(--ink-2);
+    font-size: 12px;
+  }
   .metrics-upgrades {
     grid-template-columns: repeat(6, minmax(0, 1fr));
   }

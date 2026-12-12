@@ -16,6 +16,7 @@ import {
   filterQuarantines,
   formatQuarantineExpiry,
   formatSoakRemaining,
+  formatUpgradeConcurrencyHold,
   isObservationQuarantined,
   observationKey,
   soakStatusMeta,
@@ -211,6 +212,8 @@ export function UpgradesView(p: UpgradesViewProps) {
     return <ErrorState message={load.error} onRetry={reload} />;
   }
 
+  const { concurrencyHolds = [] } = load.data;
+
   return (
     <>
       <div className="view-header">
@@ -231,6 +234,17 @@ export function UpgradesView(p: UpgradesViewProps) {
             Read-only mode active. Trigger, quarantine and unquarantine actions are disabled in Proba. Use{' '}
             <code className="mono">faberctl upgrades</code> from the CLI.
           </span>
+        </div>
+      ) : null}
+
+      {concurrencyHolds.length > 0 ? (
+        <div className="upg-cap-notice" role="status">
+          {concurrencyHolds.map((hold) => (
+            <div key={`${hold.tenantNamespace}/${hold.automationName}/${hold.triggerName}`}>
+              {concurrencyHolds.length > 1 ? `${hold.tenantNamespace}/${hold.automationName}/${hold.triggerName}: ` : ''}
+              {formatUpgradeConcurrencyHold(hold)}
+            </div>
+          ))}
         </div>
       ) : null}
 

@@ -1,4 +1,16 @@
 {
+  "concurrencyHolds": [
+    {
+      "tenantNamespace": "platform",
+      "automationName": "platform-dependency-upgrades",
+      "triggerName": "scan",
+      "repo": "acme/platform-gitops",
+      "openPrs": 5,
+      "cap": 5,
+      "held": 3,
+      "scannedAt": "@-180s"
+    }
+  ],
   "observations": [
     {
       "tenantNamespace": "platform",
