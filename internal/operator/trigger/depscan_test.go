@@ -1599,3 +1599,132 @@ spec:
 		t.Fatal("expected observation to carry a soakReadyAt")
 	}
 }
+
+func TestDependencyScanExistingOpenPRsDoNotStarveFreshCandidates(t *testing.T) {
+	scheme := newDepScanTestScheme(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	oldPub := now.Add(-10 * 24 * time.Hour)
+
+	repo := &faberv1beta1.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "home-ops", Namespace: "faber"},
+		Spec: faberv1beta1.RepositorySpec{
+			URL: "https://github.com/acme/home-ops",
+			Forge: faberv1beta1.ForgeConfig{
+				Provider:      faberv1beta1.ForgeProviderGitHub,
+				Owner:         "acme",
+				Repo:          "home-ops",
+				DefaultBranch: "main",
+			},
+			Guardrails: faberv1beta1.RepositoryGuardrails{AllowPaths: []string{"kubernetes/apps/**"}},
+		},
+	}
+	maxCap := int32(3)
+	pb := &faberv1beta1.Playbook{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops-dependency-upgrader", Namespace: "faber"},
+		Spec: faberv1beta1.PlaybookSpec{
+			Version:     "2.3.0",
+			Description: "test",
+			Prompt:      "upgrade",
+			Triggers: []faberv1beta1.PlaybookTrigger{{
+				Name: "scan-1h",
+				DependencyScan: &faberv1beta1.DependencyScanTrigger{
+					Interval:         &metav1.Duration{Duration: time.Hour},
+					Managers:         []faberv1beta1.DependencyManager{"k8s-image"},
+					MaxConcurrentPRs: &maxCap,
+				},
+			}},
+		},
+	}
+	auto := &faberv1beta1.Automation{
+		ObjectMeta: metav1.ObjectMeta{Name: "gitops-dependency-upgrader", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationSpec{
+			PlaybookRef:    &faberv1beta1.LocalObjectRef{Name: "gitops-dependency-upgrader"},
+			RepositoryRefs: []faberv1beta1.LocalObjectRef{{Name: "home-ops"}},
+		},
+	}
+	// alpha already has a WaitingApproval open PR (counts toward openPRs = 1).
+	alphaRun := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "deps-alpha-111111", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
+			DedupeKey:     "upgrade/kubernetes/apps/alpha/helmrelease.yaml:ghcr.io/acme/alpha@1.0.1",
+		},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseWaitingApproval,
+			PR:    &faberv1beta1.PullRequestStatus{Number: 101, State: faberv1beta1.PullRequestStateOpen},
+		},
+	}
+	// bravo already has a Failed run whose PR is still open (skipped by gate).
+	bravoRun := &faberv1beta1.AutomationRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "deps-bravo-222222", Namespace: "faber"},
+		Spec: faberv1beta1.AutomationRunSpec{
+			AutomationRef: faberv1beta1.LocalObjectRef{Name: auto.Name},
+			DedupeKey:     "upgrade/kubernetes/apps/bravo/helmrelease.yaml:ghcr.io/acme/bravo@2.0.1",
+		},
+		Status: faberv1beta1.AutomationRunStatus{
+			Phase: faberv1beta1.RunPhaseFailed,
+			PR:    &faberv1beta1.PullRequestStatus{Number: 102, State: faberv1beta1.PullRequestStateOpen},
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(repo, pb, auto, alphaRun, bravoRun).Build()
+	st, err := store.OpenSQLite(context.Background(), store.SQLiteOptions{Path: filepath.Join(t.TempDir(), "state.db")})
+	if err != nil {
+		t.Fatalf("store.OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("close sqlite: %v", closeErr)
+		}
+	})
+
+	makeHR := func(name, tag string) []byte {
+		return []byte("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: " + name + "\n  namespace: default\nspec:\n  values:\n    controllers:\n      app:\n        containers:\n          app:\n            image:\n              repository: ghcr.io/acme/" + name + "\n              tag: " + tag + "\n")
+	}
+	repoFiles := map[string][]byte{
+		"kubernetes/apps/alpha/helmrelease.yaml":   makeHR("alpha", "1.0.0"),
+		"kubernetes/apps/bravo/helmrelease.yaml":   makeHR("bravo", "2.0.0"),
+		"kubernetes/apps/charlie/helmrelease.yaml": makeHR("charlie", "3.0.0"),
+		"kubernetes/apps/delta/helmrelease.yaml":   makeHR("delta", "4.0.0"),
+		"kubernetes/apps/echo/helmrelease.yaml":    makeHR("echo", "5.0.0"),
+	}
+	nextVer := map[string]string{
+		"ghcr.io/acme/alpha":   "1.0.1",
+		"ghcr.io/acme/bravo":   "2.0.1",
+		"ghcr.io/acme/charlie": "3.0.1",
+		"ghcr.io/acme/delta":   "4.0.1",
+		"ghcr.io/acme/echo":    "5.0.1",
+	}
+
+	poller, err := NewDependencyScanPoller(DependencyScanPollerConfig{
+		K8sClient: k8sClient,
+		Store:     st,
+		RepoFileReader: RepoFileTreeReaderFunc(func(_ context.Context, _ *faberv1beta1.Repository, _ string) (map[string][]byte, error) {
+			return repoFiles, nil
+		}),
+		DatasourceResolver: DatasourceResolverFunc(func(_ context.Context, _ string, _ *faberv1beta1.Automation, dep upgrades.Dependency) (DatasourceResolution, error) {
+			return DatasourceResolution{Releases: []datasource.Release{{Version: nextVer[dep.PackageName], PublishedAt: &oldPub}}}, nil
+		}),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewDependencyScanPoller: %v", err)
+	}
+
+	res, err := poller.ScanOnce(context.Background(), "faber", auto.Name, "scan-1h", nil)
+	if err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	// openPRs = 1 (alpha), cap = 3 -> 2 free slots. alpha and bravo already have open PRs,
+	// so charlie and delta must fill the 2 free slots and only echo should be held at the cap.
+	if len(res.CreatedRuns) != 2 {
+		t.Fatalf("CreatedRuns = %v (len %d), want 2 fresh runs (charlie and delta)", res.CreatedRuns, len(res.CreatedRuns))
+	}
+	if len(res.Plan.DeferredByConcurrency) != 1 {
+		t.Fatalf("DeferredByConcurrency = %+v (len %d), want 1 held upgrade (echo)", res.Plan.DeferredByConcurrency, len(res.Plan.DeferredByConcurrency))
+	}
+	holds := poller.UpgradeConcurrencyHolds("faber")
+	if len(holds) != 1 || holds[0].OpenPRs != 1 || holds[0].Cap != 3 || holds[0].Held != 1 {
+		t.Fatalf("UpgradeConcurrencyHolds = %+v, want open_prs=1 cap=3 held=1", holds)
+	}
+}

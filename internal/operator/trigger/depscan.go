@@ -841,19 +841,6 @@ func (p *DependencyScanPoller) ScanOnce(
 		return nil, fmt.Errorf("trigger: dependencyScan plan %s: %w", repoSlug, err)
 	}
 	res.Plan = planRes
-	hold := UpgradeConcurrencyHold{
-		TenantNamespace: namespace, AutomationName: automationName, TriggerName: triggerName, Repo: repoSlug,
-		OpenPRs: openPRs, Cap: int(spec.EffectiveMaxConcurrentPRs()), Held: len(planRes.DeferredByConcurrency), ScannedAt: now,
-	}
-	p.recordUpgradeConcurrencyHold(ctx, hold)
-	if hold.Held > 0 {
-		p.logger.Info("dependencyScan held upgrades at the open PR cap",
-			slog.String("automation", automationName),
-			slog.Int("open_prs", hold.OpenPRs),
-			slog.Int("cap", hold.Cap),
-			slog.Int("held", hold.Held),
-		)
-	}
 
 	// Update soak remaining info on snapshots and persisted observations for soaking candidates.
 	for _, sk := range planRes.Soaking {
@@ -896,20 +883,29 @@ func (p *DependencyScanPoller) ScanOnce(
 		}
 	}
 
-	// Sort planned upgrades incorporating pre-flight priority boost (CVE > HTTPRoute > default)
-	// while preserving planner tie-breaking.
-	planned := append([]upgrades.PlannedUpgrade(nil), planRes.Planned...)
-	sort.SliceStable(planned, func(i, j int) bool {
-		pi := aggregatePlannedPreflight(planned[i], preflightByCand)
-		pj := aggregatePlannedPreflight(planned[j], preflightByCand)
+	// Re-evaluate all ready proposals (including those initially deferred by the planner's
+	// concurrency split) so already-open PRs and cooling-down failures never starve fresh
+	// candidates behind them at the open PR cap. Preserve planner order while applying the
+	// pre-flight priority boost (CVE > HTTPRoute > default) across the full ready set.
+	allReady := make([]upgrades.PlannedUpgrade, 0, len(planRes.Planned)+len(planRes.DeferredByConcurrency))
+	allReady = append(allReady, planRes.Planned...)
+	allReady = append(allReady, planRes.DeferredByConcurrency...)
+	sort.SliceStable(allReady, func(i, j int) bool {
+		pi := aggregatePlannedPreflight(allReady[i], preflightByCand)
+		pj := aggregatePlannedPreflight(allReady[j], preflightByCand)
 		if pi.PriorityBoost != pj.PriorityBoost {
 			return pi.PriorityBoost > pj.PriorityBoost
 		}
 		return false
 	})
 
-	for _, proposal := range planned {
-		if p.reconcileExistingUpgradeGate(ctx, namespace, automationName, repo, proposal, now) {
+	maxConcurrent := int(spec.EffectiveMaxConcurrentPRs())
+	emitted := 0
+	var finalPlanned []upgrades.PlannedUpgrade
+	var deferredByConcurrency []upgrades.PlannedUpgrade
+
+	for _, proposal := range allReady {
+		if p.hasSameVersionActiveOrOpenPR(ctx, namespace, automationName, proposal) {
 			continue
 		}
 		if p.isFailedUpgradeCoolingDown(ctx, namespace, automationName, proposal.Key, now) {
@@ -920,6 +916,14 @@ func (p *DependencyScanPoller) ScanOnce(
 			)
 			continue
 		}
+		if maxConcurrent > 0 && openPRs+emitted >= maxConcurrent {
+			deferredByConcurrency = append(deferredByConcurrency, proposal)
+			continue
+		}
+		if p.reconcileExistingUpgradeGate(ctx, namespace, automationName, repo, proposal, now) {
+			continue
+		}
+		finalPlanned = append(finalPlanned, proposal)
 		pf := aggregatePlannedPreflight(proposal, preflightByCand)
 		runInput := buildUpgradeRunInput(repoSlug, proposal, spec, pf, sourceByCand, false)
 		inputMap := upgrades.BuildRunInputMap(runInput)
@@ -942,8 +946,26 @@ func (p *DependencyScanPoller) ScanOnce(
 			continue
 		}
 		if created && run != nil {
+			emitted++
 			res.CreatedRuns = append(res.CreatedRuns, run.Name)
 		}
+	}
+
+	planRes.Planned = finalPlanned
+	planRes.DeferredByConcurrency = deferredByConcurrency
+	res.Plan = planRes
+	hold := UpgradeConcurrencyHold{
+		TenantNamespace: namespace, AutomationName: automationName, TriggerName: triggerName, Repo: repoSlug,
+		OpenPRs: openPRs, Cap: maxConcurrent, Held: len(deferredByConcurrency), ScannedAt: now,
+	}
+	p.recordUpgradeConcurrencyHold(ctx, hold)
+	if hold.Held > 0 {
+		p.logger.Info("dependencyScan held upgrades at the open PR cap",
+			slog.String("automation", automationName),
+			slog.Int("open_prs", hold.OpenPRs),
+			slog.Int("cap", hold.Cap),
+			slog.Int("held", hold.Held),
+		)
 	}
 
 	p.pruneStaleObservations(ctx, namespace, repoSlug, activeObsKeys, failedLookupPkgs)
@@ -1975,6 +1997,46 @@ func extractRunUpgradeKeyAndSlot(r *faberv1beta1.AutomationRun) (key, slot strin
 		return k, upgrades.PackageSlotKey(k)
 	}
 	return "", ""
+}
+
+// hasSameVersionActiveOrOpenPR reports whether the exact target upgrade key already
+// has a non-terminal run or an open PR, so it can be skipped before consuming a
+// concurrency cap slot.
+func (p *DependencyScanPoller) hasSameVersionActiveOrOpenPR(
+	ctx context.Context,
+	namespace, automationName string,
+	proposal upgrades.PlannedUpgrade,
+) bool {
+	proposalKey := upgrades.NormalizeUpgradeKey(proposal.Key)
+	proposalSlot := upgrades.PackageSlotKey(proposalKey)
+	if proposalKey == "" || proposalSlot == "" {
+		return false
+	}
+	var list faberv1beta1.AutomationRunList
+	if err := p.emitter.k8sClient.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return false
+	}
+	for i := range list.Items {
+		r := &list.Items[i]
+		if r.Spec.AutomationRef.Name != automationName {
+			continue
+		}
+		rKey, rSlot := extractRunUpgradeKeyAndSlot(r)
+		if rSlot == "" || rSlot != proposalSlot || rKey != proposalKey {
+			continue
+		}
+		hasOpenPR := r.Status.PR != nil && r.Status.PR.State == faberv1beta1.PullRequestStateOpen
+		if !r.Status.Phase.IsTerminal() || hasOpenPR {
+			p.logger.Info("dependencyScan skipping upgrade with existing active run or open PR",
+				slog.String("automation", automationName),
+				slog.String("upgrade_key", proposal.Key),
+				slog.String("existing_run", r.Name),
+				slog.String("existing_phase", string(r.Status.Phase)),
+			)
+			return true
+		}
+	}
+	return false
 }
 
 // reconcileExistingUpgradeGate enforces a single active gate per package slot:
