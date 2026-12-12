@@ -28,7 +28,17 @@ const (
 	upgradeMergeRetryWindow  = 24 * time.Hour
 )
 
-var errPRMergeDeferred = errors.New("pull request merge deferred until checks and mergeability are ready")
+var (
+	errPRMergeDeferred            = errors.New("pull request merge deferred until checks and mergeability are ready")
+	prMergeBaseModifiedRetryDelay = 2 * time.Second
+)
+
+func isBaseBranchModifiedMergeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "base branch was modified")
+}
 
 func isDependencyUpgradeRun(run *faberv1beta1.AutomationRun) bool {
 	return run != nil && (run.Spec.TriggerSource == trigger.TriggerSourceDependencyScan ||
@@ -95,6 +105,13 @@ func (r *AutomationRunReconciler) deferUpgradeMerge(ctx context.Context, resolve
 	if err := r.updateRunStatus(ctx, run); err != nil {
 		return err
 	}
+	if run.Status.PRMergeRetry == nil {
+		r.logger().Warn("AutomationRun CRD pruned status.prMergeRetry, skipping merge retry loop, upgrade Faber CRDs to enable 24h merge retry",
+			slog.String("run", run.Name),
+			slog.Any("cause", cause),
+		)
+		return cause
+	}
 	if firstRefusal && !run.Status.Phase.IsTerminal() {
 		r.notifyUpgradeMergeRefusal(ctx, resolved, run, cp.RunID)
 	}
@@ -104,9 +121,17 @@ func (r *AutomationRunReconciler) deferUpgradeMerge(ctx context.Context, resolve
 func (r *AutomationRunReconciler) notifyUpgradeMergeRefusal(ctx context.Context, resolved *ResolvedAutomation, run *faberv1beta1.AutomationRun, runID string) {
 	pr := run.Status.PR
 	repo := resolved.PrimaryRepo
-	fix := "Allow the Faber forge identity to merge into the protected branch, or merge the PR by hand."
-	if repo.Spec.EffectiveForge().Provider == faberv1beta1.ForgeProviderGitHub {
+	lowerErr := strings.ToLower(run.Status.Error)
+	var fix string
+	switch {
+	case strings.Contains(lowerErr, "merge conflict"):
+		fix = "Resolve the merge conflict or close the PR so the next scan can open a clean one."
+	case strings.Contains(lowerErr, "base branch was modified"):
+		fix = "The base branch changed while merging. Faber will retry automatically, or you can merge the PR by hand."
+	case repo.Spec.EffectiveForge().Provider == faberv1beta1.ForgeProviderGitHub:
 		fix = "Add the Faber GitHub App as a bypass actor on the branch ruleset, or merge the PR by hand."
+	default:
+		fix = "Allow the Faber forge identity to merge into the protected branch, or merge the PR by hand."
 	}
 	message := fmt.Sprintf("Faber could not merge this approved PR: %s. %s Faber will retry for up to 24 hours.", truncateTo(run.Status.Error, 1000), fix)
 	drv, err := r.buildForge(ctx, repo)
@@ -198,7 +223,7 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 		appendActionResultStatus(run, faberv1beta1.ActionResultStatus{
 			ActionName: openPRRoute.Action.Name,
 			Kind:       openPRRoute.Action.Kind,
-			Status:     "merged",
+			Status:     "succeeded",
 			Target:     pr.URL,
 			Message:    fmt.Sprintf("pull request #%d already merged externally", pr.Number),
 			ExecutedAt: &nowTS,
@@ -279,6 +304,15 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 		}
 	} else {
 		mergeRes, mergeErr = fc.MergePR(ctx, mergeReq)
+		if isBaseBranchModifiedMergeErr(mergeErr) {
+			timer := time.NewTimer(prMergeBaseModifiedRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+				mergeRes, mergeErr = fc.MergePR(ctx, mergeReq)
+			}
+		}
 		if mergeErr != nil && strings.Contains(strings.ToLower(mergeErr.Error()), "squash") {
 			fallbackReq := mergeReq
 			fallbackReq.MergeMethod = forge.MergeMethodMerge
@@ -306,7 +340,7 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 		return remaining, true, fmt.Errorf("merge approved PR #%d: %w", pr.Number, mergeErr)
 	}
 
-	statusLabel := "merged"
+	mergeOutcome := "merged"
 	msg := fmt.Sprintf("pull request #%d merged after human approval by %s", pr.Number, cp.DecidedBy)
 	if mergeRes != nil && mergeRes.Merged {
 		pr.State = faberv1beta1.PullRequestStateMerged
@@ -315,25 +349,25 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 			commitSHA = sha
 		}
 	} else if useAutoMerge || (mergeRes != nil && mergeRes.Enabled) {
-		statusLabel = "auto_merge_enabled"
+		mergeOutcome = "auto_merge_enabled"
 		msg = fmt.Sprintf("pull request #%d auto-merge enabled after human approval by %s", pr.Number, cp.DecidedBy)
 	}
 
 	appendActionResultStatus(run, faberv1beta1.ActionResultStatus{
 		ActionName: openPRRoute.Action.Name,
 		Kind:       openPRRoute.Action.Kind,
-		Status:     statusLabel,
+		Status:     "succeeded",
 		Target:     pr.URL,
 		Message:    truncateTo(msg, 1024),
 		ExecutedAt: &nowTS,
 	})
-	markPostMergeVerificationPending(run, openPRRoute, commitSHA, &nowTS, fmt.Sprintf("human-approved PR #%d (%s), awaiting post-merge verification", pr.Number, statusLabel))
+	markPostMergeVerificationPending(run, openPRRoute, commitSHA, &nowTS, fmt.Sprintf("human-approved PR #%d (%s), awaiting post-merge verification", pr.Number, mergeOutcome))
 
 	if logger != nil {
 		logger.Info("approved open pull request merged",
 			slog.Int("pr", int(pr.Number)),
 			slog.String("decided_by", cp.DecidedBy),
-			slog.String("status", statusLabel),
+			slog.String("status", mergeOutcome),
 		)
 	}
 	return remaining, true, nil
