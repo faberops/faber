@@ -986,6 +986,7 @@ func (r *AutomationRunReconciler) failApprovedResume(
 		}
 		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1beta1.RunPhaseFailed), tier, triggerSrc, finishedAt.Sub(startedAt), steps)
 	}
+	r.reopenHalfOpenCircuit(ctx, auto, connectors, run, cp.RunID, finishedAt)
 	if !wasMergeBlocked {
 		r.notifyRunFailed(ctx, auto, connectors, run, cp.RunID, err.Error())
 	}

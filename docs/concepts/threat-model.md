@@ -40,7 +40,7 @@ Before any commit, PR, or `WaitingApproval` checkpoint is accepted, `internal/op
 ### 4. Cost, Loop, and Storm Containment
 
 - **External Governor**: Enforces `maxSteps`, `maxInputTokens`, `maxOutputTokens`, `maxCostUsd`, wall-clock `timeout`, and consecutive identical tool-call loop detection outside the LLM.
-- **Rolling 24h Spend Caps and Circuit Breakers**: `--global-max-cost-usd-24h`, `--namespace-max-cost-usd-24h`, and per-policy `maxConsecutiveFailures` with `circuitOpenCooldown` halt runaway loops automatically.
+- **Rolling 24h Spend Caps and Circuit Breakers**: `--global-max-cost-usd-24h` and `--namespace-max-cost-usd-24h` limit rolling LLM spend. The per-Automation breaker opens after five consecutive failures by default and pauses Kubernetes watch runs for a 30-minute cooldown. Override these defaults with `spec.parameters.maxConsecutiveFailures` and `spec.parameters.circuitOpenCooldown`. When the cooldown ends, the breaker becomes half-open and the next run is a trial. A successful trial closes the breaker. A failed trial reopens it and starts a fresh cooldown. Use `faberctl circuit reset <automation> --namespace <namespace>` or **Reset circuit** in Proba to resume before the cooldown ends and disregard failures recorded before the reset.
 - **Three-Layer Watch Storm Guard**: Post-settle live object CEL re-checks, per-policy `maxQueuedRuns` queue caps, and starter CEL exclusions stop cascade storms before LLM or sandbox resources are allocated.
 
 ### 5. Supply Chain, UI Hardening, and Auditability

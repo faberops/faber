@@ -138,6 +138,10 @@ func (r *AutomationReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 
+	if failureRecheck := recheckConsecutiveFailureCircuit(&auto, now); failureRecheck > 0 {
+		recheckAfter = failureRecheck
+	}
+
 	if valErr == nil && resolved != nil {
 		pb := resolved.Playbook
 		if r.Cron != nil {
