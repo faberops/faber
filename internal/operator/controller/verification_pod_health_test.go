@@ -319,3 +319,41 @@ func TestMaybeMergeAlreadyOpenPRRetriesTransientBaseBranchModified(t *testing.T)
 		t.Fatalf("expected PR state merged, got %q", run.Status.PR.State)
 	}
 }
+
+func TestRolloutSettleGraceAndTransientClassification(t *testing.T) {
+	t.Parallel()
+	if got := rolloutSettleGrace(30 * time.Minute); got != 3*time.Minute {
+		t.Fatalf("rolloutSettleGrace(30m) = %v, want 3m", got)
+	}
+	if got := rolloutSettleGrace(4 * time.Minute); got != time.Minute {
+		t.Fatalf("rolloutSettleGrace(4m) = %v, want 1m", got)
+	}
+	if got := rolloutSettleGrace(time.Minute); got != 0 {
+		t.Fatalf("rolloutSettleGrace(1m) = %v, want 0", got)
+	}
+
+	transient := []string{
+		"pod network/cloudflare-tunnel-7d65758f87-wrptq container app is not ready",
+		"pod network/cloudflare-tunnel-7d65758f87-wrptq phase is Pending",
+		"deployment network/cloudflare-tunnel unhealthy: available=0/1 unavailable=1",
+		"deployment network/cloudflare-tunnel observedGeneration 3 behind generation 4",
+	}
+	for _, msg := range transient {
+		if !isTransientRolloutMessage(msg) {
+			t.Errorf("isTransientRolloutMessage(%q) = false, want true", msg)
+		}
+	}
+
+	hard := []string{
+		"pod network/cloudflare-tunnel container app waiting: CrashLoopBackOff",
+		"pod network/cloudflare-tunnel container app waiting: ImagePullBackOff",
+		"pod network/cloudflare-tunnel container app OOMKilled and not ready",
+		"pod network/cloudflare-tunnel is in Failed phase (Evicted)",
+		"deployment network/cloudflare-tunnel rollout exceeded progress deadline: timeout",
+	}
+	for _, msg := range hard {
+		if isTransientRolloutMessage(msg) {
+			t.Errorf("isTransientRolloutMessage(%q) = true, want false", msg)
+		}
+	}
+}
