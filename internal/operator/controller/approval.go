@@ -58,33 +58,35 @@ type CheckpointUsage struct {
 // store.Checkpoint.CheckpointBlob when a run pauses for human approval after
 // sandbox teardown.
 type RunCheckpoint struct {
-	Output               json.RawMessage                 `json:"output,omitempty"`
-	Diff                 *sandbox.DiffResult             `json:"diff,omitempty"`
-	Validation           *sandbox.ValidationResult       `json:"validation,omitempty"`
-	DiffArtifactID       string                          `json:"diffArtifactId,omitempty"`
-	ValidationArtifactID string                          `json:"validationArtifactId,omitempty"`
-	VerifierSummary      string                          `json:"verifierSummary,omitempty"`
-	VerifierModel        string                          `json:"verifierModel,omitempty"`
-	SandboxClass         string                          `json:"sandboxClass,omitempty"`
-	ValidatorCommand     string                          `json:"validatorCommand,omitempty"`
-	RenderedDiffSummary  string                          `json:"renderedDiffSummary,omitempty"`
-	UpstreamSummary      string                          `json:"upstreamSummary,omitempty"`
-	UpstreamDiffSummary  string                          `json:"upstreamDiffSummary,omitempty"`
-	FanOutImpactMatrix   string                          `json:"fanOutImpactMatrix,omitempty"`
-	Evidence             *faberv1beta1.EvidenceStatus    `json:"evidence,omitempty"`
-	EvidenceInput        *effective.EvidenceInput        `json:"evidenceInput,omitempty"`
-	MatchedRouteNames    []string                        `json:"matchedRouteNames,omitempty"`
-	SuggestedRule        string                          `json:"suggestedRule,omitempty"`
-	Lesson               string                          `json:"lesson,omitempty"`
-	RootCause            string                          `json:"rootCause,omitempty"`
-	TargetPath           string                          `json:"targetPath,omitempty"`
-	Tier                 int                             `json:"tier"`
-	Steps                int                             `json:"steps"`
-	Usage                CheckpointUsage                 `json:"usage"`
-	StartedAt            time.Time                       `json:"startedAt"`
-	ModelPrimary         string                          `json:"modelPrimary,omitempty"`
-	TriggeredBy          string                          `json:"triggeredBy,omitempty"`
-	PR                   *faberv1beta1.PullRequestStatus `json:"pr,omitempty"`
+	Output               json.RawMessage                   `json:"output,omitempty"`
+	Diff                 *sandbox.DiffResult               `json:"diff,omitempty"`
+	Validation           *sandbox.ValidationResult         `json:"validation,omitempty"`
+	DiffArtifactID       string                            `json:"diffArtifactId,omitempty"`
+	ValidationArtifactID string                            `json:"validationArtifactId,omitempty"`
+	VerifierSummary      string                            `json:"verifierSummary,omitempty"`
+	VerifierModel        string                            `json:"verifierModel,omitempty"`
+	SandboxClass         string                            `json:"sandboxClass,omitempty"`
+	ValidatorCommand     string                            `json:"validatorCommand,omitempty"`
+	RenderedDiffSummary  string                            `json:"renderedDiffSummary,omitempty"`
+	UpstreamSummary      string                            `json:"upstreamSummary,omitempty"`
+	UpstreamDiffSummary  string                            `json:"upstreamDiffSummary,omitempty"`
+	FanOutImpactMatrix   string                            `json:"fanOutImpactMatrix,omitempty"`
+	Evidence             *faberv1beta1.EvidenceStatus      `json:"evidence,omitempty"`
+	EvidenceInput        *effective.EvidenceInput          `json:"evidenceInput,omitempty"`
+	MatchedRouteNames    []string                          `json:"matchedRouteNames,omitempty"`
+	SuggestedRule        string                            `json:"suggestedRule,omitempty"`
+	Lesson               string                            `json:"lesson,omitempty"`
+	RootCause            string                            `json:"rootCause,omitempty"`
+	TargetPath           string                            `json:"targetPath,omitempty"`
+	Tier                 int                               `json:"tier"`
+	Steps                int                               `json:"steps"`
+	Usage                CheckpointUsage                   `json:"usage"`
+	StartedAt            time.Time                         `json:"startedAt"`
+	ModelPrimary         string                            `json:"modelPrimary,omitempty"`
+	TriggeredBy          string                            `json:"triggeredBy,omitempty"`
+	PR                   *faberv1beta1.PullRequestStatus   `json:"pr,omitempty"`
+	Verification         *faberv1beta1.VerificationStatus  `json:"verification,omitempty"`
+	TrustDecision        *faberv1beta1.TrustDecisionStatus `json:"trustDecision,omitempty"`
 }
 
 type resolvedApproverACL struct {
@@ -218,6 +220,14 @@ func (r *AutomationRunReconciler) pauseForApproval(
 	if run.Status.PR != nil {
 		prCopy = run.Status.PR.DeepCopy()
 	}
+	var verCopy *faberv1beta1.VerificationStatus
+	if run.Status.Verification != nil {
+		verCopy = run.Status.Verification.DeepCopy()
+	}
+	var tdCopy *faberv1beta1.TrustDecisionStatus
+	if run.Status.TrustDecision != nil {
+		tdCopy = run.Status.TrustDecision.DeepCopy()
+	}
 
 	payload := RunCheckpoint{
 		Output:            append([]byte(nil), output...),
@@ -237,10 +247,12 @@ func (r *AutomationRunReconciler) pauseForApproval(
 			ReasoningTokens: storeRun.ReasoningTokens,
 			CostUSD:         storeRun.CostUSD,
 		},
-		StartedAt:    startedAt,
-		ModelPrimary: storeRun.ModelPrimary,
-		TriggeredBy:  strings.TrimSpace(run.Spec.Actor),
-		PR:           prCopy,
+		StartedAt:     startedAt,
+		ModelPrimary:  storeRun.ModelPrimary,
+		TriggeredBy:   strings.TrimSpace(run.Spec.Actor),
+		PR:            prCopy,
+		Verification:  verCopy,
+		TrustDecision: tdCopy,
 	}
 	if tier1Res != nil {
 		payload.Diff = tier1Res.Diff
@@ -1299,6 +1311,18 @@ func (r *AutomationRunReconciler) syncPendingApprovalStatus(ctx context.Context,
 			}
 			if run.Status.Evidence == nil && payload.Evidence != nil {
 				run.Status.Evidence = payload.Evidence.DeepCopy()
+				hydrated = true
+			}
+			if run.Status.PR == nil && payload.PR != nil {
+				run.Status.PR = payload.PR.DeepCopy()
+				hydrated = true
+			}
+			if run.Status.Verification == nil && payload.Verification != nil {
+				run.Status.Verification = payload.Verification.DeepCopy()
+				hydrated = true
+			}
+			if run.Status.TrustDecision == nil && payload.TrustDecision != nil {
+				run.Status.TrustDecision = payload.TrustDecision.DeepCopy()
 				hydrated = true
 			}
 		}

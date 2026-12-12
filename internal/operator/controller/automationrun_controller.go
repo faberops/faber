@@ -786,7 +786,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 				}
 			}
 			if isUpgradeRun {
-				_, _, captured.RenderedDiffSummary = inspectFastPathRenderedDiff(diff, captured.Validation)
+				_, _, captured.RenderedDiffSummary = inspectRenderedDiffSafety(diff, captured.Validation, false)
 			}
 			tier1Res = captured
 			return nil

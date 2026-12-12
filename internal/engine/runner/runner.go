@@ -311,7 +311,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result *RunResult, er
 		start := time.Now()
 		turnSysPrompt := req.SystemPrompt
 		if codeModeActive {
-			turnSysPrompt = strings.TrimSpace(turnSysPrompt) + "\n\nStarlark Code Mode (run_script) is active for read-only Kubernetes, metrics, logs, OCI, and memory tools. Use batch([call(fn, ...), ...]) inside one run_script invocation to gather and filter evidence in parallel rather than calling tools one by one."
+			turnSysPrompt = strings.TrimSpace(turnSysPrompt) + "\n\nStarlark Code Mode (run_script) is active for read-only Kubernetes, metrics, logs, OCI, and memory tools. Use batch([call(fn, ...), ...]) inside one run_script invocation to gather and filter evidence in parallel rather than calling tools one by one. For sandbox inspection, edits, and offline validation, batch related commands into a single sandbox_run_cmd call instead of issuing many small sequential commands."
+		}
+		if budgetNotice := formatTurnBudgetNotice(turnCtx, gov); budgetNotice != "" {
+			turnSysPrompt = strings.TrimSpace(turnSysPrompt) + "\n\n" + budgetNotice
 		}
 		invokeOnce := func(model, fallback string) (*llm.Response, error) {
 			attemptCtx := tCtx
@@ -783,6 +786,36 @@ const (
 	defaultPerTurnTimeout         = 90 * time.Second
 	defaultMaxSelfCorrectAttempts = 2
 )
+
+func formatTurnBudgetNotice(ctx context.Context, gov *governor.Governor) string {
+	if gov == nil {
+		return ""
+	}
+	st := gov.Stats()
+	maxSteps := gov.MaxSteps()
+	nearStepCap := maxSteps >= 5 && st.Steps*10 >= maxSteps*6
+	var remaining time.Duration
+	nearTimeCap := false
+	if ctx != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			remaining = time.Until(dl)
+			if remaining > 0 && remaining <= 2*time.Minute {
+				nearTimeCap = true
+			}
+		}
+	}
+	if !nearStepCap && !nearTimeCap {
+		return ""
+	}
+	var parts []string
+	if maxSteps > 0 {
+		parts = append(parts, fmt.Sprintf("turn %d/%d", st.Steps+1, maxSteps))
+	}
+	if remaining > 0 {
+		parts = append(parts, fmt.Sprintf("%s remaining", remaining.Round(time.Second)))
+	}
+	return fmt.Sprintf("Budget notice (%s): stop exploratory reads, batch any remaining edit or validation into one command, and call submit_result now.", strings.Join(parts, ", "))
+}
 
 func isRetryableLLMTurnError(err error) bool {
 	if err == nil || governor.IsGovernorError(err) {

@@ -315,6 +315,10 @@ func isFastPathUpgradeEligible(in *upgrades.RunInput) bool {
 // for destructive or schema-breaking mutations (CRD edits, PVC/StorageClass/selector
 // changes, RBAC privilege expansions, or unexpected deletions).
 func inspectFastPathRenderedDiff(diff *sandbox.DiffResult, validation *sandbox.ValidationResult) (clean bool, reason string, summary string) {
+	return inspectRenderedDiffSafety(diff, validation, true)
+}
+
+func inspectRenderedDiffSafety(diff *sandbox.DiffResult, validation *sandbox.ValidationResult, fastPath bool) (clean bool, reason string, summary string) {
 	if diff == nil || (len(diff.Additions) == 0 && len(diff.Deletions) == 0) {
 		return false, "empty_diff", "No files were changed by deterministic patch."
 	}
@@ -395,8 +399,13 @@ func inspectFastPathRenderedDiff(diff *sandbox.DiffResult, validation *sandbox.V
 		}
 	}
 
-	summary = fmt.Sprintf("Deterministic $0 fast path updated %d file(s) (%d line(s) changed) with 0 LLM calls and zero CRD/PVC/RBAC breaks.",
-		diff.ChangedFiles, diff.ChangedLines)
+	if fastPath {
+		summary = fmt.Sprintf("Deterministic $0 fast path updated %d file(s) (%d line(s) changed) with 0 LLM calls and zero CRD/PVC/RBAC breaks.",
+			diff.ChangedFiles, diff.ChangedLines)
+	} else {
+		summary = fmt.Sprintf("Validated diff updated %d file(s) (%d line(s) changed) with zero CRD/PVC/RBAC breaks.",
+			diff.ChangedFiles, diff.ChangedLines)
+	}
 	return true, "", summary
 }
 
