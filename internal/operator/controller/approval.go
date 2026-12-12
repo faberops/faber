@@ -389,7 +389,15 @@ func (r *AutomationRunReconciler) reconcileWaitingApproval(
 		return ctrl.Result{}, fmt.Errorf("controller: load approval checkpoint %q: %w", runID, err)
 	}
 
-	if r.isCancellationRequested(run, runID) && cp.Decision == store.ApprovalDecisionPending {
+	cancelRequested := r.isCancellationRequested(run, runID)
+	if cancelRequested && cp.Decision == store.ApprovalDecisionApproved && run.Status.PRMergeRetry != nil {
+		startedAt := now
+		if run.Status.StartedAt != nil {
+			startedAt = run.Status.StartedAt.UTC()
+		}
+		return ctrl.Result{}, r.cancelRun(ctx, run, cp.PolicyName, runID, startedAt, now, int(run.Status.Steps), 0, nil)
+	}
+	if cancelRequested && cp.Decision == store.ApprovalDecisionPending {
 		decided, decErr := r.Store.DecideCheckpoint(ctx, runID, store.ApprovalDecisionRejected, "cancel", "automation run cancelled", now)
 		if decErr == nil {
 			cp = decided
@@ -1017,6 +1025,9 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 		reason = "ApprovalExpired"
 		eventType = store.EventRunApprovalExpired
 		msg = "approval expired without human decision"
+		if strings.HasPrefix(cp.Comment, "superseded by ") {
+			msg = cp.Comment
+		}
 	}
 
 	if stRun == nil {
@@ -1113,6 +1124,13 @@ func (r *AutomationRunReconciler) finalizeRejectedOrExpiredCheckpoint(
 			return nil
 		}
 		hydrateStatusFromCheckpoint(run, payload, cp)
+		if cp.Decision == store.ApprovalDecisionExpired && !strings.HasPrefix(cp.Comment, "superseded by ") {
+			r.closeAbandonedUpgradePR(ctx, run, cp.RepoName, msg)
+			if r.Store != nil && run.Status.PR != nil && stRun.PRState != string(run.Status.PR.State) {
+				stRun.PRState = string(run.Status.PR.State)
+				r.persistStoreRun(ctx, stRun)
+			}
+		}
 		run.Status.ObservedGeneration = run.Generation
 		run.Status.Phase = faberv1beta1.RunPhaseCancelled
 		run.Status.FinishedAt = &finishedMeta

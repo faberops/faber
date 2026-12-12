@@ -838,7 +838,7 @@ func (p *DependencyScanPoller) ScanOnce(
 	})
 
 	for _, proposal := range planned {
-		if p.reconcileExistingUpgradeGate(ctx, namespace, automationName, proposal, now) {
+		if p.reconcileExistingUpgradeGate(ctx, namespace, automationName, repo, proposal, now) {
 			continue
 		}
 		if p.isFailedUpgradeCoolingDown(ctx, namespace, automationName, proposal.Key, now) {
@@ -1145,19 +1145,18 @@ func canonicalRepoSlug(repo *faberv1beta1.Repository) string {
 	return repo.Name
 }
 
+func (p *DependencyScanPoller) buildForge(ctx context.Context, repo *faberv1beta1.Repository) (forge.Forge, error) {
+	if p.forgeFactory != nil {
+		return p.forgeFactory(ctx, repo)
+	}
+	return forge.NewFromRepository(ctx, p.emitter.secretReader(), repo, p.httpClient, p.emitter.metrics, p.now)
+}
+
 func (p *DependencyScanPoller) readRepoFiles(ctx context.Context, repo *faberv1beta1.Repository, ref string) (map[string][]byte, error) {
 	if p.repoFileReader != nil {
 		return p.repoFileReader.ReadRepoFiles(ctx, repo, ref)
 	}
-	var (
-		drv forge.Forge
-		err error
-	)
-	if p.forgeFactory != nil {
-		drv, err = p.forgeFactory(ctx, repo)
-	} else {
-		drv, err = forge.NewFromRepository(ctx, p.emitter.secretReader(), repo, p.httpClient, p.emitter.metrics, p.now)
-	}
+	drv, err := p.buildForge(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -1916,6 +1915,7 @@ func extractRunUpgradeKeyAndSlot(r *faberv1beta1.AutomationRun) (key, slot strin
 func (p *DependencyScanPoller) reconcileExistingUpgradeGate(
 	ctx context.Context,
 	namespace, automationName string,
+	repo *faberv1beta1.Repository,
 	proposal upgrades.PlannedUpgrade,
 	now time.Time,
 ) bool {
@@ -1952,7 +1952,8 @@ func (p *DependencyScanPoller) reconcileExistingUpgradeGate(
 			}
 			continue
 		}
-		if r.Status.Phase == faberv1beta1.RunPhaseWaitingApproval {
+		if r.Status.Phase == faberv1beta1.RunPhaseWaitingApproval &&
+			(r.Status.Approval == nil || r.Status.Approval.State == faberv1beta1.ApprovalStatePending) {
 			staleWaiting = append(staleWaiting, r)
 			continue
 		}
@@ -1968,7 +1969,9 @@ func (p *DependencyScanPoller) reconcileExistingUpgradeGate(
 	}
 
 	for _, stale := range staleWaiting {
-		p.supersedeWaitingApprovalRun(ctx, stale, proposal.Key, now)
+		if !p.supersedeWaitingApprovalRun(ctx, stale, repo, proposal.Key, now) {
+			return true
+		}
 	}
 	return false
 }
@@ -1976,26 +1979,67 @@ func (p *DependencyScanPoller) reconcileExistingUpgradeGate(
 func (p *DependencyScanPoller) supersedeWaitingApprovalRun(
 	ctx context.Context,
 	run *faberv1beta1.AutomationRun,
+	repo *faberv1beta1.Repository,
 	supersededBy string,
 	now time.Time,
-) {
-	if run == nil {
-		return
-	}
+) bool {
 	msg := "superseded by " + supersededBy
 	nowUTC := now.UTC()
 	nowMeta := metav1.NewTime(nowUTC)
 
-	orig := run.DeepCopy()
-	if run.Annotations == nil {
-		run.Annotations = map[string]string{}
+	runID := strings.TrimSpace(run.Status.TranscriptRef)
+	if runID == "" && run.Annotations != nil {
+		runID = strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationRunID])
 	}
-	run.Annotations[faberv1beta1.AnnotationCancelRequested] = "true"
-	if err := p.emitter.k8sClient.Patch(ctx, run, client.MergeFrom(orig)); err != nil {
-		p.logger.Warn("dependencyScan annotate superseded run failed",
-			slog.String("run", run.Name),
-			slog.Any("error", err),
-		)
+	if runID == "" {
+		runID = strings.TrimSpace(string(run.UID))
+	}
+	var stRun *store.Run
+	if p.emitter.store != nil {
+		if runID != "" {
+			if r, err := p.emitter.store.GetRun(ctx, runID); err == nil {
+				stRun = r
+			}
+		}
+		if stRun == nil {
+			if r, err := p.emitter.store.GetRunByNamespacedName(ctx, run.Namespace, run.Name); err == nil {
+				stRun = r
+				runID = r.ID
+			}
+		}
+	}
+	// Claim the pending checkpoint before retiring its PR so a concurrent human approval wins cleanly.
+	if p.fullStore != nil && runID != "" {
+		if _, err := p.fullStore.DecideCheckpoint(ctx, runID, store.ApprovalDecisionExpired, "system", msg, nowUTC); err != nil && !errors.Is(err, store.ErrNotFound) {
+			if !errors.Is(err, store.ErrConflict) {
+				p.logger.Warn("dependencyScan expire superseded approval checkpoint failed",
+					slog.String("run_id", runID), slog.Any("error", err))
+			}
+			return false
+		}
+	}
+
+	if pr := run.Status.PR; pr != nil && pr.State == faberv1beta1.PullRequestStateOpen && pr.Number > 0 {
+		drv, err := p.buildForge(ctx, repo)
+		if err == nil {
+			err = forge.CloseAbandonedUpgradePR(ctx, drv, pr, msg)
+		}
+		if err != nil {
+			p.logger.Warn("dependencyScan close superseded upgrade PR failed",
+				slog.String("run", run.Name), slog.Int("pr", int(pr.Number)), slog.Any("error", err))
+		}
+	}
+	if stRun != nil {
+		stRun.Phase = string(faberv1beta1.RunPhaseCancelled)
+		stRun.Error = msg
+		stRun.FinishedAt = &nowUTC
+		if run.Status.PR != nil {
+			stRun.PRState = string(run.Status.PR.State)
+		}
+		if err := p.emitter.store.UpdateRun(ctx, stRun); err != nil {
+			p.logger.Warn("dependencyScan update superseded store run failed",
+				slog.String("run_id", stRun.ID), slog.Any("error", err))
+		}
 	}
 
 	run.Status.Phase = faberv1beta1.RunPhaseCancelled
@@ -2008,53 +2052,20 @@ func (p *DependencyScanPoller) supersedeWaitingApprovalRun(
 		// Fake clients without status subresource may only support plain Update.
 		if updErr := p.emitter.k8sClient.Update(ctx, run); updErr != nil {
 			p.logger.Warn("dependencyScan mark superseded run cancelled failed",
-				slog.String("run", run.Name),
-				slog.Any("error", err),
-			)
+				slog.String("run", run.Name), slog.Any("error", err))
 		}
 	}
-
-	runID := strings.TrimSpace(run.Status.TranscriptRef)
-	if runID == "" && run.Annotations != nil {
-		runID = strings.TrimSpace(run.Annotations[faberv1beta1.AnnotationRunID])
+	orig := run.DeepCopy()
+	if run.Annotations == nil {
+		run.Annotations = map[string]string{}
 	}
-	if runID == "" {
-		runID = strings.TrimSpace(string(run.UID))
-	}
-	if p.emitter.store != nil {
-		var stRun *store.Run
-		if runID != "" {
-			if r, err := p.emitter.store.GetRun(ctx, runID); err == nil {
-				stRun = r
-			}
-		}
-		if stRun == nil {
-			if r, err := p.emitter.store.GetRunByNamespacedName(ctx, run.Namespace, run.Name); err == nil {
-				stRun = r
-				runID = r.ID
-			}
-		}
-		if stRun != nil {
-			stRun.Phase = string(faberv1beta1.RunPhaseCancelled)
-			stRun.Error = msg
-			stRun.FinishedAt = &nowUTC
-			if err := p.emitter.store.UpdateRun(ctx, stRun); err != nil {
-				p.logger.Warn("dependencyScan update superseded store run failed",
-					slog.String("run_id", stRun.ID),
-					slog.Any("error", err),
-				)
-			}
-		}
+	run.Annotations[faberv1beta1.AnnotationCancelRequested] = "true"
+	if err := p.emitter.k8sClient.Patch(ctx, run, client.MergeFrom(orig)); err != nil {
+		p.logger.Warn("dependencyScan annotate superseded run failed",
+			slog.String("run", run.Name), slog.Any("error", err))
 	}
 
 	if p.fullStore != nil && runID != "" {
-		if _, err := p.fullStore.DecideCheckpoint(ctx, runID, store.ApprovalDecisionExpired, "system", msg, nowUTC); err != nil &&
-			!errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrConflict) {
-			p.logger.Warn("dependencyScan expire superseded approval checkpoint failed",
-				slog.String("run_id", runID),
-				slog.Any("error", err),
-			)
-		}
 		payload, marshalErr := json.Marshal(map[string]any{
 			"phase":  string(faberv1beta1.RunPhaseCancelled),
 			"reason": msg,
@@ -2082,6 +2093,7 @@ func (p *DependencyScanPoller) supersedeWaitingApprovalRun(
 		slog.String("superseded_run", run.Name),
 		slog.String("superseded_by", supersededBy),
 	)
+	return true
 }
 
 func buildObservationMetadata(

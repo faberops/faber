@@ -288,6 +288,7 @@ type fakeForgeClient struct {
 	mu            sync.Mutex
 	prCalls       []forge.SyncPRRequest
 	closedPRs     []int
+	closeComments []string
 	commentCalls  []forge.CommentOnPRRequest
 	reactionCalls []forge.AddReactionRequest
 	issueCalls    []forge.CreateIssueRequest
@@ -382,9 +383,10 @@ func (f *fakeForgeClient) ListPullRequestReviewComments(context.Context, int) ([
 	return nil, nil
 }
 
-func (f *fakeForgeClient) ClosePullRequestWithComment(_ context.Context, prNumber int, _ string) error {
+func (f *fakeForgeClient) ClosePullRequestWithComment(_ context.Context, prNumber int, comment string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.closeComments = append(f.closeComments, comment)
 	if f.closeErr != nil {
 		return f.closeErr
 	}

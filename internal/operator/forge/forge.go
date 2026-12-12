@@ -178,6 +178,23 @@ type Forge interface {
 	ClosePullRequestWithComment(ctx context.Context, prNumber int, comment string) error
 }
 
+// CloseAbandonedUpgradePR closes an open upgrade PR without deleting its branch.
+func CloseAbandonedUpgradePR(ctx context.Context, drv Forge, pr *faberv1beta1.PullRequestStatus, reason string) error {
+	info, err := drv.GetPullRequestInfo(ctx, int(pr.Number))
+	if err != nil {
+		return err
+	}
+	if info != nil && (info.State == faberv1beta1.PullRequestStateClosed || info.State == faberv1beta1.PullRequestStateMerged) {
+		pr.State = info.State
+		return nil
+	}
+	if err := drv.ClosePullRequestWithComment(ctx, int(pr.Number), "Faber is closing this upgrade PR because the run ended: "+reason+"."); err != nil {
+		return err
+	}
+	pr.State = faberv1beta1.PullRequestStateClosed
+	return nil
+}
+
 // Client extends Forge with v1.4.0 write action operations (issue creation,
 // PR commenting, author-guarded push-to-PR, auto-merge and direct merge) implemented
 // across GitHub, GitLab, Gitea and Forgejo, plus the v2.1 review primitives

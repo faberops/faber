@@ -35,6 +35,40 @@ func isDependencyUpgradeRun(run *faberv1beta1.AutomationRun) bool {
 		strings.HasPrefix(run.Spec.DedupeKey, "upgrade/"))
 }
 
+func (r *AutomationRunReconciler) closeAbandonedUpgradePR(ctx context.Context, run *faberv1beta1.AutomationRun, repoName, reason string) {
+	if !isDependencyUpgradeRun(run) || run.Status.PR == nil ||
+		run.Status.PR.State != faberv1beta1.PullRequestStateOpen || run.Status.PR.Number <= 0 {
+		return
+	}
+	err := r.closeUpgradePR(ctx, run, repoName, reason)
+	if err != nil {
+		r.logger().Warn("close abandoned upgrade PR failed", slog.String("run", run.Name),
+			slog.Int("pr", int(run.Status.PR.Number)), slog.Any("error", err))
+	}
+}
+
+func (r *AutomationRunReconciler) closeUpgradePR(ctx context.Context, run *faberv1beta1.AutomationRun, repoName, reason string) error {
+	if repoName == "" {
+		var auto faberv1beta1.Automation
+		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.AutomationRef.Name}, &auto); err != nil {
+			return err
+		}
+		if len(auto.Spec.RepositoryRefs) != 1 {
+			return errors.New("cannot identify the repository for the abandoned upgrade PR")
+		}
+		repoName = auto.Spec.RepositoryRefs[0].Name
+	}
+	var repo faberv1beta1.Repository
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: repoName}, &repo); err != nil {
+		return err
+	}
+	drv, err := r.buildForge(ctx, &repo)
+	if err != nil {
+		return err
+	}
+	return forge.CloseAbandonedUpgradePR(ctx, drv, run.Status.PR, reason)
+}
+
 // deferUpgradeMerge persists the retry schedule before attempting the first notices.
 func (r *AutomationRunReconciler) deferUpgradeMerge(ctx context.Context, resolved *ResolvedAutomation, run *faberv1beta1.AutomationRun, cp *store.Checkpoint, now time.Time, cause error) error {
 	retry := run.Status.PRMergeRetry

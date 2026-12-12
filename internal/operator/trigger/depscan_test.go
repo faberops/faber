@@ -962,8 +962,8 @@ func TestCountOpenUpgradeRuns(t *testing.T) {
 	makeRun := func(name string, phase faberv1beta1.RunPhase, pr *faberv1beta1.PullRequestStatus) *faberv1beta1.AutomationRun {
 		return &faberv1beta1.AutomationRun{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name},
-			Spec: faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: "upgrades"}},
-			Status: faberv1beta1.AutomationRunStatus{Phase: phase, PR: pr},
+			Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: "upgrades"}},
+			Status:     faberv1beta1.AutomationRunStatus{Phase: phase, PR: pr},
 		}
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
@@ -977,6 +977,17 @@ func TestCountOpenUpgradeRuns(t *testing.T) {
 	if got := p.countOpenUpgradeRuns(context.Background(), "ns", "upgrades"); got != 1 {
 		t.Fatalf("open upgrade runs = %d, want 1", got)
 	}
+}
+
+type supersededUpgradeForge struct {
+	stubPRForgeClient
+	number  int
+	comment string
+}
+
+func (f *supersededUpgradeForge) ClosePullRequestWithComment(_ context.Context, number int, comment string) error {
+	f.number, f.comment = number, comment
+	return nil
 }
 
 func TestDependencyScanActiveGateDedupeAndSupersede(t *testing.T) {
@@ -1062,6 +1073,7 @@ func TestDependencyScanActiveGateDedupeAndSupersede(t *testing.T) {
 		Status: faberv1beta1.AutomationRunStatus{
 			Phase:         faberv1beta1.RunPhaseWaitingApproval,
 			TranscriptRef: manualRunID,
+			PR:            &faberv1beta1.PullRequestStatus{Number: 34, State: faberv1beta1.PullRequestStateOpen},
 			Approval: &faberv1beta1.ApprovalStatus{
 				Required: true,
 				State:    faberv1beta1.ApprovalStatePending,
@@ -1075,6 +1087,8 @@ func TestDependencyScanActiveGateDedupeAndSupersede(t *testing.T) {
 		PolicyName: auto.Name,
 		RepoName:   repo.Name,
 		DedupeKey:  manualRun.Spec.DedupeKey,
+		PRNumber:   34,
+		PRState:    string(faberv1beta1.PullRequestStateOpen),
 		Phase:      string(faberv1beta1.RunPhaseWaitingApproval),
 		StartedAt:  now.Add(-2 * time.Hour),
 	}); err != nil {
@@ -1111,9 +1125,13 @@ spec:
 	}
 
 	latestVersion := "1.43.6"
+	fc := &supersededUpgradeForge{}
 	poller, err := NewDependencyScanPoller(DependencyScanPollerConfig{
 		K8sClient: k8sClient,
 		Store:     st,
+		ForgeFactory: func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) {
+			return fc, nil
+		},
 		RepoFileReader: RepoFileTreeReaderFunc(func(_ context.Context, _ *faberv1beta1.Repository, _ string) (map[string][]byte, error) {
 			return repoFiles, nil
 		}),
@@ -1154,6 +1172,13 @@ spec:
 	}
 	if !strings.Contains(updatedManual.Status.Error, "superseded by") {
 		t.Fatalf("expected superseded error reason, got %q", updatedManual.Status.Error)
+	}
+	if updatedManual.Status.PR.State != faberv1beta1.PullRequestStateClosed || fc.number != 34 || !strings.Contains(fc.comment, "superseded by") {
+		t.Fatalf("expected close with a supersession comment, got PR=%+v number=%d comment=%q", updatedManual.Status.PR, fc.number, fc.comment)
+	}
+	stored, err := st.GetRun(context.Background(), manualRunID)
+	if err != nil || stored.PRState != string(faberv1beta1.PullRequestStateClosed) {
+		t.Fatalf("expected stored PR state closed, got %+v and %v", stored, err)
 	}
 	cp, err := st.GetCheckpoint(context.Background(), manualRunID)
 	if err != nil {

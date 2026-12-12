@@ -306,6 +306,67 @@ func TestHITLOpenPRAutoMergeOnGitHubApproval(t *testing.T) {
 	}
 }
 
+func TestAbandonedUpgradePRClosure(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		expire, fail bool
+	}{
+		{name: "expiry", reason: "approval expired without human decision", expire: true},
+		{name: "cancellation", reason: "cancelled by operator"},
+		{name: "forge failure", reason: "approval expired without human decision", expire: true, fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rec, fc, st, key := setupHITLAutoMergeHarness(t, nil)
+			request := ctrl.Request{NamespacedName: key}
+			reconcile := func() {
+				t.Helper()
+				if _, err := rec.Reconcile(ctx, request); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reconcile()
+			var run faberv1beta1.AutomationRun
+			if err := rec.Get(ctx, key, &run); err != nil {
+				t.Fatal(err)
+			}
+			if tc.fail {
+				fc.closeErr = errors.New("forge unavailable")
+			}
+			if tc.expire {
+				rec.Now = fixedClock(run.Status.Approval.ExpiresAt.Add(time.Minute))
+			} else {
+				if run.Annotations == nil {
+					run.Annotations = map[string]string{}
+				}
+				run.Annotations[faberv1beta1.AnnotationCancelRequested] = "true"
+				if err := rec.Update(ctx, &run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reconcile()
+			reconcile()
+			if err := rec.Get(ctx, key, &run); err != nil {
+				t.Fatal(err)
+			}
+			expectedState := faberv1beta1.PullRequestStateClosed
+			if tc.fail {
+				expectedState = faberv1beta1.PullRequestStateOpen
+			}
+			if run.Status.Phase != faberv1beta1.RunPhaseCancelled || run.Status.PR.State != expectedState {
+				t.Fatalf("unexpected abandoned run status: %+v", run.Status)
+			}
+			stRun, err := st.GetRun(ctx, resolveRunID(&run))
+			if err != nil || stRun.PRState != string(expectedState) || stRun.PRNumber != 77 {
+				t.Fatalf("unexpected abandoned store run: %+v, %v", stRun, err)
+			}
+			if len(fc.closeComments) != 1 || !strings.Contains(fc.closeComments[0], tc.reason) {
+				t.Fatalf("expected one close comment with %q, got %v", tc.reason, fc.closeComments)
+			}
+		})
+	}
+}
+
 func TestApprovedUpgradeMergeRefusal(t *testing.T) {
 	for _, outcome := range []string{"retry succeeds", "human merges", "deadline"} {
 		t.Run(outcome, func(t *testing.T) {
