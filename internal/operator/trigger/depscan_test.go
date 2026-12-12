@@ -954,6 +954,42 @@ spec:
 	}
 }
 
+func TestCountOpenUpgradeRuns(t *testing.T) {
+	t.Parallel()
+	scheme := newDepScanTestScheme(t)
+	open := &faberv1beta1.PullRequestStatus{State: faberv1beta1.PullRequestStateOpen}
+	closed := &faberv1beta1.PullRequestStatus{State: faberv1beta1.PullRequestStateClosed}
+	makeRun := func(name string, phase faberv1beta1.RunPhase, pr *faberv1beta1.PullRequestStatus) *faberv1beta1.AutomationRun {
+		return &faberv1beta1.AutomationRun{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name},
+			Spec:       faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: "upgrades"}},
+			Status:     faberv1beta1.AutomationRunStatus{Phase: phase, PR: pr},
+		}
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		makeRun("approved-or-waiting", faberv1beta1.RunPhaseWaitingApproval, open),
+		makeRun("expired", faberv1beta1.RunPhaseCancelled, open),
+		makeRun("failed", faberv1beta1.RunPhaseFailed, open),
+		makeRun("running", faberv1beta1.RunPhaseRunning, nil),
+		makeRun("closed", faberv1beta1.RunPhaseWaitingApproval, closed),
+	).Build()
+	p := &DependencyScanPoller{emitter: &triggerRunEmitter{k8sClient: k8sClient}}
+	if got := p.countOpenUpgradeRuns(context.Background(), "ns", "upgrades"); got != 1 {
+		t.Fatalf("open upgrade runs = %d, want 1", got)
+	}
+}
+
+type supersededUpgradeForge struct {
+	stubPRForgeClient
+	number  int
+	comment string
+}
+
+func (f *supersededUpgradeForge) ClosePullRequestWithComment(_ context.Context, number int, comment string) error {
+	f.number, f.comment = number, comment
+	return nil
+}
+
 func TestDependencyScanActiveGateDedupeAndSupersede(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
@@ -1037,6 +1073,7 @@ func TestDependencyScanActiveGateDedupeAndSupersede(t *testing.T) {
 		Status: faberv1beta1.AutomationRunStatus{
 			Phase:         faberv1beta1.RunPhaseWaitingApproval,
 			TranscriptRef: manualRunID,
+			PR:            &faberv1beta1.PullRequestStatus{Number: 34, State: faberv1beta1.PullRequestStateOpen},
 			Approval: &faberv1beta1.ApprovalStatus{
 				Required: true,
 				State:    faberv1beta1.ApprovalStatePending,
@@ -1050,6 +1087,8 @@ func TestDependencyScanActiveGateDedupeAndSupersede(t *testing.T) {
 		PolicyName: auto.Name,
 		RepoName:   repo.Name,
 		DedupeKey:  manualRun.Spec.DedupeKey,
+		PRNumber:   34,
+		PRState:    string(faberv1beta1.PullRequestStateOpen),
 		Phase:      string(faberv1beta1.RunPhaseWaitingApproval),
 		StartedAt:  now.Add(-2 * time.Hour),
 	}); err != nil {
@@ -1085,10 +1124,16 @@ spec:
 `),
 	}
 
-	latestVersion := "1.43.6"
+	latestVersion := "1.43.7"
+	fc := &supersededUpgradeForge{}
+	var logs bytes.Buffer
 	poller, err := NewDependencyScanPoller(DependencyScanPollerConfig{
 		K8sClient: k8sClient,
 		Store:     st,
+		Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
+		ForgeFactory: func(context.Context, *faberv1beta1.Repository) (forge.Forge, error) {
+			return fc, nil
+		},
 		RepoFileReader: RepoFileTreeReaderFunc(func(_ context.Context, _ *faberv1beta1.Repository, _ string) (map[string][]byte, error) {
 			return repoFiles, nil
 		}),
@@ -1101,13 +1146,35 @@ spec:
 		t.Fatalf("NewDependencyScanPoller: %v", err)
 	}
 
+	capped := pb.Spec.Triggers[0].DependencyScan.DeepCopy()
+	one := int32(1)
+	capped.MaxConcurrentPRs = &one
+	cappedResult, err := poller.ScanOnce(context.Background(), "faber", auto.Name, "scan-1h", capped)
+	if err != nil || len(cappedResult.CreatedRuns) != 0 || len(cappedResult.Plan.DeferredByConcurrency) != 1 {
+		t.Fatalf("expected capped scan: %+v, %v", cappedResult, err)
+	}
+	holds := poller.UpgradeConcurrencyHolds("faber")
+	if len(holds) != 1 || holds[0].OpenPRs != 1 || holds[0].Cap != 1 || holds[0].Held != 1 {
+		t.Fatalf("expected one recorded cap hold, got %+v", holds)
+	}
+	logged := logs.String()
+	if strings.Count(logged, "dependencyScan held upgrades at the open PR cap") != 1 ||
+		!strings.Contains(logged, "level=INFO") ||
+		!strings.Contains(logged, "automation=gitops-dependency-upgrader open_prs=1 cap=1 held=1") {
+		t.Fatalf("expected one structured INFO cap notice, got %s", logged)
+	}
+
 	// 1. Same target version already WaitingApproval (even with #hitl-demo-1 suffix) -> skipped.
+	latestVersion = "1.43.6"
 	res1, err := poller.ScanOnce(context.Background(), "faber", "gitops-dependency-upgrader", "scan-1h", nil)
 	if err != nil {
 		t.Fatalf("ScanOnce 1: %v", err)
 	}
 	if len(res1.CreatedRuns) != 0 {
 		t.Fatalf("expected 0 created runs when same version is already WaitingApproval, got %v", res1.CreatedRuns)
+	}
+	if holds := poller.UpgradeConcurrencyHolds("faber"); len(holds) != 0 {
+		t.Fatalf("expected uncapped scan to clear the old notice, got %+v", holds)
 	}
 
 	// 2. Newer version 1.43.7 arrives -> stale 1.43.6 WaitingApproval run is superseded + 1 new run emitted.
@@ -1129,6 +1196,13 @@ spec:
 	}
 	if !strings.Contains(updatedManual.Status.Error, "superseded by") {
 		t.Fatalf("expected superseded error reason, got %q", updatedManual.Status.Error)
+	}
+	if updatedManual.Status.PR.State != faberv1beta1.PullRequestStateClosed || fc.number != 34 || !strings.Contains(fc.comment, "superseded by") {
+		t.Fatalf("expected close with a supersession comment, got PR=%+v number=%d comment=%q", updatedManual.Status.PR, fc.number, fc.comment)
+	}
+	stored, err := st.GetRun(context.Background(), manualRunID)
+	if err != nil || stored.PRState != string(faberv1beta1.PullRequestStateClosed) {
+		t.Fatalf("expected stored PR state closed, got %+v and %v", stored, err)
 	}
 	cp, err := st.GetCheckpoint(context.Background(), manualRunID)
 	if err != nil {
@@ -1178,6 +1252,17 @@ spec:
 	}
 	if len(res5.CreatedRuns) != 0 {
 		t.Fatalf("expected 0 created runs when open PR already exists for 1.43.7, got %v", res5.CreatedRuns)
+	}
+
+	run1437.Status.Phase = faberv1beta1.RunPhaseCancelled
+	run1437.Status.PR.State = faberv1beta1.PullRequestStateClosed
+	if err := k8sClient.Update(context.Background(), &run1437); err != nil {
+		t.Fatalf("update 1.43.7 run with closed PR: %v", err)
+	}
+	now = now.Add(time.Hour)
+	replanned, err := poller.ScanOnce(context.Background(), "faber", auto.Name, "scan-1h", nil)
+	if err != nil || len(replanned.CreatedRuns) != 1 {
+		t.Fatalf("expected the next scan to re-plan the abandoned version: %+v, %v", replanned, err)
 	}
 }
 

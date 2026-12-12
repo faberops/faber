@@ -29,6 +29,7 @@ import (
 type UpgradeTriggerer interface {
 	TriggerPackageNow(ctx context.Context, namespace, automationName, repo, packageName, targetVersion string, authorize func(context.Context, *faberv1beta1.Automation) error) (*faberv1beta1.AutomationRun, error)
 	PackageHealthSnapshots(namespace string) []trigger.PackageScanSnapshot
+	UpgradeConcurrencyHolds(namespace string) []trigger.UpgradeConcurrencyHold
 }
 
 // soakStatusUnknown marks an observation whose soak deadline could not be
@@ -97,10 +98,11 @@ type UpgradesSummary struct {
 
 // UpgradesListResponse is returned by GET /api/v1/upgrades.
 type UpgradesListResponse struct {
-	Observations []UpgradeObservationView  `json:"observations"`
-	ActiveRuns   []UpgradeActiveRunView    `json:"activeRuns"`
-	Quarantines  []store.VersionQuarantine `json:"quarantines"`
-	Summary      UpgradesSummary           `json:"summary"`
+	Observations     []UpgradeObservationView         `json:"observations"`
+	ActiveRuns       []UpgradeActiveRunView           `json:"activeRuns"`
+	Quarantines      []store.VersionQuarantine        `json:"quarantines"`
+	Summary          UpgradesSummary                  `json:"summary"`
+	ConcurrencyHolds []trigger.UpgradeConcurrencyHold `json:"concurrencyHolds,omitempty"`
 }
 
 // UpgradeQuarantineRequest is the JSON body accepted by POST /api/v1/upgrades/quarantine.
@@ -178,8 +180,14 @@ func (s *Server) handleListUpgrades(w http.ResponseWriter, r *http.Request) {
 
 	// Build snapshot lookup from live DependencyScanPoller when attached.
 	snapMap := make(map[string]trigger.PackageScanSnapshot)
+	var concurrencyHolds []trigger.UpgradeConcurrencyHold
 	if s.upgradeTriggerer != nil {
 		for _, ns := range queryNamespaces {
+			for _, hold := range s.upgradeTriggerer.UpgradeConcurrencyHolds(ns) {
+				if repoFilter == "" || strings.EqualFold(hold.Repo, repoFilter) {
+					concurrencyHolds = append(concurrencyHolds, hold)
+				}
+			}
 			for _, sn := range s.upgradeTriggerer.PackageHealthSnapshots(ns) {
 				k := fmt.Sprintf("%s|%s|%s|%s", sn.TenantNamespace, sn.Repo, sn.Manager, sn.PackageName)
 				snapMap[k] = sn
@@ -255,10 +263,11 @@ func (s *Server) handleListUpgrades(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeJSON(w, http.StatusOK, UpgradesListResponse{
-		Observations: observations,
-		ActiveRuns:   activeRuns,
-		Quarantines:  quarantines,
-		Summary:      summary,
+		Observations:     observations,
+		ActiveRuns:       activeRuns,
+		Quarantines:      quarantines,
+		Summary:          summary,
+		ConcurrencyHolds: concurrencyHolds,
 	})
 }
 

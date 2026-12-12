@@ -12,6 +12,7 @@ import {
   filterQuarantines,
   formatQuarantineExpiry,
   formatSoakRemaining,
+  formatUpgradeConcurrencyHold,
   isObservationQuarantined,
   observationKey,
   soakStatusMeta,
@@ -21,6 +22,21 @@ import {
 import { buildActivityStages } from '../src/activityModel.ts';
 import { formatFreezeWindow, protectedWorkloadScope } from '../src/trustPolicyModel.ts';
 import { buildHash, buildNavGroups, parseRoute, VALID_VIEWS } from '../src/urlState.ts';
+
+test('Upgrades formats a plain cap notice for the last scan', () => {
+  const hold = {
+    tenantNamespace: 'platform',
+    automationName: 'platform-dependency-upgrades',
+    triggerName: 'scan',
+    repo: 'acme/platform-gitops',
+    openPrs: 5,
+    cap: 5,
+    held: 3,
+    scannedAt: '2026-01-01T00:00:00Z',
+  };
+  assert.equal(formatUpgradeConcurrencyHold(hold), '3 upgrades waiting: 5 of 5 open upgrade PRs');
+  assert.equal(formatUpgradeConcurrencyHold({ ...hold, held: 1 }), '1 upgrade waiting: 5 of 5 open upgrade PRs');
+});
 
 test('P1-1: approve/reject is blocked on any non-runs view', () => {
   const ctx = {

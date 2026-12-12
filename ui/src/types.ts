@@ -419,11 +419,23 @@ export interface UpgradesSummary {
   quarantines: number;
 }
 
+export interface UpgradeConcurrencyHold {
+  tenantNamespace: string;
+  automationName: string;
+  triggerName: string;
+  repo: string;
+  openPrs: number;
+  cap: number;
+  held: number;
+  scannedAt: string;
+}
+
 export interface UpgradesListResponse {
   observations: UpgradeObservation[];
   activeRuns: UpgradeActiveRun[];
   quarantines: VersionQuarantine[];
   summary: UpgradesSummary;
+  concurrencyHolds?: UpgradeConcurrencyHold[];
 }
 
 export interface UpgradeQuarantineRequest {

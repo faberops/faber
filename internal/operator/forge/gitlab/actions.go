@@ -249,7 +249,7 @@ func (d *Driver) mergeMR(ctx context.Context, req forgetypes.AutoMergeRequest, a
 		SquashCommit   string `json:"squash_commit_sha"`
 	}
 	if _, err := d.doJSON(ctx, http.MethodPut, endpoint, fmt.Sprintf("merge MR !%d", req.PRNumber), payloadMap, &parsed, 128*1024, http.StatusOK, http.StatusAccepted); err != nil {
-		return nil, err
+		return nil, forgetypes.MergeError(err, d.token)
 	}
 	commitSHA := strings.TrimSpace(parsed.MergeCommitSHA)
 	if commitSHA == "" {

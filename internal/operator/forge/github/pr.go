@@ -877,13 +877,14 @@ func (c *Client) GetPullRequestInfo(ctx context.Context, token, owner, repo stri
 	}
 
 	var parsed struct {
-		State    string  `json:"state"`
-		Merged   bool    `json:"merged"`
-		MergedAt *string `json:"merged_at"`
-		HTMLURL  string  `json:"html_url"`
-		NodeID   string  `json:"node_id"`
-		Body     string  `json:"body"`
-		User     *struct {
+		State          string  `json:"state"`
+		Merged         bool    `json:"merged"`
+		MergedAt       *string `json:"merged_at"`
+		MergeCommitSHA string  `json:"merge_commit_sha"`
+		HTMLURL        string  `json:"html_url"`
+		NodeID         string  `json:"node_id"`
+		Body           string  `json:"body"`
+		User           *struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		Head *struct {
@@ -916,6 +917,7 @@ func (c *Client) GetPullRequestInfo(ctx context.Context, token, owner, repo stri
 
 	if parsed.Merged || (parsed.MergedAt != nil && strings.TrimSpace(*parsed.MergedAt) != "") {
 		out.State = faberv1beta1.PullRequestStateMerged
+		out.MergeCommitSHA = strings.TrimSpace(parsed.MergeCommitSHA)
 		return out, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(parsed.State)) {

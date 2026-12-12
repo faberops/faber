@@ -184,7 +184,7 @@ func (d *Driver) mergePR(ctx context.Context, req forgetypes.AutoMergeRequest, a
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/merge", d.apiBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo), req.PRNumber)
 	status, err := d.doJSON(ctx, http.MethodPost, endpoint, fmt.Sprintf("merge PR #%d", req.PRNumber), payloadMap, nil, 64*1024, http.StatusOK, http.StatusCreated, http.StatusNoContent)
 	if err != nil {
-		return nil, err
+		return nil, forgetypes.MergeError(err, d.token)
 	}
 	merged := !autoMerge || status == http.StatusOK || status == http.StatusNoContent
 	return &forgetypes.AutoMergeResult{

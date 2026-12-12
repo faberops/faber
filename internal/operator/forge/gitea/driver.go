@@ -371,11 +371,12 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 	}
 
 	var parsed struct {
-		State    string  `json:"state"`
-		Merged   bool    `json:"merged"`
-		MergedAt *string `json:"merged_at"`
-		HTMLURL  string  `json:"html_url"`
-		User     *struct {
+		State          string  `json:"state"`
+		Merged         bool    `json:"merged"`
+		MergedAt       *string `json:"merged_at"`
+		MergeCommitSHA string  `json:"merge_commit_sha"`
+		HTMLURL        string  `json:"html_url"`
+		User           *struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		Head *struct {
@@ -405,6 +406,7 @@ func (d *Driver) GetPullRequestInfo(ctx context.Context, prNumber int) (info *fo
 	}
 	if parsed.Merged || (parsed.MergedAt != nil && strings.TrimSpace(*parsed.MergedAt) != "") {
 		out.State = faberv1beta1.PullRequestStateMerged
+		out.MergeCommitSHA = strings.TrimSpace(parsed.MergeCommitSHA)
 		return out, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(parsed.State)) {

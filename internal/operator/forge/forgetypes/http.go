@@ -120,6 +120,26 @@ func DoJSON(ctx context.Context, req HTTPRequest, out any) (int, error) {
 	return status, nil
 }
 
+// MergeError preserves the forge response and classifies refusals from a merge call.
+func MergeError(err error, token string) error {
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		return SanitizeError(err, token)
+	}
+	safe := *httpErr
+	safe.Body = []byte(redactSecrets(string(httpErr.Body), token))
+	err = &safe
+	if msg := ExtractAPIMessage(safe.Body); msg != "" {
+		err = fmt.Errorf("%w (%s)", err, msg)
+	}
+	switch safe.StatusCode {
+	case http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusConflict, http.StatusUnprocessableEntity:
+		return fmt.Errorf("%w: %w", err, ErrMergeNotReady)
+	default:
+		return err
+	}
+}
+
 // ExtractAPIMessage pulls a concise message from a JSON error body when present.
 func ExtractAPIMessage(body []byte) string {
 	var parsed struct {

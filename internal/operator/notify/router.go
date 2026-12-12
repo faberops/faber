@@ -445,5 +445,5 @@ func connectorSubscribesEvent(conn faberv1beta1.Connector, event string) bool {
 }
 
 func isDefaultAlertEvent(event string) bool {
-	return event == EventWaitingApproval || event == EventCircuitOpen
+	return event == EventWaitingApproval || event == EventCircuitOpen || event == EventPRMergeBlocked
 }

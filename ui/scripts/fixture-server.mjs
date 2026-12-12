@@ -320,7 +320,10 @@ const server = http.createServer(async (req, res) => {
       activeRuns = activeRuns.slice(0, limit);
       quarantines = quarantines.slice(0, limit);
       const summary = recomputeUpgradesSummary({ observations, activeRuns, quarantines });
-      return send(res, 200, 'application/json', JSON.stringify({ observations, activeRuns, quarantines, summary }));
+      const concurrencyHolds = (st.concurrencyHolds ?? []).filter((hold) =>
+        (!nsFilter || hold.tenantNamespace === nsFilter) &&
+        (!repoFilter || hold.repo.toLowerCase() === repoFilter));
+      return send(res, 200, 'application/json', JSON.stringify({ observations, activeRuns, quarantines, summary, concurrencyHolds }));
     }
 
     if (p === '/api/v1/upgrades/quarantine' && req.method === 'POST') {

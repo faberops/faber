@@ -145,6 +145,16 @@ triggers:
       canaryCount: 1
 ```
 
+### Upgrade pull request lifecycle
+
+`maxConcurrentPRs` limits open upgrade pull requests for an automation. Only PRs attached to non-terminal runs count toward the cap. This includes approved PRs that Faber is still trying to merge. Runs that have not opened a PR and terminal runs do not count. Set the cap to `0` to disable it.
+
+When approval expires, an operator cancels a run, or a newer upgrade supersedes a pending approval, Faber comments on the abandoned PR with the reason and closes it. Faber records the close in run status and leaves the branch alone. If the forge operation fails, Faber logs the error and still ends the run. After the PR closes, the next scan can plan the upgrade again if it is still needed.
+
+If the forge refuses a merge after human approval, Faber records the reason on the run, comments on the PR, and sends a `pr_merge_blocked` notification with the next steps. On GitHub, add the Faber GitHub App as a bypass actor on the branch ruleset if that ruleset prevents the App from merging. Alternatively, merge the approved PR by hand.
+
+Faber retries with backoff for up to 24 hours after the first refusal. If you merge during that window, PR sync records the merge and the run succeeds without attempting another merge. If the playbook configures post-merge verification, it resumes when the forge reports the merge commit SHA and the merged head matches the approved head. Faber skips verification if it cannot confirm both. If the retry window ends without a merge, the run fails with the last refusal and the PR stays open for manual merge.
+
 ### Cluster-Aware Pre-Flight and Two-Tier Execution
 
 Before opening any upgrade run, the dependency scan poller runs a zero-cost cluster pre-flight pass over live target cluster resources:
@@ -167,6 +177,8 @@ Inspect soaking observations, active upgrade runs (including `verificationState`
 - `POST /api/v1/upgrades/quarantine` or `faberctl upgrades quarantine --repo <repo> --package <pkg> --version <ver>`
 - `DELETE /api/v1/upgrades/quarantine/{id}` or `faberctl upgrades unquarantine <id>`
 - `POST /api/v1/upgrades/trigger` or `faberctl upgrades trigger --package <pkg>`
+
+When the cap holds work back, Faber logs the automation, open PR count, cap, and number of deferred upgrades once per scan. Proba shows the counts in a plain notice, including in read-only mode. The REST response includes a `concurrencyHolds` array when the latest scan for a visible trigger held upgrades back. Each entry includes the tenant namespace, automation name, trigger name, repository, open PR count, cap, number held, and scan time.
 
 Mutating upgrade endpoints enforce controller RBAC, record immutable audit log events, refuse UI mutations under `--ui-read-only`, and honor `--ui-enabled=false`.
 

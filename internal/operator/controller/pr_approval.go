@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -15,6 +16,8 @@ import (
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/notify"
+	"github.com/faberops/faber/internal/operator/trigger"
 	"github.com/faberops/faber/internal/store"
 )
 
@@ -22,9 +25,106 @@ const (
 	annotationPRApprovalWake = "faberops.dev/pr-approval-wake"
 	prMergeRetryInterval     = 30 * time.Second
 	prMergeMaxWait           = 20 * time.Minute
+	upgradeMergeRetryWindow  = 24 * time.Hour
 )
 
 var errPRMergeDeferred = errors.New("pull request merge deferred until checks and mergeability are ready")
+
+func isDependencyUpgradeRun(run *faberv1beta1.AutomationRun) bool {
+	return run != nil && (run.Spec.TriggerSource == trigger.TriggerSourceDependencyScan ||
+		strings.HasPrefix(run.Spec.DedupeKey, "upgrade/"))
+}
+
+func (r *AutomationRunReconciler) closeAbandonedUpgradePR(ctx context.Context, run *faberv1beta1.AutomationRun, repoName, reason string) {
+	if !isDependencyUpgradeRun(run) || run.Status.PR == nil ||
+		run.Status.PR.State != faberv1beta1.PullRequestStateOpen || run.Status.PR.Number <= 0 {
+		return
+	}
+	err := r.closeUpgradePR(ctx, run, repoName, reason)
+	if err != nil {
+		r.logger().Warn("close abandoned upgrade PR failed", slog.String("run", run.Name),
+			slog.Int("pr", int(run.Status.PR.Number)), slog.Any("error", err))
+	}
+}
+
+func (r *AutomationRunReconciler) closeUpgradePR(ctx context.Context, run *faberv1beta1.AutomationRun, repoName, reason string) error {
+	if repoName == "" {
+		var auto faberv1beta1.Automation
+		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.AutomationRef.Name}, &auto); err != nil {
+			return err
+		}
+		if len(auto.Spec.RepositoryRefs) != 1 {
+			return errors.New("cannot identify the repository for the abandoned upgrade PR")
+		}
+		repoName = auto.Spec.RepositoryRefs[0].Name
+	}
+	var repo faberv1beta1.Repository
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: repoName}, &repo); err != nil {
+		return err
+	}
+	drv, err := r.buildForge(ctx, &repo)
+	if err != nil {
+		return err
+	}
+	return forge.CloseAbandonedUpgradePR(ctx, drv, run.Status.PR, reason)
+}
+
+// deferUpgradeMerge persists the retry schedule before attempting the first notices.
+func (r *AutomationRunReconciler) deferUpgradeMerge(ctx context.Context, resolved *ResolvedAutomation, run *faberv1beta1.AutomationRun, cp *store.Checkpoint, now time.Time, cause error) error {
+	retry := run.Status.PRMergeRetry
+	firstRefusal := retry == nil
+	if firstRefusal {
+		retry = &faberv1beta1.PRMergeRetryStatus{StartedAt: metav1.NewTime(now)}
+		run.Status.PRMergeRetry = retry
+	}
+	delay := min(max(now.Sub(retry.StartedAt.Time), prMergeRetryInterval), 15*time.Minute)
+	next := now.Add(delay)
+	deadline := retry.StartedAt.Add(upgradeMergeRetryWindow)
+	if next.After(deadline) {
+		next = deadline
+	}
+	retry.NextAttemptAt = metav1.NewTime(next)
+	if errors.Is(cause, forge.ErrMergeNotReady) {
+		run.Status.Error = truncateStatusText(cause.Error())
+	}
+	run.Status.Approval = buildApprovalStatus(cp)
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type: conditionTypeReady, Status: metav1.ConditionFalse,
+		ObservedGeneration: run.Generation, Reason: "MergeBlocked", Message: run.Status.Error,
+	})
+	if err := r.updateRunStatus(ctx, run); err != nil {
+		return err
+	}
+	if firstRefusal && !run.Status.Phase.IsTerminal() {
+		r.notifyUpgradeMergeRefusal(ctx, resolved, run, cp.RunID)
+	}
+	return fmt.Errorf("%w: %w", errPRMergeDeferred, cause)
+}
+
+func (r *AutomationRunReconciler) notifyUpgradeMergeRefusal(ctx context.Context, resolved *ResolvedAutomation, run *faberv1beta1.AutomationRun, runID string) {
+	pr := run.Status.PR
+	repo := resolved.PrimaryRepo
+	fix := "Allow the Faber forge identity to merge into the protected branch, or merge the PR by hand."
+	if repo.Spec.EffectiveForge().Provider == faberv1beta1.ForgeProviderGitHub {
+		fix = "Add the Faber GitHub App as a bypass actor on the branch ruleset, or merge the PR by hand."
+	}
+	message := fmt.Sprintf("Faber could not merge this approved PR: %s. %s Faber will retry for up to 24 hours.", truncateTo(run.Status.Error, 1000), fix)
+	drv, err := r.buildForge(ctx, repo)
+	if err == nil {
+		if fc, ok := forge.AsClient(drv); ok {
+			_, err = fc.CommentOnPR(ctx, forge.CommentOnPRRequest{PRNumber: int(pr.Number), Body: message})
+		} else {
+			err = forge.ErrUnsupported
+		}
+	}
+	if err != nil {
+		r.logger().Warn("post approved upgrade merge refusal comment", slog.String("run", run.Name), slog.Any("error", err))
+	}
+	r.dispatchLifecycleNotification(ctx, resolved.Automation, resolved.Connectors, notify.Notification{
+		Event: notify.EventPRMergeBlocked, Policy: run.Spec.AutomationRef.Name, RunID: runID, RunName: run.Name,
+		Summary: message, Details: map[string]any{"prUrl": pr.URL, "prNumber": pr.Number},
+	})
+}
 
 // maybeMergeAlreadyOpenPR handles the PR-review HITL resume path where an
 // open_pr route with AutoMerge already opened the PR prior to WaitingApproval
@@ -65,8 +165,35 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 	pr := run.Status.PR
 	commitSHA := strings.TrimSpace(pr.CommitSHA)
 
-	// If the PR was already merged externally before the checkpoint resumed,
-	// record the completed state and hand off cleanly to PostMergeVerifier.
+	repo := resolved.PrimaryRepo
+	retrying := run.Status.PRMergeRetry != nil
+	var (
+		drv              forge.Forge
+		forgeErr         error
+		externalMergeSHA string
+		externalHeadSHA  string
+	)
+	if repo != nil && pr.State != faberv1beta1.PullRequestStateClosed &&
+		(retrying || pr.State != faberv1beta1.PullRequestStateMerged) {
+		drv, forgeErr = r.buildForge(ctx, repo)
+	}
+	if retrying && forgeErr == nil && drv != nil {
+		if info, getErr := drv.GetPullRequestInfo(ctx, int(pr.Number)); getErr == nil && info != nil {
+			switch info.State {
+			case faberv1beta1.PullRequestStateClosed:
+				pr.State = info.State
+			case faberv1beta1.PullRequestStateMerged:
+				pr.State = info.State
+				externalMergeSHA = strings.TrimSpace(info.MergeCommitSHA)
+				externalHeadSHA = strings.TrimSpace(info.HeadSHA)
+				if externalMergeSHA != "" {
+					pr.CommitSHA = externalMergeSHA
+				}
+			}
+		}
+	}
+
+	// Reuse the post-merge handoff when the PR was merged externally.
 	if pr.State == faberv1beta1.PullRequestStateMerged {
 		appendActionResultStatus(run, faberv1beta1.ActionResultStatus{
 			ActionName: openPRRoute.Action.Name,
@@ -76,6 +203,22 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 			Message:    fmt.Sprintf("pull request #%d already merged externally", pr.Number),
 			ExecutedAt: &nowTS,
 		})
+		// Verification can open a rollback PR, so verify only the approved head.
+		if retrying && openPRRoute.Action.Rollback != nil {
+			var skipReason string
+			switch {
+			case externalMergeSHA == "":
+				skipReason = "the forge did not return the merge commit SHA"
+			case commitSHA == "" || !strings.EqualFold(commitSHA, externalHeadSHA):
+				skipReason = "the merged head could not be matched to the approved head"
+			}
+			if skipReason != "" {
+				markPostMergeVerificationPending(run, openPRRoute, externalMergeSHA, &nowTS, "Post-merge verification skipped because "+skipReason)
+				run.Status.Verification.State = faberv1beta1.VerificationStateSkipped
+				return remaining, true, nil
+			}
+			commitSHA = externalMergeSHA
+		}
 		markPostMergeVerificationPending(run, openPRRoute, commitSHA, &nowTS, fmt.Sprintf("PR #%d merged externally, awaiting post-merge verification", pr.Number))
 		return remaining, true, nil
 	}
@@ -83,13 +226,15 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 		return remaining, true, fmt.Errorf("pull request #%d was closed without merge", pr.Number)
 	}
 
-	repo := resolved.PrimaryRepo
+	if retrying && !now.Before(run.Status.PRMergeRetry.StartedAt.Add(upgradeMergeRetryWindow)) {
+		return remaining, true, fmt.Errorf("merge of approved PR #%d still blocked after 24 hours. The PR remains open for manual merge. Last refusal: %s", pr.Number, run.Status.Error)
+	}
+
 	if repo == nil {
 		return remaining, true, errors.New("repository is required to merge approved pull request")
 	}
-	drv, err := r.buildForge(ctx, repo)
-	if err != nil {
-		return remaining, true, fmt.Errorf("build forge for PR #%d merge: %w", pr.Number, err)
+	if forgeErr != nil {
+		return remaining, true, fmt.Errorf("build forge for PR #%d merge: %w", pr.Number, forgeErr)
 	}
 	fc, ok := forge.AsClient(drv)
 	if !ok {
@@ -123,6 +268,9 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 	)
 	waitStillAllowed := cp == nil || cp.DecidedAt == nil || now.Sub(*cp.DecidedAt) < prMergeMaxWait
 	if useAutoMerge {
+		if retrying {
+			return pendingRoutes, true, errPRMergeDeferred
+		}
 		mergeRes, mergeErr = fc.EnableAutoMerge(ctx, mergeReq)
 		if mergeErr != nil && waitStillAllowed {
 			// Repository may have allow_auto_merge disabled while CI checks are still running.
@@ -138,6 +286,9 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 				mergeRes = mRes
 				mergeErr = nil
 			}
+		}
+		if mergeErr != nil && (retrying || (errors.Is(mergeErr, forge.ErrMergeNotReady) && isDependencyUpgradeRun(run))) {
+			return pendingRoutes, true, fmt.Errorf("merge approved PR #%d: %w", pr.Number, mergeErr)
 		}
 		if mergeErr != nil {
 			// Fall back to forge auto-merge when direct merge is gated by

@@ -552,7 +552,7 @@ func (s *Server) buildOpenAPIDocument(entries []openAPIAutomationEntry) map[stri
 					queryParam("limit", "Maximum rows per collection (1 to 1000)", "integer"),
 				},
 				"responses": map[string]any{
-					"200": jsonResponse("Upgrades queue, active runs, and quarantines", map[string]any{"type": "object"}),
+					"200": jsonResponse("Upgrades queue, active runs, quarantines, and dependency scan cap holds", map[string]any{"type": "object"}),
 					"400": jsonResponse("Invalid query parameter", map[string]any{"$ref": "#/components/schemas/ErrorResponse"}),
 				},
 			},

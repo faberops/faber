@@ -199,7 +199,7 @@ AutomationRunStatus holds compact execution metadata kept strictly under 64 KiB 
 | `status.conditions[].reason` | `string` | yes | - | pattern: `^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`, minLength: `1`, maxLength: `1024` | reason contains a programmatic identifier indicating the reason for the condition's last transition. Producers of specific condition types may define expected values and meanings for this field, and whether the values are considered a guaranteed API. The value should be a CamelCase string. This field may not be empty. |
 | `status.conditions[].status` | `string` | yes | - | enum: `"True"`, `"False"`, `"Unknown"` | status of the condition, one of True, False, Unknown. |
 | `status.conditions[].type` | `string` | yes | - | pattern: `^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$`, maxLength: `316` | type of condition in CamelCase or in foo.example.com/CamelCase. |
-| `status.error` | `string` | no | - | maxLength: `2048` | Error holds a concise summary when the run failed. |
+| `status.error` | `string` | no | - | maxLength: `2048` | Error holds a concise summary of a failure or blocked merge. |
 | `status.evidence` | `object` | no | - | - | Evidence records the sandbox validation verdict digest, egress audit list, diff metrics, secret scan outcome, and server-side dry-run result. |
 | `status.evidence.bundleDigest` | `string` | no | - | maxLength: `128` | BundleDigest is the SHA-256 digest of the full off-etcd evidence bundle stored in internal/store. |
 | `status.evidence.diffFiles` | `integer (int32)` | no | - | min: `0` | DiffFiles is the number of files changed in the validated diff. |
@@ -226,6 +226,9 @@ AutomationRunStatus holds compact execution metadata kept strictly under 64 KiB 
 | `status.pr.state` | `string` | no | - | enum: `"open"`, `"merged"`, `"closed"`, `"skipped"`, `"failed"` | State is the last observed state of the pull request. |
 | `status.pr.url` | `string` | no | - | maxLength: `2048` | URL is the HTML URL of the pull request. |
 | `status.pr.verified` | `boolean` | no | - | - | Verified reports whether the commit carries a verified forge signature. |
+| `status.prMergeRetry` | `object` | no | - | - | PRMergeRetry holds the retry schedule when the forge refuses an approved merge. |
+| `status.prMergeRetry.nextAttemptAt` | `string (date-time)` | yes | - | - | NextAttemptAt records when the next merge attempt is due. |
+| `status.prMergeRetry.startedAt` | `string (date-time)` | yes | - | - | StartedAt records the first merge refusal. |
 | `status.reviewAnswer` | `object` | no | - | - | ReviewAnswer records delivery progress independently of the run phase. |
 | `status.reviewAnswer.actionName` | `string` | no | - | maxLength: `128` | ActionName is the review action selected by the controller for this run. |
 | `status.reviewAnswer.blockApproval` | `boolean` | no | - | - | BlockApproval preserves an execution-time safety veto across delivery attempts. |
@@ -521,7 +524,7 @@ PlaybookSpec defines reusable investigation and remediation content together wit
 | `spec.triggers[].dependencyScan.ignorePatterns` | `[]string` | no | - | maxItems: `64` | IgnorePatterns lists Go regular expressions excluding matching packages from upgrades. |
 | `spec.triggers[].dependencyScan.interval` | `string` | no | `"6h"` | - | Interval sets how frequently the repository is scanned for dependency updates. Defaults to 6h. |
 | `spec.triggers[].dependencyScan.managers` | `[]string` | no | - | maxItems: `16`, item enum: `"flux-oci"`, `"flux-helm"`, `"helm-chart"`, `"k8s-image"`, `"dockerfile"`, `"github-actions"`, `"inline-annotations"`, `"mise"`, `"aqua"`, `"grafana-dashboard"`, `"talos"`, `"gomod"`, `"npm"` | Managers restricts scanning to the listed extractors. Empty enables all managers. |
-| `spec.triggers[].dependencyScan.maxConcurrentPRs` | `integer (int32)` | no | `10` | min: `0`, max: `200` | MaxConcurrentPRs caps the maximum number of open upgrade pull requests at once. Zero means unlimited. |
+| `spec.triggers[].dependencyScan.maxConcurrentPRs` | `integer (int32)` | no | `10` | min: `0`, max: `200` | MaxConcurrentPRs limits open upgrade pull requests for non-terminal runs, including approved merges being retried. Zero means unlimited. |
 | `spec.triggers[].dependencyScan.minimumReleaseAge` | `object` | no | - | - | MinimumReleaseAge defines default and per-update-type soak windows before proposing updates. |
 | `spec.triggers[].dependencyScan.minimumReleaseAge.default` | `string` | no | - | - | Default is the fallback soak duration when no update-type override is configured. |
 | `spec.triggers[].dependencyScan.minimumReleaseAge.digest` | `string` | no | - | - | Digest overrides the soak duration for digest-only updates. |

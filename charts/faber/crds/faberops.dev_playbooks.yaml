@@ -1214,8 +1214,9 @@ spec:
                           type: array
                         maxConcurrentPRs:
                           default: 10
-                          description: MaxConcurrentPRs caps the maximum number of
-                            open upgrade pull requests at once. Zero means unlimited.
+                          description: MaxConcurrentPRs limits open upgrade pull requests
+                            for non-terminal runs, including approved merges being
+                            retried. Zero means unlimited.
                           format: int32
                           maximum: 200
                           minimum: 0

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,8 +23,44 @@ import (
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
+	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 	"github.com/faberops/faber/internal/operator/forge/github"
 )
+
+func TestMergePRPreservesRefusal(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusConflict, http.StatusUnprocessableEntity, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			const token = "secret-test-token"
+			cause := "Repository rule violations found"
+			if status == http.StatusConflict {
+				cause = "Base branch was modified"
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method != http.MethodPut || req.URL.Path != "/repos/example/project/pulls/7/merge" {
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				}
+				w.WriteHeader(status)
+				if err := json.NewEncoder(w).Encode(map[string]string{"message": cause + " " + token}); err != nil {
+					t.Errorf("write response: %v", err)
+				}
+			}))
+			defer srv.Close()
+			driver, err := github.New(github.Config{Owner: "example", Repo: "project", Token: token, APIBaseURL: srv.URL, HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = driver.MergePR(context.Background(), forgetypes.AutoMergeRequest{PRNumber: 7, MergeMethod: forgetypes.MergeMethodSquash})
+			var httpErr *forgetypes.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.StatusCode != status || !strings.Contains(err.Error(), cause) ||
+				strings.Contains(err.Error(), token) || strings.Contains(string(httpErr.Body), token) {
+				t.Fatalf("merge error did not preserve sanitized forge response: %v", err)
+			}
+			if got, want := errors.Is(err, forgetypes.ErrMergeNotReady), status != http.StatusInternalServerError; got != want {
+				t.Fatalf("merge refusal = %t, want %t", got, want)
+			}
+		})
+	}
+}
 
 func generateTestRSAKey(t *testing.T, pkcs8 bool) (*rsa.PrivateKey, []byte) {
 	t.Helper()

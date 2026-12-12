@@ -196,7 +196,7 @@ func (d *Driver) MergePR(ctx context.Context, req forgetypes.AutoMergeRequest) (
 	}
 	sha, err := d.client.MergePullRequest(ctx, token, d.owner, d.repo, req.PRNumber, string(method), req.CommitTitle, req.CommitMessage, req.ExpectedHead)
 	if err != nil {
-		return nil, forgetypes.SanitizeError(err, token)
+		return nil, err
 	}
 	return &forgetypes.AutoMergeResult{
 		PRNumber:    int32(req.PRNumber), // #nosec G115 -- pull request numbers are bounded positive integers

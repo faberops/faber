@@ -1862,6 +1862,21 @@ func (r *AutomationRunReconciler) cancelRun(
 		Message:            "automation run cancelled",
 	})
 
+	if storeRun == nil && r.Store != nil && runID != "" {
+		existing, err := r.Store.GetRun(ctx, runID)
+		if err == nil {
+			storeRun = existing
+		} else if !errors.Is(err, store.ErrNotFound) {
+			r.logger().Warn("load store run during cancellation", slog.String("run_id", runID), slog.Any("error", err))
+		}
+	}
+	var repoName string
+	if storeRun != nil {
+		repoName = storeRun.RepoName
+	}
+	r.closeAbandonedUpgradePR(ctx, run, repoName, run.Status.Error)
+	run.Status.PRMergeRetry = nil
+
 	if r.Store != nil && runID != "" {
 		if storeRun == nil {
 			storeRun = &store.Run{
@@ -1882,6 +1897,9 @@ func (r *AutomationRunReconciler) cancelRun(
 		storeRun.Phase = string(faberv1beta1.RunPhaseCancelled)
 		storeRun.Steps = steps
 		storeRun.Error = "cancelled by operator"
+		if run.Status.PR != nil {
+			storeRun.PRState = string(run.Status.PR.State)
+		}
 		storeRun.FinishedAt = &finishedAt
 		r.persistStoreRun(ctx, storeRun)
 		r.publishLifecycleEvent(ctx, runID, automationName, "run.updated", map[string]any{"phase": storeRun.Phase})
