@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	faberv1beta1 "github.com/faberops/faber/api/v1beta1"
 	"github.com/faberops/faber/internal/engine/llm"
@@ -27,6 +29,9 @@ type cliConfig struct {
 	model                 string
 	apiKeyEnv             string
 	concurrency           int
+	trials                int
+	timeout               time.Duration
+	trajectoryOut         string
 	ignoreFixtureMaxSteps bool
 	jsonOutput            bool
 	filter                string
@@ -39,7 +44,7 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) (retErr error) {
 	cfg, err := parseFlags(args, stderr)
 	if err != nil {
 		return err
@@ -102,6 +107,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	var (
+		trajSink eval.TrajectorySink
+		trajFile *os.File
+	)
+	if outPath := strings.TrimSpace(cfg.trajectoryOut); outPath != "" {
+		if mkErr := os.MkdirAll(filepath.Dir(outPath), 0o750); mkErr != nil {
+			return fmt.Errorf("create trajectory output directory: %w", mkErr)
+		}
+		cleanPath := filepath.Clean(outPath)
+		f, openErr := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- operator-supplied CLI output path
+		if openErr != nil {
+			return fmt.Errorf("open trajectory output %q: %w", outPath, openErr)
+		}
+		trajFile = f
+		defer func() {
+			if closeErr := trajFile.Close(); closeErr != nil && retErr == nil {
+				retErr = fmt.Errorf("close trajectory file: %w", closeErr)
+			}
+		}()
+		trajSink = eval.NewJSONLTrajectorySink(trajFile)
+	}
+
 	report, err := eval.RunSuite(ctx, cases, eval.RunOptions{
 		Playbook:              pbOverride,
 		Automation:            autoOverride,
@@ -112,6 +139,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		AWSRegion:             cfg.awsRegion,
 		APIKey:                apiKey,
 		Concurrency:           cfg.concurrency,
+		Trials:                cfg.trials,
+		CaseTimeout:           cfg.timeout,
+		TrajectorySink:        trajSink,
 		IgnoreFixtureMaxSteps: cfg.ignoreFixtureMaxSteps,
 	})
 	if err != nil {
@@ -148,6 +178,9 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.StringVar(&cfg.model, "model", "", "Optional model identifier override (for example nvidia.nemotron-super-3-120b)")
 	fs.StringVar(&cfg.apiKeyEnv, "api-key-env", "FABER_EVAL_API_KEY", "Environment variable holding the API key for --live-endpoint")
 	fs.IntVar(&cfg.concurrency, "concurrency", 1, "Number of eval cases to execute concurrently")
+	fs.IntVar(&cfg.trials, "trials", 1, "Number of independent trials per eval case (k > 1 enables pass^k and pass@k reliability scoring)")
+	fs.DurationVar(&cfg.timeout, "timeout", 0, "Optional per-trial timeout override (for example 120s)")
+	fs.StringVar(&cfg.trajectoryOut, "trajectory-out", "", "Optional JSONL output path to record full per-trial trajectories (messages, tools, diff, assertions)")
 	fs.BoolVar(&cfg.ignoreFixtureMaxSteps, "ignore-fixture-max-steps", false, "Skip fixture-level scripted maxSteps assertions while still enforcing the Playbook spec.limits.maxSteps governor")
 	fs.BoolVar(&cfg.jsonOutput, "json", false, "Emit machine-readable JSON benchmark report")
 	fs.StringVar(&cfg.filter, "filter", "", "Optional case name substring filter")
@@ -160,6 +193,9 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	}
 	if cfg.concurrency < 1 {
 		return cliConfig{}, errors.New("--concurrency must be >= 1")
+	}
+	if cfg.trials < 1 {
+		return cliConfig{}, errors.New("--trials must be >= 1")
 	}
 	return cfg, nil
 }

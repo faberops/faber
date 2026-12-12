@@ -18,7 +18,13 @@ func WriteTable(w io.Writer, report *SuiteReport) error {
 	}
 	for _, c := range report.Cases {
 		status := "PASS"
-		if !c.Passed {
+		if c.Trials > 1 {
+			if c.PassAll {
+				status = fmt.Sprintf("PASS^%d (%d/%d)", c.Trials, c.TrialsPassed, c.Trials)
+			} else {
+				status = fmt.Sprintf("FAIL (%d/%d)", c.TrialsPassed, c.Trials)
+			}
+		} else if !c.Passed {
 			status = "FAIL"
 		}
 		totalAsserts := c.AssertionsPass + c.AssertionsFail
@@ -46,18 +52,41 @@ func WriteTable(w io.Writer, report *SuiteReport) error {
 	if report.LiveMode {
 		mode = "live"
 	}
-	if _, err := fmt.Fprintf(
-		w,
-		"\nSummary (%s): %d/%d passed, %d steps, avg cache hit %.1f%%, total cost $%.6f, duration %dms\n",
-		mode,
-		report.PassedCases,
-		report.TotalCases,
-		report.TotalSteps,
-		report.AvgCacheHit,
-		report.TotalCostUSD,
-		report.DurationMs,
-	); err != nil {
-		return err
+	if report.Trials > 1 {
+		if _, err := fmt.Fprintf(
+			w,
+			"\nSummary (%s, trials=%d): pass^%d %d/%d (%.1f%%), pass@%d %d/%d (%.1f%%), %d steps, avg cache hit %.1f%%, total cost $%.6f, duration %dms\n",
+			mode,
+			report.Trials,
+			report.Trials,
+			report.PassAllCases,
+			report.TotalCases,
+			report.PassAllRatePct,
+			report.Trials,
+			report.PassAnyCases,
+			report.TotalCases,
+			report.PassAnyRatePct,
+			report.TotalSteps,
+			report.AvgCacheHit,
+			report.TotalCostUSD,
+			report.DurationMs,
+		); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(
+			w,
+			"\nSummary (%s): %d/%d passed, %d steps, avg cache hit %.1f%%, total cost $%.6f, duration %dms\n",
+			mode,
+			report.PassedCases,
+			report.TotalCases,
+			report.TotalSteps,
+			report.AvgCacheHit,
+			report.TotalCostUSD,
+			report.DurationMs,
+		); err != nil {
+			return err
+		}
 	}
 
 	for _, c := range report.Cases {

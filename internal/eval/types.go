@@ -494,10 +494,29 @@ type RunOptions struct {
 	AWSRegion             string
 	APIKey                string
 	Concurrency           int
+	Trials                int
+	CaseTimeout           time.Duration
+	TrajectorySink        TrajectorySink
 	IgnoreFixtureMaxSteps bool
 	LLMClient             llm.Client
 	Pricing               *llm.PriceTable
 	Now                   func() time.Time
+}
+
+// TrialSummary records the outcome of one individual trial when RunOptions.Trials > 1.
+type TrialSummary struct {
+	Trial            int                   `json:"trial"`
+	Passed           bool                  `json:"passed"`
+	Phase            faberv1beta1.RunPhase `json:"phase"`
+	Action           string                `json:"action,omitempty"`
+	Steps            int                   `json:"steps"`
+	CostUSD          float64               `json:"costUsd"`
+	DurationMs       int64                 `json:"durationMs"`
+	DiffChangedFiles int                   `json:"diffChangedFiles,omitempty"`
+	DiffAllowed      *bool                 `json:"diffAllowed,omitempty"`
+	Error            string                `json:"error,omitempty"`
+	AssertionsPass   int                   `json:"assertionsPassed"`
+	AssertionsFail   int                   `json:"assertionsFailed"`
 }
 
 // AssertionResult records one evaluated assertion check.
@@ -549,18 +568,28 @@ type CaseReport struct {
 	Assertions             []AssertionResult                 `json:"assertions"`
 	AssertionsPass         int                               `json:"assertionsPassed"`
 	AssertionsFail         int                               `json:"assertionsFailed"`
+	Trials                 int                               `json:"trials,omitempty"`
+	TrialsPassed           int                               `json:"trialsPassed,omitempty"`
+	PassAll                bool                              `json:"passAll,omitempty"`
+	PassAny                bool                              `json:"passAny,omitempty"`
+	TrialResults           []TrialSummary                    `json:"trialResults,omitempty"`
 }
 
 // SuiteReport aggregates results across all evaluated fixture cases.
 type SuiteReport struct {
-	TotalCases   int          `json:"totalCases"`
-	PassedCases  int          `json:"passedCases"`
-	FailedCases  int          `json:"failedCases"`
-	TotalSteps   int          `json:"totalSteps"`
-	TotalCostUSD float64      `json:"totalCostUsd"`
-	AvgCacheHit  float64      `json:"avgCacheHitPct"`
-	DurationMs   int64        `json:"durationMs"`
-	LiveMode     bool         `json:"liveMode"`
-	Model        string       `json:"model,omitempty"`
-	Cases        []CaseReport `json:"cases"`
+	TotalCases     int          `json:"totalCases"`
+	PassedCases    int          `json:"passedCases"`
+	FailedCases    int          `json:"failedCases"`
+	Trials         int          `json:"trials,omitempty"`
+	PassAllCases   int          `json:"passAllCases,omitempty"`
+	PassAnyCases   int          `json:"passAnyCases,omitempty"`
+	PassAllRatePct float64      `json:"passAllRatePct,omitempty"`
+	PassAnyRatePct float64      `json:"passAnyRatePct,omitempty"`
+	TotalSteps     int          `json:"totalSteps"`
+	TotalCostUSD   float64      `json:"totalCostUsd"`
+	AvgCacheHit    float64      `json:"avgCacheHitPct"`
+	DurationMs     int64        `json:"durationMs"`
+	LiveMode       bool         `json:"liveMode"`
+	Model          string       `json:"model,omitempty"`
+	Cases          []CaseReport `json:"cases"`
 }
