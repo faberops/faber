@@ -213,6 +213,7 @@ export function DetailSheet(p: DetailSheetProps) {
           {resource.kind === 'automations' ? (() => {
             const circuitCond = resource.item.status.conditions?.find((c) => c.type === 'CircuitOpen');
             const circuitOpen = circuitCond?.status === 'True';
+            const circuitHalfOpen = circuitCond?.status === 'False' && circuitCond.reason === 'CircuitHalfOpen';
             return (
               <>
                 <div className="insp-sec">
@@ -232,10 +233,12 @@ export function DetailSheet(p: DetailSheetProps) {
                     <span className="v">
                       {resource.item.spec.suspended ? <Badge tone="dim">Suspended</Badge> : <Ready ready={resource.item.status.ready} />}
                     </span>
-                    {circuitOpen ? (
+                    {circuitOpen || circuitHalfOpen ? (
                       <>
                         <span className="k">Circuit breaker</span>
-                        <span className="v"><Badge tone="fail">Open</Badge></span>
+                        <span className="v">
+                          {circuitOpen ? <Badge tone="fail">Open</Badge> : <Badge tone="warn">Half-open</Badge>}
+                        </span>
                       </>
                     ) : null}
                     <span className="k">Last run</span>
@@ -259,6 +262,7 @@ export function DetailSheet(p: DetailSheetProps) {
                       <p>{circuitCond.message}</p>
                     </div>
                   ) : null}
+                  {circuitHalfOpen && circuitCond.message ? <p className="muted mt-3">{circuitCond.message}</p> : null}
                 </div>
 
                 <div className="sheet-actions">

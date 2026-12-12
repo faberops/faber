@@ -970,6 +970,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		if r.Metrics != nil {
 			r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 		}
+		r.reopenHalfOpenCircuit(ctx, &auto, resolved.Connectors, &run, runID, finishedAt)
 		r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
 		r.reactRunFailed(ctx, &auto, resolved.Repositories, resolved.Connectors, &run)
 		r.markCompletedKey(execKey)
@@ -1112,6 +1113,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			if r.Metrics != nil {
 				r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 			}
+			r.reopenHalfOpenCircuit(ctx, &auto, resolved.Connectors, &run, runID, finishedAt)
 			r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
 			r.reactRunFailed(ctx, &auto, resolved.Repositories, resolved.Connectors, &run)
 			r.markCompletedKey(execKey)
@@ -1226,6 +1228,7 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 				if r.Metrics != nil {
 					r.Metrics.RecordRunCompleted(auto.Name, string(run.Status.Phase), actualTier, run.Spec.TriggerSource, finishedAt.Sub(now), int(run.Status.Steps))
 				}
+				r.reopenHalfOpenCircuit(ctx, &auto, resolved.Connectors, &run, runID, finishedAt)
 				r.notifyRunFailed(ctx, &auto, resolved.Connectors, &run, runID, storeRun.Error)
 				r.reactRunFailed(ctx, &auto, resolved.Repositories, resolved.Connectors, &run)
 				r.markCompletedKey(execKey)
@@ -1743,6 +1746,7 @@ func (r *AutomationRunReconciler) failPostRun(
 	if r.Metrics != nil && autoName != "" {
 		r.Metrics.RecordRunCompleted(autoName, string(faberv1beta1.RunPhaseFailed), tier, run.Spec.TriggerSource, finishedAt.Sub(startedAt), int(run.Status.Steps))
 	}
+	r.reopenHalfOpenCircuit(ctx, auto, resolved.Connectors, run, runID, finishedAt)
 	r.notifyRunFailed(ctx, auto, resolved.Connectors, run, runID, err.Error())
 	r.reactRunFailed(ctx, auto, resolved.Repositories, resolved.Connectors, run)
 	r.markCompletedKey(execKey)
@@ -1958,6 +1962,7 @@ func (r *AutomationRunReconciler) failRun(
 	if uerr := r.updateRunStatus(ctx, run); uerr != nil {
 		return uerr
 	}
+	r.reopenHalfOpenCircuit(ctx, auto, connectors, run, runID, now)
 	r.notifyRunFailed(ctx, auto, connectors, run, runID, err.Error())
 	r.reactRunFailed(ctx, auto, nil, connectors, run)
 	r.markCompletedKey(runExecutionKey(run, runID))

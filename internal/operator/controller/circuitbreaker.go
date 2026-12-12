@@ -26,6 +26,9 @@ const (
 	conditionTypeCircuitOpen        = faberv1beta1.ConditionTypeCircuitOpen
 	conditionTypeCircuitReset       = faberv1beta1.ConditionTypeCircuitReset
 	reasonCircuitOpen               = "CircuitOpen"
+	reasonCircuitHalfOpen           = "CircuitHalfOpen"
+	reasonCircuitRecovered          = "Recovered"
+	circuitCooldownUntilPrefix      = " (cooldown until "
 	reasonCircuitManualReset        = "ManualReset"
 	reasonNamespaceCostCapExceeded  = "NamespaceCostCapExceeded"
 	reasonGlobalCostCapExceeded     = "GlobalCostCapExceeded"
@@ -192,20 +195,14 @@ func (r *AutomationRunReconciler) checkCircuitBreakers(
 	}
 
 	// Per-automation consecutive-failure circuit breaker.
-	maxFailures := defaultMaxConsecutiveFailures
-	cooldown := defaultCircuitOpenCooldown
-	if auto.Spec.Parameters != nil {
-		if raw := strings.TrimSpace(auto.Spec.Parameters["maxConsecutiveFailures"]); raw != "" {
-			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-				maxFailures = parsed
-			}
+	if cond := openConsecutiveFailureCircuit(auto); cond != nil && now.Before(circuitCooldownUntil(auto, cond)) {
+		releaseSpend()
+		if err := r.skipRun(ctx, run, auto, runID, now, reasonCircuitOpen, cond.Message); err != nil {
+			return false, noopRelease, err
 		}
-		if raw := strings.TrimSpace(auto.Spec.Parameters["circuitOpenCooldown"]); raw != "" {
-			if parsed, err := time.ParseDuration(raw); err == nil && parsed > 0 {
-				cooldown = parsed
-			}
-		}
+		return true, noopRelease, nil
 	}
+	maxFailures, cooldown := consecutiveFailureCircuitLimits(auto)
 
 	queryLimit := max(circuitBreakerHistoryQueryLimit, maxFailures*2)
 	recentRuns, err := r.Store.ListRuns(ctx, store.RunFilter{
@@ -258,36 +255,14 @@ doneCounting:
 		cooldownUntil := lastFailureAt.Add(cooldown)
 		if now.Before(cooldownUntil) {
 			releaseSpend()
-			msg := fmt.Sprintf(
-				"automation circuit breaker open after %d consecutive failures (cooldown until %s)",
-				consecutiveFailures, cooldownUntil.UTC().Format(time.RFC3339),
-			)
-			wasOpen := isAutomationCircuitConditionOpen(auto)
-			r.setAutomationCircuitCondition(ctx, auto, true, reasonCircuitOpen, msg)
-			if r.Metrics != nil {
-				r.Metrics.IncCircuitBreakerTrip(auto.Name, observability.CircuitBreakerScopePolicy, observability.CircuitBreakerReasonConsecutiveFailures)
-			}
-			r.Audit.Record(observability.AuditEvent{
-				EventType: observability.AuditEventCircuitBreakerTripped,
-				Namespace: run.Namespace,
-				Policy:    auto.Name,
-				RunID:     runID,
-				Outcome:   "tripped",
-				Reason:    observability.CircuitBreakerReasonConsecutiveFailures,
-				Details: map[string]any{
-					"scope":               observability.CircuitBreakerScopePolicy,
-					"consecutiveFailures": consecutiveFailures,
-					"maxFailures":         maxFailures,
-					"cooldownUntil":       cooldownUntil.UTC().Format(time.RFC3339),
-				},
+			deadline := cooldownUntil.UTC().Format(time.RFC3339Nano)
+			msg := fmt.Sprintf("automation circuit breaker open after %d consecutive failures%s%s)", consecutiveFailures, circuitCooldownUntilPrefix, deadline)
+			opened := r.setAutomationCircuitCondition(ctx, auto, true, reasonCircuitOpen, msg)
+			r.recordConsecutiveFailureTrip(ctx, auto, connectors, run, runID, msg, opened, map[string]any{
+				"consecutiveFailures": consecutiveFailures,
+				"maxFailures":         maxFailures,
+				"cooldownUntil":       deadline,
 			})
-			if !wasOpen {
-				r.notifyCircuitOpen(ctx, auto, connectors, run, runID, observability.CircuitBreakerScopePolicy, observability.CircuitBreakerReasonConsecutiveFailures, msg, map[string]any{
-					"consecutiveFailures": consecutiveFailures,
-					"maxFailures":         maxFailures,
-					"cooldownUntil":       cooldownUntil.UTC().Format(time.RFC3339),
-				})
-			}
 			if err := r.skipRun(ctx, run, auto, runID, now, reasonCircuitOpen, msg); err != nil {
 				return false, noopRelease, err
 			}
@@ -296,6 +271,128 @@ doneCounting:
 	}
 
 	return false, releaseSpend, nil
+}
+
+func consecutiveFailureCircuitLimits(auto *faberv1beta1.Automation) (int, time.Duration) {
+	maxFailures, cooldown := defaultMaxConsecutiveFailures, defaultCircuitOpenCooldown
+	if parsed, err := strconv.Atoi(strings.TrimSpace(auto.Spec.Parameters["maxConsecutiveFailures"])); err == nil && parsed > 0 {
+		maxFailures = parsed
+	}
+	if parsed, err := time.ParseDuration(strings.TrimSpace(auto.Spec.Parameters["circuitOpenCooldown"])); err == nil && parsed > 0 {
+		cooldown = parsed
+	}
+	return maxFailures, cooldown
+}
+
+func openConsecutiveFailureCircuit(auto *faberv1beta1.Automation) *metav1.Condition {
+	cond := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen)
+	if cond != nil && cond.Status == metav1.ConditionTrue && cond.Reason == reasonCircuitOpen {
+		return cond
+	}
+	return nil
+}
+
+func circuitCooldownUntil(auto *faberv1beta1.Automation, cond *metav1.Condition) time.Time {
+	// The saved deadline is based on the last failure, which can predate the open transition.
+	if _, raw, ok := strings.Cut(cond.Message, circuitCooldownUntilPrefix); ok {
+		if until, err := time.Parse(time.RFC3339Nano, strings.TrimSuffix(raw, ")")); err == nil {
+			return until
+		}
+	}
+	_, cooldown := consecutiveFailureCircuitLimits(auto)
+	return cond.LastTransitionTime.Add(cooldown)
+}
+
+func recheckConsecutiveFailureCircuit(auto *faberv1beta1.Automation, now time.Time) time.Duration {
+	cond := openConsecutiveFailureCircuit(auto)
+	if cond == nil {
+		return 0
+	}
+	if remaining := circuitCooldownUntil(auto, cond).Sub(now); remaining > 0 {
+		return remaining
+	}
+	meta.SetStatusCondition(&auto.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeCircuitOpen,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: auto.Generation,
+		Reason:             reasonCircuitHalfOpen,
+		Message:            "automation circuit breaker cooldown elapsed and the next run is a trial",
+		LastTransitionTime: metav1.NewTime(now),
+	})
+	return 0
+}
+
+func isHalfOpenCircuit(cond *metav1.Condition) bool {
+	return cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == reasonCircuitHalfOpen
+}
+
+func (r *AutomationRunReconciler) reopenHalfOpenCircuit(
+	ctx context.Context,
+	auto *faberv1beta1.Automation,
+	connectors []faberv1beta1.Connector,
+	run *faberv1beta1.AutomationRun,
+	runID string,
+	finishedAt time.Time,
+) {
+	if auto == nil || r.Store == nil {
+		return
+	}
+	trial := meta.FindStatusCondition(auto.Status.Conditions, conditionTypeCircuitOpen)
+	if !isHalfOpenCircuit(trial) || (run != nil && run.Status.StartedAt != nil && run.Status.StartedAt.Before(&trial.LastTransitionTime)) {
+		return
+	}
+	_, cooldown := consecutiveFailureCircuitLimits(auto)
+	deadline := finishedAt.Add(cooldown).UTC().Format(time.RFC3339Nano)
+	message := "automation circuit breaker reopened after a failed trial run" + circuitCooldownUntilPrefix + deadline + ")"
+	opened := r.updateAutomationCircuitCondition(ctx, auto, func(latest *faberv1beta1.Automation) (bool, bool) {
+		cond := meta.FindStatusCondition(latest.Status.Conditions, conditionTypeCircuitOpen)
+		if !isHalfOpenCircuit(cond) || !cond.LastTransitionTime.Equal(&trial.LastTransitionTime) {
+			return false, false
+		}
+		meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeCircuitOpen,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: latest.Generation,
+			Reason:             reasonCircuitOpen,
+			Message:            message,
+			LastTransitionTime: metav1.NewTime(finishedAt),
+		})
+		return true, true
+	})
+	if opened {
+		r.recordConsecutiveFailureTrip(ctx, auto, connectors, run, runID, message, true, map[string]any{
+			"cooldownUntil": deadline,
+		})
+	}
+}
+
+func (r *AutomationRunReconciler) recordConsecutiveFailureTrip(
+	ctx context.Context,
+	auto *faberv1beta1.Automation,
+	connectors []faberv1beta1.Connector,
+	run *faberv1beta1.AutomationRun,
+	runID, message string,
+	opened bool,
+	details map[string]any,
+) {
+	const scope = observability.CircuitBreakerScopePolicy
+	const reason = observability.CircuitBreakerReasonConsecutiveFailures
+	if r.Metrics != nil {
+		r.Metrics.IncCircuitBreakerTrip(auto.Name, scope, reason)
+	}
+	details["scope"] = scope
+	r.Audit.Record(observability.AuditEvent{
+		EventType: observability.AuditEventCircuitBreakerTripped,
+		Namespace: auto.Namespace,
+		Policy:    auto.Name,
+		RunID:     runID,
+		Outcome:   "tripped",
+		Reason:    reason,
+		Details:   details,
+	})
+	if opened {
+		r.notifyCircuitOpen(ctx, auto, connectors, run, runID, scope, reason, message, details)
+	}
 }
 
 // openSpendCapCircuits publishes CircuitOpen on every Automation a spend cap
@@ -467,7 +564,7 @@ func effectiveRunReserveCostUSD(limits effective.EffectiveLimits) float64 {
 }
 
 func (r *AutomationRunReconciler) closeAutomationCircuitIfOpen(ctx context.Context, auto *faberv1beta1.Automation, runID string) {
-	if r.setAutomationCircuitCondition(ctx, auto, false, "Recovered", "automation circuit breaker closed after successful run") {
+	if r.setAutomationCircuitCondition(ctx, auto, false, reasonCircuitRecovered, "automation circuit breaker closed after successful run") {
 		r.Audit.Record(observability.AuditEvent{
 			EventType: observability.AuditEventCircuitBreakerTripped,
 			Namespace: auto.Namespace,
@@ -490,41 +587,48 @@ func isAutomationCircuitConditionOpen(auto *faberv1beta1.Automation) bool {
 	return cond != nil && cond.Status == metav1.ConditionTrue
 }
 
-// setAutomationCircuitCondition reports whether it persisted a change to CircuitOpen.
+// setAutomationCircuitCondition reports whether the circuit opened or recovered.
 func (r *AutomationRunReconciler) setAutomationCircuitCondition(
 	ctx context.Context,
 	auto *faberv1beta1.Automation,
 	open bool,
 	reason, message string,
 ) bool {
-	if r.Client == nil || auto == nil {
-		return false
-	}
 	statusVal := metav1.ConditionFalse
 	if open {
 		statusVal = metav1.ConditionTrue
 	}
-	apply := func(target *faberv1beta1.Automation) (changed, circuitChanged bool) {
+	return r.updateAutomationCircuitCondition(ctx, auto, func(target *faberv1beta1.Automation) (bool, bool) {
+		cond := meta.FindStatusCondition(target.Status.Conditions, conditionTypeCircuitOpen)
+		wasOpen := cond != nil && cond.Status == metav1.ConditionTrue
 		if open {
 			preserveManualResetCondition(&target.Status.Conditions)
 		} else {
 			removed := meta.RemoveStatusCondition(&target.Status.Conditions, conditionTypeCircuitReset)
-			cond := meta.FindStatusCondition(target.Status.Conditions, conditionTypeCircuitOpen)
 			// A successful run clears the reset marker but leaves spend-cap recovery to the recheck.
-			if cond == nil || cond.Status != metav1.ConditionTrue || isSpendCapReason(cond.Reason) {
+			if !isHalfOpenCircuit(cond) && (!wasOpen || isSpendCapReason(cond.Reason)) {
 				return removed, false
 			}
 		}
-		circuitChanged = meta.SetStatusCondition(&target.Status.Conditions, metav1.Condition{
+		changed := meta.SetStatusCondition(&target.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeCircuitOpen,
 			Status:             statusVal,
 			ObservedGeneration: target.Generation,
 			Reason:             reason,
 			Message:            truncateStatusText(message),
 		})
-		return true, circuitChanged
-	}
+		return changed, !open || !wasOpen
+	})
+}
 
+func (r *AutomationRunReconciler) updateAutomationCircuitCondition(
+	ctx context.Context,
+	auto *faberv1beta1.Automation,
+	apply func(*faberv1beta1.Automation) (changed, transitioned bool),
+) bool {
+	if r.Client == nil || auto == nil {
+		return false
+	}
 	key := types.NamespacedName{Namespace: auto.Namespace, Name: auto.Name}
 	for attempt := 0; attempt < 2; attempt++ {
 		var latest faberv1beta1.Automation

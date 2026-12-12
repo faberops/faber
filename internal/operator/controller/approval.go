@@ -957,6 +957,7 @@ func (r *AutomationRunReconciler) failApprovedResume(
 		}
 		r.Metrics.RecordRunCompleted(cp.PolicyName, string(faberv1beta1.RunPhaseFailed), tier, triggerSrc, finishedAt.Sub(startedAt), steps)
 	}
+	r.reopenHalfOpenCircuit(ctx, auto, connectors, run, cp.RunID, finishedAt)
 	r.notifyRunFailed(ctx, auto, connectors, run, cp.RunID, err.Error())
 	r.reactRunFailed(ctx, auto, nil, connectors, run)
 	r.markCompletedKey(runExecutionKey(run, cp.RunID))
