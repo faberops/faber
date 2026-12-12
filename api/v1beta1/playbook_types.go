@@ -410,7 +410,7 @@ type DependencyScanTrigger struct {
 	// +optional
 	IgnorePatterns []string `json:"ignorePatterns,omitempty"`
 
-	// MaxConcurrentPRs caps the maximum number of open upgrade pull requests at once. Zero means unlimited.
+	// MaxConcurrentPRs limits open upgrade pull requests for non-terminal runs, including approved merges being retried. Zero means unlimited.
 	// +kubebuilder:default=10
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=200
