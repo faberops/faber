@@ -954,6 +954,31 @@ spec:
 	}
 }
 
+func TestCountOpenUpgradeRuns(t *testing.T) {
+	t.Parallel()
+	scheme := newDepScanTestScheme(t)
+	open := &faberv1beta1.PullRequestStatus{State: faberv1beta1.PullRequestStateOpen}
+	closed := &faberv1beta1.PullRequestStatus{State: faberv1beta1.PullRequestStateClosed}
+	makeRun := func(name string, phase faberv1beta1.RunPhase, pr *faberv1beta1.PullRequestStatus) *faberv1beta1.AutomationRun {
+		return &faberv1beta1.AutomationRun{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name},
+			Spec: faberv1beta1.AutomationRunSpec{AutomationRef: faberv1beta1.LocalObjectRef{Name: "upgrades"}},
+			Status: faberv1beta1.AutomationRunStatus{Phase: phase, PR: pr},
+		}
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		makeRun("approved-or-waiting", faberv1beta1.RunPhaseWaitingApproval, open),
+		makeRun("expired", faberv1beta1.RunPhaseCancelled, open),
+		makeRun("failed", faberv1beta1.RunPhaseFailed, open),
+		makeRun("running", faberv1beta1.RunPhaseRunning, nil),
+		makeRun("closed", faberv1beta1.RunPhaseWaitingApproval, closed),
+	).Build()
+	p := &DependencyScanPoller{emitter: &triggerRunEmitter{k8sClient: k8sClient}}
+	if got := p.countOpenUpgradeRuns(context.Background(), "ns", "upgrades"); got != 1 {
+		t.Fatalf("open upgrade runs = %d, want 1", got)
+	}
+}
+
 func TestDependencyScanActiveGateDedupeAndSupersede(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)

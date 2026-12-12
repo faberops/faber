@@ -1877,8 +1877,7 @@ func (p *DependencyScanPoller) countOpenUpgradeRuns(ctx context.Context, namespa
 		if r.Spec.AutomationRef.Name != automationName {
 			continue
 		}
-		open := !r.Status.Phase.IsTerminal() || (r.Status.PR != nil && r.Status.PR.State == faberv1beta1.PullRequestStateOpen)
-		if !open {
+		if r.Status.Phase.IsTerminal() || r.Status.PR == nil || r.Status.PR.State != faberv1beta1.PullRequestStateOpen {
 			continue
 		}
 		_, slot := extractRunUpgradeKeyAndSlot(r)
