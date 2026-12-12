@@ -370,25 +370,46 @@ func BuildUpstreamBrief(ctx context.Context, req UpstreamBriefRequest) (*Upstrea
 		return brief, nil
 	}
 
+	shortPkg := extractPackageShortName(req.Dependency.PackageName)
+
 	// 3. Multi-version GitHub releases between oldTag and newTag.
 	allReleases, err := req.GitHubClient.ListGitHubReleases(ctx, owner, repo)
 	if err != nil {
 		brief.addDegraded(fmt.Sprintf("github releases (%s/%s): %v", owner, repo, err))
 	} else {
-		brief.Releases = selectReleaseRange(allReleases, oldTag, newTag)
+		brief.Releases = selectReleaseRange(allReleases, shortPkg, oldTag, newTag)
 	}
 
 	// 4. Compare diff filtered to config/env/flag/schema/migration files + deployed env/config key search.
 	if oldTag != "" && newTag != "" && oldTag != newTag {
-		cmpBase, cmpHead := resolveCompareTagNames(allReleases, oldTag, newTag)
-		cmpRes, err := req.GitHubClient.Compare(ctx, owner, repo, cmpBase, cmpHead)
-		if err != nil {
-			brief.addDegraded(fmt.Sprintf("github compare (%s...%s): %v", cmpBase, cmpHead, err))
-		} else {
+		candidates := compareTagCandidates(allReleases, shortPkg, oldTag, newTag)
+		var (
+			cmpRes  *datasource.GitHubCompareResult
+			lastErr error
+			triedB  string
+			triedH  string
+		)
+		for _, pair := range candidates {
+			triedB, triedH = pair[0], pair[1]
+			res, cmpErr := req.GitHubClient.Compare(ctx, owner, repo, triedB, triedH)
+			if cmpErr == nil {
+				cmpRes = res
+				lastErr = nil
+				break
+			}
+			lastErr = cmpErr
+			// Only retry alternate tag conventions on 404 Not Found.
+			if !strings.Contains(cmpErr.Error(), "404") {
+				break
+			}
+		}
+		if lastErr != nil {
+			brief.addDegraded(fmt.Sprintf("github compare (%s...%s): %v", triedB, triedH, lastErr))
+		} else if cmpRes != nil {
 			brief.CompareAheadBy = cmpRes.AheadBy
 			brief.CompareHeadSHA = cmpRes.HeadSHA
 			brief.CompareURL = cmpRes.HTMLURL
-			relevant, codeDiffs, keyHits := analyzeCompareFiles(cmpRes, req.Dependency.DeployedEnvKeys)
+			relevant, codeDiffs, keyHits := analyzeCompareFilesForPackage(cmpRes, req.Dependency.DeployedEnvKeys, shortPkg)
 			brief.RelevantFiles = relevant
 			brief.CodeDiffFiles = codeDiffs
 			brief.DeployedKeyHits = keyHits
@@ -403,14 +424,63 @@ func (b *UpstreamBrief) addDegraded(reason string) {
 	b.DegradedReasons = append(b.DegradedReasons, reason)
 }
 
-func selectReleaseRange(releases []datasource.Release, oldTag, newTag string) []datasource.Release {
+func extractPackageShortName(pkg string) string {
+	trimmed := strings.TrimSpace(pkg)
+	if trimmed == "" {
+		return ""
+	}
+	// Strip digest/tag suffixes if present.
+	if idx := strings.IndexAny(trimmed, "@:"); idx > 0 && !strings.Contains(trimmed[:idx], "/") {
+		trimmed = trimmed[:idx]
+	}
+	parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if p := strings.TrimSpace(parts[i]); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func normalizeTagForPackage(tag, shortPkg string) (norm string, matchedPkgPrefix bool) {
+	t := strings.TrimSpace(tag)
+	if shortPkg != "" {
+		lowerT := strings.ToLower(t)
+		lowerPkg := strings.ToLower(shortPkg)
+		for _, sep := range []string{"-", "/"} {
+			prefix := lowerPkg + sep
+			if strings.HasPrefix(lowerT, prefix) {
+				rest := t[len(prefix):]
+				return strings.TrimPrefix(rest, "v"), true
+			}
+		}
+	}
+	return strings.TrimPrefix(t, "v"), false
+}
+
+func selectReleaseRange(releases []datasource.Release, shortPkg, oldTag, newTag string) []datasource.Release {
 	normOld := normalizeTagForMatch(oldTag)
 	normNew := normalizeTagForMatch(newTag)
+
+	// In multi-chart monorepos (e.g. prometheus-community/helm-charts), filter to releases
+	// tagged for this package when any package-prefixed releases exist.
+	hasPrefixed := false
+	if shortPkg != "" {
+		for _, rel := range releases {
+			if _, ok := normalizeTagForPackage(rel.Version, shortPkg); ok {
+				hasPrefixed = true
+				break
+			}
+		}
+	}
 
 	var out []datasource.Release
 	started := normNew == ""
 	for _, rel := range releases {
-		norm := normalizeTagForMatch(rel.Version)
+		norm, matchedPrefix := normalizeTagForPackage(rel.Version, shortPkg)
+		if hasPrefixed && !matchedPrefix {
+			continue
+		}
 		if !started {
 			if norm != normNew {
 				continue
@@ -425,12 +495,26 @@ func selectReleaseRange(releases []datasource.Release, oldTag, newTag string) []
 	return out
 }
 
-func resolveCompareTagNames(releases []datasource.Release, oldTag, newTag string) (string, string) {
+func resolveCompareTagNames(releases []datasource.Release, shortPkg, oldTag, newTag string) (string, string) {
 	base, head := oldTag, newTag
 	normOld := normalizeTagForMatch(oldTag)
 	normNew := normalizeTagForMatch(newTag)
+
+	hasPrefixed := false
+	if shortPkg != "" {
+		for _, rel := range releases {
+			if _, ok := normalizeTagForPackage(rel.Version, shortPkg); ok {
+				hasPrefixed = true
+				break
+			}
+		}
+	}
+
 	for _, rel := range releases {
-		norm := normalizeTagForMatch(rel.Version)
+		norm, matchedPrefix := normalizeTagForPackage(rel.Version, shortPkg)
+		if hasPrefixed && !matchedPrefix {
+			continue
+		}
 		if norm == normOld {
 			base = rel.Version
 		}
@@ -439,6 +523,40 @@ func resolveCompareTagNames(releases []datasource.Release, oldTag, newTag string
 		}
 	}
 	return base, head
+}
+
+func compareTagCandidates(releases []datasource.Release, shortPkg, oldTag, newTag string) [][2]string {
+	var out [][2]string
+	seen := make(map[string]struct{}, 6)
+	add := func(b, h string) {
+		b = strings.TrimSpace(b)
+		h = strings.TrimSpace(h)
+		if b == "" || h == "" || b == h {
+			return
+		}
+		key := b + "\x00" + h
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, [2]string{b, h})
+	}
+
+	resolvedB, resolvedH := resolveCompareTagNames(releases, shortPkg, oldTag, newTag)
+	add(resolvedB, resolvedH)
+
+	normOld := normalizeTagForMatch(oldTag)
+	normNew := normalizeTagForMatch(newTag)
+	if shortPkg != "" && normOld != "" && normNew != "" {
+		add(shortPkg+"-"+normOld, shortPkg+"-"+normNew)
+		add(shortPkg+"-v"+normOld, shortPkg+"-v"+normNew)
+	}
+	if normOld != "" && normNew != "" {
+		add("v"+normOld, "v"+normNew)
+		add(normOld, normNew)
+	}
+	add(oldTag, newTag)
+	return out
 }
 
 func normalizeTagForMatch(tag string) string {
@@ -499,7 +617,39 @@ func isSourceCodeWithBehaviorSignal(filename, patch string) bool {
 	return false
 }
 
+func filterMonorepoChartFiles(files []datasource.GitHubCompareFile, shortPkg string) []datasource.GitHubCompareFile {
+	if shortPkg == "" || len(files) == 0 {
+		return files
+	}
+	targetPrefix := "charts/" + strings.ToLower(shortPkg) + "/"
+	hasTarget := false
+	hasSiblingChart := false
+	for _, f := range files {
+		lower := strings.ToLower(strings.TrimPrefix(f.Filename, "/"))
+		if strings.HasPrefix(lower, targetPrefix) {
+			hasTarget = true
+		} else if strings.HasPrefix(lower, "charts/") {
+			hasSiblingChart = true
+		}
+	}
+	if !hasTarget || !hasSiblingChart {
+		return files
+	}
+	scoped := make([]datasource.GitHubCompareFile, 0, len(files))
+	for _, f := range files {
+		lower := strings.ToLower(strings.TrimPrefix(f.Filename, "/"))
+		if strings.HasPrefix(lower, targetPrefix) {
+			scoped = append(scoped, f)
+		}
+	}
+	return scoped
+}
+
 func analyzeCompareFiles(cmpRes *datasource.GitHubCompareResult, deployedEnvKeys []string) (relevant, codeDiffs, keyHits []UpstreamFileMatch) {
+	return analyzeCompareFilesForPackage(cmpRes, deployedEnvKeys, "")
+}
+
+func analyzeCompareFilesForPackage(cmpRes *datasource.GitHubCompareResult, deployedEnvKeys []string, shortPkg string) (relevant, codeDiffs, keyHits []UpstreamFileMatch) {
 	if cmpRes == nil {
 		return nil, nil, nil
 	}
@@ -508,7 +658,8 @@ func analyzeCompareFiles(cmpRes *datasource.GitHubCompareResult, deployedEnvKeys
 		commitSHA = commitSHA[:12]
 	}
 
-	for _, f := range cmpRes.Files {
+	files := filterMonorepoChartFiles(cmpRes.Files, shortPkg)
+	for _, f := range files {
 		var matchedKeys []string
 		for _, k := range deployedEnvKeys {
 			if k != "" && strings.Contains(f.Patch, k) {
