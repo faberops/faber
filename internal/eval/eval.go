@@ -105,16 +105,31 @@ func RunSuite(ctx context.Context, cases []Case, opts RunOptions) (*SuiteReport,
 		totalInputTokens  int64
 		totalCachedTokens int64
 	)
+	if opts.Trials > 1 {
+		report.Trials = opts.Trials
+	}
 	for _, caseRep := range report.Cases {
 		if caseRep.Passed {
 			report.PassedCases++
 		} else {
 			report.FailedCases++
 		}
+		if opts.Trials > 1 {
+			if caseRep.PassAll {
+				report.PassAllCases++
+			}
+			if caseRep.PassAny {
+				report.PassAnyCases++
+			}
+		}
 		report.TotalSteps += caseRep.Steps
 		report.TotalCostUSD += caseRep.CostUSD
 		totalInputTokens += caseRep.Usage.InputTokens
 		totalCachedTokens += caseRep.Usage.CachedTokens
+	}
+	if opts.Trials > 1 && report.TotalCases > 0 {
+		report.PassAllRatePct = float64(report.PassAllCases) / float64(report.TotalCases) * 100.0
+		report.PassAnyRatePct = float64(report.PassAnyCases) / float64(report.TotalCases) * 100.0
 	}
 
 	if totalInputTokens > 0 {
@@ -125,8 +140,83 @@ func RunSuite(ctx context.Context, cases []Case, opts RunOptions) (*SuiteReport,
 }
 
 // RunCase executes a single eval case deterministically offline (or against an
-// optional live LLM endpoint) and evaluates all configured assertions.
+// optional live LLM endpoint) and evaluates all configured assertions. When
+// opts.Trials > 1, it executes every trial independently and aggregates pass^k
+// (PassAll) and pass@k (PassAny) reliability metrics.
 func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) {
+	trials := opts.Trials
+	if trials <= 1 {
+		return runSingleTrial(ctx, c, opts, 1, 1)
+	}
+
+	summaries := make([]TrialSummary, 0, trials)
+	var (
+		passedCount int
+		totalSteps  int
+		totalCost   float64
+		totalDur    int64
+		aggUsage    llm.Usage
+		chosen      *CaseReport
+	)
+	for t := 1; t <= trials; t++ {
+		tr, err := runSingleTrial(ctx, c, opts, t, trials)
+		if err != nil {
+			return nil, err
+		}
+		if tr.Passed {
+			passedCount++
+		}
+		totalSteps += tr.Steps
+		totalCost += tr.CostUSD
+		totalDur += tr.DurationMs
+		aggUsage.InputTokens += tr.Usage.InputTokens
+		aggUsage.CachedTokens += tr.Usage.CachedTokens
+		aggUsage.OutputTokens += tr.Usage.OutputTokens
+		aggUsage.ReasoningTokens += tr.Usage.ReasoningTokens
+		aggUsage.CostUSD += tr.Usage.CostUSD
+		summaries = append(summaries, TrialSummary{
+			Trial:            t,
+			Passed:           tr.Passed,
+			Phase:            tr.Phase,
+			Action:           tr.Action,
+			Steps:            tr.Steps,
+			CostUSD:          tr.CostUSD,
+			DurationMs:       tr.DurationMs,
+			DiffChangedFiles: tr.DiffChanged,
+			DiffAllowed:      tr.DiffAllowed,
+			Error:            tr.Error,
+			AssertionsPass:   tr.AssertionsPass,
+			AssertionsFail:   tr.AssertionsFail,
+		})
+		// Prefer surfacing a failing trial's details when pass^k fails; otherwise keep the last trial.
+		if !tr.Passed || chosen == nil || chosen.Passed {
+			chosen = tr
+		}
+	}
+
+	agg := *chosen
+	agg.Steps = totalSteps
+	agg.CostUSD = totalCost
+	agg.DurationMs = totalDur
+	agg.Usage = aggUsage
+	if aggUsage.InputTokens > 0 {
+		agg.CacheHitPct = float64(aggUsage.CachedTokens) / float64(aggUsage.InputTokens) * 100.0
+	}
+	agg.Trials = trials
+	agg.TrialsPassed = passedCount
+	agg.PassAll = passedCount == trials
+	agg.PassAny = passedCount > 0
+	agg.Passed = agg.PassAll
+	agg.TrialResults = summaries
+	return &agg, nil
+}
+
+func runSingleTrial(ctx context.Context, c Case, opts RunOptions, trialNum, totalTrials int) (*CaseReport, error) {
+	if opts.CaseTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.CaseTimeout)
+		defer cancel()
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -263,6 +353,13 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 				DurationMs:             nowFn().Sub(start).Milliseconds(),
 			}
 			evaluateAssertions(c.Assertions, rep, nil, opts.IgnoreFixtureMaxSteps)
+			if opts.TrajectorySink != nil {
+				if writeErr := opts.TrajectorySink.WriteTrajectory(
+					buildTrajectoryRecord(nowFn(), c, rep, string(modelProtocol), trialNum, totalTrials, nil, ""),
+				); writeErr != nil {
+					return nil, fmt.Errorf("eval: write trajectory: %w", writeErr)
+				}
+			}
 			return rep, nil
 		}
 		preCheckSuffix = formatEvalPreCheckEvidence(pcRes)
@@ -325,6 +422,11 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 			return nil, fmt.Errorf("%w (preCheck did not short-circuit: %s)", err, preCheckSummary)
 		}
 		return nil, err
+	}
+	var recorder *recordingLLMClient
+	if opts.TrajectorySink != nil {
+		recorder = newRecordingLLMClient(llmClient)
+		llmClient = recorder
 	}
 	if model == "" {
 		return nil, errors.New("eval: model is required on automation/connector or --model flag")
@@ -519,6 +621,17 @@ func RunCase(ctx context.Context, c Case, opts RunOptions) (*CaseReport, error) 
 
 	rep.DurationMs = nowFn().Sub(start).Milliseconds()
 	evaluateAssertions(c.Assertions, rep, diffEval, opts.IgnoreFixtureMaxSteps)
+	if opts.TrajectorySink != nil {
+		unifiedDiff := ""
+		if capturedDiff != nil {
+			unifiedDiff = capturedDiff.UnifiedDiff
+		}
+		if writeErr := opts.TrajectorySink.WriteTrajectory(
+			buildTrajectoryRecord(nowFn(), c, rep, string(modelProtocol), trialNum, totalTrials, recorder, unifiedDiff),
+		); writeErr != nil {
+			return nil, fmt.Errorf("eval: write trajectory: %w", writeErr)
+		}
+	}
 	return rep, nil
 }
 
