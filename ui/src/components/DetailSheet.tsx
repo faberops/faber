@@ -632,9 +632,7 @@ export function DetailSheet(p: DetailSheetProps) {
                   <Badge tone="fail">Kill switch on</Badge>
                 ) : resource.item.status.freezeActive ? (
                   <Badge tone="warn">Freeze active</Badge>
-                ) : (
-                  <Badge tone="dim">Normal</Badge>
-                )}
+                ) : null}
               </h3>
               <div className="kv">
                 <span className="k">Namespace</span>
