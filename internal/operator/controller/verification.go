@@ -562,6 +562,7 @@ func isTransientRolloutMessage(msg string) bool {
 		"unhealthy: available=",
 		"unhealthy: ready=",
 		"reconciling",
+		"reconciliationinprogress",
 		"progressing",
 	} {
 		if strings.Contains(lower, transient) {
@@ -1302,7 +1303,15 @@ func extractFluxConditionStatus(u *unstructured.Unstructured) (ready bool, reaso
 			if v, ok := m["message"].(string); ok {
 				msg = v
 			}
-			return false, strings.TrimSpace(r), strings.TrimSpace(msg)
+			r = strings.TrimSpace(r)
+			msg = strings.TrimSpace(msg)
+			// DependencyNotReady means an unrelated upstream dependsOn resource is
+			// not ready yet, so Flux has not reconciled this PR's change. Never
+			// blame, revert, or quarantine a PR for an external dependency block.
+			if strings.EqualFold(r, "DependencyNotReady") {
+				return true, r, msg
+			}
+			return false, r, msg
 		}
 	}
 	return true, "", ""
