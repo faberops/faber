@@ -275,6 +275,7 @@ func (v *PostMergeVerifier) VerifyRun(
 	now := v.now().UTC()
 	windowStart := resolveVerificationWindowStart(run, now)
 	effectiveWindow := v.resolveWindowForAutomation(&auto)
+	settleGrace := rolloutSettleGrace(effectiveWindow)
 
 	// 1. Check for PR revert first (immediate Reverted + auto-demotion).
 	if reverted, reason, err := v.checkRevert(ctx, run, &auto); err != nil {
@@ -300,6 +301,9 @@ func (v *PostMergeVerifier) VerifyRun(
 				slog.Any("error", err),
 			)
 		} else if !healthy {
+			if settleGrace > 0 && now.Sub(windowStart) < settleGrace && isTransientRolloutMessage(msg) {
+				return v.recordPendingVerification(ctx, run, now, fmt.Sprintf("waiting for rollout to settle: %s", msg))
+			}
 			return v.finalizeVerification(ctx, run, &auto, faberv1beta1.VerificationStateFailed, msg)
 		}
 	}
@@ -313,6 +317,9 @@ func (v *PostMergeVerifier) VerifyRun(
 			slog.Any("error", err),
 		)
 	} else if !healthy {
+		if settleGrace > 0 && now.Sub(windowStart) < settleGrace && isTransientRolloutMessage(msg) {
+			return v.recordPendingVerification(ctx, run, now, fmt.Sprintf("waiting for rollout to settle: %s", msg))
+		}
 		return v.finalizeVerification(ctx, run, &auto, faberv1beta1.VerificationStateFailed, msg)
 	}
 
@@ -509,6 +516,59 @@ func evaluatePodHealth(pod *corev1.Pod) (bool, string, error) {
 		return false, fmt.Sprintf("pod %s/%s phase is %s", pod.Namespace, pod.Name, pod.Status.Phase), nil
 	}
 	return true, "", nil
+}
+
+// rolloutSettleGrace returns the initial grace window after PR merge during which
+// transient pod/rollout startup states (such as a newly scheduled rolling-update
+// pod finishing its readiness probe) remain Pending instead of triggering an
+// immediate revert. Hard failures (CrashLoopBackOff, ImagePullBackOff, OOMKilled,
+// ProgressDeadlineExceeded, Failed phase) still fail immediately.
+func rolloutSettleGrace(effectiveWindow time.Duration) time.Duration {
+	if effectiveWindow < 2*time.Minute {
+		return 0
+	}
+	grace := effectiveWindow / 4
+	if grace > 3*time.Minute {
+		return 3 * time.Minute
+	}
+	return grace
+}
+
+func isTransientRolloutMessage(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return false
+	}
+	for _, hard := range []string{
+		"crashloopbackoff",
+		"imagepullbackoff",
+		"errimagepull",
+		"oomkilled",
+		"failed phase",
+		"progressdeadlineexceeded",
+		"exceeded progress deadline",
+		"regression",
+		"invalidimagename",
+		"createcontainerconfigerror",
+	} {
+		if strings.Contains(lower, hard) {
+			return false
+		}
+	}
+	for _, transient := range []string{
+		"is not ready",
+		"phase is pending",
+		"observedgeneration ",
+		"unhealthy: available=",
+		"unhealthy: ready=",
+		"reconciling",
+		"progressing",
+	} {
+		if strings.Contains(lower, transient) {
+			return true
+		}
+	}
+	return false
 }
 
 func (v *PostMergeVerifier) checkPlaybookPreChecks(
