@@ -21,6 +21,7 @@ import {
 } from '../src/upgradesModel.ts';
 import { readFileSync } from 'node:fs';
 import { buildActivityStages, buildActivityStory } from '../src/activityModel.ts';
+import { buildRunTrail } from '../src/runTrailModel.ts';
 import { formatFreezeWindow, protectedWorkloadScope } from '../src/trustPolicyModel.ts';
 import { buildHash, buildNavGroups, parseRoute, VALID_VIEWS } from '../src/urlState.ts';
 
@@ -651,4 +652,75 @@ test('parseUnifiedDiff flags truncation at MAX_DIFF_LINES and supports untruncat
   assert.equal(full.truncated, false);
   assert.equal(full.totalLines, 654);
   assert.equal(full.totalAdds, 650);
+});
+
+test('buildRunTrail folds bare reasoning turns and computes directional safety curve', () => {
+  const run = {
+    id: 'run-trail-1',
+    name: 'deps-tuppr-9ebd1b',
+    namespace: 'faber',
+    policyName: 'gitops-dependency-upgrader',
+    phase: 'WaitingApproval',
+    prNumber: 2127,
+    prState: 'open',
+    targetPath: 'kubernetes/apps/system-upgrade/tuppr/app/ocirepository.yaml',
+    startedAt: '2026-12-12T10:57:56Z',
+  };
+  const steps = [
+    {
+      seq: 1,
+      kind: 'llm_turn',
+      name: 'turn-1',
+      model: 'opencode-go/deepseek-v4.1-flash',
+      durationMs: 1200,
+      payloadJson: JSON.stringify({ content: 'Inspecting tuppr upstream diff and live HelmRelease health.' }),
+    },
+    {
+      seq: 2,
+      kind: 'tool_call',
+      name: 'sandbox_run_cmd',
+      durationMs: 420,
+      payloadJson: JSON.stringify({ command: 'kubeconform -strict kubernetes/apps/system-upgrade/tuppr' }),
+    },
+    {
+      seq: 3,
+      kind: 'sandbox_exec',
+      name: 'kubeconform -strict kubernetes/apps/system-upgrade/tuppr',
+      durationMs: 420,
+      payloadJson: JSON.stringify({ command: 'kubeconform -strict kubernetes/apps/system-upgrade/tuppr', exitCode: 0 }),
+    },
+    {
+      seq: 4,
+      kind: 'tool_result',
+      name: 'sandbox_run_cmd',
+      payloadJson: JSON.stringify({ output: 'valid: 2, invalid: 0' }),
+    },
+    {
+      seq: 5,
+      kind: 'verifier',
+      name: 'aitl_gatekeeper',
+      model: 'minimax/MiniMax-M3.1-Flash',
+      durationMs: 1800,
+      payloadJson: JSON.stringify({
+        decision: 'ESCALATE_HITL',
+        riskScore: 2,
+        guardFailure: 'risk_score_exceeded',
+        verifierModel: 'minimax/MiniMax-M3.1-Flash',
+      }),
+    },
+  ];
+  const story = buildActivityStory(run, steps, undefined, false);
+  const trail = buildRunTrail(run, story, undefined, false);
+
+  assert.equal(trail.steps.length, 2);
+  assert.equal(trail.allStepsWithReasoning.length, 3);
+  assert.equal(trail.steps[0].verb, 'validated');
+  assert.equal(trail.steps[0].tone, 'safe');
+  assert.ok(trail.steps[0].delta > 0);
+  assert.ok(trail.steps[0].reasoningNote?.includes('tuppr'));
+  assert.equal(trail.steps[1].verb, 'escalated');
+  assert.equal(trail.steps[1].tone, 'risk');
+  assert.ok(trail.steps[1].delta < 0);
+  assert.equal(trail.steps[1].signalLabel, 'risk 2/5');
+  assert.ok(trail.steps[1].score < trail.steps[0].score);
 });
