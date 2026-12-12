@@ -368,7 +368,7 @@ func TestAbandonedUpgradePRClosure(t *testing.T) {
 }
 
 func TestApprovedUpgradeMergeRefusal(t *testing.T) {
-	for _, outcome := range []string{"retry succeeds", "human merges", "deadline"} {
+	for _, outcome := range []string{"retry succeeds", "human merges", "human merges amended head", "deadline"} {
 		t.Run(outcome, func(t *testing.T) {
 			ctx := context.Background()
 			rec, fc, st, key := setupHITLAutoMergeHarness(t, &forge.PRChecksResult{State: forge.PRCheckStatePassing})
@@ -427,8 +427,12 @@ func TestApprovedUpgradeMergeRefusal(t *testing.T) {
 			case "retry succeeds":
 				now = readRun().Status.PRMergeRetry.NextAttemptAt.Time
 				fc.mergeErr = nil
-			case "human merges":
-				fc.prInfo = &forge.PRInfo{State: faberv1beta1.PullRequestStateMerged, MergeCommitSHA: "external-merge"}
+			case "human merges", "human merges amended head":
+				head := "abc1234567890"
+				if outcome == "human merges amended head" {
+					head = "amended-head"
+				}
+				fc.prInfo = &forge.PRInfo{State: faberv1beta1.PullRequestStateMerged, HeadSHA: head, MergeCommitSHA: "external-merge"}
 				syncer, err := forge.NewPRFeedbackSyncer(forge.PRFeedbackSyncerConfig{
 					Store: st, K8sClient: rec.Client, ForgeFactory: rec.ForgeFactory, Now: rec.Now,
 				})
@@ -451,12 +455,18 @@ func TestApprovedUpgradeMergeRefusal(t *testing.T) {
 					!strings.Contains(run.Status.Error, "still blocked after 24 hours") || !strings.Contains(run.Status.Error, cause) || len(fc.mergeCalls) != 3 {
 					t.Fatalf("unexpected timeout: %+v", run.Status)
 				}
-			} else if run.Status.Phase != faberv1beta1.RunPhaseSucceeded || run.Status.PR.State != faberv1beta1.PullRequestStateMerged ||
-				run.Status.Verification == nil || run.Status.Verification.State != faberv1beta1.VerificationStatePending {
-				t.Fatalf("expected successful merge and verification handoff: %+v", run.Status)
-			}
-			if outcome == "human merges" && (len(fc.mergeCalls) != 3 || run.Status.Verification.CommitSHA != "external-merge") {
-				t.Fatalf("human merge not reused, calls=%d verification=%+v", len(fc.mergeCalls), run.Status.Verification)
+			} else {
+				wantVerification := faberv1beta1.VerificationStatePending
+				if outcome == "human merges amended head" {
+					wantVerification = faberv1beta1.VerificationStateSkipped
+				}
+				if run.Status.Phase != faberv1beta1.RunPhaseSucceeded || run.Status.PR.State != faberv1beta1.PullRequestStateMerged ||
+					run.Status.Verification == nil || run.Status.Verification.State != wantVerification {
+					t.Fatalf("expected successful merge with verification %s: %+v", wantVerification, run.Status)
+				}
+				if strings.HasPrefix(outcome, "human merges") && (len(fc.mergeCalls) != 3 || run.Status.Verification.CommitSHA != "external-merge") {
+					t.Fatalf("human merge not reused, calls=%d verification=%+v", len(fc.mergeCalls), run.Status.Verification)
+				}
 			}
 			const fix = "add the faber github app as a bypass actor on the branch ruleset, or merge the pr by hand"
 			if len(fc.commentCalls) != 1 || !strings.Contains(fc.commentCalls[0].Body, cause) ||

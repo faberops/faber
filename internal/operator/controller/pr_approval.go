@@ -171,6 +171,7 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 		drv              forge.Forge
 		forgeErr         error
 		externalMergeSHA string
+		externalHeadSHA  string
 	)
 	if repo != nil && pr.State != faberv1beta1.PullRequestStateClosed &&
 		(retrying || pr.State != faberv1beta1.PullRequestStateMerged) {
@@ -184,6 +185,7 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 			case faberv1beta1.PullRequestStateMerged:
 				pr.State = info.State
 				externalMergeSHA = strings.TrimSpace(info.MergeCommitSHA)
+				externalHeadSHA = strings.TrimSpace(info.HeadSHA)
 				if externalMergeSHA != "" {
 					pr.CommitSHA = externalMergeSHA
 				}
@@ -193,9 +195,6 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 
 	// Reuse the post-merge handoff when the PR was merged externally.
 	if pr.State == faberv1beta1.PullRequestStateMerged {
-		if retrying {
-			commitSHA = externalMergeSHA
-		}
 		appendActionResultStatus(run, faberv1beta1.ActionResultStatus{
 			ActionName: openPRRoute.Action.Name,
 			Kind:       openPRRoute.Action.Kind,
@@ -204,12 +203,23 @@ func (r *AutomationRunReconciler) maybeMergeAlreadyOpenPR(
 			Message:    fmt.Sprintf("pull request #%d already merged externally", pr.Number),
 			ExecutedAt: &nowTS,
 		})
-		if retrying && commitSHA == "" && openPRRoute.Action.Rollback != nil {
-			markPostMergeVerificationPending(run, openPRRoute, "", &nowTS, "Post-merge verification skipped because the forge did not return the merge commit SHA")
-			run.Status.Verification.State = faberv1beta1.VerificationStateSkipped
-		} else {
-			markPostMergeVerificationPending(run, openPRRoute, commitSHA, &nowTS, fmt.Sprintf("PR #%d merged externally, awaiting post-merge verification", pr.Number))
+		// Verification can open a rollback PR, so verify only the approved head.
+		if retrying && openPRRoute.Action.Rollback != nil {
+			var skipReason string
+			switch {
+			case externalMergeSHA == "":
+				skipReason = "the forge did not return the merge commit SHA"
+			case commitSHA == "" || !strings.EqualFold(commitSHA, externalHeadSHA):
+				skipReason = "the merged head could not be matched to the approved head"
+			}
+			if skipReason != "" {
+				markPostMergeVerificationPending(run, openPRRoute, externalMergeSHA, &nowTS, "Post-merge verification skipped because "+skipReason)
+				run.Status.Verification.State = faberv1beta1.VerificationStateSkipped
+				return remaining, true, nil
+			}
+			commitSHA = externalMergeSHA
 		}
+		markPostMergeVerificationPending(run, openPRRoute, commitSHA, &nowTS, fmt.Sprintf("PR #%d merged externally, awaiting post-merge verification", pr.Number))
 		return remaining, true, nil
 	}
 	if pr.State == faberv1beta1.PullRequestStateClosed {

@@ -153,7 +153,7 @@ When approval expires, an operator cancels a run, or a newer upgrade supersedes 
 
 If the forge refuses a merge after human approval, Faber records the reason on the run, comments on the PR, and sends a `pr_merge_blocked` notification with the next steps. On GitHub, add the Faber GitHub App as a bypass actor on the branch ruleset if that ruleset prevents the App from merging. Alternatively, merge the approved PR by hand.
 
-Faber retries with backoff for up to 24 hours after the first refusal. If you merge during that window, PR sync records the merge and the run succeeds without attempting another merge. If the playbook configures post-merge verification, it resumes when the forge reports the merge commit SHA. Faber skips verification if it cannot identify that commit safely. If the retry window ends without a merge, the run fails with the last refusal and the PR stays open for manual merge.
+Faber retries with backoff for up to 24 hours after the first refusal. If you merge during that window, PR sync records the merge and the run succeeds without attempting another merge. If the playbook configures post-merge verification, it resumes when the forge reports the merge commit SHA and the merged head matches the approved head. Faber skips verification if it cannot confirm both. If the retry window ends without a merge, the run fails with the last refusal and the PR stays open for manual merge.
 
 ### Cluster-Aware Pre-Flight and Two-Tier Execution
 
