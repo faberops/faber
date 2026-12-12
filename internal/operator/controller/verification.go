@@ -487,6 +487,9 @@ func evaluatePodHealth(pod *corev1.Pod) (bool, string, error) {
 	if pod.Status.Phase == corev1.PodFailed {
 		return false, fmt.Sprintf("pod %s/%s is in Failed phase (%s)", pod.Namespace, pod.Name, pod.Status.Reason), nil
 	}
+	if pod.Status.Phase == corev1.PodSucceeded {
+		return true, "", nil
+	}
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.State.Waiting != nil && (cs.State.Waiting.Reason == "CrashLoopBackOff" || cs.State.Waiting.Reason == "ImagePullBackOff" || cs.State.Waiting.Reason == "ErrImagePull") {
 			return false, fmt.Sprintf("pod %s/%s container %s waiting: %s", pod.Namespace, pod.Name, cs.Name, cs.State.Waiting.Reason), nil
@@ -494,11 +497,14 @@ func evaluatePodHealth(pod *corev1.Pod) (bool, string, error) {
 		if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" && !cs.Ready {
 			return false, fmt.Sprintf("pod %s/%s container %s OOMKilled and not ready", pod.Namespace, pod.Name, cs.Name), nil
 		}
+		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0 && pod.Spec.RestartPolicy != corev1.RestartPolicyAlways {
+			continue
+		}
 		if !cs.Ready {
 			return false, fmt.Sprintf("pod %s/%s container %s is not ready", pod.Namespace, pod.Name, cs.Name), nil
 		}
 	}
-	if pod.Status.Phase != corev1.PodRunning && pod.Status.Phase != corev1.PodSucceeded {
+	if pod.Status.Phase != corev1.PodRunning {
 		return false, fmt.Sprintf("pod %s/%s phase is %s", pod.Namespace, pod.Name, pod.Status.Phase), nil
 	}
 	return true, "", nil
