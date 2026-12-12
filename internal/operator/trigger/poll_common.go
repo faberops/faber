@@ -501,9 +501,13 @@ func (e *triggerRunEmitter) emitRun(
 		return nil, false, nil
 	}
 
+	runTargetHint := ""
+	if pkg, ok := inputMap["packageName"].(string); ok && strings.TrimSpace(pkg) != "" {
+		runTargetHint = strings.TrimSpace(pkg)
+	}
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      generateRunName(auto.Name),
+			Name:      generateRunName(auto.Name, runTargetHint, dedupeKey),
 			Namespace: auto.Namespace,
 			Labels: map[string]string{
 				LabelAutomation:    auto.Name,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -287,7 +288,7 @@ func (s *CronScheduler) Fire(ctx context.Context, namespace, automationName, tri
 
 	run := &faberv1beta1.AutomationRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      generateRunName(automationName),
+			Name:      generateRunName(automationName, dedupeKey),
 			Namespace: namespace,
 			Labels: map[string]string{
 				LabelAutomation:    automationName,
@@ -321,15 +322,168 @@ func (s *CronScheduler) Fire(ctx context.Context, namespace, automationName, tri
 	return run, true, nil
 }
 
-func generateRunName(automationName string) string {
-	prefix := strings.ToLower(strings.TrimSpace(automationName))
-	if len(prefix) > 48 {
-		prefix = prefix[:48]
+const (
+	maxRunNameLen   = 63
+	runNameHexLen   = 6
+	maxRunAutoLen   = 24
+	maxRunTargetLen = 31
+)
+
+func generateRunName(automationName string, targetHints ...string) string {
+	autoShort := shortenAutomationName(automationName)
+	targetSlug := ""
+	for _, hint := range targetHints {
+		if slug := extractRunTargetSlug(autoShort, automationName, hint); slug != "" {
+			targetSlug = slug
+			break
+		}
 	}
-	prefix = strings.TrimRight(prefix, "-")
-	if prefix == "" {
-		prefix = "run"
+
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:runNameHexLen]
+	maxPrefix := maxRunNameLen - 1 - runNameHexLen
+
+	if targetSlug == "" {
+		if len(autoShort) > maxPrefix {
+			autoShort = strings.TrimRight(autoShort[:maxPrefix], "-")
+		}
+		if autoShort == "" {
+			autoShort = "run"
+		}
+		return autoShort + "-" + suffix
 	}
-	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
-	return prefix + "-" + suffix
+
+	if len(autoShort) > maxRunAutoLen {
+		autoShort = strings.TrimRight(autoShort[:maxRunAutoLen], "-")
+	}
+	if autoShort == "" {
+		autoShort = "run"
+	}
+	availTarget := maxPrefix - len(autoShort) - 1
+	if availTarget > maxRunTargetLen {
+		availTarget = maxRunTargetLen
+	}
+	if len(targetSlug) > availTarget {
+		targetSlug = strings.TrimRight(targetSlug[:availTarget], "-")
+	}
+	if targetSlug == "" || targetSlug == autoShort {
+		return autoShort + "-" + suffix
+	}
+	return autoShort + "-" + targetSlug + "-" + suffix
+}
+
+func shortenAutomationName(raw string) string {
+	norm := sanitizeDNS1123Label(raw)
+	if norm == "" {
+		return "run"
+	}
+	switch {
+	case strings.Contains(norm, "dependency-upgrader"),
+		strings.Contains(norm, "dependency-upgrade"),
+		strings.Contains(norm, "dep-upgrader"),
+		strings.Contains(norm, "dep-upgrade"):
+		return "deps"
+	case strings.Contains(norm, "flux-reconciliation-fixer"),
+		strings.Contains(norm, "flux-fixer"):
+		return "flux-fix"
+	default:
+		return norm
+	}
+}
+
+func extractRunTargetSlug(autoShort, autoFull, rawHint string) string {
+	hint := strings.TrimSpace(rawHint)
+	if hint == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(hint, '#'); idx >= 0 {
+		hint = strings.TrimSpace(hint[:idx])
+	}
+	if hint == "" {
+		return ""
+	}
+
+	lower := strings.ToLower(hint)
+	switch {
+	case strings.HasPrefix(lower, "upgrade/") || strings.HasPrefix(lower, "deps/"):
+		if strings.HasPrefix(lower, "upgrade/") {
+			hint = hint[len("upgrade/"):]
+		} else {
+			hint = hint[len("deps/"):]
+		}
+		if at := strings.LastIndexByte(hint, '@'); at > 0 && hint[at-1] != ':' && hint[at-1] != '/' {
+			hint = hint[:at]
+		}
+		if colon := strings.LastIndexByte(hint, ':'); colon > 0 {
+			hint = hint[colon+1:]
+		}
+		hint = strings.TrimPrefix(strings.TrimSpace(hint), "group:")
+		hint = path.Base(strings.Trim(hint, "/"))
+	default:
+		normAutoFull := sanitizeDNS1123Label(autoFull)
+		for _, pfx := range []string{strings.ToLower(strings.TrimSpace(autoFull)) + "-", normAutoFull + "-", autoShort + "-"} {
+			if pfx != "-" && strings.HasPrefix(lower, pfx) {
+				rem := strings.TrimSpace(hint[len(pfx):])
+				if isLongHexString(rem) {
+					return ""
+				}
+				hint = rem
+				break
+			}
+		}
+		if strings.Contains(hint, "/") {
+			if base := path.Base(strings.Trim(hint, "/")); base != "" && base != "." && base != "/" {
+				hint = base
+			}
+		}
+		if strings.Contains(hint, ":") {
+			low := strings.ToLower(hint)
+			if strings.HasPrefix(low, "pr:") || strings.HasPrefix(low, "mr:") {
+				hint = strings.ReplaceAll(hint, ":", "-")
+			} else if colon := strings.LastIndexByte(hint, ':'); colon >= 0 && colon+1 < len(hint) {
+				hint = hint[colon+1:]
+			}
+		}
+	}
+
+	slug := sanitizeDNS1123Label(hint)
+	if slug == "" || isLongHexString(slug) {
+		return ""
+	}
+	if slug == autoShort || slug == sanitizeDNS1123Label(autoFull) {
+		return ""
+	}
+	return slug
+}
+
+func sanitizeDNS1123Label(raw string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		default:
+			if !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func isLongHexString(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) < 12 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }

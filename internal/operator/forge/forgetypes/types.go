@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -17,7 +19,9 @@ import (
 
 const (
 	// DefaultBranchPrefix is the default branch prefix for automated PR/MR branches.
-	DefaultBranchPrefix = "agent/"
+	DefaultBranchPrefix = "faber/"
+	// MaxPRTitleLength caps normalized pull and merge request titles at 100 ASCII characters.
+	MaxPRTitleLength = 100
 	// DefaultBaseBranch is the fallback base branch when none is configured.
 	DefaultBaseBranch = "main"
 	// MaxArchiveDownloadBytes caps repository archive downloads at 64 MiB.
@@ -254,12 +258,12 @@ type RevertPRResult struct {
 }
 
 // DeterministicRevertBranchName builds the deterministic revert branch name
-// faber/revert-pr-<num> and validates it against defaultBranch, main, and master.
+// faber/revert/pr-<num> and validates it against defaultBranch, main, and master.
 func DeterministicRevertBranchName(prNumber int, defaultBranch string) (string, error) {
 	if prNumber <= 0 {
 		return "", errors.New("forge: pull request number must be positive for revert branch")
 	}
-	branch := fmt.Sprintf("faber/revert-pr-%d", prNumber)
+	branch := fmt.Sprintf("faber/revert/pr-%d", prNumber)
 	if err := ValidateTargetBranch(branch, defaultBranch); err != nil {
 		return "", err
 	}
@@ -303,16 +307,36 @@ func FormatPRChecksSummary(state PRCheckState, checks []PRCheckSummary) string {
 	return fmt.Sprintf("%s (%d passing, %d pending, %d failing)", state, pass, pend, fail)
 }
 
-// BuildRevertPRTitle returns a clean revert PR title capped at 120 characters.
+// FormatRevertPRTitle builds a clean conventional revert PR title:
+// "revert(<short-scope>): undo PR #<num> (<short reason>)" capped at 100 ASCII characters.
+func FormatRevertPRTitle(scope string, prNumber int, reason string) string {
+	cleanScope := sanitizeTitleScope(scope)
+	if cleanScope == "" {
+		cleanScope = "faber"
+	}
+	base := fmt.Sprintf("revert(%s): undo PR #%d", cleanScope, prNumber)
+	shortReason := extractShortRevertReason(reason)
+	if shortReason == "" {
+		return capTitleLength(base, MaxPRTitleLength)
+	}
+	// Reserve space for " (" and ")".
+	budget := MaxPRTitleLength - len(base) - 3
+	if budget < 8 {
+		return capTitleLength(base, MaxPRTitleLength)
+	}
+	shortReason = capTitleLength(shortReason, budget)
+	if shortReason == "" {
+		return capTitleLength(base, MaxPRTitleLength)
+	}
+	return fmt.Sprintf("%s (%s)", base, shortReason)
+}
+
+// BuildRevertPRTitle returns a clean conventional revert PR title capped at 100 ASCII characters.
 func BuildRevertPRTitle(req RevertPRRequest) string {
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = fmt.Sprintf("revert: PR #%d after post-merge regression", req.PRNumber)
+	if raw := sanitizeASCIITitleLine(req.Title); raw != "" {
+		return capTitleLength(raw, MaxPRTitleLength)
 	}
-	if len(title) > 120 {
-		title = title[:120]
-	}
-	return title
+	return FormatRevertPRTitle(req.PolicyName, req.PRNumber, req.Reason)
 }
 
 // BuildRevertPRBody renders a clear markdown description for an automated revert PR
@@ -622,6 +646,7 @@ type SyncPRRequest struct {
 	VerifiedRunName     string
 	VerdictDigest       string
 	RenderedDiffSummary string
+	UpstreamSummary     string
 	FanOutImpactMatrix  string
 	Diff                *sandbox.DiffResult
 	Validation          *sandbox.ValidationResult
@@ -646,23 +671,86 @@ func NormalizeBranchPrefix(raw string) string {
 	return prefix
 }
 
-// DeterministicBranchName builds <branchPrefix><policy>/<sanitized-key> and
-// unconditionally refuses targeting defaultBranch, main or master.
+// DeterministicBranchName builds <branchPrefix><policy>/<sanitized-key> (or
+// <branchPrefix>deps/<short-slug> for upgrade dedupe keys) and unconditionally
+// refuses targeting defaultBranch, main or master.
 func DeterministicBranchName(branchPrefix, policyName, dedupeKey, defaultBranch string) (string, error) {
 	prefix := NormalizeBranchPrefix(branchPrefix)
-	pol := sanitizeBranchSegment(policyName)
-	if pol == "" {
-		pol = "policy"
+	trimmedKey := strings.TrimSpace(dedupeKey)
+	lowerKey := strings.ToLower(trimmedKey)
+
+	var branch string
+	switch {
+	case strings.HasPrefix(lowerKey, "deps/"):
+		slug := sanitizeBranchSegment(trimmedKey[len("deps/"):])
+		if slug == "" {
+			slug = "update"
+		}
+		branch = prefix + "deps/" + slug
+	case strings.HasPrefix(lowerKey, "upgrade/"):
+		slug := extractUpgradeBranchSlugFromKey(trimmedKey[len("upgrade/"):])
+		if slug == "" {
+			slug = "update"
+		}
+		branch = prefix + "deps/" + slug
+	default:
+		pol := sanitizeBranchSegment(policyName)
+		if pol == "" {
+			pol = "policy"
+		}
+		key := sanitizeBranchSegment(trimmedKey)
+		if key == "" {
+			key = "default"
+		}
+		branch = prefix + pol + "/" + key
 	}
-	key := sanitizeBranchSegment(dedupeKey)
-	if key == "" {
-		key = "default"
-	}
-	branch := prefix + pol + "/" + key
 	if err := ValidateTargetBranch(branch, defaultBranch); err != nil {
 		return "", err
 	}
 	return branch, nil
+}
+
+func extractUpgradeBranchSlugFromKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		s = s[:idx]
+	}
+	var ver string
+	if at := strings.LastIndexByte(s, '@'); at > 0 && s[at-1] != ':' && s[at-1] != '/' {
+		ver = strings.TrimSpace(s[at+1:])
+		s = s[:at]
+	}
+	if colon := strings.LastIndexByte(s, ':'); colon > 0 {
+		s = s[colon+1:]
+	}
+	s = strings.TrimPrefix(strings.TrimSpace(s), "group:")
+	pkg := path.Base(strings.Trim(s, "/"))
+	if pkg == "." || pkg == "/" {
+		pkg = s
+	}
+	pkgSlug := sanitizeBranchSegment(pkg)
+	if pkgSlug == "" {
+		return ""
+	}
+	if ver == "" {
+		return pkgSlug
+	}
+	if strings.HasPrefix(strings.ToLower(ver), "sha256:") {
+		hexPart := strings.TrimPrefix(strings.ToLower(ver), "sha256:")
+		if len(hexPart) > 12 {
+			hexPart = hexPart[:12]
+		}
+		ver = hexPart
+	}
+	verSlug := sanitizeBranchSegment(ver)
+	if verSlug == "" {
+		return pkgSlug
+	}
+	combined := pkgSlug + "-" + verSlug
+	if len(combined) > 48 {
+		combined = strings.TrimRight(combined[:48], "-.")
+	}
+	return combined
 }
 
 // ValidateTargetBranch unconditionally rejects empty, malformed or default branch targets.
@@ -684,16 +772,169 @@ func ValidateTargetBranch(branch, defaultBranch string) error {
 	return nil
 }
 
-// BuildPRTitle returns a bounded pull or merge request title derived from req.
+var conventionalTitleRe = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9-]*)(?:\(([^)]+)\))?(!)?:\s*(.+)$`)
+
+var recognizedConventionalTypes = map[string]struct{}{
+	"feat": {}, "fix": {}, "chore": {}, "refactor": {}, "docs": {},
+	"test": {}, "ci": {}, "build": {}, "perf": {}, "style": {},
+	"revert": {}, "ops": {}, "sec": {},
+}
+
+// NormalizePRTitle normalizes a pull or merge request title into clean ASCII
+// conventional format "<type>(<scope>): <imperative summary>", replacing Unicode
+// arrows and dashes, capping at 100 characters, and falling back to
+// "fix(<automation>): <summary>".
+func NormalizePRTitle(rawTitle, policyName, fallbackSummary string) string {
+	scope := sanitizeTitleScope(policyName)
+	if scope == "" {
+		scope = "faber"
+	}
+
+	cleaned := sanitizeASCIITitleLine(rawTitle)
+	if cleaned == "" {
+		fallback := sanitizeASCIITitleLine(fallbackSummary)
+		if fallback == "" {
+			fallback = "automated GitOps remediation"
+		}
+		return capTitleLength(fmt.Sprintf("fix(%s): %s", scope, fallback), MaxPRTitleLength)
+	}
+
+	if m := conventionalTitleRe.FindStringSubmatch(cleaned); len(m) == 5 {
+		commitType := strings.ToLower(strings.TrimSpace(m[1]))
+		if _, ok := recognizedConventionalTypes[commitType]; ok {
+			parsedScope := sanitizeTitleScope(m[2])
+			if parsedScope == "" {
+				parsedScope = scope
+			}
+			bang := m[3]
+			desc := strings.TrimSpace(m[4])
+			if desc == "" {
+				desc = "automated GitOps remediation"
+			}
+			return capTitleLength(fmt.Sprintf("%s(%s)%s: %s", commitType, parsedScope, bang, desc), MaxPRTitleLength)
+		}
+	}
+
+	return capTitleLength(fmt.Sprintf("fix(%s): %s", scope, cleaned), MaxPRTitleLength)
+}
+
+// BuildPRTitle returns a normalized, bounded pull or merge request title derived from req.
 func BuildPRTitle(req SyncPRRequest) string {
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = fmt.Sprintf("chore(%s): %s", req.PolicyName, FallbackText(req.Summary, "automated GitOps remediation"))
+	return NormalizePRTitle(req.Title, req.PolicyName, req.Summary)
+}
+
+func sanitizeTitleScope(raw string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '/' || r == '.':
+			b.WriteRune(r)
+			prevDash = false
+		default:
+			if !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
 	}
-	if len(title) > 120 {
-		title = title[:120]
+	out := strings.Trim(b.String(), "-./")
+	if len(out) > 28 {
+		out = strings.TrimRight(out[:28], "-./")
 	}
-	return title
+	return out
+}
+
+func sanitizeASCIITitleLine(raw string) string {
+	// Take first non-empty line so multi-line summaries stay single-line titles.
+	var firstLine string
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			firstLine = trimmed
+			break
+		}
+	}
+	if firstLine == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(firstLine))
+	prevSpace := false
+	writeASCII := func(s string) {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c == ' ' {
+				if !prevSpace {
+					b.WriteByte(' ')
+					prevSpace = true
+				}
+				continue
+			}
+			b.WriteByte(c)
+			prevSpace = false
+		}
+	}
+	for _, r := range firstLine {
+		switch r {
+		case '\u2192', '\u279c', '\u2794', '\u27f6', '\u21d2':
+			writeASCII(" -> ")
+		case '\u2190':
+			writeASCII(" <- ")
+		case '\u2194':
+			writeASCII(" <-> ")
+		case '\u2014', '\u2013', '\u2212':
+			writeASCII("-")
+		case '\u2018', '\u2019':
+			writeASCII("'")
+		case '\u201c', '\u201d':
+			writeASCII("\"")
+		case '\u2026':
+			continue
+		case '\u00a0', '\t':
+			writeASCII(" ")
+		case ';':
+			writeASCII(",")
+		default:
+			if r >= 0x20 && r <= 0x7e {
+				if r == ' ' {
+					writeASCII(" ")
+				} else {
+					b.WriteByte(byte(r))
+					prevSpace = false
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func extractShortRevertReason(raw string) string {
+	clean := sanitizeASCIITitleLine(raw)
+	if clean == "" {
+		return ""
+	}
+	// Strip verbose prefixes to keep revert PR titles scannable.
+	for _, prefix := range []string{
+		"post-merge Warning event ",
+		"post-merge preCheck regression: ",
+		"post-merge ",
+	} {
+		if strings.HasPrefix(clean, prefix) {
+			clean = strings.TrimSpace(strings.TrimPrefix(clean, prefix))
+		}
+	}
+	return strings.TrimRight(clean, " .,:")
+}
+
+func capTitleLength(title string, maxLen int) string {
+	if maxLen <= 0 || len(title) <= maxLen {
+		return title
+	}
+	cut := title[:maxLen]
+	if idx := strings.LastIndexByte(cut, ' '); idx >= maxLen/2 {
+		cut = cut[:idx]
+	}
+	return strings.TrimRight(cut, " -:,(")
 }
 
 // FormatCoAuthoredBy formats a sanitized single-line Co-authored-by trailer.
@@ -756,6 +997,12 @@ func BuildPRBody(req SyncPRRequest) string {
 	summary := FallbackText(req.Summary, "Automated GitOps update generated by Faber.")
 	b.WriteString(summary)
 	b.WriteString("\n")
+
+	if upstream := strings.TrimSpace(req.UpstreamSummary); upstream != "" {
+		b.WriteString("\n### What Changed Upstream\n\n")
+		b.WriteString(upstream)
+		b.WriteString("\n")
+	}
 
 	renderedDiff := strings.TrimSpace(req.RenderedDiffSummary)
 	if renderedDiff != "" && !strings.Contains(summary, renderedDiff) {

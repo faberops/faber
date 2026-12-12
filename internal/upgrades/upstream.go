@@ -17,6 +17,8 @@ const (
 	UpstreamDiffMountPath = "/workspace/.faber-context/upstream-diff.md"
 	// DefaultUpstreamBriefMaxBytes bounds rendered upstream-diff.md output to 64 KiB.
 	DefaultUpstreamBriefMaxBytes int64 = 65536
+	// DefaultUpstreamPRSummaryMaxBytes bounds the "What Changed Upstream" PR body section to 8 KiB.
+	DefaultUpstreamPRSummaryMaxBytes int64 = 8192
 )
 
 const (
@@ -724,6 +726,280 @@ func (b *UpstreamBrief) render(truncated bool) string {
 	}
 
 	return out.String()
+}
+
+const (
+	maxPRSummaryFiles        = 8
+	maxPRSummarySnippetLines = 10
+	maxPRSummaryReleases     = 5
+	maxPRSummaryReleaseChars = 600
+)
+
+// RenderPRSummary renders a compact, bounded, HTML-safe markdown section
+// suitable for inclusion under "### What Changed Upstream" in an upgrade PR body.
+func (b *UpstreamBrief) RenderPRSummary() string {
+	if b == nil {
+		return ""
+	}
+	rendered := strings.TrimSpace(b.renderPRSummary(true))
+	if int64(len(rendered)) <= DefaultUpstreamPRSummaryMaxBytes {
+		return rendered
+	}
+	// Re-render without diff snippets to preserve structure cleanly within budget.
+	compact := strings.TrimSpace(b.renderPRSummary(false))
+	if int64(len(compact)) <= DefaultUpstreamPRSummaryMaxBytes {
+		return compact
+	}
+	return strings.TrimSpace(truncateUTF8(compact, DefaultUpstreamPRSummaryMaxBytes))
+}
+
+func (b *UpstreamBrief) renderPRSummary(includeSnippets bool) string {
+	var out strings.Builder
+
+	// 1. Native forge compare link or upstream repo identification.
+	switch {
+	case isSafeHTTPURL(b.CompareURL):
+		oldRef := sanitizePRInline(b.OldTag)
+		newRef := sanitizePRInline(b.NewTag)
+		label := fmt.Sprintf("Compare `%s...%s`", oldRef, newRef)
+		if b.CompareAheadBy > 0 {
+			unit := "commits"
+			if b.CompareAheadBy == 1 {
+				unit = "commit"
+			}
+			fmt.Fprintf(&out, "- Source diff: [%s](%s) (%d %s)\n", label, strings.TrimSpace(b.CompareURL), b.CompareAheadBy, unit)
+		} else {
+			fmt.Fprintf(&out, "- Source diff: [%s](%s)\n", label, strings.TrimSpace(b.CompareURL))
+		}
+	case strings.TrimSpace(b.UpstreamOwner) != "" && strings.TrimSpace(b.UpstreamRepo) != "":
+		ownerRepo := sanitizePRInline(b.UpstreamOwner + "/" + b.UpstreamRepo)
+		if b.CompareAheadBy > 0 {
+			unit := "commits"
+			if b.CompareAheadBy == 1 {
+				unit = "commit"
+			}
+			fmt.Fprintf(&out, "- Upstream repository: `%s` (%d %s)\n", ownerRepo, b.CompareAheadBy, unit)
+		} else {
+			fmt.Fprintf(&out, "- Upstream repository: `%s`\n", ownerRepo)
+		}
+	default:
+		pkg := sanitizePRInline(b.PackageName)
+		if pkg == "" {
+			pkg = "this dependency"
+		}
+		fmt.Fprintf(&out, "- Upstream source repository could not be resolved automatically for `%s`.\n", pkg)
+	}
+
+	// 2. OCI image runtime diff summary.
+	if b.OCIDiff != nil {
+		if !b.OCIDiff.HasChanges() {
+			out.WriteString("- OCI image runtime: No OCI image runtime changes\n")
+		} else {
+			out.WriteString("- OCI image runtime changes:\n")
+			for _, e := range b.OCIDiff.EnvRemoved {
+				flag := ""
+				if e.DeployedIn {
+					flag = " [deployed]"
+				}
+				fmt.Fprintf(&out, "  - Removed env `%s` (was `%s`)%s\n", sanitizePRInline(e.Key), sanitizePRInline(e.OldValue), flag)
+			}
+			for _, e := range b.OCIDiff.EnvChanged {
+				flag := ""
+				if e.DeployedIn {
+					flag = " [deployed]"
+				}
+				fmt.Fprintf(&out, "  - Changed env `%s`: `%s` -> `%s`%s\n", sanitizePRInline(e.Key), sanitizePRInline(e.OldValue), sanitizePRInline(e.NewValue), flag)
+			}
+			for _, e := range b.OCIDiff.EnvAdded {
+				fmt.Fprintf(&out, "  - Added env `%s`=`%s`\n", sanitizePRInline(e.Key), sanitizePRInline(e.NewValue))
+			}
+			if b.OCIDiff.EntryChanged {
+				fmt.Fprintf(&out, "  - Entrypoint changed: `%s` -> `%s`\n", sanitizePRInline(strings.Join(b.OCIDiff.OldEntrypoint, " ")), sanitizePRInline(strings.Join(b.OCIDiff.NewEntrypoint, " ")))
+			}
+			if b.OCIDiff.CmdChanged {
+				fmt.Fprintf(&out, "  - Cmd changed: `%s` -> `%s`\n", sanitizePRInline(strings.Join(b.OCIDiff.OldCmd, " ")), sanitizePRInline(strings.Join(b.OCIDiff.NewCmd, " ")))
+			}
+			if b.OCIDiff.UserChanged {
+				fmt.Fprintf(&out, "  - User changed: `%s` -> `%s`\n", sanitizePRInline(b.OCIDiff.OldUser), sanitizePRInline(b.OCIDiff.NewUser))
+			}
+			if len(b.OCIDiff.PortsAdded) > 0 || len(b.OCIDiff.PortsRemoved) > 0 {
+				fmt.Fprintf(&out, "  - Exposed ports: added `%s`, removed `%s`\n", sanitizePRInline(strings.Join(b.OCIDiff.PortsAdded, ", ")), sanitizePRInline(strings.Join(b.OCIDiff.PortsRemoved, ", ")))
+			}
+			if len(b.OCIDiff.VolumesAdded) > 0 || len(b.OCIDiff.VolumesRemoved) > 0 {
+				fmt.Fprintf(&out, "  - Volumes: added `%s`, removed `%s`\n", sanitizePRInline(strings.Join(b.OCIDiff.VolumesAdded, ", ")), sanitizePRInline(strings.Join(b.OCIDiff.VolumesRemoved, ", ")))
+			}
+		}
+	}
+
+	// 3. Deployed config/env key hits callout.
+	if len(b.DeployedKeyHits) > 0 {
+		out.WriteString("- **Deployed config/env keys touched in upstream diff:**\n")
+		for i, h := range b.DeployedKeyHits {
+			if i >= maxPRSummaryFiles {
+				fmt.Fprintf(&out, "  - plus %d more file(s)\n", len(b.DeployedKeyHits)-maxPRSummaryFiles)
+				break
+			}
+			fmt.Fprintf(&out, "  - `%s` (%s, keys: `%s`)\n",
+				sanitizePRInline(h.Filename),
+				sanitizePRInline(h.Status),
+				sanitizePRInline(strings.Join(h.MatchedEnvKeys, ", ")))
+		}
+	}
+
+	// 4. Upstream code & config files changed with collapsible snippets.
+	combinedFiles := make([]UpstreamFileMatch, 0, len(b.RelevantFiles)+len(b.CodeDiffFiles))
+	combinedFiles = append(combinedFiles, b.RelevantFiles...)
+	combinedFiles = append(combinedFiles, b.CodeDiffFiles...)
+	if len(combinedFiles) > 0 {
+		fmt.Fprintf(&out, "- Upstream code and config changes: %d config/chart/migration file(s), %d source file(s)\n",
+			len(b.RelevantFiles), len(b.CodeDiffFiles))
+	} else if len(b.DeployedKeyHits) == 0 && b.UpstreamOwner != "" && b.UpstreamRepo != "" && !b.Degraded {
+		out.WriteString("- Upstream code and config changes: no config, chart, migration, or flag/env source diffs detected\n")
+	}
+
+	// 5. Degraded fetch note if any upstream check failed.
+	if b.Degraded && len(b.DegradedReasons) > 0 {
+		cleanReasons := make([]string, 0, len(b.DegradedReasons))
+		for _, reason := range b.DegradedReasons {
+			if r := sanitizePRProse(reason); r != "" {
+				cleanReasons = append(cleanReasons, r)
+			}
+		}
+		if len(cleanReasons) > 0 {
+			fmt.Fprintf(&out, "- Upstream check degraded: %s\n", strings.Join(cleanReasons, ", "))
+		}
+	}
+
+	// Collapsible diff snippets for deployed key hits + relevant/code diff files.
+	snippetFiles := deduplicateUpstreamFileMatches(b.DeployedKeyHits, b.RelevantFiles, b.CodeDiffFiles)
+	if len(snippetFiles) > 0 {
+		fmt.Fprintf(&out, "\n<details>\n<summary>Upstream code and config diffs (%d file(s))</summary>\n\n", len(snippetFiles))
+		for i, f := range snippetFiles {
+			if i >= maxPRSummaryFiles {
+				fmt.Fprintf(&out, "- plus %d additional changed file(s) omitted for brevity\n", len(snippetFiles)-maxPRSummaryFiles)
+				break
+			}
+			fmt.Fprintf(&out, "- `%s` (%s)\n", sanitizePRInline(f.Filename), sanitizePRInline(f.Status))
+			if includeSnippets && strings.TrimSpace(f.RelevantSnippet) != "" {
+				snippet := trimPRSnippetLines(f.RelevantSnippet, maxPRSummarySnippetLines)
+				if snippet != "" {
+					out.WriteString("\n```diff\n")
+					out.WriteString(neutralizeMarkdownFences(snippet))
+					out.WriteString("\n```\n\n")
+				}
+			}
+		}
+		out.WriteString("</details>\n")
+	}
+
+	// 6. Collapsible release notes summary when releases exist.
+	if len(b.Releases) > 0 {
+		fmt.Fprintf(&out, "\n<details>\n<summary>Release notes (%d release(s))</summary>\n\n", len(b.Releases))
+		for i, rel := range b.Releases {
+			if i >= maxPRSummaryReleases {
+				fmt.Fprintf(&out, "\nPlus %d earlier release(s) omitted for brevity.\n", len(b.Releases)-maxPRSummaryReleases)
+				break
+			}
+			ver := sanitizePRInline(rel.Version)
+			title := sanitizePRProse(rel.Title)
+			if title != "" && !strings.EqualFold(title, ver) {
+				fmt.Fprintf(&out, "#### `%s` (%s)\n\n", ver, title)
+			} else {
+				fmt.Fprintf(&out, "#### `%s`\n\n", ver)
+			}
+			body := sanitizePRReleaseBody(rel.Body, maxPRSummaryReleaseChars)
+			if body == "" {
+				out.WriteString("No release body was published.\n\n")
+				continue
+			}
+			out.WriteString(body)
+			out.WriteString("\n\n")
+		}
+		out.WriteString("</details>\n")
+	}
+
+	return out.String()
+}
+
+func deduplicateUpstreamFileMatches(groups ...[]UpstreamFileMatch) []UpstreamFileMatch {
+	seen := make(map[string]struct{})
+	var out []UpstreamFileMatch
+	for _, grp := range groups {
+		for _, m := range grp {
+			key := strings.TrimSpace(m.Filename)
+			if key == "" {
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func isSafeHTTPURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "https://") && !strings.HasPrefix(s, "http://") {
+		return false
+	}
+	return !strings.ContainsAny(s, " \t\r\n<>()\"'`")
+}
+
+func sanitizePRInline(raw string) string {
+	clean := sanitizeUpstreamText(raw)
+	clean = strings.NewReplacer("`", "'", "\n", " ", "\t", " ").Replace(clean)
+	return strings.TrimSpace(clean)
+}
+
+func sanitizePRProse(raw string) string {
+	clean := sanitizeUpstreamText(raw)
+	clean = strings.NewReplacer(
+		"<", "&lt;",
+		">", "&gt;",
+		"\n", " ",
+		"\t", " ",
+		"\u2014", "-",
+		"\u2013", "-",
+		"\u2026", "",
+		";", ",",
+	).Replace(clean)
+	return strings.TrimSpace(clean)
+}
+
+func sanitizePRReleaseBody(raw string, maxBytes int64) string {
+	clean := sanitizeUpstreamText(raw)
+	clean = neutralizeMarkdownFences(clean)
+	clean = strings.NewReplacer(
+		"<", "&lt;",
+		">", "&gt;",
+		"\u2014", "-",
+		"\u2013", "-",
+		"\u2026", "",
+		";", ",",
+	).Replace(clean)
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return ""
+	}
+	if int64(len(clean)) > maxBytes {
+		clean = strings.TrimSpace(truncateUTF8(clean, maxBytes)) + " (truncated)"
+	}
+	return clean
+}
+
+func neutralizeMarkdownFences(raw string) string {
+	return strings.ReplaceAll(raw, "```", "` ` `")
+}
+
+func trimPRSnippetLines(snippet string, maxLines int) string {
+	lines := strings.Split(strings.TrimSpace(sanitizeUpstreamText(snippet)), "\n")
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func sanitizeUpstreamText(raw string) string {

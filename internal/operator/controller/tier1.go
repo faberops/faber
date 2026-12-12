@@ -19,6 +19,7 @@ import (
 	"github.com/faberops/faber/internal/engine/sandbox"
 	"github.com/faberops/faber/internal/observability"
 	"github.com/faberops/faber/internal/operator/forge"
+	"github.com/faberops/faber/internal/operator/forge/forgetypes"
 	"github.com/faberops/faber/internal/store"
 	"github.com/faberops/faber/internal/upgrades"
 )
@@ -53,6 +54,7 @@ type Tier1ExecutionResult struct {
 	SandboxClass         string
 	ValidatorCommand     string
 	RenderedDiffSummary  string
+	UpstreamSummary      string
 	FanOutImpactMatrix   string
 	UpstreamDiffSummary  string
 }
@@ -250,11 +252,22 @@ func (s *ForgePRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*f
 
 	ef := req.Repository.Spec.EffectiveForge()
 	title, summary, rootCause, lesson, suggestedRule := parsePROutputFields(req.Output)
+	if strings.TrimSpace(req.Title) != "" {
+		title = strings.TrimSpace(req.Title)
+	}
 	branchDedupeKey := req.Run.Spec.DedupeKey
+	labels := append([]string(nil), req.Labels...)
+	isUpgrade := false
 	if req.Run.Spec.Input != nil {
 		if in, ok := upgrades.ParseRunInput(req.Run.Spec.Input.Raw); ok {
+			isUpgrade = true
 			branchDedupeKey = upgrades.BranchDedupeKey(in, branchDedupeKey)
+			title = upgrades.FormatUpgradePRTitle(in)
+			labels = appendUpgradePRLabels(labels, in)
 		}
+	}
+	if !isUpgrade {
+		title = forgetypes.NormalizePRTitle(title, req.Automation.Name, summary)
 	}
 	syncReq := forge.SyncPRRequest{
 		Owner:               ef.Owner,
@@ -266,7 +279,7 @@ func (s *ForgePRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*f
 		RunID:               resolveRunID(req.Run),
 		DryRun:              req.Run.Spec.DryRun,
 		Draft:               req.Draft,
-		Labels:              append([]string(nil), req.Labels...),
+		Labels:              labels,
 		Title:               title,
 		Summary:             summary,
 		RootCause:           rootCause,
@@ -277,6 +290,7 @@ func (s *ForgePRSink) OpenOrUpdatePR(ctx context.Context, req PRSinkRequest) (*f
 		VerifiedRunName:     req.VerifiedRunName,
 		VerdictDigest:       req.VerdictDigest,
 		RenderedDiffSummary: req.RenderedDiffSummary,
+		UpstreamSummary:     req.UpstreamSummary,
 		FanOutImpactMatrix:  req.FanOutImpactMatrix,
 		Diff:                req.Diff,
 		Validation:          req.Validation,
@@ -331,15 +345,16 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 	run *faberv1beta1.AutomationRun,
 	runID string,
 	inputRaw []byte,
+	preCollectedUpstreamMD []byte,
 	tier1Cfg resolvedTier1Config,
 	nextSeq func() int,
 	logger *slog.Logger,
 ) (runner.SandboxProvider, string, error) {
 	if r.SandboxProvider != nil {
-		return r.SandboxProvider, "", nil
+		return r.SandboxProvider, string(preCollectedUpstreamMD), nil
 	}
 	if !tier1Cfg.enabled {
-		return nil, "", nil
+		return nil, string(preCollectedUpstreamMD), nil
 	}
 	if tier1Cfg.templateName == "" && r.SandboxFactory == nil {
 		return nil, "", errors.New("sandbox enabled but no sandboxTemplateRef configured on Repository")
@@ -493,8 +508,17 @@ func (r *AutomationRunReconciler) resolveSandboxProvider(
 		}
 	}
 
-	if upgradeIn, isUpgrade := upgrades.ParseRunInput(inputRaw); isUpgrade {
-		if upMarkdown := r.collectUpstreamDiffEvidence(ctx, repo, auto, pb, upgradeIn, runID, nextSeq, logger); len(upMarkdown) > 0 {
+	if len(preCollectedUpstreamMD) > 0 {
+		if bundle == nil {
+			bundle = &sandbox.RepoBundle{}
+		}
+		if bundle.ReadOnlyContextFiles == nil {
+			bundle.ReadOnlyContextFiles = map[string][]byte{}
+		}
+		bundle.ReadOnlyContextFiles["upstream-diff.md"] = preCollectedUpstreamMD
+		upstreamSections = append(upstreamSections, string(preCollectedUpstreamMD))
+	} else if upgradeIn, isUpgrade := upgrades.ParseRunInput(inputRaw); isUpgrade {
+		if _, upMarkdown := r.collectUpstreamDiffEvidence(ctx, repo, auto, pb, upgradeIn, runID, nextSeq, logger); len(upMarkdown) > 0 {
 			if bundle == nil {
 				bundle = &sandbox.RepoBundle{}
 			}

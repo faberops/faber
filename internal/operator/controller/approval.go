@@ -68,6 +68,8 @@ type RunCheckpoint struct {
 	SandboxClass         string                          `json:"sandboxClass,omitempty"`
 	ValidatorCommand     string                          `json:"validatorCommand,omitempty"`
 	RenderedDiffSummary  string                          `json:"renderedDiffSummary,omitempty"`
+	UpstreamSummary      string                          `json:"upstreamSummary,omitempty"`
+	UpstreamDiffSummary  string                          `json:"upstreamDiffSummary,omitempty"`
 	FanOutImpactMatrix   string                          `json:"fanOutImpactMatrix,omitempty"`
 	Evidence             *faberv1beta1.EvidenceStatus    `json:"evidence,omitempty"`
 	EvidenceInput        *effective.EvidenceInput        `json:"evidenceInput,omitempty"`
@@ -250,6 +252,8 @@ func (r *AutomationRunReconciler) pauseForApproval(
 		payload.SandboxClass = tier1Res.SandboxClass
 		payload.ValidatorCommand = tier1Res.ValidatorCommand
 		payload.RenderedDiffSummary = tier1Res.RenderedDiffSummary
+		payload.UpstreamSummary = tier1Res.UpstreamSummary
+		payload.UpstreamDiffSummary = tier1Res.UpstreamDiffSummary
 		payload.FanOutImpactMatrix = tier1Res.FanOutImpactMatrix
 	}
 
@@ -737,6 +741,8 @@ func (r *AutomationRunReconciler) resumeApprovedCheckpoint(
 			SandboxClass:         payload.SandboxClass,
 			ValidatorCommand:     payload.ValidatorCommand,
 			RenderedDiffSummary:  payload.RenderedDiffSummary,
+			UpstreamSummary:      payload.UpstreamSummary,
+			UpstreamDiffSummary:  payload.UpstreamDiffSummary,
 			FanOutImpactMatrix:   payload.FanOutImpactMatrix,
 		}
 	}

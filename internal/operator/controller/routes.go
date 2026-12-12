@@ -50,6 +50,7 @@ type PRSinkRequest struct {
 	Automation           *faberv1beta1.Automation
 	Run                  *faberv1beta1.AutomationRun
 	Output               json.RawMessage
+	Title                string
 	Draft                bool
 	Labels               []string
 	VerifierSummary      string
@@ -57,6 +58,7 @@ type PRSinkRequest struct {
 	VerifiedRunName      string
 	VerdictDigest        string
 	RenderedDiffSummary  string
+	UpstreamSummary      string
 	FanOutImpactMatrix   string
 	Diff                 *sandbox.DiffResult
 	Validation           *sandbox.ValidationResult

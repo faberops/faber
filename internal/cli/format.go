@@ -537,7 +537,7 @@ func formatRepositoriesList(w io.Writer, repos []RepositoryView) error {
 			branch = "main"
 		}
 		if prefix == "" {
-			prefix = "agent/"
+			prefix = "faber/"
 		}
 		err = errors.Join(err, fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%t\n",
 			r.Namespace,

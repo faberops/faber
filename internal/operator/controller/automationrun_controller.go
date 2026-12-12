@@ -553,11 +553,24 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		})
 	}
 
-	// 5. Resolve sandbox provider first so deterministic $0 fast-path upgrades
-	//    can execute without waking any LLM client.
+	// 5. Collect upstream code/OCI/changelog diff evidence BEFORE fast-path
+	//    evaluation so both $0 fast-path and LLM upgrades share one fetch and
+	//    upstream code/config/runtime changes gate fast-path escalation.
 	upgradeInput, isUpgradeRun := upgrades.ParseRunInput(inputRaw)
 
-	sandboxProvider, upstreamSummary, err := r.resolveSandboxProvider(execCtx, repo, &auto, pb, &run, runID, inputRaw, tier1Cfg, nextSeq, logger)
+	var (
+		upstreamBrief     *upgrades.UpstreamBrief
+		upstreamBriefMD   []byte
+		upstreamPRSummary string
+	)
+	if isUpgradeRun {
+		upstreamBrief, upstreamBriefMD = r.collectUpstreamDiffEvidence(execCtx, repo, &auto, pb, upgradeInput, runID, nextSeq, logger)
+		if upstreamBrief != nil {
+			upstreamPRSummary = upstreamBrief.RenderPRSummary()
+		}
+	}
+
+	sandboxProvider, upstreamSummary, err := r.resolveSandboxProvider(execCtx, repo, &auto, pb, &run, runID, inputRaw, upstreamBriefMD, tier1Cfg, nextSeq, logger)
 	if err != nil {
 		if r.wasCancelled(ctx, execCtx, &run, runID) {
 			return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
@@ -575,21 +588,26 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	)
 
 	if isUpgradeRun && isFastPathUpgradeEligible(upgradeInput) {
-		fastPathProvider := sandboxProvider
-		if fastPathProvider == nil {
-			fastPathProvider = r.fastPathForgeWorkspace(execCtx, repo, logger)
-		}
-		var fastErr error
-		if fastPathProvider != nil {
-			fastPathCompleted, res, tier1Res, escalationNote, fastErr = r.tryFastPathUpgrade(
-				execCtx, fastPathProvider, upgradeInput, &auto, runID, tier1Cfg, nextSeq, logger,
-			)
-		}
-		if fastErr != nil {
-			if r.wasCancelled(ctx, execCtx, &run, runID) {
-				return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+		if needsEsc, escDetail := upstreamBriefRequiresEscalation(upstreamBrief); needsEsc {
+			escalationNote = escDetail
+			r.recordUpgradeEscalationStep(execCtx, auto.Name, runID, nextSeq, "upstream_code_changes_detected", escDetail, now, logger)
+		} else {
+			fastPathProvider := sandboxProvider
+			if fastPathProvider == nil {
+				fastPathProvider = r.fastPathForgeWorkspace(execCtx, repo, logger)
 			}
-			return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, fastErr)
+			var fastErr error
+			if fastPathProvider != nil {
+				fastPathCompleted, res, tier1Res, escalationNote, fastErr = r.tryFastPathUpgrade(
+					execCtx, fastPathProvider, upgradeInput, &auto, runID, tier1Cfg, nextSeq, logger,
+				)
+			}
+			if fastErr != nil {
+				if r.wasCancelled(ctx, execCtx, &run, runID) {
+					return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), 0, plannedTier, storeRun)
+				}
+				return ctrl.Result{}, r.failRun(ctx, &run, &auto, resolved.Connectors, runID, now, fastErr)
+			}
 		}
 	}
 
@@ -1285,8 +1303,13 @@ func (r *AutomationRunReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, r.cancelRun(ctx, &run, auto.Name, runID, now, nowFn().UTC(), int(run.Status.Steps), actualTier, storeRun)
 	}
 
-	if tier1Res != nil && strings.TrimSpace(upstreamSummary) != "" && strings.TrimSpace(tier1Res.UpstreamDiffSummary) == "" {
-		tier1Res.UpstreamDiffSummary = upstreamSummary
+	if tier1Res != nil {
+		if strings.TrimSpace(upstreamPRSummary) != "" && strings.TrimSpace(tier1Res.UpstreamSummary) == "" {
+			tier1Res.UpstreamSummary = upstreamPRSummary
+		}
+		if strings.TrimSpace(upstreamSummary) != "" && strings.TrimSpace(tier1Res.UpstreamDiffSummary) == "" {
+			tier1Res.UpstreamDiffSummary = upstreamSummary
+		}
 	}
 
 	routeExec := r.resolveRouteExecutor(tier1Cfg.enabled, logger)

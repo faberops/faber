@@ -161,7 +161,7 @@ func TestGitHubCreateRevertPRAndIdempotency(t *testing.T) {
 				"object": map[string]any{"sha": "mainhead99"},
 			})
 
-		case r.Method == http.MethodGet && r.URL.Path == "/repos/faberops/demo/git/ref/heads/faber/revert-pr-42":
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/faberops/demo/git/ref/heads/faber/revert/pr-42":
 			if revertOpened.Load() {
 				mustEncode(w, map[string]any{
 					"object": map[string]any{"sha": "revsha99"},
@@ -172,7 +172,7 @@ func TestGitHubCreateRevertPRAndIdempotency(t *testing.T) {
 
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/faberops/demo/git/refs":
 			w.WriteHeader(http.StatusCreated)
-			mustEncode(w, map[string]any{"ref": "refs/heads/faber/revert-pr-42"})
+			mustEncode(w, map[string]any{"ref": "refs/heads/faber/revert/pr-42"})
 
 		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
 			commitCalls.Add(1)
@@ -238,7 +238,7 @@ func TestGitHubCreateRevertPRAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRevertPR first: %v", err)
 	}
-	if first.Number != 99 || first.Branch != "faber/revert-pr-42" || first.Deduplicated || !first.Verified {
+	if first.Number != 99 || first.Branch != "faber/revert/pr-42" || first.Deduplicated || !first.Verified {
 		t.Fatalf("unexpected first revert result: %+v", first)
 	}
 	if !strings.Contains(lastPRBody, "ghcr.io/acme/demo@1.2.4") || !strings.Contains(lastPRBody, "CrashLoopBackOff") {

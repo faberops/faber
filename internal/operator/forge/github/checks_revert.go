@@ -204,7 +204,7 @@ func mapGitHubCommitStatusState(raw string) forgetypes.PRCheckState {
 }
 
 // CreateRevertPR opens an idempotent revert pull request on a deterministic branch
-// (default faber/revert-pr-<num>) reversing the merged pull request's file changes.
+// (default faber/revert/pr-<num>) reversing the merged pull request's file changes.
 func (c *Client) CreateRevertPR(ctx context.Context, token, owner, repo, defaultBranch string, req forgetypes.RevertPRRequest) (*forgetypes.RevertPRResult, error) {
 	if req.PRNumber <= 0 {
 		return nil, errors.New("github: pull request number must be positive for CreateRevertPR")

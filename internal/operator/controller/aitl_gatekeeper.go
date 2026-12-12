@@ -150,6 +150,7 @@ type AITLGatekeeperRequest struct {
 	Diff                 *sandbox.DiffResult
 	Validation           *sandbox.ValidationResult
 	RenderedDiffSummary  string
+	UpstreamSummary      string
 	UpstreamDiffSummary  string
 	ClusterHealthSummary string
 	MemoryRules          []string
@@ -954,7 +955,13 @@ func buildAITLGatekeeperPrompt(req AITLGatekeeperRequest, prChecks *forge.PRChec
 		b.WriteString("\n```\n")
 	}
 
-	if up := strings.TrimSpace(req.UpstreamDiffSummary); up != "" {
+	if prUp := strings.TrimSpace(req.UpstreamSummary); prUp != "" {
+		b.WriteString("\n### What Changed Upstream\n")
+		b.WriteString(capAITLSection(prUp, DefaultAITLMaxSectionBytes))
+		b.WriteByte('\n')
+	}
+
+	if up := strings.TrimSpace(req.UpstreamDiffSummary); up != "" && up != strings.TrimSpace(req.UpstreamSummary) {
 		b.WriteString("\n### Upstream Changelog / Env / OCI Diff Summary\n")
 		b.WriteString(capAITLSection(up, DefaultAITLMaxSectionBytes))
 		b.WriteByte('\n')
@@ -1095,12 +1102,14 @@ func (r *AutomationRunReconciler) executeAITLPRGatekeeper(
 		diff                *sandbox.DiffResult
 		validation          *sandbox.ValidationResult
 		renderedDiffSummary string
+		upstreamSummary     string
 		upstreamDiffSummary string
 	)
 	if tier1Res != nil {
 		diff = tier1Res.Diff
 		validation = tier1Res.Validation
 		renderedDiffSummary = tier1Res.RenderedDiffSummary
+		upstreamSummary = tier1Res.UpstreamSummary
 		upstreamDiffSummary = tier1Res.UpstreamDiffSummary
 	}
 
@@ -1177,6 +1186,7 @@ func (r *AutomationRunReconciler) executeAITLPRGatekeeper(
 		Diff:                  diff,
 		Validation:            validation,
 		RenderedDiffSummary:   renderedDiffSummary,
+		UpstreamSummary:       upstreamSummary,
 		UpstreamDiffSummary:   upstreamDiffSummary,
 		ClusterHealthSummary:  clusterHealth,
 		MemoryRules:           memoryRules,
