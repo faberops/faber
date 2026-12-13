@@ -476,6 +476,10 @@ func bedrockSupportsNamedToolChoice(model string) bool {
 	return true
 }
 
+func isBedrockHistoryToolNameChar(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'
+}
+
 func sanitizeBedrockHistoryToolName(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -483,8 +487,7 @@ func sanitizeBedrockHistoryToolName(raw string) string {
 	}
 	valid := true
 	for i := 0; i < len(trimmed); i++ {
-		ch := trimmed[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+		if !isBedrockHistoryToolNameChar(trimmed[i]) {
 			valid = false
 			break
 		}
@@ -499,7 +502,7 @@ func sanitizeBedrockHistoryToolName(raw string) string {
 	b.Grow(len(trimmed))
 	for i := 0; i < len(trimmed); i++ {
 		ch := trimmed[i]
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+		if isBedrockHistoryToolNameChar(ch) {
 			b.WriteByte(ch)
 		} else {
 			b.WriteByte('_')
