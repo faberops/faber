@@ -816,3 +816,43 @@ func TestSanitizeBedrockToolName(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildBedrockMessagesSanitizesBlankTextAndEmptyToolUseNames(t *testing.T) {
+	history := []Message{
+		{Role: RoleUser, Content: "inspect cluster"},
+		{
+			Role:    RoleAssistant,
+			Content: "  \n\t ",
+			ToolCalls: []ToolCall{
+				{ID: "tu-1", Name: "", Arguments: json.RawMessage(`{"x":1}`)},
+				{ID: "tu-2", Name: "bad tool.name!", Arguments: nil},
+				{ID: "tu-3", Name: "k8s-list_v1", Arguments: json.RawMessage(`{}`)},
+			},
+		},
+		{Role: RoleTool, ToolCallID: "tu-1", Content: "   "},
+		{Role: RoleTool, ToolCallID: "tu-2", Content: "err"},
+		{Role: RoleTool, ToolCallID: "tu-3", Content: `{"ok":true}`},
+	}
+
+	got := buildBedrockMessages(history)
+	if len(got) != 3 {
+		t.Fatalf("len(got) = %d, want 3", len(got))
+	}
+	assistant := got[1]
+	if assistant.Role != "assistant" || len(assistant.Content) != 3 {
+		t.Fatalf("assistant turn = %+v, want 3 toolUse blocks and no blank text block", assistant)
+	}
+	wantNames := []string{"invalid_tool", "bad_tool_name", "k8s-list_v1"}
+	for i, want := range wantNames {
+		if assistant.Content[i].ToolUse == nil {
+			t.Fatalf("assistant block %d missing ToolUse", i)
+		}
+		if assistant.Content[i].ToolUse.Name != want {
+			t.Errorf("assistant block %d toolUse.name = %q, want %q", i, assistant.Content[i].ToolUse.Name, want)
+		}
+	}
+	toolTurn := got[2]
+	if len(toolTurn.Content) != 3 || toolTurn.Content[0].ToolResult == nil || toolTurn.Content[0].ToolResult.Content[0].Text != "{}" {
+		t.Fatalf("tool turn blank result not normalized to {}: %+v", toolTurn)
+	}
+}
