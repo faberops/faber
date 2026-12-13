@@ -476,6 +476,45 @@ func bedrockSupportsNamedToolChoice(model string) bool {
 	return true
 }
 
+func sanitizeBedrockHistoryToolName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "invalid_tool"
+	}
+	valid := true
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+			valid = false
+			break
+		}
+	}
+	if valid {
+		if len(trimmed) > 64 {
+			return trimmed[:64]
+		}
+		return trimmed
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+			b.WriteByte(ch)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_-")
+	if out == "" {
+		return "invalid_tool"
+	}
+	if len(out) > 64 {
+		out = out[:64]
+	}
+	return out
+}
+
 func buildBedrockMessages(history []Message) []bedrockMessage {
 	out := make([]bedrockMessage, 0, len(history))
 	appendTurn := func(role string, blocks []bedrockContentBlock) {
@@ -495,12 +534,12 @@ func buildBedrockMessages(history []Message) []bedrockMessage {
 	for _, m := range history {
 		switch m.Role {
 		case RoleUser:
-			if m.Content != "" {
+			if strings.TrimSpace(m.Content) != "" {
 				appendTurn("user", []bedrockContentBlock{{Text: m.Content}})
 			}
 		case RoleAssistant:
 			var blocks []bedrockContentBlock
-			if m.Content != "" {
+			if strings.TrimSpace(m.Content) != "" {
 				blocks = append(blocks, bedrockContentBlock{Text: m.Content})
 			}
 			for _, tc := range m.ToolCalls {
@@ -511,7 +550,7 @@ func buildBedrockMessages(history []Message) []bedrockMessage {
 				blocks = append(blocks, bedrockContentBlock{
 					ToolUse: &bedrockToolUse{
 						ToolUseID: tc.ID,
-						Name:      tc.Name,
+						Name:      sanitizeBedrockHistoryToolName(tc.Name),
 						Input:     input,
 					},
 				})
@@ -519,7 +558,7 @@ func buildBedrockMessages(history []Message) []bedrockMessage {
 			appendTurn("assistant", blocks)
 		case RoleTool:
 			text := m.Content
-			if text == "" {
+			if strings.TrimSpace(text) == "" {
 				text = "{}"
 			}
 			appendTurn("user", []bedrockContentBlock{{
